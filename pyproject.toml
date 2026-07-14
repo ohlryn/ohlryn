@@ -1,0 +1,38 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ohlryn"
+version = "0.0.1a0"
+description = "Research-to-live trading framework for external strategies"
+readme = "README.md"
+requires-python = ">=3.12"
+authors = [
+  { name = "zeroam", email = "imdff0803@gmail.com" },
+]
+classifiers = [
+  "Development Status :: 2 - Pre-Alpha",
+  "Intended Audience :: Financial and Insurance Industry",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Office/Business :: Financial :: Investment",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/ohlryn/ohlryn"
+Repository = "https://github.com/ohlryn/ohlryn"
+
+[project.scripts]
+ohlryn = "ohlryn.cli:main"
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "C4", "UP"]
+ignore = ["B008"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
