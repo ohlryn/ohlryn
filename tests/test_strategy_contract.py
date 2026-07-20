@@ -1,0 +1,278 @@
+"""Public strategy source-compatibility contract."""
+
+import asyncio
+import inspect
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import ClassVar, get_origin, get_type_hints
+
+import pytest
+
+
+def test_compatibility_import_reexports_the_canonical_strategy_class():
+    from ohlryn.strategy import IStrategy
+    from ohlryn.strategy.interface import IStrategy as CompatibilityIStrategy
+
+    assert CompatibilityIStrategy is IStrategy
+
+
+def test_required_signal_callbacks_remain_abstract():
+    from ohlryn.strategy import IStrategy
+
+    assert inspect.isabstract(IStrategy)
+    assert IStrategy.__abstractmethods__ == {
+        "calculate_indicators",
+        "calculate_entry_trend",
+        "calculate_exit_trend",
+    }
+    with pytest.raises(TypeError, match="abstract"):
+        IStrategy(None, None, None, None)
+
+
+def test_trade_initializes_the_callback_visible_position_view():
+    from ohlryn.strategy import PositionSide, Trade
+
+    trade = Trade(
+        pair="TOY/USD",
+        entry_date=datetime(2026, 1, 1, tzinfo=UTC),
+        entry_price=25.0,
+        side=PositionSide.LONG,
+        stake_amount=100.0,
+        amount=4.0,
+        leverage=1,
+    )
+
+    assert trade.current_amount == 4.0
+    assert trade.current_stake_amount == 100.0
+    assert trade.current_average_price == 25.0
+    assert trade.max_stake_amount == 100.0
+    assert trade.orders == []
+    assert trade.calculate_unrealized_pnl(30.0) == 20.0
+    assert trade.calculate_unrealized_pnl_pct(30.0) == 20.0
+
+
+def test_public_callback_and_class_attribute_surface_is_complete():
+    from ohlryn.strategy import IStrategy
+
+    callbacks = {
+        name
+        for name, value in inspect.getmembers(IStrategy, inspect.isfunction)
+        if not name.startswith("_")
+    }
+    assert callbacks == {
+        "adjust_trade_position",
+        "after_close_position",
+        "apply_filters",
+        "bot_end",
+        "bot_start",
+        "calculate_entry_trend",
+        "calculate_exit_trend",
+        "calculate_indicators",
+        "confirm_trade_entry",
+        "custom_exit",
+        "custom_stake_amount",
+        "custom_stop_loss",
+        "custom_take_profit",
+        "get_adjust_order",
+        "get_capital",
+        "get_entry_order",
+        "get_exit_order",
+        "get_grid_entries_cache",
+        "grid_entries",
+        "long_entry_target",
+        "rank_candidates",
+        "short_entry_target",
+    }
+    assert {
+        name: getattr(IStrategy, name)
+        for name in (
+            "custom_leverage",
+            "can_short",
+            "position_adjustment_enable",
+            "max_position_adjustments",
+            "exit_profit_only",
+            "max_open_trades",
+            "warmup_bars",
+            "param_schedule",
+            "parameter_contracts",
+            "indicator_param_keys",
+            "charts",
+        )
+    } == {
+        "custom_leverage": 1,
+        "can_short": True,
+        "position_adjustment_enable": False,
+        "max_position_adjustments": None,
+        "exit_profit_only": False,
+        "max_open_trades": None,
+        "warmup_bars": 0,
+        "param_schedule": [],
+        "parameter_contracts": {},
+        "indicator_param_keys": [],
+        "charts": {},
+    }
+
+
+def test_parameter_contracts_are_safe_class_level_strategy_declarations():
+    from ohlryn.strategy import IStrategy, ParameterContract
+
+    annotation = get_type_hints(IStrategy)["parameter_contracts"]
+    assert get_origin(annotation) is ClassVar
+    assert "ParameterContract" in str(annotation)
+    assert IStrategy.parameter_contracts == {}
+    with pytest.raises(TypeError):
+        IStrategy.parameter_contracts["shared-mutation"] = {
+            "kind": "number",
+            "schedulable": True,
+            "effect": "runtime-only",
+        }
+
+    class Strategy(IStrategy):
+        parameter_contracts: ClassVar[dict[str, ParameterContract]] = {
+            "lookback": {
+                "kind": "number",
+                "schedulable": True,
+                "effect": "recompute-indicators",
+            }
+        }
+
+        async def calculate_indicators(self, pair, dataframe):
+            return dataframe
+
+        async def calculate_entry_trend(self, pair, dataframe):
+            return dataframe
+
+        async def calculate_exit_trend(self, pair, dataframe):
+            return dataframe
+
+    strategy = Strategy("1h", object(), object(), object())
+
+    assert "parameter_contracts" in Strategy.__dict__
+    assert "parameter_contracts" not in strategy.__dict__
+    assert strategy.parameter_contracts is Strategy.parameter_contracts
+    assert IStrategy.parameter_contracts == {}
+
+
+def test_callback_domain_compatibility_imports_preserve_identity():
+    import ohlryn.strategy as canonical
+    import ohlryn.strategy.interface as compatibility
+
+    for name in (
+        "DataProvider",
+        "EntryCandidate",
+        "GridEntry",
+        "IStrategy",
+        "Order",
+        "OrderSpec",
+        "OrderType",
+        "ParameterContract",
+        "PositionEffect",
+        "PositionSide",
+        "Repository",
+        "RiskManager",
+        "StopLossTakeProfitContext",
+        "TakeProfitRequest",
+        "Trade",
+        "TradeExecutor",
+    ):
+        assert getattr(compatibility, name) is getattr(canonical, name)
+
+
+def test_strategy_contract_documents_parameter_metadata_ownership_and_extraction():
+    repository = Path(__file__).parents[1]
+    strategy_contract = " ".join(
+        (repository / "docs" / "strategy-contract.md").read_text(encoding="utf-8").split()
+    )
+    shared_contract = " ".join(
+        (repository / "docs" / "shared-backtest-live-config.md").read_text(encoding="utf-8").split()
+    )
+
+    for statement in (
+        "IStrategy.parameter_contracts",
+        "reads the selected strategy class-level declaration",
+        "validates and canonicalizes",
+        "user JSONC and schedules never author or override it",
+        "`indicator_param_keys` is legacy source-compatibility only",
+        "private migration translation",
+        "private migration fails rather than silently merging",
+        "parameter_contracts: ClassVar[dict[str, ParameterContract]] = {",
+    ):
+        assert statement in strategy_contract
+    assert "IStrategy.parameter_contracts" in shared_contract
+    assert "reads the selected strategy class-level declaration" in shared_contract
+
+
+def test_parameter_contract_declaration_is_supported_without_claiming_consumers():
+    from ohlryn.strategy.capabilities import CapabilityState, load_capability_manifest
+
+    manifest = load_capability_manifest()
+
+    assert manifest.capabilities["strategy.contract"].state is CapabilityState.SUPPORTED
+    assert "parameter_contracts" in manifest.capabilities["strategy.contract"].notes
+    for capability_id in ("config.backtest_spec", "wfa.orchestration"):
+        assert manifest.capabilities[capability_id].state is CapabilityState.UNSUPPORTED
+
+
+def test_optional_callbacks_keep_neutral_source_compatible_defaults():
+    from ohlryn.strategy import IStrategy, PositionSide
+
+    class Executor:
+        current_capital = 250.0
+
+        def get_capital(self, strategy_id=None):
+            return self.current_capital
+
+        def has_position(self, pair):
+            return False
+
+    class Strategy(IStrategy):
+        async def calculate_indicators(self, pair, dataframe):
+            return dataframe
+
+        async def calculate_entry_trend(self, pair, dataframe):
+            return dataframe
+
+        async def calculate_exit_trend(self, pair, dataframe):
+            return dataframe
+
+    strategy = Strategy("1h", Executor(), object(), object())
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+
+    async def exercise_defaults():
+        assert await strategy.confirm_trade_entry(now, "TOY/USD", PositionSide.LONG)
+        assert await strategy.custom_stake_amount(now, "TOY/USD", 10.0, PositionSide.LONG) == 250.0
+        assert await strategy.long_entry_target(now, "TOY/USD", 10.0, None) == 10.0
+        assert await strategy.short_entry_target(now, "TOY/USD", 10.0, None) == 10.0
+        assert await strategy.custom_exit(now, "TOY/USD", object(), 10.0) is False
+        assert await strategy.grid_entries(now, "TOY/USD") == []
+
+    asyncio.run(exercise_defaults())
+
+
+def test_mutable_class_defaults_are_isolated_per_strategy_instance():
+    from ohlryn.strategy import IStrategy
+
+    class Strategy(IStrategy):
+        param_schedule = [{"start": "2026-01-01", "params": {"window": 10}}]
+        indicator_param_keys = ["window"]
+        charts = {"main": {"window": {"color": "blue"}}}
+
+        async def calculate_indicators(self, pair, dataframe):
+            return dataframe
+
+        async def calculate_entry_trend(self, pair, dataframe):
+            return dataframe
+
+        async def calculate_exit_trend(self, pair, dataframe):
+            return dataframe
+
+    first = Strategy("1h", object(), object(), object())
+    second = Strategy("1h", object(), object(), object())
+    first.param_schedule[0]["params"]["window"] = 20
+    first.indicator_param_keys.append("threshold")
+    first.charts["main"]["window"]["color"] = "red"
+
+    assert second.param_schedule[0]["params"]["window"] == 10
+    assert second.indicator_param_keys == ["window"]
+    assert second.charts["main"]["window"]["color"] == "blue"
+    assert Strategy.param_schedule[0]["params"]["window"] == 10

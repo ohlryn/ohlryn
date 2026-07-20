@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "account_id": "redacted_1f8eecd84180eb13",
+  "exchange": "binance",
+  "market": "futures",
+  "position_mode": "hedge",
+  "credentials": {
+    "api_key_env": "redacted_1f8eecd84180eb13_API_KEY",
+    "secret_key_env": "redacted_1f8eecd84180eb13_SECRET_KEY"
+  }
+}

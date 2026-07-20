@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "target_id": "production-local",
+  "environment": "production",
+  "location": "local",
+  "release_policy": "verified-only",
+  "adapter": {
+    "kind": "local-process",
+    "runtime_root": "/srv/ohlryn/production",
+    "process_name": "ohlryn-production"
+  }
+}

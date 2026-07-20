@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "target_id": "paper-server",
+  "environment": "paper",
+  "location": "server",
+  "release_policy": "allow-unverified",
+  "adapter": {
+    "kind": "ssh-systemd",
+    "ssh_config_host_alias": "ohlryn-paper",
+    "systemd_unit": "ohlryn-paper.service",
+    "runtime_root": "/srv/ohlryn/paper/current",
+    "release_root": "/srv/ohlryn/paper/releases"
+  }
+}

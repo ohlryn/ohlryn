@@ -1,0 +1,610 @@
+{
+  "case_schema_version": 1,
+  "base_envelope": {
+    "contract_version": 1,
+    "profile": {
+      "account": {
+        "settlement_currency": "UNIT",
+        "initial_cash": 1000,
+        "margin": {
+          "policy": "cash",
+          "leverage": 1,
+          "borrow_enabled": false,
+          "naked_short_enabled": false
+        },
+        "fx_conversion": null
+      },
+      "instruments": [
+        {
+          "id": "SYNTH-A",
+          "currency": "ASSET",
+          "settlement_currency": "UNIT",
+          "type": "synthetic",
+          "multiplier": 1,
+          "tick_size": 1,
+          "quantity_step": 1
+        }
+      ],
+      "cost_model": {
+        "commission": {"enabled": false, "model": "none", "rate": 0},
+        "slippage": {"enabled": false, "model": "none", "rate": 0},
+        "funding": {"enabled": false, "model": "none", "rate": 0}
+      },
+      "calendar": {
+        "id": "calendar-neutral",
+        "kind": "always_open",
+        "version": "1",
+        "timezone": "UTC"
+      },
+      "execution_policy": {"event_order": "ohlc_priority_v1"},
+      "mark_policy": {"policy": "position_worst"},
+      "liquidation_policy": {"maintenance_margin_rate": 0},
+      "data": {"timeframe": "1h"},
+      "workspace": {},
+      "report": {}
+    },
+    "strategy_records": [
+      {
+        "source_id": "source-one",
+        "payload": {"implementation": "synthetic-handler", "tag": "one"}
+      }
+    ],
+    "adapter_context": {
+      "strategy_instruments": {"source-one": ["SYNTH-A"]},
+      "strategy_markets": {
+        "source-one": {
+          "calendar_id": "calendar-neutral",
+          "timeframe": "1h"
+        }
+      },
+      "profile_source_fields": [],
+      "strategy_source_fields": {"source-one": ["strategy_name", "timeframe"]},
+      "profile_field_origins": {
+        "account.margin": "explicit-profile",
+        "mark_policy": "explicit-profile",
+        "liquidation_policy": "explicit-profile"
+      }
+    }
+  },
+  "expected_outputs": {
+    "single": {
+      "schema_version": 1,
+      "account": {
+        "settlement_currency": "UNIT",
+        "initial_cash": 1000,
+        "margin": {
+          "policy": "cash",
+          "leverage": 1,
+          "borrow_enabled": false,
+          "naked_short_enabled": false
+        },
+        "fx_conversion": null
+      },
+      "instruments": [
+        {
+          "id": "SYNTH-A",
+          "currency": "ASSET",
+          "settlement_currency": "UNIT",
+          "type": "synthetic",
+          "multiplier": 1,
+          "tick_size": 1,
+          "quantity_step": 1
+        }
+      ],
+      "cost_model": {
+        "commission": {"enabled": false, "model": "none", "rate": 0},
+        "slippage": {"enabled": false, "model": "none", "rate": 0},
+        "funding": {"enabled": false, "model": "none", "rate": 0}
+      },
+      "calendar": {
+        "id": "calendar-neutral",
+        "kind": "always_open",
+        "version": "1",
+        "timezone": "UTC"
+      },
+      "execution_policy": {"event_order": "ohlc_priority_v1"},
+      "mark_policy": {"policy": "position_worst"},
+      "liquidation_policy": {"maintenance_margin_rate": 0},
+      "data": {"timeframe": "1h"},
+      "workspace": {},
+      "report": {},
+      "strategies": [
+        {
+          "id": "source-one",
+          "instrument_ids": ["SYNTH-A"],
+          "implementation": "synthetic-handler",
+          "tag": "one"
+        }
+      ]
+    },
+    "ordered-multi": {
+      "schema_version": 1,
+      "account": {
+        "settlement_currency": "UNIT",
+        "initial_cash": 1000,
+        "margin": {
+          "policy": "cash",
+          "leverage": 1,
+          "borrow_enabled": false,
+          "naked_short_enabled": false
+        },
+        "fx_conversion": null
+      },
+      "instruments": [
+        {
+          "id": "SYNTH-A",
+          "currency": "ASSET",
+          "settlement_currency": "UNIT",
+          "type": "synthetic",
+          "multiplier": 1,
+          "tick_size": 1,
+          "quantity_step": 1
+        }
+      ],
+      "cost_model": {
+        "commission": {"enabled": false, "model": "none", "rate": 0},
+        "slippage": {"enabled": false, "model": "none", "rate": 0},
+        "funding": {"enabled": false, "model": "none", "rate": 0}
+      },
+      "calendar": {
+        "id": "calendar-neutral",
+        "kind": "always_open",
+        "version": "1",
+        "timezone": "UTC"
+      },
+      "execution_policy": {"event_order": "ohlc_priority_v1"},
+      "mark_policy": {"policy": "position_worst"},
+      "liquidation_policy": {"maintenance_margin_rate": 0},
+      "data": {"timeframe": "1h"},
+      "workspace": {},
+      "report": {},
+      "strategies": [
+        {
+          "id": "source-two",
+          "instrument_ids": ["SYNTH-A"],
+          "implementation": "synthetic-handler",
+          "tag": "two"
+        },
+        {
+          "id": "source-one",
+          "instrument_ids": ["SYNTH-A"],
+          "implementation": "synthetic-handler",
+          "tag": "one"
+        }
+      ]
+    },
+    "explicit-profile": {
+      "schema_version": 1,
+      "account": {
+        "settlement_currency": "UNIT",
+        "initial_cash": 2000,
+        "margin": {
+          "policy": "cash",
+          "leverage": 1,
+          "borrow_enabled": false,
+          "naked_short_enabled": false
+        },
+        "fx_conversion": null
+      },
+      "instruments": [
+        {
+          "id": "SYNTH-A",
+          "currency": "ASSET",
+          "settlement_currency": "UNIT",
+          "type": "synthetic",
+          "multiplier": 1,
+          "tick_size": 1,
+          "quantity_step": 1
+        }
+      ],
+      "cost_model": {
+        "commission": {"enabled": false, "model": "none", "rate": 0},
+        "slippage": {"enabled": false, "model": "none", "rate": 0},
+        "funding": {"enabled": false, "model": "none", "rate": 0}
+      },
+      "calendar": {
+        "id": "calendar-neutral",
+        "kind": "always_open",
+        "version": "1",
+        "timezone": "UTC"
+      },
+      "execution_policy": {"event_order": "ohlc_priority_v1"},
+      "mark_policy": {"policy": "position_worst"},
+      "liquidation_policy": {"maintenance_margin_rate": 0},
+      "data": {"timeframe": "1h"},
+      "workspace": {"mode": "explicit"},
+      "report": {"label": "explicit"},
+      "strategies": [
+        {
+          "id": "source-one",
+          "instrument_ids": ["SYNTH-A"],
+          "implementation": "synthetic-handler",
+          "tag": "one"
+        }
+      ]
+    }
+  },
+  "expected_fingerprints": {
+    "single": "017bf1ae112d85fd988504f743e11ef35bfe42add6d310d16658b7753711c488",
+    "ordered-multi": "99c54629aad0e70714a6257993bdc2b826b28dd57e326d53eb2b86676205b488",
+    "explicit-profile": "d6ddd15deab8a63ed8434b9e3dc3937b1e6a06abf523853bca5e463ecc73ebb5"
+  },
+  "source_id_cases": [
+    {
+      "name": "exact-4096-byte-boundary",
+      "expectation": "valid",
+      "value": {"encoding": "repeat", "unit": "x", "count": 4096}
+    },
+    {
+      "name": "unicode-control",
+      "expectation": "invalid",
+      "value": {"encoding": "literal", "value": "bad\u0000id"}
+    },
+    {
+      "name": "oversized-4097-bytes",
+      "expectation": "invalid",
+      "value": {"encoding": "repeat", "unit": "x", "count": 4097}
+    },
+    {
+      "name": "malformed-utf8-surrogate",
+      "expectation": "invalid",
+      "value": {"encoding": "surrogate", "codepoint": "D800"}
+    },
+    {
+      "name": "non-string",
+      "expectation": "invalid",
+      "value": {"encoding": "json", "value": 7}
+    }
+  ],
+  "context_key_cases": [
+    {"name": "surrounding-space", "value": {"encoding": "literal", "value": " bad"}},
+    {"name": "unicode-control", "value": {"encoding": "literal", "value": "bad\u0000key"}},
+    {"name": "oversized", "value": {"encoding": "repeat", "unit": "x", "count": 4097}}
+  ],
+  "raw_projection_cases": [
+    {
+      "name": "representable-generic-semantics",
+      "raw_input": {
+        "strategy_name": "synthetic-handler",
+        "timeframe": "1h",
+        "informative_timeframes": ["2h"],
+        "pairs": ["SYNTH-A"],
+        "strategy_params": {"custom_leverage": 2, "neutral": true},
+        "pair_params": {"neutral": true},
+        "filters": {"neutral": true},
+        "initial_capital": 1200,
+        "capital_weight": 1,
+        "commission_rate": 0,
+        "slippage_rate": 0,
+        "custom_leverage": 3
+      },
+      "expected_profile_data": {"timeframe": "1h"},
+      "expected_strategy_payload": {
+        "implementation": "synthetic-handler",
+        "tag": "one",
+        "strategy_name": "synthetic-handler",
+        "data_requirements": {"informative_timeframes": ["2h"]},
+        "strategy_params": {"custom_leverage": 2, "neutral": true},
+        "pair_params": {"neutral": true},
+        "filters": {"neutral": true},
+        "capital_weight": 1
+      }
+    }
+  ],
+  "raw_unsupported_cases": [
+    {"field": "pair_universe", "category": "unsupported_heterogeneity"},
+    {"field": "market_type", "category": "unsupported_heterogeneity"},
+    {"field": "apply_funding_fee", "category": "unsupported_heterogeneity"},
+    {"field": "rth_only", "category": "unsupported_heterogeneity"},
+    {"field": "session", "category": "unsupported_heterogeneity"}
+  ],
+  "cost_projection_cases": [
+    {
+      "name": "zero-disabled-costs",
+      "raw_input": {"commission_rate": 0.0, "slippage_rate": -0.0},
+      "expected_commission": {"enabled": false, "model": "none", "rate": 0},
+      "expected_slippage": {"enabled": false, "model": "none", "rate": 0}
+    },
+    {
+      "name": "nonzero-proportional-costs",
+      "raw_input": {"commission_rate": 0.001, "slippage_rate": 0.002},
+      "expected_commission": {"enabled": true, "model": "proportional", "rate": 0.001},
+      "expected_slippage": {"enabled": true, "model": "proportional", "rate": 0.002}
+    }
+  ],
+  "success_cases": [
+    {
+      "name": "single-record",
+      "mutations": [],
+      "root_key_order": null,
+      "expected_output": "single",
+      "equivalence_group": "single-equivalent"
+    },
+    {
+      "name": "multi-strategy-global-profile-provenance",
+      "mutations": [
+        {
+          "op": "set",
+          "path": ["strategy_records"],
+          "value": [
+            {
+              "source_id": "source-two",
+              "payload": {"implementation": "synthetic-handler", "tag": "two"}
+            },
+            {
+              "source_id": "source-one",
+              "payload": {"implementation": "synthetic-handler", "tag": "one"}
+            }
+          ]
+        },
+        {
+          "op": "set",
+          "path": ["adapter_context", "strategy_instruments"],
+          "value": {"source-two": ["SYNTH-A"], "source-one": ["SYNTH-A"]}
+        },
+        {
+          "op": "set",
+          "path": ["adapter_context", "strategy_markets"],
+          "value": {
+            "source-two": {
+              "calendar_id": "calendar-neutral",
+              "timeframe": "1h"
+            },
+            "source-one": {
+              "calendar_id": "calendar-neutral",
+              "timeframe": "1h"
+            }
+          }
+        },
+        {
+          "op": "set",
+          "path": ["adapter_context", "strategy_source_fields"],
+          "value": {
+            "source-two": ["strategy_name", "timeframe"],
+            "source-one": ["strategy_name", "timeframe"]
+          }
+        },
+        {
+          "op": "set",
+          "path": ["adapter_context", "profile_source_fields"],
+          "value": ["initial_capital"]
+        }
+      ],
+      "root_key_order": null,
+      "expected_output": "ordered-multi",
+      "equivalence_group": null
+    },
+    {
+      "name": "explicit-profile-ownership",
+      "mutations": [
+        {"op": "set", "path": ["profile", "account", "initial_cash"], "value": 2000},
+        {"op": "set", "path": ["profile", "workspace"], "value": {"mode": "explicit"}},
+        {"op": "set", "path": ["profile", "report"], "value": {"label": "explicit"}}
+      ],
+      "root_key_order": null,
+      "expected_output": "explicit-profile",
+      "equivalence_group": null
+    },
+    {
+      "name": "safe-initial-capital-alias",
+      "mutations": [
+        {"op": "delete", "path": ["profile", "account", "initial_cash"]},
+        {"op": "set", "path": ["profile", "account", "initial_capital"], "value": 1000}
+      ],
+      "root_key_order": null,
+      "expected_output": "single",
+      "equivalence_group": "single-equivalent"
+    },
+    {
+      "name": "reordered-root-keys",
+      "mutations": [],
+      "root_key_order": ["adapter_context", "strategy_records", "profile", "contract_version"],
+      "expected_output": "single",
+      "equivalence_group": "single-equivalent"
+    }
+  ],
+  "failure_cases": [
+    {
+      "name": "unknown-root",
+      "mutations": [{"op": "set", "path": ["mystery"], "value": {"opaque": true}}],
+      "expected_error": {"category": "unknown_root", "path": "$.mystery", "source_id": null}
+    },
+    {
+      "name": "missing-contract-version",
+      "mutations": [{"op": "delete", "path": ["contract_version"]}],
+      "expected_error": {"category": "invalid_contract", "path": "$.contract_version", "source_id": null}
+    },
+    {
+      "name": "unsupported-contract-version",
+      "mutations": [{"op": "set", "path": ["contract_version"], "value": 2}],
+      "expected_error": {"category": "invalid_contract", "path": "$.contract_version", "source_id": null}
+    },
+    {
+      "name": "strategy-profile-ownership-override",
+      "mutations": [{"op": "set", "path": ["strategy_records", 0, "payload", "account"], "value": {}}],
+      "expected_error": {"category": "ownership_conflict", "path": "$.strategy_records[0].payload.account", "source_id": "source-one"}
+    },
+    {
+      "name": "multiple-global-account-owners",
+      "mutations": [{"op": "set", "path": ["account"], "value": {}}],
+      "expected_error": {"category": "ownership_conflict", "path": "$.account", "source_id": null}
+    },
+    {
+      "name": "canonical-and-alias-conflict-even-equal",
+      "mutations": [{"op": "set", "path": ["profile", "account", "initial_capital"], "value": 1000}],
+      "expected_error": {"category": "alias_conflict", "path": "$.profile.account.initial_capital", "source_id": null}
+    },
+    {
+      "name": "duplicate-source-id",
+      "mutations": [
+        {
+          "op": "set",
+          "path": ["strategy_records"],
+          "value": [
+            {"source_id": "source-one", "payload": {"tag": "one"}},
+            {"source_id": "source-one", "payload": {"tag": "two"}}
+          ]
+        }
+      ],
+      "expected_error": {"category": "duplicate_source_id", "path": "$.strategy_records[1].source_id", "source_id": "source-one"}
+    },
+    {
+      "name": "missing-source-id-cannot-infer-from-implementation",
+      "mutations": [{"op": "delete", "path": ["strategy_records", 0, "source_id"]}],
+      "expected_error": {"category": "missing_source_id", "path": "$.strategy_records[0].source_id", "source_id": null}
+    },
+    {
+      "name": "empty-source-id",
+      "mutations": [{"op": "set", "path": ["strategy_records", 0, "source_id"], "value": " "}],
+      "expected_error": {"category": "missing_source_id", "path": "$.strategy_records[0].source_id", "source_id": null}
+    },
+    {
+      "name": "unresolved-instrument",
+      "mutations": [{"op": "set", "path": ["adapter_context", "strategy_instruments", "source-one", 0], "value": "SYNTH-B"}],
+      "expected_error": {"category": "unresolved_reference", "path": "$.adapter_context.strategy_instruments.source-one[0]", "source_id": "source-one"}
+    },
+    {
+      "name": "missing-explicit-adapter-context",
+      "mutations": [{"op": "delete", "path": ["adapter_context"]}],
+      "expected_error": {"category": "missing_context", "path": "$.adapter_context", "source_id": null}
+    },
+    {
+      "name": "missing-explicit-profile-value",
+      "mutations": [{"op": "delete", "path": ["profile", "cost_model"]}],
+      "expected_error": {"category": "missing_required", "path": "$.profile.cost_model", "source_id": null}
+    },
+    {
+      "name": "heterogeneous-timeframe-unsupported",
+      "mutations": [
+        {
+          "op": "set",
+          "path": ["strategy_records"],
+          "value": [
+            {"source_id": "source-one", "payload": {"tag": "one"}},
+            {"source_id": "source-two", "payload": {"tag": "two"}}
+          ]
+        },
+        {
+          "op": "set",
+          "path": ["adapter_context", "strategy_instruments"],
+          "value": {"source-one": ["SYNTH-A"], "source-two": ["SYNTH-A"]}
+        },
+        {
+          "op": "set",
+          "path": ["adapter_context", "strategy_markets"],
+          "value": {
+            "source-one": {"calendar_id": "calendar-neutral", "timeframe": "1h"},
+            "source-two": {"calendar_id": "calendar-neutral", "timeframe": "2h"}
+          }
+        },
+        {
+          "op": "set",
+          "path": ["adapter_context", "strategy_source_fields"],
+          "value": {
+            "source-one": ["strategy_name", "timeframe"],
+            "source-two": ["strategy_name", "timeframe"]
+          }
+        }
+      ],
+      "expected_error": {"category": "unsupported_heterogeneity", "path": "$.adapter_context.strategy_markets.source-two.timeframe", "source_id": "source-two"}
+    },
+    {
+      "name": "dangling-context-reference",
+      "mutations": [{"op": "set", "path": ["adapter_context", "strategy_instruments", "orphan"], "value": ["SYNTH-A"]}],
+      "expected_error": {"category": "unresolved_reference", "path": "$.adapter_context.strategy_instruments.orphan", "source_id": "orphan"}
+    },
+    {
+      "name": "unexpected-profile-field",
+      "mutations": [{"op": "set", "path": ["profile", "unexpected"], "value": true}],
+      "expected_error": {"category": "invalid_record", "path": "$.profile.unexpected", "source_id": null}
+    },
+    {
+      "name": "unexpected-account-field",
+      "mutations": [{"op": "set", "path": ["profile", "account", "unexpected"], "value": true}],
+      "expected_error": {"category": "invalid_record", "path": "$.profile.account.unexpected", "source_id": null}
+    },
+    {
+      "name": "unexpected-adapter-context-field",
+      "mutations": [{"op": "set", "path": ["adapter_context", "unexpected"], "value": true}],
+      "expected_error": {"category": "invalid_record", "path": "$.adapter_context.unexpected", "source_id": null}
+    },
+    {
+      "name": "unexpected-strategy-market-field",
+      "mutations": [{"op": "set", "path": ["adapter_context", "strategy_markets", "source-one", "unexpected"], "value": true}],
+      "expected_error": {"category": "invalid_record", "path": "$.adapter_context.strategy_markets.source-one.unexpected", "source_id": "source-one"}
+    },
+    {
+      "name": "missing-strategy-timeframe",
+      "mutations": [{"op": "delete", "path": ["adapter_context", "strategy_markets", "source-one", "timeframe"]}],
+      "expected_error": {"category": "missing_context", "path": "$.adapter_context.strategy_markets.source-one.timeframe", "source_id": "source-one"}
+    },
+    {
+      "name": "duplicate-instrument-reference",
+      "mutations": [{"op": "set", "path": ["adapter_context", "strategy_instruments", "source-one"], "value": ["SYNTH-A", "SYNTH-A"]}],
+      "expected_error": {"category": "unresolved_reference", "path": "$.adapter_context.strategy_instruments.source-one[1]", "source_id": "source-one"}
+    },
+    {
+      "name": "source-session-semantics-unsupported",
+      "mutations": [{"op": "set", "path": ["adapter_context", "strategy_markets", "source-one", "session"], "value": "always_open"}],
+      "expected_error": {"category": "unsupported_heterogeneity", "path": "$.adapter_context.strategy_markets.source-one.session", "source_id": "source-one"}
+    },
+    {
+      "name": "normalized-provenance-margin-mode-deferred-p0-08",
+      "mutations": [{"op": "set", "path": ["adapter_context", "profile_source_fields"], "value": ["margin_mode"]}],
+      "expected_error": {"category": "deferred_semantic", "path": "$.adapter_context.profile_source_fields[0]", "source_id": null}
+    },
+    {
+      "name": "normalized-provenance-portfolio-margin-deferred-p0-08",
+      "mutations": [{"op": "set", "path": ["adapter_context", "strategy_source_fields", "source-one"], "value": ["portfolio_margin"]}],
+      "expected_error": {"category": "deferred_semantic", "path": "$.adapter_context.strategy_source_fields.source-one[0]", "source_id": "source-one"}
+    },
+    {
+      "name": "normalized-provenance-maintenance-margin-deferred-p0-08",
+      "mutations": [
+        {"op": "set", "path": ["profile", "account", "margin"], "value": {"policy": "cross", "leverage": 5, "borrow_enabled": true, "naked_short_enabled": false}},
+        {"op": "set", "path": ["profile", "liquidation_policy", "maintenance_margin_rate"], "value": 0.1},
+        {"op": "set", "path": ["adapter_context", "profile_source_fields"], "value": ["maintenance_margin_rate"]}
+      ],
+      "expected_error": {"category": "deferred_semantic", "path": "$.adapter_context.profile_source_fields[0]", "source_id": null}
+    },
+    {
+      "name": "normalized-provenance-rejected-limit-capital",
+      "mutations": [{"op": "set", "path": ["adapter_context", "profile_source_fields"], "value": ["limit_capital_usdt"]}],
+      "expected_error": {"category": "ownership_conflict", "path": "$.adapter_context.profile_source_fields[0]", "source_id": null}
+    },
+    {
+      "name": "normalized-private-workflow-field-cannot-affect-profile",
+      "mutations": [{"op": "set", "path": ["adapter_context", "profile_source_fields"], "value": ["start_date"]}],
+      "expected_error": {"category": "private_boundary", "path": "$.adapter_context.profile_source_fields[0]", "source_id": null}
+    },
+    {
+      "name": "changed-margin-profile-requires-explicit-origin",
+      "mutations": [
+        {"op": "set", "path": ["profile", "account", "margin"], "value": {"policy": "cross", "leverage": 5, "borrow_enabled": true, "naked_short_enabled": false}},
+        {"op": "set", "path": ["profile", "liquidation_policy", "maintenance_margin_rate"], "value": 0.1},
+        {"op": "delete", "path": ["adapter_context", "profile_field_origins", "account.margin"]}
+      ],
+      "expected_error": {"category": "missing_context", "path": "$.adapter_context.profile_field_origins.account.margin", "source_id": null}
+    },
+    {
+      "name": "private-strategy-path-semantic",
+      "mutations": [{"op": "set", "path": ["strategy_path"], "value": true}],
+      "expected_error": {"category": "private_boundary", "path": "$.strategy_path", "source_id": null}
+    },
+    {
+      "name": "private-legacy-strategies-indirection",
+      "mutations": [{"op": "set", "path": ["strategies"], "value": []}],
+      "expected_error": {"category": "private_boundary", "path": "$.strategies", "source_id": null}
+    },
+    {
+      "name": "deferred-margin-mode-p0-08",
+      "mutations": [{"op": "set", "path": ["margin_mode"], "value": "deferred"}],
+      "expected_error": {"category": "deferred_semantic", "path": "$.margin_mode", "source_id": null}
+    },
+    {
+      "name": "deferred-portfolio-margin-p0-08",
+      "mutations": [{"op": "set", "path": ["portfolio_margin"], "value": "deferred"}],
+      "expected_error": {"category": "deferred_semantic", "path": "$.portfolio_margin", "source_id": null}
+    }
+  ]
+}

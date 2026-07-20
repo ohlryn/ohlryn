@@ -1,0 +1,175 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ohlryn.github.io/ohlryn/schemas/shared/v1/shared-contracts.schema.json",
+  "title": "Ohlryn shared strategy contract definitions v1",
+  "$defs": {
+    "nonBlankString": {"type": "string", "pattern": "\\S"},
+    "stableId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^(?=.*\\S)[^\\u0000-\\u001f\\u007f-\\u009f]+$"
+    },
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "engineIdentity": {
+      "type": "object",
+      "required": ["package_version", "build_version", "build_fingerprint"],
+      "properties": {
+        "package_version": {"$ref": "#/$defs/nonBlankString"},
+        "build_version": {"$ref": "#/$defs/nonBlankString"},
+        "build_fingerprint": {"$ref": "#/$defs/sha256"}
+      },
+      "additionalProperties": false
+    },
+    "envName": {"type": "string", "pattern": "^[A-Z_][A-Z0-9_]*$"},
+    "timeframe": {"type": "string", "pattern": "^[1-9][0-9]*(s|m|h|d|w)$"},
+    "strategySource": {
+      "type": "object",
+      "required": ["loader", "params"],
+      "properties": {
+        "loader": {"$ref": "#/$defs/nonBlankString"},
+        "params": {"type": "object", "additionalProperties": true}
+      },
+      "additionalProperties": false
+    },
+    "strategyDataRequirements": {
+      "type": "object",
+      "required": ["primary_timeframe", "informative_timeframes", "required_history_bars", "event_timing"],
+      "properties": {
+        "primary_timeframe": {"$ref": "#/$defs/timeframe"},
+        "informative_timeframes": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/timeframe"},
+          "uniqueItems": true
+        },
+        "required_history_bars": {"type": "integer", "minimum": 0},
+        "event_timing": {"const": "closed-candle-only"}
+      },
+      "additionalProperties": false
+    },
+    "marginRequirement": {
+      "type": "object",
+      "required": ["mode", "leverage"],
+      "properties": {
+        "mode": {"enum": ["cash", "cross", "isolated"]},
+        "leverage": {"type": "number", "exclusiveMinimum": 0}
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"mode": {"const": "cash"}}, "required": ["mode"]},
+          "then": {"properties": {"leverage": {"const": 1}}}
+        }
+      ],
+      "additionalProperties": false
+    },
+    "executionRequirement": {
+      "type": "object",
+      "required": ["event_order"],
+      "properties": {"event_order": {"const": "ohlc_priority_v1"}},
+      "additionalProperties": false
+    },
+    "scheduleReference": {
+      "type": "object",
+      "required": ["source"],
+      "properties": {"source": {"$ref": "#/$defs/nonBlankString"}},
+      "additionalProperties": false
+    },
+    "backtestMode": {
+      "type": "object",
+      "required": ["profile", "start", "end", "initial_capital"],
+      "properties": {
+        "profile": {"$ref": "#/$defs/nonBlankString"},
+        "start": {"$ref": "#/$defs/nonBlankString"},
+        "end": {"$ref": "#/$defs/nonBlankString"},
+        "initial_capital": {"type": "number", "minimum": 0}
+      },
+      "additionalProperties": false
+    },
+    "safetyLimits": {
+      "type": "object",
+      "properties": {
+        "max_notional": {"type": "number", "minimum": 0},
+        "max_open_positions": {"type": "integer", "minimum": 1}
+      },
+      "minProperties": 1,
+      "additionalProperties": false
+    },
+    "liveMode": {
+      "type": "object",
+      "required": ["account_profile", "deployment_target", "capital_allocation"],
+      "properties": {
+        "account_profile": {"$ref": "#/$defs/stableId"},
+        "deployment_target": {"$ref": "#/$defs/nonBlankString"},
+        "capital_allocation": {"type": "number", "minimum": 0},
+        "safety_limits": {"$ref": "#/$defs/safetyLimits"}
+      },
+      "additionalProperties": false
+    },
+    "credentialEnvRefs": {
+      "type": "object",
+      "required": ["api_key_env", "secret_key_env"],
+      "properties": {
+        "api_key_env": {"$ref": "#/$defs/envName"},
+        "secret_key_env": {"$ref": "#/$defs/envName"},
+        "passphrase_env": {"$ref": "#/$defs/envName"}
+      },
+      "additionalProperties": false
+    },
+    "parameterValue": {"type": ["number", "boolean"]},
+    "parameterEffect": {"enum": ["runtime-only", "recompute-indicators"]},
+    "parameterKind": {"enum": ["number", "boolean"]},
+    "parameterContract": {
+      "type": "object",
+      "required": ["kind", "schedulable", "effect"],
+      "properties": {
+        "kind": {"$ref": "#/$defs/parameterKind"},
+        "schedulable": {"type": "boolean"},
+        "effect": {"$ref": "#/$defs/parameterEffect"}
+      },
+      "additionalProperties": false
+    },
+    "parameterContracts": {
+      "type": "object",
+      "propertyNames": {"$ref": "#/$defs/nonBlankString"},
+      "additionalProperties": {"$ref": "#/$defs/parameterContract"}
+    },
+    "scheduleEntry": {
+      "type": "object",
+      "required": ["start", "end", "parameters", "effects"],
+      "properties": {
+        "start": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|\\+00:00)$"
+        },
+        "end": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|\\+00:00)$"
+        },
+        "parameters": {
+          "type": "object",
+          "propertyNames": {"$ref": "#/$defs/nonBlankString"},
+          "additionalProperties": {"$ref": "#/$defs/parameterValue"},
+          "minProperties": 1
+        },
+        "effects": {
+          "type": "object",
+          "propertyNames": {"$ref": "#/$defs/nonBlankString"},
+          "additionalProperties": {"$ref": "#/$defs/parameterEffect"},
+          "minProperties": 1
+        }
+      },
+      "additionalProperties": false
+    },
+    "scheduleProvenance": {
+      "type": "object",
+      "required": ["wfa_run_id", "run_artifact_fingerprint"],
+      "properties": {
+        "wfa_run_id": {"$ref": "#/$defs/stableId"},
+        "run_artifact_fingerprint": {"$ref": "#/$defs/sha256"}
+      },
+      "additionalProperties": false
+    }
+  }
+}

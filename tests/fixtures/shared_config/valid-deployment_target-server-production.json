@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "target_id": "production-server",
+  "environment": "production",
+  "location": "server",
+  "release_policy": "verified-only",
+  "adapter": {
+    "kind": "ssh-systemd",
+    "ssh_config_host_alias": "ohlryn-production",
+    "systemd_unit": "ohlryn-production.service",
+    "runtime_root": "/srv/ohlryn/production/current",
+    "release_root": "/srv/ohlryn/production/releases"
+  }
+}

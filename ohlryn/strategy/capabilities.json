@@ -1,0 +1,137 @@
+{
+  "schema_version": 1,
+  "capabilities": {
+    "strategy.contract": {
+      "state": "supported",
+      "notes": "Canonical IStrategy source contract, class-level parameter_contracts declarations, and compatibility imports."
+    },
+    "strategy.domain_types": {
+      "state": "supported",
+      "notes": "Callback-facing value types; engine behavior is tracked separately."
+    },
+    "strategy.service_protocols": {
+      "state": "supported",
+      "notes": "Callback-facing injected service boundaries."
+    },
+    "strategy.import_identity": {
+      "state": "supported",
+      "notes": "Ohlryn compatibility modules re-export identical class objects."
+    },
+    "capability.preflight": {
+      "state": "supported",
+      "notes": "Unknown and unavailable capability requests fail before execution."
+    },
+    "strategy.callback.lifecycle": {
+      "state": "unsupported",
+      "notes": "Callbacks are source-compatible, but no engine invokes them yet."
+    },
+    "strategy.callback.signals": {
+      "state": "unsupported",
+      "notes": "Signal methods are defined, but the event-driven engine is not implemented."
+    },
+    "strategy.callback.entry_control": {
+      "state": "unsupported",
+      "notes": "Entry confirmation, target, and sizing execution are not implemented."
+    },
+    "strategy.callback.orders": {
+      "state": "unsupported",
+      "notes": "Custom entry, exit, and adjustment order execution is not implemented."
+    },
+    "strategy.callback.risk_exit": {
+      "state": "unsupported",
+      "notes": "Custom exit, stop-loss, and take-profit execution is not implemented."
+    },
+    "strategy.callback.position_adjustment": {
+      "state": "unsupported",
+      "notes": "DCA and partial position adjustment execution is not implemented."
+    },
+    "strategy.callback.grid": {
+      "state": "unsupported",
+      "notes": "Grid execution is not implemented."
+    },
+    "strategy.callback.ranking": {
+      "state": "unsupported",
+      "notes": "Cross-instrument candidate ranking execution is not implemented."
+    },
+    "strategy.filters": {
+      "state": "unsupported",
+      "notes": "Legacy vector builder/filter coupling is not part of the current public contract."
+    },
+    "loader.workspace": {
+      "state": "supported",
+      "notes": "Deterministic discovery of trusted local Python under workspace/strategies, explicit class selection, and actionable file diagnostics are supported without enabling an execution engine."
+    },
+    "config.backtest_spec": {
+      "state": "unsupported",
+      "notes": "The public versioned BacktestSpec, shared strategy and required deployment target references, strategy-owned parameter_contracts metadata, JSONC composition, and semantic fingerprint contracts exist, but config.backtest_spec remains unsupported until resolver, engine, deployment, and CLI wiring consume them."
+    },
+    "account.instrument": {
+      "state": "unsupported",
+      "notes": "The public account, instrument, FX, margin, mark, liquidation, and LiveAccountProfile environment reference contracts exist, but account.instrument remains unsupported until resolvers and the engine own account and position execution."
+    },
+    "calendar.trading": {
+      "state": "unsupported",
+      "notes": "Trading calendar behavior is planned but not implemented."
+    },
+    "cost.model": {
+      "state": "unsupported",
+      "notes": "The public accounting kernel calculates and reports commission, slippage, and funding, but cost.model remains unsupported until engine settlement owns application timing."
+    },
+    "data.candle_frame": {
+      "state": "unsupported",
+      "notes": "The public StrategyDataRequirements informative-timeframe target plus canonical Candle and CandleFrame contracts exist, but data.candle_frame remains unsupported until storage/live adapters and engine wiring consume them."
+    },
+    "margin.cash": {
+      "state": "unsupported",
+      "notes": "The public risk kernel resolves cash marks without liquidation, but margin.cash remains unsupported until an engine owns position execution."
+    },
+    "margin.cross": {
+      "state": "unsupported",
+      "notes": "The public risk kernel makes shared-collateral cross liquidation decisions, but margin.cross remains unsupported until an engine applies them."
+    },
+    "margin.isolated": {
+      "state": "unsupported",
+      "notes": "The public risk kernel makes per-position isolated liquidation decisions, but margin.isolated remains unsupported until an engine applies them."
+    },
+    "backtest.event_driven": {
+      "state": "unsupported",
+      "notes": "Event-driven execution is planned but not implemented."
+    },
+    "report.run_artifact": {
+      "state": "unsupported",
+      "notes": "The public immutable RunArtifact manifest, serializer, and local store kernels exist alongside release.lock and deployment plan/receipt strict-JSON projection targets, but report.run_artifact remains unsupported until the engine and verified deployment workflow produce them."
+    },
+    "randomness.seeded": {
+      "state": "unsupported",
+      "notes": "The public uint64 seed resolver and stable domain-separated child derivation kernel exist, but randomness.seeded remains unsupported until engine wiring records and consumes resolved seeds."
+    },
+    "wfa.orchestration": {
+      "state": "unsupported",
+      "notes": "The public ParameterScheduleSpec schedule target may copy canonical effects for audit, but WFA is not authority for parameter behavior; generic walk-forward orchestration and engine schedule consumption are later capability work."
+    },
+    "wfa.fitness.standard": {
+      "state": "unsupported",
+      "notes": "Public standard fitness functions are a later capability PR."
+    },
+    "wfa.fitness.ess": {
+      "state": "private-extension",
+      "notes": "ESS fitness remains owned by the private vector extension."
+    },
+    "wfa.neighbor_selection": {
+      "state": "private-extension",
+      "notes": "Neighbor selection remains owned by the private vector extension."
+    },
+    "migration.vector_legacy_adapter": {
+      "state": "private-extension",
+      "notes": "Legacy config and discovery semantics remain outside Ohlryn."
+    },
+    "strategy.production_catalog": {
+      "state": "private-extension",
+      "notes": "Real strategies, parameters, and approval state remain private."
+    },
+    "rust.strategy_backend": {
+      "state": "private-extension",
+      "notes": "Rust strategy acceleration remains in vector-backtester."
+    }
+  }
+}

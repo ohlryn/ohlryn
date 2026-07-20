@@ -1,0 +1,127 @@
+{
+  "strategy_source": {
+    "reference": "my_strategies.momentum:MomentumStrategy",
+    "language": "python",
+    "content": "class MomentumStrategy:\n    pass\n",
+    "parameter_contracts": {
+      "lookback": {
+        "kind": "number",
+        "schedulable": true,
+        "effect": "recompute-indicators"
+      },
+      "risk_percent": {
+        "kind": "number",
+        "schedulable": true,
+        "effect": "runtime-only"
+      }
+    }
+  },
+  "strategy_config": {
+    "schema_version": 1,
+    "strategy_id": "momentum-btc",
+    "params": {"lookback": 20, "risk_percent": 0.01},
+    "instrument_ids": ["BTC-USDT"],
+    "margin": {"mode": "cross", "leverage": 3}
+  },
+  "parameter_schedule": {
+    "reference": "momentum.schedule.jsonc",
+    "content": {
+      "schema_version": 1,
+      "schedule_id": "momentum-btc-wfa-2026-01",
+      "strategy_id": "momentum-btc",
+      "provenance": {
+        "wfa_run_id": "wfa-2026-01",
+        "run_artifact_fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "gap_policy": "use-base-parameters",
+      "after_end_policy": "hold-last",
+      "entries": [
+        {
+          "start": "2026-01-01T00:00:00Z",
+          "end": "2026-02-01T00:00:00Z",
+          "parameters": {"lookback": 20, "risk_percent": 0.01},
+          "effects": {
+            "lookback": "recompute-indicators",
+            "risk_percent": "runtime-only"
+          }
+        }
+      ]
+    }
+  },
+  "data": {
+    "requirements": {
+      "primary_timeframe": "15m",
+      "informative_timeframes": ["1h", "4h"],
+      "required_history_bars": 500,
+      "event_timing": "closed-candle-only"
+    },
+    "resolved_series": {
+      "BTC-USDT@15m": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "BTC-USDT@1h": "1111111111111111111111111111111111111111111111111111111111111111",
+      "BTC-USDT@4h": "4444444444444444444444444444444444444444444444444444444444444444"
+    }
+  },
+  "execution": {
+    "event_order": "ohlc_priority_v1",
+    "cost_model_fingerprint": "486d33972c09c80846918860a49a811025ac649ef2d8deae5849d95639fa5e1b",
+    "calendar_fingerprint": "ddf33d571f611f97da243435d2ebafa6736165de381cd228159e6515d1bde073"
+  },
+  "backtest_profile": {
+    "reference": "profiles/research-usdt.jsonc",
+    "content": {
+      "schema_version": 1,
+      "account": {
+        "settlement_currency": "USDT",
+        "initial_cash": 10000,
+        "margin": {
+          "policy": "cross",
+          "leverage": 3,
+          "borrow_enabled": true,
+          "naked_short_enabled": true
+        }
+      },
+      "instruments": [
+        {
+          "id": "BTC-USDT",
+          "currency": "BTC",
+          "settlement_currency": "USDT",
+          "type": "perpetual",
+          "multiplier": 1,
+          "tick_size": 0.1,
+          "quantity_step": 0.001
+        }
+      ],
+      "cost_model": {
+        "commission": {"enabled": false, "model": "none", "rate": 0},
+        "slippage": {"enabled": false, "model": "none", "rate": 0},
+        "funding": {"enabled": true, "model": "fixed_rate", "rate": -0.0001}
+      },
+      "calendar": {
+        "id": "crypto-24x7",
+        "kind": "always_open",
+        "version": "1",
+        "timezone": "UTC"
+      },
+      "execution_policy": {"event_order": "ohlc_priority_v1"},
+      "mark_policy": {"policy": "underlying_netting"},
+      "liquidation_policy": {"maintenance_margin_rate": 0.01},
+      "data": {},
+      "workspace": {},
+      "report": {}
+    }
+  },
+  "live_account_profile": {
+    "reference": "redacted_1f8eecd84180eb13",
+    "content": {
+      "schema_version": 1,
+      "account_id": "redacted_1f8eecd84180eb13",
+      "exchange": "binance",
+      "market": "futures",
+      "position_mode": "hedge",
+      "credentials": {
+        "api_key_env": "redacted_1f8eecd84180eb13_API_KEY",
+        "secret_key_env": "redacted_1f8eecd84180eb13_SECRET_KEY"
+      }
+    }
+  }
+}

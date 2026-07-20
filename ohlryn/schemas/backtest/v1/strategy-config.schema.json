@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ohlryn.github.io/ohlryn/schemas/backtest/v1/strategy-config.schema.json",
+  "title": "Ohlryn repeated strategy config v1",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "strategy"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "strategy": {
+      "$ref": "common.schema.json#/$defs/strategyPayload"
+    }
+  },
+  "additionalProperties": false
+}

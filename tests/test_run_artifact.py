@@ -1,0 +1,765 @@
+"""Immutable run artifacts, deterministic randomness, and local persistence."""
+
+import hashlib
+import json
+import os
+import threading
+from collections.abc import Iterator, Mapping
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta, timezone
+from pathlib import Path
+from types import MappingProxyType
+
+import pytest
+
+_FINGERPRINT_A = "a" * 64
+_FINGERPRINT_B = "b" * 64
+
+
+def _spec():
+    from ohlryn.backtest import (
+        AccountSpec,
+        BacktestSpec,
+        CostComponentSpec,
+        CostModelSpec,
+        ExecutionPolicySpec,
+        InstrumentSpec,
+        LiquidationPolicySpec,
+        MarginSpec,
+        MarkPolicySpec,
+        StrategyConfig,
+        TradingCalendarSpec,
+    )
+
+    disabled = CostComponentSpec(False, "none", 0)
+    return BacktestSpec(
+        schema_version=1,
+        strategies=(StrategyConfig({"id": "alpha", "window": 20}),),
+        account=AccountSpec(
+            settlement_currency="USDT",
+            initial_cash=10_000,
+            margin=MarginSpec("cash", 1, False, False),
+        ),
+        instruments=(InstrumentSpec("BTC-USDT", "BTC", "USDT", "perpetual", 1, 0.1, 0.001),),
+        cost_model=CostModelSpec(disabled, disabled, disabled),
+        calendar=TradingCalendarSpec("crypto-24x7", "always_open", "1", "UTC"),
+        execution_policy=ExecutionPolicySpec("ohlc_priority_v1"),
+        mark_policy=MarkPolicySpec("position_worst"),
+        liquidation_policy=LiquidationPolicySpec(0),
+        data={"timeframe": "1h"},
+        workspace={"strategy_root": "strategies"},
+        report={"format": "json"},
+    )
+
+
+def _manifest(run_id: str = "run-001", *, seed: int | None = 7):
+    from ohlryn.backtest import RunManifest
+
+    return RunManifest(
+        run_id=run_id,
+        created_at=datetime(2026, 7, 18, 1, 2, 3, 456789, tzinfo=UTC),
+        build_version="git:abc123",
+        spec=_spec(),
+        strategy_fingerprints={"alpha": _FINGERPRINT_A},
+        data_fingerprints={"BTC-USDT": _FINGERPRINT_A},
+        funding_fingerprints={},
+        seed=seed,
+    )
+
+
+def _artifact(run_id: str = "run-001"):
+    from ohlryn.backtest import RunArtifact
+
+    return RunArtifact(
+        manifest=_manifest(run_id),
+        report={"unicode": "한글", "alpha": 1},
+        trades=[{"id": "t1", "pnl": 1}],
+        equity=[{"timestamp": "2026-07-18T00:00:00.000000Z", "value": 10_001}],
+    )
+
+
+def test_run_artifact_public_api_is_importable() -> None:
+    from ohlryn.backtest import (
+        RUN_ARTIFACT_SCHEMA_VERSION,
+        LocalRunArtifactStore,
+        RunArtifact,
+        RunManifest,
+        derive_child_seed,
+        resolve_seed,
+    )
+
+    assert RUN_ARTIFACT_SCHEMA_VERSION == 1
+    assert RunManifest.__module__ == "ohlryn.backtest.artifacts"
+    assert RunArtifact.__module__ == "ohlryn.backtest.artifacts"
+    assert LocalRunArtifactStore.__module__ == "ohlryn.backtest.artifacts"
+    assert callable(resolve_seed)
+    assert callable(derive_child_seed)
+
+
+def test_backtest_spec_snapshot_is_canonical_detached_and_uses_fingerprint_path() -> None:
+    spec = _spec()
+
+    snapshot = spec.snapshot()
+
+    assert isinstance(snapshot, MappingProxyType)
+    assert snapshot["account"]["initial_cash"] == 10_000
+    assert snapshot["instruments"][0]["multiplier"] == 1
+    assert spec.fingerprint() == hashlib.sha256(spec.canonical_json_bytes()).hexdigest()
+    assert json.loads(spec.canonical_json_bytes()) == json.loads(
+        json.dumps(snapshot, default=lambda value: dict(value), allow_nan=False)
+    )
+    with pytest.raises(TypeError):
+        snapshot["schema_version"] = 2  # type: ignore[index]
+
+
+def test_manifest_records_resolved_inputs_and_detaches_fingerprint_mappings() -> None:
+    from ohlryn import __version__
+    from ohlryn.backtest import RunManifest
+
+    strategies = {"alpha": _FINGERPRINT_A}
+    source_spec = _spec()
+    manifest = RunManifest(
+        run_id="run-001",
+        created_at=datetime(2026, 7, 18, 1, 2, 3, 456789, tzinfo=UTC),
+        build_version="git:abc123",
+        spec=source_spec,
+        strategy_fingerprints=strategies,
+        data_fingerprints={"BTC-USDT": _FINGERPRINT_A},
+        funding_fingerprints={},
+        seed=7,
+    )
+    detached = manifest.strategy_fingerprints
+    strategies["later"] = _FINGERPRINT_A
+    object.__setattr__(source_spec, "data", {})
+
+    assert manifest.schema_version == 1
+    assert manifest.run_id == "run-001"
+    assert manifest.created_at == datetime(2026, 7, 18, 1, 2, 3, 456789, tzinfo=UTC)
+    assert manifest.engine_version == __version__
+    assert manifest.build_version == "git:abc123"
+    assert manifest.spec_fingerprint == manifest.spec.fingerprint()
+    assert manifest.spec_snapshot == manifest.spec.snapshot()
+    assert manifest.spec_snapshot["data"]["timeframe"] == "1h"
+    assert tuple(detached) == ("alpha",)
+    assert "later" not in detached
+    assert manifest.seed == 7
+
+
+class _DuplicateFingerprintMapping(Mapping[str, str]):
+    def __getitem__(self, key: str) -> str:
+        if key == "alpha":
+            return _FINGERPRINT_A
+        raise KeyError(key)
+
+    def __iter__(self) -> Iterator[str]:
+        yield "alpha"
+        yield "alpha"
+
+    def __len__(self) -> int:
+        return 2
+
+
+def test_manifest_rejects_duplicate_keys_from_adversarial_mapping() -> None:
+    from ohlryn.backtest import SpecValidationError
+
+    with pytest.raises(SpecValidationError, match="duplicate key"):
+        replace(_manifest(), strategy_fingerprints=_DuplicateFingerprintMapping())
+
+
+@pytest.mark.parametrize("run_id", ["", ".", "..", "../escape", "a/b", "a\\b", " space"])
+def test_manifest_rejects_unsafe_run_ids(run_id: str) -> None:
+    from ohlryn.backtest import SpecValidationError
+
+    with pytest.raises(SpecValidationError, match="run_id"):
+        replace(_manifest(), run_id=run_id)
+
+
+@pytest.mark.parametrize("seed", [True, -1, 2**64, 1.0, "7"])
+def test_seed_rejects_non_uint64_values(seed: object) -> None:
+    from ohlryn.backtest import SpecValidationError, resolve_seed
+
+    with pytest.raises(SpecValidationError, match="seed"):
+        resolve_seed(seed)  # type: ignore[arg-type]
+
+
+def test_seed_accepts_zero_and_omission_records_patched_system_entropy(monkeypatch) -> None:
+    from ohlryn.backtest import randomness
+
+    monkeypatch.setattr(
+        randomness.secrets,
+        "randbits",
+        lambda width: 0x0123456789ABCDEF if width == 64 else pytest.fail(str(width)),
+    )
+
+    assert randomness.resolve_seed(0) == 0
+    assert randomness.resolve_seed(None) == 0x0123456789ABCDEF
+    assert _manifest(seed=None).seed == 0x0123456789ABCDEF
+
+
+def test_child_seed_derivation_is_stable_domain_separated_and_order_independent() -> None:
+    from ohlryn.backtest import derive_child_seed
+
+    expected = {
+        "strategy/alpha": 8913009126410928067,
+        "strategy/beta": 15179130400938374440,
+    }
+    forward = {key: derive_child_seed(7, key) for key in expected}
+    reverse = {key: derive_child_seed(7, key) for key in reversed(expected)}
+
+    assert forward == expected
+    assert reverse == expected
+    assert derive_child_seed(8, "strategy/alpha") != expected["strategy/alpha"]
+
+
+@pytest.mark.parametrize("stable_key", ["", " key", "key ", "bad\x00key", 1])
+def test_child_seed_requires_one_canonical_stable_key(stable_key: object) -> None:
+    from ohlryn.backtest import SpecValidationError, derive_child_seed
+
+    with pytest.raises(SpecValidationError, match="stable_key"):
+        derive_child_seed(1, stable_key)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("stable_key", ["bad\x7fkey", "bad\x80key"])
+def test_child_seed_rejects_all_unicode_control_characters(stable_key: str) -> None:
+    from ohlryn.backtest import SpecValidationError, derive_child_seed
+
+    with pytest.raises(SpecValidationError) as error:
+        derive_child_seed(1, stable_key)
+
+    assert str(error.value) == "stable_key must not contain Unicode control characters"
+
+
+def test_shared_stable_key_accepts_4096_utf8_bytes_and_rejects_4097() -> None:
+    from ohlryn.backtest import SpecValidationError, StrategyConfig, derive_child_seed
+
+    boundary = "a" * 4096
+    assert isinstance(derive_child_seed(1, boundary), int)
+    manifest = replace(
+        _manifest(),
+        spec=replace(_spec(), strategies=(StrategyConfig({"id": boundary}),)),
+        strategy_fingerprints={boundary: _FINGERPRINT_A},
+    )
+    assert tuple(manifest.strategy_fingerprints) == (boundary,)
+
+    with pytest.raises(SpecValidationError) as error:
+        derive_child_seed(1, boundary + "a")
+    assert str(error.value) == "stable_key UTF-8 encoding must not exceed 4096 bytes"
+
+
+def test_shared_utf8_validation_wraps_surrogate_as_public_error() -> None:
+    from ohlryn.backtest import SpecValidationError, derive_child_seed
+
+    with pytest.raises(SpecValidationError) as error:
+        derive_child_seed(1, "bad\ud800key")
+
+    assert str(error.value) == "stable_key must be UTF-8 encodable"
+
+
+@pytest.mark.parametrize("value", ["git:abc\x7f", "git:abc\x80"])
+def test_manifest_build_version_rejects_all_unicode_controls(value: str) -> None:
+    from ohlryn.backtest import SpecValidationError
+
+    with pytest.raises(SpecValidationError) as error:
+        replace(_manifest(), build_version=value)
+
+    assert str(error.value) == (
+        "run manifest build_version must not contain Unicode control characters"
+    )
+
+
+def test_manifest_fingerprint_key_wraps_surrogate_as_public_error() -> None:
+    from ohlryn.backtest import SpecValidationError
+
+    with pytest.raises(SpecValidationError) as error:
+        replace(_manifest(), strategy_fingerprints={"bad\ud800": _FINGERPRINT_A})
+
+    assert str(error.value) == ("run manifest strategy_fingerprints key must be UTF-8 encodable")
+
+
+def test_backtest_spec_replace_eagerly_wraps_surrogate_as_public_error() -> None:
+    from ohlryn.backtest import SpecValidationError
+
+    with pytest.raises(SpecValidationError) as error:
+        replace(_spec(), data={"label": "bad\ud800"})
+
+    assert str(error.value) == "resolved spec string must be UTF-8 encodable"
+
+
+def test_manifest_normalizes_hostile_cyclic_spec_copy_error() -> None:
+    from ohlryn.backtest import SpecValidationError
+
+    spec = _spec()
+    cycle: list[object] = []
+    cycle.append(cycle)
+    object.__setattr__(spec, "data", MappingProxyType({"cycle": cycle}))
+
+    with pytest.raises(SpecValidationError) as error:
+        replace(_manifest(), spec=spec)
+
+    assert str(error.value) == "resolved spec nesting exceeds maximum depth 64"
+
+
+@pytest.mark.parametrize(
+    ("strategies", "fingerprints", "message"),
+    [
+        (({"window": 20},), {"alpha": _FINGERPRINT_A}, "strategy payload id"),
+        (({"id": ""},), {"alpha": _FINGERPRINT_A}, "strategy payload id"),
+        (
+            ({"id": "alpha"}, {"id": "alpha"}),
+            {"alpha": _FINGERPRINT_A},
+            "duplicate strategy id: alpha",
+        ),
+        (({"id": "alpha"},), {"other": _FINGERPRINT_A}, "exactly match strategy ids"),
+    ],
+)
+def test_manifest_requires_exact_strategy_provenance_coverage(
+    strategies: tuple[dict[str, object], ...],
+    fingerprints: dict[str, str],
+    message: str,
+) -> None:
+    from ohlryn.backtest import SpecValidationError, StrategyConfig
+
+    spec = replace(_spec(), strategies=tuple(StrategyConfig(item) for item in strategies))
+    with pytest.raises(SpecValidationError, match=message):
+        replace(_manifest(), spec=spec, strategy_fingerprints=fingerprints)
+
+
+@pytest.mark.parametrize(
+    "fingerprints",
+    [{}, {"other": _FINGERPRINT_A}, {"BTC-USDT": _FINGERPRINT_A, "extra": _FINGERPRINT_B}],
+)
+def test_manifest_requires_exact_instrument_data_provenance_coverage(
+    fingerprints: dict[str, str],
+) -> None:
+    from ohlryn.backtest import SpecValidationError
+
+    with pytest.raises(SpecValidationError, match="exactly match instrument ids"):
+        replace(_manifest(), data_fingerprints=fingerprints)
+
+
+def test_manifest_rejects_unbound_funding_provenance() -> None:
+    from ohlryn.backtest import SpecValidationError
+
+    with pytest.raises(SpecValidationError) as error:
+        replace(_manifest(), funding_fingerprints={"BTC-USDT": _FINGERPRINT_A})
+
+    assert str(error.value) == (
+        "run manifest funding_fingerprints must be empty while funding has no external series"
+    )
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("build_version", "", "build_version"),
+        ("strategy_fingerprints", {}, "strategy_fingerprints"),
+        ("strategy_fingerprints", {" key": _FINGERPRINT_A}, "key"),
+        ("strategy_fingerprints", {"key": "A" * 64}, "SHA-256"),
+        ("data_fingerprints", {"key": "short"}, "SHA-256"),
+    ],
+)
+def test_manifest_rejects_incomplete_or_noncanonical_provenance(
+    field: str, value: object, message: str
+) -> None:
+    from ohlryn.backtest import SpecValidationError
+
+    with pytest.raises(SpecValidationError, match=message):
+        replace(_manifest(), **{field: value})
+
+
+def test_manifest_rejects_non_utc_created_at() -> None:
+    from ohlryn.backtest import SpecValidationError
+
+    with pytest.raises(SpecValidationError, match="UTC"):
+        replace(_manifest(), created_at=datetime(2026, 1, 1))
+    with pytest.raises(SpecValidationError, match="UTC"):
+        replace(
+            _manifest(),
+            created_at=datetime(2026, 1, 1, tzinfo=timezone(timedelta(hours=9))),
+        )
+
+
+def test_artifact_detaches_report_and_ordered_records_from_source_mutation() -> None:
+    from ohlryn.backtest import RunArtifact
+
+    report = {"nested": {"values": [1, 2]}}
+    trades = [{"id": "a"}, {"id": "b"}]
+    equity = [{"value": 1}, {"value": 2}]
+    manifest = _manifest()
+    artifact = RunArtifact(manifest, report, trades, equity)
+    object.__setattr__(manifest, "run_id", "mutated")
+    report["nested"]["values"].append(3)
+    trades.reverse()
+    trades[0]["id"] = "changed"
+    equity.clear()
+
+    assert artifact.report["nested"]["values"] == (1, 2)
+    assert artifact.manifest.run_id == "run-001"
+    assert tuple(record["id"] for record in artifact.trades) == ("a", "b")
+    assert tuple(record["value"] for record in artifact.equity) == (1, 2)
+
+
+@pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), object(), 10**513])
+def test_artifact_rejects_non_strict_json_values(bad_value: object) -> None:
+    from ohlryn.backtest import RunArtifact, SpecValidationError
+
+    with pytest.raises(SpecValidationError, match="JSON|finite|digits"):
+        RunArtifact(_manifest(), {"bad": bad_value}, (), ())
+
+
+@pytest.mark.parametrize(
+    ("payload", "message"),
+    [
+        ({"bad\ud800": "value"}, "run report JSON object key must be UTF-8 encodable"),
+        ({"bad": "value\ud800"}, "run report JSON string value must be UTF-8 encodable"),
+    ],
+)
+def test_artifact_rejects_non_utf8_json_at_construction(
+    payload: dict[str, str], message: str
+) -> None:
+    from ohlryn.backtest import RunArtifact, SpecValidationError
+
+    with pytest.raises(SpecValidationError) as error:
+        RunArtifact(_manifest(), payload, (), ())
+
+    assert str(error.value) == message
+
+
+def test_artifact_json_values_may_contain_valid_utf8_controls() -> None:
+    from ohlryn.backtest import RunArtifact
+
+    artifact = RunArtifact(_manifest(), {"controls": "\x00\x7f\x80"}, (), ())
+
+    assert json.loads(artifact.serialized_files()["report.json"]) == {"controls": "\x00\x7f\x80"}
+
+
+def test_artifact_rejects_cycles_and_excess_nesting() -> None:
+    from ohlryn.backtest import MAX_NESTING_DEPTH, RunArtifact, SpecValidationError
+
+    cycle: list[object] = []
+    cycle.append(cycle)
+    with pytest.raises(SpecValidationError, match="cyclic"):
+        RunArtifact(_manifest(), {"cycle": cycle}, (), ())
+
+    nested: object = "leaf"
+    for _ in range(MAX_NESTING_DEPTH):
+        nested = [nested]
+    with pytest.raises(SpecValidationError, match="nesting"):
+        RunArtifact(_manifest(), {"nested": nested}, (), ())
+
+
+def test_trade_outer_array_counts_toward_exact_nesting_limit() -> None:
+    from ohlryn.backtest import MAX_NESTING_DEPTH, RunArtifact, SpecValidationError
+
+    accepted: object = "leaf"
+    for _ in range(MAX_NESTING_DEPTH - 2):
+        accepted = [accepted]
+    RunArtifact(_manifest(), {}, [{"nested": accepted}], ())
+
+    rejected: object = [accepted]
+    with pytest.raises(SpecValidationError, match="nesting"):
+        RunArtifact(_manifest(), {}, [{"nested": rejected}], ())
+
+
+def test_backtest_spec_owns_exact_snapshot_copy() -> None:
+    source = _spec()
+
+    copied = source.copy()
+
+    assert copied is not source
+    assert copied.snapshot() == source.snapshot()
+    assert copied.fingerprint() == source.fingerprint()
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("manifest", object(), "exact RunManifest"),
+        ("report", [], "report.*object"),
+        ("trades", "records", "trades.*array"),
+        ("trades", [1], "trades.*item.*object"),
+        ("equity", {}, "equity.*array"),
+    ],
+)
+def test_artifact_requires_exact_public_container_shapes(
+    field: str, value: object, message: str
+) -> None:
+    from ohlryn.backtest import RunArtifact, SpecValidationError
+
+    arguments: dict[str, object] = {
+        "manifest": _manifest(),
+        "report": {},
+        "trades": (),
+        "equity": (),
+    }
+    arguments[field] = value
+    with pytest.raises(SpecValidationError, match=message):
+        RunArtifact(**arguments)  # type: ignore[arg-type]
+
+
+def test_artifact_rejects_duplicate_json_keys_from_adversarial_mapping() -> None:
+    from ohlryn.backtest import RunArtifact, SpecValidationError
+
+    with pytest.raises(SpecValidationError, match="duplicate JSON key"):
+        RunArtifact(_manifest(), _DuplicateFingerprintMapping(), (), ())
+
+
+def test_serialization_is_strict_golden_and_byte_identical_on_replay() -> None:
+    artifact = _artifact()
+
+    first = artifact.serialized_files()
+    second = artifact.serialized_files()
+
+    assert first == second
+    assert tuple(first) == ("manifest.json", "report.json", "trades.json", "equity.json")
+    assert first["report.json"] == '{"alpha":1,"unicode":"한글"}\n'.encode()
+    assert first["trades.json"] == b'[{"id":"t1","pnl":1}]\n'
+    assert first["equity.json"] == (
+        b'[{"timestamp":"2026-07-18T00:00:00.000000Z","value":10001}]\n'
+    )
+    manifest = json.loads(first["manifest.json"])
+    assert manifest["created_at"] == "2026-07-18T01:02:03.456789Z"
+    assert manifest["seed"] == 7
+    assert manifest["spec_fingerprint"] == _spec().fingerprint()
+    assert hashlib.sha256(first["manifest.json"]).hexdigest() == (
+        "7610ade9469a118700554397234ee5e40b448790db83bbe8f9bb8f1d4693f30a"
+    )
+
+
+def test_local_store_accumulates_runs_and_never_overwrites(tmp_path: Path) -> None:
+    from ohlryn.backtest import LocalRunArtifactStore
+
+    store = LocalRunArtifactStore(tmp_path / "runs")
+    first = store.write(_artifact("run-001"))
+    original = (first / "manifest.json").read_bytes()
+    second = store.write(_artifact("run-002"))
+
+    assert first == tmp_path / "runs" / "run-001"
+    assert second == tmp_path / "runs" / "run-002"
+    assert {path.name for path in first.iterdir()} == {
+        "manifest.json",
+        "report.json",
+        "trades.json",
+        "equity.json",
+    }
+    with pytest.raises(FileExistsError):
+        store.write(_artifact("run-001"))
+    assert (first / "manifest.json").read_bytes() == original
+
+
+def test_local_store_serializes_cooperating_same_run_writers(tmp_path: Path) -> None:
+    from ohlryn.backtest import LocalRunArtifactStore
+
+    root = tmp_path / "runs"
+    stores = (LocalRunArtifactStore(root), LocalRunArtifactStore(root))
+    barrier = threading.Barrier(2)
+    successes: list[Path] = []
+    failures: list[BaseException] = []
+
+    def write(store: LocalRunArtifactStore) -> None:
+        barrier.wait()
+        try:
+            successes.append(store.write(_artifact()))
+        except BaseException as error:
+            failures.append(error)
+
+    threads = [threading.Thread(target=write, args=(store,)) for store in stores]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert successes == [root / "run-001"]
+    assert len(failures) == 1
+    assert isinstance(failures[0], FileExistsError)
+    assert {path.name for path in (root / "run-001").iterdir()} == {
+        "manifest.json",
+        "report.json",
+        "trades.json",
+        "equity.json",
+    }
+
+
+def test_local_store_concurrent_different_runs_accumulate(tmp_path: Path) -> None:
+    from ohlryn.backtest import LocalRunArtifactStore
+
+    root = tmp_path / "runs"
+    barrier = threading.Barrier(2)
+    failures: list[BaseException] = []
+
+    def write(run_id: str) -> None:
+        barrier.wait()
+        try:
+            LocalRunArtifactStore(root).write(_artifact(run_id))
+        except BaseException as error:
+            failures.append(error)
+
+    threads = [threading.Thread(target=write, args=(f"run-00{index}",)) for index in (1, 2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert failures == []
+    assert {path.name for path in root.iterdir() if path.is_dir()} == {"run-001", "run-002"}
+
+
+def test_local_store_pins_root_directory_against_path_replacement(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from ohlryn.backtest import LocalRunArtifactStore, artifacts
+
+    root = tmp_path / "runs"
+    moved_root = tmp_path / "original-runs"
+    original = artifacts._create_temp_directory
+
+    def replace_root_path(root_fd: int, run_id: str) -> tuple[str, int]:
+        os.rename(root, moved_root)
+        root.mkdir()
+        return original(root_fd, run_id)
+
+    monkeypatch.setattr(artifacts, "_create_temp_directory", replace_root_path)
+
+    LocalRunArtifactStore(root).write(_artifact())
+
+    assert (moved_root / "run-001" / "manifest.json").is_file()
+    assert not (root / "run-001").exists()
+
+
+@pytest.mark.parametrize("failure_point", ["write", "publish"])
+def test_local_store_cleans_temp_and_exposes_no_partial_run(
+    tmp_path: Path, monkeypatch, failure_point: str
+) -> None:
+    from ohlryn.backtest import LocalRunArtifactStore, artifacts
+
+    root = tmp_path / "runs"
+    store = LocalRunArtifactStore(root)
+    if failure_point == "write":
+        original = artifacts._write_bytes
+        calls = 0
+
+        def fail_second(directory_fd: int, filename: str, data: bytes) -> None:
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise OSError("injected write failure")
+            original(directory_fd, filename, data)
+
+        monkeypatch.setattr(artifacts, "_write_bytes", fail_second)
+    else:
+
+        def fail_publish(root_fd: int, source: str, target: str) -> None:
+            raise OSError("publish failure")
+
+        monkeypatch.setattr(artifacts, "_publish_directory", fail_publish)
+
+    with pytest.raises(OSError, match="failure"):
+        store.write(_artifact())
+    assert not (root / "run-001").exists()
+    assert list(root.glob(".run-001.tmp-*")) == []
+
+
+def test_local_store_releases_reservation_after_failure(tmp_path: Path, monkeypatch) -> None:
+    from ohlryn.backtest import LocalRunArtifactStore, artifacts
+
+    root = tmp_path / "runs"
+    original = artifacts._publish_directory
+
+    def fail_publish(root_fd: int, source: str, target: str) -> None:
+        raise OSError("injected failure")
+
+    monkeypatch.setattr(artifacts, "_publish_directory", fail_publish)
+    with pytest.raises(OSError, match="injected failure"):
+        LocalRunArtifactStore(root).write(_artifact())
+
+    monkeypatch.setattr(artifacts, "_publish_directory", original)
+    assert LocalRunArtifactStore(root).write(_artifact()) == root / "run-001"
+
+
+def test_local_store_rejects_symlink_root_and_existing_symlink_target(tmp_path: Path) -> None:
+    from ohlryn.backtest import LocalRunArtifactStore, SpecValidationError
+
+    actual = tmp_path / "actual"
+    actual.mkdir()
+    linked_root = tmp_path / "linked"
+    linked_root.symlink_to(actual, target_is_directory=True)
+    with pytest.raises(SpecValidationError, match="symlink"):
+        LocalRunArtifactStore(linked_root).write(_artifact())
+
+    root = tmp_path / "runs"
+    root.mkdir()
+    (root / "run-001").symlink_to(actual, target_is_directory=True)
+    with pytest.raises(FileExistsError):
+        LocalRunArtifactStore(root).write(_artifact())
+
+
+def test_open_store_root_closes_fd_once_when_fstat_fails(tmp_path: Path, monkeypatch) -> None:
+    from ohlryn.backtest import artifacts
+
+    root = tmp_path / "runs"
+    closed: list[int] = []
+    inspected: list[int] = []
+    real_close = artifacts.os.close
+
+    def fail_fstat(file_descriptor: int):
+        inspected.append(file_descriptor)
+        raise OSError("injected fstat failure")
+
+    def track_close(file_descriptor: int) -> None:
+        closed.append(file_descriptor)
+        real_close(file_descriptor)
+
+    monkeypatch.setattr(artifacts.os, "fstat", fail_fstat)
+    monkeypatch.setattr(artifacts.os, "close", track_close)
+
+    for _ in range(10):
+        with pytest.raises(OSError, match="injected fstat failure"):
+            artifacts._open_store_root(root)
+
+    assert closed == inspected
+    assert len(closed) == 10
+
+
+def test_open_store_root_not_directory_closes_once(tmp_path: Path, monkeypatch) -> None:
+    import stat
+    from types import SimpleNamespace
+
+    from ohlryn.backtest import artifacts
+
+    root = tmp_path / "runs"
+    closed: list[int] = []
+    real_close = artifacts.os.close
+
+    def track_close(file_descriptor: int) -> None:
+        closed.append(file_descriptor)
+        real_close(file_descriptor)
+
+    monkeypatch.setattr(artifacts.os, "fstat", lambda _: SimpleNamespace(st_mode=stat.S_IFREG))
+    monkeypatch.setattr(artifacts.os, "close", track_close)
+
+    with pytest.raises(NotADirectoryError):
+        artifacts._open_store_root(root)
+
+    assert len(closed) == 1
+
+
+def test_open_store_root_success_transfers_one_open_fd_to_caller(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from ohlryn.backtest import artifacts
+
+    root = tmp_path / "runs"
+    closed: list[int] = []
+    real_close = artifacts.os.close
+
+    def track_close(file_descriptor: int) -> None:
+        closed.append(file_descriptor)
+        real_close(file_descriptor)
+
+    monkeypatch.setattr(artifacts.os, "close", track_close)
+
+    root_fd = artifacts._open_store_root(root)
+
+    assert closed == []
+    artifacts.os.close(root_fd)
+    assert closed == [root_fd]

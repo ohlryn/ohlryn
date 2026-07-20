@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "target_id": "paper-local",
+  "environment": "paper",
+  "location": "local",
+  "release_policy": "allow-unverified",
+  "adapter": {
+    "kind": "local-process",
+    "runtime_root": "/srv/ohlryn/paper",
+    "process_name": "ohlryn-paper"
+  }
+}

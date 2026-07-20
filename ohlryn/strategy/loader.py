@@ -1,0 +1,306 @@
+"""Generic discovery for trusted local Python strategy files."""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import inspect
+import os
+import sys
+from dataclasses import dataclass
+from enum import StrEnum
+from pathlib import Path
+from types import MappingProxyType, ModuleType
+from typing import Protocol
+
+
+class DiagnosticStatus(StrEnum):
+    """Outcome of importing and inspecting one strategy file."""
+
+    OK = "OK"
+    NO_STRATEGY = "NO_STRATEGY"
+    IMPORT_ERROR = "IMPORT_ERROR"
+    DUPLICATE_NAME = "DUPLICATE_NAME"
+    STRATEGY_NOT_FOUND = "STRATEGY_NOT_FOUND"
+    INVALID_STRATEGY = "INVALID_STRATEGY"
+    AMBIGUOUS_STRATEGY = "AMBIGUOUS_STRATEGY"
+
+
+@dataclass(frozen=True, slots=True)
+class StrategyDiagnostic:
+    """One file-level discovery outcome."""
+
+    status: DiagnosticStatus
+    path: Path
+    message: str = ""
+
+
+class DuplicateStrategyNameError(ValueError):
+    """Raised when a catalog contains ambiguous class names."""
+
+    status = DiagnosticStatus.AMBIGUOUS_STRATEGY
+
+
+class StrategyNotFoundError(LookupError):
+    """Raised when a requested class name is absent from a valid catalog."""
+
+    status = DiagnosticStatus.STRATEGY_NOT_FOUND
+
+
+class InvalidStrategyError(TypeError):
+    """Raised when a selected class does not implement the injected strategy base."""
+
+    status = DiagnosticStatus.INVALID_STRATEGY
+
+
+class StrategySourceError(ValueError):
+    """Raised when an explicit strategy source cannot be read."""
+
+
+class StrategySource(Protocol):
+    """Provide deterministic Python files to a strategy loader."""
+
+    def files(self) -> tuple[Path, ...]: ...
+
+
+class WorkspaceStrategySource:
+    """Enumerate ``workspace/strategies/**/*.py`` without following directory symlinks."""
+
+    def __init__(self, workspace: str | Path):
+        self.workspace = Path(workspace)
+        self.strategy_dir = self.workspace / "strategies"
+
+    def files(self) -> tuple[Path, ...]:
+        if not self.strategy_dir.is_dir():
+            raise StrategySourceError(
+                f"External strategy workspace is invalid; expected directory {self.strategy_dir}"
+            )
+        files: list[Path] = []
+        try:
+            for root, dirs, names in os.walk(
+                self.strategy_dir,
+                onerror=self._raise_traversal_error,
+                followlinks=False,
+            ):
+                dirs[:] = sorted(name for name in dirs if not (Path(root) / name).is_symlink())
+                for name in sorted(names):
+                    path = Path(root) / name
+                    if name.endswith(".py") and name != "__init__.py":
+                        files.append(path)
+        except OSError as exc:
+            self._raise_traversal_error(exc)
+        return tuple(files)
+
+    def _raise_traversal_error(self, error: OSError) -> None:
+        raw_path = error.filename
+        path = Path(os.fsdecode(raw_path)) if raw_path is not None else self.strategy_dir
+        reason = error.strerror or "unknown operating system error"
+        raise StrategySourceError(
+            f"External strategy workspace traversal failed at {path}: "
+            f"{type(error).__name__}: {reason}"
+        ) from error
+
+
+class StrategyCatalog[StrategyT]:
+    """Immutable startup snapshot of discovered strategy classes and diagnostics."""
+
+    def __init__(
+        self,
+        strategies: dict[str, type[StrategyT]],
+        diagnostics: list[StrategyDiagnostic],
+        duplicate_names: set[str] | None = None,
+        *,
+        strategy_paths: dict[str, Path] | None = None,
+        invalid_candidates: dict[str, tuple[Path, str]] | None = None,
+        duplicate_candidates: dict[str, tuple[Path, ...]] | None = None,
+    ):
+        self.strategies = MappingProxyType(dict(strategies))
+        self.diagnostics = tuple(diagnostics)
+        self.duplicate_names = frozenset(duplicate_names or ())
+        self._strategy_paths = MappingProxyType(dict(strategy_paths or {}))
+        self._invalid_candidates = MappingProxyType(dict(invalid_candidates or {}))
+        self._duplicate_candidates = MappingProxyType(dict(duplicate_candidates or {}))
+
+    @property
+    def names(self) -> tuple[str, ...]:
+        return tuple(sorted(self.strategies))
+
+    def select(self, name: str) -> type[StrategyT]:
+        self.ensure_executable()
+        strategy_type = self.strategies.get(name)
+        if strategy_type is not None:
+            return strategy_type
+        invalid = self._invalid_candidates.get(name)
+        if invalid is not None:
+            path, reason = invalid
+            raise InvalidStrategyError(f"Invalid strategy class {name!r} in {path}: {reason}")
+        available = ", ".join(self.names) if self.names else "<none>"
+        raise StrategyNotFoundError(
+            f"Strategy {name!r} was not found; available strategies: {available}"
+        )
+
+    def ensure_executable(self) -> None:
+        if self.duplicate_names:
+            details = []
+            for name in sorted(self.duplicate_names):
+                paths = self._duplicate_candidates.get(name, ())
+                locations = ", ".join(str(path) for path in paths) or "multiple source files"
+                details.append(f"{name!r} in {locations}")
+            raise DuplicateStrategyNameError(
+                "Ambiguous strategy names: "
+                + "; ".join(details)
+                + ". Rename classes so every discovered strategy name is unique."
+            )
+
+
+class StrategyLoader[StrategyT]:
+    """Import source files and collect classes defined against an injected base type."""
+
+    def __init__(self, base_type: type[StrategyT]):
+        if not isinstance(base_type, type):
+            raise TypeError("base_type must be a class")
+        self.base_type = base_type
+
+    def load(self, source: StrategySource) -> StrategyCatalog[StrategyT]:
+        strategies: dict[str, type[StrategyT]] = {}
+        diagnostics: list[StrategyDiagnostic] = []
+        duplicate_names: set[str] = set()
+        strategy_paths: dict[str, Path] = {}
+        invalid_candidates: dict[str, tuple[Path, str]] = {}
+        duplicate_candidates: dict[str, list[Path]] = {}
+        for path in source.files():
+            module_name = self._module_name(path)
+            try:
+                module = self._import_file_in_directory_transaction(path, module_name)
+            except Exception as exc:
+                diagnostics.append(
+                    StrategyDiagnostic(
+                        DiagnosticStatus.IMPORT_ERROR,
+                        path,
+                        f"{type(exc).__name__}: {exc}",
+                    )
+                )
+                continue
+
+            discovered = []
+            abstract_strategies: list[type[StrategyT]] = []
+            for value in vars(module).values():
+                if not isinstance(value, type) or value.__module__ != module.__name__:
+                    continue
+                if value is self.base_type or not issubclass(value, self.base_type):
+                    invalid_candidates.setdefault(
+                        value.__name__, (path, f"must subclass {self.base_type.__name__}")
+                    )
+                    continue
+                if inspect.isabstract(value):
+                    abstract_strategies.append(value)
+                    missing = ", ".join(sorted(value.__abstractmethods__))
+                    invalid_candidates.setdefault(
+                        value.__name__, (path, f"abstract callbacks are not implemented: {missing}")
+                    )
+                    continue
+                discovered.append(value)
+
+            file_duplicates = []
+            for strategy_type in sorted(discovered, key=lambda candidate: candidate.__name__):
+                name = strategy_type.__name__
+                if name in strategies:
+                    duplicate_names.add(name)
+                    file_duplicates.append(name)
+                    duplicate_candidates.setdefault(name, [strategy_paths[name]]).append(path)
+                else:
+                    strategies[name] = strategy_type
+                    strategy_paths[name] = path
+            if file_duplicates:
+                names = ", ".join(sorted(file_duplicates))
+                diagnostics.append(
+                    StrategyDiagnostic(
+                        DiagnosticStatus.DUPLICATE_NAME,
+                        path,
+                        f"Ambiguous strategy names: {names}",
+                    )
+                )
+            elif abstract_strategies:
+                details = "; ".join(
+                    f"{candidate.__name__}: abstract callbacks are not implemented: "
+                    f"{', '.join(sorted(candidate.__abstractmethods__))}"
+                    for candidate in sorted(
+                        abstract_strategies, key=lambda candidate: candidate.__name__
+                    )
+                )
+                diagnostics.append(
+                    StrategyDiagnostic(DiagnosticStatus.INVALID_STRATEGY, path, details)
+                )
+            else:
+                status = DiagnosticStatus.OK if discovered else DiagnosticStatus.NO_STRATEGY
+                diagnostics.append(StrategyDiagnostic(status, path))
+
+        return StrategyCatalog(
+            strategies,
+            diagnostics,
+            duplicate_names,
+            strategy_paths=strategy_paths,
+            invalid_candidates=invalid_candidates,
+            duplicate_candidates={
+                name: tuple(paths) for name, paths in duplicate_candidates.items()
+            },
+        )
+
+    @staticmethod
+    def _module_name(path: Path) -> str:
+        digest = hashlib.sha256(str(path.resolve()).encode()).hexdigest()[:16]
+        return f"_ohlryn_strategy_loader_{digest}_{path.stem}"
+
+    @classmethod
+    def _import_file_in_directory_transaction(
+        cls,
+        path: Path,
+        module_name: str,
+    ) -> ModuleType:
+        original_sys_path = list(sys.path)
+        directory = path.parent.resolve()
+        local_roots = cls._local_import_roots(directory)
+        displaced_modules = {
+            name: module
+            for name, module in sys.modules.items()
+            if name == module_name or name.partition(".")[0] in local_roots
+        }
+        for name in displaced_modules:
+            sys.modules.pop(name, None)
+        try:
+            sys.path.insert(0, str(directory))
+            spec = importlib.util.spec_from_file_location(module_name, path)
+            if spec is None or spec.loader is None:
+                raise ImportError(f"Could not create import spec for {path}")
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[module_name] = module
+            spec.loader.exec_module(module)
+            return module
+        finally:
+            try:
+                cls._remove_local_root_modules(local_roots)
+            finally:
+                sys.modules.pop(module_name, None)
+                for name, previous_module in displaced_modules.items():
+                    sys.modules[name] = previous_module
+                sys.path[:] = original_sys_path
+
+    @staticmethod
+    def _local_import_roots(directory: Path) -> frozenset[str]:
+        roots: set[str] = set()
+        for candidate in directory.iterdir():
+            if candidate.is_file() and candidate.suffix == ".py":
+                name = candidate.stem
+            elif candidate.is_dir() and candidate.name != "__pycache__":
+                name = candidate.name
+            else:
+                continue
+            if name.isidentifier():
+                roots.add(name)
+        return frozenset(roots)
+
+    @staticmethod
+    def _remove_local_root_modules(local_roots: frozenset[str]) -> None:
+        for name in tuple(sys.modules):
+            if name.partition(".")[0] in local_roots:
+                sys.modules.pop(name, None)

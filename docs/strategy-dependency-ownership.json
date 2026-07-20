@@ -1,0 +1,160 @@
+{
+  "schema_version": 1,
+  "baseline": {
+    "repository": "vector-backtester",
+    "commit": "4327cba",
+    "python_files": 59,
+    "parse_failures": 0
+  },
+  "audit_evidence": {
+    "parser": "Python ast.walk; comments and docstrings are not counted as calls",
+    "import_nodes": 345,
+    "import_records_sha256": "97a8f59f434cd2ce50721e28ffb955d0883186d51ad1e28526475b88f7b8e2af",
+    "service_attribute_nodes": 277,
+    "service_records_sha256": "7b56430a3de2924392c7c281215236dfedcff99681d52e6f2cfcdfdfd24b98fb",
+    "executable_service_calls": {
+      "executor.current_capital": 30,
+      "executor.get_trades": 0,
+      "executor.has_position": 1,
+      "dp.get_analyzed_dataframe": 127,
+      "dp.get_latest_bar": 10,
+      "dp.load_ohlcv_data": 50,
+      "dp.load_oi_data": 2,
+      "dp.load_taker_volume_data": 1,
+      "repository.get_kv": 16,
+      "repository.get_trades": 24,
+      "repository.set_kv": 9
+    }
+  },
+  "method": {
+    "roots": [
+      "vector_backtester/simulator/strategies",
+      "experiments/strategies"
+    ],
+    "inspection": [
+      "AST import inventory for every tracked Python file",
+      "IStrategy transitive import inventory",
+      "Python backtest, live, and web callback call-site search",
+      "Rust IStrategy lifecycle call-site comparison"
+    ]
+  },
+  "dependencies": [
+    {
+      "surface": "strategy-contract-and-domain",
+      "owner": "public",
+      "evidence": [
+        "47 files import vector_backtester.simulator.interface.IStrategy directly",
+        "Callback annotations import EntryCandidate, GridEntry, OrderSpec, OrderType, PositionSide, StopLossTakeProfitContext, TakeProfitRequest, and Trade"
+      ],
+      "disposition": "Ohlryn owns the canonical strategy base and callback-visible domain values. Historical vector modules must later re-export the identical Ohlryn objects; no wrapper subclass is allowed."
+    },
+    {
+      "surface": "injected-services",
+      "owner": "public",
+      "evidence": [
+        "The Python base imports concrete repository, data-provider, position-manager, and optional risk-manager types",
+        "Tracked strategy source uses data-provider, repository, capital, position, and strategy-id surfaces"
+      ],
+      "disposition": "Ohlryn owns narrow Repository, DataProvider, TradeExecutor, and generic RiskManager protocols. Concrete storage, exchange, account, and risk-policy implementations are supplied by adapters; private thresholds remain outside Ohlryn."
+    },
+    {
+      "surface": "indicator-library",
+      "owner": "public",
+      "evidence": [
+        "36 files import vector_backtester.indicators and one file directly imports adx",
+        "Observed generic calls: adx, atr, bollinger_bands, chop, cvd, cvd_sma, ema, hurst_exponent, kama, ker, oi_change, pvo, roc, rsi, sma, stochastic, supertrend, vhf, vwma, williams_percent_range"
+      ],
+      "disposition": "Generic indicator math is a public Ohlryn mechanism, delivered through later capability work with NaN and no-lookahead parity tests. Indicator parameters and compositions remain strategy-owned external inputs."
+    },
+    {
+      "surface": "timeframe-and-informative-merge",
+      "owner": "public",
+      "evidence": [
+        "31 files import merge_informative_pair and/or timeframe_to_minutes from simulator.utils",
+        "The same legacy module also contains discovery helpers that are not imported by strategy source"
+      ],
+      "disposition": "Timeframe parsing and lookahead-safe informative-frame merge are public Ohlryn utilities. Legacy discovery functions sharing the source module are excluded and must not be copied with them."
+    },
+    {
+      "surface": "signal-helpers",
+      "owner": "public",
+      "evidence": [
+        "One tracked file imports divide_nan_on_zero and set_rebalance_signal",
+        "The helpers encode generic NaN and atomic signal-column semantics"
+      ],
+      "disposition": "Generic signal invariants are public mechanisms and are delivered later with behavioral tests. Strategy-specific selection, thresholds, and signal construction remain in the external workspace."
+    },
+    {
+      "surface": "legacy-filter-builder",
+      "owner": "public",
+      "evidence": [
+        "IStrategy transitively imports builder.calculate_indicators, builder.get_filter_by_name, FilterType, and StrategyFilter",
+        "apply_filters executes the builder-selected filter functions in the legacy base"
+      ],
+      "disposition": "The general filter mechanism is a future public contract, but the builder registry and legacy config interpretation are not copied. Until that contract exists, non-empty legacy filters fail preflight; selected filters and parameters remain strategy configuration."
+    },
+    {
+      "surface": "legacy-discovery-adapter",
+      "owner": "private-extension",
+      "evidence": [
+        "simulator.utils imports legacy discovery helpers at module import time even when strategy source requests only timeframe or merge utilities",
+        "The legacy helpers scan repository-relative roots and preserve warning-and-override behavior"
+      ],
+      "disposition": "Clean public utility extraction removes the transitive discovery import. Generic external-workspace discovery is a separate public capability; repository roots, override warnings, and legacy fallback remain in the vector adapter."
+    },
+    {
+      "surface": "strategy-to-strategy-imports",
+      "owner": "external-workspace",
+      "evidence": [
+        "The audit found 11 inheritance/helper import edges between tracked strategy modules",
+        "These edges reference strategy implementations rather than engine contracts"
+      ],
+      "disposition": "Related strategies and helpers move together inside the private external workspace and use workspace-local imports. Ohlryn discovery may load them but Ohlryn source never owns or vendors the imported strategy code."
+    },
+    {
+      "surface": "legacy-data-loaders-and-settings",
+      "owner": "private-extension",
+      "evidence": [
+        "Tracked source directly imports load_stock_data once and DATA_DIR or the settings module in two files",
+        "These imports depend on vector repository layout and implicit global configuration"
+      ],
+      "disposition": "Repository-relative loaders and settings remain in the vector legacy adapter. Portable strategies must receive data through Ohlryn DataProvider and future explicit run/data specifications; source that still needs legacy paths stays private until adapted."
+    },
+    {
+      "surface": "live-notification-and-wrapper-types",
+      "owner": "private-extension",
+      "evidence": [
+        "One tracked alert variant imports TelegramNotifier and LivePositionManager",
+        "The imports couple strategy code to personal notification transport and a concrete live wrapper"
+      ],
+      "disposition": "Notification transport, personal alert formatting, and vector live wrapper checks remain private extensions. A future public event protocol may replace the coupling, but Ohlryn does not import or emulate these concrete types."
+    },
+    {
+      "surface": "external-python-runtime",
+      "owner": "deferred",
+      "evidence": [
+        "Tracked source imports pandas in 52 files, numpy in 6, and scipy.stats.linregress in one",
+        "Standard-library imports include datetime, logging, collections, math, statistics, typing, and path utilities"
+      ],
+      "disposition": "Python standard library remains external. Pandas, NumPy, and optional SciPy packaging/version policy is fixed when the corresponding public indicator and data capabilities are delivered; no implementation is copied during contract extraction."
+    },
+    {
+      "surface": "strategy-owned-filesystem-io",
+      "owner": "external-workspace",
+      "evidence": [
+        "Tracked strategy files directly use csv, os, or pathlib for local logs and auxiliary files",
+        "Such paths and outputs are not engine callback contracts"
+      ],
+      "disposition": "Strategy-specific file IO stays in the external workspace or is replaced by an injected public service in separate work. Ohlryn does not infer, relocate, or publish those files."
+    },
+    {
+      "surface": "rust-strategy-backend",
+      "owner": "private-extension",
+      "evidence": [
+        "The Rust IStrategy trait declares bot_start and bot_end and the Rust backtester invokes bot_end",
+        "The approved migration boundary keeps Rust strategy acceleration in vector-backtester"
+      ],
+      "disposition": "Rust strategy code, parity adapters, and backend selection remain private vector capabilities. Ohlryn defines no Rust seam until a real public caller requires backend substitution."
+    }
+  ]
+}

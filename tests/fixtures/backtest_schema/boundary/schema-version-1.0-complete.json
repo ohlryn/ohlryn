@@ -1,0 +1,21 @@
+{
+  "schema_version": 1.0,
+  "account": {
+    "settlement_currency": "USDT",
+    "initial_cash": 10000,
+    "margin": {"policy": "cash", "leverage": 1, "borrow_enabled": false, "naked_short_enabled": false}
+  },
+  "instruments": [
+    {"id": "BTC-USDT", "currency": "BTC", "settlement_currency": "USDT", "type": "perpetual", "multiplier": 1, "tick_size": 0.1, "quantity_step": 0.001}
+  ],
+  "cost_model": {
+    "commission": {"enabled": false, "model": "none", "rate": 0},
+    "slippage": {"enabled": false, "model": "none", "rate": 0},
+    "funding": {"enabled": false, "model": "none", "rate": 0}
+  },
+  "calendar": {"id": "crypto-24x7", "kind": "always_open", "version": "1", "timezone": "UTC"},
+  "execution_policy": {"event_order": "ohlc_priority_v1"},
+  "mark_policy": {"policy": "position_worst"},
+  "liquidation_policy": {"maintenance_margin_rate": 0},
+  "strategies": [{"id": "demo", "instrument_ids": ["BTC-USDT"]}]
+}

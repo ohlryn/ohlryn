@@ -1,0 +1,238 @@
+# Strategy Source Contract
+
+This document is the canonical inventory for migrating strategy source
+from `vector-backtester` to Ohlryn. It describes public mechanics only. It does
+not contain strategy implementations, parameters, data, results, operational
+thresholds, or selection methodology.
+
+The inventory baseline is `vector-backtester` `origin/main` at `4327cba`. The
+survey covered the base interface, backtest and live call sites, and the shape of
+58 tracked strategy subclasses. Counts below are compatibility evidence, not an
+endorsement of any strategy or parameter.
+
+The companion
+[`strategy-dependency-ownership.json`](strategy-dependency-ownership.json)
+records the complete direct and transitive source-dependency audit and assigns
+each surface to public Ohlryn, the private vector extension, an external
+workspace, or an explicitly deferred package decision.
+
+## Import and identity contract
+
+New strategy source imports callback contracts from the `ohlryn.strategy`
+facade. Migration of an existing strategy is an import-only rewrite:
+
+| Existing import | Canonical Ohlryn import |
+|---|---|
+| `vector_backtester.simulator.interface.IStrategy` | `ohlryn.strategy.IStrategy` |
+| callback types from `vector_backtester.models.trade` | the same names from `ohlryn.strategy` |
+| `vector_backtester.simulator.data.DataProvider` | `ohlryn.strategy.DataProvider` |
+| `vector_backtester.interfaces.IRepository` | `ohlryn.strategy.Repository` |
+| `vector_backtester.simulator.position_manager.PositionManager` | `ohlryn.strategy.TradeExecutor` |
+| `vector_backtester.simulator.risk_manager.RiskManager` | `ohlryn.strategy.RiskManager` |
+
+`ohlryn.strategy.interface` is an Ohlryn compatibility module. It re-exports the
+facade objects and never creates wrapper subclasses. Therefore
+`ohlryn.strategy.interface.IStrategy is ohlryn.strategy.IStrategy`. When the
+private vector consumer is migrated, its historical modules must also re-export
+these exact objects. That consumer change remains outside Ohlryn and must not be
+implemented in its strategy contract package.
+
+Concrete vector-only types, live exchange objects, strategy catalogs, and
+builder/filter implementations do not become Ohlryn dependencies. A strategy
+that imports or type-checks against those concrete objects requires a private
+adapter or a deliberate later public contract; import identity must not be
+simulated with a wrapper subclass.
+
+## Class attributes
+
+The source-compatible base class exposes these class attributes:
+
+| Attribute | Default | Meaning |
+|---|---:|---|
+| `custom_leverage` | `1` | Requested strategy leverage |
+| `can_short` | `True` | Whether short entries may be emitted |
+| `position_adjustment_enable` | `False` | Enable position adjustment callbacks |
+| `max_position_adjustments` | `None` | Optional adjustment limit |
+| `exit_profit_only` | `False` | Restrict ordinary exit signals to profitable positions |
+| `max_open_trades` | `None` | Optional cross-instrument open-position limit |
+| `warmup_bars` | `0` | Bars required before the requested simulation range |
+| `param_schedule` | `[]` | Legacy parameter schedule input; interpretation is not public yet |
+| `parameter_contracts` | `{}` | Canonical class-level scheduling metadata owned by the strategy implementation |
+| `indicator_param_keys` | `[]` | Legacy source-compatibility attribute; not canonical scheduling authority |
+| `charts` | `{}` | Presentation metadata, not an execution input |
+| `required_capabilities` | `frozenset()` | Additional manifest capability IDs required before execution |
+
+### Parameter metadata ownership
+
+`IStrategy.parameter_contracts` is the only canonical declaration surface for
+parameter scheduling behavior. It is a class-level mapping from parameter name
+to the closed `ParameterContract` shape: `kind` (`number` or `boolean`),
+`schedulable` (boolean), and `effect` (`runtime-only` or
+`recompute-indicators`). The base class provides a read-only empty default;
+concrete strategies may use an ordinary typed dict literal:
+
+```python
+from typing import ClassVar
+
+from ohlryn.strategy import IStrategy, ParameterContract
+
+
+class MomentumStrategy(IStrategy):
+    parameter_contracts: ClassVar[dict[str, ParameterContract]] = {
+        "lookback": {
+            "kind": "number",
+            "schedulable": True,
+            "effect": "recompute-indicators",
+        },
+        "risk_percent": {
+            "kind": "number",
+            "schedulable": True,
+            "effect": "runtime-only",
+        },
+    }
+```
+
+A future resolver reads the selected strategy class-level declaration, then
+validates and canonicalizes it into resolved strategy-source metadata before
+fingerprinting. It does not instantiate the strategy for extraction. Strategy
+implementation source is the authority: user JSONC and schedules never author
+or override it. Resolver implementation and schedule consumption remain later
+capabilities.
+
+`indicator_param_keys` is legacy source-compatibility only; it is not canonical
+authority and does not augment `IStrategy.parameter_contracts`. Legacy-only
+schedules require private migration translation to `parameter_contracts`.
+When both declarations exist and conflict, private migration fails rather than
+silently merging them. This contract retains the legacy attribute for import
+compatibility but adds no public migration adapter.
+
+The baseline survey found overrides of `custom_leverage` in 45 subclasses,
+`can_short` in 17, `position_adjustment_enable` in 23,
+`max_position_adjustments` in 1, `exit_profit_only` in 2,
+`max_open_trades` in 2, `warmup_bars` in 3, and `charts` in 31. These
+counts make the historical attributes part of the source migration surface.
+Canonical parameter metadata ownership is defined above; resolver and execution
+semantics remain deferred.
+
+## Callback inventory
+
+All callbacks are asynchronous. The three signal methods are abstract. Other
+methods have neutral source-compatible defaults, but their presence does not
+mean an Ohlryn engine executes them yet.
+
+| Group | Callback | Baseline overrides | Contract/default |
+|---|---|---:|---|
+| lifecycle | `bot_start()` | 15 | no-op |
+| lifecycle | `bot_end()` | 4 | compatibility no-op; see discrepancy below |
+| signals | `calculate_indicators(pair, dataframe)` | 51 | abstract |
+| signals | `calculate_entry_trend(pair, dataframe)` | 49 | abstract |
+| signals | `calculate_exit_trend(pair, dataframe)` | 47 | abstract |
+| entry | `confirm_trade_entry(current_time, pair, side)` | 6 | `True` |
+| entry | `custom_stake_amount(current_time, pair, current_rate, side)` | 45 | injected capital |
+| entry | `long_entry_target(current_time, pair, current_rate, tag)` | 2 | current rate; ranking may return `EntryCandidate` |
+| entry | `short_entry_target(current_time, pair, current_rate, tag)` | 2 | current rate; ranking may return `EntryCandidate` |
+| order | `get_entry_order(...)` | 1 | market order at supplied price |
+| order | `get_exit_order(...)` | 0 | market order at supplied price |
+| order | `get_adjust_order(...)` | 0 | market order at supplied price |
+| exit/risk | `custom_exit(current_time, pair, trade, current_rate)` | 20 | `False` |
+| exit/risk | `custom_stop_loss(current_time, trade, current_rate, side, context)` | 41 | `None` |
+| exit/risk | `custom_take_profit(current_time, trade, current_rate, side, context)` | 16 | `None` |
+| exit/risk | `after_close_position(current_time, pair, trade)` | 11 | no-op |
+| adjustment | `adjust_trade_position(...)` | 16 | `None` |
+| grid | `grid_entries(current_time, pair)` | 8 | empty list |
+| ranking | `rank_candidates(current_time, candidates)` | 3 | input order unchanged |
+
+`apply_filters` and `get_grid_entries_cache` are inherited helpers in the
+baseline rather than user overrides. Ohlryn keeps the cache helper contract.
+The vector builder/filter coupling is deliberately not copied: a non-empty
+legacy filter request is unsupported and must fail instead of being ignored.
+
+The baseline contains four Python `bot_end` overrides, but Python `IStrategy`
+does not declare the method and no audited Python backtest/live call site invokes
+it. The private Rust trait is different: it declares `bot_end`, and the Rust
+backtester invokes it. Ohlryn declares a Python no-op so subclasses remain
+source-compatible, while the capability manifest keeps lifecycle execution
+`unsupported`. A later public engine capability must specify and test whether
+and when Python `bot_end` is invoked before changing that state; private Rust
+behavior does not implicitly define the public Python lifecycle.
+
+## Callback domain values
+
+The facade exports the exact objects used in callback annotations and returns:
+
+- `PositionSide`: `LONG=1`, `SHORT=-1`.
+- `StopLossTakeProfitContext`: `initial_entry`, `position_adjustment`, `update`.
+- `OrderType`, `PositionEffect`, `OrderSpec`, and `Order`: strategy order intent
+  and callback-visible execution records. Execution is deferred.
+- `TakeProfitRequest`: price plus optional `percent`, `amount`, and `tag`.
+- `EntryCandidate`: pair, strategy ID, side, entry price, tag, ranking data.
+- `GridEntry`: level, price, side, stake amount, and filled state.
+- `Trade`: callback-visible mutable position view, including entry/exit fields,
+  current amount/stake/average price, stop/take-profit state, realized metrics,
+  order counts, strategy ID, and custom data.
+
+The current contract defines construction and observation needed by strategy
+source. Trade execution, fill accounting, serialization, liquidation, and
+artifact behavior belong to later engine capabilities and are not claimed here.
+
+## Injected services and actual use surface
+
+`IStrategy(timeframe, trade_executor, data_provider, repository, filters=None)`
+preserves the positional constructor shape. The engine sets `risk_manager` and
+`strategy_id` after construction.
+
+Exact executable AST counts live in
+[`strategy-dependency-ownership.json`](strategy-dependency-ownership.json).
+That audit counts parsed attribute nodes at baseline `4327cba`, excluding
+comments and docstrings; prose here describes the durable boundary rather than
+duplicating counters that can drift.
+
+- `TradeExecutor` exposes weighted `get_capital`, raw `current_capital`, and
+  `has_position`. Executable strategy source directly reads raw capital and
+  position state but does not call `executor.get_trades`; concrete executor-only
+  access remains a migration risk and new code should use the protocol surface.
+- `DataProvider` exposes point-in-time OHLCV, analyzed frames, latest bars, open
+  interest, taker volume, date bounds, and the loaded-frame map. The executable
+  audit confirms all of these access patterns without treating commented calls
+  as dependencies.
+- `Repository` exposes key/value state and trade history. It is the executable
+  trade-history dependency; it is not interchangeable with the concrete
+  executor.
+- `RiskManager` is optional and injected. Its generic mechanism remains a later
+  public capability; thresholds and production decisions are private inputs.
+
+These protocols describe what strategy source can ask for. They do not provide
+storage, market data, risk, or execution implementations.
+
+## Capability preflight
+
+[`ohlryn/strategy/capabilities.json`](../ohlryn/strategy/capabilities.json) is
+the machine-readable source for current delivery and ownership state. Its
+schema version is `1`, and every capability has exactly one state:
+
+- `supported`: available from the current public package.
+- `unsupported`: part of the public target but not implemented yet.
+- `private-extension`: intentionally owned outside public Ohlryn.
+
+The bundled manifest is validated when loaded. Unknown schema versions, fields,
+states, and capability IDs are errors. `capabilities_for_strategy_type` detects
+the mandatory signal group, optional callback overrides, adjustment/ranking
+attributes, and explicit `required_capabilities`. `preflight_strategy` then
+accepts either a class or an initialized instance and rejects any unavailable
+group before execution. Engines must run instance preflight after constructor
+injection and before the first callback, because only the instance exposes
+non-empty legacy `filters`. Since no event-driven engine is implemented yet, a
+concrete strategy correctly fails preflight on the unsupported signal
+capability; declaring the source contract alone never claims runnable
+backtesting.
+
+Current public support includes the strategy source contract, callback domain
+values, injected service protocols, identity-preserving imports, capability
+preflight, and the trusted external workspace loader documented in
+`strategy-loader.md`. A public accounting kernel can calculate and report cost
+amounts, but `cost.model` remains unsupported until an engine owns settlement
+timing. Engine execution, account behavior, margin application, calendar
+evaluation, artifact publication, randomness consumption, and public WFA
+behavior remain unsupported. ESS and neighbor selection, the vector legacy
+adapter, production strategy catalogs, and Rust strategy acceleration are
+private extensions.

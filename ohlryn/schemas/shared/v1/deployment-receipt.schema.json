@@ -1,0 +1,98 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ohlryn.github.io/ohlryn/schemas/shared/v1/deployment-receipt.schema.json",
+  "title": "Ohlryn generated deployment lifecycle receipt v1",
+  "type": "object",
+  "required": ["schema_version", "attempt_id", "deployment_fingerprint", "bundle_fingerprint", "planned_release_lock_fingerprint", "previous_active_bundle_fingerprint", "previous_verified_release_fingerprint", "outcome", "active_bundle_fingerprint", "active_release_lock_fingerprint", "steps"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "attempt_id": {"$ref": "shared-contracts.schema.json#/$defs/stableId"},
+    "deployment_fingerprint": {"$ref": "shared-contracts.schema.json#/$defs/sha256"},
+    "bundle_fingerprint": {"$ref": "shared-contracts.schema.json#/$defs/sha256"},
+    "planned_release_lock_fingerprint": {"anyOf": [{"type": "null"}, {"$ref": "shared-contracts.schema.json#/$defs/sha256"}]},
+    "previous_active_bundle_fingerprint": {"anyOf": [{"type": "null"}, {"$ref": "shared-contracts.schema.json#/$defs/sha256"}]},
+    "previous_verified_release_fingerprint": {"anyOf": [{"type": "null"}, {"$ref": "shared-contracts.schema.json#/$defs/sha256"}]},
+    "outcome": {"enum": ["active", "previous-active", "rolled-back", "stopped", "rollback-failed"]},
+    "active_bundle_fingerprint": {"anyOf": [{"type": "null"}, {"$ref": "shared-contracts.schema.json#/$defs/sha256"}]},
+    "active_release_lock_fingerprint": {"anyOf": [{"type": "null"}, {"$ref": "shared-contracts.schema.json#/$defs/sha256"}]},
+    "steps": {
+      "type": "object",
+      "required": ["preflight", "stage", "activate", "health_check", "rollback"],
+      "properties": {
+        "preflight": {"$ref": "#/$defs/preflightStep"},
+        "stage": {"$ref": "#/$defs/stageStep"},
+        "activate": {"$ref": "#/$defs/activateStep"},
+        "health_check": {"$ref": "#/$defs/healthCheckStep"},
+        "rollback": {"$ref": "#/$defs/rollbackStep"}
+      },
+      "additionalProperties": false
+    }
+  },
+  "$defs": {
+    "step": {
+      "type": "object",
+      "required": ["status", "error_code"],
+      "properties": {
+        "status": {"enum": ["succeeded", "failed", "not-run"]},
+        "error_code": {
+          "anyOf": [
+            {"type": "null"},
+            {"enum": ["preflight-failed", "stage-failed", "activation-failed", "health-check-failed", "rollback-failed"]}
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "preflightStep": {
+      "allOf": [
+        {"$ref": "#/$defs/step"},
+        {
+          "if": {"properties": {"status": {"const": "failed"}}, "required": ["status"]},
+          "then": {"properties": {"error_code": {"const": "preflight-failed"}}},
+          "else": {"properties": {"error_code": {"type": "null"}}}
+        }
+      ]
+    },
+    "stageStep": {
+      "allOf": [
+        {"$ref": "#/$defs/step"},
+        {
+          "if": {"properties": {"status": {"const": "failed"}}, "required": ["status"]},
+          "then": {"properties": {"error_code": {"const": "stage-failed"}}},
+          "else": {"properties": {"error_code": {"type": "null"}}}
+        }
+      ]
+    },
+    "activateStep": {
+      "allOf": [
+        {"$ref": "#/$defs/step"},
+        {
+          "if": {"properties": {"status": {"const": "failed"}}, "required": ["status"]},
+          "then": {"properties": {"error_code": {"const": "activation-failed"}}},
+          "else": {"properties": {"error_code": {"type": "null"}}}
+        }
+      ]
+    },
+    "healthCheckStep": {
+      "allOf": [
+        {"$ref": "#/$defs/step"},
+        {
+          "if": {"properties": {"status": {"const": "failed"}}, "required": ["status"]},
+          "then": {"properties": {"error_code": {"const": "health-check-failed"}}},
+          "else": {"properties": {"error_code": {"type": "null"}}}
+        }
+      ]
+    },
+    "rollbackStep": {
+      "allOf": [
+        {"$ref": "#/$defs/step"},
+        {
+          "if": {"properties": {"status": {"const": "failed"}}, "required": ["status"]},
+          "then": {"properties": {"error_code": {"const": "rollback-failed"}}},
+          "else": {"properties": {"error_code": {"type": "null"}}}
+        }
+      ]
+    }
+  },
+  "additionalProperties": false
+}

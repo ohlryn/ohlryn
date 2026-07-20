@@ -1,0 +1,866 @@
+"""Canonical backtest domain contracts."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from enum import StrEnum
+from types import MappingProxyType
+from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from ohlryn.backtest._validation import (
+    MAX_INTEGER_DIGITS,
+    MAX_NESTING_DEPTH,
+    SpecValidationError,
+    _require_bool,
+    _require_bounded_integer,
+    _require_exact_utf8_string,
+    _require_finite_number,
+    _require_mapping,
+    _require_nesting_depth,
+    _require_nonempty_string,
+    _require_sequence,
+    _validate_mapping_fields,
+)
+
+SCHEMA_VERSION = 1
+_OPAQUE_PROFILE_FIELDS = frozenset({"data", "workspace", "report"})
+
+
+class MarginPolicy(StrEnum):
+    """Public account margin vocabulary."""
+
+    CASH = "cash"
+    CROSS = "cross"
+    ISOLATED = "isolated"
+
+
+@dataclass(frozen=True)
+class MarginSpec:
+    """Leverage permissions for one backtest account."""
+
+    policy: MarginPolicy
+    leverage: int | float
+    borrow_enabled: bool
+    naked_short_enabled: bool
+
+    def __post_init__(self) -> None:
+        try:
+            policy = MarginPolicy(self.policy)
+        except ValueError as exc:
+            raise SpecValidationError("margin policy must be cash, cross, or isolated") from exc
+        object.__setattr__(self, "policy", policy)
+        _require_finite_number(self.leverage, "margin leverage")
+        if self.leverage <= 0:
+            raise SpecValidationError("margin leverage must be greater than zero")
+        _require_bool(self.borrow_enabled, "margin borrow_enabled")
+        _require_bool(self.naked_short_enabled, "margin naked_short_enabled")
+        if policy is MarginPolicy.CASH:
+            if self.leverage > 1:
+                raise SpecValidationError("cash margin rejects leverage greater than 1")
+            if self.borrow_enabled:
+                raise SpecValidationError("cash margin rejects borrow_enabled")
+            if self.naked_short_enabled:
+                raise SpecValidationError("cash margin rejects naked_short_enabled")
+
+
+@dataclass(frozen=True)
+class FxRateSpec:
+    """One explicitly directed settlement-currency conversion series."""
+
+    from_currency: str
+    to_currency: str
+    series: str
+
+    def __post_init__(self) -> None:
+        _require_nonempty_string(self.from_currency, "FX rate from_currency")
+        _require_nonempty_string(self.to_currency, "FX rate to_currency")
+        _require_nonempty_string(self.series, "FX rate series")
+        if self.from_currency == self.to_currency:
+            raise SpecValidationError("FX rate currencies must differ")
+
+
+@dataclass(frozen=True)
+class FxConversionSpec:
+    """Declaration of external FX inputs; execution is intentionally deferred."""
+
+    model: str
+    rates: tuple[FxRateSpec, ...]
+
+    def __post_init__(self) -> None:
+        if self.model != "external_series":
+            raise SpecValidationError("FX conversion model must be external_series")
+        rate_values = _require_sequence(self.rates, "FX conversion rates")
+        rates = tuple(_coerce_fx_rate(rate, "FX conversion rates item") for rate in rate_values)
+        routes = [(rate.from_currency, rate.to_currency) for rate in rates]
+        if len(routes) != len(set(routes)):
+            raise SpecValidationError("FX conversion contains a duplicate currency route")
+        object.__setattr__(self, "rates", rates)
+
+
+@dataclass(frozen=True)
+class AccountSpec:
+    """Single-currency reporting and settlement account contract."""
+
+    settlement_currency: str
+    initial_cash: int | float
+    margin: MarginSpec | Mapping[str, Any]
+    fx_conversion: FxConversionSpec | Mapping[str, Any] | None = None
+
+    def __post_init__(self) -> None:
+        _require_nonempty_string(self.settlement_currency, "account settlement_currency")
+        _require_finite_number(self.initial_cash, "account initial_cash")
+        if self.initial_cash < 0:
+            raise SpecValidationError("account initial_cash must not be negative")
+        object.__setattr__(self, "margin", _coerce_margin(self.margin, "account margin"))
+        if self.fx_conversion is not None:
+            object.__setattr__(
+                self,
+                "fx_conversion",
+                _coerce_fx_conversion(self.fx_conversion, "account fx_conversion"),
+            )
+
+
+@dataclass(frozen=True)
+class InstrumentSpec:
+    """Tradable instrument metadata independent of candle storage."""
+
+    id: str
+    currency: str
+    settlement_currency: str
+    instrument_type: str
+    multiplier: int | float
+    tick_size: int | float
+    quantity_step: int | float
+
+    def __post_init__(self) -> None:
+        for field_name in ("id", "currency", "settlement_currency", "instrument_type"):
+            _require_nonempty_string(getattr(self, field_name), f"instrument {field_name}")
+        for field_name in ("multiplier", "tick_size", "quantity_step"):
+            value = _require_finite_number(getattr(self, field_name), f"instrument {field_name}")
+            if value <= 0:
+                raise SpecValidationError(f"instrument {field_name} must be greater than zero")
+
+
+@dataclass(frozen=True)
+class CostComponentSpec:
+    """One explicit decimal-fraction cost component."""
+
+    enabled: bool
+    model: str
+    rate: int | float
+
+    def __post_init__(self) -> None:
+        _require_bool(self.enabled, "cost component enabled")
+        _require_nonempty_string(self.model, "cost component model")
+        _require_finite_number(self.rate, "cost component rate")
+        if self.enabled and self.model == "none":
+            raise SpecValidationError("enabled cost component model must not be none")
+        if not self.enabled and (self.model != "none" or self.rate != 0):
+            raise SpecValidationError("disabled cost component requires model none and rate zero")
+
+
+@dataclass(frozen=True)
+class CostModelSpec:
+    """Explicit commission, slippage, and funding assumptions."""
+
+    commission: CostComponentSpec
+    slippage: CostComponentSpec
+    funding: CostComponentSpec
+
+    def __post_init__(self) -> None:
+        for field_name in ("commission", "slippage", "funding"):
+            if not isinstance(getattr(self, field_name), CostComponentSpec):
+                raise SpecValidationError(f"cost_model {field_name} must be a cost component")
+        expected_models = {
+            "commission": "proportional",
+            "slippage": "proportional",
+            "funding": "fixed_rate",
+        }
+        for field_name, expected_model in expected_models.items():
+            component = getattr(self, field_name)
+            if component.enabled and component.model != expected_model:
+                raise SpecValidationError(
+                    f"enabled cost_model {field_name} model must be {expected_model}"
+                )
+        if self.slippage.rate < 0:
+            raise SpecValidationError("cost_model slippage rate must not be negative")
+
+
+class CalendarKind(StrEnum):
+    """Supported order-eligibility calendar declarations."""
+
+    ALWAYS_OPEN = "always_open"
+    EXCHANGE = "exchange"
+    CUSTOM_WEEKLY = "custom_weekly"
+
+
+@dataclass(frozen=True)
+class TradingCalendarSpec:
+    """Versioned calendar identity for future order-eligibility evaluation."""
+
+    id: str
+    kind: CalendarKind
+    version: str
+    timezone: str
+
+    def __post_init__(self) -> None:
+        _require_nonempty_string(self.id, "calendar id")
+        _require_nonempty_string(self.version, "calendar version")
+        timezone = _require_nonempty_string(self.timezone, "calendar timezone")
+        try:
+            ZoneInfo(timezone)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise SpecValidationError(f"calendar timezone is unknown: {timezone}") from exc
+        try:
+            kind = CalendarKind(self.kind)
+        except ValueError as exc:
+            raise SpecValidationError(
+                "calendar kind must be always_open, exchange, or custom_weekly"
+            ) from exc
+        object.__setattr__(self, "kind", kind)
+
+
+class EventOrderPolicy(StrEnum):
+    """Supported deterministic event-order policy identifiers."""
+
+    OHLC_PRIORITY_V1 = "ohlc_priority_v1"
+
+
+@dataclass(frozen=True)
+class ExecutionPolicySpec:
+    """Required event-order declaration for one backtest run."""
+
+    event_order: EventOrderPolicy
+
+    def __post_init__(self) -> None:
+        try:
+            event_order = EventOrderPolicy(self.event_order)
+        except Exception as exc:
+            raise SpecValidationError(
+                "execution_policy event_order must be ohlc_priority_v1"
+            ) from exc
+        object.__setattr__(self, "event_order", event_order)
+
+
+class MarkPolicy(StrEnum):
+    """Supported conservative mark-resolution policies."""
+
+    POSITION_WORST = "position_worst"
+    UNDERLYING_NETTING = "underlying_netting"
+
+
+@dataclass(frozen=True)
+class MarkPolicySpec:
+    """Required mark-resolution declaration for one backtest run."""
+
+    policy: MarkPolicy
+
+    def __post_init__(self) -> None:
+        try:
+            policy = MarkPolicy(self.policy)
+        except Exception as exc:
+            raise SpecValidationError(
+                "mark_policy policy must be position_worst or underlying_netting"
+            ) from exc
+        object.__setattr__(self, "policy", policy)
+
+
+@dataclass(frozen=True)
+class LiquidationPolicySpec:
+    """Explicit maintenance-margin assumption for liquidation decisions."""
+
+    maintenance_margin_rate: int | float
+
+    def __post_init__(self) -> None:
+        rate = _require_finite_number(
+            self.maintenance_margin_rate,
+            "liquidation_policy maintenance_margin_rate",
+        )
+        if rate < 0:
+            raise SpecValidationError(
+                "liquidation_policy maintenance_margin_rate must not be negative"
+            )
+        if rate >= 1:
+            raise SpecValidationError(
+                "liquidation_policy maintenance_margin_rate must be less than one"
+            )
+
+
+def _empty_mapping() -> Mapping[str, Any]:
+    return MappingProxyType({})
+
+
+@dataclass(frozen=True)
+class StrategyConfig:
+    """Resolved immutable strategy config payload."""
+
+    payload: Mapping[str, Any]
+
+    def __post_init__(self) -> None:
+        payload = _require_mapping(self.payload, "strategy payload")
+        object.__setattr__(self, "payload", _freeze_mapping(payload))
+
+
+@dataclass(frozen=True, eq=False)
+class BacktestSpec:
+    """Resolved immutable backtest run specification."""
+
+    __hash__ = None
+
+    schema_version: int
+    strategies: tuple[StrategyConfig, ...]
+    account: AccountSpec | Mapping[str, Any]
+    instruments: Sequence[InstrumentSpec | Mapping[str, Any]]
+    cost_model: CostModelSpec | Mapping[str, Any]
+    calendar: TradingCalendarSpec | Mapping[str, Any]
+    execution_policy: ExecutionPolicySpec | Mapping[str, Any]
+    mark_policy: MarkPolicySpec | Mapping[str, Any]
+    liquidation_policy: LiquidationPolicySpec | Mapping[str, Any]
+    data: Mapping[str, Any] = field(default_factory=_empty_mapping)
+    workspace: Mapping[str, Any] = field(default_factory=_empty_mapping)
+    report: Mapping[str, Any] = field(default_factory=_empty_mapping)
+
+    def __post_init__(self) -> None:
+        _validate_schema_version(self.schema_version)
+        strategy_values = _require_sequence(self.strategies, "strategies")
+        object.__setattr__(
+            self,
+            "strategies",
+            tuple(
+                _coerce_strategy_config(strategy, "strategies item") for strategy in strategy_values
+            ),
+        )
+        if not self.strategies:
+            raise SpecValidationError("strategies must contain at least one strategy")
+        object.__setattr__(self, "account", _coerce_account(self.account, "account"))
+        instrument_values = _require_sequence(self.instruments, "instruments")
+        object.__setattr__(
+            self,
+            "instruments",
+            tuple(
+                _coerce_instrument(instrument, "instruments item")
+                for instrument in instrument_values
+            ),
+        )
+        if not self.instruments:
+            raise SpecValidationError("instruments must contain at least one instrument")
+        ids = [instrument.id for instrument in self.instruments]
+        if len(ids) != len(set(ids)):
+            raise SpecValidationError("duplicate instrument id")
+        _validate_strategy_instrument_ids(self.strategies, set(ids))
+        object.__setattr__(self, "cost_model", _coerce_cost_model(self.cost_model, "cost_model"))
+        object.__setattr__(self, "calendar", _coerce_calendar(self.calendar, "calendar"))
+        object.__setattr__(
+            self,
+            "execution_policy",
+            _coerce_execution_policy(self.execution_policy, "execution_policy"),
+        )
+        object.__setattr__(
+            self,
+            "mark_policy",
+            _coerce_mark_policy(self.mark_policy, "mark_policy"),
+        )
+        object.__setattr__(
+            self,
+            "liquidation_policy",
+            _coerce_liquidation_policy(self.liquidation_policy, "liquidation_policy"),
+        )
+        _validate_risk_policy_compatibility(
+            self.account,
+            self.mark_policy,
+            self.liquidation_policy,
+        )
+        _validate_settlement_currencies(self.account, self.instruments)
+        for name in _OPAQUE_PROFILE_FIELDS:
+            value = _require_mapping(getattr(self, name), name)
+            object.__setattr__(self, name, _freeze_mapping(value))
+        self._canonical_snapshot()
+
+    def fingerprint(self) -> str:
+        """Return a deterministic fingerprint of the resolved spec."""
+
+        return hashlib.sha256(self.canonical_json_bytes()).hexdigest()
+
+    def snapshot(self) -> Mapping[str, Any]:
+        """Return a detached immutable canonical snapshot of this resolved spec."""
+
+        return _freeze_mapping(self._canonical_snapshot())
+
+    def canonical_json_bytes(self) -> bytes:
+        """Return the exact canonical bytes used by snapshots and fingerprints."""
+
+        try:
+            return json.dumps(
+                self._canonical_snapshot(),
+                sort_keys=True,
+                separators=(",", ":"),
+                allow_nan=False,
+            ).encode()
+        except SpecValidationError:
+            raise
+        except (TypeError, ValueError) as exc:
+            raise SpecValidationError("fingerprint JSON serialization failed") from exc
+
+    def copy(self) -> BacktestSpec:
+        """Rehydrate an exact detached copy from this spec's owned snapshot schema."""
+
+        return BacktestSpec(**self.snapshot())
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, BacktestSpec):
+            return NotImplemented
+        return self.canonical_json_bytes() == other.canonical_json_bytes()
+
+    def _canonical_json_bytes(self) -> bytes:
+        return self.canonical_json_bytes()
+
+    def _canonical_snapshot(self) -> dict[str, object]:
+        try:
+            value = _canonicalize_json_numbers(_to_plain(self))
+        except RecursionError as exc:
+            raise SpecValidationError(
+                f"resolved spec nesting exceeds maximum depth {MAX_NESTING_DEPTH}"
+            ) from exc
+        if not isinstance(value, dict):  # BacktestSpec always resolves to a root object.
+            raise AssertionError("canonical BacktestSpec snapshot must be an object")
+        return value
+
+
+def _validate_schema_version(value: object) -> None:
+    if type(value) is not int or value != SCHEMA_VERSION:
+        raise SpecValidationError(f"schema_version must be integer {SCHEMA_VERSION}")
+
+
+def _validate_container_nesting(value: object, parent_depth: int = 0) -> None:
+    if not isinstance(value, (Mapping, list, tuple)):
+        return
+    container_depth = parent_depth + 1
+    _require_nesting_depth(container_depth)
+    items = value.values() if isinstance(value, Mapping) else value
+    for item in items:
+        _validate_container_nesting(item, container_depth)
+
+
+def _coerce_margin(value: object, label: str) -> MarginSpec:
+    if isinstance(value, MarginSpec):
+        return value
+    mapping = _require_mapping(value, label)
+    _validate_mapping_fields(
+        mapping,
+        label,
+        required={"policy", "leverage", "borrow_enabled", "naked_short_enabled"},
+    )
+    return MarginSpec(
+        policy=mapping["policy"],
+        leverage=mapping["leverage"],
+        borrow_enabled=mapping["borrow_enabled"],
+        naked_short_enabled=mapping["naked_short_enabled"],
+    )
+
+
+def _coerce_fx_rate(value: object, label: str) -> FxRateSpec:
+    if isinstance(value, FxRateSpec):
+        return value
+    mapping = _require_mapping(value, label)
+    _validate_mapping_fields(
+        mapping,
+        label,
+        required={"from_currency", "to_currency", "series"},
+    )
+    return FxRateSpec(
+        from_currency=mapping["from_currency"],
+        to_currency=mapping["to_currency"],
+        series=mapping["series"],
+    )
+
+
+def _coerce_fx_conversion(value: object, label: str) -> FxConversionSpec:
+    if isinstance(value, FxConversionSpec):
+        return value
+    mapping = _require_mapping(value, label)
+    _validate_mapping_fields(mapping, label, required={"model", "rates"})
+    rates = _require_sequence(mapping["rates"], f"{label} rates")
+    return FxConversionSpec(
+        model=mapping["model"],
+        rates=tuple(_coerce_fx_rate(rate, f"{label} rates item") for rate in rates),
+    )
+
+
+def _coerce_account(value: object, label: str) -> AccountSpec:
+    if isinstance(value, AccountSpec):
+        return value
+    mapping = _require_mapping(value, label)
+    _validate_mapping_fields(
+        mapping,
+        label,
+        required={"settlement_currency", "initial_cash", "margin"},
+        optional={"fx_conversion"},
+    )
+    return AccountSpec(
+        settlement_currency=mapping["settlement_currency"],
+        initial_cash=mapping["initial_cash"],
+        margin=mapping["margin"],
+        fx_conversion=mapping.get("fx_conversion"),
+    )
+
+
+def _coerce_instrument(value: object, label: str) -> InstrumentSpec:
+    if isinstance(value, InstrumentSpec):
+        return value
+    mapping = _require_mapping(value, label)
+    _validate_mapping_fields(
+        mapping,
+        label,
+        required={
+            "id",
+            "currency",
+            "settlement_currency",
+            "type",
+            "multiplier",
+            "tick_size",
+            "quantity_step",
+        },
+    )
+    return InstrumentSpec(
+        id=mapping["id"],
+        currency=mapping["currency"],
+        settlement_currency=mapping["settlement_currency"],
+        instrument_type=mapping["type"],
+        multiplier=mapping["multiplier"],
+        tick_size=mapping["tick_size"],
+        quantity_step=mapping["quantity_step"],
+    )
+
+
+def _coerce_cost_component(value: object, label: str) -> CostComponentSpec:
+    if isinstance(value, CostComponentSpec):
+        return value
+    mapping = _require_mapping(value, label)
+    _validate_mapping_fields(mapping, label, required={"enabled", "model", "rate"})
+    return CostComponentSpec(
+        enabled=mapping["enabled"],
+        model=mapping["model"],
+        rate=mapping["rate"],
+    )
+
+
+def _coerce_cost_model(value: object, label: str) -> CostModelSpec:
+    if isinstance(value, CostModelSpec):
+        return value
+    mapping = _require_mapping(value, label)
+    _validate_mapping_fields(
+        mapping,
+        label,
+        required={"commission", "slippage", "funding"},
+    )
+    return CostModelSpec(
+        commission=_coerce_cost_component(mapping["commission"], "cost_model commission"),
+        slippage=_coerce_cost_component(mapping["slippage"], "cost_model slippage"),
+        funding=_coerce_cost_component(mapping["funding"], "cost_model funding"),
+    )
+
+
+def _coerce_calendar(value: object, label: str) -> TradingCalendarSpec:
+    if isinstance(value, TradingCalendarSpec):
+        return value
+    mapping = _require_mapping(value, label)
+    _validate_mapping_fields(
+        mapping,
+        label,
+        required={"id", "kind", "version", "timezone"},
+    )
+    return TradingCalendarSpec(
+        id=mapping["id"],
+        kind=mapping["kind"],
+        version=mapping["version"],
+        timezone=mapping["timezone"],
+    )
+
+
+def _coerce_execution_policy(value: object, label: str) -> ExecutionPolicySpec:
+    if isinstance(value, ExecutionPolicySpec):
+        return value
+    mapping = _require_mapping(value, label)
+    _validate_mapping_fields(mapping, label, required={"event_order"})
+    return ExecutionPolicySpec(event_order=mapping["event_order"])
+
+
+def _coerce_mark_policy(value: object, label: str) -> MarkPolicySpec:
+    if isinstance(value, MarkPolicySpec):
+        return value
+    mapping = _require_mapping(value, label)
+    _validate_mapping_fields(mapping, label, required={"policy"})
+    return MarkPolicySpec(policy=mapping["policy"])
+
+
+def _coerce_liquidation_policy(value: object, label: str) -> LiquidationPolicySpec:
+    if isinstance(value, LiquidationPolicySpec):
+        return value
+    mapping = _require_mapping(value, label)
+    _validate_mapping_fields(mapping, label, required={"maintenance_margin_rate"})
+    return LiquidationPolicySpec(maintenance_margin_rate=mapping["maintenance_margin_rate"])
+
+
+def _validate_risk_policy_compatibility(
+    account: AccountSpec,
+    mark_policy: MarkPolicySpec,
+    liquidation_policy: LiquidationPolicySpec,
+) -> None:
+    margin_policy = account.margin.policy
+    mark = mark_policy.policy
+    rate = liquidation_policy.maintenance_margin_rate
+    if margin_policy is MarginPolicy.CASH:
+        if mark is not MarkPolicy.POSITION_WORST:
+            raise SpecValidationError("cash margin requires mark_policy position_worst")
+        if rate != 0:
+            raise SpecValidationError(
+                "cash margin requires liquidation maintenance_margin_rate zero"
+            )
+        return
+    if rate <= 0:
+        raise SpecValidationError(
+            f"{margin_policy.value} margin maintenance_margin_rate must be greater than zero"
+        )
+    if margin_policy is MarginPolicy.ISOLATED and mark is not MarkPolicy.POSITION_WORST:
+        raise SpecValidationError("isolated margin requires mark_policy position_worst")
+
+
+def _validate_settlement_currencies(
+    account: AccountSpec,
+    instruments: tuple[InstrumentSpec, ...],
+) -> None:
+    conversion = account.fx_conversion
+    routes = (
+        {(rate.from_currency, rate.to_currency) for rate in conversion.rates}
+        if conversion is not None
+        else set()
+    )
+    for currency in sorted({item.settlement_currency for item in instruments}):
+        if currency == account.settlement_currency:
+            continue
+        route = (currency, account.settlement_currency)
+        if route not in routes:
+            raise SpecValidationError(
+                "mixed settlement currency requires explicit FX route "
+                f"{currency} -> {account.settlement_currency}"
+            )
+
+
+def _validate_strategy_instrument_ids(
+    strategies: tuple[StrategyConfig, ...],
+    registry_ids: set[str],
+) -> None:
+    for strategy in strategies:
+        if "instrument_ids" not in strategy.payload:
+            continue
+        instrument_ids = _require_sequence(
+            strategy.payload["instrument_ids"],
+            "strategy instrument_ids",
+        )
+        for instrument_id in instrument_ids:
+            _require_nonempty_string(instrument_id, "strategy instrument_ids item")
+        if len(instrument_ids) != len(set(instrument_ids)):
+            raise SpecValidationError("strategy instrument_ids contains a duplicate")
+        unknown = sorted(set(instrument_ids) - registry_ids)
+        if unknown:
+            raise SpecValidationError(f"strategy references unknown instrument id: {unknown[0]}")
+
+
+def _coerce_strategy_config(value: object, label: str) -> StrategyConfig:
+    if isinstance(value, StrategyConfig):
+        return value
+    if isinstance(value, Mapping):
+        return StrategyConfig(value)
+    raise SpecValidationError(f"{label} must be an object")
+
+
+def _freeze_mapping(
+    value: Mapping[str, Any],
+    active_containers: set[int] | None = None,
+    container_depth: int = 1,
+) -> Mapping[str, Any]:
+    _require_nesting_depth(container_depth)
+    active = active_containers if active_containers is not None else set()
+    _enter_container(value, active)
+    try:
+        frozen: dict[str, object] = {}
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise SpecValidationError("resolved spec object keys must be strings")
+            frozen[key] = _freeze(item, active, container_depth)
+        return MappingProxyType(frozen)
+    finally:
+        active.remove(id(value))
+
+
+def _freeze(
+    value: object,
+    active_containers: set[int] | None = None,
+    parent_depth: int = 0,
+) -> object:
+    active = active_containers if active_containers is not None else set()
+    if type(value) is float and not math.isfinite(value):
+        raise SpecValidationError("resolved spec values must contain only finite numbers")
+    if isinstance(value, Mapping):
+        return _freeze_mapping(value, active, parent_depth + 1)
+    if isinstance(value, (list, tuple)):
+        container_depth = parent_depth + 1
+        _require_nesting_depth(container_depth)
+        _enter_container(value, active)
+        try:
+            return tuple(_freeze(item, active, container_depth) for item in value)
+        finally:
+            active.remove(id(value))
+    if type(value) is int:
+        return _require_bounded_integer(value, "resolved spec integer")
+    if value is None or type(value) in (bool, str, float):
+        return value
+    raise SpecValidationError(
+        "resolved spec values must be JSON-compatible null, bool, string, number, object, or array"
+    )
+
+
+def _enter_container(value: object, active_containers: set[int]) -> None:
+    identity = id(value)
+    if identity in active_containers:
+        raise SpecValidationError("resolved spec contains a cyclic container")
+    active_containers.add(identity)
+
+
+def _to_plain(value: object) -> object:
+    if isinstance(value, BacktestSpec):
+        return {
+            "schema_version": value.schema_version,
+            "account": _to_plain(value.account),
+            "instruments": [_to_plain(instrument) for instrument in value.instruments],
+            "cost_model": _to_plain(value.cost_model),
+            "calendar": _to_plain(value.calendar),
+            "execution_policy": _to_plain(value.execution_policy),
+            "mark_policy": _to_plain(value.mark_policy),
+            "liquidation_policy": _to_plain(value.liquidation_policy),
+            "data": _to_plain(value.data),
+            "workspace": _to_plain(value.workspace),
+            "report": _to_plain(value.report),
+            "strategies": [_to_plain(strategy) for strategy in value.strategies],
+        }
+    if isinstance(value, StrategyConfig):
+        return _to_plain(value.payload)
+    if isinstance(value, AccountSpec):
+        return {
+            "settlement_currency": value.settlement_currency,
+            "initial_cash": value.initial_cash,
+            "margin": _to_plain(value.margin),
+            "fx_conversion": _to_plain(value.fx_conversion),
+        }
+    if isinstance(value, MarginSpec):
+        return {
+            "policy": value.policy.value,
+            "leverage": value.leverage,
+            "borrow_enabled": value.borrow_enabled,
+            "naked_short_enabled": value.naked_short_enabled,
+        }
+    if isinstance(value, FxConversionSpec):
+        return {
+            "model": value.model,
+            "rates": [_to_plain(rate) for rate in value.rates],
+        }
+    if isinstance(value, FxRateSpec):
+        return {
+            "from_currency": value.from_currency,
+            "to_currency": value.to_currency,
+            "series": value.series,
+        }
+    if isinstance(value, InstrumentSpec):
+        return {
+            "id": value.id,
+            "currency": value.currency,
+            "settlement_currency": value.settlement_currency,
+            "type": value.instrument_type,
+            "multiplier": value.multiplier,
+            "tick_size": value.tick_size,
+            "quantity_step": value.quantity_step,
+        }
+    if isinstance(value, CostModelSpec):
+        return {
+            "commission": _to_plain(value.commission),
+            "slippage": _to_plain(value.slippage),
+            "funding": _to_plain(value.funding),
+        }
+    if isinstance(value, CostComponentSpec):
+        return {"enabled": value.enabled, "model": value.model, "rate": value.rate}
+    if isinstance(value, TradingCalendarSpec):
+        return {
+            "id": value.id,
+            "kind": value.kind.value,
+            "version": value.version,
+            "timezone": value.timezone,
+        }
+    if isinstance(value, ExecutionPolicySpec):
+        return {"event_order": value.event_order.value}
+    if isinstance(value, MarkPolicySpec):
+        return {"policy": value.policy.value}
+    if isinstance(value, LiquidationPolicySpec):
+        return {"maintenance_margin_rate": value.maintenance_margin_rate}
+    if value is None:
+        return None
+    if isinstance(value, Mapping):
+        return {key: _to_plain(item) for key, item in value.items()}
+    if isinstance(value, tuple | list):
+        return [_to_plain(item) for item in value]
+    return value
+
+
+def _canonicalize_json_numbers(value: object, parent_depth: int = 0) -> object:
+    if isinstance(value, Mapping):
+        container_depth = parent_depth + 1
+        _require_nesting_depth(container_depth)
+        return {
+            _require_exact_utf8_string(key, "resolved spec object key"): _canonicalize_json_numbers(
+                item, container_depth
+            )
+            for key, item in value.items()
+        }
+    if isinstance(value, tuple | list):
+        container_depth = parent_depth + 1
+        _require_nesting_depth(container_depth)
+        return [_canonicalize_json_numbers(item, container_depth) for item in value]
+    if type(value) is int:
+        return _require_bounded_integer(value, "fingerprint integer")
+    if type(value) is float:
+        if not math.isfinite(value):
+            raise SpecValidationError("fingerprint values must contain only finite numbers")
+        if value.is_integer():
+            return _require_bounded_integer(int(value), "fingerprint integer")
+    if type(value) is str:
+        return _require_exact_utf8_string(value, "resolved spec string")
+    return value
+
+
+__all__ = [
+    "MAX_INTEGER_DIGITS",
+    "MAX_NESTING_DEPTH",
+    "SCHEMA_VERSION",
+    "AccountSpec",
+    "BacktestSpec",
+    "CalendarKind",
+    "CostComponentSpec",
+    "CostModelSpec",
+    "EventOrderPolicy",
+    "ExecutionPolicySpec",
+    "FxConversionSpec",
+    "FxRateSpec",
+    "InstrumentSpec",
+    "LiquidationPolicySpec",
+    "MarkPolicy",
+    "MarkPolicySpec",
+    "MarginPolicy",
+    "MarginSpec",
+    "SpecValidationError",
+    "StrategyConfig",
+    "TradingCalendarSpec",
+]

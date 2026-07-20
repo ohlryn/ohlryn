@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ohlryn.github.io/ohlryn/schemas/shared/v1/release-lock.schema.json",
+  "title": "Ohlryn generated release.lock projection v1",
+  "type": "object",
+  "required": ["schema_version", "semantic_fingerprint", "verified_run_fingerprint", "strategy_source_fingerprint", "strategy_config_fingerprint", "parameter_schedule_fingerprint", "data_fingerprint", "execution_fingerprint", "engine", "generated_from", "verification"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "semantic_fingerprint": {"$ref": "shared-contracts.schema.json#/$defs/sha256"},
+    "verified_run_fingerprint": {"$ref": "shared-contracts.schema.json#/$defs/sha256"},
+    "strategy_source_fingerprint": {"$ref": "shared-contracts.schema.json#/$defs/sha256"},
+    "strategy_config_fingerprint": {"$ref": "shared-contracts.schema.json#/$defs/sha256"},
+    "parameter_schedule_fingerprint": {
+      "anyOf": [{"type": "null"}, {"$ref": "shared-contracts.schema.json#/$defs/sha256"}]
+    },
+    "data_fingerprint": {"$ref": "shared-contracts.schema.json#/$defs/sha256"},
+    "execution_fingerprint": {"$ref": "shared-contracts.schema.json#/$defs/sha256"},
+    "engine": {"$ref": "shared-contracts.schema.json#/$defs/engineIdentity"},
+    "generated_from": {
+      "type": "object",
+      "required": ["run_id", "manifest_fingerprint"],
+      "properties": {
+        "run_id": {"$ref": "shared-contracts.schema.json#/$defs/stableId"},
+        "manifest_fingerprint": {"$ref": "shared-contracts.schema.json#/$defs/sha256"}
+      },
+      "additionalProperties": false
+    },
+    "verification": {
+      "type": "object",
+      "required": ["artifact_fingerprint", "verdict"],
+      "properties": {
+        "artifact_fingerprint": {"$ref": "shared-contracts.schema.json#/$defs/sha256"},
+        "verdict": {"const": "verified"}
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false
+}

@@ -1,0 +1,407 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ohlryn.github.io/ohlryn/tests/legacy-config-translation/test-contract.schema.json",
+  "title": "Ohlryn Phase 0 legacy translation test contract",
+  "oneOf": [
+    {"$ref": "#/$defs/contractDocument"},
+    {"$ref": "#/$defs/casesDocument"},
+    {"$ref": "#/$defs/normalizedEnvelope"}
+  ],
+  "$defs": {
+    "nonBlankString": {"type": "string", "pattern": "\\S"},
+    "stableSourceId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^(?=.*\\S)[^\\u0000-\\u001f\\u007f-\\u009f]+$"
+    },
+    "rawSemantic": {
+      "type": "object",
+      "required": ["name", "disposition", "target", "owner", "reason"],
+      "properties": {
+        "name": {"$ref": "#/$defs/nonBlankString"},
+        "disposition": {"enum": ["map", "strategy-payload", "target-promotion", "explicit-context", "private", "deferred", "reject"]},
+        "target": {"$ref": "#/$defs/nonBlankString"},
+        "owner": {"$ref": "#/$defs/nonBlankString"},
+        "reason": {"$ref": "#/$defs/nonBlankString"}
+      },
+      "additionalProperties": false
+    },
+    "rawReference": {
+      "type": "object",
+      "required": ["repo_identity", "path", "symbol", "audit_scope", "name_count", "reference_head", "sorted_names_sha256"],
+      "properties": {
+        "repo_identity": {"const": "vector-backtester"},
+        "path": {"const": "scripts/backtest.py"},
+        "symbol": {"const": "KNOWN_TOP_LEVEL_CONFIG_KEYS"},
+        "audit_scope": {"const": "names-only"},
+        "name_count": {"type": "integer", "const": 39},
+        "reference_head": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+        "sorted_names_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      },
+      "additionalProperties": false
+    },
+    "migrationDivergence": {
+      "type": "object",
+      "required": ["id", "raw_field", "classification", "legacy_behavior", "target_behavior", "evidence"],
+      "properties": {
+        "id": {"const": "informative-timeframes-target-promotion"},
+        "raw_field": {"const": "informative_timeframes"},
+        "classification": {"const": "accepted-divergence"},
+        "legacy_behavior": {"const": "pinned-python-backtest-no-op"},
+        "target_behavior": {"const": "StrategyDataRequirements.informative_timeframes"},
+        "evidence": {"const": "vector-backtester@cd5be8af13d544860f72b2036a5c93132c13cdb9:scripts/backtest.py::parse_config_files"}
+      },
+      "additionalProperties": false
+    },
+    "safeAlias": {
+      "type": "object",
+      "required": ["scope", "alias_path", "canonical_path", "conflict_policy", "evidence"],
+      "properties": {
+        "scope": {"const": "normalized-envelope-compatibility"},
+        "alias_path": {"const": "profile.account.initial_capital"},
+        "canonical_path": {"const": "profile.account.initial_cash"},
+        "conflict_policy": {"const": "reject-even-when-equal"},
+        "evidence": {"$ref": "#/$defs/nonBlankString"}
+      },
+      "additionalProperties": false
+    },
+    "sourceIdPolicy": {
+      "type": "object",
+      "required": ["required", "nullable", "non_empty", "trimmed", "control_free", "max_utf8_bytes", "unique", "new_config_owner", "guidance_scope", "legacy_generation", "same_implementation_instances_require_distinct_ids", "forbidden_derivations"],
+      "properties": {
+        "required": {"const": true},
+        "nullable": {"const": false},
+        "non_empty": {"const": true},
+        "trimmed": {"const": true},
+        "control_free": {"const": true},
+        "max_utf8_bytes": {"type": "integer", "const": 4096},
+        "unique": {"const": true},
+        "new_config_owner": {"const": "caller"},
+        "guidance_scope": {"const": "non-executable-private-pre-boundary"},
+        "legacy_generation": {"const": "generate-once-persist-private-migration-manifest-reuse"},
+        "same_implementation_instances_require_distinct_ids": {"const": true},
+        "forbidden_derivations": {
+          "type": "array",
+          "items": {"enum": ["per-run-random-uuid", "parameter-hash", "filename-only", "class-name-only"]},
+          "minItems": 4,
+          "maxItems": 4,
+          "uniqueItems": true
+        }
+      },
+      "additionalProperties": false
+    },
+    "errorRecordContract": {
+      "type": "object",
+      "required": ["required_fields", "source_id"],
+      "properties": {
+        "required_fields": {"const": ["category", "path", "source_id"]},
+        "source_id": {"const": "required-nullable-stable-key"}
+      },
+      "additionalProperties": false
+    },
+    "contractDocument": {
+      "type": "object",
+      "required": ["contract_schema_version", "contract_id", "stability", "target", "supported_contract_versions", "raw_reference", "raw_top_level_semantics", "migration_divergences", "normalized_envelope_fields", "profile_owned_fields", "strategy_record_fields", "adapter_context_fields", "strategy_market_fields", "safe_aliases", "source_id_policy", "unsupported_dimensions", "error_record", "error_categories"],
+      "properties": {
+        "contract_schema_version": {"type": "integer", "const": 1},
+        "contract_id": {"$ref": "#/$defs/nonBlankString"},
+        "stability": {"const": "test-only-private-adapter-input-contract"},
+        "target": {"const": "canonical-BacktestSpec"},
+        "supported_contract_versions": {"const": [1]},
+        "raw_reference": {"$ref": "#/$defs/rawReference"},
+        "raw_top_level_semantics": {"type": "array", "items": {"$ref": "#/$defs/rawSemantic"}, "minItems": 39, "maxItems": 39},
+        "migration_divergences": {"type": "array", "items": {"$ref": "#/$defs/migrationDivergence"}, "minItems": 1, "maxItems": 1},
+        "normalized_envelope_fields": {"const": ["contract_version", "profile", "strategy_records", "adapter_context"]},
+        "profile_owned_fields": {"type": "array", "items": {"$ref": "#/$defs/nonBlankString"}, "uniqueItems": true},
+        "strategy_record_fields": {"const": ["source_id", "payload"]},
+        "adapter_context_fields": {"const": ["strategy_instruments", "strategy_markets", "profile_source_fields", "strategy_source_fields", "profile_field_origins"]},
+        "strategy_market_fields": {"const": ["calendar_id", "timeframe"]},
+        "safe_aliases": {"type": "array", "items": {"$ref": "#/$defs/safeAlias"}, "minItems": 1, "maxItems": 1},
+        "source_id_policy": {"$ref": "#/$defs/sourceIdPolicy"},
+        "unsupported_dimensions": {"const": ["calendar_id", "timeframe", "session"]},
+        "error_record": {"$ref": "#/$defs/errorRecordContract"},
+        "error_categories": {"type": "array", "items": {"$ref": "#/$defs/nonBlankString"}, "uniqueItems": true}
+      },
+      "additionalProperties": false
+    },
+    "normalizedAccount": {
+      "type": "object",
+      "required": ["settlement_currency", "margin", "fx_conversion"],
+      "properties": {
+        "settlement_currency": {"$ref": "#/$defs/nonBlankString"},
+        "initial_cash": {"type": "number", "minimum": 0},
+        "initial_capital": {"type": "number", "minimum": 0},
+        "margin": {"$ref": "https://ohlryn.github.io/ohlryn/schemas/backtest/v1/common.schema.json#/$defs/margin"},
+        "fx_conversion": {"anyOf": [{"type": "null"}, {"$ref": "https://ohlryn.github.io/ohlryn/schemas/backtest/v1/common.schema.json#/$defs/fxConversion"}]}
+      },
+      "oneOf": [{"required": ["initial_cash"]}, {"required": ["initial_capital"]}],
+      "additionalProperties": false
+    },
+    "normalizedData": {
+      "type": "object",
+      "required": ["timeframe"],
+      "properties": {
+        "timeframe": {"$ref": "#/$defs/nonBlankString"},
+        "start_date": {"$ref": "#/$defs/nonBlankString"},
+        "end_date": {"$ref": "#/$defs/nonBlankString"}
+      },
+      "additionalProperties": true
+    },
+    "normalizedWorkspace": {
+      "type": "object",
+      "properties": {"mode": {"$ref": "#/$defs/nonBlankString"}},
+      "additionalProperties": true
+    },
+    "normalizedReport": {
+      "type": "object",
+      "properties": {"label": {"$ref": "#/$defs/nonBlankString"}},
+      "additionalProperties": true
+    },
+    "normalizedProfile": {
+      "type": "object",
+      "required": ["account", "instruments", "cost_model", "calendar", "execution_policy", "mark_policy", "liquidation_policy", "data", "workspace", "report"],
+      "properties": {
+        "account": {"$ref": "#/$defs/normalizedAccount"},
+        "instruments": {"type": "array", "items": {"$ref": "https://ohlryn.github.io/ohlryn/schemas/backtest/v1/common.schema.json#/$defs/instrument"}, "minItems": 1},
+        "cost_model": {"$ref": "https://ohlryn.github.io/ohlryn/schemas/backtest/v1/common.schema.json#/$defs/costModel"},
+        "calendar": {"$ref": "https://ohlryn.github.io/ohlryn/schemas/backtest/v1/common.schema.json#/$defs/calendar"},
+        "execution_policy": {"$ref": "https://ohlryn.github.io/ohlryn/schemas/backtest/v1/common.schema.json#/$defs/executionPolicy"},
+        "mark_policy": {"$ref": "https://ohlryn.github.io/ohlryn/schemas/backtest/v1/common.schema.json#/$defs/markPolicy"},
+        "liquidation_policy": {"$ref": "https://ohlryn.github.io/ohlryn/schemas/backtest/v1/common.schema.json#/$defs/liquidationPolicy"},
+        "data": {"$ref": "#/$defs/normalizedData"},
+        "workspace": {"$ref": "#/$defs/normalizedWorkspace"},
+        "report": {"$ref": "#/$defs/normalizedReport"}
+      },
+      "additionalProperties": false
+    },
+    "strategyRecord": {
+      "type": "object",
+      "required": ["source_id", "payload"],
+      "properties": {
+        "source_id": {"$ref": "#/$defs/stableSourceId"},
+        "payload": {"type": "object", "additionalProperties": true}
+      },
+      "additionalProperties": false
+    },
+    "strategyMarket": {
+      "type": "object",
+      "required": ["calendar_id", "timeframe"],
+      "properties": {
+        "calendar_id": {"$ref": "#/$defs/nonBlankString"},
+        "timeframe": {"$ref": "#/$defs/nonBlankString"}
+      },
+      "additionalProperties": false
+    },
+    "instrumentBinding": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/nonBlankString"},
+      "minItems": 1,
+      "uniqueItems": true
+    },
+    "rawFieldName": {
+      "enum": ["strategy_name", "strategy_path", "timeframe", "informative_timeframes", "pairs", "pair_universe", "strategy_params", "pair_params", "param_grid", "filters", "initial_capital", "capital_weight", "commission_rate", "slippage_rate", "margin_mode", "maintenance_margin_rate", "custom_leverage", "limit_capital_usdt", "live_data", "market_type", "exchange", "portfolio_margin", "apply_funding_fee", "n_seconds_before_close", "stoploss_on_exchange", "rth_only", "session", "param_schedule", "param_schedule_file", "wfa", "risk_manager", "strategies", "config", "start_date", "end_date", "is_start", "is_end", "oos_start", "oos_end"]
+    },
+    "sourceFieldBinding": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/rawFieldName"},
+      "minItems": 1,
+      "uniqueItems": true
+    },
+    "profileSourceFields": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/rawFieldName"},
+      "uniqueItems": true
+    },
+    "profileFieldOrigins": {
+      "type": "object",
+      "required": ["account.margin", "mark_policy", "liquidation_policy"],
+      "properties": {
+        "account.margin": {"const": "explicit-profile"},
+        "mark_policy": {"const": "explicit-profile"},
+        "liquidation_policy": {"const": "explicit-profile"}
+      },
+      "additionalProperties": false
+    },
+    "adapterContext": {
+      "type": "object",
+      "required": ["strategy_instruments", "strategy_markets", "profile_source_fields", "strategy_source_fields", "profile_field_origins"],
+      "properties": {
+        "strategy_instruments": {"type": "object", "propertyNames": {"$ref": "#/$defs/stableSourceId"}, "additionalProperties": {"$ref": "#/$defs/instrumentBinding"}, "minProperties": 1},
+        "strategy_markets": {"type": "object", "propertyNames": {"$ref": "#/$defs/stableSourceId"}, "additionalProperties": {"$ref": "#/$defs/strategyMarket"}, "minProperties": 1},
+        "profile_source_fields": {"$ref": "#/$defs/profileSourceFields"},
+        "strategy_source_fields": {"type": "object", "propertyNames": {"$ref": "#/$defs/stableSourceId"}, "additionalProperties": {"$ref": "#/$defs/sourceFieldBinding"}, "minProperties": 1},
+        "profile_field_origins": {"$ref": "#/$defs/profileFieldOrigins"}
+      },
+      "additionalProperties": false
+    },
+    "normalizedEnvelope": {
+      "type": "object",
+      "required": ["contract_version", "profile", "strategy_records", "adapter_context"],
+      "properties": {
+        "contract_version": {"type": "integer", "const": 1},
+        "profile": {"$ref": "#/$defs/normalizedProfile"},
+        "strategy_records": {"type": "array", "items": {"$ref": "#/$defs/strategyRecord"}, "minItems": 1},
+        "adapter_context": {"$ref": "#/$defs/adapterContext"}
+      },
+      "additionalProperties": false
+    },
+    "path": {"type": "array", "items": {"anyOf": [{"$ref": "#/$defs/nonBlankString"}, {"type": "integer", "minimum": 0}]}, "minItems": 1},
+    "setMutation": {
+      "type": "object",
+      "required": ["op", "path", "value"],
+      "properties": {"op": {"const": "set"}, "path": {"$ref": "#/$defs/path"}, "value": true},
+      "additionalProperties": false
+    },
+    "deleteMutation": {
+      "type": "object",
+      "required": ["op", "path"],
+      "properties": {"op": {"const": "delete"}, "path": {"$ref": "#/$defs/path"}},
+      "additionalProperties": false
+    },
+    "mutation": {"oneOf": [{"$ref": "#/$defs/setMutation"}, {"$ref": "#/$defs/deleteMutation"}]},
+    "expectedError": {
+      "type": "object",
+      "required": ["category", "path", "source_id"],
+      "properties": {
+        "category": {"$ref": "#/$defs/nonBlankString"},
+        "path": {"$ref": "#/$defs/nonBlankString"},
+        "source_id": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/stableSourceId"}]}
+      },
+      "additionalProperties": false
+    },
+    "successCase": {
+      "type": "object",
+      "required": ["name", "mutations", "root_key_order", "expected_output", "equivalence_group"],
+      "properties": {
+        "name": {"$ref": "#/$defs/nonBlankString"},
+        "mutations": {"type": "array", "items": {"$ref": "#/$defs/mutation"}},
+        "root_key_order": {"anyOf": [{"type": "null"}, {"type": "array", "items": {"enum": ["contract_version", "profile", "strategy_records", "adapter_context"]}, "minItems": 4, "maxItems": 4, "uniqueItems": true}]},
+        "expected_output": {"$ref": "#/$defs/nonBlankString"},
+        "equivalence_group": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/nonBlankString"}]}
+      },
+      "additionalProperties": false
+    },
+    "failureCase": {
+      "type": "object",
+      "required": ["name", "mutations", "expected_error"],
+      "properties": {
+        "name": {"$ref": "#/$defs/nonBlankString"},
+        "mutations": {"type": "array", "items": {"$ref": "#/$defs/mutation"}, "minItems": 1},
+        "expected_error": {"$ref": "#/$defs/expectedError"}
+      },
+      "additionalProperties": false
+    },
+    "sourceIdValue": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["encoding", "value"],
+          "properties": {"encoding": {"const": "literal"}, "value": {"type": "string"}},
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["encoding", "unit", "count"],
+          "properties": {"encoding": {"const": "repeat"}, "unit": {"type": "string", "minLength": 1, "maxLength": 1}, "count": {"type": "integer", "minimum": 1}},
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["encoding", "codepoint"],
+          "properties": {"encoding": {"const": "surrogate"}, "codepoint": {"const": "D800"}},
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["encoding", "value"],
+          "properties": {"encoding": {"const": "json"}, "value": true},
+          "additionalProperties": false
+        }
+      ]
+    },
+    "sourceIdCase": {
+      "type": "object",
+      "required": ["name", "expectation", "value"],
+      "properties": {
+        "name": {"$ref": "#/$defs/nonBlankString"},
+        "expectation": {"enum": ["valid", "invalid"]},
+        "value": {"$ref": "#/$defs/sourceIdValue"}
+      },
+      "additionalProperties": false
+    },
+    "contextKeyCase": {
+      "type": "object",
+      "required": ["name", "value"],
+      "properties": {
+        "name": {"$ref": "#/$defs/nonBlankString"},
+        "value": {"$ref": "#/$defs/sourceIdValue"}
+      },
+      "additionalProperties": false
+    },
+    "rawProjectionCase": {
+      "type": "object",
+      "required": ["name", "raw_input", "expected_profile_data", "expected_strategy_payload"],
+      "properties": {
+        "name": {"$ref": "#/$defs/nonBlankString"},
+        "raw_input": {"type": "object", "propertyNames": {"$ref": "#/$defs/rawFieldName"}, "additionalProperties": true, "minProperties": 1},
+        "expected_profile_data": {
+          "type": "object",
+          "required": ["timeframe"],
+          "properties": {
+            "timeframe": {"$ref": "#/$defs/nonBlankString"}
+          },
+          "additionalProperties": false
+        },
+        "expected_strategy_payload": {"type": "object", "additionalProperties": true}
+      },
+      "additionalProperties": false
+    },
+    "rawUnsupportedCase": {
+      "type": "object",
+      "required": ["field", "category"],
+      "properties": {
+        "field": {"$ref": "#/$defs/rawFieldName"},
+        "category": {"const": "unsupported_heterogeneity"}
+      },
+      "additionalProperties": false
+    },
+    "costProjectionCase": {
+      "type": "object",
+      "required": ["name", "raw_input", "expected_commission", "expected_slippage"],
+      "properties": {
+        "name": {"$ref": "#/$defs/nonBlankString"},
+        "raw_input": {
+          "type": "object",
+          "required": ["commission_rate", "slippage_rate"],
+          "properties": {
+            "commission_rate": {"type": "number"},
+            "slippage_rate": {"type": "number", "minimum": 0}
+          },
+          "additionalProperties": false
+        },
+        "expected_commission": {"$ref": "https://ohlryn.github.io/ohlryn/schemas/backtest/v1/common.schema.json#/$defs/commissionCost"},
+        "expected_slippage": {"$ref": "https://ohlryn.github.io/ohlryn/schemas/backtest/v1/common.schema.json#/$defs/slippageCost"}
+      },
+      "additionalProperties": false
+    },
+    "casesDocument": {
+      "type": "object",
+      "required": ["case_schema_version", "base_envelope", "expected_outputs", "expected_fingerprints", "source_id_cases", "context_key_cases", "raw_projection_cases", "raw_unsupported_cases", "cost_projection_cases", "success_cases", "failure_cases"],
+      "properties": {
+        "case_schema_version": {"type": "integer", "const": 1},
+        "base_envelope": {"$ref": "#/$defs/normalizedEnvelope"},
+        "expected_outputs": {"type": "object", "additionalProperties": {"$ref": "https://ohlryn.github.io/ohlryn/schemas/backtest/v1/complete-config.schema.json"}, "minProperties": 1},
+        "expected_fingerprints": {"type": "object", "additionalProperties": {"type": "string", "pattern": "^[0-9a-f]{64}$"}, "minProperties": 1},
+        "source_id_cases": {"type": "array", "items": {"$ref": "#/$defs/sourceIdCase"}, "minItems": 1},
+        "context_key_cases": {"type": "array", "items": {"$ref": "#/$defs/contextKeyCase"}, "minItems": 1},
+        "raw_projection_cases": {"type": "array", "items": {"$ref": "#/$defs/rawProjectionCase"}, "minItems": 1},
+        "raw_unsupported_cases": {"type": "array", "items": {"$ref": "#/$defs/rawUnsupportedCase"}, "minItems": 1},
+        "cost_projection_cases": {"type": "array", "items": {"$ref": "#/$defs/costProjectionCase"}, "minItems": 1},
+        "success_cases": {"type": "array", "items": {"$ref": "#/$defs/successCase"}, "minItems": 1},
+        "failure_cases": {"type": "array", "items": {"$ref": "#/$defs/failureCase"}, "minItems": 1}
+      },
+      "additionalProperties": false
+    }
+  }
+}

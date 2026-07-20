@@ -1,0 +1,513 @@
+"""Typed account, instrument, cost, and calendar run-spec contracts."""
+
+import json
+from pathlib import Path
+
+import pytest
+
+
+def _complete_config(
+    *,
+    instrument_settlement: str = "USDT",
+    fx_conversion: dict | None = None,
+) -> str:
+    account = {
+        "settlement_currency": "USDT",
+        "initial_cash": 10_000,
+        "margin": {
+            "policy": "cash",
+            "leverage": 1,
+            "borrow_enabled": False,
+            "naked_short_enabled": False,
+        },
+    }
+    if fx_conversion is not None:
+        account["fx_conversion"] = fx_conversion
+    return json.dumps(
+        {
+            "schema_version": 1,
+            "account": account,
+            "instruments": [
+                {
+                    "id": "BTC-USDT",
+                    "currency": "BTC",
+                    "settlement_currency": instrument_settlement,
+                    "type": "perpetual",
+                    "multiplier": 1,
+                    "tick_size": 0.1,
+                    "quantity_step": 0.001,
+                }
+            ],
+            "cost_model": {
+                "commission": {"enabled": False, "model": "none", "rate": 0},
+                "slippage": {"enabled": False, "model": "none", "rate": 0},
+                "funding": {"enabled": False, "model": "none", "rate": 0},
+            },
+            "calendar": {
+                "id": "crypto-24x7",
+                "kind": "always_open",
+                "version": "1",
+                "timezone": "UTC",
+            },
+            "execution_policy": {"event_order": "ohlc_priority_v1"},
+            "mark_policy": {"policy": "position_worst"},
+            "liquidation_policy": {"maintenance_margin_rate": 0},
+            "strategies": [{"id": "demo", "instrument_ids": ["BTC-USDT"]}],
+        }
+    )
+
+
+def test_account_requires_explicit_cash_currency_and_margin_policy():
+    from ohlryn.config import AccountSpec, MarginPolicy, MarginSpec, SpecValidationError
+
+    account = AccountSpec(
+        settlement_currency="USDT",
+        initial_cash=10_000,
+        margin=MarginSpec(
+            policy=MarginPolicy.CASH,
+            leverage=1,
+            borrow_enabled=False,
+            naked_short_enabled=False,
+        ),
+    )
+
+    assert account.settlement_currency == "USDT"
+    assert account.initial_cash == 10_000
+    assert account.margin.policy is MarginPolicy.CASH
+
+    with pytest.raises(SpecValidationError, match="settlement_currency"):
+        AccountSpec(
+            settlement_currency="",
+            initial_cash=10_000,
+            margin=account.margin,
+        )
+
+
+@pytest.mark.parametrize(
+    ("override", "message"),
+    [
+        ({"leverage": 2}, "leverage"),
+        ({"borrow_enabled": True}, "borrow"),
+        ({"naked_short_enabled": True}, "naked_short"),
+    ],
+)
+def test_cash_margin_rejects_leverage_borrow_and_naked_short(override, message):
+    from ohlryn.config import MarginPolicy, MarginSpec, SpecValidationError
+
+    values = {
+        "policy": MarginPolicy.CASH,
+        "leverage": 1,
+        "borrow_enabled": False,
+        "naked_short_enabled": False,
+        **override,
+    }
+
+    with pytest.raises(SpecValidationError, match=message):
+        MarginSpec(**values)
+
+
+def test_margin_policy_vocabulary_is_exact():
+    from ohlryn.config import MarginPolicy
+
+    assert {policy.value for policy in MarginPolicy} == {"cash", "cross", "isolated"}
+
+
+def test_instrument_requires_explicit_identity_currency_and_precision_metadata():
+    from ohlryn.config import InstrumentSpec, SpecValidationError
+
+    instrument = InstrumentSpec(
+        id="BTC-USDT",
+        currency="BTC",
+        settlement_currency="USDT",
+        instrument_type="perpetual",
+        multiplier=1,
+        tick_size=0.1,
+        quantity_step=0.001,
+    )
+
+    assert instrument.id == "BTC-USDT"
+    assert instrument.settlement_currency == "USDT"
+
+    with pytest.raises(SpecValidationError, match="tick_size"):
+        InstrumentSpec(
+            id="BTC-USDT",
+            currency="BTC",
+            settlement_currency="USDT",
+            instrument_type="perpetual",
+            multiplier=1,
+            tick_size=0,
+            quantity_step=0.001,
+        )
+
+
+def test_cost_model_requires_explicit_components_and_decimal_fraction_rates():
+    from ohlryn.config import CostComponentSpec, CostModelSpec
+
+    model = CostModelSpec(
+        commission=CostComponentSpec(enabled=True, model="proportional", rate=-0.0001),
+        slippage=CostComponentSpec(enabled=True, model="proportional", rate=0.0002),
+        funding=CostComponentSpec(enabled=True, model="fixed_rate", rate=-0.0003),
+    )
+
+    assert model.commission.rate == -0.0001  # negative commission is a rebate
+    assert model.funding.rate == -0.0003  # signed rate models paid/received direction
+
+
+def test_explicit_zero_cost_uses_disabled_none_components():
+    from ohlryn.config import CostComponentSpec, CostModelSpec
+
+    disabled = CostComponentSpec(enabled=False, model="none", rate=0)
+
+    assert (
+        CostModelSpec(
+            commission=disabled,
+            slippage=disabled,
+            funding=disabled,
+        ).slippage.rate
+        == 0
+    )
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"enabled": False, "model": "none", "rate": 0.001}, "disabled"),
+        ({"enabled": True, "model": "none", "rate": 0}, "enabled"),
+        ({"enabled": True, "model": "proportional", "rate": True}, "finite"),
+    ],
+)
+def test_cost_component_enabled_model_and_rate_are_consistent(kwargs, message):
+    from ohlryn.config import CostComponentSpec, SpecValidationError
+
+    with pytest.raises(SpecValidationError, match=message):
+        CostComponentSpec(**kwargs)
+
+
+def test_slippage_rate_cannot_be_negative():
+    from ohlryn.config import CostComponentSpec, CostModelSpec, SpecValidationError
+
+    negative = CostComponentSpec(enabled=True, model="proportional", rate=-0.0001)
+    funding = CostComponentSpec(enabled=True, model="fixed_rate", rate=0.0001)
+
+    with pytest.raises(SpecValidationError, match="slippage"):
+        CostModelSpec(commission=negative, slippage=negative, funding=funding)
+
+
+def test_trading_calendar_is_an_explicit_order_eligibility_contract():
+    from ohlryn.config import CalendarKind, TradingCalendarSpec
+
+    calendar = TradingCalendarSpec(
+        id="crypto-24x7",
+        kind=CalendarKind.ALWAYS_OPEN,
+        version="1",
+        timezone="UTC",
+    )
+
+    assert calendar.kind is CalendarKind.ALWAYS_OPEN
+    assert {kind.value for kind in CalendarKind} == {
+        "always_open",
+        "exchange",
+        "custom_weekly",
+    }
+
+
+def test_trading_calendar_rejects_unknown_timezone():
+    from ohlryn.config import CalendarKind, SpecValidationError, TradingCalendarSpec
+
+    with pytest.raises(SpecValidationError, match="timezone"):
+        TradingCalendarSpec(
+            id="bad-zone",
+            kind=CalendarKind.EXCHANGE,
+            version="1",
+            timezone="Mars/Olympus",
+        )
+
+
+@pytest.mark.parametrize("timezone", [Path("UTC"), "/usr/share/zoneinfo/UTC", "../UTC"])
+def test_trading_calendar_normalizes_invalid_path_like_timezone_errors(timezone):
+    from ohlryn.config import SpecValidationError, TradingCalendarSpec
+
+    with pytest.raises(SpecValidationError, match="timezone"):
+        TradingCalendarSpec(
+            id="invalid-zone-path",
+            kind="exchange",
+            version="1",
+            timezone=timezone,
+        )
+
+
+def test_complete_config_resolves_typed_domain_specs():
+    from ohlryn.config import (
+        AccountSpec,
+        CostModelSpec,
+        InstrumentSpec,
+        TradingCalendarSpec,
+        load_backtest_spec,
+    )
+
+    spec = load_backtest_spec(_complete_config())
+
+    assert isinstance(spec.account, AccountSpec)
+    assert isinstance(spec.instruments[0], InstrumentSpec)
+    assert isinstance(spec.cost_model, CostModelSpec)
+    assert isinstance(spec.calendar, TradingCalendarSpec)
+    assert spec.strategies[0].payload["instrument_ids"] == ("BTC-USDT",)
+
+
+@pytest.mark.parametrize(
+    "missing",
+    [
+        "account",
+        "instruments",
+        "cost_model",
+        "calendar",
+        "execution_policy",
+        "mark_policy",
+        "liquidation_policy",
+    ],
+)
+def test_domain_profile_fields_are_required(missing):
+    from ohlryn.config import SpecValidationError, load_backtest_spec, parse_jsonc
+
+    payload = parse_jsonc(_complete_config())
+    del payload[missing]
+
+    with pytest.raises(SpecValidationError, match=missing):
+        load_backtest_spec(json.dumps(payload))
+
+
+@pytest.mark.parametrize("empty_field", ["strategies", "instruments"])
+def test_executable_backtest_spec_rejects_empty_strategies_and_instruments(empty_field):
+    from ohlryn.config import SpecValidationError, load_backtest_spec, parse_jsonc
+
+    payload = parse_jsonc(_complete_config())
+    payload[empty_field] = []
+
+    with pytest.raises(SpecValidationError, match=f"{empty_field}.*at least one"):
+        load_backtest_spec(json.dumps(payload))
+
+
+def test_cost_model_requires_all_three_explicit_components():
+    from ohlryn.config import SpecValidationError, load_backtest_spec, parse_jsonc
+
+    payload = parse_jsonc(_complete_config())
+    del payload["cost_model"]["funding"]
+
+    with pytest.raises(SpecValidationError, match="funding"):
+        load_backtest_spec(json.dumps(payload))
+
+
+def test_mixed_settlement_currency_requires_an_exact_explicit_fx_route():
+    from ohlryn.config import SpecValidationError, load_backtest_spec
+
+    with pytest.raises(SpecValidationError, match="FX|fx"):
+        load_backtest_spec(_complete_config(instrument_settlement="USD"))
+
+    wrong_route = {
+        "model": "external_series",
+        "rates": [
+            {
+                "from_currency": "USDT",
+                "to_currency": "USD",
+                "series": "fx/usdt-usd",
+            }
+        ],
+    }
+    with pytest.raises(SpecValidationError, match="USD.*USDT"):
+        load_backtest_spec(_complete_config(instrument_settlement="USD", fx_conversion=wrong_route))
+
+    exact_route = {
+        "model": "external_series",
+        "rates": [
+            {
+                "from_currency": "USD",
+                "to_currency": "USDT",
+                "series": "fx/usd-usdt",
+            }
+        ],
+    }
+    spec = load_backtest_spec(
+        _complete_config(instrument_settlement="USD", fx_conversion=exact_route)
+    )
+
+    assert spec.account.fx_conversion.rates[0].series == "fx/usd-usdt"
+
+
+@pytest.mark.parametrize("model", ["none", "fixed_rate", "custom"])
+def test_fx_conversion_only_supports_external_series(model):
+    from ohlryn.config import SpecValidationError, load_backtest_spec
+
+    conversion = {
+        "model": model,
+        "rates": [
+            {
+                "from_currency": "USD",
+                "to_currency": "USDT",
+                "series": "fx/usd-usdt",
+            }
+        ],
+    }
+
+    with pytest.raises(SpecValidationError, match="external_series"):
+        load_backtest_spec(_complete_config(instrument_settlement="USD", fx_conversion=conversion))
+
+
+@pytest.mark.parametrize("rates", [None, "not-an-array", {"not", "an", "array"}])
+def test_fx_conversion_constructor_normalizes_non_sequence_rates_errors(rates):
+    from ohlryn.config import FxConversionSpec, SpecValidationError
+
+    with pytest.raises(SpecValidationError, match="rates.*array"):
+        FxConversionSpec(model="external_series", rates=rates)
+
+
+@pytest.mark.parametrize(
+    ("component", "model"),
+    [
+        ("commission", "fixed_rate"),
+        ("slippage", "fixed_rate"),
+        ("funding", "proportional"),
+    ],
+)
+def test_enabled_cost_components_use_component_specific_models(component, model):
+    from ohlryn.config import CostComponentSpec, CostModelSpec, SpecValidationError
+
+    components = {
+        "commission": CostComponentSpec(enabled=True, model="proportional", rate=0.0001),
+        "slippage": CostComponentSpec(enabled=True, model="proportional", rate=0.0001),
+        "funding": CostComponentSpec(enabled=True, model="fixed_rate", rate=0.0001),
+    }
+    components[component] = CostComponentSpec(enabled=True, model=model, rate=0.0001)
+
+    with pytest.raises(SpecValidationError, match=component):
+        CostModelSpec(**components)
+
+
+def test_instrument_registry_rejects_duplicate_ids():
+    from ohlryn.config import SpecValidationError, load_backtest_spec, parse_jsonc
+
+    payload = parse_jsonc(_complete_config())
+    payload["instruments"].append(payload["instruments"][0])
+
+    with pytest.raises(SpecValidationError, match="duplicate instrument id"):
+        load_backtest_spec(json.dumps(payload))
+
+
+@pytest.mark.parametrize(
+    ("instrument_ids", "message"),
+    [
+        ("BTC-USDT", "array"),
+        ([""], "non-empty"),
+        (["BTC-USDT", "BTC-USDT"], "duplicate"),
+        (["MISSING"], "unknown instrument id"),
+    ],
+)
+def test_strategy_instrument_ids_fail_fast_against_registry(instrument_ids, message):
+    from ohlryn.config import SpecValidationError, load_backtest_spec, parse_jsonc
+
+    payload = parse_jsonc(_complete_config())
+    payload["strategies"][0]["instrument_ids"] = instrument_ids
+
+    with pytest.raises(SpecValidationError, match=message):
+        load_backtest_spec(json.dumps(payload))
+
+
+def test_strategy_payload_may_omit_instrument_ids_for_contract_compatibility():
+    from ohlryn.config import load_backtest_spec, parse_jsonc
+
+    payload = parse_jsonc(_complete_config())
+    del payload["strategies"][0]["instrument_ids"]
+
+    assert load_backtest_spec(json.dumps(payload)).strategies[0].payload["id"] == "demo"
+
+
+def test_calendar_rejects_candle_storage_or_adapter_fields():
+    from ohlryn.config import SpecValidationError, load_backtest_spec, parse_jsonc
+
+    payload = parse_jsonc(_complete_config())
+    payload["calendar"]["storage_format"] = "parquet"
+
+    with pytest.raises(SpecValidationError, match="calendar.*storage_format"):
+        load_backtest_spec(json.dumps(payload))
+
+
+def test_backtest_spec_constructor_detaches_typed_inputs_from_mutable_mappings():
+    from ohlryn.config import BacktestSpec
+
+    payload = json.loads(_complete_config())
+    strategy = payload["strategies"][0]
+    account = payload["account"]
+    instruments = payload["instruments"]
+    cost_model = payload["cost_model"]
+    calendar = payload["calendar"]
+    execution_policy = payload["execution_policy"]
+    mark_policy = payload["mark_policy"]
+    liquidation_policy = payload["liquidation_policy"]
+
+    spec = BacktestSpec(
+        schema_version=1,
+        strategies=(strategy,),
+        account=account,
+        instruments=instruments,
+        cost_model=cost_model,
+        calendar=calendar,
+        execution_policy=execution_policy,
+        mark_policy=mark_policy,
+        liquidation_policy=liquidation_policy,
+    )
+    fingerprint = spec.fingerprint()
+
+    account["margin"]["policy"] = "cross"
+    instruments[0]["tick_size"] = 999
+    cost_model["commission"]["rate"] = 0.5
+    calendar["timezone"] = "Asia/Seoul"
+    strategy["instrument_ids"].append("MUTATED")
+
+    assert spec.account.margin.policy.value == "cash"
+    assert spec.instruments[0].tick_size == 0.1
+    assert spec.cost_model.commission.rate == 0
+    assert spec.calendar.timezone == "UTC"
+    assert spec.strategies[0].payload["instrument_ids"] == ("BTC-USDT",)
+    assert spec.fingerprint() == fingerprint
+
+
+@pytest.mark.parametrize("policy", ["cross", "isolated"])
+def test_margin_accounts_can_explicitly_enable_leverage_and_borrow(policy):
+    from ohlryn.config import MarginSpec
+
+    margin = MarginSpec(
+        policy=policy,
+        leverage=3,
+        borrow_enabled=True,
+        naked_short_enabled=True,
+    )
+
+    assert margin.policy.value == policy
+
+
+def test_domain_numeric_validation_accepts_large_integers_within_resource_bound():
+    from ohlryn.config import AccountSpec, InstrumentSpec, MarginSpec
+
+    huge = 10**499  # 500 decimal digits, below the public 512-digit bound
+    margin = MarginSpec(
+        policy="cross",
+        leverage=huge,
+        borrow_enabled=True,
+        naked_short_enabled=True,
+    )
+    account = AccountSpec(
+        settlement_currency="USDT",
+        initial_cash=huge,
+        margin=margin,
+    )
+    instrument = InstrumentSpec(
+        id="HUGE-USDT",
+        currency="HUGE",
+        settlement_currency="USDT",
+        instrument_type="spot",
+        multiplier=huge,
+        tick_size=huge,
+        quantity_step=huge,
+    )
+
+    assert account.initial_cash == huge
+    assert instrument.multiplier == huge

@@ -1,0 +1,7 @@
+{
+  "schema_version": 1,
+  "strategy": {
+    "id": "demo",
+    "instrument_ids": ["BTC-USDT", "BTC-USDT"]
+  }
+}
