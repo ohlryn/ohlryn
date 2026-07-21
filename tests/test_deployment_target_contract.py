@@ -1674,5 +1674,6 @@ def test_deployment_contract_document_and_capabilities_remain_target_only() -> N
     manifest = load_capability_manifest()
     for capability_id in ("config.backtest_spec", "report.run_artifact"):
         capability = manifest.capabilities[capability_id]
-        assert capability.state is CapabilityState.UNSUPPORTED
-        assert "deployment" in capability.notes
+        assert capability.state is CapabilityState.SUPPORTED
+        assert "toy tracer" in capability.notes
+        assert "deployment" in capability.notes or "release" in capability.notes

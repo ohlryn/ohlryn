@@ -29,6 +29,22 @@ def test_required_signal_callbacks_remain_abstract():
         IStrategy(None, None, None, None)
 
 
+def test_required_signal_callbacks_use_dataframe_input_and_return_contract():
+    import pandas as pd
+
+    from ohlryn.strategy import IStrategy
+
+    for callback_name in (
+        "calculate_indicators",
+        "calculate_entry_trend",
+        "calculate_exit_trend",
+    ):
+        callback = getattr(IStrategy, callback_name)
+        annotations = get_type_hints(callback)
+        assert annotations["dataframe"] is pd.DataFrame
+        assert annotations["return"] is pd.DataFrame
+
+
 def test_trade_initializes_the_callback_visible_position_view():
     from ohlryn.strategy import PositionSide, Trade
 
@@ -209,8 +225,12 @@ def test_parameter_contract_declaration_is_supported_without_claiming_consumers(
 
     assert manifest.capabilities["strategy.contract"].state is CapabilityState.SUPPORTED
     assert "parameter_contracts" in manifest.capabilities["strategy.contract"].notes
-    for capability_id in ("config.backtest_spec", "wfa.orchestration"):
-        assert manifest.capabilities[capability_id].state is CapabilityState.UNSUPPORTED
+    assert manifest.capabilities["config.backtest_spec"].state is CapabilityState.SUPPORTED
+    assert (
+        "shared live/deployment resolution remains unsupported"
+        in manifest.capabilities["config.backtest_spec"].notes
+    )
+    assert manifest.capabilities["wfa.orchestration"].state is CapabilityState.UNSUPPORTED
 
 
 def test_optional_callbacks_keep_neutral_source_compatible_defaults():

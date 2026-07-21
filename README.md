@@ -26,7 +26,11 @@ public release.
 
 ## Development Status
 
-Pre-alpha extraction scaffold.
+Pre-alpha. The only executable backtest is a deliberately narrow public toy
+vertical slice: one external strategy, instrument, and timeframe; `always_open`
+UTC calendar; same-currency cash at leverage 1; long-only market entry followed
+by market exit; and a strict local OHLCV JSON input. This is not a general
+backtest engine.
 
 ## External strategy discovery
 
@@ -47,6 +51,40 @@ strategy_type = catalog.select("MomentumStrategy")
 
 Import failures, files without strategies, invalid classes, and duplicate
 class names remain visible through `catalog.diagnostics` or selection errors.
-Strategy files are trusted code and execute during import. This loader does not
-provide callback execution or a backtest engine yet; see the
-[strategy loader contract](docs/strategy-loader.md) for the exact boundary.
+Strategy files are trusted code and execute during import. Loader discovery is
+still a separate startup boundary and retains trusted namespace and symlink
+helper compatibility; the narrow runner composes a stricter attested execution
+profile explicitly. See the [strategy loader contract](docs/strategy-loader.md).
+
+## Causal bar-event toy tracer
+
+The committed fixture under `examples/event-driven-toy` is runnable from any
+working directory when every path and reproducibility input is explicit:
+
+```bash
+ohlryn backtest \
+  --config /absolute/path/to/ohlryn/examples/event-driven-toy/config.jsonc \
+  --workspace /absolute/path/to/ohlryn/examples/event-driven-toy/workspace \
+  --strategy-class PublicToyStrategy \
+  --data /absolute/path/to/ohlryn/examples/event-driven-toy/candles.json \
+  --output /absolute/path/to/output \
+  --run-id public-toy-run \
+  --created-at 2026-01-02T00:00:00Z \
+  --build-version docs-example \
+  --seed 7
+```
+
+The expected four-file artifact is committed beside the fixture. The three
+strategy callbacks preserve the existing vector-backtester Python strategy
+surface by receiving and returning pandas DataFrames. Strategies can therefore
+use vectorized `rolling`, `shift`, and column operations while adding boolean
+`enter_long` / `exit_long` signal columns. Each callback receives only the
+current candle prefix, and a signal can fill only at the next candle open. This
+toy prefix loop proves causality, not full-history vectorized performance.
+Unsupported multi-strategy/instrument,
+short, adjustment, stop/take-profit, grid/ranking, funding/liquidation
+application, other calendars, and reaggregation inputs fail before execution.
+The runner also requires a canonical non-symlink `workspace/strategies` tree of
+ordinary source modules and regular packages; namespace packages, symlinked
+sources, and non-source local loaders fail before callbacks or artifacts.
+See [the exact tracer contract](docs/event-driven-toy.md).

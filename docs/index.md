@@ -15,6 +15,11 @@ The documentation is English-first. Korean translations live under `ko/`.
 
 ## Backtest Run Specs
 
+- [Causal bar-event toy backtest](event-driven-toy.md) — the only executable
+  backtest slice, with explicit inputs, pandas DataFrame strategy callbacks,
+  point-in-time signals, next-open fills, deterministic artifacts, a canonical
+  physical regular-source strategy profile, and fail-closed unsupported scope.
+
 - [Backtest config JSON Schema](backtest-config-schema.md) — versioned Complete
   config, Profile config, and Strategy config resources plus schema/runtime boundaries.
 - [Legacy config translation contract](legacy-config-translation-contract.md) —
@@ -132,10 +137,13 @@ The only supported FX conversion model is `external_series`. Each mixed
 settlement currency requires an exact directed `from_currency` → reporting
 `to_currency` route; reverse routes and currency aliases are not inferred.
 
-`TradingCalendarSpec` identifies the future order-eligibility rules. It does
-not describe candle files, bar filtering, or reaggregation. This slice also
-declares external FX inputs without applying them. Cost application timing and
-calendar session evaluation remain engine concerns for later slices.
+`TradingCalendarSpec` identifies order-eligibility rules. It does not describe
+candle files, bar filtering, or reaggregation. The toy runner applies only
+`always_open` UTC eligibility; exchange sessions, weekly calendars, holidays,
+and DST remain later engine concerns. The public spec can declare external FX
+inputs, but the toy runner rejects them because it has no FX value/application
+adapter. The toy runner owns proportional cost application at market entry and
+exit fills; funding and broader execution timing remain unsupported.
 
 ## Execution Policy and Stage Order
 
@@ -220,9 +228,10 @@ isolated event maintenance uses entry notional,
 `abs(entry * quantity * multiplier) * rate`; cross maintenance instead uses
 current marked notional as described above.
 
-The three margin capabilities remain `unsupported` in the capability manifest
-until an event-driven engine owns order execution, cash settlement, and the
-application of these decisions. This kernel does not implement partial
+`margin.cash` is `supported` only through the causal bar-event toy tracer's one
+long cash position, entry sufficiency check, and per-event cash risk evaluation.
+`margin.cross` and `margin.isolated` remain `unsupported`; the corresponding
+pure decisions are not applied by a public engine. This kernel does not implement partial
 liquidation, ADL, engine/accounting integration, artifact persistence, Rust
 execution, or a vector-backtester adapter.
 
@@ -260,10 +269,10 @@ snapshot cannot affect the ledger or a later snapshot. Its `cash_delta` is
 slippage is deliberately excluded because execution prices already realize it.
 Snapshot aggregation is deterministic and may raise `SpecValidationError` if a
 mixed numeric sum is not finite; such a failure does not alter recorded events.
-The `cost.model` capability remains unsupported until an engine owns settlement
-timing. This slice does not choose when fills or funding occur, drive a position
-lifecycle, apply margin or liquidation, persist artifacts, or adapt another
-engine.
+The pure kernel remains engine-agnostic. The causal bar-event toy tracer now owns
+market entry/exit application timing and therefore supports `cost.model` only
+for its narrow proportional-fill path. Funding and all broader execution
+semantics remain unsupported.
 
 ## Run Artifacts and Randomness
 
@@ -324,12 +333,11 @@ prevent an unrelated process from racing publication with an arbitrary empty
 target. The store does not implement a general security boundary or cloud
 storage.
 
-The `report.run_artifact` and `randomness.seeded` capabilities remain
-`unsupported` until an execution engine produces artifacts and consumes the
-resolved seed. The separately supported workspace loader only discovers and
-selects trusted strategy classes; this kernel does not implement callback
-execution, a backtest CLI, performance metrics, WFA orchestration or fitness,
-or private/vector assets.
+The causal bar-event toy tracer supports `report.run_artifact` and
+`randomness.seeded` by requiring an explicit seed and producing this exact local
+artifact. The kernel itself remains reusable and storage-agnostic. Release-lock
+workflows, general performance metrics, WFA orchestration or fitness, and
+private/vector assets remain outside the tracer.
 
 ## Candle Inputs
 

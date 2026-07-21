@@ -57,6 +57,25 @@ KNOWN_CAPABILITY_IDS = frozenset(
     }
 )
 
+_STRATEGY_CALLBACK_GROUPS = {
+    "strategy.callback.lifecycle": ("bot_start", "bot_end"),
+    "strategy.callback.entry_control": (
+        "confirm_trade_entry",
+        "custom_stake_amount",
+        "long_entry_target",
+        "short_entry_target",
+    ),
+    "strategy.callback.orders": ("get_entry_order", "get_exit_order", "get_adjust_order"),
+    "strategy.callback.risk_exit": (
+        "custom_exit",
+        "custom_stop_loss",
+        "custom_take_profit",
+        "after_close_position",
+    ),
+    "strategy.callback.grid": ("grid_entries",),
+    "strategy.callback.ranking": ("rank_candidates",),
+}
+
 
 class ManifestValidationError(ValueError):
     """Raised when a capability manifest has an unknown shape or value."""
@@ -166,6 +185,18 @@ def require_capabilities(requested: Iterable[str]) -> None:
     load_capability_manifest().require(requested)
 
 
+def _validated_required_capabilities(value: Any) -> frozenset[str]:
+    if type(value) is not frozenset or any(
+        type(capability) is not str or not capability or capability.strip() != capability
+        for capability in value
+    ):
+        raise ManifestValidationError(
+            "strategy required_capabilities must be an exact frozenset of "
+            "non-empty capability identifiers"
+        )
+    return value
+
+
 def capabilities_for_strategy_type(strategy_type: type[Any]) -> frozenset[str]:
     """Infer execution capabilities used by a strategy subclass.
 
@@ -184,25 +215,7 @@ def capabilities_for_strategy_type(strategy_type: type[Any]) -> frozenset[str]:
         "strategy.contract",
         "strategy.callback.signals",
     }
-    callback_groups = {
-        "strategy.callback.lifecycle": ("bot_start", "bot_end"),
-        "strategy.callback.entry_control": (
-            "confirm_trade_entry",
-            "custom_stake_amount",
-            "long_entry_target",
-            "short_entry_target",
-        ),
-        "strategy.callback.orders": ("get_entry_order", "get_exit_order", "get_adjust_order"),
-        "strategy.callback.risk_exit": (
-            "custom_exit",
-            "custom_stop_loss",
-            "custom_take_profit",
-            "after_close_position",
-        ),
-        "strategy.callback.grid": ("grid_entries",),
-        "strategy.callback.ranking": ("rank_candidates",),
-    }
-    for capability, method_names in callback_groups.items():
+    for capability, method_names in _STRATEGY_CALLBACK_GROUPS.items():
         if any(
             getattr(strategy_type, name) is not getattr(IStrategy, name) for name in method_names
         ):
@@ -215,7 +228,7 @@ def capabilities_for_strategy_type(strategy_type: type[Any]) -> frozenset[str]:
     if strategy_type.max_open_trades is not None:
         required.add("strategy.callback.ranking")
 
-    required.update(strategy_type.required_capabilities)
+    required.update(_validated_required_capabilities(strategy_type.required_capabilities))
     return frozenset(required)
 
 
@@ -227,8 +240,15 @@ def capabilities_for_strategy(strategy: object) -> frozenset[str]:
     if not isinstance(strategy, IStrategy):
         raise TypeError("strategy must be an IStrategy instance")
     required = set(capabilities_for_strategy_type(type(strategy)))
+    instance_attributes = vars(strategy)
+    for capability, method_names in _STRATEGY_CALLBACK_GROUPS.items():
+        if any(name in instance_attributes for name in method_names):
+            required.add(capability)
+    if "adjust_trade_position" in instance_attributes:
+        required.add("strategy.callback.position_adjustment")
     if strategy.filters:
         required.add("strategy.filters")
+    required.update(_validated_required_capabilities(strategy.required_capabilities))
     return frozenset(required)
 
 

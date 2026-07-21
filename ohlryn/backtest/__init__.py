@@ -29,6 +29,12 @@ from ohlryn.backtest.risk import (
     RiskPosition,
     evaluate_liquidation,
 )
+from ohlryn.backtest.runner import (
+    BacktestRunError,
+    BacktestRunInputs,
+    BacktestRunResult,
+    run_backtest,
+)
 from ohlryn.backtest.spec import (
     MAX_INTEGER_DIGITS,
     MAX_NESTING_DEPTH,
@@ -63,6 +69,9 @@ __all__ = [
     "SCHEMA_VERSION",
     "AccountSpec",
     "BacktestSpec",
+    "BacktestRunError",
+    "BacktestRunInputs",
+    "BacktestRunResult",
     "Candle",
     "CandleFrame",
     "CalendarKind",
@@ -100,4 +109,5 @@ __all__ = [
     "evaluate_liquidation",
     "resolve_execution_stage_order",
     "resolve_seed",
+    "run_backtest",
 ]

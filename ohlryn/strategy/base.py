@@ -9,6 +9,8 @@ from datetime import datetime
 from types import MappingProxyType
 from typing import Any, ClassVar, Literal, TypedDict
 
+import pandas as pd
+
 from .services import DataProvider, Repository, RiskManager, TradeExecutor
 from .types import (
     EntryCandidate,
@@ -76,15 +78,15 @@ class IStrategy(ABC):
         return None
 
     @abstractmethod
-    async def calculate_indicators(self, pair: str, dataframe: Any) -> Any:
+    async def calculate_indicators(self, pair: str, dataframe: pd.DataFrame) -> pd.DataFrame:
         """Return ``dataframe`` with every indicator required by later callbacks."""
 
     @abstractmethod
-    async def calculate_entry_trend(self, pair: str, dataframe: Any) -> Any:
+    async def calculate_entry_trend(self, pair: str, dataframe: pd.DataFrame) -> pd.DataFrame:
         """Return ``dataframe`` with entry signal columns."""
 
     @abstractmethod
-    async def calculate_exit_trend(self, pair: str, dataframe: Any) -> Any:
+    async def calculate_exit_trend(self, pair: str, dataframe: pd.DataFrame) -> pd.DataFrame:
         """Return ``dataframe`` with exit signal columns."""
 
     async def confirm_trade_entry(
@@ -145,7 +147,7 @@ class IStrategy(ABC):
     ) -> bool | tuple[bool, str | None]:
         return False
 
-    async def apply_filters(self, pair: str, dataframe: Any) -> Any:
+    async def apply_filters(self, pair: str, dataframe: pd.DataFrame) -> pd.DataFrame:
         if self.filters:
             raise NotImplementedError(
                 "strategy filters are not implemented by this capability slice"

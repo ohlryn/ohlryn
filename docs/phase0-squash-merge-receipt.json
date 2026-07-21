@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "mapping_kind": "github-squash-full-tree-identity",
+  "audited_through_sha": "7dd4b597131d5b95ad29d3ebf0719e0af12af7f1",
+  "source_head": "e6b0345fed40f2d73f52693e2cf2f01ccf86ff60",
+  "source_tree": "e1a3edbcab6813cb57636d320ca0a08b1dad7740",
+  "squash_commit": "0628cb346d988504da31a3d7d933cd0fd6acea89",
+  "squash_tree": "e1a3edbcab6813cb57636d320ca0a08b1dad7740",
+  "historical_packet_blob": "78decddec5106986c1e492f66f3b1f962b02ccef"
+}

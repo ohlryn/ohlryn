@@ -1,0 +1,170 @@
+# Causal Bar-Event Toy Backtest
+
+Ohlryn currently exposes one intentionally narrow vertical path. It proves the
+public composition from an external workspace through callbacks, canonical
+candles, existing accounting/risk/provenance kernels, and atomic artifacts. It
+does not claim a generalized engine. Here, `bar-event` means that each OHLCV
+candle advances one causal execution step; it does not imply an event bus,
+arbitrary event types, or a production order-event architecture.
+
+## Explicit inputs
+
+`ohlryn backtest` requires all nine inputs: absolute config, workspace, local
+data, and output paths; an explicit strategy class; run ID; UTC creation time;
+build version; and unsigned 64-bit seed. The runner never searches the current
+directory, chooses a class, generates a run ID/time/seed, or chooses an output
+location.
+
+The complete JSONC config must contain exactly one strategy and instrument. Its
+toy strategy payload has the exact fields `id`, `class_name`, `instrument_ids`,
+`timeframe`, `direction: "long_only"`, and positive `stake_amount`. Opaque
+profile declarations are fixed to:
+
+```json
+{
+  "data": {"format": "ohlryn-candle-frame-json-v1"},
+  "workspace": {"source": "external"},
+  "report": {"format": "run-artifact-v1"}
+}
+```
+
+The cash account must declare leverage exactly `1`, and the instrument must
+settle directly in the account currency. External FX declarations are rejected
+because this tracer does not receive or apply FX rate values.
+
+Operational numeric inputs used by this tracer must have absolute value at
+most `1e50`; positive price, multiplier, tick, quantity-step, and stake inputs
+must be at least `1e-50`. Proportional commission and slippage rates have
+absolute value at most `1`. These toy bounds make parser-valid values fail with
+an actionable public error before float arithmetic can overflow.
+
+## Local data and signal shape
+
+The data adapter accepts strict JSON (no comments, duplicate keys, extra keys,
+or non-finite numbers) with schema version 1, one instrument ID, one `Nm`/`Nh`/
+`Nd` timeframe no longer than seven days, and exact UTC-Z OHLCV rows. It
+constructs `CandleFrame`; it does not sort, fill, filter, or reaggregate.
+
+Signal callbacks retain the vector-backtester Python callback shape and receive
+a mutable `pandas.DataFrame` copy of the engine-owned canonical prefix from the
+first row through the current event only.
+`calculate_indicators`, `calculate_entry_trend`, and `calculate_exit_trend`
+must each return a `pandas.DataFrame`; `list[dict]` and other compatibility
+shapes are rejected. The canonical comparison snapshot is never passed to
+strategy code, so in-place callback mutation cannot corrupt the validation
+source. The latest row may contain boolean `enter_long` and `exit_long`
+columns.
+A signal on candle N becomes a market fill at candle N+1 open, never on N. A
+final-candle signal fails because no next-open fill exists.
+
+The engine injects minimal in-memory implementations of the existing
+`TradeExecutor`, `DataProvider`, and `Repository` protocols. `bot_start` and
+`bot_end` each run once; `bot_end` runs after callback failure before the public
+error returns. Custom entry/order/risk-exit callbacks, filters, adjustment,
+grid, ranking, and extra required capabilities fail preflight.
+`DataProvider` has no market timestamps or data during `bot_start`; its raw and
+analyzed methods return empty DataFrames. Immediately before each indicator
+callback it advances atomically to the current candle prefix; that same prefix
+remains visible through entry and exit callbacks. Provider DataFrames are
+defensive copies keyed by the exact pair and timeframe.
+`bot_end` sees only the last prefix reached, including after failure. The toy
+lifecycle does not invoke a `bot_loop_start` extension.
+Every callback may use vectorized pandas operations to add or update derived
+and signal columns, but its returned index, row count/order, `open_time`, OHLCV
+values, and canonical dtypes must exactly preserve the current engine-owned
+`CandleFrame` prefix. A mutation fails before artifact publication; `bot_end`
+still runs once against the last canonical prefix reached.
+
+This slice validates the DataFrame API and causal behavior, not an O(n)
+performance claim: it deliberately recalculates the current prefix at each
+event to keep future rows unavailable. The generalized engine should calculate
+causal indicator/signal columns over a full DataFrame once, project them into
+an immutable array/cache, and let the event loop read only the current position
+for fills, accounting, and risk. The runtime dependency is
+`pandas>=3,<4,!=3.0.4`; the yanked 3.0.4 build is excluded because its
+reported datetime-related segfault risk intersects this callback contract. The
+3.x-only range makes Copy-on-Write semantics part of the supported runtime
+contract. It changes the dependency baseline, not the callback interface; the
+existing vector-backtester runtime must be upgraded separately before both
+packages can share one environment. The contract was checked against the
+official pandas 3.0 documentation and distribution metadata on 2026-07-21.
+
+```python
+async def calculate_indicators(self, pair, dataframe):
+    dataframe["sma_20"] = dataframe["close"].rolling(20).mean()
+    return dataframe
+
+async def calculate_entry_trend(self, pair, dataframe):
+    dataframe["enter_long"] = dataframe["close"] > dataframe["sma_20"]
+    return dataframe
+```
+
+Execution-affecting class and constructed-instance metadata must retain the
+same neutral toy values, including leverage `1`, disabled exit-profit-only
+behavior, zero warmup bars, empty contracts/legacy keys/charts, and an empty
+parameter schedule.
+
+## Capability inventory alignment
+
+These coarse package capabilities are `supported` only with the qualifications
+below. The bundled manifest notes remain the machine-readable authority; this
+table prevents “supported” from being read as a generalized engine claim.
+
+| Capability | Manifest state | Exact public qualification |
+|---|---|---|
+| `strategy.callback.lifecycle` | `supported` | toy runner only |
+| `margin.cash` | `supported` | one long cash position |
+| `calendar.trading` | `supported` | always_open UTC only |
+| `cost.model` | `supported` | market entry and exit fills only |
+
+## Accounting and artifacts
+
+Market fills call `calculate_fill_cost`. Cash entry checks execution notional
+plus commission, and each open-position event calls the public cash risk kernel.
+Slippage is owned by execution price and is not debited twice. Funding must be
+disabled. Exactly one completed entry-to-exit cycle, close-marked equity series,
+summary report, and manifest become an immutable `RunArtifact`, published atomically by
+`LocalRunArtifactStore`.
+
+Output-root paths are not serialized. With identical config/workspace source,
+data, run identity/time/build/seed inputs, two different output roots contain
+byte-identical `manifest.json`, `report.json`, `trades.json`, and `equity.json`.
+The manually auditable fixture and expected bytes live in
+`examples/event-driven-toy`.
+
+For this single-strategy tracer, each manifest strategy fingerprint is a
+conservative source-set receipt rather than a claimed selected-class transitive
+closure. It hashes sorted, UTF-8 logical paths relative to `workspace/strategies`
+and the exact bytes of every supported physical `.py` source. Every directory
+that contains Python source beneath the root must be a regular package with a
+physical `__init__.py`; directory names such as `build`, `dist`, or `.venv` do
+not exclude valid regular-package source. Non-Python artifacts such as normal
+`__pycache__` contents, JSON metadata, and wheels do not participate. The
+bounded workspace import transaction compiles supported local Python source
+directly, so an existing timestamp-based bytecode cache is neither executed nor
+deleted.
+
+The explicit workspace directory and its `strategies` child must be physical
+directories and neither path entry may itself be a symlink; the runner resolves
+their physical root before scanning and import confinement. Namespace packages;
+file, directory, helper, or workspace-root symlinks; sourceless bytecode;
+extension, originless, or custom local loaders; and outside-tree local
+resolution fail before strategy callbacks and artifact publication. A
+colliding unsupported local candidate never falls through to ambient
+`sys.path`. Standard-library and installed imports remain available when no
+colliding local-root candidate exists. Traversal, inspection, and source-read
+failures also fail closed.
+This deterministic boundary assumes cooperative trusted strategy code; it is
+not a sandbox. Intentional strategy self-mutation of `sys.meta_path` during
+module import remains outside Phase 2.1 and requires process isolation.
+Consequently an unrelated trusted Python source anywhere below
+`workspace/strategies` may conservatively change the fingerprint.
+
+## Unsupported scope
+
+Multiple strategies, instruments, timeframes, or entry-to-exit cycles; shorting;
+position adjustment;
+stop-loss/take-profit; grid/ranking; funding or liquidation application; cross/
+isolated margin; non-`always_open` calendars; holiday/DST/session handling;
+reaggregation; WFA; live/paper/deploy; retry/order-book behavior; and private or
+vector imports are outside this tracer and fail closed where applicable.

@@ -15,13 +15,19 @@ nested traversal error also raises `StrategySourceError` with the failing path
 and operating-system error instead of returning a partial catalog.
 
 Each file is imported in an isolated directory-local scope. Bare sibling
-imports, regular packages, and namespace packages are supported for trusted
-workspace helpers. The loader temporarily displaces conflicting preloaded
-module trees, removes every new key under the active directory's importable
-top-level roots, then restores the exact preloaded snapshot after every
-successful or failed import. This key-scoped transaction also covers symlinked
-helpers and split namespace packages without deleting unrelated import roots.
-Same-named helpers in different nested directories therefore do not share identity.
+imports, regular packages, namespace packages, split namespace packages, and
+symlinked helpers remain available to this generic trusted-code loader. A local
+module handled by Python's source loader is compiled directly from source
+without reading, rewriting, or deleting an existing bytecode cache. The
+generic catalog API does not claim that every imported byte is represented by
+a runner provenance receipt.
+
+The loader temporarily displaces conflicting preloaded module trees, removes
+every new key under the active directory's importable top-level roots, then
+restores the exact preloaded snapshot after every successful or failed import.
+This key-scoped transaction covers valid symlinked helpers without deleting
+unrelated import roots. Same-named helpers in different nested directories
+therefore do not share identity.
 The caller does not need to run from the Ohlryn repository. An installed
 package can discover an absolute external workspace path in a fresh process.
 
@@ -61,3 +67,26 @@ preflight should separately require zero import, invalid, and duplicate
 diagnostics. Strategy source is trusted local Python code and module-level code
 executes during discovery; this API is not an untrusted-code sandbox or a hot
 reload mechanism.
+
+## Phase 2.1 attested execution profile
+
+The causal bar-event toy runner deliberately accepts a smaller source shape than
+the generic loader. It first validates one canonical, non-symlink
+`workspace/strategies` tree, then calls the loader with `attested_sources=True`
+to prevent an imported local root from falling through to external or
+non-source machinery. Only ordinary `.py` modules and regular packages with a
+physical `__init__.py` beneath that tree are executable. Namespace packages,
+workspace or helper symlinks, sourceless bytecode, extensions, custom or
+originless local loaders, and outside-tree local resolution fail before any
+strategy callback or artifact publication. Standard-library and installed
+imports remain available when no colliding local-root candidate exists.
+
+This profile is a deterministic receipt boundary for cooperative trusted
+strategy code, not a sandbox. A strategy module that intentionally mutates
+`sys.meta_path` during its own import can alter later resolution before the
+transaction restores process state; defending against that self-mutation
+requires process isolation outside Phase 2.1.
+
+This stricter profile belongs to the Phase 2.1 runner and its deterministic
+whole-source receipt. It does not retroactively narrow generic loader discovery
+for trusted migration callers.

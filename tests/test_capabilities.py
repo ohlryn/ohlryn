@@ -2,6 +2,7 @@
 
 import json
 from importlib.resources import files
+from pathlib import Path
 
 import pytest
 
@@ -22,25 +23,57 @@ def test_bundled_manifest_distinguishes_current_and_private_capabilities():
     assert loader.state is CapabilityState.SUPPORTED
     assert "explicit class selection" in loader.notes
     assert "trusted local Python" in loader.notes
-    assert manifest.state_for("backtest.event_driven") is CapabilityState.UNSUPPORTED
+    assert "Generic deterministic discovery" in loader.notes
+    assert manifest.state_for("backtest.event_driven") is CapabilityState.SUPPORTED
+    event_driven = manifest.capabilities["backtest.event_driven"]
+    assert "canonical physical Python modules or regular packages" in event_driven.notes
+    assert "namespace, symlinked, and non-source" in event_driven.notes
     assert manifest.state_for("wfa.fitness.ess") is CapabilityState.PRIVATE_EXTENSION
     cost_model = manifest.capabilities["cost.model"]
-    assert cost_model.state is CapabilityState.UNSUPPORTED
-    assert "accounting kernel" in cost_model.notes
-    assert "engine settlement" in cost_model.notes
-    for capability_id in ("margin.cash", "margin.cross", "margin.isolated"):
-        margin = manifest.capabilities[capability_id]
-        assert margin.state is CapabilityState.UNSUPPORTED
-        assert "risk kernel" in margin.notes
-        assert "engine" in margin.notes
+    assert cost_model.state is CapabilityState.SUPPORTED
+    assert "toy tracer" in cost_model.notes
+    cash_margin = manifest.capabilities["margin.cash"]
+    assert cash_margin.state is CapabilityState.SUPPORTED
+    assert "exact leverage 1" in cash_margin.notes
+    assert "external FX application fail closed" in cash_margin.notes
+    for capability_id in ("margin.cross", "margin.isolated"):
+        assert manifest.state_for(capability_id) is CapabilityState.UNSUPPORTED
     run_artifact = manifest.capabilities["report.run_artifact"]
-    assert run_artifact.state is CapabilityState.UNSUPPORTED
+    assert run_artifact.state is CapabilityState.SUPPORTED
     assert "RunArtifact" in run_artifact.notes
-    assert "engine" in run_artifact.notes
+    assert "toy tracer" in run_artifact.notes
     seeded = manifest.capabilities["randomness.seeded"]
-    assert seeded.state is CapabilityState.UNSUPPORTED
-    assert "seed resolver" in seeded.notes
-    assert "engine wiring" in seeded.notes
+    assert seeded.state is CapabilityState.SUPPORTED
+    assert "explicit uint64 seed" in seeded.notes
+
+
+def test_canonical_toy_docs_match_narrow_supported_capability_states() -> None:
+    repository = Path(__file__).resolve().parents[1]
+    document = (repository / "docs" / "event-driven-toy.md").read_text(encoding="utf-8")
+    index = (repository / "docs" / "index.md").read_text(encoding="utf-8")
+    strategy_contract = (repository / "docs" / "strategy-contract.md").read_text(encoding="utf-8")
+    rows = {}
+    for line in document.splitlines():
+        if not line.startswith("| `"):
+            continue
+        capability_id, state, qualification = [cell.strip() for cell in line.strip("|").split("|")]
+        rows[capability_id.strip("`")] = (state.strip("`"), qualification)
+
+    payload = _bundled_payload()["capabilities"]
+    expected_qualifications = {
+        "strategy.callback.lifecycle": "toy runner only",
+        "margin.cash": "one long cash position",
+        "calendar.trading": "always_open UTC only",
+        "cost.model": "market entry and exit fills only",
+    }
+    for capability_id, qualification in expected_qualifications.items():
+        assert rows[capability_id] == (payload[capability_id]["state"], qualification)
+    assert "toy runner applies only\n`always_open` UTC eligibility" in index
+    assert "toy runner owns proportional cost application" in index
+    assert "toy runner executes the\nsignal and lifecycle groups only" in strategy_contract
+    assert "canonical non-symlink strategy tree" in strategy_contract
+    assert "Namespace packages;\nfile, directory, helper," in document
+    assert "A\ncolliding unsupported local candidate never falls through" in document
 
 
 def test_manifest_rejects_an_unknown_state():
@@ -89,8 +122,8 @@ def test_preflight_rejects_unknown_and_unavailable_capabilities():
 
     with pytest.raises(UnknownCapabilityError, match="strategy.unknown"):
         require_capabilities(["strategy.unknown"])
-    with pytest.raises(UnavailableCapabilityError, match="backtest.event_driven.*unsupported"):
-        require_capabilities(["backtest.event_driven"])
+    with pytest.raises(UnavailableCapabilityError, match="margin.cross.*unsupported"):
+        require_capabilities(["margin.cross"])
 
 
 def test_strategy_preflight_detects_required_and_overridden_callbacks():
@@ -159,4 +192,25 @@ def test_instance_preflight_rejects_non_empty_legacy_filters_first():
     strategy = Strategy("1h", object(), object(), object(), filters=[("legacy", "long_enter")])
 
     with pytest.raises(UnavailableCapabilityError, match="strategy.filters"):
+        preflight_strategy(strategy)
+
+
+def test_instance_preflight_includes_constructor_required_capabilities():
+    from ohlryn.strategy import IStrategy
+    from ohlryn.strategy.capabilities import UnavailableCapabilityError, preflight_strategy
+
+    class Strategy(IStrategy):
+        async def calculate_indicators(self, pair, dataframe):
+            return dataframe
+
+        async def calculate_entry_trend(self, pair, dataframe):
+            return dataframe
+
+        async def calculate_exit_trend(self, pair, dataframe):
+            return dataframe
+
+    strategy = Strategy("1h", object(), object(), object())
+    strategy.required_capabilities = frozenset({"strategy.callback.grid"})
+
+    with pytest.raises(UnavailableCapabilityError, match="strategy.callback.grid"):
         preflight_strategy(strategy)

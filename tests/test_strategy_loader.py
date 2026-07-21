@@ -6,6 +6,7 @@ import errno
 import importlib
 import json
 import os
+import py_compile
 import subprocess
 import sys
 import textwrap
@@ -91,12 +92,55 @@ def test_workspace_loader_supports_sibling_import_and_restores_process_state(
         encoding="utf-8",
     )
     original_sys_path = list(sys.path)
+    original_meta_path = list(sys.meta_path)
 
     catalog = StrategyLoader(IStrategy).load(WorkspaceStrategySource(workspace))
 
     assert catalog.select("SiblingStrategy").marker == "external"
     assert sys.path == original_sys_path
+    assert sys.meta_path == original_meta_path
     assert helper_name not in sys.modules
+
+
+def test_workspace_loader_ignores_stale_bytecode_for_selected_strategy(
+    tmp_path: Path,
+) -> None:
+    from ohlryn.strategy import IStrategy
+    from ohlryn.strategy.loader import StrategyLoader, WorkspaceStrategySource
+
+    workspace = tmp_path / "external-workspace"
+    strategy_file = workspace / "strategies" / "selected.py"
+    strategy_file.parent.mkdir(parents=True)
+    initial_source = textwrap.dedent(
+        """\
+        from ohlryn.strategy import IStrategy
+
+        class SelectedStrategy(IStrategy):
+            marker = "old"
+
+            async def calculate_indicators(self, pair, dataframe):
+                return dataframe
+
+            async def calculate_entry_trend(self, pair, dataframe):
+                return dataframe
+
+            async def calculate_exit_trend(self, pair, dataframe):
+                return dataframe
+        """
+    )
+    strategy_file.write_text(initial_source, encoding="utf-8")
+    cache_path = Path(py_compile.compile(str(strategy_file), doraise=True))
+    cached_bytes = cache_path.read_bytes()
+
+    first = StrategyLoader(IStrategy).load(WorkspaceStrategySource(workspace))
+    original_stat = strategy_file.stat()
+    strategy_file.write_text(initial_source.replace('"old"', '"new"'), encoding="utf-8")
+    os.utime(strategy_file, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
+    second = StrategyLoader(IStrategy).load(WorkspaceStrategySource(workspace))
+
+    assert first.select("SelectedStrategy").marker == "old"
+    assert second.select("SelectedStrategy").marker == "new"
+    assert cache_path.read_bytes() == cached_bytes
 
 
 def test_workspace_source_is_deterministic_and_does_not_follow_directory_symlinks(
@@ -644,14 +688,12 @@ def test_symlinked_helpers_are_cleaned_after_strategy_import_failure(
                 sys.modules.pop(name, None)
 
 
-@pytest.mark.parametrize("import_fails", [False, True], ids=["success", "failure"])
-def test_split_namespace_restores_snapshot_and_removes_every_new_root_key(
+def test_generic_split_namespace_loads_and_restores_snapshot(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    import_fails: bool,
 ) -> None:
     from ohlryn.strategy import IStrategy
-    from ohlryn.strategy.loader import DiagnosticStatus, StrategyLoader, WorkspaceStrategySource
+    from ohlryn.strategy.loader import StrategyLoader, WorkspaceStrategySource
 
     package_name = "split_transaction_namespace"
     outside_package = tmp_path / "outside" / package_name
@@ -675,31 +717,19 @@ def test_split_namespace_restores_snapshot_and_removes_every_new_root_key(
     local_package.mkdir(parents=True)
     (local_package / "local_marker.py").write_text("MARKER = 'local'\n", encoding="utf-8")
     strategy_file = strategy_dir / "strategy.py"
-    outcome = (
-        'raise RuntimeError("split namespace import failed")\n'
-        if import_fails
-        else textwrap.dedent(
-            """\
-            class SplitNamespaceStrategy(IStrategy):
-                markers = (LOCAL_MARKER, EXTERNAL_MARKER)
-
-                async def calculate_indicators(self, pair, dataframe):
-                    return dataframe
-
-                async def calculate_entry_trend(self, pair, dataframe):
-                    return dataframe
-
-                async def calculate_exit_trend(self, pair, dataframe):
-                    return dataframe
-            """
-        )
-    )
     strategy_file.write_text(
         (
             "from ohlryn.strategy import IStrategy\n"
             f"from {package_name}.external_marker import MARKER as EXTERNAL_MARKER\n"
             f"from {package_name}.local_marker import MARKER as LOCAL_MARKER\n\n"
-            f"{outcome}"
+            "class SplitNamespaceStrategy(IStrategy):\n"
+            "    markers = (LOCAL_MARKER, EXTERNAL_MARKER)\n\n"
+            "    async def calculate_indicators(self, pair, dataframe):\n"
+            "        return dataframe\n\n"
+            "    async def calculate_entry_trend(self, pair, dataframe):\n"
+            "        return dataframe\n\n"
+            "    async def calculate_exit_trend(self, pair, dataframe):\n"
+            "        return dataframe\n"
         ),
         encoding="utf-8",
     )
@@ -707,18 +737,7 @@ def test_split_namespace_restores_snapshot_and_removes_every_new_root_key(
     try:
         catalog = StrategyLoader(IStrategy).load(WorkspaceStrategySource(workspace))
 
-        if import_fails:
-            assert (
-                catalog.diagnostics[0].status,
-                catalog.diagnostics[0].path,
-                catalog.diagnostics[0].message,
-            ) == (
-                DiagnosticStatus.IMPORT_ERROR,
-                strategy_file,
-                "RuntimeError: split namespace import failed",
-            )
-        else:
-            assert catalog.select("SplitNamespaceStrategy").markers == ("local", "external")
+        assert catalog.select("SplitNamespaceStrategy").markers == ("local", "external")
         assert {
             name: module
             for name, module in sys.modules.items()

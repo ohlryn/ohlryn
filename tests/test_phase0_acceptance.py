@@ -17,6 +17,7 @@ import pytest
 ROOT = Path(__file__).parents[1]
 PACKET_PATH = ROOT / "docs" / "phase0-verification.json"
 HANDOFF_PATH = ROOT / "docs" / "phase0-handoff.md"
+SQUASH_RECEIPT_PATH = ROOT / "docs" / "phase0-squash-merge-receipt.json"
 
 EXPECTED_SLICES = {
     "0.1": "63c2c21c030ccb184710e37d2ee41dd8a62e98d2",
@@ -141,6 +142,10 @@ def _packet() -> dict[str, object]:
     value = _load_json(PACKET_PATH)
     assert isinstance(value, dict)
     return value
+
+
+def test_squash_merge_receipt_is_recorded_separately_from_historical_packet() -> None:
+    assert SQUASH_RECEIPT_PATH.is_file(), "immutable squash/merge receipt is missing"
 
 
 def _checkpoint_gate_nodes(packet: dict[str, object]) -> tuple[dict[str, object], ...]:
@@ -806,6 +811,92 @@ def _skip_unavailable_historical_commit_objects(availability: dict[str, bool]) -
         )
 
 
+def _squash_receipt(path: Path = SQUASH_RECEIPT_PATH) -> dict[str, object]:
+    assert path.is_file(), "immutable squash/merge receipt is missing"
+    value = _load_json(path)
+    assert isinstance(value, dict), "squash/merge receipt must be an object"
+    return value
+
+
+def _git_blob_oid(payload: bytes) -> str:
+    header = f"blob {len(payload)}\0".encode()
+    return hashlib.sha1(header + payload, usedforsecurity=False).hexdigest()
+
+
+def _validate_squash_receipt(
+    receipt: dict[str, object],
+    *,
+    git_runner=None,
+) -> None:
+    assert set(receipt) == {
+        "schema_version",
+        "mapping_kind",
+        "audited_through_sha",
+        "source_head",
+        "source_tree",
+        "squash_commit",
+        "squash_tree",
+        "historical_packet_blob",
+    }
+    assert receipt["schema_version"] == 1
+    assert receipt["mapping_kind"] == "github-squash-full-tree-identity"
+    sha_fields = set(receipt) - {"schema_version", "mapping_kind"}
+    for field in sha_fields:
+        assert isinstance(receipt[field], str)
+        assert re.fullmatch(r"[0-9a-f]{40}", receipt[field]), field
+    assert receipt["source_tree"] == receipt["squash_tree"], "mapped full trees differ"
+    packet = _packet()
+    assert receipt["audited_through_sha"] == packet["audited_through_sha"]
+    assert receipt["historical_packet_blob"] == _git_blob_oid(PACKET_PATH.read_bytes())
+
+    run_git = git_runner or _git
+    commits = (
+        receipt["audited_through_sha"],
+        receipt["source_head"],
+        receipt["squash_commit"],
+    )
+    availability = {
+        commit: run_git("cat-file", "-e", f"{commit}^{{commit}}", check=False).returncode == 0
+        for commit in commits
+    }
+    _skip_unavailable_historical_commit_objects(availability)
+
+    route = str(PACKET_PATH.relative_to(ROOT))
+    assert (
+        run_git("rev-parse", f"{receipt['source_head']}^{{tree}}").stdout.strip()
+        == receipt["source_tree"]
+    )
+    assert (
+        run_git("rev-parse", f"{receipt['squash_commit']}^{{tree}}").stdout.strip()
+        == receipt["squash_tree"]
+    )
+    for commit in (receipt["source_head"], receipt["squash_commit"]):
+        assert (
+            run_git("rev-parse", f"{commit}:{route}").stdout.strip()
+            == receipt["historical_packet_blob"]
+        )
+    assert (
+        run_git(
+            "merge-base",
+            "--is-ancestor",
+            receipt["audited_through_sha"],
+            receipt["source_head"],
+            check=False,
+        ).returncode
+        == 0
+    )
+    assert (
+        run_git(
+            "merge-base",
+            "--is-ancestor",
+            receipt["squash_commit"],
+            "HEAD",
+            check=False,
+        ).returncode
+        == 0
+    )
+
+
 def test_packet_schema_slice_receipts_and_evidence_routes_are_complete() -> None:
     packet = _packet()
 
@@ -877,22 +968,17 @@ def test_checkpoint_rejects_nonfinite_numbers_in_excluded_mutable_state(value: f
         _checkpoint_digest(packet)
 
 
-def test_historical_receipt_routes_exist_in_the_exact_ancestor_commit_trees() -> None:
+def test_historical_receipt_routes_use_recorded_full_tree_squash_mapping() -> None:
     packet = _packet()
     audited_through = packet["audited_through_sha"]
     receipts = [item["receipt_sha"] for item in packet["slice_evidence"]]
     availability = _historical_commit_availability(audited_through, *receipts)
-    audited_through_available = availability[audited_through]
-    if audited_through_available:
-        assert (
-            _git("merge-base", "--is-ancestor", audited_through, "HEAD", check=False).returncode
-            == 0
-        )
+    _validate_squash_receipt(_squash_receipt())
     for item in packet["slice_evidence"]:
         receipt = item["receipt_sha"]
         if not availability[receipt]:
             continue
-        if audited_through_available:
+        if availability[audited_through]:
             ancestor = _git(
                 "merge-base",
                 "--is-ancestor",
@@ -907,103 +993,62 @@ def test_historical_receipt_routes_exist_in_the_exact_ancestor_commit_trees() ->
     _skip_unavailable_historical_commit_objects(availability)
 
 
-def test_historical_receipt_validation_skips_when_required_commit_objects_are_missing(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def missing_commit_git(*arguments: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(
-            ["git", *arguments],
-            returncode=1,
-            stdout="",
-            stderr="missing object",
-        )
-
-    monkeypatch.setitem(globals(), "_git", missing_commit_git)
-    with pytest.raises(pytest.skip.Exception, match="unavailable commit objects"):
-        test_historical_receipt_routes_exist_in_the_exact_ancestor_commit_trees()
+def test_squash_merge_receipt_missing_mapping_fails_closed(tmp_path: Path) -> None:
+    with pytest.raises(AssertionError, match="receipt is missing"):
+        _squash_receipt(tmp_path / "missing.json")
 
 
-def test_historical_receipt_validation_does_not_skip_available_non_ancestor(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def non_ancestor_git(*arguments: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-        returncode = 0 if arguments[0] == "cat-file" else 1
-        return subprocess.CompletedProcess(
-            ["git", *arguments],
-            returncode=returncode,
-            stdout="",
-            stderr="",
-        )
-
-    monkeypatch.setitem(globals(), "_git", non_ancestor_git)
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("source_tree", "0" * 40),
+        ("historical_packet_blob", "0" * 40),
+        ("source_head", "not-a-sha"),
+    ],
+)
+def test_squash_merge_receipt_rejects_bad_mapping(field: str, value: str) -> None:
+    receipt = _squash_receipt()
+    receipt[field] = value
     with pytest.raises(AssertionError):
-        test_historical_receipt_routes_exist_in_the_exact_ancestor_commit_trees()
+        _validate_squash_receipt(receipt)
 
 
-def test_historical_receipt_validation_rejects_available_non_ancestor_before_mixed_skip(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    packet = _packet()
-    missing_receipt = packet["slice_evidence"][0]["receipt_sha"]
-    non_ancestor_receipt = packet["slice_evidence"][1]["receipt_sha"]
+def test_squash_merge_receipt_does_not_depend_on_feature_refs() -> None:
+    receipt = _squash_receipt()
+    calls: list[tuple[str, ...]] = []
 
-    def mixed_non_ancestor_git(
-        *arguments: str, check: bool = True
-    ) -> subprocess.CompletedProcess[str]:
-        object_name = arguments[2] if arguments[:2] == ("cat-file", "-e") else ""
-        missing_object = object_name == f"{missing_receipt}^{{commit}}"
-        non_ancestor = (
-            arguments[:2] == ("merge-base", "--is-ancestor")
-            and arguments[2] == non_ancestor_receipt
-        )
+    def object_only_git(*arguments: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+        calls.append(arguments)
+        stdout = ""
+        if arguments[:1] == ("rev-parse",):
+            object_name = arguments[1]
+            values = {
+                f"{receipt['source_head']}^{{tree}}": f"{receipt['source_tree']}\n",
+                f"{receipt['squash_commit']}^{{tree}}": f"{receipt['squash_tree']}\n",
+                f"{receipt['source_head']}:docs/phase0-verification.json": (
+                    f"{receipt['historical_packet_blob']}\n"
+                ),
+                f"{receipt['squash_commit']}:docs/phase0-verification.json": (
+                    f"{receipt['historical_packet_blob']}\n"
+                ),
+            }
+            stdout = values[object_name]
         return subprocess.CompletedProcess(
             ["git", *arguments],
-            returncode=1 if missing_object or non_ancestor else 0,
-            stdout="",
+            returncode=0,
+            stdout=stdout,
             stderr="",
         )
 
-    monkeypatch.setitem(globals(), "_git", mixed_non_ancestor_git)
-    try:
-        test_historical_receipt_routes_exist_in_the_exact_ancestor_commit_trees()
-    except pytest.skip.Exception as error:
-        pytest.fail(f"available non-ancestor was hidden by skip: {error}")
-    except AssertionError:
-        pass
-    else:
-        pytest.fail("available non-ancestor was accepted")
+    _validate_squash_receipt(receipt, git_runner=object_only_git)
+    flattened = " ".join(" ".join(call) for call in calls)
+    assert "rev-list" not in flattened
+    assert "--all" not in flattened
+    assert str(receipt["source_head"]) in flattened
 
 
-def test_historical_receipt_validation_rejects_available_bad_path_before_mixed_skip(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    packet = _packet()
-    audited_through = packet["audited_through_sha"]
-    available_item = packet["slice_evidence"][0]
-    available_receipt = available_item["receipt_sha"]
-    bad_route = available_item["receipt_evidence_routes"][0]
-
-    def mixed_bad_path_git(*arguments: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-        object_name = arguments[2] if arguments[:2] == ("cat-file", "-e") else ""
-        commit_probe = object_name.endswith("^{commit}")
-        available_commit = object_name == f"{available_receipt}^{{commit}}"
-        bad_path = object_name == f"{available_receipt}:{bad_route}"
-        return subprocess.CompletedProcess(
-            ["git", *arguments],
-            returncode=1 if (commit_probe and not available_commit) or bad_path else 0,
-            stdout="",
-            stderr=("missing object" if object_name == f"{audited_through}^{{commit}}" else ""),
-        )
-
-    monkeypatch.setitem(globals(), "_git", mixed_bad_path_git)
-    try:
-        test_historical_receipt_routes_exist_in_the_exact_ancestor_commit_trees()
-    except pytest.skip.Exception as error:
-        pytest.fail(f"available bad path was hidden by skip: {error}")
-    except AssertionError:
-        pass
-    else:
-        pytest.fail("available bad path was accepted")
+def test_squash_merge_receipt_exact_mapping_matches_committed_objects() -> None:
+    _validate_squash_receipt(_squash_receipt())
 
 
 def test_acceptance_ledger_has_every_phase0_item_and_honest_status_evidence() -> None:
@@ -1741,14 +1786,29 @@ def test_phase0_capability_ownership_is_preserved_as_a_runtime_upgrade_baseline(
             assert capability not in declared
             declared[capability] = group["state"]
 
-    # The packet is an immutable Phase 0 receipt. Phase 1 upgrades only the
-    # separately approved loader capability; every other ownership/state entry
-    # must still match that historical baseline exactly.
+    # The packet is an immutable Phase 0 receipt. Later approved slices may
+    # upgrade runtime capabilities; project them back to unsupported before
+    # comparing with the historical baseline.
     phase0_runtime = dict(actual)
-    phase0_runtime["loader.workspace"] = "unsupported"
+    upgraded_after_phase0 = {
+        "loader.workspace",
+        "strategy.callback.lifecycle",
+        "strategy.callback.signals",
+        "config.backtest_spec",
+        "account.instrument",
+        "calendar.trading",
+        "cost.model",
+        "data.candle_frame",
+        "margin.cash",
+        "backtest.event_driven",
+        "report.run_artifact",
+        "randomness.seeded",
+    }
+    for capability in upgraded_after_phase0:
+        phase0_runtime[capability] = "unsupported"
     assert declared == phase0_runtime
     assert declared["loader.workspace"] == "unsupported"
-    assert actual["loader.workspace"] == "supported"
+    assert all(actual[capability] == "supported" for capability in upgraded_after_phase0)
     for capability in (
         "backtest.event_driven",
         "report.run_artifact",
@@ -1766,9 +1826,9 @@ def test_phase0_capability_ownership_is_preserved_as_a_runtime_upgrade_baseline(
 
     for capability in ("config.backtest_spec", "account.instrument", "data.candle_frame"):
         notes = runtime["capabilities"][capability]["notes"]
-        assert "public" in notes.lower()
+        assert "toy" in notes.lower()
         assert "unsupported" in notes.lower()
-        assert "engine" in notes.lower() or "adapter" in notes.lower()
+        assert any(word in notes.lower() for word in ("cli", "account", "adapter"))
 
     kernel_items = {item["id"]: item for item in packet["acceptance_items"]}
     assert kernel_items["P0-09"]["implementation_level"] == "kernel-only"

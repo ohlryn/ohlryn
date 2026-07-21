@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "account": {
+    "settlement_currency": "USDT",
+    "initial_cash": 1000,
+    "margin": {
+      "policy": "cash",
+      "leverage": 1,
+      "borrow_enabled": false,
+      "naked_short_enabled": false
+    }
+  },
+  "instruments": [{
+    "id": "TOY-USDT",
+    "currency": "TOY",
+    "settlement_currency": "USDT",
+    "type": "spot",
+    "multiplier": 1,
+    "tick_size": 0.01,
+    "quantity_step": 0.01
+  }],
+  "cost_model": {
+    "commission": {"enabled": true, "model": "proportional", "rate": 0.001},
+    "slippage": {"enabled": false, "model": "none", "rate": 0},
+    "funding": {"enabled": false, "model": "none", "rate": 0}
+  },
+  "calendar": {"id": "always", "kind": "always_open", "version": "1", "timezone": "UTC"},
+  "execution_policy": {"event_order": "ohlc_priority_v1"},
+  "mark_policy": {"policy": "position_worst"},
+  "liquidation_policy": {"maintenance_margin_rate": 0},
+  "data": {"format": "ohlryn-candle-frame-json-v1"},
+  "workspace": {"source": "external"},
+  "report": {"format": "run-artifact-v1"},
+  "strategies": [{
+    "id": "public-toy",
+    "class_name": "PublicToyStrategy",
+    "instrument_ids": ["TOY-USDT"],
+    "timeframe": "1h",
+    "direction": "long_only",
+    "stake_amount": 99
+  }]
+}

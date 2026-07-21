@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.abc
+import importlib.machinery
 import importlib.util
 import inspect
 import os
@@ -61,6 +63,81 @@ class StrategySource(Protocol):
     """Provide deterministic Python files to a strategy loader."""
 
     def files(self) -> tuple[Path, ...]: ...
+
+
+class _SourceOnlyLoader(importlib.machinery.SourceFileLoader):
+    """Compile trusted workspace source without reading or writing bytecode caches."""
+
+    def get_code(self, fullname: str):
+        source_path = self.get_filename(fullname)
+        return self.source_to_code(self.get_data(source_path), source_path)
+
+
+class _SourceOnlyWorkspaceFinder(importlib.abc.MetaPathFinder):
+    """Bypass bytecode caches and optionally confine one import transaction."""
+
+    def __init__(
+        self,
+        local_roots: frozenset[str],
+        source_root: Path,
+        *,
+        attested_sources: bool,
+    ):
+        self.local_roots = local_roots
+        self.source_root = Path(os.path.abspath(source_root))
+        self.attested_sources = attested_sources
+
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.partition(".")[0] not in self.local_roots:
+            return None
+        spec = importlib.machinery.PathFinder.find_spec(fullname, path, target)
+        if spec is None:
+            if not self.attested_sources:
+                return None
+            raise ImportError(
+                f"Local import {fullname!r} could not be resolved inside attested "
+                f"strategy source tree {self.source_root}"
+            )
+        if not self.attested_sources:
+            if (
+                type(spec.loader) is importlib.machinery.SourceFileLoader
+                and spec.origin is not None
+            ):
+                spec.loader = _SourceOnlyLoader(fullname, spec.origin)
+            return spec
+        locations = tuple(spec.submodule_search_locations or ())
+        if spec.loader is None:
+            raise ImportError(
+                f"Local import {fullname!r} uses an unsupported namespace package; "
+                "the attested strategy profile requires regular packages"
+            )
+        for location in locations:
+            self._require_attested_path(fullname, location, "package search location")
+        if type(spec.loader) is not importlib.machinery.SourceFileLoader:
+            raise ImportError(
+                f"Local import {fullname!r} uses unsupported non-source loader "
+                f"{type(spec.loader).__name__}; only attested Python source is executable"
+            )
+        if spec.origin is None:
+            raise ImportError(f"Local import {fullname!r} has no attested source origin")
+        self._require_attested_path(fullname, spec.origin, "source origin")
+        if Path(spec.origin).suffix != ".py":
+            raise ImportError(
+                f"Local import {fullname!r} source origin is not attested Python source: "
+                f"{spec.origin}"
+            )
+        spec.loader = _SourceOnlyLoader(fullname, spec.origin)
+        return spec
+
+    def _require_attested_path(self, fullname: str, value, kind: str) -> None:
+        candidate = Path(os.path.abspath(value))
+        try:
+            candidate.relative_to(self.source_root)
+        except ValueError as exc:
+            raise ImportError(
+                f"Local import {fullname!r} resolved {kind} outside attested strategy "
+                f"source tree {self.source_root}: {candidate}"
+            ) from exc
 
 
 class WorkspaceStrategySource:
@@ -139,6 +216,12 @@ class StrategyCatalog[StrategyT]:
             f"Strategy {name!r} was not found; available strategies: {available}"
         )
 
+    def source_path(self, name: str) -> Path:
+        """Return the selected class's explicit source path after executable preflight."""
+
+        self.select(name)
+        return self._strategy_paths[name]
+
     def ensure_executable(self) -> None:
         if self.duplicate_names:
             details = []
@@ -161,17 +244,34 @@ class StrategyLoader[StrategyT]:
             raise TypeError("base_type must be a class")
         self.base_type = base_type
 
-    def load(self, source: StrategySource) -> StrategyCatalog[StrategyT]:
+    def load(
+        self,
+        source: StrategySource,
+        *,
+        attested_sources: bool = False,
+    ) -> StrategyCatalog[StrategyT]:
+        """Load a catalog, optionally restricting local imports to attested source."""
+
+        if type(attested_sources) is not bool:
+            raise TypeError("attested_sources must be a boolean")
         strategies: dict[str, type[StrategyT]] = {}
         diagnostics: list[StrategyDiagnostic] = []
         duplicate_names: set[str] = set()
         strategy_paths: dict[str, Path] = {}
         invalid_candidates: dict[str, tuple[Path, str]] = {}
         duplicate_candidates: dict[str, list[Path]] = {}
+        source_root = source.strategy_dir if isinstance(source, WorkspaceStrategySource) else None
+        if source_root is not None and attested_sources:
+            source_root = source_root.resolve()
         for path in source.files():
             module_name = self._module_name(path)
             try:
-                module = self._import_file_in_directory_transaction(path, module_name)
+                module = self._import_file_in_directory_transaction(
+                    path,
+                    module_name,
+                    source_root=source_root or path.parent,
+                    attested_sources=attested_sources,
+                )
             except Exception as exc:
                 diagnostics.append(
                     StrategyDiagnostic(
@@ -256,10 +356,24 @@ class StrategyLoader[StrategyT]:
         cls,
         path: Path,
         module_name: str,
+        *,
+        source_root: Path,
+        attested_sources: bool,
     ) -> ModuleType:
         original_sys_path = list(sys.path)
+        original_meta_path = list(sys.meta_path)
         directory = path.parent.resolve()
-        local_roots = cls._local_import_roots(directory)
+        if attested_sources:
+            source_root = source_root.resolve()
+        local_roots = cls._local_import_roots(
+            directory,
+            include_non_source_collisions=attested_sources,
+        )
+        if attested_sources and source_root != directory:
+            local_roots |= cls._local_import_roots(
+                source_root,
+                include_non_source_collisions=True,
+            )
         displaced_modules = {
             name: module
             for name, module in sys.modules.items()
@@ -268,8 +382,19 @@ class StrategyLoader[StrategyT]:
         for name in displaced_modules:
             sys.modules.pop(name, None)
         try:
+            if attested_sources and source_root != directory:
+                sys.path.insert(0, str(source_root))
             sys.path.insert(0, str(directory))
-            spec = importlib.util.spec_from_file_location(module_name, path)
+            sys.meta_path.insert(
+                0,
+                _SourceOnlyWorkspaceFinder(
+                    local_roots,
+                    source_root,
+                    attested_sources=attested_sources,
+                ),
+            )
+            loader = _SourceOnlyLoader(module_name, str(path))
+            spec = importlib.util.spec_from_file_location(module_name, path, loader=loader)
             if spec is None or spec.loader is None:
                 raise ImportError(f"Could not create import spec for {path}")
             module = importlib.util.module_from_spec(spec)
@@ -284,15 +409,24 @@ class StrategyLoader[StrategyT]:
                 for name, previous_module in displaced_modules.items():
                     sys.modules[name] = previous_module
                 sys.path[:] = original_sys_path
+                sys.meta_path[:] = original_meta_path
 
     @staticmethod
-    def _local_import_roots(directory: Path) -> frozenset[str]:
+    def _local_import_roots(
+        directory: Path,
+        *,
+        include_non_source_collisions: bool,
+    ) -> frozenset[str]:
         roots: set[str] = set()
         for candidate in directory.iterdir():
-            if candidate.is_file() and candidate.suffix == ".py":
+            if candidate.is_dir() and candidate.name == "__pycache__":
+                continue
+            if candidate.is_file() and (candidate.suffix == ".py" or include_non_source_collisions):
                 name = candidate.stem
-            elif candidate.is_dir() and candidate.name != "__pycache__":
+            elif candidate.is_dir():
                 name = candidate.name
+            elif include_non_source_collisions:
+                name = candidate.stem
             else:
                 continue
             if name.isidentifier():

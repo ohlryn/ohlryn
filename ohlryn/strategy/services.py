@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import datetime
 from typing import Any, Protocol
+
+import pandas as pd
 
 from .types import Trade
 
@@ -21,24 +24,26 @@ class TradeExecutor(Protocol):
 class DataProvider(Protocol):
     """Point-in-time market data visible to a strategy."""
 
-    start_date: datetime
-    end_date: datetime
-    dataframes: dict[tuple[str, str], Any]
+    start_date: datetime | None
+    end_date: datetime | None
+    dataframes: dict[tuple[str, str], pd.DataFrame]
 
-    def load_ohlcv_data(self, pair: str, timeframe: str) -> Any: ...
+    def load_ohlcv_data(self, pair: str, timeframe: str) -> pd.DataFrame: ...
 
-    def load_oi_data(self, pair: str, timeframe: str) -> Any: ...
+    def load_oi_data(self, pair: str, timeframe: str) -> pd.DataFrame: ...
 
-    def load_taker_volume_data(self, pair: str, timeframe: str) -> Any: ...
+    def load_taker_volume_data(self, pair: str, timeframe: str) -> pd.DataFrame: ...
 
     def get_analyzed_dataframe(
         self,
         pair: str,
         timeframe: str,
         current_time: datetime | None = None,
-    ) -> Any: ...
+    ) -> pd.DataFrame: ...
 
-    def get_latest_bar(self, pair: str, timeframe: str, current_time: datetime) -> Any: ...
+    def get_latest_bar(
+        self, pair: str, timeframe: str, current_time: datetime
+    ) -> Mapping[str, Any] | None: ...
 
 
 class Repository(Protocol):

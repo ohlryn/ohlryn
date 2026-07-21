@@ -31,5 +31,11 @@ def test_public_docs_describe_the_supported_loader_without_overclaiming_engine_s
         "explicit class selection",
         "fresh process",
         "does not provide an event-driven backtest engine",
+        "generic loader",
+        "canonical, non-symlink",
+        "not a sandbox",
+        "self-mutation",
+        "process isolation",
+        "does not retroactively narrow generic loader discovery",
     ):
         assert statement in loader_doc

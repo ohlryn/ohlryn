@@ -1644,22 +1644,25 @@ def test_shared_contract_document_closes_ownership_and_non_executable_boundaries
         assert statement in normalized
 
 
-def test_target_contract_capabilities_remain_explicitly_unsupported() -> None:
+def test_shared_target_contracts_remain_outside_the_supported_toy_slice() -> None:
     from ohlryn.strategy.capabilities import CapabilityState, load_capability_manifest
 
     manifest = load_capability_manifest()
-    expected_terms = {
-        "config.backtest_spec": (
-            "shared strategy",
-            "semantic fingerprint",
-            "parameter_contracts",
-        ),
-        "account.instrument": ("LiveAccountProfile", "environment"),
-        "data.candle_frame": ("StrategyDataRequirements", "informative"),
-        "wfa.orchestration": ("ParameterScheduleSpec", "schedule", "not authority"),
-        "report.run_artifact": ("release.lock", "projection"),
+    supported_toy_terms = {
+        "config.backtest_spec": ("toy tracer", "deployment"),
+        "account.instrument": ("toy tracer", "live"),
+        "data.candle_frame": ("toy tracer", "informative"),
+        "report.run_artifact": ("toy tracer", "release"),
     }
-    for capability_id, terms in expected_terms.items():
+    for capability_id, terms in supported_toy_terms.items():
+        capability = manifest.capabilities[capability_id]
+        assert capability.state is CapabilityState.SUPPORTED
+        assert all(term in capability.notes for term in terms)
+
+    unsupported_terms = {
+        "wfa.orchestration": ("ParameterScheduleSpec", "schedule", "not authority"),
+    }
+    for capability_id, terms in unsupported_terms.items():
         capability = manifest.capabilities[capability_id]
         assert capability.state is CapabilityState.UNSUPPORTED
         assert all(term in capability.notes for term in terms)

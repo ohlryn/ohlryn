@@ -117,8 +117,24 @@ semantics remain deferred.
 ## Callback inventory
 
 All callbacks are asynchronous. The three signal methods are abstract. Other
-methods have neutral source-compatible defaults, but their presence does not
-mean an Ohlryn engine executes them yet.
+methods have neutral source-compatible defaults. The toy runner executes the
+signal and lifecycle groups only; presence of any other callback does not claim
+general engine execution.
+
+The three signal callbacks retain the vector-backtester Python strategy
+surface as an explicit `pandas.DataFrame → pandas.DataFrame` contract. An
+existing strategy can keep its callback shape while changing the canonical
+base-class import to Ohlryn. Strategies may add derived indicator and boolean
+signal columns with vectorized pandas operations. Engine-owned index, row
+order, `open_time`, OHLCV values, and canonical dtypes are immutable at the
+callback boundary. `DataProvider` exposes raw and analyzed market frames as
+defensive DataFrame copies; its exact point-in-time behavior for the toy runner
+is defined in `event-driven-toy.md`.
+
+Interface compatibility does not imply capability parity. The current toy
+runner still rejects the optional strategy features listed below before the
+first callback; those strategies become executable only as later capability
+slices land.
 
 | Group | Callback | Baseline overrides | Contract/default |
 |---|---|---:|---|
@@ -147,14 +163,13 @@ baseline rather than user overrides. Ohlryn keeps the cache helper contract.
 The vector builder/filter coupling is deliberately not copied: a non-empty
 legacy filter request is unsupported and must fail instead of being ignored.
 
-The baseline contains four Python `bot_end` overrides, but Python `IStrategy`
-does not declare the method and no audited Python backtest/live call site invokes
-it. The private Rust trait is different: it declares `bot_end`, and the Rust
-backtester invokes it. Ohlryn declares a Python no-op so subclasses remain
-source-compatible, while the capability manifest keeps lifecycle execution
-`unsupported`. A later public engine capability must specify and test whether
-and when Python `bot_end` is invoked before changing that state; private Rust
-behavior does not implicitly define the public Python lifecycle.
+The baseline contains four Python `bot_end` overrides, but its Python
+`IStrategy` did not declare the method and no audited baseline Python call site
+invoked it. Ohlryn declares a Python no-op for source compatibility. The public
+toy runner now invokes `bot_start` and `bot_end` exactly once and guarantees
+`bot_end` cleanup after callback failure, so `strategy.callback.lifecycle` is
+`supported` for that runner only. Private Rust behavior and broader runtimes are
+not implied by this narrow lifecycle contract.
 
 ## Callback domain values
 
@@ -171,9 +186,11 @@ The facade exports the exact objects used in callback annotations and returns:
   current amount/stake/average price, stop/take-profit state, realized metrics,
   order counts, strategy ID, and custom data.
 
-The current contract defines construction and observation needed by strategy
-source. Trade execution, fill accounting, serialization, liquidation, and
-artifact behavior belong to later engine capabilities and are not claimed here.
+The contract defines construction and observation needed by strategy source.
+The toy runner additionally owns exactly one long cash market entry and exit,
+proportional fill accounting, and artifact serialization. General trade
+execution and liquidation application still belong to later engine
+capabilities.
 
 ## Injected services and actual use surface
 
@@ -194,15 +211,19 @@ duplicating counters that can drift.
 - `DataProvider` exposes point-in-time OHLCV, analyzed frames, latest bars, open
   interest, taker volume, date bounds, and the loaded-frame map. The executable
   audit confirms all of these access patterns without treating commented calls
-  as dependencies.
+  as dependencies. In the toy runner, date bounds are `None` and market reads
+  are empty during `bot_start`; each candle event advances them only to the
+  current prefix, and `bot_end` retains the last prefix reached.
 - `Repository` exposes key/value state and trade history. It is the executable
   trade-history dependency; it is not interchangeable with the concrete
   executor.
 - `RiskManager` is optional and injected. Its generic mechanism remains a later
   public capability; thresholds and production decisions are private inputs.
 
-These protocols describe what strategy source can ask for. They do not provide
-storage, market data, risk, or execution implementations.
+These protocols describe what strategy source can ask for. The toy runner
+injects minimal in-memory implementations for one local candle frame and one
+long cash trade; no general storage, market data, risk, or execution service is
+claimed.
 
 ## Capability preflight
 
@@ -221,18 +242,17 @@ attributes, and explicit `required_capabilities`. `preflight_strategy` then
 accepts either a class or an initialized instance and rejects any unavailable
 group before execution. Engines must run instance preflight after constructor
 injection and before the first callback, because only the instance exposes
-non-empty legacy `filters`. Since no event-driven engine is implemented yet, a
-concrete strategy correctly fails preflight on the unsupported signal
-capability; declaring the source contract alone never claims runnable
-backtesting.
+non-empty legacy `filters`. The narrow causal bar-event toy tracer supports the
+mandatory signals and lifecycle group. Optional entry-control, order,
+risk-exit, adjustment, grid, ranking, and filter groups still fail preflight.
 
 Current public support includes the strategy source contract, callback domain
 values, injected service protocols, identity-preserving imports, capability
-preflight, and the trusted external workspace loader documented in
-`strategy-loader.md`. A public accounting kernel can calculate and report cost
-amounts, but `cost.model` remains unsupported until an engine owns settlement
-timing. Engine execution, account behavior, margin application, calendar
-evaluation, artifact publication, randomness consumption, and public WFA
-behavior remain unsupported. ESS and neighbor selection, the vector legacy
+preflight, trusted external workspace loader, and the exact toy path in
+`event-driven-toy.md`. That path supports only one long cash entry→exit over one
+local `CandleFrame`, an `always_open` calendar, explicit seed, proportional
+fills, a canonical non-symlink strategy tree of ordinary modules and regular
+packages, and local `RunArtifact`. General account/margin/calendar execution and
+public WFA remain unsupported. ESS and neighbor selection, the vector legacy
 adapter, production strategy catalogs, and Rust strategy acceleration are
 private extensions.
