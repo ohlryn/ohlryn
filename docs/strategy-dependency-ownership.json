@@ -44,9 +44,9 @@
       "owner": "public",
       "evidence": [
         "47 files import vector_backtester.simulator.interface.IStrategy directly",
-        "Callback annotations import EntryCandidate, GridEntry, OrderSpec, OrderType, PositionSide, StopLossTakeProfitContext, TakeProfitRequest, and Trade"
+        "Callback annotations import EntryCandidate, GridEntry, OrderSpec, OrderType, PositionSide, StopLossTakeProfitContext, TakeProfitRequest, and Trade from ohlryn.models.trade"
       ],
-      "disposition": "Ohlryn owns the canonical strategy base and callback-visible domain values. Historical vector modules must later re-export the identical Ohlryn objects; no wrapper subclass is allowed."
+      "disposition": "Ohlryn owns the canonical strategy base and callback-visible domain values. Later vector consumer slices rewrite imports directly to ohlryn.models.trade and do not retain or add a compatibility type module; no wrapper subclass is allowed."
     },
     {
       "surface": "injected-services",

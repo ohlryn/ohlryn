@@ -13,7 +13,7 @@ from ohlryn.backtest._validation import (
     require_utc_datetime,
 )
 from ohlryn.backtest.spec import CostModelSpec
-from ohlryn.strategy import PositionEffect, PositionSide
+from ohlryn.models.trade import PositionEffect, PositionSide
 
 
 class CostComponent(StrEnum):

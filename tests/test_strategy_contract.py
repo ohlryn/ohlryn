@@ -46,7 +46,7 @@ def test_required_signal_callbacks_use_dataframe_input_and_return_contract():
 
 
 def test_trade_initializes_the_callback_visible_position_view():
-    from ohlryn.strategy import PositionSide, Trade
+    from ohlryn.models.trade import PositionSide, Trade
 
     trade = Trade(
         pair="TOY/USD",
@@ -175,20 +175,10 @@ def test_callback_domain_compatibility_imports_preserve_identity():
 
     for name in (
         "DataProvider",
-        "EntryCandidate",
-        "GridEntry",
         "IStrategy",
-        "Order",
-        "OrderSpec",
-        "OrderType",
         "ParameterContract",
-        "PositionEffect",
-        "PositionSide",
         "Repository",
         "RiskManager",
-        "StopLossTakeProfitContext",
-        "TakeProfitRequest",
-        "Trade",
         "TradeExecutor",
     ):
         assert getattr(compatibility, name) is getattr(canonical, name)
@@ -234,7 +224,8 @@ def test_parameter_contract_declaration_is_supported_without_claiming_consumers(
 
 
 def test_optional_callbacks_keep_neutral_source_compatible_defaults():
-    from ohlryn.strategy import IStrategy, PositionSide
+    from ohlryn.models.trade import PositionSide
+    from ohlryn.strategy import IStrategy
 
     class Executor:
         current_capital = 250.0

@@ -134,7 +134,7 @@ def _position(
     leverage: int | float = 5,
 ):
     from ohlryn.backtest import RiskPosition
-    from ohlryn.strategy import PositionSide
+    from ohlryn.models.trade import PositionSide
 
     return RiskPosition(
         position_id=position_id,
@@ -173,7 +173,7 @@ def _liquidation_event(
     margin_policy: str = "cross",
 ):
     from ohlryn.backtest import LiquidationEvent, MarginPolicy
-    from ohlryn.strategy import PositionSide
+    from ohlryn.models.trade import PositionSide
 
     return LiquidationEvent(
         timestamp=timestamp,
@@ -598,7 +598,7 @@ def test_risk_position_validates_canonical_identity_side_and_numbers(
     value: object,
 ) -> None:
     from ohlryn.backtest import RiskPosition, SpecValidationError
-    from ohlryn.strategy import PositionSide
+    from ohlryn.models.trade import PositionSide
 
     arguments: dict[str, object] = {
         "position_id": "position",

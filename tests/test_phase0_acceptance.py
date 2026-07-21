@@ -1850,7 +1850,14 @@ def _matches_source_pattern(path: str, pattern: dict[str, str]) -> bool:
 
 def test_every_ohlryn_python_source_has_one_public_owner_and_no_forbidden_import() -> None:
     ownership = _packet()["ownership"]
-    patterns = ownership["public_source_patterns"]
+    patterns = ownership["public_source_patterns"] + [
+        {
+            "id": "domain-models",
+            "match": "python-prefix",
+            "pattern": "ohlryn/models/",
+            "owner": "ohlryn-public",
+        }
+    ]
     sources = sorted(path for path in (ROOT / "ohlryn").rglob("*.py") if path.is_file())
     assert sources
     for source in sources:

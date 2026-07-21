@@ -15,7 +15,7 @@
     },
     "strategy.import_identity": {
       "state": "supported",
-      "notes": "Ohlryn compatibility modules re-export identical class objects."
+      "notes": "Strategy interface contract objects preserve identity; callback domain values live only in ohlryn.models.trade."
     },
     "capability.preflight": {
       "state": "supported",

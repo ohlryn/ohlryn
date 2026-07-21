@@ -28,13 +28,11 @@ from ohlryn.backtest.execution import ExecutionStage, resolve_execution_stage_or
 from ohlryn.backtest.local_data import load_local_candle_frame, parse_timeframe
 from ohlryn.backtest.risk import InstrumentCandle, RiskPosition, evaluate_liquidation
 from ohlryn.backtest.spec import BacktestSpec, CalendarKind, MarginPolicy
+from ohlryn.models.trade import PositionEffect, PositionSide, Trade
 from ohlryn.strategy import (
     DiagnosticStatus,
     IStrategy,
-    PositionEffect,
-    PositionSide,
     StrategyLoader,
-    Trade,
     WorkspaceStrategySource,
 )
 from ohlryn.strategy.capabilities import (

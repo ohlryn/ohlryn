@@ -4,7 +4,7 @@ from datetime import UTC, datetime, timedelta, timezone
 import pytest
 
 from ohlryn.backtest import CostComponentSpec, CostModelSpec
-from ohlryn.strategy import PositionEffect, PositionSide
+from ohlryn.models.trade import PositionEffect, PositionSide
 
 
 def _cost_model(

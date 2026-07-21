@@ -8,7 +8,7 @@ from typing import Any, Protocol
 
 import pandas as pd
 
-from .types import Trade
+from ohlryn.models.trade import Trade
 
 
 class TradeExecutor(Protocol):

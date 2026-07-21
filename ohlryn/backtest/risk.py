@@ -24,7 +24,7 @@ from ohlryn.backtest.spec import (
     MarkPolicySpec,
     _validate_risk_policy_compatibility,
 )
-from ohlryn.strategy import PositionSide
+from ohlryn.models.trade import PositionSide
 
 
 @dataclass(frozen=True)

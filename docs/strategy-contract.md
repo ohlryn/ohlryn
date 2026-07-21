@@ -19,23 +19,27 @@ workspace, or an explicitly deferred package decision.
 ## Import and identity contract
 
 New strategy source imports callback contracts from the `ohlryn.strategy`
-facade. Migration of an existing strategy is an import-only rewrite:
+facade and the canonical callback-visible domain values from
+`ohlryn.models.trade`. Migration of an existing strategy is an import-only rewrite:
 
 | Existing import | Canonical Ohlryn import |
 |---|---|
 | `vector_backtester.simulator.interface.IStrategy` | `ohlryn.strategy.IStrategy` |
-| callback types from `vector_backtester.models.trade` | the same names from `ohlryn.strategy` |
+| callback types from `vector_backtester.models.trade` | the same names from `ohlryn.models.trade` |
 | `vector_backtester.simulator.data.DataProvider` | `ohlryn.strategy.DataProvider` |
 | `vector_backtester.interfaces.IRepository` | `ohlryn.strategy.Repository` |
 | `vector_backtester.simulator.position_manager.PositionManager` | `ohlryn.strategy.TradeExecutor` |
 | `vector_backtester.simulator.risk_manager.RiskManager` | `ohlryn.strategy.RiskManager` |
 
 `ohlryn.strategy.interface` is an Ohlryn compatibility module. It re-exports the
-facade objects and never creates wrapper subclasses. Therefore
-`ohlryn.strategy.interface.IStrategy is ohlryn.strategy.IStrategy`. When the
-private vector consumer is migrated, its historical modules must also re-export
-these exact objects. That consumer change remains outside Ohlryn and must not be
-implemented in its strategy contract package.
+contract objects and never creates wrapper subclasses. Therefore
+`ohlryn.strategy.interface.IStrategy is ohlryn.strategy.IStrategy`. Callback
+domain values are canonicalized in `ohlryn.models.trade`; neither
+`ohlryn.strategy` nor `ohlryn.strategy.interface` exports those names. When the
+vector consumer imports are updated later, they should point directly at
+`ohlryn.models.trade` and not introduce any compatibility type module. That
+consumer change remains outside Ohlryn and must not be implemented in its
+strategy contract package.
 
 Concrete vector-only types, live exchange objects, strategy catalogs, and
 builder/filter implementations do not become Ohlryn dependencies. A strategy
@@ -173,12 +177,14 @@ not implied by this narrow lifecycle contract.
 
 ## Callback domain values
 
-The facade exports the exact objects used in callback annotations and returns:
+The canonical `ohlryn.models.trade` module exports the exact objects used in
+callback annotations and returns:
 
 - `PositionSide`: `LONG=1`, `SHORT=-1`.
 - `StopLossTakeProfitContext`: `initial_entry`, `position_adjustment`, `update`.
 - `OrderType`, `PositionEffect`, `OrderSpec`, and `Order`: strategy order intent
-  and callback-visible execution records. Execution is deferred.
+  and callback-visible execution records. Execution is deferred. These live in
+  `ohlryn.models.trade`.
 - `TakeProfitRequest`: price plus optional `percent`, `amount`, and `tag`.
 - `EntryCandidate`: pair, strategy ID, side, entry price, tag, ranking data.
 - `GridEntry`: level, price, side, stake amount, and filled state.

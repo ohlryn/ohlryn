@@ -11,8 +11,7 @@ from typing import Any, ClassVar, Literal, TypedDict
 
 import pandas as pd
 
-from .services import DataProvider, Repository, RiskManager, TradeExecutor
-from .types import (
+from ohlryn.models.trade import (
     EntryCandidate,
     GridEntry,
     OrderSpec,
@@ -22,6 +21,8 @@ from .types import (
     TakeProfitRequest,
     Trade,
 )
+
+from .services import DataProvider, Repository, RiskManager, TradeExecutor
 
 
 class ParameterContract(TypedDict):
