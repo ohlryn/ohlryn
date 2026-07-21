@@ -8,6 +8,8 @@ The documentation is English-first. Korean translations live under `ko/`.
 
 - [Strategy source contract](strategy-contract.md) — canonical imports,
   callbacks, injected services, compatibility inventory, and capability states.
+- [Trade runtime contract](trade-runtime-contract.md) — canonical runtime
+  model parity, legacy codec fallbacks, and excluded vector-only behavior.
 - [External strategy loader](strategy-loader.md) — trusted workspace source,
   deterministic catalog diagnostics, and explicit class selection.
 - [Strategy dependency ownership](strategy-dependency-ownership.json) — audited

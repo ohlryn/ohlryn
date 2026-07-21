@@ -39,3 +39,24 @@ def test_public_docs_describe_the_supported_loader_without_overclaiming_engine_s
         "does not retroactively narrow generic loader discovery",
     ):
         assert statement in loader_doc
+
+
+def test_public_docs_include_the_trade_runtime_contract_receipt():
+    repository = Path(__file__).parents[1]
+    index = " ".join((repository / "docs" / "index.md").read_text(encoding="utf-8").split())
+    trade_doc = " ".join(
+        (repository / "docs" / "trade-runtime-contract.md").read_text(encoding="utf-8").split()
+    )
+
+    assert "trade-runtime-contract.md" in index
+    for statement in (
+        "migration parity",
+        "Order.to_dict()",
+        "Trade.to_dict()",
+        "take_profit_request",
+        "take_profit",
+        "round-trips losslessly within the approved codec fields",
+        'ValueError("current_average_price must be greater than 0")',
+        "vector-only behavior stays outside this package boundary",
+    ):
+        assert statement in trade_doc

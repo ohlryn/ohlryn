@@ -1,0 +1,75 @@
+# Trade Runtime Contract
+
+This document records the canonical runtime contract for the 10 callback-visible
+domain types in `ohlryn.models.trade`: `PositionSide`, `OrderType`,
+`StopLossTakeProfitContext`, `PositionEffect`, `OrderSpec`,
+`TakeProfitRequest`, `Order`, `Trade`, `EntryCandidate`, and `GridEntry`.
+
+The goal of this contract is migration parity with the existing `vector-backtester`
+consumer behavior, not new engine scope. Ohlryn owns the canonical public
+types; vector-only helper types, simulator/live runtime objects, and adapter
+subclasses remain excluded.
+
+## Public runtime contract
+
+- `OrderSpec.market(price)` and `OrderSpec.limit(price, time_in_force_seconds=60)`
+  remain the public factory helpers.
+- `TakeProfitRequest.to_dict()`, `from_dict()`, and `from_result()` preserve the
+  legacy consumer shape for scalar or structured take-profit requests.
+- `Order.__post_init__()` generates a UUID when `order_id` is falsey.
+- `Order.to_dict()` emits the legacy write payload and intentionally omits
+  `id` and `order_type`; `Order.from_dict()` defaults missing `order_type` to
+  `MARKET`.
+- `Trade.add_order()` mutates the position view for `OPEN`, `ADD`, `REDUCE`,
+  and `CLOSE` orders, including weighted-average updates, realized PnL,
+  successful entry/exit counters, custom tags, and exit state transitions.
+- `Trade.to_dict()` / `Trade.from_dict()` preserve the legacy codec fields and
+  accept the scalar `take_profit` read fallback when `take_profit_request` is
+  absent.
+- `Trade.from_dict()` reconstructs the dataclass through the public constructor
+  path and then restores the serialized dynamic position fields so live
+  position state round-trips losslessly within the approved codec fields even
+  though the legacy payload still omits `id`.
+- `Trade.calculate_unrealized_pnl()` falls back to `entry_price` when
+  `current_average_price <= 0`.
+- `Trade.calculate_unrealized_pnl_pct()` fails closed with
+  `ValueError("current_average_price must be greater than 0")` when
+  `current_average_price <= 0`.
+- `Trade.get_entry_orders()`, `get_filled_orders()`, `get_exit_orders()`,
+  `duration_str`, and `__str__` remain part of the runtime-facing behavior.
+- `GridEntry.to_dict()` / `from_dict()` preserve the grid-level serialization
+  shape used by grid-strategy consumers.
+
+## Legacy compatibility notes
+
+The following legacy read/write behaviors are kept for migration parity:
+
+- `Trade.from_dict()` accepts a scalar `take_profit` fallback and converts it to
+  `TakeProfitRequest(price=...)` when no structured request exists.
+- `Trade.to_dict()` still writes both `take_profit_request` and the scalar
+  `take_profit` compatibility field.
+- `Trade.from_dict()` restores `current_amount`, `current_stake_amount`,
+  `current_average_price`, `max_stake_amount`, `nr_of_successful_entries`,
+  `nr_of_successful_exits`, `orders`, and `custom_data` from the serialized
+  payload after constructor initialization.
+- `Trade.from_dict()` accepts missing `funding_fee` as `0.0`.
+- `Order.from_dict()` accepts missing `fees`, `slippage`, `is_filled`,
+  `tag`, and `realized_pnl` using the legacy defaults.
+
+These compatibility choices are write-side omissions and read-side fallbacks
+only. They do not imply a broader public migration adapter, a compatibility
+module at the package root, or any vector-only DTO surface.
+
+## Explicitly excluded scope
+
+The contract does not add or imply:
+
+- `EntryTarget`, `OrderStatus`, `MarketType`, `MarginMode`, `PendingOrder`, or
+  `get_order_position_effect`
+- simulator, live, WFA, reporting, exchange, or deployment behavior
+- vector-backtester import compatibility modules or subclass adapters
+- additional runtime semantics beyond the exact public constructor, codec, and
+  mutation helpers above
+
+The canonical runtime owner is `ohlryn.models.trade`; vector-only behavior stays
+outside this package boundary and is owned by later consumer migration work.

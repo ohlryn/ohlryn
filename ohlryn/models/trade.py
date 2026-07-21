@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from enum import Enum, StrEnum
@@ -81,6 +82,31 @@ class TakeProfitRequest:
     amount: float | None = None
     tag: str | None = None
 
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "price": self.price,
+            "percent": self.percent,
+            "amount": self.amount,
+            "tag": self.tag,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> TakeProfitRequest:
+        return cls(
+            price=data["price"],
+            percent=data.get("percent"),
+            amount=data.get("amount"),
+            tag=data.get("tag"),
+        )
+
+    @classmethod
+    def from_result(cls, result: float | int | TakeProfitRequest) -> TakeProfitRequest:
+        if isinstance(result, (float, int)):
+            return cls(price=float(result))
+        if isinstance(result, cls):
+            return result
+        raise TypeError(f"Invalid take profit type: {type(result)}")
+
 
 @dataclass
 class Order:
@@ -103,6 +129,50 @@ class Order:
     is_filled: bool = True
     realized_pnl: float = 0.0
     tag: str | None = None
+
+    def __post_init__(self) -> None:
+        if not self.order_id:
+            self.order_id = str(uuid.uuid4())
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "order_id": self.order_id,
+            "client_order_id": self.client_order_id,
+            "timestamp": self.timestamp.isoformat(),
+            "position_effect": self.position_effect.value,
+            "symbol": self.symbol,
+            "side": self.side.name,
+            "price": self.price,
+            "avg_price": self.avg_price,
+            "amount": self.amount,
+            "stake_amount": self.stake_amount,
+            "fees": self.fees,
+            "slippage": self.slippage,
+            "is_filled": self.is_filled,
+            "tag": self.tag,
+            "realized_pnl": self.realized_pnl,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> Order:
+        return cls(
+            order_id=data["order_id"],
+            client_order_id=data["client_order_id"],
+            timestamp=datetime.fromisoformat(data["timestamp"]),
+            order_type=OrderType(data.get("order_type", OrderType.MARKET)),
+            position_effect=PositionEffect(data["position_effect"]),
+            symbol=data["symbol"],
+            side=getattr(PositionSide, data["side"]),
+            price=data["price"],
+            avg_price=data["avg_price"],
+            amount=data["amount"],
+            stake_amount=data["stake_amount"],
+            fees=data.get("fees", 0.0),
+            slippage=data.get("slippage", 0.0),
+            is_filled=data.get("is_filled", True),
+            tag=data.get("tag"),
+            realized_pnl=data.get("realized_pnl", 0.0),
+        )
 
 
 @dataclass
@@ -154,6 +224,65 @@ class Trade:
     def take_profit(self) -> float | None:
         return self.take_profit_request.price if self.take_profit_request else None
 
+    def add_order(self, order: Order) -> None:
+        self.orders.append(order)
+        if order.position_effect == PositionEffect.OPEN:
+            if order.tag:
+                self.set_custom_data("enter_tag", order.tag)
+            if order.is_filled:
+                self.nr_of_successful_entries = 1
+        elif order.position_effect == PositionEffect.ADD:
+            total_value = (self.current_average_price * self.current_amount) + (
+                order.avg_price * order.amount
+            )
+            self.current_amount += order.amount
+            self.current_stake_amount += order.stake_amount
+            self.current_average_price = total_value / self.current_amount
+            self.fees += order.fees
+            self.slippage += order.slippage
+            if order.is_filled:
+                self.nr_of_successful_entries += 1
+            if self.current_stake_amount > self.max_stake_amount:
+                self.max_stake_amount = self.current_stake_amount
+        elif order.position_effect == PositionEffect.REDUCE:
+            avg_price = (
+                self.current_average_price if self.current_average_price > 0 else self.entry_price
+            )
+            realized_pnl = (order.avg_price - avg_price) * order.amount * self.side.value
+            order.realized_pnl = realized_pnl
+            self.pnl += realized_pnl
+            self.current_amount -= order.amount
+            self.current_stake_amount -= order.stake_amount
+            self.fees += order.fees
+            self.slippage += order.slippage
+            if order.is_filled:
+                self.nr_of_successful_exits += 1
+            if self.current_amount <= 0:
+                raise ValueError("current_amount is less than 0")
+        elif order.position_effect == PositionEffect.CLOSE:
+            if order.tag:
+                self.set_custom_data("exit_tag", order.tag)
+            filled_date = order.timestamp
+            avg_price = (
+                self.current_average_price if self.current_average_price > 0 else self.entry_price
+            )
+            realized_pnl = (order.avg_price - avg_price) * order.amount * self.side.value
+            order.realized_pnl = realized_pnl
+            self.pnl += realized_pnl
+            self.current_amount -= order.amount
+            self.current_stake_amount -= order.stake_amount
+            self.fees += order.fees
+            self.slippage += order.slippage
+            if order.is_filled:
+                self.exit_date = filled_date
+                self.exit_price = order.avg_price
+                self.duration = filled_date - self.entry_date
+                self.is_open = False
+                self.pnl_pct = self.calculate_total_pnl_pct()
+                self.nr_of_successful_exits += 1
+        else:
+            raise ValueError(f"Invalid PositionEffect: {order.position_effect}")
+
     def set_custom_data(self, key: str, value: Any) -> None:
         self.custom_data[key] = value
 
@@ -167,10 +296,28 @@ class Trade:
             if order.position_effect in {PositionEffect.OPEN, PositionEffect.ADD}
         ]
 
+    def get_filled_orders(self, position_effect: PositionEffect | None = None) -> list[Order]:
+        orders = [order for order in self.orders if order.is_filled]
+        if position_effect:
+            orders = [order for order in orders if order.position_effect == position_effect]
+        return orders
+
+    def get_exit_orders(self) -> list[Order]:
+        return [
+            order
+            for order in self.orders
+            if order.position_effect in {PositionEffect.CLOSE, PositionEffect.REDUCE}
+        ]
+
     def calculate_unrealized_pnl(self, current_price: float) -> float:
-        return (current_price - self.current_average_price) * self.current_amount * self.side.value
+        avg_price = (
+            self.current_average_price if self.current_average_price > 0 else self.entry_price
+        )
+        return (current_price - avg_price) * self.current_amount * self.side.value
 
     def calculate_unrealized_pnl_pct(self, current_price: float) -> float:
+        if self.current_average_price <= 0:
+            raise ValueError("current_average_price must be greater than 0")
         return (
             (current_price - self.current_average_price)
             / self.current_average_price
@@ -188,6 +335,106 @@ class Trade:
         if self.max_stake_amount == 0:
             return 0.0
         return self.calculate_total_pnl(current_price) / self.max_stake_amount * 100
+
+    @property
+    def duration_str(self) -> str:
+        days = self.duration.days
+        seconds = self.duration.seconds
+        hours = seconds // 3600
+        minutes = (seconds % 3600) // 60
+        return f"{days}d {hours:02d}h {minutes:02d}m"
+
+    def __str__(self) -> str:
+        exit_price = f"{self.exit_price:.2f}" if self.exit_price else "N/A"
+        entry_date = self.entry_date.strftime("%Y-%m-%d %H:%M:%S")
+        exit_date = self.exit_date.strftime("%Y-%m-%d %H:%M:%S") if self.exit_date else "N/A"
+        return (
+            f"[{self.pair}]({entry_date} ~ {exit_date}) {self.side.name} {self.amount} "
+            f"@ {self.entry_price:.2f} -> {exit_price} ({self.pnl:.2f} / {self.pnl_pct:.2f}%)"
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "pair": self.pair,
+            "entry_date": self.entry_date.isoformat(),
+            "exit_date": self.exit_date.isoformat() if self.exit_date else None,
+            "entry_price": self.entry_price,
+            "exit_price": self.exit_price,
+            "side": self.side.name,
+            "stake_amount": self.stake_amount,
+            "amount": self.amount,
+            "leverage": self.leverage,
+            "stop_loss": self.stop_loss,
+            "initial_stop_loss": self.initial_stop_loss,
+            "take_profit_request": (
+                self.take_profit_request.to_dict() if self.take_profit_request else None
+            ),
+            "take_profit": self.take_profit,
+            "is_open": self.is_open,
+            "duration": self.duration.total_seconds(),
+            "pnl": self.pnl,
+            "pnl_pct": self.pnl_pct,
+            "fees": self.fees,
+            "funding_fee": self.funding_fee,
+            "slippage": self.slippage,
+            "orders": [order.to_dict() for order in self.orders],
+            "current_amount": self.current_amount,
+            "current_stake_amount": self.current_stake_amount,
+            "current_average_price": self.current_average_price,
+            "max_stake_amount": self.max_stake_amount,
+            "nr_of_successful_entries": self.nr_of_successful_entries,
+            "nr_of_successful_exits": self.nr_of_successful_exits,
+            "strategy_id": self.strategy_id,
+            "custom_data": self.custom_data if self.custom_data else None,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> Trade:
+        take_profit_request = None
+        if "take_profit_request" in data and data["take_profit_request"]:
+            take_profit_request = TakeProfitRequest.from_dict(data["take_profit_request"])
+        elif "take_profit" in data and data["take_profit"] is not None:
+            take_profit_request = TakeProfitRequest(price=float(data["take_profit"]))
+
+        trade = cls(
+            pair=data["pair"],
+            entry_date=datetime.fromisoformat(data["entry_date"]),
+            entry_price=data["entry_price"],
+            exit_date=datetime.fromisoformat(data["exit_date"]) if data["exit_date"] else None,
+            exit_price=data["exit_price"] if data["exit_price"] else None,
+            side=getattr(PositionSide, data["side"]),
+            stake_amount=data["stake_amount"],
+            amount=data["amount"],
+            leverage=data["leverage"],
+            stop_loss=data["stop_loss"],
+            initial_stop_loss=data.get("initial_stop_loss"),
+            take_profit_request=take_profit_request,
+            is_open=data["is_open"],
+            duration=timedelta(seconds=data["duration"]),
+            pnl=data["pnl"],
+            pnl_pct=data["pnl_pct"],
+            fees=data["fees"],
+            funding_fee=data.get("funding_fee", 0.0),
+            slippage=data["slippage"],
+            current_amount=data["current_amount"],
+            current_stake_amount=data["current_stake_amount"],
+            current_average_price=data["current_average_price"],
+            max_stake_amount=data["max_stake_amount"],
+            nr_of_successful_entries=data["nr_of_successful_entries"],
+            nr_of_successful_exits=data["nr_of_successful_exits"],
+            strategy_id=data.get("strategy_id"),
+        )
+        trade.current_amount = data["current_amount"]
+        trade.current_stake_amount = data["current_stake_amount"]
+        trade.current_average_price = data["current_average_price"]
+        trade.max_stake_amount = data["max_stake_amount"]
+        trade.nr_of_successful_entries = data["nr_of_successful_entries"]
+        trade.nr_of_successful_exits = data["nr_of_successful_exits"]
+        if "orders" in data:
+            trade.orders = [Order.from_dict(order_data) for order_data in data["orders"]]
+        if "custom_data" in data and data["custom_data"] is not None:
+            trade.custom_data = data["custom_data"]
+        return trade
 
 
 @dataclass
@@ -211,3 +458,22 @@ class GridEntry:
     position_side: PositionSide
     stake_amount: float
     filled: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "level": self.level,
+            "price": self.price,
+            "position_side": self.position_side.name,
+            "stake_amount": self.stake_amount,
+            "filled": self.filled,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> GridEntry:
+        return cls(
+            level=data["level"],
+            price=data["price"],
+            position_side=getattr(PositionSide, data["position_side"]),
+            stake_amount=data["stake_amount"],
+            filled=data["filled"],
+        )
