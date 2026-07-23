@@ -2,10 +2,11 @@
 
 import subprocess
 import sys
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import get_type_hints
 from zoneinfo import ZoneInfo
 
+import pandas as pd
 import pytest
 
 from ohlryn.backtest.spec import CalendarKind, TradingCalendarSpec
@@ -13,6 +14,7 @@ from ohlryn.calendar import (
     CalendarId,
     TradingCalendar,
     get_calendar,
+    intervals_overlap_open,
     is_order_eligible,
     next_open,
 )
@@ -242,6 +244,33 @@ def test_next_open_obeys_each_profile_boundary(
     assert next_open(get_calendar(calendar_id), at) == expected
 
 
+def test_bulk_interval_overlap_uses_half_open_boundary() -> None:
+    calendar = get_calendar(CalendarId.US_RTH)
+    starts = pd.DatetimeIndex(
+        [
+            datetime(2026, 3, 2, 14, 15, tzinfo=UTC),
+            datetime(2026, 3, 2, 14, 30, tzinfo=UTC),
+        ]
+    )
+
+    assert intervals_overlap_open(
+        calendar,
+        starts,
+        timedelta(minutes=15),
+    ).tolist() == [False, True]
+
+
+def test_bulk_interval_overlap_rejects_missing_starts() -> None:
+    starts = pd.DatetimeIndex([pd.NaT], tz="UTC")
+
+    with pytest.raises(ValueError, match="missing"):
+        intervals_overlap_open(
+            get_calendar(CalendarId.ALWAYS_OPEN),
+            starts,
+            timedelta(minutes=1),
+        )
+
+
 def test_calendar_runtime_and_candle_adapter_are_direct_module_imports_only() -> None:
     import ohlryn
     import ohlryn.backtest as backtest
@@ -252,14 +281,16 @@ def test_calendar_runtime_and_candle_adapter_are_direct_module_imports_only() ->
     assert calendar.CalendarId.__module__ == "ohlryn.calendar"
     assert calendar.TradingCalendar.__module__ == "ohlryn.calendar"
     assert calendar.get_calendar.__module__ == "ohlryn.calendar"
+    assert calendar.intervals_overlap_open.__module__ == "ohlryn.calendar"
     assert calendar.is_order_eligible.__module__ == "ohlryn.calendar"
     assert calendar.next_open.__module__ == "ohlryn.calendar"
-    assert candle_adapter.filter_calendar_overlaps.__module__ == "ohlryn.backtest.candle_adapter"
+    assert candle_adapter.filter_calendar_overlaps.__module__ == "ohlryn.data.pipeline"
     for module in (ohlryn, config, backtest):
         for name in (
             "CalendarId",
             "TradingCalendar",
             "get_calendar",
+            "intervals_overlap_open",
             "is_order_eligible",
             "next_open",
             "filter_calendar_overlaps",

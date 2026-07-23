@@ -18,6 +18,9 @@ The documentation is English-first. Korean translations live under `ko/`.
 - [Trading calendar runtime](trading-calendar.md) — canonical profiles,
   order-eligibility and next-open semantics, candle-overlap filtering, and
   unsupported holiday behavior.
+- [Market data contract](market-data.md) — canonical CandleFrame identity,
+  interval-complete reads, strategy DataFrame projection, source adapters,
+  historical/live lifecycle, and application query boundary.
 - [Strategy dependency ownership](strategy-dependency-ownership.json) — audited
   public/private/external/deferred disposition for migration dependencies.
 
@@ -354,7 +357,7 @@ private/vector assets remain outside the tracer.
 
 ## Candle Inputs
 
-`ohlryn.backtest.candles` owns the immutable, storage-agnostic `Candle` and
+`ohlryn.data.candles` owns the immutable, storage-agnostic `Candle` and
 `CandleFrame` contracts. A candle contains an aware UTC `open_time` and finite
 OHLCV numbers. Volume cannot be negative, and high/low must enclose open and
 close. Its interval is half-open: `[open_time, open_time + timeframe)`.
@@ -377,7 +380,7 @@ integral integers and floats as the same numeric value.
 ```python
 from datetime import UTC, datetime, timedelta
 
-from ohlryn.backtest import CandleFrame
+from ohlryn.data import CandleFrame
 
 frame = CandleFrame(
     instrument_id="BTC-USDT",
@@ -395,12 +398,9 @@ frame = CandleFrame(
 )
 ```
 
-File formats, storage, execution, and reaggregation remain outside this input
-contract. Calendar-aware interval filtering is a separate adapter described in
-the [trading calendar runtime contract](trading-calendar.md).
-
-Internally, candles currently reuse the run-spec numeric canonicalization and
-mapping validators so both fingerprints retain identical number semantics.
-Candles and accounting share a small internal UTC normalization seam. These
-helpers are not public API; broader numeric and mapping validation extraction
-remains deferred until another domain consumer justifies that ownership seam.
+Source adapters, point-in-time reads, strategy DataFrame projection,
+reaggregation, and historical/live lifecycle are specified by the
+[market data contract](market-data.md). Calendar-aware interval filtering is
+also described in the [trading calendar runtime contract](trading-calendar.md).
+Execution arrays, signals, and parameter-schedule projections remain outside
+the data core.

@@ -10,6 +10,7 @@ from typing import Never
 from zoneinfo import ZoneInfo
 
 import numpy as np
+import pandas as pd
 
 from ohlryn.backtest.spec import CalendarKind, TradingCalendarSpec
 
@@ -146,6 +147,46 @@ def next_open(calendar: TradingCalendar, at: datetime) -> datetime:
     raise RuntimeError(f"calendar {calendar.id.value} has no opening within one week")
 
 
+def intervals_overlap_open(
+    calendar: TradingCalendar,
+    starts: pd.DatetimeIndex,
+    duration: timedelta,
+) -> np.ndarray:
+    """Return a mask for intervals containing an order-eligible instant."""
+
+    if not isinstance(starts, pd.DatetimeIndex) or starts.tz is None:
+        raise ValueError("calendar interval starts must be an aware DatetimeIndex")
+    if starts.hasnans:
+        raise ValueError("calendar interval starts must not contain missing values")
+    if not isinstance(duration, timedelta) or duration <= timedelta(0):
+        raise ValueError("calendar interval duration must be a positive timedelta")
+    if starts.empty:
+        return np.zeros(0, dtype=bool)
+    if calendar.id is CalendarId.ALWAYS_OPEN:
+        return np.ones(len(starts), dtype=bool)
+
+    local = starts.tz_convert(calendar.timezone)
+    minute_of_week = (
+        local.dayofweek.to_numpy() * _MINUTES_PER_DAY
+        + local.hour.to_numpy() * 60
+        + local.minute.to_numpy()
+    )
+    gap_minutes = _minutes_to_next_open(calendar.id)[minute_of_week]
+    mask = gap_minutes == 0
+    closed = ~mask
+    if closed.any():
+        local_minute = (
+            local[closed].tz_localize(None).floor("min")
+            + pd.to_timedelta(gap_minutes[closed], unit="m")
+        )
+        following_open = local_minute.tz_localize(
+            calendar.timezone,
+        ).tz_convert("UTC")
+        open_utc = starts[closed].tz_convert("UTC")
+        mask[closed] = (following_open - open_utc) < duration
+    return mask
+
+
 def _require_aware(at: datetime) -> None:
     if not isinstance(at, datetime) or at.tzinfo is None or at.utcoffset() is None:
         raise ValueError("order-eligibility instant must be timezone-aware")
@@ -213,6 +254,7 @@ __all__ = [
     "CalendarId",
     "TradingCalendar",
     "get_calendar",
+    "intervals_overlap_open",
     "is_order_eligible",
     "next_open",
 ]

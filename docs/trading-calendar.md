@@ -10,12 +10,13 @@ arbitrary session rules.
 Resolve profiles and evaluate instants through the direct calendar module:
 
 ```python
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from ohlryn.calendar import (
     CalendarId,
     TradingCalendar,
     get_calendar,
+    intervals_overlap_open,
     is_order_eligible,
     next_open,
 )
@@ -27,12 +28,12 @@ eligible = is_order_eligible(calendar, instant)
 opening = next_open(calendar, instant)
 ```
 
-The public candle adapter is a separate, direct import:
+The canonical candle filtering import is owned by `ohlryn.data`:
 
 ```python
 from datetime import timedelta
 
-from ohlryn.backtest.candle_adapter import filter_calendar_overlaps
+from ohlryn.data import filter_calendar_overlaps
 
 filtered = filter_calendar_overlaps(
     frame,
@@ -41,8 +42,10 @@ filtered = filter_calendar_overlaps(
 )
 ```
 
-These objects are not re-exported from `ohlryn`, `ohlryn.backtest`, or
-`ohlryn.config`. The direct module paths are the stable public boundary.
+`ohlryn.backtest.candle_adapter` remains a compatibility-only facade for
+existing consumers. Calendar objects are not re-exported from `ohlryn`,
+`ohlryn.backtest`, or `ohlryn.config`; the direct `ohlryn.calendar` paths and
+the canonical `ohlryn.data` pipeline are the stable public boundaries.
 
 ## Canonical profiles
 
@@ -73,6 +76,10 @@ Otherwise it returns the first eligible wall-clock opening expressed in the
 input timezone. Openings are constructed in the profile timezone, so UTC
 durations change correctly across DST boundaries.
 
+`intervals_overlap_open` evaluates an aware `DatetimeIndex` of positive
+half-open intervals as one bulk operation. Candle filtering consumes this
+public calendar seam instead of depending on calendar implementation details.
+
 The profiles are weekly schedules, not exchange holiday datasets; holiday and
 early-close calendars remain unsupported. Ad-hoc session providers and
 user-defined calendar metadata are also outside this version.
@@ -93,10 +100,10 @@ are normalized to UTC before calendar conversion. All profiles reject
 non-positive timeframes. Empty frames and `always_open` frames are returned
 unchanged; filtered results have a fresh positional index.
 
-The adapter performs bulk weekly-schedule lookup and then localizes candidate
-openings in the profile timezone. This preserves exact overlap decisions over
-spring and fall DST transitions. It does not read candle files, infer a
-timeframe, aggregate bars, fill gaps, or mutate the input frame.
+The pipeline delegates interval decisions to the public calendar overlap
+predicate, which preserves exact decisions over spring and fall DST
+transitions. It does not read candle files, infer a timeframe, aggregate bars,
+fill gaps, or mutate the input frame.
 
 ## Compatibility boundary
 

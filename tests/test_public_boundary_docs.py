@@ -78,10 +78,31 @@ def test_public_docs_include_the_trading_calendar_runtime_contract():
         "us_rth",
         "cme_globex",
         "off_us_rth",
-        "ohlryn.backtest.candle_adapter",
+        "from ohlryn.data import",
+        "compatibility-only",
         "half-open",
         "DST",
         "holiday and early-close calendars remain unsupported",
         "vector-bug",
     ):
         assert statement in calendar_doc
+
+
+def test_public_docs_include_the_market_data_contract():
+    repository = Path(__file__).parents[1]
+    index = " ".join((repository / "docs" / "index.md").read_text(encoding="utf-8").split())
+    data_doc = " ".join(
+        (repository / "docs" / "market-data.md").read_text(encoding="utf-8").split()
+    )
+
+    assert "market-data.md" in index
+    for statement in (
+        "ohlryn.data",
+        "open_time + timeframe <= as_of",
+        "HistoricalCandleProvider",
+        "LiveCandleProvider",
+        "per-key single-flight",
+        "CandleQueryService",
+        "monitor remains an API client",
+    ):
+        assert statement in data_doc

@@ -287,3 +287,21 @@ def test_mutable_class_defaults_are_isolated_per_strategy_instance():
     assert second.indicator_param_keys == ["window"]
     assert second.charts["main"]["window"]["color"] == "blue"
     assert Strategy.param_schedule[0]["params"]["window"] == 10
+
+
+def test_data_provider_keeps_optional_market_data_out_of_minimal_contract() -> None:
+    from ohlryn.strategy import (
+        DataProvider,
+        FundingRateProvider,
+        OpenInterestProvider,
+        TakerVolumeProvider,
+    )
+
+    assert not hasattr(DataProvider, "load_oi_data")
+    assert not hasattr(DataProvider, "load_taker_volume_data")
+    assert hasattr(OpenInterestProvider, "load_oi_data")
+    assert hasattr(TakerVolumeProvider, "load_taker_volume_data")
+    assert hasattr(FundingRateProvider, "load_funding_rate_data")
+    assert "dataframes" not in DataProvider.__annotations__
+    assert "start_date" not in DataProvider.__annotations__
+    assert "end_date" not in DataProvider.__annotations__

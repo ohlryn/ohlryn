@@ -1,0 +1,71 @@
+# Market Data Contract
+
+`ohlryn.data` owns the public Python candle mechanism shared by bounded
+historical runs and incremental live consumers. It does not own exchange
+credentials, private data endpoints, strategy configuration, server DTOs, or
+execution projections.
+
+## Canonical candle values
+
+`Candle` and `CandleFrame` are immutable, source-neutral domain values.
+`CandleFrame` uses an aware UTC `open_time`, one positive `timedelta`, stable
+ascending unique rows, valid OHLC envelopes, and non-negative volume. Existing
+`ohlryn.backtest` imports re-export the same objects; there is no second candle
+identity.
+
+The strategy callback projection is different by design:
+
+- `date`, `open`, `high`, `low`, `close`, and `volume` are required columns.
+- `date` is aware UTC and equals the stable ascending unique UTC
+  `DatetimeIndex`.
+- Strategies may add analyzed columns, but publishing an analyzed frame
+  revalidates the canonical date and OHLCV portion and stores a defensive copy.
+
+## Point-in-time reads
+
+`CandleReader.read_candles(instrument_id, timeframe, *, as_of, limit)` is the
+minimal source-independent read contract. `as_of` is required; full-snapshot
+acquisition and point-in-time reads are not selected through an implicit
+optional argument. A candle is visible only when:
+
+```text
+candle.open_time + timeframe <= as_of
+```
+
+This interval-end rule excludes a newly opened or still-forming candle. No data
+is represented by `None` at the domain boundary and by the canonical empty
+strategy DataFrame at the callback boundary. Explicit reads and analyzed reads
+use the same cutoff. Open interest, taker volume, and funding rates remain
+optional strategy capabilities rather than methods on the minimal candle
+provider.
+
+## Source and lifecycle adapters
+
+- `LocalJsonCandleSource` is the strict v1 local fixture/storage adapter.
+- `DataFrameCandleSource` projects an explicit time column plus OHLCV, converts
+  aware timestamps to UTC, sorts stably, and rejects duplicates.
+- `HistoricalCandleProvider` is the explicit lifecycle adapter for immutable,
+  run-bounded snapshots.
+- `LiveCandleProvider` owns incremental replacement by `open_time`, bounded
+  retention, and per-key single-flight refresh. Common point-in-time reads
+  require `as_of`; `read_current_candles` is the separate live convenience
+  that uses the injected clock.
+
+The live source protocol returns validated `CandleFrame` snapshots. Concrete
+exchange clients, authentication, stream health, mark price, and pre-close
+evaluation policies belong to downstream adapters.
+
+## Shared transformations and application boundary
+
+`reaggregate_candles` accepts only an integer-multiple target timeframe. It
+emits complete epoch-aligned windows, uses first/max/min/last/sum OHLCV
+aggregation, preserves gaps, and does not synthesize partial windows.
+Calendar-overlap filtering is also owned by the source-neutral data pipeline.
+
+`CandleQueryService` is the transport-neutral application seam. A future server
+may project its result into a versioned API DTO, while a monitor remains an API
+client. `CandleQuery` requires an explicit `as_of`. Strategy composition
+supplies its runtime clock to `StrategyDataView`; the view captures the raw
+snapshot delivered to a strategy and reuses it when publishing analyzed data,
+even if the clock crosses a candle boundary. `ohlryn.data` has no dependency
+on server or monitor code.

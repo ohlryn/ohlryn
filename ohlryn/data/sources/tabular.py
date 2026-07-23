@@ -1,0 +1,53 @@
+"""Tabular storage adapter into the canonical CandleFrame contract."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import timedelta
+
+import pandas as pd
+
+from ohlryn.data.candles import CandleFrame
+
+_OHLCV = ("open", "high", "low", "close", "volume")
+
+
+@dataclass(frozen=True, slots=True)
+class DataFrameCandleSource:
+    """Normalize one explicit pandas table without guessing its time column."""
+
+    instrument_id: str
+    timeframe: timedelta
+    frame: pd.DataFrame
+    open_time_column: str = "date"
+
+    def load_candles(self) -> CandleFrame:
+        if not isinstance(self.frame, pd.DataFrame):
+            raise ValueError("tabular candle source requires a pandas DataFrame")
+        required = (self.open_time_column, *_OHLCV)
+        missing = [name for name in required if name not in self.frame.columns]
+        if missing:
+            raise ValueError(f"tabular candle source requires column: {missing[0]}")
+        values = self.frame.loc[:, required].copy(deep=True)
+        try:
+            timestamps = pd.to_datetime(values[self.open_time_column])
+        except (TypeError, ValueError) as exc:
+            raise ValueError("tabular candle timestamps must be timezone-aware UTC") from exc
+        if timestamps.dt.tz is None:
+            raise ValueError("tabular candle timestamps must be timezone-aware UTC")
+        timestamps = timestamps.dt.tz_convert("UTC")
+        values[self.open_time_column] = timestamps
+        values = values.sort_values(self.open_time_column, kind="stable")
+        if values[self.open_time_column].duplicated().any():
+            raise ValueError("tabular candle timestamps must be unique")
+        rows = [
+            {
+                "open_time": row[self.open_time_column].to_pydatetime(),
+                **{name: row[name] for name in _OHLCV},
+            }
+            for _, row in values.iterrows()
+        ]
+        return CandleFrame(self.instrument_id, self.timeframe, rows)
+
+
+__all__ = ["DataFrameCandleSource"]

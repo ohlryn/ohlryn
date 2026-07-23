@@ -23,15 +23,22 @@ from ohlryn.backtest._validation import (
 )
 from ohlryn.backtest.accounting import calculate_fill_cost
 from ohlryn.backtest.artifacts import LocalRunArtifactStore, RunArtifact, RunManifest
-from ohlryn.backtest.candles import Candle, CandleFrame
 from ohlryn.backtest.execution import ExecutionStage, resolve_execution_stage_order
 from ohlryn.backtest.local_data import load_local_candle_frame, parse_timeframe
 from ohlryn.backtest.risk import InstrumentCandle, RiskPosition, evaluate_liquidation
 from ohlryn.backtest.spec import BacktestSpec, MarginPolicy
+from ohlryn.data import (
+    STRATEGY_CANDLE_COLUMNS,
+    CandleFrame,
+    InMemoryCandleReader,
+    empty_strategy_frame,
+    to_strategy_frame,
+)
 from ohlryn.models.trade import PositionEffect, PositionSide, Trade
 from ohlryn.strategy import (
     DiagnosticStatus,
     IStrategy,
+    StrategyDataView,
     StrategyLoader,
     WorkspaceStrategySource,
 )
@@ -46,14 +53,7 @@ from ohlryn.strategy.capabilities import (
 
 _TOY_MAX_ABS_NUMBER = Decimal("1e50")
 _TOY_MIN_POSITIVE_NUMBER = Decimal("1e-50")
-_CANONICAL_CANDLE_FIELDS = (
-    "open_time",
-    "open",
-    "high",
-    "low",
-    "close",
-    "volume",
-)
+_CANONICAL_CANDLE_FIELDS = STRATEGY_CANDLE_COLUMNS
 _TOY_ALLOWED_STRATEGY_CAPABILITIES = frozenset(
     {
         "strategy.contract",
@@ -487,34 +487,35 @@ class _DataProvider:
     """
 
     def __init__(self, frame: CandleFrame) -> None:
-        self.start_date: datetime | None = None
-        self.end_date: datetime | None = None
-        self.dataframes: dict[tuple[str, str], pd.DataFrame] = {}
-        self._raw = _empty_callback_frame()
-        self._analyzed: dict[tuple[str, str], pd.DataFrame] = {}
+        self._view = StrategyDataView(
+            InMemoryCandleReader(),
+            clock=lambda: frame.candles[0].open_time,
+        )
         self._active_key: tuple[str, str] | None = None
 
     def set_prefix(self, frame: CandleFrame, end: int, timeframe: str) -> pd.DataFrame:
-        self._raw = pd.DataFrame(
-            [_candle_row(candle) for candle in frame.candles[:end]],
-            columns=_CANONICAL_CANDLE_FIELDS,
+        prefix = CandleFrame(
+            frame.instrument_id,
+            frame.timeframe,
+            frame.candles[:end],
         )
-        self.start_date = self._raw.iloc[0]["open_time"]
-        self.end_date = self._raw.iloc[-1]["open_time"]
+        cutoff = prefix.candles[-1].open_time + prefix.timeframe
+        self._view = StrategyDataView(
+            InMemoryCandleReader([prefix]),
+            clock=lambda: cutoff,
+        )
         self._active_key = (frame.instrument_id, timeframe)
-        self.dataframes[self._active_key] = self._raw.copy(deep=True)
-        self._analyzed[self._active_key] = self._raw.copy(deep=True)
-        return self._raw.copy(deep=True)
+        raw = to_strategy_frame(prefix)
+        self._view.publish_analyzed(frame.instrument_id, timeframe, raw)
+        return raw
 
     def set_analyzed(self, value: pd.DataFrame) -> None:
         if self._active_key is None:
             raise BacktestRunError("analyzed data cannot be published before a candle prefix")
-        self._analyzed[self._active_key] = value.copy(deep=True)
+        self._view.publish_analyzed(*self._active_key, value)
 
     def load_ohlcv_data(self, pair: str, timeframe: str) -> pd.DataFrame:
-        if self._active_key != (pair, timeframe):
-            return _empty_callback_frame()
-        return self._raw.copy(deep=True)
+        return self._view.load_ohlcv_data(pair, timeframe)
 
     def load_oi_data(self, pair: str, timeframe: str) -> pd.DataFrame:
         raise BacktestRunError("open-interest data is unsupported by the toy tracer")
@@ -525,22 +526,14 @@ class _DataProvider:
     def get_analyzed_dataframe(
         self, pair: str, timeframe: str, current_time: datetime | None = None
     ) -> pd.DataFrame:
-        frame = self._analyzed.get((pair, timeframe))
-        if frame is None:
-            return _empty_callback_frame()
-        if current_time is not None:
-            frame = frame.loc[frame["open_time"] <= current_time]
-        return frame.copy(deep=True)
+        return self._view.get_analyzed_dataframe(pair, timeframe, current_time)
 
     def get_latest_bar(self, pair: str, timeframe: str, current_time: datetime) -> Any:
-        if self._active_key != (pair, timeframe):
-            return None
-        matches = self._raw.loc[self._raw["open_time"] <= current_time]
-        return matches.iloc[-1].to_dict() if not matches.empty else None
+        return self._view.get_latest_bar(pair, timeframe, current_time)
 
 
 def _empty_callback_frame() -> pd.DataFrame:
-    return pd.DataFrame(columns=_CANONICAL_CANDLE_FIELDS)
+    return empty_strategy_frame()
 
 
 class _Repository:
@@ -845,17 +838,6 @@ def _artifact(manifest, trade, equity, final_cash):
         "net_profit": trade["net_pnl"],
     }
     return RunArtifact(manifest, report, [trade], equity)
-
-
-def _candle_row(candle: Candle) -> dict[str, Any]:
-    return {
-        "open_time": candle.open_time,
-        "open": candle.open,
-        "high": candle.high,
-        "low": candle.low,
-        "close": candle.close,
-        "volume": candle.volume,
-    }
 
 
 def _timestamp(value: datetime) -> str:

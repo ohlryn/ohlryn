@@ -35,6 +35,27 @@ def test_backtest_package_reexports_canonical_domain_objects() -> None:
     assert backtest.StrategyConfig is spec.StrategyConfig
 
 
+def test_candles_have_one_identity_owned_by_data_module() -> None:
+    from ohlryn import backtest, data
+    from ohlryn.backtest import candles as legacy_candles
+    from ohlryn.data import candles
+
+    assert (
+        candles.Candle
+        is data.Candle
+        is legacy_candles.Candle
+        is backtest.Candle
+    )
+    assert (
+        candles.CandleFrame
+        is data.CandleFrame
+        is legacy_candles.CandleFrame
+        is backtest.CandleFrame
+    )
+    assert candles.Candle.__module__ == "ohlryn.data.candles"
+    assert candles.CandleFrame.__module__ == "ohlryn.data.candles"
+
+
 def test_validation_error_has_one_identity_owned_by_validation_module() -> None:
     from ohlryn import backtest, config
     from ohlryn.backtest import _validation
@@ -45,7 +66,7 @@ def test_validation_error_has_one_identity_owned_by_validation_module() -> None:
         is config.SpecValidationError
         is backtest.SpecValidationError
     )
-    assert _validation.SpecValidationError.__module__ == "ohlryn.backtest._validation"
+    assert _validation.SpecValidationError.__module__ == "ohlryn._validation"
 
 
 def test_run_artifact_and_randomness_exports_keep_canonical_identity() -> None:

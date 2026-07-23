@@ -24,15 +24,7 @@ class TradeExecutor(Protocol):
 class DataProvider(Protocol):
     """Point-in-time market data visible to a strategy."""
 
-    start_date: datetime | None
-    end_date: datetime | None
-    dataframes: dict[tuple[str, str], pd.DataFrame]
-
     def load_ohlcv_data(self, pair: str, timeframe: str) -> pd.DataFrame: ...
-
-    def load_oi_data(self, pair: str, timeframe: str) -> pd.DataFrame: ...
-
-    def load_taker_volume_data(self, pair: str, timeframe: str) -> pd.DataFrame: ...
 
     def get_analyzed_dataframe(
         self,
@@ -44,6 +36,24 @@ class DataProvider(Protocol):
     def get_latest_bar(
         self, pair: str, timeframe: str, current_time: datetime
     ) -> Mapping[str, Any] | None: ...
+
+
+class OpenInterestProvider(Protocol):
+    """Optional point-in-time open-interest capability."""
+
+    def load_oi_data(self, pair: str, timeframe: str) -> pd.DataFrame: ...
+
+
+class TakerVolumeProvider(Protocol):
+    """Optional point-in-time taker-volume capability."""
+
+    def load_taker_volume_data(self, pair: str, timeframe: str) -> pd.DataFrame: ...
+
+
+class FundingRateProvider(Protocol):
+    """Optional point-in-time funding-rate capability."""
+
+    def load_funding_rate_data(self, pair: str, timeframe: str) -> pd.DataFrame: ...
 
 
 class Repository(Protocol):

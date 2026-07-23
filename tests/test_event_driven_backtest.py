@@ -911,19 +911,22 @@ class ToyStrategy(IStrategy):
         assert isinstance(
             self.dp.get_analyzed_dataframe(pair, self.timeframe), pd.DataFrame
         )
-        self.dp.dataframes[(pair, self.timeframe)].loc[:, "close"] = -1
+        assert dataframe.index.equals(pd.DatetimeIndex(dataframe["date"]))
+        raw.loc[:, "close"] = -1
         assert self.dp.load_ohlcv_data(pair, self.timeframe)["close"].iloc[-1] > 0
         dataframe["rolling_close"] = dataframe["close"].rolling(2, min_periods=1).mean()
         return dataframe
 
     async def calculate_entry_trend(self, pair, dataframe):
         assert isinstance(dataframe, pd.DataFrame)
-        dataframe["enter_long"] = dataframe.index == 0
+        dataframe["enter_long"] = dataframe.index == dataframe.index[0]
         return dataframe
 
     async def calculate_exit_trend(self, pair, dataframe):
         assert isinstance(dataframe, pd.DataFrame)
-        dataframe["exit_long"] = dataframe.index == 2
+        dataframe["exit_long"] = False
+        if len(dataframe) >= 3:
+            dataframe.loc[dataframe.index[2], "exit_long"] = True
         return dataframe
 """.lstrip(),
         encoding="utf-8",
@@ -989,9 +992,6 @@ class ToyStrategy(IStrategy):
 
     async def bot_start(self):
         payload = {{
-            "start_date": self.dp.start_date.isoformat() if self.dp.start_date else None,
-            "end_date": self.dp.end_date.isoformat() if self.dp.end_date else None,
-            "dataframes": len(self.dp.dataframes),
             "ohlcv": self.dp.load_ohlcv_data("TOY-USDT", "1h").to_dict("records"),
             "analyzed": self.dp.get_analyzed_dataframe(
                 "TOY-USDT", "1h"
@@ -1022,9 +1022,6 @@ class ToyStrategy(IStrategy):
     run_backtest(inputs)
 
     assert json.loads(observations.read_text(encoding="utf-8")) == {
-        "start_date": None,
-        "end_date": None,
-        "dataframes": 0,
         "ohlcv": [],
         "analyzed": [],
         "latest": None,
@@ -1049,20 +1046,18 @@ class ToyStrategy(IStrategy):
         raw = self.dp.load_ohlcv_data(pair, self.timeframe)
         analyzed = self.dp.get_analyzed_dataframe(pair, self.timeframe)
         latest = self.dp.get_latest_bar(pair, self.timeframe, datetime(2099, 1, 1, tzinfo=UTC))
-        as_of = datetime(2026, 1, 1, tzinfo=UTC)
+        as_of = datetime(2026, 1, 1, 1, tzinfo=UTC)
         analyzed_as_of = self.dp.get_analyzed_dataframe(pair, self.timeframe, as_of)
         latest_as_of = self.dp.get_latest_bar(pair, self.timeframe, as_of)
         payload = {{
             "stage": stage,
-            "start_date": self.dp.start_date.isoformat() if self.dp.start_date else None,
-            "end_date": self.dp.end_date.isoformat() if self.dp.end_date else None,
-            "raw_times": [value.isoformat() for value in raw["open_time"]],
-            "analyzed_times": [value.isoformat() for value in analyzed["open_time"]],
-            "latest_time": latest["open_time"].isoformat() if latest else None,
+            "raw_times": [value.isoformat() for value in raw["date"]],
+            "analyzed_times": [value.isoformat() for value in analyzed["date"]],
+            "latest_time": latest["date"].isoformat() if latest else None,
             "analyzed_as_of_times": [
-                value.isoformat() for value in analyzed_as_of["open_time"]
+                value.isoformat() for value in analyzed_as_of["date"]
             ],
-            "latest_as_of_time": latest_as_of["open_time"].isoformat() if latest_as_of else None,
+            "latest_as_of_time": latest_as_of["date"].isoformat() if latest_as_of else None,
             "wrong_pair_raw_count": len(
                 self.dp.load_ohlcv_data("OTHER-USDT", self.timeframe)
             ),
@@ -1120,8 +1115,6 @@ class ToyStrategy(IStrategy):
     for index in range(1, 5):
         current_time = f"2026-01-01T0{index - 1}:00:00+00:00"
         for record in prefix_records[(index - 1) * 3 : index * 3]:
-            assert record["start_date"] == first_time
-            assert record["end_date"] == current_time
             assert len(record["raw_times"]) == index
             assert len(record["analyzed_times"]) == index
             assert record["raw_times"][-1] == current_time
@@ -1129,7 +1122,6 @@ class ToyStrategy(IStrategy):
             assert record["latest_time"] == current_time
             assert all(timestamp <= current_time for timestamp in record["analyzed_times"])
     assert records[-1]["stage"] == "bot_end"
-    assert records[-1]["end_date"] == "2026-01-01T03:00:00+00:00"
     assert len(records[-1]["raw_times"]) == len(result.artifact.equity) == 4
     assert len(records[-1]["analyzed_times"]) == len(records[-1]["raw_times"])
     for record in records:
@@ -1170,7 +1162,7 @@ class ToyStrategy(IStrategy):
 
     async def calculate_indicators(self, pair, dataframe):
         rows = dataframe
-        rows.loc[:, "open_time"] = rows.iloc[0]["open_time"]
+        rows.loc[:, "date"] = rows.iloc[0]["date"]
         return rows
 
     async def calculate_entry_trend(self, pair, dataframe):
@@ -1188,13 +1180,13 @@ class ToyStrategy(IStrategy):
 
     with pytest.raises(
         BacktestRunError,
-        match="calculate_indicators.*open_time",
+        match="calculate_indicators.*date",
     ):
         run_backtest(inputs)
 
     assert lifecycle_path.read_text(encoding="utf-8").splitlines() == [
         "start",
-        "end:2:1",
+        "end:2:0",
     ]
     assert not inputs.output_root.exists()
 
@@ -1225,7 +1217,7 @@ class ToyStrategy(IStrategy):
         (
             "exit",
             "rows = rows.iloc[::-1].reset_index(drop=True) if len(rows) > 1 else rows",
-            r"calculate_exit.*open_time",
+            r"calculate_exit.*index",
         ),
     ],
 )
@@ -1290,8 +1282,8 @@ class ToyStrategy(IStrategy):
         ),
         (
             "entry",
-            'dataframe.loc[dataframe.index[-1], "open_time"] = dataframe.iloc[0]["open_time"]',
-            "open_time",
+            'dataframe.loc[dataframe.index[-1], "date"] = dataframe.iloc[0]["date"]',
+            "date",
         ),
         ("exit", 'dataframe.loc[dataframe.index[-1], "close"] += 1', "close"),
     ],
@@ -1421,8 +1413,7 @@ class ToyStrategy(IStrategy):
     async def bot_end(self):
         with open({str(lifecycle_path)!r}, "a", encoding="utf-8") as handle:
             handle.write(
-                f"end:{{self.dp.end_date.isoformat()}}:"
-                f"{{len(self.dp.load_ohlcv_data('TOY-USDT', '1h'))}}:"
+                f"end:{{len(self.dp.load_ohlcv_data('TOY-USDT', '1h'))}}:"
                 f"{{len(self.dp.get_analyzed_dataframe('TOY-USDT', '1h'))}}:"
                 f"{{len(self.dp.get_analyzed_dataframe('OTHER-USDT', '1h'))}}\\n"
             )
@@ -1444,7 +1435,7 @@ class ToyStrategy(IStrategy):
 
     assert lifecycle_path.read_text(encoding="utf-8").splitlines() == [
         "start",
-        "end:2026-01-01T00:00:00+00:00:1:1:0",
+        "end:1:1:0",
     ]
     assert not inputs.output_root.exists()
 

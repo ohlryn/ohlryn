@@ -129,10 +129,13 @@ The three signal callbacks retain the vector-backtester Python strategy
 surface as an explicit `pandas.DataFrame → pandas.DataFrame` contract. An
 existing strategy can keep its callback shape while changing the canonical
 base-class import to Ohlryn. Strategies may add derived indicator and boolean
-signal columns with vectorized pandas operations. Engine-owned index, row
-order, `open_time`, OHLCV values, and canonical dtypes are immutable at the
-callback boundary. `DataProvider` exposes raw and analyzed market frames as
-defensive DataFrame copies; its exact point-in-time behavior for the toy runner
+signal columns with vectorized pandas operations. The strategy view uses an
+aware UTC `date` column and an identical stable ascending unique UTC
+`DatetimeIndex`; the domain `CandleFrame` retains `open_time`. Engine-owned
+index, row order, `date`, OHLCV values, and canonical dtypes are immutable at
+the callback boundary. `DataProvider` exposes raw and analyzed market frames
+as defensive DataFrame copies. An explicit point-in-time read includes only
+bars whose interval end is less than or equal to the cutoff; its toy lifecycle
 is defined in `event-driven-toy.md`.
 
 Interface compatibility does not imply capability parity. The current toy
@@ -214,12 +217,13 @@ duplicating counters that can drift.
   `has_position`. Executable strategy source directly reads raw capital and
   position state but does not call `executor.get_trades`; concrete executor-only
   access remains a migration risk and new code should use the protocol surface.
-- `DataProvider` exposes point-in-time OHLCV, analyzed frames, latest bars, open
-  interest, taker volume, date bounds, and the loaded-frame map. The executable
-  audit confirms all of these access patterns without treating commented calls
-  as dependencies. In the toy runner, date bounds are `None` and market reads
-  are empty during `bot_start`; each candle event advances them only to the
-  current prefix, and `bot_end` retains the last prefix reached.
+- `DataProvider` exposes defensive OHLCV and analyzed DataFrames plus
+  point-in-time latest bars. `OpenInterestProvider`, `TakerVolumeProvider`, and
+  `FundingRateProvider` are separate optional capabilities. Public mutable
+  `dataframes` storage and `start_date`/`end_date` lifecycle fields are not part
+  of the minimal protocol. In the toy runner, market reads are empty during
+  `bot_start`; each candle event advances them only to the current prefix, and
+  `bot_end` retains the last prefix reached.
 - `Repository` exposes key/value state and trade history. It is the executable
   trade-history dependency; it is not interchangeable with the concrete
   executor.

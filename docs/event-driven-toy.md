@@ -70,7 +70,7 @@ defensive copies keyed by the exact pair and timeframe.
 `bot_end` sees only the last prefix reached, including after failure. The toy
 lifecycle does not invoke a `bot_loop_start` extension.
 Every callback may use vectorized pandas operations to add or update derived
-and signal columns, but its returned index, row count/order, `open_time`, OHLCV
+and signal columns, but its returned index, row count/order, `date`, OHLCV
 values, and canonical dtypes must exactly preserve the current engine-owned
 `CandleFrame` prefix. A mutation fails before artifact publication; `bot_end`
 still runs once against the last canonical prefix reached.

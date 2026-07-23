@@ -13,10 +13,12 @@ class PublicToyStrategy(IStrategy):
 
     async def calculate_entry_trend(self, pair: str, dataframe: pd.DataFrame) -> pd.DataFrame:
         rows = dataframe.copy()
-        rows["enter_long"] = rows.index == 0
+        rows["enter_long"] = rows.index == rows.index[0]
         return rows
 
     async def calculate_exit_trend(self, pair: str, dataframe: pd.DataFrame) -> pd.DataFrame:
         rows = dataframe.copy()
-        rows["exit_long"] = rows.index == 2
+        rows["exit_long"] = False
+        if len(rows) >= 3:
+            rows.loc[rows.index[2], "exit_long"] = True
         return rows
