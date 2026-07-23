@@ -1,4 +1,6 @@
+import hashlib
 import inspect
+import json
 import tomllib
 from pathlib import Path
 
@@ -125,6 +127,10 @@ PUBLIC_SIGNATURES = {
     "ker": "(dataframe: pandas.DataFrame, period: int = 14) -> pandas.Series",
 }
 
+BEHAVIOR_FIXTURE = json.loads(
+    (Path(__file__).parent / "fixtures" / "indicators-golden.json").read_text()
+)
+
 
 def _ohlcv(size: int = 600) -> pd.DataFrame:
     rng = np.random.default_rng(42)
@@ -139,7 +145,8 @@ def _ohlcv(size: int = 600) -> pd.DataFrame:
             "low": np.minimum(open_, close) * (1 - np.abs(rng.normal(0, 0.004, size))),
             "close": close,
             "volume": rng.uniform(1e3, 1e5, size),
-        }
+        },
+        index=pd.date_range("2032-01-01", periods=size, freq="1h", name="timestamp"),
     )
 
 
@@ -149,6 +156,54 @@ def _row(result: pd.Series | pd.DataFrame, position: int) -> np.ndarray:
     return np.asarray([result.iloc[position]], dtype=float)
 
 
+def _output_contract(result: pd.Series | pd.DataFrame) -> dict[str, object]:
+    frame = result.to_frame() if isinstance(result, pd.Series) else result
+    values = frame.to_numpy(dtype=float, na_value=np.nan)
+    normalized = [
+        [
+            None
+            if np.isnan(value)
+            else (
+                "Infinity"
+                if np.isposinf(value)
+                else "-Infinity"
+                if np.isneginf(value)
+                else float(value)
+            )
+            for value in row
+        ]
+        for row in np.round(values, 8)
+    ]
+    payload = {
+        "kind": "series" if isinstance(result, pd.Series) else "dataframe",
+        "columns": [str(column) for column in frame.columns],
+        "values": normalized,
+    }
+    first_valid_positions = []
+    for column in frame.columns:
+        first_valid_index = frame[column].first_valid_index()
+        first_valid_positions.append(
+            None if first_valid_index is None else int(frame.index.get_loc(first_valid_index))
+        )
+    return {
+        "kind": payload["kind"],
+        "columns": payload["columns"],
+        "dtypes": [str(dtype) for dtype in frame.dtypes],
+        "first_valid_positions": first_valid_positions,
+        "digest": hashlib.sha256(
+            json.dumps(payload, separators=(",", ":"), sort_keys=True).encode()
+        ).hexdigest(),
+    }
+
+
+def _wma_reference(series: pd.Series, window: int) -> pd.Series:
+    weights = np.arange(1, window + 1, dtype=float)
+    return series.rolling(window).apply(
+        lambda values: np.dot(values, weights) / weights.sum(),
+        raw=True,
+    )
+
+
 def test_public_surface_has_exactly_the_approved_55_callables() -> None:
     assert indicators.__all__ == tuple(PUBLIC_SIGNATURES)
     assert {
@@ -156,17 +211,45 @@ def test_public_surface_has_exactly_the_approved_55_callables() -> None:
     } == PUBLIC_SIGNATURES
 
 
-@pytest.mark.parametrize("name", PUBLIC_SIGNATURES)
-def test_public_indicator_default_call_is_index_stable_after_warmup(name: str) -> None:
+def test_behavior_fixture_uses_a_nontrivial_named_index() -> None:
     dataframe = _ohlcv()
+
+    assert not isinstance(dataframe.index, pd.RangeIndex)
+    assert dataframe.index.name == "timestamp"
+
+
+@pytest.mark.parametrize("name", PUBLIC_SIGNATURES)
+def test_public_indicator_matches_behavior_contract(name: str) -> None:
+    dataframe = _ohlcv()
+    original = dataframe.copy(deep=True)
     function = getattr(indicators, name)
 
-    full = function(dataframe.copy(deep=True))
+    result = function(dataframe)
 
-    assert isinstance(full, (pd.Series, pd.DataFrame))
-    assert full.index.equals(dataframe.index)
-    for position in (400, 550):
-        prefix = function(dataframe.iloc[: position + 1].copy(deep=True))
+    pd.testing.assert_frame_equal(dataframe, original)
+    assert isinstance(result, (pd.Series, pd.DataFrame))
+    pd.testing.assert_index_equal(result.index, dataframe.index)
+    assert _output_contract(result) == BEHAVIOR_FIXTURE["contracts"][name]
+
+
+@pytest.mark.parametrize("name", PUBLIC_SIGNATURES)
+def test_public_indicator_is_prefix_stable_across_warmup(name: str) -> None:
+    dataframe = _ohlcv()
+    function = getattr(indicators, name)
+    full = function(dataframe.copy(deep=True))
+    first_valid_positions = BEHAVIOR_FIXTURE["contracts"][name]["first_valid_positions"]
+    positions = {0, 1, 400, 550}
+    for start in first_valid_positions:
+        if start is not None:
+            positions.update({start - 1, start, start + 1})
+
+    for position in sorted(candidate for candidate in positions if candidate >= 0):
+        prefix_input = dataframe.iloc[: position + 1].copy(deep=True)
+        original = prefix_input.copy(deep=True)
+        prefix = function(prefix_input)
+
+        pd.testing.assert_frame_equal(prefix_input, original)
+        pd.testing.assert_index_equal(prefix.index, original.index)
         np.testing.assert_allclose(
             _row(full, position),
             _row(prefix, position),
@@ -175,6 +258,28 @@ def test_public_indicator_default_call_is_index_stable_after_warmup(name: str) -
             atol=1e-8,
             err_msg=f"{name} changed a completed bar after future rows were appended",
         )
+
+
+def test_behavior_fixture_covers_the_approved_scope() -> None:
+    behavior_deltas = {"adx", "hma", "mpi", "supertrend"}
+    assert BEHAVIOR_FIXTURE["schema_version"] == 2
+    assert BEHAVIOR_FIXTURE["reference"] == {
+        "implementation": "vector-backtester",
+        "sha": "d3bdbdd024a0c0b7cfd4be95082815f93d76f0d6",
+    }
+    assert set(BEHAVIOR_FIXTURE["scope"]["behavior_deltas"]) == behavior_deltas
+    assert set(BEHAVIOR_FIXTURE["scope"]["implementation_changes"]) == {"cti"}
+    assert set(BEHAVIOR_FIXTURE["scope"]["numerical_parity"]) == (
+        set(indicators.__all__) - behavior_deltas
+    )
+    assert set(BEHAVIOR_FIXTURE["contracts"]) == set(indicators.__all__)
+
+
+def test_indicator_reference_covers_every_public_callable() -> None:
+    reference = (Path(__file__).parents[1] / "docs" / "indicators.md").read_text()
+
+    for name in indicators.__all__:
+        assert f"`{name}(" in reference
 
 
 def test_replacement_indicators_preserve_reference_values() -> None:
@@ -239,19 +344,78 @@ def test_mpi_uses_price_period_to_smooth_volume_weighted_pressure() -> None:
     )
 
 
-def test_supertrend_preserves_reference_warmup_and_input_side_effect_in_pr1() -> None:
+def test_hma_matches_the_three_stage_weighted_moving_average_formula() -> None:
+    dataframe = pd.DataFrame({"close": np.arange(1.0, 31.0)})
+    window = 10
+    half = _wma_reference(dataframe["close"], window // 2)
+    full = _wma_reference(dataframe["close"], window)
+    expected = _wma_reference(2 * half - full, int(np.sqrt(window))).rename(None)
+
+    result = indicators.hma(dataframe, window)
+
+    pd.testing.assert_series_equal(result, expected)
+    assert result.first_valid_index() == 11
+
+
+def test_adx_matches_wilder_warmup_and_reference_values() -> None:
+    dataframe = _ohlcv(40)
+
+    result = indicators.adx(dataframe, period=5)
+
+    assert result["adx"].first_valid_index() == dataframe.index[9]
+    assert result["+di"].first_valid_index() == dataframe.index[5]
+    assert result["-di"].first_valid_index() == dataframe.index[5]
+    np.testing.assert_allclose(
+        result.iloc[[9, 10, 20, 39]].to_numpy(),
+        [
+            [68.85966540615665, 5.378274293714445, 46.42906598921911],
+            [68.98647788939931, 6.3063559625692145, 35.03829556252672],
+            [44.78661656471748, 17.191074375188688, 4.8036084939816455],
+            [28.852812454111433, 18.13863435325713, 37.90623904570125],
+        ],
+        rtol=1e-12,
+        atol=1e-12,
+    )
+
+
+def test_adx_prefix_before_full_lookback_preserves_di_and_adx_warmup() -> None:
+    dataframe = _ohlcv(8)
+
+    result = indicators.adx(dataframe, period=5)
+
+    assert result.index.equals(dataframe.index)
+    assert list(result.columns) == ["adx", "+di", "-di"]
+    assert result["adx"].isna().all()
+    assert result.iloc[:5][["+di", "-di"]].isna().all(axis=None)
+
+
+def test_adx_flat_market_matches_wilder_zero_directional_movement() -> None:
+    dataframe = pd.DataFrame(
+        {
+            "high": np.full(40, 101.0),
+            "low": np.full(40, 99.0),
+            "close": np.full(40, 100.0),
+        }
+    )
+
+    result = indicators.adx(dataframe, period=5)
+
+    assert result["adx"].iloc[:9].isna().all()
+    assert result["adx"].iloc[9:].eq(0).all()
+    assert result[["+di", "-di"]].iloc[:5].isna().all(axis=None)
+    assert result[["+di", "-di"]].iloc[5:].eq(0).all(axis=None)
+
+
+def test_supertrend_is_non_mutating_and_has_causal_nan_warmup() -> None:
     dataframe = _ohlcv(30)
     original = dataframe.copy(deep=True)
 
     result = indicators.supertrend(dataframe, window=5)
 
-    pd.testing.assert_series_equal(
-        dataframe["atr"],
-        indicators.atr(original, window=5).bfill().rename("atr"),
-    )
-    pd.testing.assert_frame_equal(dataframe.drop(columns="atr"), original)
+    pd.testing.assert_frame_equal(dataframe, original)
     assert list(result.columns) == ["up_band", "dn_band", "in_uptrend", "supertrend"]
-    assert result.notna().all(axis=None)
+    assert result.iloc[:4].isna().all(axis=None)
+    assert result.iloc[4:].notna().all(axis=None)
 
 
 def test_runtime_dependencies_include_numpy_and_exclude_scipy() -> None:

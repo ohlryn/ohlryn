@@ -116,7 +116,16 @@ def wma(dataframe: pd.DataFrame, window: int = 10) -> pd.Series:
 def hma(dataframe: pd.DataFrame, window: int = 10) -> pd.Series:
     wma1 = wma(dataframe, window // 2) * 2
     wma2 = wma(dataframe, window)
-    return wma(pd.DataFrame({"close": wma1 - wma2}), int(np.sqrt(window)))
+    smoothing_window = int(np.sqrt(window))
+    weights = np.arange(1, smoothing_window + 1, dtype=float)
+    return (
+        (wma1 - wma2)
+        .rolling(smoothing_window)
+        .apply(
+            lambda values: np.dot(values, weights) / weights.sum(),
+            raw=True,
+        )
+    )
 
 
 def t3(dataframe: pd.DataFrame, period: int = 10, vfactor: float = 0.7) -> pd.Series:
@@ -432,22 +441,34 @@ def mom(dataframe: pd.DataFrame, period: int = 10) -> pd.Series:
 
 
 def supertrend(dataframe: pd.DataFrame, window: int = 10, multiplier: float = 3.0) -> pd.DataFrame:
-    dataframe["atr"] = atr(dataframe=dataframe, window=window).bfill()
-    high = dataframe["high"].values
-    low = dataframe["low"].values
-    close = dataframe["close"].values
-    atr_values = dataframe["atr"].values
+    high = dataframe["high"].to_numpy(dtype=float)
+    low = dataframe["low"].to_numpy(dtype=float)
+    close = dataframe["close"].to_numpy(dtype=float)
+    atr_values = atr(dataframe=dataframe, window=window).to_numpy(dtype=float)
     hl2 = (high + low) / 2
     basic_up = hl2 + atr_values * multiplier
     basic_dn = hl2 - atr_values * multiplier
-    up_band = np.zeros_like(close)
-    dn_band = np.zeros_like(close)
-    in_uptrend = np.ones(len(close), dtype=bool)
-    supertrend_values = np.zeros_like(close)
-    up_band[0] = basic_up[0]
-    dn_band[0] = basic_dn[0]
-    supertrend_values[0] = dn_band[0]
-    for i in range(1, len(close)):
+    up_band = np.full(len(close), np.nan, dtype=float)
+    dn_band = np.full(len(close), np.nan, dtype=float)
+    in_uptrend = pd.Series(pd.NA, index=dataframe.index, dtype="boolean")
+    supertrend_values = np.full(len(close), np.nan, dtype=float)
+    valid = np.flatnonzero(~np.isnan(atr_values))
+    if len(valid) == 0:
+        return pd.DataFrame(
+            {
+                "up_band": up_band,
+                "dn_band": dn_band,
+                "in_uptrend": in_uptrend,
+                "supertrend": supertrend_values,
+            },
+            index=dataframe.index,
+        )
+    start = int(valid[0])
+    up_band[start] = basic_up[start]
+    dn_band[start] = basic_dn[start]
+    in_uptrend.iat[start] = True
+    supertrend_values[start] = dn_band[start]
+    for i in range(start + 1, len(close)):
         if basic_up[i] < up_band[i - 1] or close[i - 1] > up_band[i - 1]:
             up_band[i] = basic_up[i]
         else:
@@ -456,18 +477,18 @@ def supertrend(dataframe: pd.DataFrame, window: int = 10, multiplier: float = 3.
             dn_band[i] = basic_dn[i]
         else:
             dn_band[i] = dn_band[i - 1]
-        if in_uptrend[i - 1]:
+        if in_uptrend.iat[i - 1]:
             if close[i] < dn_band[i]:
-                in_uptrend[i] = False
+                in_uptrend.iat[i] = False
                 supertrend_values[i] = up_band[i]
             else:
-                in_uptrend[i] = True
+                in_uptrend.iat[i] = True
                 supertrend_values[i] = dn_band[i]
         elif close[i] > up_band[i]:
-            in_uptrend[i] = True
+            in_uptrend.iat[i] = True
             supertrend_values[i] = dn_band[i]
         else:
-            in_uptrend[i] = False
+            in_uptrend.iat[i] = False
             supertrend_values[i] = up_band[i]
     return pd.DataFrame(
         {
@@ -900,47 +921,62 @@ def slope(
 
 
 def adx(dataframe: pd.DataFrame, period: int = 14) -> pd.DataFrame:
+    high = dataframe["high"].to_numpy(dtype=float)
+    low = dataframe["low"].to_numpy(dtype=float)
+    close = dataframe["close"].to_numpy(dtype=float)
+    size = len(dataframe)
+    plus_di = np.full(size, np.nan, dtype=float)
+    minus_di = np.full(size, np.nan, dtype=float)
+    adx_values = np.full(size, np.nan, dtype=float)
+    if size <= period:
+        return pd.DataFrame(
+            {"adx": adx_values, "+di": plus_di, "-di": minus_di},
+            index=dataframe.index,
+        )
 
-    def wilders_smoothing_loop(data, period):
-        result = np.zeros_like(data)
-        result[:period] = np.nan
-        result[period - 1] = np.mean(data[:period])
-        for i in range(period, len(data)):
-            result[i] = ((period - 1) * result[i - 1] + data[i]) / period
-        return result
-
-    high = dataframe["high"].to_numpy()
-    low = dataframe["low"].to_numpy()
-    close = dataframe["close"].to_numpy()
-    tr = np.zeros(len(high))
-    h_l = high - low
-    h_pc = np.abs(high - np.roll(close, 1))
-    l_pc = np.abs(low - np.roll(close, 1))
-    h_pc[0] = 0
-    l_pc[0] = 0
-    tr = np.maximum(h_l, np.maximum(h_pc, l_pc))
-    up_move = high - np.roll(high, 1)
-    down_move = np.roll(low, 1) - low
-    up_move[0] = 0
-    down_move[0] = 0
-    plus_dm = np.where((up_move > down_move) & (up_move > 0), up_move, 0)
-    minus_dm = np.where((down_move > up_move) & (down_move > 0), down_move, 0)
-    smoothed_tr = wilders_smoothing_loop(tr, period)
-    smoothed_plus_dm = wilders_smoothing_loop(plus_dm, period)
-    smoothed_minus_dm = wilders_smoothing_loop(minus_dm, period)
-    plus_di = np.zeros_like(smoothed_tr)
-    minus_di = np.zeros_like(smoothed_tr)
-    valid_indices = ~np.isnan(smoothed_tr) & (smoothed_tr != 0)
-    plus_di[valid_indices] = 100 * smoothed_plus_dm[valid_indices] / smoothed_tr[valid_indices]
-    minus_di[valid_indices] = 100 * smoothed_minus_dm[valid_indices] / smoothed_tr[valid_indices]
-    dx = np.zeros_like(plus_di)
-    sum_di = plus_di + minus_di
-    valid_indices = ~np.isnan(sum_di) & (sum_di != 0)
-    dx[valid_indices] = (
-        100 * np.abs(plus_di[valid_indices] - minus_di[valid_indices]) / sum_di[valid_indices]
+    true_range = np.full(size, np.nan, dtype=float)
+    true_range[1:] = np.maximum(
+        high[1:] - low[1:],
+        np.maximum(np.abs(high[1:] - close[:-1]), np.abs(low[1:] - close[:-1])),
     )
-    adx = wilders_smoothing_loop(dx, period)
-    return pd.DataFrame({"adx": adx, "+di": plus_di, "-di": minus_di}, index=dataframe.index)
+    up_move = high[1:] - high[:-1]
+    down_move = low[:-1] - low[1:]
+    plus_dm = np.zeros(size, dtype=float)
+    minus_dm = np.zeros(size, dtype=float)
+    plus_dm[1:] = np.where((up_move > down_move) & (up_move > 0), up_move, 0)
+    minus_dm[1:] = np.where((down_move > up_move) & (down_move > 0), down_move, 0)
+
+    smoothed_tr = np.sum(true_range[1:period])
+    smoothed_plus_dm = np.sum(plus_dm[1:period])
+    smoothed_minus_dm = np.sum(minus_dm[1:period])
+    dx = np.full(size, np.nan, dtype=float)
+    for index in range(period, size):
+        smoothed_tr = smoothed_tr - smoothed_tr / period + true_range[index]
+        smoothed_plus_dm = smoothed_plus_dm - smoothed_plus_dm / period + plus_dm[index]
+        smoothed_minus_dm = smoothed_minus_dm - smoothed_minus_dm / period + minus_dm[index]
+        if smoothed_tr == 0:
+            plus_di[index] = 0
+            minus_di[index] = 0
+            dx[index] = 0
+            continue
+        plus_di[index] = 100 * smoothed_plus_dm / smoothed_tr
+        minus_di[index] = 100 * smoothed_minus_dm / smoothed_tr
+        sum_di = plus_di[index] + minus_di[index]
+        dx[index] = 0 if sum_di == 0 else 100 * abs(plus_di[index] - minus_di[index]) / sum_di
+
+    first_adx = 2 * period - 1
+    if size > first_adx:
+        adx_values[first_adx] = np.nanmean(dx[period : first_adx + 1])
+        for index in range(first_adx + 1, size):
+            if np.isnan(dx[index]):
+                adx_values[index] = adx_values[index - 1]
+            else:
+                adx_values[index] = (adx_values[index - 1] * (period - 1) + dx[index]) / period
+
+    return pd.DataFrame(
+        {"adx": adx_values, "+di": plus_di, "-di": minus_di},
+        index=dataframe.index,
+    )
 
 
 def ker(dataframe: pd.DataFrame, period: int = 14) -> pd.Series:

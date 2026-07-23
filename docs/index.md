@@ -6,6 +6,9 @@ The documentation is English-first. Korean translations live under `ko/`.
 
 ## Contracts
 
+- [Indicator reference](indicators.md) — the complete 55-callable public
+  surface, required OHLCV inputs, parameters, returns, and causal warm-up
+  behavior.
 - [Strategy source contract](strategy-contract.md) — canonical imports,
   callbacks, injected services, compatibility inventory, and capability states.
 - [Trade runtime contract](trade-runtime-contract.md) — canonical runtime
