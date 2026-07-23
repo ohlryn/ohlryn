@@ -7,7 +7,7 @@ from datetime import timedelta
 
 import pandas as pd
 
-from ohlryn.data.candles import CandleFrame
+from ohlryn.data.candles import Candle, CandleFrame
 
 _OHLCV = ("open", "high", "low", "close", "volume")
 
@@ -40,14 +40,21 @@ class DataFrameCandleSource:
         values = values.sort_values(self.open_time_column, kind="stable")
         if values[self.open_time_column].duplicated().any():
             raise ValueError("tabular candle timestamps must be unique")
-        rows = [
-            {
-                "open_time": row[self.open_time_column].to_pydatetime(),
-                **{name: row[name] for name in _OHLCV},
-            }
-            for _, row in values.iterrows()
-        ]
-        return CandleFrame(self.instrument_id, self.timeframe, rows)
+        candles = tuple(
+            Candle(
+                open_time=pd.Timestamp(open_time).to_pydatetime(),
+                open=open_value,
+                high=high,
+                low=low,
+                close=close,
+                volume=volume,
+            )
+            for open_time, open_value, high, low, close, volume in values.itertuples(
+                index=False,
+                name=None,
+            )
+        )
+        return CandleFrame(self.instrument_id, self.timeframe, candles)
 
 
 __all__ = ["DataFrameCandleSource"]
