@@ -71,7 +71,7 @@
     },
     "calendar.trading": {
       "state": "supported",
-      "notes": "The toy tracer supports only an explicit always_open UTC calendar; exchange, weekly, holiday, DST, and reaggregation behavior fail closed."
+      "notes": "Public order eligibility and DST-aware next-open behavior support always_open, us_rth, cme_globex, and off_us_rth; interval-overlap filtering lives in the candle adapter. The toy tracer remains limited to always_open, and holiday, early-close, custom-provider, and reaggregation behavior remain unsupported."
     },
     "cost.model": {
       "state": "supported",

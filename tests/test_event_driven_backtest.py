@@ -116,7 +116,12 @@ class ToyStrategy(IStrategy):
             "slippage": {"enabled": False, "model": "none", "rate": 0},
             "funding": {"enabled": False, "model": "none", "rate": 0},
         },
-        "calendar": {"id": "always", "kind": "always_open", "version": "1", "timezone": "UTC"},
+        "calendar": {
+            "id": "always_open",
+            "kind": "always_open",
+            "version": "1",
+            "timezone": "UTC",
+        },
         "execution_policy": {"event_order": "ohlc_priority_v1"},
         "mark_policy": {"policy": "position_worst"},
         "liquidation_policy": {"maintenance_margin_rate": 0},
@@ -334,6 +339,20 @@ def test_explicit_inputs_reject_unsupported_multi_strategy_scope(tmp_path: Path)
     inputs.config_path.write_text(json.dumps(config), encoding="utf-8")
 
     with pytest.raises(BacktestRunError, match="exactly one strategy"):
+        run_backtest(inputs)
+
+
+def test_toy_runner_rejects_a_noncanonical_always_open_calendar_id(
+    tmp_path: Path,
+) -> None:
+    from ohlryn.backtest import BacktestRunError, run_backtest
+
+    inputs = _inputs(tmp_path)
+    config = json.loads(inputs.config_path.read_text(encoding="utf-8"))
+    config["calendar"]["id"] = "legacy-always"
+    inputs.config_path.write_text(json.dumps(config), encoding="utf-8")
+
+    with pytest.raises(BacktestRunError, match="unknown trading calendar"):
         run_backtest(inputs)
 
 

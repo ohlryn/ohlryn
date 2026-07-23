@@ -1,0 +1,267 @@
+"""Public trading-calendar identity and runtime behavior."""
+
+import subprocess
+import sys
+from datetime import UTC, datetime
+from typing import get_type_hints
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from ohlryn.backtest.spec import CalendarKind, TradingCalendarSpec
+from ohlryn.calendar import (
+    CalendarId,
+    TradingCalendar,
+    get_calendar,
+    is_order_eligible,
+    next_open,
+)
+
+
+def test_calendar_is_importable_as_the_first_ohlryn_submodule() -> None:
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "from ohlryn.calendar import CalendarId, get_calendar; "
+                "assert get_calendar(CalendarId.ALWAYS_OPEN).id is CalendarId.ALWAYS_OPEN"
+            ),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+    assert probe.returncode == 0, probe.stderr
+
+
+def test_calendar_public_type_hints_are_runtime_resolvable() -> None:
+    assert get_type_hints(TradingCalendar)["kind"] is CalendarKind
+    assert get_type_hints(get_calendar)["return"] is TradingCalendar
+
+
+def test_always_open_profile_has_canonical_public_identity() -> None:
+    calendar = get_calendar(CalendarId.ALWAYS_OPEN)
+
+    assert calendar.id is CalendarId.ALWAYS_OPEN
+    assert calendar.kind is CalendarKind.ALWAYS_OPEN
+    assert calendar.version == "1"
+    assert calendar.timezone.key == "UTC"
+
+
+@pytest.mark.parametrize(
+    ("calendar_id", "kind", "timezone"),
+    [
+        (CalendarId.ALWAYS_OPEN, CalendarKind.ALWAYS_OPEN, "UTC"),
+        (CalendarId.US_RTH, CalendarKind.EXCHANGE, "America/New_York"),
+        (CalendarId.CME_GLOBEX, CalendarKind.EXCHANGE, "America/New_York"),
+        (CalendarId.OFF_US_RTH, CalendarKind.CUSTOM_WEEKLY, "America/New_York"),
+    ],
+)
+def test_first_calendar_profiles_have_canonical_metadata(
+    calendar_id: CalendarId,
+    kind: CalendarKind,
+    timezone: str,
+) -> None:
+    calendar = get_calendar(calendar_id.value)
+
+    assert calendar.id is calendar_id
+    assert calendar.kind is kind
+    assert calendar.version == "1"
+    assert calendar.timezone.key == timezone
+
+
+def test_unknown_calendar_id_fails_with_available_profiles() -> None:
+    with pytest.raises(ValueError, match="always_open.*us_rth.*cme_globex.*off_us_rth"):
+        get_calendar("none")
+
+
+def test_declarative_spec_resolves_only_when_canonical_metadata_matches() -> None:
+    spec = TradingCalendarSpec(
+        id="us_rth",
+        kind=CalendarKind.EXCHANGE,
+        version="1",
+        timezone="America/New_York",
+    )
+
+    assert get_calendar(spec) is get_calendar(CalendarId.US_RTH)
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        TradingCalendarSpec(
+            id="us_rth",
+            kind=CalendarKind.CUSTOM_WEEKLY,
+            version="1",
+            timezone="America/New_York",
+        ),
+        TradingCalendarSpec(
+            id="us_rth",
+            kind=CalendarKind.EXCHANGE,
+            version="2",
+            timezone="America/New_York",
+        ),
+        TradingCalendarSpec(
+            id="us_rth",
+            kind=CalendarKind.EXCHANGE,
+            version="1",
+            timezone="US/Eastern",
+        ),
+    ],
+)
+def test_declarative_spec_rejects_noncanonical_profile_metadata(
+    spec: TradingCalendarSpec,
+) -> None:
+    with pytest.raises(ValueError, match="does not match canonical .* profile"):
+        get_calendar(spec)
+
+
+def test_runtime_calendar_rejects_noncanonical_profile_metadata() -> None:
+    with pytest.raises(ValueError, match="canonical profile metadata"):
+        TradingCalendar(
+            id=CalendarId.US_RTH,
+            kind=CalendarKind.EXCHANGE,
+            version="1",
+            timezone=ZoneInfo("UTC"),
+        )
+
+
+def test_runtime_functions_fail_closed_for_an_unhandled_profile() -> None:
+    calendar = object.__new__(TradingCalendar)
+    object.__setattr__(calendar, "id", "future_profile")
+    object.__setattr__(calendar, "kind", CalendarKind.EXCHANGE)
+    object.__setattr__(calendar, "version", "1")
+    object.__setattr__(calendar, "timezone", ZoneInfo("America/New_York"))
+    at = datetime(2026, 3, 7, 15, 0, tzinfo=UTC)
+
+    for operation in (is_order_eligible, next_open):
+        with pytest.raises(ValueError, match="unsupported trading calendar profile"):
+            operation(calendar, at)
+
+
+@pytest.mark.parametrize(
+    ("at", "eligible"),
+    [
+        (datetime(2026, 3, 6, 14, 29, tzinfo=UTC), False),
+        (datetime(2026, 3, 6, 14, 30, tzinfo=UTC), True),
+        (datetime(2026, 3, 6, 20, 59, 59, tzinfo=UTC), True),
+        (datetime(2026, 3, 6, 21, 0, tzinfo=UTC), False),
+        (datetime(2026, 3, 9, 13, 29, tzinfo=UTC), False),
+        (datetime(2026, 3, 9, 13, 30, tzinfo=UTC), True),
+    ],
+)
+def test_us_rth_eligibility_tracks_half_open_wall_clock_across_dst(
+    at: datetime,
+    eligible: bool,
+) -> None:
+    assert is_order_eligible(get_calendar(CalendarId.US_RTH), at) is eligible
+
+
+@pytest.mark.parametrize(
+    ("calendar_id", "at", "eligible"),
+    [
+        (CalendarId.ALWAYS_OPEN, datetime(2026, 3, 7, 3, tzinfo=UTC), True),
+        (CalendarId.CME_GLOBEX, datetime(2026, 3, 7, 17, tzinfo=UTC), False),
+        (CalendarId.CME_GLOBEX, datetime(2026, 3, 8, 21, 59, tzinfo=UTC), False),
+        (CalendarId.CME_GLOBEX, datetime(2026, 3, 8, 22, 0, tzinfo=UTC), True),
+        (CalendarId.CME_GLOBEX, datetime(2026, 3, 13, 20, 59, tzinfo=UTC), True),
+        (CalendarId.CME_GLOBEX, datetime(2026, 3, 13, 21, 0, tzinfo=UTC), False),
+        (CalendarId.CME_GLOBEX, datetime(2026, 3, 3, 22, 30, tzinfo=UTC), False),
+        (CalendarId.CME_GLOBEX, datetime(2026, 3, 3, 23, 0, tzinfo=UTC), True),
+        (CalendarId.OFF_US_RTH, datetime(2026, 3, 2, 14, 29, tzinfo=UTC), True),
+        (CalendarId.OFF_US_RTH, datetime(2026, 3, 2, 14, 30, tzinfo=UTC), False),
+        (CalendarId.OFF_US_RTH, datetime(2026, 3, 7, 15, tzinfo=UTC), True),
+    ],
+)
+def test_profile_eligibility_matches_the_approved_weekly_boundaries(
+    calendar_id: CalendarId,
+    at: datetime,
+    eligible: bool,
+) -> None:
+    assert is_order_eligible(get_calendar(calendar_id), at) is eligible
+
+
+def test_order_eligibility_rejects_naive_datetimes() -> None:
+    with pytest.raises(ValueError, match="timezone-aware"):
+        is_order_eligible(get_calendar(CalendarId.ALWAYS_OPEN), datetime(2026, 3, 2))
+
+
+def test_next_open_returns_the_same_instant_when_already_eligible() -> None:
+    at = datetime(2026, 3, 2, 15, 0, 17, tzinfo=UTC)
+
+    assert next_open(get_calendar(CalendarId.US_RTH), at) is at
+
+
+@pytest.mark.parametrize(
+    ("at", "expected"),
+    [
+        (
+            datetime(2026, 3, 7, 17, 0, tzinfo=UTC),
+            datetime(2026, 3, 9, 13, 30, tzinfo=UTC),
+        ),
+        (
+            datetime(2026, 10, 31, 16, 0, tzinfo=UTC),
+            datetime(2026, 11, 2, 14, 30, tzinfo=UTC),
+        ),
+    ],
+)
+def test_us_rth_next_open_is_exact_across_dst_weekends(
+    at: datetime,
+    expected: datetime,
+) -> None:
+    assert next_open(get_calendar(CalendarId.US_RTH), at) == expected
+
+
+@pytest.mark.parametrize(
+    ("calendar_id", "at", "expected"),
+    [
+        (
+            CalendarId.CME_GLOBEX,
+            datetime(2026, 3, 3, 22, 30, tzinfo=UTC),
+            datetime(2026, 3, 3, 23, 0, tzinfo=UTC),
+        ),
+        (
+            CalendarId.OFF_US_RTH,
+            datetime(2026, 3, 2, 15, 0, tzinfo=UTC),
+            datetime(2026, 3, 2, 21, 0, tzinfo=UTC),
+        ),
+        (
+            CalendarId.ALWAYS_OPEN,
+            datetime(2026, 3, 7, 17, 0, tzinfo=UTC),
+            datetime(2026, 3, 7, 17, 0, tzinfo=UTC),
+        ),
+    ],
+)
+def test_next_open_obeys_each_profile_boundary(
+    calendar_id: CalendarId,
+    at: datetime,
+    expected: datetime,
+) -> None:
+    assert next_open(get_calendar(calendar_id), at) == expected
+
+
+def test_calendar_runtime_and_candle_adapter_are_direct_module_imports_only() -> None:
+    import ohlryn
+    import ohlryn.backtest as backtest
+    import ohlryn.config as config
+    from ohlryn import calendar
+    from ohlryn.backtest import candle_adapter
+
+    assert calendar.CalendarId.__module__ == "ohlryn.calendar"
+    assert calendar.TradingCalendar.__module__ == "ohlryn.calendar"
+    assert calendar.get_calendar.__module__ == "ohlryn.calendar"
+    assert calendar.is_order_eligible.__module__ == "ohlryn.calendar"
+    assert calendar.next_open.__module__ == "ohlryn.calendar"
+    assert candle_adapter.filter_calendar_overlaps.__module__ == "ohlryn.backtest.candle_adapter"
+    for module in (ohlryn, config, backtest):
+        for name in (
+            "CalendarId",
+            "TradingCalendar",
+            "get_calendar",
+            "is_order_eligible",
+            "next_open",
+            "filter_calendar_overlaps",
+        ):
+            assert not hasattr(module, name)

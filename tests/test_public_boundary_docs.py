@@ -60,3 +60,28 @@ def test_public_docs_include_the_trade_runtime_contract_receipt():
         "vector-only behavior stays outside this package boundary",
     ):
         assert statement in trade_doc
+
+
+def test_public_docs_include_the_trading_calendar_runtime_contract():
+    repository = Path(__file__).parents[1]
+    readme = " ".join((repository / "README.md").read_text(encoding="utf-8").split())
+    index = " ".join((repository / "docs" / "index.md").read_text(encoding="utf-8").split())
+    calendar_doc = " ".join(
+        (repository / "docs" / "trading-calendar.md").read_text(encoding="utf-8").split()
+    )
+
+    assert "trading-calendar.md" in readme
+    assert "trading-calendar.md" in index
+    for statement in (
+        "from ohlryn.calendar import",
+        "always_open",
+        "us_rth",
+        "cme_globex",
+        "off_us_rth",
+        "ohlryn.backtest.candle_adapter",
+        "half-open",
+        "DST",
+        "holiday and early-close calendars remain unsupported",
+        "vector-bug",
+    ):
+        assert statement in calendar_doc

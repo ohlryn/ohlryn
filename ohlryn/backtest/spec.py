@@ -201,7 +201,7 @@ class CalendarKind(StrEnum):
 
 @dataclass(frozen=True)
 class TradingCalendarSpec:
-    """Versioned calendar identity for future order-eligibility evaluation."""
+    """Versioned calendar identity for order-eligibility evaluation."""
 
     id: str
     kind: CalendarKind

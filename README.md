@@ -30,7 +30,18 @@ Pre-alpha. The only executable backtest is a deliberately narrow public toy
 vertical slice: one external strategy, instrument, and timeframe; `always_open`
 UTC calendar; same-currency cash at leverage 1; long-only market entry followed
 by market exit; and a strict local OHLCV JSON input. This is not a general
-backtest engine.
+backtest engine. The reusable trading-calendar runtime has a broader public
+profile set, but the toy runner deliberately does not execute those additional
+profiles.
+
+## Trading calendar runtime
+
+The public runtime resolves four canonical, versioned profiles:
+`always_open`, `us_rth`, `cme_globex`, and `off_us_rth`. It evaluates
+order-eligible instants, finds DST-aware next openings, and filters candle
+intervals by half-open session overlap. See the
+[trading calendar contract](docs/trading-calendar.md) for exact metadata,
+imports, boundaries, and unsupported holiday behavior.
 
 ## External strategy discovery
 
@@ -81,9 +92,9 @@ use vectorized `rolling`, `shift`, and column operations while adding boolean
 `enter_long` / `exit_long` signal columns. Each callback receives only the
 current candle prefix, and a signal can fill only at the next candle open. This
 toy prefix loop proves causality, not full-history vectorized performance.
-Unsupported multi-strategy/instrument,
-short, adjustment, stop/take-profit, grid/ranking, funding/liquidation
-application, other calendars, and reaggregation inputs fail before execution.
+Unsupported multi-strategy/instrument, short, adjustment, stop/take-profit,
+grid/ranking, funding/liquidation application, non-`always_open` toy execution,
+and reaggregation inputs fail before execution.
 The runner also requires a canonical non-symlink `workspace/strategies` tree of
 ordinary source modules and regular packages; namespace packages, symlinked
 sources, and non-source local loaders fail before callbacks or artifacts.

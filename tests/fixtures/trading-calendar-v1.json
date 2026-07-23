@@ -1,0 +1,109 @@
+{
+  "schema_version": 1,
+  "profiles": [
+    {
+      "id": "always_open",
+      "kind": "always_open",
+      "version": "1",
+      "timezone": "UTC"
+    },
+    {
+      "id": "us_rth",
+      "kind": "exchange",
+      "version": "1",
+      "timezone": "America/New_York"
+    },
+    {
+      "id": "cme_globex",
+      "kind": "exchange",
+      "version": "1",
+      "timezone": "America/New_York"
+    },
+    {
+      "id": "off_us_rth",
+      "kind": "custom_weekly",
+      "version": "1",
+      "timezone": "America/New_York"
+    }
+  ],
+  "eligibility": [
+    {
+      "calendar_id": "us_rth",
+      "at": "2026-03-06T14:29:00Z",
+      "eligible": false
+    },
+    {
+      "calendar_id": "us_rth",
+      "at": "2026-03-06T14:30:00Z",
+      "eligible": true
+    },
+    {
+      "calendar_id": "cme_globex",
+      "at": "2026-03-08T21:59:00Z",
+      "eligible": false
+    },
+    {
+      "calendar_id": "cme_globex",
+      "at": "2026-03-08T22:00:00Z",
+      "eligible": true
+    },
+    {
+      "calendar_id": "off_us_rth",
+      "at": "2026-03-02T14:30:00Z",
+      "eligible": false
+    },
+    {
+      "calendar_id": "off_us_rth",
+      "at": "2026-03-07T15:00:00Z",
+      "eligible": true
+    }
+  ],
+  "next_open": [
+    {
+      "calendar_id": "us_rth",
+      "at": "2026-03-07T17:00:00Z",
+      "expected": "2026-03-09T13:30:00Z",
+      "classification": "vector-bug",
+      "note": "Spring-forward weekend must use the new UTC offset."
+    },
+    {
+      "calendar_id": "us_rth",
+      "at": "2026-10-31T16:00:00Z",
+      "expected": "2026-11-02T14:30:00Z",
+      "classification": "vector-bug",
+      "note": "Fall-back weekend must use the new UTC offset."
+    },
+    {
+      "calendar_id": "cme_globex",
+      "at": "2026-03-03T22:30:00Z",
+      "expected": "2026-03-03T23:00:00Z",
+      "classification": "matched"
+    }
+  ],
+  "overlap": [
+    {
+      "calendar_id": "us_rth",
+      "open_time": "2026-03-02T14:15:00Z",
+      "timeframe_microseconds": 900000000,
+      "kept": false
+    },
+    {
+      "calendar_id": "us_rth",
+      "open_time": "2026-03-02T14:30:00Z",
+      "timeframe_microseconds": 900000000,
+      "kept": true
+    },
+    {
+      "calendar_id": "us_rth",
+      "open_time": "2026-03-09T00:00:00Z",
+      "timeframe_microseconds": 86400000000,
+      "kept": true
+    },
+    {
+      "calendar_id": "cme_globex",
+      "open_time": "2026-03-07T00:00:00Z",
+      "timeframe_microseconds": 86400000000,
+      "kept": false
+    }
+  ]
+}

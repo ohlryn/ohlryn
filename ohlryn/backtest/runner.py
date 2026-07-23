@@ -27,7 +27,7 @@ from ohlryn.backtest.candles import Candle, CandleFrame
 from ohlryn.backtest.execution import ExecutionStage, resolve_execution_stage_order
 from ohlryn.backtest.local_data import load_local_candle_frame, parse_timeframe
 from ohlryn.backtest.risk import InstrumentCandle, RiskPosition, evaluate_liquidation
-from ohlryn.backtest.spec import BacktestSpec, CalendarKind, MarginPolicy
+from ohlryn.backtest.spec import BacktestSpec, MarginPolicy
 from ohlryn.models.trade import PositionEffect, PositionSide, Trade
 from ohlryn.strategy import (
     DiagnosticStatus,
@@ -167,6 +167,10 @@ def _load_spec(path: Path) -> BacktestSpec:
 
 
 def _validate_supported_scope(spec: BacktestSpec, strategy_class_name: str) -> dict[str, Any]:
+    # Keep the runtime import below the public backtest package initialization so
+    # ohlryn.calendar remains independently importable while reusing BacktestSpec.
+    from ohlryn.calendar import CalendarId, get_calendar
+
     if len(spec.strategies) != 1:
         raise BacktestRunError("toy causal bar-event tracer supports exactly one strategy")
     if len(spec.instruments) != 1:
@@ -179,10 +183,12 @@ def _validate_supported_scope(spec: BacktestSpec, strategy_class_name: str) -> d
         raise BacktestRunError(
             "external FX conversion application is unsupported by the toy tracer"
         )
-    if spec.calendar.kind is not CalendarKind.ALWAYS_OPEN:
+    try:
+        calendar = get_calendar(spec.calendar)
+    except ValueError as exc:
+        raise BacktestRunError(str(exc)) from exc
+    if calendar.id is not CalendarId.ALWAYS_OPEN:
         raise BacktestRunError("toy causal bar-event tracer supports only the always_open calendar")
-    if spec.calendar.timezone != "UTC":
-        raise BacktestRunError("toy always_open calendar timezone must be exactly UTC")
     if spec.cost_model.funding.enabled:
         raise BacktestRunError(
             "funding application is unsupported by the toy causal bar-event tracer"

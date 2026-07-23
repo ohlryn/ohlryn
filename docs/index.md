@@ -15,6 +15,9 @@ The documentation is English-first. Korean translations live under `ko/`.
   model parity, legacy codec fallbacks, and excluded vector-only behavior.
 - [External strategy loader](strategy-loader.md) — trusted workspace source,
   deterministic catalog diagnostics, and explicit class selection.
+- [Trading calendar runtime](trading-calendar.md) — canonical profiles,
+  order-eligibility and next-open semantics, candle-overlap filtering, and
+  unsupported holiday behavior.
 - [Strategy dependency ownership](strategy-dependency-ownership.json) — audited
   public/private/external/deferred disposition for migration dependencies.
 
@@ -95,7 +98,7 @@ aliases, cost defaults, or `USD == USDT` equivalence. The account's single
     "funding": {"enabled": false, "model": "none", "rate": 0},
   },
   "calendar": {
-    "id": "crypto-24x7",
+    "id": "always_open",
     "kind": "always_open", // always_open | exchange | custom_weekly
     "version": "1",
     "timezone": "UTC",
@@ -142,13 +145,18 @@ The only supported FX conversion model is `external_series`. Each mixed
 settlement currency requires an exact directed `from_currency` → reporting
 `to_currency` route; reverse routes and currency aliases are not inferred.
 
-`TradingCalendarSpec` identifies order-eligibility rules. It does not describe
-candle files, bar filtering, or reaggregation. The toy runner applies only
-`always_open` UTC eligibility; exchange sessions, weekly calendars, holidays,
-and DST remain later engine concerns. The public spec can declare external FX
-inputs, but the toy runner rejects them because it has no FX value/application
-adapter. The toy runner owns proportional cost application at market entry and
-exit fills; funding and broader execution timing remain unsupported.
+`TradingCalendarSpec` identifies one canonical order-eligibility profile. The
+public runtime supports `always_open`, `us_rth`, `cme_globex`, and
+`off_us_rth`, including DST-aware next openings and separate candle interval
+filtering. The toy runner applies only
+`always_open` UTC eligibility and rejects the other profiles before callbacks.
+Holiday, early-close, custom-provider, and reaggregation behavior remain
+unsupported. See the
+[trading calendar runtime contract](trading-calendar.md). The public spec can
+declare external FX inputs, but the toy runner rejects them because it has no
+FX value/application adapter. The toy runner owns proportional cost application
+at market entry and exit fills; funding and broader execution timing remain
+unsupported.
 
 ## Execution Policy and Stage Order
 
@@ -387,8 +395,9 @@ frame = CandleFrame(
 )
 ```
 
-File formats, storage, market calendars, execution, and engine adapters remain
-outside this input contract.
+File formats, storage, execution, and reaggregation remain outside this input
+contract. Calendar-aware interval filtering is a separate adapter described in
+the [trading calendar runtime contract](trading-calendar.md).
 
 Internally, candles currently reuse the run-spec numeric canonicalization and
 mapping validators so both fingerprints retain identical number semantics.

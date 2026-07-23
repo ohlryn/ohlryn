@@ -45,6 +45,10 @@ def test_bundled_manifest_distinguishes_current_and_private_capabilities():
     seeded = manifest.capabilities["randomness.seeded"]
     assert seeded.state is CapabilityState.SUPPORTED
     assert "explicit uint64 seed" in seeded.notes
+    calendar = manifest.capabilities["calendar.trading"]
+    for calendar_id in ("always_open", "us_rth", "cme_globex", "off_us_rth"):
+        assert calendar_id in calendar.notes
+    assert "toy tracer remains limited to always_open" in calendar.notes
 
 
 def test_canonical_toy_docs_match_narrow_supported_capability_states() -> None:
