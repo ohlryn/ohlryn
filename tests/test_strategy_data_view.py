@@ -126,6 +126,77 @@ def test_strategy_view_normalizes_all_future_raw_rows_to_canonical_empty() -> No
     pd.testing.assert_frame_equal(direct, expected)
 
 
+def test_strategy_view_accepts_max_cutoff_for_nanosecond_raw_index() -> None:
+    raw = to_strategy_frame(_frame())
+    dates = raw.index.as_unit("ns")
+    raw["date"] = dates
+    raw.index = dates
+    view = StrategyDataView(
+        InMemoryCandleReader(),
+        clock=lambda: datetime.max.replace(tzinfo=UTC),
+    )
+
+    published = view.publish_raw("BTC-USDT", "1h", raw)
+
+    pd.testing.assert_frame_equal(published, raw)
+
+
+def test_strategy_view_matches_cutoff_precision_to_raw_index_resolution() -> None:
+    raw = to_strategy_frame(_frame())
+    dates = raw.index.as_unit("s")
+    raw["date"] = dates
+    raw.index = dates
+    view = StrategyDataView(
+        InMemoryCandleReader(),
+        clock=lambda: datetime(2026, 1, 1, 1, 30, 0, 123456, tzinfo=UTC),
+    )
+
+    published = view.publish_raw("BTC-USDT", "1h", raw)
+
+    assert published["date"].tolist() == [datetime(2026, 1, 1, tzinfo=UTC)]
+
+
+def test_strategy_view_saturates_analyzed_reads_outside_nanosecond_index() -> None:
+    raw = to_strategy_frame(_frame())
+    dates = raw.index.as_unit("ns")
+    raw["date"] = dates
+    raw.index = dates
+    view = StrategyDataView(
+        InMemoryCandleReader(),
+        clock=lambda: datetime.max.replace(tzinfo=UTC),
+    )
+    analyzed = view.publish_raw("BTC-USDT", "1h", raw)
+    analyzed["signal"] = [1, 2]
+    view.publish_analyzed("BTC-USDT", "1h", analyzed)
+
+    visible = view.get_analyzed_dataframe(
+        "BTC-USDT",
+        "1h",
+        datetime.max.replace(tzinfo=UTC),
+    )
+    latest = view.get_latest_bar(
+        "BTC-USDT",
+        "1h",
+        datetime.max.replace(tzinfo=UTC),
+    )
+    hidden = view.get_analyzed_dataframe(
+        "BTC-USDT",
+        "1h",
+        datetime.min.replace(tzinfo=UTC),
+    )
+    missing = view.get_latest_bar(
+        "BTC-USDT",
+        "1h",
+        datetime.min.replace(tzinfo=UTC),
+    )
+
+    assert visible["signal"].tolist() == [1, 2]
+    assert latest is not None
+    assert latest["signal"] == 2
+    assert hidden.empty
+    assert missing is None
+
+
 def test_strategy_view_can_publish_canonical_empty_raw_frame() -> None:
     view = StrategyDataView(
         InMemoryCandleReader(),

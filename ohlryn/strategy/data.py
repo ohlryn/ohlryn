@@ -66,6 +66,18 @@ class _AnalyzedRow(Mapping[str, Any]):
         return len(self._values)
 
 
+def _complete_prefix_stop(
+    index: pd.DatetimeIndex,
+    latest_complete_open: pd.Timestamp,
+) -> int:
+    if index.empty or latest_complete_open < index[0]:
+        return 0
+    if latest_complete_open >= index[-1]:
+        return len(index)
+    index_cutoff = latest_complete_open.as_unit(index.unit, round_ok=True)
+    return int(index.searchsorted(index_cutoff, side="right"))
+
+
 class StrategyDataView:
     """Raw candle reads plus isolated strategy-owned analyzed state."""
 
@@ -126,7 +138,7 @@ class StrategyDataView:
             )
         )
         latest_complete_open = cutoff - pd.Timedelta(duration)
-        stop = validated.index.searchsorted(latest_complete_open, side="right")
+        stop = _complete_prefix_stop(validated.index, latest_complete_open)
         canonical = (
             validated.iloc[:stop]
             .loc[:, STRATEGY_CANDLE_COLUMNS]
@@ -185,7 +197,7 @@ class StrategyDataView:
         if analyzed is None:
             return None
         visible_through = pd.Timestamp(cutoff) - analyzed.duration
-        stop = analyzed.frame.index.searchsorted(visible_through, side="right")
+        stop = _complete_prefix_stop(analyzed.frame.index, visible_through)
         return analyzed, stop
 
     def get_latest_bar(
