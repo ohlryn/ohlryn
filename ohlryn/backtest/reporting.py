@@ -1,0 +1,523 @@
+"""Typed query-time reporting over immutable run artifacts."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from enum import StrEnum
+from pathlib import Path
+from types import MappingProxyType
+from typing import Any
+
+from ohlryn.backtest.artifacts import RunArtifact, RunManifest
+from ohlryn.backtest.spec import SpecValidationError
+
+GENERIC_REPORT_SCHEMA_VERSION = 1
+GENERIC_SUMMARY_DEFINITION_ID = "generic-summary"
+GENERIC_SUMMARY_DEFINITION_VERSION = 1
+_V1_FILENAMES = ("manifest.json", "report.json", "trades.json", "equity.json")
+_V1_CONTENT_FILENAMES = ("manifest.json", "trades.json", "equity.json")
+_V1_MANIFEST_KEYS = {
+    "build_version",
+    "created_at",
+    "data_fingerprints",
+    "engine_version",
+    "funding_fingerprints",
+    "run_id",
+    "schema_version",
+    "seed",
+    "spec",
+    "spec_fingerprint",
+    "strategy_fingerprints",
+}
+
+
+class DatasetState(StrEnum):
+    """Availability of one canonical dataset or projected metric."""
+
+    PRESENT = "present"
+    NOT_APPLICABLE = "not_applicable"
+    UNAVAILABLE = "unavailable"
+
+
+@dataclass(frozen=True, slots=True)
+class DatasetAvailability:
+    """Explicitly distinguish an empty dataset from one that was never produced."""
+
+    state: DatasetState
+    reason: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ReportSourceIdentity:
+    """Artifact identity and report-relevant run context."""
+
+    artifact_schema_version: int
+    run_id: str
+    artifact_content_fingerprint: str
+    manifest_fingerprint: str
+    engine_version: str
+    build_version: str
+    reporting_currency: str
+
+
+@dataclass(frozen=True, slots=True)
+class EquityPoint:
+    """One ordered mark-to-market equity observation."""
+
+    timestamp: datetime
+    equity: int | float
+
+
+@dataclass(frozen=True, slots=True)
+class TradeResult:
+    """Typed v1-compatible trade projection with a stable query identity."""
+
+    trade_id: str
+    identity_kind: str
+    strategy_id: str | None
+    instrument_id: str | None
+    side: str | None
+    opened_at: datetime | None
+    closed_at: datetime | None
+    quantity: int | float | None
+    gross_pnl: int | float | None
+    net_pnl: int | float | None
+
+
+@dataclass(frozen=True, slots=True)
+class CanonicalReportModel:
+    """Immutable typed view constructed from canonical artifact inputs."""
+
+    source: ReportSourceIdentity
+    equity: tuple[EquityPoint, ...]
+    trades: tuple[TradeResult, ...]
+    equity_availability: DatasetAvailability
+    trades_availability: DatasetAvailability
+    costs_availability: DatasetAvailability
+    liquidations_availability: DatasetAvailability
+
+
+@dataclass(frozen=True, slots=True)
+class ReportMetric:
+    """One versioned metric with explicit availability and unit."""
+
+    state: DatasetState
+    value: str | int | float | None = None
+    unit: str | None = None
+    reason: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class GenericReport:
+    """Versioned generic report projection."""
+
+    report_schema_version: int
+    definition_id: str
+    definition_version: int
+    source: ReportSourceIdentity
+    metrics: Mapping[str, ReportMetric]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "metrics", MappingProxyType(dict(self.metrics)))
+
+    def canonical_json_bytes(self) -> bytes:
+        """Serialize the report as deterministic, strict JSON."""
+
+        metrics: dict[str, dict[str, str | int | float]] = {}
+        for name, metric in self.metrics.items():
+            payload: dict[str, str | int | float] = {"state": metric.state}
+            if metric.value is not None:
+                payload["value"] = metric.value
+            if metric.unit is not None:
+                payload["unit"] = metric.unit
+            if metric.reason is not None:
+                payload["reason"] = metric.reason
+            metrics[name] = payload
+
+        return _canonical_json_bytes(
+            {
+                "report_schema_version": self.report_schema_version,
+                "report_definition": {
+                    "id": self.definition_id,
+                    "version": self.definition_version,
+                },
+                "source": {
+                    "artifact_schema_version": self.source.artifact_schema_version,
+                    "run_id": self.source.run_id,
+                    "artifact_content_fingerprint": (
+                        self.source.artifact_content_fingerprint
+                    ),
+                    "manifest_fingerprint": self.source.manifest_fingerprint,
+                    "engine_version": self.source.engine_version,
+                    "build_version": self.source.build_version,
+                    "reporting_currency": self.source.reporting_currency,
+                },
+                "metrics": metrics,
+            }
+        )
+
+
+class ArtifactReader:
+    """Strict version-dispatched reader for immutable local run artifacts."""
+
+    def read(self, artifact_path: str | Path) -> CanonicalReportModel:
+        path = Path(artifact_path)
+        if path.is_symlink() or not path.is_dir():
+            raise SpecValidationError("run artifact path must be a non-symlink directory")
+
+        manifest_bytes = _read_regular_file(path / "manifest.json")
+        manifest = _require_mapping(
+            _strict_json_loads(manifest_bytes, "run artifact manifest"),
+            "run artifact manifest",
+        )
+        schema_version = manifest.get("schema_version")
+        if type(schema_version) is not int:
+            raise SpecValidationError("run artifact schema_version must be an exact integer")
+        if schema_version != 1:
+            raise SpecValidationError(
+                f"unsupported run artifact schema_version: {schema_version}"
+            )
+        file_bytes = {"manifest.json": manifest_bytes}
+        file_bytes.update(
+            {
+                name: _read_regular_file(path / name)
+                for name in _V1_FILENAMES
+                if name != "manifest.json"
+            }
+        )
+        return _read_v1(file_bytes, manifest)
+
+
+def build_generic_summary(model: CanonicalReportModel) -> GenericReport:
+    """Project the minimal generic-summary-v1 metric set from raw typed inputs."""
+
+    if type(model) is not CanonicalReportModel:
+        raise SpecValidationError("generic report input must be an exact CanonicalReportModel")
+    if not model.equity:
+        raise SpecValidationError("generic summary requires at least one equity point")
+
+    first = model.equity[0]
+    last = model.equity[-1]
+    roi = _round_metric(((last.equity / first.equity) - 1) * 100)
+    peak = float(first.equity)
+    minimum_drawdown = 0.0
+    for point in model.equity:
+        value = float(point.equity)
+        peak = max(peak, value)
+        minimum_drawdown = min(minimum_drawdown, ((value / peak) - 1) * 100)
+
+    metrics = {
+        "period_start": _available(_format_utc(first.timestamp), "utc_timestamp"),
+        "period_end": _available(_format_utc(last.timestamp), "utc_timestamp"),
+        "roi": _available(roi, "percent"),
+        "mtm_mdd": _available(_round_metric(minimum_drawdown), "percent"),
+        "trade_count": _available(len(model.trades), "count"),
+        "cost_total": _unavailable("v1-cost-ledger-unavailable"),
+        "liquidation_count": _unavailable("v1-liquidation-events-unavailable"),
+    }
+    return GenericReport(
+        report_schema_version=GENERIC_REPORT_SCHEMA_VERSION,
+        definition_id=GENERIC_SUMMARY_DEFINITION_ID,
+        definition_version=GENERIC_SUMMARY_DEFINITION_VERSION,
+        source=model.source,
+        metrics=metrics,
+    )
+
+
+def _read_v1(
+    file_bytes: Mapping[str, bytes],
+    manifest: Mapping[str, Any],
+) -> CanonicalReportModel:
+    from ohlryn.config import load_backtest_spec
+
+    if set(manifest) != _V1_MANIFEST_KEYS:
+        raise SpecValidationError("run artifact v1 manifest must be complete and closed")
+
+    report_payload = _require_mapping(
+        _strict_json_loads(file_bytes["report.json"], "run artifact report"),
+        "run artifact report",
+    )
+    trades_payload = _require_list(
+        _strict_json_loads(file_bytes["trades.json"], "run artifact trades"),
+        "run artifact trades",
+    )
+    equity_payload = _require_list(
+        _strict_json_loads(file_bytes["equity.json"], "run artifact equity"),
+        "run artifact equity",
+    )
+
+    run_id = _require_string(manifest["run_id"], "run artifact run_id")
+    created_at = _parse_utc(manifest["created_at"], "run artifact created_at")
+    engine_version = _require_string(
+        manifest["engine_version"],
+        "run artifact engine_version",
+    )
+    build_version = _require_string(
+        manifest["build_version"],
+        "run artifact build_version",
+    )
+    spec_payload = _require_mapping(manifest["spec"], "run artifact spec")
+    spec = load_backtest_spec(_canonical_json_bytes(spec_payload).decode("utf-8"))
+    seed = manifest["seed"]
+    if seed is not None and type(seed) is not int:
+        raise SpecValidationError("run artifact seed must be an exact integer or null")
+    validated_manifest = RunManifest(
+        run_id=run_id,
+        created_at=created_at,
+        build_version=build_version,
+        spec=spec,
+        strategy_fingerprints=_require_mapping(
+            manifest["strategy_fingerprints"],
+            "run artifact strategy_fingerprints",
+        ),
+        data_fingerprints=_require_mapping(
+            manifest["data_fingerprints"],
+            "run artifact data_fingerprints",
+        ),
+        funding_fingerprints=_require_mapping(
+            manifest["funding_fingerprints"],
+            "run artifact funding_fingerprints",
+        ),
+        seed=seed,
+    )
+    if manifest["spec_fingerprint"] != validated_manifest.spec_fingerprint:
+        raise SpecValidationError("run artifact spec_fingerprint does not match spec")
+    RunArtifact(
+        manifest=validated_manifest,
+        report=report_payload,
+        trades=trades_payload,
+        equity=equity_payload,
+    )
+
+    content_fingerprint = _content_fingerprint(file_bytes)
+    source = ReportSourceIdentity(
+        artifact_schema_version=1,
+        run_id=run_id,
+        artifact_content_fingerprint=content_fingerprint,
+        manifest_fingerprint=hashlib.sha256(file_bytes["manifest.json"]).hexdigest(),
+        engine_version=engine_version,
+        build_version=build_version,
+        reporting_currency=spec.account.settlement_currency,
+    )
+    equity = _read_v1_equity(equity_payload)
+    trades = _read_v1_trades(trades_payload, content_fingerprint)
+    return CanonicalReportModel(
+        source=source,
+        equity=equity,
+        trades=trades,
+        equity_availability=DatasetAvailability(DatasetState.PRESENT),
+        trades_availability=DatasetAvailability(DatasetState.PRESENT),
+        costs_availability=DatasetAvailability(
+            DatasetState.UNAVAILABLE,
+            "v1-cost-ledger-unavailable",
+        ),
+        liquidations_availability=DatasetAvailability(
+            DatasetState.UNAVAILABLE,
+            "v1-liquidation-events-unavailable",
+        ),
+    )
+
+
+def _read_v1_equity(payload: list[Any]) -> tuple[EquityPoint, ...]:
+    if not payload:
+        raise SpecValidationError("run artifact v1 equity must not be empty")
+    points: list[EquityPoint] = []
+    previous: datetime | None = None
+    for index, value in enumerate(payload):
+        record = _require_mapping(value, f"run artifact equity item {index}")
+        if set(record) != {"timestamp", "equity"}:
+            raise SpecValidationError("run artifact v1 equity items must be complete and closed")
+        timestamp = _parse_utc(record["timestamp"], f"run artifact equity item {index} timestamp")
+        equity = _require_positive_number(
+            record["equity"],
+            f"run artifact equity item {index} equity",
+        )
+        if previous is not None and timestamp <= previous:
+            raise SpecValidationError("run artifact v1 equity timestamps must be strictly ordered")
+        points.append(EquityPoint(timestamp, equity))
+        previous = timestamp
+    return tuple(points)
+
+
+def _read_v1_trades(
+    payload: list[Any],
+    content_fingerprint: str,
+) -> tuple[TradeResult, ...]:
+    trades: list[TradeResult] = []
+    for index, value in enumerate(payload):
+        record = _require_mapping(value, f"run artifact trades item {index}")
+        trades.append(
+            TradeResult(
+                trade_id=f"{content_fingerprint}:legacy-v1:{index:020d}",
+                identity_kind="legacy_surrogate",
+                strategy_id=_optional_string(record.get("strategy_id")),
+                instrument_id=_optional_string(record.get("instrument_id")),
+                side=_optional_string(record.get("side")),
+                opened_at=_optional_utc(record.get("entry_time"), "trade entry_time"),
+                closed_at=_optional_utc(record.get("exit_time"), "trade exit_time"),
+                quantity=_optional_number(record.get("quantity"), "trade quantity"),
+                gross_pnl=_optional_number(record.get("gross_pnl"), "trade gross_pnl"),
+                net_pnl=_optional_number(record.get("net_pnl"), "trade net_pnl"),
+            )
+        )
+    return tuple(trades)
+
+
+def _read_regular_file(path: Path) -> bytes:
+    if path.is_symlink() or not path.is_file():
+        raise SpecValidationError(f"run artifact requires regular file: {path.name}")
+    try:
+        return path.read_bytes()
+    except OSError as exc:
+        raise SpecValidationError(f"cannot read run artifact file: {path.name}") from exc
+
+
+def _strict_json_loads(payload: bytes, label: str) -> object:
+    try:
+        text = payload.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise SpecValidationError(f"{label} must be UTF-8") from exc
+
+    def reject_constant(value: str) -> None:
+        raise SpecValidationError(f"{label} contains non-finite number: {value}")
+
+    def unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        result: dict[str, object] = {}
+        for key, value in pairs:
+            if key in result:
+                raise SpecValidationError(f"{label} contains duplicate JSON key: {key}")
+            result[key] = value
+        return result
+
+    try:
+        return json.loads(
+            text,
+            object_pairs_hook=unique_object,
+            parse_constant=reject_constant,
+        )
+    except SpecValidationError:
+        raise
+    except (json.JSONDecodeError, UnicodeError) as exc:
+        raise SpecValidationError(f"{label} must be strict JSON") from exc
+
+
+def _content_fingerprint(file_bytes: Mapping[str, bytes]) -> str:
+    digest = hashlib.sha256()
+    digest.update(b"ohlryn.run-artifact-report-source.v1\0")
+    for name in _V1_CONTENT_FILENAMES:
+        name_bytes = name.encode("ascii")
+        payload = file_bytes[name]
+        digest.update(len(name_bytes).to_bytes(8, "big"))
+        digest.update(name_bytes)
+        digest.update(len(payload).to_bytes(8, "big"))
+        digest.update(payload)
+    return digest.hexdigest()
+
+
+def _canonical_json_bytes(value: object) -> bytes:
+    return (
+        json.dumps(
+            value,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        )
+        + "\n"
+    ).encode("utf-8")
+
+
+def _parse_utc(value: object, label: str) -> datetime:
+    text = _require_string(value, label)
+    if not text.endswith("Z"):
+        raise SpecValidationError(f"{label} must end in Z")
+    try:
+        parsed = datetime.fromisoformat(text[:-1] + "+00:00")
+    except ValueError as exc:
+        raise SpecValidationError(f"{label} must be a valid UTC timestamp") from exc
+    if parsed.tzinfo != UTC:
+        raise SpecValidationError(f"{label} must be UTC")
+    return parsed
+
+
+def _format_utc(value: datetime) -> str:
+    return value.isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
+def _require_mapping(value: object, label: str) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping) or not all(type(key) is str for key in value):
+        raise SpecValidationError(f"{label} must be an object")
+    return value
+
+
+def _require_list(value: object, label: str) -> list[Any]:
+    if type(value) is not list:
+        raise SpecValidationError(f"{label} must be an array")
+    return value
+
+
+def _require_string(value: object, label: str) -> str:
+    if type(value) is not str or not value.strip():
+        raise SpecValidationError(f"{label} must be a non-empty string")
+    return value
+
+
+def _optional_string(value: object) -> str | None:
+    if value is None:
+        return None
+    return _require_string(value, "trade string field")
+
+
+def _optional_utc(value: object, label: str) -> datetime | None:
+    return None if value is None else _parse_utc(value, label)
+
+
+def _optional_number(value: object, label: str) -> int | float | None:
+    return None if value is None else _require_finite_number(value, label)
+
+
+def _require_finite_number(value: object, label: str) -> int | float:
+    if type(value) not in {int, float} or not math.isfinite(value):
+        raise SpecValidationError(f"{label} must be a finite number")
+    return value
+
+
+def _require_positive_number(value: object, label: str) -> int | float:
+    number = _require_finite_number(value, label)
+    if number <= 0:
+        raise SpecValidationError(f"{label} must be greater than zero")
+    return number
+
+
+def _round_metric(value: float) -> float:
+    return round(float(value), 10)
+
+
+def _available(value: str | int | float, unit: str) -> ReportMetric:
+    return ReportMetric(DatasetState.PRESENT, value=value, unit=unit)
+
+
+def _unavailable(reason: str) -> ReportMetric:
+    return ReportMetric(DatasetState.UNAVAILABLE, reason=reason)
+
+
+__all__ = [
+    "GENERIC_REPORT_SCHEMA_VERSION",
+    "GENERIC_SUMMARY_DEFINITION_ID",
+    "GENERIC_SUMMARY_DEFINITION_VERSION",
+    "ArtifactReader",
+    "CanonicalReportModel",
+    "DatasetAvailability",
+    "DatasetState",
+    "EquityPoint",
+    "GenericReport",
+    "ReportMetric",
+    "ReportSourceIdentity",
+    "TradeResult",
+    "build_generic_summary",
+]

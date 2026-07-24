@@ -130,7 +130,9 @@ Output-root paths are not serialized. With identical config/workspace source,
 data, run identity/time/build/seed inputs, two different output roots contain
 byte-identical `manifest.json`, `report.json`, `trades.json`, and `equity.json`.
 The manually auditable fixture and expected bytes live in
-`examples/event-driven-toy`.
+`examples/event-driven-toy`. The query-time generic summary golden is stored
+beside the v1 artifact fixture as `expected-generic-summary-v1.json`; it is not
+part of the published artifact directory.
 
 For this single-strategy tracer, each manifest strategy fingerprint is a
 conservative source-set receipt rather than a claimed selected-class transitive

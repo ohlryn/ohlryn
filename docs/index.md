@@ -30,6 +30,9 @@ The documentation is English-first. Korean translations live under `ko/`.
   backtest slice, with explicit inputs, pandas DataFrame strategy callbacks,
   point-in-time signals, next-open fills, deterministic artifacts, a canonical
   physical regular-source strategy profile, and fail-closed unsupported scope.
+- [Run artifact reporting](run-artifact-reporting.md) — strict v1 artifact
+  reading, immutable canonical report inputs, and the query-time
+  `generic-summary` version 1 projection.
 
 - [Backtest config JSON Schema](backtest-config-schema.md) — versioned Complete
   config, Profile config, and Strategy config resources plus schema/runtime boundaries.
@@ -356,9 +359,12 @@ storage.
 
 The causal bar-event toy tracer supports `report.run_artifact` and
 `randomness.seeded` by requiring an explicit seed and producing this exact local
-artifact. The kernel itself remains reusable and storage-agnostic. Release-lock
-workflows, general performance metrics, WFA orchestration or fitness, and
-private/vector assets remain outside the tracer.
+artifact. The kernel itself remains reusable and storage-agnostic. Existing v1
+artifacts can be read into an immutable canonical report model and queried for
+the minimal `generic-summary` version 1 metric set described in
+[run artifact reporting](run-artifact-reporting.md). Release-lock workflows,
+broader performance metrics, WFA orchestration or fitness, and private/vector
+assets remain outside the tracer.
 
 ## Candle Inputs
 
