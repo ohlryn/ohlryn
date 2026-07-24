@@ -70,11 +70,12 @@ def _complete_prefix_stop(
     index: pd.DatetimeIndex,
     latest_complete_open: pd.Timestamp,
 ) -> int:
-    if index.empty or latest_complete_open < index[0]:
+    if index.empty:
         return 0
-    if latest_complete_open >= index[-1]:
-        return len(index)
-    index_cutoff = latest_complete_open.as_unit(index.unit, round_ok=True)
+    try:
+        index_cutoff = latest_complete_open.as_unit(index.unit, round_ok=True)
+    except pd.errors.OutOfBoundsDatetime:
+        return 0 if latest_complete_open < index[0] else len(index)
     return int(index.searchsorted(index_cutoff, side="right"))
 
 
@@ -177,7 +178,7 @@ class StrategyDataView:
         if visible is None:
             return empty_strategy_frame()
         snapshot, stop = visible
-        return snapshot.frame.iloc[:stop].copy(deep=False)
+        return snapshot.frame.iloc[:stop]
 
     def _visible_analyzed(
         self,
