@@ -2462,7 +2462,7 @@ def test_cli_runs_external_workspace_config_data_and_output(tmp_path: Path, caps
         "run_id: toy-run",
         "status: completed",
         "trades: 1",
-        "final_cash: 1026.775",
+        "final_cash: 1026.7749999999999",
         f"artifact: {inputs.output_root / 'toy-run'}",
     ]
 

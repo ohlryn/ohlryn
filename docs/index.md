@@ -44,6 +44,14 @@ The documentation is English-first. Korean translations live under `ko/`.
 - [Deployment target contract](deployment-target-contract.md) — orthogonal
   trust/location targets, immutable deployment plans, and lifecycle receipts.
 
+`ohlryn.backtest.ledger` owns the canonical single-settlement-currency cash
+account ledger: additive cash movement, position lifecycle,
+realized/unrealized PnL, and deterministic fill/trade/equity events. The toy
+runner consumes it for every fill and equity observation, resolving per-candle
+stages through the `candle_event_order_v1` execution policy; unsupported
+margin policies, funding application, shorting, and mixed settlement
+currencies fail fast before execution.
+
 `ohlryn.backtest.spec` owns the public run-spec domain contract for external
 workspace backtests. `ohlryn.config` is the JSONC parser/composer facade: it
 accepts quoted-key JSON with comments and trailing commas, then resolves either

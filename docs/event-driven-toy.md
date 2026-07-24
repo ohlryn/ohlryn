@@ -119,13 +119,23 @@ table prevents “supported” from being read as a generalized engine claim.
 
 ## Accounting and artifacts
 
-Market fills call `calculate_fill_cost`. Cash entry checks execution notional
-plus commission, and each open-position event calls the public cash risk kernel.
-Slippage is owned by execution price and is not debited twice. Funding must be
-disabled. Exactly one completed entry-to-exit cycle, close-marked equity series,
-and manifest become an immutable `RunArtifact`, published atomically by
-`LocalRunArtifactStore`. The runner summary remains an in-memory caller value;
-it is not persisted as canonical run state.
+Account state is owned by the canonical `AccountLedger`
+(`ohlryn.backtest.ledger`): one settlement currency, additive cash movement,
+position lifecycle, realized/unrealized PnL, and deterministic fill, trade, and
+equity events. Market fills call `calculate_fill_cost` through the ledger. Cash
+entry debits execution notional plus commission and rejects insufficient cash;
+exit credits execution notional minus commission and realizes
+`(exit - entry) * quantity * multiplier` gross PnL with commissions separated.
+Each candle resolves its pending stages through
+`resolve_execution_stage_order` under `candle_event_order_v1`, so the cash risk
+kernel evaluates before any entry or exit fill. Slippage is owned by execution
+price and is not debited twice. Funding must be disabled. Exactly one completed
+entry-to-exit cycle, close-marked equity series, and manifest become an
+immutable `RunArtifact`, published atomically by `LocalRunArtifactStore`. The
+runner summary remains an in-memory caller value; it is not persisted as
+canonical run state. Because cash is additive, the final equity value carries
+ordinary binary floating-point residue instead of a re-derived
+`initial_cash + net_pnl` decimal.
 
 Output-root paths are not serialized. With identical config/workspace source,
 data, run identity/time/build/seed inputs, two different output roots contain
