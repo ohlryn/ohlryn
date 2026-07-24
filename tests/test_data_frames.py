@@ -1,5 +1,6 @@
 from datetime import UTC, datetime, timedelta
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -78,3 +79,32 @@ def test_strategy_frame_rejects_non_string_extension_columns() -> None:
 
     with pytest.raises(ValueError, match="column names must be exact strings"):
         validate_strategy_frame(frame)
+
+
+def test_strategy_frame_validation_uses_copy_on_write_snapshot() -> None:
+    source = CandleFrame(
+        "BTC-USDT",
+        timedelta(minutes=5),
+        [
+            {
+                "open_time": datetime(2026, 1, 1, 0, minute, tzinfo=UTC),
+                "open": 100,
+                "high": 110,
+                "low": 90,
+                "close": 105,
+                "volume": 12,
+            }
+            for minute in (0, 5)
+        ],
+    )
+    frame = to_strategy_frame(source)
+
+    validated = validate_strategy_frame(frame)
+
+    assert np.shares_memory(
+        frame["close"].to_numpy(copy=False),
+        validated["close"].to_numpy(copy=False),
+    )
+    validated.loc[:, "close"] = 101
+    assert validated["close"].tolist() == [101, 101]
+    assert frame["close"].tolist() == [105, 105]

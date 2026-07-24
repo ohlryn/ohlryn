@@ -11,6 +11,7 @@ import pandas as pd
 
 from ohlryn._validation import require_utc_datetime
 from ohlryn.data.frames import (
+    STRATEGY_CANDLE_COLUMNS,
     empty_strategy_frame,
     to_strategy_frame,
     validate_strategy_frame,
@@ -96,6 +97,45 @@ class StrategyDataView:
         )
         self._pending_raw[(pair, timeframe)] = result.copy(deep=True)
         return result
+
+    def publish_raw(
+        self,
+        pair: str,
+        timeframe: str,
+        frame: pd.DataFrame,
+    ) -> pd.DataFrame:
+        """Publish an already canonical raw strategy frame without candle objectification."""
+
+        duration = parse_timeframe(timeframe)
+        validated = validate_strategy_frame(frame)
+        if len(validated.index):
+            try:
+                validated.index[-1].to_pydatetime(warn=False) + duration
+            except (OverflowError, ValueError) as exc:
+                raise ValueError(
+                    "raw strategy frame interval endpoint must be representable"
+                ) from exc
+        if len(validated.index) > 1:
+            intervals = validated.index[1:] - validated.index[:-1]
+            if (intervals < pd.Timedelta(duration)).any():
+                raise ValueError("raw strategy frame intervals must not overlap")
+        cutoff = pd.Timestamp(
+            require_utc_datetime(
+                self._clock(),
+                "strategy data clock",
+            )
+        )
+        latest_complete_open = cutoff - pd.Timedelta(duration)
+        stop = validated.index.searchsorted(latest_complete_open, side="right")
+        canonical = (
+            validated.iloc[:stop]
+            .loc[:, STRATEGY_CANDLE_COLUMNS]
+            .copy(deep=False)
+            if stop
+            else empty_strategy_frame()
+        )
+        self._pending_raw[(pair, timeframe)] = canonical
+        return canonical.copy(deep=False)
 
     def publish_analyzed(self, pair: str, timeframe: str, frame: pd.DataFrame) -> None:
         duration = parse_timeframe(timeframe)

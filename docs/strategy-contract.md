@@ -133,14 +133,22 @@ signal columns with vectorized pandas operations. The strategy view uses an
 aware UTC `date` column and an identical stable ascending unique UTC
 `DatetimeIndex`; the domain `CandleFrame` retains `open_time`. Engine-owned
 index, row order, `date`, OHLCV values, and canonical dtypes are immutable at
-the callback boundary. `DataProvider` exposes raw frames as defensive
-DataFrames and analyzed reads as pandas Copy-on-Write
-snapshots. Read-only snapshots share physical buffers and detach on
-pandas-managed writes. Mutable Python objects nested inside object-dtype
-extension columns are not recursively copied and remain strategy-owned.
+the callback boundary. `DataProvider` exposes raw and analyzed frames as
+mutation-isolated pandas Copy-on-Write snapshots. Read-only snapshots share
+physical buffers and detach on pandas-managed writes; callers must not
+force-write low-level NumPy buffers. Mutable Python objects nested inside
+object-dtype extension columns are not recursively copied and remain
+strategy-owned.
 Analyzed column names must be unique exact strings. An explicit point-in-time
 read includes only bars whose interval end is less than or equal to the cutoff;
 its toy lifecycle is defined in `event-driven-toy.md`.
+
+Python source adapters that already hold the canonical strategy DataFrame may
+publish that raw frame directly through `StrategyDataView.publish_raw`. This is
+the validated fast path for avoiding a DataFrame-to-`CandleFrame`-to-DataFrame
+round trip. It applies the composed clock's interval-complete cutoff and does
+not weaken the canonical columns, UTC index, interval, or Copy-on-Write
+isolation contract.
 
 Interface compatibility does not imply capability parity. The current toy
 runner still rejects the optional strategy features listed below before the

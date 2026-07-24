@@ -56,7 +56,7 @@ def validate_strategy_frame(frame: pd.DataFrame) -> pd.DataFrame:
     missing = [name for name in STRATEGY_CANDLE_COLUMNS if name not in frame.columns]
     if missing:
         raise ValueError(f"strategy candle view requires column: {missing[0]}")
-    result = frame.copy(deep=True)
+    result = frame.copy(deep=False)
     try:
         dates = pd.to_datetime(result["date"])
     except (TypeError, ValueError) as exc:
@@ -74,22 +74,27 @@ def validate_strategy_frame(frame: pd.DataFrame) -> pd.DataFrame:
         raise ValueError("strategy candle view index must match the date column")
     if not index.is_monotonic_increasing or not index.is_unique:
         raise ValueError("strategy candle view dates must be strictly ascending and unique")
-    for name in ("open", "high", "low", "close", "volume"):
-        values = result[name]
+    if not result.empty:
+        for name in ("open", "high", "low", "close", "volume"):
+            values = result[name]
+            if (
+                not is_numeric_dtype(values.dtype)
+                or is_bool_dtype(values.dtype)
+                or not np.isfinite(values.to_numpy()).all()
+            ):
+                raise ValueError(
+                    f"strategy candle view {name} must contain finite numbers"
+                )
         if (
-            not is_numeric_dtype(values.dtype)
-            or is_bool_dtype(values.dtype)
-            or not np.isfinite(values.to_numpy()).all()
+            (result["high"] < result["low"]).any()
+            or (result["low"] > result[["open", "close"]].min(axis=1)).any()
+            or (result["high"] < result[["open", "close"]].max(axis=1)).any()
         ):
-            raise ValueError(f"strategy candle view {name} must contain finite numbers")
-    if (
-        (result["high"] < result["low"]).any()
-        or (result["low"] > result[["open", "close"]].min(axis=1)).any()
-        or (result["high"] < result[["open", "close"]].max(axis=1)).any()
-    ):
-        raise ValueError("strategy candle view OHLC values must form a valid price envelope")
-    if (result["volume"] < 0).any():
-        raise ValueError("strategy candle view volume must not be negative")
+            raise ValueError(
+                "strategy candle view OHLC values must form a valid price envelope"
+            )
+        if (result["volume"] < 0).any():
+            raise ValueError("strategy candle view volume must not be negative")
     result["date"] = dates
     result.index = index
     result.index.name = None

@@ -24,7 +24,16 @@ The strategy callback projection is different by design:
   Point-in-time analyzed reads return pandas Copy-on-Write snapshots: buffers
   remain shared while read-only and detach on pandas-managed writes. Mutable
   Python objects nested inside object-dtype extension columns are not
-  recursively copied and remain strategy-owned.
+  recursively copied and remain strategy-owned. Callers must not force-write
+  low-level NumPy buffers shared by Copy-on-Write snapshots.
+
+Adapters that already hold a canonical strategy DataFrame may call
+`StrategyDataView.publish_raw` instead of converting the table through
+`CandleFrame` and back. The method enforces the same strategy-frame and
+non-overlapping interval invariants, stores a Copy-on-Write raw snapshot, and
+returns an interval-complete caller-owned Copy-on-Write view using the
+`StrategyDataView` clock. Source adapters that do not already have the
+canonical pandas shape continue to use `CandleReader`.
 
 ## Point-in-time reads
 

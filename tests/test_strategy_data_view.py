@@ -4,9 +4,15 @@ from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 
 import numpy as np
+import pandas as pd
 import pytest
 
-from ohlryn.data import CandleFrame, InMemoryCandleReader, to_strategy_frame
+from ohlryn.data import (
+    CandleFrame,
+    InMemoryCandleReader,
+    empty_strategy_frame,
+    to_strategy_frame,
+)
 from ohlryn.strategy import StrategyDataView
 
 
@@ -60,6 +66,107 @@ def test_strategy_view_reuses_raw_read_cutoff_when_publishing_analyzed() -> None
     )
     assert visible["signal"].tolist() == [1]
     assert visible["entry"].tolist() == [True]
+
+
+def test_strategy_view_can_publish_canonical_raw_without_reader_roundtrip() -> None:
+    class UnusedReader:
+        def read_candles(self, *args, **kwargs):
+            raise AssertionError("canonical raw frame must not use CandleReader")
+
+    view = StrategyDataView(
+        UnusedReader(),
+        clock=lambda: datetime(2026, 1, 1, 2, tzinfo=UTC),
+    )
+    original = to_strategy_frame(_frame())
+
+    raw = view.publish_raw("BTC-USDT", "1h", original)
+    pd.testing.assert_frame_equal(raw, original)
+    assert np.shares_memory(
+        raw["close"].to_numpy(copy=False),
+        original["close"].to_numpy(copy=False),
+    )
+    original.loc[:, "close"] = 101
+    raw["signal"] = [1, 2]
+    view.publish_analyzed("BTC-USDT", "1h", raw)
+
+    visible = view.get_analyzed_dataframe(
+        "BTC-USDT",
+        "1h",
+        datetime(2026, 1, 1, 2, tzinfo=UTC),
+    )
+    assert visible["close"].tolist() == [105, 106]
+    assert visible["signal"].tolist() == [1, 2]
+
+
+def test_strategy_view_applies_reader_cutoff_to_canonical_raw_frame() -> None:
+    cutoff = datetime(2026, 1, 1, 1, 30, tzinfo=UTC)
+    expected = StrategyDataView(
+        InMemoryCandleReader([_frame()]),
+        clock=lambda: cutoff,
+    ).load_ohlcv_data("BTC-USDT", "1h")
+    direct = StrategyDataView(
+        InMemoryCandleReader(),
+        clock=lambda: cutoff,
+    ).publish_raw("BTC-USDT", "1h", to_strategy_frame(_frame()))
+
+    pd.testing.assert_frame_equal(direct, expected)
+
+
+def test_strategy_view_normalizes_all_future_raw_rows_to_canonical_empty() -> None:
+    cutoff = datetime(2026, 1, 1, 0, 30, tzinfo=UTC)
+    expected = StrategyDataView(
+        InMemoryCandleReader([_frame()]),
+        clock=lambda: cutoff,
+    ).load_ohlcv_data("BTC-USDT", "1h")
+    direct = StrategyDataView(
+        InMemoryCandleReader(),
+        clock=lambda: cutoff,
+    ).publish_raw("BTC-USDT", "1h", to_strategy_frame(_frame()))
+
+    pd.testing.assert_frame_equal(direct, expected)
+
+
+def test_strategy_view_can_publish_canonical_empty_raw_frame() -> None:
+    view = StrategyDataView(
+        InMemoryCandleReader(),
+        clock=lambda: datetime(2026, 1, 1, 2, tzinfo=UTC),
+    )
+    empty = empty_strategy_frame()
+
+    raw = view.publish_raw("BTC-USDT", "1h", empty)
+
+    pd.testing.assert_frame_equal(raw, empty)
+
+
+def test_strategy_view_rejects_overlapping_canonical_raw_intervals() -> None:
+    view = StrategyDataView(
+        InMemoryCandleReader(),
+        clock=lambda: datetime(2026, 1, 1, 2, tzinfo=UTC),
+    )
+    raw = to_strategy_frame(_frame())
+    dates = pd.to_datetime(
+        ["2026-01-01 00:00:00", "2026-01-01 00:30:00"],
+        utc=True,
+    )
+    raw["date"] = dates
+    raw.index = pd.DatetimeIndex(dates)
+
+    with pytest.raises(ValueError, match="intervals must not overlap"):
+        view.publish_raw("BTC-USDT", "1h", raw)
+
+
+def test_strategy_view_rejects_unrepresentable_canonical_raw_interval_end() -> None:
+    view = StrategyDataView(
+        InMemoryCandleReader(),
+        clock=lambda: datetime(2026, 1, 1, 2, tzinfo=UTC),
+    )
+    raw = to_strategy_frame(_frame()).iloc[:1].copy()
+    dates = pd.DatetimeIndex([datetime(9999, 12, 31, 23, 30, tzinfo=UTC)])
+    raw["date"] = dates
+    raw.index = dates
+
+    with pytest.raises(ValueError, match="interval endpoint must be representable"):
+        view.publish_raw("BTC-USDT", "1h", raw)
 
 
 def test_strategy_view_cuts_analyzed_rows_by_interval_end_and_isolates_pandas_writes() -> None:
