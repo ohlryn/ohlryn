@@ -133,10 +133,14 @@ signal columns with vectorized pandas operations. The strategy view uses an
 aware UTC `date` column and an identical stable ascending unique UTC
 `DatetimeIndex`; the domain `CandleFrame` retains `open_time`. Engine-owned
 index, row order, `date`, OHLCV values, and canonical dtypes are immutable at
-the callback boundary. `DataProvider` exposes raw and analyzed market frames
-as defensive DataFrame copies. An explicit point-in-time read includes only
-bars whose interval end is less than or equal to the cutoff; its toy lifecycle
-is defined in `event-driven-toy.md`.
+the callback boundary. `DataProvider` exposes raw frames as defensive
+DataFrames and analyzed reads as pandas Copy-on-Write
+snapshots. Read-only snapshots share physical buffers and detach on
+pandas-managed writes. Mutable Python objects nested inside object-dtype
+extension columns are not recursively copied and remain strategy-owned.
+Analyzed column names must be unique exact strings. An explicit point-in-time
+read includes only bars whose interval end is less than or equal to the cutoff;
+its toy lifecycle is defined in `event-driven-toy.md`.
 
 Interface compatibility does not imply capability parity. The current toy
 runner still rejects the optional strategy features listed below before the
@@ -218,8 +222,9 @@ duplicating counters that can drift.
   position state but does not call `executor.get_trades`; concrete executor-only
   access remains a migration risk and new code should use the protocol surface.
 - `DataProvider` exposes defensive OHLCV and analyzed DataFrames plus
-  point-in-time latest bars. `OpenInterestProvider`, `TakerVolumeProvider`, and
-  `FundingRateProvider` are separate optional capabilities. Public mutable
+  self-contained immutable point-in-time latest-bar mappings.
+  `OpenInterestProvider`, `TakerVolumeProvider`, and `FundingRateProvider` are
+  separate optional capabilities. Public mutable
   `dataframes` storage and `start_date`/`end_date` lifecycle fields are not part
   of the minimal protocol. In the toy runner, market reads are empty during
   `bot_start`; each candle event advances them only to the current prefix, and

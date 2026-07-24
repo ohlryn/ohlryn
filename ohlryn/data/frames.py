@@ -49,6 +49,10 @@ def validate_strategy_frame(frame: pd.DataFrame) -> pd.DataFrame:
 
     if not isinstance(frame, pd.DataFrame):
         raise ValueError("strategy candle view must be a pandas DataFrame")
+    if any(type(name) is not str for name in frame.columns):
+        raise ValueError("strategy candle view column names must be exact strings")
+    if not frame.columns.is_unique:
+        raise ValueError("strategy candle view columns must be unique")
     missing = [name for name in STRATEGY_CANDLE_COLUMNS if name not in frame.columns]
     if missing:
         raise ValueError(f"strategy candle view requires column: {missing[0]}")

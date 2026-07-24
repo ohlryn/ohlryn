@@ -19,9 +19,18 @@ The strategy callback projection is different by design:
 - `date` is aware UTC and equals the stable ascending unique UTC
   `DatetimeIndex`.
 - Strategies may add analyzed columns, but publishing an analyzed frame
-  revalidates the canonical date and OHLCV portion and stores a defensive copy.
+  requires unique exact-string column names, revalidates the canonical date and
+  OHLCV portion, and stores a defensive copy.
+  Point-in-time analyzed reads return pandas Copy-on-Write snapshots: buffers
+  remain shared while read-only and detach on pandas-managed writes. Mutable
+  Python objects nested inside object-dtype extension columns are not
+  recursively copied and remain strategy-owned.
 
 ## Point-in-time reads
+
+`get_latest_bar` returns the latest interval-complete analyzed row as a
+self-contained immutable mapping. It returns `None` when no analyzed row is
+visible.
 
 `CandleReader.read_candles(instrument_id, timeframe, *, as_of, limit)` is the
 minimal source-independent read contract. `as_of` is required; full-snapshot

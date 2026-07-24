@@ -1,8 +1,9 @@
 from datetime import UTC, datetime, timedelta
 
 import pandas as pd
+import pytest
 
-from ohlryn.data import CandleFrame, to_strategy_frame
+from ohlryn.data import CandleFrame, to_strategy_frame, validate_strategy_frame
 
 
 def test_strategy_frame_uses_date_column_and_matching_utc_index() -> None:
@@ -30,3 +31,50 @@ def test_strategy_frame_uses_date_column_and_matching_utc_index() -> None:
     assert result.index.is_monotonic_increasing
     assert result.index.is_unique
     assert result.index.equals(pd.DatetimeIndex(result["date"]))
+
+
+def test_strategy_frame_rejects_duplicate_extension_columns() -> None:
+    frame = to_strategy_frame(
+        CandleFrame(
+            "BTC-USDT",
+            timedelta(minutes=5),
+            [
+                {
+                    "open_time": datetime(2026, 1, 1, tzinfo=UTC),
+                    "open": 100,
+                    "high": 110,
+                    "low": 90,
+                    "close": 105,
+                    "volume": 12,
+                }
+            ],
+        )
+    )
+    frame["signal"] = 1
+    frame.insert(len(frame.columns), "signal", 2, allow_duplicates=True)
+
+    with pytest.raises(ValueError, match="columns must be unique"):
+        validate_strategy_frame(frame)
+
+
+def test_strategy_frame_rejects_non_string_extension_columns() -> None:
+    frame = to_strategy_frame(
+        CandleFrame(
+            "BTC-USDT",
+            timedelta(minutes=5),
+            [
+                {
+                    "open_time": datetime(2026, 1, 1, tzinfo=UTC),
+                    "open": 100,
+                    "high": 110,
+                    "low": 90,
+                    "close": 105,
+                    "volume": 12,
+                }
+            ],
+        )
+    )
+    frame[1] = 1
+
+    with pytest.raises(ValueError, match="column names must be exact strings"):
+        validate_strategy_frame(frame)

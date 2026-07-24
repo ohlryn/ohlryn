@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
-from datetime import datetime
+from collections.abc import Callable, Iterator, Mapping
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 from typing import Any
 
 import pandas as pd
@@ -18,6 +19,52 @@ from ohlryn.data.readers import CandleReader
 from ohlryn.data.timeframes import parse_timeframe
 
 
+@dataclass(frozen=True, slots=True)
+class _AnalyzedSnapshot:
+    frame: pd.DataFrame
+    duration: timedelta
+    column_names: tuple[str, ...]
+    column_arrays: tuple[Any, ...]
+
+    @classmethod
+    def from_frame(
+        cls,
+        frame: pd.DataFrame,
+        duration: timedelta,
+    ) -> _AnalyzedSnapshot:
+        names = tuple(frame.columns)
+        return cls(
+            frame=frame,
+            duration=duration,
+            column_names=names,
+            column_arrays=tuple(frame[name].array for name in names),
+        )
+
+
+class _AnalyzedRow(Mapping[str, Any]):
+    """Self-contained immutable mapping snapshot of one analyzed row."""
+
+    __slots__ = ("_values",)
+
+    def __init__(self, snapshot: _AnalyzedSnapshot, position: int) -> None:
+        self._values = dict(
+            zip(
+                snapshot.column_names,
+                (column[position] for column in snapshot.column_arrays),
+                strict=True,
+            )
+        )
+
+    def __getitem__(self, key: str) -> Any:
+        return self._values[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._values)
+
+    def __len__(self) -> int:
+        return len(self._values)
+
+
 class StrategyDataView:
     """Raw candle reads plus isolated strategy-owned analyzed state."""
 
@@ -29,7 +76,7 @@ class StrategyDataView:
     ) -> None:
         self._reader = reader
         self._clock = clock
-        self._analyzed: dict[tuple[str, str], pd.DataFrame] = {}
+        self._analyzed: dict[tuple[str, str], _AnalyzedSnapshot] = {}
         self._pending_raw: dict[tuple[str, str], pd.DataFrame] = {}
 
     def load_ohlcv_data(self, pair: str, timeframe: str) -> pd.DataFrame:
@@ -51,7 +98,7 @@ class StrategyDataView:
         return result
 
     def publish_analyzed(self, pair: str, timeframe: str, frame: pd.DataFrame) -> None:
-        parse_timeframe(timeframe)
+        duration = parse_timeframe(timeframe)
         validated = validate_strategy_frame(frame)
         key = (pair, timeframe)
         raw = self._pending_raw.get(key)
@@ -66,7 +113,7 @@ class StrategyDataView:
                 raise ValueError(
                     f"analyzed strategy view must preserve raw candle field {name}"
                 )
-        self._analyzed[key] = validated
+        self._analyzed[key] = _AnalyzedSnapshot.from_frame(validated, duration)
 
     def get_analyzed_dataframe(
         self,
@@ -74,16 +121,32 @@ class StrategyDataView:
         timeframe: str,
         current_time: datetime | None = None,
     ) -> pd.DataFrame:
-        duration = parse_timeframe(timeframe)
-        frame = self._analyzed.get((pair, timeframe))
-        if frame is None:
+        visible = self._visible_analyzed(pair, timeframe, current_time)
+        if visible is None:
             return empty_strategy_frame()
+        snapshot, stop = visible
+        return snapshot.frame.iloc[:stop].copy(deep=False)
+
+    def _visible_analyzed(
+        self,
+        pair: str,
+        timeframe: str,
+        current_time: datetime | None,
+    ) -> tuple[_AnalyzedSnapshot, int] | None:
+        if type(timeframe) is not str:
+            parse_timeframe(timeframe)
+        analyzed = self._analyzed.get((pair, timeframe))
+        if analyzed is None:
+            parse_timeframe(timeframe)
         cutoff = require_utc_datetime(
             self._clock() if current_time is None else current_time,
             "strategy data current_time",
         )
-        result = frame.loc[frame["date"] + duration <= pd.Timestamp(cutoff)]
-        return result.copy(deep=True)
+        if analyzed is None:
+            return None
+        visible_through = pd.Timestamp(cutoff) - analyzed.duration
+        stop = analyzed.frame.index.searchsorted(visible_through, side="right")
+        return analyzed, stop
 
     def get_latest_bar(
         self,
@@ -91,8 +154,11 @@ class StrategyDataView:
         timeframe: str,
         current_time: datetime,
     ) -> Mapping[str, Any] | None:
-        frame = self.get_analyzed_dataframe(pair, timeframe, current_time)
-        return None if frame.empty else frame.iloc[-1].to_dict()
+        visible = self._visible_analyzed(pair, timeframe, current_time)
+        if visible is None:
+            return None
+        snapshot, stop = visible
+        return None if stop == 0 else _AnalyzedRow(snapshot, stop - 1)
 
 
 __all__ = ["StrategyDataView"]

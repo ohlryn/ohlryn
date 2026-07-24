@@ -1,5 +1,9 @@
+import gc
+import weakref
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 
+import numpy as np
 import pytest
 
 from ohlryn.data import CandleFrame, InMemoryCandleReader, to_strategy_frame
@@ -58,7 +62,7 @@ def test_strategy_view_reuses_raw_read_cutoff_when_publishing_analyzed() -> None
     assert visible["entry"].tolist() == [True]
 
 
-def test_strategy_view_cuts_analyzed_rows_by_interval_end_and_copies() -> None:
+def test_strategy_view_cuts_analyzed_rows_by_interval_end_and_isolates_pandas_writes() -> None:
     source = _frame()
     view = StrategyDataView(
         InMemoryCandleReader([source]),
@@ -83,8 +87,100 @@ def test_strategy_view_cuts_analyzed_rows_by_interval_end_and_copies() -> None:
         "1h",
         datetime(2026, 1, 1, 1, tzinfo=UTC),
     )
-    assert latest is not None
+    assert isinstance(latest, Mapping)
+    assert not isinstance(latest, dict)
+    assert latest
     assert latest["date"] == datetime(2026, 1, 1, tzinfo=UTC)
+    assert latest.get("signal") == 1
+    with pytest.raises(TypeError):
+        latest["signal"] = 99  # type: ignore[index]
+
+
+def test_strategy_view_latest_bar_does_not_retain_replaced_analyzed_frame() -> None:
+    source = _frame()
+    view = StrategyDataView(
+        InMemoryCandleReader([source]),
+        clock=lambda: datetime(2026, 1, 1, 2, tzinfo=UTC),
+    )
+    analyzed = to_strategy_frame(source)
+    analyzed["signal"] = [1, 2]
+    view.publish_analyzed("BTC-USDT", "1h", analyzed)
+
+    latest = view.get_latest_bar(
+        "BTC-USDT",
+        "1h",
+        datetime(2026, 1, 1, 1, tzinfo=UTC),
+    )
+    stored = view._analyzed[("BTC-USDT", "1h")].frame  # type: ignore[attr-defined]
+    stored_reference = weakref.ref(stored)
+    del stored
+    view.publish_analyzed("BTC-USDT", "1h", analyzed)
+    gc.collect()
+
+    assert latest is not None
+    assert latest["signal"] == 1
+    assert stored_reference() is None
+
+
+def test_strategy_view_reads_share_buffers_until_copy_on_write() -> None:
+    source = _frame()
+    view = StrategyDataView(
+        InMemoryCandleReader([source]),
+        clock=lambda: datetime(2026, 1, 1, 2, tzinfo=UTC),
+    )
+    analyzed = to_strategy_frame(source)
+    analyzed["signal"] = [1, 2]
+    view.publish_analyzed("BTC-USDT", "1h", analyzed)
+
+    first = view.get_analyzed_dataframe("BTC-USDT", "1h")
+    second = view.get_analyzed_dataframe("BTC-USDT", "1h")
+
+    assert np.shares_memory(
+        first["signal"].to_numpy(copy=False),
+        second["signal"].to_numpy(copy=False),
+    )
+    first.loc[:, "signal"] = -1
+    assert first["signal"].tolist() == [-1, -1]
+    assert second["signal"].tolist() == [1, 2]
+    assert view.get_analyzed_dataframe("BTC-USDT", "1h")["signal"].tolist() == [1, 2]
+
+
+def test_strategy_view_rejects_non_exact_timeframe_for_existing_snapshot() -> None:
+    class StringSubclass(str):
+        pass
+
+    source = _frame()
+    view = StrategyDataView(
+        InMemoryCandleReader([source]),
+        clock=lambda: datetime(2026, 1, 1, 2, tzinfo=UTC),
+    )
+    view.publish_analyzed("BTC-USDT", "1h", to_strategy_frame(source))
+
+    with pytest.raises(ValueError, match="timeframe must be a string"):
+        view.get_analyzed_dataframe("BTC-USDT", StringSubclass("1h"))
+
+
+@pytest.mark.parametrize(
+    ("method_name", "use_explicit_cutoff"),
+    [
+        ("get_analyzed_dataframe", False),
+        ("get_analyzed_dataframe", True),
+        ("get_latest_bar", True),
+    ],
+)
+def test_strategy_view_validates_cutoff_before_missing_snapshot(
+    method_name: str,
+    use_explicit_cutoff: bool,
+) -> None:
+    view = StrategyDataView(
+        InMemoryCandleReader(),
+        clock=lambda: datetime(2026, 1, 1),
+    )
+
+    method = getattr(view, method_name)
+    arguments = (datetime(2026, 1, 1),) if use_explicit_cutoff else ()
+    with pytest.raises(ValueError, match="aware UTC"):
+        method("MISSING", "1h", *arguments)
 
 
 def test_strategy_view_rejects_invalid_canonical_ohlcv_on_publish() -> None:
