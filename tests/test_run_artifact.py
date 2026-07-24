@@ -73,8 +73,8 @@ def _artifact(run_id: str = "run-001"):
     return RunArtifact(
         manifest=_manifest(run_id),
         report={"unicode": "한글", "alpha": 1},
-        trades=[{"id": "t1", "pnl": 1}],
-        equity=[{"timestamp": "2026-07-18T00:00:00.000000Z", "value": 10_001}],
+        trades=[{"trade_id": "trade-0001", "net_pnl": 1}],
+        equity=[{"timestamp": "2026-07-18T00:00:00.000000Z", "equity": 10_001}],
     )
 
 
@@ -383,20 +383,23 @@ def test_artifact_detaches_report_and_ordered_records_from_source_mutation() -> 
     from ohlryn.backtest import RunArtifact
 
     report = {"nested": {"values": [1, 2]}}
-    trades = [{"id": "a"}, {"id": "b"}]
-    equity = [{"value": 1}, {"value": 2}]
+    trades = [{"trade_id": "a"}, {"trade_id": "b"}]
+    equity = [
+        {"timestamp": "2026-07-18T00:00:00.000000Z", "equity": 1},
+        {"timestamp": "2026-07-18T01:00:00.000000Z", "equity": 2},
+    ]
     manifest = _manifest()
     artifact = RunArtifact(manifest, report, trades, equity)
     object.__setattr__(manifest, "run_id", "mutated")
     report["nested"]["values"].append(3)
     trades.reverse()
-    trades[0]["id"] = "changed"
+    trades[0]["trade_id"] = "changed"
     equity.clear()
 
     assert artifact.report["nested"]["values"] == (1, 2)
     assert artifact.manifest.run_id == "run-001"
-    assert tuple(record["id"] for record in artifact.trades) == ("a", "b")
-    assert tuple(record["value"] for record in artifact.equity) == (1, 2)
+    assert tuple(record["trade_id"] for record in artifact.trades) == ("a", "b")
+    assert tuple(record["equity"] for record in artifact.equity) == (1, 2)
 
 
 @pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), object(), 10**513])
@@ -428,9 +431,15 @@ def test_artifact_rejects_non_utf8_json_at_construction(
 def test_artifact_json_values_may_contain_valid_utf8_controls() -> None:
     from ohlryn.backtest import RunArtifact
 
-    artifact = RunArtifact(_manifest(), {"controls": "\x00\x7f\x80"}, (), ())
+    artifact = RunArtifact(
+        _manifest(),
+        {"controls": "\x00\x7f\x80"},
+        (),
+        [{"timestamp": "2026-07-18T00:00:00.000000Z", "equity": 1}],
+    )
 
-    assert json.loads(artifact.serialized_files()["report.json"]) == {"controls": "\x00\x7f\x80"}
+    assert artifact.report["controls"] == "\x00\x7f\x80"
+    assert "report.json" not in artifact.serialized_files()
 
 
 def test_artifact_rejects_cycles_and_excess_nesting() -> None:
@@ -454,11 +463,12 @@ def test_trade_outer_array_counts_toward_exact_nesting_limit() -> None:
     accepted: object = "leaf"
     for _ in range(MAX_NESTING_DEPTH - 2):
         accepted = [accepted]
-    RunArtifact(_manifest(), {}, [{"nested": accepted}], ())
+    equity = [{"timestamp": "2026-07-18T00:00:00.000000Z", "equity": 1}]
+    RunArtifact(_manifest(), {}, [{"trade_id": "a", "nested": accepted}], equity)
 
     rejected: object = [accepted]
     with pytest.raises(SpecValidationError, match="nesting"):
-        RunArtifact(_manifest(), {}, [{"nested": rejected}], ())
+        RunArtifact(_manifest(), {}, [{"trade_id": "a", "nested": rejected}], equity)
 
 
 def test_backtest_spec_owns_exact_snapshot_copy() -> None:
@@ -511,19 +521,23 @@ def test_serialization_is_strict_golden_and_byte_identical_on_replay() -> None:
     second = artifact.serialized_files()
 
     assert first == second
-    assert tuple(first) == ("manifest.json", "report.json", "trades.json", "equity.json")
-    assert first["report.json"] == '{"alpha":1,"unicode":"한글"}\n'.encode()
-    assert first["trades.json"] == b'[{"id":"t1","pnl":1}]\n'
-    assert first["equity.json"] == (
-        b'[{"timestamp":"2026-07-18T00:00:00.000000Z","value":10001}]\n'
+    assert tuple(first) == ("manifest.json", "data/trades.jsonl", "data/equity.jsonl")
+    assert first["data/trades.jsonl"] == (
+        b'{"net_pnl":1,"trade_id":"trade-0001"}\n'
+    )
+    assert first["data/equity.jsonl"] == (
+        b'{"equity":10001,"timestamp":"2026-07-18T00:00:00.000000Z"}\n'
     )
     manifest = json.loads(first["manifest.json"])
     assert manifest["created_at"] == "2026-07-18T01:02:03.456789Z"
     assert manifest["seed"] == 7
     assert manifest["spec_fingerprint"] == _spec().fingerprint()
-    assert hashlib.sha256(first["manifest.json"]).hexdigest() == (
-        "ffa070cc8b22eb74fb6fb5623a9cc43baafcaa114fe2384fc631a63a7d75f668"
-    )
+    assert manifest["datasets"]["trades"]["row_count"] == 1
+    assert manifest["datasets"]["costs"] == {
+        "availability": "unavailable",
+        "reason": "v1-cost-ledger-unavailable",
+    }
+    assert len(manifest["artifact_content_fingerprint"]) == 64
 
 
 def test_local_store_accumulates_runs_and_never_overwrites(tmp_path: Path) -> None:
@@ -536,11 +550,10 @@ def test_local_store_accumulates_runs_and_never_overwrites(tmp_path: Path) -> No
 
     assert first == tmp_path / "runs" / "run-001"
     assert second == tmp_path / "runs" / "run-002"
-    assert {path.name for path in first.iterdir()} == {
-        "manifest.json",
-        "report.json",
-        "trades.json",
-        "equity.json",
+    assert {path.name for path in first.iterdir()} == {"manifest.json", "data"}
+    assert {path.name for path in (first / "data").iterdir()} == {
+        "trades.jsonl",
+        "equity.jsonl",
     }
     with pytest.raises(FileExistsError):
         store.write(_artifact("run-001"))
@@ -574,9 +587,7 @@ def test_local_store_serializes_cooperating_same_run_writers(tmp_path: Path) -> 
     assert isinstance(failures[0], FileExistsError)
     assert {path.name for path in (root / "run-001").iterdir()} == {
         "manifest.json",
-        "report.json",
-        "trades.json",
-        "equity.json",
+        "data",
     }
 
 
@@ -763,3 +774,180 @@ def test_open_store_root_success_transfers_one_open_fd_to_caller(
     assert closed == []
     artifacts.os.close(root_fd)
     assert closed == [root_fd]
+
+
+def test_canonical_v1_store_round_trips_raw_layout_into_query_report(
+    tmp_path: Path,
+) -> None:
+    from ohlryn.backtest import (
+        ArtifactDataset,
+        ArtifactReader,
+        DatasetState,
+        LocalRunArtifactStore,
+        RunArtifact,
+        build_generic_summary,
+    )
+
+    artifact = RunArtifact(
+        manifest=_manifest("canonical-v1"),
+        report={"legacy": "in-memory-only"},
+        trades=[
+            {
+                "trade_id": "trade-001",
+                "strategy_id": "alpha",
+                "instrument_id": "BTC-USDT",
+                "side": "long",
+                "entry_time": "2026-07-18T00:00:00.000000Z",
+                "exit_time": "2026-07-18T02:00:00.000000Z",
+                "quantity": 1,
+                "gross_pnl": 100,
+                "net_pnl": 100,
+            }
+        ],
+        equity=[
+            {"timestamp": "2026-07-18T00:00:00.000000Z", "equity": 10_000},
+            {"timestamp": "2026-07-18T01:00:00.000000Z", "equity": 9_000},
+            {"timestamp": "2026-07-18T02:00:00.000000Z", "equity": 10_100},
+        ],
+        costs=ArtifactDataset.unavailable("accounting-cost-events-unavailable"),
+        liquidations=ArtifactDataset.unavailable(
+            "accounting-liquidation-events-unavailable"
+        ),
+    )
+
+    artifact_path = LocalRunArtifactStore(tmp_path / "runs").write(artifact)
+    model = ArtifactReader().read(artifact_path)
+    summary = build_generic_summary(model)
+    manifest = json.loads((artifact_path / "manifest.json").read_bytes())
+
+    assert {path.name for path in artifact_path.iterdir()} == {"manifest.json", "data"}
+    assert not (artifact_path / "report.json").exists()
+    assert manifest["schema_version"] == 1
+    assert manifest["artifact_content_fingerprint"] == (
+        model.source.artifact_content_fingerprint
+    )
+    assert manifest["datasets"]["trades"]["path"] == "data/trades.jsonl"
+    assert manifest["datasets"]["costs"] == {
+        "availability": "unavailable",
+        "reason": "accounting-cost-events-unavailable",
+    }
+    assert model.source.artifact_schema_version == 1
+    assert model.trades[0].trade_id == "trade-001"
+    assert model.trades[0].identity_kind == "canonical"
+    assert model.costs_availability.state is DatasetState.UNAVAILABLE
+    assert summary.metrics["roi"].value == 1.0
+    assert summary.metrics["mtm_mdd"].value == -10.0
+
+
+@pytest.mark.parametrize(
+    ("field", "records", "message"),
+    [
+        (
+            "trades",
+            [{"trade_id": "trade-0002"}, {"trade_id": "trade-0001"}],
+            "strictly increasing trade_id",
+        ),
+        (
+            "equity",
+            [
+                {"timestamp": "2026-07-18T01:00:00.000000Z", "equity": 1},
+                {"timestamp": "2026-07-18T01:00:00.000000Z", "equity": 2},
+            ],
+            "strictly increasing timestamp",
+        ),
+    ],
+)
+def test_canonical_v1_writer_rejects_noncanonical_record_order(
+    field: str,
+    records: list[dict[str, object]],
+    message: str,
+) -> None:
+    from ohlryn.backtest import RunArtifact, SpecValidationError
+
+    arguments = {
+        "manifest": _manifest(),
+        "report": {},
+        "trades": [{"trade_id": "trade-0001"}],
+        "equity": [
+            {"timestamp": "2026-07-18T00:00:00.000000Z", "equity": 10_000}
+        ],
+    }
+    arguments[field] = records
+
+    with pytest.raises(SpecValidationError, match=message):
+        RunArtifact(**arguments)
+
+
+def test_canonical_v1_availability_controls_dataset_files(tmp_path: Path) -> None:
+    from ohlryn.backtest import ArtifactDataset, LocalRunArtifactStore, RunArtifact
+
+    artifact = RunArtifact(
+        manifest=_manifest(),
+        report={},
+        trades=(),
+        equity=[{"timestamp": "2026-07-18T00:00:00.000000Z", "equity": 1}],
+        costs=ArtifactDataset.present(()),
+        liquidations=ArtifactDataset.not_applicable("cash-account-has-no-liquidations"),
+    )
+
+    artifact_path = LocalRunArtifactStore(tmp_path / "runs").write(artifact)
+    manifest = json.loads((artifact_path / "manifest.json").read_bytes())
+
+    assert (artifact_path / "data" / "costs.jsonl").read_bytes() == b""
+    assert not (artifact_path / "data" / "liquidations.jsonl").exists()
+    assert manifest["datasets"]["costs"]["availability"] == "present"
+    assert manifest["datasets"]["costs"]["row_count"] == 0
+    assert manifest["datasets"]["liquidations"] == {
+        "availability": "not_applicable",
+        "reason": "cash-account-has-no-liquidations",
+    }
+
+
+@pytest.mark.parametrize(
+    ("equity", "message"),
+    [
+        (
+            [{"timestamp": "2026-07-18T00:00:00Z", "equity": 10_000}],
+            "canonical UTC timestamp",
+        ),
+        (
+            [
+                {
+                    "timestamp": "2026-07-18T00:00:00.000000Z",
+                    "equity": 10_000,
+                    "cash": 10_000,
+                }
+            ],
+            "complete and closed",
+        ),
+        (
+            [{"timestamp": "2026-07-18T00:00:00.000000Z", "equity": 0}],
+            "greater than zero",
+        ),
+    ],
+)
+def test_canonical_v1_writer_cannot_publish_equity_the_reader_would_reject(
+    equity: list[dict[str, object]],
+    message: str,
+) -> None:
+    from ohlryn.backtest import RunArtifact, SpecValidationError
+
+    with pytest.raises(SpecValidationError, match=message):
+        RunArtifact(
+            manifest=_manifest(),
+            report={},
+            trades=(),
+            equity=equity,
+        )
+
+
+def test_canonical_v1_writer_requires_nonempty_equity() -> None:
+    from ohlryn.backtest import RunArtifact, SpecValidationError
+
+    with pytest.raises(SpecValidationError, match="equity must not be empty"):
+        RunArtifact(
+            manifest=_manifest(),
+            report={},
+            trades=(),
+            equity=(),
+        )

@@ -13,15 +13,24 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
-from ohlryn.backtest.artifacts import RunArtifact, RunManifest
+from ohlryn.backtest.artifacts import (
+    ArtifactDataset,
+    ArtifactDatasetState,
+    RunManifest,
+    _compute_artifact_content_fingerprint,
+    _freeze_record_sequence,
+    _freeze_root_mapping,
+    _thaw_json,
+    _validate_dataset_records,
+)
 from ohlryn.backtest.spec import SpecValidationError
 
 GENERIC_REPORT_SCHEMA_VERSION = 1
 GENERIC_SUMMARY_DEFINITION_ID = "generic-summary"
 GENERIC_SUMMARY_DEFINITION_VERSION = 1
-_V1_FILENAMES = ("manifest.json", "report.json", "trades.json", "equity.json")
-_V1_CONTENT_FILENAMES = ("manifest.json", "trades.json", "equity.json")
+_DATASET_NAMES = ("trades", "equity", "costs", "liquidations")
 _V1_MANIFEST_KEYS = {
+    "artifact_content_fingerprint",
     "build_version",
     "created_at",
     "data_fingerprints",
@@ -33,6 +42,7 @@ _V1_MANIFEST_KEYS = {
     "spec",
     "spec_fingerprint",
     "strategy_fingerprints",
+    "datasets",
 }
 
 
@@ -171,8 +181,11 @@ class ArtifactReader:
             raise SpecValidationError("run artifact path must be a non-symlink directory")
 
         manifest_bytes = _read_regular_file(path / "manifest.json")
-        manifest = _require_mapping(
-            _strict_json_loads(manifest_bytes, "run artifact manifest"),
+        manifest = _freeze_root_mapping(
+            _require_mapping(
+                _strict_json_loads(manifest_bytes, "run artifact manifest"),
+                "run artifact manifest",
+            ),
             "run artifact manifest",
         )
         schema_version = manifest.get("schema_version")
@@ -182,15 +195,7 @@ class ArtifactReader:
             raise SpecValidationError(
                 f"unsupported run artifact schema_version: {schema_version}"
             )
-        file_bytes = {"manifest.json": manifest_bytes}
-        file_bytes.update(
-            {
-                name: _read_regular_file(path / name)
-                for name in _V1_FILENAMES
-                if name != "manifest.json"
-            }
-        )
-        return _read_v1(file_bytes, manifest)
+        return _read_v1(path, manifest_bytes, manifest)
 
 
 def build_generic_summary(model: CanonicalReportModel) -> GenericReport:
@@ -230,26 +235,20 @@ def build_generic_summary(model: CanonicalReportModel) -> GenericReport:
 
 
 def _read_v1(
-    file_bytes: Mapping[str, bytes],
+    path: Path,
+    manifest_bytes: bytes,
     manifest: Mapping[str, Any],
 ) -> CanonicalReportModel:
     from ohlryn.config import load_backtest_spec
 
     if set(manifest) != _V1_MANIFEST_KEYS:
         raise SpecValidationError("run artifact v1 manifest must be complete and closed")
-
-    report_payload = _require_mapping(
-        _strict_json_loads(file_bytes["report.json"], "run artifact report"),
-        "run artifact report",
+    content_fingerprint = _require_string(
+        manifest["artifact_content_fingerprint"],
+        "run artifact content fingerprint",
     )
-    trades_payload = _require_list(
-        _strict_json_loads(file_bytes["trades.json"], "run artifact trades"),
-        "run artifact trades",
-    )
-    equity_payload = _require_list(
-        _strict_json_loads(file_bytes["equity.json"], "run artifact equity"),
-        "run artifact equity",
-    )
+    if content_fingerprint != _compute_artifact_content_fingerprint(manifest):
+        raise SpecValidationError("run artifact content fingerprint does not match manifest")
 
     run_id = _require_string(manifest["run_id"], "run artifact run_id")
     created_at = _parse_utc(manifest["created_at"], "run artifact created_at")
@@ -262,7 +261,9 @@ def _read_v1(
         "run artifact build_version",
     )
     spec_payload = _require_mapping(manifest["spec"], "run artifact spec")
-    spec = load_backtest_spec(_canonical_json_bytes(spec_payload).decode("utf-8"))
+    spec = load_backtest_spec(
+        _canonical_json_bytes(_thaw_json(spec_payload)).decode("utf-8")
+    )
     seed = manifest["seed"]
     if seed is not None and type(seed) is not int:
         raise SpecValidationError("run artifact seed must be an exact integer or null")
@@ -287,40 +288,162 @@ def _read_v1(
     )
     if manifest["spec_fingerprint"] != validated_manifest.spec_fingerprint:
         raise SpecValidationError("run artifact spec_fingerprint does not match spec")
-    RunArtifact(
-        manifest=validated_manifest,
-        report=report_payload,
-        trades=trades_payload,
-        equity=equity_payload,
-    )
 
-    content_fingerprint = _content_fingerprint(file_bytes)
+    descriptors = _require_mapping(manifest["datasets"], "run artifact datasets")
+    if set(descriptors) != set(_DATASET_NAMES):
+        raise SpecValidationError("run artifact v1 datasets must be complete and closed")
+    _validate_v1_layout(path, descriptors)
+
+    payloads: dict[str, list[Any]] = {}
+    availability: dict[str, DatasetAvailability] = {}
+    for name in _DATASET_NAMES:
+        descriptor = _require_mapping(
+            descriptors[name],
+            f"run artifact {name} descriptor",
+        )
+        state = _read_dataset_state(descriptor, name)
+        if state is ArtifactDatasetState.PRESENT:
+            payloads[name] = _read_present_dataset(path, name, descriptor)
+            availability[name] = DatasetAvailability(DatasetState.PRESENT)
+        else:
+            reason = _require_string(
+                descriptor["reason"],
+                f"run artifact {name} reason",
+            )
+            validated_dataset = ArtifactDataset(state, reason=reason)
+            availability[name] = DatasetAvailability(
+                DatasetState(state.value),
+                validated_dataset.reason,
+            )
+
+    for name in ("trades", "equity"):
+        if availability[name].state is not DatasetState.PRESENT:
+            raise SpecValidationError(
+                f"run artifact v1 {name} dataset must be present"
+            )
+
     source = ReportSourceIdentity(
         artifact_schema_version=1,
         run_id=run_id,
         artifact_content_fingerprint=content_fingerprint,
-        manifest_fingerprint=hashlib.sha256(file_bytes["manifest.json"]).hexdigest(),
+        manifest_fingerprint=hashlib.sha256(manifest_bytes).hexdigest(),
         engine_version=engine_version,
         build_version=build_version,
         reporting_currency=spec.account.settlement_currency,
     )
-    equity = _read_v1_equity(equity_payload)
-    trades = _read_v1_trades(trades_payload, content_fingerprint)
+    equity = _read_v1_equity(payloads["equity"])
+    trades = _read_v1_trades(payloads["trades"])
     return CanonicalReportModel(
         source=source,
         equity=equity,
         trades=trades,
-        equity_availability=DatasetAvailability(DatasetState.PRESENT),
-        trades_availability=DatasetAvailability(DatasetState.PRESENT),
-        costs_availability=DatasetAvailability(
-            DatasetState.UNAVAILABLE,
-            "v1-cost-ledger-unavailable",
-        ),
-        liquidations_availability=DatasetAvailability(
-            DatasetState.UNAVAILABLE,
-            "v1-liquidation-events-unavailable",
-        ),
+        equity_availability=availability["equity"],
+        trades_availability=availability["trades"],
+        costs_availability=availability["costs"],
+        liquidations_availability=availability["liquidations"],
     )
+
+
+def _validate_v1_layout(
+    artifact_path: Path,
+    descriptors: Mapping[str, Any],
+) -> None:
+    if {entry.name for entry in artifact_path.iterdir()} != {"manifest.json", "data"}:
+        raise SpecValidationError("run artifact v1 layout contains unexpected entries")
+    data_path = artifact_path / "data"
+    if data_path.is_symlink() or not data_path.is_dir():
+        raise SpecValidationError("run artifact v1 data path must be a non-symlink directory")
+    expected_files = {
+        f"{name}.jsonl"
+        for name in _DATASET_NAMES
+        if isinstance(descriptors[name], Mapping)
+        and descriptors[name].get("availability") == "present"
+    }
+    entries = tuple(data_path.iterdir())
+    if {entry.name for entry in entries} != expected_files:
+        raise SpecValidationError("run artifact v1 layout does not match content index")
+    if any(entry.is_symlink() or not entry.is_file() for entry in entries):
+        raise SpecValidationError("run artifact v1 layout requires regular dataset files")
+
+
+def _read_dataset_state(
+    descriptor: Mapping[str, Any],
+    name: str,
+) -> ArtifactDatasetState:
+    raw_state = descriptor.get("availability")
+    try:
+        state = ArtifactDatasetState(raw_state)
+    except (TypeError, ValueError) as exc:
+        raise SpecValidationError(
+            f"run artifact {name} availability is invalid"
+        ) from exc
+    if state is ArtifactDatasetState.PRESENT:
+        expected = {
+            "availability",
+            "path",
+            "media_type",
+            "record_schema_version",
+            "sha256",
+            "row_count",
+            "ordering_key",
+        }
+    else:
+        expected = {"availability", "reason"}
+    if set(descriptor) != expected:
+        raise SpecValidationError(
+            f"run artifact {name} descriptor must be complete and closed"
+        )
+    return state
+
+
+def _read_present_dataset(
+    artifact_path: Path,
+    name: str,
+    descriptor: Mapping[str, Any],
+) -> list[Any]:
+    expected_path = f"data/{name}.jsonl"
+    if descriptor["path"] != expected_path:
+        raise SpecValidationError(f"run artifact {name} path is not canonical")
+    if descriptor["media_type"] != "application/x-ndjson":
+        raise SpecValidationError(f"run artifact {name} media_type is unsupported")
+    if type(descriptor["record_schema_version"]) is not int:
+        raise SpecValidationError(
+            f"run artifact {name} record_schema_version must be an exact integer"
+        )
+    if descriptor["record_schema_version"] != 1:
+        raise SpecValidationError(
+            f"unsupported run artifact {name} record_schema_version"
+        )
+    payload = _read_regular_file(artifact_path / expected_path)
+    if descriptor["sha256"] != hashlib.sha256(payload).hexdigest():
+        raise SpecValidationError(f"run artifact {name} SHA-256 mismatch")
+    records = _strict_jsonl_loads(payload, f"run artifact {name}")
+    if type(descriptor["row_count"]) is not int or descriptor["row_count"] != len(records):
+        raise SpecValidationError(f"run artifact {name} row_count mismatch")
+    expected_ordering_key = {
+        "trades": "trade_id",
+        "equity": "timestamp",
+        "costs": "event_id",
+        "liquidations": "event_id",
+    }[name]
+    if descriptor["ordering_key"] != expected_ordering_key:
+        raise SpecValidationError(f"run artifact {name} ordering_key mismatch")
+    validated = _freeze_record_sequence(records, f"run artifact {name}")
+    _validate_dataset_records(name, validated)
+    return list(validated)
+
+
+def _strict_jsonl_loads(payload: bytes, label: str) -> list[Any]:
+    if not payload:
+        return []
+    if not payload.endswith(b"\n"):
+        raise SpecValidationError(f"{label} JSONL must end with a newline")
+    records: list[Any] = []
+    for index, line in enumerate(payload.splitlines(keepends=True)):
+        if line == b"\n":
+            raise SpecValidationError(f"{label} JSONL must not contain blank lines")
+        records.append(_strict_json_loads(line, f"{label} item {index}"))
+    return records
 
 
 def _read_v1_equity(payload: list[Any]) -> tuple[EquityPoint, ...]:
@@ -346,15 +469,21 @@ def _read_v1_equity(payload: list[Any]) -> tuple[EquityPoint, ...]:
 
 def _read_v1_trades(
     payload: list[Any],
-    content_fingerprint: str,
 ) -> tuple[TradeResult, ...]:
     trades: list[TradeResult] = []
+    previous_id: str | None = None
     for index, value in enumerate(payload):
         record = _require_mapping(value, f"run artifact trades item {index}")
+        trade_id = _require_string(record.get("trade_id"), "trade trade_id")
+        if previous_id is not None and trade_id <= previous_id:
+            raise SpecValidationError(
+                "run artifact v1 trade IDs must be strictly ordered"
+            )
+        previous_id = trade_id
         trades.append(
             TradeResult(
-                trade_id=f"{content_fingerprint}:legacy-v1:{index:020d}",
-                identity_kind="legacy_surrogate",
+                trade_id=trade_id,
+                identity_kind="canonical",
                 strategy_id=_optional_string(record.get("strategy_id")),
                 instrument_id=_optional_string(record.get("instrument_id")),
                 side=_optional_string(record.get("side")),
@@ -402,21 +531,8 @@ def _strict_json_loads(payload: bytes, label: str) -> object:
         )
     except SpecValidationError:
         raise
-    except (json.JSONDecodeError, UnicodeError) as exc:
+    except (json.JSONDecodeError, UnicodeError, ValueError) as exc:
         raise SpecValidationError(f"{label} must be strict JSON") from exc
-
-
-def _content_fingerprint(file_bytes: Mapping[str, bytes]) -> str:
-    digest = hashlib.sha256()
-    digest.update(b"ohlryn.run-artifact-report-source.v1\0")
-    for name in _V1_CONTENT_FILENAMES:
-        name_bytes = name.encode("ascii")
-        payload = file_bytes[name]
-        digest.update(len(name_bytes).to_bytes(8, "big"))
-        digest.update(name_bytes)
-        digest.update(len(payload).to_bytes(8, "big"))
-        digest.update(payload)
-    return digest.hexdigest()
 
 
 def _canonical_json_bytes(value: object) -> bytes:

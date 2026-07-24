@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -11,7 +12,8 @@ import stat
 from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
+from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -31,7 +33,17 @@ from ohlryn.backtest.spec import BacktestSpec
 RUN_ARTIFACT_SCHEMA_VERSION = 1
 _RUN_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 _FINGERPRINT_PATTERN = re.compile(r"[0-9a-f]{64}\Z")
-_ARTIFACT_FILENAMES = ("manifest.json", "report.json", "trades.json", "equity.json")
+_DATASET_NAMES = ("trades", "equity", "costs", "liquidations")
+_DATASET_PATHS = {
+    name: f"data/{name}.jsonl" for name in _DATASET_NAMES
+}
+_ORDERING_KEYS = {
+    "trades": "trade_id",
+    "equity": "timestamp",
+    "costs": "event_id",
+    "liquidations": "event_id",
+}
+_CONTENT_FINGERPRINT_DOMAIN = b"ohlryn.run-artifact.v1\0"
 _LOCK_FILENAME = ".ohlryn-run-artifacts.lock"
 
 try:
@@ -102,25 +114,103 @@ class RunManifest:
         return self.spec.snapshot()
 
 
+class ArtifactDatasetState(StrEnum):
+    """Persisted availability of one canonical raw dataset."""
+
+    PRESENT = "present"
+    NOT_APPLICABLE = "not_applicable"
+    UNAVAILABLE = "unavailable"
+
+
+@dataclass(frozen=True, slots=True)
+class ArtifactDataset:
+    """Detached raw records plus explicit persisted availability."""
+
+    state: ArtifactDatasetState
+    records: tuple[Mapping[str, Any], ...] = ()
+    reason: str | None = None
+
+    def __post_init__(self) -> None:
+        if type(self.state) is not ArtifactDatasetState:
+            raise SpecValidationError(
+                "artifact dataset state must be an exact ArtifactDatasetState"
+            )
+        records = _freeze_record_sequence(self.records, "artifact dataset records")
+        if self.state is ArtifactDatasetState.PRESENT:
+            if self.reason is not None:
+                raise SpecValidationError("present artifact dataset must not have a reason")
+        else:
+            if records:
+                raise SpecValidationError("non-present artifact dataset must not contain records")
+            reason = _require_nonempty_exact_string(
+                self.reason,
+                "non-present artifact dataset reason",
+            )
+            object.__setattr__(self, "reason", reason)
+        object.__setattr__(self, "records", records)
+
+    @classmethod
+    def present(cls, records: Sequence[Mapping[str, Any]]) -> ArtifactDataset:
+        return cls(ArtifactDatasetState.PRESENT, tuple(records))
+
+    @classmethod
+    def not_applicable(cls, reason: str) -> ArtifactDataset:
+        return cls(ArtifactDatasetState.NOT_APPLICABLE, reason=reason)
+
+    @classmethod
+    def unavailable(cls, reason: str) -> ArtifactDataset:
+        return cls(ArtifactDatasetState.UNAVAILABLE, reason=reason)
+
+
 @dataclass(frozen=True)
 class RunArtifact:
-    """One detached manifest plus strict report, trade, and equity payloads."""
+    """One detached manifest plus canonical raw datasets.
+
+    ``report`` remains an in-memory compatibility value for the toy runner and
+    is deliberately excluded from persisted canonical files.
+    """
 
     manifest: RunManifest
     report: Mapping[str, Any]
     trades: Sequence[Mapping[str, Any]]
     equity: Sequence[Mapping[str, Any]]
+    costs: ArtifactDataset = field(
+        default_factory=lambda: ArtifactDataset.unavailable(
+            "v1-cost-ledger-unavailable"
+        )
+    )
+    liquidations: ArtifactDataset = field(
+        default_factory=lambda: ArtifactDataset.unavailable(
+            "v1-liquidation-events-unavailable"
+        )
+    )
 
     def __post_init__(self) -> None:
         if type(self.manifest) is not RunManifest:
             raise SpecValidationError("run artifact manifest must be an exact RunManifest")
         object.__setattr__(self, "manifest", _copy_manifest(self.manifest))
         object.__setattr__(self, "report", _freeze_root_mapping(self.report, "run report"))
-        object.__setattr__(self, "trades", _freeze_record_sequence(self.trades, "run trades"))
-        object.__setattr__(self, "equity", _freeze_record_sequence(self.equity, "run equity"))
+        trades = _freeze_record_sequence(self.trades, "run trades")
+        equity = _freeze_record_sequence(self.equity, "run equity")
+        if not equity:
+            raise SpecValidationError("run artifact equity must not be empty")
+        _validate_dataset_records("trades", trades)
+        _validate_dataset_records("equity", equity)
+        object.__setattr__(self, "trades", trades)
+        object.__setattr__(self, "equity", equity)
+        for name in ("costs", "liquidations"):
+            dataset = getattr(self, name)
+            if type(dataset) is not ArtifactDataset:
+                raise SpecValidationError(
+                    f"run artifact {name} must be an exact ArtifactDataset"
+                )
+            copied = ArtifactDataset(dataset.state, dataset.records, dataset.reason)
+            if copied.state is ArtifactDatasetState.PRESENT:
+                _validate_dataset_records(name, copied.records)
+            object.__setattr__(self, name, copied)
 
     def serialized_files(self) -> Mapping[str, bytes]:
-        """Return the four exact newline-terminated artifact file payloads."""
+        """Return the canonical manifest and raw JSONL dataset payloads."""
 
         manifest_payload = {
             "schema_version": self.manifest.schema_version,
@@ -135,13 +225,44 @@ class RunArtifact:
             "funding_fingerprints": _thaw_json(self.manifest.funding_fingerprints),
             "seed": self.manifest.seed,
         }
-        files = {
-            "manifest.json": _strict_json_bytes(manifest_payload),
-            "report.json": _strict_json_bytes(self.report),
-            "trades.json": _strict_json_bytes(self.trades),
-            "equity.json": _strict_json_bytes(self.equity),
+        datasets = {
+            "trades": ArtifactDataset.present(self.trades),
+            "equity": ArtifactDataset.present(self.equity),
+            "costs": self.costs,
+            "liquidations": self.liquidations,
         }
-        return MappingProxyType(files)
+        files: dict[str, bytes] = {}
+        descriptors: dict[str, dict[str, object]] = {}
+        for name in _DATASET_NAMES:
+            dataset = datasets[name]
+            if dataset.state is ArtifactDatasetState.PRESENT:
+                path = _DATASET_PATHS[name]
+                payload = _strict_jsonl_bytes(dataset.records)
+                files[path] = payload
+                descriptors[name] = {
+                    "availability": dataset.state,
+                    "path": path,
+                    "media_type": "application/x-ndjson",
+                    "record_schema_version": 1,
+                    "sha256": hashlib.sha256(payload).hexdigest(),
+                    "row_count": len(dataset.records),
+                    "ordering_key": _ORDERING_KEYS[name],
+                }
+            else:
+                descriptors[name] = {
+                    "availability": dataset.state,
+                    "reason": dataset.reason,
+                }
+        manifest_payload["datasets"] = descriptors
+        manifest_payload["artifact_content_fingerprint"] = (
+            _compute_artifact_content_fingerprint(manifest_payload)
+        )
+        return MappingProxyType(
+            {
+                "manifest.json": _strict_json_bytes(manifest_payload),
+                **files,
+            }
+        )
 
 
 class LocalRunArtifactStore:
@@ -160,6 +281,8 @@ class LocalRunArtifactStore:
             artifact.report,
             artifact.trades,
             artifact.equity,
+            artifact.costs,
+            artifact.liquidations,
         )
         files = artifact.serialized_files()
         root = self.root
@@ -168,8 +291,7 @@ class LocalRunArtifactStore:
         temp_fd: int | None = None
         try:
             temp_name, temp_fd = _create_temp_directory(root_fd, artifact.manifest.run_id)
-            for filename in _ARTIFACT_FILENAMES:
-                _write_bytes(temp_fd, filename, files[filename])
+            _write_artifact_tree(temp_fd, files)
             os.fsync(temp_fd)
             os.close(temp_fd)
             temp_fd = None
@@ -288,6 +410,57 @@ def _freeze_record_sequence(value: object, label: str) -> tuple[Mapping[str, Any
         active.remove(id(value))
 
 
+def _validate_dataset_records(
+    name: str,
+    records: Sequence[Mapping[str, Any]],
+) -> None:
+    ordering_key = _ORDERING_KEYS[name]
+    previous: str | None = None
+    for index, record in enumerate(records):
+        if name == "equity":
+            if set(record) != {"timestamp", "equity"}:
+                raise SpecValidationError(
+                    "run artifact equity records must be complete and closed"
+                )
+            value = _require_canonical_utc_timestamp(
+                record.get(ordering_key),
+                f"run artifact {name} record {index} {ordering_key}",
+            )
+            equity = record["equity"]
+            if (
+                type(equity) not in {int, float}
+                or not math.isfinite(equity)
+                or equity <= 0
+            ):
+                raise SpecValidationError(
+                    f"run artifact equity record {index} equity must be a finite number "
+                    "greater than zero"
+                )
+        else:
+            value = _require_stable_key(
+                record.get(ordering_key),
+                f"run artifact {name} record {index} {ordering_key}",
+            )
+        if previous is not None and value <= previous:
+            raise SpecValidationError(
+                f"run artifact {name} records require strictly increasing {ordering_key}"
+            )
+        previous = value
+
+
+def _require_canonical_utc_timestamp(value: object, label: str) -> str:
+    text = _require_exact_utf8_string(value, label)
+    if not text.endswith("Z"):
+        raise SpecValidationError(f"{label} must be a canonical UTC timestamp")
+    try:
+        parsed = datetime.fromisoformat(text[:-1] + "+00:00")
+    except ValueError as exc:
+        raise SpecValidationError(f"{label} must be a canonical UTC timestamp") from exc
+    if parsed.tzinfo != UTC or _format_utc(parsed) != text:
+        raise SpecValidationError(f"{label} must be a canonical UTC timestamp")
+    return text
+
+
 def _freeze_json(
     value: object,
     label: str,
@@ -364,6 +537,19 @@ def _strict_json_bytes(value: object) -> bytes:
         )
     except (TypeError, ValueError, UnicodeEncodeError, RecursionError) as exc:
         raise SpecValidationError("run artifact JSON serialization failed") from exc
+
+
+def _strict_jsonl_bytes(records: Sequence[Mapping[str, Any]]) -> bytes:
+    return b"".join(_strict_json_bytes(record) for record in records)
+
+
+def _compute_artifact_content_fingerprint(manifest: Mapping[str, Any]) -> str:
+    payload = dict(manifest)
+    payload.pop("artifact_content_fingerprint", None)
+    digest = hashlib.sha256()
+    digest.update(_CONTENT_FINGERPRINT_DOMAIN)
+    digest.update(_strict_json_bytes(payload))
+    return digest.hexdigest()
 
 
 def _format_utc(value: datetime) -> str:
@@ -463,6 +649,23 @@ def _write_bytes(directory_fd: int, filename: str, data: bytes) -> None:
         os.close(file_fd)
 
 
+def _write_artifact_tree(directory_fd: int, files: Mapping[str, bytes]) -> None:
+    os.mkdir("data", mode=0o700, dir_fd=directory_fd)
+    data_fd = os.open(
+        "data",
+        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+        dir_fd=directory_fd,
+    )
+    try:
+        for path, payload in files.items():
+            if path.startswith("data/"):
+                _write_bytes(data_fd, path.removeprefix("data/"), payload)
+        os.fsync(data_fd)
+    finally:
+        os.close(data_fd)
+    _write_bytes(directory_fd, "manifest.json", files["manifest.json"])
+
+
 @contextmanager
 def _exclusive_store_reservation(root_fd: int):
     lock_fd = _open_reservation_file(root_fd)
@@ -509,11 +712,28 @@ def _cleanup_temp_directory(root_fd: int, temp_name: str) -> None:
     except FileNotFoundError:
         return
     try:
-        for filename in _ARTIFACT_FILENAMES:
+        try:
+            os.unlink("manifest.json", dir_fd=temp_fd)
+        except FileNotFoundError:
+            pass
+        try:
+            data_fd = os.open(
+                "data",
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                dir_fd=temp_fd,
+            )
+        except FileNotFoundError:
+            data_fd = None
+        if data_fd is not None:
             try:
-                os.unlink(filename, dir_fd=temp_fd)
-            except FileNotFoundError:
-                pass
+                for path in _DATASET_PATHS.values():
+                    try:
+                        os.unlink(path.removeprefix("data/"), dir_fd=data_fd)
+                    except FileNotFoundError:
+                        pass
+            finally:
+                os.close(data_fd)
+            os.rmdir("data", dir_fd=temp_fd)
     finally:
         os.close(temp_fd)
     os.rmdir(temp_name, dir_fd=root_fd)
@@ -521,6 +741,8 @@ def _cleanup_temp_directory(root_fd: int, temp_name: str) -> None:
 
 __all__ = [
     "RUN_ARTIFACT_SCHEMA_VERSION",
+    "ArtifactDataset",
+    "ArtifactDatasetState",
     "LocalRunArtifactStore",
     "RunArtifact",
     "RunManifest",

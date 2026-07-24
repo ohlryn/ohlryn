@@ -1342,7 +1342,7 @@ def test_second_entry_exit_cycle_fails_closed_without_overwriting_first_trade(
 
     inputs = _inputs(tmp_path)
     baseline = run_backtest(inputs)
-    baseline_trade_bytes = baseline.artifact.serialized_files()["trades.json"]
+    baseline_trade_bytes = baseline.artifact.serialized_files()["data/trades.jsonl"]
     trade = baseline.artifact.trades[0]
     assert baseline.artifact.report["trade_count"] == len(baseline.artifact.trades) == 1
     assert baseline.artifact.report["net_profit"] == trade["net_pnl"]
@@ -1390,7 +1390,10 @@ class ToyStrategy(IStrategy):
     with pytest.raises(BacktestRunError, match="second entry.*unsupported"):
         run_backtest(replace(inputs, output_root=second_output, run_id="second-cycle"))
 
-    assert baseline.artifact.serialized_files()["trades.json"] == baseline_trade_bytes
+    assert (
+        baseline.artifact.serialized_files()["data/trades.jsonl"]
+        == baseline_trade_bytes
+    )
     assert not second_output.exists()
 
 
@@ -1473,10 +1476,8 @@ def test_same_explicit_inputs_publish_byte_identical_atomic_artifacts(tmp_path: 
     assert first.artifact.serialized_files() == second.artifact.serialized_files()
     assert first.artifact_path == inputs.output_root / "toy-run"
     assert sorted(path.name for path in first.artifact_path.iterdir()) == [
-        "equity.json",
+        "data",
         "manifest.json",
-        "report.json",
-        "trades.json",
     ]
 
 
@@ -1604,8 +1605,10 @@ def test_real_cli_allows_top_level_source_helper_without_strategy(tmp_path: Path
     assert result.returncode == 0
     assert "Traceback" not in result.stderr
     trade = json.loads(
-        (inputs.output_root / inputs.run_id / "trades.json").read_text(encoding="utf-8")
-    )[0]
+        (inputs.output_root / inputs.run_id / "data" / "trades.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()[0]
+    )
     assert trade["exit_time"] == "2026-01-01T02:00:00.000000Z"
 
 
@@ -1997,13 +2000,15 @@ def test_real_cli_executes_same_size_same_mtime_helper_source_not_stale_pyc(
     assert first.returncode == second.returncode == 0
     assert "Traceback" not in first.stderr + second.stderr
     first_trade = json.loads(
-        (inputs.output_root / inputs.run_id / "trades.json").read_text(encoding="utf-8")
-    )[0]
+        (inputs.output_root / inputs.run_id / "data" / "trades.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()[0]
+    )
     second_trade = json.loads(
-        (second_inputs.output_root / second_inputs.run_id / "trades.json").read_text(
-            encoding="utf-8"
-        )
-    )[0]
+        (second_inputs.output_root / second_inputs.run_id / "data" / "trades.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()[0]
+    )
     first_manifest = (inputs.output_root / inputs.run_id / "manifest.json").read_bytes()
     second_manifest = (
         second_inputs.output_root / second_inputs.run_id / "manifest.json"

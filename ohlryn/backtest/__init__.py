@@ -10,6 +10,8 @@ from ohlryn.backtest.accounting import (
 )
 from ohlryn.backtest.artifacts import (
     RUN_ARTIFACT_SCHEMA_VERSION,
+    ArtifactDataset,
+    ArtifactDatasetState,
     LocalRunArtifactStore,
     RunArtifact,
     RunManifest,
@@ -86,6 +88,8 @@ __all__ = [
     "RUN_ARTIFACT_SCHEMA_VERSION",
     "SCHEMA_VERSION",
     "AccountSpec",
+    "ArtifactDataset",
+    "ArtifactDatasetState",
     "ArtifactReader",
     "BacktestSpec",
     "BacktestRunError",

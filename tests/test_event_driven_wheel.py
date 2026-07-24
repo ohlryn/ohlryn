@@ -98,8 +98,12 @@ def test_wheel_declares_dataframe_dependency_and_external_cwd_preserves_identity
         text=True,
     )
     assert probe.returncode == 0, probe.stderr
-    for expected in (fixture / "expected").iterdir():
-        assert (output / "public-toy-run" / expected.name).read_bytes() == expected.read_bytes()
+    for expected in (fixture / "expected").rglob("*"):
+        if expected.is_file():
+            relative_path = expected.relative_to(fixture / "expected")
+            assert (
+                output / "public-toy-run" / relative_path
+            ).read_bytes() == expected.read_bytes()
 
     identity = subprocess.run(
         [

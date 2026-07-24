@@ -331,18 +331,19 @@ big-endian child seed. Stable keys are non-empty, trimmed, control-free exact
 UTF-8 strings of at most 4096 encoded bytes and are never case-folded or
 path-normalized.
 
-`RunArtifact` detaches a strict JSON report plus ordered strict JSON trade and
-equity records. It serializes exactly four UTF-8 files—`manifest.json`,
-`report.json`, `trades.json`, and `equity.json`—using sorted object keys, compact
-separators, non-ASCII characters unescaped, non-finite numbers rejected, and
-one trailing newline. Serialization adds no timestamps, seeds, or other values.
-All JSON string keys and values are checked for valid UTF-8 at artifact
-construction. The trades/equity outer array counts toward the shared maximum
-nesting depth of 64. The same artifact therefore produces byte-identical files.
+`RunArtifact` detaches an in-memory summary plus ordered strict JSON raw
+datasets. Canonical persistence is `manifest.json` and present datasets under
+`data/*.jsonl`; the in-memory summary is deliberately excluded. The closed
+manifest content index records availability, canonical path, media type,
+record-schema version, SHA-256, row count, and ordering key. Serialization uses
+sorted object keys, compact separators, unescaped non-ASCII, finite numbers,
+and one trailing newline per record. The same artifact therefore produces
+byte-identical files and a stable content fingerprint.
 
 `LocalRunArtifactStore` is POSIX-only and fails explicitly when directory-FD,
 no-follow, and `flock` support are unavailable. It pins an opened non-symlink
-root directory, writes all four files into an owned sibling temporary directory,
+root directory, writes the complete canonical tree into an owned sibling
+temporary directory,
 and atomically renames that complete directory into place. A root-local
 exclusive reservation serializes cooperating `LocalRunArtifactStore` writers;
 inside that reservation the destination is rechecked before publication. Thus

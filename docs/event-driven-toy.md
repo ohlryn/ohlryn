@@ -123,12 +123,13 @@ Market fills call `calculate_fill_cost`. Cash entry checks execution notional
 plus commission, and each open-position event calls the public cash risk kernel.
 Slippage is owned by execution price and is not debited twice. Funding must be
 disabled. Exactly one completed entry-to-exit cycle, close-marked equity series,
-summary report, and manifest become an immutable `RunArtifact`, published atomically by
-`LocalRunArtifactStore`.
+and manifest become an immutable `RunArtifact`, published atomically by
+`LocalRunArtifactStore`. The runner summary remains an in-memory caller value;
+it is not persisted as canonical run state.
 
 Output-root paths are not serialized. With identical config/workspace source,
 data, run identity/time/build/seed inputs, two different output roots contain
-byte-identical `manifest.json`, `report.json`, `trades.json`, and `equity.json`.
+byte-identical `manifest.json`, `data/trades.jsonl`, and `data/equity.jsonl`.
 The manually auditable fixture and expected bytes live in
 `examples/event-driven-toy`. The query-time generic summary golden is stored
 beside the v1 artifact fixture as `expected-generic-summary-v1.json`; it is not

@@ -85,7 +85,8 @@ ohlryn backtest \
   --seed 7
 ```
 
-The expected four-file artifact is committed beside the fixture. The three
+The expected canonical v1 artifact (`manifest.json` plus indexed raw JSONL
+datasets under `data/`) is committed beside the fixture. The three
 strategy callbacks preserve the existing vector-backtester Python strategy
 surface by receiving and returning pandas DataFrames. Strategies can therefore
 use vectorized `rolling`, `shift`, and column operations while adding boolean

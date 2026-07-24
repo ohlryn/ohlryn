@@ -601,7 +601,13 @@ async def _execute(
                 pending = None
                 if action == "entry":
                     position, trade_record = _enter_position(
-                        spec, payload, instrument, candle, signal_time, executor
+                        spec,
+                        payload,
+                        instrument,
+                        candle,
+                        signal_time,
+                        executor,
+                        trade_id=f"{manifest.run_id}:trade:00000001",
                     )
                     executor.position = position
                     await repository.save_trade(position)
@@ -670,7 +676,16 @@ async def _execute(
     )
 
 
-def _enter_position(spec, payload, instrument, candle, signal_time, executor):
+def _enter_position(
+    spec,
+    payload,
+    instrument,
+    candle,
+    signal_time,
+    executor,
+    *,
+    trade_id,
+):
     quantity = _quantity_for_stake(
         payload["stake_amount"],
         candle.open,
@@ -702,6 +717,7 @@ def _enter_position(spec, payload, instrument, candle, signal_time, executor):
         strategy_id=payload["id"],
     )
     return trade, {
+        "trade_id": trade_id,
         "strategy_id": payload["id"],
         "instrument_id": instrument.id,
         "side": "long",
