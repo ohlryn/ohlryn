@@ -20,7 +20,7 @@
       "required": ["name", "disposition", "target", "owner", "reason"],
       "properties": {
         "name": {"$ref": "#/$defs/nonBlankString"},
-        "disposition": {"enum": ["map", "strategy-payload", "target-promotion", "explicit-context", "private", "deferred", "reject"]},
+        "disposition": {"enum": ["map", "strategy-payload", "target-promotion", "explicit-context", "private", "reject"]},
         "target": {"$ref": "#/$defs/nonBlankString"},
         "owner": {"$ref": "#/$defs/nonBlankString"},
         "reason": {"$ref": "#/$defs/nonBlankString"}
@@ -50,7 +50,7 @@
         "classification": {"const": "accepted-divergence"},
         "legacy_behavior": {"const": "pinned-python-backtest-no-op"},
         "target_behavior": {"const": "StrategyDataRequirements.informative_timeframes"},
-        "evidence": {"const": "vector-backtester@cd5be8af13d544860f72b2036a5c93132c13cdb9:scripts/backtest.py::parse_config_files"}
+        "evidence": {"const": "vector-backtester@06b916383a292bd733826d2df4c56f924d6db4cb:scripts/backtest.py::parse_config_files"}
       },
       "additionalProperties": false
     },
@@ -217,9 +217,9 @@
       "type": "object",
       "required": ["account.margin", "mark_policy", "liquidation_policy"],
       "properties": {
-        "account.margin": {"const": "explicit-profile"},
+        "account.margin": {"enum": ["explicit-profile", "legacy-translation"]},
         "mark_policy": {"const": "explicit-profile"},
-        "liquidation_policy": {"const": "explicit-profile"}
+        "liquidation_policy": {"enum": ["explicit-profile", "legacy-translation"]}
       },
       "additionalProperties": false
     },

@@ -276,6 +276,8 @@
         "capital_weight": 1,
         "commission_rate": 0,
         "slippage_rate": 0,
+        "margin_mode": "cross",
+        "maintenance_margin_rate": 0.01,
         "custom_leverage": 3
       },
       "expected_profile_data": {"timeframe": "1h"},
@@ -295,6 +297,7 @@
     {"field": "pair_universe", "category": "unsupported_heterogeneity"},
     {"field": "market_type", "category": "unsupported_heterogeneity"},
     {"field": "apply_funding_fee", "category": "unsupported_heterogeneity"},
+    {"field": "portfolio_margin", "category": "unsupported_heterogeneity"},
     {"field": "rth_only", "category": "unsupported_heterogeneity"},
     {"field": "session", "category": "unsupported_heterogeneity"}
   ],
@@ -549,23 +552,18 @@
       "expected_error": {"category": "unsupported_heterogeneity", "path": "$.adapter_context.strategy_markets.source-one.session", "source_id": "source-one"}
     },
     {
-      "name": "normalized-provenance-margin-mode-deferred-p0-08",
-      "mutations": [{"op": "set", "path": ["adapter_context", "profile_source_fields"], "value": ["margin_mode"]}],
-      "expected_error": {"category": "deferred_semantic", "path": "$.adapter_context.profile_source_fields[0]", "source_id": null}
-    },
-    {
-      "name": "normalized-provenance-portfolio-margin-deferred-p0-08",
+      "name": "normalized-provenance-portfolio-margin-unsupported",
       "mutations": [{"op": "set", "path": ["adapter_context", "strategy_source_fields", "source-one"], "value": ["portfolio_margin"]}],
-      "expected_error": {"category": "deferred_semantic", "path": "$.adapter_context.strategy_source_fields.source-one[0]", "source_id": "source-one"}
+      "expected_error": {"category": "unsupported_heterogeneity", "path": "$.adapter_context.strategy_source_fields.source-one[0]", "source_id": "source-one"}
     },
     {
-      "name": "normalized-provenance-maintenance-margin-deferred-p0-08",
+      "name": "margin-provenance-requires-origin",
       "mutations": [
         {"op": "set", "path": ["profile", "account", "margin"], "value": {"policy": "cross", "leverage": 5, "borrow_enabled": true, "naked_short_enabled": false}},
         {"op": "set", "path": ["profile", "liquidation_policy", "maintenance_margin_rate"], "value": 0.1},
         {"op": "set", "path": ["adapter_context", "profile_source_fields"], "value": ["maintenance_margin_rate"]}
       ],
-      "expected_error": {"category": "deferred_semantic", "path": "$.adapter_context.profile_source_fields[0]", "source_id": null}
+      "expected_error": {"category": "invalid_record", "path": "$.adapter_context.profile_field_origins.liquidation_policy", "source_id": null}
     },
     {
       "name": "normalized-provenance-rejected-limit-capital",
@@ -597,14 +595,9 @@
       "expected_error": {"category": "private_boundary", "path": "$.strategies", "source_id": null}
     },
     {
-      "name": "deferred-margin-mode-p0-08",
-      "mutations": [{"op": "set", "path": ["margin_mode"], "value": "deferred"}],
-      "expected_error": {"category": "deferred_semantic", "path": "$.margin_mode", "source_id": null}
-    },
-    {
-      "name": "deferred-portfolio-margin-p0-08",
-      "mutations": [{"op": "set", "path": ["portfolio_margin"], "value": "deferred"}],
-      "expected_error": {"category": "deferred_semantic", "path": "$.portfolio_margin", "source_id": null}
+      "name": "raw-portfolio-margin-is-not-normalized-envelope",
+      "mutations": [{"op": "set", "path": ["portfolio_margin"], "value": true}],
+      "expected_error": {"category": "ownership_conflict", "path": "$.portfolio_margin", "source_id": null}
     }
   ]
 }

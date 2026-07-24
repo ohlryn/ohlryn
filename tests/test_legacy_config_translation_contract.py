@@ -41,7 +41,6 @@ DISPOSITIONS = {
     "target-promotion",
     "explicit-context",
     "private",
-    "deferred",
     "reject",
 }
 RAW_TOP_LEVEL_NAMES = {
@@ -85,9 +84,10 @@ RAW_TOP_LEVEL_NAMES = {
     "timeframe",
     "wfa",
 }
-RAW_REFERENCE_HEAD = "cd5be8af13d544860f72b2036a5c93132c13cdb9"
+RAW_REFERENCE_HEAD = "06b916383a292bd733826d2df4c56f924d6db4cb"
 RAW_SORTED_NAMES_SHA256 = "6e4b8812736fc6e8edfcfe1a15b0b7e55318251a4316360f7c3fa99b0127d922"
 CANONICAL_MAX_INTEGER_ABS = 10**MAX_INTEGER_DIGITS - 1
+PRIVATE_NESTED_SCHEDULE_KEYS = frozenset({"param_schedule", "param_schedule_file"})
 
 
 class TranslationFailure(Exception):
@@ -316,6 +316,7 @@ def _project_raw_semantics_test_only(
         "pair_universe",
         "market_type",
         "apply_funding_fee",
+        "portfolio_margin",
         "rth_only",
         "session",
     }
@@ -323,8 +324,6 @@ def _project_raw_semantics_test_only(
         disposition = semantics[name]["disposition"]
         if disposition == "private":
             _fail("private_boundary", f"$.raw.{name}", source_id)
-        if disposition == "deferred":
-            _fail("deferred_semantic", f"$.raw.{name}", source_id)
         if disposition == "reject":
             _fail("ownership_conflict", f"$.raw.{name}", source_id)
         if name in unsupported_explicit_context:
@@ -357,6 +356,26 @@ def _project_raw_semantics_test_only(
             "rate": copy.deepcopy(rate) if rate != 0 else 0,
         }
 
+    if "margin_mode" in raw_input:
+        margin_mode = raw_input["margin_mode"]
+        if margin_mode not in {"cash", "cross", "isolated"}:
+            _fail("invalid_record", "$.raw.margin_mode", source_id)
+        profile["account"]["margin"] = {
+            "policy": margin_mode,
+            "leverage": 1,
+            "borrow_enabled": False,
+            "naked_short_enabled": False,
+        }
+        if margin_mode == "cash":
+            profile["liquidation_policy"]["maintenance_margin_rate"] = 0
+        adapter_context["profile_field_origins"]["account.margin"] = "legacy-translation"
+    if "maintenance_margin_rate" in raw_input:
+        rate = raw_input["maintenance_margin_rate"]
+        if not _is_bounded_finite_number(rate) or rate < 0 or rate >= 1:
+            _fail("invalid_record", "$.raw.maintenance_margin_rate", source_id)
+        profile["liquidation_policy"]["maintenance_margin_rate"] = copy.deepcopy(rate)
+        adapter_context["profile_field_origins"]["liquidation_policy"] = "legacy-translation"
+
     direct_payload_fields = {
         "strategy_name",
         "strategy_params",
@@ -380,6 +399,14 @@ def _project_raw_semantics_test_only(
         strategy_params["custom_leverage"] = _normalize_integral_floats_recursively(
             strategy_params["custom_leverage"]
         )
+    if isinstance(strategy_params, dict):
+        nested_schedule_keys = sorted(PRIVATE_NESTED_SCHEDULE_KEYS & set(strategy_params))
+        if nested_schedule_keys:
+            _fail(
+                "private_boundary",
+                f"$.raw.strategy_params.{nested_schedule_keys[0]}",
+                source_id,
+            )
 
     if "timeframe" in raw_input:
         timeframe = copy.deepcopy(raw_input["timeframe"])
@@ -387,7 +414,13 @@ def _project_raw_semantics_test_only(
         adapter_context["strategy_markets"][source_id]["timeframe"] = timeframe
     if "pairs" in raw_input:
         adapter_context["strategy_instruments"][source_id] = copy.deepcopy(raw_input["pairs"])
-    profile_fields = {"initial_capital", "commission_rate", "slippage_rate"}
+    profile_fields = {
+        "initial_capital",
+        "commission_rate",
+        "slippage_rate",
+        "margin_mode",
+        "maintenance_margin_rate",
+    }
     current_profile_fields = set(adapter_context["profile_source_fields"])
     adapter_context["profile_source_fields"] = sorted(
         current_profile_fields | (set(raw_input) & profile_fields)
@@ -461,7 +494,13 @@ def _validate_raw_provenance(
     semantics = {
         entry["name"]: entry["disposition"] for entry in contract["raw_top_level_semantics"]
     }
-    profile_fields = {"initial_capital", "commission_rate", "slippage_rate"}
+    profile_fields = {
+        "initial_capital",
+        "commission_rate",
+        "slippage_rate",
+        "margin_mode",
+        "maintenance_margin_rate",
+    }
     strategy_fields = {
         name
         for name, disposition in semantics.items()
@@ -471,6 +510,7 @@ def _validate_raw_provenance(
         "pair_universe",
         "market_type",
         "apply_funding_fee",
+        "portfolio_margin",
         "rth_only",
         "session",
     }
@@ -482,8 +522,6 @@ def _validate_raw_provenance(
             _fail("invalid_record", field_path, source_id)
         if disposition == "private":
             _fail("private_boundary", field_path, source_id)
-        if disposition == "deferred":
-            _fail("deferred_semantic", field_path, source_id)
         if disposition == "reject":
             _fail("ownership_conflict", field_path, source_id)
         if field in unsupported_explicit_context:
@@ -607,8 +645,6 @@ def _translate_test_only(
         disposition = raw_semantics.get(name, "reject")
         if disposition == "private":
             _fail("private_boundary", f"$.{name}")
-        if disposition == "deferred":
-            _fail("deferred_semantic", f"$.{name}")
         _fail("ownership_conflict", f"$.{name}")
 
     if "profile" not in envelope:
@@ -720,8 +756,20 @@ def _translate_test_only(
     missing_origins = sorted(required_origins - set(origins))
     if missing_origins:
         _fail("missing_context", f"{origin_path}.{missing_origins[0]}")
+    profile_source_fields = set(context["profile_source_fields"])
+    expected_origins = {
+        "account.margin": (
+            "legacy-translation" if "margin_mode" in profile_source_fields else "explicit-profile"
+        ),
+        "mark_policy": "explicit-profile",
+        "liquidation_policy": (
+            "legacy-translation"
+            if "maintenance_margin_rate" in profile_source_fields
+            else "explicit-profile"
+        ),
+    }
     for field in sorted(required_origins):
-        if origins[field] != "explicit-profile":
+        if origins[field] != expected_origins[field]:
             _fail("invalid_record", f"{origin_path}.{field}")
 
     instruments = profile["instruments"]
@@ -986,16 +1034,14 @@ def test_fixture_matrix_covers_required_success_and_failure_boundaries() -> None
         "missing-strategy-timeframe",
         "duplicate-instrument-reference",
         "source-session-semantics-unsupported",
-        "normalized-provenance-margin-mode-deferred-p0-08",
-        "normalized-provenance-portfolio-margin-deferred-p0-08",
-        "normalized-provenance-maintenance-margin-deferred-p0-08",
+        "normalized-provenance-portfolio-margin-unsupported",
+        "margin-provenance-requires-origin",
         "normalized-provenance-rejected-limit-capital",
         "normalized-private-workflow-field-cannot-affect-profile",
         "changed-margin-profile-requires-explicit-origin",
         "private-strategy-path-semantic",
         "private-legacy-strategies-indirection",
-        "deferred-margin-mode-p0-08",
-        "deferred-portfolio-margin-p0-08",
+        "raw-portfolio-margin-is-not-normalized-envelope",
     } <= failure_names
 
 
@@ -1019,7 +1065,9 @@ def test_raw_legacy_top_level_audit_classifies_the_exact_39_reference_names() ->
     assert {entry["disposition"] for entry in raw_semantics} <= DISPOSITIONS
     dispositions = {entry["name"]: entry["disposition"] for entry in raw_semantics}
     assert dispositions["initial_capital"] == "map"
-    assert dispositions["margin_mode"] == dispositions["portfolio_margin"] == "deferred"
+    assert dispositions["margin_mode"] == "map"
+    assert dispositions["maintenance_margin_rate"] == "map"
+    assert dispositions["portfolio_margin"] == "explicit-context"
     documentation = DOCUMENTATION_PATH.read_text(encoding="utf-8")
     assert all(f"`{name}`" in documentation for name in RAW_TOP_LEVEL_NAMES)
     for statement in (
@@ -1229,10 +1277,14 @@ def test_representable_raw_semantics_have_accurate_executable_targets() -> None:
         envelope = _project_raw_semantics_test_only(
             cases["base_envelope"], case["raw_input"], contract
         )
-        assert (
-            envelope["adapter_context"]["profile_field_origins"]
-            == cases["base_envelope"]["adapter_context"]["profile_field_origins"]
+        expected_origins = copy.deepcopy(
+            cases["base_envelope"]["adapter_context"]["profile_field_origins"]
         )
+        if "margin_mode" in case["raw_input"]:
+            expected_origins["account.margin"] = "legacy-translation"
+        if "maintenance_margin_rate" in case["raw_input"]:
+            expected_origins["liquidation_policy"] = "legacy-translation"
+        assert envelope["adapter_context"]["profile_field_origins"] == expected_origins
         translated = _translate_test_only(envelope, contract)
         assert translated["data"] == case["expected_profile_data"], case["name"]
         assert translated["strategies"][0] == {
@@ -1243,6 +1295,12 @@ def test_representable_raw_semantics_have_accurate_executable_targets() -> None:
         assert translated["account"]["initial_cash"] == 1200
         assert translated["cost_model"]["commission"]["rate"] == 0
         assert translated["cost_model"]["slippage"]["rate"] == 0
+        if "margin_mode" in case["raw_input"]:
+            assert translated["account"]["margin"]["policy"] == case["raw_input"]["margin_mode"]
+        if "maintenance_margin_rate" in case["raw_input"]:
+            assert translated["liquidation_policy"]["maintenance_margin_rate"] == case[
+                "raw_input"
+            ]["maintenance_margin_rate"]
         loaded = load_backtest_spec(json.dumps(translated))
         assert json.loads(loaded.canonical_json_bytes()) == translated
 
@@ -1278,7 +1336,7 @@ def test_informative_timeframes_is_an_explicit_accepted_migration_divergence() -
             "legacy_behavior": "pinned-python-backtest-no-op",
             "target_behavior": "StrategyDataRequirements.informative_timeframes",
             "evidence": (
-                "vector-backtester@cd5be8af13d544860f72b2036a5c93132c13cdb9:"
+                "vector-backtester@06b916383a292bd733826d2df4c56f924d6db4cb:"
                 "scripts/backtest.py::parse_config_files"
             ),
         }
@@ -1316,7 +1374,7 @@ def test_open_profile_objects_and_strategy_payload_preserve_neutral_extensions()
     assert translated["strategies"][0]["neutral_extension"]["value"] == "payload"
 
 
-def test_p0_08_raw_provenance_cannot_bypass_deferred_gate_with_canonical_profile() -> None:
+def test_margin_declaration_provenance_must_match_profile_origins() -> None:
     contract = _load_json(CONTRACT_PATH)
     cases = _load_json(CASES_PATH)
     envelope = copy.deepcopy(cases["base_envelope"])
@@ -1326,8 +1384,8 @@ def test_p0_08_raw_provenance_cannot_bypass_deferred_gate_with_canonical_profile
         _translate_test_only(envelope, contract)
 
     assert captured.value.record() == {
-        "category": "deferred_semantic",
-        "path": "$.adapter_context.profile_source_fields[0]",
+        "category": "invalid_record",
+        "path": "$.adapter_context.profile_field_origins.account.margin",
         "source_id": None,
     }
 
@@ -1427,11 +1485,16 @@ def test_pinned_raw_semantics_match_execution_ownership() -> None:
 
     assert semantics["start_date"]["disposition"] == "private"
     assert semantics["end_date"]["disposition"] == "private"
-    assert semantics["maintenance_margin_rate"]["disposition"] == "deferred"
-    assert semantics["maintenance_margin_rate"]["target"] == "P0-08"
+    assert semantics["maintenance_margin_rate"]["disposition"] == "map"
+    assert semantics["maintenance_margin_rate"]["target"] == (
+        "profile.liquidation_policy.maintenance_margin_rate"
+    )
 
 
-@pytest.mark.parametrize("field", ["n_seconds_before_close", "param_schedule"])
+@pytest.mark.parametrize(
+    "field",
+    ["n_seconds_before_close", "param_schedule", "param_schedule_file"],
+)
 def test_untyped_top_level_strategy_controls_remain_private(field: str) -> None:
     contract = _load_json(CONTRACT_PATH)
     cases = _load_json(CASES_PATH)
@@ -1442,6 +1505,31 @@ def test_untyped_top_level_strategy_controls_remain_private(field: str) -> None:
     assert captured.value.record() == {
         "category": "private_boundary",
         "path": f"$.raw.{field}",
+        "source_id": "source-one",
+    }
+
+
+@pytest.mark.parametrize("field", sorted(PRIVATE_NESTED_SCHEDULE_KEYS))
+def test_nested_legacy_schedule_sources_wait_for_shared_schedule_contract(field: str) -> None:
+    contract = _load_json(CONTRACT_PATH)
+    cases = _load_json(CASES_PATH)
+    semantics = {entry["name"]: entry for entry in contract["raw_top_level_semantics"]}
+
+    assert semantics["param_schedule"]["disposition"] == "private"
+    assert "strategy_params.param_schedule" in semantics["param_schedule"]["reason"]
+    assert semantics["param_schedule_file"]["disposition"] == "private"
+    assert "strategy_params.param_schedule_file" in semantics["param_schedule_file"]["reason"]
+
+    with pytest.raises(TranslationFailure) as captured:
+        _project_raw_semantics_test_only(
+            cases["base_envelope"],
+            {"strategy_params": {field: "legacy-schedule-source"}},
+            contract,
+        )
+
+    assert captured.value.record() == {
+        "category": "private_boundary",
+        "path": f"$.raw.strategy_params.{field}",
         "source_id": "source-one",
     }
 
@@ -1484,6 +1572,66 @@ def test_cost_rate_projection_constructs_native_coupled_components() -> None:
         assert output["cost_model"]["slippage"] == case["expected_slippage"]
         loaded = load_backtest_spec(json.dumps(output))
         assert json.loads(loaded.canonical_json_bytes()) == output
+
+
+def test_margin_declaration_projection_constructs_native_specs_without_runtime_behavior() -> None:
+    contract = _load_json(CONTRACT_PATH)
+    cases = _load_json(CASES_PATH)
+    envelope = _project_raw_semantics_test_only(
+        cases["base_envelope"],
+        {"margin_mode": "cross", "maintenance_margin_rate": 0.01},
+        contract,
+    )
+    output = _translate_test_only(envelope, contract)
+
+    assert output["account"]["margin"] == {
+        "policy": "cross",
+        "leverage": 1,
+        "borrow_enabled": False,
+        "naked_short_enabled": False,
+    }
+    assert output["liquidation_policy"] == {"maintenance_margin_rate": 0.01}
+    assert envelope["adapter_context"]["profile_field_origins"] == {
+        "account.margin": "legacy-translation",
+        "mark_policy": "explicit-profile",
+        "liquidation_policy": "legacy-translation",
+    }
+    loaded = load_backtest_spec(json.dumps(output))
+    assert json.loads(loaded.canonical_json_bytes()) == output
+
+
+@pytest.mark.parametrize(
+    ("raw_input", "path"),
+    [
+        ({"margin_mode": "portfolio"}, "$.raw.margin_mode"),
+        ({"margin_mode": True}, "$.raw.margin_mode"),
+        ({"maintenance_margin_rate": -0.001}, "$.raw.maintenance_margin_rate"),
+        ({"maintenance_margin_rate": 1}, "$.raw.maintenance_margin_rate"),
+        ({"maintenance_margin_rate": math.inf}, "$.raw.maintenance_margin_rate"),
+    ],
+    ids=[
+        "unknown-margin-mode",
+        "boolean-margin-mode",
+        "negative-maintenance",
+        "one-maintenance",
+        "nonfinite-maintenance",
+    ],
+)
+def test_invalid_margin_declaration_projection_returns_safe_failure(
+    raw_input: dict[str, object],
+    path: str,
+) -> None:
+    contract = _load_json(CONTRACT_PATH)
+    cases = _load_json(CASES_PATH)
+
+    with pytest.raises(TranslationFailure) as captured:
+        _project_raw_semantics_test_only(cases["base_envelope"], raw_input, contract)
+
+    assert captured.value.record() == {
+        "category": "invalid_record",
+        "path": path,
+        "source_id": "source-one",
+    }
 
 
 @pytest.mark.parametrize(
