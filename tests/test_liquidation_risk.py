@@ -63,7 +63,7 @@ def _complete_payload(
             "version": "1",
             "timezone": "UTC",
         },
-        "execution_policy": {"event_order": "ohlc_priority_v1"},
+        "execution_policy": {"event_order": "candle_event_order_v1"},
         "mark_policy": {"policy": mark_policy},
         "liquidation_policy": {"maintenance_margin_rate": maintenance_margin_rate},
         "strategies": [{"id": "demo", "instrument_ids": ["BTC-USDT"]}],

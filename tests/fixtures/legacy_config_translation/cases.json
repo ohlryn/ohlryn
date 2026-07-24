@@ -36,7 +36,7 @@
         "version": "1",
         "timezone": "UTC"
       },
-      "execution_policy": {"event_order": "ohlc_priority_v1"},
+      "execution_policy": {"event_order": "candle_event_order_v1"},
       "mark_policy": {"policy": "position_worst"},
       "liquidation_policy": {"maintenance_margin_rate": 0},
       "data": {"timeframe": "1h"},
@@ -102,7 +102,7 @@
         "version": "1",
         "timezone": "UTC"
       },
-      "execution_policy": {"event_order": "ohlc_priority_v1"},
+      "execution_policy": {"event_order": "candle_event_order_v1"},
       "mark_policy": {"policy": "position_worst"},
       "liquidation_policy": {"maintenance_margin_rate": 0},
       "data": {"timeframe": "1h"},
@@ -152,7 +152,7 @@
         "version": "1",
         "timezone": "UTC"
       },
-      "execution_policy": {"event_order": "ohlc_priority_v1"},
+      "execution_policy": {"event_order": "candle_event_order_v1"},
       "mark_policy": {"policy": "position_worst"},
       "liquidation_policy": {"maintenance_margin_rate": 0},
       "data": {"timeframe": "1h"},
@@ -208,7 +208,7 @@
         "version": "1",
         "timezone": "UTC"
       },
-      "execution_policy": {"event_order": "ohlc_priority_v1"},
+      "execution_policy": {"event_order": "candle_event_order_v1"},
       "mark_policy": {"policy": "position_worst"},
       "liquidation_policy": {"maintenance_margin_rate": 0},
       "data": {"timeframe": "1h"},
@@ -225,9 +225,9 @@
     }
   },
   "expected_fingerprints": {
-    "single": "017bf1ae112d85fd988504f743e11ef35bfe42add6d310d16658b7753711c488",
-    "ordered-multi": "99c54629aad0e70714a6257993bdc2b826b28dd57e326d53eb2b86676205b488",
-    "explicit-profile": "d6ddd15deab8a63ed8434b9e3dc3937b1e6a06abf523853bca5e463ecc73ebb5"
+    "single": "971e92e4a27ec4a12697b5547df1bce9bc7e27c7f561d7a00e730d82465eec47",
+    "ordered-multi": "ebaa8ee3c5b0fbe8faf1aa5acb68f02cdd1ed572c3a8aac1a537c6fc40f491aa",
+    "explicit-profile": "508f08553ac94c0b6fc4c97dc70a948d28177f4ff12a15a90c2030eb676dd7ce"
   },
   "source_id_cases": [
     {

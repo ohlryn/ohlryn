@@ -107,7 +107,7 @@ aliases, cost defaults, or `USD == USDT` equivalence. The account's single
     "timezone": "UTC",
   },
   "execution_policy": {
-    "event_order": "ohlc_priority_v1",
+    "event_order": "candle_event_order_v1",
   },
   "mark_policy": {
     "policy": "position_worst",
@@ -164,29 +164,34 @@ unsupported.
 ## Execution Policy and Stage Order
 
 Every run must declare `execution_policy.event_order`; there is no implicit
-default. The only public identifier is currently `ohlc_priority_v1`, resolved
+default. The only public identifier is currently `candle_event_order_v1`, resolved
 as an immutable `ExecutionPolicySpec`. Missing fields, extra fields, and unknown
 policy identifiers fail before execution.
 
 `ohlryn.backtest.resolve_execution_stage_order` exposes the deterministic stage
 precedence for later engine use. Its complete order is:
 
-1. `entry`
-2. `position_adjustment`
+1. `funding`
+2. `liquidation`
 3. `stop_loss`
-4. `take_profit`
-5. `exit`
-6. `grid`
-7. `ranking_entry`
-8. `funding`
-9. `liquidation`
+4. `entry`
+5. `position_adjustment`
+6. `exit`
+7. `grid`
+8. `ranking_entry`
+9. `take_profit`
 
 The resolver accepts only a list or tuple of stage identifiers. It preserves
 duplicates and Python's stable relative order for equal stages, while rejecting
-unknown identifiers. It only orders stage declarations; callback execution,
-position accounting, cost application, funding settlement, and liquidation
-application remain outside the resolver. Mark and liquidation calculations are
-the separate pure-kernel contract below.
+unknown identifiers. Funding is the pre-resolution account accrual stage;
+price-event resolution is risk-first from liquidation through take profit.
+Because the risk stages precede entry and position adjustment, runtimes must
+separately re-evaluate risk in the same candle after opening or increasing
+exposure; moving one risk callback ahead of entry is not sufficient. The
+resolver only orders stage declarations; callback execution, position
+accounting, cost application, funding settlement, and liquidation application
+remain outside the resolver. Mark and liquidation calculations are the separate
+pure-kernel contract below.
 
 ## Mark and Liquidation Risk Kernel
 

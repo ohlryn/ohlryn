@@ -56,7 +56,7 @@ def _complete_payload() -> dict[str, object]:
             "version": "1",
             "timezone": "UTC",
         },
-        "execution_policy": {"event_order": "ohlc_priority_v1"},
+        "execution_policy": {"event_order": "candle_event_order_v1"},
         "mark_policy": {"policy": "position_worst"},
         "liquidation_policy": {"maintenance_margin_rate": 0},
         "strategies": [{"id": "demo", "instrument_ids": ["BTC-USDT"]}],
@@ -66,17 +66,20 @@ def _complete_payload() -> dict[str, object]:
 def test_execution_policy_has_one_exact_public_vocabulary() -> None:
     from ohlryn.backtest import EventOrderPolicy, ExecutionPolicySpec
 
-    policy = ExecutionPolicySpec(event_order="ohlc_priority_v1")
+    policy = ExecutionPolicySpec(event_order="candle_event_order_v1")
 
-    assert {item.value for item in EventOrderPolicy} == {"ohlc_priority_v1"}
-    assert policy.event_order is EventOrderPolicy.OHLC_PRIORITY_V1
+    assert {item.value for item in EventOrderPolicy} == {"candle_event_order_v1"}
+    assert policy.event_order is EventOrderPolicy.CANDLE_EVENT_ORDER_V1
 
 
-@pytest.mark.parametrize("event_order", [None, "", "ohlc_priority", "ohlc_priority_v2"])
+@pytest.mark.parametrize(
+    "event_order",
+    [None, "", "ohlc_priority_v1", "ohlc_priority_v2", "candle_event_order_v2"],
+)
 def test_execution_policy_rejects_unknown_direct_values(event_order: object) -> None:
     from ohlryn.backtest import ExecutionPolicySpec, SpecValidationError
 
-    with pytest.raises(SpecValidationError, match="ohlc_priority_v1"):
+    with pytest.raises(SpecValidationError, match="candle_event_order_v1"):
         ExecutionPolicySpec(event_order=event_order)
 
 
@@ -86,7 +89,7 @@ def test_execution_policy_normalizes_adversarial_enum_coercion(
 ) -> None:
     from ohlryn.backtest import ExecutionPolicySpec, SpecValidationError
 
-    with pytest.raises(SpecValidationError, match="ohlc_priority_v1"):
+    with pytest.raises(SpecValidationError, match="candle_event_order_v1"):
         ExecutionPolicySpec(event_order=event_order)
 
 
@@ -104,7 +107,7 @@ def test_config_resolves_required_typed_execution_policy() -> None:
     resolved = load_backtest_spec(json.dumps(_complete_payload()))
 
     assert isinstance(resolved.execution_policy, ExecutionPolicySpec)
-    assert resolved.execution_policy.event_order is EventOrderPolicy.OHLC_PRIORITY_V1
+    assert resolved.execution_policy.event_order is EventOrderPolicy.CANDLE_EVENT_ORDER_V1
 
 
 def test_execution_policy_public_reexports_preserve_identity() -> None:
@@ -138,10 +141,11 @@ def test_complete_and_composed_configs_require_execution_policy() -> None:
     [
         None,
         [],
-        "ohlc_priority_v1",
+        "candle_event_order_v1",
         {},
+        {"event_order": "ohlc_priority_v1"},
         {"event_order": "ohlc_priority_v2"},
-        {"event_order": "ohlc_priority_v1", "intrabar_path": "open-high-low-close"},
+        {"event_order": "candle_event_order_v1", "intrabar_path": "open-high-low-close"},
     ],
 )
 def test_config_rejects_malformed_or_extended_execution_policy(
@@ -156,29 +160,28 @@ def test_config_rejects_malformed_or_extended_execution_policy(
         load_backtest_spec(json.dumps(payload))
 
 
-def test_ohlc_priority_v1_exposes_the_full_golden_stage_order() -> None:
+def test_candle_event_order_v1_exposes_the_full_risk_first_stage_order() -> None:
     from ohlryn.backtest import (
-        OHLC_PRIORITY_V1_STAGE_ORDER,
+        CANDLE_EVENT_ORDER_V1_STAGE_ORDER,
         ExecutionPolicySpec,
         ExecutionStage,
         resolve_execution_stage_order,
     )
 
     expected = (
+        "funding",
+        "liquidation",
+        "stop_loss",
         "entry",
         "position_adjustment",
-        "stop_loss",
-        "take_profit",
         "exit",
         "grid",
         "ranking_entry",
-        "funding",
-        "liquidation",
+        "take_profit",
     )
-    policy = ExecutionPolicySpec(event_order="ohlc_priority_v1")
+    policy = ExecutionPolicySpec(event_order="candle_event_order_v1")
 
-    assert tuple(stage.value for stage in ExecutionStage) == expected
-    assert tuple(stage.value for stage in OHLC_PRIORITY_V1_STAGE_ORDER) == expected
+    assert tuple(stage.value for stage in CANDLE_EVENT_ORDER_V1_STAGE_ORDER) == expected
     assert resolve_execution_stage_order(list(reversed(expected)), policy) == tuple(
         ExecutionStage(stage) for stage in expected
     )
@@ -187,21 +190,22 @@ def test_ohlc_priority_v1_exposes_the_full_golden_stage_order() -> None:
 @pytest.mark.parametrize(
     ("stages", "expected"),
     [
+        (["take_profit", "liquidation"], ("liquidation", "take_profit")),
         (["take_profit", "stop_loss"], ("stop_loss", "take_profit")),
-        (["stop_loss", "entry"], ("entry", "stop_loss")),
-        (["stop_loss", "position_adjustment"], ("position_adjustment", "stop_loss")),
+        (["stop_loss", "entry"], ("stop_loss", "entry")),
+        (["stop_loss", "position_adjustment"], ("stop_loss", "position_adjustment")),
         (["grid", "exit"], ("exit", "grid")),
         (["liquidation", "funding"], ("funding", "liquidation")),
     ],
 )
-def test_ohlc_priority_v1_golden_collision_precedence(
+def test_candle_event_order_v1_golden_collision_precedence(
     stages: list[str], expected: tuple[str, ...]
 ) -> None:
     from ohlryn.backtest import ExecutionPolicySpec, resolve_execution_stage_order
 
     resolved = resolve_execution_stage_order(
         stages,
-        ExecutionPolicySpec(event_order="ohlc_priority_v1"),
+        ExecutionPolicySpec(event_order="candle_event_order_v1"),
     )
 
     assert tuple(stage.value for stage in resolved) == expected
@@ -212,13 +216,13 @@ def test_stage_resolver_preserves_duplicate_stages() -> None:
 
     resolved = resolve_execution_stage_order(
         ["exit", "stop_loss", "exit", "entry", "stop_loss"],
-        ExecutionPolicySpec(event_order="ohlc_priority_v1"),
+        ExecutionPolicySpec(event_order="candle_event_order_v1"),
     )
 
     assert tuple(stage.value for stage in resolved) == (
+        "stop_loss",
+        "stop_loss",
         "entry",
-        "stop_loss",
-        "stop_loss",
         "exit",
         "exit",
     )
@@ -235,7 +239,7 @@ def test_stage_resolver_rejects_non_array_inputs(stages: object) -> None:
     with pytest.raises(SpecValidationError, match="stages.*array"):
         resolve_execution_stage_order(
             stages,
-            ExecutionPolicySpec(event_order="ohlc_priority_v1"),
+            ExecutionPolicySpec(event_order="candle_event_order_v1"),
         )
 
 
@@ -249,7 +253,7 @@ def test_stage_resolver_rejects_unknown_stages_and_untyped_policies() -> None:
     with pytest.raises(SpecValidationError, match="unknown execution stage"):
         resolve_execution_stage_order(
             ["entry", "rebalance"],
-            ExecutionPolicySpec(event_order="ohlc_priority_v1"),
+            ExecutionPolicySpec(event_order="candle_event_order_v1"),
         )
     with pytest.raises(SpecValidationError, match="ExecutionPolicySpec"):
-        resolve_execution_stage_order(["entry"], {"event_order": "ohlc_priority_v1"})
+        resolve_execution_stage_order(["entry"], {"event_order": "candle_event_order_v1"})

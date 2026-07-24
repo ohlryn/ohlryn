@@ -228,7 +228,7 @@ class TradingCalendarSpec:
 class EventOrderPolicy(StrEnum):
     """Supported deterministic event-order policy identifiers."""
 
-    OHLC_PRIORITY_V1 = "ohlc_priority_v1"
+    CANDLE_EVENT_ORDER_V1 = "candle_event_order_v1"
 
 
 @dataclass(frozen=True)
@@ -242,7 +242,7 @@ class ExecutionPolicySpec:
             event_order = EventOrderPolicy(self.event_order)
         except Exception as exc:
             raise SpecValidationError(
-                "execution_policy event_order must be ohlc_priority_v1"
+                "execution_policy event_order must be candle_event_order_v1"
             ) from exc
         object.__setattr__(self, "event_order", event_order)
 

@@ -111,8 +111,8 @@ def test_built_wheel_exposes_the_validated_public_resources(tmp_path):
                 "assert callable(calculate_fill_cost); "
                 "assert callable(calculate_funding_cost); "
                 "assert resolve_execution_stage_order(['stop_loss', 'entry'], "
-                "ExecutionPolicySpec('ohlc_priority_v1')) == "
-                "(ExecutionStage.ENTRY, ExecutionStage.STOP_LOSS)"
+                "ExecutionPolicySpec('candle_event_order_v1')) == "
+                "(ExecutionStage.STOP_LOSS, ExecutionStage.ENTRY)"
             ),
             str(workspace),
         ],

@@ -65,7 +65,7 @@
     "executionRequirement": {
       "type": "object",
       "required": ["event_order"],
-      "properties": {"event_order": {"const": "ohlc_priority_v1"}},
+      "properties": {"event_order": {"const": "candle_event_order_v1"}},
       "additionalProperties": false
     },
     "scheduleReference": {

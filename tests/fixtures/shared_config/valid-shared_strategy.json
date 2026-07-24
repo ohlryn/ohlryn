@@ -13,7 +13,7 @@
     "event_timing": "closed-candle-only"
   },
   "margin": {"mode": "cross", "leverage": 3},
-  "execution": {"event_order": "ohlc_priority_v1"},
+  "execution": {"event_order": "candle_event_order_v1"},
   "parameter_schedule": {"source": "momentum.schedule.jsonc"},
   "backtest": {
     "profile": "profiles/research-usdt.jsonc",

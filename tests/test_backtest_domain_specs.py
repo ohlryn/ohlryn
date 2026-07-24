@@ -49,7 +49,7 @@ def _complete_config(
                 "version": "1",
                 "timezone": "UTC",
             },
-            "execution_policy": {"event_order": "ohlc_priority_v1"},
+            "execution_policy": {"event_order": "candle_event_order_v1"},
             "mark_policy": {"policy": "position_worst"},
             "liquidation_policy": {"maintenance_margin_rate": 0},
             "strategies": [{"id": "demo", "instrument_ids": ["BTC-USDT"]}],

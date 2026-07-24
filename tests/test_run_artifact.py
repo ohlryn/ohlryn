@@ -43,7 +43,7 @@ def _spec():
         instruments=(InstrumentSpec("BTC-USDT", "BTC", "USDT", "perpetual", 1, 0.1, 0.001),),
         cost_model=CostModelSpec(disabled, disabled, disabled),
         calendar=TradingCalendarSpec("crypto-24x7", "always_open", "1", "UTC"),
-        execution_policy=ExecutionPolicySpec("ohlc_priority_v1"),
+        execution_policy=ExecutionPolicySpec("candle_event_order_v1"),
         mark_policy=MarkPolicySpec("position_worst"),
         liquidation_policy=LiquidationPolicySpec(0),
         data={"timeframe": "1h"},
@@ -522,7 +522,7 @@ def test_serialization_is_strict_golden_and_byte_identical_on_replay() -> None:
     assert manifest["seed"] == 7
     assert manifest["spec_fingerprint"] == _spec().fingerprint()
     assert hashlib.sha256(first["manifest.json"]).hexdigest() == (
-        "7610ade9469a118700554397234ee5e40b448790db83bbe8f9bb8f1d4693f30a"
+        "ffa070cc8b22eb74fb6fb5623a9cc43baafcaa114fe2384fc631a63a7d75f668"
     )
 
 

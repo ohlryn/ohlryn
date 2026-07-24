@@ -362,7 +362,7 @@
       ],
       "properties": {
         "event_order": {
-          "const": "ohlc_priority_v1"
+          "const": "candle_event_order_v1"
         }
       },
       "additionalProperties": false

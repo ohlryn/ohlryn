@@ -16,7 +16,7 @@ from ohlryn.backtest.artifacts import (
 )
 from ohlryn.backtest.candles import CANDLE_SCHEMA_VERSION, Candle, CandleFrame
 from ohlryn.backtest.execution import (
-    OHLC_PRIORITY_V1_STAGE_ORDER,
+    CANDLE_EVENT_ORDER_V1_STAGE_ORDER,
     ExecutionStage,
     resolve_execution_stage_order,
 )
@@ -64,7 +64,7 @@ __all__ = [
     "MAX_INTEGER_DIGITS",
     "MAX_NESTING_DEPTH",
     "MAX_SEED",
-    "OHLC_PRIORITY_V1_STAGE_ORDER",
+    "CANDLE_EVENT_ORDER_V1_STAGE_ORDER",
     "RUN_ARTIFACT_SCHEMA_VERSION",
     "SCHEMA_VERSION",
     "AccountSpec",

@@ -1366,7 +1366,7 @@ def test_open_profile_objects_and_strategy_payload_preserve_neutral_extensions()
     assert json.loads(loaded.canonical_json_bytes()) == translated
     assert loaded.fingerprint() == reordered_loaded.fingerprint()
     assert loaded.fingerprint() == (
-        "c2bebf025a9ce4bc6d67da3f2083314121404bfda0dfec03419091ec9ca1c740"
+        "54cc12fe364913de13d5533ba43a2f8025ff601e0b4544047409418624dfb339"
     )
     assert translated["data"]["neutral_extension"]["nested"] == [1, True, None]
     assert translated["workspace"]["neutral_extension"]["value"] == "workspace"

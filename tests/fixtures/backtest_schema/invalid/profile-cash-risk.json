@@ -14,7 +14,7 @@
     "funding": {"enabled": false, "model": "none", "rate": 0}
   },
   "calendar": {"id": "crypto-24x7", "kind": "always_open", "version": "1", "timezone": "UTC"},
-  "execution_policy": {"event_order": "ohlc_priority_v1"},
+  "execution_policy": {"event_order": "candle_event_order_v1"},
   "mark_policy": {"policy": "underlying_netting"},
   "liquidation_policy": {"maintenance_margin_rate": 0.01}
 }

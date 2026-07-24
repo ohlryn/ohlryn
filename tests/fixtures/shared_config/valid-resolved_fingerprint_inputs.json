@@ -62,7 +62,7 @@
     }
   },
   "execution": {
-    "event_order": "ohlc_priority_v1",
+    "event_order": "candle_event_order_v1",
     "cost_model_fingerprint": "486d33972c09c80846918860a49a811025ac649ef2d8deae5849d95639fa5e1b",
     "calendar_fingerprint": "ddf33d571f611f97da243435d2ebafa6736165de381cd228159e6515d1bde073"
   },
@@ -102,7 +102,7 @@
         "version": "1",
         "timezone": "UTC"
       },
-      "execution_policy": {"event_order": "ohlc_priority_v1"},
+      "execution_policy": {"event_order": "candle_event_order_v1"},
       "mark_policy": {"policy": "underlying_netting"},
       "liquidation_policy": {"maintenance_margin_rate": 0.01},
       "data": {},
