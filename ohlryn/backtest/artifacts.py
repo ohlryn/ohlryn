@@ -430,11 +430,11 @@ def _validate_dataset_records(
             if (
                 type(equity) not in {int, float}
                 or not math.isfinite(equity)
-                or equity <= 0
+                or equity < 0
             ):
                 raise SpecValidationError(
-                    f"run artifact equity record {index} equity must be a finite number "
-                    "greater than zero"
+                    f"run artifact equity record {index} equity must be a finite "
+                    "non-negative number"
                 )
         else:
             value = _require_stable_key(

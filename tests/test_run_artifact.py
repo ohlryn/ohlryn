@@ -522,9 +522,7 @@ def test_serialization_is_strict_golden_and_byte_identical_on_replay() -> None:
 
     assert first == second
     assert tuple(first) == ("manifest.json", "data/trades.jsonl", "data/equity.jsonl")
-    assert first["data/trades.jsonl"] == (
-        b'{"net_pnl":1,"trade_id":"trade-0001"}\n'
-    )
+    assert first["data/trades.jsonl"] == (b'{"net_pnl":1,"trade_id":"trade-0001"}\n')
     assert first["data/equity.jsonl"] == (
         b'{"equity":10001,"timestamp":"2026-07-18T00:00:00.000000Z"}\n'
     )
@@ -810,9 +808,7 @@ def test_canonical_v1_store_round_trips_raw_layout_into_query_report(
             {"timestamp": "2026-07-18T02:00:00.000000Z", "equity": 10_100},
         ],
         costs=ArtifactDataset.unavailable("accounting-cost-events-unavailable"),
-        liquidations=ArtifactDataset.unavailable(
-            "accounting-liquidation-events-unavailable"
-        ),
+        liquidations=ArtifactDataset.unavailable("accounting-liquidation-events-unavailable"),
     )
 
     artifact_path = LocalRunArtifactStore(tmp_path / "runs").write(artifact)
@@ -823,9 +819,7 @@ def test_canonical_v1_store_round_trips_raw_layout_into_query_report(
     assert {path.name for path in artifact_path.iterdir()} == {"manifest.json", "data"}
     assert not (artifact_path / "report.json").exists()
     assert manifest["schema_version"] == 1
-    assert manifest["artifact_content_fingerprint"] == (
-        model.source.artifact_content_fingerprint
-    )
+    assert manifest["artifact_content_fingerprint"] == (model.source.artifact_content_fingerprint)
     assert manifest["datasets"]["trades"]["path"] == "data/trades.jsonl"
     assert manifest["datasets"]["costs"] == {
         "availability": "unavailable",
@@ -868,9 +862,7 @@ def test_canonical_v1_writer_rejects_noncanonical_record_order(
         "manifest": _manifest(),
         "report": {},
         "trades": [{"trade_id": "trade-0001"}],
-        "equity": [
-            {"timestamp": "2026-07-18T00:00:00.000000Z", "equity": 10_000}
-        ],
+        "equity": [{"timestamp": "2026-07-18T00:00:00.000000Z", "equity": 10_000}],
     }
     arguments[field] = records
 
@@ -921,8 +913,8 @@ def test_canonical_v1_availability_controls_dataset_files(tmp_path: Path) -> Non
             "complete and closed",
         ),
         (
-            [{"timestamp": "2026-07-18T00:00:00.000000Z", "equity": 0}],
-            "greater than zero",
+            [{"timestamp": "2026-07-18T00:00:00.000000Z", "equity": -1}],
+            "non-negative",
         ),
     ],
 )
@@ -951,3 +943,20 @@ def test_canonical_v1_writer_requires_nonempty_equity() -> None:
             trades=(),
             equity=(),
         )
+
+
+def test_canonical_v1_writer_accepts_a_terminal_zero_equity_row() -> None:
+    from ohlryn.backtest import RunArtifact
+
+    artifact = RunArtifact(
+        manifest=_manifest(),
+        report={},
+        trades=(),
+        equity=(
+            {"timestamp": "2026-07-18T00:00:00.000000Z", "equity": 10_000},
+            {"timestamp": "2026-07-18T01:00:00.000000Z", "equity": 0},
+        ),
+    )
+
+    payload = artifact.serialized_files()["data/equity.jsonl"]
+    assert payload.endswith(b'{"equity":0,"timestamp":"2026-07-18T01:00:00.000000Z"}\n')

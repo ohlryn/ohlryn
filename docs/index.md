@@ -48,9 +48,13 @@ The documentation is English-first. Korean translations live under `ko/`.
 account ledger: additive cash movement, position lifecycle,
 realized/unrealized PnL, and deterministic fill/trade/equity events. The toy
 runner consumes it for every fill and equity observation, resolving per-candle
-stages through the `candle_event_order_v1` execution policy; unsupported
-margin policies, funding application, shorting, and mixed settlement
-currencies fail fast before execution.
+stages through the `candle_event_order_v1` execution policy, including
+declared stop-loss/take-profit stage closes with historical gap semantics; cash and isolated
+margin are supported (isolated applies the risk kernel's liquidation
+decisions as forced closes); fixed-rate funding accrues per carried candle under
+isolated and cross margin; a cross breach wipes equity to zero, records the
+terminal zero equity row, and stops the run. Funding under cash margin,
+shorting, and mixed settlement currencies fail fast before execution.
 
 `ohlryn.backtest.spec` owns the public run-spec domain contract for external
 workspace backtests. `ohlryn.config` is the JSONC parser/composer facade: it
@@ -203,6 +207,44 @@ resolver only orders stage declarations; callback execution, position
 accounting, cost application, funding settlement, and liquidation application
 remain outside the resolver. Mark and liquidation calculations are the separate
 pure-kernel contract below.
+
+### Why liquidation precedes the declared stop
+
+Intuitively a long's stop-loss sits above its liquidation price, so on a real
+path the stop would usually trigger first. `candle_event_order_v1` still
+resolves liquidation before `stop_loss` as a deliberate, conservative modeling
+choice for candle-resolution research:
+
+- **The intra-candle path is unknown.** When one candle's low breaches both
+  the stop and the liquidation price, assuming the stop filled first at its
+  declared price picks the most optimistic reconstruction of the worst candle.
+- **Stops have no fill guarantee; liquidation engines do not wait.** In a
+  crash or wick candle a stop market order can fill far through its trigger
+  or lose the race entirely, while an exchange liquidation engine acts
+  unconditionally on the mark price.
+- **Bias the error against the strategy.** Treating any candle that touched
+  the liquidation price as liquidated understates rather than overstates
+  performance, which is the correct default for research results that gate
+  real deployment.
+
+The historical simulator ran liquidation last in the candle for a different
+reason: later stages such as grid fills add exposure mid-candle, and a single
+end-of-candle check was the one place that saw all of it. `candle_event_order_v1`
+replaces that design with the re-application rule above — every fill that opens
+or increases exposure (entry, position adjustment, and grid when it ships)
+re-applies the same candle's liquidation decision immediately, so late-stage
+exposure keeps exactly the coverage the end-of-candle check provided, while
+carried exposure is judged before any exit can rescue it at a better price.
+
+For the same reason a liquidation decision is never skipped because a safer
+declared stop exists on the position; the historical simulator's stop-safer
+skip was deliberately removed when this contract was adopted. A path-aware
+variant — fill the stop first whenever the candle opens above it, since a
+monotonic path must cross the stop before reaching the liquidation price, and
+keep liquidation-first only for gap-through opens — is a recognized sound
+alternative. It is intentionally not part of `candle_event_order_v1`; if
+adopted it will ship as a new versioned policy identifier rather than a
+behavior change to this one.
 
 ## Mark and Liquidation Risk Kernel
 

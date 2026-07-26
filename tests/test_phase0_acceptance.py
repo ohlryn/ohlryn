@@ -1800,6 +1800,8 @@ def test_phase0_capability_ownership_is_preserved_as_a_runtime_upgrade_baseline(
         "cost.model",
         "data.candle_frame",
         "margin.cash",
+        "margin.cross",
+        "margin.isolated",
         "backtest.event_driven",
         "report.run_artifact",
         "randomness.seeded",

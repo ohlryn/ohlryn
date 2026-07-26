@@ -36,8 +36,14 @@ def test_bundled_manifest_distinguishes_current_and_private_capabilities():
     assert cash_margin.state is CapabilityState.SUPPORTED
     assert "exact leverage 1" in cash_margin.notes
     assert "external FX application fail closed" in cash_margin.notes
-    for capability_id in ("margin.cross", "margin.isolated"):
-        assert manifest.state_for(capability_id) is CapabilityState.UNSUPPORTED
+    cross_margin = manifest.capabilities["margin.cross"]
+    assert cross_margin.state is CapabilityState.SUPPORTED
+    assert "wipes equity to exactly zero" in cross_margin.notes
+    assert "account_stopped" in cross_margin.notes
+    isolated_margin = manifest.capabilities["margin.isolated"]
+    assert isolated_margin.state is CapabilityState.SUPPORTED
+    assert "forced closes at the liquidation price" in isolated_margin.notes
+    assert "without safe-stop skips" in isolated_margin.notes
     run_artifact = manifest.capabilities["report.run_artifact"]
     assert run_artifact.state is CapabilityState.SUPPORTED
     assert "RunArtifact" in run_artifact.notes
@@ -126,8 +132,8 @@ def test_preflight_rejects_unknown_and_unavailable_capabilities():
 
     with pytest.raises(UnknownCapabilityError, match="strategy.unknown"):
         require_capabilities(["strategy.unknown"])
-    with pytest.raises(UnavailableCapabilityError, match="margin.cross.*unsupported"):
-        require_capabilities(["margin.cross"])
+    with pytest.raises(UnavailableCapabilityError, match="strategy.filters.*unsupported"):
+        require_capabilities(["strategy.filters"])
 
 
 def test_strategy_preflight_detects_required_and_overridden_callbacks():

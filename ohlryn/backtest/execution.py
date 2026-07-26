@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from enum import StrEnum
 
-from ohlryn.backtest._validation import SpecValidationError
+from ohlryn.backtest._validation import SpecValidationError, _require_finite_number
 from ohlryn.backtest.spec import (
     EventOrderPolicy,
     ExecutionPolicySpec,
 )
+from ohlryn.models.trade import PositionSide
 
 
 class ExecutionStage(StrEnum):
@@ -55,8 +56,93 @@ def _coerce_execution_stage(value: object) -> ExecutionStage:
         raise SpecValidationError("unknown execution stage") from exc
 
 
+def resolve_stop_loss_fill_price(
+    *,
+    side: PositionSide,
+    trigger_price: int | float,
+    open_price: int | float,
+    low_price: int | float,
+    high_price: int | float,
+) -> int | float | None:
+    """Return the long stop-loss fill price for one candle, or None if untriggered.
+
+    A breach fills at the stop price; when the candle opens beyond the stop
+    (gap through, or a profit stop above the open) the fill is the open.
+    """
+
+    trigger_price, open_price, low_price, high_price = _require_trigger_inputs(
+        "stop loss",
+        side,
+        trigger_price,
+        open_price,
+        low_price,
+        high_price,
+    )
+    if low_price > trigger_price:
+        return None
+    return open_price if trigger_price > open_price else trigger_price
+
+
+def resolve_take_profit_fill_price(
+    *,
+    side: PositionSide,
+    trigger_price: int | float,
+    open_price: int | float,
+    low_price: int | float,
+    high_price: int | float,
+) -> int | float | None:
+    """Return the long take-profit fill price for one candle, or None if unreached.
+
+    A reach fills at the target price; when the candle opens beyond the target
+    (gap up) the fill is the open.
+    """
+
+    trigger_price, open_price, low_price, high_price = _require_trigger_inputs(
+        "take profit",
+        side,
+        trigger_price,
+        open_price,
+        low_price,
+        high_price,
+    )
+    if high_price < trigger_price:
+        return None
+    return open_price if open_price > trigger_price else trigger_price
+
+
+def _require_trigger_inputs(
+    label: str,
+    side: PositionSide,
+    trigger_price: object,
+    open_price: object,
+    low_price: object,
+    high_price: object,
+) -> tuple[int | float, int | float, int | float, int | float]:
+    if type(side) is not PositionSide:
+        raise SpecValidationError(f"{label} side must be exact PositionSide")
+    if side is PositionSide.SHORT:
+        raise SpecValidationError(f"{label} resolution rejects unsupported short positions")
+    values = []
+    for name, value in (
+        ("trigger price", trigger_price),
+        ("open_price", open_price),
+        ("low_price", low_price),
+        ("high_price", high_price),
+    ):
+        number = _require_finite_number(value, f"{label} {name}")
+        if number <= 0:
+            raise SpecValidationError(f"{label} {name} must be greater than zero")
+        values.append(number)
+    trigger, open_value, low_value, high_value = values
+    if not low_value <= open_value <= high_value:
+        raise SpecValidationError(f"{label} candle prices must form a valid low/open/high envelope")
+    return trigger, open_value, low_value, high_value
+
+
 __all__ = [
     "CANDLE_EVENT_ORDER_V1_STAGE_ORDER",
     "ExecutionStage",
     "resolve_execution_stage_order",
+    "resolve_stop_loss_fill_price",
+    "resolve_take_profit_fill_price",
 ]

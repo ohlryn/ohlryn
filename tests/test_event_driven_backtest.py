@@ -505,13 +505,6 @@ def test_cli_normalizes_invalid_utf8_to_exit_two(tmp_path: Path, capsys) -> None
             "long_only",
         ),
         (
-            lambda config: (
-                config["account"]["margin"].update(policy="cross", leverage=2),
-                config["liquidation_policy"].update(maintenance_margin_rate=0.1),
-            ),
-            "cash margin",
-        ),
-        (
             lambda config: config["cost_model"]["funding"].update(
                 enabled=True, model="fixed_rate", rate=0.001
             ),

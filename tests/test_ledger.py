@@ -109,12 +109,9 @@ class TestLedgerConstruction:
         assert snapshot.equity == ()
         assert snapshot.costs.events == ()
 
-    @pytest.mark.parametrize("policy", ["cross", "isolated"])
-    def test_non_cash_margin_fails_fast(self, policy: str) -> None:
-        from ohlryn.backtest.spec import SpecValidationError
-
-        with pytest.raises(SpecValidationError, match="cash margin"):
-            _ledger(account=_account(policy=policy))
+    def test_every_public_margin_policy_constructs(self) -> None:
+        for policy in ("cash", "cross", "isolated"):
+            assert _ledger(account=_account(policy=policy)).cash == 1000
 
     def test_cash_leverage_below_one_fails_fast(self) -> None:
         from ohlryn.backtest.spec import SpecValidationError
@@ -436,3 +433,741 @@ class TestDeterminism:
         assert isinstance(snapshot.fills, tuple)
         assert isinstance(snapshot.trades, tuple)
         assert isinstance(snapshot.equity, tuple)
+
+
+class TestRiskExitFields:
+    def test_open_position_records_declared_stop_and_take_profit(self) -> None:
+        ledger = _ledger()
+
+        ledger.open_position(
+            position_id="pos-1",
+            instrument_id="TOY-USDT",
+            side=PositionSide.LONG,
+            quantity=1,
+            reference_price=100,
+            timestamp=_t(1),
+            signal_time=_t(0),
+            stop_loss=95.0,
+            take_profit=110.0,
+        )
+
+        position = ledger.snapshot().open_positions[0]
+        assert position.stop_loss == 95.0
+        assert position.take_profit == 110.0
+
+    def test_risk_prices_default_to_none(self) -> None:
+        ledger = _ledger()
+        _open(ledger)
+
+        position = ledger.snapshot().open_positions[0]
+        assert position.stop_loss is None
+        assert position.take_profit is None
+
+    @pytest.mark.parametrize("field", ["stop_loss", "take_profit"])
+    def test_non_positive_risk_prices_are_rejected(self, field: str) -> None:
+        from ohlryn.backtest.spec import SpecValidationError
+
+        ledger = _ledger()
+
+        with pytest.raises(SpecValidationError, match=field.replace("_", " ")):
+            ledger.open_position(
+                position_id="pos-1",
+                instrument_id="TOY-USDT",
+                side=PositionSide.LONG,
+                quantity=1,
+                reference_price=100,
+                timestamp=_t(1),
+                signal_time=_t(0),
+                **{field: 0},
+            )
+
+    def test_close_records_signal_exit_reason_by_default(self) -> None:
+        ledger = _ledger()
+        _open(ledger)
+
+        _, trade = ledger.close_position(
+            position_id="pos-1",
+            reference_price=14,
+            timestamp=_t(3),
+            signal_time=_t(2),
+        )
+
+        from ohlryn.backtest.ledger import ExitReason
+
+        assert trade.exit_reason is ExitReason.SIGNAL
+
+    @pytest.mark.parametrize("reason", ["stop_loss", "take_profit"])
+    def test_close_records_explicit_risk_exit_reason(self, reason: str) -> None:
+        from ohlryn.backtest.ledger import ExitReason
+
+        ledger = _ledger()
+        _open(ledger)
+
+        _, trade = ledger.close_position(
+            position_id="pos-1",
+            reference_price=14,
+            timestamp=_t(3),
+            signal_time=_t(2),
+            exit_reason=ExitReason(reason),
+        )
+
+        assert trade.exit_reason is ExitReason(reason)
+
+    def test_close_rejects_untyped_exit_reason(self) -> None:
+        from ohlryn.backtest.spec import SpecValidationError
+
+        ledger = _ledger()
+        _open(ledger)
+
+        with pytest.raises(SpecValidationError, match="exit_reason"):
+            ledger.close_position(
+                position_id="pos-1",
+                reference_price=14,
+                timestamp=_t(3),
+                signal_time=_t(2),
+                exit_reason="stop_loss",
+            )
+
+
+def _isolated_ledger(initial_cash: int | float = 1000, leverage: int | float = 5):
+    from ohlryn.backtest.ledger import AccountLedger
+
+    account = AccountSpec(
+        settlement_currency="USDT",
+        initial_cash=initial_cash,
+        margin=MarginSpec(
+            policy="isolated",
+            leverage=leverage,
+            borrow_enabled=False,
+            naked_short_enabled=False,
+        ),
+    )
+    return AccountLedger(account, (_instrument(),), _cost_model())
+
+
+class TestIsolatedMarginAccounting:
+    def test_isolated_entry_debits_only_commission(self) -> None:
+        ledger = _isolated_ledger()
+
+        fill = ledger.open_position(
+            position_id="pos-1",
+            instrument_id="TOY-USDT",
+            side=PositionSide.LONG,
+            quantity=10,
+            reference_price=100,
+            timestamp=_t(1),
+            signal_time=_t(0),
+            leverage=5,
+        )
+
+        # notional 1000, stake (margin) 200, commission 1.0
+        assert fill.execution_notional == pytest.approx(1000.0)
+        assert fill.commission == pytest.approx(1.0)
+        assert fill.cash_delta == pytest.approx(-1.0)
+        assert ledger.cash == pytest.approx(999.0)
+        position = ledger.snapshot().open_positions[0]
+        assert position.leverage == 5
+        assert position.margin == pytest.approx(200.0)
+
+    def test_isolated_entry_rejects_stake_beyond_free_margin(self) -> None:
+        from ohlryn.backtest.spec import SpecValidationError
+
+        ledger = _isolated_ledger(initial_cash=100)
+
+        with pytest.raises(SpecValidationError, match="margin"):
+            ledger.open_position(
+                position_id="pos-1",
+                instrument_id="TOY-USDT",
+                side=PositionSide.LONG,
+                quantity=10,
+                reference_price=100,
+                timestamp=_t(1),
+                signal_time=_t(0),
+                leverage=5,
+            )
+        assert ledger.cash == 100
+
+    def test_isolated_close_credits_realized_pnl_minus_commission(self) -> None:
+        ledger = _isolated_ledger()
+        ledger.open_position(
+            position_id="pos-1",
+            instrument_id="TOY-USDT",
+            side=PositionSide.LONG,
+            quantity=10,
+            reference_price=100,
+            timestamp=_t(1),
+            signal_time=_t(0),
+            leverage=5,
+        )
+
+        fill, trade = ledger.close_position(
+            position_id="pos-1",
+            reference_price=110,
+            timestamp=_t(2),
+            signal_time=_t(1),
+        )
+
+        # realized gross 100, exit commission 1.1
+        assert trade.gross_pnl == pytest.approx(100.0)
+        assert fill.cash_delta == pytest.approx(100.0 - 1.1)
+        assert ledger.cash == pytest.approx(1000 - 1.0 + 100.0 - 1.1)
+        assert ledger.snapshot().open_positions == ()
+
+    def test_isolated_equity_marks_unrealized_over_cash(self) -> None:
+        ledger = _isolated_ledger()
+        ledger.open_position(
+            position_id="pos-1",
+            instrument_id="TOY-USDT",
+            side=PositionSide.LONG,
+            quantity=10,
+            reference_price=100,
+            timestamp=_t(1),
+            signal_time=_t(0),
+            leverage=5,
+        )
+
+        event = ledger.record_equity(timestamp=_t(2), marks={"TOY-USDT": 104})
+
+        assert event.unrealized_pnl == pytest.approx(40.0)
+        assert event.equity == pytest.approx(999.0 + 40.0)
+
+    def test_isolated_liquidation_close_records_the_reason(self) -> None:
+        from ohlryn.backtest.ledger import ExitReason
+
+        ledger = _isolated_ledger()
+        ledger.open_position(
+            position_id="pos-1",
+            instrument_id="TOY-USDT",
+            side=PositionSide.LONG,
+            quantity=10,
+            reference_price=100,
+            timestamp=_t(1),
+            signal_time=_t(0),
+            leverage=5,
+        )
+
+        _, trade = ledger.close_position(
+            position_id="pos-1",
+            reference_price=80.5,
+            timestamp=_t(2),
+            signal_time=_t(2),
+            exit_reason=ExitReason.LIQUIDATION,
+        )
+
+        assert trade.exit_reason is ExitReason.LIQUIDATION
+
+    def test_leverage_above_account_limit_rejected(self) -> None:
+        from ohlryn.backtest.spec import SpecValidationError
+
+        ledger = _isolated_ledger(leverage=3)
+
+        with pytest.raises(SpecValidationError, match="leverage"):
+            ledger.open_position(
+                position_id="pos-1",
+                instrument_id="TOY-USDT",
+                side=PositionSide.LONG,
+                quantity=1,
+                reference_price=100,
+                timestamp=_t(1),
+                signal_time=_t(0),
+                leverage=4,
+            )
+
+    def test_cash_margin_rejects_leverage_above_one(self) -> None:
+        from ohlryn.backtest.spec import SpecValidationError
+
+        ledger = _ledger()
+
+        with pytest.raises(SpecValidationError, match="leverage"):
+            ledger.open_position(
+                position_id="pos-1",
+                instrument_id="TOY-USDT",
+                side=PositionSide.LONG,
+                quantity=1,
+                reference_price=100,
+                timestamp=_t(1),
+                signal_time=_t(0),
+                leverage=2,
+            )
+
+
+def _funding_cost_model(rate: float = 0.0001) -> CostModelSpec:
+    return CostModelSpec(
+        commission=CostComponentSpec(enabled=True, model="proportional", rate=0.001),
+        slippage=CostComponentSpec(enabled=False, model="none", rate=0),
+        funding=CostComponentSpec(enabled=True, model="fixed_rate", rate=rate),
+    )
+
+
+def _isolated_funding_ledger(rate: float = 0.0001):
+    from ohlryn.backtest.ledger import AccountLedger
+
+    account = AccountSpec(
+        settlement_currency="USDT",
+        initial_cash=1000,
+        margin=MarginSpec(
+            policy="isolated",
+            leverage=5,
+            borrow_enabled=False,
+            naked_short_enabled=False,
+        ),
+    )
+    return AccountLedger(account, (_instrument(),), _funding_cost_model(rate))
+
+
+class TestFundingAccrual:
+    def _open(self, ledger):
+        return ledger.open_position(
+            position_id="pos-1",
+            instrument_id="TOY-USDT",
+            side=PositionSide.LONG,
+            quantity=10,
+            reference_price=100,
+            timestamp=_t(1),
+            signal_time=_t(0),
+            leverage=5,
+        )
+
+    def test_cash_margin_still_rejects_enabled_funding(self) -> None:
+        from ohlryn.backtest.spec import SpecValidationError
+
+        with pytest.raises(SpecValidationError, match="funding"):
+            _ledger(cost_model=_funding_cost_model())
+
+    def test_isolated_margin_accepts_enabled_funding(self) -> None:
+        ledger = _isolated_funding_ledger()
+
+        assert ledger.cash == 1000
+
+    def test_long_position_pays_positive_funding(self) -> None:
+        ledger = _isolated_funding_ledger(rate=0.0001)
+        self._open(ledger)
+        cash_after_entry = ledger.cash
+
+        event = ledger.apply_funding(
+            position_id="pos-1",
+            reference_price=100,
+            timestamp=_t(2),
+        )
+
+        # notional 1000 * rate 0.0001 = 0.1 debit for a long position.
+        assert event.amount == pytest.approx(0.1)
+        assert ledger.cash == pytest.approx(cash_after_entry - 0.1)
+
+    def test_negative_rate_credits_a_long_position(self) -> None:
+        ledger = _isolated_funding_ledger(rate=-0.0001)
+        self._open(ledger)
+        cash_after_entry = ledger.cash
+
+        event = ledger.apply_funding(
+            position_id="pos-1",
+            reference_price=100,
+            timestamp=_t(2),
+        )
+
+        assert event.amount == pytest.approx(-0.1)
+        assert ledger.cash == pytest.approx(cash_after_entry + 0.1)
+
+    def test_each_funding_application_is_recorded_exactly_once(self) -> None:
+        ledger = _isolated_funding_ledger()
+        self._open(ledger)
+
+        ledger.apply_funding(position_id="pos-1", reference_price=100, timestamp=_t(2))
+        ledger.apply_funding(position_id="pos-1", reference_price=102, timestamp=_t(3))
+
+        costs = ledger.snapshot().costs
+        funding_events = [event for event in costs.events if event.component.value == "funding"]
+        assert len(funding_events) == 2
+        assert costs.funding_total == pytest.approx(0.1 + 0.102)
+
+    def test_funding_requires_an_open_position(self) -> None:
+        from ohlryn.backtest.spec import SpecValidationError
+
+        ledger = _isolated_funding_ledger()
+
+        with pytest.raises(SpecValidationError, match="position"):
+            ledger.apply_funding(position_id="pos-1", reference_price=100, timestamp=_t(2))
+
+    def test_funding_disabled_rejects_application(self) -> None:
+        from ohlryn.backtest.spec import SpecValidationError
+
+        ledger = _isolated_ledger()
+        ledger.open_position(
+            position_id="pos-1",
+            instrument_id="TOY-USDT",
+            side=PositionSide.LONG,
+            quantity=10,
+            reference_price=100,
+            timestamp=_t(1),
+            signal_time=_t(0),
+            leverage=5,
+        )
+
+        with pytest.raises(SpecValidationError, match="funding"):
+            ledger.apply_funding(position_id="pos-1", reference_price=100, timestamp=_t(2))
+
+
+class TestFundingWithMultiplier:
+    def test_funding_notional_scales_with_the_instrument_multiplier(self) -> None:
+        from ohlryn.backtest.ledger import AccountLedger
+
+        account = AccountSpec(
+            settlement_currency="USDT",
+            initial_cash=10_000,
+            margin=MarginSpec(
+                policy="isolated",
+                leverage=5,
+                borrow_enabled=False,
+                naked_short_enabled=False,
+            ),
+        )
+        ledger = AccountLedger(
+            account,
+            (_instrument(multiplier=10),),
+            _funding_cost_model(rate=0.0001),
+        )
+        ledger.open_position(
+            position_id="pos-1",
+            instrument_id="TOY-USDT",
+            side=PositionSide.LONG,
+            quantity=2,
+            reference_price=100,
+            timestamp=_t(1),
+            signal_time=_t(0),
+            leverage=5,
+        )
+
+        event = ledger.apply_funding(position_id="pos-1", reference_price=100, timestamp=_t(2))
+
+        # notional = 100 * 2 * 10 = 2000; funding = 0.2
+        assert event.amount == pytest.approx(0.2)
+
+
+def _cross_ledger(initial_cash: int | float = 1000, leverage: int | float = 5):
+    from ohlryn.backtest.ledger import AccountLedger
+
+    account = AccountSpec(
+        settlement_currency="USDT",
+        initial_cash=initial_cash,
+        margin=MarginSpec(
+            policy="cross",
+            leverage=leverage,
+            borrow_enabled=False,
+            naked_short_enabled=False,
+        ),
+    )
+    return AccountLedger(account, (_instrument(),), _cost_model())
+
+
+class TestCrossMarginAccounting:
+    def test_cross_construction_is_accepted(self) -> None:
+        ledger = _cross_ledger()
+
+        assert ledger.cash == 1000
+
+    def test_cross_entry_and_close_use_margin_style_accounting(self) -> None:
+        from ohlryn.backtest.ledger import ExitReason
+
+        ledger = _cross_ledger()
+        ledger.open_position(
+            position_id="pos-1",
+            instrument_id="TOY-USDT",
+            side=PositionSide.LONG,
+            quantity=10,
+            reference_price=100,
+            timestamp=_t(1),
+            signal_time=_t(0),
+            leverage=5,
+        )
+        assert ledger.cash == pytest.approx(1000 - 1.0)
+
+        fill, trade = ledger.close_position(
+            position_id="pos-1",
+            reference_price=84,
+            timestamp=_t(2),
+            signal_time=_t(2),
+            exit_reason=ExitReason.LIQUIDATION,
+        )
+
+        assert trade.gross_pnl == pytest.approx((84 - 100) * 10)
+        assert fill.cash_delta == pytest.approx((84 - 100) * 10 - 0.84)
+        assert trade.exit_reason is ExitReason.LIQUIDATION
+
+    def test_account_stop_wipes_cash_to_zero(self) -> None:
+        from ohlryn.backtest.ledger import ExitReason
+
+        ledger = _cross_ledger()
+        ledger.open_position(
+            position_id="pos-1",
+            instrument_id="TOY-USDT",
+            side=PositionSide.LONG,
+            quantity=10,
+            reference_price=100,
+            timestamp=_t(1),
+            signal_time=_t(0),
+            leverage=5,
+        )
+        ledger.close_position(
+            position_id="pos-1",
+            reference_price=84,
+            timestamp=_t(2),
+            signal_time=_t(2),
+            exit_reason=ExitReason.LIQUIDATION,
+        )
+
+        ledger.apply_account_stop()
+
+        assert ledger.cash == 0
+        event = ledger.record_equity(timestamp=_t(2), marks={})
+        assert event.equity == 0
+
+    def test_account_stop_requires_cross_margin(self) -> None:
+        from ohlryn.backtest.spec import SpecValidationError
+
+        ledger = _isolated_ledger()
+
+        with pytest.raises(SpecValidationError, match="cross"):
+            ledger.apply_account_stop()
+
+    def test_account_stop_requires_no_open_positions(self) -> None:
+        from ohlryn.backtest.spec import SpecValidationError
+
+        ledger = _cross_ledger()
+        ledger.open_position(
+            position_id="pos-1",
+            instrument_id="TOY-USDT",
+            side=PositionSide.LONG,
+            quantity=1,
+            reference_price=100,
+            timestamp=_t(1),
+            signal_time=_t(0),
+            leverage=1,
+        )
+
+        with pytest.raises(SpecValidationError, match="open"):
+            ledger.apply_account_stop()
+
+
+def _add(ledger, *, price: int | float = 8, quantity: int | float = 10, hour: int = 2):
+    return ledger.increase_position(
+        position_id="pos-1",
+        quantity=quantity,
+        reference_price=price,
+        timestamp=_t(hour),
+        signal_time=_t(hour),
+    )
+
+
+class TestIncreasePositionCashMargin:
+    def test_add_debits_notional_plus_commission_and_reaverages_entry(self) -> None:
+        from ohlryn.models.trade import PositionEffect
+
+        ledger = _ledger()
+        _open(ledger, price=10, quantity=10)
+
+        fill = _add(ledger, price=8, quantity=10)
+
+        assert fill.effect is PositionEffect.ADD
+        assert fill.execution_notional == pytest.approx(80.0)
+        assert fill.commission == pytest.approx(0.08)
+        assert fill.cash_delta == pytest.approx(-80.08)
+        assert ledger.cash == pytest.approx(1000 - 100.1 - 80.08)
+        position = ledger.snapshot().open_positions[0]
+        assert position.quantity == pytest.approx(20.0)
+        assert position.entry_execution_price == pytest.approx(9.0)
+        assert position.entry_reference_price == pytest.approx(9.0)
+        assert position.entry_commission == pytest.approx(0.18)
+        assert position.adjustment_count == 1
+
+    def test_add_keeps_first_entry_times_and_risk_prices(self) -> None:
+        ledger = _ledger()
+        ledger.open_position(
+            position_id="pos-1",
+            instrument_id="TOY-USDT",
+            side=PositionSide.LONG,
+            quantity=10,
+            reference_price=10,
+            timestamp=_t(1),
+            signal_time=_t(0),
+            stop_loss=7,
+            take_profit=13,
+        )
+
+        _add(ledger, price=8, quantity=10)
+
+        position = ledger.snapshot().open_positions[0]
+        assert position.entry_time == _t(1)
+        assert position.entry_signal_time == _t(0)
+        assert position.stop_loss == 7
+        assert position.take_profit == 13
+
+    def test_add_insufficient_cash_fails_fast_without_mutation(self) -> None:
+        from ohlryn.backtest.spec import SpecValidationError
+
+        ledger = _ledger(account=_account(initial_cash=100))
+        _open(ledger, price=10, quantity=9)
+        cash_before = ledger.cash
+
+        with pytest.raises(SpecValidationError, match="insufficient cash"):
+            _add(ledger, price=8, quantity=10)
+
+        assert ledger.cash == cash_before
+        snapshot = ledger.snapshot()
+        assert snapshot.open_positions[0].quantity == 9
+        assert snapshot.open_positions[0].adjustment_count == 0
+        assert len(snapshot.fills) == 1
+
+    def test_add_unknown_position_fails_fast(self) -> None:
+        from ohlryn.backtest.spec import SpecValidationError
+
+        ledger = _ledger()
+
+        with pytest.raises(SpecValidationError, match="unknown open ledger position_id"):
+            _add(ledger)
+
+    def test_add_rejects_nonpositive_quantity(self) -> None:
+        from ohlryn.backtest.spec import SpecValidationError
+
+        ledger = _ledger()
+        _open(ledger, price=10, quantity=10)
+
+        with pytest.raises(SpecValidationError, match="quantity"):
+            _add(ledger, quantity=0)
+
+    def test_close_after_add_realizes_pnl_from_weighted_average(self) -> None:
+        ledger = _ledger()
+        _open(ledger, price=10, quantity=10)
+        _add(ledger, price=8, quantity=10)
+
+        fill, trade = ledger.close_position(
+            position_id="pos-1",
+            reference_price=12,
+            timestamp=_t(3),
+            signal_time=_t(2),
+        )
+
+        assert trade.quantity == pytest.approx(20.0)
+        assert trade.entry_execution_price == pytest.approx(9.0)
+        assert trade.entry_commission == pytest.approx(0.18)
+        assert trade.gross_pnl == pytest.approx((12 - 9) * 20)
+        assert trade.net_pnl == pytest.approx(60 - 0.18 - 0.24)
+        assert trade.adjustment_count == 1
+        assert ledger.cash == pytest.approx(1000 + 60 - 0.18 - 0.24)
+
+    def test_add_with_slippage_accumulates_entry_slippage(self) -> None:
+        ledger = _ledger(cost_model=_cost_model(slippage_rate=0.01))
+        _open(ledger, price=10, quantity=10)
+
+        _add(ledger, price=8, quantity=10)
+
+        position = ledger.snapshot().open_positions[0]
+        # exec prices 10.1 and 8.08 -> weighted average 9.09; refs average 9
+        assert position.entry_execution_price == pytest.approx(9.09)
+        assert position.entry_reference_price == pytest.approx(9.0)
+        assert position.entry_slippage == pytest.approx(1.0 + 0.8)
+
+    def test_two_adds_record_unique_cost_applications(self) -> None:
+        ledger = _ledger()
+        _open(ledger, price=10, quantity=10)
+
+        _add(ledger, price=8, quantity=10, hour=2)
+        _add(ledger, price=6, quantity=10, hour=3)
+
+        snapshot = ledger.snapshot()
+        position = snapshot.open_positions[0]
+        assert position.quantity == pytest.approx(30.0)
+        assert position.entry_execution_price == pytest.approx(8.0)
+        assert position.adjustment_count == 2
+        commission_events = [
+            event
+            for event in snapshot.costs.events
+            if event.component.value == "commission"
+        ]
+        assert len(commission_events) == 3
+        assert len({event.application_id for event in commission_events}) == 3
+
+    def test_equity_after_add_marks_full_quantity(self) -> None:
+        ledger = _ledger()
+        _open(ledger, price=10, quantity=10)
+        _add(ledger, price=8, quantity=10)
+
+        event = ledger.record_equity(timestamp=_t(3), marks={"TOY-USDT": 9})
+
+        assert event.position_value == pytest.approx(180.0)
+        assert event.equity == pytest.approx(ledger.cash + 180.0)
+
+
+class TestIncreasePositionIsolatedMargin:
+    def _open_isolated(self, ledger):
+        return ledger.open_position(
+            position_id="pos-1",
+            instrument_id="TOY-USDT",
+            side=PositionSide.LONG,
+            quantity=10,
+            reference_price=10,
+            timestamp=_t(1),
+            signal_time=_t(0),
+            leverage=5,
+        )
+
+    def test_isolated_add_reserves_margin_and_debits_only_commission(self) -> None:
+        ledger = _isolated_ledger()
+        self._open_isolated(ledger)
+
+        fill = _add(ledger, price=8, quantity=10)
+
+        # add notional 80, add margin 16, commission 0.08
+        assert fill.cash_delta == pytest.approx(-0.08)
+        assert ledger.cash == pytest.approx(1000 - 0.1 - 0.08)
+        position = ledger.snapshot().open_positions[0]
+        assert position.margin == pytest.approx(100 / 5 + 80 / 5)
+        assert position.entry_execution_price == pytest.approx(9.0)
+        assert position.adjustment_count == 1
+
+    def test_isolated_add_beyond_free_margin_fails_fast(self) -> None:
+        from ohlryn.backtest.spec import SpecValidationError
+
+        ledger = _isolated_ledger(initial_cash=21)
+        self._open_isolated(ledger)
+
+        with pytest.raises(SpecValidationError, match="free margin"):
+            _add(ledger, price=10, quantity=10)
+
+        assert ledger.snapshot().open_positions[0].margin == pytest.approx(20.0)
+
+    def test_isolated_close_after_add_realizes_from_weighted_average(self) -> None:
+        ledger = _isolated_ledger()
+        self._open_isolated(ledger)
+        _add(ledger, price=8, quantity=10)
+
+        fill, trade = ledger.close_position(
+            position_id="pos-1",
+            reference_price=12,
+            timestamp=_t(3),
+            signal_time=_t(2),
+        )
+
+        assert trade.gross_pnl == pytest.approx((12 - 9) * 20)
+        assert fill.cash_delta == pytest.approx(60 - 0.24)
+        assert ledger.cash == pytest.approx(1000 - 0.1 - 0.08 + 60 - 0.24)
+
+    def test_funding_after_add_accrues_on_full_quantity(self) -> None:
+        ledger = _isolated_funding_ledger(rate=0.0001)
+        ledger.open_position(
+            position_id="pos-1",
+            instrument_id="TOY-USDT",
+            side=PositionSide.LONG,
+            quantity=10,
+            reference_price=10,
+            timestamp=_t(1),
+            signal_time=_t(0),
+            leverage=5,
+        )
+        _add(ledger, price=8, quantity=10)
+
+        event = ledger.apply_funding(
+            position_id="pos-1", reference_price=9, timestamp=_t(3)
+        )
+
+        # notional 9 * 20 = 180 -> funding 0.018
+        assert event.amount == pytest.approx(0.018)

@@ -21,6 +21,8 @@ from ohlryn.backtest.execution import (
     CANDLE_EVENT_ORDER_V1_STAGE_ORDER,
     ExecutionStage,
     resolve_execution_stage_order,
+    resolve_stop_loss_fill_price,
+    resolve_take_profit_fill_price,
 )
 from ohlryn.backtest.ledger import (
     AccountLedger,
@@ -155,5 +157,7 @@ __all__ = [
     "evaluate_liquidation",
     "resolve_execution_stage_order",
     "resolve_seed",
+    "resolve_stop_loss_fill_price",
+    "resolve_take_profit_fill_price",
     "run_backtest",
 ]

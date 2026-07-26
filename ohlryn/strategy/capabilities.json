@@ -75,7 +75,7 @@
     },
     "cost.model": {
       "state": "supported",
-      "notes": "The toy tracer composes the proportional fill-cost kernel for market entry and exit; funding application and other execution modes remain unsupported."
+      "notes": "The toy tracer composes the proportional fill-cost kernel for market entry and exit, and applies fixed-rate funding per carried candle under isolated margin; funding under cash margin and other execution modes remain unsupported."
     },
     "data.candle_frame": {
       "state": "supported",
@@ -86,16 +86,16 @@
       "notes": "The toy tracer composes cash entry sufficiency and the public cash risk kernel for one long position at exact leverage 1 with same-currency settlement; borrowing, shorting, and external FX application fail closed."
     },
     "margin.cross": {
-      "state": "unsupported",
-      "notes": "The public risk kernel makes shared-collateral cross liquidation decisions, but margin.cross remains unsupported until an engine applies them."
+      "state": "supported",
+      "notes": "The toy tracer executes one long cross position with account-level leverage: shared-collateral breach at worst-case marks closes every position at the mark, wipes equity to exactly zero (conservative research model), records the terminal zero equity row, and stops the run as account_stopped. Shorts, multi-position netting behavior, and partial de-risking remain unsupported."
     },
     "margin.isolated": {
-      "state": "unsupported",
-      "notes": "The public risk kernel makes per-position isolated liquidation decisions, but margin.isolated remains unsupported until an engine applies them."
+      "state": "supported",
+      "notes": "The toy tracer executes one long isolated position with account-level leverage and margin-style accounting; the risk kernel's per-position liquidation decisions are applied as forced closes at the liquidation price without safe-stop skips. Shorts, position-level custom leverage, and partial liquidation remain unsupported."
     },
     "backtest.event_driven": {
       "state": "supported",
-      "notes": "Supported only for the explicit-input causal bar-event toy vertical slice: one strategy from canonical physical Python modules or regular packages, one instrument and timeframe, long market entry then exit, and always_open cash execution; namespace, symlinked, and non-source local strategy shapes fail closed."
+      "notes": "Supported only for the explicit-input causal bar-event toy vertical slice: one strategy from canonical physical Python modules or regular packages, one instrument and timeframe, long market entry then a signal exit or a declared stop-loss/take-profit stage close, and always_open cash, isolated, or cross margin execution; namespace, symlinked, and non-source local strategy shapes fail closed."
     },
     "report.run_artifact": {
       "state": "supported",

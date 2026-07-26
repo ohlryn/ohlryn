@@ -208,6 +208,10 @@ def build_generic_summary(model: CanonicalReportModel) -> GenericReport:
 
     first = model.equity[0]
     last = model.equity[-1]
+    if first.equity <= 0:
+        raise SpecValidationError(
+            "generic summary requires a positive first equity observation"
+        )
     roi = _round_metric(((last.equity / first.equity) - 1) * 100)
     peak = float(first.equity)
     minimum_drawdown = 0.0
@@ -456,10 +460,14 @@ def _read_v1_equity(payload: list[Any]) -> tuple[EquityPoint, ...]:
         if set(record) != {"timestamp", "equity"}:
             raise SpecValidationError("run artifact v1 equity items must be complete and closed")
         timestamp = _parse_utc(record["timestamp"], f"run artifact equity item {index} timestamp")
-        equity = _require_positive_number(
+        equity = _require_finite_number(
             record["equity"],
             f"run artifact equity item {index} equity",
         )
+        if equity < 0:
+            raise SpecValidationError(
+                f"run artifact equity item {index} equity must be non-negative"
+            )
         if previous is not None and timestamp <= previous:
             raise SpecValidationError("run artifact v1 equity timestamps must be strictly ordered")
         points.append(EquityPoint(timestamp, equity))

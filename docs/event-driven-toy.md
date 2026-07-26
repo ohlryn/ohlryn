@@ -16,9 +16,13 @@ directory, chooses a class, generates a run ID/time/seed, or chooses an output
 location.
 
 The complete JSONC config must contain exactly one strategy and instrument. Its
-toy strategy payload has the exact fields `id`, `class_name`, `instrument_ids`,
-`timeframe`, `direction: "long_only"`, and positive `stake_amount`. Opaque
-profile declarations are fixed to:
+toy strategy payload has the exact required fields `id`, `class_name`,
+`instrument_ids`, `timeframe`, `direction: "long_only"`, and positive
+`stake_amount`, plus two optional risk-exit declarations: `stop_loss_rate`
+(a positive fraction below 1) and `take_profit_rate` (a positive fraction).
+At entry these resolve against the entry reference price (the fill candle's
+open) into absolute stop and target prices. Opaque profile declarations are
+fixed to:
 
 ```json
 {
@@ -28,9 +32,11 @@ profile declarations are fixed to:
 }
 ```
 
-The cash account must declare leverage exactly `1`, and the instrument must
-settle directly in the account currency. External FX declarations are rejected
-because this tracer does not receive or apply FX rate values.
+The account declares cash margin with leverage exactly `1`, or isolated or
+cross margin with an account-level leverage limit. The
+instrument must settle directly in the account currency. External FX
+declarations are rejected because this tracer does not receive or apply FX
+rate values.
 
 Operational numeric inputs used by this tracer must have absolute value at
 most `1e50`; positive price, multiplier, tick, quantity-step, and stake inputs
@@ -114,6 +120,8 @@ table prevents “supported” from being read as a generalized engine claim.
 |---|---|---|
 | `strategy.callback.lifecycle` | `supported` | toy runner only |
 | `margin.cash` | `supported` | one long cash position |
+| `margin.isolated` | `supported` | one long leveraged position, kernel-decided liquidation |
+| `margin.cross` | `supported` | one long leveraged position, breach wipes equity to zero and stops the run |
 | `calendar.trading` | `supported` | always_open UTC only |
 | `cost.model` | `supported` | market entry and exit fills only |
 
@@ -128,8 +136,41 @@ exit credits execution notional minus commission and realizes
 `(exit - entry) * quantity * multiplier` gross PnL with commissions separated.
 Each candle resolves its pending stages through
 `resolve_execution_stage_order` under `candle_event_order_v1`, so the cash risk
-kernel evaluates before any entry or exit fill. Slippage is owned by execution
-price and is not debited twice. Funding must be disabled. Exactly one completed
+kernel evaluates before any entry or exit fill. Declared stops and targets
+execute as engine stages with the historical trigger semantics: a long stop
+fires when the candle low touches the stop and fills at the stop price, or at
+the open when the candle opens beyond it; a long target fires when the high
+reaches the target and fills at the target price, or at the open on a gap up.
+The stop stage runs before signal exits and the target stage runs last, so a
+stop always wins a same-candle collision; new exposure re-applies the same
+candle's liquidation and stop checks immediately after the entry fill. Every
+closed trade records its `exit_reason` (`signal`, `stop_loss`, `take_profit`,
+or `liquidation`).
+
+Under isolated margin the ledger switches to margin-style accounting: entry
+reserves `notional / leverage` as position margin and debits only commission;
+close credits realized PnL minus commission; equity marks cash plus unrealized
+PnL. Quantity scales with the account leverage
+(`stake_amount * leverage / open`). The liquidation stage applies the public
+risk kernel's per-position decision — a long position whose candle low touches
+`entry * (1 - 1/leverage + maintenance_margin_rate)` is force-closed at that
+liquidation price with `exit_reason: "liquidation"`. Liquidation runs first in
+`candle_event_order_v1` and is never skipped because a safer declared stop
+exists; new exposure is re-checked on its entry candle.
+
+Under cross margin the whole account is shared collateral: when worst-case-mark
+equity falls to or below the maintenance requirement, every position closes at
+its worst-case mark, cash is wiped to exactly zero (the conservative research
+model), a terminal `equity: 0` row is recorded on the breach candle, and the
+run ends immediately with report status `account_stopped`. The run artifact
+equity contract accepts non-negative values so the terminal zero is persisted
+explicitly; the query-time summary reports `roi`/`mtm_mdd` of −100% for such
+runs. Slippage is owned by execution
+price and is not debited twice. Under isolated margin an enabled fixed-rate
+funding component accrues once per carried candle as the first
+`candle_event_order_v1` stage, against the candle open notional: positive
+rates debit a long position's cash and negative rates credit it, and funding
+never contaminates trade PnL. Funding with cash margin fails closed. Exactly one completed
 entry-to-exit cycle, close-marked equity series, and manifest become an
 immutable `RunArtifact`, published atomically by `LocalRunArtifactStore`. The
 runner summary remains an in-memory caller value; it is not persisted as

@@ -257,3 +257,89 @@ def test_stage_resolver_rejects_unknown_stages_and_untyped_policies() -> None:
         )
     with pytest.raises(SpecValidationError, match="ExecutionPolicySpec"):
         resolve_execution_stage_order(["entry"], {"event_order": "candle_event_order_v1"})
+
+
+class TestStopLossFillPrice:
+    """Long stop-loss trigger/gap semantics ported from the historical simulator."""
+
+    def _resolve(self, *, stop=95.0, open_=100.0, low=90.0, high=101.0):
+        from ohlryn.backtest import resolve_stop_loss_fill_price
+        from ohlryn.models.trade import PositionSide
+
+        return resolve_stop_loss_fill_price(
+            side=PositionSide.LONG,
+            trigger_price=stop,
+            open_price=open_,
+            low_price=low,
+            high_price=high,
+        )
+
+    def test_no_trigger_when_low_stays_above_stop(self) -> None:
+        assert self._resolve(stop=95.0, low=96.0) is None
+
+    def test_intrabar_breach_fills_at_the_stop_price(self) -> None:
+        assert self._resolve(stop=95.0, open_=100.0, low=94.0) == 95.0
+
+    def test_gap_below_stop_fills_at_the_open(self) -> None:
+        assert self._resolve(stop=95.0, open_=93.0, low=92.0) == 93.0
+
+    def test_touch_exactly_at_stop_triggers(self) -> None:
+        assert self._resolve(stop=95.0, open_=100.0, low=95.0) == 95.0
+
+    def test_profit_stop_above_open_fills_at_the_open(self) -> None:
+        # Trailing/profit stop above the candle open closes at the open.
+        assert self._resolve(stop=101.0, open_=100.0, low=99.0) == 100.0
+
+    def test_short_side_fails_fast(self) -> None:
+        from ohlryn.backtest import SpecValidationError, resolve_stop_loss_fill_price
+        from ohlryn.models.trade import PositionSide
+
+        with pytest.raises(SpecValidationError, match="short"):
+            resolve_stop_loss_fill_price(
+                side=PositionSide.SHORT,
+                trigger_price=95.0,
+                open_price=100.0,
+                low_price=90.0,
+                high_price=101.0,
+            )
+
+
+class TestTakeProfitFillPrice:
+    """Long take-profit trigger/gap semantics ported from the historical simulator."""
+
+    def _resolve(self, *, take=110.0, open_=100.0, low=99.0, high=111.0):
+        from ohlryn.backtest import resolve_take_profit_fill_price
+        from ohlryn.models.trade import PositionSide
+
+        return resolve_take_profit_fill_price(
+            side=PositionSide.LONG,
+            trigger_price=take,
+            open_price=open_,
+            low_price=low,
+            high_price=high,
+        )
+
+    def test_no_trigger_when_high_stays_below_target(self) -> None:
+        assert self._resolve(take=110.0, high=109.0) is None
+
+    def test_intrabar_reach_fills_at_the_target_price(self) -> None:
+        assert self._resolve(take=110.0, open_=100.0, high=112.0) == 110.0
+
+    def test_gap_above_target_fills_at_the_open(self) -> None:
+        assert self._resolve(take=110.0, open_=115.0, high=116.0) == 115.0
+
+    def test_touch_exactly_at_target_triggers(self) -> None:
+        assert self._resolve(take=110.0, open_=100.0, high=110.0) == 110.0
+
+    def test_short_side_fails_fast(self) -> None:
+        from ohlryn.backtest import SpecValidationError, resolve_take_profit_fill_price
+        from ohlryn.models.trade import PositionSide
+
+        with pytest.raises(SpecValidationError, match="short"):
+            resolve_take_profit_fill_price(
+                side=PositionSide.SHORT,
+                trigger_price=110.0,
+                open_price=100.0,
+                low_price=99.0,
+                high_price=111.0,
+            )

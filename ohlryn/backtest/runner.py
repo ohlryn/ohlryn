@@ -22,8 +22,13 @@ from ohlryn.backtest._validation import (
     require_utc_datetime,
 )
 from ohlryn.backtest.artifacts import LocalRunArtifactStore, RunArtifact, RunManifest
-from ohlryn.backtest.execution import ExecutionStage, resolve_execution_stage_order
-from ohlryn.backtest.ledger import AccountLedger
+from ohlryn.backtest.execution import (
+    ExecutionStage,
+    resolve_execution_stage_order,
+    resolve_stop_loss_fill_price,
+    resolve_take_profit_fill_price,
+)
+from ohlryn.backtest.ledger import AccountLedger, ExitReason
 from ohlryn.backtest.local_data import load_local_candle_frame, parse_timeframe
 from ohlryn.backtest.risk import InstrumentCandle, RiskPosition, evaluate_liquidation
 from ohlryn.backtest.spec import BacktestSpec, MarginPolicy
@@ -34,7 +39,14 @@ from ohlryn.data import (
     empty_strategy_frame,
     to_strategy_frame,
 )
-from ohlryn.models.trade import PositionSide, Trade
+from ohlryn.models.trade import (
+    Order,
+    OrderType,
+    PositionEffect,
+    PositionSide,
+    TakeProfitRequest,
+    Trade,
+)
 from ohlryn.strategy import (
     DiagnosticStatus,
     IStrategy,
@@ -175,9 +187,7 @@ def _validate_supported_scope(spec: BacktestSpec, strategy_class_name: str) -> d
         raise BacktestRunError("toy causal bar-event tracer supports exactly one strategy")
     if len(spec.instruments) != 1:
         raise BacktestRunError("toy causal bar-event tracer supports exactly one instrument")
-    if spec.account.margin.policy is not MarginPolicy.CASH:
-        raise BacktestRunError("toy causal bar-event tracer supports only cash margin")
-    if spec.account.margin.leverage != 1:
+    if spec.account.margin.policy is MarginPolicy.CASH and spec.account.margin.leverage != 1:
         raise BacktestRunError("toy cash margin leverage must be exactly 1")
     if spec.account.fx_conversion is not None:
         raise BacktestRunError(
@@ -189,13 +199,14 @@ def _validate_supported_scope(spec: BacktestSpec, strategy_class_name: str) -> d
         raise BacktestRunError(str(exc)) from exc
     if calendar.id is not CalendarId.ALWAYS_OPEN:
         raise BacktestRunError("toy causal bar-event tracer supports only the always_open calendar")
-    if spec.cost_model.funding.enabled:
+    if spec.cost_model.funding.enabled and spec.account.margin.policy is MarginPolicy.CASH:
         raise BacktestRunError(
-            "funding application is unsupported by the toy causal bar-event tracer"
+            "funding application requires isolated or cross margin in the "
+            "toy causal bar-event tracer"
         )
     _validate_operational_numbers(spec)
     payload = dict(spec.strategies[0].payload)
-    allowed_fields = {
+    required_fields = {
         "id",
         "class_name",
         "instrument_ids",
@@ -203,12 +214,54 @@ def _validate_supported_scope(spec: BacktestSpec, strategy_class_name: str) -> d
         "direction",
         "stake_amount",
     }
-    unknown = sorted(set(payload) - allowed_fields)
+    adjustment_fields = {
+        "adjustment_trigger_rate",
+        "max_position_adjustments",
+        "adjustment_stake_amount",
+    }
+    optional_fields = {"stop_loss_rate", "take_profit_rate"} | adjustment_fields
+    unknown = sorted(set(payload) - required_fields - optional_fields)
     if unknown:
         raise BacktestRunError(f"unsupported strategy field for toy tracer: {unknown[0]}")
-    missing = sorted(allowed_fields - set(payload))
+    missing = sorted(required_fields - set(payload))
     if missing:
         raise BacktestRunError(f"toy strategy config requires field: {missing[0]}")
+    if "stop_loss_rate" in payload:
+        rate = payload["stop_loss_rate"]
+        _require_toy_number(rate, "toy strategy stop_loss_rate", positive=True)
+        if not rate < 1:
+            raise BacktestRunError("toy strategy stop_loss_rate must be below 1")
+    if "take_profit_rate" in payload:
+        _require_toy_number(
+            payload["take_profit_rate"], "toy strategy take_profit_rate", positive=True
+        )
+    # The declarative ladder lives in the config payload; the strategy
+    # metadata attributes of the same names must keep their neutral values
+    # (checked in _validate_toy_strategy) because the callback capability
+    # group stays unsupported. Note the add quantity is derived from the
+    # triggering candle's open, so quantity_step alignment of the declared
+    # stake is checked per fill, not up front.
+    declared_adjustment = adjustment_fields & set(payload)
+    if declared_adjustment:
+        absent = sorted(adjustment_fields - declared_adjustment)
+        if absent:
+            raise BacktestRunError(
+                f"declarative position adjustment also requires field: {absent[0]}"
+            )
+        rate = payload["adjustment_trigger_rate"]
+        _require_toy_number(rate, "toy strategy adjustment_trigger_rate", positive=True)
+        if not rate < 1:
+            raise BacktestRunError("toy strategy adjustment_trigger_rate must be below 1")
+        maximum = payload["max_position_adjustments"]
+        if type(maximum) is not int or maximum < 1:
+            raise BacktestRunError(
+                "toy strategy max_position_adjustments must be a positive integer"
+            )
+        _require_toy_number(
+            payload["adjustment_stake_amount"],
+            "toy strategy adjustment_stake_amount",
+            positive=True,
+        )
     try:
         _require_stable_key(payload["id"], "strategy payload id")
     except SpecValidationError as exc:
@@ -240,6 +293,7 @@ def _validate_supported_scope(spec: BacktestSpec, strategy_class_name: str) -> d
 
 def _validate_operational_numbers(spec: BacktestSpec) -> None:
     _require_toy_number(spec.account.initial_cash, "account initial_cash")
+    _require_toy_number(spec.account.margin.leverage, "account margin leverage", positive=True)
     instrument = spec.instruments[0]
     for field_name in ("multiplier", "tick_size", "quantity_step"):
         _require_toy_number(
@@ -247,7 +301,7 @@ def _validate_operational_numbers(spec: BacktestSpec) -> None:
             f"instrument {field_name}",
             positive=True,
         )
-    for field_name in ("commission", "slippage"):
+    for field_name in ("commission", "slippage", "funding"):
         rate = getattr(spec.cost_model, field_name).rate
         _require_toy_number(rate, f"cost_model {field_name} rate")
         if abs(rate) > 1:
@@ -593,19 +647,94 @@ async def _execute(
     trade_record: dict[str, Any] | None = None
     pending: tuple[str, datetime] | None = None
     position: Trade | None = None
+    adjustments_done = 0
+    account_stopped = False
     primary_error: BaseException | None = None
     try:
         await strategy.bot_start()
         for index, candle in enumerate(frame.candles, start=1):
             stages: list[ExecutionStage] = [ExecutionStage.LIQUIDATION]
+            if position is not None and spec.cost_model.funding.enabled:
+                stages.append(ExecutionStage.FUNDING)
+            exposure_possible = position is not None or (
+                pending is not None and pending[0] == "entry"
+            )
+            if exposure_possible and "stop_loss_rate" in payload:
+                stages.append(ExecutionStage.STOP_LOSS)
+            # The declarative add trigger measures drawdown from the average
+            # entry, so it can never fire on the entry candle itself; only a
+            # position carried into the candle requests the stage. A queued
+            # signal exit fills at this same candle's open, so adding at that
+            # open would buy zero-duration exposure for pure commission (or
+            # abort the run on insufficient cash); the declared ladder never
+            # adds into its own exit.
+            if (
+                position is not None
+                and "adjustment_trigger_rate" in payload
+                and adjustments_done < payload["max_position_adjustments"]
+                and not (pending is not None and pending[0] == "exit")
+            ):
+                stages.append(ExecutionStage.POSITION_ADJUSTMENT)
             if pending is not None:
                 action, signal_time = pending
-                stages.append(
-                    ExecutionStage.ENTRY if action == "entry" else ExecutionStage.EXIT
-                )
+                stages.append(ExecutionStage.ENTRY if action == "entry" else ExecutionStage.EXIT)
+            if exposure_possible and "take_profit_rate" in payload:
+                stages.append(ExecutionStage.TAKE_PROFIT)
             for stage in resolve_execution_stage_order(stages, spec.execution_policy):
+                if stage is ExecutionStage.FUNDING:
+                    if position is not None and trade_record is not None:
+                        try:
+                            ledger.apply_funding(
+                                position_id=trade_record["trade_id"],
+                                reference_price=candle.open,
+                                timestamp=candle.open_time,
+                            )
+                        except SpecValidationError as exc:
+                            raise BacktestRunError(f"funding application failed: {exc}") from exc
+                    continue
                 if stage is ExecutionStage.LIQUIDATION:
-                    _evaluate_cash_risk(spec, instrument, candle, ledger, position)
+                    closed, account_stopped = _apply_liquidation(
+                        spec, instrument, candle, ledger, position, trade_record
+                    )
+                    if closed:
+                        executor.position = None
+                        position = None
+                    if account_stopped:
+                        pending = None
+                        break
+                    continue
+                if stage in (ExecutionStage.STOP_LOSS, ExecutionStage.TAKE_PROFIT):
+                    if position is not None and _apply_risk_exit(
+                        stage, instrument, candle, ledger, position, trade_record
+                    ):
+                        executor.position = None
+                        position = None
+                    continue
+                if stage is ExecutionStage.POSITION_ADJUSTMENT:
+                    if position is None:
+                        # A risk stage already closed the position this candle.
+                        continue
+                    if trade_record is None:
+                        raise BacktestRunError("position adjustment has no open trade record")
+                    trigger = position.current_average_price * (
+                        1 - payload["adjustment_trigger_rate"]
+                    )
+                    if candle.open > trigger:
+                        continue
+                    _adjust_position(payload, instrument, candle, ledger, position, trade_record)
+                    adjustments_done += 1
+                    # Added exposure re-applies the same candle's liquidation
+                    # decision; the stop stage already ran against the same
+                    # unchanged stop price, so it cannot newly trigger.
+                    closed, account_stopped = _apply_liquidation(
+                        spec, instrument, candle, ledger, position, trade_record
+                    )
+                    if closed:
+                        executor.position = None
+                        position = None
+                    if account_stopped:
+                        pending = None
+                        break
                     continue
                 if pending is None:
                     raise BacktestRunError("resolved fill stage has no pending signal")
@@ -618,15 +747,60 @@ async def _execute(
                         signal_time,
                         ledger,
                         trade_id=f"{manifest.run_id}:trade:00000001",
+                        leverage=(
+                            1
+                            if spec.account.margin.policy is MarginPolicy.CASH
+                            else spec.account.margin.leverage
+                        ),
                     )
                     executor.position = position
                     await repository.save_trade(position)
+                    # candle_event_order_v1: new exposure re-applies the same
+                    # candle's liquidation -> stop_loss before later stages.
+                    closed, account_stopped = _apply_liquidation(
+                        spec, instrument, candle, ledger, position, trade_record
+                    )
+                    if closed or _apply_risk_exit(
+                        ExecutionStage.STOP_LOSS,
+                        instrument,
+                        candle,
+                        ledger,
+                        position,
+                        trade_record,
+                    ):
+                        executor.position = None
+                        position = None
+                    if account_stopped:
+                        pending = None
+                        break
                 else:
-                    if position is None or trade_record is None:
+                    if position is None:
+                        # A risk exit already closed the position on this
+                        # candle; the queued signal exit has nothing to fill.
+                        continue
+                    if trade_record is None:
                         raise BacktestRunError("exit fill has no open position")
-                    _exit_position(instrument, candle, signal_time, ledger, position, trade_record)
+                    _exit_position(
+                        instrument,
+                        candle.open,
+                        fill_time=candle.open_time,
+                        signal_time=signal_time,
+                        ledger=ledger,
+                        position=position,
+                        record=trade_record,
+                        exit_reason=ExitReason.SIGNAL,
+                    )
                     executor.position = None
                     position = None
+            if account_stopped:
+                terminal = ledger.record_equity(timestamp=candle.open_time, marks={})
+                equity.append(
+                    {
+                        "timestamp": _timestamp(terminal.timestamp),
+                        "equity": terminal.equity,
+                    }
+                )
+                break
             canonical_prefix = provider.set_prefix(frame, index, payload["timeframe"])
             callback_prefix = canonical_prefix.copy(deep=True)
             analyzed = await strategy.calculate_indicators(frame.instrument_id, callback_prefix)
@@ -682,6 +856,8 @@ async def _execute(
         trade_record,
         equity,
         ledger.cash,
+        ledger.snapshot().costs.funding_total,
+        account_stopped,
     )
 
 
@@ -693,12 +869,20 @@ def _enter_position(
     ledger: AccountLedger,
     *,
     trade_id,
+    leverage,
 ):
     quantity = _quantity_for_stake(
         payload["stake_amount"],
         candle.open,
         instrument.multiplier,
         instrument.quantity_step,
+        leverage,
+    )
+    stop_loss = (
+        candle.open * (1 - payload["stop_loss_rate"]) if "stop_loss_rate" in payload else None
+    )
+    take_profit = (
+        candle.open * (1 + payload["take_profit_rate"]) if "take_profit_rate" in payload else None
     )
     try:
         fill = ledger.open_position(
@@ -709,9 +893,12 @@ def _enter_position(
             reference_price=candle.open,
             timestamp=candle.open_time,
             signal_time=signal_time,
+            stop_loss=stop_loss,
+            take_profit=take_profit,
+            leverage=leverage,
         )
     except SpecValidationError as exc:
-        raise BacktestRunError(f"cash risk rejected entry: {exc}") from exc
+        raise BacktestRunError(f"entry rejected: {exc}") from exc
     trade = Trade(
         pair=instrument.id,
         entry_date=candle.open_time,
@@ -719,8 +906,33 @@ def _enter_position(
         side=PositionSide.LONG,
         stake_amount=payload["stake_amount"],
         amount=quantity,
-        leverage=1,
+        leverage=leverage,
         strategy_id=payload["id"],
+        stop_loss=stop_loss,
+        take_profit_request=(
+            TakeProfitRequest(price=take_profit) if take_profit is not None else None
+        ),
+    )
+    # Mirror the entry fill so later add fills keep the callback-visible
+    # entry count and per-fill costs consistent; the close stays summarized
+    # on the trade fields.
+    order_id = f"{trade_id}:open"
+    trade.add_order(
+        Order(
+            order_id=order_id,
+            client_order_id=order_id,
+            timestamp=fill.timestamp,
+            order_type=OrderType.MARKET,
+            position_effect=PositionEffect.OPEN,
+            symbol=instrument.id,
+            side=PositionSide.LONG,
+            price=fill.reference_price,
+            avg_price=fill.execution_price,
+            amount=quantity,
+            stake_amount=payload["stake_amount"],
+            fees=fill.commission,
+            slippage=fill.slippage,
+        )
     )
     return trade, {
         "trade_id": trade_id,
@@ -737,26 +949,129 @@ def _enter_position(
     }
 
 
-def _quantity_for_stake(stake_amount, price, multiplier, quantity_step):
+def _quantity_for_stake(stake_amount, price, multiplier, quantity_step, leverage, label="entry"):
     try:
-        quantity = Decimal(str(stake_amount)) / (Decimal(str(price)) * Decimal(str(multiplier)))
+        quantity = (Decimal(str(stake_amount)) * Decimal(str(leverage))) / (
+            Decimal(str(price)) * Decimal(str(multiplier))
+        )
         step_units = quantity / Decimal(str(quantity_step))
     except (InvalidOperation, ZeroDivisionError) as exc:
-        raise BacktestRunError("cash entry quantity calculation failed") from exc
+        raise BacktestRunError(f"{label} quantity calculation failed") from exc
     if step_units != step_units.to_integral_value():
         raise BacktestRunError(
-            "cash entry quantity derived from stake_amount must align with instrument quantity_step"
+            f"{label} quantity derived from its stake amount must align with "
+            "instrument quantity_step"
         )
     return float(quantity)
 
 
-def _exit_position(instrument, candle, signal_time, ledger: AccountLedger, position, record):
+def _adjust_position(payload, instrument, candle, ledger: AccountLedger, position, record):
+    """Fill one declared add at the candle open and mirror it on the trade."""
+
+    quantity = _quantity_for_stake(
+        payload["adjustment_stake_amount"],
+        candle.open,
+        instrument.multiplier,
+        instrument.quantity_step,
+        position.leverage,
+        label="position adjustment",
+    )
+    try:
+        fill = ledger.increase_position(
+            position_id=record["trade_id"],
+            quantity=quantity,
+            reference_price=candle.open,
+            timestamp=candle.open_time,
+            signal_time=candle.open_time,
+        )
+    except SpecValidationError as exc:
+        raise BacktestRunError(f"adjustment rejected: {exc}") from exc
+    order_id = (
+        f"{record['trade_id']}:add:"
+        f"{len(position.get_filled_orders(PositionEffect.ADD)) + 1}"
+    )
+    position.add_order(
+        Order(
+            order_id=order_id,
+            client_order_id=order_id,
+            timestamp=fill.timestamp,
+            order_type=OrderType.MARKET,
+            position_effect=PositionEffect.ADD,
+            symbol=instrument.id,
+            side=position.side,
+            price=fill.reference_price,
+            avg_price=fill.execution_price,
+            amount=quantity,
+            stake_amount=payload["adjustment_stake_amount"],
+            fees=fill.commission,
+            slippage=fill.slippage,
+        )
+    )
+
+
+def _apply_risk_exit(
+    stage: ExecutionStage,
+    instrument,
+    candle,
+    ledger: AccountLedger,
+    position,
+    record,
+) -> bool:
+    if stage is ExecutionStage.STOP_LOSS:
+        trigger_price = position.stop_loss
+        resolver = resolve_stop_loss_fill_price
+        exit_reason = ExitReason.STOP_LOSS
+    else:
+        trigger_price = position.take_profit
+        resolver = resolve_take_profit_fill_price
+        exit_reason = ExitReason.TAKE_PROFIT
+    if trigger_price is None:
+        return False
+    try:
+        fill_price = resolver(
+            side=position.side,
+            trigger_price=trigger_price,
+            open_price=candle.open,
+            low_price=candle.low,
+            high_price=candle.high,
+        )
+    except SpecValidationError as exc:
+        raise BacktestRunError(f"risk exit trigger resolution failed: {exc}") from exc
+    if fill_price is None:
+        return False
+    if record is None:
+        raise BacktestRunError("risk exit has no open trade record")
+    _exit_position(
+        instrument,
+        fill_price,
+        fill_time=candle.open_time,
+        signal_time=candle.open_time,
+        ledger=ledger,
+        position=position,
+        record=record,
+        exit_reason=exit_reason,
+    )
+    return True
+
+
+def _exit_position(
+    instrument,
+    reference_price,
+    *,
+    fill_time,
+    signal_time,
+    ledger: AccountLedger,
+    position,
+    record,
+    exit_reason: ExitReason,
+):
     try:
         fill, trade_event = ledger.close_position(
             position_id=record["trade_id"],
-            reference_price=candle.open,
-            timestamp=candle.open_time,
+            reference_price=reference_price,
+            timestamp=fill_time,
             signal_time=signal_time,
+            exit_reason=exit_reason,
         )
     except SpecValidationError as exc:
         raise BacktestRunError(f"cash exit fill failed: {exc}") from exc
@@ -766,44 +1081,84 @@ def _exit_position(instrument, candle, signal_time, ledger: AccountLedger, posit
     position.pnl = trade_event.net_pnl
     record.update(
         {
+            # Adds accumulate on the ledger position, so the round trip's
+            # aggregated entry values overwrite the first-fill snapshot.
+            "quantity": trade_event.quantity,
+            "entry_reference_price": trade_event.entry_reference_price,
+            "entry_execution_price": trade_event.entry_execution_price,
+            "entry_commission": trade_event.entry_commission,
+            "entry_slippage": trade_event.entry_slippage,
+            "adjustment_count": trade_event.adjustment_count,
             "exit_signal_time": _timestamp(trade_event.exit_signal_time),
             "exit_time": _timestamp(trade_event.exit_time),
             "exit_reference_price": trade_event.exit_reference_price,
             "exit_execution_price": trade_event.exit_execution_price,
             "exit_commission": trade_event.exit_commission,
             "exit_slippage": trade_event.exit_slippage,
+            "exit_reason": trade_event.exit_reason.value,
             "gross_pnl": trade_event.gross_pnl,
             "net_pnl": trade_event.net_pnl,
         }
     )
 
 
-def _evaluate_cash_risk(spec, instrument, candle, ledger: AccountLedger, position):
+def _apply_liquidation(
+    spec, instrument, candle, ledger: AccountLedger, position, record
+) -> tuple[bool, bool]:
+    """Evaluate the risk kernel and execute its decision.
+
+    Returns ``(closed, stopped)``: whether the open position was force-closed,
+    and whether the account-stopping cross breach ended the run.
+    """
+
     positions = ()
     candles = ()
     if position is not None:
         positions = (
             RiskPosition(
-                "toy-position",
+                record["trade_id"] if record is not None else "toy-position",
                 instrument.id,
-                PositionSide.LONG,
-                position.amount,
-                1,
-                position.entry_price,
+                position.side,
+                position.current_amount,
+                position.leverage,
+                position.current_average_price,
             ),
         )
         candles = (InstrumentCandle(instrument.id, candle),)
-    decision = evaluate_liquidation(
-        account=spec.account,
-        instruments=spec.instruments,
-        positions=positions,
-        candles=candles,
-        mark_policy=spec.mark_policy,
-        liquidation_policy=spec.liquidation_policy,
-        current_cash=ledger.cash,
-    )
-    if decision.events or decision.run_stopped:
-        raise BacktestRunError("cash risk kernel rejected the toy position")
+    try:
+        decision = evaluate_liquidation(
+            account=spec.account,
+            instruments=spec.instruments,
+            positions=positions,
+            candles=candles,
+            mark_policy=spec.mark_policy,
+            liquidation_policy=spec.liquidation_policy,
+            current_cash=ledger.cash,
+        )
+    except SpecValidationError as exc:
+        raise BacktestRunError(f"liquidation evaluation failed: {exc}") from exc
+    closed = False
+    if decision.events:
+        if position is None or record is None:
+            raise BacktestRunError("liquidation decision has no open trade record")
+        event = decision.events[0]
+        _exit_position(
+            instrument,
+            event.liquidation_price,
+            fill_time=candle.open_time,
+            signal_time=candle.open_time,
+            ledger=ledger,
+            position=position,
+            record=record,
+            exit_reason=ExitReason.LIQUIDATION,
+        )
+        closed = True
+    if decision.run_stopped:
+        try:
+            ledger.apply_account_stop()
+        except SpecValidationError as exc:
+            raise BacktestRunError(f"account stop failed: {exc}") from exc
+    return closed, decision.run_stopped
 
 
 def _validate_callback_frame(
@@ -843,11 +1198,11 @@ def _build_manifest(spec, frame, inputs, strategy_fingerprint):
     )
 
 
-def _artifact(manifest, trade, equity, final_cash):
+def _artifact(manifest, trade, equity, final_cash, funding_total, account_stopped):
     spec = manifest.spec
     report = {
         "run_id": manifest.run_id,
-        "status": "completed",
+        "status": "account_stopped" if account_stopped else "completed",
         "tracer": "event-driven-toy-v1",
         "trade_count": 1,
         "initial_cash": spec.account.initial_cash,
@@ -855,6 +1210,7 @@ def _artifact(manifest, trade, equity, final_cash):
         "gross_profit": trade["gross_pnl"],
         "commission_total": trade["entry_commission"] + trade["exit_commission"],
         "slippage_total": trade["entry_slippage"] + trade["exit_slippage"],
+        "funding_total": funding_total,
         "net_profit": trade["net_pnl"],
     }
     return RunArtifact(manifest, report, [trade], equity)

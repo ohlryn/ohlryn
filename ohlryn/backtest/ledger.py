@@ -1,9 +1,18 @@
-"""Canonical single-settlement-currency cash account ledger.
+"""Canonical single-settlement-currency account ledger.
 
 The ledger owns cash movement, position lifecycle, realized/unrealized PnL,
-and deterministic fill/trade/equity raw events for the public cash-margin
-vertical slice. Unsupported margin policies, funding application, shorting,
-and mixed settlement currencies fail fast before any state mutation.
+and deterministic fill/trade/equity raw events for the public cash and
+isolated margin policies. Cash margin uses debit-notional accounting (entry
+debits execution notional plus commission); isolated margin uses margin-style
+accounting (entry reserves notional/leverage as position margin and debits
+only commission; close credits realized PnL minus commission; fixed-rate
+funding accrues per application against cash without touching trade PnL).
+Cross margin shares the isolated
+margin-style accounting and adds the conservative account stop that wipes cash
+to zero after a shared-collateral breach. Add fills grow one open position
+at its quantity-weighted average entry under the same per-policy cash
+convention. Funding under cash margin, shorting, and mixed settlement
+currencies fail fast before any state mutation.
 """
 
 from __future__ import annotations
@@ -11,6 +20,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from enum import StrEnum
 
 from ohlryn.backtest._validation import (
     SpecValidationError,
@@ -23,8 +33,10 @@ from ohlryn.backtest.accounting import (
     CostComponent,
     CostEvent,
     CostLedger,
+    FillCost,
     _CostLedgerSnapshot,
     calculate_fill_cost,
+    calculate_funding_cost,
 )
 from ohlryn.backtest.spec import (
     AccountSpec,
@@ -80,6 +92,15 @@ class FillEvent:
             raise SpecValidationError("fill event must not precede its signal_time")
 
 
+class ExitReason(StrEnum):
+    """Why one ledger position was closed."""
+
+    SIGNAL = "signal"
+    STOP_LOSS = "stop_loss"
+    TAKE_PROFIT = "take_profit"
+    LIQUIDATION = "liquidation"
+
+
 @dataclass(frozen=True)
 class PositionState:
     """Immutable view of one open ledger position."""
@@ -94,6 +115,11 @@ class PositionState:
     entry_execution_price: int | float
     entry_commission: int | float
     entry_slippage: int | float
+    stop_loss: int | float | None = None
+    take_profit: int | float | None = None
+    leverage: int | float = 1
+    margin: int | float = 0
+    adjustment_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -118,6 +144,8 @@ class TradeEvent:
     exit_slippage: int | float
     gross_pnl: int | float
     net_pnl: int | float
+    exit_reason: ExitReason = ExitReason.SIGNAL
+    adjustment_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -143,6 +171,22 @@ class LedgerSnapshot:
     costs: _CostLedgerSnapshot
 
 
+def _weighted_average(
+    prior_value: int | float,
+    prior_quantity: int | float,
+    added_value: int | float,
+    added_quantity: int | float,
+    label: str,
+) -> int | float:
+    """Return the quantity-weighted average of a prior value and an added fill."""
+
+    return _require_finite_number(
+        ((prior_value * prior_quantity) + (added_value * added_quantity))
+        / (prior_quantity + added_quantity),
+        label,
+    )
+
+
 class AccountLedger:
     """Deterministic cash-margin account ledger over resolved public specs."""
 
@@ -156,20 +200,16 @@ class AccountLedger:
             raise SpecValidationError("account ledger account must be an exact AccountSpec")
         if type(cost_model) is not CostModelSpec:
             raise SpecValidationError("account ledger cost_model must be an exact CostModelSpec")
-        if account.margin.policy is not MarginPolicy.CASH:
-            raise SpecValidationError(
-                "account ledger supports only cash margin; "
-                f"{account.margin.policy.value} margin must fail fast"
-            )
-        if account.margin.leverage != 1:
+        if account.margin.policy is MarginPolicy.CASH and account.margin.leverage != 1:
             raise SpecValidationError("cash account ledger requires leverage exactly 1")
         if account.fx_conversion is not None:
             raise SpecValidationError(
                 "external FX conversion application is unsupported by the account ledger"
             )
-        if cost_model.funding.enabled:
+        if cost_model.funding.enabled and account.margin.policy is MarginPolicy.CASH:
             raise SpecValidationError(
-                "funding application is unsupported by the cash account ledger"
+                "funding application is unsupported by the cash account ledger; "
+                "enabled funding requires isolated margin"
             )
         registry: dict[str, InstrumentSpec] = {}
         for value in _require_sequence(instruments, "account ledger instruments"):
@@ -213,8 +253,24 @@ class AccountLedger:
         reference_price: int | float,
         timestamp: datetime,
         signal_time: datetime,
+        stop_loss: int | float | None = None,
+        take_profit: int | float | None = None,
+        leverage: int | float = 1,
     ) -> FillEvent:
-        """Fill one market entry, debit cash, and record its cost events."""
+        """Fill one market entry, apply its cash effect, and record cost events."""
+
+        for label, price in (("stop loss", stop_loss), ("take profit", take_profit)):
+            if price is not None:
+                number = _require_finite_number(price, f"ledger {label} price")
+                if number <= 0:
+                    raise SpecValidationError(f"ledger {label} price must be greater than zero")
+        leverage = _require_finite_number(leverage, "ledger position leverage")
+        if leverage < 1:
+            raise SpecValidationError("ledger position leverage must be at least 1")
+        if leverage > self._account.margin.leverage:
+            raise SpecValidationError(
+                "ledger position leverage exceeds the account margin leverage limit"
+            )
 
         _require_nonempty_string(position_id, "ledger position_id")
         if position_id in self._open:
@@ -232,11 +288,7 @@ class AccountLedger:
             side=side,
             effect=PositionEffect.OPEN,
         )
-        debit = fill_cost.execution_notional + fill_cost.commission
-        if debit > self._cash:
-            raise SpecValidationError(
-                "insufficient cash: execution notional plus commission exceeds available cash"
-            )
+        margin, cash_delta = self._reserve_for_fill(fill_cost, leverage)
         fill = FillEvent(
             timestamp=timestamp,
             signal_time=signal_time,
@@ -250,7 +302,7 @@ class AccountLedger:
             execution_notional=fill_cost.execution_notional,
             commission=fill_cost.commission,
             slippage=fill_cost.slippage,
-            cash_delta=-debit,
+            cash_delta=cash_delta,
         )
         self._record_fill_costs(fill, stage="entry")
         self._cash = self._cash + fill.cash_delta
@@ -265,6 +317,100 @@ class AccountLedger:
             entry_execution_price=fill.execution_price,
             entry_commission=fill.commission,
             entry_slippage=fill.slippage,
+            stop_loss=stop_loss,
+            take_profit=take_profit,
+            leverage=leverage,
+            margin=margin,
+        )
+        self._fills.append(fill)
+        return fill
+
+    def increase_position(
+        self,
+        *,
+        position_id: str,
+        quantity: int | float,
+        reference_price: int | float,
+        timestamp: datetime,
+        signal_time: datetime,
+    ) -> FillEvent:
+        """Fill one market add and grow the open position at its average price.
+
+        The position keeps its first entry times and declared stop-loss and
+        take-profit prices; entry reference/execution prices become
+        quantity-weighted averages and entry commission/slippage accumulate,
+        so the eventual round trip realizes PnL against the average entry.
+        Cash margin debits the add notional plus commission; margin-style
+        accounting reserves the additional notional/leverage as position
+        margin and debits only the commission. Insufficient cash or free
+        margin fails fast before any state mutation.
+        """
+
+        _require_nonempty_string(position_id, "ledger position_id")
+        position = self._open.get(position_id)
+        if position is None:
+            raise SpecValidationError(f"unknown open ledger position_id: {position_id}")
+        instrument = self._instruments[position.instrument_id]
+        fill_cost = calculate_fill_cost(
+            self._cost_model,
+            reference_price=reference_price,
+            quantity=quantity,
+            multiplier=instrument.multiplier,
+            side=position.side,
+            effect=PositionEffect.ADD,
+        )
+        margin, cash_delta = self._reserve_for_fill(fill_cost, position.leverage)
+        fill = FillEvent(
+            timestamp=timestamp,
+            signal_time=signal_time,
+            position_id=position_id,
+            instrument_id=instrument.id,
+            side=position.side,
+            effect=PositionEffect.ADD,
+            quantity=quantity,
+            reference_price=fill_cost.reference_price,
+            execution_price=fill_cost.execution_price,
+            execution_notional=fill_cost.execution_notional,
+            commission=fill_cost.commission,
+            slippage=fill_cost.slippage,
+            cash_delta=cash_delta,
+        )
+        total_quantity = _require_finite_number(
+            position.quantity + quantity, "ledger position quantity"
+        )
+        average_execution_price = _weighted_average(
+            position.entry_execution_price,
+            position.quantity,
+            fill.execution_price,
+            quantity,
+            "ledger average entry execution price",
+        )
+        average_reference_price = _weighted_average(
+            position.entry_reference_price,
+            position.quantity,
+            fill.reference_price,
+            quantity,
+            "ledger average entry reference price",
+        )
+        adjustment_count = position.adjustment_count + 1
+        self._record_fill_costs(fill, stage=f"add-{adjustment_count}")
+        self._cash = self._cash + fill.cash_delta
+        self._open[position_id] = PositionState(
+            position_id=position.position_id,
+            instrument_id=position.instrument_id,
+            side=position.side,
+            quantity=total_quantity,
+            entry_signal_time=position.entry_signal_time,
+            entry_time=position.entry_time,
+            entry_reference_price=average_reference_price,
+            entry_execution_price=average_execution_price,
+            entry_commission=position.entry_commission + fill.commission,
+            entry_slippage=position.entry_slippage + fill.slippage,
+            stop_loss=position.stop_loss,
+            take_profit=position.take_profit,
+            leverage=position.leverage,
+            margin=position.margin + margin,
+            adjustment_count=adjustment_count,
         )
         self._fills.append(fill)
         return fill
@@ -276,9 +422,12 @@ class AccountLedger:
         reference_price: int | float,
         timestamp: datetime,
         signal_time: datetime,
+        exit_reason: ExitReason = ExitReason.SIGNAL,
     ) -> tuple[FillEvent, TradeEvent]:
         """Fill one market exit, credit cash, and realize the round-trip PnL."""
 
+        if type(exit_reason) is not ExitReason:
+            raise SpecValidationError("ledger exit_reason must be an exact ExitReason")
         _require_nonempty_string(position_id, "ledger position_id")
         position = self._open.get(position_id)
         if position is None:
@@ -292,6 +441,18 @@ class AccountLedger:
             side=position.side,
             effect=PositionEffect.CLOSE,
         )
+        gross_pnl = (
+            (fill_cost.execution_price - position.entry_execution_price)
+            * position.quantity
+            * instrument.multiplier
+            * position.side.value
+        )
+        _require_finite_number(gross_pnl, "ledger trade gross_pnl")
+        if self._account.margin.policy is MarginPolicy.CASH:
+            cash_delta = fill_cost.execution_notional - fill_cost.commission
+        else:
+            cash_delta = gross_pnl - fill_cost.commission
+        _require_finite_number(cash_delta, "ledger close cash_delta")
         fill = FillEvent(
             timestamp=timestamp,
             signal_time=signal_time,
@@ -305,15 +466,8 @@ class AccountLedger:
             execution_notional=fill_cost.execution_notional,
             commission=fill_cost.commission,
             slippage=fill_cost.slippage,
-            cash_delta=fill_cost.execution_notional - fill_cost.commission,
+            cash_delta=cash_delta,
         )
-        gross_pnl = (
-            (fill.execution_price - position.entry_execution_price)
-            * position.quantity
-            * instrument.multiplier
-            * position.side.value
-        )
-        _require_finite_number(gross_pnl, "ledger trade gross_pnl")
         net_pnl = gross_pnl - position.entry_commission - fill.commission
         _require_finite_number(net_pnl, "ledger trade net_pnl")
         trade = TradeEvent(
@@ -335,6 +489,8 @@ class AccountLedger:
             exit_slippage=fill.slippage,
             gross_pnl=gross_pnl,
             net_pnl=net_pnl,
+            exit_reason=exit_reason,
+            adjustment_count=position.adjustment_count,
         )
         self._record_fill_costs(fill, stage="exit")
         self._cash = self._cash + fill.cash_delta
@@ -342,6 +498,68 @@ class AccountLedger:
         self._fills.append(fill)
         self._trades.append(trade)
         return fill, trade
+
+    def apply_account_stop(self) -> None:
+        """Wipe cash to zero after an account-stopping cross liquidation.
+
+        The conservative cross research model overrides remaining equity to
+        exactly zero once a shared-collateral breach closes every position.
+        """
+
+        if self._account.margin.policy is not MarginPolicy.CROSS:
+            raise SpecValidationError("account stop applies only to cross margin accounts")
+        if self._open:
+            raise SpecValidationError(
+                "account stop requires every open position to be closed first"
+            )
+        self._cash = 0
+
+    def apply_funding(
+        self,
+        *,
+        position_id: str,
+        reference_price: int | float,
+        timestamp: datetime,
+    ) -> CostEvent:
+        """Accrue one candle's fixed-rate funding for an open position.
+
+        A positive amount debits cash and a negative amount credits it; funding
+        never touches realized PnL, matching the historical simulator where
+        funding is tracked separately from trade PnL.
+        """
+
+        if not self._cost_model.funding.enabled:
+            raise SpecValidationError(
+                "funding application requires an enabled funding cost component"
+            )
+        _require_nonempty_string(position_id, "ledger position_id")
+        position = self._open.get(position_id)
+        if position is None:
+            raise SpecValidationError(f"unknown open ledger position_id: {position_id}")
+        instrument = self._instruments[position.instrument_id]
+        reference_price = _require_finite_number(reference_price, "ledger funding reference_price")
+        if reference_price <= 0:
+            raise SpecValidationError("ledger funding reference_price must be greater than zero")
+        timestamp = require_utc_datetime(timestamp, "ledger funding timestamp")
+        notional = reference_price * position.quantity * instrument.multiplier
+        _require_finite_number(notional, "ledger funding notional")
+        amount = calculate_funding_cost(
+            self._cost_model,
+            notional=notional,
+            side=position.side,
+        )
+        event = CostEvent(
+            timestamp=timestamp,
+            application_id=(
+                f"{position_id}:funding:{timestamp.isoformat(timespec='microseconds')}"
+            ),
+            component=CostComponent.FUNDING,
+            amount=amount,
+        )
+        self._cost_ledger.record(event)
+        self._cash = self._cash - amount
+        _require_finite_number(self._cash, "ledger cash")
+        return event
 
     def record_equity(
         self,
@@ -376,7 +594,10 @@ class AccountLedger:
                 * instrument.multiplier
                 * position.side.value
             )
-        equity = self._cash + position_value
+        if self._account.margin.policy is MarginPolicy.CASH:
+            equity = self._cash + position_value
+        else:
+            equity = self._cash + unrealized_pnl
         _require_finite_number(equity, "ledger equity")
         _require_finite_number(unrealized_pnl, "ledger unrealized_pnl")
         event = EquityEvent(
@@ -400,6 +621,38 @@ class AccountLedger:
             equity=tuple(self._equity),
             costs=self._cost_ledger.snapshot(),
         )
+
+    def _reserve_for_fill(
+        self, fill_cost: FillCost, leverage: int | float
+    ) -> tuple[int | float, int | float]:
+        """Return the position margin and cash delta for one opening or adding fill."""
+
+        margin = fill_cost.execution_notional / leverage
+        _require_finite_number(margin, "ledger position margin")
+        if self._account.margin.policy is MarginPolicy.CASH:
+            debit = fill_cost.execution_notional + fill_cost.commission
+            if debit > self._cash:
+                raise SpecValidationError(
+                    "insufficient cash: execution notional plus commission exceeds available cash"
+                )
+            return margin, -debit
+        # Isolated margin is reserved off free cash, not debited: only the
+        # commission moves cash, and the reservation lives in
+        # PositionState.margin via _used_margin().
+        free_margin = self._cash - self._used_margin()
+        if margin > free_margin:
+            raise SpecValidationError(
+                "insufficient free margin: position margin exceeds available cash "
+                "net of reserved margin"
+            )
+        return margin, -fill_cost.commission
+
+    def _used_margin(self) -> int | float:
+        total: int | float = 0
+        for position in self._open.values():
+            total = total + position.margin
+        _require_finite_number(total, "ledger used margin")
+        return total
 
     def _require_instrument(self, instrument_id: str) -> InstrumentSpec:
         _require_nonempty_string(instrument_id, "ledger instrument_id")
@@ -426,6 +679,7 @@ class AccountLedger:
 __all__ = [
     "AccountLedger",
     "EquityEvent",
+    "ExitReason",
     "FillEvent",
     "LedgerSnapshot",
     "PositionState",
