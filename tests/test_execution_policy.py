@@ -290,19 +290,6 @@ class TestStopLossFillPrice:
         # Trailing/profit stop above the candle open closes at the open.
         assert self._resolve(stop=101.0, open_=100.0, low=99.0) == 100.0
 
-    def test_short_side_fails_fast(self) -> None:
-        from ohlryn.backtest import SpecValidationError, resolve_stop_loss_fill_price
-        from ohlryn.models.trade import PositionSide
-
-        with pytest.raises(SpecValidationError, match="short"):
-            resolve_stop_loss_fill_price(
-                side=PositionSide.SHORT,
-                trigger_price=95.0,
-                open_price=100.0,
-                low_price=90.0,
-                high_price=101.0,
-            )
-
 
 class TestTakeProfitFillPrice:
     """Long take-profit trigger/gap semantics ported from the historical simulator."""
@@ -330,19 +317,6 @@ class TestTakeProfitFillPrice:
 
     def test_touch_exactly_at_target_triggers(self) -> None:
         assert self._resolve(take=110.0, open_=100.0, high=110.0) == 110.0
-
-    def test_short_side_fails_fast(self) -> None:
-        from ohlryn.backtest import SpecValidationError, resolve_take_profit_fill_price
-        from ohlryn.models.trade import PositionSide
-
-        with pytest.raises(SpecValidationError, match="short"):
-            resolve_take_profit_fill_price(
-                side=PositionSide.SHORT,
-                trigger_price=110.0,
-                open_price=100.0,
-                low_price=99.0,
-                high_price=111.0,
-            )
 
 
 class TestGridEntryFillPrice:
@@ -372,16 +346,65 @@ class TestGridEntryFillPrice:
     def test_touch_exactly_at_the_level_fills_there(self) -> None:
         assert self._resolve(9.9, 10.0, 9.9, 10.2) == 9.9
 
-    def test_short_side_fails_fast(self) -> None:
-        from ohlryn.backtest import resolve_grid_entry_fill_price
-        from ohlryn.backtest.spec import SpecValidationError
+
+class TestShortRiskFillPrices:
+    @staticmethod
+    def _sl(stop, open_, low, high):
+        from ohlryn.backtest import resolve_stop_loss_fill_price
         from ohlryn.models.trade import PositionSide
 
-        with pytest.raises(SpecValidationError, match="short"):
-            resolve_grid_entry_fill_price(
-                side=PositionSide.SHORT,
-                level_price=9.9,
-                open_price=10.0,
-                low_price=9.8,
-                high_price=10.2,
-            )
+        return resolve_stop_loss_fill_price(
+            side=PositionSide.SHORT,
+            trigger_price=stop,
+            open_price=open_,
+            low_price=low,
+            high_price=high,
+        )
+
+    @staticmethod
+    def _tp(tp, open_, low, high):
+        from ohlryn.backtest import resolve_take_profit_fill_price
+        from ohlryn.models.trade import PositionSide
+
+        return resolve_take_profit_fill_price(
+            side=PositionSide.SHORT,
+            trigger_price=tp,
+            open_price=open_,
+            low_price=low,
+            high_price=high,
+        )
+
+    @staticmethod
+    def _grid(level, open_, low, high):
+        from ohlryn.backtest import resolve_grid_entry_fill_price
+        from ohlryn.models.trade import PositionSide
+
+        return resolve_grid_entry_fill_price(
+            side=PositionSide.SHORT,
+            level_price=level,
+            open_price=open_,
+            low_price=low,
+            high_price=high,
+        )
+
+    def test_short_stop_triggers_when_high_reaches_it(self) -> None:
+        assert self._sl(11, 10.5, 10.2, 11.2) == 11
+        assert self._sl(11, 10.5, 10.2, 10.9) is None
+
+    def test_short_stop_gap_above_fills_at_the_open(self) -> None:
+        assert self._sl(11, 11.5, 11.2, 11.8) == 11.5
+
+    def test_short_target_triggers_when_low_reaches_it(self) -> None:
+        assert self._tp(9, 9.5, 8.8, 9.8) == 9
+        assert self._tp(9, 9.5, 9.2, 9.8) is None
+
+    def test_short_target_gap_below_fills_at_the_open(self) -> None:
+        assert self._tp(9, 8.5, 8.2, 8.8) == 8.5
+
+    def test_short_grid_level_fills_when_high_reaches_it(self) -> None:
+        assert self._grid(11, 10.5, 10.2, 11.2) == 11
+        assert self._grid(11, 10.5, 10.2, 10.9) is None
+
+    def test_short_grid_gap_above_fills_at_the_improved_open(self) -> None:
+        # A resting sell limit crosses a gap-up open at the better price.
+        assert self._grid(11, 11.5, 11.2, 11.8) == 11.5

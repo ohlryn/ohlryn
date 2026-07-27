@@ -313,8 +313,21 @@ def _validate_supported_scope(spec: BacktestSpec, strategy_class_name: str) -> d
         raise BacktestRunError("explicit strategy class must match config class_name")
     if tuple(payload["instrument_ids"]) != (spec.instruments[0].id,):
         raise BacktestRunError("toy strategy must reference exactly the configured instrument")
-    if payload["direction"] != "long_only":
-        raise BacktestRunError("toy causal bar-event tracer supports only long_only direction")
+    if payload["direction"] not in ("long_only", "short_only"):
+        raise BacktestRunError(
+            "toy causal bar-event tracer supports only long_only or short_only direction"
+        )
+    if payload["direction"] == "short_only":
+        if spec.account.margin.policy is MarginPolicy.CASH:
+            raise BacktestRunError("short_only direction requires isolated or cross margin")
+        if not spec.account.margin.naked_short_enabled:
+            raise BacktestRunError("short_only direction requires naked_short_enabled margin")
+        # A short's target mirrors below the entry, so the rate must keep
+        # the target price positive; a long target has no such bound.
+        if "take_profit_rate" in payload and not payload["take_profit_rate"] < 1:
+            raise BacktestRunError(
+                "toy strategy take_profit_rate must be below 1 for short_only"
+            )
     if type(payload["timeframe"]) is not str or not payload["timeframe"]:
         raise BacktestRunError("toy strategy timeframe must be a non-empty string")
     try:
@@ -769,10 +782,17 @@ async def _execute(
                         continue
                     if trade_record is None:
                         raise BacktestRunError("position adjustment has no open trade record")
+                    # Averaging adds against the position: a long adds on a
+                    # drawdown below average, a short on a rally above it.
                     trigger = position.current_average_price * (
-                        1 - payload["adjustment_trigger_rate"]
+                        1 - position.side.value * payload["adjustment_trigger_rate"]
                     )
-                    if candle.open > trigger:
+                    adverse = (
+                        candle.open <= trigger
+                        if position.side is PositionSide.LONG
+                        else candle.open >= trigger
+                    )
+                    if not adverse:
                         continue
                     _fill_position_increase(
                         payload["adjustment_stake_amount"],
@@ -869,7 +889,10 @@ async def _execute(
                     await repository.save_trade(position)
                     if "grid_step_rate" in payload:
                         grid_ladder = [
-                            _GridLevel(candle.open * (1 - k * payload["grid_step_rate"]))
+                            _GridLevel(
+                                candle.open
+                                * (1 - position.side.value * k * payload["grid_step_rate"])
+                            )
                             for k in range(1, payload["grid_levels"] + 1)
                         ]
                     # candle_event_order_v1: new exposure re-applies the same
@@ -931,8 +954,12 @@ async def _execute(
             analyzed = _validate_callback_frame(analyzed, canonical_prefix, "calculate_exit_trend")
             provider.set_analyzed(analyzed)
             latest = analyzed.iloc[-1]
-            enter = _signal(latest, "enter_long")
-            exit_ = _signal(latest, "exit_long")
+            if payload["direction"] == "long_only":
+                enter = _signal(latest, "enter_long")
+                exit_ = _signal(latest, "exit_long")
+            else:
+                enter = _signal(latest, "enter_short")
+                exit_ = _signal(latest, "exit_short")
             if position is None and enter:
                 if trade_record is not None:
                     raise BacktestRunError("a second entry cycle is unsupported by the toy tracer")
@@ -989,6 +1016,7 @@ def _enter_position(
     trade_id,
     leverage,
 ):
+    side = PositionSide.LONG if payload["direction"] == "long_only" else PositionSide.SHORT
     quantity = _quantity_for_stake(
         payload["stake_amount"],
         candle.open,
@@ -996,17 +1024,23 @@ def _enter_position(
         instrument.quantity_step,
         leverage,
     )
+    # Declared risk rates anchor on the entry reference open, mirrored by
+    # side: a short's stop sits above the entry and its target below.
     stop_loss = (
-        candle.open * (1 - payload["stop_loss_rate"]) if "stop_loss_rate" in payload else None
+        candle.open * (1 - side.value * payload["stop_loss_rate"])
+        if "stop_loss_rate" in payload
+        else None
     )
     take_profit = (
-        candle.open * (1 + payload["take_profit_rate"]) if "take_profit_rate" in payload else None
+        candle.open * (1 + side.value * payload["take_profit_rate"])
+        if "take_profit_rate" in payload
+        else None
     )
     try:
         fill = ledger.open_position(
             position_id=trade_id,
             instrument_id=instrument.id,
-            side=PositionSide.LONG,
+            side=side,
             quantity=quantity,
             reference_price=candle.open,
             timestamp=candle.open_time,
@@ -1021,7 +1055,7 @@ def _enter_position(
         pair=instrument.id,
         entry_date=candle.open_time,
         entry_price=fill.execution_price,
-        side=PositionSide.LONG,
+        side=side,
         stake_amount=payload["stake_amount"],
         amount=quantity,
         leverage=leverage,
@@ -1043,7 +1077,7 @@ def _enter_position(
             order_type=OrderType.MARKET,
             position_effect=PositionEffect.OPEN,
             symbol=instrument.id,
-            side=PositionSide.LONG,
+            side=side,
             price=fill.reference_price,
             avg_price=fill.execution_price,
             amount=quantity,
@@ -1056,7 +1090,7 @@ def _enter_position(
         "trade_id": trade_id,
         "strategy_id": payload["id"],
         "instrument_id": instrument.id,
-        "side": "long",
+        "side": "long" if side is PositionSide.LONG else "short",
         "quantity": quantity,
         "entry_signal_time": _timestamp(fill.signal_time),
         "entry_time": _timestamp(fill.timestamp),
@@ -1115,7 +1149,11 @@ def _reduce_position(
             order_type=OrderType.MARKET,
             position_effect=PositionEffect.REDUCE,
             symbol=instrument.id,
-            side=PositionSide.SHORT,
+            side=(
+                PositionSide.SHORT
+                if position.side is PositionSide.LONG
+                else PositionSide.LONG
+            ),
             price=fill.reference_price,
             avg_price=fill.execution_price,
             amount=quantity,

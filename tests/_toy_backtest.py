@@ -43,6 +43,8 @@ def build_inputs(
     stake_amount: int | float = 99,
     margin_policy: str = "cash",
     leverage: int | float = 1,
+    naked_short: bool = False,
+    direction: str = "long_only",
     maintenance_margin_rate: float = 0,
     slippage_rate: float = 0,
 ):
@@ -59,7 +61,7 @@ def build_inputs(
         "class_name": "ToyStrategy",
         "instrument_ids": ["TOY-USDT"],
         "timeframe": "1h",
-        "direction": "long_only",
+        "direction": direction,
         "stake_amount": stake_amount,
     }
     strategy_payload.update(strategy_extra or {})
@@ -72,7 +74,7 @@ def build_inputs(
                 "policy": margin_policy,
                 "leverage": leverage,
                 "borrow_enabled": False,
-                "naked_short_enabled": False,
+                "naked_short_enabled": naked_short,
             },
         },
         "instruments": [

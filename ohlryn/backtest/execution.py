@@ -64,7 +64,7 @@ def resolve_stop_loss_fill_price(
     low_price: int | float,
     high_price: int | float,
 ) -> int | float | None:
-    """Return the long stop-loss fill price for one candle, or None if untriggered.
+    """Return the side-mirrored stop-loss fill price, or None if untriggered.
 
     A breach fills at the stop price; when the candle opens beyond the stop
     (gap through, or a profit stop above the open) the fill is the open.
@@ -78,9 +78,13 @@ def resolve_stop_loss_fill_price(
         low_price,
         high_price,
     )
-    if low_price > trigger_price:
+    if side is PositionSide.LONG:
+        if low_price > trigger_price:
+            return None
+        return open_price if trigger_price > open_price else trigger_price
+    if high_price < trigger_price:
         return None
-    return open_price if trigger_price > open_price else trigger_price
+    return open_price if trigger_price < open_price else trigger_price
 
 
 def resolve_take_profit_fill_price(
@@ -91,7 +95,7 @@ def resolve_take_profit_fill_price(
     low_price: int | float,
     high_price: int | float,
 ) -> int | float | None:
-    """Return the long take-profit fill price for one candle, or None if unreached.
+    """Return the side-mirrored take-profit fill price, or None if unreached.
 
     A reach fills at the target price; when the candle opens beyond the target
     (gap up) the fill is the open.
@@ -105,9 +109,13 @@ def resolve_take_profit_fill_price(
         low_price,
         high_price,
     )
-    if high_price < trigger_price:
+    if side is PositionSide.LONG:
+        if high_price < trigger_price:
+            return None
+        return open_price if open_price > trigger_price else trigger_price
+    if low_price > trigger_price:
         return None
-    return open_price if open_price > trigger_price else trigger_price
+    return open_price if open_price < trigger_price else trigger_price
 
 
 def resolve_grid_entry_fill_price(
@@ -118,11 +126,12 @@ def resolve_grid_entry_fill_price(
     low_price: int | float,
     high_price: int | float,
 ) -> int | float | None:
-    """Return the long grid-level fill price for one candle, or None if untouched.
+    """Return the side-mirrored grid-level fill price, or None if untouched.
 
-    A level trades when the candle low reaches it and fills at the level
-    price; when the candle opens below the level (gap down) the resting buy
-    fills at the open with price improvement. This deliberately diverges from
+    A level trades when the candle reaches it against the position's entry
+    side (the low for a long buy ladder, the high for a short sell ladder)
+    and fills at the level price; a gap through the level fills at the open
+    with price improvement, as a resting limit would. This deliberately diverges from
     the historical simulator, which skipped a gapped-through level for that
     candle; the gap rule here matches the stop/target resolvers above.
     """
@@ -135,9 +144,13 @@ def resolve_grid_entry_fill_price(
         low_price,
         high_price,
     )
-    if low_price > level_price:
+    if side is PositionSide.LONG:
+        if low_price > level_price:
+            return None
+        return open_price if open_price < level_price else level_price
+    if high_price < level_price:
         return None
-    return open_price if open_price < level_price else level_price
+    return open_price if open_price > level_price else level_price
 
 
 def _require_trigger_inputs(
@@ -150,8 +163,6 @@ def _require_trigger_inputs(
 ) -> tuple[int | float, int | float, int | float, int | float]:
     if type(side) is not PositionSide:
         raise SpecValidationError(f"{label} side must be exact PositionSide")
-    if side is PositionSide.SHORT:
-        raise SpecValidationError(f"{label} resolution rejects unsupported short positions")
     values = []
     for name, value in (
         ("trigger price", trigger_price),

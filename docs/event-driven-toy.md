@@ -17,11 +17,19 @@ location.
 
 The complete JSONC config must contain exactly one strategy and instrument. Its
 toy strategy payload has the exact required fields `id`, `class_name`,
-`instrument_ids`, `timeframe`, `direction: "long_only"`, and positive
-`stake_amount`, plus two optional risk-exit declarations: `stop_loss_rate`
-(a positive fraction below 1) and `take_profit_rate` (a positive fraction).
+`instrument_ids`, `timeframe`, `direction` (`"long_only"` or
+`"short_only"`), and positive `stake_amount`, plus two optional risk-exit
+declarations: `stop_loss_rate` (a positive fraction below 1) and
+`take_profit_rate` (a positive fraction; below 1 under `short_only`).
 At entry these resolve against the entry reference price (the fill candle's
-open) into absolute stop and target prices. Opaque profile declarations are
+open) into absolute stop and target prices, mirrored by side: a short's stop
+sits above its entry and its target below, and every declared ladder
+(adjustment trigger, grid levels) mirrors the same way. `short_only` reads
+`enter_short`/`exit_short` signal columns, requires isolated or cross margin
+with `naked_short_enabled`, and keeps the strategy's `can_short` metadata
+neutral — the config, not the strategy class, declares the direction. Short
+stop/target/grid fills use the side-mirrored trigger rules (a short stop
+fires when the high reaches it and gaps fill at the open). Opaque profile declarations are
 fixed to:
 
 ```json

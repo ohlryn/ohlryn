@@ -287,7 +287,14 @@ class AccountLedger:
         if type(side) is not PositionSide:
             raise SpecValidationError("ledger side must be exact PositionSide")
         if side is PositionSide.SHORT:
-            raise SpecValidationError("cash margin without naked_short_enabled rejects short entry")
+            # A naked short needs margin-style accounting: cash margin has no
+            # borrow model, so it stays rejected regardless of the flag.
+            if self._account.margin.policy is MarginPolicy.CASH:
+                raise SpecValidationError("cash margin rejects short entry")
+            if not self._account.margin.naked_short_enabled:
+                raise SpecValidationError(
+                    "short entry requires naked_short_enabled margin"
+                )
         fill_cost = calculate_fill_cost(
             self._cost_model,
             reference_price=reference_price,

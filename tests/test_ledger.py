@@ -1316,3 +1316,132 @@ class TestReducePositionIsolatedMargin:
 
         assert trade.gross_pnl == pytest.approx(14.0)
         assert ledger.cash == pytest.approx(1000 - 0.1 + (8 - 0.048) + (6 - 0.066))
+
+
+def _short_ledger(policy: str = "isolated", naked_short: bool = True, leverage: int = 5):
+    from ohlryn.backtest.ledger import AccountLedger
+
+    account = AccountSpec(
+        settlement_currency="USDT",
+        initial_cash=1000,
+        margin=MarginSpec(
+            policy=policy,
+            leverage=leverage,
+            borrow_enabled=False,
+            naked_short_enabled=naked_short,
+        ),
+    )
+    return AccountLedger(account, (_instrument(),), _cost_model())
+
+
+def _open_short(ledger, *, price: int | float = 10, quantity: int | float = 10, leverage=5):
+    return ledger.open_position(
+        position_id="pos-1",
+        instrument_id="TOY-USDT",
+        side=PositionSide.SHORT,
+        quantity=quantity,
+        reference_price=price,
+        timestamp=_t(1),
+        signal_time=_t(0),
+        leverage=leverage,
+    )
+
+
+class TestShortPositions:
+    def test_short_entry_requires_naked_short_enabled(self) -> None:
+        from ohlryn.backtest.spec import SpecValidationError
+
+        with pytest.raises(SpecValidationError, match="naked_short"):
+            _open_short(_short_ledger(naked_short=False))
+
+    def test_cash_margin_short_stays_rejected(self) -> None:
+        from ohlryn.backtest.spec import SpecValidationError
+
+        # The spec already rejects cash + naked_short_enabled at construction;
+        # a cash ledger without the flag still rejects the short entry itself.
+        with pytest.raises(SpecValidationError, match="naked_short"):
+            _short_ledger(policy="cash", naked_short=True, leverage=1)
+        ledger = _short_ledger(policy="cash", naked_short=False, leverage=1)
+        with pytest.raises(SpecValidationError, match="short"):
+            _open_short(ledger, leverage=1)
+
+    def test_short_entry_reserves_margin_and_debits_commission(self) -> None:
+        ledger = _short_ledger()
+
+        fill = _open_short(ledger)
+
+        # notional 100, margin 20, commission 0.1
+        assert fill.cash_delta == pytest.approx(-0.1)
+        position = ledger.snapshot().open_positions[0]
+        assert position.side is PositionSide.SHORT
+        assert position.margin == pytest.approx(20.0)
+
+    def test_short_close_realizes_inverse_pnl(self) -> None:
+        ledger = _short_ledger()
+        _open_short(ledger)
+
+        fill, trade = ledger.close_position(
+            position_id="pos-1",
+            reference_price=8,
+            timestamp=_t(2),
+            signal_time=_t(1),
+        )
+
+        # short 10@10 closed at 8: gross +20, exit commission 0.08
+        assert trade.gross_pnl == pytest.approx(20.0)
+        assert fill.cash_delta == pytest.approx(20.0 - 0.08)
+        assert ledger.cash == pytest.approx(1000 - 0.1 + 20 - 0.08)
+
+    def test_short_equity_marks_inverse_unrealized(self) -> None:
+        ledger = _short_ledger()
+        _open_short(ledger)
+
+        event = ledger.record_equity(timestamp=_t(2), marks={"TOY-USDT": 11})
+
+        assert event.unrealized_pnl == pytest.approx(-10.0)
+        assert event.equity == pytest.approx(999.9 - 10.0)
+
+    def test_short_add_and_reduce_stay_side_symmetric(self) -> None:
+        ledger = _short_ledger()
+        _open_short(ledger)
+
+        add = ledger.increase_position(
+            position_id="pos-1",
+            quantity=10,
+            reference_price=12,
+            timestamp=_t(2),
+            signal_time=_t(2),
+        )
+        reduce = ledger.reduce_position(
+            position_id="pos-1",
+            quantity=5,
+            reference_price=9,
+            timestamp=_t(3),
+            signal_time=_t(3),
+        )
+
+        # avg entry (100+120)/20 = 11; reduce 5 @ 9 realizes (11-9)*5 = +10
+        assert add.effect.value == "add"
+        position = ledger.snapshot().open_positions[0]
+        assert position.entry_execution_price == pytest.approx(11.0)
+        assert position.realized_pnl == pytest.approx(10.0)
+        assert reduce.cash_delta == pytest.approx(10.0 - 0.045)
+
+    def test_short_funding_sign_credits_positive_rate(self) -> None:
+        from ohlryn.backtest.ledger import AccountLedger
+
+        account = AccountSpec(
+            settlement_currency="USDT",
+            initial_cash=1000,
+            margin=MarginSpec(
+                policy="isolated", leverage=5, borrow_enabled=False, naked_short_enabled=True
+            ),
+        )
+        ledger = AccountLedger(account, (_instrument(),), _funding_cost_model(0.0001))
+        _open_short(ledger)
+
+        event = ledger.apply_funding(position_id="pos-1", reference_price=10, timestamp=_t(2))
+
+        # short receives positive funding: amount negative, cash increases
+        assert event.amount == pytest.approx(-0.01)
+        assert ledger.cash == pytest.approx(999.9 + 0.01)
