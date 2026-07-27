@@ -120,6 +120,11 @@ class PositionState:
     leverage: int | float = 1
     margin: int | float = 0
     adjustment_count: int = 0
+    realized_pnl: int | float = 0
+    reduce_commission: int | float = 0
+    reduce_slippage: int | float = 0
+    reduced_quantity: int | float = 0
+    reduce_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -146,6 +151,9 @@ class TradeEvent:
     net_pnl: int | float
     exit_reason: ExitReason = ExitReason.SIGNAL
     adjustment_count: int = 0
+    reduce_count: int = 0
+    reduced_quantity: int | float = 0
+    reduce_commission: int | float = 0
 
 
 @dataclass(frozen=True)
@@ -415,6 +423,102 @@ class AccountLedger:
         self._fills.append(fill)
         return fill
 
+    def reduce_position(
+        self,
+        *,
+        position_id: str,
+        quantity: int | float,
+        reference_price: int | float,
+        timestamp: datetime,
+        signal_time: datetime,
+    ) -> FillEvent:
+        """Fill one partial market exit and realize PnL for the reduced part.
+
+        The reduced quantity realizes against the average entry execution
+        price and accumulates on the open position; the average entry itself
+        is unchanged. Cash margin credits the reduced execution notional
+        minus commission; margin-style accounting credits the realized PnL
+        minus commission and releases position margin proportionally. A
+        reduction of the full quantity (or more) fails fast: a full close
+        is owned by ``close_position``.
+        """
+
+        _require_nonempty_string(position_id, "ledger position_id")
+        position = self._open.get(position_id)
+        if position is None:
+            raise SpecValidationError(f"unknown open ledger position_id: {position_id}")
+        quantity = _require_finite_number(quantity, "ledger reduce quantity")
+        if quantity >= position.quantity:
+            raise SpecValidationError(
+                "ledger reduce quantity must stay below the open quantity; "
+                "a full close is owned by close_position"
+            )
+        instrument = self._instruments[position.instrument_id]
+        fill_cost = calculate_fill_cost(
+            self._cost_model,
+            reference_price=reference_price,
+            quantity=quantity,
+            multiplier=instrument.multiplier,
+            side=position.side,
+            effect=PositionEffect.REDUCE,
+        )
+        realized = (
+            (fill_cost.execution_price - position.entry_execution_price)
+            * quantity
+            * instrument.multiplier
+            * position.side.value
+        )
+        _require_finite_number(realized, "ledger reduce realized_pnl")
+        if self._account.margin.policy is MarginPolicy.CASH:
+            cash_delta = fill_cost.execution_notional - fill_cost.commission
+        else:
+            cash_delta = realized - fill_cost.commission
+        _require_finite_number(cash_delta, "ledger reduce cash_delta")
+        released_margin = position.margin * (quantity / position.quantity)
+        _require_finite_number(released_margin, "ledger released margin")
+        fill = FillEvent(
+            timestamp=timestamp,
+            signal_time=signal_time,
+            position_id=position_id,
+            instrument_id=instrument.id,
+            side=position.side,
+            effect=PositionEffect.REDUCE,
+            quantity=quantity,
+            reference_price=fill_cost.reference_price,
+            execution_price=fill_cost.execution_price,
+            execution_notional=fill_cost.execution_notional,
+            commission=fill_cost.commission,
+            slippage=fill_cost.slippage,
+            cash_delta=cash_delta,
+        )
+        reduce_count = position.reduce_count + 1
+        self._record_fill_costs(fill, stage=f"reduce-{reduce_count}")
+        self._cash = self._cash + fill.cash_delta
+        self._open[position_id] = PositionState(
+            position_id=position.position_id,
+            instrument_id=position.instrument_id,
+            side=position.side,
+            quantity=position.quantity - quantity,
+            entry_signal_time=position.entry_signal_time,
+            entry_time=position.entry_time,
+            entry_reference_price=position.entry_reference_price,
+            entry_execution_price=position.entry_execution_price,
+            entry_commission=position.entry_commission,
+            entry_slippage=position.entry_slippage,
+            stop_loss=position.stop_loss,
+            take_profit=position.take_profit,
+            leverage=position.leverage,
+            margin=position.margin - released_margin,
+            adjustment_count=position.adjustment_count,
+            realized_pnl=position.realized_pnl + realized,
+            reduce_commission=position.reduce_commission + fill.commission,
+            reduce_slippage=position.reduce_slippage + fill.slippage,
+            reduced_quantity=position.reduced_quantity + quantity,
+            reduce_count=reduce_count,
+        )
+        self._fills.append(fill)
+        return fill
+
     def close_position(
         self,
         *,
@@ -441,17 +545,22 @@ class AccountLedger:
             side=position.side,
             effect=PositionEffect.CLOSE,
         )
-        gross_pnl = (
+        final_leg_pnl = (
             (fill_cost.execution_price - position.entry_execution_price)
             * position.quantity
             * instrument.multiplier
             * position.side.value
         )
+        _require_finite_number(final_leg_pnl, "ledger trade final leg pnl")
+        # Partial reductions already realized part of the round trip; the
+        # trade's gross covers the whole position while cash_delta below
+        # settles only the final leg.
+        gross_pnl = final_leg_pnl + position.realized_pnl
         _require_finite_number(gross_pnl, "ledger trade gross_pnl")
         if self._account.margin.policy is MarginPolicy.CASH:
             cash_delta = fill_cost.execution_notional - fill_cost.commission
         else:
-            cash_delta = gross_pnl - fill_cost.commission
+            cash_delta = final_leg_pnl - fill_cost.commission
         _require_finite_number(cash_delta, "ledger close cash_delta")
         fill = FillEvent(
             timestamp=timestamp,
@@ -468,7 +577,9 @@ class AccountLedger:
             slippage=fill_cost.slippage,
             cash_delta=cash_delta,
         )
-        net_pnl = gross_pnl - position.entry_commission - fill.commission
+        net_pnl = (
+            gross_pnl - position.entry_commission - position.reduce_commission - fill.commission
+        )
         _require_finite_number(net_pnl, "ledger trade net_pnl")
         trade = TradeEvent(
             position_id=position_id,
@@ -491,6 +602,9 @@ class AccountLedger:
             net_pnl=net_pnl,
             exit_reason=exit_reason,
             adjustment_count=position.adjustment_count,
+            reduce_count=position.reduce_count,
+            reduced_quantity=position.reduced_quantity,
+            reduce_commission=position.reduce_commission,
         )
         self._record_fill_costs(fill, stage="exit")
         self._cash = self._cash + fill.cash_delta

@@ -25,6 +25,7 @@ from ohlryn.backtest.artifacts import LocalRunArtifactStore, RunArtifact, RunMan
 from ohlryn.backtest.execution import (
     ExecutionStage,
     resolve_execution_stage_order,
+    resolve_grid_entry_fill_price,
     resolve_stop_loss_fill_price,
     resolve_take_profit_fill_price,
 )
@@ -109,6 +110,14 @@ class BacktestRunInputs:
         object.__setattr__(self, "created_at", created_at)
         if type(self.seed) is not int or not 0 <= self.seed < 2**64:
             raise BacktestRunError("seed must be an explicit unsigned 64-bit integer")
+
+
+@dataclass(slots=True)
+class _GridLevel:
+    """One declared grid ladder price that fills at most once."""
+
+    price: float
+    filled: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -219,7 +228,12 @@ def _validate_supported_scope(spec: BacktestSpec, strategy_class_name: str) -> d
         "max_position_adjustments",
         "adjustment_stake_amount",
     }
-    optional_fields = {"stop_loss_rate", "take_profit_rate"} | adjustment_fields
+    grid_fields = {"grid_step_rate", "grid_levels", "grid_stake_amount"}
+    optional_fields = (
+        {"stop_loss_rate", "take_profit_rate", "take_profit_percent"}
+        | adjustment_fields
+        | grid_fields
+    )
     unknown = sorted(set(payload) - required_fields - optional_fields)
     if unknown:
         raise BacktestRunError(f"unsupported strategy field for toy tracer: {unknown[0]}")
@@ -262,6 +276,35 @@ def _validate_supported_scope(spec: BacktestSpec, strategy_class_name: str) -> d
             "toy strategy adjustment_stake_amount",
             positive=True,
         )
+    declared_grid = grid_fields & set(payload)
+    if declared_grid:
+        absent = sorted(grid_fields - declared_grid)
+        if absent:
+            raise BacktestRunError(f"declarative grid also requires field: {absent[0]}")
+        rate = payload["grid_step_rate"]
+        _require_toy_number(rate, "toy strategy grid_step_rate", positive=True)
+        if not rate < 1:
+            raise BacktestRunError("toy strategy grid_step_rate must be below 1")
+        levels = payload["grid_levels"]
+        if type(levels) is not int or levels < 1:
+            raise BacktestRunError("toy strategy grid_levels must be a positive integer")
+        if not rate * levels < 1:
+            raise BacktestRunError(
+                "toy strategy grid_step_rate times grid_levels must stay below 1 "
+                "so every ladder price stays positive"
+            )
+        _require_toy_number(
+            payload["grid_stake_amount"], "toy strategy grid_stake_amount", positive=True
+        )
+    if "take_profit_percent" in payload:
+        if "take_profit_rate" not in payload:
+            raise BacktestRunError(
+                "toy strategy take_profit_percent requires take_profit_rate"
+            )
+        percent = payload["take_profit_percent"]
+        _require_toy_number(percent, "toy strategy take_profit_percent", positive=True)
+        if not percent < 1:
+            raise BacktestRunError("toy strategy take_profit_percent must be below 1")
     try:
         _require_stable_key(payload["id"], "strategy payload id")
     except SpecValidationError as exc:
@@ -648,6 +691,7 @@ async def _execute(
     pending: tuple[str, datetime] | None = None
     position: Trade | None = None
     adjustments_done = 0
+    grid_ladder: list[_GridLevel] | None = None
     account_stopped = False
     primary_error: BaseException | None = None
     try:
@@ -675,6 +719,15 @@ async def _execute(
                 and not (pending is not None and pending[0] == "exit")
             ):
                 stages.append(ExecutionStage.POSITION_ADJUSTMENT)
+            # Grid levels fill only while exposure exists; the ladder is
+            # anchored at the entry fill, so a pending entry also requests
+            # the stage for same-candle fills below the entry open.
+            if (
+                "grid_step_rate" in payload
+                and (position is not None or (pending is not None and pending[0] == "entry"))
+                and (grid_ladder is None or any(not level.filled for level in grid_ladder))
+            ):
+                stages.append(ExecutionStage.GRID)
             if pending is not None:
                 action, signal_time = pending
                 stages.append(ExecutionStage.ENTRY if action == "entry" else ExecutionStage.EXIT)
@@ -705,7 +758,7 @@ async def _execute(
                     continue
                 if stage in (ExecutionStage.STOP_LOSS, ExecutionStage.TAKE_PROFIT):
                     if position is not None and _apply_risk_exit(
-                        stage, instrument, candle, ledger, position, trade_record
+                        stage, instrument, candle, ledger, position, trade_record, payload
                     ):
                         executor.position = None
                         position = None
@@ -721,7 +774,16 @@ async def _execute(
                     )
                     if candle.open > trigger:
                         continue
-                    _adjust_position(payload, instrument, candle, ledger, position, trade_record)
+                    _fill_position_increase(
+                        payload["adjustment_stake_amount"],
+                        candle.open,
+                        instrument,
+                        candle,
+                        ledger,
+                        position,
+                        trade_record,
+                        label="position adjustment",
+                    )
                     adjustments_done += 1
                     # Added exposure re-applies the same candle's liquidation
                     # decision; the stop stage already ran against the same
@@ -732,6 +794,56 @@ async def _execute(
                     if closed:
                         executor.position = None
                         position = None
+                    if account_stopped:
+                        pending = None
+                        break
+                    continue
+                if stage is ExecutionStage.GRID:
+                    if position is None or grid_ladder is None:
+                        # The exit or a risk stage already flattened the
+                        # position, or the pending entry never filled.
+                        continue
+                    if trade_record is None:
+                        raise BacktestRunError("grid fill has no open trade record")
+                    for level in grid_ladder:
+                        if position is None:
+                            break
+                        if level.filled:
+                            continue
+                        try:
+                            fill_price = resolve_grid_entry_fill_price(
+                                side=position.side,
+                                level_price=level.price,
+                                open_price=candle.open,
+                                low_price=candle.low,
+                                high_price=candle.high,
+                            )
+                        except SpecValidationError as exc:
+                            raise BacktestRunError(
+                                f"grid fill trigger resolution failed: {exc}"
+                            ) from exc
+                        if fill_price is None:
+                            continue
+                        _fill_position_increase(
+                            payload["grid_stake_amount"],
+                            fill_price,
+                            instrument,
+                            candle,
+                            ledger,
+                            position,
+                            trade_record,
+                            label="grid entry",
+                            quantize=True,
+                        )
+                        level.filled = True
+                        closed, account_stopped = _apply_liquidation(
+                            spec, instrument, candle, ledger, position, trade_record
+                        )
+                        if closed:
+                            executor.position = None
+                            position = None
+                        if account_stopped:
+                            break
                     if account_stopped:
                         pending = None
                         break
@@ -755,6 +867,11 @@ async def _execute(
                     )
                     executor.position = position
                     await repository.save_trade(position)
+                    if "grid_step_rate" in payload:
+                        grid_ladder = [
+                            _GridLevel(candle.open * (1 - k * payload["grid_step_rate"]))
+                            for k in range(1, payload["grid_levels"] + 1)
+                        ]
                     # candle_event_order_v1: new exposure re-applies the same
                     # candle's liquidation -> stop_loss before later stages.
                     closed, account_stopped = _apply_liquidation(
@@ -767,6 +884,7 @@ async def _execute(
                         ledger,
                         position,
                         trade_record,
+                        payload,
                     ):
                         executor.position = None
                         position = None
@@ -949,43 +1067,139 @@ def _enter_position(
     }
 
 
+def _reduce_position(
+    percent,
+    reference_price,
+    instrument,
+    candle,
+    ledger: AccountLedger,
+    position,
+    record,
+):
+    """Fill one declared partial exit and mirror it on the trade."""
+
+    # The reducible quantity depends on which adds actually filled, so a
+    # declared percent cannot be pre-aligned by the user; quantize down to
+    # the instrument quantity_step like an exchange order size and fail
+    # fast only when nothing reducible remains.
+    try:
+        step = Decimal(str(instrument.quantity_step))
+        quantity = float(
+            (Decimal(str(position.current_amount)) * Decimal(str(percent))) // step * step
+        )
+    except (InvalidOperation, ZeroDivisionError) as exc:
+        raise BacktestRunError("partial take profit quantity calculation failed") from exc
+    if quantity <= 0:
+        raise BacktestRunError(
+            "partial take profit quantity floors to zero at instrument quantity_step"
+        )
+    try:
+        fill = ledger.reduce_position(
+            position_id=record["trade_id"],
+            quantity=quantity,
+            reference_price=reference_price,
+            timestamp=candle.open_time,
+            signal_time=candle.open_time,
+        )
+    except SpecValidationError as exc:
+        raise BacktestRunError(f"partial take profit rejected: {exc}") from exc
+    order_id = (
+        f"{record['trade_id']}:reduce:"
+        f"{len(position.get_filled_orders(PositionEffect.REDUCE)) + 1}"
+    )
+    position.add_order(
+        Order(
+            order_id=order_id,
+            client_order_id=order_id,
+            timestamp=fill.timestamp,
+            order_type=OrderType.MARKET,
+            position_effect=PositionEffect.REDUCE,
+            symbol=instrument.id,
+            side=PositionSide.SHORT,
+            price=fill.reference_price,
+            avg_price=fill.execution_price,
+            amount=quantity,
+            stake_amount=fill.execution_notional / position.leverage,
+            fees=fill.commission,
+            slippage=fill.slippage,
+            tag="take_profit",
+        )
+    )
+
+
 def _quantity_for_stake(stake_amount, price, multiplier, quantity_step, leverage, label="entry"):
     try:
         quantity = (Decimal(str(stake_amount)) * Decimal(str(leverage))) / (
             Decimal(str(price)) * Decimal(str(multiplier))
         )
-        step_units = quantity / Decimal(str(quantity_step))
+    except (InvalidOperation, ZeroDivisionError) as exc:
+        raise BacktestRunError(f"{label} quantity calculation failed") from exc
+    _require_step_aligned(quantity, quantity_step, label)
+    return float(quantity)
+
+
+def _require_step_aligned(quantity, quantity_step, label):
+    try:
+        step_units = Decimal(str(quantity)) / Decimal(str(quantity_step))
     except (InvalidOperation, ZeroDivisionError) as exc:
         raise BacktestRunError(f"{label} quantity calculation failed") from exc
     if step_units != step_units.to_integral_value():
         raise BacktestRunError(
-            f"{label} quantity derived from its stake amount must align with "
-            "instrument quantity_step"
+            f"{label} quantity must align with instrument quantity_step"
         )
-    return float(quantity)
 
 
-def _adjust_position(payload, instrument, candle, ledger: AccountLedger, position, record):
-    """Fill one declared add at the candle open and mirror it on the trade."""
+def _fill_position_increase(
+    stake_amount,
+    reference_price,
+    instrument,
+    candle,
+    ledger: AccountLedger,
+    position,
+    record,
+    *,
+    label,
+    quantize=False,
+):
+    """Fill one exposure-increasing add at the given price and mirror it.
 
-    quantity = _quantity_for_stake(
-        payload["adjustment_stake_amount"],
-        candle.open,
-        instrument.multiplier,
-        instrument.quantity_step,
-        position.leverage,
-        label="position adjustment",
-    )
+    With ``quantize`` the declared stake is a budget cap and the quantity
+    floors to the instrument quantity_step — used where the fill price is
+    path-dependent (a gap-improved grid level) and cannot be pre-aligned.
+    """
+
+    if quantize:
+        try:
+            step = Decimal(str(instrument.quantity_step))
+            raw = (Decimal(str(stake_amount)) * Decimal(str(position.leverage))) / (
+                Decimal(str(reference_price)) * Decimal(str(instrument.multiplier))
+            )
+            quantity = float(raw // step * step)
+        except (InvalidOperation, ZeroDivisionError) as exc:
+            raise BacktestRunError(f"{label} quantity calculation failed") from exc
+        if quantity <= 0:
+            raise BacktestRunError(
+                f"{label} quantity floors to zero at instrument quantity_step"
+            )
+    else:
+        quantity = _quantity_for_stake(
+            stake_amount,
+            reference_price,
+            instrument.multiplier,
+            instrument.quantity_step,
+            position.leverage,
+            label=label,
+        )
     try:
         fill = ledger.increase_position(
             position_id=record["trade_id"],
             quantity=quantity,
-            reference_price=candle.open,
+            reference_price=reference_price,
             timestamp=candle.open_time,
             signal_time=candle.open_time,
         )
     except SpecValidationError as exc:
-        raise BacktestRunError(f"adjustment rejected: {exc}") from exc
+        raise BacktestRunError(f"{label} rejected: {exc}") from exc
     order_id = (
         f"{record['trade_id']}:add:"
         f"{len(position.get_filled_orders(PositionEffect.ADD)) + 1}"
@@ -1002,7 +1216,9 @@ def _adjust_position(payload, instrument, candle, ledger: AccountLedger, positio
             price=fill.reference_price,
             avg_price=fill.execution_price,
             amount=quantity,
-            stake_amount=payload["adjustment_stake_amount"],
+            # The deployed stake, not the declared budget: on a quantized
+            # gap fill the two differ by the floored remainder.
+            stake_amount=fill.execution_notional / position.leverage,
             fees=fill.commission,
             slippage=fill.slippage,
         )
@@ -1016,6 +1232,7 @@ def _apply_risk_exit(
     ledger: AccountLedger,
     position,
     record,
+    payload,
 ) -> bool:
     if stage is ExecutionStage.STOP_LOSS:
         trigger_price = position.stop_loss
@@ -1041,6 +1258,21 @@ def _apply_risk_exit(
         return False
     if record is None:
         raise BacktestRunError("risk exit has no open trade record")
+    if stage is ExecutionStage.TAKE_PROFIT and "take_profit_percent" in payload:
+        # Declared partial take profit: reduce once at the resolved price,
+        # then disarm the target so it never re-fires (the historical
+        # simulator stops when the callback returns no further request).
+        _reduce_position(
+            payload["take_profit_percent"],
+            fill_price,
+            instrument,
+            candle,
+            ledger,
+            position,
+            record,
+        )
+        position.take_profit_request = None
+        return False
     _exit_position(
         instrument,
         fill_price,
@@ -1089,6 +1321,9 @@ def _exit_position(
             "entry_commission": trade_event.entry_commission,
             "entry_slippage": trade_event.entry_slippage,
             "adjustment_count": trade_event.adjustment_count,
+            "reduce_count": trade_event.reduce_count,
+            "reduced_quantity": trade_event.reduced_quantity,
+            "reduce_commission": trade_event.reduce_commission,
             "exit_signal_time": _timestamp(trade_event.exit_signal_time),
             "exit_time": _timestamp(trade_event.exit_time),
             "exit_reference_price": trade_event.exit_reference_price,

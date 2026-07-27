@@ -110,6 +110,36 @@ def resolve_take_profit_fill_price(
     return open_price if open_price > trigger_price else trigger_price
 
 
+def resolve_grid_entry_fill_price(
+    *,
+    side: PositionSide,
+    level_price: int | float,
+    open_price: int | float,
+    low_price: int | float,
+    high_price: int | float,
+) -> int | float | None:
+    """Return the long grid-level fill price for one candle, or None if untouched.
+
+    A level trades when the candle low reaches it and fills at the level
+    price; when the candle opens below the level (gap down) the resting buy
+    fills at the open with price improvement. This deliberately diverges from
+    the historical simulator, which skipped a gapped-through level for that
+    candle; the gap rule here matches the stop/target resolvers above.
+    """
+
+    level_price, open_price, low_price, high_price = _require_trigger_inputs(
+        "grid entry",
+        side,
+        level_price,
+        open_price,
+        low_price,
+        high_price,
+    )
+    if low_price > level_price:
+        return None
+    return open_price if open_price < level_price else level_price
+
+
 def _require_trigger_inputs(
     label: str,
     side: PositionSide,
@@ -143,6 +173,7 @@ __all__ = [
     "CANDLE_EVENT_ORDER_V1_STAGE_ORDER",
     "ExecutionStage",
     "resolve_execution_stage_order",
+    "resolve_grid_entry_fill_price",
     "resolve_stop_loss_fill_price",
     "resolve_take_profit_fill_price",
 ]

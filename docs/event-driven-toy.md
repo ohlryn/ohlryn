@@ -147,6 +147,34 @@ candle's liquidation and stop checks immediately after the entry fill. Every
 closed trade records its `exit_reason` (`signal`, `stop_loss`, `take_profit`,
 or `liquidation`).
 
+Three declarative, engine-driven ladders extend the payload (their callback
+capability groups stay unsupported and fail fast). An add ladder
+(`adjustment_trigger_rate` / `max_position_adjustments` /
+`adjustment_stake_amount`, all-or-none) buys once per candle at the open when
+the open trades at or below the average entry execution price times one minus
+the trigger rate — never on a candle whose queued signal exit fills at that
+same open. A grid (`grid_step_rate` / `grid_levels` / `grid_stake_amount`,
+all-or-none, step times levels below one) anchors level prices at the entry
+reference open and fills each level at most once when the candle low reaches
+it: at the level price, or at the open with price improvement when the candle
+gaps below the level — the same gap rule as the stop/target resolvers, and a
+deliberate divergence from the historical simulator, which skipped a
+gapped-through level for that candle. Because the gap fill price is
+path-dependent, the grid stake is a budget cap and the fill quantity floors
+to the instrument quantity_step. Every exposure-increasing fill grows
+the position at its quantity-weighted average entry, re-applies the same
+candle's liquidation decision, and fails the run on insufficient cash or free
+margin instead of silently skipping. A partial target (`take_profit_percent`,
+requires `take_profit_rate`) reduces that fraction of the position once at
+the resolved target price and then disarms; the reduce quantity is quantized
+down to the instrument quantity_step (the fillable amount depends on which
+adds actually filled, so it cannot be pre-aligned), the reduced quantity
+realizes against the average entry, and margin-style accounting releases
+position margin proportionally. The trade record carries `adjustment_count`,
+`reduce_count`, `reduced_quantity`, and `reduce_commission`; for a
+reduce-bearing trade its `quantity` is the final closed leg while `gross_pnl`
+covers the whole round trip including the reduced part.
+
 Under isolated margin the ledger switches to margin-style accounting: entry
 reserves `notional / leverage` as position margin and debits only commission;
 close credits realized PnL minus commission; equity marks cash plus unrealized

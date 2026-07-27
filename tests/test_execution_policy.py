@@ -343,3 +343,45 @@ class TestTakeProfitFillPrice:
                 low_price=99.0,
                 high_price=111.0,
             )
+
+
+class TestGridEntryFillPrice:
+    @staticmethod
+    def _resolve(level, open_, low, high):
+        from ohlryn.backtest import resolve_grid_entry_fill_price
+        from ohlryn.models.trade import PositionSide
+
+        return resolve_grid_entry_fill_price(
+            side=PositionSide.LONG,
+            level_price=level,
+            open_price=open_,
+            low_price=low,
+            high_price=high,
+        )
+
+    def test_no_fill_when_low_stays_above_the_level(self) -> None:
+        assert self._resolve(9.9, 10.2, 10.0, 10.4) is None
+
+    def test_traded_through_level_fills_at_the_level_price(self) -> None:
+        assert self._resolve(9.9, 10.2, 9.85, 10.4) == 9.9
+
+    def test_gap_below_level_fills_at_the_open(self) -> None:
+        # A resting buy limit crosses a gap-down open at the better price.
+        assert self._resolve(9.9, 8.5, 8.3, 8.7) == 8.5
+
+    def test_touch_exactly_at_the_level_fills_there(self) -> None:
+        assert self._resolve(9.9, 10.0, 9.9, 10.2) == 9.9
+
+    def test_short_side_fails_fast(self) -> None:
+        from ohlryn.backtest import resolve_grid_entry_fill_price
+        from ohlryn.backtest.spec import SpecValidationError
+        from ohlryn.models.trade import PositionSide
+
+        with pytest.raises(SpecValidationError, match="short"):
+            resolve_grid_entry_fill_price(
+                side=PositionSide.SHORT,
+                level_price=9.9,
+                open_price=10.0,
+                low_price=9.8,
+                high_price=10.2,
+            )

@@ -1171,3 +1171,148 @@ class TestIncreasePositionIsolatedMargin:
 
         # notional 9 * 20 = 180 -> funding 0.018
         assert event.amount == pytest.approx(0.018)
+
+
+def _reduce(ledger, *, price: int | float = 12, quantity: int | float = 4, hour: int = 2):
+    return ledger.reduce_position(
+        position_id="pos-1",
+        quantity=quantity,
+        reference_price=price,
+        timestamp=_t(hour),
+        signal_time=_t(hour),
+    )
+
+
+class TestReducePositionCashMargin:
+    def test_reduce_credits_notional_and_realizes_partial_pnl(self) -> None:
+        from ohlryn.models.trade import PositionEffect
+
+        ledger = _ledger()
+        _open(ledger, price=10, quantity=10)
+
+        fill = _reduce(ledger, price=12, quantity=4)
+
+        assert fill.effect is PositionEffect.REDUCE
+        assert fill.execution_notional == pytest.approx(48.0)
+        assert fill.commission == pytest.approx(0.048)
+        assert fill.cash_delta == pytest.approx(48.0 - 0.048)
+        position = ledger.snapshot().open_positions[0]
+        assert position.quantity == pytest.approx(6.0)
+        assert position.entry_execution_price == pytest.approx(10.0)
+        assert position.realized_pnl == pytest.approx((12 - 10) * 4)
+        assert position.reduce_commission == pytest.approx(0.048)
+        assert position.reduce_count == 1
+
+    def test_close_after_reduce_nets_partial_and_final_legs(self) -> None:
+        ledger = _ledger()
+        _open(ledger, price=10, quantity=10)
+        _reduce(ledger, price=12, quantity=4)
+
+        _, trade = ledger.close_position(
+            position_id="pos-1",
+            reference_price=11,
+            timestamp=_t(3),
+            signal_time=_t(2),
+        )
+
+        assert trade.quantity == pytest.approx(6.0)
+        assert trade.reduced_quantity == pytest.approx(4.0)
+        assert trade.reduce_count == 1
+        assert trade.gross_pnl == pytest.approx(8 + (11 - 10) * 6)
+        exit_commission = 11 * 6 * 0.001
+        assert trade.net_pnl == pytest.approx(14 - 0.1 - 0.048 - exit_commission)
+        assert ledger.cash == pytest.approx(1000 + trade.net_pnl)
+
+    def test_reduce_rejects_full_or_excess_quantity(self) -> None:
+        from ohlryn.backtest.spec import SpecValidationError
+
+        ledger = _ledger()
+        _open(ledger, price=10, quantity=10)
+
+        for quantity in (10, 11):
+            with pytest.raises(SpecValidationError, match="full close"):
+                _reduce(ledger, quantity=quantity)
+
+    def test_reduce_unknown_position_fails_fast(self) -> None:
+        from ohlryn.backtest.spec import SpecValidationError
+
+        ledger = _ledger()
+
+        with pytest.raises(SpecValidationError, match="unknown open ledger position_id"):
+            _reduce(ledger)
+
+    def test_two_reduces_accumulate_and_record_unique_costs(self) -> None:
+        ledger = _ledger()
+        _open(ledger, price=10, quantity=10)
+
+        _reduce(ledger, price=12, quantity=4, hour=2)
+        _reduce(ledger, price=9, quantity=3, hour=3)
+
+        snapshot = ledger.snapshot()
+        position = snapshot.open_positions[0]
+        assert position.quantity == pytest.approx(3.0)
+        assert position.realized_pnl == pytest.approx(8 + (9 - 10) * 3)
+        assert position.reduce_count == 2
+        commission_ids = {
+            event.application_id
+            for event in snapshot.costs.events
+            if event.component.value == "commission"
+        }
+        assert len(commission_ids) == 3
+
+    def test_equity_after_reduce_marks_remaining_quantity(self) -> None:
+        ledger = _ledger()
+        _open(ledger, price=10, quantity=10)
+        _reduce(ledger, price=12, quantity=4)
+
+        event = ledger.record_equity(timestamp=_t(3), marks={"TOY-USDT": 11})
+
+        assert event.position_value == pytest.approx(66.0)
+        assert event.equity == pytest.approx(ledger.cash + 66.0)
+
+
+class TestReducePositionIsolatedMargin:
+    def test_isolated_reduce_credits_realized_and_releases_margin(self) -> None:
+        ledger = _isolated_ledger()
+        ledger.open_position(
+            position_id="pos-1",
+            instrument_id="TOY-USDT",
+            side=PositionSide.LONG,
+            quantity=10,
+            reference_price=10,
+            timestamp=_t(1),
+            signal_time=_t(0),
+            leverage=5,
+        )
+
+        fill = _reduce(ledger, price=12, quantity=4)
+
+        # realized 8, commission 0.048, margin 20 -> released 8 (4/10)
+        assert fill.cash_delta == pytest.approx(8 - 0.048)
+        position = ledger.snapshot().open_positions[0]
+        assert position.margin == pytest.approx(20.0 * 0.6)
+        assert position.realized_pnl == pytest.approx(8.0)
+
+    def test_isolated_close_after_reduce_matches_cash_conservation(self) -> None:
+        ledger = _isolated_ledger()
+        ledger.open_position(
+            position_id="pos-1",
+            instrument_id="TOY-USDT",
+            side=PositionSide.LONG,
+            quantity=10,
+            reference_price=10,
+            timestamp=_t(1),
+            signal_time=_t(0),
+            leverage=5,
+        )
+        _reduce(ledger, price=12, quantity=4)
+
+        _, trade = ledger.close_position(
+            position_id="pos-1",
+            reference_price=11,
+            timestamp=_t(3),
+            signal_time=_t(2),
+        )
+
+        assert trade.gross_pnl == pytest.approx(14.0)
+        assert ledger.cash == pytest.approx(1000 - 0.1 + (8 - 0.048) + (6 - 0.066))
