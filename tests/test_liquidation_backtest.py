@@ -59,7 +59,7 @@ class TestIsolatedLiquidation:
             ],
         )
 
-        trade = result.artifact.trades[0]
+        trade = result.artifact.trades.records[0]
         assert trade["exit_reason"] == "liquidation"
         assert trade["exit_reference_price"] == pytest.approx(85.0)
         assert trade["exit_time"] == "2026-01-01T02:00:00.000000Z"
@@ -80,7 +80,7 @@ class TestIsolatedLiquidation:
             strategy_extra={"stop_loss_rate": 0.05},
         )
 
-        trade = result.artifact.trades[0]
+        trade = result.artifact.trades.records[0]
         assert trade["exit_reason"] == "liquidation"
         assert trade["exit_reference_price"] == pytest.approx(85.0)
 
@@ -94,7 +94,7 @@ class TestIsolatedLiquidation:
             ],
         )
 
-        trade = result.artifact.trades[0]
+        trade = result.artifact.trades.records[0]
         assert trade["exit_reason"] == "liquidation"
         assert trade["entry_time"] == trade["exit_time"] == "2026-01-01T01:00:00.000000Z"
 
@@ -110,16 +110,16 @@ class TestIsolatedLiquidation:
             strategy_source=_ENTRY_AND_EXIT_STRATEGY,
         )
 
-        trade = result.artifact.trades[0]
+        trade = result.artifact.trades.records[0]
         assert trade["exit_reason"] == "signal"
         assert trade["exit_reference_price"] == 106
         entry_commission = 100 * 5 * 0.001
         exit_commission = 106 * 5 * 0.001
         realized = (106 - 100) * 5
         expected_final = 1000 - entry_commission + realized - exit_commission
-        assert result.artifact.report["final_cash"] == pytest.approx(expected_final)
+        assert result.report["final_cash"] == pytest.approx(expected_final)
         # Held candles mark equity as cash + unrealized, not cash + market value.
-        held_row = result.artifact.equity[2]
+        held_row = result.artifact.equity.records[2]
         assert held_row["equity"] == pytest.approx((1000 - entry_commission) + (104 - 100) * 5)
 
     def test_cash_margin_scope_still_requires_leverage_one(self, tmp_path: Path) -> None:
@@ -150,7 +150,7 @@ class TestIsolatedEdgeCoverage:
             ],
         )
 
-        trade = result.artifact.trades[0]
+        trade = result.artifact.trades.records[0]
         assert trade["exit_reason"] == "liquidation"
         assert trade["exit_reference_price"] == pytest.approx(85.0)
 
@@ -166,7 +166,7 @@ class TestIsolatedEdgeCoverage:
             slippage_rate=0.001,
         )
 
-        trade = result.artifact.trades[0]
+        trade = result.artifact.trades.records[0]
         assert trade["exit_reason"] == "liquidation"
         # The liquidation price derives from the slipped entry execution price.
         liquidation_price = (100 * 1.001) * 0.85
@@ -185,13 +185,13 @@ class TestIsolatedEdgeCoverage:
             strategy_extra={"take_profit_rate": 0.05},
         )
 
-        trade = result.artifact.trades[0]
+        trade = result.artifact.trades.records[0]
         assert trade["exit_reason"] == "take_profit"
         assert trade["exit_reference_price"] == pytest.approx(105.0)
         entry_commission = 100 * 5 * 0.001
         exit_commission = 105 * 5 * 0.001
         expected_final = 1000 - entry_commission + (105 - 100) * 5 - exit_commission
-        assert result.artifact.report["final_cash"] == pytest.approx(expected_final)
+        assert result.report["final_cash"] == pytest.approx(expected_final)
 
     def test_entry_beyond_free_margin_fails_fast_through_the_runner(self, tmp_path: Path) -> None:
         from ohlryn.backtest import BacktestRunError, run_backtest
@@ -248,14 +248,14 @@ class TestFundingStage:
         )
         result = run_backtest(inputs)
 
-        trade = result.artifact.trades[0]
+        trade = result.artifact.trades.records[0]
         assert trade["exit_reason"] == "signal"
         entry_commission = 100 * 5 * 0.001
         exit_commission = 106 * 5 * 0.001
         realized = (106 - 100) * 5
         funding = (102 * 5 * 0.0001) + (106 * 5 * 0.0001)
         expected_final = 1000 - entry_commission + realized - exit_commission - funding
-        assert result.artifact.report["final_cash"] == pytest.approx(expected_final)
+        assert result.report["final_cash"] == pytest.approx(expected_final)
         # Funding never contaminates trade PnL.
         assert trade["net_pnl"] == pytest.approx(
             trade["gross_pnl"] - trade["entry_commission"] - trade["exit_commission"]
@@ -281,7 +281,7 @@ class TestFundingStage:
         exit_commission = 106 * 5 * 0.001
         realized = (106 - 100) * 5
         expected_final = 1000 - entry_commission + realized - exit_commission + funding_credit
-        assert result.artifact.report["final_cash"] == pytest.approx(expected_final)
+        assert result.report["final_cash"] == pytest.approx(expected_final)
 
     def test_cash_margin_with_enabled_funding_still_fails_fast(self, tmp_path: Path) -> None:
         from ohlryn.backtest import BacktestRunError, run_backtest
@@ -318,17 +318,17 @@ class TestFundingStage:
         )
         result = run_backtest(inputs)
 
-        trade = result.artifact.trades[0]
+        trade = result.artifact.trades.records[0]
         assert trade["exit_reason"] == "liquidation"
         # Funding (rank 0) accrued at the breach candle's open before the
         # liquidation stage closed the position.
         funding = 96 * 5 * 0.0001
-        assert result.artifact.report["funding_total"] == pytest.approx(funding)
+        assert result.report["funding_total"] == pytest.approx(funding)
         entry_commission = 100 * 5 * 0.001
         exit_commission = 85 * 5 * 0.001
         realized = (85 - 100) * 5
         expected_final = 1000 - entry_commission + realized - exit_commission - funding
-        assert result.artifact.report["final_cash"] == pytest.approx(expected_final)
+        assert result.report["final_cash"] == pytest.approx(expected_final)
 
 
 class TestCrossLiquidation:
@@ -361,15 +361,15 @@ class TestCrossLiquidation:
         )
         result = run_backtest(inputs)
 
-        trade = result.artifact.trades[0]
+        trade = result.artifact.trades.records[0]
         assert trade["exit_reason"] == "liquidation"
         # Cross closes at the worst-case mark (the candle low).
         assert trade["exit_reference_price"] == pytest.approx(84.0)
-        assert result.artifact.report["status"] == "account_stopped"
-        assert result.artifact.report["final_cash"] == 0
+        assert result.report["status"] == "account_stopped"
+        assert result.report["final_cash"] == 0
         # The equity series ends with the terminal zero on the breach candle;
         # later candles are never processed.
-        rows = result.artifact.equity
+        rows = result.artifact.equity.records
         assert rows[-1]["equity"] == 0
         assert rows[-1]["timestamp"] == "2026-01-01T02:00:00.000000Z"
         assert len(rows) == 3
@@ -389,14 +389,14 @@ class TestCrossLiquidation:
         )
         result = run_backtest(inputs)
 
-        trade = result.artifact.trades[0]
+        trade = result.artifact.trades.records[0]
         assert trade["exit_reason"] == "signal"
-        assert result.artifact.report["status"] == "completed"
+        assert result.report["status"] == "completed"
         entry_commission = 100 * 50 * 0.001
         exit_commission = 106 * 50 * 0.001
         realized = (106 - 100) * 50
         expected_final = 1000 - entry_commission + realized - exit_commission
-        assert result.artifact.report["final_cash"] == pytest.approx(expected_final)
+        assert result.report["final_cash"] == pytest.approx(expected_final)
 
     def test_stopped_artifact_round_trips_through_the_reader(self, tmp_path: Path) -> None:
         from ohlryn.backtest import ArtifactReader, build_generic_summary, run_backtest
@@ -434,11 +434,11 @@ class TestCrossLiquidation:
         )
         result = run_backtest(inputs)
 
-        trade = result.artifact.trades[0]
+        trade = result.artifact.trades.records[0]
         assert trade["exit_reason"] == "liquidation"
         assert trade["entry_time"] == trade["exit_time"] == "2026-01-01T01:00:00.000000Z"
-        assert result.artifact.report["status"] == "account_stopped"
-        rows = result.artifact.equity
+        assert result.report["status"] == "account_stopped"
+        rows = result.artifact.equity.records
         assert len(rows) == 2
         assert rows[-1]["equity"] == 0
 
@@ -461,10 +461,10 @@ class TestCrossLiquidation:
         inputs.config_path.write_text(json.dumps(config), encoding="utf-8")
         result = run_backtest(inputs)
 
-        trade = result.artifact.trades[0]
+        trade = result.artifact.trades.records[0]
         assert trade["exit_reason"] == "liquidation"
         assert trade["exit_reference_price"] == pytest.approx(80.0)
-        assert result.artifact.report["status"] == "account_stopped"
+        assert result.report["status"] == "account_stopped"
 
     def test_cross_position_accrues_funding_on_carried_candles(self, tmp_path: Path) -> None:
         from ohlryn.backtest import run_backtest
@@ -489,5 +489,5 @@ class TestCrossLiquidation:
         result = run_backtest(inputs)
 
         funding = (102 * 50 * 0.0001) + (106 * 50 * 0.0001)
-        assert result.artifact.report["status"] == "completed"
-        assert result.artifact.report["funding_total"] == pytest.approx(funding)
+        assert result.report["status"] == "completed"
+        assert result.report["funding_total"] == pytest.approx(funding)

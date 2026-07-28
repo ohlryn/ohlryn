@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -13,6 +13,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
+from ohlryn.backtest.accounting import CostComponent
 from ohlryn.backtest.artifacts import (
     ArtifactDataset,
     ArtifactDatasetState,
@@ -29,6 +30,7 @@ GENERIC_REPORT_SCHEMA_VERSION = 1
 GENERIC_SUMMARY_DEFINITION_ID = "generic-summary"
 GENERIC_SUMMARY_DEFINITION_VERSION = 1
 _DATASET_NAMES = ("trades", "equity", "costs", "liquidations")
+_COST_COMPONENTS = frozenset(component.value for component in CostComponent)
 _V1_MANIFEST_KEYS = {
     "artifact_content_fingerprint",
     "build_version",
@@ -100,6 +102,26 @@ class TradeResult:
 
 
 @dataclass(frozen=True, slots=True)
+class CostRecord:
+    """One canonical cost application projected from the artifact cost ledger."""
+
+    event_id: str
+    timestamp: datetime
+    component: str
+    amount: int | float
+
+
+@dataclass(frozen=True, slots=True)
+class LiquidationRecord:
+    """One canonical forced close projected from the artifact liquidation stream."""
+
+    event_id: str
+    timestamp: datetime
+    position_id: str | None
+    instrument_id: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class CanonicalReportModel:
     """Immutable typed view constructed from canonical artifact inputs."""
 
@@ -110,6 +132,8 @@ class CanonicalReportModel:
     trades_availability: DatasetAvailability
     costs_availability: DatasetAvailability
     liquidations_availability: DatasetAvailability
+    costs: tuple[CostRecord, ...] = ()
+    liquidations: tuple[LiquidationRecord, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -198,11 +222,115 @@ class ArtifactReader:
         return _read_v1(path, manifest_bytes, manifest)
 
 
+@dataclass(frozen=True, slots=True)
+class ReportDefinition:
+    """One named, versioned metric set computed from the canonical report model."""
+
+    definition_id: str
+    definition_version: int
+    build_metrics: Callable[[CanonicalReportModel], Mapping[str, ReportMetric]]
+
+
+class ReportDefinitionRegistry:
+    """Look up report definitions by name and project them in a canonical order.
+
+    Reporting extends along the metric-set axis, not the output-format axis.
+    A caller adds a new way to report by registering another definition; the
+    serialization envelope and the availability vocabulary stay fixed. Ordering
+    is by definition ID rather than registration order so that serializing
+    several reports is deterministic no matter how the registry was populated.
+    """
+
+    def __init__(self) -> None:
+        self._definitions: dict[str, ReportDefinition] = {}
+
+    def register(self, definition: ReportDefinition) -> None:
+        """Add one definition, refusing to silently replace an existing name."""
+
+        if type(definition) is not ReportDefinition:
+            raise SpecValidationError(
+                "report registry requires an exact ReportDefinition"
+            )
+        if definition.definition_id in self._definitions:
+            raise SpecValidationError(
+                f"duplicate report definition: {definition.definition_id}"
+            )
+        self._definitions[definition.definition_id] = definition
+
+    def get(self, definition_id: str) -> ReportDefinition:
+        """Return one registered definition or fail closed on an unknown name."""
+
+        try:
+            return self._definitions[definition_id]
+        except KeyError as exc:
+            raise SpecValidationError(
+                f"unknown report definition: {definition_id!r}"
+            ) from exc
+
+    def definition_ids(self) -> tuple[str, ...]:
+        """Return every registered definition ID in canonical order."""
+
+        return tuple(sorted(self._definitions))
+
+    def build(self, definition_id: str, model: CanonicalReportModel) -> GenericReport:
+        """Project one registered definition over a validated canonical model."""
+
+        definition = self.get(definition_id)
+        if type(model) is not CanonicalReportModel:
+            raise SpecValidationError(
+                "report input must be an exact CanonicalReportModel"
+            )
+        return GenericReport(
+            report_schema_version=GENERIC_REPORT_SCHEMA_VERSION,
+            definition_id=definition.definition_id,
+            definition_version=definition.definition_version,
+            source=model.source,
+            metrics=_require_metric_mapping(
+                definition.build_metrics(model),
+                definition.definition_id,
+            ),
+        )
+
+    def build_all(self, model: CanonicalReportModel) -> tuple[GenericReport, ...]:
+        """Project every registered definition in canonical definition-ID order."""
+
+        return tuple(
+            self.build(definition_id, model) for definition_id in self.definition_ids()
+        )
+
+
+def _require_metric_mapping(
+    value: object,
+    definition_id: str,
+) -> Mapping[str, ReportMetric]:
+    """Hold a registered definition to the metric contract before it is serialized."""
+
+    if not isinstance(value, Mapping):
+        raise SpecValidationError(
+            f"report definition {definition_id!r} must produce a metric mapping"
+        )
+    for name, metric in value.items():
+        if type(name) is not str or not name:
+            raise SpecValidationError(
+                f"report definition {definition_id!r} metric names must be non-empty strings"
+            )
+        if type(metric) is not ReportMetric:
+            raise SpecValidationError(
+                f"report definition {definition_id!r} metric {name!r} "
+                "must be an exact ReportMetric"
+            )
+    return value
+
+
 def build_generic_summary(model: CanonicalReportModel) -> GenericReport:
     """Project the minimal generic-summary-v1 metric set from raw typed inputs."""
 
-    if type(model) is not CanonicalReportModel:
-        raise SpecValidationError("generic report input must be an exact CanonicalReportModel")
+    return REPORT_DEFINITIONS.build(GENERIC_SUMMARY_DEFINITION_ID, model)
+
+
+def _build_generic_summary_metrics(
+    model: CanonicalReportModel,
+) -> Mapping[str, ReportMetric]:
     if not model.equity:
         raise SpecValidationError("generic summary requires at least one equity point")
 
@@ -220,22 +348,23 @@ def build_generic_summary(model: CanonicalReportModel) -> GenericReport:
         peak = max(peak, value)
         minimum_drawdown = min(minimum_drawdown, ((value / peak) - 1) * 100)
 
-    metrics = {
+    return {
         "period_start": _available(_format_utc(first.timestamp), "utc_timestamp"),
         "period_end": _available(_format_utc(last.timestamp), "utc_timestamp"),
         "roi": _available(roi, "percent"),
         "mtm_mdd": _available(_round_metric(minimum_drawdown), "percent"),
         "trade_count": _available(len(model.trades), "count"),
-        "cost_total": _unavailable("v1-cost-ledger-unavailable"),
-        "liquidation_count": _unavailable("v1-liquidation-events-unavailable"),
+        "cost_total": _from_dataset(
+            model.costs_availability,
+            lambda: _round_metric(sum(record.amount for record in model.costs)),
+            "amount",
+        ),
+        "liquidation_count": _from_dataset(
+            model.liquidations_availability,
+            lambda: len(model.liquidations),
+            "count",
+        ),
     }
-    return GenericReport(
-        report_schema_version=GENERIC_REPORT_SCHEMA_VERSION,
-        definition_id=GENERIC_SUMMARY_DEFINITION_ID,
-        definition_version=GENERIC_SUMMARY_DEFINITION_VERSION,
-        source=model.source,
-        metrics=metrics,
-    )
 
 
 def _read_v1(
@@ -345,6 +474,8 @@ def _read_v1(
         trades_availability=availability["trades"],
         costs_availability=availability["costs"],
         liquidations_availability=availability["liquidations"],
+        costs=_read_v1_costs(payloads.get("costs", [])),
+        liquidations=_read_v1_liquidations(payloads.get("liquidations", [])),
     )
 
 
@@ -505,6 +636,50 @@ def _read_v1_trades(
     return tuple(trades)
 
 
+def _read_v1_costs(payload: list[Any]) -> tuple[CostRecord, ...]:
+    """Project the canonical cost ledger, mirroring the accounting cost event."""
+
+    records: list[CostRecord] = []
+    for index, value in enumerate(payload):
+        label = f"run artifact costs item {index}"
+        record = _require_mapping(value, label)
+        component = _require_string(record.get("component"), f"{label} component")
+        if component not in _COST_COMPONENTS:
+            raise SpecValidationError(
+                f"{label} component must be commission, slippage, or funding"
+            )
+        amount = _require_finite_number(record.get("amount"), f"{label} amount")
+        if component == "slippage" and amount < 0:
+            raise SpecValidationError(f"{label} slippage amount must be non-negative")
+        records.append(
+            CostRecord(
+                event_id=_require_string(record.get("event_id"), f"{label} event_id"),
+                timestamp=_parse_utc(record.get("timestamp"), f"{label} timestamp"),
+                component=component,
+                amount=amount,
+            )
+        )
+    return tuple(records)
+
+
+def _read_v1_liquidations(payload: list[Any]) -> tuple[LiquidationRecord, ...]:
+    """Project the canonical forced-close stream, mirroring the risk liquidation event."""
+
+    records: list[LiquidationRecord] = []
+    for index, value in enumerate(payload):
+        label = f"run artifact liquidations item {index}"
+        record = _require_mapping(value, label)
+        records.append(
+            LiquidationRecord(
+                event_id=_require_string(record.get("event_id"), f"{label} event_id"),
+                timestamp=_parse_utc(record.get("timestamp"), f"{label} timestamp"),
+                position_id=_optional_string(record.get("position_id")),
+                instrument_id=_optional_string(record.get("instrument_id")),
+            )
+        )
+    return tuple(records)
+
+
 def _read_regular_file(path: Path) -> bytes:
     if path.is_symlink() or not path.is_file():
         raise SpecValidationError(f"run artifact requires regular file: {path.name}")
@@ -630,16 +805,161 @@ def _unavailable(reason: str) -> ReportMetric:
     return ReportMetric(DatasetState.UNAVAILABLE, reason=reason)
 
 
+def _from_dataset(
+    availability: DatasetAvailability,
+    value: Callable[[], int | float],
+    unit: str,
+) -> ReportMetric:
+    """Carry a dataset's own availability into the metric it would have produced."""
+
+    if availability.state is DatasetState.PRESENT:
+        return _available(value(), unit)
+    return ReportMetric(availability.state, reason=availability.reason)
+
+
+def _build_trade_quality_metrics(
+    model: CanonicalReportModel,
+) -> Mapping[str, ReportMetric]:
+    availability = model.trades_availability
+    if availability.state is not DatasetState.PRESENT:
+        absent = ReportMetric(availability.state, reason=availability.reason)
+        return dict.fromkeys(_TRADE_QUALITY_METRIC_NAMES, absent)
+
+    trades = model.trades
+    scored = tuple(trade for trade in trades if trade.net_pnl is not None)
+    winning_total = sum(trade.net_pnl for trade in scored if trade.net_pnl > 0)
+    losing_total = -sum(trade.net_pnl for trade in scored if trade.net_pnl < 0)
+    wins = sum(1 for trade in scored if trade.net_pnl > 0)
+    if scored:
+        win_rate = _available(_round_metric(wins / len(scored) * 100), "percent")
+    else:
+        win_rate = _unavailable("no-scored-trades")
+    costed = tuple(
+        trade
+        for trade in trades
+        if trade.gross_pnl is not None and trade.net_pnl is not None
+    )
+
+    if losing_total > 0:
+        profit_factor = _available(_round_metric(winning_total / losing_total), "ratio")
+    else:
+        profit_factor = _unavailable("no-losing-trades")
+
+    return {
+        "trade_count": _available(len(trades), "count"),
+        "scored_trade_count": _available(len(scored), "count"),
+        "win_rate": win_rate,
+        "net_pnl_total": _available(
+            _round_metric(sum(trade.net_pnl for trade in scored)),
+            "amount",
+        ),
+        "winning_pnl_total": _available(_round_metric(winning_total), "amount"),
+        "losing_pnl_total": _available(_round_metric(losing_total), "amount"),
+        "profit_factor": profit_factor,
+        "trade_cost_total": _available(
+            _round_metric(sum(trade.gross_pnl - trade.net_pnl for trade in costed)),
+            "amount",
+        ),
+        "long_trade_count": _available(
+            sum(1 for trade in trades if trade.side == "long"),
+            "count",
+        ),
+        "short_trade_count": _available(
+            sum(1 for trade in trades if trade.side == "short"),
+            "count",
+        ),
+        "market_in_time": _market_in_time(model),
+    }
+
+
+def _market_in_time(model: CanonicalReportModel) -> ReportMetric:
+    """Share of the observed equity period covered by at least one open trade.
+
+    Trade intervals are clipped to the equity window before they are merged.
+    A trade may open before or close after the observed marks, and an unclipped
+    interval would then report more time in the market than the period contains.
+    """
+
+    if len(model.equity) < 2:
+        return _unavailable("equity-period-has-no-duration")
+    window_start = model.equity[0].timestamp
+    window_end = model.equity[-1].timestamp
+    span = (window_end - window_start).total_seconds()
+
+    intervals = sorted(
+        (max(trade.opened_at, window_start), min(trade.closed_at, window_end))
+        for trade in model.trades
+        if trade.opened_at is not None
+        and trade.closed_at is not None
+        and trade.opened_at < window_end
+        and trade.closed_at > window_start
+    )
+    intervals = [(start, end) for start, end in intervals if end > start]
+    covered = 0.0
+    current_start: datetime | None = None
+    current_end: datetime | None = None
+    for start, end in intervals:
+        if current_end is not None and start <= current_end:
+            current_end = max(current_end, end)
+            continue
+        if current_end is not None and current_start is not None:
+            covered += (current_end - current_start).total_seconds()
+        current_start, current_end = start, end
+    if current_end is not None and current_start is not None:
+        covered += (current_end - current_start).total_seconds()
+    return _available(_round_metric(covered / span * 100), "percent")
+
+
+TRADE_QUALITY_DEFINITION_ID = "trade-quality"
+TRADE_QUALITY_DEFINITION_VERSION = 1
+_TRADE_QUALITY_METRIC_NAMES = (
+    "trade_count",
+    "scored_trade_count",
+    "win_rate",
+    "net_pnl_total",
+    "winning_pnl_total",
+    "losing_pnl_total",
+    "profit_factor",
+    "trade_cost_total",
+    "long_trade_count",
+    "short_trade_count",
+    "market_in_time",
+)
+
+REPORT_DEFINITIONS = ReportDefinitionRegistry()
+REPORT_DEFINITIONS.register(
+    ReportDefinition(
+        definition_id=GENERIC_SUMMARY_DEFINITION_ID,
+        definition_version=GENERIC_SUMMARY_DEFINITION_VERSION,
+        build_metrics=_build_generic_summary_metrics,
+    )
+)
+REPORT_DEFINITIONS.register(
+    ReportDefinition(
+        definition_id=TRADE_QUALITY_DEFINITION_ID,
+        definition_version=TRADE_QUALITY_DEFINITION_VERSION,
+        build_metrics=_build_trade_quality_metrics,
+    )
+)
+
+
 __all__ = [
     "GENERIC_REPORT_SCHEMA_VERSION",
     "GENERIC_SUMMARY_DEFINITION_ID",
     "GENERIC_SUMMARY_DEFINITION_VERSION",
+    "REPORT_DEFINITIONS",
+    "TRADE_QUALITY_DEFINITION_ID",
+    "TRADE_QUALITY_DEFINITION_VERSION",
     "ArtifactReader",
     "CanonicalReportModel",
+    "CostRecord",
     "DatasetAvailability",
     "DatasetState",
     "EquityPoint",
     "GenericReport",
+    "LiquidationRecord",
+    "ReportDefinition",
+    "ReportDefinitionRegistry",
     "ReportMetric",
     "ReportSourceIdentity",
     "TradeResult",

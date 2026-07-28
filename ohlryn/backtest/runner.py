@@ -21,7 +21,13 @@ from ohlryn.backtest._validation import (
     _require_stable_key,
     require_utc_datetime,
 )
-from ohlryn.backtest.artifacts import LocalRunArtifactStore, RunArtifact, RunManifest
+from ohlryn.backtest.artifacts import (
+    ArtifactDataset,
+    LocalRunArtifactStore,
+    RunArtifact,
+    RunManifest,
+    _freeze_root_mapping,
+)
 from ohlryn.backtest.execution import (
     ExecutionStage,
     resolve_execution_stage_order,
@@ -121,11 +127,26 @@ class _GridLevel:
 
 @dataclass(frozen=True, slots=True)
 class BacktestRunResult:
-    """Published artifact plus the exact loader-selected strategy class."""
+    """Published artifact plus the exact loader-selected strategy class.
+
+    ``report`` is the tracer's in-memory run summary. It is a convenience for
+    callers of this one run, never an artifact member, so it lives here rather
+    than on the artifact it is derived from. It is still held to the same strict
+    JSON and detachment rules the artifact applied, because callers print and
+    serialize it.
+    """
 
     artifact: RunArtifact
     artifact_path: Path
     strategy_type: type[IStrategy]
+    report: Mapping[str, Any]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "report",
+            _freeze_root_mapping(self.report, "run report"),
+        )
 
 
 def run_backtest(inputs: BacktestRunInputs) -> BacktestRunResult:
@@ -153,7 +174,7 @@ def run_backtest(inputs: BacktestRunInputs) -> BacktestRunResult:
     except SpecValidationError as exc:
         raise BacktestRunError(f"invalid explicit run provenance: {exc}") from exc
     try:
-        artifact = asyncio.run(
+        artifact, report = asyncio.run(
             _execute(
                 spec=spec,
                 payload=payload,
@@ -170,7 +191,7 @@ def run_backtest(inputs: BacktestRunInputs) -> BacktestRunResult:
         artifact_path = LocalRunArtifactStore(inputs.output_root).write(artifact)
     except (OSError, SpecValidationError, RuntimeError) as exc:
         raise BacktestRunError(f"could not publish run artifact: {exc}") from exc
-    return BacktestRunResult(artifact, artifact_path, strategy_type)
+    return BacktestRunResult(artifact, artifact_path, strategy_type, report)
 
 
 def _load_spec(path: Path) -> BacktestSpec:
@@ -684,7 +705,7 @@ async def _execute(
     frame: CandleFrame,
     strategy_type: type[IStrategy],
     manifest: RunManifest,
-) -> RunArtifact:
+) -> tuple[RunArtifact, Mapping[str, Any]]:
     """Execute bot_start, three signal callbacks per prefix, then bot_end cleanup."""
     instrument = spec.instruments[0]
     try:
@@ -1471,7 +1492,7 @@ def _build_manifest(spec, frame, inputs, strategy_fingerprint):
 
 def _artifact(manifest, trade, equity, final_cash, funding_total, account_stopped):
     spec = manifest.spec
-    report = {
+    report: dict[str, Any] = {
         "run_id": manifest.run_id,
         "status": "account_stopped" if account_stopped else "completed",
         "tracer": "event-driven-toy-v1",
@@ -1484,7 +1505,12 @@ def _artifact(manifest, trade, equity, final_cash, funding_total, account_stoppe
         "funding_total": funding_total,
         "net_profit": trade["net_pnl"],
     }
-    return RunArtifact(manifest, report, [trade], equity)
+    artifact = RunArtifact(
+        manifest,
+        ArtifactDataset.present([trade]),
+        ArtifactDataset.present(equity),
+    )
+    return artifact, report
 
 
 def _timestamp(value: datetime) -> str:

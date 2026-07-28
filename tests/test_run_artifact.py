@@ -68,13 +68,14 @@ def _manifest(run_id: str = "run-001", *, seed: int | None = 7):
 
 
 def _artifact(run_id: str = "run-001"):
-    from ohlryn.backtest import RunArtifact
+    from ohlryn.backtest import ArtifactDataset, RunArtifact
 
     return RunArtifact(
         manifest=_manifest(run_id),
-        report={"unicode": "한글", "alpha": 1},
-        trades=[{"trade_id": "trade-0001", "net_pnl": 1}],
-        equity=[{"timestamp": "2026-07-18T00:00:00.000000Z", "equity": 10_001}],
+        trades=ArtifactDataset.present([{"trade_id": "trade-0001", "net_pnl": 1}]),
+        equity=ArtifactDataset.present(
+            [{"timestamp": "2026-07-18T00:00:00.000000Z", "equity": 10_001}]
+        ),
     )
 
 
@@ -379,96 +380,115 @@ def test_manifest_rejects_non_utc_created_at() -> None:
         )
 
 
-def test_artifact_detaches_report_and_ordered_records_from_source_mutation() -> None:
-    from ohlryn.backtest import RunArtifact
+def test_artifact_detaches_ordered_records_from_source_mutation() -> None:
+    from ohlryn.backtest import ArtifactDataset, RunArtifact
 
-    report = {"nested": {"values": [1, 2]}}
     trades = [{"trade_id": "a"}, {"trade_id": "b"}]
     equity = [
         {"timestamp": "2026-07-18T00:00:00.000000Z", "equity": 1},
         {"timestamp": "2026-07-18T01:00:00.000000Z", "equity": 2},
     ]
     manifest = _manifest()
-    artifact = RunArtifact(manifest, report, trades, equity)
+    artifact = RunArtifact(
+        manifest,
+        ArtifactDataset.present(trades),
+        ArtifactDataset.present(equity),
+    )
     object.__setattr__(manifest, "run_id", "mutated")
-    report["nested"]["values"].append(3)
     trades.reverse()
     trades[0]["trade_id"] = "changed"
     equity.clear()
 
-    assert artifact.report["nested"]["values"] == (1, 2)
     assert artifact.manifest.run_id == "run-001"
-    assert tuple(record["trade_id"] for record in artifact.trades) == ("a", "b")
-    assert tuple(record["equity"] for record in artifact.equity) == (1, 2)
+    assert tuple(record["trade_id"] for record in artifact.trades.records) == ("a", "b")
+    assert tuple(record["equity"] for record in artifact.equity.records) == (1, 2)
 
 
 @pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), object(), 10**513])
 def test_artifact_rejects_non_strict_json_values(bad_value: object) -> None:
-    from ohlryn.backtest import RunArtifact, SpecValidationError
+    from ohlryn.backtest import ArtifactDataset, SpecValidationError
 
     with pytest.raises(SpecValidationError, match="JSON|finite|digits"):
-        RunArtifact(_manifest(), {"bad": bad_value}, (), ())
+        ArtifactDataset.present([{"trade_id": "a", "bad": bad_value}])
 
 
 @pytest.mark.parametrize(
     ("payload", "message"),
     [
-        ({"bad\ud800": "value"}, "run report JSON object key must be UTF-8 encodable"),
-        ({"bad": "value\ud800"}, "run report JSON string value must be UTF-8 encodable"),
+        (
+            {"bad\ud800": "value"},
+            "artifact dataset records item 0 JSON object key must be UTF-8 encodable",
+        ),
+        (
+            {"bad": "value\ud800"},
+            "artifact dataset records item 0 JSON string value must be UTF-8 encodable",
+        ),
     ],
 )
 def test_artifact_rejects_non_utf8_json_at_construction(
     payload: dict[str, str], message: str
 ) -> None:
-    from ohlryn.backtest import RunArtifact, SpecValidationError
+    from ohlryn.backtest import ArtifactDataset, SpecValidationError
 
     with pytest.raises(SpecValidationError) as error:
-        RunArtifact(_manifest(), payload, (), ())
+        ArtifactDataset.present([payload])
 
     assert str(error.value) == message
 
 
 def test_artifact_json_values_may_contain_valid_utf8_controls() -> None:
-    from ohlryn.backtest import RunArtifact
+    from ohlryn.backtest import ArtifactDataset, RunArtifact
 
     artifact = RunArtifact(
         _manifest(),
-        {"controls": "\x00\x7f\x80"},
-        (),
-        [{"timestamp": "2026-07-18T00:00:00.000000Z", "equity": 1}],
+        ArtifactDataset.present([{"trade_id": "a", "controls": "\x00\x7f\x80"}]),
+        ArtifactDataset.present(
+            [{"timestamp": "2026-07-18T00:00:00.000000Z", "equity": 1}]
+        ),
     )
 
-    assert artifact.report["controls"] == "\x00\x7f\x80"
+    assert artifact.trades.records[0]["controls"] == "\x00\x7f\x80"
     assert "report.json" not in artifact.serialized_files()
 
 
 def test_artifact_rejects_cycles_and_excess_nesting() -> None:
-    from ohlryn.backtest import MAX_NESTING_DEPTH, RunArtifact, SpecValidationError
+    from ohlryn.backtest import MAX_NESTING_DEPTH, ArtifactDataset, SpecValidationError
 
     cycle: list[object] = []
     cycle.append(cycle)
     with pytest.raises(SpecValidationError, match="cyclic"):
-        RunArtifact(_manifest(), {"cycle": cycle}, (), ())
+        ArtifactDataset.present([{"trade_id": "a", "cycle": cycle}])
 
     nested: object = "leaf"
     for _ in range(MAX_NESTING_DEPTH):
         nested = [nested]
     with pytest.raises(SpecValidationError, match="nesting"):
-        RunArtifact(_manifest(), {"nested": nested}, (), ())
+        ArtifactDataset.present([{"trade_id": "a", "nested": nested}])
 
 
 def test_trade_outer_array_counts_toward_exact_nesting_limit() -> None:
-    from ohlryn.backtest import MAX_NESTING_DEPTH, RunArtifact, SpecValidationError
+    from ohlryn.backtest import (
+        MAX_NESTING_DEPTH,
+        ArtifactDataset,
+        RunArtifact,
+        SpecValidationError,
+    )
 
     accepted: object = "leaf"
     for _ in range(MAX_NESTING_DEPTH - 2):
         accepted = [accepted]
-    equity = [{"timestamp": "2026-07-18T00:00:00.000000Z", "equity": 1}]
-    RunArtifact(_manifest(), {}, [{"trade_id": "a", "nested": accepted}], equity)
+    artifact = RunArtifact(
+        _manifest(),
+        ArtifactDataset.present([{"trade_id": "a", "nested": accepted}]),
+        ArtifactDataset.present(
+            [{"timestamp": "2026-07-18T00:00:00.000000Z", "equity": 1}]
+        ),
+    )
+    assert "data/trades.jsonl" in artifact.serialized_files()
 
     rejected: object = [accepted]
     with pytest.raises(SpecValidationError, match="nesting"):
-        RunArtifact(_manifest(), {}, [{"trade_id": "a", "nested": rejected}], equity)
+        ArtifactDataset.present([{"trade_id": "a", "nested": rejected}])
 
 
 def test_backtest_spec_owns_exact_snapshot_copy() -> None:
@@ -485,33 +505,52 @@ def test_backtest_spec_owns_exact_snapshot_copy() -> None:
     ("field", "value", "message"),
     [
         ("manifest", object(), "exact RunManifest"),
-        ("report", [], "report.*object"),
-        ("trades", "records", "trades.*array"),
-        ("trades", [1], "trades.*item.*object"),
-        ("equity", {}, "equity.*array"),
+        ("trades", (), "trades must be an exact ArtifactDataset"),
+        ("equity", [], "equity must be an exact ArtifactDataset"),
+        ("costs", {}, "costs must be an exact ArtifactDataset"),
     ],
 )
-def test_artifact_requires_exact_public_container_shapes(
+def test_artifact_requires_every_dataset_to_be_an_exact_dataset(
     field: str, value: object, message: str
 ) -> None:
-    from ohlryn.backtest import RunArtifact, SpecValidationError
+    from ohlryn.backtest import ArtifactDataset, RunArtifact, SpecValidationError
 
     arguments: dict[str, object] = {
         "manifest": _manifest(),
-        "report": {},
-        "trades": (),
-        "equity": (),
+        "trades": ArtifactDataset.present(()),
+        "equity": ArtifactDataset.present(
+            [{"timestamp": "2026-07-18T00:00:00.000000Z", "equity": 1}]
+        ),
     }
     arguments[field] = value
     with pytest.raises(SpecValidationError, match=message):
         RunArtifact(**arguments)  # type: ignore[arg-type]
 
 
+@pytest.mark.parametrize(
+    ("records", "message"),
+    [
+        ("records", "array"),
+        (5, "array"),
+        ({}, "array"),
+        ({"trade_id": "a"}, "array"),
+        ([1], "item.*object"),
+    ],
+)
+def test_dataset_requires_exact_public_record_shapes(
+    records: object, message: str
+) -> None:
+    from ohlryn.backtest import ArtifactDataset, SpecValidationError
+
+    with pytest.raises(SpecValidationError, match=message):
+        ArtifactDataset.present(records)  # type: ignore[arg-type]
+
+
 def test_artifact_rejects_duplicate_json_keys_from_adversarial_mapping() -> None:
-    from ohlryn.backtest import RunArtifact, SpecValidationError
+    from ohlryn.backtest import ArtifactDataset, SpecValidationError
 
     with pytest.raises(SpecValidationError, match="duplicate JSON key"):
-        RunArtifact(_manifest(), _DuplicateFingerprintMapping(), (), ())
+        ArtifactDataset.present([_DuplicateFingerprintMapping()])
 
 
 def test_serialization_is_strict_golden_and_byte_identical_on_replay() -> None:
@@ -788,25 +827,28 @@ def test_canonical_v1_store_round_trips_raw_layout_into_query_report(
 
     artifact = RunArtifact(
         manifest=_manifest("canonical-v1"),
-        report={"legacy": "in-memory-only"},
-        trades=[
-            {
-                "trade_id": "trade-001",
-                "strategy_id": "alpha",
-                "instrument_id": "BTC-USDT",
-                "side": "long",
-                "entry_time": "2026-07-18T00:00:00.000000Z",
-                "exit_time": "2026-07-18T02:00:00.000000Z",
-                "quantity": 1,
-                "gross_pnl": 100,
-                "net_pnl": 100,
-            }
-        ],
-        equity=[
-            {"timestamp": "2026-07-18T00:00:00.000000Z", "equity": 10_000},
-            {"timestamp": "2026-07-18T01:00:00.000000Z", "equity": 9_000},
-            {"timestamp": "2026-07-18T02:00:00.000000Z", "equity": 10_100},
-        ],
+        trades=ArtifactDataset.present(
+            [
+                {
+                    "trade_id": "trade-001",
+                    "strategy_id": "alpha",
+                    "instrument_id": "BTC-USDT",
+                    "side": "long",
+                    "entry_time": "2026-07-18T00:00:00.000000Z",
+                    "exit_time": "2026-07-18T02:00:00.000000Z",
+                    "quantity": 1,
+                    "gross_pnl": 100,
+                    "net_pnl": 100,
+                }
+            ]
+        ),
+        equity=ArtifactDataset.present(
+            [
+                {"timestamp": "2026-07-18T00:00:00.000000Z", "equity": 10_000},
+                {"timestamp": "2026-07-18T01:00:00.000000Z", "equity": 9_000},
+                {"timestamp": "2026-07-18T02:00:00.000000Z", "equity": 10_100},
+            ]
+        ),
         costs=ArtifactDataset.unavailable("accounting-cost-events-unavailable"),
         liquidations=ArtifactDataset.unavailable("accounting-liquidation-events-unavailable"),
     )
@@ -856,15 +898,16 @@ def test_canonical_v1_writer_rejects_noncanonical_record_order(
     records: list[dict[str, object]],
     message: str,
 ) -> None:
-    from ohlryn.backtest import RunArtifact, SpecValidationError
+    from ohlryn.backtest import ArtifactDataset, RunArtifact, SpecValidationError
 
     arguments = {
         "manifest": _manifest(),
-        "report": {},
-        "trades": [{"trade_id": "trade-0001"}],
-        "equity": [{"timestamp": "2026-07-18T00:00:00.000000Z", "equity": 10_000}],
+        "trades": ArtifactDataset.present([{"trade_id": "trade-0001"}]),
+        "equity": ArtifactDataset.present(
+            [{"timestamp": "2026-07-18T00:00:00.000000Z", "equity": 10_000}]
+        ),
     }
-    arguments[field] = records
+    arguments[field] = ArtifactDataset.present(records)
 
     with pytest.raises(SpecValidationError, match=message):
         RunArtifact(**arguments)
@@ -875,9 +918,10 @@ def test_canonical_v1_availability_controls_dataset_files(tmp_path: Path) -> Non
 
     artifact = RunArtifact(
         manifest=_manifest(),
-        report={},
-        trades=(),
-        equity=[{"timestamp": "2026-07-18T00:00:00.000000Z", "equity": 1}],
+        trades=ArtifactDataset.present(()),
+        equity=ArtifactDataset.present(
+            [{"timestamp": "2026-07-18T00:00:00.000000Z", "equity": 1}]
+        ),
         costs=ArtifactDataset.present(()),
         liquidations=ArtifactDataset.not_applicable("cash-account-has-no-liquidations"),
     )
@@ -922,41 +966,121 @@ def test_canonical_v1_writer_cannot_publish_equity_the_reader_would_reject(
     equity: list[dict[str, object]],
     message: str,
 ) -> None:
-    from ohlryn.backtest import RunArtifact, SpecValidationError
+    from ohlryn.backtest import ArtifactDataset, RunArtifact, SpecValidationError
 
     with pytest.raises(SpecValidationError, match=message):
         RunArtifact(
             manifest=_manifest(),
-            report={},
-            trades=(),
-            equity=equity,
+            trades=ArtifactDataset.present(()),
+            equity=ArtifactDataset.present(equity),
         )
 
 
 def test_canonical_v1_writer_requires_nonempty_equity() -> None:
-    from ohlryn.backtest import RunArtifact, SpecValidationError
+    from ohlryn.backtest import ArtifactDataset, RunArtifact, SpecValidationError
 
     with pytest.raises(SpecValidationError, match="equity must not be empty"):
         RunArtifact(
             manifest=_manifest(),
-            report={},
-            trades=(),
-            equity=(),
+            trades=ArtifactDataset.present(()),
+            equity=ArtifactDataset.present(()),
         )
 
 
 def test_canonical_v1_writer_accepts_a_terminal_zero_equity_row() -> None:
-    from ohlryn.backtest import RunArtifact
+    from ohlryn.backtest import ArtifactDataset, RunArtifact
 
     artifact = RunArtifact(
         manifest=_manifest(),
-        report={},
-        trades=(),
-        equity=(
-            {"timestamp": "2026-07-18T00:00:00.000000Z", "equity": 10_000},
-            {"timestamp": "2026-07-18T01:00:00.000000Z", "equity": 0},
+        trades=ArtifactDataset.present(()),
+        equity=ArtifactDataset.present(
+            (
+                {"timestamp": "2026-07-18T00:00:00.000000Z", "equity": 10_000},
+                {"timestamp": "2026-07-18T01:00:00.000000Z", "equity": 0},
+            )
         ),
     )
 
     payload = artifact.serialized_files()["data/equity.jsonl"]
     assert payload.endswith(b'{"equity":0,"timestamp":"2026-07-18T01:00:00.000000Z"}\n')
+
+
+@pytest.mark.parametrize("name", ["trades", "equity"])
+def test_artifact_requires_the_core_datasets_to_declare_presence(name: str) -> None:
+    from ohlryn.backtest import ArtifactDataset, RunArtifact, SpecValidationError
+
+    arguments = {
+        "manifest": _manifest(),
+        "trades": ArtifactDataset.present(()),
+        "equity": ArtifactDataset.present(
+            [{"timestamp": "2026-07-18T00:00:00.000000Z", "equity": 1}]
+        ),
+    }
+    arguments[name] = ArtifactDataset.unavailable("producer-did-not-create-dataset")
+
+    with pytest.raises(SpecValidationError, match=f"{name} dataset must be present"):
+        RunArtifact(**arguments)  # type: ignore[arg-type]
+
+
+def test_present_empty_trade_dataset_is_distinct_from_a_missing_one(tmp_path: Path) -> None:
+    from ohlryn.backtest import (
+        ArtifactDataset,
+        ArtifactReader,
+        DatasetState,
+        LocalRunArtifactStore,
+        RunArtifact,
+    )
+
+    artifact = RunArtifact(
+        manifest=_manifest("empty-trades"),
+        trades=ArtifactDataset.present(()),
+        equity=ArtifactDataset.present(
+            [{"timestamp": "2026-07-18T00:00:00.000000Z", "equity": 1}]
+        ),
+    )
+
+    artifact_path = LocalRunArtifactStore(tmp_path / "runs").write(artifact)
+    model = ArtifactReader().read(artifact_path)
+
+    assert (artifact_path / "data" / "trades.jsonl").read_bytes() == b""
+    assert model.trades_availability.state is DatasetState.PRESENT
+    assert model.trades == ()
+
+
+def test_run_result_owns_the_in_memory_summary_and_the_artifact_does_not() -> None:
+    from ohlryn.backtest import BacktestRunResult, RunArtifact
+
+    assert "report" not in RunArtifact.__dataclass_fields__
+    assert "report" in BacktestRunResult.__dataclass_fields__
+
+
+def test_run_result_report_is_strict_json_checked_and_detached() -> None:
+    from ohlryn.backtest import BacktestRunResult, SpecValidationError
+
+    source = {"nested": {"values": [1, 2]}}
+    result = BacktestRunResult(_artifact(), Path("/runs/run-001"), object, source)
+    source["nested"]["values"].append(3)
+
+    assert result.report["nested"]["values"] == (1, 2)
+    with pytest.raises(TypeError):
+        result.report["nested"] = {}  # type: ignore[index]
+    with pytest.raises(SpecValidationError, match="finite|JSON"):
+        BacktestRunResult(_artifact(), Path("/runs/x"), object, {"bad": float("nan")})
+
+
+def test_run_result_report_must_be_an_object() -> None:
+    from ohlryn.backtest import BacktestRunResult, SpecValidationError
+
+    with pytest.raises(SpecValidationError, match="run report must be an object"):
+        BacktestRunResult(_artifact(), Path("/runs/x"), object, [])  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["strategy_fingerprints", "data_fingerprints", "funding_fingerprints"],
+)
+def test_manifest_fingerprint_mappings_must_be_objects(field: str) -> None:
+    from ohlryn.backtest import SpecValidationError
+
+    with pytest.raises(SpecValidationError, match=f"{field} must be an object"):
+        replace(_manifest(), **{field: [("alpha", _FINGERPRINT_A)]})

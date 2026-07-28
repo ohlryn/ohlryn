@@ -927,9 +927,9 @@ class ToyStrategy(IStrategy):
 
     result = run_backtest(inputs)
 
-    assert result.artifact.report["trade_count"] == 1
-    assert result.artifact.trades[0]["entry_signal_time"] == "2026-01-01T00:00:00.000000Z"
-    assert result.artifact.trades[0]["exit_signal_time"] == "2026-01-01T02:00:00.000000Z"
+    assert result.report["trade_count"] == 1
+    assert result.artifact.trades.records[0]["entry_signal_time"] == "2026-01-01T00:00:00.000000Z"
+    assert result.artifact.trades.records[0]["exit_signal_time"] == "2026-01-01T02:00:00.000000Z"
 
 
 def test_list_of_dict_callback_return_is_rejected_as_a_public_contract_error(
@@ -960,7 +960,7 @@ def test_signal_sees_only_current_prefix_and_fills_at_next_open(tmp_path: Path) 
 
     result = run_backtest(_inputs(tmp_path))
 
-    trade = result.artifact.trades[0]
+    trade = result.artifact.trades.records[0]
     assert trade["entry_signal_time"] == "2026-01-01T00:00:00.000000Z"
     assert trade["entry_time"] == "2026-01-01T01:00:00.000000Z"
     assert trade["entry_reference_price"] == 11
@@ -1115,7 +1115,7 @@ class ToyStrategy(IStrategy):
             assert record["latest_time"] == current_time
             assert all(timestamp <= current_time for timestamp in record["analyzed_times"])
     assert records[-1]["stage"] == "bot_end"
-    assert len(records[-1]["raw_times"]) == len(result.artifact.equity) == 4
+    assert len(records[-1]["raw_times"]) == len(result.artifact.equity.records) == 4
     assert len(records[-1]["analyzed_times"]) == len(records[-1]["raw_times"])
     for record in records:
         assert record["analyzed_as_of_times"] == [first_time]
@@ -1336,11 +1336,11 @@ def test_second_entry_exit_cycle_fails_closed_without_overwriting_first_trade(
     inputs = _inputs(tmp_path)
     baseline = run_backtest(inputs)
     baseline_trade_bytes = baseline.artifact.serialized_files()["data/trades.jsonl"]
-    trade = baseline.artifact.trades[0]
-    assert baseline.artifact.report["trade_count"] == len(baseline.artifact.trades) == 1
-    assert baseline.artifact.report["net_profit"] == trade["net_pnl"]
-    assert baseline.artifact.report["final_cash"] == pytest.approx(
-        baseline.artifact.report["initial_cash"] + trade["net_pnl"]
+    trade = baseline.artifact.trades.records[0]
+    assert baseline.report["trade_count"] == len(baseline.artifact.trades.records) == 1
+    assert baseline.report["net_profit"] == trade["net_pnl"]
+    assert baseline.report["final_cash"] == pytest.approx(
+        baseline.report["initial_cash"] + trade["net_pnl"]
     )
 
     (inputs.workspace_path / "strategies" / "toy.py").write_text(
@@ -1440,8 +1440,8 @@ def test_entry_exit_accounting_composes_cost_and_cash_risk_kernels(tmp_path: Pat
     from ohlryn.backtest import run_backtest
 
     result = run_backtest(_inputs(tmp_path))
-    trade = result.artifact.trades[0]
-    report = result.artifact.report
+    trade = result.artifact.trades.records[0]
+    report = result.report
 
     assert trade["quantity"] == 9
     assert trade["gross_pnl"] == 27
@@ -1453,7 +1453,7 @@ def test_entry_exit_accounting_composes_cost_and_cash_risk_kernels(tmp_path: Pat
     )
     assert report["slippage_total"] == 0
     assert report["final_cash"] == pytest.approx(1000 + trade["net_pnl"])
-    assert [row["equity"] for row in result.artifact.equity] == pytest.approx(
+    assert [row["equity"] for row in result.artifact.equity.records] == pytest.approx(
         [1000, 1008.901, 1017.901, 1026.775]
     )
 
@@ -1465,7 +1465,7 @@ def test_same_explicit_inputs_publish_byte_identical_atomic_artifacts(tmp_path: 
     first = run_backtest(inputs)
     second = run_backtest(replace(inputs, output_root=tmp_path / "other-output"))
 
-    assert first.artifact.report["run_id"] == "toy-run"
+    assert first.report["run_id"] == "toy-run"
     assert first.artifact.serialized_files() == second.artifact.serialized_files()
     assert first.artifact_path == inputs.output_root / "toy-run"
     assert sorted(path.name for path in first.artifact_path.iterdir()) == [
@@ -1492,8 +1492,8 @@ def test_regular_package_helper_changes_enter_strategy_provenance(
     helper_path.write_text("EXIT_AT = 2\n# behavior changed\n", encoding="utf-8")
     second = run_backtest(replace(inputs, output_root=tmp_path / "second-output"))
 
-    assert first.artifact.trades[0]["exit_time"] == "2026-01-01T03:00:00.000000Z"
-    assert second.artifact.trades[0]["exit_time"] == "2026-01-01T02:00:00.000000Z"
+    assert first.artifact.trades.records[0]["exit_time"] == "2026-01-01T03:00:00.000000Z"
+    assert second.artifact.trades.records[0]["exit_time"] == "2026-01-01T02:00:00.000000Z"
     assert (
         first.artifact.manifest.strategy_fingerprints["toy"]
         != second.artifact.manifest.strategy_fingerprints["toy"]
@@ -1540,8 +1540,8 @@ def test_imported_build_package_behavior_change_enters_strategy_provenance(
     build_source.write_text("EXIT_AT = 2\n# behavior changed\n", encoding="utf-8")
     second = run_backtest(replace(inputs, output_root=tmp_path / "second-output"))
 
-    assert first.artifact.trades[0]["exit_time"] == "2026-01-01T03:00:00.000000Z"
-    assert second.artifact.trades[0]["exit_time"] == "2026-01-01T02:00:00.000000Z"
+    assert first.artifact.trades.records[0]["exit_time"] == "2026-01-01T03:00:00.000000Z"
+    assert second.artifact.trades.records[0]["exit_time"] == "2026-01-01T02:00:00.000000Z"
     assert (
         first.artifact.manifest.strategy_fingerprints["toy"]
         != second.artifact.manifest.strategy_fingerprints["toy"]
@@ -1560,7 +1560,7 @@ def test_strict_attested_profile_allows_stdlib_without_local_collision(tmp_path:
 
     result = run_backtest(inputs)
 
-    assert result.artifact.trades[0]["exit_time"] == "2026-01-01T02:00:00.000000Z"
+    assert result.artifact.trades.records[0]["exit_time"] == "2026-01-01T02:00:00.000000Z"
 
 
 def test_strict_attested_profile_allows_top_level_source_helper_without_strategy(
@@ -1576,7 +1576,7 @@ def test_strict_attested_profile_allows_top_level_source_helper_without_strategy
 
     result = run_backtest(inputs)
 
-    assert result.artifact.trades[0]["exit_time"] == "2026-01-01T02:00:00.000000Z"
+    assert result.artifact.trades.records[0]["exit_time"] == "2026-01-01T02:00:00.000000Z"
     assert module_name not in sys.modules
 
 
@@ -1805,7 +1805,7 @@ def test_packaged_strategy_imports_qualified_attested_source_helper(tmp_path: Pa
 
     result = run_backtest(inputs)
 
-    assert result.artifact.trades[0]["exit_time"] == "2026-01-01T02:00:00.000000Z"
+    assert result.artifact.trades.records[0]["exit_time"] == "2026-01-01T02:00:00.000000Z"
     assert callback_marker.read_text(encoding="utf-8") == "called"
     assert not any(
         name == package_name or name.startswith(f"{package_name}.") for name in sys.modules
@@ -1943,8 +1943,8 @@ def test_same_size_same_mtime_regular_helper_edit_executes_attested_source(
 
     second = run_backtest(replace(inputs, output_root=tmp_path / "second-output"))
 
-    assert first.artifact.trades[0]["exit_time"] == "2026-01-01T03:00:00.000000Z"
-    assert second.artifact.trades[0]["exit_time"] == "2026-01-01T02:00:00.000000Z"
+    assert first.artifact.trades.records[0]["exit_time"] == "2026-01-01T03:00:00.000000Z"
+    assert second.artifact.trades.records[0]["exit_time"] == "2026-01-01T02:00:00.000000Z"
     assert (
         first.artifact.manifest.strategy_fingerprints["toy"]
         != second.artifact.manifest.strategy_fingerprints["toy"]
@@ -2200,7 +2200,7 @@ def test_physical_workspace_beneath_symlinked_parent_remains_supported(tmp_path:
     finally:
         parent_alias.unlink()
 
-    assert result.artifact.report["trade_count"] == 1
+    assert result.report["trade_count"] == 1
 
 
 def test_symlinked_local_helper_fails_strict_attested_preflight(tmp_path: Path) -> None:

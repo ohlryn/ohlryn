@@ -52,7 +52,7 @@ class TestStopLossExecution:
             strategy_extra={"stop_loss_rate": 0.05},
         )
 
-        trade = result.artifact.trades[0]
+        trade = result.artifact.trades.records[0]
         assert trade["exit_reason"] == "stop_loss"
         assert trade["exit_reference_price"] == pytest.approx(10.45)
         assert trade["exit_time"] == "2026-01-01T02:00:00.000000Z"
@@ -70,7 +70,7 @@ class TestStopLossExecution:
             strategy_extra={"stop_loss_rate": 0.05},
         )
 
-        trade = result.artifact.trades[0]
+        trade = result.artifact.trades.records[0]
         assert trade["exit_reason"] == "stop_loss"
         assert trade["exit_reference_price"] == pytest.approx(10.0)
 
@@ -86,7 +86,7 @@ class TestStopLossExecution:
             strategy_extra={"stop_loss_rate": 0.05},
         )
 
-        trade = result.artifact.trades[0]
+        trade = result.artifact.trades.records[0]
         assert trade["exit_reason"] == "stop_loss"
         assert trade["entry_time"] == trade["exit_time"] == "2026-01-01T01:00:00.000000Z"
         assert trade["exit_reference_price"] == pytest.approx(10.45)
@@ -106,7 +106,7 @@ class TestStopLossExecution:
             strategy_extra={"stop_loss_rate": 0.05},
         )
 
-        trade = result.artifact.trades[0]
+        trade = result.artifact.trades.records[0]
         assert trade["exit_reason"] == "stop_loss"
         assert trade["exit_reference_price"] == pytest.approx(10.45)
 
@@ -125,7 +125,7 @@ class TestTakeProfitExecution:
             strategy_extra={"take_profit_rate": 0.2},
         )
 
-        trade = result.artifact.trades[0]
+        trade = result.artifact.trades.records[0]
         assert trade["exit_reason"] == "take_profit"
         assert trade["exit_reference_price"] == pytest.approx(13.2)
         assert trade["exit_time"] == "2026-01-01T02:00:00.000000Z"
@@ -143,7 +143,7 @@ class TestTakeProfitExecution:
             strategy_extra={"take_profit_rate": 0.2},
         )
 
-        trade = result.artifact.trades[0]
+        trade = result.artifact.trades.records[0]
         assert trade["exit_reason"] == "take_profit"
         assert trade["exit_reference_price"] == pytest.approx(14.0)
 
@@ -158,7 +158,7 @@ class TestTakeProfitExecution:
             strategy_extra={"take_profit_rate": 0.2},
         )
 
-        trade = result.artifact.trades[0]
+        trade = result.artifact.trades.records[0]
         assert trade["exit_reason"] == "take_profit"
         assert trade["entry_time"] == trade["exit_time"] == "2026-01-01T01:00:00.000000Z"
         assert trade["exit_reference_price"] == pytest.approx(13.2)
@@ -177,7 +177,7 @@ class TestTakeProfitExecution:
             strategy_extra={"stop_loss_rate": 0.05, "take_profit_rate": 0.2},
         )
 
-        trade = result.artifact.trades[0]
+        trade = result.artifact.trades.records[0]
         assert trade["exit_reason"] == "stop_loss"
         assert trade["exit_reference_price"] == pytest.approx(10.45)
 
@@ -195,7 +195,7 @@ class TestSignalExitReason:
             strategy_source=_ENTRY_AND_EXIT_STRATEGY,
         )
 
-        trade = result.artifact.trades[0]
+        trade = result.artifact.trades.records[0]
         assert trade["exit_reason"] == "signal"
 
     def test_equity_after_a_risk_exit_is_cash_only(self, tmp_path: Path) -> None:
@@ -210,8 +210,8 @@ class TestSignalExitReason:
             strategy_extra={"stop_loss_rate": 0.05},
         )
 
-        trade = result.artifact.trades[0]
-        final_rows = result.artifact.equity[-2:]
+        trade = result.artifact.trades.records[0]
+        final_rows = result.artifact.equity.records[-2:]
         expected_cash = 1000 + trade["net_pnl"]
         for row in final_rows:
             assert row["equity"] == pytest.approx(expected_cash)
@@ -258,7 +258,7 @@ class TestRiskExitWithSlippage:
             slippage_rate=0.001,
         )
 
-        trade = result.artifact.trades[0]
+        trade = result.artifact.trades.records[0]
         assert trade["exit_reason"] == "stop_loss"
         # Stop derives from the entry reference open (11), not the slipped entry fill.
         assert trade["exit_reference_price"] == pytest.approx(10.45)
@@ -287,11 +287,11 @@ class TestMultiCandleHold:
             strategy_extra={"stop_loss_rate": 0.05, "take_profit_rate": 0.2},
         )
 
-        trade = result.artifact.trades[0]
+        trade = result.artifact.trades.records[0]
         assert trade["exit_reason"] == "take_profit"
         assert trade["exit_time"] == "2026-01-01T05:00:00.000000Z"
         assert trade["exit_reference_price"] == pytest.approx(13.2)
         # The position stayed marked to market on every held candle.
-        held_rows = result.artifact.equity[1:5]
+        held_rows = result.artifact.equity.records[1:5]
         for row, close in zip(held_rows, (11.5, 12, 12.5, 12.8), strict=True):
             assert row["equity"] == pytest.approx((1000 - 99 - 0.099) + 9 * close)

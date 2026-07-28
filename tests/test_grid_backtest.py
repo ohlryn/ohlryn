@@ -44,7 +44,7 @@ class TestGridLadder:
             strategy_source=entry_and_exit_strategy(4),
         )
 
-        trade = result.artifact.trades[0]
+        trade = result.artifact.trades.records[0]
         # entry 9 @ 11 plus grid level 1: 10 @ 9.9; level 2 (8.8) untouched.
         assert trade["adjustment_count"] == 1
         assert trade["quantity"] == pytest.approx(19.0)
@@ -64,7 +64,7 @@ class TestGridLadder:
             strategy_source=entry_and_exit_strategy(4),
         )
 
-        assert result.artifact.trades[0]["adjustment_count"] == 1
+        assert result.artifact.trades.records[0]["adjustment_count"] == 1
 
     def test_gap_below_levels_fills_them_at_the_open(self, tmp_path: Path) -> None:
         # The candle opens below both levels, so each resting buy fills at
@@ -82,7 +82,7 @@ class TestGridLadder:
             strategy_source=entry_and_exit_strategy(4),
         )
 
-        trade = result.artifact.trades[0]
+        trade = result.artifact.trades.records[0]
         assert trade["adjustment_count"] == 2
         assert trade["quantity"] == pytest.approx(9 + 2 * 11.64)
         expected_avg = (99 + 2 * 11.64 * 8.5) / (9 + 2 * 11.64)
@@ -102,7 +102,7 @@ class TestGridLadder:
             strategy_source=entry_and_exit_strategy(4),
         )
 
-        trade = result.artifact.trades[0]
+        trade = result.artifact.trades.records[0]
         # entry 9 @ 11, 10 @ 9.9, 11.25 @ 8.8 -> 30.25 total, stake 99 each.
         assert trade["adjustment_count"] == 2
         assert trade["quantity"] == pytest.approx(30.25)
@@ -123,7 +123,7 @@ class TestGridLadder:
             strategy_source=entry_and_exit_strategy(2),
         )
 
-        trade = result.artifact.trades[0]
+        trade = result.artifact.trades.records[0]
         assert trade["exit_reason"] == "signal"
         assert trade["adjustment_count"] == 0
         assert trade["quantity"] == pytest.approx(9.0)
@@ -145,7 +145,7 @@ class TestPartialTakeProfit:
             strategy_source=entry_and_exit_strategy(5),
         )
 
-        trade = result.artifact.trades[0]
+        trade = result.artifact.trades.records[0]
         # target 13.2 hits on candle 2: reduce 4.5 of 9 at 13.2; the ladder
         # is one-shot, so candles 3-4 (high >= 13.2) must not fire again.
         assert trade["reduce_count"] == 1
@@ -168,7 +168,7 @@ class TestPartialTakeProfit:
             strategy_source=entry_and_exit_strategy(3),
         )
 
-        trade = result.artifact.trades[0]
+        trade = result.artifact.trades.records[0]
         assert trade["exit_reason"] == "take_profit"
         assert trade["reduce_count"] == 0
 
@@ -273,7 +273,7 @@ class TestGridWithPartialTakeProfit:
             strategy_source=entry_and_exit_strategy(4),
         )
 
-        trade = result.artifact.trades[0]
+        trade = result.artifact.trades.records[0]
         assert trade["adjustment_count"] == 2
         assert trade["reduce_count"] == 1
         assert trade["reduced_quantity"] == pytest.approx(15.12)
@@ -294,7 +294,7 @@ class TestGridWithPartialTakeProfit:
             strategy_source=entry_and_exit_strategy(3),
         )
 
-        trade = result.artifact.trades[0]
+        trade = result.artifact.trades.records[0]
         assert trade["adjustment_count"] == 1
         assert trade["quantity"] == pytest.approx(19.0)
 

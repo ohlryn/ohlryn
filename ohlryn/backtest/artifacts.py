@@ -151,7 +151,10 @@ class ArtifactDataset:
 
     @classmethod
     def present(cls, records: Sequence[Mapping[str, Any]]) -> ArtifactDataset:
-        return cls(ArtifactDatasetState.PRESENT, tuple(records))
+        # Pass records through untouched: coercing here would turn a mapping or
+        # a string into a silently valid record sequence and defeat the array
+        # check that __post_init__ is responsible for.
+        return cls(ArtifactDatasetState.PRESENT, records)
 
     @classmethod
     def not_applicable(cls, reason: str) -> ArtifactDataset:
@@ -166,14 +169,16 @@ class ArtifactDataset:
 class RunArtifact:
     """One detached manifest plus canonical raw datasets.
 
-    ``report`` remains an in-memory compatibility value for the toy runner and
-    is deliberately excluded from persisted canonical files.
+    Every dataset is an ``ArtifactDataset``, so the availability vocabulary
+    applies uniformly: a present but empty dataset stays distinct from one that
+    was never produced, for the trade and equity streams as much as for the
+    cost ledger. ``trades`` and ``equity`` must be present because the canonical
+    layout requires them; the other two may declare why they are absent.
     """
 
     manifest: RunManifest
-    report: Mapping[str, Any]
-    trades: Sequence[Mapping[str, Any]]
-    equity: Sequence[Mapping[str, Any]]
+    trades: ArtifactDataset
+    equity: ArtifactDataset
     costs: ArtifactDataset = field(
         default_factory=lambda: ArtifactDataset.unavailable(
             "v1-cost-ledger-unavailable"
@@ -189,25 +194,22 @@ class RunArtifact:
         if type(self.manifest) is not RunManifest:
             raise SpecValidationError("run artifact manifest must be an exact RunManifest")
         object.__setattr__(self, "manifest", _copy_manifest(self.manifest))
-        object.__setattr__(self, "report", _freeze_root_mapping(self.report, "run report"))
-        trades = _freeze_record_sequence(self.trades, "run trades")
-        equity = _freeze_record_sequence(self.equity, "run equity")
-        if not equity:
-            raise SpecValidationError("run artifact equity must not be empty")
-        _validate_dataset_records("trades", trades)
-        _validate_dataset_records("equity", equity)
-        object.__setattr__(self, "trades", trades)
-        object.__setattr__(self, "equity", equity)
-        for name in ("costs", "liquidations"):
+        for name in _DATASET_NAMES:
             dataset = getattr(self, name)
             if type(dataset) is not ArtifactDataset:
                 raise SpecValidationError(
                     f"run artifact {name} must be an exact ArtifactDataset"
                 )
-            copied = ArtifactDataset(dataset.state, dataset.records, dataset.reason)
-            if copied.state is ArtifactDatasetState.PRESENT:
-                _validate_dataset_records(name, copied.records)
-            object.__setattr__(self, name, copied)
+            # The exact-type check above guarantees an already-frozen dataset,
+            # so validate in place rather than paying another deep-freeze pass
+            # over every record on each publish.
+            if dataset.state is ArtifactDatasetState.PRESENT:
+                _validate_dataset_records(name, dataset.records)
+        for name in ("trades", "equity"):
+            if getattr(self, name).state is not ArtifactDatasetState.PRESENT:
+                raise SpecValidationError(f"run artifact {name} dataset must be present")
+        if not self.equity.records:
+            raise SpecValidationError("run artifact equity must not be empty")
 
     def serialized_files(self) -> Mapping[str, bytes]:
         """Return the canonical manifest and raw JSONL dataset payloads."""
@@ -225,16 +227,10 @@ class RunArtifact:
             "funding_fingerprints": _thaw_json(self.manifest.funding_fingerprints),
             "seed": self.manifest.seed,
         }
-        datasets = {
-            "trades": ArtifactDataset.present(self.trades),
-            "equity": ArtifactDataset.present(self.equity),
-            "costs": self.costs,
-            "liquidations": self.liquidations,
-        }
         files: dict[str, bytes] = {}
         descriptors: dict[str, dict[str, object]] = {}
         for name in _DATASET_NAMES:
-            dataset = datasets[name]
+            dataset: ArtifactDataset = getattr(self, name)
             if dataset.state is ArtifactDatasetState.PRESENT:
                 path = _DATASET_PATHS[name]
                 payload = _strict_jsonl_bytes(dataset.records)
@@ -278,7 +274,6 @@ class LocalRunArtifactStore:
             raise SpecValidationError("local run artifact store requires an exact RunArtifact")
         artifact = RunArtifact(
             artifact.manifest,
-            artifact.report,
             artifact.trades,
             artifact.equity,
             artifact.costs,

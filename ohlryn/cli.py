@@ -67,9 +67,9 @@ def run_backtest_command(args: argparse.Namespace) -> int:
         print(f"backtest error: {exc}", file=sys.stderr)
         return 2
     print(f"run_id: {result.artifact.manifest.run_id}")
-    print(f"status: {result.artifact.report['status']}")
-    print(f"trades: {result.artifact.report['trade_count']}")
-    print(f"final_cash: {result.artifact.report['final_cash']}")
+    print(f"status: {result.report['status']}")
+    print(f"trades: {result.report['trade_count']}")
+    print(f"final_cash: {result.report['final_cash']}")
     print(f"artifact: {result.artifact_path}")
     return 0
 

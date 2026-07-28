@@ -48,7 +48,7 @@ class TestDeclarativeAdd:
             strategy_source=entry_and_exit_strategy(5),
         )
 
-        trade = result.artifact.trades[0]
+        trade = result.artifact.trades.records[0]
         # entry 9 @ 11, add 10 @ 9.9 -> quantity 19, average 198/19.
         assert trade["adjustment_count"] == 1
         assert trade["quantity"] == pytest.approx(19.0)
@@ -70,7 +70,7 @@ class TestDeclarativeAdd:
             strategy_source=entry_and_exit_strategy(4),
         )
 
-        trade = result.artifact.trades[0]
+        trade = result.artifact.trades.records[0]
         assert trade["adjustment_count"] == 0
         assert trade["quantity"] == pytest.approx(9.0)
 
@@ -89,7 +89,7 @@ class TestDeclarativeAdd:
             strategy_source=entry_and_exit_strategy(5),
         )
 
-        trade = result.artifact.trades[0]
+        trade = result.artifact.trades.records[0]
         assert trade["adjustment_count"] == 1
         assert trade["quantity"] == pytest.approx(19.0)
 
@@ -112,7 +112,7 @@ class TestDeclarativeAdd:
             strategy_source=entry_and_exit_strategy(6),
         )
 
-        trade = result.artifact.trades[0]
+        trade = result.artifact.trades.records[0]
         assert trade["adjustment_count"] == 2
         # adds: 10 @ 9.9 then 11 @ 9.0 -> quantity 30, average 297/30.
         assert trade["quantity"] == pytest.approx(30.0)
@@ -133,7 +133,7 @@ class TestDeclarativeAdd:
         )
 
         # Cash after entry and add: 1000 - (99 + 0.099) - (99 + 0.099).
-        dip_row = result.artifact.equity[2]
+        dip_row = result.artifact.equity.records[2]
         assert dip_row["equity"] == pytest.approx(1000 - 2 * 99.099 + 19 * 10)
 
     def test_stop_loss_still_precedes_the_adjustment_stage(self, tmp_path: Path) -> None:
@@ -151,7 +151,7 @@ class TestDeclarativeAdd:
             strategy_extra={"stop_loss_rate": 0.1},
         )
 
-        trade = result.artifact.trades[0]
+        trade = result.artifact.trades.records[0]
         assert trade["exit_reason"] == "stop_loss"
         assert trade["adjustment_count"] == 0
         assert trade["quantity"] == pytest.approx(9.0)
@@ -172,7 +172,7 @@ class TestDeclarativeAdd:
             strategy_source=entry_and_exit_strategy(2),
         )
 
-        trade = result.artifact.trades[0]
+        trade = result.artifact.trades.records[0]
         assert trade["exit_reason"] == "signal"
         assert trade["exit_reference_price"] == pytest.approx(9.9)
         assert trade["adjustment_count"] == 0
@@ -199,7 +199,7 @@ class TestDeclarativeAdd:
             stake_amount=990,
         )
 
-        trade = run_backtest(inputs).artifact.trades[0]
+        trade = run_backtest(inputs).artifact.trades.records[0]
         assert trade["exit_reason"] == "signal"
         assert trade["adjustment_count"] == 0
 
@@ -245,7 +245,7 @@ class TestIsolatedMarginAdd:
             maintenance_margin_rate=0.005,
         )
 
-        trade = result.artifact.trades[0]
+        trade = result.artifact.trades.records[0]
         # entry 18 @ 11 (stake 99 x2 leverage), add 20 @ 9.9.
         assert trade["adjustment_count"] == 1
         assert trade["quantity"] == pytest.approx(38.0)
@@ -311,6 +311,6 @@ class TestDeclarativeAddValidation:
             strategy_source=entry_and_exit_strategy(2),
         )
 
-        trade = run_backtest(inputs).artifact.trades[0]
+        trade = run_backtest(inputs).artifact.trades.records[0]
         assert trade["adjustment_count"] == 0
 

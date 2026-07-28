@@ -74,7 +74,7 @@ class TestShortRoundTrip:
             strategy_source=_short_exit_strategy(2),
         )
 
-        trade = result.artifact.trades[0]
+        trade = result.artifact.trades.records[0]
         # stake 99 x2 leverage at 11 -> 18 short; exit at candle 2 open 10.
         assert trade["side"] == "short"
         assert trade["quantity"] == pytest.approx(18.0)
@@ -94,7 +94,7 @@ class TestShortRoundTrip:
             strategy_extra={"stop_loss_rate": 0.05},
         )
 
-        trade = result.artifact.trades[0]
+        trade = result.artifact.trades.records[0]
         assert trade["exit_reason"] == "stop_loss"
         assert trade["exit_reference_price"] == pytest.approx(11.55)
         assert trade["gross_pnl"] == pytest.approx((11 - 11.55) * 18)
@@ -112,7 +112,7 @@ class TestShortRoundTrip:
             strategy_extra={"take_profit_rate": 0.1},
         )
 
-        trade = result.artifact.trades[0]
+        trade = result.artifact.trades.records[0]
         assert trade["exit_reason"] == "take_profit"
         assert trade["exit_reference_price"] == pytest.approx(9.9)
 
@@ -136,7 +136,7 @@ class TestShortRoundTrip:
             strategy_source=_short_exit_strategy(4),
         )
 
-        trade = result.artifact.trades[0]
+        trade = result.artifact.trades.records[0]
         # entry 99x2/10 = 19.8 short; add 62.5x2/12.5 = 10 -> quantity 29.8.
         assert trade["adjustment_count"] == 1
         assert trade["quantity"] == pytest.approx(29.8)
@@ -162,7 +162,7 @@ class TestShortRoundTrip:
             strategy_source=_short_exit_strategy(4),
         )
 
-        trade = result.artifact.trades[0]
+        trade = result.artifact.trades.records[0]
         # entry 19.8 @ 10, grid add 10 @ 12.5.
         assert trade["adjustment_count"] == 1
         assert trade["quantity"] == pytest.approx(29.8)
@@ -224,7 +224,7 @@ class TestShortRiskPaths:
             ],
         )
 
-        trade = result.artifact.trades[0]
+        trade = result.artifact.trades.records[0]
         assert trade["exit_reason"] == "liquidation"
         assert trade["exit_reference_price"] == pytest.approx(11 * (1 + 0.5 - 0.005))
 
@@ -240,11 +240,11 @@ class TestShortRiskPaths:
             margin_policy="cross",
         )
 
-        trade = result.artifact.trades[0]
-        report = result.artifact.report
+        trade = result.artifact.trades.records[0]
+        report = result.report
         assert trade["exit_reason"] == "liquidation"
         assert report["status"] == "account_stopped"
-        assert result.artifact.equity[-1]["equity"] == 0
+        assert result.artifact.equity.records[-1]["equity"] == 0
 
     def test_short_partial_take_profit_reduces_with_positive_realized(
         self, tmp_path: Path
@@ -263,7 +263,7 @@ class TestShortRiskPaths:
             strategy_source=_short_exit_strategy(4),
         )
 
-        trade = result.artifact.trades[0]
+        trade = result.artifact.trades.records[0]
         assert trade["reduce_count"] == 1
         assert trade["reduced_quantity"] == pytest.approx(9.0)
         assert trade["gross_pnl"] == pytest.approx((11 - 9.9) * 9 + (11 - 10) * 9)
