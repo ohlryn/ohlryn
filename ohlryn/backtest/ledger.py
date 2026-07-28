@@ -158,13 +158,20 @@ class TradeEvent:
 
 @dataclass(frozen=True)
 class EquityEvent:
-    """One deterministic mark-to-market equity observation."""
+    """One deterministic mark-to-market equity observation.
+
+    ``min_equity``/``max_equity`` bound the intrabar equity when worst/best
+    marks are supplied to ``record_equity``; without them both default to
+    the close-marked ``equity``.
+    """
 
     timestamp: datetime
     equity: int | float
     cash: int | float
     position_value: int | float
     unrealized_pnl: int | float
+    min_equity: int | float
+    max_equity: int | float
 
 
 @dataclass(frozen=True)
@@ -687,18 +694,53 @@ class AccountLedger:
         *,
         timestamp: datetime,
         marks: Mapping[str, int | float],
+        worst_marks: Mapping[str, int | float] | None = None,
+        best_marks: Mapping[str, int | float] | None = None,
     ) -> EquityEvent:
-        """Record one deterministic mark-to-market equity observation."""
+        """Record one deterministic mark-to-market equity observation.
+
+        Optional per-instrument worst/best marks bound the intrabar equity
+        (``min_equity``/``max_equity``); an omitted side defaults to the
+        close-marked equity. The caller owns which candle prices count as
+        worst/best per side (or any netting policy) — the ledger only
+        evaluates the supplied marks.
+        """
 
         timestamp = require_utc_datetime(timestamp, "ledger equity timestamp")
         if self._equity and timestamp <= self._equity[-1].timestamp:
             raise SpecValidationError("ledger equity timestamps must strictly increase")
+        equity, position_value, unrealized_pnl = self._evaluate_marks(marks, "marks")
+        min_equity = (
+            self._evaluate_marks(worst_marks, "worst_marks")[0]
+            if worst_marks is not None
+            else equity
+        )
+        max_equity = (
+            self._evaluate_marks(best_marks, "best_marks")[0]
+            if best_marks is not None
+            else equity
+        )
+        event = EquityEvent(
+            timestamp=timestamp,
+            equity=equity,
+            cash=self._cash,
+            position_value=position_value,
+            unrealized_pnl=unrealized_pnl,
+            min_equity=min_equity,
+            max_equity=max_equity,
+        )
+        self._equity.append(event)
+        return event
+
+    def _evaluate_marks(
+        self, marks: Mapping[str, int | float] | None, label: str
+    ) -> tuple[int | float, int | float, int | float]:
         if not isinstance(marks, Mapping):
-            raise SpecValidationError("ledger equity marks must be a mapping")
+            raise SpecValidationError(f"ledger equity {label} must be a mapping")
         open_instrument_ids = {position.instrument_id for position in self._open.values()}
         if set(marks) != open_instrument_ids:
             raise SpecValidationError(
-                "ledger equity marks must cover exactly the open position instruments"
+                f"ledger equity {label} must cover exactly the open position instruments"
             )
         position_value: int | float = 0
         unrealized_pnl: int | float = 0
@@ -706,7 +748,7 @@ class AccountLedger:
             instrument = self._instruments[position.instrument_id]
             mark = _require_finite_number(
                 marks[position.instrument_id],
-                f"ledger equity mark for {position.instrument_id}",
+                f"ledger equity {label} for {position.instrument_id}",
             )
             position_value = position_value + (position.quantity * mark * instrument.multiplier)
             unrealized_pnl = unrealized_pnl + (
@@ -721,15 +763,7 @@ class AccountLedger:
             equity = self._cash + unrealized_pnl
         _require_finite_number(equity, "ledger equity")
         _require_finite_number(unrealized_pnl, "ledger unrealized_pnl")
-        event = EquityEvent(
-            timestamp=timestamp,
-            equity=equity,
-            cash=self._cash,
-            position_value=position_value,
-            unrealized_pnl=unrealized_pnl,
-        )
-        self._equity.append(event)
-        return event
+        return equity, position_value, unrealized_pnl
 
     def snapshot(self) -> LedgerSnapshot:
         """Return a detached immutable snapshot of the complete ledger state."""

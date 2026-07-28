@@ -1445,3 +1445,78 @@ class TestShortPositions:
         # short receives positive funding: amount negative, cash increases
         assert event.amount == pytest.approx(-0.01)
         assert ledger.cash == pytest.approx(999.9 + 0.01)
+
+
+class TestEquityIntrabarMarks:
+    def test_default_marks_pin_min_and_max_to_the_close_equity(self) -> None:
+        ledger = _ledger()
+        _open(ledger, price=10, quantity=10)
+
+        event = ledger.record_equity(timestamp=_t(2), marks={"TOY-USDT": 11})
+
+        assert event.min_equity == event.equity
+        assert event.max_equity == event.equity
+
+    def test_worst_and_best_marks_bound_the_intrabar_equity(self) -> None:
+        ledger = _ledger()
+        _open(ledger, price=10, quantity=10)
+
+        event = ledger.record_equity(
+            timestamp=_t(2),
+            marks={"TOY-USDT": 11},
+            worst_marks={"TOY-USDT": 9.5},
+            best_marks={"TOY-USDT": 12},
+        )
+
+        cash = ledger.cash
+        assert event.equity == pytest.approx(cash + 110.0)
+        assert event.min_equity == pytest.approx(cash + 95.0)
+        assert event.max_equity == pytest.approx(cash + 120.0)
+
+    def test_short_position_swaps_the_intrabar_bounds(self) -> None:
+        ledger = _short_ledger()
+        _open_short(ledger)
+
+        event = ledger.record_equity(
+            timestamp=_t(2),
+            marks={"TOY-USDT": 10},
+            worst_marks={"TOY-USDT": 11},
+            best_marks={"TOY-USDT": 9},
+        )
+
+        # short: worst mark(11)는 -10, best mark(9)는 +10 unrealized.
+        assert event.min_equity == pytest.approx(999.9 - 10.0)
+        assert event.max_equity == pytest.approx(999.9 + 10.0)
+        assert event.min_equity <= event.equity <= event.max_equity
+
+    def test_partial_intrabar_marks_fail_fast(self) -> None:
+        from ohlryn.backtest.spec import SpecValidationError
+
+        ledger = _ledger()
+        _open(ledger, price=10, quantity=10)
+
+        with pytest.raises(SpecValidationError, match="worst_marks"):
+            ledger.record_equity(
+                timestamp=_t(2),
+                marks={"TOY-USDT": 11},
+                worst_marks={},
+            )
+        with pytest.raises(SpecValidationError, match="best_marks"):
+            ledger.record_equity(
+                timestamp=_t(2),
+                marks={"TOY-USDT": 11},
+                best_marks={"OTHER": 1},
+            )
+
+    def test_one_sided_bounds_default_the_other_side_to_close(self) -> None:
+        ledger = _ledger()
+        _open(ledger, price=10, quantity=10)
+
+        event = ledger.record_equity(
+            timestamp=_t(2),
+            marks={"TOY-USDT": 11},
+            worst_marks={"TOY-USDT": 9.5},
+        )
+
+        assert event.min_equity == pytest.approx(ledger.cash + 95.0)
+        assert event.max_equity == event.equity
