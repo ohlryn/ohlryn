@@ -169,14 +169,13 @@ class TestLedgerConstruction:
         with pytest.raises(SpecValidationError, match="duplicate"):
             _ledger(instruments=(_instrument(), _instrument()))
 
-    def test_empty_instruments_fail_fast(self) -> None:
-        from ohlryn.backtest.spec import SpecValidationError
+    def test_empty_instruments_start_is_allowed_for_lazy_registration(self) -> None:
+        # The registry may start empty (adapter registers lazily); the
+        # fail-fast moves to the first fill on an unregistered instrument.
+        ledger = _ledger(instruments=())
 
-        with pytest.raises(SpecValidationError, match="instrument"):
-            _ledger(instruments=())
+        assert ledger.snapshot().open_positions == ()
 
-
-class TestOpenPosition:
     def test_long_open_debits_notional_plus_commission(self) -> None:
         ledger = _ledger()
 
@@ -1520,3 +1519,44 @@ class TestEquityIntrabarMarks:
 
         assert event.min_equity == pytest.approx(ledger.cash + 95.0)
         assert event.max_equity == event.equity
+
+
+class TestInstrumentRegistration:
+    def test_ledger_may_start_empty_and_register_lazily(self) -> None:
+        from ohlryn.backtest.ledger import AccountLedger
+
+        ledger = AccountLedger(_account(), (), _cost_model())
+        ledger.register_instrument(_instrument())
+        _open(ledger, price=10, quantity=10)
+
+        assert ledger.snapshot().open_positions[0].instrument_id == "TOY-USDT"
+
+    def test_unregistered_instrument_still_fails_fast_at_fill(self) -> None:
+        from ohlryn.backtest.ledger import AccountLedger
+        from ohlryn.backtest.spec import SpecValidationError
+
+        ledger = AccountLedger(_account(), (), _cost_model())
+
+        with pytest.raises(SpecValidationError, match="unknown account ledger instrument"):
+            _open(ledger, price=10, quantity=10)
+
+    def test_registration_rejects_duplicates_and_foreign_settlement(self) -> None:
+        from ohlryn.backtest.spec import SpecValidationError
+
+        ledger = _ledger()
+
+        with pytest.raises(SpecValidationError, match="duplicate"):
+            ledger.register_instrument(_instrument())
+        with pytest.raises(SpecValidationError, match="settlement"):
+            ledger.register_instrument(
+                _instrument(instrument_id="FOO-KRW", settlement_currency="KRW")
+            )
+
+    def test_registration_requires_exact_spec_type(self) -> None:
+        from ohlryn.backtest.ledger import AccountLedger
+        from ohlryn.backtest.spec import SpecValidationError
+
+        ledger = AccountLedger(_account(), (), _cost_model())
+
+        with pytest.raises(SpecValidationError, match="InstrumentSpec"):
+            ledger.register_instrument(object())

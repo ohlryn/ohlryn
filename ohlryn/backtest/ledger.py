@@ -226,26 +226,10 @@ class AccountLedger:
                 "funding application is unsupported by the cash account ledger; "
                 "enabled funding requires isolated margin"
             )
-        registry: dict[str, InstrumentSpec] = {}
-        for value in _require_sequence(instruments, "account ledger instruments"):
-            if type(value) is not InstrumentSpec:
-                raise SpecValidationError(
-                    "account ledger instruments must contain exact InstrumentSpec values"
-                )
-            if value.id in registry:
-                raise SpecValidationError(f"duplicate account ledger instrument id: {value.id}")
-            if value.settlement_currency != account.settlement_currency:
-                raise SpecValidationError(
-                    "account ledger requires a single settlement currency; instrument "
-                    f"{value.id} settles in {value.settlement_currency}, account in "
-                    f"{account.settlement_currency}"
-                )
-            registry[value.id] = value
-        if not registry:
-            raise SpecValidationError("account ledger requires at least one instrument")
-
         self._account = account
-        self._instruments = registry
+        self._instruments: dict[str, InstrumentSpec] = {}
+        for value in _require_sequence(instruments, "account ledger instruments"):
+            self.register_instrument(value)
         self._cost_model = cost_model
         self._cash: int | float = account.initial_cash
         self._open: dict[str, PositionState] = {}
@@ -257,6 +241,30 @@ class AccountLedger:
     @property
     def cash(self) -> int | float:
         return self._cash
+
+    def register_instrument(self, instrument: object) -> None:
+        """Register one tradable instrument, lazily or at construction.
+
+        The ledger may start with an empty registry — an adapter discovering
+        instruments over time registers each before its first fill, and an
+        unregistered instrument still fails fast at the fill itself.
+        """
+
+        if type(instrument) is not InstrumentSpec:
+            raise SpecValidationError(
+                "account ledger instruments must contain exact InstrumentSpec values"
+            )
+        if instrument.id in self._instruments:
+            raise SpecValidationError(
+                f"duplicate account ledger instrument id: {instrument.id}"
+            )
+        if instrument.settlement_currency != self._account.settlement_currency:
+            raise SpecValidationError(
+                "account ledger requires a single settlement currency; instrument "
+                f"{instrument.id} settles in {instrument.settlement_currency}, account in "
+                f"{self._account.settlement_currency}"
+            )
+        self._instruments[instrument.id] = instrument
 
     def open_position(
         self,
