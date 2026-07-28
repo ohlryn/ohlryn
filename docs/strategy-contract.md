@@ -273,7 +273,7 @@ Current public support includes the strategy source contract, callback domain
 values, injected service protocols, identity-preserving imports, capability
 preflight, trusted external workspace loader, and the exact toy path in
 `event-driven-toy.md`. That path supports only one long cash entry→exit over one
-local `CandleFrame`, an `always_open` calendar, explicit seed, proportional
+local `CandleFrame`, one public calendar profile, explicit seed, proportional
 fills, a canonical non-symlink strategy tree of ordinary modules and regular
 packages, and local `RunArtifact`. General account/margin/calendar execution and
 public WFA remain unsupported. ESS and neighbor selection, the vector legacy

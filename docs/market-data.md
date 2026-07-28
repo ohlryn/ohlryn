@@ -68,6 +68,10 @@ provider.
 - `LocalJsonCandleSource` is the strict v1 local fixture/storage adapter.
 - `DataFrameCandleSource` projects an explicit time column plus OHLCV, converts
   aware timestamps to UTC, sorts stably, and rejects duplicates.
+- `load_local_tabular_candle_frame` reads one local feather or parquet file
+  through that adapter. A tabular file stores rows only, so its instrument and
+  timeframe come from the caller that declared the file rather than from the
+  file itself.
 - `HistoricalCandleProvider` is the explicit lifecycle adapter for immutable,
   run-bounded snapshots.
 - `LiveCandleProvider` owns incremental replacement by `open_time`, bounded

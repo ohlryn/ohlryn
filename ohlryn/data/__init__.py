@@ -19,7 +19,11 @@ from ohlryn.data.providers import (
     RefreshableCandleProvider,
 )
 from ohlryn.data.readers import CandleReader, InMemoryCandleReader
-from ohlryn.data.sources import DataFrameCandleSource, LocalJsonCandleSource
+from ohlryn.data.sources import (
+    DataFrameCandleSource,
+    LocalJsonCandleSource,
+    load_local_tabular_candle_frame,
+)
 from ohlryn.data.timeframes import parse_timeframe
 
 __all__ = [
@@ -38,6 +42,7 @@ __all__ = [
     "empty_strategy_frame",
     "filter_calendar_overlaps",
     "filter_candles_by_calendar",
+    "load_local_tabular_candle_frame",
     "parse_timeframe",
     "reaggregate_candles",
     "to_strategy_frame",

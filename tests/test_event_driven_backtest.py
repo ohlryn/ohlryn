@@ -2460,6 +2460,59 @@ def test_cli_runs_external_workspace_config_data_and_output(tmp_path: Path, caps
     ]
 
 
+def _write_tabular_candles(inputs, root: Path, storage_format: str) -> Path:
+    """Rewrite the JSON fixture candles as one tabular file and declare it."""
+
+    from ohlryn.data import LocalJsonCandleSource, to_strategy_frame
+
+    frame = LocalJsonCandleSource(inputs.data_path).load_candles()
+    table = to_strategy_frame(frame).reset_index(drop=True)
+    data_path = root / f"candles.{storage_format}"
+    getattr(table, f"to_{storage_format}")(data_path)
+    config = json.loads(inputs.config_path.read_text(encoding="utf-8"))
+    config["data"] = {"format": f"ohlryn-candle-frame-{storage_format}-v1"}
+    inputs.config_path.write_text(json.dumps(config), encoding="utf-8")
+    return data_path
+
+
+@pytest.mark.parametrize("storage_format", ["feather", "parquet"])
+def test_tabular_storage_formats_run_identically_to_the_json_document(
+    tmp_path: Path, storage_format: str
+) -> None:
+    from ohlryn.backtest import run_backtest
+
+    baseline = run_backtest(_inputs(tmp_path / "json"))
+    root = tmp_path / storage_format
+    inputs = _inputs(root)
+    data_path = _write_tabular_candles(inputs, root, storage_format)
+
+    result = run_backtest(replace(inputs, data_path=data_path))
+
+    assert result.artifact.manifest.data_fingerprints == (
+        baseline.artifact.manifest.data_fingerprints
+    )
+    assert result.report == baseline.report
+    baseline_files = baseline.artifact.serialized_files()
+    for name, payload in result.artifact.serialized_files().items():
+        if name == "manifest.json":
+            continue
+        assert payload == baseline_files[name], name
+
+
+def test_a_tabular_declaration_rejects_the_json_document_it_cannot_read(
+    tmp_path: Path,
+) -> None:
+    from ohlryn.backtest import BacktestRunError, run_backtest
+
+    inputs = _inputs(tmp_path)
+    config = json.loads(inputs.config_path.read_text(encoding="utf-8"))
+    config["data"] = {"format": "ohlryn-candle-frame-parquet-v1"}
+    inputs.config_path.write_text(json.dumps(config), encoding="utf-8")
+
+    with pytest.raises(BacktestRunError, match="invalid local candle data"):
+        run_backtest(inputs)
+
+
 def test_committed_public_toy_fixture_matches_expected_artifact(tmp_path: Path) -> None:
     from ohlryn.backtest import BacktestRunInputs, run_backtest
 

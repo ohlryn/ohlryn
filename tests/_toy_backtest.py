@@ -51,10 +51,15 @@ def build_inputs(
     direction: str = "long_only",
     maintenance_margin_rate: float = 0,
     slippage_rate: float = 0,
+    calendar_id: str = "always_open",
+    start: datetime = _TOY_EPOCH,
 ):
     """Write one complete toy workspace/config/data set and return its run inputs."""
 
     from ohlryn.backtest import BacktestRunInputs
+    from ohlryn.calendar import get_calendar
+
+    calendar = get_calendar(calendar_id)
 
     workspace = tmp_path / "workspace"
     strategies = workspace / "strategies"
@@ -102,10 +107,10 @@ def build_inputs(
             "funding": {"enabled": False, "model": "none", "rate": 0},
         },
         "calendar": {
-            "id": "always_open",
-            "kind": "always_open",
-            "version": "1",
-            "timezone": "UTC",
+            "id": calendar.id.value,
+            "kind": calendar.kind.value,
+            "version": calendar.version,
+            "timezone": calendar.timezone.key,
         },
         "execution_policy": {"event_order": "candle_event_order_v1"},
         "mark_policy": {"policy": "position_worst"},
@@ -123,7 +128,7 @@ def build_inputs(
         "timeframe": "1h",
         "candles": [
             {
-                "open_time": (_TOY_EPOCH + timedelta(hours=hour))
+                "open_time": (start + timedelta(hours=hour))
                 .isoformat()
                 .replace("+00:00", "Z"),
                 "volume": 10,

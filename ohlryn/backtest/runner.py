@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pandas as pd
 from pandas.api.types import is_bool
@@ -36,7 +36,11 @@ from ohlryn.backtest.execution import (
     resolve_take_profit_fill_price,
 )
 from ohlryn.backtest.ledger import AccountLedger, ExitReason
-from ohlryn.backtest.local_data import load_local_candle_frame, parse_timeframe
+from ohlryn.backtest.local_data import (
+    load_local_candle_frame,
+    load_local_tabular_candle_frame,
+    parse_timeframe,
+)
 from ohlryn.backtest.risk import InstrumentCandle, RiskPosition, evaluate_liquidation
 from ohlryn.backtest.spec import BacktestSpec, MarginPolicy
 from ohlryn.data import (
@@ -44,6 +48,7 @@ from ohlryn.data import (
     CandleFrame,
     InMemoryCandleReader,
     empty_strategy_frame,
+    filter_candles_by_calendar,
 )
 from ohlryn.models.trade import (
     Order,
@@ -69,9 +74,19 @@ from ohlryn.strategy.capabilities import (
     preflight_strategy,
 )
 
+if TYPE_CHECKING:
+    from ohlryn.calendar import TradingCalendar
+
 _TOY_MAX_ABS_NUMBER = Decimal("1e50")
 _TOY_MIN_POSITIVE_NUMBER = Decimal("1e-50")
 _CANONICAL_CANDLE_FIELDS = STRATEGY_CANDLE_COLUMNS
+_JSON_DATA_FORMAT = "ohlryn-candle-frame-json-v1"
+# Declared candle storage format -> tabular reader key.
+_TABULAR_DATA_FORMATS: Mapping[str, str] = {
+    "ohlryn-candle-frame-feather-v1": "feather",
+    "ohlryn-candle-frame-parquet-v1": "parquet",
+}
+_DATA_FORMATS = (_JSON_DATA_FORMAT, *_TABULAR_DATA_FORMATS)
 _TOY_ALLOWED_STRATEGY_CAPABILITIES = frozenset(
     {
         "strategy.contract",
@@ -155,11 +170,14 @@ def run_backtest(inputs: BacktestRunInputs) -> BacktestRunResult:
     if type(inputs) is not BacktestRunInputs:
         raise BacktestRunError("run_backtest requires exact BacktestRunInputs")
     spec = _load_spec(inputs.config_path)
-    payload = _validate_supported_scope(spec, inputs.strategy_class_name)
+    payload, calendar = _validate_supported_scope(spec, inputs.strategy_class_name)
     try:
-        frame, timeframe_text = load_local_candle_frame(inputs.data_path)
+        frame, timeframe_text = _load_candle_frame(spec, payload["timeframe"], inputs.data_path)
     except SpecValidationError as exc:
         raise BacktestRunError(f"invalid local candle data: {exc}") from exc
+    # Validate the loaded document before narrowing it, so the toy numeric
+    # bounds still cover every supplied row and their row numbers still point
+    # into the file the caller wrote.
     _validate_frame_numbers(frame)
     if frame.instrument_id != spec.instruments[0].id:
         raise BacktestRunError("local candle instrument_id must match the configured instrument")
@@ -167,6 +185,7 @@ def run_backtest(inputs: BacktestRunInputs) -> BacktestRunResult:
         raise BacktestRunError(
             "local candle timeframe must match the configured strategy timeframe"
         )
+    frame = _filter_frame_to_calendar(frame, calendar)
     strategy_fingerprint = _attest_workspace_strategy_sources(inputs.workspace_path)
     strategy_type = _load_strategy_type(inputs)
     try:
@@ -207,10 +226,12 @@ def _load_spec(path: Path) -> BacktestSpec:
         raise BacktestRunError(f"invalid backtest config: {exc}") from exc
 
 
-def _validate_supported_scope(spec: BacktestSpec, strategy_class_name: str) -> dict[str, Any]:
+def _validate_supported_scope(
+    spec: BacktestSpec, strategy_class_name: str
+) -> tuple[dict[str, Any], TradingCalendar]:
     # Keep the runtime import below the public backtest package initialization so
     # ohlryn.calendar remains independently importable while reusing BacktestSpec.
-    from ohlryn.calendar import CalendarId, get_calendar
+    from ohlryn.calendar import get_calendar
 
     if len(spec.strategies) != 1:
         raise BacktestRunError("toy causal bar-event tracer supports exactly one strategy")
@@ -226,8 +247,6 @@ def _validate_supported_scope(spec: BacktestSpec, strategy_class_name: str) -> d
         calendar = get_calendar(spec.calendar)
     except ValueError as exc:
         raise BacktestRunError(str(exc)) from exc
-    if calendar.id is not CalendarId.ALWAYS_OPEN:
-        raise BacktestRunError("toy causal bar-event tracer supports only the always_open calendar")
     if spec.cost_model.funding.enabled and spec.account.margin.policy is MarginPolicy.CASH:
         raise BacktestRunError(
             "funding application requires isolated or cross margin in the "
@@ -358,13 +377,67 @@ def _validate_supported_scope(spec: BacktestSpec, strategy_class_name: str) -> d
     _require_toy_number(stake, "toy strategy stake_amount", positive=True)
     if stake > spec.account.initial_cash:
         raise BacktestRunError("toy strategy stake_amount must not exceed account initial_cash")
-    if dict(spec.data) != {"format": "ohlryn-candle-frame-json-v1"}:
-        raise BacktestRunError("toy tracer data must declare format ohlryn-candle-frame-json-v1")
+    declared_data = dict(spec.data)
+    if set(declared_data) != {"format"} or declared_data["format"] not in _DATA_FORMATS:
+        formats = ", ".join(_DATA_FORMATS)
+        raise BacktestRunError(f"toy tracer data must declare one format of: {formats}")
     if dict(spec.workspace) != {"source": "external"}:
         raise BacktestRunError("toy tracer workspace must declare source external")
     if dict(spec.report) != {"format": "run-artifact-v1"}:
         raise BacktestRunError("toy tracer report must declare format run-artifact-v1")
-    return payload
+    return payload, calendar
+
+
+def _load_candle_frame(
+    spec: BacktestSpec, timeframe_text: str, data_path: Path
+) -> tuple[CandleFrame, str]:
+    """Load the declared storage format into the source-neutral candle frame.
+
+    The v1 JSON document declares its own instrument and timeframe. A tabular
+    file carries rows only, so the configured instrument and strategy timeframe
+    are its declaration and the caller's cross-check of the two passes by
+    construction.
+    """
+
+    declared = spec.data["format"]
+    if declared == _JSON_DATA_FORMAT:
+        return load_local_candle_frame(data_path)
+    frame = load_local_tabular_candle_frame(
+        data_path,
+        storage_format=_TABULAR_DATA_FORMATS[declared],
+        instrument_id=spec.instruments[0].id,
+        timeframe=parse_timeframe(timeframe_text),
+    )
+    return frame, timeframe_text
+
+
+def _filter_frame_to_calendar(frame: CandleFrame, calendar: TradingCalendar) -> CandleFrame:
+    """Narrow the loaded candles to the configured calendar.
+
+    A candle survives when its half-open interval overlaps an order-eligible
+    instant, which is the rule the vector-backtester historical path applies to
+    the same profiles. Filtering here keeps session judgement out of the
+    execution loop, so an excluded candle has no equity mark, no fill, and no
+    liquidation evaluation. A per-instrument calendar would make the same call
+    per frame.
+    """
+
+    from ohlryn.calendar import CalendarId
+
+    # The filter itself already admits every candle under always_open; skipping
+    # it leaves the identical frame object rather than rebuilding an equal one.
+    if calendar.id is CalendarId.ALWAYS_OPEN:
+        return frame
+    try:
+        filtered = filter_candles_by_calendar(frame, calendar)
+    except ValueError as exc:
+        raise BacktestRunError(f"calendar candle filtering failed: {exc}") from exc
+    if filtered is None:
+        raise BacktestRunError(
+            f"no candle overlaps the {calendar.id.value} calendar; "
+            "the local candle data is entirely outside the configured session"
+        )
+    return filtered
 
 
 def _validate_operational_numbers(spec: BacktestSpec) -> None:

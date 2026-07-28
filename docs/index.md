@@ -166,8 +166,9 @@ settlement currency requires an exact directed `from_currency` → reporting
 `TradingCalendarSpec` identifies one canonical order-eligibility profile. The
 public runtime supports `always_open`, `us_rth`, `cme_globex`, and
 `off_us_rth`, including DST-aware next openings and separate candle interval
-filtering. The toy runner applies only
-`always_open` UTC eligibility and rejects the other profiles before callbacks.
+filtering. The toy runner filters its candles into the
+declared profile at load time, keeping every bar whose interval overlaps an
+order-eligible instant; session judgement never enters its execution loop.
 Holiday, early-close, custom-provider, and reaggregation behavior remain
 unsupported. See the
 [trading calendar runtime contract](trading-calendar.md). The public spec can

@@ -40,6 +40,11 @@ fixed to:
 }
 ```
 
+`data.format` selects the candle storage format and is the only one of the
+three with alternatives: `ohlryn-candle-frame-json-v1`,
+`ohlryn-candle-frame-feather-v1`, and `ohlryn-candle-frame-parquet-v1`. The
+declaration, not the file suffix, selects the loader.
+
 The account declares cash margin with leverage exactly `1`, or isolated or
 cross margin with an account-level leverage limit. The
 instrument must settle directly in the account currency. External FX
@@ -54,10 +59,37 @@ an actionable public error before float arithmetic can overflow.
 
 ## Local data and signal shape
 
-The data adapter accepts strict JSON (no comments, duplicate keys, extra keys,
-or non-finite numbers) with schema version 1, one instrument ID, one `Nm`/`Nh`/
-`Nd` timeframe no longer than seven days, and exact UTC-Z OHLCV rows. It
-constructs `CandleFrame`; it does not sort, fill, filter, or reaggregate.
+The JSON data adapter accepts strict JSON (no comments, duplicate keys, extra
+keys, or non-finite numbers) with schema version 1, one instrument ID, one
+`Nm`/`Nh`/`Nd` timeframe no longer than seven days, and exact UTC-Z OHLCV rows.
+It constructs `CandleFrame`; it does not sort, fill, filter, or reaggregate.
+
+A feather or parquet file stores rows only, so it declares neither instrument
+nor timeframe: the configured instrument and the strategy timeframe are its
+declaration, and the file must carry an aware `date` column plus `open`,
+`high`, `low`, `close`, and `volume`. Extra columns are ignored, rows are
+sorted stably by time, and duplicate times are rejected. Every format
+normalizes into the same source-neutral `CandleFrame`, so the same candles
+carry the same `CandleFrame.fingerprint()` and the same manifest data
+fingerprint whichever format stored them. The declared format is part of the
+run spec, so the spec and artifact fingerprints still differ between them.
+
+The configured calendar narrows those candles once, at load time: a bar
+survives when its half-open `[open_time, open_time + timeframe)` interval
+overlaps an order-eligible instant, which is what the migrated historical path
+does with the same profiles. All four public profiles run. `always_open` admits
+every candle and skips the filter outright, so the existing path is untouched.
+Session judgement never enters the execution loop, so an excluded candle is
+absent from the run entirely — no callback prefix, no equity mark, no fill, and
+no liquidation evaluation. A signal on the last candle before a session break
+fills at the first candle of the next session, however long that gap is. Data
+that lies entirely outside the configured session fails closed.
+`is_order_eligible` remains a live-trading judgement and is not used here.
+
+The numeric input bounds are checked before that narrowing, so they still cover
+every supplied row. The manifest data fingerprint, however, is taken from the
+candles that actually ran: under a non-`always_open` calendar it identifies the
+executed frame rather than the whole input file.
 
 Signal callbacks retain the vector-backtester Python callback shape and receive
 a mutable `pandas.DataFrame` copy of the engine-owned canonical prefix from the
@@ -130,7 +162,7 @@ table prevents “supported” from being read as a generalized engine claim.
 | `margin.cash` | `supported` | one long cash position |
 | `margin.isolated` | `supported` | one long leveraged position, kernel-decided liquidation |
 | `margin.cross` | `supported` | one long leveraged position, breach wipes equity to zero and stops the run |
-| `calendar.trading` | `supported` | always_open UTC only |
+| `calendar.trading` | `supported` | four profiles, load-time interval-overlap filtering |
 | `cost.model` | `supported` | market entry and exit fills only |
 
 ## Accounting and artifacts
@@ -255,6 +287,6 @@ Consequently an unrelated trusted Python source anywhere below
 Multiple strategies, instruments, timeframes, or entry-to-exit cycles; shorting;
 position adjustment;
 stop-loss/take-profit; grid/ranking; funding or liquidation application; cross/
-isolated margin; non-`always_open` calendars; holiday/DST/session handling;
+isolated margin; per-instrument calendars; holiday and early-close handling;
 reaggregation; WFA; live/paper/deploy; retry/order-book behavior; and private or
 vector imports are outside this tracer and fail closed where applicable.

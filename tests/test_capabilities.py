@@ -54,7 +54,8 @@ def test_bundled_manifest_distinguishes_current_and_private_capabilities():
     calendar = manifest.capabilities["calendar.trading"]
     for calendar_id in ("always_open", "us_rth", "cme_globex", "off_us_rth"):
         assert calendar_id in calendar.notes
-    assert "toy tracer remains limited to always_open" in calendar.notes
+    assert "toy tracer executes all four profiles" in calendar.notes
+    assert "filtering candles into the calendar at load time" in calendar.notes
 
 
 def test_canonical_toy_docs_match_narrow_supported_capability_states() -> None:
@@ -73,12 +74,12 @@ def test_canonical_toy_docs_match_narrow_supported_capability_states() -> None:
     expected_qualifications = {
         "strategy.callback.lifecycle": "toy runner only",
         "margin.cash": "one long cash position",
-        "calendar.trading": "always_open UTC only",
+        "calendar.trading": "four profiles, load-time interval-overlap filtering",
         "cost.model": "market entry and exit fills only",
     }
     for capability_id, qualification in expected_qualifications.items():
         assert rows[capability_id] == (payload[capability_id]["state"], qualification)
-    assert "toy runner applies only\n`always_open` UTC eligibility" in index
+    assert "toy runner filters its candles into the\ndeclared profile" in index
     assert "toy runner owns proportional cost application" in index
     assert "toy runner executes the\nsignal and lifecycle groups only" in strategy_contract
     assert "canonical non-symlink strategy tree" in strategy_contract

@@ -4,12 +4,18 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import timedelta
+from pathlib import Path
 
 import pandas as pd
 
+from ohlryn._validation import SpecValidationError
 from ohlryn.data.candles import Candle, CandleFrame
 
 _OHLCV = ("open", "high", "low", "close", "volume")
+_TABULAR_READERS = {
+    "feather": pd.read_feather,
+    "parquet": pd.read_parquet,
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,4 +63,39 @@ class DataFrameCandleSource:
         return CandleFrame(self.instrument_id, self.timeframe, candles)
 
 
-__all__ = ["DataFrameCandleSource"]
+def load_local_tabular_candle_frame(
+    path: Path,
+    *,
+    storage_format: str,
+    instrument_id: str,
+    timeframe: timedelta,
+) -> CandleFrame:
+    """Load one explicit local tabular candle file into the canonical frame.
+
+    A tabular file stores rows only, so unlike the self-describing v1 JSON
+    document its instrument and timeframe are supplied by the caller that
+    declared the file.
+    """
+
+    reader = _TABULAR_READERS.get(storage_format)
+    if reader is None:
+        raise SpecValidationError(f"unsupported local candle storage format: {storage_format}")
+    # A parquet reader accepts a partitioned directory; this source stays one
+    # explicit file, like its JSON sibling.
+    if not path.is_file():
+        raise SpecValidationError(f"cannot read explicit data_path {path}: not a regular file")
+    try:
+        frame = reader(path)
+    except (OSError, ValueError, ImportError) as exc:
+        raise SpecValidationError(f"cannot read explicit data_path {path}: {exc}") from exc
+    try:
+        return DataFrameCandleSource(instrument_id, timeframe, frame).load_candles()
+    except SpecValidationError:
+        # Frame-level rejections already carry the canonical message; only the
+        # adapter's own plain ValueErrors need lifting.
+        raise
+    except ValueError as exc:
+        raise SpecValidationError(str(exc)) from exc
+
+
+__all__ = ["DataFrameCandleSource", "load_local_tabular_candle_frame"]
