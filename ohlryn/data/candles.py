@@ -92,6 +92,26 @@ class CandleFrame:
                 raise SpecValidationError("candle frame intervals must not overlap")
         object.__setattr__(self, "candles", candles)
 
+    def _slice(self, start: int, stop: int) -> CandleFrame:
+        """Return a contiguous slice of this frame without revalidating it.
+
+        Strict ascent, interval non-overlap, and endpoint representability
+        are all properties of neighbouring candles that ``__post_init__``
+        established across the whole frame, so every contiguous slice keeps
+        them; instrument, timeframe, and the candles themselves are already
+        validated and immutable. Only emptiness is slice-dependent, so it is
+        the one thing rechecked here — for this and any future caller.
+        """
+
+        candles = self.candles[start:stop]
+        if not candles:
+            raise SpecValidationError("candle frame must contain at least one candle")
+        sliced = object.__new__(CandleFrame)
+        object.__setattr__(sliced, "instrument_id", self.instrument_id)
+        object.__setattr__(sliced, "timeframe", self.timeframe)
+        object.__setattr__(sliced, "candles", candles)
+        return sliced
+
     def fingerprint(self) -> str:
         """Return a deterministic fingerprint of the normalized candle frame."""
 

@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping
-from dataclasses import dataclass
 from datetime import datetime, timedelta
+from types import MappingProxyType
 from typing import Any
 
 import pandas as pd
+from pandas.api.types import is_bool_dtype, is_numeric_dtype
 
 from ohlryn._validation import require_utc_datetime
+from ohlryn.data.candles import CandleFrame
 from ohlryn.data.frames import (
     STRATEGY_CANDLE_COLUMNS,
     empty_strategy_frame,
@@ -20,50 +22,58 @@ from ohlryn.data.readers import CandleReader
 from ohlryn.data.timeframes import parse_timeframe
 
 
-@dataclass(frozen=True, slots=True)
 class _AnalyzedSnapshot:
-    frame: pd.DataFrame
-    duration: timedelta
-    column_names: tuple[str, ...]
-    column_arrays: tuple[Any, ...]
+    """One published analyzed frame and its lazily bound column buffers.
 
-    @classmethod
-    def from_frame(
-        cls,
-        frame: pd.DataFrame,
-        duration: timedelta,
-    ) -> _AnalyzedSnapshot:
-        names = tuple(frame.columns)
-        return cls(
-            frame=frame,
-            duration=duration,
-            column_names=names,
-            column_arrays=tuple(frame[name].array for name in names),
-        )
+    Most publishes are only ever read as a frame, so the per-column buffers
+    are bound on the first row read rather than on publish.
+    """
+
+    __slots__ = ("_columns", "duration", "frame")
+
+    def __init__(self, frame: pd.DataFrame, duration: timedelta) -> None:
+        self.frame = frame
+        self.duration = duration
+        self._columns: tuple[Mapping[str, int], tuple[Any, ...]] | None = None
+
+    def row(self, row_position: int) -> _AnalyzedRow:
+        if self._columns is None:
+            names = tuple(self.frame.columns)
+            self._columns = (
+                MappingProxyType({name: position for position, name in enumerate(names)}),
+                tuple(self.frame[name].array for name in names),
+            )
+        return _AnalyzedRow(*self._columns, row_position)
 
 
 class _AnalyzedRow(Mapping[str, Any]):
-    """Self-contained immutable mapping snapshot of one analyzed row."""
+    """Immutable mapping over one analyzed row, read one column at a time.
 
-    __slots__ = ("_values",)
+    The row binds column buffers rather than the frame, so it keeps the
+    point-in-time values of its publish without retaining the published
+    DataFrame and without materializing columns nobody reads.
+    """
 
-    def __init__(self, snapshot: _AnalyzedSnapshot, position: int) -> None:
-        self._values = dict(
-            zip(
-                snapshot.column_names,
-                (column[position] for column in snapshot.column_arrays),
-                strict=True,
-            )
-        )
+    __slots__ = ("_arrays", "_column_positions", "_row_position")
+
+    def __init__(
+        self,
+        column_positions: Mapping[str, int],
+        arrays: tuple[Any, ...],
+        row_position: int,
+    ) -> None:
+        self._column_positions = column_positions
+        self._arrays = arrays
+        self._row_position = row_position
 
     def __getitem__(self, key: str) -> Any:
-        return self._values[key]
+        return self._arrays[self._column_positions[key]][self._row_position]
 
     def __iter__(self) -> Iterator[str]:
-        return iter(self._values)
+        return iter(self._column_positions)
 
     def __len__(self) -> int:
-        return len(self._values)
+        return len(self._column_positions)
 
 
 def _complete_prefix_stop(
@@ -77,6 +87,78 @@ def _complete_prefix_stop(
     except pd.errors.OutOfBoundsDatetime:
         return 0 if latest_complete_open < index[0] else len(index)
     return int(index.searchsorted(index_cutoff, side="right"))
+
+
+def _analyzed_reusing_trusted_raw(
+    frame: pd.DataFrame,
+    raw: pd.DataFrame,
+) -> pd.DataFrame | None:
+    """Return the canonical analyzed frame when it reuses the trusted raw candles.
+
+    ``raw`` was validated once on the way into the view and ``CandleFrame``
+    keeps candle values immutable after loading, so an analyzed frame whose
+    index and canonical columns still equal it inherits that validation
+    instead of repeating it per publish. Everything this cannot establish
+    cheaply — including exact types, so DataFrame subclasses and any raw the
+    public path would normalize differently fall through — returns ``None``,
+    leaving both the checks and the error messages to that path.
+    """
+
+    if not _is_canonical_raw(raw):
+        return None
+    if type(frame) is not pd.DataFrame:
+        return None
+    columns = frame.columns
+    if any(type(name) is not str for name in columns) or not columns.is_unique:
+        return None
+    if any(name not in columns for name in STRATEGY_CANDLE_COLUMNS):
+        return None
+    # An object-dtype Index of the same Timestamps compares equal, so the
+    # exact type check is what keeps the comparison below meaningful.
+    if type(frame.index) is not pd.DatetimeIndex:
+        return None
+    if not frame.index.equals(raw.index):
+        return None
+    if any(not frame[name].equals(raw[name]) for name in STRATEGY_CANDLE_COLUMNS):
+        return None
+    result = frame.copy(deep=False)
+    # The trusted index is already the UTC, unnamed normalization that the
+    # public path would have produced.
+    result.index = raw.index
+    return result
+
+
+def _is_canonical_raw(raw: pd.DataFrame) -> bool:
+    """Report whether the retained raw candles can anchor the trusted path.
+
+    ``Candle`` bounds values, not their pandas representation: an integer
+    OHLC beyond int64 is a valid candle whose projected column lands in
+    object dtype, which the public path rejects. Column values are already
+    guaranteed by ``Candle``/``CandleFrame``, so confirming the canonical
+    dtypes is all that stands between a validated frame and a canonical one,
+    and it costs one lookup per column rather than a scan per row.
+    """
+
+    if type(raw.index) is not pd.DatetimeIndex or raw.index.tz is None:
+        return False
+    if not isinstance(raw["date"].dtype, pd.DatetimeTZDtype):
+        return False
+    return all(
+        is_numeric_dtype(raw[name].dtype) and not is_bool_dtype(raw[name].dtype)
+        for name in ("open", "high", "low", "close", "volume")
+    )
+
+
+def _require_preserved_raw_candles(validated: pd.DataFrame, raw: pd.DataFrame) -> None:
+    """The message-producing twin of the equality checks above."""
+
+    if len(validated) != len(raw) or not validated.index.equals(raw.index):
+        raise ValueError("analyzed strategy view must preserve the raw candle rows")
+    for name in STRATEGY_CANDLE_COLUMNS:
+        if not validated[name].equals(raw[name]):
+            raise ValueError(
+                f"analyzed strategy view must preserve raw candle field {name}"
+            )
 
 
 class StrategyDataView:
@@ -103,12 +185,18 @@ class StrategyDataView:
                 "strategy data clock",
             ),
         )
+        if candles is not None and not isinstance(candles, CandleFrame):
+            # The retained frame anchors the trusted publish path, so the
+            # reader's declared return type is enforced rather than assumed.
+            raise ValueError("candle reader must return a CandleFrame or None")
         result = (
             empty_strategy_frame()
             if candles is None
             else to_strategy_frame(candles)
         )
-        self._pending_raw[(pair, timeframe)] = result.copy(deep=True)
+        # Copy-on-write already isolates the retained candles from whatever
+        # the caller does to the frame it receives, as it does in publish_raw.
+        self._pending_raw[(pair, timeframe)] = result.copy(deep=False)
         return result
 
     def publish_raw(
@@ -152,21 +240,20 @@ class StrategyDataView:
 
     def publish_analyzed(self, pair: str, timeframe: str, frame: pd.DataFrame) -> None:
         duration = parse_timeframe(timeframe)
-        validated = validate_strategy_frame(frame)
+        # Reject a non-frame before any reader work, so an unusable argument
+        # still reports itself rather than whatever the reader does next.
+        if not isinstance(frame, pd.DataFrame):
+            validate_strategy_frame(frame)
         key = (pair, timeframe)
         raw = self._pending_raw.get(key)
         if raw is None:
             self.load_ohlcv_data(pair, timeframe)
             raw = self._pending_raw[key]
-        canonical = ("date", "open", "high", "low", "close", "volume")
-        if len(validated) != len(raw) or not validated.index.equals(raw.index):
-            raise ValueError("analyzed strategy view must preserve the raw candle rows")
-        for name in canonical:
-            if not validated[name].equals(raw[name]):
-                raise ValueError(
-                    f"analyzed strategy view must preserve raw candle field {name}"
-                )
-        self._analyzed[key] = _AnalyzedSnapshot.from_frame(validated, duration)
+        validated = _analyzed_reusing_trusted_raw(frame, raw)
+        if validated is None:
+            validated = validate_strategy_frame(frame)
+            _require_preserved_raw_candles(validated, raw)
+        self._analyzed[key] = _AnalyzedSnapshot(validated, duration)
 
     def get_analyzed_dataframe(
         self,
@@ -211,7 +298,7 @@ class StrategyDataView:
         if visible is None:
             return None
         snapshot, stop = visible
-        return None if stop == 0 else _AnalyzedRow(snapshot, stop - 1)
+        return None if stop == 0 else snapshot.row(stop - 1)
 
 
 __all__ = ["StrategyDataView"]

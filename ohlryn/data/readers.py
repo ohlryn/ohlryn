@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections.abc import Iterable
 from datetime import datetime, timedelta
 from typing import Protocol
@@ -27,10 +28,13 @@ class InMemoryCandleReader:
     """Deterministic reader useful for bounded runs and contract tests."""
 
     def __init__(self, frames: Iterable[CandleFrame] = ()) -> None:
-        self._frames = {
-            (frame.instrument_id, frame.timeframe): frame
-            for frame in frames
-        }
+        # Reads slice these frames without revalidating them, so only frames
+        # that carried their own validation may be stored.
+        self._frames: dict[tuple[str, timedelta], CandleFrame] = {}
+        for frame in frames:
+            if not isinstance(frame, CandleFrame):
+                raise ValueError("candle reader frames must be CandleFrame instances")
+            self._frames[(frame.instrument_id, frame.timeframe)] = frame
 
     def read_candles(
         self,
@@ -46,16 +50,19 @@ class InMemoryCandleReader:
         frame = self._frames.get((instrument_id, timeframe))
         if frame is None:
             return None
-        candles = tuple(
-            candle
-            for candle in frame.candles
-            if candle.open_time + frame.timeframe <= cutoff
-        )
-        if limit is not None:
-            candles = candles[-limit:]
-        if not candles:
+        # Candle open times ascend strictly, so the readable candles are the
+        # prefix whose interval ends at or before the cutoff.
+        try:
+            latest_open = cutoff - frame.timeframe
+        except (OverflowError, ValueError):
+            # A cutoff so early that subtracting the timeframe underflows
+            # leaves no candle whose interval has ended.
             return None
-        return CandleFrame(frame.instrument_id, frame.timeframe, candles)
+        stop = bisect_right(frame.candles, latest_open, key=lambda candle: candle.open_time)
+        start = 0 if limit is None else max(0, stop - limit)
+        if stop <= start:
+            return None
+        return frame._slice(start, stop)
 
 
 __all__ = ["CandleReader", "InMemoryCandleReader"]

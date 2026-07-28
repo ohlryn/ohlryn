@@ -19,8 +19,14 @@ The strategy callback projection is different by design:
 - `date` is aware UTC and equals the stable ascending unique UTC
   `DatetimeIndex`.
 - Strategies may add analyzed columns, but publishing an analyzed frame
-  requires unique exact-string column names, revalidates the canonical date and
-  OHLCV portion, and stores a defensive copy.
+  requires unique exact-string column names and the exact canonical date and
+  OHLCV portion of the retained raw candles, and stores a defensive copy.
+  Candle structure is validated once, where candles enter the view through
+  `CandleReader` or `publish_raw`; because `CandleFrame` keeps those values
+  immutable afterwards, a published analyzed frame that still matches them
+  inherits that validation instead of repeating it per publish. Anything that
+  does not match is revalidated in full and rejected, so the accepted set is
+  the same either way.
   Point-in-time analyzed reads return pandas Copy-on-Write snapshots: buffers
   remain shared while read-only and detach on pandas-managed writes. Mutable
   Python objects nested inside object-dtype extension columns are not

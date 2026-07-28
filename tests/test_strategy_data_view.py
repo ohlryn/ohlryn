@@ -16,7 +16,7 @@ from ohlryn.data import (
 from ohlryn.strategy import StrategyDataView
 
 
-def _frame() -> CandleFrame:
+def _frame(count: int = 2) -> CandleFrame:
     return CandleFrame(
         "BTC-USDT",
         timedelta(hours=1),
@@ -29,7 +29,7 @@ def _frame() -> CandleFrame:
                 "close": 105 + hour,
                 "volume": 10 + hour,
             }
-            for hour in range(2)
+            for hour in range(count)
         ],
     )
 
@@ -66,6 +66,22 @@ def test_strategy_view_reuses_raw_read_cutoff_when_publishing_analyzed() -> None
     )
     assert visible["signal"].tolist() == [1]
     assert visible["entry"].tolist() == [True]
+
+
+def test_strategy_view_isolates_the_retained_raw_candles_from_caller_writes() -> None:
+    source = _frame()
+    view = StrategyDataView(
+        InMemoryCandleReader([source]),
+        clock=lambda: datetime(2026, 1, 1, 2, tzinfo=UTC),
+    )
+    raw = view.load_ohlcv_data("BTC-USDT", "1h")
+
+    # A valid envelope, so only the comparison against the retained candles
+    # can reject it.
+    raw.loc[:, "close"] = 100.0
+
+    with pytest.raises(ValueError, match="raw candle"):
+        view.publish_analyzed("BTC-USDT", "1h", raw)
 
 
 def test_strategy_view_can_publish_canonical_raw_without_reader_roundtrip() -> None:
@@ -372,6 +388,143 @@ def test_strategy_view_rejects_invalid_canonical_ohlcv_on_publish() -> None:
 
     with pytest.raises(ValueError, match="OHLC"):
         view.publish_analyzed("BTC-USDT", "1h", analyzed)
+
+
+def test_strategy_view_rejects_analyzed_frames_that_drop_a_raw_candle_row() -> None:
+    source = _frame()
+    view = StrategyDataView(
+        InMemoryCandleReader([source]),
+        clock=lambda: datetime(2026, 1, 1, 2, tzinfo=UTC),
+    )
+    view.load_ohlcv_data("BTC-USDT", "1h")
+    analyzed = to_strategy_frame(source).iloc[:-1]
+
+    with pytest.raises(ValueError, match="raw candle rows"):
+        view.publish_analyzed("BTC-USDT", "1h", analyzed)
+
+
+def test_strategy_view_rejects_analyzed_frames_that_append_a_candle_row() -> None:
+    source = _frame()
+    view = StrategyDataView(
+        InMemoryCandleReader([source]),
+        clock=lambda: datetime(2026, 1, 1, 2, tzinfo=UTC),
+    )
+    view.load_ohlcv_data("BTC-USDT", "1h")
+    analyzed = to_strategy_frame(_frame(3))
+
+    with pytest.raises(ValueError, match="raw candle rows"):
+        view.publish_analyzed("BTC-USDT", "1h", analyzed)
+
+
+def test_strategy_view_rejects_analyzed_frames_reindexed_off_the_raw_candles() -> None:
+    source = _frame()
+    view = StrategyDataView(
+        InMemoryCandleReader([source]),
+        clock=lambda: datetime(2026, 1, 1, 2, tzinfo=UTC),
+    )
+    view.load_ohlcv_data("BTC-USDT", "1h")
+    analyzed = to_strategy_frame(source)
+    shifted = analyzed.index + timedelta(days=1)
+    analyzed.index = shifted
+    analyzed["date"] = shifted
+
+    with pytest.raises(ValueError, match="raw candle rows"):
+        view.publish_analyzed("BTC-USDT", "1h", analyzed)
+
+
+def test_strategy_view_rejects_analyzed_frames_with_unusable_column_names() -> None:
+    source = _frame()
+    view = StrategyDataView(
+        InMemoryCandleReader([source]),
+        clock=lambda: datetime(2026, 1, 1, 2, tzinfo=UTC),
+    )
+    view.load_ohlcv_data("BTC-USDT", "1h")
+    analyzed = to_strategy_frame(source)
+    analyzed[7] = [1, 2]
+
+    with pytest.raises(ValueError, match="exact strings"):
+        view.publish_analyzed("BTC-USDT", "1h", analyzed)
+
+
+def test_strategy_view_rejects_analyzed_frames_with_duplicate_columns() -> None:
+    source = _frame()
+    view = StrategyDataView(
+        InMemoryCandleReader([source]),
+        clock=lambda: datetime(2026, 1, 1, 2, tzinfo=UTC),
+    )
+    view.load_ohlcv_data("BTC-USDT", "1h")
+    analyzed = to_strategy_frame(source)
+    duplicated = pd.concat([analyzed, analyzed["close"]], axis=1)
+
+    with pytest.raises(ValueError, match="unique"):
+        view.publish_analyzed("BTC-USDT", "1h", duplicated)
+
+
+def test_strategy_view_rejects_analyzed_frames_over_non_canonical_raw_candles() -> None:
+    # A candle may hold an integer wider than int64, which is valid as a
+    # candle but projects to an object-dtype column the callback shape does
+    # not accept. The retained raw must not launder it into the view.
+    source = CandleFrame(
+        "BTC-USDT",
+        timedelta(hours=1),
+        [
+            {
+                "open_time": datetime(2026, 1, 1, hour, tzinfo=UTC),
+                "open": 10**30,
+                "high": 10**30,
+                "low": 10**30,
+                "close": 10**30,
+                "volume": 10,
+            }
+            for hour in range(2)
+        ],
+    )
+    view = StrategyDataView(
+        InMemoryCandleReader([source]),
+        clock=lambda: datetime(2026, 1, 1, 2, tzinfo=UTC),
+    )
+    analyzed = view.load_ohlcv_data("BTC-USDT", "1h")
+
+    with pytest.raises(ValueError, match="finite numbers"):
+        view.publish_analyzed("BTC-USDT", "1h", analyzed)
+
+
+def test_strategy_view_rejects_a_reader_that_breaks_its_declared_return_type() -> None:
+    class LyingReader:
+        def read_candles(self, *args, **kwargs):
+            return "not a candle frame"
+
+    view = StrategyDataView(
+        LyingReader(),
+        clock=lambda: datetime(2026, 1, 1, 2, tzinfo=UTC),
+    )
+
+    with pytest.raises(ValueError, match="must return a CandleFrame"):
+        view.load_ohlcv_data("BTC-USDT", "1h")
+
+
+def test_in_memory_reader_rejects_frames_it_would_have_to_trust() -> None:
+    class FrameLike:
+        instrument_id = "BTC-USDT"
+        timeframe = timedelta(hours=1)
+        candles = [{"open_time": datetime(2026, 1, 1, tzinfo=UTC)}]
+
+    with pytest.raises(ValueError, match="must be CandleFrame"):
+        InMemoryCandleReader([FrameLike()])
+
+
+def test_strategy_view_reports_an_unusable_publish_argument_before_reader_work() -> None:
+    class UnusedReader:
+        def read_candles(self, *args, **kwargs):
+            raise AssertionError("an unusable frame must be reported first")
+
+    view = StrategyDataView(
+        UnusedReader(),
+        clock=lambda: datetime(2026, 1, 1, 2, tzinfo=UTC),
+    )
+
+    with pytest.raises(ValueError, match="must be a pandas DataFrame"):
+        view.publish_analyzed("BTC-USDT", "1h", "nope")  # type: ignore[arg-type]
 
 
 def test_strategy_view_rejects_valid_but_changed_raw_candle_values() -> None:

@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+
+# Candle open times run off this UTC epoch so a toy run may span more than
+# one day; short runs keep their historical timestamps.
+_TOY_EPOCH = datetime(2026, 1, 1, tzinfo=UTC)
 
 ENTRY_ONLY_STRATEGY = """
 from ohlryn.strategy import IStrategy
@@ -119,7 +123,9 @@ def build_inputs(
         "timeframe": "1h",
         "candles": [
             {
-                "open_time": f"2026-01-01T{hour:02d}:00:00Z",
+                "open_time": (_TOY_EPOCH + timedelta(hours=hour))
+                .isoformat()
+                .replace("+00:00", "Z"),
                 "volume": 10,
                 **candle,
             }

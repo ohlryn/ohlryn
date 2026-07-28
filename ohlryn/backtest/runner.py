@@ -38,7 +38,6 @@ from ohlryn.data import (
     CandleFrame,
     InMemoryCandleReader,
     empty_strategy_frame,
-    to_strategy_frame,
 )
 from ohlryn.models.trade import (
     Order,
@@ -597,25 +596,24 @@ class _DataProvider:
     """
 
     def __init__(self, frame: CandleFrame) -> None:
+        # One view over the whole run: the prefix is advanced by moving the
+        # clock, which is what bounds every point-in-time read, so no candle
+        # is re-objectified or revalidated per step. The initial cutoff sits
+        # one interval short of the first close, leaving the view empty until
+        # the first prefix.
+        self._cutoff = frame.candles[0].open_time
         self._view = StrategyDataView(
-            InMemoryCandleReader(),
-            clock=lambda: frame.candles[0].open_time,
+            InMemoryCandleReader([frame]),
+            clock=lambda: self._cutoff,
         )
         self._active_key: tuple[str, str] | None = None
 
     def set_prefix(self, frame: CandleFrame, end: int, timeframe: str) -> pd.DataFrame:
-        prefix = CandleFrame(
-            frame.instrument_id,
-            frame.timeframe,
-            frame.candles[:end],
-        )
-        cutoff = prefix.candles[-1].open_time + prefix.timeframe
-        self._view = StrategyDataView(
-            InMemoryCandleReader([prefix]),
-            clock=lambda: cutoff,
-        )
+        # ``frame`` is the frame this provider was built over; only the clock
+        # moves, so the reader still answers from the constructor's candles.
+        self._cutoff = frame.candles[end - 1].open_time + frame.timeframe
         self._active_key = (frame.instrument_id, timeframe)
-        raw = to_strategy_frame(prefix)
+        raw = self._view.load_ohlcv_data(frame.instrument_id, timeframe)
         self._view.publish_analyzed(frame.instrument_id, timeframe, raw)
         return raw
 

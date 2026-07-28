@@ -14,18 +14,16 @@ STRATEGY_CANDLE_COLUMNS = ("date", "open", "high", "low", "close", "volume")
 def to_strategy_frame(frame: CandleFrame) -> pd.DataFrame:
     """Project a CandleFrame into the stable strategy callback shape."""
 
+    candles = frame.candles
     result = pd.DataFrame(
-        (
-            {
-                "date": candle.open_time,
-                "open": candle.open,
-                "high": candle.high,
-                "low": candle.low,
-                "close": candle.close,
-                "volume": candle.volume,
-            }
-            for candle in frame.candles
-        ),
+        {
+            "date": [candle.open_time for candle in candles],
+            "open": [candle.open for candle in candles],
+            "high": [candle.high for candle in candles],
+            "low": [candle.low for candle in candles],
+            "close": [candle.close for candle in candles],
+            "volume": [candle.volume for candle in candles],
+        },
         columns=STRATEGY_CANDLE_COLUMNS,
     )
     result["date"] = pd.to_datetime(result["date"], utc=True)
