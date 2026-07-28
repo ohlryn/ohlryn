@@ -40,6 +40,7 @@ from ohlryn.backtest.accounting import (
 )
 from ohlryn.backtest.spec import (
     AccountSpec,
+    CostComponentSpec,
     CostModelSpec,
     InstrumentSpec,
     MarginPolicy,
@@ -441,6 +442,11 @@ class AccountLedger:
             leverage=position.leverage,
             margin=position.margin + margin,
             adjustment_count=adjustment_count,
+            realized_pnl=position.realized_pnl,
+            reduce_commission=position.reduce_commission,
+            reduce_slippage=position.reduce_slippage,
+            reduced_quantity=position.reduced_quantity,
+            reduce_count=position.reduce_count,
         )
         self._fills.append(fill)
         return fill
@@ -656,17 +662,21 @@ class AccountLedger:
         position_id: str,
         reference_price: int | float,
         timestamp: datetime,
+        rate: int | float | None = None,
     ) -> CostEvent:
         """Accrue one candle's fixed-rate funding for an open position.
 
         A positive amount debits cash and a negative amount credits it; funding
         never touches realized PnL, matching the historical simulator where
-        funding is tracked separately from trade PnL.
+        funding is tracked separately from trade PnL. An explicit ``rate``
+        overrides the cost model's fixed rate for adapters whose funding rate
+        varies per application (e.g. exchange funding feeds).
         """
 
-        if not self._cost_model.funding.enabled:
+        if rate is None and not self._cost_model.funding.enabled:
             raise SpecValidationError(
-                "funding application requires an enabled funding cost component"
+                "funding application requires an enabled funding cost component "
+                "or an explicit rate override"
             )
         _require_nonempty_string(position_id, "ledger position_id")
         position = self._open.get(position_id)
@@ -679,8 +689,17 @@ class AccountLedger:
         timestamp = require_utc_datetime(timestamp, "ledger funding timestamp")
         notional = reference_price * position.quantity * instrument.multiplier
         _require_finite_number(notional, "ledger funding notional")
+        if rate is None:
+            cost_model = self._cost_model
+        else:
+            rate = _require_finite_number(rate, "ledger funding rate")
+            cost_model = CostModelSpec(
+                commission=self._cost_model.commission,
+                slippage=self._cost_model.slippage,
+                funding=CostComponentSpec(enabled=True, model="fixed_rate", rate=rate),
+            )
         amount = calculate_funding_cost(
-            self._cost_model,
+            cost_model,
             notional=notional,
             side=position.side,
         )

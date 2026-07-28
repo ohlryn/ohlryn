@@ -1560,3 +1560,115 @@ class TestInstrumentRegistration:
 
         with pytest.raises(SpecValidationError, match="InstrumentSpec"):
             ledger.register_instrument(object())
+
+
+class TestIncreaseAfterReduce:
+    def test_add_carries_reduce_state_and_costs_stay_unique(self) -> None:
+        # reduce -> add -> reduce must keep realized accumulation and unique
+        # cost application ids (regression: the add rebuild dropped them).
+        ledger = _ledger()
+        _open(ledger, price=10, quantity=10)
+        _reduce(ledger, price=12, quantity=4, hour=2)
+
+        ledger.increase_position(
+            position_id="pos-1",
+            quantity=4,
+            reference_price=10,
+            timestamp=_t(3),
+            signal_time=_t(3),
+        )
+        position = ledger.snapshot().open_positions[0]
+        assert position.realized_pnl == pytest.approx(8.0)
+        assert position.reduce_count == 1
+        assert position.reduced_quantity == pytest.approx(4.0)
+
+        _reduce(ledger, price=11, quantity=3, hour=4)
+        position = ledger.snapshot().open_positions[0]
+        assert position.reduce_count == 2
+
+    def test_close_after_reduce_then_add_reports_full_gross(self) -> None:
+        ledger = _ledger()
+        _open(ledger, price=10, quantity=10)
+        _reduce(ledger, price=12, quantity=4, hour=2)
+        ledger.increase_position(
+            position_id="pos-1",
+            quantity=4,
+            reference_price=10,
+            timestamp=_t(3),
+            signal_time=_t(3),
+        )
+
+        _, trade = ledger.close_position(
+            position_id="pos-1",
+            reference_price=11,
+            timestamp=_t(5),
+            signal_time=_t(4),
+        )
+
+        # avg entry stays 10 (adds at 10): gross = 8 (partial) + (11-10)*10.
+        assert trade.gross_pnl == pytest.approx(8.0 + 10.0)
+        assert trade.reduce_count == 1
+        assert trade.reduced_quantity == pytest.approx(4.0)
+
+
+class TestFundingRateOverride:
+    def test_override_rate_settles_through_the_ledger(self) -> None:
+        ledger = _isolated_funding_ledger(rate=0.0001)
+        ledger.open_position(
+            position_id="pos-1",
+            instrument_id="TOY-USDT",
+            side=PositionSide.LONG,
+            quantity=10,
+            reference_price=10,
+            timestamp=_t(1),
+            signal_time=_t(0),
+            leverage=5,
+        )
+
+        event = ledger.apply_funding(
+            position_id="pos-1", reference_price=10, timestamp=_t(2), rate=0.0005
+        )
+
+        # notional 100 at the overridden rate, not the model rate.
+        assert event.amount == pytest.approx(0.05)
+        assert ledger.cash == pytest.approx(1000 - 0.1 - 0.05)
+
+    def test_override_requires_a_finite_number(self) -> None:
+        from ohlryn.backtest.spec import SpecValidationError
+
+        ledger = _isolated_funding_ledger(rate=0.0001)
+        ledger.open_position(
+            position_id="pos-1",
+            instrument_id="TOY-USDT",
+            side=PositionSide.LONG,
+            quantity=10,
+            reference_price=10,
+            timestamp=_t(1),
+            signal_time=_t(0),
+            leverage=5,
+        )
+
+        with pytest.raises(SpecValidationError, match="rate"):
+            ledger.apply_funding(
+                position_id="pos-1",
+                reference_price=10,
+                timestamp=_t(2),
+                rate=float("nan"),
+            )
+
+
+def test_funding_override_works_without_an_enabled_component() -> None:
+    # 어댑터(호출별 rate)는 funding 컴포넌트가 비활성인 모델에서도 override로
+    # 정산할 수 있어야 한다; override 없는 호출은 기존대로 거부된다.
+    from ohlryn.backtest.spec import SpecValidationError
+
+    ledger = _short_ledger(policy="isolated", naked_short=True)
+    _open_short(ledger)
+
+    event = ledger.apply_funding(
+        position_id="pos-1", reference_price=10, timestamp=_t(2), rate=0.0001
+    )
+    assert event.amount == pytest.approx(-0.01)
+
+    with pytest.raises(SpecValidationError, match="enabled funding"):
+        ledger.apply_funding(position_id="pos-1", reference_price=10, timestamp=_t(3))
