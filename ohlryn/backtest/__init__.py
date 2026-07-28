@@ -56,6 +56,7 @@ from ohlryn.backtest.risk import (
     PositionMark,
     RiskPosition,
     evaluate_liquidation,
+    resolve_isolated_liquidation_price,
 )
 from ohlryn.backtest.runner import (
     BacktestRunError,
@@ -156,6 +157,7 @@ __all__ = [
     "calculate_funding_cost",
     "derive_child_seed",
     "evaluate_liquidation",
+    "resolve_isolated_liquidation_price",
     "resolve_execution_stage_order",
     "resolve_seed",
     "resolve_grid_entry_fill_price",

@@ -1384,3 +1384,42 @@ def test_liquidation_decision_accepts_valid_cash_isolated_and_empty_cross_states
     assert isolated.events[0].liquidation_price == 90
     assert continuing_empty_cross.run_stopped is False
     assert stopped_empty_cross.run_stopped is True
+
+
+class TestIsolatedLiquidationPriceApi:
+    def test_long_and_short_formulas(self) -> None:
+        from ohlryn.backtest import resolve_isolated_liquidation_price
+        from ohlryn.models.trade import PositionSide
+
+        long_price = resolve_isolated_liquidation_price(
+            side=PositionSide.LONG, entry_price=100, leverage=4, maintenance_margin_rate=0.005
+        )
+        short_price = resolve_isolated_liquidation_price(
+            side=PositionSide.SHORT, entry_price=100, leverage=4, maintenance_margin_rate=0.005
+        )
+        assert long_price == pytest.approx(100 * (1 - 0.25 + 0.005))
+        assert short_price == pytest.approx(100 * (1 + 0.25 - 0.005))
+
+    def test_kernel_and_public_api_agree(self) -> None:
+        from ohlryn.backtest import resolve_isolated_liquidation_price
+        from ohlryn.backtest.risk import RiskPosition, _isolated_liquidation_price
+        from ohlryn.models.trade import PositionSide
+
+        position = RiskPosition("p", "TOY-USDT", PositionSide.LONG, 3, 5, 87.5)
+        assert _isolated_liquidation_price(position, 0.004) == resolve_isolated_liquidation_price(
+            side=PositionSide.LONG, entry_price=87.5, leverage=5, maintenance_margin_rate=0.004
+        )
+
+    def test_invalid_inputs_fail_fast(self) -> None:
+        from ohlryn.backtest import resolve_isolated_liquidation_price
+        from ohlryn.backtest.spec import SpecValidationError
+        from ohlryn.models.trade import PositionSide
+
+        with pytest.raises(SpecValidationError, match="entry_price"):
+            resolve_isolated_liquidation_price(
+                side=PositionSide.LONG, entry_price=0, leverage=2, maintenance_margin_rate=0
+            )
+        with pytest.raises(SpecValidationError, match="leverage"):
+            resolve_isolated_liquidation_price(
+                side=PositionSide.LONG, entry_price=10, leverage=0.5, maintenance_margin_rate=0
+            )

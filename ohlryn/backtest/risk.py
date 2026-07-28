@@ -521,18 +521,50 @@ def _evaluate_isolated(
     )
 
 
+def resolve_isolated_liquidation_price(
+    *,
+    side: PositionSide,
+    entry_price: int | float,
+    leverage: int | float,
+    maintenance_margin_rate: int | float,
+) -> int | float:
+    """Return the canonical isolated liquidation price for one position.
+
+    Long: ``entry × (1 − 1/leverage + mmr)``; short mirrors both signs. This
+    is the same formula the isolated risk kernel evaluates; it is public so
+    adapters can consume the price without assembling full kernel inputs.
+    """
+
+    if type(side) is not PositionSide:
+        raise SpecValidationError("liquidation price side must be exact PositionSide")
+    entry_price = _require_finite_number(entry_price, "liquidation entry_price")
+    if entry_price <= 0:
+        raise SpecValidationError("liquidation entry_price must be greater than zero")
+    leverage = _require_finite_number(leverage, "liquidation leverage")
+    if leverage < 1:
+        raise SpecValidationError("liquidation leverage must be at least 1")
+    maintenance_margin_rate = _require_finite_number(
+        maintenance_margin_rate, "liquidation maintenance_margin_rate"
+    )
+    direction = -1 if side is PositionSide.LONG else 1
+    rate_direction = 1 if side is PositionSide.LONG else -1
+    return _evaluate_finite_arithmetic(
+        lambda: (
+            entry_price * (1 + direction / leverage + rate_direction * maintenance_margin_rate)
+        ),
+        "isolated liquidation price",
+    )
+
+
 def _isolated_liquidation_price(
     position: RiskPosition,
     maintenance_margin_rate: int | float,
 ) -> int | float:
-    direction = -1 if position.side is PositionSide.LONG else 1
-    rate_direction = 1 if position.side is PositionSide.LONG else -1
-    return _evaluate_finite_arithmetic(
-        lambda: (
-            position.entry_price
-            * (1 + direction / position.leverage + rate_direction * maintenance_margin_rate)
-        ),
-        "isolated liquidation price",
+    return resolve_isolated_liquidation_price(
+        side=position.side,
+        entry_price=position.entry_price,
+        leverage=position.leverage,
+        maintenance_margin_rate=maintenance_margin_rate,
     )
 
 
@@ -851,6 +883,7 @@ def _sum_finite(values: tuple[int | float, ...], label: str) -> int | float:
 
 
 __all__ = [
+    "resolve_isolated_liquidation_price",
     "InstrumentCandle",
     "LiquidationDecision",
     "LiquidationEvent",
