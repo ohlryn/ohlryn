@@ -6,7 +6,7 @@ import asyncio
 import hashlib
 import importlib.machinery
 import stat
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
@@ -45,6 +45,7 @@ from ohlryn.backtest.risk import InstrumentCandle, RiskPosition, evaluate_liquid
 from ohlryn.backtest.spec import BacktestSpec, MarginPolicy
 from ohlryn.data import (
     STRATEGY_CANDLE_COLUMNS,
+    Candle,
     CandleFrame,
     InMemoryCandleReader,
     empty_strategy_frame,
@@ -87,6 +88,12 @@ _TABULAR_DATA_FORMATS: Mapping[str, str] = {
     "ohlryn-candle-frame-parquet-v1": "parquet",
 }
 _DATA_FORMATS = (_JSON_DATA_FORMAT, *_TABULAR_DATA_FORMATS)
+# Filename suffix each declared format uses inside a multi-instrument directory.
+_DATA_FORMAT_SUFFIXES: Mapping[str, str] = {
+    _JSON_DATA_FORMAT: ".json",
+    "ohlryn-candle-frame-feather-v1": ".feather",
+    "ohlryn-candle-frame-parquet-v1": ".parquet",
+}
 _TOY_ALLOWED_STRATEGY_CAPABILITIES = frozenset(
     {
         "strategy.contract",
@@ -170,35 +177,42 @@ def run_backtest(inputs: BacktestRunInputs) -> BacktestRunResult:
     if type(inputs) is not BacktestRunInputs:
         raise BacktestRunError("run_backtest requires exact BacktestRunInputs")
     spec = _load_spec(inputs.config_path)
-    payload, calendar = _validate_supported_scope(spec, inputs.strategy_class_name)
+    payloads, calendar = _validate_supported_scope(spec, inputs.strategy_class_name)
     try:
-        frame, timeframe_text = _load_candle_frame(spec, payload["timeframe"], inputs.data_path)
+        frames = _load_candle_frames(spec, payloads[0]["timeframe"], inputs.data_path)
     except SpecValidationError as exc:
         raise BacktestRunError(f"invalid local candle data: {exc}") from exc
-    # Validate the loaded document before narrowing it, so the toy numeric
-    # bounds still cover every supplied row and their row numbers still point
-    # into the file the caller wrote.
-    _validate_frame_numbers(frame)
-    if frame.instrument_id != spec.instruments[0].id:
-        raise BacktestRunError("local candle instrument_id must match the configured instrument")
-    if timeframe_text != payload["timeframe"]:
-        raise BacktestRunError(
-            "local candle timeframe must match the configured strategy timeframe"
-        )
-    frame = _filter_frame_to_calendar(frame, calendar)
+    declared_ids = {instrument.id for instrument in spec.instruments}
+    for instrument_id, frame in frames.items():
+        if instrument_id not in declared_ids:
+            raise BacktestRunError(
+                "local candle instrument_id must match a configured instrument"
+            )
+        # Validate the loaded document before narrowing it, so the toy numeric
+        # bounds still cover every supplied row and their row numbers still point
+        # into the file the caller wrote.
+        _validate_frame_numbers(frame)
+    # The configured calendar is spec-level, so every instrument's frame is
+    # narrowed by the same session judgement before the loop sees a candle.
+    frames = {
+        instrument_id: _filter_frame_to_calendar(frame, calendar)
+        for instrument_id, frame in frames.items()
+    }
     strategy_fingerprint = _attest_workspace_strategy_sources(inputs.workspace_path)
-    strategy_type = _load_strategy_type(inputs)
+    strategy_types = _load_strategy_types(
+        inputs, [payload["class_name"] for payload in payloads]
+    )
     try:
-        manifest = _build_manifest(spec, frame, inputs, strategy_fingerprint)
+        manifest = _build_manifest(spec, frames, inputs, strategy_fingerprint)
     except SpecValidationError as exc:
         raise BacktestRunError(f"invalid explicit run provenance: {exc}") from exc
     try:
         artifact, report = asyncio.run(
             _execute(
                 spec=spec,
-                payload=payload,
-                frame=frame,
-                strategy_type=strategy_type,
+                payloads=payloads,
+                frames=frames,
+                strategy_types=strategy_types,
                 manifest=manifest,
             )
         )
@@ -210,7 +224,11 @@ def run_backtest(inputs: BacktestRunInputs) -> BacktestRunResult:
         artifact_path = LocalRunArtifactStore(inputs.output_root).write(artifact)
     except (OSError, SpecValidationError, RuntimeError) as exc:
         raise BacktestRunError(f"could not publish run artifact: {exc}") from exc
-    return BacktestRunResult(artifact, artifact_path, strategy_type, report)
+    # The result still names one class: the explicitly attested one, which is
+    # the caller's own declaration rather than a runner choice.
+    return BacktestRunResult(
+        artifact, artifact_path, strategy_types[inputs.strategy_class_name], report
+    )
 
 
 def _load_spec(path: Path) -> BacktestSpec:
@@ -228,15 +246,11 @@ def _load_spec(path: Path) -> BacktestSpec:
 
 def _validate_supported_scope(
     spec: BacktestSpec, strategy_class_name: str
-) -> tuple[dict[str, Any], TradingCalendar]:
+) -> tuple[list[dict[str, Any]], TradingCalendar]:
     # Keep the runtime import below the public backtest package initialization so
     # ohlryn.calendar remains independently importable while reusing BacktestSpec.
     from ohlryn.calendar import get_calendar
 
-    if len(spec.strategies) != 1:
-        raise BacktestRunError("toy causal bar-event tracer supports exactly one strategy")
-    if len(spec.instruments) != 1:
-        raise BacktestRunError("toy causal bar-event tracer supports exactly one instrument")
     if spec.account.margin.policy is MarginPolicy.CASH and spec.account.margin.leverage != 1:
         raise BacktestRunError("toy cash margin leverage must be exactly 1")
     if spec.account.fx_conversion is not None:
@@ -253,7 +267,34 @@ def _validate_supported_scope(
             "toy causal bar-event tracer"
         )
     _validate_operational_numbers(spec)
-    payload = dict(spec.strategies[0].payload)
+    payloads = [
+        _validate_strategy_payload(spec, dict(strategy.payload))
+        for strategy in spec.strategies
+    ]
+    _validate_strategy_instrument_references(spec, payloads)
+    # Candle storage holds one document per instrument, so a second timeframe on
+    # the same instrument has nowhere to come from.
+    if len({payload["timeframe"] for payload in payloads}) != 1:
+        raise BacktestRunError(
+            "toy causal bar-event tracer supports one timeframe across all strategies"
+        )
+    declared_classes = {payload["class_name"] for payload in payloads}
+    if strategy_class_name not in declared_classes:
+        raise BacktestRunError("explicit strategy class must match config class_name")
+    if dict(spec.workspace) != {"source": "external"}:
+        raise BacktestRunError("toy tracer workspace must declare source external")
+    if dict(spec.report) != {"format": "run-artifact-v1"}:
+        raise BacktestRunError("toy tracer report must declare format run-artifact-v1")
+    declared_data = dict(spec.data)
+    if set(declared_data) != {"format"} or declared_data["format"] not in _DATA_FORMATS:
+        formats = ", ".join(_DATA_FORMATS)
+        raise BacktestRunError(f"toy tracer data must declare one format of: {formats}")
+    return payloads, calendar
+
+
+def _validate_strategy_payload(spec: BacktestSpec, payload: dict[str, Any]) -> dict[str, Any]:
+    """Check one strategy payload against the toy tracer's declared surface."""
+
     required_fields = {
         "id",
         "class_name",
@@ -269,7 +310,14 @@ def _validate_supported_scope(
     }
     grid_fields = {"grid_step_rate", "grid_levels", "grid_stake_amount"}
     optional_fields = (
-        {"stop_loss_rate", "take_profit_rate", "take_profit_percent"}
+        {
+            "stop_loss_rate",
+            "take_profit_rate",
+            "take_profit_percent",
+            "capital_weight",
+            "strategy_params",
+            "pair_params",
+        }
         | adjustment_fields
         | grid_fields
     )
@@ -348,10 +396,27 @@ def _validate_supported_scope(
         _require_stable_key(payload["id"], "strategy payload id")
     except SpecValidationError as exc:
         raise BacktestRunError(f"invalid toy strategy id: {exc}") from exc
-    if payload["class_name"] != strategy_class_name:
-        raise BacktestRunError("explicit strategy class must match config class_name")
-    if tuple(payload["instrument_ids"]) != (spec.instruments[0].id,):
-        raise BacktestRunError("toy strategy must reference exactly the configured instrument")
+    if "capital_weight" in payload:
+        weight = payload["capital_weight"]
+        _require_toy_number(weight, "toy strategy capital_weight", positive=True)
+        if weight > 1:
+            raise BacktestRunError("toy strategy capital_weight must not exceed 1")
+    if "strategy_params" in payload and not isinstance(payload["strategy_params"], Mapping):
+        raise BacktestRunError("toy strategy strategy_params must be an object")
+    if "pair_params" in payload:
+        pair_params = payload["pair_params"]
+        if not isinstance(pair_params, Mapping):
+            raise BacktestRunError("toy strategy pair_params must be an object")
+        traded = set(payload["instrument_ids"])
+        for instrument_id, overrides in pair_params.items():
+            if instrument_id not in traded:
+                raise BacktestRunError(
+                    f"toy strategy pair_params names untraded instrument {instrument_id}"
+                )
+            if not isinstance(overrides, Mapping):
+                raise BacktestRunError(
+                    f"toy strategy pair_params for {instrument_id} must be an object"
+                )
     if payload["direction"] not in ("long_only", "short_only"):
         raise BacktestRunError(
             "toy causal bar-event tracer supports only long_only or short_only direction"
@@ -377,38 +442,113 @@ def _validate_supported_scope(
     _require_toy_number(stake, "toy strategy stake_amount", positive=True)
     if stake > spec.account.initial_cash:
         raise BacktestRunError("toy strategy stake_amount must not exceed account initial_cash")
-    declared_data = dict(spec.data)
-    if set(declared_data) != {"format"} or declared_data["format"] not in _DATA_FORMATS:
-        formats = ", ".join(_DATA_FORMATS)
-        raise BacktestRunError(f"toy tracer data must declare one format of: {formats}")
-    if dict(spec.workspace) != {"source": "external"}:
-        raise BacktestRunError("toy tracer workspace must declare source external")
-    if dict(spec.report) != {"format": "run-artifact-v1"}:
-        raise BacktestRunError("toy tracer report must declare format run-artifact-v1")
-    return payload, calendar
+    return payload
 
 
-def _load_candle_frame(
+def _validate_strategy_instrument_references(
+    spec: BacktestSpec, payloads: Sequence[Mapping[str, Any]]
+) -> None:
+    """Require the declared instruments and the traded ones to be the same set.
+
+    The spec layer already rejects a duplicate or unknown reference within one
+    strategy, so what is left is the other direction: a declared instrument no
+    strategy trades would make the run demand candle data it never reads.
+    """
+
+    referenced: set[str] = set()
+    for payload in payloads:
+        if not payload["instrument_ids"]:
+            raise BacktestRunError("toy strategy must reference at least one instrument")
+        referenced |= set(payload["instrument_ids"])
+    untraded = sorted({instrument.id for instrument in spec.instruments} - referenced)
+    if untraded:
+        raise BacktestRunError(
+            f"declared instrument {untraded[0]} is referenced by no strategy"
+        )
+
+
+def _load_candle_frames(
     spec: BacktestSpec, timeframe_text: str, data_path: Path
+) -> dict[str, CandleFrame]:
+    """Load one candle frame per declared instrument, keyed by instrument id.
+
+    A single-instrument run keeps naming its one candle document directly. A
+    multi-instrument run points at a directory instead, because the storage
+    formats carry at most one instrument per document. The v1 JSON document
+    declares its own instrument, so the directory needs no filename convention;
+    a tabular file carries rows only, so its stem is that declaration.
+    """
+
+    declared_ids = [instrument.id for instrument in spec.instruments]
+    if not data_path.is_dir():
+        if len(declared_ids) != 1:
+            raise BacktestRunError(
+                "a multi-instrument run needs a candle data directory, "
+                f"not the single document {data_path}"
+            )
+        frame, loaded_timeframe = _load_candle_document(
+            spec, timeframe_text, data_path, instrument_id=declared_ids[0]
+        )
+        _require_declared_timeframe(loaded_timeframe, timeframe_text)
+        return {frame.instrument_id: frame}
+
+    frames: dict[str, CandleFrame] = {}
+    for document in _candle_documents(spec, data_path):
+        frame, loaded_timeframe = _load_candle_document(
+            spec, timeframe_text, document, instrument_id=document.stem
+        )
+        _require_declared_timeframe(loaded_timeframe, timeframe_text)
+        if frame.instrument_id in frames:
+            raise BacktestRunError(
+                f"candle data directory declares instrument {frame.instrument_id} twice"
+            )
+        frames[frame.instrument_id] = frame
+    missing = [instrument_id for instrument_id in declared_ids if instrument_id not in frames]
+    if missing:
+        raise BacktestRunError(f"candle data directory has no document for {missing[0]}")
+    return frames
+
+
+def _candle_documents(spec: BacktestSpec, data_path: Path) -> list[Path]:
+    suffix = _DATA_FORMAT_SUFFIXES[spec.data["format"]]
+    try:
+        documents = sorted(
+            entry for entry in data_path.iterdir() if entry.is_file() and entry.suffix == suffix
+        )
+    except OSError as exc:
+        raise BacktestRunError(f"cannot read candle data directory {data_path}: {exc}") from exc
+    if not documents:
+        raise BacktestRunError(f"candle data directory {data_path} has no {suffix} document")
+    return documents
+
+
+def _load_candle_document(
+    spec: BacktestSpec, timeframe_text: str, document: Path, *, instrument_id: str
 ) -> tuple[CandleFrame, str]:
     """Load the declared storage format into the source-neutral candle frame.
 
     The v1 JSON document declares its own instrument and timeframe. A tabular
-    file carries rows only, so the configured instrument and strategy timeframe
-    are its declaration and the caller's cross-check of the two passes by
-    construction.
+    file carries rows only, so the caller-supplied instrument and the strategy
+    timeframe are its declaration.
     """
 
     declared = spec.data["format"]
     if declared == _JSON_DATA_FORMAT:
-        return load_local_candle_frame(data_path)
+        return load_local_candle_frame(document)
     frame = load_local_tabular_candle_frame(
-        data_path,
+        document,
         storage_format=_TABULAR_DATA_FORMATS[declared],
-        instrument_id=spec.instruments[0].id,
+        instrument_id=instrument_id,
         timeframe=parse_timeframe(timeframe_text),
     )
     return frame, timeframe_text
+
+
+def _require_declared_timeframe(loaded: str, declared: str) -> None:
+    if loaded != declared:
+        raise BacktestRunError(
+            "local candle timeframe must match the configured strategy timeframe"
+        )
 
 
 def _filter_frame_to_calendar(frame: CandleFrame, calendar: TradingCalendar) -> CandleFrame:
@@ -488,7 +628,11 @@ def _validate_frame_numbers(frame: CandleFrame) -> None:
         _require_toy_number(candle.volume, f"local candle row {index} volume")
 
 
-def _load_strategy_type(inputs: BacktestRunInputs) -> type[IStrategy]:
+def _load_strategy_types(
+    inputs: BacktestRunInputs, class_names: Sequence[str]
+) -> dict[str, type[IStrategy]]:
+    """Select every declared strategy class out of one attested workspace load."""
+
     try:
         catalog = StrategyLoader(IStrategy).load(
             WorkspaceStrategySource(inputs.workspace_path),
@@ -504,12 +648,17 @@ def _load_strategy_type(inputs: BacktestRunInputs) -> type[IStrategy]:
             f"external strategy preflight requires all files to load cleanly: "
             f"{item.status.value} {item.path}: {item.message}"
         )
-    try:
-        strategy_type = catalog.select(inputs.strategy_class_name)
-    except (ValueError, LookupError, TypeError) as exc:
-        raise BacktestRunError(f"external strategy load failed: {exc}") from exc
-    _validate_toy_strategy(strategy_type)
-    return strategy_type
+    selected: dict[str, type[IStrategy]] = {}
+    for class_name in class_names:
+        if class_name in selected:
+            continue
+        try:
+            strategy_type = catalog.select(class_name)
+        except (ValueError, LookupError, TypeError) as exc:
+            raise BacktestRunError(f"external strategy load failed: {exc}") from exc
+        _validate_toy_strategy(strategy_type)
+        selected[class_name] = strategy_type
+    return selected
 
 
 def _attest_workspace_strategy_sources(workspace_path: Path) -> str:
@@ -624,6 +773,105 @@ def _is_non_source_import_candidate(filename: str) -> bool:
     return False
 
 
+def _inject_strategy_parameters(
+    strategy: IStrategy, params: Mapping[str, Any], label: str
+) -> None:
+    """Apply one strategy's declared configuration parameters to its instance.
+
+    A parameter is injectable only where the strategy class declares it, and the
+    class declaration is also the type it must arrive as. That makes the class
+    the single source of a parameter's existence and shape: a typo or a stale
+    key from an older revision fails the run instead of silently attaching an
+    attribute nothing reads. Where a class declares a ``ParameterContract`` it
+    describes the same parameter in more detail, but nothing here consults it
+    yet -- the contract's ``effect`` only becomes load-bearing once scheduled
+    parameters can swap recomputed indicators.
+    """
+
+    declared = type(strategy)
+    for key in sorted(params):
+        value = params[key]
+        if key.startswith("_"):
+            raise BacktestRunError(f"{label} cannot set the private attribute {key}")
+        if not hasattr(declared, key):
+            raise BacktestRunError(
+                f"{label} sets {key}, which {declared.__name__} does not declare"
+            )
+        default = getattr(declared, key)
+        if callable(default):
+            raise BacktestRunError(f"{label} cannot replace the callable {key}")
+        expected = _declared_parameter_type(default, value)
+        if expected is not None:
+            raise BacktestRunError(
+                f"{label} sets {key} to a value that is not a {expected}"
+            )
+        setattr(strategy, key, value)
+
+
+def _declared_parameter_type(default: Any, value: Any) -> str | None:
+    """Name the type a parameter must arrive as, or None when the value fits.
+
+    The class default carries the type. A default of ``None`` carries no type,
+    so it constrains nothing.
+    """
+
+    if default is None:
+        return None
+    if isinstance(default, bool):
+        return None if isinstance(value, bool) else "boolean"
+    # bool is an int in Python, so every numeric case excludes it explicitly.
+    if isinstance(default, int):
+        return None if isinstance(value, int) and not isinstance(value, bool) else "integer"
+    if isinstance(default, float):
+        fits = isinstance(value, (int, float)) and not isinstance(value, bool)
+        return None if fits else "number"
+    if isinstance(default, str):
+        return None if isinstance(value, str) else "string"
+    if isinstance(default, Mapping):
+        return None if isinstance(value, Mapping) else "object"
+    if isinstance(default, (list, tuple)):
+        return None if isinstance(value, (list, tuple)) else "array"
+    return None
+
+
+def _validate_parameter_contracts(strategy: type[IStrategy] | IStrategy) -> None:
+    """Require a declared parameter contract to describe a declared parameter.
+
+    Nothing reads these contracts yet: the ``effect`` field only becomes
+    load-bearing once scheduled parameters can swap recomputed indicators. A
+    malformed or orphaned declaration is still rejected, so a contract cannot
+    drift away from the class it describes while it waits for its consumer.
+    """
+
+    contracts = strategy.parameter_contracts
+    if not isinstance(contracts, Mapping):
+        raise BacktestRunError("toy tracer strategy parameter_contracts must be a mapping")
+    declared = strategy if isinstance(strategy, type) else type(strategy)
+    for name in sorted(contracts):
+        contract = contracts[name]
+        if not isinstance(contract, Mapping) or set(contract) != {
+            "kind",
+            "schedulable",
+            "effect",
+        }:
+            raise BacktestRunError(
+                f"parameter contract {name} must declare exactly kind, schedulable, and effect"
+            )
+        if contract["kind"] not in ("number", "boolean"):
+            raise BacktestRunError(f"parameter contract {name} kind must be number or boolean")
+        if type(contract["schedulable"]) is not bool:
+            raise BacktestRunError(f"parameter contract {name} schedulable must be a boolean")
+        if contract["effect"] not in ("runtime-only", "recompute-indicators"):
+            raise BacktestRunError(
+                f"parameter contract {name} effect must be runtime-only or recompute-indicators"
+            )
+        if not hasattr(declared, name):
+            raise BacktestRunError(
+                f"parameter contract {name} describes a parameter {declared.__name__} "
+                "does not declare"
+            )
+
+
 def _validate_toy_strategy(strategy: type[IStrategy] | IStrategy) -> None:
     try:
         required = (
@@ -655,9 +903,14 @@ def _validate_toy_strategy(strategy: type[IStrategy] | IStrategy) -> None:
             raise BacktestRunError(
                 f"toy tracer strategy metadata {name} must retain its neutral value"
             )
+    # A declared parameter_contracts is allowed and describes the same
+    # parameters the class already declares as attributes, so it is checked for
+    # coherence rather than for emptiness. The rest still gate axes the runner
+    # does not implement, which is what keeps a declaration the runner would
+    # silently ignore from passing for a working one.
+    _validate_parameter_contracts(strategy)
     empty_containers = {
         "param_schedule": list,
-        "parameter_contracts": Mapping,
         "indicator_param_keys": list,
         "charts": dict,
     }
@@ -670,15 +923,33 @@ def _validate_toy_strategy(strategy: type[IStrategy] | IStrategy) -> None:
 
 
 class _Executor:
-    def __init__(self, ledger: AccountLedger) -> None:
+    """One strategy's view of the account it shares with the other strategies.
+
+    Cash is a single pool; ``capital_weight`` is the share of that pool this
+    strategy may size against, applied to the current balance rather than to a
+    slice of the opening balance, so several strategies compound together on one
+    account. Positions are keyed by strategy and instrument, so a strategy sees
+    only its own exposure even where two strategies trade the same instrument.
+    """
+
+    def __init__(
+        self,
+        ledger: AccountLedger,
+        positions: dict[tuple[str, str], Trade],
+        weights: Mapping[str, float],
+        strategy_id: str,
+    ) -> None:
         self._ledger = ledger
-        self.position: Trade | None = None
+        self.positions = positions
+        self._weights = weights
+        self._strategy_id = strategy_id
 
     def get_capital(self, strategy_id: str | None = None) -> float:
-        return float(self._ledger.cash)
+        owner = self._strategy_id if strategy_id is None else strategy_id
+        return float(self._ledger.cash) * self._weights.get(owner, 1.0)
 
     def has_position(self, pair: str) -> bool:
-        return self.position is not None and self.position.pair == pair
+        return (self._strategy_id, pair) in self.positions
 
 
 class _DataProvider:
@@ -689,15 +960,17 @@ class _DataProvider:
     signal callbacks, and lets ``bot_end`` observe only the last exposed prefix.
     """
 
-    def __init__(self, frame: CandleFrame) -> None:
+    def __init__(self, frames: Mapping[str, CandleFrame]) -> None:
         # One view over the whole run: the prefix is advanced by moving the
         # clock, which is what bounds every point-in-time read, so no candle
         # is re-objectified or revalidated per step. The initial cutoff sits
         # one interval short of the first close, leaving the view empty until
-        # the first prefix.
-        self._cutoff = frame.candles[0].open_time
+        # the first prefix. Every instrument shares the one simulation clock,
+        # which is what lets a strategy read another instrument's frame at the
+        # same causal bound as its own.
+        self._cutoff = min(frame.candles[0].open_time for frame in frames.values())
         self._view = StrategyDataView(
-            InMemoryCandleReader([frame]),
+            InMemoryCandleReader(frames.values()),
             clock=lambda: self._cutoff,
         )
         self._active_key: tuple[str, str] | None = None
@@ -771,262 +1044,437 @@ class _Repository:
         ]
 
 
+@dataclass(slots=True)
+class _InstrumentRun:
+    """One strategy's execution state on one instrument."""
+
+    strategy: Any
+    payload: Mapping[str, Any]
+    instrument: Any
+    frame: CandleFrame
+    # Candle lookup by open time: instruments share a timeline but need not
+    # share every timestamp on it (a session gap, a shorter history).
+    candles_by_time: dict[datetime, tuple[int, Any]]
+    position: Trade | None = None
+    trade_record: dict[str, Any] | None = None
+    pending: tuple[str, datetime] | None = None
+    adjustments_done: int = 0
+    grid_ladder: list[_GridLevel] | None = None
+    last_close: float | None = None
+
+    @property
+    def key(self) -> tuple[str, str]:
+        return self.payload["id"], self.instrument.id
+
+
+def _instrument_runs(
+    spec: BacktestSpec,
+    payloads: Sequence[Mapping[str, Any]],
+    strategies: Mapping[str, Any],
+    frames: Mapping[str, CandleFrame],
+) -> list[_InstrumentRun]:
+    """Order every strategy-instrument pair deterministically.
+
+    Pairs sharing a timestamp are resolved in this order, and the order changes
+    results whenever they compete for the same capital. Sorting by instrument
+    then strategy keeps a run reproducible no matter how the configuration
+    happened to list either, and keeps one instrument's strategies adjacent the
+    way the historical vector-backtester loop resolved them.
+    """
+
+    instruments = {instrument.id: instrument for instrument in spec.instruments}
+    runs = [
+        _InstrumentRun(
+            strategy=strategies[payload["id"], instrument_id],
+            payload=payload,
+            instrument=instruments[instrument_id],
+            frame=frames[instrument_id],
+            candles_by_time={
+                candle.open_time: (index, candle)
+                for index, candle in enumerate(frames[instrument_id].candles, start=1)
+            },
+        )
+        for payload in payloads
+        for instrument_id in payload["instrument_ids"]
+    ]
+    return sorted(runs, key=lambda run: (run.instrument.id, run.payload["id"]))
+
+
 async def _execute(
     *,
     spec: BacktestSpec,
-    payload: dict[str, Any],
-    frame: CandleFrame,
-    strategy_type: type[IStrategy],
+    payloads: Sequence[dict[str, Any]],
+    frames: Mapping[str, CandleFrame],
+    strategy_types: Mapping[str, type[IStrategy]],
     manifest: RunManifest,
 ) -> tuple[RunArtifact, Mapping[str, Any]]:
     """Execute bot_start, three signal callbacks per prefix, then bot_end cleanup."""
-    instrument = spec.instruments[0]
     try:
         ledger = AccountLedger(spec.account, spec.instruments, spec.cost_model)
     except SpecValidationError as exc:
         raise BacktestRunError(f"unsupported account ledger scope: {exc}") from exc
-    executor = _Executor(ledger)
-    provider = _DataProvider(frame)
+    provider = _DataProvider(frames)
     repository = _Repository()
-    strategy = strategy_type(payload["timeframe"], executor, provider, repository)
-    _validate_toy_strategy(strategy)
-    strategy.strategy_id = payload["id"]
+    positions: dict[tuple[str, str], Trade] = {}
+    weights = {payload["id"]: payload.get("capital_weight", 1.0) for payload in payloads}
+    # One instance per strategy-instrument pair. Parameters live on the
+    # instance, so an instrument with its own overrides could not share one; the
+    # rest get their own too, rather than making isolation depend on whether an
+    # override happens to exist.
+    strategies: dict[tuple[str, str], Any] = {}
+    for payload in payloads:
+        executor = _Executor(ledger, positions, weights, payload["id"])
+        base_params = payload.get("strategy_params") or {}
+        pair_params = payload.get("pair_params") or {}
+        for instrument_id in payload["instrument_ids"]:
+            overrides = pair_params.get(instrument_id)
+            strategy = strategy_types[payload["class_name"]](
+                payload["timeframe"], executor, provider, repository
+            )
+            label = f"strategy {payload['id']} strategy_params"
+            if overrides:
+                label = f"strategy {payload['id']} pair_params for {instrument_id}"
+            _inject_strategy_parameters(
+                strategy, {**base_params, **(overrides or {})}, label
+            )
+            # After injection, so an injected parameter cannot quietly enable an
+            # axis the runner does not implement.
+            _validate_toy_strategy(strategy)
+            strategy.strategy_id = payload["id"]
+            strategies[payload["id"], instrument_id] = strategy
+    runs = _instrument_runs(spec, payloads, strategies, frames)
+    timeline = sorted({moment for run in runs for moment in run.candles_by_time})
     equity: list[dict[str, Any]] = []
-    trade_record: dict[str, Any] | None = None
-    pending: tuple[str, datetime] | None = None
-    position: Trade | None = None
-    adjustments_done = 0
-    grid_ladder: list[_GridLevel] | None = None
+    trades: list[dict[str, Any]] = []
+    entries_filled = 0
     account_stopped = False
     primary_error: BaseException | None = None
-    try:
-        await strategy.bot_start()
-        for index, candle in enumerate(frame.candles, start=1):
-            stages: list[ExecutionStage] = [ExecutionStage.LIQUIDATION]
-            if position is not None and spec.cost_model.funding.enabled:
-                stages.append(ExecutionStage.FUNDING)
-            exposure_possible = position is not None or (
-                pending is not None and pending[0] == "entry"
+
+    def _close_out(run: _InstrumentRun) -> None:
+        """Retire one instrument's finished position into the trade stream.
+
+        The completed record stays on the run so a later entry signal still
+        fails the one-cycle-per-instrument rule.
+        """
+
+        positions.pop(run.key, None)
+        if run.trade_record is not None:
+            trades.append(run.trade_record)
+        run.position = None
+
+    def _require_capital_share(run: _InstrumentRun, stake_amount: float) -> None:
+        """Hold one strategy's added exposure inside its share of the account.
+
+        The share applies to added exposure, not to the entry itself, which
+        mirrors the historical vector-backtester: an entry stake is already
+        sized against weighted capital by whoever declared it, so re-applying
+        the weight there would charge it twice.
+        """
+
+        weight = weights[run.payload["id"]]
+        if weight >= 1:
+            return
+        used = sum(
+            position.current_stake_amount
+            for (strategy_id, _instrument_id), position in positions.items()
+            if strategy_id == run.payload["id"]
+        )
+        available = float(ledger.cash) * weight - used
+        if stake_amount > available:
+            raise BacktestRunError(
+                f"strategy {run.payload['id']} capital_weight share allows "
+                f"{available} of added exposure, not {stake_amount}"
             )
-            if exposure_possible and "stop_loss_rate" in payload:
-                stages.append(ExecutionStage.STOP_LOSS)
-            # The declarative add trigger measures drawdown from the average
-            # entry, so it can never fire on the entry candle itself; only a
-            # position carried into the candle requests the stage. A queued
-            # signal exit fills at this same candle's open, so adding at that
-            # open would buy zero-duration exposure for pure commission (or
-            # abort the run on insufficient cash); the declared ladder never
-            # adds into its own exit.
-            if (
-                position is not None
-                and "adjustment_trigger_rate" in payload
-                and adjustments_done < payload["max_position_adjustments"]
-                and not (pending is not None and pending[0] == "exit")
-            ):
-                stages.append(ExecutionStage.POSITION_ADJUSTMENT)
-            # Grid levels fill only while exposure exists; the ladder is
-            # anchored at the entry fill, so a pending entry also requests
-            # the stage for same-candle fills below the entry open.
-            if (
-                "grid_step_rate" in payload
-                and (position is not None or (pending is not None and pending[0] == "entry"))
-                and (grid_ladder is None or any(not level.filled for level in grid_ladder))
-            ):
-                stages.append(ExecutionStage.GRID)
-            if pending is not None:
-                action, signal_time = pending
-                stages.append(ExecutionStage.ENTRY if action == "entry" else ExecutionStage.EXIT)
-            if exposure_possible and "take_profit_rate" in payload:
-                stages.append(ExecutionStage.TAKE_PROFIT)
-            for stage in resolve_execution_stage_order(stages, spec.execution_policy):
-                if stage is ExecutionStage.FUNDING:
-                    if position is not None and trade_record is not None:
-                        try:
-                            ledger.apply_funding(
-                                position_id=trade_record["trade_id"],
-                                reference_price=candle.open,
-                                timestamp=candle.open_time,
-                            )
-                        except SpecValidationError as exc:
-                            raise BacktestRunError(f"funding application failed: {exc}") from exc
+
+    def _liquidate(timestamp: datetime) -> bool:
+        """Apply the account-wide risk decision and retire whatever it closed."""
+
+        closed, stopped = _apply_liquidation(spec, runs, ledger, timestamp)
+        for closed_run in closed:
+            _close_out(closed_run)
+        return stopped
+
+    def accrue_funding(moment: datetime) -> None:
+        """Accrue every open position's funding before any of it is resolved.
+
+        Funding is the first stage of the candle event order, and it is an
+        account-wide accrual: under cross margin one leg's debit and another's
+        credit are the same account's balance at the same instant. Resolving one
+        instrument's funding and liquidation to completion before the next
+        instrument has funded would let a hedged account stop on a balance that
+        never existed.
+
+        It still accrues once per carried candle, never at a timestamp its own
+        instrument does not trade into: how often a position funds is a property
+        of its own data, not of whichever other instrument happens to share the
+        run's timeline.
+        """
+
+        if not spec.cost_model.funding.enabled:
+            return
+        for run in runs:
+            if run.position is None or run.trade_record is None:
+                continue
+            current = run.candles_by_time.get(moment)
+            if current is None:
+                continue
+            try:
+                ledger.apply_funding(
+                    position_id=run.trade_record["trade_id"],
+                    reference_price=current[1].open,
+                    timestamp=moment,
+                )
+            except SpecValidationError as exc:
+                raise BacktestRunError(f"funding application failed: {exc}") from exc
+
+    async def advance(run: _InstrumentRun, candle: Any) -> None:
+        """Resolve one instrument's declared stages on one of its candles."""
+
+        nonlocal account_stopped, entries_filled
+        instrument = run.instrument
+        stages: list[ExecutionStage] = [ExecutionStage.LIQUIDATION]
+        exposure_possible = run.position is not None or (
+            run.pending is not None and run.pending[0] == "entry"
+        )
+        if exposure_possible and "stop_loss_rate" in run.payload:
+            stages.append(ExecutionStage.STOP_LOSS)
+        # The declarative add trigger measures drawdown from the average
+        # entry, so it can never fire on the entry candle itself; only a
+        # position carried into the candle requests the stage. A queued
+        # signal exit fills at this same candle's open, so adding at that
+        # open would buy zero-duration exposure for pure commission (or
+        # abort the run on insufficient cash); the declared ladder never
+        # adds into its own exit.
+        if (
+            run.position is not None
+            and "adjustment_trigger_rate" in run.payload
+            and run.adjustments_done < run.payload["max_position_adjustments"]
+            and not (run.pending is not None and run.pending[0] == "exit")
+        ):
+            stages.append(ExecutionStage.POSITION_ADJUSTMENT)
+        # Grid levels fill only while exposure exists; the ladder is
+        # anchored at the entry fill, so a pending entry also requests
+        # the stage for same-candle fills below the entry open.
+        if (
+            "grid_step_rate" in run.payload
+            and (
+                run.position is not None
+                or (run.pending is not None and run.pending[0] == "entry")
+            )
+            and (run.grid_ladder is None or any(not level.filled for level in run.grid_ladder))
+        ):
+            stages.append(ExecutionStage.GRID)
+        if run.pending is not None:
+            action, signal_time = run.pending
+            stages.append(ExecutionStage.ENTRY if action == "entry" else ExecutionStage.EXIT)
+        if exposure_possible and "take_profit_rate" in run.payload:
+            stages.append(ExecutionStage.TAKE_PROFIT)
+        for stage in resolve_execution_stage_order(stages, spec.execution_policy):
+            if stage is ExecutionStage.LIQUIDATION:
+                account_stopped = _liquidate(candle.open_time)
+                if account_stopped:
+                    run.pending = None
+                    break
+                continue
+            if stage in (ExecutionStage.STOP_LOSS, ExecutionStage.TAKE_PROFIT):
+                if run.position is not None and _apply_risk_exit(
+                    stage, instrument, candle, ledger, run.position, run.trade_record, run.payload
+                ):
+                    _close_out(run)
+                continue
+            if stage is ExecutionStage.POSITION_ADJUSTMENT:
+                if run.position is None:
+                    # A risk stage already closed the position this candle.
                     continue
-                if stage is ExecutionStage.LIQUIDATION:
-                    closed, account_stopped = _apply_liquidation(
-                        spec, instrument, candle, ledger, position, trade_record
-                    )
-                    if closed:
-                        executor.position = None
-                        position = None
-                    if account_stopped:
-                        pending = None
+                if run.trade_record is None:
+                    raise BacktestRunError("position adjustment has no open trade record")
+                # Averaging adds against the position: a long adds on a
+                # drawdown below average, a short on a rally above it.
+                trigger = run.position.current_average_price * (
+                    1 - run.position.side.value * run.payload["adjustment_trigger_rate"]
+                )
+                adverse = (
+                    candle.open <= trigger
+                    if run.position.side is PositionSide.LONG
+                    else candle.open >= trigger
+                )
+                if not adverse:
+                    continue
+                _require_capital_share(run, run.payload["adjustment_stake_amount"])
+                _fill_position_increase(
+                    run.payload["adjustment_stake_amount"],
+                    candle.open,
+                    instrument,
+                    candle,
+                    ledger,
+                    run.position,
+                    run.trade_record,
+                    label="position adjustment",
+                )
+                run.adjustments_done += 1
+                # Added exposure re-applies the same candle's liquidation
+                # decision; the stop stage already ran against the same
+                # unchanged stop price, so it cannot newly trigger.
+                account_stopped = _liquidate(candle.open_time)
+                if account_stopped:
+                    run.pending = None
+                    break
+                continue
+            if stage is ExecutionStage.GRID:
+                if run.position is None or run.grid_ladder is None:
+                    # The exit or a risk stage already flattened the
+                    # position, or the pending entry never filled.
+                    continue
+                if run.trade_record is None:
+                    raise BacktestRunError("grid fill has no open trade record")
+                for level in run.grid_ladder:
+                    if run.position is None:
                         break
-                    continue
-                if stage in (ExecutionStage.STOP_LOSS, ExecutionStage.TAKE_PROFIT):
-                    if position is not None and _apply_risk_exit(
-                        stage, instrument, candle, ledger, position, trade_record, payload
-                    ):
-                        executor.position = None
-                        position = None
-                    continue
-                if stage is ExecutionStage.POSITION_ADJUSTMENT:
-                    if position is None:
-                        # A risk stage already closed the position this candle.
+                    if level.filled:
                         continue
-                    if trade_record is None:
-                        raise BacktestRunError("position adjustment has no open trade record")
-                    # Averaging adds against the position: a long adds on a
-                    # drawdown below average, a short on a rally above it.
-                    trigger = position.current_average_price * (
-                        1 - position.side.value * payload["adjustment_trigger_rate"]
-                    )
-                    adverse = (
-                        candle.open <= trigger
-                        if position.side is PositionSide.LONG
-                        else candle.open >= trigger
-                    )
-                    if not adverse:
+                    try:
+                        fill_price = resolve_grid_entry_fill_price(
+                            side=run.position.side,
+                            level_price=level.price,
+                            open_price=candle.open,
+                            low_price=candle.low,
+                            high_price=candle.high,
+                        )
+                    except SpecValidationError as exc:
+                        raise BacktestRunError(
+                            f"grid fill trigger resolution failed: {exc}"
+                        ) from exc
+                    if fill_price is None:
                         continue
+                    _require_capital_share(run, run.payload["grid_stake_amount"])
                     _fill_position_increase(
-                        payload["adjustment_stake_amount"],
-                        candle.open,
+                        run.payload["grid_stake_amount"],
+                        fill_price,
                         instrument,
                         candle,
                         ledger,
-                        position,
-                        trade_record,
-                        label="position adjustment",
+                        run.position,
+                        run.trade_record,
+                        label="grid entry",
+                        quantize=True,
                     )
-                    adjustments_done += 1
-                    # Added exposure re-applies the same candle's liquidation
-                    # decision; the stop stage already ran against the same
-                    # unchanged stop price, so it cannot newly trigger.
-                    closed, account_stopped = _apply_liquidation(
-                        spec, instrument, candle, ledger, position, trade_record
-                    )
-                    if closed:
-                        executor.position = None
-                        position = None
+                    level.filled = True
+                    account_stopped = _liquidate(candle.open_time)
                     if account_stopped:
-                        pending = None
                         break
-                    continue
-                if stage is ExecutionStage.GRID:
-                    if position is None or grid_ladder is None:
-                        # The exit or a risk stage already flattened the
-                        # position, or the pending entry never filled.
-                        continue
-                    if trade_record is None:
-                        raise BacktestRunError("grid fill has no open trade record")
-                    for level in grid_ladder:
-                        if position is None:
-                            break
-                        if level.filled:
-                            continue
-                        try:
-                            fill_price = resolve_grid_entry_fill_price(
-                                side=position.side,
-                                level_price=level.price,
-                                open_price=candle.open,
-                                low_price=candle.low,
-                                high_price=candle.high,
-                            )
-                        except SpecValidationError as exc:
-                            raise BacktestRunError(
-                                f"grid fill trigger resolution failed: {exc}"
-                            ) from exc
-                        if fill_price is None:
-                            continue
-                        _fill_position_increase(
-                            payload["grid_stake_amount"],
-                            fill_price,
-                            instrument,
-                            candle,
-                            ledger,
-                            position,
-                            trade_record,
-                            label="grid entry",
-                            quantize=True,
+                if account_stopped:
+                    run.pending = None
+                    break
+                continue
+            if run.pending is None:
+                raise BacktestRunError("resolved fill stage has no pending signal")
+            run.pending = None
+            if stage is ExecutionStage.ENTRY:
+                entries_filled += 1
+                run.position, run.trade_record = _enter_position(
+                    run.payload,
+                    instrument,
+                    candle,
+                    signal_time,
+                    ledger,
+                    trade_id=f"{manifest.run_id}:trade:{entries_filled:08d}",
+                    leverage=(
+                        1
+                        if spec.account.margin.policy is MarginPolicy.CASH
+                        else spec.account.margin.leverage
+                    ),
+                )
+                positions[run.key] = run.position
+                await repository.save_trade(run.position)
+                if "grid_step_rate" in run.payload:
+                    run.grid_ladder = [
+                        _GridLevel(
+                            candle.open
+                            * (1 - run.position.side.value * k * run.payload["grid_step_rate"])
                         )
-                        level.filled = True
-                        closed, account_stopped = _apply_liquidation(
-                            spec, instrument, candle, ledger, position, trade_record
-                        )
-                        if closed:
-                            executor.position = None
-                            position = None
-                        if account_stopped:
-                            break
-                    if account_stopped:
-                        pending = None
-                        break
+                        for k in range(1, run.payload["grid_levels"] + 1)
+                    ]
+                # candle_event_order_v1: new exposure re-applies the same
+                # candle's liquidation -> stop_loss before later stages.
+                account_stopped = _liquidate(candle.open_time)
+                if run.position is not None and _apply_risk_exit(
+                    ExecutionStage.STOP_LOSS,
+                    instrument,
+                    candle,
+                    ledger,
+                    run.position,
+                    run.trade_record,
+                    run.payload,
+                ):
+                    _close_out(run)
+                if account_stopped:
+                    run.pending = None
+                    break
+            else:
+                if run.position is None:
+                    # A risk exit already closed the position on this
+                    # candle; the queued signal exit has nothing to fill.
                     continue
-                if pending is None:
-                    raise BacktestRunError("resolved fill stage has no pending signal")
-                pending = None
-                if stage is ExecutionStage.ENTRY:
-                    position, trade_record = _enter_position(
-                        payload,
-                        instrument,
-                        candle,
-                        signal_time,
-                        ledger,
-                        trade_id=f"{manifest.run_id}:trade:00000001",
-                        leverage=(
-                            1
-                            if spec.account.margin.policy is MarginPolicy.CASH
-                            else spec.account.margin.leverage
-                        ),
-                    )
-                    executor.position = position
-                    await repository.save_trade(position)
-                    if "grid_step_rate" in payload:
-                        grid_ladder = [
-                            _GridLevel(
-                                candle.open
-                                * (1 - position.side.value * k * payload["grid_step_rate"])
-                            )
-                            for k in range(1, payload["grid_levels"] + 1)
-                        ]
-                    # candle_event_order_v1: new exposure re-applies the same
-                    # candle's liquidation -> stop_loss before later stages.
-                    closed, account_stopped = _apply_liquidation(
-                        spec, instrument, candle, ledger, position, trade_record
-                    )
-                    if closed or _apply_risk_exit(
-                        ExecutionStage.STOP_LOSS,
-                        instrument,
-                        candle,
-                        ledger,
-                        position,
-                        trade_record,
-                        payload,
-                    ):
-                        executor.position = None
-                        position = None
-                    if account_stopped:
-                        pending = None
-                        break
-                else:
-                    if position is None:
-                        # A risk exit already closed the position on this
-                        # candle; the queued signal exit has nothing to fill.
-                        continue
-                    if trade_record is None:
-                        raise BacktestRunError("exit fill has no open position")
-                    _exit_position(
-                        instrument,
-                        candle.open,
-                        fill_time=candle.open_time,
-                        signal_time=signal_time,
-                        ledger=ledger,
-                        position=position,
-                        record=trade_record,
-                        exit_reason=ExitReason.SIGNAL,
-                    )
-                    executor.position = None
-                    position = None
+                if run.trade_record is None:
+                    raise BacktestRunError("exit fill has no open position")
+                _exit_position(
+                    instrument,
+                    candle.open,
+                    fill_time=candle.open_time,
+                    signal_time=signal_time,
+                    ledger=ledger,
+                    position=run.position,
+                    record=run.trade_record,
+                    exit_reason=ExitReason.SIGNAL,
+                )
+                _close_out(run)
+
+    async def observe(run: _InstrumentRun, index: int, candle: Any) -> None:
+        """Expose this instrument's causal prefix and queue its next fill."""
+
+        frame = run.frame
+        canonical_prefix = provider.set_prefix(frame, index, run.payload["timeframe"])
+        callback_prefix = canonical_prefix.copy(deep=True)
+        analyzed = await run.strategy.calculate_indicators(frame.instrument_id, callback_prefix)
+        analyzed = _validate_callback_frame(analyzed, canonical_prefix, "calculate_indicators")
+        provider.set_analyzed(analyzed)
+        analyzed = await run.strategy.calculate_entry_trend(frame.instrument_id, analyzed)
+        analyzed = _validate_callback_frame(analyzed, canonical_prefix, "calculate_entry_trend")
+        provider.set_analyzed(analyzed)
+        analyzed = await run.strategy.calculate_exit_trend(frame.instrument_id, analyzed)
+        analyzed = _validate_callback_frame(analyzed, canonical_prefix, "calculate_exit_trend")
+        provider.set_analyzed(analyzed)
+        latest = analyzed.iloc[-1]
+        if run.payload["direction"] == "long_only":
+            enter = _signal(latest, "enter_long")
+            exit_ = _signal(latest, "exit_long")
+        else:
+            enter = _signal(latest, "enter_short")
+            exit_ = _signal(latest, "exit_short")
+        if run.position is None and enter:
+            if run.trade_record is not None:
+                raise BacktestRunError("a second entry cycle is unsupported by the toy tracer")
+            run.pending = ("entry", candle.open_time)
+        elif run.position is not None and exit_:
+            run.pending = ("exit", candle.open_time)
+
+    try:
+        for strategy in strategies.values():
+            await strategy.bot_start()
+        for moment in timeline:
+            active = [run for run in runs if moment in run.candles_by_time]
+            accrue_funding(moment)
+            for run in active:
+                await advance(run, run.candles_by_time[moment][1])
+                if account_stopped:
+                    break
             if account_stopped:
-                terminal = ledger.record_equity(timestamp=candle.open_time, marks={})
+                # The account, not any one strategy, ended the run: every queued
+                # signal is abandoned wherever it sits, including on instruments
+                # this timestamp never reached.
+                for run in runs:
+                    run.pending = None
+                terminal = ledger.record_equity(timestamp=moment, marks={})
                 equity.append(
                     {
                         "timestamp": _timestamp(terminal.timestamp),
@@ -1034,34 +1482,20 @@ async def _execute(
                     }
                 )
                 break
-            canonical_prefix = provider.set_prefix(frame, index, payload["timeframe"])
-            callback_prefix = canonical_prefix.copy(deep=True)
-            analyzed = await strategy.calculate_indicators(frame.instrument_id, callback_prefix)
-            analyzed = _validate_callback_frame(analyzed, canonical_prefix, "calculate_indicators")
-            provider.set_analyzed(analyzed)
-            analyzed = await strategy.calculate_entry_trend(frame.instrument_id, analyzed)
-            analyzed = _validate_callback_frame(analyzed, canonical_prefix, "calculate_entry_trend")
-            provider.set_analyzed(analyzed)
-            analyzed = await strategy.calculate_exit_trend(frame.instrument_id, analyzed)
-            analyzed = _validate_callback_frame(analyzed, canonical_prefix, "calculate_exit_trend")
-            provider.set_analyzed(analyzed)
-            latest = analyzed.iloc[-1]
-            if payload["direction"] == "long_only":
-                enter = _signal(latest, "enter_long")
-                exit_ = _signal(latest, "exit_long")
-            else:
-                enter = _signal(latest, "enter_short")
-                exit_ = _signal(latest, "exit_short")
-            if position is None and enter:
-                if trade_record is not None:
-                    raise BacktestRunError("a second entry cycle is unsupported by the toy tracer")
-                pending = ("entry", candle.open_time)
-            elif position is not None and exit_:
-                pending = ("exit", candle.open_time)
+            for run in active:
+                index, candle = run.candles_by_time[moment]
+                run.last_close = candle.close
+                await observe(run, index, candle)
+            # One account-wide equity observation per timestamp, marked at
+            # every open position's last observed close.
             try:
                 equity_event = ledger.record_equity(
-                    timestamp=candle.open_time,
-                    marks={instrument.id: candle.close} if position is not None else {},
+                    timestamp=moment,
+                    marks={
+                        run.instrument.id: run.last_close
+                        for run in runs
+                        if run.position is not None and run.last_close is not None
+                    },
                 )
             except SpecValidationError as exc:
                 raise BacktestRunError(f"equity observation failed: {exc}") from exc
@@ -1071,11 +1505,21 @@ async def _execute(
                     "equity": equity_event.equity,
                 }
             )
-        if pending is not None:
-            raise BacktestRunError(
-                f"{pending[0]} signal on the final candle has no next-open fill and is unsupported"
-            )
-        if position is not None or trade_record is None:
+        # A stopped account is a complete run with its own terminal state, so
+        # the per-instrument completion rules describe only a run that reached
+        # its last candle on its own.
+        if not account_stopped:
+            for run in runs:
+                if run.pending is not None:
+                    raise BacktestRunError(
+                        f"{run.pending[0]} signal on the final candle has no next-open fill "
+                        "and is unsupported"
+                    )
+                if run.position is not None:
+                    raise BacktestRunError(
+                        "toy tracer requires one completed market entry then market exit"
+                    )
+        if not trades:
             raise BacktestRunError(
                 "toy tracer requires one completed market entry then market exit"
             )
@@ -1084,13 +1528,14 @@ async def _execute(
         raise
     finally:
         try:
-            await strategy.bot_end()
+            for strategy in strategies.values():
+                await strategy.bot_end()
         except BaseException:
             if primary_error is None:
                 raise
     return _artifact(
         manifest,
-        trade_record,
+        trades,
         equity,
         ledger.cash,
         ledger.snapshot().costs.funding_total,
@@ -1467,29 +1912,63 @@ def _exit_position(
     )
 
 
-def _apply_liquidation(
-    spec, instrument, candle, ledger: AccountLedger, position, record
-) -> tuple[bool, bool]:
-    """Evaluate the risk kernel and execute its decision.
+def _mark_candle(run, timestamp: datetime):
+    """The candle the risk kernel marks this instrument against right now.
 
-    Returns ``(closed, stopped)``: whether the open position was force-closed,
-    and whether the account-stopping cross breach ended the run.
+    An instrument that has no candle at this timestamp is not trading into it,
+    so it contributes no new intrabar range: it marks flat at its last observed
+    close, which is what carrying the last price forward means.
     """
 
-    positions = ()
-    candles = ()
-    if position is not None:
-        positions = (
-            RiskPosition(
-                record["trade_id"] if record is not None else "toy-position",
-                instrument.id,
-                position.side,
-                position.current_amount,
-                position.leverage,
-                position.current_average_price,
-            ),
+    current = run.candles_by_time.get(timestamp)
+    if current is not None:
+        return current[1]
+    if run.last_close is None:
+        raise BacktestRunError(
+            f"instrument {run.instrument.id} holds a position before its first candle"
         )
-        candles = (InstrumentCandle(instrument.id, candle),)
+    close = run.last_close
+    return Candle(
+        open_time=timestamp,
+        open=close,
+        high=close,
+        low=close,
+        close=close,
+        volume=0,
+    )
+
+
+def _apply_liquidation(
+    spec, runs, ledger: AccountLedger, timestamp: datetime
+) -> tuple[list[Any], bool]:
+    """Evaluate the risk kernel over every open position and execute its decision.
+
+    The decision is account-wide, so it sees all exposure at once rather than
+    one instrument at a time; under cross margin that is the difference between
+    a correct and a meaningless answer. Returns the runs whose position the
+    decision force-closed, and whether the account-stopping breach ended the run.
+    """
+
+    exposed = [run for run in runs if run.position is not None]
+    positions = tuple(
+        RiskPosition(
+            run.trade_record["trade_id"] if run.trade_record is not None else "toy-position",
+            run.instrument.id,
+            run.position.side,
+            run.position.current_amount,
+            run.position.leverage,
+            run.position.current_average_price,
+        )
+        for run in exposed
+    )
+    # Two strategies may hold the same instrument, but the kernel marks an
+    # instrument once, so the candle registry is keyed by instrument.
+    marks: dict[str, Any] = {}
+    for run in exposed:
+        marks.setdefault(run.instrument.id, _mark_candle(run, timestamp))
+    candles = tuple(
+        InstrumentCandle(instrument_id, candle) for instrument_id, candle in marks.items()
+    )
     try:
         decision = evaluate_liquidation(
             account=spec.account,
@@ -1502,22 +1981,27 @@ def _apply_liquidation(
         )
     except SpecValidationError as exc:
         raise BacktestRunError(f"liquidation evaluation failed: {exc}") from exc
-    closed = False
-    if decision.events:
-        if position is None or record is None:
+    # Keyed by position, not instrument: two strategies on one instrument hold
+    # two independently liquidatable positions.
+    exposed_by_position = {
+        run.trade_record["trade_id"]: run for run in exposed if run.trade_record is not None
+    }
+    closed: list[Any] = []
+    for event in decision.events:
+        run = exposed_by_position.get(event.position_id)
+        if run is None or run.trade_record is None:
             raise BacktestRunError("liquidation decision has no open trade record")
-        event = decision.events[0]
         _exit_position(
-            instrument,
+            run.instrument,
             event.liquidation_price,
-            fill_time=candle.open_time,
-            signal_time=candle.open_time,
+            fill_time=timestamp,
+            signal_time=timestamp,
             ledger=ledger,
-            position=position,
-            record=record,
+            position=run.position,
+            record=run.trade_record,
             exit_reason=ExitReason.LIQUIDATION,
         )
-        closed = True
+        closed.append(run)
     if decision.run_stopped:
         try:
             ledger.apply_account_stop()
@@ -1550,37 +2034,47 @@ def _signal(row: Mapping[str, Any], name: str) -> bool:
     return bool(value)
 
 
-def _build_manifest(spec, frame, inputs, strategy_fingerprint):
+def _build_manifest(spec, frames, inputs, strategy_fingerprint):
     return RunManifest(
         run_id=inputs.run_id,
         created_at=inputs.created_at,
         build_version=inputs.build_version,
         spec=spec,
-        strategy_fingerprints={spec.strategies[0].payload["id"]: strategy_fingerprint},
-        data_fingerprints={frame.instrument_id: frame.fingerprint()},
+        strategy_fingerprints={
+            strategy.payload["id"]: strategy_fingerprint
+            for strategy in sorted(spec.strategies, key=lambda declared: declared.payload["id"])
+        },
+        data_fingerprints={
+            instrument_id: frame.fingerprint()
+            for instrument_id, frame in sorted(frames.items())
+        },
         funding_fingerprints={},
         seed=inputs.seed,
     )
 
 
-def _artifact(manifest, trade, equity, final_cash, funding_total, account_stopped):
+def _artifact(manifest, trades, equity, final_cash, funding_total, account_stopped):
     spec = manifest.spec
     report: dict[str, Any] = {
         "run_id": manifest.run_id,
         "status": "account_stopped" if account_stopped else "completed",
         "tracer": "event-driven-toy-v1",
-        "trade_count": 1,
+        "trade_count": len(trades),
         "initial_cash": spec.account.initial_cash,
         "final_cash": final_cash,
-        "gross_profit": trade["gross_pnl"],
-        "commission_total": trade["entry_commission"] + trade["exit_commission"],
-        "slippage_total": trade["entry_slippage"] + trade["exit_slippage"],
+        "gross_profit": sum(trade["gross_pnl"] for trade in trades),
+        "commission_total": sum(
+            trade["entry_commission"] + trade["exit_commission"] for trade in trades
+        ),
+        "slippage_total": sum(
+            trade["entry_slippage"] + trade["exit_slippage"] for trade in trades
+        ),
         "funding_total": funding_total,
-        "net_profit": trade["net_pnl"],
+        "net_profit": sum(trade["net_pnl"] for trade in trades),
     }
     artifact = RunArtifact(
         manifest,
-        ArtifactDataset.present([trade]),
+        ArtifactDataset.present(trades),
         ArtifactDataset.present(equity),
     )
     return artifact, report

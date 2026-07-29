@@ -15,12 +15,50 @@ build version; and unsigned 64-bit seed. The runner never searches the current
 directory, chooses a class, generates a run ID/time/seed, or chooses an output
 location.
 
-The complete JSONC config must contain exactly one strategy and instrument. Its
-toy strategy payload has the exact required fields `id`, `class_name`,
+The complete JSONC config may contain one strategy or several, each referencing
+one instrument or several. Every declared instrument must be referenced by some
+strategy, so the candle data a run demands is exactly its instrument list, and
+all strategies must share one timeframe because candle storage holds one
+document per instrument. Strategy-instrument pairs sharing a timestamp are
+resolved in sorted instrument-then-strategy order, which keeps a run
+reproducible no matter how the configuration listed either. The explicit
+`--strategy-class` must name one of the declared classes; the run result reports
+that attested class.
+
+Each strategy payload has the exact required fields `id`, `class_name`,
 `instrument_ids`, `timeframe`, `direction` (`"long_only"` or
-`"short_only"`), and positive `stake_amount`, plus two optional risk-exit
+`"short_only"`), and positive `stake_amount`, plus an optional `capital_weight`
+(a positive fraction of at most 1) and two optional risk-exit
 declarations: `stop_loss_rate` (a positive fraction below 1) and
 `take_profit_rate` (a positive fraction; below 1 under `short_only`).
+`capital_weight` is the share of the one shared cash pool a strategy sizes
+against: it scales what `get_capital` reports and caps that strategy's added
+exposure. It applies to the current balance rather than to a slice of the
+opening balance, so several strategies compound together on one account, and it
+is not applied to the entry stake, which whoever declared it already sized.
+
+A payload may also carry `strategy_params`, and `pair_params` keyed by an
+instrument the same strategy trades. Both are injected onto the strategy
+instance, `pair_params` merging over `strategy_params` for that one instrument.
+Every strategy-instrument pair gets its own instance, so instrument isolation
+never depends on whether an override happens to exist. A
+parameter is injectable only where the strategy class declares it as a class
+attribute, and that declaration is also the type the value must arrive as: an
+undeclared key, a callable, a private name, or a value of another type fails
+the run rather than attaching an attribute nothing reads. A class default of
+`None` carries no type and so constrains nothing.
+
+A cross-margin run over instruments that share an underlying may declare
+`mark_policy` `underlying_netting`, which is the account model an exchange calls
+portfolio margin: a long and a short on one underlying offset each other when
+the account is marked, instead of each being marked at its own worst intrabar
+price. The mark resolution itself is the risk kernel's; what a single-instrument
+run could not do was hold the two sides that make it differ.
+
+A class may declare `parameter_contracts` describing those same parameters.
+Nothing consumes them yet — `effect` becomes load-bearing only once scheduled
+parameters can swap recomputed indicators — but a declaration must be
+well-formed and must name a parameter the class declares.
 At entry these resolve against the entry reference price (the fill candle's
 open) into absolute stop and target prices, mirrored by side: a short's stop
 sits above its entry and its target below, and every declared ladder
@@ -63,6 +101,12 @@ The JSON data adapter accepts strict JSON (no comments, duplicate keys, extra
 keys, or non-finite numbers) with schema version 1, one instrument ID, one
 `Nm`/`Nh`/`Nd` timeframe no longer than seven days, and exact UTC-Z OHLCV rows.
 It constructs `CandleFrame`; it does not sort, fill, filter, or reaggregate.
+
+Each storage format carries at most one instrument per document, so a run over
+several instruments points its data path at a directory instead of a file. A
+JSON document declares its own instrument and needs no filename convention; a
+tabular file carries rows only, so its stem is that declaration. Every declared
+instrument needs exactly one document there.
 
 A feather or parquet file stores rows only, so it declares neither instrument
 nor timeframe: the configured instrument and the strategy timeframe are its
@@ -238,8 +282,15 @@ price and is not debited twice. Under isolated margin an enabled fixed-rate
 funding component accrues once per carried candle as the first
 `candle_event_order_v1` stage, against the candle open notional: positive
 rates debit a long position's cash and negative rates credit it, and funding
-never contaminates trade PnL. Funding with cash margin fails closed. Exactly one completed
-entry-to-exit cycle, close-marked equity series, and manifest become an
+never contaminates trade PnL. Every open position accrues before any instrument
+resolves a later stage, because funding is an account-wide accrual: under cross
+margin one leg's debit and another's credit are the same balance at the same
+instant, and judging the account between them would judge a balance that never
+existed. It still accrues once per carried candle and never at a timestamp its
+own instrument does not trade into, so how often a position funds stays a
+property of its own data. Funding with cash margin fails closed. One
+completed entry-to-exit cycle per strategy and instrument,
+close-marked equity series, and manifest become an
 immutable `RunArtifact`, published atomically by `LocalRunArtifactStore`. The
 runner summary remains an in-memory caller value; it is not persisted as
 canonical run state. Because cash is additive, the final equity value carries

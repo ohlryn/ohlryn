@@ -330,15 +330,19 @@ class ToyStrategy(IStrategy):
     )
 
 
-def test_explicit_inputs_reject_unsupported_multi_strategy_scope(tmp_path: Path) -> None:
+def test_explicit_inputs_reject_a_second_timeframe_across_strategies(tmp_path: Path) -> None:
+    """Candle storage holds one document per instrument, so one timeframe."""
+
     from ohlryn.backtest import BacktestRunError, run_backtest
 
     inputs = _inputs(tmp_path)
     config = json.loads(inputs.config_path.read_text(encoding="utf-8"))
-    config["strategies"].append(dict(config["strategies"][0], id="second"))
+    config["strategies"].append(
+        dict(config["strategies"][0], id="second", timeframe="4h")
+    )
     inputs.config_path.write_text(json.dumps(config), encoding="utf-8")
 
-    with pytest.raises(BacktestRunError, match="exactly one strategy"):
+    with pytest.raises(BacktestRunError, match="one timeframe across all strategies"):
         run_backtest(inputs)
 
 
@@ -498,7 +502,7 @@ def test_cli_normalizes_invalid_utf8_to_exit_two(tmp_path: Path, capsys) -> None
             lambda config: config["instruments"].append(
                 dict(config["instruments"][0], id="OTHER-USDT", currency="OTHER")
             ),
-            "exactly one instrument",
+            "referenced by no strategy",
         ),
         (
             lambda config: config["strategies"][0].update(direction="short"),
@@ -796,7 +800,7 @@ def test_non_neutral_toy_strategy_metadata_fails_closed(
         ("self.max_open_trades = 2", "max_open_trades"),
         ("self.warmup_bars = 1", "warmup_bars"),
         ("self.param_schedule = [{'start': '2026-01-01'}]", "param_schedule"),
-        ("self.parameter_contracts = {'window': {}}", "parameter_contracts"),
+        ("self.parameter_contracts = {'window': {}}", "parameter contract window"),
         ("self.indicator_param_keys = ['window']", "indicator_param_keys"),
         ("self.charts = {'main': {}}", "charts"),
         ("self.filters = [('legacy', 'long_enter')]", "strategy.filters"),
