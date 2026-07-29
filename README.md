@@ -26,12 +26,18 @@ public release.
 
 ## Development Status
 
-Pre-alpha. The only executable backtest is a deliberately narrow public toy
-vertical slice: one external strategy, instrument, and timeframe; same-currency
-cash at leverage 1; long-only market entry followed by market exit; and a local
-OHLCV input in JSON, feather, or parquet. This is not a general backtest
-engine. The toy runner executes every public trading-calendar profile by
-filtering its candles into the declared session at load time.
+Pre-alpha. The executable backtest runs one or more external strategies over one
+or more instruments on a single shared timeframe, with same-currency cash, cross,
+or isolated margin; long or short entries; strategy parameters injected from the
+configuration, per instrument where declared; and a local OHLCV input in JSON,
+feather, or parquet. It executes every public trading-calendar profile by
+filtering candles into the declared session at load time.
+
+Each strategy and instrument still completes exactly one entry-to-exit cycle,
+scheduled parameters do not yet execute, and open-interest and taker-volume
+inputs are unsupported. These are the current implementation limits; `## Scope`
+above states the intended range, and the two should not be read as the same
+thing.
 
 ## Trading calendar runtime
 
