@@ -1889,6 +1889,12 @@ def test_every_ohlryn_python_source_has_one_public_owner_and_no_forbidden_import
                 "pattern": "ohlryn/application/",
                 "owner": "ohlryn-public",
             },
+            {
+                "id": "generic-validation-tools",
+                "match": "python-prefix",
+                "pattern": "ohlryn/validation/",
+                "owner": "ohlryn-public",
+            },
         ]
     sources = sorted(path for path in (ROOT / "ohlryn").rglob("*.py") if path.is_file())
     assert sources

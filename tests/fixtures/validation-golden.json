@@ -1,0 +1,370 @@
+{
+  "monte_carlo": [
+    {
+      "bootstrap": {
+        "mdd_distribution_digest": "ac107aa383b17a7279d1d0651db964dfb2d269be18ed313bd138cfe1203cb3b2",
+        "profit_factors_digest": "11c1b35578b3a2db7d83cf023cc0da0fed76a7f7779e9ccfb35d486146f91c87",
+        "total_returns_digest": "b695f3f6a2de140a20b029d5b30203e01cd60369989e6a20543355fe32d5afca"
+      },
+      "equity_cone_percentiles": {
+        "25": "47510c1abed8db9b7b3853ac7bda25e43c04d640dea9c2a9529888ef01db3332",
+        "5": "99987d35db83551c22d9638a84ea404a940ba301df12307c3e8a30d812f8cab6",
+        "50": "d99d99c01f4d99783eda13c379513f27d254e4759c12b6857a2709c49635b319",
+        "75": "a417d7448bdbdb5ba7db6d5aafece9d5a720291c73107edcc53177bdfa75fa72",
+        "95": "da289c9ac9af7abb2ac836c364f081672e00e576cd2caf32b5dbd132f1fa5cbe"
+      },
+      "input": {
+        "cone_percentiles": [
+          5,
+          25,
+          50,
+          75,
+          95
+        ],
+        "confidence": 95.0,
+        "initial_capital": 10000.0,
+        "n_iterations": 500,
+        "pnl_seed": 7,
+        "ruin_threshold": 0.5,
+        "seed": 12345,
+        "trade_count": 60
+      },
+      "label": "baseline",
+      "original": {
+        "equity_curve_digest": "44eb14d0cf2e330c49e47f5ce6d16c1985872ef5a8d7937aef713f279a23f84e",
+        "equity_returns_digest": "6a73ec9f36b32d9f0d8408ef9d30e3cbb2474dca8bc50b269895eff22f490df2",
+        "max_drawdown": -16.28539096,
+        "profit_factor": 1.33979832,
+        "total_return": 1472.71526562,
+        "total_return_pct": 14.72715266,
+        "trade_count": 60
+      },
+      "shuffle": {
+        "equity_curves_digest": "4f9645c4ae172e5e4abca33dc76153aa8c2c1ae2b94bec41977c480050508e30",
+        "final_equity_digest": "6ae7e4e40d8966829646122240af732464e84841f05452021ece22a622b2c42b",
+        "mdd_distribution_digest": "68a88311993273d1ee9716dd4f2f83907897f6e504b3c928329199ce6950e604"
+      },
+      "statistics": {
+        "mdd_ci": [
+          -18.94238035,
+          -7.20969453
+        ],
+        "original_mdd_percentile": 10.2,
+        "original_pf_percentile": 45.2,
+        "original_profit_percentile": 45.2,
+        "profit_ci": [
+          -13.91323291,
+          56.15810694
+        ],
+        "profit_factor_ci": [
+          0.76213244,
+          2.50963262
+        ],
+        "ruin_probability": 0.0
+      }
+    },
+    {
+      "bootstrap": {
+        "mdd_distribution_digest": "bdeb56a67bae549d28a39356392327098b69fa75fe088020ba7f52cd0c9ad58a",
+        "profit_factors_digest": "243d3236f5874d1769ef56441b84697867f1653c413d2882394e545fac159f00",
+        "total_returns_digest": "c133fe1be79cead3c9dc39aef2678f21e5556e5f211db0e69d8eddce8e726db1"
+      },
+      "equity_cone_percentiles": {
+        "25": "fa0b55829ddc198fa40a6e5b43e6f76f14154189f52ca83404af01a0e82f7b62",
+        "5": "0716db91373d3b507eeba5cbd3f63c4d48c47b9b41af8fb6d3f0dca44994794c",
+        "50": "9cbfef266dcfcf2f76c8cc581ba68d0d502e0b4f48a8e7b7686bbacbe5afdcb0",
+        "75": "c71ff45b8b3dc963c45acb51ba1103fec3fdc64d40735e7532b1b267a320042f",
+        "95": "5146c47abfdbeb21e76e5090871fd9332808c166abe106814dba9684554a0b66"
+      },
+      "input": {
+        "cone_percentiles": [
+          5,
+          25,
+          50,
+          75,
+          95
+        ],
+        "confidence": 90.0,
+        "initial_capital": 2500.0,
+        "n_iterations": 200,
+        "pnl_seed": 99,
+        "ruin_threshold": 0.8,
+        "seed": 7,
+        "trade_count": 25
+      },
+      "label": "alternate-policy",
+      "original": {
+        "equity_curve_digest": "8eb819ae020ab5b69be135876152377b115f57a747c1889cc0cab386d71c90c5",
+        "equity_returns_digest": "fd22974cb41c01a93ebb04633ab190c13e5cdaff5027915d25404a8ac6991eb5",
+        "max_drawdown": -41.89075458,
+        "profit_factor": 1.24073139,
+        "total_return": 221.12929807,
+        "total_return_pct": 8.84517192,
+        "trade_count": 25
+      },
+      "shuffle": {
+        "equity_curves_digest": "362c969766ab17f29a56eba66115bc7f09fbc36de2e50bbd2bf25d6b25124fec",
+        "final_equity_digest": "39fabf7d14cb1df5bb238cddf57396cc2384865e354142b686f0bb528db5ee82",
+        "mdd_distribution_digest": "cc7346cd0de5288404646827b3db93646577179aa8fd6e132b46598c1bf52c97"
+      },
+      "statistics": {
+        "mdd_ci": [
+          -61.73637812,
+          -31.41124138
+        ],
+        "original_mdd_percentile": 69.5,
+        "original_pf_percentile": 48.0,
+        "original_profit_percentile": 48.0,
+        "profit_ci": [
+          -71.03503262,
+          217.93184238
+        ],
+        "profit_factor_ci": [
+          0.51640047,
+          2.78919535
+        ],
+        "ruin_probability": 66.5
+      }
+    },
+    {
+      "bootstrap": {
+        "mdd_distribution_digest": "b2ae0b4753891d0910010a777dd5f790c26aacb051b4227b234bece03bcdc3e7",
+        "profit_factors_digest": "d8e06c56d4e818688f3a74aeef8f89f38ab9dfe819c431a6c905c6986e4f410e",
+        "total_returns_digest": "4b81a88fc80f91fce7a92589b0a6f1b998292d1041b269fda2c2556f67d10622"
+      },
+      "equity_cone_percentiles": {
+        "25": "9bf94f2232d6a3b985e6f3478c5593b423dfe1a9f08f6fb36a0e9221e86f2c7f",
+        "5": "beb6c0173d8b9c861be66456ad8e2438d785a0f22c1be99c1dd8c222c02afc69",
+        "50": "dcffe85f996613361e22f2831706c6ead2c853bc2ae8ad22ef19772e8c901a05",
+        "75": "2235dda6e69564f314bd134de1e3208ce31b8d6518d62748cfc3731c9fed5d6f",
+        "95": "507951e4252d057a9659a8309f248614917136243d369b468cd2ae002f471dee"
+      },
+      "input": {
+        "cone_percentiles": [
+          5,
+          25,
+          50,
+          75,
+          95
+        ],
+        "confidence": 95.0,
+        "initial_capital": 5000.0,
+        "n_iterations": 150,
+        "pnl_sequence": [
+          120.0,
+          40.0,
+          260.0,
+          15.0,
+          90.0
+        ],
+        "ruin_threshold": 0.5,
+        "seed": 3
+      },
+      "label": "never-lost",
+      "original": {
+        "equity_curve_digest": "8571dd3d82d396b7ecc3c0236570f01070a7241fc6852ab4b8f9ebce02de7a15",
+        "equity_returns_digest": "3fcd278c401d3473553da713035c5e312c94c5d7bf1dfa573fb99ab1de234f81",
+        "max_drawdown": 0.0,
+        "profit_factor": "Infinity",
+        "total_return": 525.0,
+        "total_return_pct": 10.5,
+        "trade_count": 5
+      },
+      "shuffle": {
+        "equity_curves_digest": "d939e547915bc695e902056bec451528df89580192ed754c02c7eff0e10ca85c",
+        "final_equity_digest": "d9069505cdbc21be8e935a729a93f826182a769d386d41d9a60dfa6c5765a9fa",
+        "mdd_distribution_digest": "b2ae0b4753891d0910010a777dd5f790c26aacb051b4227b234bece03bcdc3e7"
+      },
+      "statistics": {
+        "mdd_ci": [
+          0.0,
+          0.0
+        ],
+        "original_mdd_percentile": 100.0,
+        "original_pf_percentile": 100.0,
+        "original_profit_percentile": 52.66666667,
+        "profit_ci": [
+          3.82280043,
+          16.75207135
+        ],
+        "profit_factor_ci": [
+          0.0,
+          0.0
+        ],
+        "ruin_probability": 0.0
+      }
+    },
+    {
+      "bootstrap": {
+        "mdd_distribution_digest": "6be220e23bd44aacee4bc54e1800c2e6cb25db13859caf11f40a8277ac2e5db7",
+        "profit_factors_digest": "b2ae0b4753891d0910010a777dd5f790c26aacb051b4227b234bece03bcdc3e7",
+        "total_returns_digest": "6be220e23bd44aacee4bc54e1800c2e6cb25db13859caf11f40a8277ac2e5db7"
+      },
+      "equity_cone_percentiles": {
+        "25": "b4ae91a7ef462a3482faf5ed5596fb3337b5cc8e4904fa52aa61c0eaa037bf5e",
+        "5": "0318bede145be57e19a3e396025e3c49f46f925cebe55c252bb5813c2703831a",
+        "50": "a3c015c720c9ec6d67cad969521c5fd76985e7eada2dd462199ffc345e359ffc",
+        "75": "ed340a773a0e51fcc6b6e10026a512564592b8661cc32f52d14d502cc90520a9",
+        "95": "9c003b5a5d8fe89447c03cc6d5bc5ee031ffa221b437fb16caedccccab9afb47"
+      },
+      "input": {
+        "cone_percentiles": [
+          5,
+          25,
+          50,
+          75,
+          95
+        ],
+        "confidence": 95.0,
+        "initial_capital": 5000.0,
+        "n_iterations": 150,
+        "pnl_sequence": [
+          -120.0,
+          -40.0,
+          -260.0,
+          -15.0,
+          -90.0
+        ],
+        "ruin_threshold": 0.5,
+        "seed": 3
+      },
+      "label": "never-won",
+      "original": {
+        "equity_curve_digest": "5f61f3feb33f95cef058abf409b3ae325a2baa3b64e4a685d8e7f71c48d6893c",
+        "equity_returns_digest": "58bc90540ca48c630ea9ea675951c005176b7d7d1b159f125228518fa383ce5f",
+        "max_drawdown": -10.5,
+        "profit_factor": 0.0,
+        "total_return": -525.0,
+        "total_return_pct": -10.5,
+        "trade_count": 5
+      },
+      "shuffle": {
+        "equity_curves_digest": "b421e75741aaa703ba1351d13b433cf6bc224924c928ce81d82bfcfaf24054f8",
+        "final_equity_digest": "c0c3179734829e69e26dc05a0170da697ad74fe1583e136815780a6832b61f1c",
+        "mdd_distribution_digest": "03147c259717be35a28c7d85e156b5e87d6c1bf6bc8073974e4821f57c8e935d"
+      },
+      "statistics": {
+        "mdd_ci": [
+          -10.5,
+          -10.5
+        ],
+        "original_mdd_percentile": 100.0,
+        "original_pf_percentile": 100.0,
+        "original_profit_percentile": 49.33333333,
+        "profit_ci": [
+          -16.01638472,
+          -4.14798017
+        ],
+        "profit_factor_ci": [
+          0.0,
+          0.0
+        ],
+        "ruin_probability": 0.0
+      }
+    }
+  ],
+  "original_percentile": [
+    {
+      "expected": 25.0,
+      "original": 1.5,
+      "simulated": [
+        1.0,
+        2.0,
+        3.0,
+        4.0
+      ]
+    },
+    {
+      "expected": 0.0,
+      "original": 1.0,
+      "simulated": [
+        1.0,
+        1.0,
+        2.0
+      ]
+    },
+    {
+      "expected": 100.0,
+      "original": 9.0,
+      "simulated": [
+        1.0,
+        2.0
+      ]
+    },
+    {
+      "expected": null,
+      "original": 0.0,
+      "simulated": []
+    }
+  ],
+  "perturbation": [
+    {
+      "atr_digest": "52254e2af2cfb10e5d0a6fe97e2e9ee5507fab69f74028c95128446a1e063c4e",
+      "columns": {
+        "close": "a248c727584c1b3423198e9f8a1edebbc5d9e6777089d7fa96b2b6dbc57dc439",
+        "high": "f15a86f15a29ff84536e7f511f683b24b1966554a31d1802b477fb593078268a",
+        "low": "de0058252714077da023997dad53e4d3c71260537c418e45005af2a6151a73f3",
+        "open": "aa0c741d8ee522e491571579926634f2fc60e9a882383502f31bfb9c90bf434d",
+        "volume": "775a1eb9320883568bfc8bd5d152b2943d2697cd6dfe8d1338849586c806a7ce"
+      },
+      "input": {
+        "atr_period": 14,
+        "block_size": 6,
+        "candle_count": 600,
+        "noise_frac": 0.15,
+        "rng_seed": [
+          42,
+          0
+        ]
+      },
+      "label": "baseline"
+    },
+    {
+      "atr_digest": "3a6b110bb9bd89a3a4d7d6859535b7cb7517399bde139cd17289f202638a636e",
+      "columns": {
+        "close": "f5cd2ad6e650278e1571f325d852b227ad4ddb374de4e718fbb22372393c2bea",
+        "high": "8b4ae8e4d641895cd45de7de8c4c9ca4e822b9dead26328ea8c80917ac8b8385",
+        "low": "f003ece3992657caf094509bd573c1f9d39c2948b8b7db3d664defd8d9f64787",
+        "open": "460317387e848e6ed906a323424538457e37db633543cc3f927fe10379a1b72d",
+        "volume": "775a1eb9320883568bfc8bd5d152b2943d2697cd6dfe8d1338849586c806a7ce"
+      },
+      "input": {
+        "atr_period": 20,
+        "block_size": 10,
+        "candle_count": 600,
+        "noise_frac": 0.3,
+        "rng_seed": [
+          7,
+          3
+        ]
+      },
+      "label": "wide-noise"
+    },
+    {
+      "atr_digest": "172d1355e2ec3658fa455eebf4386a40774e6ecfa88245146b25bcefc03fb03b",
+      "columns": {
+        "close": "dd14ba55e7415ce596a10f6d06e2659d00a63073dd1d6d7a0429ab811fc2343c",
+        "high": "659c0ba740df936759bc23bd060f57fbb684b84d64516b524fa3cc847ab39d32",
+        "low": "eff4c299caa5ba23e1a39edc7a1052379036c9215878bcafde0b6e972293dd46",
+        "open": "d0a5c497bf835022aad2373c5fdca905d2e4ca37497ff73397ba10cb9bb394fe",
+        "volume": "bebc46a3edcd2ace9d70160a4ce3ebbe962031f20d120d6a990d317c5fdc16ad"
+      },
+      "input": {
+        "atr_period": 14,
+        "block_size": 6,
+        "candle_count": 6,
+        "noise_frac": 0.2,
+        "rng_seed": [
+          5,
+          1
+        ]
+      },
+      "label": "short-series-fallback"
+    }
+  ],
+  "reference": {
+    "implementation": "vector-backtester",
+    "sha": "b128c576617cf2d8e685bd5683827db7d5591216"
+  },
+  "schema_version": 1
+}

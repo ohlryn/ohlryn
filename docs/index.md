@@ -23,6 +23,9 @@ The documentation is English-first. Korean translations live under `ko/`.
   historical/live lifecycle, and application query boundary.
 - [Strategy dependency ownership](strategy-dependency-ownership.json) — audited
   public/private/external/deferred disposition for migration dependencies.
+- [Generic validation tools](validation-tools.md) — Monte Carlo trade
+  resampling and candle perturbation, the mechanism/policy boundary that keeps
+  risk cutoffs out of the package, and the seed contract.
 
 ## Backtest Run Specs
 
