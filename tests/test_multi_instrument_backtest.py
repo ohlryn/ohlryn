@@ -61,8 +61,8 @@ class TestMultipleInstruments:
             tmp_path,
             candles_by_instrument={"AAA-USDT": list(_CYCLE), "ZZZ-USDT": quiet},
             strategy_source=entry_and_exit_strategy(2).replace(
-                '"enter_long"] = len(rows) == 1',
-                '"enter_long"] = len(rows) == 1 and pair == "AAA-USDT"',
+                "position == 0 for position",
+                'position == 0 and pair == "AAA-USDT" for position',
             ),
         )
 
@@ -145,12 +145,12 @@ class ToyStrategy(IStrategy):
 
     async def calculate_entry_trend(self, pair, dataframe):
         rows = dataframe.copy()
-        rows.loc[rows.index[-1], "enter_long"] = len(rows) == 1
+        rows["enter_long"] = [position + 1 == (1) for position in range(len(rows))]
         return rows
 
     async def calculate_exit_trend(self, pair, dataframe):
         rows = dataframe.copy()
-        rows.loc[rows.index[-1], "exit_long"] = len(rows) == 3
+        rows["exit_long"] = [position + 1 == (3) for position in range(len(rows))]
         return rows
 """.lstrip()
 
@@ -206,12 +206,12 @@ class ToyStrategy(IStrategy):
     async def calculate_entry_trend(self, pair, dataframe):
         rows = dataframe.copy()
         self.seen += 1
-        rows.loc[rows.index[-1], "enter_long"] = self.seen == 1
+        rows["enter_long"] = [position == 0 and self.seen == 1 for position in range(len(rows))]
         return rows
 
     async def calculate_exit_trend(self, pair, dataframe):
         rows = dataframe.copy()
-        rows.loc[rows.index[-1], "exit_long"] = len(rows) == 2
+        rows["exit_long"] = [position + 1 == (2) for position in range(len(rows))]
         return rows
 """.lstrip()
 

@@ -48,6 +48,37 @@ undeclared key, a callable, a private name, or a value of another type fails
 the run rather than attaching an attribute nothing reads. A class default of
 `None` carries no type and so constrains nothing.
 
+A payload may also carry `parameter_schedule`, declaring exactly a `source`
+resolved against the config that referenced it. The document it names is a
+`ParameterScheduleSpec` (`schemas/shared/v1/parameter-schedule.schema.json`):
+chronological, non-overlapping, start-inclusive and end-exclusive UTC intervals,
+each carrying numeric or boolean parameter values and the effect of changing
+them, plus the WFA provenance that produced them and explicit `gap_policy` and
+`after_end_policy`. A moment before the first interval is a gap like a moment
+between two; a gap or an after-end moment either falls back to the parameters
+this run injected — per instrument, so a `pair_params` override survives a
+schedule that does not mention it — holds the last interval, or fails the run,
+as the document declares. The runtime carries no JSON Schema dependency, so the
+runner enforces the same shape in code.
+
+The strategy class, not the schedule, is the authority on scheduling: a
+scheduled key must have a `parameter_contracts` entry that marks it
+`schedulable`, agrees on its `number`/`boolean` kind, and declares the same
+`effect` the schedule records. `runtime-only` swaps the value and leaves the
+published columns alone, because its declared cost is that existing indicator
+state stays valid. A parameter the strategy reads while computing indicator or
+signal columns therefore has to be declared `recompute-indicators`: declaring it
+`runtime-only` leaves those columns on the value they were computed with until
+something else rebuilds them, and this slice exposes no per-candle runtime
+callback that would read the new value in the meantime.
+`recompute-indicators` reruns the callback pass for that instrument at the
+boundary, so the interval's value feeds the columns the loop reads from there on,
+for every instrument that strategy trades. Resolution is constant time per
+candle, and the swap costs the run once per boundary rather than once per candle. The legacy class-level
+`param_schedule` and `indicator_param_keys` attributes stay rejected: a schedule
+arrives as a referenced document, and what rebuilds indicator state is a
+contract's `effect` rather than a second list of names.
+
 A cross-margin run over instruments that share an underlying may declare
 `mark_policy` `underlying_netting`, which is the account model an exchange calls
 portfolio margin: a long and a short on one underlying offset each other when
@@ -136,8 +167,11 @@ candles that actually ran: under a non-`always_open` calendar it identifies the
 executed frame rather than the whole input file.
 
 Signal callbacks retain the vector-backtester Python callback shape and receive
-a mutable `pandas.DataFrame` copy of the engine-owned canonical prefix from the
-first row through the current event only.
+a mutable `pandas.DataFrame` copy of the engine-owned canonical frame for the
+instrument's whole executed timeline. The pass runs once per run — and again
+only where a scheduled parameter change makes the published columns stale —
+rather than once per candle, so a signal must be a function of its own row
+rather than of how many rows the callback was handed.
 `calculate_indicators`, `calculate_entry_trend`, and `calculate_exit_trend`
 must each return a `pandas.DataFrame`; `list[dict]` and other compatibility
 shapes are rejected. The canonical comparison snapshot is never passed to
@@ -153,24 +187,37 @@ The engine injects minimal in-memory implementations of the existing
 error returns. Custom entry/order/risk-exit callbacks, filters, adjustment,
 grid, ranking, and extra required capabilities fail preflight.
 `DataProvider` has no market timestamps or data during `bot_start`; its raw and
-analyzed methods return empty DataFrames. Immediately before each indicator
-callback it advances atomically to the current candle prefix; that same prefix
-remains visible through entry and exit callbacks. Provider DataFrames are
+analyzed methods return empty DataFrames. For the duration of a callback pass it
+exposes the whole executed timeline — of every instrument, not only the one the
+pass is about, since one clock bounds them all — and the analyzed frame starts
+as the raw frame so the first callback of a pass reads a published frame. Outside a pass
+every read is bounded by the candle the loop has reached, and an explicit
+`current_time` bounds a read anywhere. Each strategy instance owns its analyzed
+state, so two strategies on one instrument and timeframe cannot publish over
+each other; they share the one simulation clock. Provider DataFrames are
 defensive copies keyed by the exact pair and timeframe.
-`bot_end` sees only the last prefix reached, including after failure. The toy
-lifecycle does not invoke a `bot_loop_start` extension.
+`bot_end` sees the timeline the run had reached, which after a failed pre-loop
+pass is nothing at all. The toy lifecycle does not invoke a `bot_loop_start`
+extension.
 Every callback may use vectorized pandas operations to add or update derived
 and signal columns, but its returned index, row count/order, `date`, OHLCV
-values, and canonical dtypes must exactly preserve the current engine-owned
-`CandleFrame` prefix. A mutation fails before artifact publication; `bot_end`
-still runs once against the last canonical prefix reached.
+values, and canonical dtypes must exactly preserve the engine-owned
+`CandleFrame` it was passed. A mutation fails before artifact publication;
+`bot_end` still runs once.
 
-This slice validates the DataFrame API and causal behavior, not an O(n)
-performance claim: it deliberately recalculates the current prefix at each
-event to keep future rows unavailable. The generalized engine should calculate
-causal indicator/signal columns over a full DataFrame once, project them into
-an immutable array/cache, and let the event loop read only the current position
-for fills, accounting, and risk. The runtime dependency is
+Indicator and signal columns are calculated over the full DataFrame once and
+projected into immutable column buffers, and the event loop reads only the
+current position for fills, accounting, and risk. That is an O(n) run: the cost
+of a thousand candles is a thousand row reads plus one pass, not a thousand
+recalculations of a growing prefix. Keeping future rows out of a callback's
+argument is no longer what enforces causality, because the callback now receives
+them. Two things do. The loop's own read, and every provider read outside a
+pass, is bounded by the candle the simulation has reached; and
+`tests/test_indicator_pipeline_causality.py` pins each published row against
+what a recomputation bounded at that candle produces, including a non-causal
+strategy that must fail that comparison. A strategy that reduces over its whole
+argument therefore reports itself instead of silently trading on its own future.
+The runtime dependency is
 `pandas>=3,<4,!=3.0.4`; the yanked 3.0.4 build is excluded because its
 reported datetime-related segfault risk intersects this callback contract. The
 3.x-only range makes Copy-on-Write semantics part of the supported runtime
@@ -297,9 +344,30 @@ canonical run state. Because cash is additive, the final equity value carries
 ordinary binary floating-point residue instead of a re-derived
 `initial_cash + net_pnl` decimal.
 
+A run publishes all four canonical datasets, because it produced all four. The
+cost ledger becomes `data/costs.jsonl`, one record per commission, slippage, or
+funding application, ordered by the moment it was applied and numbered within
+the run that owns it; the risk kernel's forced closes become
+`data/liquidations.jsonl` in the order the run applied them. Both are published
+as present even when empty, which is what separates a run that paid no funding
+and liquidated nothing from one whose ledger was never written down: a report
+rebuilt from the artifact reads a zero rather than an unavailable metric. The
+ledger identifies an application by what produced it, so the dataset's ordering
+key is assigned on publication rather than reused from the application id.
+
 Output-root paths are not serialized. With identical config/workspace source,
 data, run identity/time/build/seed inputs, two different output roots contain
-byte-identical `manifest.json`, `data/trades.jsonl`, and `data/equity.jsonl`.
+byte-identical `manifest.json` and dataset files.
+
+A referenced `ParameterScheduleSpec` determines results, and the spec snapshot
+records only the reference, so the manifest digests the document itself:
+`schedule_fingerprints` maps each scheduled strategy id to a SHA-256 over the
+bytes the run read, the way `data_fingerprints` covers each instrument's
+candles. Two runs whose schedule documents differ therefore attest differently,
+and a run with no schedule carries an empty mapping. Without it a run would
+prove reproducibility it does not have: everything else — config bytes,
+strategy source, candles, run identity, build, seed — can be identical across
+two runs that trade differently.
 The manually auditable fixture and expected bytes live in
 `examples/event-driven-toy`. The query-time generic summary golden is stored
 beside the v1 artifact fixture as `expected-generic-summary-v1.json`; it is not

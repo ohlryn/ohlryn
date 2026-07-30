@@ -34,14 +34,14 @@ class ToyStrategy(IStrategy):
 
     async def calculate_entry_trend(self, pair, dataframe):
         rows = dataframe.copy()
-        rows.loc[rows.index[-1], "enter_long"] = len(rows) == 1
-        rows.loc[rows.index[-1], "enter_short"] = len(rows) == 1
+        rows["enter_long"] = [position + 1 == (1) for position in range(len(rows))]
+        rows["enter_short"] = [position + 1 == (1) for position in range(len(rows))]
         return rows
 
     async def calculate_exit_trend(self, pair, dataframe):
         rows = dataframe.copy()
-        rows.loc[rows.index[-1], "exit_long"] = len(rows) == 3
-        rows.loc[rows.index[-1], "exit_short"] = len(rows) == 3
+        rows["exit_long"] = [position + 1 == (3) for position in range(len(rows))]
+        rows["exit_short"] = [position + 1 == (3) for position in range(len(rows))]
         return rows
 """.lstrip()
 
@@ -190,8 +190,9 @@ class TestFundingAccrual:
         # Only BTC-PERPA trades; BTC-QUIET exists to put an extra timestamp on
         # the shared timeline, at an hour BTC-PERPA has no candle for.
         entering_only_on_perpa = _BOTH_SIDES_STRATEGY.replace(
-            'rows.loc[rows.index[-1], "enter_long"] = len(rows) == 1',
-            'rows.loc[rows.index[-1], "enter_long"] = len(rows) == 1 and pair == "BTC-PERPA"',
+            'rows["enter_long"] = [position + 1 == (1) for position in range(len(rows))]',
+            'rows["enter_long"] = ['
+            'position == 0 and pair == "BTC-PERPA" for position in range(len(rows))]',
         )
 
         def _funding_total(candles: dict, hours: dict) -> float:

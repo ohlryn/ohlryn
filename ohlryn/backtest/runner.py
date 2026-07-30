@@ -6,7 +6,8 @@ import asyncio
 import hashlib
 import importlib.machinery
 import stat
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
@@ -42,6 +43,14 @@ from ohlryn.backtest.local_data import (
     parse_timeframe,
 )
 from ohlryn.backtest.risk import InstrumentCandle, RiskPosition, evaluate_liquidation
+from ohlryn.backtest.schedule import (
+    BASE_PARAMETERS,
+    REJECTED_AFTER_END,
+    REJECTED_GAP,
+    ParameterSchedule,
+    ParameterScheduleCursor,
+    load_parameter_schedule,
+)
 from ohlryn.backtest.spec import BacktestSpec, MarginPolicy
 from ohlryn.data import (
     STRATEGY_CANDLE_COLUMNS,
@@ -202,8 +211,16 @@ def run_backtest(inputs: BacktestRunInputs) -> BacktestRunResult:
     strategy_types = _load_strategy_types(
         inputs, [payload["class_name"] for payload in payloads]
     )
+    # Loaded before the manifest is built: a schedule is an input this run
+    # reproduces from, so its digest belongs to the provenance rather than to
+    # the execution that follows it.
+    schedules, schedule_fingerprints = _load_parameter_schedules(
+        inputs, payloads, strategy_types
+    )
     try:
-        manifest = _build_manifest(spec, frames, inputs, strategy_fingerprint)
+        manifest = _build_manifest(
+            spec, frames, inputs, strategy_fingerprint, schedule_fingerprints
+        )
     except SpecValidationError as exc:
         raise BacktestRunError(f"invalid explicit run provenance: {exc}") from exc
     try:
@@ -214,6 +231,7 @@ def run_backtest(inputs: BacktestRunInputs) -> BacktestRunResult:
                 frames=frames,
                 strategy_types=strategy_types,
                 manifest=manifest,
+                schedules=schedules,
             )
         )
     except BacktestRunError:
@@ -317,6 +335,7 @@ def _validate_strategy_payload(spec: BacktestSpec, payload: dict[str, Any]) -> d
             "capital_weight",
             "strategy_params",
             "pair_params",
+            "parameter_schedule",
         }
         | adjustment_fields
         | grid_fields
@@ -327,6 +346,20 @@ def _validate_strategy_payload(spec: BacktestSpec, payload: dict[str, Any]) -> d
     missing = sorted(required_fields - set(payload))
     if missing:
         raise BacktestRunError(f"toy strategy config requires field: {missing[0]}")
+    if "parameter_schedule" in payload:
+        # The config references the schedule; it does not restate it. What the
+        # windows contain is the caller's WFA output, read from its own
+        # versioned document rather than inlined into a strategy payload.
+        reference = payload["parameter_schedule"]
+        if not isinstance(reference, Mapping) or set(reference) != {"source"}:
+            raise BacktestRunError(
+                "toy strategy parameter_schedule must declare exactly a source"
+            )
+        source = reference["source"]
+        if type(source) is not str or not source.strip():
+            raise BacktestRunError(
+                "toy strategy parameter_schedule source must be a non-blank string"
+            )
     if "stop_loss_rate" in payload:
         rate = payload["stop_loss_rate"]
         _require_toy_number(rate, "toy strategy stop_loss_rate", positive=True)
@@ -834,13 +867,130 @@ def _declared_parameter_type(default: Any, value: Any) -> str | None:
     return None
 
 
+def _contained_schedule_path(config_root: Path, source: object, label: str) -> Path:
+    """Resolve a schedule source beside the config that named it, and nowhere else.
+
+    This is the one path a run takes from configuration *content* rather than
+    from an explicit run input, so it is held to what the workspace attestation
+    already requires of the other content-adjacent path: inside the directory
+    that referenced it, and a real regular file rather than a link to one.
+    ``Path`` joining silently discards the left side of an absolute right side,
+    so an absolute source has to be refused before it is joined, not after.
+    """
+
+    if Path(source).is_absolute():
+        raise BacktestRunError(f"{label} source must be relative to its config")
+    declared = config_root / source
+    resolved = declared.resolve()
+    # Containment is decided before the file is looked at, so a source that
+    # points outside is refused for pointing outside rather than for whatever
+    # happens to be there.
+    if config_root.resolve() not in resolved.parents:
+        raise BacktestRunError(f"{label} source must stay beside its config")
+    # The link check reads the declared path, not the resolved one: resolution
+    # follows links, so checking the resolved path would inspect the target and
+    # never see the link that reached it.
+    try:
+        status = declared.lstat()
+    except OSError as exc:
+        raise BacktestRunError(f"cannot read {label} source {declared}: {exc}") from exc
+    if stat.S_ISLNK(status.st_mode) or not stat.S_ISREG(status.st_mode):
+        raise BacktestRunError(f"{label} source must be a regular file")
+    return resolved
+
+
+def _load_parameter_schedules(
+    inputs: BacktestRunInputs,
+    payloads: Sequence[Mapping[str, Any]],
+    strategy_types: Mapping[str, type[IStrategy]],
+) -> tuple[dict[str, ParameterSchedule], dict[str, str]]:
+    """Read every referenced schedule and hold it to the strategy that owns it.
+
+    A schedule source is resolved against the config that references it, so a
+    run carries its windows the same way it carries its strategies: by explicit
+    declaration next to the file that named them. The document's bytes are
+    digested here rather than at the reference, because what a run reproduces is
+    the windows it executed, not the filename it read them from.
+    """
+
+    schedules: dict[str, ParameterSchedule] = {}
+    fingerprints: dict[str, str] = {}
+    for payload in payloads:
+        reference = payload.get("parameter_schedule")
+        if reference is None:
+            continue
+        label = f"strategy {payload['id']} parameter_schedule"
+        path = _contained_schedule_path(inputs.config_path.parent, reference["source"], label)
+        try:
+            source_bytes = path.read_bytes()
+            text = source_bytes.decode("utf-8")
+        except (OSError, UnicodeError) as exc:
+            raise BacktestRunError(f"cannot read {label} source {path}: {exc}") from exc
+        try:
+            schedule = load_parameter_schedule(text)
+        except SpecValidationError as exc:
+            raise BacktestRunError(f"invalid {label}: {exc}") from exc
+        if schedule.strategy_id != payload["id"]:
+            raise BacktestRunError(
+                f"{label} names strategy {schedule.strategy_id}, not {payload['id']}"
+            )
+        _validate_schedule_against_contracts(
+            strategy_types[payload["class_name"]], schedule, label
+        )
+        schedules[payload["id"]] = schedule
+        fingerprints[payload["id"]] = hashlib.sha256(source_bytes).hexdigest()
+    return schedules, fingerprints
+
+
+def _validate_schedule_against_contracts(
+    strategy: type[IStrategy], schedule: ParameterSchedule, label: str
+) -> None:
+    """Hold every scheduled key to the contract the strategy class declares.
+
+    The strategy is the authority on what may be scheduled and on what changing
+    it costs; the schedule records the same effect so a run can be audited from
+    its own document, but a disagreement is a mistake rather than an override.
+    That is what makes ``schedulable`` mean something: a parameter the class did
+    not offer for scheduling cannot be scheduled by the caller who writes the
+    windows.
+    """
+
+    contracts = strategy.parameter_contracts
+    for index, entry in enumerate(schedule.entries):
+        for name in sorted(entry.parameters):
+            where = f"{label} entry {index} parameter {name}"
+            if not hasattr(strategy, name):
+                raise BacktestRunError(
+                    f"{where} is not declared by {strategy.__name__}"
+                )
+            contract = contracts.get(name)
+            if contract is None:
+                raise BacktestRunError(f"{where} has no declared parameter contract")
+            if not contract["schedulable"]:
+                raise BacktestRunError(f"{where} is declared as not schedulable")
+            value = entry.parameters[name]
+            kind = "boolean" if type(value) is bool else "number"
+            if contract["kind"] != kind:
+                raise BacktestRunError(
+                    f"{where} is a {kind}, which its contract declares as "
+                    f"{contract['kind']}"
+                )
+            if entry.effects[name] != contract["effect"]:
+                raise BacktestRunError(
+                    f"{where} declares effect {entry.effects[name]}, which its "
+                    f"contract declares as {contract['effect']}"
+                )
+            expected = _declared_parameter_type(getattr(strategy, name), value)
+            if expected is not None:
+                raise BacktestRunError(f"{where} is not a {expected}")
+
+
 def _validate_parameter_contracts(strategy: type[IStrategy] | IStrategy) -> None:
     """Require a declared parameter contract to describe a declared parameter.
 
-    Nothing reads these contracts yet: the ``effect`` field only becomes
-    load-bearing once scheduled parameters can swap recomputed indicators. A
-    malformed or orphaned declaration is still rejected, so a contract cannot
-    drift away from the class it describes while it waits for its consumer.
+    A contract is read where a schedule names the parameter it describes. A
+    malformed or orphaned declaration is rejected whether or not this run has a
+    schedule, so a contract cannot drift away from the class it describes.
     """
 
     contracts = strategy.parameter_contracts
@@ -908,6 +1058,13 @@ def _validate_toy_strategy(strategy: type[IStrategy] | IStrategy) -> None:
     # coherence rather than for emptiness. The rest still gate axes the runner
     # does not implement, which is what keeps a declaration the runner would
     # silently ignore from passing for a working one.
+    #
+    # Both scheduling attributes stay in that list even though scheduling now
+    # works, because neither is what the runner reads. A schedule arrives as a
+    # referenced ``ParameterScheduleSpec`` document rather than as a class
+    # attribute, and which parameters rebuild indicator state is the
+    # ``effect`` of their contract rather than a second, weaker list of names.
+    # Accepting either would accept a declaration nothing consults.
     _validate_parameter_contracts(strategy)
     empty_containers = {
         "param_schedule": list,
@@ -952,41 +1109,75 @@ class _Executor:
         return (self._strategy_id, pair) in self.positions
 
 
-class _DataProvider:
-    """Point-in-time toy view: empty at start, then advanced only by ``set_prefix``.
+@dataclass(slots=True)
+class _SimulationClock:
+    """The one moment every instrument's point-in-time reads are bounded by."""
 
-    The toy lifecycle calls ``bot_start`` before any prefix, does not call a
-    ``bot_loop_start`` extension, leaves one prefix stable across the three
-    signal callbacks, and lets ``bot_end`` observe only the last exposed prefix.
+    moment: datetime
+
+
+class _DataProvider:
+    """Point-in-time view over a frame-wide analyzed publish.
+
+    Indicators and signals are computed once over an instrument's whole
+    timeline rather than once per candle, because rebuilding and revalidating
+    the frame every step made the run quadratic in its own length. What keeps
+    the run causal is not the shape of the frame the callbacks receive but the
+    clock: every read a strategy makes during the event loop -- and the row the
+    loop itself reads -- is bounded by the candle the simulation has reached,
+    and the callbacks' agreement with a per-candle recomputation is pinned by
+    test rather than by construction.
+
+    One provider per strategy instance, all sharing the one simulation clock.
+    The analyzed frame is strategy-owned state, so two strategies trading the
+    same instrument and timeframe must not publish over each other; the shared
+    clock is what still lets either read another instrument at the same bound as
+    its own. That bound is the loop's. During a callback pass the clock sits at
+    the end of the frame being computed, so a strategy that reads a *second*
+    instrument from inside a callback receives that instrument's whole frame
+    too, not a prefix of it -- which is the same trade-off axis A made for the
+    instrument the pass is about.
+
+    The toy lifecycle calls ``bot_start`` before any publish, does not call a
+    ``bot_loop_start`` extension, and lets ``bot_end`` observe the whole
+    timeline it has by then reached.
     """
 
-    def __init__(self, frames: Mapping[str, CandleFrame]) -> None:
-        # One view over the whole run: the prefix is advanced by moving the
-        # clock, which is what bounds every point-in-time read, so no candle
-        # is re-objectified or revalidated per step. The initial cutoff sits
-        # one interval short of the first close, leaving the view empty until
-        # the first prefix. Every instrument shares the one simulation clock,
-        # which is what lets a strategy read another instrument's frame at the
-        # same causal bound as its own.
-        self._cutoff = min(frame.candles[0].open_time for frame in frames.values())
-        self._view = StrategyDataView(
-            InMemoryCandleReader(frames.values()),
-            clock=lambda: self._cutoff,
-        )
+    def __init__(self, reader: InMemoryCandleReader, clock: _SimulationClock) -> None:
+        self._clock = clock
+        self._view = StrategyDataView(reader, clock=lambda: self._clock.moment)
         self._active_key: tuple[str, str] | None = None
 
-    def set_prefix(self, frame: CandleFrame, end: int, timeframe: str) -> pd.DataFrame:
-        # ``frame`` is the frame this provider was built over; only the clock
-        # moves, so the reader still answers from the constructor's candles.
-        self._cutoff = frame.candles[end - 1].open_time + frame.timeframe
+    def advance_to(self, moment: datetime) -> None:
+        """Bound every later read at ``moment``, the reached candle's close."""
+
+        self._clock.moment = moment
+
+    @contextmanager
+    def whole_timeline(self, frame: CandleFrame, timeframe: str) -> Iterator[pd.DataFrame]:
+        """Expose one instrument's whole timeline for a frame-wide callback pass.
+
+        The clock is what bounds a read, so it moves to the end of the frame for
+        the duration of the pass and is restored on the way out, leaving the
+        loop's own bound untouched however the pass ends.
+        """
+
+        resumed_at = self._clock.moment
+        self._clock.moment = frame.candles[-1].open_time + frame.timeframe
         self._active_key = (frame.instrument_id, timeframe)
-        raw = self._view.load_ohlcv_data(frame.instrument_id, timeframe)
-        self._view.publish_analyzed(frame.instrument_id, timeframe, raw)
-        return raw
+        try:
+            raw = self._view.load_ohlcv_data(frame.instrument_id, timeframe)
+            # The analyzed frame starts as the raw frame, so the first callback
+            # of a pass reads a published frame rather than an empty one.
+            self._view.publish_analyzed(frame.instrument_id, timeframe, raw)
+            yield raw
+        finally:
+            self._clock.moment = resumed_at
+            self._active_key = None
 
     def set_analyzed(self, value: pd.DataFrame) -> None:
         if self._active_key is None:
-            raise BacktestRunError("analyzed data cannot be published before a candle prefix")
+            raise BacktestRunError("analyzed data cannot be published outside a callback pass")
         self._view.publish_analyzed(*self._active_key, value)
 
     def load_ohlcv_data(self, pair: str, timeframe: str) -> pd.DataFrame:
@@ -1061,6 +1252,9 @@ class _InstrumentRun:
     adjustments_done: int = 0
     grid_ladder: list[_GridLevel] | None = None
     last_close: float | None = None
+    # The published frame has not been computed yet, and a scheduled parameter
+    # change that rebuilds indicator state sets this again.
+    stale: bool = True
 
     @property
     def key(self) -> tuple[str, str]:
@@ -1100,6 +1294,106 @@ def _instrument_runs(
     return sorted(runs, key=lambda run: (run.instrument.id, run.payload["id"]))
 
 
+class _ScheduleApplier:
+    """Keeps every scheduled strategy on the interval that owns the current moment.
+
+    A run reaches this once per candle, so resolution is constant time and a
+    strategy is only touched where its interval actually changed: the swap costs
+    the run once per boundary rather than once per candle. Where a changed
+    parameter is declared to rebuild indicator state, the instrument's published
+    frame is marked stale, and the loop recomputes it before reading another row.
+
+    A run with no scheduled strategy builds an applier that holds nothing and
+    resolves nothing, so the mechanism stays out of it entirely.
+    """
+
+    __slots__ = (
+        "_base_values",
+        "_cursors",
+        "_moments",
+        "_resolved",
+        "_runs_by_strategy",
+        "_schedules",
+    )
+
+    def __init__(
+        self,
+        runs: Sequence[_InstrumentRun],
+        schedules: Mapping[str, ParameterSchedule],
+    ) -> None:
+        self._schedules = schedules
+        self._cursors = {
+            strategy_id: ParameterScheduleCursor(schedule)
+            for strategy_id, schedule in schedules.items()
+        }
+        self._resolved: dict[str, int | None] = dict.fromkeys(schedules)
+        self._runs_by_strategy: dict[str, list[_InstrumentRun]] = {}
+        for run in runs:
+            if run.payload["id"] in schedules:
+                self._runs_by_strategy.setdefault(run.payload["id"], []).append(run)
+        # A run's timeline is the union of every instrument's candles, but a
+        # schedule only has to cover the moments its own strategy reaches. Asking
+        # its cursor about another instrument's candle would let a schedule that
+        # exactly covers its strategy be rejected for a gap it never runs in.
+        self._moments = {
+            strategy_id: {
+                moment
+                for run in runs_for_strategy
+                for moment in run.candles_by_time
+            }
+            for strategy_id, runs_for_strategy in self._runs_by_strategy.items()
+        }
+        # What a strategy falls back to outside every interval is the value it
+        # was configured with, per instrument, so a per-instrument override
+        # survives a schedule that does not mention it.
+        self._base_values = {
+            run.key: {
+                name: getattr(run.strategy, name)
+                for name in sorted(schedules[run.payload["id"]].scheduled_keys)
+            }
+            for runs_for_strategy in self._runs_by_strategy.values()
+            for run in runs_for_strategy
+        }
+
+    def apply(self, moment: datetime) -> None:
+        for strategy_id, cursor in self._cursors.items():
+            if moment not in self._moments[strategy_id]:
+                continue
+            index = cursor.index_for(moment)
+            if index == self._resolved[strategy_id]:
+                continue
+            self._reject_uncovered(strategy_id, index, moment)
+            self._resolved[strategy_id] = index
+            self._swap(strategy_id, index)
+
+    def _reject_uncovered(self, strategy_id: str, index: int, moment: datetime) -> None:
+        if index == REJECTED_GAP:
+            raise BacktestRunError(
+                f"strategy {strategy_id} has no scheduled parameters at "
+                f"{_timestamp(moment)} and its schedule rejects a gap"
+            )
+        if index == REJECTED_AFTER_END:
+            raise BacktestRunError(
+                f"strategy {strategy_id} reaches {_timestamp(moment)} past the end "
+                "of its schedule, which its schedule rejects"
+            )
+
+    def _swap(self, strategy_id: str, index: int) -> None:
+        schedule = self._schedules[strategy_id]
+        scheduled: Mapping[str, Any] = (
+            {} if index == BASE_PARAMETERS else schedule.entries[index].parameters
+        )
+        for run in self._runs_by_strategy[strategy_id]:
+            target = {**self._base_values[run.key], **scheduled}
+            changed = sorted(
+                name for name, value in target.items() if getattr(run.strategy, name) != value
+            )
+            for name in changed:
+                setattr(run.strategy, name, target[name])
+            if not set(changed).isdisjoint(schedule.recomputed_keys):
+                run.stale = True
+
+
 async def _execute(
     *,
     spec: BacktestSpec,
@@ -1107,13 +1401,17 @@ async def _execute(
     frames: Mapping[str, CandleFrame],
     strategy_types: Mapping[str, type[IStrategy]],
     manifest: RunManifest,
+    schedules: Mapping[str, ParameterSchedule],
 ) -> tuple[RunArtifact, Mapping[str, Any]]:
     """Execute bot_start, three signal callbacks per prefix, then bot_end cleanup."""
     try:
         ledger = AccountLedger(spec.account, spec.instruments, spec.cost_model)
     except SpecValidationError as exc:
         raise BacktestRunError(f"unsupported account ledger scope: {exc}") from exc
-    provider = _DataProvider(frames)
+    # The initial moment sits one interval short of the first close, leaving
+    # every view empty until the first publish.
+    clock = _SimulationClock(min(frame.candles[0].open_time for frame in frames.values()))
+    reader = InMemoryCandleReader(frames.values())
     repository = _Repository()
     positions: dict[tuple[str, str], Trade] = {}
     weights = {payload["id"]: payload.get("capital_weight", 1.0) for payload in payloads}
@@ -1129,7 +1427,7 @@ async def _execute(
         for instrument_id in payload["instrument_ids"]:
             overrides = pair_params.get(instrument_id)
             strategy = strategy_types[payload["class_name"]](
-                payload["timeframe"], executor, provider, repository
+                payload["timeframe"], executor, _DataProvider(reader, clock), repository
             )
             label = f"strategy {payload['id']} strategy_params"
             if overrides:
@@ -1143,9 +1441,13 @@ async def _execute(
             strategy.strategy_id = payload["id"]
             strategies[payload["id"], instrument_id] = strategy
     runs = _instrument_runs(spec, payloads, strategies, frames)
+    applier = _ScheduleApplier(runs, schedules)
     timeline = sorted({moment for run in runs for moment in run.candles_by_time})
     equity: list[dict[str, Any]] = []
     trades: list[dict[str, Any]] = []
+    # The risk kernel's own record of every forced close, in the order the run
+    # applied them. A run that liquidates nothing still produced this stream.
+    liquidations: list[Any] = []
     entries_filled = 0
     account_stopped = False
     primary_error: BaseException | None = None
@@ -1189,7 +1491,8 @@ async def _execute(
     def _liquidate(timestamp: datetime) -> bool:
         """Apply the account-wide risk decision and retire whatever it closed."""
 
-        closed, stopped = _apply_liquidation(spec, runs, ledger, timestamp)
+        closed, stopped, events = _apply_liquidation(spec, runs, ledger, timestamp)
+        liquidations.extend(events)
         for closed_run in closed:
             _close_out(closed_run)
         return stopped
@@ -1429,22 +1732,37 @@ async def _execute(
                 )
                 _close_out(run)
 
-    async def observe(run: _InstrumentRun, index: int, candle: Any) -> None:
-        """Expose this instrument's causal prefix and queue its next fill."""
+    async def prepare(run: _InstrumentRun) -> None:
+        """Compute one run's indicators and signals over its whole timeline.
 
-        frame = run.frame
-        canonical_prefix = provider.set_prefix(frame, index, run.payload["timeframe"])
-        callback_prefix = canonical_prefix.copy(deep=True)
-        analyzed = await run.strategy.calculate_indicators(frame.instrument_id, callback_prefix)
-        analyzed = _validate_callback_frame(analyzed, canonical_prefix, "calculate_indicators")
-        provider.set_analyzed(analyzed)
-        analyzed = await run.strategy.calculate_entry_trend(frame.instrument_id, analyzed)
-        analyzed = _validate_callback_frame(analyzed, canonical_prefix, "calculate_entry_trend")
-        provider.set_analyzed(analyzed)
-        analyzed = await run.strategy.calculate_exit_trend(frame.instrument_id, analyzed)
-        analyzed = _validate_callback_frame(analyzed, canonical_prefix, "calculate_exit_trend")
-        provider.set_analyzed(analyzed)
-        latest = analyzed.iloc[-1]
+        Called once before the loop, and again only where a scheduled parameter
+        change makes the published frame stale, so the cost is proportional to
+        the frame rather than to the frame times its own length.
+        """
+
+        provider = run.strategy.dp
+        pair = run.frame.instrument_id
+        with provider.whole_timeline(run.frame, run.payload["timeframe"]) as canonical:
+            analyzed = await run.strategy.calculate_indicators(pair, canonical.copy(deep=True))
+            analyzed = _validate_callback_frame(analyzed, canonical, "calculate_indicators")
+            provider.set_analyzed(analyzed)
+            analyzed = await run.strategy.calculate_entry_trend(pair, analyzed)
+            analyzed = _validate_callback_frame(analyzed, canonical, "calculate_entry_trend")
+            provider.set_analyzed(analyzed)
+            analyzed = await run.strategy.calculate_exit_trend(pair, analyzed)
+            analyzed = _validate_callback_frame(analyzed, canonical, "calculate_exit_trend")
+            provider.set_analyzed(analyzed)
+        run.stale = False
+
+    async def observe(run: _InstrumentRun, candle: Any) -> None:
+        """Read this instrument's reached row and queue its next fill."""
+
+        provider = run.strategy.dp
+        moment = candle.open_time + run.frame.timeframe
+        provider.advance_to(moment)
+        latest = provider.get_latest_bar(run.frame.instrument_id, run.payload["timeframe"], moment)
+        if latest is None:
+            raise BacktestRunError("the analyzed frame does not reach the current candle")
         if run.payload["direction"] == "long_only":
             enter = _signal(latest, "enter_long")
             exit_ = _signal(latest, "exit_long")
@@ -1462,6 +1780,10 @@ async def _execute(
         for strategy in strategies.values():
             await strategy.bot_start()
         for moment in timeline:
+            applier.apply(moment)
+            for run in runs:
+                if run.stale:
+                    await prepare(run)
             active = [run for run in runs if moment in run.candles_by_time]
             accrue_funding(moment)
             for run in active:
@@ -1483,9 +1805,9 @@ async def _execute(
                 )
                 break
             for run in active:
-                index, candle = run.candles_by_time[moment]
+                candle = run.candles_by_time[moment][1]
                 run.last_close = candle.close
-                await observe(run, index, candle)
+                await observe(run, candle)
             # One account-wide equity observation per timestamp, marked at
             # every open position's last observed close.
             try:
@@ -1535,11 +1857,12 @@ async def _execute(
                 raise
     return _artifact(
         manifest,
-        trades,
-        equity,
-        ledger.cash,
-        ledger.snapshot().costs.funding_total,
-        account_stopped,
+        trades=trades,
+        equity=equity,
+        final_cash=ledger.cash,
+        costs=ledger.snapshot().costs,
+        liquidations=liquidations,
+        account_stopped=account_stopped,
     )
 
 
@@ -1940,13 +2263,14 @@ def _mark_candle(run, timestamp: datetime):
 
 def _apply_liquidation(
     spec, runs, ledger: AccountLedger, timestamp: datetime
-) -> tuple[list[Any], bool]:
+) -> tuple[list[Any], bool, tuple[Any, ...]]:
     """Evaluate the risk kernel over every open position and execute its decision.
 
     The decision is account-wide, so it sees all exposure at once rather than
     one instrument at a time; under cross margin that is the difference between
     a correct and a meaningless answer. Returns the runs whose position the
-    decision force-closed, and whether the account-stopping breach ended the run.
+    decision force-closed, whether the account-stopping breach ended the run, and
+    the kernel's own record of each forced close for the run artifact.
     """
 
     exposed = [run for run in runs if run.position is not None]
@@ -2007,22 +2331,22 @@ def _apply_liquidation(
             ledger.apply_account_stop()
         except SpecValidationError as exc:
             raise BacktestRunError(f"account stop failed: {exc}") from exc
-    return closed, decision.run_stopped
+    return closed, decision.run_stopped, decision.events
 
 
 def _validate_callback_frame(
     value: Any,
-    canonical_prefix: pd.DataFrame,
+    canonical: pd.DataFrame,
     callback: str,
 ) -> pd.DataFrame:
     if not isinstance(value, pd.DataFrame):
         raise BacktestRunError(f"{callback} must return a pandas DataFrame")
-    if len(value) != len(canonical_prefix):
-        raise BacktestRunError(f"{callback} must return exactly the current prefix length")
-    if not value.index.equals(canonical_prefix.index):
+    if len(value) != len(canonical):
+        raise BacktestRunError(f"{callback} must return exactly the published frame length")
+    if not value.index.equals(canonical.index):
         raise BacktestRunError(f"{callback} must preserve the canonical DataFrame index")
     for field in _CANONICAL_CANDLE_FIELDS:
-        if field not in value.columns or not value[field].equals(canonical_prefix[field]):
+        if field not in value.columns or not value[field].equals(canonical[field]):
             raise BacktestRunError(f"{callback} must preserve canonical candle field {field}")
     return value.copy(deep=True)
 
@@ -2034,7 +2358,7 @@ def _signal(row: Mapping[str, Any], name: str) -> bool:
     return bool(value)
 
 
-def _build_manifest(spec, frames, inputs, strategy_fingerprint):
+def _build_manifest(spec, frames, inputs, strategy_fingerprint, schedule_fingerprints):
     return RunManifest(
         run_id=inputs.run_id,
         created_at=inputs.created_at,
@@ -2049,11 +2373,56 @@ def _build_manifest(spec, frames, inputs, strategy_fingerprint):
             for instrument_id, frame in sorted(frames.items())
         },
         funding_fingerprints={},
+        schedule_fingerprints=schedule_fingerprints,
         seed=inputs.seed,
     )
 
 
-def _artifact(manifest, trades, equity, final_cash, funding_total, account_stopped):
+def _cost_records(run_id: str, events: Sequence[Any]) -> list[dict[str, Any]]:
+    """Project the run's cost ledger into the canonical cost dataset.
+
+    The ledger identifies an application by what produced it, which is what
+    keeps it from recording the same cost twice; the dataset needs an ordering
+    key instead, so the events are read in the order the run applied them and
+    numbered within the run that owns them.
+    """
+
+    ordered = sorted(events, key=lambda event: (event.timestamp, event.application_id))
+    return [
+        {
+            "event_id": f"{run_id}:cost:{index:08d}",
+            "timestamp": _timestamp(event.timestamp),
+            "component": event.component.value,
+            "amount": event.amount,
+        }
+        for index, event in enumerate(ordered)
+    ]
+
+
+def _liquidation_records(run_id: str, events: Sequence[Any]) -> list[dict[str, Any]]:
+    """Project each forced close the risk kernel decided into its dataset."""
+
+    return [
+        {
+            "event_id": f"{run_id}:liquidation:{index:08d}",
+            "timestamp": _timestamp(event.timestamp),
+            "position_id": event.position_id,
+            "instrument_id": event.instrument_id,
+        }
+        for index, event in enumerate(events)
+    ]
+
+
+def _artifact(
+    manifest,
+    *,
+    trades,
+    equity,
+    final_cash,
+    costs,
+    liquidations,
+    account_stopped,
+):
     spec = manifest.spec
     report: dict[str, Any] = {
         "run_id": manifest.run_id,
@@ -2069,13 +2438,18 @@ def _artifact(manifest, trades, equity, final_cash, funding_total, account_stopp
         "slippage_total": sum(
             trade["entry_slippage"] + trade["exit_slippage"] for trade in trades
         ),
-        "funding_total": funding_total,
+        "funding_total": costs.funding_total,
         "net_profit": sum(trade["net_pnl"] for trade in trades),
     }
+    # Every one of these streams was produced by this run, so each is present
+    # even where it is empty: a run that paid no funding and liquidated nothing
+    # is a different fact from a run whose ledger was never written down.
     artifact = RunArtifact(
         manifest,
         ArtifactDataset.present(trades),
         ArtifactDataset.present(equity),
+        ArtifactDataset.present(_cost_records(manifest.run_id, costs.events)),
+        ArtifactDataset.present(_liquidation_records(manifest.run_id, liquidations)),
     )
     return artifact, report
 

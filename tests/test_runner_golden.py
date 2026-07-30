@@ -95,14 +95,27 @@ _CASES: dict[str, dict[str, object]] = {
     },
 }
 
-# Generated from the pre-generalization runner; see the module docstring before
-# changing any value here.
+# Re-baselined for two reviewed changes, in both cases only after verifying that
+# every trade and equity record stayed byte-identical:
+#
+#   * the frame-wide indicator pass, which made the toy signals a function of row
+#     position rather than of the received frame's length. That rewrote the
+#     fixture's source text, and the manifest records a strategy fingerprint over
+#     exactly that text, so the digest moves without any run behaving
+#     differently. Nothing else in the manifest moved.
+#   * a manifest that digests the parameter schedule a run read, which adds
+#     one always-present field to every manifest.
+#   * the cost and liquidation producers, which publish two datasets the run had
+#     been reporting as unavailable. That changes the manifest descriptors and
+#     the published file set by design.
+#
+# See the module docstring before changing any value here.
 _EXPECTED_DIGESTS = {
-    "signal_entry_and_exit": "e503c4240122f6d7359ddc7d1bb5ace43876d55e17e2af1e8e21c7bdca2384ee",
-    "stop_loss_and_take_profit": "dedf1a668ddb6983230aba30bedab9ac35bfefbcaa1047cb8b82bceef532d42b",
-    "grid_ladder": "7ba3204eff11d29477abb085a87b8f8cc6dbf323b95310cd92fe6aac8ab8c42c",
-    "short_on_isolated_margin": "8adfce2e9d218f945a12386c337b7f0822e8e6d29c4305197912528e5d3759cf",
-    "position_adjustment": "a9320c6ac5b672dd0b3e6ce78d900d1fc2afc38d4981acbc608ebb5327ba20ce",
+    "signal_entry_and_exit": "284ae90c0466318382e5d4325d20cb7fde18a872ad14ff11cee50225f3c37898",
+    "stop_loss_and_take_profit": "d53ea47c369901f21486e3048543dc98973e469da3ea821efa7a9cbb83d676d2",
+    "grid_ladder": "bb818e88aa8461a45ac34c4ceef9cba1497f07af8fd57937733c014e24ff907d",
+    "short_on_isolated_margin": "b302df1f834605101cdb063ec8f7f399a31dba990fdffc404a133d6b0a0c53ae",
+    "position_adjustment": "d115991576b880c652d21d632968305bc5eb78d715e391124142ae1f33b4ea18",
 }
 
 
@@ -147,8 +160,10 @@ def test_the_published_files_match_the_in_memory_artifact(tmp_path: Path) -> Non
 
     published = {
         "manifest.json": (result.artifact_path / "manifest.json").read_bytes(),
-        "data/trades.jsonl": (result.artifact_path / "data" / "trades.jsonl").read_bytes(),
-        "data/equity.jsonl": (result.artifact_path / "data" / "equity.jsonl").read_bytes(),
+        **{
+            f"data/{name}.jsonl": (result.artifact_path / "data" / f"{name}.jsonl").read_bytes()
+            for name in ("trades", "equity", "costs", "liquidations")
+        },
     }
 
     assert published == dict(result.artifact.serialized_files())

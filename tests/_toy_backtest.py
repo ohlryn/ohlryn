@@ -10,6 +10,11 @@ from pathlib import Path
 # one day; short runs keep their historical timestamps.
 _TOY_EPOCH = datetime(2026, 1, 1, tzinfo=UTC)
 
+# Signals are a function of each row's own position, never of how many rows the
+# callback happens to receive. A strategy that reads its argument's length reads
+# the clock, which is exactly what a frame-wide callback pass no longer carries,
+# so a length-dependent toy would mean something different in the two paths the
+# causality suite compares.
 ENTRY_ONLY_STRATEGY = """
 from ohlryn.strategy import IStrategy
 
@@ -21,20 +26,22 @@ class ToyStrategy(IStrategy):
 
     async def calculate_entry_trend(self, pair, dataframe):
         rows = dataframe.copy()
-        rows.loc[rows.index[-1], "enter_long"] = len(rows) == 1
+        rows["enter_long"] = [position == 0 for position in range(len(rows))]
         return rows
 
     async def calculate_exit_trend(self, pair, dataframe):
         rows = dataframe.copy()
-        rows.loc[rows.index[-1], "exit_long"] = False
+        rows["exit_long"] = False
         return rows
 """.lstrip()
 
 
-def entry_and_exit_strategy(exit_on_prefix_length: int) -> str:
+def entry_and_exit_strategy(exit_on_candle: int) -> str:
+    """Exit on the 1-indexed candle ``exit_on_candle``, whatever the frame length."""
+
     return ENTRY_ONLY_STRATEGY.replace(
-        'rows.loc[rows.index[-1], "exit_long"] = False',
-        f'rows.loc[rows.index[-1], "exit_long"] = len(rows) == {exit_on_prefix_length}',
+        'rows["exit_long"] = False',
+        f'rows["exit_long"] = [position + 1 == {exit_on_candle} for position in range(len(rows))]',
     )
 
 

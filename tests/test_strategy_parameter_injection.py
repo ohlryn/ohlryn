@@ -35,12 +35,12 @@ class ToyStrategy(IStrategy):
 
     async def calculate_entry_trend(self, pair, dataframe):
         rows = dataframe.copy()
-        rows.loc[rows.index[-1], "enter_long"] = len(rows) == self.entry_on
+        rows["enter_long"] = [position + 1 == (self.entry_on) for position in range(len(rows))]
         return rows
 
     async def calculate_exit_trend(self, pair, dataframe):
         rows = dataframe.copy()
-        rows.loc[rows.index[-1], "exit_long"] = len(rows) == self.exit_on
+        rows["exit_long"] = [position + 1 == (self.exit_on) for position in range(len(rows))]
         return rows
 """.lstrip()
 
@@ -244,12 +244,12 @@ class ToyStrategy(IStrategy):
 
     async def calculate_entry_trend(self, pair, dataframe):
         rows = dataframe.copy()
-        rows.loc[rows.index[-1], "enter_long"] = len(rows) == self.entry_on
+        rows["enter_long"] = [position + 1 == (self.entry_on) for position in range(len(rows))]
         return rows
 
     async def calculate_exit_trend(self, pair, dataframe):
         rows = dataframe.copy()
-        rows.loc[rows.index[-1], "exit_long"] = len(rows) == 2
+        rows["exit_long"] = [position + 1 == (2) for position in range(len(rows))]
         return rows
 """.lstrip()
 

@@ -177,6 +177,23 @@ def _rewrite_dataset(
     _rewrite_manifest(artifact_path, update)
 
 
+def _absent_dataset(artifact_path: Path, name: str, reason: str) -> None:
+    """Take one dataset out of an artifact the way a producer that had none would.
+
+    The runner publishes every dataset it produces, so an absent one has to be
+    written back out here: the file leaves together with its descriptor, because
+    the layout check holds the two to each other.
+    """
+
+    (artifact_path / "data" / f"{name}.jsonl").unlink()
+    _rewrite_manifest(
+        artifact_path,
+        lambda manifest: manifest["datasets"].__setitem__(
+            name, {"availability": "unavailable", "reason": reason}
+        ),
+    )
+
+
 def test_v1_raw_artifact_rebuilds_minimal_generic_summary_without_report_input(
     tmp_path: Path,
 ) -> None:
@@ -202,8 +219,12 @@ def test_v1_raw_artifact_rebuilds_minimal_generic_summary_without_report_input(
     assert summary.metrics["roi"].unit == "percent"
     assert summary.metrics["mtm_mdd"].value == 0.0
     assert summary.metrics["trade_count"].value == 1
-    assert summary.metrics["cost_total"].state is DatasetState.UNAVAILABLE
-    assert summary.metrics["liquidation_count"].state is DatasetState.UNAVAILABLE
+    # The runner publishes both streams it produces, so a raw artifact carries
+    # its own cost ledger; a run that liquidated nothing still says so.
+    assert summary.metrics["cost_total"].state is DatasetState.PRESENT
+    assert summary.metrics["cost_total"].value == 0.225
+    assert summary.metrics["liquidation_count"].state is DatasetState.PRESENT
+    assert summary.metrics["liquidation_count"].value == 0
 
 
 def test_generic_summary_serialization_is_deterministic_and_preserves_availability(
@@ -244,8 +265,9 @@ def test_generic_summary_serialization_is_deterministic_and_preserves_availabili
         "value": 0.0,
     }
     assert payload["metrics"]["cost_total"] == {
-        "reason": "v1-cost-ledger-unavailable",
-        "state": "unavailable",
+        "state": "present",
+        "unit": "amount",
+        "value": 0.225,
     }
 
 
@@ -554,6 +576,7 @@ def test_generic_summary_carries_the_dataset_reason_when_costs_are_absent(
     from ohlryn.backtest import ArtifactReader, DatasetState, build_generic_summary
 
     artifact_path = _copy_v1_artifact(tmp_path)
+    (artifact_path / "data" / "liquidations.jsonl").unlink()
     _rewrite_manifest(
         artifact_path,
         lambda manifest: manifest["datasets"].__setitem__(
@@ -561,6 +584,7 @@ def test_generic_summary_carries_the_dataset_reason_when_costs_are_absent(
             {"availability": "not_applicable", "reason": "cash-account"},
         ),
     )
+    _absent_dataset(artifact_path, "costs", "v1-cost-ledger-unavailable")
 
     summary = build_generic_summary(ArtifactReader().read(artifact_path))
 

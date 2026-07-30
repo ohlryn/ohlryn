@@ -211,6 +211,87 @@ def test_toy_run_stays_within_the_thousand_candle_budget(tmp_path) -> None:
     run_backtest(inputs)
     elapsed = time.perf_counter() - started
 
-    # The measured pre-regression cost is 2.35s; 5s leaves headroom for a
-    # loaded machine while still failing the 10s quadratic revalidation.
-    assert elapsed < 5
+    # The measured cost is 0.06s, down from 2.35s while indicators were
+    # recomputed on a growing prefix every candle; 1s leaves headroom for a
+    # loaded machine while still failing anything that restores per-candle
+    # frame work.
+    assert elapsed < 1
+
+
+def _counting_strategy(record_path) -> str:
+    return f"""
+from ohlryn.strategy import IStrategy
+
+class ToyStrategy(IStrategy):
+    can_short = False
+
+    def _record(self, stage, rows):
+        with open({str(record_path)!r}, "a", encoding="utf-8") as handle:
+            handle.write(stage + ":" + str(len(rows)) + "\\n")
+
+    async def calculate_indicators(self, pair, dataframe):
+        self._record("indicators", dataframe)
+        return dataframe.copy()
+
+    async def calculate_entry_trend(self, pair, dataframe):
+        self._record("entry", dataframe)
+        rows = dataframe.copy()
+        rows["enter_long"] = [position == 0 for position in range(len(rows))]
+        return rows
+
+    async def calculate_exit_trend(self, pair, dataframe):
+        self._record("exit", dataframe)
+        rows = dataframe.copy()
+        rows["exit_long"] = [position + 1 == 2 for position in range(len(rows))]
+        return rows
+""".lstrip()
+
+
+def test_the_callback_pass_runs_once_over_the_whole_frame(tmp_path) -> None:
+    """A run's callback cost must not carry a factor of its own length.
+
+    Counting the pass rather than timing it is what makes this a contract: one
+    pass is one call per callback whatever the history is, so a reintroduced
+    per-candle recomputation fails here by arithmetic rather than by stopwatch.
+    """
+
+    from ohlryn.backtest import run_backtest
+
+    length = 200
+    records = tmp_path / "callbacks.txt"
+    inputs = build_inputs(
+        tmp_path,
+        candles=[{"open": 100, "high": 110, "low": 90, "close": 105} for _ in range(length)],
+        strategy_source=_counting_strategy(records),
+    )
+
+    run_backtest(inputs)
+
+    assert records.read_text(encoding="utf-8").splitlines() == [
+        f"indicators:{length}",
+        f"entry:{length}",
+        f"exit:{length}",
+    ]
+
+
+def test_one_run_objectifies_its_candle_frame_once(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rebuilding the strategy frame per candle was the larger half of the old cost."""
+
+    from ohlryn.backtest import run_backtest
+
+    length = 200
+    original = strategy_data.to_strategy_frame
+    tally = _Tally()
+
+    def counted(candles):
+        tally.calls += 1
+        tally.rows += len(candles.candles)
+        return original(candles)
+
+    monkeypatch.setattr(strategy_data, "to_strategy_frame", counted)
+
+    run_backtest(_toy_inputs(tmp_path, length))
+
+    assert (tally.calls, tally.rows) == (1, length)

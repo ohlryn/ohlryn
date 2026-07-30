@@ -78,12 +78,12 @@ class ToyStrategy(IStrategy):
 
     async def calculate_entry_trend(self, pair, dataframe):
         rows = dataframe.copy()
-        rows.loc[rows.index[-1], "enter_long"] = len(rows) == 1
+        rows["enter_long"] = [position + 1 == (1) for position in range(len(rows))]
         return rows
 
     async def calculate_exit_trend(self, pair, dataframe):
         rows = dataframe.copy()
-        rows.loc[rows.index[-1], "exit_long"] = len(rows) == 3
+        rows["exit_long"] = [position + 1 == (3) for position in range(len(rows))]
         return rows
 """.lstrip(),
         encoding="utf-8",
@@ -220,12 +220,12 @@ class ToyStrategy(IStrategy):
 
     async def calculate_entry_trend(self, pair, dataframe):
         rows = dataframe.copy()
-        rows.loc[rows.index[-1], "enter_long"] = len(rows) == 1
+        rows["enter_long"] = [position + 1 == (1) for position in range(len(rows))]
         return rows
 
     async def calculate_exit_trend(self, pair, dataframe):
         rows = dataframe.copy()
-        rows.loc[rows.index[-1], "exit_long"] = len(rows) == 3
+        rows["exit_long"] = [position + 1 == (3) for position in range(len(rows))]
         return rows
 """.lstrip(),
         encoding="utf-8",
@@ -246,12 +246,12 @@ class ToyStrategy(IStrategy):
 
     async def calculate_entry_trend(self, pair, dataframe):
         rows = dataframe.copy()
-        rows.loc[rows.index[-1], "enter_long"] = len(rows) == 1
+        rows["enter_long"] = [position + 1 == (1) for position in range(len(rows))]
         return rows
 
     async def calculate_exit_trend(self, pair, dataframe):
         rows = dataframe.copy()
-        rows.loc[rows.index[-1], "exit_long"] = len(rows) == EXIT_AT
+        rows["exit_long"] = [position + 1 == (EXIT_AT) for position in range(len(rows))]
         return rows
 """.lstrip(),
         encoding="utf-8",
@@ -278,12 +278,12 @@ class ToyStrategy(IStrategy):
 
     async def calculate_entry_trend(self, pair, dataframe):
         rows = dataframe.copy()
-        rows.loc[rows.index[-1], "enter_long"] = len(rows) == 1
+        rows["enter_long"] = [position + 1 == (1) for position in range(len(rows))]
         return rows
 
     async def calculate_exit_trend(self, pair, dataframe):
         rows = dataframe.copy()
-        rows.loc[rows.index[-1], "exit_long"] = len(rows) == EXIT_AT
+        rows["exit_long"] = [position + 1 == (EXIT_AT) for position in range(len(rows))]
         return rows
 """.lstrip(),
         encoding="utf-8",
@@ -318,12 +318,12 @@ class ToyStrategy(IStrategy):
 
     async def calculate_entry_trend(self, pair, dataframe):
         rows = dataframe.copy()
-        rows.loc[rows.index[-1], "enter_long"] = len(rows) == 1
+        rows["enter_long"] = [position + 1 == (1) for position in range(len(rows))]
         return rows
 
     async def calculate_exit_trend(self, pair, dataframe):
         rows = dataframe.copy()
-        rows.loc[rows.index[-1], "exit_long"] = len(rows) == EXIT_AT
+        rows["exit_long"] = [position + 1 == (EXIT_AT) for position in range(len(rows))]
         return rows
 """.lstrip(),
         encoding="utf-8",
@@ -867,12 +867,12 @@ class ToyStrategy(IStrategy):
 
     async def calculate_entry_trend(self, pair, dataframe):
         rows = dataframe.copy()
-        rows.loc[rows.index[-1], "enter_long"] = len(rows) == 1
+        rows["enter_long"] = [position + 1 == (1) for position in range(len(rows))]
         return rows
 
     async def calculate_exit_trend(self, pair, dataframe):
         rows = dataframe.copy()
-        rows.loc[rows.index[-1], "exit_long"] = len(rows) == 3
+        rows["exit_long"] = [position + 1 == (3) for position in range(len(rows))]
         return rows
 """.lstrip(),
         encoding="utf-8",
@@ -1005,12 +1005,12 @@ class ToyStrategy(IStrategy):
 
     async def calculate_entry_trend(self, pair, dataframe):
         rows = dataframe.copy()
-        rows.loc[rows.index[-1], "enter_long"] = len(rows) == 1
+        rows["enter_long"] = [position + 1 == (1) for position in range(len(rows))]
         return rows
 
     async def calculate_exit_trend(self, pair, dataframe):
         rows = dataframe.copy()
-        rows.loc[rows.index[-1], "exit_long"] = len(rows) == 3
+        rows["exit_long"] = [position + 1 == (3) for position in range(len(rows))]
         return rows
 """.lstrip(),
         encoding="utf-8",
@@ -1025,7 +1025,18 @@ class ToyStrategy(IStrategy):
     }
 
 
-def test_data_provider_advances_only_at_prefix_callbacks_and_cleanup(tmp_path: Path) -> None:
+def test_data_provider_serves_one_frame_wide_pass_then_cleanup(tmp_path: Path) -> None:
+    """Callbacks run once over the whole timeline; an explicit as-of still bounds.
+
+    This replaces a per-candle contract. Indicators and signals used to be
+    recomputed on a growing prefix once per candle, which made a run quadratic
+    in its own length, so the pass now happens once over the whole frame and the
+    loop reads the row it has reached. Causality is no longer a property of the
+    frame a callback receives -- it is the clock that bounds the loop's own read,
+    plus the frame-wide pass agreeing with a per-candle recomputation, which
+    ``test_indicator_pipeline_causality`` pins directly.
+    """
+
     from ohlryn.backtest import run_backtest
 
     inputs = _inputs(tmp_path)
@@ -1088,13 +1099,13 @@ class ToyStrategy(IStrategy):
     async def calculate_entry_trend(self, pair, dataframe):
         self.record_provider(f"entry-{{len(dataframe)}}", pair)
         rows = dataframe.copy()
-        rows.loc[rows.index[-1], "enter_long"] = len(rows) == 1
+        rows["enter_long"] = [position + 1 == (1) for position in range(len(rows))]
         return rows
 
     async def calculate_exit_trend(self, pair, dataframe):
         self.record_provider(f"exit-{{len(dataframe)}}", pair)
         rows = dataframe.copy()
-        rows.loc[rows.index[-1], "exit_long"] = len(rows) == 3
+        rows["exit_long"] = [position + 1 == (3) for position in range(len(rows))]
         return rows
 """.lstrip(),
         encoding="utf-8",
@@ -1104,20 +1115,16 @@ class ToyStrategy(IStrategy):
     records = [json.loads(line) for line in observations.read_text(encoding="utf-8").splitlines()]
 
     assert "bot_loop_start" not in {record["stage"] for record in records}
-    prefix_records = records[:-1]
-    assert [record["stage"] for record in prefix_records] == [
-        f"{stage}-{index}" for index in range(1, 5) for stage in ("indicators", "entry", "exit")
-    ]
+    pass_records = records[:-1]
+    assert [record["stage"] for record in pass_records] == ["indicators-4", "entry-4", "exit-4"]
     first_time = "2026-01-01T00:00:00+00:00"
-    for index in range(1, 5):
-        current_time = f"2026-01-01T0{index - 1}:00:00+00:00"
-        for record in prefix_records[(index - 1) * 3 : index * 3]:
-            assert len(record["raw_times"]) == index
-            assert len(record["analyzed_times"]) == index
-            assert record["raw_times"][-1] == current_time
-            assert record["analyzed_times"][-1] == current_time
-            assert record["latest_time"] == current_time
-            assert all(timestamp <= current_time for timestamp in record["analyzed_times"])
+    last_time = "2026-01-01T03:00:00+00:00"
+    for record in pass_records:
+        assert len(record["raw_times"]) == 4
+        assert len(record["analyzed_times"]) == 4
+        assert record["raw_times"][-1] == last_time
+        assert record["analyzed_times"][-1] == last_time
+        assert record["latest_time"] == last_time
     assert records[-1]["stage"] == "bot_end"
     assert len(records[-1]["raw_times"]) == len(result.artifact.equity.records) == 4
     assert len(records[-1]["analyzed_times"]) == len(records[-1]["raw_times"])
@@ -1164,12 +1171,12 @@ class ToyStrategy(IStrategy):
 
     async def calculate_entry_trend(self, pair, dataframe):
         rows = dataframe.copy()
-        rows.loc[rows.index[-1], "enter_long"] = len(rows) == 1
+        rows["enter_long"] = [position + 1 == (1) for position in range(len(rows))]
         return rows
 
     async def calculate_exit_trend(self, pair, dataframe):
         rows = dataframe.copy()
-        rows.loc[rows.index[-1], "exit_long"] = len(rows) == 3
+        rows["exit_long"] = [position + 1 == (3) for position in range(len(rows))]
         return rows
 """.lstrip(),
         encoding="utf-8",
@@ -1183,7 +1190,7 @@ class ToyStrategy(IStrategy):
 
     assert lifecycle_path.read_text(encoding="utf-8").splitlines() == [
         "start",
-        "end:2:0",
+        "end:0:0",
     ]
     assert not inputs.output_root.exists()
 
@@ -1209,7 +1216,7 @@ class ToyStrategy(IStrategy):
         (
             "entry",
             "rows.loc[len(rows)] = rows.iloc[-1]",
-            r"calculate_entry.*current prefix length",
+            r"calculate_entry.*published frame length",
         ),
         (
             "exit",
@@ -1251,12 +1258,12 @@ class ToyStrategy(IStrategy):
 
     async def calculate_entry_trend(self, pair, dataframe):
         rows = self.mutate("entry", dataframe)
-        rows.loc[rows.index[-1], "enter_long"] = len(rows) == 1
+        rows["enter_long"] = [position + 1 == (1) for position in range(len(rows))]
         return rows
 
     async def calculate_exit_trend(self, pair, dataframe):
         rows = self.mutate("exit", dataframe)
-        rows.loc[rows.index[-1], "exit_long"] = len(rows) == 3
+        rows["exit_long"] = [position + 1 == (3) for position in range(len(rows))]
         return rows
 """.lstrip(),
         encoding="utf-8",
@@ -1306,12 +1313,12 @@ class ToyStrategy(IStrategy):
 
     async def calculate_entry_trend(self, pair, dataframe):
         rows = self.mutate("entry", dataframe)
-        rows.loc[rows.index[-1], "enter_long"] = len(rows) == 1
+        rows["enter_long"] = [position + 1 == (1) for position in range(len(rows))]
         return rows
 
     async def calculate_exit_trend(self, pair, dataframe):
         rows = self.mutate("exit", dataframe)
-        rows.loc[rows.index[-1], "exit_long"] = len(rows) == 3
+        rows["exit_long"] = [position + 1 == (3) for position in range(len(rows))]
         return rows
 """.lstrip(),
         encoding="utf-8",
@@ -1359,12 +1366,12 @@ class ToyStrategy(IStrategy):
 
     async def calculate_entry_trend(self, pair, dataframe):
         rows = dataframe.copy()
-        rows.loc[rows.index[-1], "enter_long"] = len(rows) in {1, 5}
+        rows["enter_long"] = [position + 1 in {1, 5} for position in range(len(rows))]
         return rows
 
     async def calculate_exit_trend(self, pair, dataframe):
         rows = dataframe.copy()
-        rows.loc[rows.index[-1], "exit_long"] = len(rows) in {3, 7}
+        rows["exit_long"] = [position + 1 in {3, 7} for position in range(len(rows))]
         return rows
 """.lstrip(),
         encoding="utf-8",
@@ -1433,9 +1440,12 @@ class ToyStrategy(IStrategy):
     with pytest.raises(BacktestRunError, match="strategy callback failed.*deliberate"):
         run_backtest(inputs)
 
+    # The frame-wide callback pass runs before the loop reaches a candle, and it
+    # restores the clock it borrowed on the way out, so cleanup after a failed
+    # pass observes a run that never advanced rather than a partial first step.
     assert lifecycle_path.read_text(encoding="utf-8").splitlines() == [
         "start",
-        "end:1:1:0",
+        "end:0:0:0",
     ]
     assert not inputs.output_root.exists()
 

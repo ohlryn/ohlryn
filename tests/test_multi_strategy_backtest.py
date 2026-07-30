@@ -33,16 +33,15 @@ class ToyStrategy(IStrategy):
 
     async def calculate_entry_trend(self, pair, dataframe):
         rows = dataframe.copy()
-        if len(rows) == 1:
-            seen = self.get_capital()
-            if abs(seen - {expected!r}) > 1e-9:
-                raise ValueError("capital was " + repr(seen))
-        rows.loc[rows.index[-1], "enter_long"] = len(rows) == 1
+        seen = self.get_capital()
+        if abs(seen - {expected!r}) > 1e-9:
+            raise ValueError("capital was " + repr(seen))
+        rows["enter_long"] = [position + 1 == (1) for position in range(len(rows))]
         return rows
 
     async def calculate_exit_trend(self, pair, dataframe):
         rows = dataframe.copy()
-        rows.loc[rows.index[-1], "exit_long"] = len(rows) == 2
+        rows["exit_long"] = [position + 1 == (2) for position in range(len(rows))]
         return rows
 """.lstrip()
 
@@ -71,6 +70,62 @@ class TestMultipleStrategies:
 
         assert sorted(trade["strategy_id"] for trade in trades) == ["alpha", "beta"]
         assert result.report["trade_count"] == 2
+
+    def test_two_strategies_on_one_instrument_keep_their_own_analyzed_frame(
+        self, tmp_path: Path
+    ) -> None:
+        """Analyzed state is strategy-owned, so a shared instrument is not shared state.
+
+        The frame-wide pass publishes once per run instead of republishing before
+        every candle, which is what makes this observable: with one view behind
+        both strategies, whichever published last would decide what the other
+        read for the rest of the run.
+        """
+
+        records = tmp_path / "seen.txt"
+        source = f"""
+from ohlryn.strategy import IStrategy
+
+class ToyStrategy(IStrategy):
+    can_short = False
+    marker = 0.0
+
+    async def calculate_indicators(self, pair, dataframe):
+        rows = dataframe.copy()
+        rows["marker"] = self.marker
+        return rows
+
+    async def calculate_entry_trend(self, pair, dataframe):
+        rows = dataframe.copy()
+        rows["enter_long"] = [position == 0 for position in range(len(rows))]
+        return rows
+
+    async def calculate_exit_trend(self, pair, dataframe):
+        rows = dataframe.copy()
+        rows["exit_long"] = [position + 1 == 2 for position in range(len(rows))]
+        return rows
+
+    async def bot_end(self):
+        published = self.dp.get_analyzed_dataframe("AAA-USDT", self.timeframe)
+        seen = published["marker"].iloc[-1]
+        with open({str(records)!r}, "a", encoding="utf-8") as handle:
+            handle.write(f"{{self.strategy_id}}:{{self.marker}}:{{seen}}\\n")
+""".lstrip()
+
+        _run(
+            tmp_path,
+            candles_by_instrument={"AAA-USDT": list(_CYCLE)},
+            strategy_source=source,
+            strategies=[
+                {"id": "alpha", "strategy_params": {"marker": 1.0}},
+                {"id": "beta", "strategy_params": {"marker": 2.0}},
+            ],
+        )
+
+        assert sorted(records.read_text(encoding="utf-8").splitlines()) == [
+            "alpha:1.0:1.0",
+            "beta:2.0:2.0",
+        ]
 
     def test_strategies_may_own_different_instruments(self, tmp_path: Path) -> None:
         result = _run(

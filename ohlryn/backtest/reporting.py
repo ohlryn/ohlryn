@@ -38,6 +38,7 @@ _V1_MANIFEST_KEYS = {
     "engine_version",
     "funding_fingerprints",
     "run_id",
+    "schedule_fingerprints",
     "schema_version",
     "seed",
     "spec",

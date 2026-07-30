@@ -18,20 +18,21 @@ class ToyStrategy(IStrategy):
 
     async def calculate_entry_trend(self, pair, dataframe):
         rows = dataframe.copy()
-        rows.loc[rows.index[-1], "enter_short"] = len(rows) == 1
+        rows["enter_short"] = [position + 1 == (1) for position in range(len(rows))]
         return rows
 
     async def calculate_exit_trend(self, pair, dataframe):
         rows = dataframe.copy()
-        rows.loc[rows.index[-1], "exit_short"] = False
+        rows["exit_short"] = False
         return rows
 """.lstrip()
 
 
-def _short_exit_strategy(exit_on_prefix_length: int) -> str:
+def _short_exit_strategy(exit_on_candle: int) -> str:
     return _SHORT_STRATEGY.replace(
-        'rows.loc[rows.index[-1], "exit_short"] = False',
-        f'rows.loc[rows.index[-1], "exit_short"] = len(rows) == {exit_on_prefix_length}',
+        'rows["exit_short"] = False',
+        f'rows["exit_short"] = '
+        f"[position + 1 == {exit_on_candle} for position in range(len(rows))]",
     )
 
 
