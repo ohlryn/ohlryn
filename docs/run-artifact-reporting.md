@@ -36,6 +36,31 @@ adds a new way to report by registering another `ReportDefinition`; the
 envelope, the availability vocabulary, and existing definitions are untouched.
 Registering a duplicate ID or requesting an unknown one fails closed.
 
+`ohlryn.backtest.report_definitions` holds every registered definition.
+`ohlryn.backtest.reporting` holds the reader, the envelope, and the registry
+type — the machinery a new definition uses but never changes.
+
+## Metric values
+
+A `ReportMetric.value` is a scalar or a structured value: an ordered series of
+period observations, or a mapping keyed by instrument or strategy. A time
+series and a grouped breakdown cannot be stated at all under a scalar-only
+contract, and packing them into a string would push parsing into every
+consumer.
+
+Availability stays per metric. A grouped value carries one state for the whole
+group rather than a state per entry, so the three-state vocabulary is never
+nested and re-interpreted. Where a single entry inside a group has no defined
+value — a group with no losing trade has no profit factor — that entry is JSON
+`null`: the one value that is not a number pretending to be an answer.
+
+Construction freezes the value with the same strict-JSON walk the artifact
+writer uses, so a structured value is detached from the caller's dict, and a
+cycle, a non-finite number, an integer beyond the writer's digit bound, or a
+non-string key fails closed at construction rather than at serialization.
+Canonical values are not rounded for presentation; they carry ten decimal
+places, and a renderer rounds at the point of display.
+
 `ArtifactReader` dispatches on the exact integer
 `manifest.json.schema_version`. Unknown versions and the earlier flat draft
 layout fail closed. The reader validates the closed content index, canonical
@@ -218,6 +243,126 @@ identity is `artifact_content_fingerprint + report definition ID/version +
 normalized options fingerprint`; a missing, corrupt, or mismatched entry is
 ignored and rebuilt from raw datasets. Canonical JSONL remains authoritative;
 Parquet may only be introduced later as a rebuildable read cache or export.
+
+## Accounting basis
+
+Two bases coexist deliberately. `trade-quality` scores a trade by `net_pnl`,
+after the cost ledger has been applied. Every `gross-` definition scores it by
+`gross_pnl`, before commission and funding. A fee that turns a small winner
+into a small loser makes the two disagree on the same run, which is why the
+basis is part of the definition ID rather than a footnote: picking the wrong
+definition reports different numbers without reporting an error.
+
+Neither basis is a correction of the other. "The position made money" and "the
+position made money after costs" are different questions, and a reporting
+engine that answered only one of them would be making a house decision that
+belongs to the caller.
+
+## Growth profile version 1
+
+`growth-profile` reads the mark-to-market equity path only. It ignores trades
+entirely, so a run with no trade dataset still reports its growth.
+
+| Metric | Input | Unit |
+|---|---|---|
+| `cagr` | first and last equity marks, annualized over the observed span | `percent` |
+| `max_underwater_days` | longest stretch that never recovered the running high | `days` |
+| `monthly_returns` | per calendar month, the compounded mark-to-mark returns | `percent` |
+| `yearly_returns` | per calendar year, the compounded monthly returns | `percent` |
+
+The observed span is measured to the second; sub-second remainder is dropped.
+A year is compounded from the months this same report states, not recomputed
+from the raw marks, so a year always reconciles with the months it is made of.
+Growth between the last mark of one month and the first mark of the next is
+attributed to the later month, which is where the observation was taken.
+
+A month with no observation is a flat month, not a missing one, and reports
+`0`. That keeps the series contiguous, so compounding it into a year needs no
+gap handling.
+
+`max_underwater_days` recognizes a new running high within a relative
+tolerance of `1e-9`. Floating point accumulation can leave a recovery a few
+ulps short of its own prior peak, and counting that instant as underwater
+would stretch the reported recovery period for a run that did recover. A run
+that ends below its peak counts the unrecovered tail, because the recovery
+that would have closed the stretch never happened.
+
+The whole definition declines, with one reason across every metric, when the
+opening mark is not positive (`non-positive-first-equity`), when equity leaves
+zero (`equity-recovers-from-zero`), or when the equity dataset is absent.
+`cagr` alone declines with `growth-exceeds-representable-range` when
+annualizing over a very short window exceeds what a double can hold — the
+canonical envelope carries finite numbers, so the metric says why the value is
+missing instead of serializing an infinity. An account wiped out to zero is
+reported as `-100`, and equity that stays at zero contributes flat months
+rather than undefined ones.
+
+## Gross trade quality version 1
+
+`gross-trade-quality` scores each trade's `gross_pnl` against the equity it
+opened against, so it reads both the trade and the equity datasets.
+
+| Metric | Input | Unit |
+|---|---|---|
+| `entry_scored_trade_count` | trades with a gross result and non-zero entry equity | `count` |
+| `win_rate` | share of those trades with a positive gross result | `percent` |
+| `avg_trade_return` | mean gross result as a share of entry capital | `percent` |
+
+Entry capital is the mark at or before the trade opened. A trade that predates
+the first mark is scored against the opening capital rather than dropped. A
+trade opened against zero equity is dropped, because its return is undefined
+and admitting it as a zero would move both the average and the win rate toward
+a trade nobody could have taken.
+
+## Gross attribution version 1
+
+`gross-attribution` breaks gross trade results down by instrument and by
+strategy. Each breakdown is one metric whose value is keyed by group.
+
+| Metric | Input |
+|---|---|
+| `instrument_stats` | trades grouped by `instrument_id` |
+| `strategy_stats` | trades grouped by `strategy_id` |
+
+Each group carries `trade_count`, `win_rate`, `gross_pnl_total`,
+`winning_pnl_total`, `losing_pnl_total`, `profit_factor`, `long_trade_count`,
+`short_trade_count`, `long_pnl_total`, and `short_pnl_total`. Trades with no
+attribution key, or with no gross result, are left out of that breakdown.
+
+A breakdown of fewer than two groups is declined rather than emitted
+(`fewer-than-two-instruments`, `fewer-than-two-strategies`): a one-group
+breakdown restates the whole-run figures under a different heading, and a
+reader who sees a breakdown is entitled to assume there was something to break
+down.
+
+## Statistical validation version 1
+
+`statistical-validation` reports `cagr_ci`: a bootstrap confidence interval for
+the growth rate, whose value carries `ci_lower`, `ci_upper`, and
+`point_estimate` in percent.
+
+Trade returns are resampled rather than absolute PnL, which asks whether the
+run's growth survives a different ordering of the same trades independent of
+how much capital happened to be behind them. Each trade's return is its gross
+result against the capital standing before it, ordered by close.
+
+Version `1` fixes the seed, the resample count (`1000`), and the confidence
+level (`0.95`). Those are properties of the definition, not caller options:
+changing any of them changes every reported interval, so it is a version bump.
+Given the same model the interval is always the same.
+
+It declines when the observed window spans no whole day, when no trade could be
+scored against positive capital, or when a resampled path compounds past what a
+double can hold (`bootstrap-growth-exceeds-representable-range`).
+
+## Cost breakdown version 1
+
+`cost-breakdown` splits the cost ledger into `commission_cost_total`,
+`slippage_cost_total`, and `funding_cost_total`, each in `amount`. Every metric
+carries the ledger's own availability, so a run without a ledger reports absent
+components rather than zero cost — which would otherwise read as a run that
+traded for free. Like `cost_total`, these come only from indexed cost records,
+never from commission fields embedded in trade records.
 
 ## Scope boundary
 

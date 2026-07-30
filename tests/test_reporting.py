@@ -5,12 +5,120 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
+from collections.abc import Mapping
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
-from ohlryn.backtest import DatasetAvailability
+from ohlryn.backtest import (
+    GENERIC_REPORT_SCHEMA_VERSION,
+    CanonicalReportModel,
+    CostRecord,
+    DatasetAvailability,
+    DatasetState,
+    EquityPoint,
+    GenericReport,
+    ReportMetric,
+    ReportSourceIdentity,
+    TradeResult,
+)
+
+_EPOCH = datetime(2024, 1, 1, tzinfo=UTC)
+
+
+def _synthetic_source() -> ReportSourceIdentity:
+    return ReportSourceIdentity(
+        artifact_schema_version=1,
+        run_id="synthetic-run",
+        artifact_content_fingerprint="a" * 64,
+        manifest_fingerprint="b" * 64,
+        engine_version="test",
+        build_version="test",
+        reporting_currency="USDT",
+    )
+
+
+def _trade(
+    identifier: str,
+    *,
+    gross_pnl: float | None = 0.0,
+    net_pnl: float | None = None,
+    side: str = "long",
+    instrument_id: str | None = "TOY-USDT",
+    strategy_id: str | None = "toy",
+    opened_at: datetime | None = _EPOCH,
+    closed_at: datetime | None = None,
+) -> TradeResult:
+    return TradeResult(
+        trade_id=identifier,
+        identity_kind="synthetic",
+        strategy_id=strategy_id,
+        instrument_id=instrument_id,
+        side=side,
+        opened_at=opened_at,
+        closed_at=closed_at if closed_at is not None else opened_at,
+        quantity=1.0,
+        gross_pnl=gross_pnl,
+        net_pnl=gross_pnl if net_pnl is None else net_pnl,
+    )
+
+
+def _synthetic_model(
+    equity: tuple[tuple[datetime, float], ...],
+    trades: tuple[TradeResult, ...] = (),
+    *,
+    costs_availability: DatasetAvailability | None = None,
+    costs: tuple[CostRecord, ...] = (),
+) -> CanonicalReportModel:
+    present = DatasetAvailability(DatasetState.PRESENT)
+    return CanonicalReportModel(
+        source=_synthetic_source(),
+        equity=tuple(
+            EquityPoint(timestamp=timestamp, equity=value) for timestamp, value in equity
+        ),
+        trades=trades,
+        equity_availability=present,
+        trades_availability=present,
+        costs_availability=costs_availability
+        or DatasetAvailability(DatasetState.UNAVAILABLE, "no-ledger"),
+        liquidations_availability=DatasetAvailability(
+            DatasetState.UNAVAILABLE,
+            "no-liquidation-stream",
+        ),
+        costs=costs,
+    )
+
+
+def _daily_equity(*values: float) -> tuple[tuple[datetime, float], ...]:
+    return tuple(
+        (_EPOCH + timedelta(days=offset), value) for offset, value in enumerate(values)
+    )
+
+
+def _metrics(
+    model: CanonicalReportModel,
+    definition_id: str,
+) -> Mapping[str, ReportMetric]:
+    from ohlryn.backtest import REPORT_DEFINITIONS
+
+    return REPORT_DEFINITIONS.build(definition_id, model).metrics
+
+
+def _report_with(
+    model: CanonicalReportModel,
+    metrics: Mapping[str, ReportMetric],
+) -> GenericReport:
+    """Wrap hand-built metrics in an envelope, to exercise serialization alone."""
+
+    return GenericReport(
+        report_schema_version=GENERIC_REPORT_SCHEMA_VERSION,
+        definition_id="synthetic",
+        definition_version=1,
+        source=model.source,
+        metrics=metrics,
+    )
 
 
 def _copy_v1_artifact(tmp_path: Path) -> Path:
@@ -719,3 +827,548 @@ def test_artifact_reader_rejects_a_manifest_that_is_not_an_object(tmp_path: Path
 
     with pytest.raises(SpecValidationError, match="run artifact manifest must be an object"):
         ArtifactReader().read(artifact_path)
+
+
+def test_metric_envelope_carries_a_structured_value_deterministically() -> None:
+    from ohlryn.backtest import DatasetState, ReportMetric
+
+    metric = ReportMetric(
+        DatasetState.PRESENT,
+        value={"b": {"trade_count": 2}, "a": {"trade_count": 1}},
+        unit="count",
+    )
+    report = _synthetic_model(_daily_equity(1000.0, 1000.0))
+
+    first = _report_with(report, {"grouped": metric}).canonical_json_bytes()
+    second = _report_with(report, {"grouped": metric}).canonical_json_bytes()
+    payload = json.loads(first)
+
+    assert first == second
+    assert list(payload["metrics"]["grouped"]["value"]) == ["a", "b"]
+    assert payload["metrics"]["grouped"]["value"]["a"] == {"trade_count": 1}
+
+
+def test_metric_envelope_detaches_a_structured_value_from_its_caller() -> None:
+    from ohlryn.backtest import DatasetState, ReportMetric
+
+    mutable = {"BTC": {"trade_count": 1}}
+    metric = ReportMetric(DatasetState.PRESENT, value=mutable)
+
+    mutable["BTC"]["trade_count"] = 999
+    mutable["ETH"] = {"trade_count": 5}
+
+    assert metric.value == {"BTC": {"trade_count": 1}}
+    with pytest.raises(TypeError):
+        metric.value["BTC"] = {"trade_count": 0}
+
+
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [
+        ({"pnl": float("inf")}, "must be finite"),
+        ({"pnl": float("nan")}, "must be finite"),
+        ({1: 2}, "keys must be exact strings"),
+        ({"nested": object()}, "must be strict JSON"),
+    ],
+)
+def test_metric_envelope_rejects_a_structured_value_it_cannot_serialize(
+    value: dict,
+    message: str,
+) -> None:
+    from ohlryn.backtest import DatasetState, ReportMetric, SpecValidationError
+
+    with pytest.raises(SpecValidationError, match=message):
+        ReportMetric(DatasetState.PRESENT, value=value)
+
+
+def test_metric_envelope_rejects_a_cyclic_structured_value() -> None:
+    from ohlryn.backtest import DatasetState, ReportMetric, SpecValidationError
+
+    cyclic: dict[str, object] = {}
+    cyclic["self"] = cyclic
+
+    with pytest.raises(SpecValidationError, match="cyclic"):
+        ReportMetric(DatasetState.PRESENT, value=cyclic)
+
+
+def test_growth_profile_annualizes_the_observed_equity_path() -> None:
+    model = _synthetic_model(
+        ((_EPOCH, 1000.0), (_EPOCH + timedelta(days=365, hours=12), 1200.0))
+    )
+
+    metrics = _metrics(model, "growth-profile")
+
+    years = (365 + 12 / 24) / 365.25
+    assert metrics["cagr"].unit == "percent"
+    assert metrics["cagr"].value == pytest.approx((1.2 ** (1 / years) - 1) * 100)
+
+
+def test_growth_profile_reports_a_wiped_out_account_as_a_total_loss() -> None:
+    model = _synthetic_model(_daily_equity(1000.0, 400.0, 0.0, 0.0))
+
+    metrics = _metrics(model, "growth-profile")
+
+    assert metrics["cagr"].value == -100.0
+    # Equity that stayed at zero did not move, so the flat tail is 0%, not
+    # an undefined ratio.
+    assert [item["return"] for item in metrics["monthly_returns"].value] == [-100.0]
+
+
+def test_growth_profile_declines_an_equity_path_that_leaves_zero() -> None:
+    model = _synthetic_model(_daily_equity(1000.0, 0.0, 500.0))
+
+    metrics = _metrics(model, "growth-profile")
+
+    assert all(metric.state is DatasetState.UNAVAILABLE for metric in metrics.values())
+    assert all(
+        metric.reason == "equity-recovers-from-zero" for metric in metrics.values()
+    )
+
+
+def test_growth_profile_declines_growth_it_cannot_represent() -> None:
+    model = _synthetic_model(
+        ((_EPOCH, 100.0), (_EPOCH + timedelta(hours=1), 200.0)),
+    )
+
+    metrics = _metrics(model, "growth-profile")
+
+    assert metrics["cagr"].state is DatasetState.UNAVAILABLE
+    assert metrics["cagr"].reason == "growth-exceeds-representable-range"
+    assert metrics["max_underwater_days"].value == 0.0
+
+
+def test_growth_profile_declines_a_non_positive_opening_mark() -> None:
+    model = _synthetic_model(_daily_equity(0.0, 100.0))
+
+    metrics = _metrics(model, "growth-profile")
+
+    assert all(metric.state is DatasetState.UNAVAILABLE for metric in metrics.values())
+    assert all(
+        metric.reason == "non-positive-first-equity" for metric in metrics.values()
+    )
+
+
+def test_growth_profile_fills_months_with_no_observation() -> None:
+    model = _synthetic_model(
+        (
+            (datetime(2024, 1, 15, tzinfo=UTC), 100.0),
+            (datetime(2024, 4, 20, tzinfo=UTC), 110.0),
+        )
+    )
+
+    monthly = _metrics(model, "growth-profile")["monthly_returns"].value
+
+    assert [item["period"] for item in monthly] == [
+        "2024-01",
+        "2024-02",
+        "2024-03",
+        "2024-04",
+    ]
+    assert [item["return"] for item in monthly] == [0.0, 0.0, 0.0, 10.0]
+
+
+def test_growth_profile_compounds_years_from_the_months_it_reports() -> None:
+    model = _synthetic_model(
+        (
+            (datetime(2023, 12, 31, tzinfo=UTC), 100.0),
+            (datetime(2024, 1, 31, tzinfo=UTC), 110.0),
+            (datetime(2024, 12, 31, tzinfo=UTC), 121.0),
+        )
+    )
+
+    metrics = _metrics(model, "growth-profile")
+    yearly = {item["period"]: item["return"] for item in metrics["yearly_returns"].value}
+
+    # Growth from the December mark to the January mark is attributed to
+    # January, so the opening year reports no growth and 2024 compounds both
+    # ten-percent months rather than measuring 121/100 across the boundary.
+    assert yearly["2023"] == 0.0
+    assert yearly["2024"] == pytest.approx(21.0)
+
+
+def test_growth_profile_counts_a_recovery_that_never_came() -> None:
+    model = _synthetic_model(_daily_equity(100.0, 90.0, 95.0))
+
+    metrics = _metrics(model, "growth-profile")
+
+    assert metrics["max_underwater_days"].value == 2.0
+    assert metrics["max_underwater_days"].unit == "days"
+
+
+def test_growth_profile_treats_a_near_exact_recovery_as_a_new_peak() -> None:
+    recovered = _synthetic_model(_daily_equity(100.0, 90.0, 100.0 * (1 - 5e-10), 90.0))
+
+    metrics = _metrics(recovered, "growth-profile")
+
+    # Without the peak tolerance the accumulated shortfall would report one
+    # unbroken three-day stretch instead of two one-day ones.
+    assert metrics["max_underwater_days"].value == 1.0
+
+
+def test_gross_trade_quality_scores_trades_against_their_entry_capital() -> None:
+    model = _synthetic_model(
+        _daily_equity(1000.0, 2000.0),
+        (
+            _trade("t1", gross_pnl=100.0, opened_at=_EPOCH),
+            _trade("t2", gross_pnl=-200.0, opened_at=_EPOCH + timedelta(days=1)),
+        ),
+    )
+
+    metrics = _metrics(model, "gross-trade-quality")
+
+    assert metrics["entry_scored_trade_count"].value == 2
+    assert metrics["win_rate"].value == 50.0
+    assert metrics["avg_trade_return"].value == pytest.approx(0.0)
+
+
+def test_gross_trade_quality_uses_the_last_mark_before_an_off_grid_entry() -> None:
+    model = _synthetic_model(
+        _daily_equity(1000.0, 2000.0),
+        (_trade("t1", gross_pnl=100.0, opened_at=_EPOCH + timedelta(hours=12)),),
+    )
+
+    metrics = _metrics(model, "gross-trade-quality")
+
+    assert metrics["avg_trade_return"].value == pytest.approx(10.0)
+
+
+def test_gross_trade_quality_scores_a_trade_that_predates_the_marks() -> None:
+    model = _synthetic_model(
+        _daily_equity(1000.0, 2000.0),
+        (_trade("t1", gross_pnl=100.0, opened_at=_EPOCH - timedelta(days=5)),),
+    )
+
+    metrics = _metrics(model, "gross-trade-quality")
+
+    assert metrics["entry_scored_trade_count"].value == 1
+    assert metrics["avg_trade_return"].value == pytest.approx(10.0)
+
+
+def test_gross_trade_quality_drops_a_trade_opened_against_no_capital() -> None:
+    model = _synthetic_model(
+        _daily_equity(1000.0, 0.0),
+        (_trade("t1", gross_pnl=50.0, opened_at=_EPOCH + timedelta(days=1)),),
+    )
+
+    metrics = _metrics(model, "gross-trade-quality")
+
+    assert metrics["entry_scored_trade_count"].value == 0
+    assert metrics["win_rate"].state is DatasetState.UNAVAILABLE
+    assert metrics["win_rate"].reason == "no-trade-scored-against-entry-equity"
+
+
+def test_gross_and_net_trade_quality_disagree_on_a_fee_flipped_trade() -> None:
+    model = _synthetic_model(
+        _daily_equity(1000.0, 1000.0),
+        (_trade("t1", gross_pnl=1.0, net_pnl=-0.5),),
+    )
+
+    assert _metrics(model, "gross-trade-quality")["win_rate"].value == 100.0
+    assert _metrics(model, "trade-quality")["win_rate"].value == 0.0
+
+
+def test_gross_attribution_breaks_results_down_by_instrument() -> None:
+    model = _synthetic_model(
+        _daily_equity(1000.0, 1000.0),
+        (
+            _trade("t1", gross_pnl=30.0, instrument_id="BTC-USDT", side="long"),
+            _trade("t2", gross_pnl=-10.0, instrument_id="BTC-USDT", side="short"),
+            _trade("t3", gross_pnl=5.0, instrument_id="ETH-USDT", side="long"),
+        ),
+    )
+
+    stats = _metrics(model, "gross-attribution")["instrument_stats"].value
+
+    assert list(stats) == ["BTC-USDT", "ETH-USDT"]
+    assert stats["BTC-USDT"] == {
+        "trade_count": 2,
+        "win_rate": 50.0,
+        "gross_pnl_total": 20.0,
+        "winning_pnl_total": 30.0,
+        "losing_pnl_total": 10.0,
+        "profit_factor": 3.0,
+        "long_trade_count": 1,
+        "short_trade_count": 1,
+        "long_pnl_total": 30.0,
+        "short_pnl_total": -10.0,
+    }
+    # A group with no losing trade has no profit factor, and a structured value
+    # has no state to say so with.
+    assert stats["ETH-USDT"]["profit_factor"] is None
+
+
+def test_gross_attribution_declines_a_breakdown_with_nothing_to_break_down() -> None:
+    model = _synthetic_model(
+        _daily_equity(1000.0, 1000.0),
+        (
+            _trade("t1", gross_pnl=1.0, instrument_id="BTC-USDT", strategy_id="one"),
+            _trade("t2", gross_pnl=2.0, instrument_id="BTC-USDT", strategy_id=None),
+        ),
+    )
+
+    metrics = _metrics(model, "gross-attribution")
+
+    assert metrics["instrument_stats"].state is DatasetState.UNAVAILABLE
+    assert metrics["instrument_stats"].reason == "fewer-than-two-instruments"
+    assert metrics["strategy_stats"].reason == "fewer-than-two-strategies"
+
+
+def test_statistical_validation_bootstraps_a_reproducible_interval() -> None:
+    trades = tuple(
+        _trade(
+            f"t{index}",
+            gross_pnl=(10.0 if index % 3 else -6.0),
+            closed_at=_EPOCH + timedelta(days=index),
+        )
+        for index in range(1, 20)
+    )
+    model = _synthetic_model(
+        ((_EPOCH, 1000.0), (_EPOCH + timedelta(days=400), 1100.0)),
+        trades,
+    )
+
+    first = _metrics(model, "statistical-validation")["cagr_ci"]
+    second = _metrics(model, "statistical-validation")["cagr_ci"]
+
+    assert first.value == second.value
+    assert first.unit == "percent"
+    # Pinned literally, because the seed, the resample count, the confidence
+    # level, the gross basis, the close ordering, and the whole-day span are all
+    # part of version 1. Any of them drifting moves these three numbers, and
+    # nothing else in this repo would notice.
+    assert first.value == {
+        "ci_lower": 2.6367892349,
+        "ci_upper": 14.6835220171,
+        "point_estimate": 8.5494662071,
+    }
+
+
+def _two_trade_interval_model(span: timedelta) -> object:
+    """One winner closing last and one loser closing first, over a given span."""
+
+    winner = _trade(
+        "winner",
+        gross_pnl=500.0,
+        opened_at=_EPOCH,
+        closed_at=_EPOCH + timedelta(days=300),
+    )
+    loser = _trade(
+        "loser",
+        gross_pnl=-200.0,
+        opened_at=_EPOCH + timedelta(days=10),
+        closed_at=_EPOCH + timedelta(days=20),
+    )
+    return _synthetic_model(((_EPOCH, 1000.0), (_EPOCH + span, 1300.0)), (winner, loser))
+
+
+def test_statistical_validation_scores_trades_in_closing_order() -> None:
+    model = _two_trade_interval_model(timedelta(days=400))
+
+    interval = _metrics(model, "statistical-validation")["cagr_ci"].value
+
+    # The winner opens first but closes last, so ordering by open would size the
+    # loser against untouched capital and widen the interval. The point estimate
+    # cannot tell the two apart — a product does not care about order — so only
+    # the resampled bounds pin this.
+    assert interval == {
+        "ci_lower": -33.4699134014,
+        "ci_upper": 142.7006605883,
+        "point_estimate": 27.070437028,
+    }
+
+
+def test_statistical_validation_annualizes_over_whole_days_only() -> None:
+    exact = _metrics(_two_trade_interval_model(timedelta(days=30)), "statistical-validation")
+    with_remainder = _metrics(
+        _two_trade_interval_model(timedelta(days=30, hours=23)),
+        "statistical-validation",
+    )
+
+    # Twenty-three extra hours do not lengthen the window. Annualizing over the
+    # fractional span instead would report roughly 2111% rather than 2339%.
+    assert exact["cagr_ci"].value == with_remainder["cagr_ci"].value
+    assert exact["cagr_ci"].value["point_estimate"] == 2339.2724702104
+
+
+def test_statistical_validation_resumes_scoring_after_capital_recovers() -> None:
+    trades = (
+        _trade("wipeout", gross_pnl=-1500.0, closed_at=_EPOCH + timedelta(days=1)),
+        _trade("recovery", gross_pnl=2000.0, closed_at=_EPOCH + timedelta(days=2)),
+        _trade("after", gross_pnl=100.0, closed_at=_EPOCH + timedelta(days=3)),
+    )
+    model = _synthetic_model(
+        ((_EPOCH, 1000.0), (_EPOCH + timedelta(days=400), 600.0)),
+        trades,
+    )
+
+    interval = _metrics(model, "statistical-validation")["cagr_ci"].value
+
+    # Capital goes to -500 after the first trade, so the second is unscored, but
+    # the accumulation continues and the third trade faces 1500. Two returns
+    # survive: -1.5 and 0.0666…, whose product is negative, so every resample
+    # that draws the loser compounds to a total loss.
+    assert interval["point_estimate"] == -100.0
+    assert interval["ci_lower"] == -100.0
+
+
+def test_statistical_validation_declines_a_window_under_one_day() -> None:
+    model = _synthetic_model(
+        ((_EPOCH, 1000.0), (_EPOCH + timedelta(hours=3), 1100.0)),
+        (_trade("t1", gross_pnl=10.0),),
+    )
+
+    metric = _metrics(model, "statistical-validation")["cagr_ci"]
+
+    assert metric.state is DatasetState.UNAVAILABLE
+    assert metric.reason == "observation-window-spans-no-whole-day"
+
+
+def test_statistical_validation_declines_a_run_with_no_scored_trades() -> None:
+    model = _synthetic_model(((_EPOCH, 1000.0), (_EPOCH + timedelta(days=30), 1100.0)))
+
+    metric = _metrics(model, "statistical-validation")["cagr_ci"]
+
+    assert metric.state is DatasetState.UNAVAILABLE
+    assert metric.reason == "no-trade-scored-against-running-capital"
+
+
+def test_cost_breakdown_splits_the_ledger_by_component(tmp_path: Path) -> None:
+    from ohlryn.backtest import ArtifactReader
+
+    artifact_path = _copy_v1_artifact(tmp_path)
+    _present_dataset(
+        artifact_path,
+        "costs",
+        [
+            {
+                "event_id": "cost-001",
+                "timestamp": "2026-01-01T01:00:00.000000Z",
+                "component": "commission",
+                "amount": 0.5,
+            },
+            {
+                "event_id": "cost-002",
+                "timestamp": "2026-01-01T02:00:00.000000Z",
+                "component": "funding",
+                "amount": -0.25,
+            },
+        ],
+    )
+
+    metrics = _metrics(ArtifactReader().read(artifact_path), "cost-breakdown")
+
+    assert metrics["commission_cost_total"].value == 0.5
+    assert metrics["funding_cost_total"].value == -0.25
+    assert metrics["slippage_cost_total"].value == 0.0
+
+
+def test_cost_breakdown_carries_an_absent_ledger_into_every_component() -> None:
+    model = _synthetic_model(
+        _daily_equity(1000.0, 1000.0),
+        costs_availability=DatasetAvailability(
+            DatasetState.NOT_APPLICABLE,
+            "cash-account",
+        ),
+    )
+
+    metrics = _metrics(model, "cost-breakdown")
+
+    assert metrics
+    assert all(
+        metric.state is DatasetState.NOT_APPLICABLE for metric in metrics.values()
+    )
+    assert all(metric.reason == "cash-account" for metric in metrics.values())
+
+
+# Which declared dataset availabilities each definition consults, and whether an
+# absent one takes down the whole metric set or only the metrics that read it. A
+# definition must decline for its own inputs and stay quiet about a dataset it
+# never touches — a report that goes silent over an unrelated missing stream
+# hides results the caller could have had.
+#
+# `generic-summary` never consults the trade or equity availability, only the
+# ledger and liquidation ones. The v1 layout requires trades and equity to be
+# present, so it projects those records directly. The consequence is that a
+# hand-built model declaring an absent trade dataset still reports
+# `trade_count = 0`, which reads as "traded nothing" rather than "unknown".
+# That predates this slice and its output is pinned by the golden file, so it
+# is recorded here rather than changed.
+_DECLINES_EVERY_METRIC = "all"
+_DECLINES_THE_METRICS_THAT_READ_IT = "some"
+_DEFINITION_INPUTS = {
+    "generic-summary": {"costs_availability": _DECLINES_THE_METRICS_THAT_READ_IT},
+    "trade-quality": {"trades_availability": _DECLINES_EVERY_METRIC},
+    "growth-profile": {"equity_availability": _DECLINES_EVERY_METRIC},
+    "gross-trade-quality": {
+        "trades_availability": _DECLINES_EVERY_METRIC,
+        "equity_availability": _DECLINES_EVERY_METRIC,
+    },
+    "gross-attribution": {"trades_availability": _DECLINES_EVERY_METRIC},
+    "statistical-validation": {
+        "trades_availability": _DECLINES_EVERY_METRIC,
+        "equity_availability": _DECLINES_EVERY_METRIC,
+    },
+    "cost-breakdown": {"costs_availability": _DECLINES_EVERY_METRIC},
+}
+_AVAILABILITY_FIELDS = (
+    "trades_availability",
+    "equity_availability",
+    "costs_availability",
+)
+
+
+@pytest.mark.parametrize(
+    ("definition_id", "field"),
+    [
+        (definition_id, field)
+        for definition_id in _DEFINITION_INPUTS
+        for field in _AVAILABILITY_FIELDS
+    ],
+)
+def test_each_definition_declines_exactly_the_datasets_it_reads(
+    definition_id: str,
+    field: str,
+) -> None:
+    base = _synthetic_model(
+        _daily_equity(1000.0, 1100.0),
+        (_trade("t1", gross_pnl=10.0),),
+        costs_availability=DatasetAvailability(DatasetState.PRESENT),
+    )
+    absent = DatasetAvailability(DatasetState.UNAVAILABLE, "producer-wrote-no-dataset")
+
+    metrics = _metrics(replace(base, **{field: absent}), definition_id)
+    declined = [
+        metric
+        for metric in metrics.values()
+        if metric.reason == "producer-wrote-no-dataset"
+    ]
+
+    # Guard against a vacuous `all()`: a definition that returned nothing would
+    # otherwise satisfy every assertion below.
+    assert metrics
+    reach = _DEFINITION_INPUTS[definition_id].get(field)
+    if reach == _DECLINES_EVERY_METRIC:
+        assert len(declined) == len(metrics)
+        assert all(metric.state is DatasetState.UNAVAILABLE for metric in declined)
+    elif reach == _DECLINES_THE_METRICS_THAT_READ_IT:
+        assert 0 < len(declined) < len(metrics)
+    else:
+        assert not declined
+
+
+def test_growth_profile_declines_a_compound_it_cannot_represent() -> None:
+    # Both marks are representable, but the growth between them is not: the
+    # month's factor is 1e600. The definition's stated policy is to say why a
+    # value is missing rather than serialize an infinity, and the envelope
+    # rejects one anyway.
+    model = _synthetic_model(
+        ((_EPOCH, 1e-300), (_EPOCH + timedelta(days=1), 1e300))
+    )
+
+    metrics = _metrics(model, "growth-profile")
+
+    assert all(metric.state is DatasetState.UNAVAILABLE for metric in metrics.values())
+    assert all(
+        metric.reason == "growth-exceeds-representable-range"
+        for metric in metrics.values()
+    )

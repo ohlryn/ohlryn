@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -19,6 +19,7 @@ from ohlryn.backtest.artifacts import (
     ArtifactDatasetState,
     RunManifest,
     _compute_artifact_content_fingerprint,
+    _freeze_json,
     _freeze_record_sequence,
     _freeze_root_mapping,
     _thaw_json,
@@ -27,8 +28,6 @@ from ohlryn.backtest.artifacts import (
 from ohlryn.backtest.spec import SpecValidationError
 
 GENERIC_REPORT_SCHEMA_VERSION = 1
-GENERIC_SUMMARY_DEFINITION_ID = "generic-summary"
-GENERIC_SUMMARY_DEFINITION_VERSION = 1
 _DATASET_NAMES = ("trades", "equity", "costs", "liquidations")
 _COST_COMPONENTS = frozenset(component.value for component in CostComponent)
 _V1_MANIFEST_KEYS = {
@@ -136,14 +135,40 @@ class CanonicalReportModel:
     liquidations: tuple[LiquidationRecord, ...] = ()
 
 
+ReportMetricValue = (
+    str | int | float | bool | Mapping[str, Any] | Sequence[Any] | None
+)
+
+
 @dataclass(frozen=True, slots=True)
 class ReportMetric:
-    """One versioned metric with explicit availability and unit."""
+    """One versioned metric with explicit availability and unit.
+
+    A metric value is a scalar or a structured value: an ordered series of
+    period observations, or a mapping keyed by instrument or strategy. Time
+    series and grouped breakdowns cannot be said at all under a scalar-only
+    contract, and encoding them into a string would move parsing into every
+    consumer. Availability stays per metric — a grouped value carries one
+    state for the whole group rather than a state per entry, so the
+    three-state vocabulary does not get nested and re-interpreted.
+
+    Construction freezes and validates the value with the same strict-JSON
+    walk the artifact writer uses, so a structured value cannot be mutated
+    after the fact and cannot carry a cycle, a non-finite number, an
+    unbounded integer, or a non-string key into serialization.
+    """
 
     state: DatasetState
-    value: str | int | float | None = None
+    value: ReportMetricValue = None
     unit: str | None = None
     reason: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "value",
+            _freeze_json(self.value, "report metric value"),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -162,11 +187,13 @@ class GenericReport:
     def canonical_json_bytes(self) -> bytes:
         """Serialize the report as deterministic, strict JSON."""
 
-        metrics: dict[str, dict[str, str | int | float]] = {}
+        metrics: dict[str, dict[str, Any]] = {}
         for name, metric in self.metrics.items():
-            payload: dict[str, str | int | float] = {"state": metric.state}
+            payload: dict[str, Any] = {"state": metric.state}
             if metric.value is not None:
-                payload["value"] = metric.value
+                # Frozen values are read-only proxies and tuples, which the JSON
+                # encoder does not accept; thaw them back to plain containers.
+                payload["value"] = _thaw_json(metric.value)
             if metric.unit is not None:
                 payload["unit"] = metric.unit
             if metric.reason is not None:
@@ -303,7 +330,12 @@ def _require_metric_mapping(
     value: object,
     definition_id: str,
 ) -> Mapping[str, ReportMetric]:
-    """Hold a registered definition to the metric contract before it is serialized."""
+    """Hold a registered definition to the metric contract before it is serialized.
+
+    The exact-type check on each metric is what covers structured values too:
+    an exact ``ReportMetric`` has already frozen and validated its value at
+    construction, so this does not walk the value again.
+    """
 
     if not isinstance(value, Mapping):
         raise SpecValidationError(
@@ -320,51 +352,6 @@ def _require_metric_mapping(
                 "must be an exact ReportMetric"
             )
     return value
-
-
-def build_generic_summary(model: CanonicalReportModel) -> GenericReport:
-    """Project the minimal generic-summary-v1 metric set from raw typed inputs."""
-
-    return REPORT_DEFINITIONS.build(GENERIC_SUMMARY_DEFINITION_ID, model)
-
-
-def _build_generic_summary_metrics(
-    model: CanonicalReportModel,
-) -> Mapping[str, ReportMetric]:
-    if not model.equity:
-        raise SpecValidationError("generic summary requires at least one equity point")
-
-    first = model.equity[0]
-    last = model.equity[-1]
-    if first.equity <= 0:
-        raise SpecValidationError(
-            "generic summary requires a positive first equity observation"
-        )
-    roi = _round_metric(((last.equity / first.equity) - 1) * 100)
-    peak = float(first.equity)
-    minimum_drawdown = 0.0
-    for point in model.equity:
-        value = float(point.equity)
-        peak = max(peak, value)
-        minimum_drawdown = min(minimum_drawdown, ((value / peak) - 1) * 100)
-
-    return {
-        "period_start": _available(_format_utc(first.timestamp), "utc_timestamp"),
-        "period_end": _available(_format_utc(last.timestamp), "utc_timestamp"),
-        "roi": _available(roi, "percent"),
-        "mtm_mdd": _available(_round_metric(minimum_drawdown), "percent"),
-        "trade_count": _available(len(model.trades), "count"),
-        "cost_total": _from_dataset(
-            model.costs_availability,
-            lambda: _round_metric(sum(record.amount for record in model.costs)),
-            "amount",
-        ),
-        "liquidation_count": _from_dataset(
-            model.liquidations_availability,
-            lambda: len(model.liquidations),
-            "count",
-        ),
-    }
 
 
 def _read_v1(
@@ -744,10 +731,6 @@ def _parse_utc(value: object, label: str) -> datetime:
     return parsed
 
 
-def _format_utc(value: datetime) -> str:
-    return value.isoformat(timespec="microseconds").replace("+00:00", "Z")
-
-
 def _require_mapping(value: object, label: str) -> Mapping[str, Any]:
     if not isinstance(value, Mapping) or not all(type(key) is str for key in value):
         raise SpecValidationError(f"{label} must be an object")
@@ -793,163 +776,8 @@ def _require_positive_number(value: object, label: str) -> int | float:
     return number
 
 
-def _round_metric(value: float) -> float:
-    return round(float(value), 10)
-
-
-def _available(value: str | int | float, unit: str) -> ReportMetric:
-    return ReportMetric(DatasetState.PRESENT, value=value, unit=unit)
-
-
-def _unavailable(reason: str) -> ReportMetric:
-    return ReportMetric(DatasetState.UNAVAILABLE, reason=reason)
-
-
-def _from_dataset(
-    availability: DatasetAvailability,
-    value: Callable[[], int | float],
-    unit: str,
-) -> ReportMetric:
-    """Carry a dataset's own availability into the metric it would have produced."""
-
-    if availability.state is DatasetState.PRESENT:
-        return _available(value(), unit)
-    return ReportMetric(availability.state, reason=availability.reason)
-
-
-def _build_trade_quality_metrics(
-    model: CanonicalReportModel,
-) -> Mapping[str, ReportMetric]:
-    availability = model.trades_availability
-    if availability.state is not DatasetState.PRESENT:
-        absent = ReportMetric(availability.state, reason=availability.reason)
-        return dict.fromkeys(_TRADE_QUALITY_METRIC_NAMES, absent)
-
-    trades = model.trades
-    scored = tuple(trade for trade in trades if trade.net_pnl is not None)
-    winning_total = sum(trade.net_pnl for trade in scored if trade.net_pnl > 0)
-    losing_total = -sum(trade.net_pnl for trade in scored if trade.net_pnl < 0)
-    wins = sum(1 for trade in scored if trade.net_pnl > 0)
-    if scored:
-        win_rate = _available(_round_metric(wins / len(scored) * 100), "percent")
-    else:
-        win_rate = _unavailable("no-scored-trades")
-    costed = tuple(
-        trade
-        for trade in trades
-        if trade.gross_pnl is not None and trade.net_pnl is not None
-    )
-
-    if losing_total > 0:
-        profit_factor = _available(_round_metric(winning_total / losing_total), "ratio")
-    else:
-        profit_factor = _unavailable("no-losing-trades")
-
-    return {
-        "trade_count": _available(len(trades), "count"),
-        "scored_trade_count": _available(len(scored), "count"),
-        "win_rate": win_rate,
-        "net_pnl_total": _available(
-            _round_metric(sum(trade.net_pnl for trade in scored)),
-            "amount",
-        ),
-        "winning_pnl_total": _available(_round_metric(winning_total), "amount"),
-        "losing_pnl_total": _available(_round_metric(losing_total), "amount"),
-        "profit_factor": profit_factor,
-        "trade_cost_total": _available(
-            _round_metric(sum(trade.gross_pnl - trade.net_pnl for trade in costed)),
-            "amount",
-        ),
-        "long_trade_count": _available(
-            sum(1 for trade in trades if trade.side == "long"),
-            "count",
-        ),
-        "short_trade_count": _available(
-            sum(1 for trade in trades if trade.side == "short"),
-            "count",
-        ),
-        "market_in_time": _market_in_time(model),
-    }
-
-
-def _market_in_time(model: CanonicalReportModel) -> ReportMetric:
-    """Share of the observed equity period covered by at least one open trade.
-
-    Trade intervals are clipped to the equity window before they are merged.
-    A trade may open before or close after the observed marks, and an unclipped
-    interval would then report more time in the market than the period contains.
-    """
-
-    if len(model.equity) < 2:
-        return _unavailable("equity-period-has-no-duration")
-    window_start = model.equity[0].timestamp
-    window_end = model.equity[-1].timestamp
-    span = (window_end - window_start).total_seconds()
-
-    intervals = sorted(
-        (max(trade.opened_at, window_start), min(trade.closed_at, window_end))
-        for trade in model.trades
-        if trade.opened_at is not None
-        and trade.closed_at is not None
-        and trade.opened_at < window_end
-        and trade.closed_at > window_start
-    )
-    intervals = [(start, end) for start, end in intervals if end > start]
-    covered = 0.0
-    current_start: datetime | None = None
-    current_end: datetime | None = None
-    for start, end in intervals:
-        if current_end is not None and start <= current_end:
-            current_end = max(current_end, end)
-            continue
-        if current_end is not None and current_start is not None:
-            covered += (current_end - current_start).total_seconds()
-        current_start, current_end = start, end
-    if current_end is not None and current_start is not None:
-        covered += (current_end - current_start).total_seconds()
-    return _available(_round_metric(covered / span * 100), "percent")
-
-
-TRADE_QUALITY_DEFINITION_ID = "trade-quality"
-TRADE_QUALITY_DEFINITION_VERSION = 1
-_TRADE_QUALITY_METRIC_NAMES = (
-    "trade_count",
-    "scored_trade_count",
-    "win_rate",
-    "net_pnl_total",
-    "winning_pnl_total",
-    "losing_pnl_total",
-    "profit_factor",
-    "trade_cost_total",
-    "long_trade_count",
-    "short_trade_count",
-    "market_in_time",
-)
-
-REPORT_DEFINITIONS = ReportDefinitionRegistry()
-REPORT_DEFINITIONS.register(
-    ReportDefinition(
-        definition_id=GENERIC_SUMMARY_DEFINITION_ID,
-        definition_version=GENERIC_SUMMARY_DEFINITION_VERSION,
-        build_metrics=_build_generic_summary_metrics,
-    )
-)
-REPORT_DEFINITIONS.register(
-    ReportDefinition(
-        definition_id=TRADE_QUALITY_DEFINITION_ID,
-        definition_version=TRADE_QUALITY_DEFINITION_VERSION,
-        build_metrics=_build_trade_quality_metrics,
-    )
-)
-
-
 __all__ = [
     "GENERIC_REPORT_SCHEMA_VERSION",
-    "GENERIC_SUMMARY_DEFINITION_ID",
-    "GENERIC_SUMMARY_DEFINITION_VERSION",
-    "REPORT_DEFINITIONS",
-    "TRADE_QUALITY_DEFINITION_ID",
-    "TRADE_QUALITY_DEFINITION_VERSION",
     "ArtifactReader",
     "CanonicalReportModel",
     "CostRecord",
@@ -961,7 +789,7 @@ __all__ = [
     "ReportDefinition",
     "ReportDefinitionRegistry",
     "ReportMetric",
+    "ReportMetricValue",
     "ReportSourceIdentity",
     "TradeResult",
-    "build_generic_summary",
 ]

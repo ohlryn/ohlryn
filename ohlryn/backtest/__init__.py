@@ -34,13 +34,26 @@ from ohlryn.backtest.ledger import (
     TradeEvent,
 )
 from ohlryn.backtest.randomness import MAX_SEED, derive_child_seed, resolve_seed
-from ohlryn.backtest.reporting import (
-    GENERIC_REPORT_SCHEMA_VERSION,
+from ohlryn.backtest.report_definitions import (
+    COST_BREAKDOWN_DEFINITION_ID,
+    COST_BREAKDOWN_DEFINITION_VERSION,
     GENERIC_SUMMARY_DEFINITION_ID,
     GENERIC_SUMMARY_DEFINITION_VERSION,
+    GROSS_ATTRIBUTION_DEFINITION_ID,
+    GROSS_ATTRIBUTION_DEFINITION_VERSION,
+    GROSS_TRADE_QUALITY_DEFINITION_ID,
+    GROSS_TRADE_QUALITY_DEFINITION_VERSION,
+    GROWTH_PROFILE_DEFINITION_ID,
+    GROWTH_PROFILE_DEFINITION_VERSION,
     REPORT_DEFINITIONS,
+    STATISTICAL_VALIDATION_DEFINITION_ID,
+    STATISTICAL_VALIDATION_DEFINITION_VERSION,
     TRADE_QUALITY_DEFINITION_ID,
     TRADE_QUALITY_DEFINITION_VERSION,
+    build_generic_summary,
+)
+from ohlryn.backtest.reporting import (
+    GENERIC_REPORT_SCHEMA_VERSION,
     ArtifactReader,
     CanonicalReportModel,
     CostRecord,
@@ -52,9 +65,9 @@ from ohlryn.backtest.reporting import (
     ReportDefinition,
     ReportDefinitionRegistry,
     ReportMetric,
+    ReportMetricValue,
     ReportSourceIdentity,
     TradeResult,
-    build_generic_summary,
 )
 from ohlryn.backtest.risk import (
     InstrumentCandle,
@@ -97,10 +110,20 @@ from ohlryn.backtest.spec import (
 
 __all__ = [
     "CANDLE_SCHEMA_VERSION",
+    "COST_BREAKDOWN_DEFINITION_ID",
+    "COST_BREAKDOWN_DEFINITION_VERSION",
     "GENERIC_REPORT_SCHEMA_VERSION",
     "GENERIC_SUMMARY_DEFINITION_ID",
     "GENERIC_SUMMARY_DEFINITION_VERSION",
+    "GROSS_ATTRIBUTION_DEFINITION_ID",
+    "GROSS_ATTRIBUTION_DEFINITION_VERSION",
+    "GROSS_TRADE_QUALITY_DEFINITION_ID",
+    "GROSS_TRADE_QUALITY_DEFINITION_VERSION",
+    "GROWTH_PROFILE_DEFINITION_ID",
+    "GROWTH_PROFILE_DEFINITION_VERSION",
     "REPORT_DEFINITIONS",
+    "STATISTICAL_VALIDATION_DEFINITION_ID",
+    "STATISTICAL_VALIDATION_DEFINITION_VERSION",
     "TRADE_QUALITY_DEFINITION_ID",
     "TRADE_QUALITY_DEFINITION_VERSION",
     "MAX_INTEGER_DIGITS",
@@ -158,6 +181,7 @@ __all__ = [
     "ReportDefinition",
     "ReportDefinitionRegistry",
     "ReportMetric",
+    "ReportMetricValue",
     "ReportSourceIdentity",
     "RunArtifact",
     "RunManifest",

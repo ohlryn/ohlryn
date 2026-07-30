@@ -34,8 +34,8 @@ The documentation is English-first. Korean translations live under `ko/`.
   point-in-time signals, next-open fills, deterministic artifacts, a canonical
   physical regular-source strategy profile, and fail-closed unsupported scope.
 - [Run artifact reporting](run-artifact-reporting.md) — strict v1 artifact
-  reading, immutable canonical report inputs, and the query-time
-  `generic-summary` version 1 projection.
+  reading, immutable canonical report inputs, scalar and structured metric
+  values, and the query-time metric-set definitions registered over them.
 
 - [Backtest config JSON Schema](backtest-config-schema.md) — versioned Complete
   config, Profile config, and Strategy config resources plus schema/runtime boundaries.
