@@ -37,9 +37,19 @@ executes every public trading-calendar profile by filtering candles into the
 declared session at load time. The published artifact carries the cost ledger
 and the forced closes the run produced, alongside its trades and equity.
 
-Each strategy and instrument still completes exactly one entry-to-exit cycle.
-That is a current implementation limit; `## Scope` above states the intended
-range, and the two should not be read as the same thing.
+An event-driven engine runs alongside that path. It walks the union timeline of
+every instrument's candles and resolves, per candle in a fixed order, funding
+accrual, liquidation, stop losses, entries, position adjustments, exit signals,
+grid levels and take profits, so an account-wide effect is decided before any
+instrument creates or increases exposure. It places repeated entry-to-exit
+cycles, ranks candidates across instruments, and settles a shared account across
+several strategies at once. Fill and liquidation prices come from the published
+resolvers, and capital and positions from the account ledger.
+
+The two paths coexist deliberately while the engine's coverage grows: the older
+path completes exactly one entry-to-exit cycle per strategy and instrument,
+which the engine does not. `## Scope` above states the intended range, and
+neither path should be read as having reached it.
 
 ## Trading calendar runtime
 
