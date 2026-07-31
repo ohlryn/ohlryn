@@ -29,15 +29,17 @@ public release.
 Pre-alpha. The executable backtest runs one or more external strategies over one
 or more instruments on a single shared timeframe, with same-currency cash, cross,
 or isolated margin; long or short entries; strategy parameters injected from the
-configuration, per instrument where declared; and a local OHLCV input in JSON,
-feather, or parquet. It executes every public trading-calendar profile by
-filtering candles into the declared session at load time.
+configuration, per instrument where declared, and swapped mid-run where a
+referenced walk-forward parameter schedule declares intervals for them; and a
+local OHLCV input in JSON, feather, or parquet. It executes every public
+trading-calendar profile by filtering candles into the declared session at load
+time. The published artifact carries the cost ledger and the forced closes the
+run produced, alongside its trades and equity.
 
-Each strategy and instrument still completes exactly one entry-to-exit cycle,
-scheduled parameters do not yet execute, and open-interest and taker-volume
-inputs are unsupported. These are the current implementation limits; `## Scope`
-above states the intended range, and the two should not be read as the same
-thing.
+Each strategy and instrument still completes exactly one entry-to-exit cycle, and
+open-interest and taker-volume inputs are unsupported. These are the current
+implementation limits; `## Scope` above states the intended range, and the two
+should not be read as the same thing.
 
 ## Trading calendar runtime
 
@@ -95,12 +97,17 @@ datasets under `data/`) is committed beside the fixture. The three
 strategy callbacks preserve the existing vector-backtester Python strategy
 surface by receiving and returning pandas DataFrames. Strategies can therefore
 use vectorized `rolling`, `shift`, and column operations while adding boolean
-`enter_long` / `exit_long` signal columns. Each callback receives only the
-current candle prefix, and a signal can fill only at the next candle open. This
-toy prefix loop proves causality, not full-history vectorized performance.
-Unsupported multi-strategy/instrument, short, adjustment, stop/take-profit,
-grid/ranking, funding/liquidation application, and reaggregation inputs fail
-before execution.
+`enter_long` / `exit_long` signal columns. Each callback receives the
+instrument's whole executed timeline once per run, so a signal must be a
+function of its own row rather than of how many rows the callback was handed,
+and a signal can fill only at the next candle open. The event loop reads the row
+it has reached, which is what keeps the run causal now that the argument no
+longer bounds it.
+Stop-loss and take-profit levels, position adjustment, and grid ladders are
+declared in the strategy payload and executed as engine stages. The strategy
+callbacks that would own those decisions instead — custom entry/exit/order,
+custom risk levels, ranking, and filters — still fail capability preflight, as
+do reaggregation inputs.
 The runner also requires a canonical non-symlink `workspace/strategies` tree of
 ordinary source modules and regular packages; namespace packages, symlinked
 sources, and non-source local loaders fail before callbacks or artifacts.
