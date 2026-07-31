@@ -19,6 +19,7 @@ from ohlryn.data.frames import (
     validate_strategy_frame,
 )
 from ohlryn.data.readers import CandleReader
+from ohlryn.data.series import MarketSeriesReader
 from ohlryn.data.timeframes import parse_timeframe
 
 
@@ -169,9 +170,14 @@ class StrategyDataView:
         reader: CandleReader,
         *,
         clock: Callable[[], datetime],
+        series_reader: MarketSeriesReader | None = None,
     ) -> None:
         self._reader = reader
         self._clock = clock
+        # Open interest and taker volume are optional capabilities, so a view
+        # composed without a series reader does not have them at all rather
+        # than having them and returning nothing.
+        self._series_reader = series_reader
         self._analyzed: dict[tuple[str, str], _AnalyzedSnapshot] = {}
         self._pending_raw: dict[tuple[str, str], pd.DataFrame] = {}
 
@@ -198,6 +204,46 @@ class StrategyDataView:
         # the caller does to the frame it receives, as it does in publish_raw.
         self._pending_raw[(pair, timeframe)] = result.copy(deep=False)
         return result
+
+    def load_oi_data(self, pair: str, timeframe: str) -> pd.DataFrame:
+        return self._load_series(pair, "open_interest", timeframe, "open-interest")
+
+    def load_taker_volume_data(self, pair: str, timeframe: str) -> pd.DataFrame:
+        return self._load_series(pair, "taker_volume", timeframe, "taker-volume")
+
+    def _load_series(
+        self,
+        pair: str,
+        kind: str,
+        timeframe: str,
+        capability: str,
+    ) -> pd.DataFrame:
+        """Read one non-price series at the same bound every other read uses.
+
+        The bound is the series' own timeframe, not the timeframe of the
+        candles the reading strategy trades: a 15m strategy asking for 4h open
+        interest must wait for the 4h interval to end.
+
+        A series the composer declared but the reader cannot find is an error
+        rather than an empty frame. An empty frame is a legitimate answer --
+        the series exists and no interval of it has ended -- so a consumer that
+        handles emptiness by proceeding without the data cannot tell the two
+        apart, and a run whose source was never there would report success with
+        that input silently absent.
+        """
+
+        if self._series_reader is None:
+            raise ValueError(f"{capability} data requires a composed market series reader")
+        duration = parse_timeframe(timeframe)
+        observations = self._series_reader.read_series(
+            pair,
+            kind,
+            duration,
+            as_of=require_utc_datetime(self._clock(), "strategy data clock"),
+        )
+        if observations is None:
+            raise ValueError(f"no {kind} series for {pair} at {timeframe}")
+        return observations
 
     def publish_raw(
         self,

@@ -10,6 +10,7 @@ import pandas as pd
 
 from ohlryn._validation import SpecValidationError
 from ohlryn.data.candles import Candle, CandleFrame
+from ohlryn.data.series import MarketSeriesFrame
 
 _OHLCV = ("open", "high", "low", "close", "volume")
 _TABULAR_READERS = {
@@ -77,17 +78,7 @@ def load_local_tabular_candle_frame(
     declared the file.
     """
 
-    reader = _TABULAR_READERS.get(storage_format)
-    if reader is None:
-        raise SpecValidationError(f"unsupported local candle storage format: {storage_format}")
-    # A parquet reader accepts a partitioned directory; this source stays one
-    # explicit file, like its JSON sibling.
-    if not path.is_file():
-        raise SpecValidationError(f"cannot read explicit data_path {path}: not a regular file")
-    try:
-        frame = reader(path)
-    except (OSError, ValueError, ImportError) as exc:
-        raise SpecValidationError(f"cannot read explicit data_path {path}: {exc}") from exc
+    frame = _read_local_tabular_file(path, storage_format=storage_format)
     try:
         return DataFrameCandleSource(instrument_id, timeframe, frame).load_candles()
     except SpecValidationError:
@@ -98,4 +89,44 @@ def load_local_tabular_candle_frame(
         raise SpecValidationError(str(exc)) from exc
 
 
-__all__ = ["DataFrameCandleSource", "load_local_tabular_candle_frame"]
+def load_local_tabular_market_series(
+    path: Path,
+    *,
+    storage_format: str,
+    instrument_id: str,
+    kind: str,
+    timeframe: timedelta,
+) -> MarketSeriesFrame:
+    """Load one explicit local tabular market-series file.
+
+    Like its candle sibling, a tabular file stores rows only, so the instrument,
+    series kind, and timeframe are the caller's declaration rather than the
+    file's.
+    """
+
+    frame = _read_local_tabular_file(path, storage_format=storage_format)
+    try:
+        return MarketSeriesFrame(instrument_id, kind, timeframe, frame)
+    except SpecValidationError as exc:
+        raise SpecValidationError(f"cannot read {kind} series {path}: {exc}") from exc
+
+
+def _read_local_tabular_file(path: Path, *, storage_format: str) -> pd.DataFrame:
+    reader = _TABULAR_READERS.get(storage_format)
+    if reader is None:
+        raise SpecValidationError(f"unsupported local candle storage format: {storage_format}")
+    # A parquet reader accepts a partitioned directory; this source stays one
+    # explicit file, like its JSON sibling.
+    if not path.is_file():
+        raise SpecValidationError(f"cannot read explicit data_path {path}: not a regular file")
+    try:
+        return reader(path)
+    except (OSError, ValueError, ImportError) as exc:
+        raise SpecValidationError(f"cannot read explicit data_path {path}: {exc}") from exc
+
+
+__all__ = [
+    "DataFrameCandleSource",
+    "load_local_tabular_candle_frame",
+    "load_local_tabular_market_series",
+]

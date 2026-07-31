@@ -6,10 +6,13 @@ from datetime import UTC, datetime, timedelta
 import numpy as np
 import pandas as pd
 import pytest
+from _toy_backtest import open_interest_series
 
 from ohlryn.data import (
     CandleFrame,
     InMemoryCandleReader,
+    InMemoryMarketSeriesReader,
+    MarketSeriesFrame,
     empty_strategy_frame,
     to_strategy_frame,
 )
@@ -538,3 +541,73 @@ def test_strategy_view_rejects_valid_but_changed_raw_candle_values() -> None:
 
     with pytest.raises(ValueError, match="raw candle"):
         view.publish_analyzed("BTC-USDT", "1h", analyzed)
+
+
+def _open_interest(count: int = 3) -> MarketSeriesFrame:
+    return open_interest_series(count=count)
+
+
+def test_strategy_view_bounds_open_interest_by_the_series_timeframe_not_the_candles() -> None:
+    view = StrategyDataView(
+        InMemoryCandleReader([_frame()]),
+        clock=lambda: datetime(2026, 1, 1, 8, tzinfo=UTC),
+        series_reader=InMemoryMarketSeriesReader([_open_interest()]),
+    )
+
+    visible = view.load_oi_data("BTC-USDT", "4h")
+
+    # The view's candles are hourly, but a 4h open-interest row is knowable only
+    # once its own 4h interval has ended.
+    assert visible["date"].tolist() == [
+        datetime(2026, 1, 1, tzinfo=UTC),
+        datetime(2026, 1, 1, 4, tzinfo=UTC),
+    ]
+
+
+def test_strategy_view_without_a_series_reader_has_no_open_interest_capability() -> None:
+    view = StrategyDataView(
+        InMemoryCandleReader([_frame()]),
+        clock=lambda: datetime(2026, 1, 1, 8, tzinfo=UTC),
+    )
+
+    with pytest.raises(ValueError, match="open-interest"):
+        view.load_oi_data("BTC-USDT", "4h")
+
+
+def test_strategy_view_reports_a_declared_series_it_cannot_find() -> None:
+    view = StrategyDataView(
+        InMemoryCandleReader([_frame()]),
+        clock=lambda: datetime(2026, 1, 1, 8, tzinfo=UTC),
+        series_reader=InMemoryMarketSeriesReader([_open_interest()]),
+    )
+
+    # Silently returning an empty frame would let a strategy's entry filter go
+    # dark while the run still reports success.
+    with pytest.raises(ValueError, match="no open_interest series"):
+        view.load_oi_data("ETH-USDT", "4h")
+
+
+def test_strategy_view_serves_taker_volume_under_the_same_rule() -> None:
+    series = MarketSeriesFrame(
+        "BTC-USDT",
+        "taker_volume",
+        timedelta(hours=1),
+        pd.DataFrame(
+            {
+                "date": [
+                    datetime(2026, 1, 1, 0, tzinfo=UTC),
+                    datetime(2026, 1, 1, 1, tzinfo=UTC),
+                ],
+                "taker_buy_volume": [10.0, 20.0],
+            }
+        ),
+    )
+    view = StrategyDataView(
+        InMemoryCandleReader([_frame()]),
+        clock=lambda: datetime(2026, 1, 1, 1, tzinfo=UTC),
+        series_reader=InMemoryMarketSeriesReader([series]),
+    )
+
+    visible = view.load_taker_volume_data("BTC-USDT", "1h")
+
+    assert visible["taker_buy_volume"].tolist() == [10.0]

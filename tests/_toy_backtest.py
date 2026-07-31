@@ -222,8 +222,14 @@ def build_inputs(
     slippage_rate: float = 0,
     calendar_id: str = "always_open",
     start: datetime = _TOY_EPOCH,
+    data_format: str = "ohlryn-candle-frame-json-v1",
 ):
-    """Write one complete toy workspace/config/data set and return its run inputs."""
+    """Write one complete toy workspace/config/data set and return its run inputs.
+
+    ``data_format`` selects the storage the config declares. A tabular format
+    writes one feather/parquet document per instrument into a directory, which
+    is the shape a run needs before it can declare a market series.
+    """
 
     from ohlryn.backtest import BacktestRunInputs
     from ohlryn.calendar import get_calendar
@@ -284,30 +290,48 @@ def build_inputs(
         "execution_policy": {"event_order": "candle_event_order_v1"},
         "mark_policy": {"policy": "position_worst"},
         "liquidation_policy": {"maintenance_margin_rate": maintenance_margin_rate},
-        "data": {"format": "ohlryn-candle-frame-json-v1"},
+        "data": {"format": data_format},
         "workspace": {"source": "external"},
         "report": {"format": "run-artifact-v1"},
         "strategies": [strategy_payload],
     }
     config_path = tmp_path / "config.jsonc"
     config_path.write_text(json.dumps(config), encoding="utf-8")
-    data = {
-        "schema_version": 1,
-        "instrument_id": "TOY-USDT",
-        "timeframe": "1h",
-        "candles": [
+    if data_format == "ohlryn-candle-frame-json-v1":
+        data = {
+            "schema_version": 1,
+            "instrument_id": "TOY-USDT",
+            "timeframe": "1h",
+            "candles": [
+                {
+                    "open_time": (start + timedelta(hours=hour))
+                    .isoformat()
+                    .replace("+00:00", "Z"),
+                    "volume": 10,
+                    **candle,
+                }
+                for hour, candle in enumerate(candles)
+            ],
+        }
+        data_path = tmp_path / "candles.json"
+        data_path.write_text(json.dumps(data), encoding="utf-8")
+    else:
+        import pandas as pd
+
+        storage = data_format.removeprefix("ohlryn-candle-frame-").removesuffix("-v1")
+        data_path = tmp_path / "candles"
+        data_path.mkdir()
+        table = pd.DataFrame(
             {
-                "open_time": (start + timedelta(hours=hour))
-                .isoformat()
-                .replace("+00:00", "Z"),
-                "volume": 10,
-                **candle,
+                "date": [start + timedelta(hours=hour) for hour in range(len(candles))],
+                "volume": [10.0] * len(candles),
+                **{
+                    name: [float(candle[name]) for candle in candles]
+                    for name in ("open", "high", "low", "close")
+                },
             }
-            for hour, candle in enumerate(candles)
-        ],
-    }
-    data_path = tmp_path / "candles.json"
-    data_path.write_text(json.dumps(data), encoding="utf-8")
+        )
+        getattr(table, f"to_{storage}")(data_path / f"TOY-USDT.{storage}")
     return BacktestRunInputs(
         config_path=config_path,
         workspace_path=workspace,
@@ -318,4 +342,29 @@ def build_inputs(
         created_at=datetime(2026, 1, 2, tzinfo=UTC),
         build_version="test-build",
         seed=7,
+    )
+
+
+def open_interest_series(
+    instrument_id: str = "BTC-USDT",
+    count: int = 3,
+    timeframe: timedelta = timedelta(hours=4),
+    start: datetime = _TOY_EPOCH,
+):
+    """One validated open-interest series for the market-series suites."""
+
+    import pandas as pd
+
+    from ohlryn.data import MarketSeriesFrame
+
+    return MarketSeriesFrame(
+        instrument_id,
+        "open_interest",
+        timeframe,
+        pd.DataFrame(
+            {
+                "date": [start + timeframe * step for step in range(count)],
+                "open_interest": [1000.0 + step for step in range(count)],
+            }
+        ),
     )

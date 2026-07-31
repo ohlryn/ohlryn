@@ -232,7 +232,9 @@ duplicating counters that can drift.
 - `DataProvider` exposes defensive OHLCV and analyzed DataFrames plus
   self-contained immutable point-in-time latest-bar mappings.
   `OpenInterestProvider`, `TakerVolumeProvider`, and `FundingRateProvider` are
-  separate optional capabilities. Public mutable
+  separate optional capabilities. The first two are served where a run declares
+  them, bounded by each series' own timeframe rather than by the reading
+  strategy's; see the [market data contract](market-data.md). Public mutable
   `dataframes` storage and `start_date`/`end_date` lifecycle fields are not part
   of the minimal protocol. In the toy runner, market reads are empty during
   `bot_start`; each candle event advances them only to the current prefix, and

@@ -114,6 +114,16 @@ three with alternatives: `ohlryn-candle-frame-json-v1`,
 `ohlryn-candle-frame-feather-v1`, and `ohlryn-candle-frame-parquet-v1`. The
 declaration, not the file suffix, selects the loader.
 
+`data` also accepts the optional booleans `open_interest` and `taker_volume`,
+which open the non-price series axes described in the
+[market data contract](market-data.md). Both default to absent, and a run that
+does not declare one behaves exactly as it did before the axis existed — the
+capability is not merely empty, it is not there. Neither declares a timeframe:
+which timeframe a strategy wants is the strategy's business, so the declaration
+opens the axis and the filenames supply the timeframes. Declaring either
+against `ohlryn-candle-frame-json-v1` is rejected, because the v1 JSON document
+is a candle schema with nowhere to put a series.
+
 The account declares cash margin with leverage exactly `1`, or isolated or
 cross margin with an account-level leverage limit. The
 instrument must settle directly in the account currency. External FX
@@ -148,6 +158,37 @@ normalizes into the same source-neutral `CandleFrame`, so the same candles
 carry the same `CandleFrame.fingerprint()` and the same manifest data
 fingerprint whichever format stored them. The declared format is part of the
 run spec, so the spec and artifact fingerprints still differ between them.
+
+A declared series axis is read from the same directory, from files named
+`{instrument}-{timeframe}-oi` and `{instrument}-{timeframe}-taker_volume` in
+the declared tabular format. Those are the conventional names for this data, so
+a workspace already storing it that way is read as-is. They are
+excluded from candle document discovery whether or not the axis was declared,
+so a directory that merely holds them still loads its candles unchanged. Every
+matching file is loaded and validated at startup, which keeps a malformed file
+a startup failure and keeps file I/O out of the run.
+
+Declaring an axis therefore requires the directory form: a single-instrument
+run that points its data path at one candle document has no directory for the
+series to sit in, and is rejected rather than run without them.
+
+Instrument ids contain hyphens, so a filename is attributed to the longest
+declared instrument id that prefixes it, and what remains must be a single
+timeframe segment. That is what stops `TOY-USDT` from claiming
+`TOY-USDT-PERP-4h-oi`. A file no declared instrument owns is skipped, since it
+is not this run's data.
+
+A strategy that asks for a series the run has no file for fails rather than
+receiving an empty frame. An empty frame is a legitimate answer -- the series
+exists and no interval of it has ended yet -- so a strategy that handles
+emptiness by proceeding without the data cannot distinguish the two, and a run
+whose source was never there would report success with that input silently
+absent.
+
+The manifest records one `series_fingerprints` entry per loaded series, keyed
+`{instrument}:{kind}:{timeframe}`. The field is omitted entirely when a run
+loaded none, so a run that never opened the axis stays byte-identical to the
+same run before the axis existed.
 
 The configured calendar narrows those candles once, at load time: a bar
 survives when its half-open `[open_time, open_time + timeframe)` interval

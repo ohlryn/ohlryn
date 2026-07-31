@@ -46,6 +46,11 @@ _V1_MANIFEST_KEYS = {
     "strategy_fingerprints",
     "datasets",
 }
+# Provenance for an optional input axis, so the writer omits it entirely rather
+# than emitting it empty. That is what keeps a run which never opened the axis
+# byte-identical to the same run before it existed, and it is why this key is
+# optional here instead of joining the closed set above.
+_V1_OPTIONAL_MANIFEST_KEYS = {"series_fingerprints"}
 
 
 class DatasetState(StrEnum):
@@ -390,7 +395,7 @@ def _read_v1(
 ) -> CanonicalReportModel:
     from ohlryn.config import load_backtest_spec
 
-    if set(manifest) != _V1_MANIFEST_KEYS:
+    if set(manifest) - _V1_OPTIONAL_MANIFEST_KEYS != _V1_MANIFEST_KEYS:
         raise SpecValidationError("run artifact v1 manifest must be complete and closed")
     content_fingerprint = _require_string(
         manifest["artifact_content_fingerprint"],

@@ -31,15 +31,15 @@ or more instruments on a single shared timeframe, with same-currency cash, cross
 or isolated margin; long or short entries; strategy parameters injected from the
 configuration, per instrument where declared, and swapped mid-run where a
 referenced walk-forward parameter schedule declares intervals for them; and a
-local OHLCV input in JSON, feather, or parquet. It executes every public
-trading-calendar profile by filtering candles into the declared session at load
-time. The published artifact carries the cost ledger and the forced closes the
-run produced, alongside its trades and equity.
+local OHLCV input in JSON, feather, or parquet, alongside optional point-in-time
+open-interest and taker-volume series where the configuration declares them. It
+executes every public trading-calendar profile by filtering candles into the
+declared session at load time. The published artifact carries the cost ledger
+and the forced closes the run produced, alongside its trades and equity.
 
-Each strategy and instrument still completes exactly one entry-to-exit cycle, and
-open-interest and taker-volume inputs are unsupported. These are the current
-implementation limits; `## Scope` above states the intended range, and the two
-should not be read as the same thing.
+Each strategy and instrument still completes exactly one entry-to-exit cycle.
+That is a current implementation limit; `## Scope` above states the intended
+range, and the two should not be read as the same thing.
 
 ## Trading calendar runtime
 

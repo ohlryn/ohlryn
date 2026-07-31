@@ -1,4 +1,4 @@
-"""Public candle source adapters."""
+"""Public market-data source adapters."""
 
 from ohlryn.data.sources.local_json import (
     LocalJsonCandleSource,
@@ -7,6 +7,7 @@ from ohlryn.data.sources.local_json import (
 from ohlryn.data.sources.tabular import (
     DataFrameCandleSource,
     load_local_tabular_candle_frame,
+    load_local_tabular_market_series,
 )
 
 __all__ = [
@@ -14,4 +15,5 @@ __all__ = [
     "LocalJsonCandleSource",
     "load_local_candle_frame",
     "load_local_tabular_candle_frame",
+    "load_local_tabular_market_series",
 ]

@@ -6,13 +6,13 @@ import asyncio
 import hashlib
 import importlib.machinery
 import stat
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import pandas as pd
 from pandas.api.types import is_bool
@@ -51,14 +51,19 @@ from ohlryn.backtest.schedule import (
     ParameterScheduleCursor,
     load_parameter_schedule,
 )
-from ohlryn.backtest.spec import BacktestSpec, MarginPolicy
+from ohlryn.backtest.spec import BacktestSpec, InstrumentSpec, MarginPolicy
 from ohlryn.data import (
+    MARKET_SERIES_KINDS,
     STRATEGY_CANDLE_COLUMNS,
     Candle,
     CandleFrame,
     InMemoryCandleReader,
+    InMemoryMarketSeriesReader,
+    MarketSeriesFrame,
+    MarketSeriesReader,
     empty_strategy_frame,
     filter_candles_by_calendar,
+    load_local_tabular_market_series,
 )
 from ohlryn.models.trade import (
     Order,
@@ -103,6 +108,30 @@ _DATA_FORMAT_SUFFIXES: Mapping[str, str] = {
     "ohlryn-candle-frame-feather-v1": ".feather",
     "ohlryn-candle-frame-parquet-v1": ".parquet",
 }
+# Open interest is the one series whose files are conventionally named `-oi`
+# rather than after its kind, so a workspace storing it that way is read as-is.
+# Every other kind uses its own name, making this the exception map rather than
+# a restatement of the registry that `ohlryn.data` owns.
+_MARKET_SERIES_FILE_SUFFIXES: Mapping[str, str] = {"open_interest": "oi"}
+
+
+def _declared_instrument_ids(spec: BacktestSpec) -> list[str]:
+    """Return the instrument ids a validated spec declares, in declaration order.
+
+    ``BacktestSpec.instruments`` is typed as the union it *accepts*; its
+    construction coerces every entry to ``InstrumentSpec``, so a spec that
+    exists only ever holds those. Reading the id off the union is correct at
+    every call site but says so at none of them, which is what this names.
+    """
+
+    return [
+        instrument.id
+        for instrument in cast("tuple[InstrumentSpec, ...]", spec.instruments)
+    ]
+
+
+def _market_series_file_suffix(kind: str) -> str:
+    return _MARKET_SERIES_FILE_SUFFIXES.get(kind, kind)
 _TOY_ALLOWED_STRATEGY_CAPABILITIES = frozenset(
     {
         "strategy.contract",
@@ -191,7 +220,8 @@ def run_backtest(inputs: BacktestRunInputs) -> BacktestRunResult:
         frames = _load_candle_frames(spec, payloads[0]["timeframe"], inputs.data_path)
     except SpecValidationError as exc:
         raise BacktestRunError(f"invalid local candle data: {exc}") from exc
-    declared_ids = {instrument.id for instrument in spec.instruments}
+    series_reader = _load_market_series(spec, inputs.data_path)
+    declared_ids = set(_declared_instrument_ids(spec))
     for instrument_id, frame in frames.items():
         if instrument_id not in declared_ids:
             raise BacktestRunError(
@@ -219,7 +249,7 @@ def run_backtest(inputs: BacktestRunInputs) -> BacktestRunResult:
     )
     try:
         manifest = _build_manifest(
-            spec, frames, inputs, strategy_fingerprint, schedule_fingerprints
+            spec, frames, inputs, strategy_fingerprint, schedule_fingerprints, series_reader
         )
     except SpecValidationError as exc:
         raise BacktestRunError(f"invalid explicit run provenance: {exc}") from exc
@@ -232,6 +262,7 @@ def run_backtest(inputs: BacktestRunInputs) -> BacktestRunResult:
                 strategy_types=strategy_types,
                 manifest=manifest,
                 schedules=schedules,
+                series_reader=series_reader,
             )
         )
     except BacktestRunError:
@@ -304,9 +335,25 @@ def _validate_supported_scope(
     if dict(spec.report) != {"format": "run-artifact-v1"}:
         raise BacktestRunError("toy tracer report must declare format run-artifact-v1")
     declared_data = dict(spec.data)
-    if set(declared_data) != {"format"} or declared_data["format"] not in _DATA_FORMATS:
+    unknown = set(declared_data) - {"format", *MARKET_SERIES_KINDS}
+    if unknown:
+        raise BacktestRunError(f"toy tracer data does not accept: {sorted(unknown)[0]}")
+    if declared_data.get("format") not in _DATA_FORMATS:
         formats = ", ".join(_DATA_FORMATS)
         raise BacktestRunError(f"toy tracer data must declare one format of: {formats}")
+    # Declaring an axis is what opens it. A workspace that merely happens to
+    # store the files keeps behaving exactly as it did before the axis existed,
+    # which is what keeps an undeclared run byte-identical.
+    for kind in MARKET_SERIES_KINDS:
+        if kind not in declared_data:
+            continue
+        if type(declared_data[kind]) is not bool:
+            raise BacktestRunError(f"data {kind} must be declared as a boolean")
+        if declared_data[kind] and declared_data["format"] == _JSON_DATA_FORMAT:
+            raise BacktestRunError(
+                f"data {kind} needs a tabular storage format; the v1 JSON document "
+                "declares candles only"
+            )
     return payloads, calendar
 
 
@@ -493,7 +540,7 @@ def _validate_strategy_instrument_references(
         if not payload["instrument_ids"]:
             raise BacktestRunError("toy strategy must reference at least one instrument")
         referenced |= set(payload["instrument_ids"])
-    untraded = sorted({instrument.id for instrument in spec.instruments} - referenced)
+    untraded = sorted(set(_declared_instrument_ids(spec)) - referenced)
     if untraded:
         raise BacktestRunError(
             f"declared instrument {untraded[0]} is referenced by no strategy"
@@ -512,7 +559,7 @@ def _load_candle_frames(
     a tabular file carries rows only, so its stem is that declaration.
     """
 
-    declared_ids = [instrument.id for instrument in spec.instruments]
+    declared_ids = _declared_instrument_ids(spec)
     if not data_path.is_dir():
         if len(declared_ids) != 1:
             raise BacktestRunError(
@@ -542,11 +589,101 @@ def _load_candle_frames(
     return frames
 
 
+def _is_market_series_document(path: Path) -> bool:
+    return any(
+        path.stem.endswith(f"-{_market_series_file_suffix(kind)}")
+        for kind in MARKET_SERIES_KINDS
+    )
+
+
+def _market_series_owner(
+    stem: str, suffix: str, declared_ids: Sequence[str]
+) -> tuple[str, str] | None:
+    """Split a series filename stem into the instrument and timeframe it names.
+
+    Instrument ids contain hyphens, so the separator alone cannot say where the
+    id ends: ``TOY-USDT-PERP-4h-oi`` is also a valid ``TOY-USDT`` prefix. The
+    longest declared id that fits wins, and the remainder must be one segment,
+    which is what stops one instrument from claiming a longer sibling's file.
+    Anything no declared instrument owns is not this run's data.
+    """
+
+    body = stem.removesuffix(f"-{suffix}")
+    for instrument_id in sorted(declared_ids, key=len, reverse=True):
+        prefix = f"{instrument_id}-"
+        if not body.startswith(prefix):
+            continue
+        timeframe_text = body[len(prefix) :]
+        if timeframe_text and "-" not in timeframe_text:
+            return instrument_id, timeframe_text
+    return None
+
+
+def _load_market_series(
+    spec: BacktestSpec, data_path: Path
+) -> InMemoryMarketSeriesReader | None:
+    """Load every declared non-price series sitting beside the candle documents.
+
+    Which timeframe a strategy wants is the strategy's business -- one reads 4h
+    open interest while trading 15m candles -- so the declaration opens the axis
+    and the filenames supply the timeframes, rather than the configuration
+    mirroring a constant that lives in strategy source.
+
+    Loading here rather than during the event loop keeps a malformed file a
+    startup failure and keeps file I/O out of the run.
+    """
+
+    declared = [kind for kind in MARKET_SERIES_KINDS if spec.data.get(kind)]
+    if not declared:
+        return None
+    if not data_path.is_dir():
+        raise BacktestRunError(
+            "a run declaring market series needs a candle data directory, "
+            f"not the single document {data_path}"
+        )
+    declared_ids = _declared_instrument_ids(spec)
+    extension = _DATA_FORMAT_SUFFIXES[spec.data["format"]]
+    storage_format = _TABULAR_DATA_FORMATS[spec.data["format"]]
+    series: list[MarketSeriesFrame] = []
+    for kind in declared:
+        suffix = _market_series_file_suffix(kind)
+        for document in sorted(data_path.glob(f"*-{suffix}{extension}")):
+            owner = _market_series_owner(document.stem, suffix, declared_ids)
+            if owner is None:
+                continue
+            series.append(
+                _load_market_series_document(
+                    document, storage_format=storage_format, kind=kind, owner=owner
+                )
+            )
+    return InMemoryMarketSeriesReader(series)
+
+
+def _load_market_series_document(
+    document: Path, *, storage_format: str, kind: str, owner: tuple[str, str]
+) -> MarketSeriesFrame:
+    instrument_id, timeframe_text = owner
+    try:
+        return load_local_tabular_market_series(
+            document,
+            storage_format=storage_format,
+            instrument_id=instrument_id,
+            kind=kind,
+            timeframe=parse_timeframe(timeframe_text),
+        )
+    except SpecValidationError as exc:
+        raise BacktestRunError(f"invalid local market series: {exc}") from exc
+
+
 def _candle_documents(spec: BacktestSpec, data_path: Path) -> list[Path]:
     suffix = _DATA_FORMAT_SUFFIXES[spec.data["format"]]
     try:
         documents = sorted(
-            entry for entry in data_path.iterdir() if entry.is_file() and entry.suffix == suffix
+            entry
+            for entry in data_path.iterdir()
+            if entry.is_file()
+            and entry.suffix == suffix
+            and not _is_market_series_document(entry)
         )
     except OSError as exc:
         raise BacktestRunError(f"cannot read candle data directory {data_path}: {exc}") from exc
@@ -1143,9 +1280,18 @@ class _DataProvider:
     timeline it has by then reached.
     """
 
-    def __init__(self, reader: InMemoryCandleReader, clock: _SimulationClock) -> None:
+    def __init__(
+        self,
+        reader: InMemoryCandleReader,
+        clock: _SimulationClock,
+        series_reader: MarketSeriesReader | None = None,
+    ) -> None:
         self._clock = clock
-        self._view = StrategyDataView(reader, clock=lambda: self._clock.moment)
+        self._view = StrategyDataView(
+            reader,
+            clock=lambda: self._clock.moment,
+            series_reader=series_reader,
+        )
         self._active_key: tuple[str, str] | None = None
 
     def advance_to(self, moment: datetime) -> None:
@@ -1184,10 +1330,22 @@ class _DataProvider:
         return self._view.load_ohlcv_data(pair, timeframe)
 
     def load_oi_data(self, pair: str, timeframe: str) -> pd.DataFrame:
-        raise BacktestRunError("open-interest data is unsupported by the toy tracer")
+        return self._as_run_error(self._view.load_oi_data, pair, timeframe)
 
     def load_taker_volume_data(self, pair: str, timeframe: str) -> pd.DataFrame:
-        raise BacktestRunError("taker-volume data is unsupported by the toy tracer")
+        return self._as_run_error(self._view.load_taker_volume_data, pair, timeframe)
+
+    @staticmethod
+    def _as_run_error(
+        read: Callable[[str, str], pd.DataFrame], pair: str, timeframe: str
+    ) -> pd.DataFrame:
+        # An undeclared axis and a declared axis with no such file are both run
+        # configuration mistakes, so they surface as run errors rather than as
+        # whatever the strategy does with an unexpected exception.
+        try:
+            return read(pair, timeframe)
+        except (SpecValidationError, ValueError) as exc:
+            raise BacktestRunError(str(exc)) from exc
 
     def get_analyzed_dataframe(
         self, pair: str, timeframe: str, current_time: datetime | None = None
@@ -1402,6 +1560,7 @@ async def _execute(
     strategy_types: Mapping[str, type[IStrategy]],
     manifest: RunManifest,
     schedules: Mapping[str, ParameterSchedule],
+    series_reader: MarketSeriesReader | None = None,
 ) -> tuple[RunArtifact, Mapping[str, Any]]:
     """Execute bot_start, three signal callbacks per prefix, then bot_end cleanup."""
     try:
@@ -1427,7 +1586,10 @@ async def _execute(
         for instrument_id in payload["instrument_ids"]:
             overrides = pair_params.get(instrument_id)
             strategy = strategy_types[payload["class_name"]](
-                payload["timeframe"], executor, _DataProvider(reader, clock), repository
+                payload["timeframe"],
+                executor,
+                _DataProvider(reader, clock, series_reader),
+                repository,
             )
             label = f"strategy {payload['id']} strategy_params"
             if overrides:
@@ -2359,7 +2521,9 @@ def _signal(row: Mapping[str, Any], name: str) -> bool:
     return bool(value)
 
 
-def _build_manifest(spec, frames, inputs, strategy_fingerprint, schedule_fingerprints):
+def _build_manifest(
+    spec, frames, inputs, strategy_fingerprint, schedule_fingerprints, series_reader=None
+):
     return RunManifest(
         run_id=inputs.run_id,
         created_at=inputs.created_at,
@@ -2375,6 +2539,9 @@ def _build_manifest(spec, frames, inputs, strategy_fingerprint, schedule_fingerp
         },
         funding_fingerprints={},
         schedule_fingerprints=schedule_fingerprints,
+        series_fingerprints=(
+            {} if series_reader is None else series_reader.fingerprints()
+        ),
         seed=inputs.seed,
     )
 

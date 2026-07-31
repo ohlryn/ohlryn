@@ -63,6 +63,46 @@ use the same cutoff. Open interest, taker volume, and funding rates remain
 optional strategy capabilities rather than methods on the minimal candle
 provider.
 
+## Non-price market series
+
+`MarketSeriesFrame` is the canonical value for an observation that is timed
+like a candle but is not a price: open interest and taker volume. It carries
+one instrument, one kind, one positive timeframe, and validated observations.
+
+Its value contract is its own, not the candle one. There is no OHLC envelope to
+satisfy, so the price-envelope rule does not apply; what it does require is an
+aware UTC `date` equal to a strictly ascending unique index, rows spaced by
+whole multiples of the series timeframe, and finite non-negative values in the
+columns its kind is named for — `open_interest`, or `taker_buy_volume`. Zero is
+a value rather than an error: an interval whose snapshot went missing is
+published as zero, and a quiet interval genuinely has no taker buys. Companion
+columns a source also ships are preserved rather than dropped.
+
+Gaps are left alone, exactly as `CandleFrame` leaves a missing candle alone. A
+source that has no observation for an interval is reporting an absence, and
+interpolating or carrying the previous value forward would hand a strategy a
+number no exchange published.
+
+`MarketSeriesReader.read_series(instrument_id, kind, timeframe, *, as_of)`
+applies the same visibility rule the candle reader applies:
+
+```text
+observation.date + timeframe <= as_of
+```
+
+The timeframe is the *series'* own, not the timeframe of whatever strategy
+reads it, because both sources label a row with its interval's open time while
+the value covers the whole interval. A strategy trading 15m candles that reads
+4h open interest is therefore bounded by 4h. `None` reports that the reader has
+no such series at all, which is a different answer from an empty frame: the
+series exists and no interval of it has ended yet.
+
+`load_local_tabular_market_series` reads one local feather or parquet file into
+that contract. Like its candle sibling, a tabular file stores rows only, so its
+instrument, kind, and timeframe come from the caller that declared it.
+`MarketSeriesFrame.fingerprint()` attests the identity and the contract-required
+values, which is what a run's provenance records.
+
 ## Source and lifecycle adapters
 
 - `LocalJsonCandleSource` is the strict v1 local fixture/storage adapter.

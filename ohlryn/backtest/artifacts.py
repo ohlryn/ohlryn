@@ -77,6 +77,11 @@ class RunManifest:
     # attest a run whose parameters it cannot reconstruct. Only scheduled
     # strategies appear here; an unscheduled run carries an empty mapping.
     schedule_fingerprints: Mapping[str, str] = field(default_factory=dict)
+    # Non-price series are an optional axis, so only a run that declared one
+    # carries provenance for it. The serialized manifest omits the field
+    # entirely when this is empty, which is what keeps a run that never opened
+    # the axis byte-identical to the same run before the axis existed.
+    series_fingerprints: Mapping[str, str] = field(default_factory=dict)
     seed: int | None = None
     schema_version: int = field(init=False, default=RUN_ARTIFACT_SCHEMA_VERSION)
     engine_version: str = field(init=False, default=__version__)
@@ -107,6 +112,10 @@ class RunManifest:
             self.schedule_fingerprints,
             "run manifest schedule_fingerprints",
         )
+        series_fingerprints = _copy_fingerprint_mapping(
+            self.series_fingerprints,
+            "run manifest series_fingerprints",
+        )
         _validate_provenance_coverage(
             spec,
             strategy_fingerprints,
@@ -124,6 +133,7 @@ class RunManifest:
         object.__setattr__(self, "data_fingerprints", data_fingerprints)
         object.__setattr__(self, "funding_fingerprints", funding_fingerprints)
         object.__setattr__(self, "schedule_fingerprints", schedule_fingerprints)
+        object.__setattr__(self, "series_fingerprints", series_fingerprints)
         object.__setattr__(self, "seed", seed)
         object.__setattr__(self, "spec_fingerprint", spec.fingerprint())
 
@@ -246,6 +256,11 @@ class RunArtifact:
             "data_fingerprints": _thaw_json(self.manifest.data_fingerprints),
             "funding_fingerprints": _thaw_json(self.manifest.funding_fingerprints),
             "schedule_fingerprints": _thaw_json(self.manifest.schedule_fingerprints),
+            **(
+                {"series_fingerprints": _thaw_json(self.manifest.series_fingerprints)}
+                if self.manifest.series_fingerprints
+                else {}
+            ),
             "seed": self.manifest.seed,
         }
         files: dict[str, bytes] = {}
@@ -339,6 +354,7 @@ def _copy_manifest(value: RunManifest) -> RunManifest:
         data_fingerprints=value.data_fingerprints,
         funding_fingerprints=value.funding_fingerprints,
         schedule_fingerprints=value.schedule_fingerprints,
+        series_fingerprints=value.series_fingerprints,
         seed=value.seed,
     )
 

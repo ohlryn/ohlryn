@@ -127,6 +127,14 @@ def _validate_mapping_fields(
         raise SpecValidationError(f"{label} requires {missing[0]}")
 
 
+def require_positive_timeframe(value: object, label: str) -> timedelta:
+    """Require an exact positive ``timedelta``, the shape every timeframe takes."""
+
+    if type(value) is not timedelta or value <= timedelta(0):
+        raise SpecValidationError(f"{label} must be a positive timedelta")
+    return value
+
+
 def require_utc_datetime(value: object, label: str) -> datetime:
     """Validate zero UTC offset once and detach an immutable base datetime."""
 

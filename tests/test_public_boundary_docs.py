@@ -104,6 +104,13 @@ def test_public_docs_include_the_market_data_contract():
         "per-key single-flight",
         "CandleQueryService",
         "monitor remains an API client",
+        # The non-price axes are a separate value contract, not a candle one.
+        "MarketSeriesFrame",
+        "observation.date + timeframe <= as_of",
+        "the *series'* own",
+        "no OHLC envelope to satisfy",
+        "Zero is a value rather than an error",
+        "Gaps are left alone",
     ):
         assert statement in data_doc
 
