@@ -106,3 +106,21 @@ def test_public_docs_include_the_market_data_contract():
         "monitor remains an API client",
     ):
         assert statement in data_doc
+
+
+def test_public_docs_describe_the_maintenance_margin_primitive():
+    """유지증거금 primitive의 공개 계약이 문서에 고정돼 있어야 한다."""
+
+    repository = Path(__file__).parents[1]
+    index = " ".join((repository / "docs" / "index.md").read_text(encoding="utf-8").split())
+
+    for statement in (
+        "ohlryn.backtest.calculate_maintenance_margin",
+        "abs(mark_price * quantity * multiplier) * rate",
+        "without restating the arithmetic",
+        "rate outside `[0, 1)`",
+        "a negative mark never yields a negative requirement",
+        "from the same single arithmetic definition",
+        "Validation belongs to the public boundary, not to the kernel's per-candle evaluation loop",
+    ):
+        assert statement in index

@@ -597,16 +597,57 @@ def _exact_signed_exposures(
     return signed_close_notional, signed_base
 
 
+def calculate_maintenance_margin(
+    *,
+    mark_price: int | float,
+    quantity: int | float,
+    multiplier: int | float,
+    rate: int | float,
+) -> int | float:
+    """Return the maintenance margin one marked position requires.
+
+    The margin is ``abs(mark_price * quantity * multiplier) * rate``. Notional
+    is absolute so a negative mark cannot produce a negative requirement, and
+    the result is never rounded. The caller owns which price counts as the mark
+    and how per-position requirements aggregate; a cross account sums them,
+    while an isolated account marks each position at its own entry price.
+
+    Inputs are validated here, at the public boundary. The kernel's own callers
+    arrive from already-validated `RiskPosition`, `InstrumentSpec`, and
+    `LiquidationPolicySpec` values and reach the shared arithmetic directly, so
+    a per-candle, per-position evaluation loop does not re-pay this check.
+    """
+
+    mark_price = _require_finite_number(mark_price, "maintenance margin mark_price")
+    quantity = _require_positive_number(quantity, "maintenance margin quantity")
+    multiplier = _require_positive_number(multiplier, "maintenance margin multiplier")
+    rate = _require_finite_number(rate, "maintenance margin rate")
+    if not 0 <= rate < 1:
+        raise SpecValidationError("maintenance margin rate must be within [0, 1)")
+    return _maintenance_margin_amount(mark_price, quantity, multiplier, rate)
+
+
+def _maintenance_margin_amount(
+    mark_price: int | float,
+    quantity: int | float,
+    multiplier: int | float,
+    rate: int | float,
+) -> int | float:
+    """The one definition of the maintenance margin arithmetic."""
+
+    return _evaluate_finite_arithmetic(
+        lambda: abs(mark_price * quantity * multiplier) * rate,
+        "liquidation maintenance margin",
+    )
+
+
 def _maintenance_margin(
     price: int | float,
     position: RiskPosition,
     instrument: InstrumentSpec,
     rate: int | float,
 ) -> int | float:
-    return _evaluate_finite_arithmetic(
-        lambda: abs(price * position.quantity * instrument.multiplier) * rate,
-        "liquidation maintenance margin",
-    )
+    return _maintenance_margin_amount(price, position.quantity, instrument.multiplier, rate)
 
 
 def _liquidation_event(

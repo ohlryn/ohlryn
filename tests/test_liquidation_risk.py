@@ -1423,3 +1423,95 @@ class TestIsolatedLiquidationPriceApi:
             resolve_isolated_liquidation_price(
                 side=PositionSide.LONG, entry_price=10, leverage=0.5, maintenance_margin_rate=0
             )
+
+
+def test_maintenance_margin_is_public_and_owned_by_the_risk_module() -> None:
+    """유지증거금 산식의 canonical owner가 risk 모듈이고 공개 표면으로 노출된다."""
+
+    from ohlryn import backtest
+    from ohlryn.backtest import risk
+
+    assert backtest.calculate_maintenance_margin is risk.calculate_maintenance_margin
+    assert "calculate_maintenance_margin" in backtest.__all__
+
+
+def test_maintenance_margin_is_absolute_marked_notional_times_rate() -> None:
+    """유지증거금 = abs(mark * quantity * multiplier) * rate."""
+
+    from ohlryn.backtest import calculate_maintenance_margin
+
+    assert calculate_maintenance_margin(
+        mark_price=100, quantity=2, multiplier=3, rate=0.01
+    ) == pytest.approx(6)
+    assert calculate_maintenance_margin(mark_price=100, quantity=2, multiplier=1, rate=0) == 0
+
+
+def test_maintenance_margin_uses_absolute_notional_for_a_negative_mark() -> None:
+    """음수 mark(스프레드 등)에서도 노셔널은 절댓값이라 증거금이 음수가 되지 않는다."""
+
+    from ohlryn.backtest import calculate_maintenance_margin
+
+    assert calculate_maintenance_margin(
+        mark_price=-100, quantity=2, multiplier=1, rate=0.01
+    ) == pytest.approx(2)
+
+
+def test_cross_decision_maintenance_equals_the_public_primitive_summed() -> None:
+    """cross 결정의 유지증거금이 공개 primitive의 합과 정확히 같다.
+
+    산식이 두 벌 존재하지 않음을 고정한다 — 커널 내부가 primitive를 쓴다.
+    """
+
+    from ohlryn.backtest import (
+        LiquidationPolicySpec,
+        MarkPolicySpec,
+        calculate_maintenance_margin,
+        evaluate_liquidation,
+    )
+
+    rate = 0.01
+    decision = evaluate_liquidation(
+        account=_account("cross"),
+        instruments=(_instrument("LOSER"), _instrument("WINNER", currency="ETH", multiplier=2)),
+        positions=(
+            _position("loser", "LOSER", "long", entry_price=100),
+            _position("winner", "WINNER", "long", entry_price=100, quantity=3),
+        ),
+        candles=(
+            _instrument_candle("LOSER", low=50, high=60, close=55),
+            _instrument_candle("WINNER", low=170, high=180, close=175),
+        ),
+        mark_policy=MarkPolicySpec("position_worst"),
+        liquidation_policy=LiquidationPolicySpec(rate),
+        current_cash=0,
+    )
+
+    marks = {mark.position_id: mark.price for mark in decision.marks}
+    expected = calculate_maintenance_margin(
+        mark_price=marks["loser"], quantity=1, multiplier=1, rate=rate
+    ) + calculate_maintenance_margin(
+        mark_price=marks["winner"], quantity=3, multiplier=2, rate=rate
+    )
+    assert decision.cross_maintenance_margin == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    ("arguments", "message"),
+    [
+        ({"mark_price": float("nan")}, "mark_price"),
+        ({"mark_price": float("inf")}, "mark_price"),
+        ({"quantity": 0}, "quantity"),
+        ({"quantity": -1}, "quantity"),
+        ({"multiplier": 0}, "multiplier"),
+        ({"rate": -0.01}, "rate"),
+        ({"rate": 1}, "rate"),
+    ],
+)
+def test_maintenance_margin_rejects_invalid_inputs(arguments: dict, message: str) -> None:
+    """정책이 보장하는 입력 범위를 primitive도 스스로 fail-closed로 검사한다."""
+
+    from ohlryn.backtest import SpecValidationError, calculate_maintenance_margin
+
+    call = {"mark_price": 100, "quantity": 1, "multiplier": 1, "rate": 0.01} | arguments
+    with pytest.raises(SpecValidationError, match=message):
+        calculate_maintenance_margin(**call)

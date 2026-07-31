@@ -79,6 +79,7 @@ from ohlryn.backtest.risk import (
     LiquidationEvent,
     PositionMark,
     RiskPosition,
+    calculate_maintenance_margin,
     evaluate_liquidation,
     resolve_isolated_liquidation_price,
 )
@@ -201,6 +202,7 @@ __all__ = [
     "build_generic_summary",
     "calculate_fill_cost",
     "calculate_funding_cost",
+    "calculate_maintenance_margin",
     "derive_child_seed",
     "evaluate_liquidation",
     "resolve_isolated_liquidation_price",

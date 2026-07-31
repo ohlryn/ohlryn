@@ -306,6 +306,20 @@ isolated event maintenance uses entry notional,
 `abs(entry * quantity * multiplier) * rate`; cross maintenance instead uses
 current marked notional as described above.
 
+`ohlryn.backtest.calculate_maintenance_margin` exposes that per-position
+requirement on its own, so a caller holding its own position book computes the
+same number without restating the arithmetic. It takes a keyword-only
+`mark_price`, `quantity`, `multiplier`, and `rate`, returns
+`abs(mark_price * quantity * multiplier) * rate` unrounded, and rejects a
+non-finite mark, a non-positive quantity or multiplier, and a rate outside
+`[0, 1)`. Notional is absolute, so a negative mark never yields a negative
+requirement. The caller owns which price counts as the mark and how the
+per-position requirements aggregate; `evaluate_liquidation` computes both its
+cross sum and its isolated event maintenance from the same single arithmetic
+definition. Validation belongs to the public boundary, not to the kernel's
+per-candle evaluation loop, so the kernel reaches that shared arithmetic
+directly from values its own specs already validated.
+
 `margin.cash` is `supported` only through the causal bar-event toy tracer's one
 long cash position, entry sufficiency check, and per-event cash risk evaluation.
 `margin.cross` and `margin.isolated` remain `unsupported`; the corresponding
