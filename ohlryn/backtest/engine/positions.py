@@ -1,0 +1,1177 @@
+"""Fill execution, position book-keeping and the equity curve of a run.
+
+Cash, position fills and funding settle in a canonical
+:class:`~ohlryn.backtest.ledger.AccountLedger`, and fill prices come from the
+canonical cost primitives. What lives here is the policy layer above them: the
+capital checks that silently clamp a stake instead of failing the run, the
+conversion of an over-sized reduce into a full close, per-strategy capital
+weights, stake-denominated slippage and commission statistics, and the marking
+policy behind the equity curve.
+"""
+
+import math
+from datetime import UTC, datetime
+from itertools import count
+
+from ohlryn.backtest.accounting import calculate_fill_cost, calculate_funding_cost
+from ohlryn.backtest.engine.market import MarketType
+from ohlryn.backtest.engine.numbers import exact_number
+from ohlryn.backtest.ledger import AccountLedger
+from ohlryn.backtest.spec import (
+    AccountSpec,
+    CostComponentSpec,
+    CostModelSpec,
+    InstrumentSpec,
+    MarginPolicy,
+    MarginSpec,
+    SpecValidationError,
+)
+from ohlryn.models.trade import (
+    Order,
+    OrderType,
+    PositionEffect,
+    PositionSide,
+    TakeProfitRequest,
+    Trade,
+)
+from ohlryn.strategy.services import Repository
+
+_LEDGER_SETTLEMENT = "QUOTE"
+
+
+def _numeric_or_zero(value: object) -> float:
+    """Normalize initial capital, treating a non-finite or non-number as zero."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        number = float(value)
+        if math.isfinite(number):
+            return number
+    return 0.0
+
+
+def _as_utc(timestamp: datetime) -> datetime:
+    """Read a naive instant as UTC and convert an aware one."""
+    if timestamp.tzinfo is None:
+        return timestamp.replace(tzinfo=UTC)
+    return timestamp.astimezone(UTC)
+
+
+def _proportional_component(rate: object) -> CostComponentSpec:
+    """Normalize a rate onto the canonical cost spec.
+
+    Only real scalars are accepted. Anything else is demoted to a disabled
+    zero-rate component rather than coerced: a coercing ``float()`` would turn a
+    stand-in object answering ``__float__`` into a silent 100% rate.
+    """
+    if not isinstance(rate, (int, float)) or isinstance(rate, bool):
+        return CostComponentSpec(enabled=False, model="none", rate=0)
+    number = float(rate)
+    if not math.isfinite(number) or number == 0:
+        return CostComponentSpec(enabled=False, model="none", rate=0)
+    return CostComponentSpec(enabled=True, model="proportional", rate=number)
+
+
+def _canonical_funding_fee(notional: float, funding_rate: float, side: PositionSide) -> float:
+    """Canonical funding sign: long pays a positive rate, short receives it."""
+    funding_model = CostModelSpec(
+        commission=CostComponentSpec(enabled=False, model="none", rate=0),
+        slippage=CostComponentSpec(enabled=False, model="none", rate=0),
+        funding=CostComponentSpec(enabled=True, model="fixed_rate", rate=float(funding_rate)),
+    )
+    return calculate_funding_cost(funding_model, notional=notional, side=side)
+
+
+def _net_worst_best_marks(
+    positions: list[tuple[str, Trade]],
+    prices: dict[str, float],
+    low_prices: dict[str, float] | None,
+    high_prices: dict[str, float] | None,
+) -> dict[str, tuple[float, float]]:
+    """Mark every position on one underlying by that underlying's net direction.
+
+    Separate accounts mark each position at its own worst price (long at the
+    low, short at the high). Under portfolio margin that double-counts the
+    candle range for a delta-neutral hedge, because the long leg and the short
+    leg of the same underlying get marked at two different prices of the same
+    candle, which reports an unrealistically deep intra-candle drawdown. Marking
+    by net notional direction makes the hedge cancel, matching how liquidation
+    is checked under the same policy.
+
+    - net long  -> worst is the low, best is the high
+    - net short -> worst is the high, best is the low
+    - net flat  -> no intra-candle shock in either direction
+
+    Args:
+        positions: [(pair, position)] where each position carries a side and
+            a current amount.
+
+    Returns:
+        {pair: (worst_price, best_price)}
+    """
+    net_by_underlying: dict[str, float] = {}
+    pairs_by_underlying: dict[str, list[str]] = {}
+    for pair, position in positions:
+        underlying = pair.split("/")[0]
+        notional = abs(position.current_amount) * prices.get(pair, 0.0)
+        signed = notional if position.side == PositionSide.LONG else -notional
+        net_by_underlying[underlying] = net_by_underlying.get(underlying, 0.0) + signed
+        pairs_by_underlying.setdefault(underlying, []).append(pair)
+
+    marks: dict[str, tuple[float, float]] = {}
+    for underlying, net in net_by_underlying.items():
+        for pair in pairs_by_underlying[underlying]:
+            cur = prices.get(pair, 0.0)
+            lo = (low_prices or {}).get(pair, cur)
+            hi = (high_prices or {}).get(pair, cur)
+            if net > 0:
+                marks[pair] = (lo, hi)
+            elif net < 0:
+                marks[pair] = (hi, lo)
+            else:
+                marks[pair] = (cur, cur)
+    return marks
+
+
+class PositionManager:
+    """Execute fills for one account and mirror them as trades."""
+
+    def __init__(
+        self,
+        initial_capital: float,
+        commission_rate: float,
+        slippage_rate: float,
+        market_type: MarketType,
+        repository: Repository,
+    ):
+        self.initial_capital = initial_capital
+        self.commission_rate = commission_rate
+        self.slippage_rate = slippage_rate
+        # Only the surface this manager actually consumes is configured here:
+        # the execution price. Commission is a single multiplication owned by
+        # `_calculate_fees`, and funding builds a per-call model.
+        self._ohlryn_cost_model = CostModelSpec(
+            commission=_proportional_component(commission_rate),
+            slippage=_proportional_component(slippage_rate),
+            funding=CostComponentSpec(enabled=False, model="none", rate=0),
+        )
+        # Cash and the position book are owned by the canonical ledger. The
+        # cross policy permits margin-style accounting, account stop and
+        # funding together, which matches this manager's single convention;
+        # there is no leverage cap here, so the ledger's is left effectively
+        # unbounded. Instruments register lazily on first fill.
+        self._ledger = AccountLedger(
+            AccountSpec(
+                settlement_currency=_LEDGER_SETTLEMENT,
+                initial_cash=_numeric_or_zero(initial_capital),
+                margin=MarginSpec(
+                    policy=MarginPolicy.CROSS,
+                    leverage=1_000_000,
+                    borrow_enabled=False,
+                    naked_short_enabled=True,
+                ),
+            ),
+            (),
+            self._ohlryn_cost_model,
+        )
+        self._ledger_ids: dict[object, str] = {}
+        self._ledger_pairs: set[str] = set()
+        self._ledger_seq = count(1)
+        # Cash movement settled outside the ledger. Only a position the ledger
+        # does not hold reaches this path.
+        self._external_cash_delta = 0.0
+        self.current_trades: dict[str, Trade | None] = {}
+        self.repository = repository
+        self.equity_curve: list[dict] = []
+        self.market_type = market_type
+        self._order_id_counter = count(1)
+
+    @property
+    def current_capital(self) -> float:
+        """Ledger cash plus any balance settled outside it."""
+        return self._ledger.cash + self._external_cash_delta
+
+    @current_capital.setter
+    def current_capital(self, value: float) -> None:
+        """Translate a forced capital assignment so both books agree.
+
+        A wipe to zero after every position has closed is expressed as the
+        ledger's own account stop. Any other forced value describes a state the
+        ledger cannot reach on its own, so it is carried as an external delta
+        and later ledger settlements accumulate on top of it.
+        """
+        if value == 0 and not self._ledger.snapshot().open_positions:
+            self._ledger.apply_account_stop()
+            self._external_cash_delta = 0.0
+            return
+        self._external_cash_delta = value - self._ledger.cash
+
+    def _trade_key(self, trade: Trade) -> object:
+        return trade.pair
+
+    def _ensure_instrument(self, pair: str) -> None:
+        if pair in self._ledger_pairs:
+            return
+        base_currency = pair.split("/")[0] or pair
+        self._ledger.register_instrument(
+            InstrumentSpec(
+                id=pair,
+                currency=base_currency,
+                settlement_currency=_LEDGER_SETTLEMENT,
+                instrument_type="perp",
+                multiplier=1,
+                tick_size=1e-12,
+                quantity_step=1e-12,
+            )
+        )
+        self._ledger_pairs.add(pair)
+
+    # The stake-to-quantity round trip leaves a float residue of about 1e-13,
+    # which can push an exactly-full entry or increase past the ledger's free
+    # margin check. Shave the size once and retry before giving up.
+    _MARGIN_SHAVE = 1e-9
+
+    def _ledger_open(
+        self,
+        key: object,
+        pair: str,
+        side: PositionSide,
+        amount: float,
+        price: float,
+        timestamp: datetime,
+        leverage: int | float,
+    ) -> float | None:
+        """Open in the ledger, answering the filled quantity or None if refused."""
+        self._ensure_instrument(pair)
+        position_id = f"{key}#{next(self._ledger_seq)}"
+        moment = _as_utc(timestamp)
+        for attempt_amount in (amount, amount * (1 - self._MARGIN_SHAVE)):
+            try:
+                self._ledger.open_position(
+                    position_id=position_id,
+                    instrument_id=pair,
+                    side=side,
+                    quantity=exact_number(attempt_amount),
+                    reference_price=exact_number(price),
+                    timestamp=moment,
+                    signal_time=moment,
+                    leverage=exact_number(leverage),
+                )
+            except SpecValidationError as exc:
+                if "free margin" in str(exc):
+                    continue
+                print(f"{timestamp}: {pair} ledger rejected entry: {exc}")
+                return None
+            self._ledger_ids[key] = position_id
+            return attempt_amount
+        print(f"{timestamp}: {pair} ledger rejected entry: insufficient free margin")
+        return None
+
+    def _ledger_close(self, key: object, price: float, timestamp: datetime) -> None:
+        position_id = self._ledger_ids.pop(key, None)
+        if position_id is None:
+            print(f"{timestamp}: no ledger position for {key}; close skipped in the ledger")
+            return
+        moment = _as_utc(timestamp)
+        self._ledger.close_position(
+            position_id=position_id,
+            reference_price=exact_number(price),
+            timestamp=moment,
+            signal_time=moment,
+        )
+
+    def _ledger_increase(
+        self, key: object, amount: float, price: float, timestamp: datetime
+    ) -> float | None:
+        """Increase in the ledger, answering the filled quantity or None if refused."""
+        moment = _as_utc(timestamp)
+        for attempt_amount in (amount, amount * (1 - self._MARGIN_SHAVE)):
+            try:
+                self._ledger.increase_position(
+                    position_id=self._ledger_ids[key],
+                    quantity=exact_number(attempt_amount),
+                    reference_price=exact_number(price),
+                    timestamp=moment,
+                    signal_time=moment,
+                )
+            except SpecValidationError as exc:
+                if "free margin" in str(exc):
+                    continue
+                print(f"{timestamp}: {key} ledger rejected increase: {exc}")
+                return None
+            return attempt_amount
+        print(f"{timestamp}: {key} ledger rejected increase: insufficient free margin")
+        return None
+
+    def _ledger_reduce(
+        self, key: object, amount: float, price: float, timestamp: datetime
+    ) -> float | None:
+        """Reduce in the ledger, answering the quantity or None if refused."""
+        moment = _as_utc(timestamp)
+        try:
+            self._ledger_reduce_call(key, amount, price, moment)
+        except SpecValidationError as exc:
+            print(f"{timestamp}: {key} ledger rejected reduce: {exc}")
+            return None
+        return amount
+
+    def _ledger_reduce_call(
+        self, key: object, amount: float, price: float, moment: datetime
+    ) -> None:
+        self._ledger.reduce_position(
+            position_id=self._ledger_ids[key],
+            quantity=exact_number(amount),
+            reference_price=exact_number(price),
+            timestamp=moment,
+            signal_time=moment,
+        )
+
+    def _calculate_position_size(
+        self,
+        capital: float,
+        price: float,
+        leverage: int,
+        risk_per_trade: float = 1,
+    ) -> int | float:
+        """Size a position, rounding to whole shares for an equity."""
+        position_value = capital * risk_per_trade
+        if self.market_type == MarketType.STOCK:
+            return int(position_value / price) * leverage
+        elif self.market_type == MarketType.CRYPTO:
+            return position_value / price * leverage
+        raise ValueError(f"Invalid market type: {self.market_type}")
+
+    def _apply_slippage(self, price: float, side: PositionSide) -> float:
+        """Resolve the execution price through the canonical fill arithmetic.
+
+        ``side`` carries the fill direction (long buys, short sells), which is
+        exactly the mapping the canonical OPEN effect applies.
+        """
+        return calculate_fill_cost(
+            self._ohlryn_cost_model,
+            reference_price=exact_number(price),
+            quantity=1,
+            multiplier=1,
+            side=side,
+            effect=PositionEffect.OPEN,
+        ).execution_price
+
+    def _calculate_fees(self, position_value: float) -> float:
+        return position_value * self.commission_rate
+
+    def get_capital(self, config_name: str | None = None) -> float:
+        """Available capital. A single-account manager applies no weight."""
+        return self.current_capital
+
+    def get_capital_for_pair(self, pair: str) -> float:
+        """Available capital for a pair. A single-account manager applies no weight."""
+        return self.current_capital
+
+    def get_position(self, pair: str) -> Trade | None:
+        return self.current_trades.get(pair, None)
+
+    def has_position(self, pair: str) -> bool:
+        return self.get_position(pair) is not None
+
+    async def open_position(
+        self,
+        pair: str,
+        side: PositionSide,
+        price: float,
+        timestamp: datetime,
+        stake_amount: float,
+        leverage: int = 1,
+        stop_loss: float | None = None,
+        take_profit: float | None = None,
+        tag: str | None = None,
+    ) -> Trade | None:
+        """Open a position for a pair that does not already hold one."""
+        self.current_trades.setdefault(pair, None)
+        if self.current_trades[pair] is not None:
+            print(f"pair {pair} already has a position")
+            return None
+
+        execution_price = self._apply_slippage(price, side)
+        entry_slippage = abs(execution_price - price) / price * stake_amount * leverage
+        if stake_amount <= 0:
+            return None
+
+        used_margin = self.get_used_margin()
+        available_capital = self.current_capital - used_margin
+        if stake_amount > available_capital:
+            print(
+                f"{timestamp}: {pair} Insufficient capital. "
+                f"Required: {stake_amount:.2f}, Available: {available_capital:.2f}"
+            )
+            stake_amount = available_capital
+
+        amount = (stake_amount / execution_price) * leverage
+
+        # The ledger fills first: if it refuses, no trade mirror is created.
+        final_amount = self._ledger_open(pair, pair, side, amount, price, timestamp, leverage)
+        if final_amount is None:
+            return None
+        amount = final_amount
+        position_value = execution_price * amount
+        fees = self._calculate_fees(position_value)
+
+        tp_req = None
+        if take_profit is not None:
+            tp_req = TakeProfitRequest.from_result(take_profit)
+
+        trade = Trade(
+            pair=pair,
+            entry_date=timestamp,
+            entry_price=execution_price,
+            side=side,
+            amount=amount,
+            leverage=leverage,
+            stake_amount=stake_amount,
+            fees=fees,
+            slippage=entry_slippage,
+            stop_loss=stop_loss,
+            take_profit_request=tp_req,
+        )
+        order_id = str(next(self._order_id_counter))
+        entry_order = Order(
+            order_id=order_id,
+            client_order_id=order_id,
+            timestamp=timestamp,
+            symbol=pair,
+            order_type=OrderType.MARKET,
+            position_effect=PositionEffect.OPEN,
+            side=side,
+            price=price,
+            avg_price=execution_price,
+            amount=amount,
+            stake_amount=stake_amount,
+            fees=fees,
+            slippage=entry_slippage,
+            tag=tag,
+        )
+
+        # Routing through add_order keeps averaging and state in one place.
+        trade.add_order(entry_order)
+
+        self.current_trades[pair] = trade
+        return trade
+
+    async def close_position(
+        self,
+        pair: str,
+        price: float,
+        current_time: datetime,
+        tag: str | None = None,
+    ) -> Trade | None:
+        """Close the open position on a pair."""
+        self.current_trades.setdefault(pair, None)
+        trade = self.current_trades[pair]
+        if trade is None:
+            return None
+
+        execution_price = self._apply_slippage(
+            price, PositionSide.SHORT if trade.side == PositionSide.LONG else PositionSide.LONG
+        )
+
+        # Fees are charged on what remains of the position.
+        position_value = execution_price * trade.current_amount
+        exit_fees = self._calculate_fees(position_value)
+        exit_slippage = (
+            abs(execution_price - price) / price * trade.current_stake_amount * trade.leverage
+        )
+
+        order_id = str(next(self._order_id_counter))
+        exit_order = Order(
+            order_id=order_id,
+            client_order_id=order_id,
+            timestamp=current_time,
+            order_type=OrderType.MARKET,
+            position_effect=PositionEffect.CLOSE,
+            symbol=trade.pair,
+            side=PositionSide.SHORT if trade.side == PositionSide.LONG else PositionSide.LONG,
+            price=price,
+            avg_price=execution_price,
+            amount=trade.current_amount,
+            stake_amount=trade.current_stake_amount,
+            fees=exit_fees,
+            slippage=exit_slippage,
+            tag=tag,
+        )
+        trade.add_order(exit_order)
+
+        # Realized profit and fees settle in the ledger.
+        self._ledger_close(pair, price, current_time)
+
+        await self.repository.save_trade(trade)
+
+        del self.current_trades[pair]
+        return trade
+
+    def add_initial_equity(self, timestamp: datetime) -> float:
+        """Seed the equity curve with the opening balance."""
+        self.equity_curve.append(
+            {
+                "timestamp": timestamp,
+                "equity": self.current_capital,
+                "unrealized_pnl": 0,
+                "realized_pnl": 0,
+                "capital": self.current_capital,
+                # Without these the first row is NaN and every intra-candle
+                # low measured against it is NaN too.
+                "min_equity": self.current_capital,
+                "max_equity": self.current_capital,
+            }
+        )
+        return self.current_capital
+
+    def update_equity(
+        self,
+        current_time: datetime,
+        prices: dict[str, float],
+        low_prices: dict[str, float] | None = None,
+        high_prices: dict[str, float] | None = None,
+        portfolio_margin: bool = False,
+    ) -> float:
+        """Append one equity-curve record for the candle just resolved."""
+        unrealized_pnl = 0.0
+        min_unrealized_pnl = 0.0
+        max_unrealized_pnl = 0.0
+        current_equity = self.current_capital
+
+        marks = None
+        if portfolio_margin:
+            active = [
+                (p, pos)
+                for p, pos in self.current_trades.items()
+                if pos is not None and prices.get(p) is not None
+            ]
+            marks = _net_worst_best_marks(active, prices, low_prices, high_prices)
+
+        for pair, position in self.current_trades.items():
+            if position is None:
+                continue
+
+            price = prices.get(pair)
+            if price is None:
+                continue
+
+            position_unrealized_pnl = position.calculate_unrealized_pnl(price)
+            unrealized_pnl += position_unrealized_pnl
+
+            if marks is not None:
+                worst_price, best_price = marks[pair]
+            elif position.side == PositionSide.LONG:
+                worst_price = low_prices.get(pair, price) if low_prices else price
+                best_price = high_prices.get(pair, price) if high_prices else price
+            else:
+                worst_price = high_prices.get(pair, price) if high_prices else price
+                best_price = low_prices.get(pair, price) if low_prices else price
+
+            min_unrealized_pnl += position.calculate_unrealized_pnl(worst_price)
+            max_unrealized_pnl += position.calculate_unrealized_pnl(best_price)
+
+        current_equity += unrealized_pnl
+        min_equity = self.current_capital + min_unrealized_pnl
+        max_equity = self.current_capital + max_unrealized_pnl
+
+        self.equity_curve.append(
+            {
+                "timestamp": current_time,
+                "capital": self.current_capital,
+                "equity": current_equity,
+                "min_equity": min_equity,
+                "max_equity": max_equity,
+                "unrealized_pnl": unrealized_pnl,
+                "realized_pnl": self.current_capital - self.initial_capital,
+            }
+        )
+
+        return current_equity
+
+    async def adjust_position(
+        self,
+        pair: str,
+        stake_amount: float,
+        price: float,
+        timestamp: datetime,
+        tag: str | None = None,
+    ) -> Order | None:
+        """Increase or reduce an open position by a stake amount.
+
+        Args:
+            pair: the instrument to adjust.
+            stake_amount: positive to increase, negative to reduce.
+            price: the reference price of the adjustment.
+            timestamp: when the adjustment happens.
+            tag: order tag.
+
+        Returns:
+            The order that was filled, or None when nothing was.
+        """
+        trade = self.get_position(pair)
+        if trade is None or not trade.is_open:
+            return None
+
+        if stake_amount > 0:
+            used_margin = self.get_used_margin()
+            available_capital = self.current_capital - used_margin
+            if stake_amount > available_capital:
+                print(
+                    f"{timestamp}: {pair} Insufficient capital for adjustment. "
+                    f"Required: {stake_amount:.2f}, Available: {available_capital:.2f}"
+                )
+                return None
+
+            return await self._increase_position(trade, stake_amount, price, timestamp, tag)
+        elif stake_amount < 0:
+            return await self._decrease_position(trade, abs(stake_amount), price, timestamp, tag)
+        else:
+            return None
+
+    def _apply_capital_delta(self, delta: float) -> None:
+        """Adjust the balance settled outside the ledger."""
+        self._external_cash_delta += delta
+
+    async def _increase_position(
+        self,
+        trade: Trade,
+        stake_amount: float,
+        price: float,
+        timestamp: datetime,
+        tag: str | None = None,
+    ) -> Order | None:
+        execution_price = self._apply_slippage(price, trade.side)
+        amount = (stake_amount / execution_price) * trade.leverage
+        position_value = execution_price * amount
+        fees = self._calculate_fees(position_value)
+        slippage = abs(execution_price - price) / price * stake_amount * trade.leverage
+
+        order_id = str(next(self._order_id_counter))
+        order = Order(
+            order_id=order_id,
+            client_order_id=order_id,
+            timestamp=timestamp,
+            order_type=OrderType.MARKET,
+            position_effect=PositionEffect.ADD,
+            symbol=trade.pair,
+            side=trade.side,
+            price=price,
+            avg_price=execution_price,
+            amount=amount,
+            stake_amount=stake_amount,
+            fees=fees,
+            slippage=slippage,
+            tag=tag,
+        )
+
+        # The ledger fills first: if it refuses, the mirror is left untouched.
+        final_amount = self._ledger_increase(
+            self._trade_key(trade), order.amount, price, timestamp
+        )
+        if final_amount is None:
+            return None
+        order.amount = final_amount
+        order.stake_amount = (final_amount / trade.leverage) * order.avg_price
+
+        trade.add_order(order)
+
+        return order
+
+    async def _decrease_position(
+        self,
+        trade: Trade,
+        stake_amount: float,
+        price: float,
+        timestamp: datetime,
+        tag: str | None = None,
+    ) -> Order | None:
+        execution_price = self._apply_slippage(
+            price, PositionSide.SHORT if trade.side == PositionSide.LONG else PositionSide.LONG
+        )
+
+        requested_amount = (stake_amount / execution_price) * trade.leverage
+
+        # A reduce larger than the position becomes a full close.
+        if requested_amount >= trade.current_amount:
+            closed_trade = await self.close_position(trade.pair, price, timestamp)
+            if closed_trade is None:
+                raise ValueError("Failed to close position")
+
+            closed_trade.orders[-1].tag = tag
+            return closed_trade.orders[-1]
+
+        amount = requested_amount
+        position_value = execution_price * amount
+        fees = self._calculate_fees(position_value)
+        slippage = abs(execution_price - price) / price * amount * trade.leverage
+
+        order_id = str(next(self._order_id_counter))
+        order = Order(
+            order_id=order_id,
+            client_order_id=order_id,
+            timestamp=timestamp,
+            order_type=OrderType.MARKET,
+            position_effect=PositionEffect.REDUCE,
+            symbol=trade.pair,
+            side=PositionSide.SHORT if trade.side == PositionSide.LONG else PositionSide.LONG,
+            price=price,
+            avg_price=execution_price,
+            amount=amount,
+            stake_amount=stake_amount,
+            fees=fees,
+            slippage=slippage,
+            tag=tag,
+        )
+
+        # The ledger fills first: if it refuses, the mirror is left untouched.
+        if self._ledger_reduce(self._trade_key(trade), order.amount, price, timestamp) is None:
+            return None
+
+        trade.add_order(order)
+
+        return order
+
+    def apply_funding_fee(
+        self,
+        pair: str,
+        funding_rate: float,
+        current_price: float,
+        timestamp: datetime,
+    ) -> float:
+        """Settle funding on an open position and adjust capital.
+
+        The charge is ``current_amount * current_price * funding_rate``. A long
+        pays a positive rate and receives a negative one; a short is the mirror.
+
+        Args:
+            pair: the instrument being charged.
+            funding_rate: the 8h rate, or the sum of the rates a candle spans.
+            current_price: the price the notional is measured at.
+            timestamp: when the settlement happens.
+
+        Returns:
+            The settled amount, positive when a long pays.
+        """
+        trade = self.get_position(pair)
+        if trade is None or not trade.is_open:
+            return 0.0
+        if funding_rate == 0.0:
+            return 0.0
+
+        return self._settle_funding(trade, funding_rate, current_price, timestamp)
+
+    def _settle_funding(
+        self, trade: Trade, funding_rate: float, current_price: float, timestamp: datetime
+    ) -> float:
+        """Settle funding in the ledger with an explicit rate.
+
+        A position the ledger does not hold is charged with the canonical
+        arithmetic and settled as an external delta instead.
+        """
+        key = self._trade_key(trade)
+        position_id = self._ledger_ids.get(key)
+        if position_id is None:
+            notional = trade.current_amount * current_price
+            fee = _canonical_funding_fee(notional, funding_rate, trade.side)
+            self._apply_capital_delta(-fee)
+        else:
+            event = self._ledger.apply_funding(
+                position_id=position_id,
+                reference_price=exact_number(current_price),
+                timestamp=_as_utc(timestamp),
+                rate=float(funding_rate),
+            )
+            fee = event.amount
+        trade.funding_fee += fee
+        return fee
+
+    def get_used_margin(self) -> float:
+        """Stake committed across every open position."""
+        used_margin = 0.0
+        for trade in self.current_trades.values():
+            if trade is not None and trade.is_open:
+                used_margin += trade.current_stake_amount
+        return used_margin
+
+    def get_total_maintenance_margin(
+        self, current_prices: dict[str, float], maintenance_margin_rate: float
+    ) -> float:
+        """Maintenance margin required by every open position."""
+        total_maintenance_margin = 0.0
+        for pair, trade in self.current_trades.items():
+            if trade is not None and trade.is_open:
+                price = current_prices.get(pair)
+                if price is None:
+                    continue
+                position_value = price * trade.current_amount
+                total_maintenance_margin += position_value * maintenance_margin_rate
+        return total_maintenance_margin
+
+    def get_total_equity(self, current_prices: dict[str, float]) -> float:
+        """Realized capital plus unrealized profit at the given prices."""
+        unrealized_pnl = 0.0
+        for pair, trade in self.current_trades.items():
+            if trade is not None and trade.is_open:
+                price = current_prices.get(pair)
+                if price is None:
+                    continue
+                unrealized_pnl += trade.calculate_unrealized_pnl(price)
+
+        return self.current_capital + unrealized_pnl
+
+
+class EnsemblePositionManager(PositionManager):
+    """Hold an independent position per strategy on the same pair."""
+
+    def __init__(
+        self,
+        initial_capital: float,
+        commission_rate: float,
+        slippage_rate: float,
+        market_type: MarketType,
+        repository: Repository,
+        strategy_weights: dict[str, float],
+    ):
+        super().__init__(initial_capital, commission_rate, slippage_rate, market_type, repository)
+        self.strategy_weights = strategy_weights
+        # The book is keyed by (pair, strategy_id) instead of by pair. Capital
+        # stays on the single shared ledger; a strategy's share is a weight
+        # applied on read.
+        self.current_trades: dict[tuple[str, str], Trade | None] = {}  # type: ignore[assignment]
+
+    def _trade_key(self, trade: Trade) -> object:
+        return (trade.pair, trade.strategy_id)
+
+    def get_capital(self, strategy_id: str | None = None) -> float:
+        """Capital available to a strategy after its weight."""
+        if strategy_id is None:
+            return self.current_capital
+        weight = self.strategy_weights.get(strategy_id, 1.0)
+        return self.current_capital * weight
+
+    def get_position(self, pair: str, strategy_id: str | None = None) -> Trade | None:
+        assert strategy_id is not None, "strategy_id must be provided"
+        return self.current_trades.get((pair, strategy_id), None)
+
+    def has_position(self, pair: str, strategy_id: str | None = None) -> bool:
+        return self.get_position(pair, strategy_id=strategy_id) is not None
+
+    async def open_position(
+        self,
+        pair: str,
+        side: PositionSide,
+        price: float,
+        timestamp: datetime,
+        stake_amount: float,
+        leverage: int = 1,
+        stop_loss: float | None = None,
+        take_profit: float | None = None,
+        tag: str | None = None,
+        strategy_id: str | None = None,
+    ) -> Trade | None:
+        """Open a position on behalf of one strategy, within its weighted share."""
+        sid = strategy_id
+        assert sid is not None, "strategy_id must be provided"
+        key = (pair, sid)
+        self.current_trades.setdefault(key, None)
+        if self.current_trades[key] is not None:
+            print(f"pair {pair} (strategy {sid}) already has a position")
+            return None
+
+        # The stake already comes from weighted capital, so the strategy's own
+        # headroom is measured unweighted here; that absorbs the shortfall a
+        # commission introduces.
+        strategy_margin = self._get_strategy_used_margin(sid)
+        strategy_available = self.current_capital - strategy_margin
+        if stake_amount > strategy_available:
+            if strategy_available <= 0:
+                print(
+                    f"{timestamp}: {pair} [{sid}] Strategy capital exhausted. "
+                    f"Margin used: {strategy_margin:.2f}, "
+                    f"Capital: {self.current_capital:.2f}"
+                )
+                return None
+            print(
+                f"{timestamp}: {pair} [{sid}] Strategy capital insufficient. "
+                f"Required: {stake_amount:.2f}, Available: {strategy_available:.2f}"
+            )
+            stake_amount = strategy_available
+
+        # Capital is shared, so the account-wide headroom bounds it too.
+        used_margin = self.get_used_margin()
+        overall_available = self.current_capital - used_margin
+        if stake_amount > overall_available:
+            if overall_available <= 0:
+                print(
+                    f"{timestamp}: {pair} [{sid}] Overall capital exhausted. "
+                    f"Total margin: {used_margin:.2f}, Capital: {self.current_capital:.2f}"
+                )
+                return None
+            print(
+                f"{timestamp}: {pair} [{sid}] Overall capital insufficient. "
+                f"Required: {stake_amount:.2f}, Available: {overall_available:.2f}"
+            )
+            stake_amount = overall_available
+
+        if stake_amount <= 0:
+            return None
+
+        execution_price = self._apply_slippage(price, side)
+        entry_slippage = abs(execution_price - price) / price * stake_amount * leverage
+
+        amount = (stake_amount / execution_price) * leverage
+        final_amount = self._ledger_open(key, pair, side, amount, price, timestamp, leverage)
+        if final_amount is None:
+            return None
+        amount = final_amount
+        position_value = execution_price * amount
+        fees = self._calculate_fees(position_value)
+
+        tp_req = None
+        if take_profit is not None:
+            tp_req = TakeProfitRequest.from_result(take_profit)
+
+        trade = Trade(
+            pair=pair,
+            entry_date=timestamp,
+            entry_price=execution_price,
+            side=side,
+            amount=amount,
+            leverage=leverage,
+            stake_amount=stake_amount,
+            fees=fees,
+            slippage=entry_slippage,
+            stop_loss=stop_loss,
+            take_profit_request=tp_req,
+            strategy_id=sid,
+        )
+
+        order_id = str(next(self._order_id_counter))
+        entry_order = Order(
+            order_id=order_id,
+            client_order_id=order_id,
+            timestamp=timestamp,
+            symbol=pair,
+            order_type=OrderType.MARKET,
+            position_effect=PositionEffect.OPEN,
+            side=side,
+            price=price,
+            avg_price=execution_price,
+            amount=amount,
+            stake_amount=stake_amount,
+            fees=fees,
+            slippage=entry_slippage,
+            tag=tag,
+        )
+        trade.add_order(entry_order)
+        self.current_trades[key] = trade
+        return trade
+
+    async def close_position(
+        self,
+        pair: str,
+        price: float,
+        current_time: datetime,
+        tag: str | None = None,
+        strategy_id: str | None = None,
+    ) -> Trade | None:
+        """Close one strategy's position on a pair."""
+        sid = strategy_id
+        assert sid is not None, "strategy_id must be provided"
+        key = (pair, sid)
+        self.current_trades.setdefault(key, None)
+        trade = self.current_trades[key]
+        if trade is None:
+            return None
+
+        execution_price = self._apply_slippage(
+            price, PositionSide.SHORT if trade.side == PositionSide.LONG else PositionSide.LONG
+        )
+        position_value = execution_price * trade.current_amount
+        exit_fees = self._calculate_fees(position_value)
+        exit_slippage = (
+            abs(execution_price - price) / price * trade.current_stake_amount * trade.leverage
+        )
+
+        order_id = str(next(self._order_id_counter))
+        exit_order = Order(
+            order_id=order_id,
+            client_order_id=order_id,
+            timestamp=current_time,
+            order_type=OrderType.MARKET,
+            position_effect=PositionEffect.CLOSE,
+            symbol=trade.pair,
+            side=PositionSide.SHORT if trade.side == PositionSide.LONG else PositionSide.LONG,
+            price=price,
+            avg_price=execution_price,
+            amount=trade.current_amount,
+            stake_amount=trade.current_stake_amount,
+            fees=exit_fees,
+            slippage=exit_slippage,
+            tag=tag,
+        )
+        trade.add_order(exit_order)
+        self._ledger_close(key, price, current_time)
+        await self.repository.save_trade(trade)
+        del self.current_trades[key]
+        return trade
+
+    async def adjust_position(
+        self,
+        pair: str,
+        stake_amount: float,
+        price: float,
+        timestamp: datetime,
+        tag: str | None = None,
+        strategy_id: str | None = None,
+    ) -> Order | None:
+        """Increase or reduce one strategy's position on a pair."""
+        sid = strategy_id
+        trade = self.get_position(pair, strategy_id=sid)
+        if trade is None or not trade.is_open:
+            return None
+
+        if stake_amount > 0:
+            used_margin = self.get_used_margin()
+            available = self.current_capital - used_margin
+            if stake_amount > available:
+                return None
+            assert sid is not None, "strategy_id must be provided"
+            weight = self.strategy_weights[sid]
+            strategy_margin = self._get_strategy_used_margin(sid)
+            strategy_available = self.current_capital * weight - strategy_margin
+            if stake_amount > strategy_available:
+                return None
+            return await self._increase_position(trade, stake_amount, price, timestamp, tag)
+        elif stake_amount < 0:
+            return await self._decrease_position(trade, abs(stake_amount), price, timestamp, tag)
+        return None
+
+    def get_used_margin(self) -> float:
+        """Stake committed across every strategy."""
+        used_margin = 0.0
+        for trade in self.current_trades.values():
+            if trade is not None and trade.is_open:
+                used_margin += trade.current_stake_amount
+        return used_margin
+
+    def _get_strategy_used_margin(self, strategy_id: str) -> float:
+        """Stake committed by one strategy."""
+        used = 0.0
+        for (_pair, sid), trade in self.current_trades.items():
+            if sid == strategy_id and trade is not None and trade.is_open:
+                used += trade.current_stake_amount
+        return used
+
+    def update_equity(
+        self,
+        current_time: datetime,
+        prices: dict[str, float],
+        low_prices: dict[str, float] | None = None,
+        high_prices: dict[str, float] | None = None,
+        portfolio_margin: bool = False,
+    ) -> float:
+        """Append one equity-curve record summing every strategy's positions."""
+        unrealized_pnl = 0.0
+        min_unrealized_pnl = 0.0
+        max_unrealized_pnl = 0.0
+
+        marks = None
+        if portfolio_margin:
+            active = [
+                (pair, pos)
+                for (pair, _sid), pos in self.current_trades.items()
+                if pos is not None and prices.get(pair) is not None
+            ]
+            marks = _net_worst_best_marks(active, prices, low_prices, high_prices)
+
+        for (pair, _sid), position in self.current_trades.items():
+            if position is None:
+                continue
+            price = prices.get(pair)
+            if price is None:
+                continue
+
+            position_unrealized_pnl = position.calculate_unrealized_pnl(price)
+            unrealized_pnl += position_unrealized_pnl
+
+            if marks is not None:
+                worst_price, best_price = marks[pair]
+            elif position.side == PositionSide.LONG:
+                worst_price = low_prices.get(pair, price) if low_prices else price
+                best_price = high_prices.get(pair, price) if high_prices else price
+            else:
+                worst_price = high_prices.get(pair, price) if high_prices else price
+                best_price = low_prices.get(pair, price) if low_prices else price
+
+            min_unrealized_pnl += position.calculate_unrealized_pnl(worst_price)
+            max_unrealized_pnl += position.calculate_unrealized_pnl(best_price)
+
+        current_equity = self.current_capital + unrealized_pnl
+        min_equity = self.current_capital + min_unrealized_pnl
+        max_equity = self.current_capital + max_unrealized_pnl
+
+        self.equity_curve.append(
+            {
+                "timestamp": current_time,
+                "capital": self.current_capital,
+                "equity": current_equity,
+                "min_equity": min_equity,
+                "max_equity": max_equity,
+                "unrealized_pnl": unrealized_pnl,
+                "realized_pnl": self.current_capital - self.initial_capital,
+            }
+        )
+        return current_equity
+
+    def get_total_equity(self, current_prices: dict[str, float]) -> float:
+        """Realized capital plus unrealized profit across every strategy."""
+        unrealized_pnl = 0.0
+        for (pair, _sid), trade in self.current_trades.items():
+            if trade is not None and trade.is_open:
+                price = current_prices.get(pair)
+                if price is None:
+                    continue
+                unrealized_pnl += trade.calculate_unrealized_pnl(price)
+        return self.current_capital + unrealized_pnl
+
+    def get_total_maintenance_margin(
+        self, current_prices: dict[str, float], maintenance_margin_rate: float
+    ) -> float:
+        """Maintenance margin required across every strategy."""
+        total = 0.0
+        for (pair, _sid), trade in self.current_trades.items():
+            if trade is not None and trade.is_open:
+                price = current_prices.get(pair)
+                if price is None:
+                    continue
+                total += price * trade.current_amount * maintenance_margin_rate
+        return total
+
+    def apply_funding_fee(
+        self,
+        pair: str,
+        funding_rate: float,
+        current_price: float,
+        timestamp: datetime,
+        strategy_id: str | None = None,
+    ) -> float:
+        """Settle funding on one strategy's position."""
+        sid = strategy_id
+        assert sid is not None, "strategy_id must be provided"
+        trade = self.get_position(pair, strategy_id=sid)
+        if trade is None or not trade.is_open:
+            return 0.0
+        if funding_rate == 0.0:
+            return 0.0
+
+        return self._settle_funding(trade, funding_rate, current_price, timestamp)
+
+    def get_all_positions(self) -> list[tuple[str, str, Trade]]:
+        """Every open position as ``(pair, strategy_id, trade)``."""
+        result = []
+        for (pair, sid), trade in self.current_trades.items():
+            if trade is not None and trade.is_open:
+                result.append((pair, sid, trade))
+        return result
+
+
+__all__ = ["EnsemblePositionManager", "PositionManager"]

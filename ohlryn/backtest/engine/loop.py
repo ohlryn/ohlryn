@@ -1,0 +1,1644 @@
+"""The event-driven backtest loop.
+
+One run walks the union timeline of every pair's candles. Within a candle the
+stages resolve in a fixed order -- funding accrual, liquidation, stop losses,
+entries, position adjustments, exits, grid levels, then take profits -- so that
+an account-wide effect such as a cross-margin liquidation is decided before any
+pair is allowed to create or increase exposure.
+"""
+
+import asyncio
+import logging
+import time
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import Any
+
+import numpy as np
+import pandas as pd
+
+from ohlryn.backtest.engine.candle_cache import build_candle_cache
+from ohlryn.backtest.engine.data import HistoricalDataSource, StrategyDataProxy
+from ohlryn.backtest.engine.market import MarketType
+from ohlryn.backtest.engine.numbers import exact_number
+from ohlryn.backtest.engine.orders import EntryTarget
+from ohlryn.backtest.engine.positions import EnsemblePositionManager, PositionManager
+from ohlryn.backtest.engine.repository import InMemoryRepository
+from ohlryn.backtest.engine.schedule_params import build_parameter_schedule
+from ohlryn.backtest.engine.sessions import normalize_session_name
+from ohlryn.backtest.execution import (
+    resolve_grid_entry_fill_price,
+    resolve_stop_loss_fill_price,
+    resolve_take_profit_fill_price,
+)
+from ohlryn.backtest.risk import resolve_isolated_liquidation_price
+from ohlryn.backtest.schedule import ParameterSchedule, ParameterScheduleCursor
+from ohlryn.backtest.spec import MarginPolicy
+from ohlryn.data import parse_timeframe
+from ohlryn.models.trade import (
+    EntryCandidate,
+    PositionSide,
+    StopLossTakeProfitContext,
+    TakeProfitRequest,
+    Trade,
+)
+from ohlryn.strategy import IStrategy
+
+logger = logging.getLogger(__name__)
+
+
+def _as_utc(value: datetime) -> datetime:
+    """Read a naive run bound as UTC."""
+    timestamp = pd.Timestamp(value)
+    if timestamp.tz is None:
+        timestamp = timestamp.tz_localize("UTC")
+    else:
+        timestamp = timestamp.tz_convert("UTC")
+    return timestamp.to_pydatetime()
+
+
+def _freeze_param_value(value: Any) -> Any:
+    """Turn a nested JSON parameter into a deterministic hashable variant key."""
+    if isinstance(value, dict):
+        return tuple(sorted((key, _freeze_param_value(item)) for key, item in value.items()))
+    if isinstance(value, list):
+        return tuple(_freeze_param_value(item) for item in value)
+    return value
+
+
+def _variant_key(keys: list[str], params: dict) -> tuple:
+    return tuple((key, _freeze_param_value(params[key])) for key in keys)
+
+
+def _declares_own(cls: type, name: str) -> bool:
+    """Whether ``cls`` overrides ``name`` rather than inheriting the contract default.
+
+    The base-most class in the MRO that defines the name is the contract's own
+    default implementation, whichever base a strategy derives from. Comparing
+    against one specific base class instead would misread every strategy that
+    derives from a different one.
+    """
+    return sum(1 for klass in cls.__mro__ if name in klass.__dict__) > 1
+
+
+def elapsed_time(func):
+    def wrapper(*args, **kwargs):
+        start_time = time.time()
+        result = func(*args, **kwargs)
+        logger.debug(f"{func.__name__} elapsed: {time.time() - start_time:.3f}s")
+        return result
+
+    return wrapper
+
+
+@dataclass
+class StrategyRun:
+    """One strategy and the pairs it trades within a run."""
+
+    timeframe: str
+    pairs: list[str]
+    strategy_cls: type[IStrategy]
+    strategy_params: dict | None = None
+    pair_params: dict[str, dict] | None = None
+    # Named signal filters, handed to the strategy untouched. The base contract
+    # declines them, so a run that sets this needs a strategy that overrides
+    # `apply_filters` and resolves the names itself.
+    filters: list[tuple[str, str]] | None = None
+    capital_weight: float = 1.0
+    strategy_id: str | None = None
+    # The venue is the source of truth; the asset class follows from it. Both
+    # may differ per strategy in a run that spans markets. When left unset the
+    # run-level values apply.
+    exchange: str | None = None
+    market_type: MarketType | None = None
+
+
+class Backtester:
+    """Run one or more strategies over a shared account and timeline."""
+
+    def __init__(
+        self,
+        start_date: datetime,
+        end_date: datetime,
+        strategy_runs: list[StrategyRun],
+        *,
+        data_dir,
+        market_type: MarketType | str,
+        exchange: str,
+        initial_capital: float,
+        commission_rate: float,
+        slippage_rate: float,
+        margin_mode: MarginPolicy | str,
+        maintenance_margin_rate: float,
+        apply_funding_fee: bool,
+        pair_session_map: dict[str, str],
+        portfolio_margin: bool = False,
+        data_provider: HistoricalDataSource | None = None,
+        risk_manager=None,
+        pair_market_map: dict[str, tuple[MarketType, str]] | None = None,
+    ):
+        self.start_date = start_date
+        self.risk_manager = risk_manager
+        margin_mode = MarginPolicy(margin_mode)
+        if margin_mode is MarginPolicy.CASH:
+            raise ValueError(
+                "margin_mode must be cross or isolated; the loop resolves no cash-account "
+                "liquidation and would silently skip the check"
+            )
+        self.margin_mode = margin_mode
+        self.maintenance_margin_rate = maintenance_margin_rate
+        # Portfolio margin lets collateral in one instrument support margin in
+        # another, so a long spot and short perpetual on the same underlying net
+        # out at liquidation. Off by default, which values the two legs as
+        # separate accounts and never nets a hedge; a delta-neutral basis run
+        # has to opt in explicitly.
+        self.portfolio_margin = portfolio_margin
+        market_type = MarketType(market_type)
+        self.market_type = market_type
+        self._apply_funding_fee = apply_funding_fee
+        self.repository = InMemoryRepository()
+        # Without an explicit override, each pair takes its (asset class, venue)
+        # from the strategy that trades it, falling back to the run-level pair.
+        if pair_market_map is None:
+            pair_market_map = {
+                pair: (run.market_type or market_type, run.exchange or exchange)
+                for run in strategy_runs
+                for pair in run.pairs
+            }
+        self.pair_market_map = pair_market_map
+        # The calendar profile of every pair is stated by the caller. Deriving
+        # it here would put a venue-to-session policy inside the engine and let
+        # an unstated pair silently trade a different timeline.
+        run_pairs = {pair for run in strategy_runs for pair in run.pairs}
+        missing = sorted(run_pairs - set(pair_session_map))
+        if missing:
+            raise ValueError(f"pair_session_map is missing a calendar profile for {missing}")
+        pair_session_map = {
+            pair: normalize_session_name(calendar_id)
+            for pair, calendar_id in pair_session_map.items()
+        }
+        self.pair_session_map = pair_session_map
+        self.data_provider = data_provider or HistoricalDataSource(
+            start_date=_as_utc(start_date),
+            end_date=_as_utc(end_date),
+            data_dir=data_dir,
+            market_type=market_type,
+            exchange=exchange,
+            pair_market_map=pair_market_map,
+            pair_session_map=pair_session_map,
+        )
+
+        strategy_weights: dict[str, float] = {}
+        self.strategy_map: dict[tuple[str, str], IStrategy] = {}
+        self.pair_strategies: dict[str, list[str]] = {}
+        self.strategies: list[IStrategy] = []
+        all_pairs: set[str] = set()
+
+        # Replaced once the real executor exists below.
+        placeholder_executor: PositionManager | None = None
+
+        for i, strategy_run in enumerate(strategy_runs):
+            strategy_id = strategy_run.strategy_id or f"strategy_{i}"
+            strategy_weights[strategy_id] = strategy_run.capital_weight
+
+            proxy = StrategyDataProxy(self.data_provider)
+
+            strategy_instance = strategy_run.strategy_cls(
+                timeframe=strategy_run.timeframe,
+                data_provider=proxy,
+                trade_executor=placeholder_executor,  # type: ignore[arg-type]
+                filters=strategy_run.filters,
+                repository=self.repository,
+            )
+            if strategy_run.strategy_params:
+                for key, value in strategy_run.strategy_params.items():
+                    setattr(strategy_instance, key, value)
+
+            pair_params = strategy_run.pair_params or {}
+            base_used = False
+            for pair in strategy_run.pairs:
+                if pair in pair_params:
+                    # A pair with its own overrides gets its own instance.
+                    pair_proxy = StrategyDataProxy(self.data_provider)
+                    pair_instance = strategy_run.strategy_cls(
+                        timeframe=strategy_run.timeframe,
+                        data_provider=pair_proxy,
+                        trade_executor=placeholder_executor,  # type: ignore[arg-type]
+                        filters=strategy_run.filters,
+                        repository=self.repository,
+                    )
+                    # Base parameters first, then the pair's own overrides.
+                    merged = {**(strategy_run.strategy_params or {}), **pair_params[pair]}
+                    for key, value in merged.items():
+                        setattr(pair_instance, key, value)
+                    self.strategies.append(pair_instance)
+                    self.strategy_map[(pair, strategy_id)] = pair_instance
+                else:
+                    base_used = True
+                    self.strategy_map[(pair, strategy_id)] = strategy_instance
+                self.pair_strategies.setdefault(pair, []).append(strategy_id)
+                all_pairs.add(pair)
+
+            if base_used or not pair_params:
+                self.strategies.append(strategy_instance)
+
+        # Pair iteration order changes results. When capital runs short the
+        # pair handled first takes the entry and the rest cannot, and a ranking
+        # strategy has its tie-breaks decided by collection order. Iterating a
+        # set would follow string hash order, which varies with the hash seed
+        # and makes the same input answer differently between runs. Sorting
+        # removes the dependency on both input order and hash seed.
+        self.pairs = sorted(all_pairs)
+
+        self.executor = EnsemblePositionManager(
+            initial_capital=initial_capital,
+            commission_rate=commission_rate,
+            slippage_rate=slippage_rate,
+            market_type=market_type,
+            repository=self.repository,
+            strategy_weights=strategy_weights,
+        )
+        for strategy in self.strategies:
+            strategy.executor = self.executor
+            strategy.risk_manager = self.risk_manager
+
+        for i, strategy_run in enumerate(strategy_runs):
+            sid = strategy_run.strategy_id or f"strategy_{i}"
+            for pair in strategy_run.pairs:
+                if (pair, sid) in self.strategy_map:
+                    self.strategy_map[(pair, sid)].strategy_id = sid
+
+        # Detect which strategies rank candidates or place grid levels.
+        self._has_ranking: dict[str, bool] = {}
+        self._has_grid: dict[str, bool] = {}
+        for i, strategy_run in enumerate(strategy_runs):
+            strategy_id = strategy_run.strategy_id or f"strategy_{i}"
+            sample_strategy = self.strategy_map[(strategy_run.pairs[0], strategy_id)]
+            has_custom_rank = _declares_own(type(sample_strategy), "rank_candidates")
+            has_max_open = getattr(sample_strategy, "max_open_trades", None) is not None
+            self._has_ranking[strategy_id] = has_custom_rank or has_max_open
+            self._has_grid[strategy_id] = _declares_own(type(sample_strategy), "grid_entries")
+
+    def _count_open_trades(self, strategy_id: str) -> int:
+        """How many positions this strategy currently holds."""
+        count = 0
+        for _pair, sid, _position in self.executor.get_all_positions():
+            if sid == strategy_id:
+                count += 1
+        return count
+
+    async def _collect_entry_candidate(
+        self,
+        current_time: datetime,
+        pair: str,
+        strategy_id: str,
+        strategy: IStrategy,
+        prev_enter_long: int,
+        prev_enter_short: int,
+        prev_enter_tag: str | None,
+        target_price: float,
+        low_price: float,
+        high_price: float,
+    ) -> EntryCandidate | None:
+        """Collect an entry signal as a candidate. Ranking strategies only."""
+        for signal_val, side, entry_target_fn in [
+            (prev_enter_long, PositionSide.LONG, strategy.long_entry_target),
+            (prev_enter_short, PositionSide.SHORT, strategy.short_entry_target),
+        ]:
+            if signal_val != 1:
+                continue
+            if side == PositionSide.SHORT and not strategy.can_short:
+                continue
+
+            enter_tag = prev_enter_tag
+            signal_result = await entry_target_fn(
+                current_time=current_time,
+                pair=pair,
+                current_rate=target_price,
+                tag=enter_tag,
+            )
+
+            # The callback may answer with a candidate directly.
+            if isinstance(signal_result, EntryCandidate):
+                candidate = signal_result
+                candidate.strategy_id = strategy_id
+                if low_price <= candidate.entry_price <= high_price:
+                    return candidate
+                continue
+
+            signal = EntryTarget.from_result(signal_result, default_tag=enter_tag)
+            if signal and low_price <= signal.target_price <= high_price:
+                return EntryCandidate(
+                    pair=pair,
+                    strategy_id=strategy_id,
+                    side=side,
+                    entry_price=signal.target_price,
+                    tag=signal.tag if signal.tag else enter_tag,
+                )
+        return None
+
+    def _resolve_strategy_id(self, pair: str, strategy_id: str | None) -> str:
+        """Fall back to the first strategy registered for the pair."""
+        if strategy_id is not None:
+            return strategy_id
+        sids = self.pair_strategies.get(pair, [])
+        assert sids, f"No strategy registered for pair: {pair}"
+        return sids[0]
+
+    def _get_strategy(self, pair: str, strategy_id: str) -> IStrategy:
+        return self.strategy_map[(pair, strategy_id)]
+
+    async def open_position(
+        self,
+        current_time: datetime,
+        pair: str,
+        side: PositionSide,
+        price: float,
+        strategy_id: str | None = None,
+        tag: str | None = None,
+        risk_scale: float = 1.0,
+    ) -> Trade | None:
+        strategy_id = self._resolve_strategy_id(pair, strategy_id)
+        strategy = self._get_strategy(pair, strategy_id)
+        stake_amount = await strategy.custom_stake_amount(
+            current_time=current_time,
+            pair=pair,
+            side=side,
+            current_rate=price,
+        )
+        if stake_amount is None or pd.isna(stake_amount) or np.isinf(stake_amount):
+            print(f"{current_time}: {pair} stake_amount is None or nan: {stake_amount}")
+            return None
+        if risk_scale != 1.0:
+            stake_amount *= risk_scale
+
+        trade = await self.executor.open_position(
+            pair=pair,
+            side=side,
+            price=price,
+            timestamp=current_time,
+            stake_amount=stake_amount,
+            leverage=strategy.custom_leverage,
+            tag=tag,
+            strategy_id=strategy_id,
+        )
+        if trade is not None:
+            if risk_scale != 1.0:
+                trade.set_custom_data("risk_scale", risk_scale)
+            custom_stop_loss = await strategy.custom_stop_loss(
+                current_time=current_time,
+                trade=trade,
+                current_rate=price,
+                side=side,
+                context=StopLossTakeProfitContext.INITIAL_ENTRY,
+            )
+            if custom_stop_loss:
+                trade.stop_loss = custom_stop_loss
+                trade.initial_stop_loss = custom_stop_loss
+                # Record the risk this trade carries: what the stop would cost
+                # against total capital.
+                capital = self.executor.current_capital
+                if capital > 0:
+                    sl_dist_pct = abs(trade.entry_price - custom_stop_loss) / trade.entry_price
+                    risk_pct = sl_dist_pct * trade.leverage * trade.stake_amount / capital
+                    trade.set_custom_data("risk_pct", round(risk_pct, 6))
+            custom_take_profit = await strategy.custom_take_profit(
+                current_time=current_time,
+                trade=trade,
+                current_rate=price,
+                side=side,
+                context=StopLossTakeProfitContext.INITIAL_ENTRY,
+            )
+            if custom_take_profit:
+                trade.take_profit_request = TakeProfitRequest.from_result(custom_take_profit)
+        return trade
+
+    async def close_position(
+        self,
+        pair: str,
+        price: float,
+        current_time: datetime,
+        strategy_id: str | None = None,
+        tag: str | None = None,
+    ) -> Trade | None:
+        strategy_id = self._resolve_strategy_id(pair, strategy_id)
+        trade = await self.executor.close_position(
+            pair=pair,
+            price=price,
+            current_time=current_time,
+            tag=tag,
+            strategy_id=strategy_id,
+        )
+        if trade is not None:
+            strategy = self._get_strategy(pair, strategy_id)
+            await strategy.after_close_position(current_time=current_time, pair=pair, trade=trade)
+        return trade
+
+    async def _handle_stop_loss(
+        self,
+        current_time: datetime,
+        current_position: Trade,
+        low_price: float,
+        high_price: float,
+        target_price: float,
+        strategy_id: str | None = None,
+        refresh: bool = True,
+    ) -> bool:
+        """Answer whether the stop was hit and the position closed."""
+        strategy_id = self._resolve_strategy_id(current_position.pair, strategy_id)
+        strategy = self._get_strategy(current_position.pair, strategy_id)
+        if refresh:
+            custom_stop_loss = await strategy.custom_stop_loss(
+                current_time=current_time,
+                trade=current_position,
+                current_rate=target_price,
+                side=current_position.side,
+                context=StopLossTakeProfitContext.UPDATE,
+            )
+            if custom_stop_loss:
+                current_position.stop_loss = custom_stop_loss
+
+        stop_loss = current_position.stop_loss
+        # A non-positive stop never triggers. Guard here because the canonical
+        # resolver rejects a non-positive trigger outright.
+        if stop_loss is None or stop_loss <= 0:
+            return False
+
+        # The canonical resolver owns trigger and gap fill semantics.
+        fill_price = resolve_stop_loss_fill_price(
+            side=current_position.side,
+            trigger_price=exact_number(stop_loss),
+            open_price=exact_number(target_price),
+            low_price=exact_number(low_price),
+            high_price=exact_number(high_price),
+        )
+        if fill_price is None:
+            return False
+        await self.close_position(
+            pair=current_position.pair,
+            price=fill_price,
+            current_time=current_time,
+            strategy_id=strategy_id,
+            tag="stop_loss",
+        )
+        return True
+
+    async def _handle_take_profit(
+        self,
+        current_time: datetime,
+        current_position: Trade,
+        low_price: float,
+        high_price: float,
+        target_price: float,
+        strategy_id: str | None = None,
+    ) -> bool:
+        strategy_id = self._resolve_strategy_id(current_position.pair, strategy_id)
+        strategy = self._get_strategy(current_position.pair, strategy_id)
+        executed_any = False
+
+        while current_position.is_open:
+            tp_res = await strategy.custom_take_profit(
+                current_time=current_time,
+                trade=current_position,
+                current_rate=target_price,
+                side=current_position.side,
+                context=StopLossTakeProfitContext.UPDATE,
+            )
+
+            if tp_res is None:
+                # Stop once a level has filled and the next answer is empty.
+                if executed_any:
+                    break
+                # With no fresh level and none carried over, there is nothing.
+                if current_position.take_profit_request is None:
+                    break
+                tp_req = current_position.take_profit_request
+            else:
+                tp_req = TakeProfitRequest.from_result(tp_res)
+
+            # The canonical resolver owns trigger and gap fill semantics.
+            close_price = (
+                resolve_take_profit_fill_price(
+                    side=current_position.side,
+                    trigger_price=exact_number(tp_req.price),
+                    open_price=exact_number(target_price),
+                    low_price=exact_number(low_price),
+                    high_price=exact_number(high_price),
+                )
+                if tp_req.price > 0
+                else None
+            )
+
+            if close_price is None:
+                current_position.take_profit_request = tp_req
+                break
+
+            executed_any = True
+
+            current_position.take_profit_request = tp_req
+
+            is_full_close = True
+            reduce_stake = 0.0
+
+            if tp_req.percent is not None:
+                if tp_req.percent < 1.0:
+                    is_full_close = False
+                    target_amount_to_reduce = current_position.current_amount * tp_req.percent
+                    reduce_stake = (
+                        target_amount_to_reduce * close_price
+                    ) / current_position.leverage
+            elif tp_req.amount is not None:
+                if tp_req.amount < current_position.current_amount:
+                    is_full_close = False
+                    reduce_stake = (tp_req.amount * close_price) / current_position.leverage
+
+            tag = tp_req.tag if tp_req.tag else "take_profit"
+
+            if is_full_close:
+                await self.close_position(
+                    pair=current_position.pair,
+                    price=close_price,
+                    current_time=current_time,
+                    strategy_id=strategy_id,
+                    tag=tag,
+                )
+                return True  # The position is no longer open, so the loop ends.
+            else:
+                order = await self.executor.adjust_position(
+                    pair=current_position.pair,
+                    stake_amount=-reduce_stake,
+                    price=close_price,
+                    timestamp=current_time,
+                    tag=tag,
+                    strategy_id=strategy_id,
+                )
+                if order is None:
+                    # The adjustment did not fill; stop rather than spin.
+                    break
+
+                custom_stop_loss = await strategy.custom_stop_loss(
+                    current_time=current_time,
+                    trade=current_position,
+                    current_rate=close_price,
+                    side=current_position.side,
+                    context=StopLossTakeProfitContext.POSITION_ADJUSTMENT,
+                )
+                if custom_stop_loss:
+                    current_position.stop_loss = custom_stop_loss
+
+                    # The new stop may already sit inside this same candle.
+                    sl_triggered = False
+                    if current_position.side == PositionSide.LONG:
+                        if low_price <= current_position.stop_loss:
+                            sl_triggered = True
+                    elif current_position.side == PositionSide.SHORT:
+                        if high_price >= current_position.stop_loss:
+                            sl_triggered = True
+
+                    if sl_triggered:
+                        await self.close_position(
+                            pair=current_position.pair,
+                            price=current_position.stop_loss,
+                            current_time=current_time,
+                            strategy_id=strategy_id,
+                            tag="stop_loss",
+                        )
+                        return True
+
+                custom_take_profit = await strategy.custom_take_profit(
+                    current_time=current_time,
+                    trade=current_position,
+                    current_rate=close_price,
+                    side=current_position.side,
+                    context=StopLossTakeProfitContext.POSITION_ADJUSTMENT,
+                )
+                current_position.take_profit_request = None
+                if custom_take_profit:
+                    current_position.take_profit_request = TakeProfitRequest.from_result(
+                        custom_take_profit
+                    )
+
+        return executed_any
+
+    async def _handle_position_adjustment(
+        self,
+        current_time: datetime,
+        current_position: Trade,
+        target_price: float,
+        strategy_id: str | None = None,
+    ) -> bool:
+        """Answer whether the strategy adjusted the position."""
+        strategy_id = self._resolve_strategy_id(current_position.pair, strategy_id)
+        strategy = self._get_strategy(current_position.pair, strategy_id)
+        if strategy.max_position_adjustments is not None and (
+            current_position.nr_of_successful_entries
+            + current_position.nr_of_successful_exits
+            - 1
+            >= strategy.max_position_adjustments
+        ):
+            return False
+
+        current_profit = current_position.calculate_unrealized_pnl_pct(target_price)
+
+        adjustment_result = await strategy.adjust_trade_position(
+            current_time=current_time,
+            trade=current_position,
+            current_rate=target_price,
+            current_profit=current_profit,
+            min_stake=None,
+            max_stake=self.executor.get_capital(strategy_id),
+        )
+
+        if adjustment_result is None:
+            return False
+
+        if isinstance(adjustment_result, tuple):
+            stake_amount, tag = adjustment_result
+        else:
+            stake_amount = adjustment_result
+            tag = None
+
+        if stake_amount is None or stake_amount == 0:
+            return False
+
+        order = await self.executor.adjust_position(
+            pair=current_position.pair,
+            stake_amount=stake_amount,
+            price=target_price,
+            timestamp=current_time,
+            tag=tag,
+            strategy_id=strategy_id,
+        )
+        if current_position.is_open and order is not None:
+            custom_stop_loss = await strategy.custom_stop_loss(
+                current_time=current_time,
+                trade=current_position,
+                current_rate=target_price,
+                side=current_position.side,
+                context=StopLossTakeProfitContext.POSITION_ADJUSTMENT,
+            )
+            if custom_stop_loss:
+                current_position.stop_loss = custom_stop_loss
+            custom_take_profit = await strategy.custom_take_profit(
+                current_time=current_time,
+                trade=current_position,
+                current_rate=target_price,
+                side=current_position.side,
+                context=StopLossTakeProfitContext.POSITION_ADJUSTMENT,
+            )
+            if custom_take_profit:
+                current_position.take_profit_request = TakeProfitRequest.from_result(
+                    custom_take_profit
+                )
+        return order is not None
+
+    async def check_liquidation(
+        self,
+        current_time: datetime,
+        prices: dict[str, float],
+        low_prices: dict[str, float],
+        high_prices: dict[str, float],
+    ) -> set[tuple[str, str]]:
+        liquidated: set[tuple[str, str]] = set()
+        actual_capital = self.executor.current_capital
+        if actual_capital <= 0 and not self.executor.get_all_positions():
+            return liquidated
+
+        if self.margin_mode == MarginPolicy.CROSS:
+            worst_case_prices = prices.copy()
+            if self.portfolio_margin:
+                # Under portfolio margin every pair on one underlying is shocked
+                # in that underlying's net direction, so a long spot and short
+                # perpetual on the same coin cancel instead of both being marked
+                # against themselves.
+                net_by_underlying: dict[str, float] = {}
+                pairs_by_underlying: dict[str, list[str]] = {}
+                for pair, _sid, position in self.executor.get_all_positions():
+                    underlying = pair.split("/")[0]
+                    notional = abs(position.current_amount) * prices.get(pair, 0.0)
+                    signed = notional if position.side == PositionSide.LONG else -notional
+                    net_by_underlying[underlying] = net_by_underlying.get(underlying, 0.0) + signed
+                    pairs_by_underlying.setdefault(underlying, []).append(pair)
+                for underlying, net in net_by_underlying.items():
+                    for pair in pairs_by_underlying[underlying]:
+                        cur = prices.get(pair, 0.0)
+                        if net > 0:  # net long -> worst case at the candle low
+                            worst_case_prices[pair] = min(
+                                worst_case_prices.get(pair, float("inf")),
+                                low_prices.get(pair, cur),
+                            )
+                        elif net < 0:  # net short -> worst case at the candle high
+                            worst_case_prices[pair] = max(
+                                worst_case_prices.get(pair, 0.0), high_prices.get(pair, cur)
+                            )
+                        else:  # net flat -> no worst-case shock
+                            worst_case_prices[pair] = cur
+            else:
+                # Separate accounts: each position is shocked against itself,
+                # so a hedge across two pairs is counted twice. A delta-neutral
+                # strategy has to opt into portfolio margin.
+                for pair, _sid, position in self.executor.get_all_positions():
+                    if position.side == PositionSide.LONG:
+                        worst_case_prices[pair] = min(
+                            worst_case_prices.get(pair, float("inf")),
+                            low_prices.get(pair, prices.get(pair, 0.0)),
+                        )
+                    elif position.side == PositionSide.SHORT:
+                        worst_case_prices[pair] = max(
+                            worst_case_prices.get(pair, 0.0),
+                            high_prices.get(pair, prices.get(pair, 0.0)),
+                        )
+
+            total_equity = self.executor.get_total_equity(worst_case_prices)
+            total_maintenance_margin = self.executor.get_total_maintenance_margin(
+                worst_case_prices, self.maintenance_margin_rate
+            )
+
+            if total_equity <= total_maintenance_margin:
+                logger.warning(
+                    "%s: Cross Liquidation Triggered! Equity: %.2f, Maintenance Margin: %.2f",
+                    current_time,
+                    total_equity,
+                    total_maintenance_margin,
+                )
+                for pair, sid, _position in self.executor.get_all_positions():
+                    if pair in prices:
+                        close_price = worst_case_prices.get(pair, prices.get(pair, 0.0))
+                        await self.close_position(
+                            pair=pair,
+                            price=close_price,
+                            current_time=current_time,
+                            strategy_id=sid,
+                            tag="liquidation",
+                        )
+                        liquidated.add((pair, sid))
+                self.executor.current_capital = 0.0
+
+        elif self.margin_mode == MarginPolicy.ISOLATED:
+            for pair, sid, position in self.executor.get_all_positions():
+                price = prices.get(pair)
+                if price is None:
+                    continue
+                mmr = self.maintenance_margin_rate
+                lev = position.leverage
+                entry_price = position.entry_price
+
+                low_price = low_prices.get(pair, price)
+                high_price = high_prices.get(pair, price)
+
+                if position.side == PositionSide.LONG:
+                    liq_price = resolve_isolated_liquidation_price(
+                        side=PositionSide.LONG,
+                        entry_price=exact_number(entry_price),
+                        leverage=exact_number(lev),
+                        maintenance_margin_rate=exact_number(mmr),
+                    )
+
+                    if low_price <= liq_price:
+                        print(
+                            f"{current_time}: {pair} Isolated Liquidation (Long). "
+                            f"Low Price: {low_price}, Liq Price: {liq_price}"
+                        )
+                        await self.close_position(
+                            pair=pair,
+                            price=liq_price,
+                            current_time=current_time,
+                            strategy_id=sid,
+                            tag="liquidation",
+                        )
+                        liquidated.add((pair, sid))
+                elif position.side == PositionSide.SHORT:
+                    liq_price = resolve_isolated_liquidation_price(
+                        side=PositionSide.SHORT,
+                        entry_price=exact_number(entry_price),
+                        leverage=exact_number(lev),
+                        maintenance_margin_rate=exact_number(mmr),
+                    )
+
+                    if high_price >= liq_price:
+                        print(
+                            f"{current_time}: {pair} Isolated Liquidation (Short). "
+                            f"High Price: {high_price}, Liq Price: {liq_price}"
+                        )
+                        await self.close_position(
+                            pair=pair,
+                            price=liq_price,
+                            current_time=current_time,
+                            strategy_id=sid,
+                            tag="liquidation",
+                        )
+                        liquidated.add((pair, sid))
+
+        return liquidated
+
+    @elapsed_time
+    def run(self, progress_callback=None, status_callback=None) -> tuple[list[Trade], pd.DataFrame]:
+        return asyncio.run(self.run_async(progress_callback, status_callback))
+
+    async def run_async(
+        self, progress_callback=None, status_callback=None
+    ) -> tuple[list[Trade], pd.DataFrame]:
+        for strategy in self.strategies:
+            await strategy.bot_start()
+
+        # Warm-up: the deepest indicator lookback across strategies decides how
+        # far before the run start candles have to be loaded.
+        max_warmup_seconds = 0.0
+        for strategy in self.strategies:
+            if strategy.warmup_bars > 0:
+                tf_seconds = parse_timeframe(strategy.timeframe).total_seconds()
+                warmup_seconds = strategy.warmup_bars * tf_seconds
+                max_warmup_seconds = max(max_warmup_seconds, warmup_seconds)
+
+        if max_warmup_seconds > 0:
+            self.data_provider.start_date = _as_utc(
+                self.start_date - timedelta(seconds=max_warmup_seconds)
+            )
+
+        if status_callback:
+            status_callback("Loading data and calculating indicators...")
+        dataframes: dict[tuple[str, str], pd.DataFrame] = {}
+        # Analyzed-data variants a parameter schedule switches between.
+        _indicator_dfs: dict[tuple[str, str, tuple], pd.DataFrame] = {}
+        _schedule_set_keys: dict[tuple[str, str], list[tuple]] = {}
+        _schedule_original_set_keys: dict[tuple[str, str], tuple] = {}
+
+        async def _analyze(strategy: IStrategy, pair: str, df: pd.DataFrame) -> pd.DataFrame:
+            """Indicators, then signals, then filters."""
+            df = await strategy.calculate_indicators(pair, df)
+            df["enter_long"] = 0
+            df["enter_short"] = 0
+            df["exit_long"] = 0
+            df["exit_short"] = 0
+            df = await strategy.calculate_entry_trend(pair, df)
+            df = await strategy.calculate_exit_trend(pair, df)
+            df = await strategy.apply_filters(pair, df)
+            df.index = pd.to_datetime(df["date"])
+            return df
+
+        keys = list(self.strategy_map.keys())  # [(pair, strategy_id), ...]
+        if progress_callback:
+            progress_callback(0, len(keys), "Loading data and calculating indicators...")
+        for i, (pair, strategy_id) in enumerate(keys):
+            strategy = self.strategy_map[(pair, strategy_id)]
+            raw_dataframe = strategy.dp.load_ohlcv_data(pair, strategy.timeframe)
+            if raw_dataframe.empty or "date" not in raw_dataframe.columns:
+                logger.debug("No data for %s %s, skipping", pair, strategy.timeframe)
+                continue
+
+            # A scheduled key is assumed to affect analyzed data. Only keys
+            # declared runtime-only are excluded from the variant set.
+            if strategy.param_schedule:
+                schedule_keys = sorted(
+                    {key for entry in strategy.param_schedule for key in entry["params"]}
+                )
+                runtime_only = getattr(strategy, "runtime_only_param_keys", [])
+                analyzed_keys = [key for key in schedule_keys if key not in runtime_only]
+                original_values = {key: getattr(strategy, key) for key in analyzed_keys}
+                original_set_key = _variant_key(analyzed_keys, original_values)
+                variants: dict[tuple, dict] = {original_set_key: original_values}
+                set_key_per_entry: list[tuple] = []
+                for entry in strategy.param_schedule:
+                    values = {
+                        key: entry["params"].get(key, original_values[key]) for key in analyzed_keys
+                    }
+                    set_key = _variant_key(analyzed_keys, values)
+                    set_key_per_entry.append(set_key)
+                    variants.setdefault(set_key, values)
+
+                schedule_key = (strategy_id, pair)
+                _schedule_set_keys[schedule_key] = set_key_per_entry
+                _schedule_original_set_keys[schedule_key] = original_set_key
+
+                for set_key, values in variants.items():
+                    if (strategy_id, pair, set_key) in _indicator_dfs:
+                        continue
+                    for key, value in values.items():
+                        setattr(strategy, key, value)
+                    _indicator_dfs[(strategy_id, pair, set_key)] = await _analyze(
+                        strategy, pair, raw_dataframe.copy()
+                    )
+                for key, value in original_values.items():
+                    setattr(strategy, key, value)
+
+                dataframe = _indicator_dfs[(strategy_id, pair, original_set_key)]
+            else:
+                dataframe = await _analyze(strategy, pair, raw_dataframe)
+
+            strategy.dp.dataframes[(pair, strategy.timeframe)] = dataframe
+            dataframes[(pair, strategy_id)] = dataframe
+            if progress_callback:
+                progress_callback(i + 1, len(keys), "Loading data and calculating indicators...")
+
+        # The run timeline is the union of the instants that actually have data.
+        all_timestamps: set[datetime] = set()
+        for dataframe in dataframes.values():
+            all_timestamps.update(dataframe.index)
+
+        # Warm-up candles feed indicators only; simulation starts at start_date.
+        frame_timestamps: list[datetime] = sorted(
+            t for t in all_timestamps if t >= _as_utc(self.start_date)
+        )
+        common_timestamps: list[datetime]
+        if self.start_date.tzinfo is None:
+            common_timestamps = [
+                pd.Timestamp(timestamp).tz_convert("UTC").tz_localize(None).to_pydatetime()
+                for timestamp in frame_timestamps
+            ]
+        else:
+            common_timestamps = frame_timestamps
+
+        if not common_timestamps:
+            return [], pd.DataFrame()
+
+        self.executor.add_initial_equity(timestamp=common_timestamps[0])
+
+        if status_callback:
+            status_callback("Optimizing data structures (Caching)...")
+        if progress_callback:
+            progress_callback(0, len(dataframes), "Optimizing data structures (Caching)...")
+
+        cache = build_candle_cache(dataframes, frame_timestamps, indicator_dfs=_indicator_dfs)
+        if progress_callback:
+            progress_callback(
+                len(dataframes), len(dataframes), "Optimizing data structures (Caching)..."
+            )
+
+        # Last valid candle index per key, used to tell delisting apart from a
+        # gap. On a mixed-timeframe timeline a coarse pair is invalid at every
+        # sub-candle of the fine timeline; only a step past the final valid one
+        # means the data has really ended.
+        last_valid_idx: dict = {}
+        for _vk, _varr in cache.valid.items():
+            _nz = np.nonzero(_varr)[0]
+            last_valid_idx[_vk] = int(_nz[-1]) if _nz.size else -1
+
+        prices: dict[str, float] = {}
+        low_prices: dict[str, float] = {}
+        high_prices: dict[str, float] = {}
+        total_steps = len(common_timestamps) - 1
+        # Report progress at most a thousand times to keep the callback cheap.
+        update_interval = max(1, total_steps // 1000)
+
+        if progress_callback:
+            progress_callback(0, total_steps, "Running backtest simulation...")
+        elif status_callback:
+            status_callback("Running backtest simulation...")
+
+        _schedule_map: dict[str, ParameterSchedule] = {}
+        _schedule_current_idx: dict[str, int] = {}
+        _schedule_cursors: dict[str, ParameterScheduleCursor] = {}
+        # sid -> [(pair, strategy)], an inverse index to avoid rescanning.
+        _sid_instances: dict[str, list[tuple[str, IStrategy]]] = {}
+
+        # (sid, pair) -> the parameters in effect before any schedule applied,
+        # preserving a pair's own overrides.
+        _schedule_original_params: dict[tuple[str, str], dict] = {}
+
+        for (pair, sid), strat in self.strategy_map.items():
+            _sid_instances.setdefault(sid, []).append((pair, strat))
+
+        for sid, instances in _sid_instances.items():
+            strat = instances[0][1]
+            if not strat.param_schedule:
+                continue
+            schedule = build_parameter_schedule(
+                strat.param_schedule,
+                strategy_id=sid,
+                indicator_param_keys=getattr(strat, "indicator_param_keys", ()),
+            )
+            all_param_keys: set[str] = set(schedule.scheduled_keys)
+            _schedule_map[sid] = schedule
+            _schedule_cursors[sid] = ParameterScheduleCursor(schedule)
+            _schedule_current_idx[sid] = -2  # No lifecycle state selected yet.
+            for instance_pair, instance in instances:
+                _schedule_original_params[(sid, instance_pair)] = {
+                    key: getattr(instance, key) for key in all_param_keys
+                }
+
+        def _apply_param_schedule(current_time: datetime) -> None:
+            """Swap in the parameters the schedule puts in effect at this instant.
+
+            Before the first interval and inside a gap the original parameters
+            apply; inside an interval its own do; past the last end the last
+            interval holds.
+            """
+            for sid, schedule in _schedule_map.items():
+                prev_idx = _schedule_current_idx[sid]
+                # The simulation clock only moves forward, so the cursor answers
+                # in O(1) per candle instead of rescanning the schedule.
+                new_idx = _schedule_cursors[sid].index_for(current_time)
+                if new_idx == prev_idx:
+                    continue
+                _schedule_current_idx[sid] = new_idx
+                for pair, strat in _sid_instances[sid]:
+                    original_params = _schedule_original_params[(sid, pair)]
+                    params = (
+                        {**original_params, **schedule.entries[new_idx].parameters}
+                        if new_idx >= 0
+                        else original_params
+                    )
+                    for key, value in params.items():
+                        setattr(strat, key, value)
+                    # Parameters, the callback frame and the signal cache switch
+                    # to the same variant atomically.
+                    schedule_key = (sid, pair)
+                    set_keys = _schedule_set_keys.get(schedule_key)
+                    if set_keys is not None:
+                        set_key = (
+                            set_keys[new_idx]
+                            if new_idx >= 0
+                            else _schedule_original_set_keys[schedule_key]
+                        )
+                        ind_key = (sid, pair, set_key)
+                        strat.dp.dataframes[(pair, strat.timeframe)] = _indicator_dfs[ind_key]
+                        cache.swap_key((pair, sid), ind_key)
+
+        for step, (prev_time, current_time) in enumerate(
+            zip(common_timestamps[:-1], common_timestamps[1:], strict=True)
+        ):
+            if progress_callback and step % update_interval == 0:
+                progress_callback(step + 1, total_steps, "Running backtest simulation...")
+
+            if _schedule_map:
+                _apply_param_schedule(current_time)
+
+            ci = step + 1  # Current index into the cache arrays.
+            low_prices = {}
+            high_prices = {}
+
+            # Collect this candle's prices per pair, from the first strategy
+            # that has valid data for it.
+            for pair in self.pairs:
+                for strategy_id in self.pair_strategies.get(pair, []):
+                    key = (pair, strategy_id)
+                    if key not in cache.valid:
+                        continue
+                    if cache.valid[key][ci]:
+                        prices[pair] = float(cache.open[key][ci])
+                        low_prices[pair] = float(cache.low[key][ci])
+                        high_prices[pair] = float(cache.high[key][ci])
+                        break
+
+            # Known funding accrual is part of the account state used for risk
+            # resolution, so it settles before anything reads equity.
+            if self._apply_funding_fee:
+                for pair, sid, funding_position in self.executor.get_all_positions():
+                    if ":" not in pair:
+                        continue
+                    rate = self.data_provider.get_funding_rate(pair, prev_time, current_time)
+                    if rate != 0.0:
+                        current_price = prices.get(pair, funding_position.entry_price)
+                        self.executor.apply_funding_fee(
+                            pair=pair,
+                            funding_rate=rate,
+                            current_price=current_price,
+                            timestamp=current_time,
+                            strategy_id=sid,
+                        )
+
+            # Existing exposure resolves liquidation before stop loss or any
+            # other mutation.
+            liquidated_this_candle = await self.check_liquidation(
+                current_time, prices, low_prices, high_prices
+            )
+            account_liquidated = self.margin_mode == MarginPolicy.CROSS and bool(
+                liquidated_this_candle
+            )
+
+            # A risk manager in close-on-trigger mode flattens immediately.
+            if self.risk_manager:
+                for pair in self.pairs:
+                    for strategy_id in self.pair_strategies.get(pair, []):
+                        if self.risk_manager.should_close_positions(strategy_id, current_time):
+                            position = self.executor.get_position(pair, strategy_id=strategy_id)
+                            if position and pair in prices:
+                                await self.close_position(
+                                    pair=pair,
+                                    price=prices[pair],
+                                    current_time=current_time,
+                                    strategy_id=strategy_id,
+                                    tag="cb_close",
+                                )
+
+            # Stop losses for all existing positions resolve before any pair can
+            # create or increase exposure. This keeps the stage order candle-wide,
+            # which matters when a later cross-margin recheck affects other pairs.
+            for pair in self.pairs:
+                for strategy_id in self.pair_strategies.get(pair, []):
+                    key = (pair, strategy_id)
+                    if key in liquidated_this_candle or account_liquidated:
+                        continue
+                    if (
+                        key not in cache.valid
+                        or not cache.valid[key][ci]
+                        or cache.prev_valid[key][ci] < 0
+                    ):
+                        continue
+                    current_position = self.executor.get_position(pair, strategy_id=strategy_id)
+                    if current_position is not None:
+                        await self._handle_stop_loss(
+                            current_time=current_time,
+                            current_position=current_position,
+                            low_price=float(cache.low[key][ci]),
+                            high_price=float(cache.high[key][ci]),
+                            target_price=float(cache.open[key][ci]),
+                            strategy_id=strategy_id,
+                        )
+
+            # Candidates collected for ranking strategies this candle.
+            ranking_candidates: dict[str, list[EntryCandidate]] = {}
+            candle_inputs: dict[tuple[str, str], tuple[float, float, float]] = {}
+
+            for pair in self.pairs:
+                for strategy_id in self.pair_strategies.get(pair, []):
+                    key = (pair, strategy_id)
+                    if key not in cache.valid:
+                        continue
+                    if not cache.valid[key][ci]:
+                        # Delisting: the previous step was valid, this one is
+                        # not, and no valid candle follows. Force the position
+                        # out at the last known price, because an exit signal is
+                        # handled inside this per-pair loop and would never fire
+                        # once the pair stops producing candles.
+                        if (
+                            ci > 0
+                            and cache.valid[key][ci - 1]
+                            and ci > last_valid_idx.get(key, -1)
+                        ):
+                            position = self.executor.get_position(pair, strategy_id=strategy_id)
+                            if position is not None and pair in prices:
+                                await self.close_position(
+                                    pair=pair,
+                                    price=prices[pair],
+                                    current_time=current_time,
+                                    strategy_id=strategy_id,
+                                    tag="pair_inactive",
+                                )
+                        continue
+
+                    pi = cache.prev_valid[key][ci]
+                    if pi < 0:
+                        continue
+
+                    strategy = self.strategy_map[key]
+                    if key in liquidated_this_candle or account_liquidated:
+                        continue
+                    current_position = self.executor.get_position(pair, strategy_id=strategy_id)
+
+                    # Trading happens against this candle's open.
+                    target_price = float(cache.open[key][ci])
+                    low_price = float(cache.low[key][ci])
+                    high_price = float(cache.high[key][ci])
+                    candle_inputs[key] = (target_price, low_price, high_price)
+
+                    # Signals come from the previous valid candle.
+                    prev_enter_long = int(cache.enter_long[key][pi])
+                    prev_enter_short = int(cache.enter_short[key][pi])
+                    prev_exit_long = int(cache.exit_long[key][pi])
+                    prev_exit_short = int(cache.exit_short[key][pi])
+                    prev_enter_tag = cache.enter_tag[key][pi]
+                    opened_position = False
+
+                    # A ranking strategy only collects here; the ranked entries
+                    # execute after every pair has been visited.
+                    if self._has_ranking.get(strategy_id, False):
+                        # Collected whether or not a position is open, because
+                        # exits resolve inside this loop and ranking runs after.
+                        candidate = await self._collect_entry_candidate(
+                            current_time,
+                            pair,
+                            strategy_id,
+                            strategy,
+                            prev_enter_long,
+                            prev_enter_short,
+                            prev_enter_tag,
+                            target_price,
+                            low_price,
+                            high_price,
+                        )
+                        if candidate is not None:
+                            ranking_candidates.setdefault(strategy_id, []).append(candidate)
+                    else:
+                        if current_position is None and prev_enter_long == 1:
+                            enter_tag = prev_enter_tag
+                            long_signal_result = await strategy.long_entry_target(
+                                current_time=current_time,
+                                pair=pair,
+                                current_rate=target_price,
+                                tag=enter_tag,
+                            )
+                            long_signal = EntryTarget.from_result(
+                                long_signal_result, default_tag=enter_tag
+                            )
+                            if long_signal:
+                                signal_price = long_signal.target_price
+                                _risk_scale = (
+                                    self.risk_manager.get_entry_scale(strategy_id, current_time)
+                                    if self.risk_manager
+                                    else 1.0
+                                )
+                                if (
+                                    low_price <= signal_price <= high_price
+                                    and _risk_scale > 0.0
+                                    and await strategy.confirm_trade_entry(
+                                        current_time=current_time,
+                                        pair=pair,
+                                        side=PositionSide.LONG,
+                                    )
+                                ):
+                                    trade = await self.open_position(
+                                        current_time=current_time,
+                                        pair=pair,
+                                        side=PositionSide.LONG,
+                                        price=signal_price,
+                                        strategy_id=strategy_id,
+                                        tag=long_signal.tag if long_signal.tag else enter_tag,
+                                        risk_scale=_risk_scale,
+                                    )
+                                    if trade:
+                                        target_price = signal_price
+                                        candle_inputs[key] = (target_price, low_price, high_price)
+                                        opened_position = True
+
+                        # Re-read: the long branch above may have opened one.
+                        current_position = self.executor.get_position(
+                            pair, strategy_id=strategy_id
+                        )
+
+                        if (
+                            current_position is None
+                            and prev_enter_short == 1
+                            and strategy.can_short
+                        ):
+                            enter_tag = prev_enter_tag
+                            short_signal_result = await strategy.short_entry_target(
+                                current_time=current_time,
+                                pair=pair,
+                                current_rate=target_price,
+                                tag=enter_tag,
+                            )
+                            short_signal = EntryTarget.from_result(
+                                short_signal_result, default_tag=enter_tag
+                            )
+                            if short_signal:
+                                signal_price = short_signal.target_price
+                                _risk_scale = (
+                                    self.risk_manager.get_entry_scale(strategy_id, current_time)
+                                    if self.risk_manager
+                                    else 1.0
+                                )
+                                if (
+                                    low_price <= signal_price <= high_price
+                                    and _risk_scale > 0.0
+                                    and await strategy.confirm_trade_entry(
+                                        current_time=current_time,
+                                        pair=pair,
+                                        side=PositionSide.SHORT,
+                                    )
+                                ):
+                                    trade = await self.open_position(
+                                        current_time=current_time,
+                                        pair=pair,
+                                        side=PositionSide.SHORT,
+                                        price=signal_price,
+                                        strategy_id=strategy_id,
+                                        tag=short_signal.tag if short_signal.tag else enter_tag,
+                                        risk_scale=_risk_scale,
+                                    )
+                                    if trade:
+                                        target_price = signal_price
+                                        candle_inputs[key] = (target_price, low_price, high_price)
+                                        opened_position = True
+
+                    if opened_position:
+                        liquidated_this_candle.update(
+                            await self.check_liquidation(
+                                current_time, prices, low_prices, high_prices
+                            )
+                        )
+                        account_liquidated = self.margin_mode == MarginPolicy.CROSS and bool(
+                            liquidated_this_candle
+                        )
+                        current_position = self.executor.get_position(
+                            pair, strategy_id=strategy_id
+                        )
+                        if current_position is not None:
+                            await self._handle_stop_loss(
+                                current_time=current_time,
+                                current_position=current_position,
+                                low_price=low_price,
+                                high_price=high_price,
+                                target_price=target_price,
+                                strategy_id=strategy_id,
+                            )
+                        if key in liquidated_this_candle or account_liquidated:
+                            continue
+
+                    # Position adjustment resolves before exits.
+                    current_position = self.executor.get_position(pair, strategy_id=strategy_id)
+                    if current_position is not None and strategy.position_adjustment_enable:
+                        adjusted_position = await self._handle_position_adjustment(
+                            current_time=current_time,
+                            current_position=current_position,
+                            target_price=target_price,
+                            strategy_id=strategy_id,
+                        )
+                        if adjusted_position:
+                            liquidated_this_candle.update(
+                                await self.check_liquidation(
+                                    current_time, prices, low_prices, high_prices
+                                )
+                            )
+                            account_liquidated = self.margin_mode == MarginPolicy.CROSS and bool(
+                                liquidated_this_candle
+                            )
+                            current_position = self.executor.get_position(
+                                pair, strategy_id=strategy_id
+                            )
+                            if current_position is not None:
+                                await self._handle_stop_loss(
+                                    current_time=current_time,
+                                    current_position=current_position,
+                                    low_price=low_price,
+                                    high_price=high_price,
+                                    target_price=target_price,
+                                    strategy_id=strategy_id,
+                                    refresh=False,
+                                )
+                            if key in liquidated_this_candle or account_liquidated:
+                                continue
+
+                    # Exit signals from the previous candle.
+                    current_position = self.executor.get_position(pair, strategy_id=strategy_id)
+                    if current_position is not None:
+                        can_exit = True
+                        total_pnl = current_position.calculate_total_pnl(target_price)
+                        if total_pnl < 0 and strategy.exit_profit_only:
+                            can_exit = False
+                        if (
+                            prev_exit_long == 1
+                            and current_position.side == PositionSide.LONG
+                            and can_exit
+                        ):
+                            await self.close_position(
+                                pair=pair,
+                                price=target_price,
+                                current_time=current_time,
+                                strategy_id=strategy_id,
+                            )
+                        if (
+                            prev_exit_short == 1
+                            and current_position.side == PositionSide.SHORT
+                            and can_exit
+                        ):
+                            await self.close_position(
+                                pair=pair,
+                                price=target_price,
+                                current_time=current_time,
+                                strategy_id=strategy_id,
+                            )
+
+                    current_position = self.executor.get_position(pair, strategy_id=strategy_id)
+                    if current_position is not None:
+                        custom_exit_res = await strategy.custom_exit(
+                            current_time=current_time,
+                            pair=pair,
+                            trade=current_position,
+                            current_rate=target_price,
+                        )
+
+                        exit_signal = False
+                        exit_tag = None
+                        if isinstance(custom_exit_res, tuple):
+                            exit_signal, exit_tag = custom_exit_res
+                        else:
+                            exit_signal = custom_exit_res
+
+                        if exit_signal:
+                            await self.close_position(
+                                pair=pair,
+                                price=target_price,
+                                current_time=current_time,
+                                strategy_id=strategy_id,
+                                tag=exit_tag,
+                            )
+
+                    # Grid levels.
+                    if not self._has_grid.get(strategy_id, False):
+                        continue
+                    entries = await strategy.get_grid_entries_cache(
+                        current_time=current_time,
+                        pair=pair,
+                        has_position=self.executor.has_position(pair, strategy_id=strategy_id),
+                    )
+                    for grid_entry in entries:
+                        current_position = self.executor.get_position(
+                            pair, strategy_id=strategy_id
+                        )
+                        exposure_changed = False
+                        # The canonical resolver owns level fill semantics: a
+                        # level the candle gapped through fills at the open,
+                        # like a resting limit taking price improvement.
+                        grid_fill_price = None
+                        if not grid_entry.filled and grid_entry.price > 0:
+                            grid_fill_price = resolve_grid_entry_fill_price(
+                                side=grid_entry.position_side,
+                                level_price=exact_number(grid_entry.price),
+                                open_price=exact_number(target_price),
+                                low_price=exact_number(low_price),
+                                high_price=exact_number(high_price),
+                            )
+                        if grid_fill_price is not None:
+                            if current_position is None:
+                                trade = await self.open_position(
+                                    current_time=current_time,
+                                    pair=pair,
+                                    side=grid_entry.position_side,
+                                    price=grid_fill_price,
+                                    strategy_id=strategy_id,
+                                )
+                                if trade is not None:
+                                    grid_entry.filled = True
+                                    exposure_changed = True
+                                    target_price = grid_fill_price
+                            else:
+                                order = await self.executor.adjust_position(
+                                    pair=pair,
+                                    stake_amount=grid_entry.stake_amount,
+                                    price=grid_fill_price,
+                                    timestamp=current_time,
+                                    tag=f"grid_level_{grid_entry.level}",
+                                    strategy_id=strategy_id,
+                                )
+                                if order is not None:
+                                    grid_entry.filled = True
+                                    exposure_changed = True
+                                    target_price = grid_fill_price
+                        if exposure_changed:
+                            candle_inputs[key] = (target_price, low_price, high_price)
+                            liquidated_this_candle.update(
+                                await self.check_liquidation(
+                                    current_time, prices, low_prices, high_prices
+                                )
+                            )
+                            account_liquidated = self.margin_mode == MarginPolicy.CROSS and bool(
+                                liquidated_this_candle
+                            )
+                            if key in liquidated_this_candle or account_liquidated:
+                                break
+                            current_position = self.executor.get_position(
+                                pair, strategy_id=strategy_id
+                            )
+                            if current_position is not None:
+                                await self._handle_stop_loss(
+                                    current_time=current_time,
+                                    current_position=current_position,
+                                    low_price=low_price,
+                                    high_price=high_price,
+                                    target_price=target_price,
+                                    strategy_id=strategy_id,
+                                    refresh=False,
+                                )
+
+            # Ranking strategies rank their candidates, then execute the ones
+            # that survive the open-position cap.
+            for strategy_id, candidates in ranking_candidates.items():
+                sample_strategy = self.strategy_map[(candidates[0].pair, strategy_id)]
+
+                ranked = await sample_strategy.rank_candidates(current_time, candidates)
+
+                max_open = sample_strategy.max_open_trades
+                open_count = self._count_open_trades(strategy_id) if max_open is not None else 0
+
+                for candidate in ranked:
+                    if max_open is not None and open_count >= max_open:
+                        break
+
+                    strategy = self.strategy_map[(candidate.pair, strategy_id)]
+                    candidate_key = (candidate.pair, strategy_id)
+                    if candidate_key in liquidated_this_candle or account_liquidated:
+                        continue
+
+                    # Skip a pair whose position survived the exit stage.
+                    if (
+                        self.executor.get_position(candidate.pair, strategy_id=strategy_id)
+                        is not None
+                    ):
+                        continue
+
+                    _risk_scale = (
+                        self.risk_manager.get_entry_scale(strategy_id, current_time)
+                        if self.risk_manager
+                        else 1.0
+                    )
+                    if _risk_scale == 0.0:
+                        continue
+
+                    if not await strategy.confirm_trade_entry(
+                        current_time=current_time,
+                        pair=candidate.pair,
+                        side=candidate.side,
+                    ):
+                        continue
+
+                    trade = await self.open_position(
+                        current_time=current_time,
+                        pair=candidate.pair,
+                        side=candidate.side,
+                        price=candidate.entry_price,
+                        strategy_id=strategy_id,
+                        tag=candidate.tag,
+                        risk_scale=_risk_scale,
+                    )
+                    if trade:
+                        open_count += 1
+                        candle_input = candle_inputs.get(candidate_key)
+                        if candle_input is not None:
+                            _, low_price, high_price = candle_input
+                            candle_inputs[candidate_key] = (
+                                candidate.entry_price,
+                                low_price,
+                                high_price,
+                            )
+                        liquidated_this_candle.update(
+                            await self.check_liquidation(
+                                current_time, prices, low_prices, high_prices
+                            )
+                        )
+                        account_liquidated = self.margin_mode == MarginPolicy.CROSS and bool(
+                            liquidated_this_candle
+                        )
+                        if candidate_key in liquidated_this_candle or account_liquidated:
+                            open_count = (
+                                self._count_open_trades(strategy_id)
+                                if max_open is not None
+                                else 0
+                            )
+                            continue
+                        current_position = self.executor.get_position(
+                            candidate.pair, strategy_id=strategy_id
+                        )
+                        candle_input = candle_inputs.get(candidate_key)
+                        if current_position is not None and candle_input is not None:
+                            target_price, low_price, high_price = candle_input
+                            await self._handle_stop_loss(
+                                current_time=current_time,
+                                current_position=current_position,
+                                low_price=low_price,
+                                high_price=high_price,
+                                target_price=target_price,
+                                strategy_id=strategy_id,
+                            )
+                        open_count = (
+                            self._count_open_trades(strategy_id) if max_open is not None else 0
+                        )
+
+            # Take profit is the final price-event stage for every surviving position.
+            for (pair, strategy_id), (
+                target_price,
+                low_price,
+                high_price,
+            ) in candle_inputs.items():
+                if (pair, strategy_id) in liquidated_this_candle or account_liquidated:
+                    continue
+                current_position = self.executor.get_position(pair, strategy_id=strategy_id)
+                if current_position is not None:
+                    await self._handle_take_profit(
+                        current_time=current_time,
+                        current_position=current_position,
+                        low_price=low_price,
+                        high_price=high_price,
+                        target_price=target_price,
+                        strategy_id=strategy_id,
+                    )
+
+            # Flatten everything still open on the final candle.
+            if current_time == common_timestamps[-1]:
+                for pair, strategy_id in list(self.strategy_map.keys()):
+                    if pair not in prices:
+                        continue
+                    if self.executor.get_position(pair, strategy_id=strategy_id) is not None:
+                        await self.close_position(
+                            pair=pair,
+                            price=prices[pair],
+                            current_time=current_time,
+                            strategy_id=strategy_id,
+                        )
+
+            self.executor.update_equity(
+                current_time=current_time,
+                prices=prices,
+                low_prices=low_prices,
+                high_prices=high_prices,
+                portfolio_margin=self.portfolio_margin,
+            )
+
+        self.repository.trades.sort(key=lambda x: x.entry_date)
+
+        return self.repository.trades, pd.DataFrame(self.executor.equity_curve).set_index(
+            "timestamp"
+        )
+
+
+__all__ = ["Backtester", "StrategyRun"]

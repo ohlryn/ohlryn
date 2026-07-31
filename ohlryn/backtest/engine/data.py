@@ -1,0 +1,748 @@
+"""Historical candle, funding and open-interest reads for a backtest run.
+
+Candle validation, the point-in-time view and the calendar all come from the
+canonical modules; this module owns where the files live on disk, how a non-canonical
+pandas shape is normalized into the canonical frame, and the funding lookup the
+loop performs once per candle.
+"""
+
+from __future__ import annotations
+
+import logging
+import weakref
+from collections.abc import Iterator, Mapping, MutableMapping
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any, Literal, Protocol, cast
+
+import numpy as np
+import pandas as pd
+
+from ohlryn.backtest.candle_adapter import filter_calendar_overlaps
+from ohlryn.backtest.engine.market import MarketType
+from ohlryn.backtest.engine.sessions import normalize_session_name
+from ohlryn.calendar import get_calendar
+from ohlryn.data import (
+    CandleFrame,
+    DataFrameCandleSource,
+    HistoricalCandleProvider,
+    empty_strategy_frame,
+    parse_timeframe,
+    to_strategy_frame,
+    validate_strategy_frame,
+)
+from ohlryn.strategy import StrategyDataView
+from ohlryn.strategy.services import DataProvider as StrategyDataReads
+
+logger = logging.getLogger(__name__)
+
+_LATEST_UTC = datetime.max.replace(tzinfo=UTC)
+
+# Funding and open-interest series are published per venue; the layout below is
+# the one this engine currently reads. Widening it to other venues is a data
+# source change, not a loop change.
+_DERIVATIVE_SERIES_VENUE = "binance"
+
+
+class StrategyDataProvider(StrategyDataReads, Protocol):
+    """Canonical strategy reads plus the run-scoped series the loop needs."""
+
+    dataframes: MutableMapping[tuple[str, str], pd.DataFrame]
+
+    @property
+    def start_date(self) -> datetime: ...
+
+    @property
+    def end_date(self) -> datetime: ...
+
+    @property
+    def market_type(self) -> MarketType: ...
+
+    @property
+    def exchange(self) -> str: ...
+
+    def load_oi_data(self, pair: str, timeframe: str) -> pd.DataFrame: ...
+
+    def load_funding_rate(self, pair: str) -> pd.DataFrame: ...
+
+    def get_funding_rate(
+        self,
+        pair: str,
+        prev_time: datetime,
+        current_time: datetime,
+    ) -> float: ...
+
+
+def _as_utc(value: datetime) -> datetime:
+    """Read a naive run bound as UTC."""
+    timestamp = pd.Timestamp(value)
+    if timestamp.tz is None:
+        timestamp = timestamp.tz_localize("UTC")
+    else:
+        timestamp = timestamp.tz_convert("UTC")
+    return timestamp.to_pydatetime()
+
+
+# ``publish_analyzed`` compares the raw and analyzed date columns with
+# ``Series.equals()``, which reports False when two equal instants carry a
+# different datetime resolution. Non-nanosecond frames arise easily (python
+# datetime is microsecond, parquet round-trips, resample inherits), so both
+# normalization paths converge on one canonical unit.
+_CANONICAL_DATE_UNIT: Literal["s", "ms", "us", "ns"] = "ns"
+
+
+def _canonical_strategy_frame(frame: pd.DataFrame) -> pd.DataFrame:
+    """Normalize a source frame into the canonical strategy shape."""
+    result = frame.copy(deep=True)
+    if "date" not in result.columns:
+        if not isinstance(result.index, pd.DatetimeIndex):
+            raise ValueError("strategy candle view requires a date column")
+        result["date"] = result.index
+    dates = pd.to_datetime(result["date"])
+    if dates.dt.tz is None:
+        dates = dates.dt.tz_localize("UTC")
+    else:
+        dates = dates.dt.tz_convert("UTC")
+    dates = dates.dt.as_unit(_CANONICAL_DATE_UNIT)
+    result["date"] = dates
+    result.index.name = None
+    result = result.sort_values("date", kind="stable")
+    result.index = pd.DatetimeIndex(result["date"])
+    result.index.name = None
+    return validate_strategy_frame(result)
+
+
+def _canonical_raw_frame(frame: pd.DataFrame) -> pd.DataFrame:
+    """Normalize a source frame into the canonical raw callback shape."""
+    return empty_strategy_frame() if frame.empty else _canonical_strategy_frame(frame)
+
+
+def _needs_normalization(frame: pd.DataFrame) -> bool:
+    """Detect a non-canonical shape without rescanning already-canonical rows."""
+    if "date" not in frame.columns or not isinstance(frame.index, pd.DatetimeIndex):
+        return True
+    date_dtype = frame["date"].dtype
+    if not isinstance(date_dtype, pd.DatetimeTZDtype):
+        return True
+    if str(date_dtype.tz) != "UTC" or str(frame.index.tz) != "UTC":
+        return True
+    # Resolution has to match too. Checking only the timezone would let a
+    # microsecond frame pass as canonical, so raw would publish at the source
+    # resolution and stop comparing equal to analyzed.
+    return date_dtype.unit != _CANONICAL_DATE_UNIT or frame.index.unit != _CANONICAL_DATE_UNIT
+
+
+class _StrategyRow(Mapping[str, Any]):
+    """Zero-copy mapping view that keeps the callback's ``empty`` check."""
+
+    __slots__ = ("_row",)
+
+    def __init__(self, row: Mapping[str, Any]) -> None:
+        self._row = row
+
+    def __getitem__(self, key: str) -> Any:
+        return self._row[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._row)
+
+    def __len__(self) -> int:
+        return len(self._row)
+
+    @property
+    def empty(self) -> bool:
+        return len(self._row) == 0
+
+
+class _HistoricalFrameReader:
+    """Mutable source adapter backed by canonical historical snapshots."""
+
+    def __init__(self) -> None:
+        self._frames: dict[tuple[str, timedelta], CandleFrame] = {}
+
+    def publish(self, pair: str, timeframe: str, frame: pd.DataFrame) -> pd.DataFrame:
+        duration = parse_timeframe(timeframe)
+        if frame.empty:
+            self._frames.pop((pair, duration), None)
+            return empty_strategy_frame()
+        canonical = _canonical_strategy_frame(frame)
+        candles = DataFrameCandleSource(
+            pair,
+            duration,
+            canonical,
+            open_time_column="date",
+        ).load_candles()
+        self._frames[(pair, duration)] = candles
+        return to_strategy_frame(candles)
+
+    def publish_candles(self, frame: CandleFrame) -> None:
+        self._frames[(frame.instrument_id, frame.timeframe)] = frame
+
+    def has_frame(self, pair: str, timeframe: str) -> bool:
+        return (pair, parse_timeframe(timeframe)) in self._frames
+
+    def has_duration(self, instrument_id: str, timeframe: timedelta) -> bool:
+        return (instrument_id, timeframe) in self._frames
+
+    def read_candles(
+        self,
+        instrument_id: str,
+        timeframe: timedelta,
+        *,
+        as_of: datetime,
+        limit: int | None = None,
+    ) -> CandleFrame | None:
+        provider = HistoricalCandleProvider(self._frames.values())
+        return provider.read_candles(instrument_id, timeframe, as_of=as_of, limit=limit)
+
+
+class _AnalyzedFrameStore(MutableMapping[tuple[str, str], pd.DataFrame]):
+    """Mapping whose writes publish through the strategy data view."""
+
+    def __init__(self, owner: StrategyDataProxy) -> None:
+        self._owner = owner
+        self._frames: dict[tuple[str, str], pd.DataFrame] = {}
+
+    def __getitem__(self, key: tuple[str, str]) -> pd.DataFrame:
+        return self._frames[key]
+
+    def __setitem__(self, key: tuple[str, str], value: pd.DataFrame) -> None:
+        pair, timeframe = key
+        self._owner.publish_analyzed(pair, timeframe, value)
+
+    def __delitem__(self, key: tuple[str, str]) -> None:
+        del self._frames[key]
+
+    def __iter__(self) -> Iterator[tuple[str, str]]:
+        return iter(self._frames)
+
+    def __len__(self) -> int:
+        return len(self._frames)
+
+    def store(self, key: tuple[str, str], frame: pd.DataFrame) -> None:
+        self._frames[key] = frame
+
+
+def normalize_ohlcv_dates_for_calendar(df: pd.DataFrame) -> pd.DataFrame:
+    """Make ``date`` values timezone-aware for the calendar contract.
+
+    Homogeneously naive values are read as UTC. Anything else is left alone so
+    the canonical validator decides whether to accept it.
+    """
+    if df.empty:
+        return df
+    try:
+        dates = pd.to_datetime(df["date"])
+        timezone = dates.dt.tz
+    except (AttributeError, TypeError, ValueError):
+        return df
+    if timezone is not None:
+        return df
+    result = df.copy()
+    result["date"] = dates.dt.tz_localize("UTC")
+    return result
+
+
+def _pair_to_filename(pair: str) -> str:
+    """``BTC/USDT:USDT`` -> ``BTC_USDT_USDT``."""
+    return pair.replace("/", "_").replace(":", "_")
+
+
+def load_ohlcv_data(
+    pair: str,
+    timeframe: str,
+    start_date: datetime,
+    end_date: datetime,
+    *,
+    data_dir: Path,
+    exchange: str,
+) -> pd.DataFrame:
+    """Read a crypto spot or futures candle file bounded to the run window."""
+    file_path = resolve_data_file(
+        pair, timeframe, data_dir=data_dir, exchange=exchange, market_type=MarketType.CRYPTO
+    )
+
+    if not file_path.exists():
+        logger.warning("OHLCV file not found: %s", file_path)
+        return pd.DataFrame()
+
+    df = pd.read_feather(file_path)
+
+    df = df[(df["date"] >= start_date) & (df["date"] <= end_date)]
+    if df.empty:
+        logger.debug(
+            "No data for %s %s in range %s ~ %s (file: %s)",
+            pair,
+            timeframe,
+            start_date,
+            end_date,
+            file_path,
+        )
+
+    return df
+
+
+def resolve_data_file(
+    pair: str,
+    timeframe: str,
+    *,
+    data_dir: Path,
+    exchange: str,
+    market_type: MarketType | str,
+) -> Path:
+    """Resolve the candle file a pair's series is stored in.
+
+    One place answers where a series lives, for both asset classes, so a caller
+    asking about a file's extent reads the same path the loader will open.
+    """
+    if MarketType(market_type) is MarketType.STOCK:
+        return data_dir / "stocks" / exchange / timeframe / f"{pair}.parquet"
+
+    if ":" in pair:
+        pair_name, currency = pair.split(":")
+    else:
+        pair_name, currency = pair, None
+
+    pair_name = pair_name.replace("/", "_")
+    datadir = data_dir / exchange
+
+    if currency:
+        return datadir / "futures" / f"{pair_name}_{currency}-{timeframe}-futures.feather"
+    return datadir / f"{pair_name}-{timeframe}.feather"
+
+
+def _read_date_column(file_path: Path) -> pd.DataFrame:
+    """Read only the open-time column, whichever tabular format the file uses."""
+    if file_path.suffix == ".parquet":
+        return pd.read_parquet(file_path, columns=["date"])
+    return pd.read_feather(file_path, columns=["date"])
+
+
+def get_data_start_date(
+    pairs: list[str],
+    timeframe: str,
+    *,
+    data_dir: Path,
+    exchange: str,
+    market_type: MarketType | str,
+) -> datetime | None:
+    """Earliest instant any of these pairs has a candle for, or None if no file.
+
+    This is the outer bound of a run: no pair has data before it.
+    """
+    earliest_start: datetime | None = None
+    for pair in pairs:
+        file_path = resolve_data_file(
+            pair, timeframe, data_dir=data_dir, exchange=exchange, market_type=market_type
+        )
+
+        if not file_path.exists():
+            logger.warning("Data file not found for start-date check: %s", file_path)
+            continue
+
+        df = _read_date_column(file_path)
+        if df.empty:
+            continue
+
+        first_date = df["date"].iloc[0].to_pydatetime()
+        if earliest_start is None or first_date < earliest_start:
+            earliest_start = first_date
+
+    return earliest_start
+
+
+def get_data_end_date(
+    pairs: list[str],
+    timeframe: str,
+    *,
+    data_dir: Path,
+    exchange: str,
+    market_type: MarketType | str,
+) -> datetime | None:
+    """Latest instant every one of these pairs still has a candle for.
+
+    The minimum of the per-pair last timestamps, not the maximum: past it some
+    pair has run out of data, so a run reaching further would silently trade a
+    shrinking universe.
+    """
+    latest_end: datetime | None = None
+    for pair in pairs:
+        file_path = resolve_data_file(
+            pair, timeframe, data_dir=data_dir, exchange=exchange, market_type=market_type
+        )
+
+        if not file_path.exists():
+            continue
+
+        df = _read_date_column(file_path)
+        if df.empty:
+            continue
+
+        last_date = df["date"].iloc[-1].to_pydatetime()
+        if latest_end is None or last_date < latest_end:
+            latest_end = last_date
+
+    return latest_end
+
+
+def _load_eod_adj_factors(stock_root: Path, exchange: str, pair: str) -> pd.DataFrame | None:
+    """Load daily adjustment factors (adjusted close / close) from 1d data."""
+    eod_path = stock_root / exchange / "1d" / f"{pair}.parquet"
+    if not eod_path.exists():
+        return None
+    eod = pd.read_parquet(eod_path, columns=["date", "close", "adjusted_close"])
+    if "adjusted_close" not in eod.columns:
+        return None
+    eod["adj_factor"] = eod["adjusted_close"] / eod["close"].replace(0, float("nan"))
+    eod["date_key"] = eod["date"].dt.normalize()
+    return eod[["date_key", "adj_factor"]]
+
+
+def _apply_adj_factors(df: pd.DataFrame, adj_factors: pd.DataFrame) -> pd.DataFrame:
+    """Apply daily adjustment factors to intraday OHLC by calendar date."""
+    df["date_key"] = df["date"].dt.normalize()
+    df = df.merge(adj_factors, on="date_key", how="left")
+    df["adj_factor"] = df["adj_factor"].ffill().bfill()
+    for col in ["open", "high", "low", "close"]:
+        df[col] = df[col] * df["adj_factor"]
+    df.drop(columns=["date_key", "adj_factor"], inplace=True)
+    return df
+
+
+def load_stock_data(
+    pair: str,
+    timeframe: str,
+    start_date: datetime,
+    end_date: datetime,
+    *,
+    data_dir: Path,
+    exchange: str,
+) -> pd.DataFrame:
+    """Read an equity candle file, applying split and dividend adjustment."""
+    stock_root = data_dir / "stocks"
+    parquet_path = resolve_data_file(
+        pair, timeframe, data_dir=data_dir, exchange=exchange, market_type=MarketType.STOCK
+    )
+    if parquet_path.exists():
+        df = pd.read_parquet(parquet_path)
+        if df["date"].dt.tz is None:
+            df["date"] = df["date"].dt.tz_localize("UTC")
+        df = df[(df["date"] >= start_date) & (df["date"] <= end_date)]
+        if "adjusted_close" in df.columns:
+            # Daily bars carry their own adjustment.
+            adj_factor = df["adjusted_close"] / df["close"].replace(0, float("nan"))
+            for col in ["open", "high", "low", "close"]:
+                df[col] = df[col] * adj_factor
+        else:
+            # Intraday bars take the factor from the daily series.
+            adj_factors = _load_eod_adj_factors(stock_root, exchange, pair)
+            if adj_factors is not None:
+                df = _apply_adj_factors(df, adj_factors)
+        df = df[["date", "open", "high", "low", "close", "volume"]]
+        return df.reset_index(drop=True)
+
+    csv_path = stock_root / f"{pair}-{timeframe}.csv"
+    if csv_path.exists():
+        df = pd.read_csv(csv_path)
+        df["date"] = pd.to_datetime(df["time"], unit="s").dt.tz_localize("UTC")
+        df["volume"] = df["Volume"]
+        df = df[(df["date"] >= start_date) & (df["date"] <= end_date)]
+        df = df[["date", "open", "high", "low", "close", "volume"]]
+        return df.reset_index(drop=True)
+
+    logger.warning("Stock data file not found: tried %s and %s", parquet_path, csv_path)
+    return pd.DataFrame()
+
+
+def load_oi_data(
+    pair: str,
+    timeframe: str,
+    start_date: datetime,
+    end_date: datetime,
+    *,
+    data_dir: Path,
+) -> pd.DataFrame:
+    """Read the open-interest series bounded to the run window."""
+    file_path = (
+        data_dir
+        / _DERIVATIVE_SERIES_VENUE
+        / "futures"
+        / f"{_pair_to_filename(pair)}-{timeframe}-oi.feather"
+    )
+    if not file_path.exists():
+        logger.warning("Open interest file not found: %s", file_path)
+        return pd.DataFrame()
+
+    df = pd.read_feather(file_path)
+    return df[(df["date"] >= start_date) & (df["date"] <= end_date)]
+
+
+class HistoricalDataSource:
+    """Run-scoped reader for every series the loop and its strategies consume."""
+
+    def __init__(
+        self,
+        start_date: datetime,
+        end_date: datetime,
+        data_dir: Path,
+        market_type: MarketType,
+        exchange: str,
+        pair_market_map: dict[str, tuple[MarketType, str]] | None = None,
+        pair_session_map: dict[str, str] | None = None,
+    ):
+        self.start_date = _as_utc(start_date)
+        self.end_date = _as_utc(end_date)
+        self._data_dir = Path(data_dir)
+        self.market_type = market_type
+        self.exchange = exchange
+        self.dataframes: dict[tuple, pd.DataFrame] = {}
+        self._candle_reader = _HistoricalFrameReader()
+        self._canonical_ohlcv_frames: dict[
+            tuple[str, str],
+            weakref.ReferenceType[pd.DataFrame],
+        ] = {}
+        self._funding_index: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        # pair -> (market_type, exchange); a run may span venues.
+        self.pair_market_map: dict[str, tuple[MarketType, str]] = pair_market_map or {}
+        # pair -> calendar id; an unlisted pair trades always-open.
+        self.pair_session_map: dict[str, str] = {
+            pair: normalize_session_name(calendar_id)
+            for pair, calendar_id in (pair_session_map or {}).items()
+        }
+
+    def load_ohlcv_data(self, pair: str, timeframe: str) -> pd.DataFrame:
+        key = (pair, timeframe)
+        if key in self.dataframes:
+            dataframe = self.dataframes[key]
+            canonical_ref = self._canonical_ohlcv_frames.get(key)
+            if canonical_ref is None or canonical_ref() is not dataframe:
+                dataframe = _canonical_raw_frame(dataframe)
+                self.dataframes[key] = dataframe
+                self._canonical_ohlcv_frames[key] = weakref.ref(dataframe)
+            return dataframe
+
+        pair_mt, pair_ex = self.pair_market_map.get(pair, (self.market_type, self.exchange))
+
+        if pair_mt == MarketType.CRYPTO:
+            dataframe = load_ohlcv_data(
+                pair,
+                timeframe,
+                self.start_date,
+                self.end_date,
+                data_dir=self._data_dir,
+                exchange=pair_ex,
+            )
+        else:
+            dataframe = load_stock_data(
+                pair,
+                timeframe,
+                self.start_date,
+                self.end_date,
+                data_dir=self._data_dir,
+                exchange=pair_ex,
+            )
+        # Apply the pair's calendar profile. A bar spanning [t, t+timeframe) is
+        # kept when it overlaps a session at all, so a daily informative bar
+        # survives an intraday session filter.
+        calendar_id = self.pair_session_map.get(pair, "always_open")
+        if calendar_id != "always_open":
+            dataframe = filter_calendar_overlaps(
+                normalize_ohlcv_dates_for_calendar(dataframe),
+                get_calendar(calendar_id),
+                parse_timeframe(timeframe),
+                open_time_column="date",
+            )
+        dataframe = _canonical_raw_frame(dataframe)
+        self.dataframes[key] = dataframe
+        self._canonical_ohlcv_frames[key] = weakref.ref(dataframe)
+        return dataframe
+
+    def read_candles(
+        self,
+        instrument_id: str,
+        timeframe: timedelta,
+        *,
+        as_of: datetime,
+        limit: int | None = None,
+    ) -> CandleFrame | None:
+        """Expose the loaded snapshots through the point-in-time contract."""
+        if not self._candle_reader.has_duration(instrument_id, timeframe):
+            for candidate, cached in self.dataframes.items():
+                if (
+                    len(candidate) == 2
+                    and candidate[0] == instrument_id
+                    and parse_timeframe(candidate[1]) == timeframe
+                ):
+                    self._candle_reader.publish(instrument_id, candidate[1], cached)
+                    break
+        return self._candle_reader.read_candles(
+            instrument_id, timeframe, as_of=as_of, limit=limit
+        )
+
+    def load_oi_data(self, pair: str, timeframe: str) -> pd.DataFrame:
+        key = (pair, timeframe, "oi")
+        if key in self.dataframes:
+            return self.dataframes[key]
+
+        df = load_oi_data(
+            pair, timeframe, self.start_date, self.end_date, data_dir=self._data_dir
+        )
+        self.dataframes[key] = df
+        return df
+
+    def load_funding_rate(self, pair: str) -> pd.DataFrame:
+        """Read the 8h funding series, caching an empty frame when absent."""
+        key = (pair, "8h", "funding_rate")
+        if key in self.dataframes:
+            return self.dataframes[key]
+
+        filepath = (
+            self._data_dir
+            / _DERIVATIVE_SERIES_VENUE
+            / "futures"
+            / f"{_pair_to_filename(pair)}-8h-funding_rate.feather"
+        )
+        if not filepath.exists():
+            logger.debug("Funding rate file not found: %s", filepath)
+            df = pd.DataFrame(columns=["date", "funding_rate"])
+        else:
+            df = pd.read_feather(filepath)
+            df = df[(df["date"] >= self.start_date) & (df["date"] <= self.end_date)]
+            df = df.reset_index(drop=True)
+
+        self.dataframes[key] = df
+        return df
+
+    def _build_funding_index(self, pair: str) -> tuple[np.ndarray, np.ndarray]:
+        """Cache the funding series as arrays so lookup is O(log n) per candle."""
+        if pair in self._funding_index:
+            return self._funding_index[pair]
+
+        df = self.load_funding_rate(pair)
+        if df.empty:
+            index = (np.array([], dtype="int64"), np.array([], dtype="float64"))
+        else:
+            timestamps = pd.DatetimeIndex(df["date"]).as_unit("ns").to_numpy(dtype="int64")
+            rates = np.asarray(df["funding_rate"].values)
+            index = (timestamps, rates)
+        self._funding_index[pair] = index
+        return index
+
+    def get_funding_rate(self, pair: str, prev_time: datetime, current_time: datetime) -> float:
+        """Sum the 8h funding settlements falling in ``(prev_time, current_time]``.
+
+        This holds at any timeframe: a sub-daily candle only charges when a
+        settlement instant falls inside it, and a daily candle sums the three
+        settlements it spans.
+        """
+        timestamps, rates = self._build_funding_index(pair)
+        if len(timestamps) == 0:
+            return 0.0
+
+        prev_ns = int(prev_time.timestamp() * 1_000_000_000)
+        curr_ns = int(current_time.timestamp() * 1_000_000_000)
+        left = np.searchsorted(timestamps, prev_ns, side="right")
+        right = np.searchsorted(timestamps, curr_ns, side="right")
+        if left >= right:
+            return 0.0
+        return float(rates[left:right].sum())
+
+
+class StrategyDataProxy:
+    """Strategy-scoped data view plus the optional series a strategy may read."""
+
+    def __init__(self, delegate: HistoricalDataSource) -> None:
+        self._delegate = delegate
+        self._reader = _HistoricalFrameReader()
+        self._view = StrategyDataView(self._reader, clock=lambda: _LATEST_UTC)
+        self._raw_keys: set[tuple[str, str]] = set()
+        self.dataframes: MutableMapping[tuple[str, str], pd.DataFrame] = _AnalyzedFrameStore(self)
+
+    @property
+    def start_date(self) -> datetime:
+        return self._delegate.start_date
+
+    @property
+    def end_date(self) -> datetime:
+        return self._delegate.end_date
+
+    @property
+    def market_type(self) -> MarketType:
+        return self._delegate.market_type
+
+    @property
+    def exchange(self) -> str:
+        return self._delegate.exchange
+
+    def load_ohlcv_data(self, pair: str, timeframe: str) -> pd.DataFrame:
+        """Load shared raw candles through the canonical frame seam."""
+        dataframe = self._delegate.load_ohlcv_data(pair, timeframe)
+        if _needs_normalization(dataframe):
+            dataframe = _canonical_raw_frame(dataframe)
+        result = self._view.publish_raw(pair, timeframe, dataframe)
+        self._raw_keys.add((pair, timeframe))
+        result.index = pd.RangeIndex(len(result))
+        return result
+
+    def load_oi_data(self, pair: str, timeframe: str) -> pd.DataFrame:
+        return self._delegate.load_oi_data(pair, timeframe)
+
+    def load_funding_rate(self, pair: str) -> pd.DataFrame:
+        return self._delegate.load_funding_rate(pair)
+
+    def get_funding_rate(self, pair: str, prev_time: datetime, current_time: datetime) -> float:
+        return self._delegate.get_funding_rate(pair, prev_time, current_time)
+
+    def publish_analyzed(self, pair: str, timeframe: str, frame: pd.DataFrame) -> None:
+        """Publish strategy-owned analyzed state through canonical validation."""
+        canonical = _canonical_strategy_frame(frame)
+        key = (pair, timeframe)
+        if key not in self._raw_keys:
+            # A mapping write may precede an explicit raw load.
+            self._view.publish_raw(pair, timeframe, canonical)
+            self._raw_keys.add(key)
+        self._view.publish_analyzed(pair, timeframe, canonical)
+        store = self.dataframes
+        if not isinstance(store, _AnalyzedFrameStore):
+            raise TypeError("strategy analyzed store must be managed by StrategyDataProxy")
+        store.store(key, canonical)
+
+    def get_analyzed_dataframe(
+        self,
+        pair: str,
+        timeframe: str,
+        current_time: datetime | None = None,
+    ) -> pd.DataFrame:
+        """Read interval-complete strategy state."""
+        return self._view.get_analyzed_dataframe(
+            pair,
+            timeframe,
+            _LATEST_UTC if current_time is None else _as_utc(current_time),
+        )
+
+    def get_latest_bar(
+        self,
+        pair: str,
+        timeframe: str,
+        current_time: datetime,
+    ) -> Mapping[str, Any] | None:
+        result = self._view.get_latest_bar(pair, timeframe, _as_utc(current_time))
+        if result is not None:
+            return _StrategyRow(result)
+        # No bar has closed yet. An empty Series answers the callers that ask
+        # `bar.empty`; returning None would invert that branch for them.
+        return cast(Mapping[str, Any], pd.Series())
+
+
+__all__ = [
+    "HistoricalDataSource",
+    "StrategyDataProvider",
+    "StrategyDataProxy",
+    "load_ohlcv_data",
+    "load_oi_data",
+    "load_stock_data",
+    "get_data_end_date",
+    "get_data_start_date",
+    "normalize_ohlcv_dates_for_calendar",
+    "resolve_data_file",
+]
