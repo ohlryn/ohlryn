@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pandas as pd
 import pytest
@@ -45,9 +46,9 @@ class _RankingStrategy(_EnterThenExitStrategy):
         return candidates
 
 
-def _toy_frame(closes: list[float]) -> pd.DataFrame:
+def _toy_frame(closes: list[float], start_offset: int = 0) -> pd.DataFrame:
     dates = pd.DatetimeIndex(
-        [_EPOCH + timedelta(hours=offset) for offset in range(len(closes))]
+        [_EPOCH + timedelta(hours=start_offset + offset) for offset in range(len(closes))]
     ).as_unit("ns")
     frame = pd.DataFrame(
         {
@@ -76,7 +77,7 @@ class _FrameDataSource(HistoricalDataSource):
         return super().load_ohlcv_data(pair, timeframe)
 
 
-def _kwargs(strategy_cls, closes, **overrides):
+def _kwargs(strategy_cls, closes, session="always_open", **overrides):
     from ohlryn.backtest.engine.market import MarketType
 
     start = _EPOCH
@@ -88,6 +89,7 @@ def _kwargs(strategy_cls, closes, **overrides):
         data_dir="/nonexistent",
         market_type=MarketType.CRYPTO,
         exchange="toy",
+        pair_session_map={_PAIR: session},
     )
     kwargs = {
         "start_date": start,
@@ -109,15 +111,15 @@ def _kwargs(strategy_cls, closes, **overrides):
         "margin_mode": "cross",
         "maintenance_margin_rate": 0.01,
         "apply_funding_fee": False,
-        "pair_session_map": {_PAIR: "always_open"},
+        "pair_session_map": {_PAIR: session},
         "data_provider": provider,
     }
     kwargs.update(overrides)
     return kwargs
 
 
-def _build(strategy_cls, closes, **overrides):
-    return Backtester(**_kwargs(strategy_cls, closes, **overrides))
+def _build(strategy_cls, closes, session="always_open", **overrides):
+    return Backtester(**_kwargs(strategy_cls, closes, session=session, **overrides))
 
 
 def test_the_loop_opens_and_closes_a_round_trip_on_its_signals():
@@ -203,6 +205,7 @@ class _ScheduledStrategy(_EnterThenExitStrategy):
 
     threshold = 1
     indicator_param_keys = ["threshold"]
+    seen: set[int] = set()
     param_schedule = [
         {
             "start": "2026-01-01T02:00:00+00:00",
@@ -212,28 +215,28 @@ class _ScheduledStrategy(_EnterThenExitStrategy):
     ]
 
     async def calculate_indicators(self, pair, dataframe):
+        type(self).seen = type(self).seen | {self.threshold}
         rows = dataframe.copy()
         rows["threshold_used"] = self.threshold
         return rows
 
 
-def test_a_scheduled_parameter_swaps_the_indicator_variant_it_belongs_to():
-    engine = _build(_ScheduledStrategy, [100.0, 100.0, 110.0, 120.0, 120.0, 120.0])
+def test_a_scheduled_parameter_reaches_the_strategy_while_its_interval_owns_the_clock():
+    engine = _build(_ScheduledStrategy, [100.0] * 6)
+    strategy = engine.strategy_map[(_PAIR, "toy")]
 
     engine.run()
 
-    # One variant per distinct scheduled value, both built up front.
-    variants = {
-        frame["threshold_used"].iloc[0]
-        for frame in engine.strategy_map[(_PAIR, "toy")].dp.dataframes.values()
-    }
-    assert variants <= {1, 2}
+    # The interval covers 02:00-04:00, so the scheduled value has to have been
+    # in effect during it and the declared value outside it. Recording on every
+    # call makes an unfired schedule visible as a single-valued history.
+    assert strategy.seen == {1, 2}, strategy.seen
 
 
 def test_the_candle_file_layout_is_one_convention_for_both_asset_classes():
     from pathlib import Path
 
-    from ohlryn.backtest.engine import resolve_data_file
+    from ohlryn.backtest.engine.data import resolve_data_file
 
     root = Path("/data")
 
@@ -250,26 +253,125 @@ def test_the_candle_file_layout_is_one_convention_for_both_asset_classes():
     ) == root / "stocks" / "us" / "1d" / "AAPL.parquet"
 
 
+def _write_candles(venue: Path, pair: str, hours: int, start_offset: int) -> None:
+    frame = _toy_frame([100.0] * hours, start_offset=start_offset)
+    frame = frame[["date", "open", "high", "low", "close", "volume"]]
+    frame.reset_index(drop=True).to_feather(venue / f"{pair}-1h.feather")
+
+
 def test_a_run_window_is_bounded_by_the_pair_that_runs_out_first(tmp_path):
     from ohlryn.backtest.engine import get_data_end_date, get_data_start_date
 
     venue = tmp_path / "binance"
     venue.mkdir()
-    for pair, hours in (("AAA_USDT", 6), ("BBB_USDT", 3)):
-        frame = _toy_frame([100.0] * hours)[["date", "open", "high", "low", "close", "volume"]]
-        frame.reset_index(drop=True).to_feather(venue / f"{pair}-1h.feather")
+    # AAA spans 00:00-05:00, BBB spans 02:00-04:00. No bound is shared, so
+    # taking the wrong end of either range gives a different answer.
+    _write_candles(venue, "AAA_USDT", hours=6, start_offset=0)
+    _write_candles(venue, "BBB_USDT", hours=3, start_offset=2)
 
     pairs = ["AAA/USDT", "BBB/USDT"]
     common = {"data_dir": tmp_path, "exchange": "binance", "market_type": "crypto"}
 
+    # The earliest instant any pair can be asked about.
     assert get_data_start_date(pairs, "1h", **common) == _EPOCH
-    # BBB stops first, so the window cannot reach AAA's later candles.
-    assert get_data_end_date(pairs, "1h", **common) == _EPOCH + timedelta(hours=2)
+    # BBB runs out first, so the window cannot reach AAA's later candles.
+    assert get_data_end_date(pairs, "1h", **common) == _EPOCH + timedelta(hours=4)
 
 
-def test_a_missing_file_leaves_the_window_to_the_pairs_that_have_data(tmp_path):
+def test_a_pair_without_a_file_does_not_narrow_the_window_it_says_nothing_about(tmp_path):
     from ohlryn.backtest.engine import get_data_start_date
 
-    assert get_data_start_date(
-        ["AAA/USDT"], "1h", data_dir=tmp_path, exchange="binance", market_type="crypto"
-    ) is None
+    venue = tmp_path / "binance"
+    venue.mkdir()
+    _write_candles(venue, "AAA_USDT", hours=3, start_offset=2)
+
+    common = {"data_dir": tmp_path, "exchange": "binance", "market_type": "crypto"}
+
+    assert get_data_start_date(["AAA/USDT", "GHOST/USDT"], "1h", **common) == _EPOCH + timedelta(
+        hours=2
+    )
+    # With no file at all there is no window to report.
+    assert get_data_start_date(["GHOST/USDT"], "1h", **common) is None
+
+
+def test_a_stated_session_profile_reaches_whatever_loads_the_candles():
+    # A profile the caller states has to survive an injected source, or the run
+    # trades a timeline nobody asked for.
+    engine = _build(_EnterThenExitStrategy, [100.0] * 4, session="us_rth")
+
+    assert engine.data_provider.pair_session_map == {_PAIR: "us_rth"}
+
+
+def test_a_session_bound_pair_drops_its_out_of_session_candles(tmp_path):
+    # The toy candles are hourly from midnight UTC, outside US regular hours, so
+    # a session-bound pair keeps none of them and an always-open pair keeps all.
+    from ohlryn.backtest.engine.data import HistoricalDataSource
+    from ohlryn.backtest.engine.market import MarketType
+
+    venue = tmp_path / "binance"
+    venue.mkdir()
+    _write_candles(venue, "AAA_USDT", hours=4, start_offset=0)
+
+    def source(session: str) -> HistoricalDataSource:
+        return HistoricalDataSource(
+            start_date=_EPOCH,
+            end_date=_EPOCH + timedelta(hours=8),
+            data_dir=tmp_path,
+            market_type=MarketType.CRYPTO,
+            exchange="binance",
+            pair_session_map={"AAA/USDT": session},
+        )
+
+    assert source("us_rth").load_ohlcv_data("AAA/USDT", "1h").empty
+    assert not source("always_open").load_ohlcv_data("AAA/USDT", "1h").empty
+
+
+class _WeightedStrategy(_EnterThenExitStrategy):
+    """Size positions from a weighting the strategy keys by hour of day."""
+
+    hour_weights: dict[int, float] = {}
+    custom_risk: dict[str, float] = {}
+
+
+def test_a_mapping_the_strategy_keys_by_integer_survives_a_text_keyed_document():
+    # A configuration document can only spell keys as text. Assigning them as
+    # they arrive leaves every lookup missing its own weights, which changes
+    # position sizes with nothing raised and nothing logged.
+    engine = _build(
+        _WeightedStrategy,
+        [100.0] * 4,
+        strategy_runs=[
+            StrategyRun(
+                timeframe=_TIMEFRAME,
+                pairs=[_PAIR],
+                strategy_cls=_WeightedStrategy,
+                strategy_id="toy",
+                strategy_params={"hour_weights": {"9": 0.5, "14": 1.5}},
+            )
+        ],
+    )
+
+    strategy = engine.strategy_map[(_PAIR, "toy")]
+
+    assert strategy.hour_weights == {9: 0.5, 14: 1.5}
+    assert strategy.hour_weights.get(9) == 0.5
+
+
+def test_an_instrument_keyed_mapping_keeps_its_own_keys():
+    # The narrowing follows the declared default, so a mapping keyed by
+    # instrument id is left exactly as configured.
+    engine = _build(
+        _WeightedStrategy,
+        [100.0] * 4,
+        strategy_runs=[
+            StrategyRun(
+                timeframe=_TIMEFRAME,
+                pairs=[_PAIR],
+                strategy_cls=_WeightedStrategy,
+                strategy_id="toy",
+                strategy_params={"custom_risk": {_PAIR: 0.02}},
+            )
+        ],
+    )
+
+    assert engine.strategy_map[(_PAIR, "toy")].custom_risk == {_PAIR: 0.02}

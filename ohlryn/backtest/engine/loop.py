@@ -22,6 +22,7 @@ from ohlryn.backtest.engine.data import HistoricalDataSource, StrategyDataProxy
 from ohlryn.backtest.engine.market import MarketType
 from ohlryn.backtest.engine.numbers import exact_number
 from ohlryn.backtest.engine.orders import EntryTarget
+from ohlryn.backtest.engine.parameters import auto_convert_strategy_params
 from ohlryn.backtest.engine.positions import EnsemblePositionManager, PositionManager
 from ohlryn.backtest.engine.repository import InMemoryRepository
 from ohlryn.backtest.engine.schedule_params import build_parameter_schedule
@@ -98,6 +99,9 @@ class StrategyRun:
     timeframe: str
     pairs: list[str]
     strategy_cls: type[IStrategy]
+    # Values are assigned onto the strategy after being narrowed to the types
+    # its class declares, so a mapping the strategy keys by integer survives a
+    # document format that can only spell keys as text.
     strategy_params: dict | None = None
     pair_params: dict[str, dict] | None = None
     # Named signal filters, handed to the strategy untouched. The base contract
@@ -178,6 +182,11 @@ class Backtester:
             for pair, calendar_id in pair_session_map.items()
         }
         self.pair_session_map = pair_session_map
+        if data_provider is not None:
+            # The stated profiles govern, whoever loads the candles. Without
+            # this an injected source keeps its own map and a pair the caller
+            # declared as session-bound would trade around the clock.
+            data_provider.pair_session_map = pair_session_map
         self.data_provider = data_provider or HistoricalDataSource(
             start_date=_as_utc(start_date),
             end_date=_as_utc(end_date),
@@ -211,7 +220,10 @@ class Backtester:
                 repository=self.repository,
             )
             if strategy_run.strategy_params:
-                for key, value in strategy_run.strategy_params.items():
+                strategy_params = auto_convert_strategy_params(
+                    strategy_instance, strategy_run.strategy_params
+                )
+                for key, value in strategy_params.items():
                     setattr(strategy_instance, key, value)
 
             pair_params = strategy_run.pair_params or {}
@@ -229,6 +241,7 @@ class Backtester:
                     )
                     # Base parameters first, then the pair's own overrides.
                     merged = {**(strategy_run.strategy_params or {}), **pair_params[pair]}
+                    merged = auto_convert_strategy_params(pair_instance, merged)
                     for key, value in merged.items():
                         setattr(pair_instance, key, value)
                     self.strategies.append(pair_instance)

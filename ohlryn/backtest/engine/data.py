@@ -290,10 +290,12 @@ def resolve_data_file(
     exchange: str,
     market_type: MarketType | str,
 ) -> Path:
-    """Resolve the candle file a pair's series is stored in.
+    """Resolve the tabular candle file a pair's series is stored in.
 
     One place answers where a series lives, for both asset classes, so a caller
-    asking about a file's extent reads the same path the loader will open.
+    asking about a file's extent reads the same path the loader will open. The
+    equity loader's legacy delimited-text fallback is outside this layout, so a
+    ticker stored only that way loads but reports no extent.
     """
     if MarketType(market_type) is MarketType.STOCK:
         return data_dir / "stocks" / exchange / timeframe / f"{pair}.parquet"
@@ -385,9 +387,11 @@ def get_data_end_date(
     return latest_end
 
 
-def _load_eod_adj_factors(stock_root: Path, exchange: str, pair: str) -> pd.DataFrame | None:
+def _load_eod_adj_factors(data_dir: Path, exchange: str, pair: str) -> pd.DataFrame | None:
     """Load daily adjustment factors (adjusted close / close) from 1d data."""
-    eod_path = stock_root / exchange / "1d" / f"{pair}.parquet"
+    eod_path = resolve_data_file(
+        pair, "1d", data_dir=data_dir, exchange=exchange, market_type=MarketType.STOCK
+    )
     if not eod_path.exists():
         return None
     eod = pd.read_parquet(eod_path, columns=["date", "close", "adjusted_close"])
@@ -435,7 +439,7 @@ def load_stock_data(
                 df[col] = df[col] * adj_factor
         else:
             # Intraday bars take the factor from the daily series.
-            adj_factors = _load_eod_adj_factors(stock_root, exchange, pair)
+            adj_factors = _load_eod_adj_factors(data_dir, exchange, pair)
             if adj_factors is not None:
                 df = _apply_adj_factors(df, adj_factors)
         df = df[["date", "open", "high", "low", "close", "volume"]]
@@ -487,8 +491,8 @@ class HistoricalDataSource:
         data_dir: Path,
         market_type: MarketType,
         exchange: str,
+        pair_session_map: dict[str, str],
         pair_market_map: dict[str, tuple[MarketType, str]] | None = None,
-        pair_session_map: dict[str, str] | None = None,
     ):
         self.start_date = _as_utc(start_date)
         self.end_date = _as_utc(end_date)
@@ -504,10 +508,12 @@ class HistoricalDataSource:
         self._funding_index: dict[str, tuple[np.ndarray, np.ndarray]] = {}
         # pair -> (market_type, exchange); a run may span venues.
         self.pair_market_map: dict[str, tuple[MarketType, str]] = pair_market_map or {}
-        # pair -> calendar id; an unlisted pair trades always-open.
+        # pair -> calendar id. Stated by the caller for every pair it will ask
+        # about; an unlisted pair would otherwise trade around the clock without
+        # anything saying so.
         self.pair_session_map: dict[str, str] = {
             pair: normalize_session_name(calendar_id)
-            for pair, calendar_id in (pair_session_map or {}).items()
+            for pair, calendar_id in pair_session_map.items()
         }
 
     def load_ohlcv_data(self, pair: str, timeframe: str) -> pd.DataFrame:

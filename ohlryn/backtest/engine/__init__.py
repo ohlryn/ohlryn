@@ -15,12 +15,12 @@ from ohlryn.backtest.engine.data import (
     StrategyDataProxy,
     get_data_end_date,
     get_data_start_date,
-    resolve_data_file,
 )
 from ohlryn.backtest.engine.loop import Backtester, StrategyRun
 from ohlryn.backtest.engine.market import MarketType
 from ohlryn.backtest.engine.numbers import exact_number
 from ohlryn.backtest.engine.orders import EntryTarget
+from ohlryn.backtest.engine.parameters import auto_convert_strategy_params
 from ohlryn.backtest.engine.positions import EnsemblePositionManager, PositionManager
 from ohlryn.backtest.engine.repository import InMemoryRepository
 from ohlryn.backtest.engine.schedule_params import (
@@ -42,11 +42,11 @@ __all__ = [
     "StrategyDataProvider",
     "StrategyDataProxy",
     "StrategyRun",
+    "auto_convert_strategy_params",
     "build_candle_cache",
     "get_data_end_date",
     "get_data_start_date",
     "build_parameter_schedule",
     "exact_number",
     "normalize_session_name",
-    "resolve_data_file",
 ]
