@@ -1472,6 +1472,62 @@ def test_entry_exit_accounting_composes_cost_and_cash_risk_kernels(tmp_path: Pat
     )
 
 
+def test_the_equity_stream_records_realized_capital_beside_the_mark(
+    tmp_path: Path,
+) -> None:
+    from ohlryn.backtest import run_backtest
+
+    result = run_backtest(_inputs(tmp_path))
+    rows = result.artifact.equity.records
+    trade = result.artifact.trades.records[0]
+
+    # While the position is open the marked account moves and the banked one
+    # does not: it is the opening cash less the entry commission already paid.
+    assert [row["realized_equity"] for row in rows] == pytest.approx(
+        [
+            1000,
+            1000 - trade["entry_commission"],
+            1000 - trade["entry_commission"],
+            1000 + trade["net_pnl"],
+        ]
+    )
+    assert rows[1]["equity"] > rows[1]["realized_equity"]
+
+
+def test_the_equity_stream_marks_intrabar_at_the_close_until_extremes_are_supplied(
+    tmp_path: Path,
+) -> None:
+    """Recorded, and currently equal to the close mark by construction.
+
+    The observation loop marks at closes only, so the ledger's intrabar bound
+    falls back to the close-marked equity — the right answer for close-only
+    marking, and the reason a report reading it will find the intrabar drawdown
+    equal to the mark-to-market one on this path. Feeding candle extremes in
+    changes what the account is worth at every observation, so it is a separate
+    decision from persisting the field, and this test says which of the two
+    currently holds.
+    """
+
+    from ohlryn.backtest import run_backtest
+
+    result = run_backtest(_inputs(tmp_path))
+
+    assert all(
+        row["min_equity"] == row["equity"] for row in result.artifact.equity.records
+    )
+
+
+def test_a_trade_without_a_declared_stop_records_a_null_one(tmp_path: Path) -> None:
+    from ohlryn.backtest import run_backtest
+
+    result = run_backtest(_inputs(tmp_path))
+
+    # Null, not missing: this trade had no stated risk, which is an answer, and
+    # an omitted key would be indistinguishable from a producer that never
+    # recorded stops.
+    assert result.artifact.trades.records[0]["initial_stop_loss"] is None
+
+
 def test_same_explicit_inputs_publish_byte_identical_atomic_artifacts(tmp_path: Path) -> None:
     from ohlryn.backtest import run_backtest
 

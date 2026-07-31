@@ -155,6 +155,39 @@ class TestPartialTakeProfit:
         expected_gross = (13.2 - 11) * 4.5 + (13.4 - 11) * 4.5
         assert trade["gross_pnl"] == pytest.approx(expected_gross)
 
+    def test_the_reduce_leaves_the_opening_risk_terms_alone(self, tmp_path: Path) -> None:
+        """The round trip's own numbers cannot price the opening stop after a reduce.
+
+        `quantity` ends at the residual 4.5 while `gross_pnl` covers all nine
+        units, so a risk priced off the closing size would be half the risk taken
+        and would double the reported result per unit of risk.
+        """
+
+        result = _run(
+            tmp_path,
+            candles=[
+                _SIGNAL_CANDLE,
+                _ENTRY_CANDLE,
+                {"open": 12.8, "high": 13.5, "low": 12.5, "close": 13},
+                {"open": 13, "high": 13.6, "low": 12.8, "close": 13.2},
+                {"open": 13.2, "high": 13.8, "low": 13, "close": 13.4},
+                {"open": 13.4, "high": 13.6, "low": 13.2, "close": 13.5},
+            ],
+            strategy_extra={
+                "take_profit_rate": 0.2,
+                "take_profit_percent": 0.5,
+                "stop_loss_rate": 0.5,
+            },
+            strategy_source=entry_and_exit_strategy(5),
+        )
+
+        trade = result.artifact.trades.records[0]
+        assert trade["reduce_count"] == 1
+        assert trade["quantity"] == pytest.approx(4.5)
+        assert trade["initial_quantity"] == pytest.approx(9.0)
+        assert trade["initial_entry_price"] == pytest.approx(11.0)
+        assert trade["initial_stop_loss"] == pytest.approx(5.5)
+
     def test_full_take_profit_still_closes_without_percent(self, tmp_path: Path) -> None:
         result = _run(
             tmp_path,

@@ -24,6 +24,7 @@ from ohlryn.backtest._validation import (
     SpecValidationError,
     _require_bounded_integer,
     _require_exact_utf8_string,
+    _require_finite_number,
     _require_nesting_depth,
     _require_stable_key,
     require_utc_datetime,
@@ -43,6 +44,14 @@ _ORDERING_KEYS = {
     "costs": "event_id",
     "liquidations": "event_id",
 }
+# The equity stream is the one dataset whose record keys are closed, because
+# every field on it is a number the reader has to reason about arithmetically.
+# New observations are admitted as an explicit optional set rather than by
+# opening the record: a misspelled `min_equtiy` must be refused, not silently
+# read as a producer that never marked intrabar.
+_EQUITY_REQUIRED_KEYS = frozenset({"timestamp", "equity"})
+_EQUITY_OPTIONAL_KEYS = frozenset({"min_equity", "realized_equity"})
+_EQUITY_ALLOWED_KEYS = _EQUITY_REQUIRED_KEYS | _EQUITY_OPTIONAL_KEYS
 _CONTENT_FINGERPRINT_DOMAIN = b"ohlryn.run-artifact.v1\0"
 _LOCK_FILENAME = ".ohlryn-run-artifacts.lock"
 
@@ -433,7 +442,7 @@ def _validate_dataset_records(
     previous: str | None = None
     for index, record in enumerate(records):
         if name == "equity":
-            if set(record) != {"timestamp", "equity"}:
+            if not _EQUITY_REQUIRED_KEYS <= set(record) <= _EQUITY_ALLOWED_KEYS:
                 raise SpecValidationError(
                     "run artifact equity records must be complete and closed"
                 )
@@ -441,16 +450,7 @@ def _validate_dataset_records(
                 record.get(ordering_key),
                 f"run artifact {name} record {index} {ordering_key}",
             )
-            equity = record["equity"]
-            if (
-                type(equity) not in {int, float}
-                or not math.isfinite(equity)
-                or equity < 0
-            ):
-                raise SpecValidationError(
-                    f"run artifact equity record {index} equity must be a finite "
-                    "non-negative number"
-                )
+            _validate_equity_observations(f"run artifact equity record {index}", record)
         else:
             value = _require_stable_key(
                 record.get(ordering_key),
@@ -461,6 +461,31 @@ def _validate_dataset_records(
                 f"run artifact {name} records require strictly increasing {ordering_key}"
             )
         previous = value
+
+
+def _validate_equity_observations(label: str, record: Mapping[str, Any]) -> None:
+    """Hold one equity record's numbers to what their names claim.
+
+    ``equity`` stays non-negative: the engine floors a wiped-out account at zero
+    and persists that terminal mark. ``min_equity`` is deliberately not held to
+    the same floor — the worst price inside a candle can put the account below
+    zero before the liquidation that resolves it, and refusing that would force
+    a producer to round its own breach away. It must not exceed the close mark,
+    though, because "worst" is the whole claim the field makes — a producer that
+    supplied no separate worst mark records it equal to ``equity``.
+    ``realized_equity`` carries no sign constraint at all: banked capital can go
+    negative once losses exceed what was funded.
+    """
+
+    equity = _require_finite_number(record["equity"], f"{label} equity")
+    if equity < 0:
+        raise SpecValidationError(f"{label} equity must be a finite non-negative number")
+    if "min_equity" in record:
+        minimum = _require_finite_number(record["min_equity"], f"{label} min_equity")
+        if minimum > equity:
+            raise SpecValidationError(f"{label} min_equity must not exceed equity")
+    if "realized_equity" in record:
+        _require_finite_number(record["realized_equity"], f"{label} realized_equity")
 
 
 def _require_canonical_utc_timestamp(value: object, label: str) -> str:

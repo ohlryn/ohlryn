@@ -404,6 +404,96 @@ class TestEquity:
             ledger.record_equity(timestamp=_t(0), marks={})
 
 
+class TestIntrabarBounds:
+    @pytest.mark.parametrize(
+        ("worst", "best"),
+        [
+            # A long's candle high handed in as the worst mark, and its low as
+            # the best: the two marking mistakes that make the recorded bound
+            # claim the opposite of its own name.
+            (13, 13),
+            (10, 10),
+        ],
+    )
+    def test_marks_that_do_not_bound_the_close_are_refused(
+        self,
+        worst: float,
+        best: float,
+    ) -> None:
+        from ohlryn.backtest.spec import SpecValidationError
+
+        ledger = _ledger()
+        _open(ledger)
+
+        with pytest.raises(SpecValidationError, match="bound the close-marked equity"):
+            ledger.record_equity(
+                timestamp=_t(1),
+                marks={"TOY-USDT": 12},
+                worst_marks={"TOY-USDT": worst},
+                best_marks={"TOY-USDT": best},
+            )
+
+
+class TestRealizedEquity:
+    def test_realized_equity_of_a_cash_account_excludes_the_open_mark(self) -> None:
+        ledger = _ledger()
+        _open(ledger)
+
+        event = ledger.record_equity(timestamp=_t(1), marks={"TOY-USDT": 12})
+
+        # Nine units bought at 11 cost 99 plus 0.099 commission, so the banked
+        # capital is the opening cash less the commission — the 9.0 gain the
+        # mark carries belongs to `equity`, not here.
+        assert event.realized_equity == pytest.approx(1000 - 0.099)
+        assert event.equity - event.realized_equity == pytest.approx(9.0)
+
+    def test_realized_equity_of_a_margin_account_is_its_cash(self) -> None:
+        ledger = _isolated_ledger()
+        ledger.open_position(
+            position_id="pos-1",
+            instrument_id="TOY-USDT",
+            side=PositionSide.LONG,
+            quantity=10,
+            reference_price=100,
+            timestamp=_t(1),
+            signal_time=_t(0),
+            leverage=5,
+        )
+
+        event = ledger.record_equity(timestamp=_t(2), marks={"TOY-USDT": 104})
+
+        assert event.realized_equity == event.cash == pytest.approx(999.0)
+
+    def test_a_margin_realized_path_stays_exactly_flat_while_the_mark_moves(self) -> None:
+        """The reason the policy branch exists rather than `equity - unrealized_pnl`."""
+
+        ledger = _isolated_ledger()
+        ledger.open_position(
+            position_id="pos-1",
+            instrument_id="TOY-USDT",
+            side=PositionSide.LONG,
+            quantity=10,
+            reference_price=100,
+            timestamp=_t(1),
+            signal_time=_t(0),
+            leverage=5,
+        )
+
+        realized = [
+            ledger.record_equity(timestamp=_t(index), marks={"TOY-USDT": mark}).realized_equity
+            for index, mark in enumerate((100.1, 103.7, 99.3, 107.11), start=2)
+        ]
+
+        assert len(set(realized)) == 1
+
+    def test_realized_equity_without_positions_is_the_whole_account(self) -> None:
+        ledger = _ledger()
+
+        event = ledger.record_equity(timestamp=_t(0), marks={})
+
+        assert event.realized_equity == event.equity == 1000
+
+
 class TestDeterminism:
     def _run_lifecycle(self):
         ledger = _ledger()

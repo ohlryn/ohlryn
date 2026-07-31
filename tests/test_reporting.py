@@ -50,6 +50,10 @@ def _trade(
     strategy_id: str | None = "toy",
     opened_at: datetime | None = _EPOCH,
     closed_at: datetime | None = None,
+    quantity: float | None = 1.0,
+    initial_quantity: float | None = None,
+    initial_entry_price: float | None = None,
+    initial_stop_loss: float | None = None,
 ) -> TradeResult:
     return TradeResult(
         trade_id=identifier,
@@ -59,9 +63,12 @@ def _trade(
         side=side,
         opened_at=opened_at,
         closed_at=closed_at if closed_at is not None else opened_at,
-        quantity=1.0,
+        quantity=quantity,
         gross_pnl=gross_pnl,
         net_pnl=gross_pnl if net_pnl is None else net_pnl,
+        initial_quantity=quantity if initial_quantity is None else initial_quantity,
+        initial_entry_price=initial_entry_price,
+        initial_stop_loss=initial_stop_loss,
     )
 
 
@@ -71,11 +78,14 @@ def _synthetic_model(
     *,
     costs_availability: DatasetAvailability | None = None,
     costs: tuple[CostRecord, ...] = (),
+    equity_points: tuple[EquityPoint, ...] | None = None,
 ) -> CanonicalReportModel:
     present = DatasetAvailability(DatasetState.PRESENT)
     return CanonicalReportModel(
         source=_synthetic_source(),
-        equity=tuple(
+        equity=equity_points
+        if equity_points is not None
+        else tuple(
             EquityPoint(timestamp=timestamp, equity=value) for timestamp, value in equity
         ),
         trades=trades,
@@ -94,6 +104,22 @@ def _synthetic_model(
 def _daily_equity(*values: float) -> tuple[tuple[datetime, float], ...]:
     return tuple(
         (_EPOCH + timedelta(days=offset), value) for offset, value in enumerate(values)
+    )
+
+
+def _marked_equity(
+    *marks: tuple[float, float | None, float | None],
+) -> tuple[EquityPoint, ...]:
+    """One daily mark per entry, as (close, worst intrabar, realized)."""
+
+    return tuple(
+        EquityPoint(
+            timestamp=_EPOCH + timedelta(days=offset),
+            equity=close,
+            min_equity=worst,
+            realized_equity=realized,
+        )
+        for offset, (close, worst, realized) in enumerate(marks)
     )
 
 
@@ -148,6 +174,11 @@ def _rewrite_manifest(artifact_path: Path, mutate) -> None:
         + "\n",
         encoding="utf-8",
     )
+
+
+def _read_dataset(artifact_path: Path, name: str) -> list[dict[str, object]]:
+    payload = (artifact_path / "data" / f"{name}.jsonl").read_text()
+    return [json.loads(line) for line in payload.splitlines()]
 
 
 def _rewrite_dataset(
@@ -289,10 +320,12 @@ def test_generic_summary_mtm_mdd_is_signed_from_running_peak(tmp_path: Path) -> 
     from ohlryn.backtest import ArtifactReader, build_generic_summary
 
     artifact_path = _copy_v1_artifact(tmp_path)
-    equity_path = artifact_path / "data" / "equity.jsonl"
-    equity = [json.loads(line) for line in equity_path.read_text().splitlines()]
+    equity = _read_dataset(artifact_path, "equity")
     for point, value in zip(equity, (1000, 1200, 900, 1100), strict=True):
-        point["equity"] = value
+        # The intrabar bound has to move with the close mark it bounds; leaving
+        # the fixture's own values behind would claim a worst price above the
+        # close, which the equity contract refuses.
+        point["equity"] = point["min_equity"] = point["realized_equity"] = value
     _rewrite_dataset(artifact_path, "equity", equity)
 
     summary = build_generic_summary(ArtifactReader().read(artifact_path))
@@ -1304,6 +1337,481 @@ def test_cost_breakdown_carries_an_absent_ledger_into_every_component() -> None:
     assert all(metric.reason == "cash-account" for metric in metrics.values())
 
 
+def test_reader_projects_the_optional_equity_observations(tmp_path: Path) -> None:
+    from ohlryn.backtest import ArtifactReader
+
+    artifact_path = _copy_v1_artifact(tmp_path)
+    equity = _read_dataset(artifact_path, "equity")
+    for record in equity:
+        record["min_equity"] = record["equity"] - 5
+        record["realized_equity"] = record["equity"] - 1
+    _rewrite_dataset(artifact_path, "equity", equity)
+
+    model = ArtifactReader().read(artifact_path)
+
+    assert [point.min_equity for point in model.equity] == [
+        record["min_equity"] for record in equity
+    ]
+    assert [point.realized_equity for point in model.equity] == [
+        record["realized_equity"] for record in equity
+    ]
+
+
+def test_reader_reads_an_artifact_written_before_the_optional_observations(
+    tmp_path: Path,
+) -> None:
+    """An artifact already on disk stays readable; the missing marks read as absent."""
+
+    from ohlryn.backtest import ArtifactReader
+
+    artifact_path = _copy_v1_artifact(tmp_path)
+    _rewrite_dataset(
+        artifact_path,
+        "equity",
+        [
+            {"timestamp": record["timestamp"], "equity": record["equity"]}
+            for record in _read_dataset(artifact_path, "equity")
+        ],
+    )
+    _rewrite_dataset(
+        artifact_path,
+        "trades",
+        [
+            {
+                key: value
+                for key, value in record.items()
+                if not key.startswith("initial_")
+            }
+            for record in _read_dataset(artifact_path, "trades")
+        ],
+    )
+
+    model = ArtifactReader().read(artifact_path)
+
+    assert all(point.min_equity is None for point in model.equity)
+    assert all(point.realized_equity is None for point in model.equity)
+    assert all(trade.initial_stop_loss is None for trade in model.trades)
+    assert all(trade.initial_quantity is None for trade in model.trades)
+    assert all(trade.initial_entry_price is None for trade in model.trades)
+    assert _metrics(model, "drawdown-profile")["intrabar_mdd"].reason == (
+        "intrabar-equity-not-recorded"
+    )
+
+
+def test_the_runners_own_artifact_reaches_the_new_definitions(tmp_path: Path) -> None:
+    """End to end on the committed fixture: this repo's runner wrote these bytes.
+
+    Pins what the runner path actually reports today, including the two readings
+    that are honest but currently degenerate on it: the intrabar decline equals
+    the mark-to-market one because the observation loop marks at closes only,
+    and the risk-adjusted result declines because the toy run is three hours
+    long and annualizing that would multiply its edge by nearly three thousand.
+    """
+
+    from ohlryn.backtest import ArtifactReader
+
+    model = ArtifactReader().read(_copy_v1_artifact(tmp_path))
+    drawdown = _metrics(model, "drawdown-profile")
+
+    # Banked capital dipped by the entry commission while the position was open,
+    # which the marked path never shows because the mark was already in profit.
+    assert drawdown["realized_mdd"].value == -0.0099
+    assert drawdown["intrabar_mdd"].value == _metrics(model, "generic-summary")["mtm_mdd"].value
+    assert (
+        _metrics(model, "gross-r-multiple")["annualized_r_multiple"].reason
+        == "observation-window-spans-no-whole-day"
+    )
+
+
+def test_reader_projects_the_trade_risk_fields(tmp_path: Path) -> None:
+    from ohlryn.backtest import ArtifactReader
+
+    artifact_path = _copy_v1_artifact(tmp_path)
+    trades = _read_dataset(artifact_path, "trades")
+    for record in trades:
+        record["initial_stop_loss"] = 9.5
+    _rewrite_dataset(artifact_path, "trades", trades)
+
+    model = ArtifactReader().read(artifact_path)
+
+    assert [trade.initial_stop_loss for trade in model.trades] == [9.5]
+    assert [trade.initial_quantity for trade in model.trades] == [
+        record["initial_quantity"] for record in trades
+    ]
+    assert [trade.initial_entry_price for trade in model.trades] == [
+        record["initial_entry_price"] for record in trades
+    ]
+
+
+def test_drawdown_profile_measures_the_dip_the_close_marks_never_showed() -> None:
+    """The reading intrabar bounds exist for: a wick a close-only path hides."""
+
+    model = _synthetic_model(
+        (),
+        equity_points=_marked_equity(
+            (1000.0, 1000.0, 1000.0),
+            (1000.0, 800.0, 1000.0),
+            (1100.0, 1100.0, 1100.0),
+        ),
+    )
+
+    metrics = _metrics(model, "drawdown-profile")
+
+    assert metrics["intrabar_mdd"].value == -20.0
+    assert metrics["intrabar_mdd"].unit == "percent"
+    # The close-marked path never declined at all, which is exactly why the
+    # intrabar reading is worth persisting.
+    assert _metrics(model, "generic-summary")["mtm_mdd"].value == 0.0
+
+
+def test_drawdown_profile_peaks_the_intrabar_reading_on_the_close_marks() -> None:
+    """A high the account only passed through does not set a running peak."""
+
+    model = _synthetic_model(
+        (),
+        equity_points=_marked_equity(
+            (1000.0, 1000.0, 1000.0),
+            (1200.0, 1100.0, 1200.0),
+            (900.0, 900.0, 900.0),
+        ),
+    )
+
+    metrics = _metrics(model, "drawdown-profile")
+
+    # The account closed at 1200, so that is the high it fell from: 900/1200.
+    # Running the peak over the intrabar lows instead would put it at 1100 and
+    # report a shallower -18.18%, understating a decline that did happen.
+    assert metrics["intrabar_mdd"].value == -25.0
+
+
+def test_drawdown_profile_measures_realized_capital_against_its_own_peak() -> None:
+    model = _synthetic_model(
+        (),
+        equity_points=_marked_equity(
+            (1000.0, 1000.0, 1000.0),
+            # A losing open position drags the marked account down while the
+            # banked capital has not moved.
+            (700.0, 700.0, 1000.0),
+            (1200.0, 1200.0, 1200.0),
+            (1100.0, 1100.0, 1080.0),
+        ),
+    )
+
+    metrics = _metrics(model, "drawdown-profile")
+
+    assert metrics["realized_mdd"].value == -10.0
+    assert _metrics(model, "generic-summary")["mtm_mdd"].value == -30.0
+
+
+def test_drawdown_profile_declines_only_the_observation_it_is_missing() -> None:
+    model = _synthetic_model(
+        (),
+        equity_points=_marked_equity(
+            (1000.0, 900.0, None),
+            (1100.0, 1050.0, None),
+        ),
+    )
+
+    metrics = _metrics(model, "drawdown-profile")
+
+    assert metrics["intrabar_mdd"].state is DatasetState.PRESENT
+    assert metrics["realized_mdd"].state is DatasetState.UNAVAILABLE
+    assert metrics["realized_mdd"].reason == "realized-equity-not-recorded"
+
+
+def test_drawdown_profile_declines_a_partly_marked_series() -> None:
+    """One missing observation declines the metric rather than splicing bases."""
+
+    model = _synthetic_model(
+        (),
+        equity_points=_marked_equity(
+            (1000.0, 900.0, 1000.0),
+            (1100.0, None, 1100.0),
+        ),
+    )
+
+    metrics = _metrics(model, "drawdown-profile")
+
+    assert metrics["intrabar_mdd"].reason == "intrabar-equity-not-recorded"
+    assert metrics["realized_mdd"].state is DatasetState.PRESENT
+
+
+def test_drawdown_profile_declines_a_non_positive_opening_level() -> None:
+    model = _synthetic_model(
+        (),
+        equity_points=_marked_equity((0.0, 0.0, 0.0), (100.0, 100.0, 100.0)),
+    )
+
+    metrics = _metrics(model, "drawdown-profile")
+
+    assert metrics["intrabar_mdd"].reason == "non-positive-first-equity"
+    assert metrics["realized_mdd"].reason == "non-positive-first-realized-equity"
+
+
+def test_drawdown_profile_carries_an_absent_equity_dataset() -> None:
+    model = replace(
+        _synthetic_model(_daily_equity(1000.0, 1100.0)),
+        equity_availability=DatasetAvailability(
+            DatasetState.UNAVAILABLE,
+            "producer-wrote-no-dataset",
+        ),
+    )
+
+    metrics = _metrics(model, "drawdown-profile")
+
+    assert metrics
+    assert all(
+        metric.reason == "producer-wrote-no-dataset" for metric in metrics.values()
+    )
+
+
+def test_gross_r_multiple_scores_trades_against_their_declared_risk() -> None:
+    model = _synthetic_model(
+        _daily_equity(*([1000.0] * 10 + [1100.0])),
+        (
+            # Risk 2 x |100 - 95| = 10, made 20 -> +2R.
+            _trade(
+                "t1",
+                gross_pnl=20.0,
+                quantity=2.0,
+                initial_entry_price=100.0,
+                initial_stop_loss=95.0,
+            ),
+            # Risk 1 x |55 - 50| = 5, lost exactly its stop distance -> -1R.
+            _trade(
+                "t2",
+                gross_pnl=-5.0,
+                quantity=1.0,
+                initial_entry_price=50.0,
+                initial_stop_loss=55.0,
+                opened_at=_EPOCH + timedelta(days=1),
+            ),
+        ),
+    )
+
+    metrics = _metrics(model, "gross-r-multiple")
+
+    assert metrics["scored_trade_count"].value == 2
+    # Mean 0.5R over 2 trades in 10 days, annualized at 365 days: 0.5 x 73.
+    assert metrics["annualized_r_multiple"].value == pytest.approx(36.5)
+    assert metrics["annualized_r_multiple"].unit == "r_multiple_per_year"
+
+
+def test_gross_r_multiple_ignores_what_the_position_grew_into() -> None:
+    """Risk is priced at entry, so the round trip's own size cannot move it."""
+
+    def model_with(quantity: float) -> CanonicalReportModel:
+        return _synthetic_model(
+            _daily_equity(*([1000.0] * 10 + [1100.0])),
+            (
+                _trade(
+                    "t1",
+                    gross_pnl=20.0,
+                    # A position that scaled in ends larger, and one that partly
+                    # closed ends smaller, than it opened.
+                    quantity=quantity,
+                    initial_quantity=2.0,
+                    initial_entry_price=100.0,
+                    initial_stop_loss=95.0,
+                ),
+            ),
+        )
+
+    scaled_in = _metrics(model_with(20.0), "gross-r-multiple")
+    partly_closed = _metrics(model_with(0.5), "gross-r-multiple")
+
+    # Risk 2 x |100 - 95| = 10, made 20 -> +2R, once in 10 days.
+    assert scaled_in["annualized_r_multiple"].value == pytest.approx(2.0 * 36.5)
+    assert (
+        partly_closed["annualized_r_multiple"].value
+        == scaled_in["annualized_r_multiple"].value
+    )
+
+
+def test_gross_r_multiple_scores_a_declared_stop_it_cannot_price_at_zero() -> None:
+    """A stated risk with no size behind it is unknown, not another trade's risk."""
+
+    model = _synthetic_model(
+        _daily_equity(*([1000.0] * 10 + [1100.0])),
+        (
+            _trade(
+                "t1",
+                gross_pnl=20.0,
+                initial_quantity=2.0,
+                initial_entry_price=100.0,
+                initial_stop_loss=95.0,
+            ),
+            _trade(
+                "t2",
+                gross_pnl=90.0,
+                initial_quantity=None,
+                initial_entry_price=None,
+                initial_stop_loss=95.0,
+                opened_at=_EPOCH + timedelta(days=1),
+            ),
+        ),
+    )
+
+    metrics = _metrics(model, "gross-r-multiple")
+
+    # t1 scores +2R, t2 scores 0R: mean 1R over 2 trades in 10 days. Borrowing
+    # t1's risk for t2 would have credited it with +9R instead.
+    assert metrics["annualized_r_multiple"].value == pytest.approx(1.0 * 73.0)
+
+
+def test_gross_r_multiple_scores_a_stopless_trade_against_the_typical_risk() -> None:
+    model = _synthetic_model(
+        _daily_equity(*([1000.0] * 10 + [1100.0])),
+        (
+            _trade(
+                "t1",
+                gross_pnl=20.0,
+                quantity=2.0,
+                initial_entry_price=100.0,
+                initial_stop_loss=95.0,
+            ),
+            _trade(
+                "t2",
+                gross_pnl=-5.0,
+                quantity=1.0,
+                initial_entry_price=50.0,
+                initial_stop_loss=55.0,
+                opened_at=_EPOCH + timedelta(days=1),
+            ),
+            # No stop of its own: scored against the mean declared risk, 7.5.
+            _trade("t3", gross_pnl=15.0, opened_at=_EPOCH + timedelta(days=2)),
+        ),
+    )
+
+    metrics = _metrics(model, "gross-r-multiple")
+
+    # (2 - 1 + 2) / 3 = 1R per trade, 3 trades in 10 days -> 109.5 per year.
+    assert metrics["annualized_r_multiple"].value == pytest.approx(109.5)
+
+
+def test_gross_r_multiple_falls_back_to_the_loss_the_run_averaged() -> None:
+    """With no stop anywhere, the only unit of risk left is the realized one."""
+
+    model = _synthetic_model(
+        _daily_equity(*([1000.0] * 10 + [1050.0])),
+        (
+            _trade("t1", gross_pnl=100.0),
+            _trade("t2", gross_pnl=-50.0, opened_at=_EPOCH + timedelta(days=1)),
+        ),
+    )
+
+    metrics = _metrics(model, "gross-r-multiple")
+
+    # Returns against the capital before each trade: 100/1000 and -50/1100.
+    # The average loss is 50/1100, so the winner scores 2.2R and the loser -1R.
+    assert metrics["annualized_r_multiple"].value == pytest.approx(0.6 * 73)
+
+
+def test_gross_r_multiple_scores_a_run_that_never_lost_at_zero() -> None:
+    model = _synthetic_model(
+        _daily_equity(*([1000.0] * 10 + [1100.0])),
+        (_trade("t1", gross_pnl=100.0),),
+    )
+
+    metrics = _metrics(model, "gross-r-multiple")
+
+    # No losing trade means no realized unit of risk. Reporting an enormous R
+    # instead would read as edge where there is only a missing denominator.
+    assert metrics["annualized_r_multiple"].value == 0.0
+
+
+def test_gross_r_multiple_declines_a_run_whose_capital_reaches_zero() -> None:
+    model = _synthetic_model(
+        _daily_equity(*([1000.0] * 10 + [0.0])),
+        (
+            _trade("t1", gross_pnl=-1000.0),
+            _trade("t2", gross_pnl=5.0, opened_at=_EPOCH + timedelta(days=1)),
+        ),
+    )
+
+    metrics = _metrics(model, "gross-r-multiple")
+
+    assert metrics["annualized_r_multiple"].reason == "running-capital-reaches-zero"
+
+
+def test_gross_r_multiple_declines_a_window_under_one_day() -> None:
+    model = _synthetic_model(
+        ((_EPOCH, 1000.0), (_EPOCH + timedelta(hours=6), 1100.0)),
+        (
+            _trade(
+                "t1",
+                gross_pnl=100.0,
+                quantity=1.0,
+                initial_entry_price=100.0,
+                initial_stop_loss=90.0,
+            ),
+        ),
+    )
+
+    metrics = _metrics(model, "gross-r-multiple")
+
+    assert metrics["scored_trade_count"].value == 1
+    assert (
+        metrics["annualized_r_multiple"].reason
+        == "observation-window-spans-no-whole-day"
+    )
+
+
+def test_gross_r_multiple_declines_a_run_with_no_scored_trade() -> None:
+    model = _synthetic_model(_daily_equity(*([1000.0] * 10 + [1100.0])))
+
+    metrics = _metrics(model, "gross-r-multiple")
+
+    assert metrics["scored_trade_count"].value == 0
+    assert metrics["annualized_r_multiple"].reason == "no-scored-trades"
+
+
+def test_gross_r_multiple_scores_before_costs() -> None:
+    """The `gross-` in the ID: commission does not move the risk-adjusted result."""
+
+    def model_with(net_pnl: float) -> CanonicalReportModel:
+        return _synthetic_model(
+            _daily_equity(*([1000.0] * 10 + [1100.0])),
+            (
+                _trade(
+                    "t1",
+                    gross_pnl=10.0,
+                    net_pnl=net_pnl,
+                    quantity=1.0,
+                    initial_entry_price=100.0,
+                    initial_stop_loss=90.0,
+                ),
+            ),
+        )
+
+    costed = _metrics(model_with(-1.0), "gross-r-multiple")
+    free = _metrics(model_with(10.0), "gross-r-multiple")
+
+    assert costed["annualized_r_multiple"].value == free["annualized_r_multiple"].value
+    assert costed["annualized_r_multiple"].value == pytest.approx(1.0 * 36.5)
+
+
+def test_gross_r_multiple_scores_a_zero_risk_trade_at_zero() -> None:
+    """A stop sitting on the entry risked nothing, so it earned no R."""
+
+    model = _synthetic_model(
+        _daily_equity(*([1000.0] * 10 + [1100.0])),
+        (
+            _trade(
+                "t1",
+                gross_pnl=50.0,
+                quantity=1.0,
+                initial_entry_price=100.0,
+                initial_stop_loss=100.0,
+            ),
+        ),
+    )
+
+    metrics = _metrics(model, "gross-r-multiple")
+
+    assert metrics["annualized_r_multiple"].value == 0.0
+
+
 # Which declared dataset availabilities each definition consults, and whether an
 # absent one takes down the whole metric set or only the metrics that read it. A
 # definition must decline for its own inputs and stay quiet about a dataset it
@@ -1333,6 +1841,11 @@ _DEFINITION_INPUTS = {
         "equity_availability": _DECLINES_EVERY_METRIC,
     },
     "cost-breakdown": {"costs_availability": _DECLINES_EVERY_METRIC},
+    "drawdown-profile": {"equity_availability": _DECLINES_EVERY_METRIC},
+    "gross-r-multiple": {
+        "trades_availability": _DECLINES_EVERY_METRIC,
+        "equity_availability": _DECLINES_EVERY_METRIC,
+    },
 }
 _AVAILABILITY_FIELDS = (
     "trades_availability",

@@ -960,6 +960,48 @@ def test_canonical_v1_availability_controls_dataset_files(tmp_path: Path) -> Non
             [{"timestamp": "2026-07-18T00:00:00.000000Z", "equity": -1}],
             "non-negative",
         ),
+        (
+            [
+                {
+                    "timestamp": "2026-07-18T00:00:00.000000Z",
+                    "equity": 10_000,
+                    # A near miss on an optional key is a producer bug, not a
+                    # producer that recorded nothing.
+                    "min_equtiy": 9_000,
+                }
+            ],
+            "complete and closed",
+        ),
+        (
+            [
+                {
+                    "timestamp": "2026-07-18T00:00:00.000000Z",
+                    "equity": 10_000,
+                    "min_equity": 10_001,
+                }
+            ],
+            "min_equity must not exceed equity",
+        ),
+        (
+            [
+                {
+                    "timestamp": "2026-07-18T00:00:00.000000Z",
+                    "equity": 10_000,
+                    "min_equity": "9000",
+                }
+            ],
+            "min_equity must be a finite number",
+        ),
+        (
+            [
+                {
+                    "timestamp": "2026-07-18T00:00:00.000000Z",
+                    "equity": 10_000,
+                    "realized_equity": True,
+                }
+            ],
+            "realized_equity must be a finite number",
+        ),
     ],
 )
 def test_canonical_v1_writer_cannot_publish_equity_the_reader_would_reject(
@@ -1003,6 +1045,56 @@ def test_canonical_v1_writer_accepts_a_terminal_zero_equity_row() -> None:
 
     payload = artifact.serialized_files()["data/equity.jsonl"]
     assert payload.endswith(b'{"equity":0,"timestamp":"2026-07-18T01:00:00.000000Z"}\n')
+
+
+def test_canonical_v1_writer_persists_the_optional_equity_observations() -> None:
+    from ohlryn.backtest import ArtifactDataset, RunArtifact
+
+    artifact = RunArtifact(
+        manifest=_manifest(),
+        trades=ArtifactDataset.present(()),
+        equity=ArtifactDataset.present(
+            (
+                {
+                    "timestamp": "2026-07-18T00:00:00.000000Z",
+                    "equity": 10_000,
+                    # The account dipped below zero inside the observation and
+                    # recovered by its close: an honest record the equity floor
+                    # deliberately does not apply to.
+                    "min_equity": -250.5,
+                    "realized_equity": 9_900,
+                },
+            )
+        ),
+    )
+
+    payload = artifact.serialized_files()["data/equity.jsonl"]
+    assert payload == (
+        b'{"equity":10000,"min_equity":-250.5,"realized_equity":9900,'
+        b'"timestamp":"2026-07-18T00:00:00.000000Z"}\n'
+    )
+
+
+def test_canonical_v1_equity_observations_may_be_recorded_one_at_a_time() -> None:
+    """A producer that tracks one of the two is not forced to invent the other."""
+
+    from ohlryn.backtest import ArtifactDataset, RunArtifact
+
+    artifact = RunArtifact(
+        manifest=_manifest(),
+        trades=ArtifactDataset.present(()),
+        equity=ArtifactDataset.present(
+            (
+                {
+                    "timestamp": "2026-07-18T00:00:00.000000Z",
+                    "equity": 10_000,
+                    "realized_equity": 9_900,
+                },
+            )
+        ),
+    )
+
+    assert b"min_equity" not in artifact.serialized_files()["data/equity.jsonl"]
 
 
 @pytest.mark.parametrize("name", ["trades", "equity"])

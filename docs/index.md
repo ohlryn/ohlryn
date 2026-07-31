@@ -416,7 +416,7 @@ The causal bar-event toy tracer supports `report.run_artifact` and
 `randomness.seeded` by requiring an explicit seed and producing this exact local
 artifact. The kernel itself remains reusable and storage-agnostic. Existing v1
 artifacts can be read into an immutable canonical report model and queried for
-the minimal `generic-summary` version 1 metric set described in
+any registered metric set described in
 [run artifact reporting](run-artifact-reporting.md). Release-lock workflows,
 broader performance metrics, WFA orchestration or fitness, and private/vector
 assets remain outside the tracer.

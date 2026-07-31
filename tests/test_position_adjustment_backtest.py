@@ -57,6 +57,35 @@ class TestDeclarativeAdd:
         assert trade["gross_pnl"] == pytest.approx((10.2 - 198 / 19) * 19)
         assert trade["exit_reason"] == "signal"
 
+    def test_the_add_leaves_the_opening_risk_terms_alone(self, tmp_path: Path) -> None:
+        """What the position risked at entry, unmoved by what it grew into.
+
+        The round trip's `quantity` and `entry_execution_price` are aggregates,
+        so pricing the opening stop against them would report a risk this
+        position never took — nearly double it here.
+        """
+
+        result = _run(
+            tmp_path,
+            candles=[
+                _SIGNAL_CANDLE,
+                _ENTRY_CANDLE,
+                _HOLD_CANDLE,
+                _DIP_CANDLE,
+                {"open": 10, "high": 10.5, "low": 9.8, "close": 10.2},
+                {"open": 10.2, "high": 10.6, "low": 10, "close": 10.4},
+            ],
+            strategy_source=entry_and_exit_strategy(5),
+            strategy_extra={"stop_loss_rate": 0.5},
+        )
+
+        trade = result.artifact.trades.records[0]
+        assert trade["adjustment_count"] == 1
+        assert trade["quantity"] == pytest.approx(19.0)
+        assert trade["initial_quantity"] == pytest.approx(9.0)
+        assert trade["initial_entry_price"] == pytest.approx(11.0)
+        assert trade["initial_stop_loss"] == pytest.approx(5.5)
+
     def test_no_add_when_the_trigger_is_not_reached(self, tmp_path: Path) -> None:
         result = _run(
             tmp_path,

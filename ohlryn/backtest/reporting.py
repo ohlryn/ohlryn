@@ -79,15 +79,40 @@ class ReportSourceIdentity:
 
 @dataclass(frozen=True, slots=True)
 class EquityPoint:
-    """One ordered mark-to-market equity observation."""
+    """One ordered equity observation, marked up to three ways.
+
+    ``equity`` is the close-marked account and is always present. The other two
+    are optional because a producer may not track them: ``min_equity`` is the
+    account at the worst mark supplied for the observation, and
+    ``realized_equity`` is the account with every open mark removed. `None`
+    means the producer said nothing, which is not the same as zero.
+
+    A producer that marks at closes only supplies no separate worst mark, so its
+    ``min_equity`` equals ``equity``. That is the account's worst value under
+    close-only marking, not a claim about prices between closes.
+    """
 
     timestamp: datetime
     equity: int | float
+    min_equity: int | float | None = None
+    realized_equity: int | float | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class TradeResult:
-    """Typed v1-compatible trade projection with a stable query identity."""
+    """Typed v1-compatible trade projection with a stable query identity.
+
+    The three ``initial_`` fields are one coherent triple describing what the
+    position risked when it was opened: the size and price it opened at, and the
+    stop it opened with. They are deliberately separate from ``quantity``, which
+    describes the round trip as a whole — a position that scaled in or partly
+    closed ends with a different size and a different average price than it
+    opened with, and pricing an opening stop against a closing size measures a
+    risk nobody took.
+
+    All three are optional: a trade may have been opened without a declared
+    stop, and an artifact written before they existed carries none of them.
+    """
 
     trade_id: str
     identity_kind: str
@@ -99,6 +124,9 @@ class TradeResult:
     quantity: int | float | None
     gross_pnl: int | float | None
     net_pnl: int | float | None
+    initial_quantity: int | float | None = None
+    initial_entry_price: int | float | None = None
+    initial_stop_loss: int | float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -570,27 +598,36 @@ def _strict_jsonl_loads(payload: bytes, label: str) -> list[Any]:
 
 
 def _read_v1_equity(payload: list[Any]) -> tuple[EquityPoint, ...]:
+    """Project the equity stream, whose record contract the writer already owns.
+
+    Every key, number, bound, and ordering rule on an equity record lives in
+    `_validate_dataset_records`, which `_read_present_dataset` runs over this
+    same payload before it gets here. Restating any of them would put the
+    equity contract in two places, and the two would eventually disagree about
+    which observations a producer is allowed to write.
+
+    The optional observations are absent, not zero, when a producer never wrote
+    them: an older artifact marked no intrabar range and banked no separately
+    tracked capital, and a metric that reads a missing field as `0` would report
+    a total drawdown out of thin air.
+    """
+
     if not payload:
         raise SpecValidationError("run artifact v1 equity must not be empty")
     points: list[EquityPoint] = []
-    previous: datetime | None = None
     for index, value in enumerate(payload):
         record = _require_mapping(value, f"run artifact equity item {index}")
-        if set(record) != {"timestamp", "equity"}:
-            raise SpecValidationError("run artifact v1 equity items must be complete and closed")
-        timestamp = _parse_utc(record["timestamp"], f"run artifact equity item {index} timestamp")
-        equity = _require_finite_number(
-            record["equity"],
-            f"run artifact equity item {index} equity",
-        )
-        if equity < 0:
-            raise SpecValidationError(
-                f"run artifact equity item {index} equity must be non-negative"
+        points.append(
+            EquityPoint(
+                timestamp=_parse_utc(
+                    record["timestamp"],
+                    f"run artifact equity item {index} timestamp",
+                ),
+                equity=record["equity"],
+                min_equity=record.get("min_equity"),
+                realized_equity=record.get("realized_equity"),
             )
-        if previous is not None and timestamp <= previous:
-            raise SpecValidationError("run artifact v1 equity timestamps must be strictly ordered")
-        points.append(EquityPoint(timestamp, equity))
-        previous = timestamp
+        )
     return tuple(points)
 
 
@@ -619,6 +656,18 @@ def _read_v1_trades(
                 quantity=_optional_number(record.get("quantity"), "trade quantity"),
                 gross_pnl=_optional_number(record.get("gross_pnl"), "trade gross_pnl"),
                 net_pnl=_optional_number(record.get("net_pnl"), "trade net_pnl"),
+                initial_quantity=_optional_number(
+                    record.get("initial_quantity"),
+                    "trade initial_quantity",
+                ),
+                initial_entry_price=_optional_number(
+                    record.get("initial_entry_price"),
+                    "trade initial_entry_price",
+                ),
+                initial_stop_loss=_optional_number(
+                    record.get("initial_stop_loss"),
+                    "trade initial_stop_loss",
+                ),
             )
         )
     return tuple(trades)

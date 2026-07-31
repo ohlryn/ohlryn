@@ -36,7 +36,7 @@ from ohlryn.backtest.execution import (
     resolve_stop_loss_fill_price,
     resolve_take_profit_fill_price,
 )
-from ohlryn.backtest.ledger import AccountLedger, ExitReason
+from ohlryn.backtest.ledger import AccountLedger, EquityEvent, ExitReason
 from ohlryn.backtest.local_data import (
     load_local_candle_frame,
     load_local_tabular_candle_frame,
@@ -1797,12 +1797,7 @@ async def _execute(
                 for run in runs:
                     run.pending = None
                 terminal = ledger.record_equity(timestamp=moment, marks={})
-                equity.append(
-                    {
-                        "timestamp": _timestamp(terminal.timestamp),
-                        "equity": terminal.equity,
-                    }
-                )
+                equity.append(_equity_record(terminal))
                 break
             for run in active:
                 candle = run.candles_by_time[moment][1]
@@ -1821,12 +1816,7 @@ async def _execute(
                 )
             except SpecValidationError as exc:
                 raise BacktestRunError(f"equity observation failed: {exc}") from exc
-            equity.append(
-                {
-                    "timestamp": _timestamp(equity_event.timestamp),
-                    "equity": equity_event.equity,
-                }
-            )
+            equity.append(_equity_record(equity_event))
         # A stopped account is a complete run with its own terminal state, so
         # the per-instrument completion rules describe only a run that reached
         # its last candle on its own.
@@ -1958,6 +1948,17 @@ def _enter_position(
         "entry_execution_price": fill.execution_price,
         "entry_commission": fill.commission,
         "entry_slippage": fill.slippage,
+        # What the position risked when it opened, as one coherent triple. The
+        # exit overwrites `quantity` and `entry_execution_price` with the round
+        # trip's aggregates, which a scaling or partly closing position leaves
+        # different from what it opened with; these three are never overwritten,
+        # so pricing the opening stop against them measures the risk actually
+        # taken. The stop is written even when null: "this position had no stated
+        # risk" is an answer, and an omitted key would be indistinguishable from
+        # a producer that never recorded stops at all.
+        "initial_quantity": quantity,
+        "initial_entry_price": fill.execution_price,
+        "initial_stop_loss": stop_loss,
     }
 
 
@@ -2452,6 +2453,36 @@ def _artifact(
         ArtifactDataset.present(_liquidation_records(manifest.run_id, liquidations)),
     )
     return artifact, report
+
+
+def _equity_record(event: EquityEvent) -> dict[str, Any]:
+    """Persist one ledger equity observation as a canonical equity record.
+
+    The close mark alone is not enough for a report: ``realized_equity`` is
+    banked capital, which lets a report measure the decline the account actually
+    took rather than the one its open marks implied.
+
+    ``min_equity`` is recorded but currently uninformative on this path. The
+    observation loop marks at closes only, so the ledger's worst-mark bound
+    defaults to the close-marked equity and the two are always equal. That is the
+    account's worst value under close-only marking, but it means a report reading
+    it finds the intrabar drawdown equal to the mark-to-market one until this
+    runner supplies candle extremes as worst marks — which changes what the
+    account is worth at every observation, and is a decision about equity marking
+    rather than about persisting a field.
+
+    The ledger's upper bound, ``max_equity``, is deliberately left out: no
+    registered report definition reads an upside excursion, and the equity record
+    keys are closed, so a field nothing consumes would be a contract kept for
+    nothing.
+    """
+
+    return {
+        "timestamp": _timestamp(event.timestamp),
+        "equity": event.equity,
+        "min_equity": event.min_equity,
+        "realized_equity": event.realized_equity,
+    }
 
 
 def _timestamp(value: datetime) -> str:

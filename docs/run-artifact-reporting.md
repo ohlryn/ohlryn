@@ -209,6 +209,58 @@ A liquidation record is the canonical serialization of one
 Both readers ignore fields beyond these, exactly as the trade projection does,
 so a producer may persist richer records without invalidating a report.
 
+### Equity record fields
+
+The equity stream is the one dataset whose record keys are closed, because every
+field on it is a number a report reasons about arithmetically. New observations
+are admitted as an explicit optional set rather than by opening the record: a
+misspelled `min_equtiy` is refused instead of being read as a producer that
+never marked intrabar.
+
+| Field | Requirement |
+|---|---|
+| `timestamp` | required; canonical UTC timestamp ending in `Z`, strictly increasing |
+| `equity` | required; finite, non-negative — the close-marked account |
+| `min_equity` | optional; finite, at most `equity` — the account at the worst mark supplied for the observation |
+| `realized_equity` | optional; finite — the account with every open mark removed |
+
+`min_equity` is deliberately not held to the non-negative floor `equity` has: the
+worst price inside a candle can put an account below zero before the liquidation
+that resolves it, and refusing that would force a producer to round its own
+breach away. It must not exceed the close mark, because "worst" is the whole
+claim the field makes; a producer that supplies no separate worst mark records it
+equal to `equity`, which is the account's worst value under close-only marking
+rather than a claim about prices between closes. `realized_equity` carries no sign
+constraint at all — banked capital can go negative once losses exceed what was
+funded.
+
+Absent is not zero. An artifact written before these fields existed stays
+readable and its optional observations project as `None`, which the definitions
+that read them report as `unavailable` with a reason rather than as a total
+drawdown out of thin air. `AccountLedger` settles `realized_equity` against the
+margin policy it already used to value the account rather than subtracting the
+mark from the equity, so a realized path that did not move stays exactly flat
+instead of wobbling in the last bits.
+
+The trade projection reads three more optional fields, which together describe
+what one position risked when it opened: `initial_quantity`,
+`initial_entry_price`, and `initial_stop_loss`.
+
+These are deliberately separate from `quantity` and `entry_execution_price`,
+which describe the round trip as a whole. A position that scales in ends larger
+and at a different average price than it opened with; one that partly closes ends
+smaller while its `gross_pnl` still covers the whole exposure. Pricing an opening
+stop against either aggregate measures a risk the position never took — nearly
+double it after an add, and half of it after a partial close, which would then
+double the reported result per unit of risk.
+
+`initial_entry_price` is the price the entry actually filled at, not the signal
+reference the fill was requested against.
+
+A trade opened without a stop records `initial_stop_loss: null` rather than
+omitting the key — "this position had no stated risk" is an answer, and an omitted
+key would be indistinguishable from a producer that never recorded stops.
+
 ## Trade quality version 1
 
 `trade-quality` projects realized trade statistics from the trade dataset and
@@ -363,6 +415,92 @@ carries the ledger's own availability, so a run without a ledger reports absent
 components rather than zero cost — which would otherwise read as a run that
 traded for free. Like `cost_total`, these come only from indexed cost records,
 never from commission fields embedded in trade records.
+
+## Drawdown profile version 1
+
+`drawdown-profile` measures the worst decline of the same run against two marks
+other than the close. `generic-summary` already reports the close-marked
+`mtm_mdd`; these ask the question against marks that answer different worries.
+
+| Metric | Input | Unit |
+|---|---|---|
+| `intrabar_mdd` | `min_equity` against the running peak of the close marks | `percent` |
+| `realized_mdd` | `realized_equity` against its own running peak | `percent` |
+
+`intrabar_mdd` is what a stop or a margin call would have seen: the account at
+the worst price inside each observation. Its running peak is taken over the close
+marks, because a high the account only passed through is not a level it reached.
+`realized_mdd` is what the account actually lost rather than what it was briefly
+worth, which is the reading a caller wants when unrealized marks are noise.
+
+Each metric answers for its own input, so a producer that records intrabar bounds
+but not realized capital still gets the one it can support. One missing
+observation anywhere in the series declines that whole metric
+(`intrabar-equity-not-recorded`, `realized-equity-not-recorded`) rather than
+skipping the gap, which would splice two marking bases into one series and report
+the deepest point of a curve that was never observed. A non-positive opening
+level declines too (`non-positive-first-equity`,
+`non-positive-first-realized-equity`), because the running peak never falls below
+it and the ratio would have no denominator.
+
+**This repo's runner records `min_equity` but currently learns nothing from it.**
+Its observation loop marks at closes only, so the ledger's worst-mark bound falls
+back to the close-marked equity and `intrabar_mdd` equals `mtm_mdd` on every run
+it produces. That is the account's worst value under close-only marking, and
+feeding candle extremes in as worst marks changes what the account is worth at
+every observation — a decision about equity marking rather than about persisting a
+field. A consumer that needs to tell "no intrabar excursion" from "no intrabar
+marking" reads the producer, not this metric: on this producer the value is
+present and equal, while an artifact that never wrote the field declines with
+`intrabar-equity-not-recorded`.
+
+## Gross r multiple version 1
+
+`gross-r-multiple` annualizes the average trade result expressed in units of its
+own risk. One R is what a trade stood to lose: its size times the distance from
+entry to the stop it was opened with. Scoring in R makes a small careful trade
+and a large reckless one comparable, and annualizing by the observed trade
+frequency turns per-trade edge into a yearly figure.
+
+| Metric | Input | Unit |
+|---|---|---|
+| `scored_trade_count` | trades carrying a gross result and an entry time | `count` |
+| `annualized_r_multiple` | mean R per trade times trades per observed year | `r_multiple_per_year` |
+
+Every term of the declared risk is anchored at entry — `initial_quantity` times
+the distance from `initial_entry_price` to `initial_stop_loss` — never the round
+trip's aggregates, for the reason the equity and trade record sections give.
+
+Two risk bases exist, and which one applies is a property of the run rather than
+a caller option. A run where any trade declared a stop is scored against that
+declared risk; a trade in it without a stop of its own is scored against what the
+others typically risked, since treating it as zero-R would credit or blame it for
+a risk nobody took. A trade that declared a stop but persisted no size or price
+to price it scores no R at all rather than borrowing another trade's risk,
+because the risk it stated is unknown here. A run with no stop anywhere has no
+risk stated in advance, so the only unit left is the loss the run actually
+averaged — each trade's return against the capital standing before it, divided by
+the mean losing return. That basis measures consistency after the fact rather
+than intent, and a run that never lost scores every trade at zero R rather than
+dividing by nothing.
+
+Losing trades are selected by their result, not by their return: against negative
+capital a loss produces a positive return, and calling that a win would flip the
+sign of the unit of risk. Trade frequency annualizes over plain calendar years
+(`365`) while `cagr` uses `365.25`; the discrepancy is deliberate, because it is
+the arithmetic this figure's consumer already reports.
+
+It declines when no trade could be scored (`no-scored-trades`), when the observed
+window spans no whole day (`observation-window-spans-no-whole-day`) — annualizing
+a shorter window would multiply the observed edge by an arbitrarily large
+frequency — and when the running capital it reconstructs reaches exactly
+zero (`running-capital-reaches-zero`), where every later trade would be scored
+against no capital at all.
+
+Trades that opened at the same instant are ordered by identity, so the capital
+each one faced is a property of the run rather than of how the projection sorted.
+The consumer this basis matches orders by entry time alone and leaves ties
+unspecified, so a run with simultaneous entries is where the two can disagree.
 
 ## Scope boundary
 

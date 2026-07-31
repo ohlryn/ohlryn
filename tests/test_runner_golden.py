@@ -95,8 +95,8 @@ _CASES: dict[str, dict[str, object]] = {
     },
 }
 
-# Re-baselined for two reviewed changes, in both cases only after verifying that
-# every trade and equity record stayed byte-identical:
+# Re-baselined for reviewed changes, in each case only after verifying that no
+# run behaved differently:
 #
 #   * the frame-wide indicator pass, which made the toy signals a function of row
 #     position rather than of the received frame's length. That rewrote the
@@ -108,9 +108,38 @@ _CASES: dict[str, dict[str, object]] = {
 #   * the cost and liquidation producers, which publish two datasets the run had
 #     been reporting as unavailable. That changes the manifest descriptors and
 #     the published file set by design.
+#   * the risk observations below, which add keys to the trade and equity
+#     records. `test_the_risk_observations_only_add_to_the_artifact` verifies
+#     that claim rather than leaving it to a one-time manual check.
 #
 # See the module docstring before changing any value here.
 _EXPECTED_DIGESTS = {
+    "signal_entry_and_exit": "152e06b480159c48c95d81ec1473865b2ac82b6335f967cc0a02facad443ade5",
+    "stop_loss_and_take_profit": "94b8889708e18fdc4abb6e6377c2abe9480b63e66ae21112c48da3bb1c5e1124",
+    "grid_ladder": "c99f1d5492b6716e9edbecd25f3a8159df9275705e7a1fed3b409252c45e574e",
+    "short_on_isolated_margin": "f3f62608b77c2b88e785ba16d2464c471b90a6a2e04d81237006dc9573031ad0",
+    "position_adjustment": "32f64c9fea57c9aa193f511e3327a458a1d8a6f698b801eddbbea195cc407b73",
+}
+
+# The observations the runner started writing so that a report can measure
+# intrabar and realized decline and risk per trade.
+_RISK_OBSERVATIONS = frozenset(
+    {
+        "min_equity",
+        "realized_equity",
+        "initial_quantity",
+        "initial_entry_price",
+        "initial_stop_loss",
+    }
+)
+
+# The same runs from before those observations existed. Deleting the new keys
+# from a run must land back on exactly these bytes: that is what makes adding
+# them an extension of the artifact rather than a change to the run it
+# describes. Without this the digests above could absorb an unrelated
+# behavioral drift, and the only evidence that they did not would be a
+# one-time manual check.
+_DIGESTS_WITHOUT_RISK_OBSERVATIONS = {
     "signal_entry_and_exit": "284ae90c0466318382e5d4325d20cb7fde18a872ad14ff11cee50225f3c37898",
     "stop_loss_and_take_profit": "d53ea47c369901f21486e3048543dc98973e469da3ea821efa7a9cbb83d676d2",
     "grid_ladder": "bb818e88aa8461a45ac34c4ceef9cba1497f07af8fd57937733c014e24ff907d",
@@ -151,6 +180,37 @@ def test_narrow_runner_artifact_bytes_stay_golden(case_name: str, tmp_path: Path
     result = _run_case(tmp_path, _CASES[case_name])
 
     assert artifact_digest(result.artifact) == _EXPECTED_DIGESTS[case_name]
+
+
+@pytest.mark.parametrize("case_name", sorted(_CASES))
+def test_the_risk_observations_only_add_to_the_artifact(case_name: str, tmp_path: Path) -> None:
+    """Removing the new observations reproduces the pre-existing bytes exactly."""
+
+    from collections.abc import Mapping, Sequence
+    from typing import Any
+
+    from ohlryn.backtest import ArtifactDataset, RunArtifact
+
+    def without_new_keys(
+        records: Sequence[Mapping[str, Any]],
+    ) -> list[dict[str, Any]]:
+        return [
+            {key: value for key, value in record.items() if key not in _RISK_OBSERVATIONS}
+            for record in records
+        ]
+
+    artifact = _run_case(tmp_path, _CASES[case_name]).artifact
+    # Republished from the stripped records so that the manifest's dataset
+    # hashes and content fingerprint are recomputed rather than reused.
+    stripped = RunArtifact(
+        artifact.manifest,
+        ArtifactDataset.present(without_new_keys(artifact.trades.records)),
+        ArtifactDataset.present(without_new_keys(artifact.equity.records)),
+        artifact.costs,
+        artifact.liquidations,
+    )
+
+    assert artifact_digest(stripped) == _DIGESTS_WITHOUT_RISK_OBSERVATIONS[case_name]
 
 
 def test_the_published_files_match_the_in_memory_artifact(tmp_path: Path) -> None:

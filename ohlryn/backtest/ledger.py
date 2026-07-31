@@ -164,6 +164,14 @@ class EquityEvent:
     ``min_equity``/``max_equity`` bound the intrabar equity when worst/best
     marks are supplied to ``record_equity``; without them both default to
     the close-marked ``equity``.
+
+    ``realized_equity`` is the same account with every open mark removed: the
+    capital the run has actually banked. It is not ``equity - unrealized_pnl``
+    computed by a caller — under cross margin that subtraction reintroduces the
+    mark it is trying to remove and leaves a flat realized path wobbling in the
+    last bits, which a drawdown reading over that path would report as a real
+    loss. The ledger settles it against the margin policy it already used to
+    value the account.
     """
 
     timestamp: datetime
@@ -173,6 +181,7 @@ class EquityEvent:
     unrealized_pnl: int | float
     min_equity: int | float
     max_equity: int | float
+    realized_equity: int | float
 
 
 @dataclass(frozen=True)
@@ -747,6 +756,14 @@ class AccountLedger:
             if best_marks is not None
             else equity
         )
+        # Caught where the marks are supplied, not where the observation is later
+        # persisted: a caller that handed a long its candle high as the worst
+        # mark has a marking bug, and failing at publication time would report it
+        # as a bad record index instead.
+        if min_equity > equity or max_equity < equity:
+            raise SpecValidationError(
+                "ledger equity worst and best marks must bound the close-marked equity"
+            )
         event = EquityEvent(
             timestamp=timestamp,
             equity=equity,
@@ -755,9 +772,31 @@ class AccountLedger:
             unrealized_pnl=unrealized_pnl,
             min_equity=min_equity,
             max_equity=max_equity,
+            realized_equity=self._realized_equity(position_value, unrealized_pnl),
         )
         self._equity.append(event)
         return event
+
+    def _realized_equity(
+        self,
+        position_value: int | float,
+        unrealized_pnl: int | float,
+    ) -> int | float:
+        """The account with every open mark removed, under the active policy.
+
+        A cash account has already paid for its positions, so its banked
+        capital is free cash plus what the open positions cost — the marked
+        value less the gain or loss carried in that mark. A margin account
+        never moved cash into the position, so its cash *is* the realized
+        capital and no arithmetic over the mark is needed.
+        """
+
+        if self._account.margin.policy is MarginPolicy.CASH:
+            return _require_finite_number(
+                self._cash + (position_value - unrealized_pnl),
+                "ledger realized_equity",
+            )
+        return self._cash
 
     def _evaluate_marks(
         self, marks: Mapping[str, int | float] | None, label: str

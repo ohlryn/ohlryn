@@ -58,6 +58,24 @@ class TestStopLossExecution:
         assert trade["exit_time"] == "2026-01-01T02:00:00.000000Z"
         assert trade["gross_pnl"] == pytest.approx((10.45 - 11) * 9)
 
+    def test_the_trade_records_the_stop_it_was_opened_with(self, tmp_path: Path) -> None:
+        """What the position risked, fixed at entry, so a report can score in R."""
+
+        result = _run(
+            tmp_path,
+            candles=[
+                _SIGNAL_CANDLE,
+                _ENTRY_CANDLE,
+                {"open": 10.8, "high": 11, "low": 10.2, "close": 10.5},
+                {"open": 10.6, "high": 10.9, "low": 10.4, "close": 10.7},
+            ],
+            strategy_extra={"stop_loss_rate": 0.05},
+        )
+
+        trade = result.artifact.trades.records[0]
+        # The declared rate anchors on the entry reference open, 11.
+        assert trade["initial_stop_loss"] == pytest.approx(10.45)
+
     def test_gap_below_stop_fills_at_the_open(self, tmp_path: Path) -> None:
         result = _run(
             tmp_path,

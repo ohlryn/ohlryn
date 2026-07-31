@@ -338,7 +338,14 @@ own instrument does not trade into, so how often a position funds stays a
 property of its own data. Funding with cash margin fails closed. One
 completed entry-to-exit cycle per strategy and instrument,
 close-marked equity series, and manifest become an
-immutable `RunArtifact`, published atomically by `LocalRunArtifactStore`. The
+immutable `RunArtifact`, published atomically by `LocalRunArtifactStore`.
+Each equity observation persists what the ledger settled, not only the close
+mark: `realized_equity` is the account with every open mark removed, and
+`min_equity` is its worst-mark bound, which equals the close mark here because
+the observation loop marks at closes only. Each trade also records what it risked
+at entry — `initial_quantity`, `initial_entry_price`, and `initial_stop_loss`,
+the last one `null` when no stop was declared — separately from the round trip's
+aggregated `quantity` and `entry_execution_price`. The
 runner summary remains an in-memory caller value; it is not persisted as
 canonical run state. Because cash is additive, the final equity value carries
 ordinary binary floating-point residue instead of a re-derived
