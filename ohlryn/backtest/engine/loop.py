@@ -44,6 +44,7 @@ from ohlryn.models.trade import (
     Trade,
 )
 from ohlryn.strategy import IStrategy
+from ohlryn.strategy.services import RiskManager
 
 logger = logging.getLogger(__name__)
 
@@ -138,7 +139,7 @@ class Backtester:
         pair_session_map: dict[str, str],
         portfolio_margin: bool = False,
         data_provider: HistoricalDataSource | None = None,
-        risk_manager=None,
+        risk_manager: RiskManager | None = None,
         pair_market_map: dict[str, tuple[MarketType, str]] | None = None,
     ):
         self.start_date = start_date

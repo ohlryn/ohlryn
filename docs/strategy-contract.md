@@ -242,8 +242,14 @@ duplicating counters that can drift.
 - `Repository` exposes key/value state and trade history. It is the executable
   trade-history dependency; it is not interchangeable with the concrete
   executor.
-- `RiskManager` is optional and injected. Its generic mechanism remains a later
-  public capability; thresholds and production decisions are private inputs.
+- `RiskManager` is optional and injected. An engine driving a run asks
+  `should_close_positions` on every candle and `get_entry_scale` whenever a
+  signalled or ranked entry is being considered, and stops on the candle that
+  first needs one the service does not answer. `is_defensive` is asked by
+  strategy source on the service it was handed, never by an engine. The entry
+  scale reaches signalled and ranked entries only: a grid level filling against
+  a resting ladder and an addition to an open position are unscaled.
+  Thresholds and production decisions behind every answer are private inputs.
 
 These protocols describe what strategy source can ask for. The toy runner
 injects minimal in-memory implementations for one local candle frame and one

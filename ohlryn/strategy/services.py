@@ -76,6 +76,33 @@ class Repository(Protocol):
 
 
 class RiskManager(Protocol):
-    """Optional generic risk-state service injected by an engine."""
+    """Optional generic risk-state service injected by an engine.
+
+    Who asks which callback differs:
+
+    - ``should_close_positions`` and ``get_entry_scale`` are asked by the engine
+      driving the run, which stops on the candle that first needs one the
+      service does not answer.
+    - ``is_defensive`` is asked by strategy source, which receives the service
+      the engine was given. An engine does not consult it, so a service that
+      leaves it out fails only where the strategy asks.
+
+    The thresholds behind every answer belong to whoever supplies the service;
+    this contract fixes only the questions.
+    """
 
     def is_defensive(self, strategy_id: str | None, current_time: datetime) -> bool: ...
+
+    def should_close_positions(self, strategy_id: str, current_time: datetime) -> bool:
+        """Whether every position of this strategy must be flattened now."""
+        ...
+
+    def get_entry_scale(self, strategy_id: str, current_time: datetime) -> float:
+        """Multiplier applied to the stake of a signalled or ranked entry.
+
+        Asked when such an entry is being considered, not once per candle, and
+        zero refuses it. Exposure taken any other way is unscaled: a grid level
+        filling against a resting ladder, and an addition to a position already
+        open. A service cannot hold either back this way.
+        """
+        ...
