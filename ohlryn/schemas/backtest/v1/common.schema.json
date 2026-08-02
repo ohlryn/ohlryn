@@ -29,7 +29,6 @@
       "required": [
         "policy",
         "leverage",
-        "borrow_enabled",
         "naked_short_enabled"
       ],
       "properties": {
@@ -43,9 +42,6 @@
         "leverage": {
           "type": "number",
           "exclusiveMinimum": 0
-        },
-        "borrow_enabled": {
-          "type": "boolean"
         },
         "naked_short_enabled": {
           "type": "boolean"
@@ -65,9 +61,6 @@
             "properties": {
               "leverage": {
                 "maximum": 1
-              },
-              "borrow_enabled": {
-                "const": false
               },
               "naked_short_enabled": {
                 "const": false

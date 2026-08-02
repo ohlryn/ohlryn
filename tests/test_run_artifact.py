@@ -38,7 +38,7 @@ def _spec():
         account=AccountSpec(
             settlement_currency="USDT",
             initial_cash=10_000,
-            margin=MarginSpec("cash", 1, False, False),
+            margin=MarginSpec("cash", 1, False),
         ),
         instruments=(InstrumentSpec("BTC-USDT", "BTC", "USDT", "perpetual", 1, 0.1, 0.001),),
         cost_model=CostModelSpec(disabled, disabled, disabled),
@@ -52,18 +52,15 @@ def _spec():
     )
 
 
-def _manifest(run_id: str = "run-001", *, seed: int | None = 7):
+def _manifest(run_id: str = "run-001"):
     from ohlryn.backtest import RunManifest
 
     return RunManifest(
         run_id=run_id,
         created_at=datetime(2026, 7, 18, 1, 2, 3, 456789, tzinfo=UTC),
-        build_version="git:abc123",
         spec=_spec(),
         strategy_fingerprints={"alpha": _FINGERPRINT_A},
         data_fingerprints={"BTC-USDT": _FINGERPRINT_A},
-        funding_fingerprints={},
-        seed=seed,
     )
 
 
@@ -122,12 +119,9 @@ def test_manifest_records_resolved_inputs_and_detaches_fingerprint_mappings() ->
     manifest = RunManifest(
         run_id="run-001",
         created_at=datetime(2026, 7, 18, 1, 2, 3, 456789, tzinfo=UTC),
-        build_version="git:abc123",
         spec=source_spec,
         strategy_fingerprints=strategies,
         data_fingerprints={"BTC-USDT": _FINGERPRINT_A},
-        funding_fingerprints={},
-        seed=7,
     )
     detached = manifest.strategy_fingerprints
     strategies["later"] = _FINGERPRINT_A
@@ -137,13 +131,11 @@ def test_manifest_records_resolved_inputs_and_detaches_fingerprint_mappings() ->
     assert manifest.run_id == "run-001"
     assert manifest.created_at == datetime(2026, 7, 18, 1, 2, 3, 456789, tzinfo=UTC)
     assert manifest.engine_version == __version__
-    assert manifest.build_version == "git:abc123"
     assert manifest.spec_fingerprint == manifest.spec.fingerprint()
     assert manifest.spec_snapshot == manifest.spec.snapshot()
     assert manifest.spec_snapshot["data"]["timeframe"] == "1h"
     assert tuple(detached) == ("alpha",)
     assert "later" not in detached
-    assert manifest.seed == 7
 
 
 class _DuplicateFingerprintMapping(Mapping[str, str]):
@@ -194,7 +186,6 @@ def test_seed_accepts_zero_and_omission_records_patched_system_entropy(monkeypat
 
     assert randomness.resolve_seed(0) == 0
     assert randomness.resolve_seed(None) == 0x0123456789ABCDEF
-    assert _manifest(seed=None).seed == 0x0123456789ABCDEF
 
 
 def test_child_seed_derivation_is_stable_domain_separated_and_order_independent() -> None:
@@ -254,18 +245,6 @@ def test_shared_utf8_validation_wraps_surrogate_as_public_error() -> None:
         derive_child_seed(1, "bad\ud800key")
 
     assert str(error.value) == "stable_key must be UTF-8 encodable"
-
-
-@pytest.mark.parametrize("value", ["git:abc\x7f", "git:abc\x80"])
-def test_manifest_build_version_rejects_all_unicode_controls(value: str) -> None:
-    from ohlryn.backtest import SpecValidationError
-
-    with pytest.raises(SpecValidationError) as error:
-        replace(_manifest(), build_version=value)
-
-    assert str(error.value) == (
-        "run manifest build_version must not contain Unicode control characters"
-    )
 
 
 def test_manifest_fingerprint_key_wraps_surrogate_as_public_error() -> None:
@@ -338,21 +317,9 @@ def test_manifest_requires_exact_instrument_data_provenance_coverage(
         replace(_manifest(), data_fingerprints=fingerprints)
 
 
-def test_manifest_rejects_unbound_funding_provenance() -> None:
-    from ohlryn.backtest import SpecValidationError
-
-    with pytest.raises(SpecValidationError) as error:
-        replace(_manifest(), funding_fingerprints={"BTC-USDT": _FINGERPRINT_A})
-
-    assert str(error.value) == (
-        "run manifest funding_fingerprints must be empty while funding has no external series"
-    )
-
-
 @pytest.mark.parametrize(
     ("field", "value", "message"),
     [
-        ("build_version", "", "build_version"),
         ("strategy_fingerprints", {}, "strategy_fingerprints"),
         ("strategy_fingerprints", {" key": _FINGERPRINT_A}, "key"),
         ("strategy_fingerprints", {"key": "A" * 64}, "SHA-256"),
@@ -567,7 +534,6 @@ def test_serialization_is_strict_golden_and_byte_identical_on_replay() -> None:
     )
     manifest = json.loads(first["manifest.json"])
     assert manifest["created_at"] == "2026-07-18T01:02:03.456789Z"
-    assert manifest["seed"] == 7
     assert manifest["spec_fingerprint"] == _spec().fingerprint()
     assert manifest["datasets"]["trades"]["row_count"] == 1
     assert manifest["datasets"]["costs"] == {
@@ -1169,7 +1135,7 @@ def test_run_result_report_must_be_an_object() -> None:
 
 @pytest.mark.parametrize(
     "field",
-    ["strategy_fingerprints", "data_fingerprints", "funding_fingerprints"],
+    ["strategy_fingerprints", "data_fingerprints"],
 )
 def test_manifest_fingerprint_mappings_must_be_objects(field: str) -> None:
     from ohlryn.backtest import SpecValidationError

@@ -15,7 +15,6 @@ def _required_profile_payload():
             "margin": {
                 "policy": "cash",
                 "leverage": 1,
-                "borrow_enabled": False,
                 "naked_short_enabled": False,
             },
         },

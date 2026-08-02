@@ -316,8 +316,8 @@ class AccountLedger:
         if type(side) is not PositionSide:
             raise SpecValidationError("ledger side must be exact PositionSide")
         if side is PositionSide.SHORT:
-            # A naked short needs margin-style accounting: cash margin has no
-            # borrow model, so it stays rejected regardless of the flag.
+            # A naked short needs margin-style accounting, which a cash account
+            # does not have, so it is rejected before the permission is read.
             if self._margin.policy is MarginPolicy.CASH:
                 raise SpecValidationError("cash margin rejects short entry")
             if not self._margin.naked_short_enabled:

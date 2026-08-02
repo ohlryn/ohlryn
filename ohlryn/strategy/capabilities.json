@@ -19,39 +19,39 @@
     },
     "capability.preflight": {
       "state": "supported",
-      "notes": "Unknown and unavailable capability requests fail before execution."
+      "notes": "Unknown and unavailable capability requests fail before execution wherever preflight is applied. Which runtimes apply it is stated by each runtime."
     },
     "strategy.callback.lifecycle": {
       "state": "supported",
-      "notes": "The causal bar-event toy tracer invokes bot_start and bot_end exactly once with failure cleanup; broader runtimes are not claimed."
+      "notes": "bot_start and bot_end bracket a strategy instance's participation in a run. Which of them a runtime invokes is stated by that runtime."
     },
     "strategy.callback.signals": {
       "state": "supported",
-      "notes": "The causal bar-event toy tracer invokes indicator, long-entry, and long-exit signals on point-in-time CandleFrame prefixes."
+      "notes": "Indicator, entry and exit signal callbacks are invoked on point-in-time CandleFrame prefixes, long and short alike, so a signal is a function of the rows up to the moment it is asked about."
     },
     "strategy.callback.entry_control": {
-      "state": "unsupported",
-      "notes": "Entry confirmation, target, and sizing execution are not implemented."
+      "state": "supported",
+      "notes": "The event-driven engine asks confirm_trade_entry, custom_stake_amount, and the long and short entry targets on every entry it considers. Entry scale from an injected risk service reaches signal and ranking entries only; a grid level filling on the ladder and an increase to an open position are not scaled."
     },
     "strategy.callback.orders": {
       "state": "unsupported",
-      "notes": "Custom entry, exit, and adjustment order execution is not implemented."
+      "notes": "get_entry_order, get_exit_order, and get_adjust_order are declared but nothing calls them: order placement is decided by the canonical execution resolvers, not by the strategy. A strategy implementing them changes nothing."
     },
     "strategy.callback.risk_exit": {
-      "state": "unsupported",
-      "notes": "Custom exit, stop-loss, and take-profit execution is not implemented."
+      "state": "supported",
+      "notes": "The event-driven engine asks custom_stop_loss and custom_take_profit while a position is open, custom_exit when it considers closing, and after_close_position once a round trip has closed. Fill prices come from the canonical execution resolvers rather than from the returned levels."
     },
     "strategy.callback.position_adjustment": {
-      "state": "unsupported",
-      "notes": "DCA and partial position adjustment execution is not implemented."
+      "state": "supported",
+      "notes": "The event-driven engine asks adjust_trade_position while a position is open and applies the increase or reduction it returns. The strategy decides the size; the account decides whether the capital is there."
     },
     "strategy.callback.grid": {
-      "state": "unsupported",
-      "notes": "Grid execution is not implemented."
+      "state": "supported",
+      "notes": "The event-driven engine asks grid_entries for a pair holding no position, caches the ladder for that cycle, and fills levels the candle reaches. Gap-through fills resolve at the canonical grid entry price rather than at the level."
     },
     "strategy.callback.ranking": {
-      "state": "unsupported",
-      "notes": "Cross-instrument candidate ranking execution is not implemented."
+      "state": "supported",
+      "notes": "The event-driven engine asks rank_candidates when more than one instrument signals on the same timestamp, and enters in the returned order until capital runs out. A strategy that does not rank enters in sorted instrument order."
     },
     "strategy.filters": {
       "state": "unsupported",
@@ -63,47 +63,47 @@
     },
     "config.backtest_spec": {
       "state": "supported",
-      "notes": "The explicit-input backtest CLI consumes a complete BacktestSpec for the narrow single-strategy toy tracer; shared live/deployment resolution remains unsupported."
+      "notes": "A complete BacktestSpec states one backtest run and where its inputs live, over one or more strategies and instruments. Shared live and deployment resolution remains unsupported."
     },
     "account.instrument": {
       "state": "supported",
-      "notes": "The toy tracer executes one same-settlement instrument in one cash account; FX, portfolio, cross, isolated, and live account behavior remain unsupported."
+      "notes": "A backtest run settles one or more instruments through a single account in one settlement currency. FX conversion between an instrument's currency and the account's, and live account behavior, remain unsupported."
     },
     "calendar.trading": {
       "state": "supported",
-      "notes": "Public order eligibility and DST-aware next-open behavior support always_open, us_rth, cme_globex, and off_us_rth; interval-overlap filtering lives in the candle adapter. The toy tracer executes all four profiles by filtering candles into the calendar at load time, and holiday, early-close, custom-provider, and reaggregation behavior remain unsupported."
+      "notes": "Public order eligibility and DST-aware next-open behavior support always_open, us_rth, cme_globex, and off_us_rth; interval-overlap filtering lives in the candle adapter. Every profile is executed by filtering candles into the calendar at load time. Holiday, early-close, custom-provider, and reaggregation behavior remain unsupported."
     },
     "cost.model": {
       "state": "supported",
-      "notes": "The toy tracer composes the proportional fill-cost kernel for market entry and exit, and applies fixed-rate funding per carried candle under isolated margin; funding under cash margin and other execution modes remain unsupported."
+      "notes": "Proportional commission and slippage compose the fill-cost kernel for every entry and exit, and fixed-rate funding accrues per carried candle under cross and isolated margin. Funding under cash margin remains unsupported, as does any execution mode other than filling at the next candle's open."
     },
     "data.candle_frame": {
       "state": "supported",
-      "notes": "A strict local JSON adapter produces one canonical CandleFrame for the toy tracer; multiple series, informative frames, calendars, and reaggregation remain unsupported."
+      "notes": "Candles load into canonical CandleFrames through the candle adapter for a backtest run, from a venue-partitioned local store holding one file per instrument and timeframe, and a strategy may read coarser informative frames alongside its own. Reaggregating one timeframe into another remains unsupported: a frame that was not stored is not derived."
     },
     "margin.cash": {
       "state": "supported",
-      "notes": "The toy tracer composes cash entry sufficiency and the public cash risk kernel for one long position at exact leverage 1 with same-currency settlement; borrowing, shorting, and external FX application fail closed."
+      "notes": "Cash entry sufficiency and the public cash risk kernel are composed for same-currency settlement at exact leverage 1; shorting and external FX application fail closed. Which runtimes accept a cash account is stated by each runtime."
     },
     "margin.cross": {
       "state": "supported",
-      "notes": "The toy tracer executes one long cross position with account-level leverage: shared-collateral breach at worst-case marks closes every position at the mark, wipes equity to exactly zero (conservative research model), records the terminal zero equity row, and stops the run as account_stopped. Shorts, multi-position netting behavior, and partial de-risking remain unsupported."
+      "notes": "Shared collateral across positions: a breach at worst-case marks closes every position at the mark, wipes equity to exactly zero (a conservative research model), records the terminal zero equity row, and stops the run as account_stopped. Long and short alike. Netting collateral across an underlying's positions is a separate declaration and is not applied by this account policy alone."
     },
     "margin.isolated": {
       "state": "supported",
-      "notes": "The toy tracer executes one long isolated position with account-level leverage and margin-style accounting; the risk kernel's per-position liquidation decisions are applied as forced closes at the liquidation price without safe-stop skips. Shorts, position-level custom leverage, and partial liquidation remain unsupported."
+      "notes": "Per-position margin with margin-style accounting: the risk kernel's per-position liquidation decisions are applied as forced closes at the liquidation price without safe-stop skips. Long and short alike, at the leverage each strategy declares. Partial liquidation remains unsupported -- a breached position closes whole."
     },
     "backtest.event_driven": {
       "state": "supported",
-      "notes": "Supported only for the explicit-input causal bar-event toy vertical slice: one strategy from canonical physical Python modules or regular packages, one instrument and timeframe, long market entry then a signal exit or a declared stop-loss/take-profit stage close, and always_open cash, isolated, or cross margin execution; namespace, symlinked, and non-source local strategy shapes fail closed."
+      "notes": "The runtime `ohlryn backtest` runs. It walks the union timeline of every instrument's candles and resolves, per candle in a fixed order, funding accrual, liquidation, stop losses, entries, position adjustments, exit signals, grid levels and take profits, over one or more strategies sharing one account. What this runtime does not do is stated here rather than left to be discovered: it refuses a cash account outright, because it resolves no cash-account liquidation and would otherwise skip the check in silence; it does not apply the account's naked-short permission, so a strategy that takes shorts takes them whatever the account declares; it does not apply capability preflight, so the states in this manifest describe what it provides and not what it refuses; and it invokes bot_start but never bot_end, so a strategy must not release resources there. Strategies load from canonical physical Python modules or regular packages; namespace, symlinked, and non-source local strategy shapes fail closed."
     },
     "report.run_artifact": {
       "state": "supported",
-      "notes": "The toy tracer produces deterministic RunArtifact trade, equity, report, and manifest payloads and atomically publishes them with the local store; release workflows remain later work."
+      "notes": "A finished run publishes deterministic RunArtifact trade, equity, cost and liquidation datasets with their manifest, atomically, through the local store. Release workflows remain later work."
     },
     "randomness.seeded": {
       "state": "supported",
-      "notes": "The toy tracer requires an explicit uint64 seed and records it through the public manifest kernel; no implicit random default is used by this CLI path."
+      "notes": "An explicit seed is preserved and an unstated one resolves from system entropy, with domain-separated child seeds derived independently of hash randomization and iteration order. Backtest runs record no seed, because the loop consumes no randomness; the derivation is offered to any caller that does."
     },
     "wfa.orchestration": {
       "state": "unsupported",

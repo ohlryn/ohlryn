@@ -30,7 +30,6 @@ def _complete_payload() -> dict[str, object]:
             "margin": {
                 "policy": "cash",
                 "leverage": 1,
-                "borrow_enabled": False,
                 "naked_short_enabled": False,
             },
         },

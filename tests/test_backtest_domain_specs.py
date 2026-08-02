@@ -17,7 +17,6 @@ def _complete_config(
         "margin": {
             "policy": "cash",
             "leverage": 1,
-            "borrow_enabled": False,
             "naked_short_enabled": False,
         },
     }
@@ -66,7 +65,6 @@ def test_account_requires_explicit_cash_currency_and_margin_policy():
         margin=MarginSpec(
             policy=MarginPolicy.CASH,
             leverage=1,
-            borrow_enabled=False,
             naked_short_enabled=False,
         ),
     )
@@ -87,17 +85,15 @@ def test_account_requires_explicit_cash_currency_and_margin_policy():
     ("override", "message"),
     [
         ({"leverage": 2}, "leverage"),
-        ({"borrow_enabled": True}, "borrow"),
         ({"naked_short_enabled": True}, "naked_short"),
     ],
 )
-def test_cash_margin_rejects_leverage_borrow_and_naked_short(override, message):
+def test_cash_margin_rejects_leverage_and_naked_short(override, message):
     from ohlryn.config import MarginPolicy, MarginSpec, SpecValidationError
 
     values = {
         "policy": MarginPolicy.CASH,
         "leverage": 1,
-        "borrow_enabled": False,
         "naked_short_enabled": False,
         **override,
     }
@@ -471,13 +467,12 @@ def test_backtest_spec_constructor_detaches_typed_inputs_from_mutable_mappings()
 
 
 @pytest.mark.parametrize("policy", ["cross", "isolated"])
-def test_margin_accounts_can_explicitly_enable_leverage_and_borrow(policy):
+def test_margin_accounts_can_explicitly_enable_leverage(policy):
     from ohlryn.config import MarginSpec
 
     margin = MarginSpec(
         policy=policy,
         leverage=3,
-        borrow_enabled=True,
         naked_short_enabled=True,
     )
 
@@ -491,7 +486,6 @@ def test_domain_numeric_validation_accepts_large_integers_within_resource_bound(
     margin = MarginSpec(
         policy="cross",
         leverage=huge,
-        borrow_enabled=True,
         naked_short_enabled=True,
     )
     account = AccountSpec(

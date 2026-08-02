@@ -294,7 +294,6 @@ class TestFundingStage:
         config["account"]["margin"] = {
             "policy": "cash",
             "leverage": 1,
-            "borrow_enabled": False,
             "naked_short_enabled": False,
         }
         config["liquidation_policy"]["maintenance_margin_rate"] = 0

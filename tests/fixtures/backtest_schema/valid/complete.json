@@ -6,7 +6,6 @@
     "margin": {
       "policy": "cash",
       "leverage": 1,
-      "borrow_enabled": false,
       "naked_short_enabled": false
     }
   },

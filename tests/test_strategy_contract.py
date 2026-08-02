@@ -217,8 +217,8 @@ def test_parameter_contract_declaration_is_supported_without_claiming_consumers(
     assert "parameter_contracts" in manifest.capabilities["strategy.contract"].notes
     assert manifest.capabilities["config.backtest_spec"].state is CapabilityState.SUPPORTED
     assert (
-        "shared live/deployment resolution remains unsupported"
-        in manifest.capabilities["config.backtest_spec"].notes
+        "shared live and deployment resolution remains unsupported"
+        in manifest.capabilities["config.backtest_spec"].notes.lower()
     )
     assert manifest.capabilities["wfa.orchestration"].state is CapabilityState.UNSUPPORTED
 

@@ -1805,6 +1805,13 @@ def test_phase0_capability_ownership_is_preserved_as_a_runtime_upgrade_baseline(
         "backtest.event_driven",
         "report.run_artifact",
         "randomness.seeded",
+        # Upgraded once the event-driven engine became the shipped runtime and
+        # each callback group was observed firing on the benchmark cases.
+        "strategy.callback.entry_control",
+        "strategy.callback.risk_exit",
+        "strategy.callback.position_adjustment",
+        "strategy.callback.grid",
+        "strategy.callback.ranking",
     }
     for capability in upgraded_after_phase0:
         phase0_runtime[capability] = "unsupported"
@@ -1828,9 +1835,9 @@ def test_phase0_capability_ownership_is_preserved_as_a_runtime_upgrade_baseline(
 
     for capability in ("config.backtest_spec", "account.instrument", "data.candle_frame"):
         notes = runtime["capabilities"][capability]["notes"]
-        assert "toy" in notes.lower()
+        assert "backtest" in notes.lower()
         assert "unsupported" in notes.lower()
-        assert any(word in notes.lower() for word in ("cli", "account", "adapter"))
+        assert any(word in notes.lower() for word in ("live", "account", "adapter"))
 
     kernel_items = {item["id"]: item for item in packet["acceptance_items"]}
     assert kernel_items["P0-09"]["implementation_level"] == "kernel-only"

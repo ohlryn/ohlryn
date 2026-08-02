@@ -3,7 +3,7 @@
   "account": {
     "settlement_currency": "USDT",
     "initial_cash": 10000,
-    "margin": {"policy": "cash", "leverage": 1, "borrow_enabled": false, "naked_short_enabled": false}
+    "margin": {"policy": "cash", "leverage": 1, "naked_short_enabled": false}
   },
   "instruments": [
     {"id": "DUPLICATE", "currency": "BTC", "settlement_currency": "USDT", "type": "perpetual", "multiplier": 1, "tick_size": 0.1, "quantity_step": 0.001},

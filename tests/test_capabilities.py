@@ -31,7 +31,7 @@ def test_bundled_manifest_distinguishes_current_and_private_capabilities():
     assert manifest.state_for("wfa.fitness.ess") is CapabilityState.PRIVATE_EXTENSION
     cost_model = manifest.capabilities["cost.model"]
     assert cost_model.state is CapabilityState.SUPPORTED
-    assert "toy tracer" in cost_model.notes
+    assert "Funding under cash margin remains unsupported" in cost_model.notes
     cash_margin = manifest.capabilities["margin.cash"]
     assert cash_margin.state is CapabilityState.SUPPORTED
     assert "exact leverage 1" in cash_margin.notes
@@ -47,14 +47,14 @@ def test_bundled_manifest_distinguishes_current_and_private_capabilities():
     run_artifact = manifest.capabilities["report.run_artifact"]
     assert run_artifact.state is CapabilityState.SUPPORTED
     assert "RunArtifact" in run_artifact.notes
-    assert "toy tracer" in run_artifact.notes
+    assert "Release workflows remain later work" in run_artifact.notes
     seeded = manifest.capabilities["randomness.seeded"]
     assert seeded.state is CapabilityState.SUPPORTED
-    assert "explicit uint64 seed" in seeded.notes
+    assert "explicit seed" in seeded.notes
     calendar = manifest.capabilities["calendar.trading"]
     for calendar_id in ("always_open", "us_rth", "cme_globex", "off_us_rth"):
         assert calendar_id in calendar.notes
-    assert "toy tracer executes all four profiles" in calendar.notes
+    assert "Every profile is executed" in calendar.notes
     assert "filtering candles into the calendar at load time" in calendar.notes
 
 
@@ -79,8 +79,8 @@ def test_canonical_toy_docs_match_narrow_supported_capability_states() -> None:
     }
     for capability_id, qualification in expected_qualifications.items():
         assert rows[capability_id] == (payload[capability_id]["state"], qualification)
-    assert "toy runner filters its candles into the\ndeclared profile" in index
-    assert "toy runner owns proportional cost application" in index
+    assert "Candles are filtered into the declared profile at load time" in index
+    assert "Proportional cost application is owned at" in index
     assert "toy runner executes the\nsignal and lifecycle groups only" in strategy_contract
     assert "canonical non-symlink strategy tree" in strategy_contract
     assert "Namespace packages;\nfile, directory, helper," in document
@@ -221,7 +221,7 @@ def test_instance_preflight_includes_constructor_required_capabilities():
             return dataframe
 
     strategy = Strategy("1h", object(), object(), object())
-    strategy.required_capabilities = frozenset({"strategy.callback.grid"})
+    strategy.required_capabilities = frozenset({"strategy.callback.orders"})
 
-    with pytest.raises(UnavailableCapabilityError, match="strategy.callback.grid"):
+    with pytest.raises(UnavailableCapabilityError, match="strategy.callback.orders"):
         preflight_strategy(strategy)

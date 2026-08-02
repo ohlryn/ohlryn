@@ -140,7 +140,6 @@ The report envelope is deterministic, newline-terminated strict JSON:
   "source": {
     "artifact_content_fingerprint": "<sha256>",
     "artifact_schema_version": 1,
-    "build_version": "<build>",
     "engine_version": "<engine>",
     "manifest_fingerprint": "<sha256>",
     "reporting_currency": "USDT",

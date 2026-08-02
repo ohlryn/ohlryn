@@ -177,8 +177,6 @@ def _mutate_runtime_policy_case(payload: dict[str, object], case: str) -> None:
     match case:
         case "cash-leverage":
             margin["leverage"] = 2
-        case "cash-borrow":
-            margin["borrow_enabled"] = True
         case "cross-zero-maintenance":
             margin["policy"] = "cross"
             payload["liquidation_policy"]["maintenance_margin_rate"] = 0
@@ -202,7 +200,6 @@ def _mutate_runtime_policy_case(payload: dict[str, object], case: str) -> None:
     "case",
     [
         "cash-leverage",
-        "cash-borrow",
         "cross-zero-maintenance",
         "isolated-netting",
         "commission-model",
@@ -228,7 +225,6 @@ def test_schema_accepts_the_runtime_isolated_policy_combination() -> None:
         {
             "policy": "isolated",
             "leverage": 3,
-            "borrow_enabled": True,
             "naked_short_enabled": True,
         }
     )

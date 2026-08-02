@@ -363,7 +363,6 @@ def _project_raw_semantics_test_only(
         profile["account"]["margin"] = {
             "policy": margin_mode,
             "leverage": 1,
-            "borrow_enabled": False,
             "naked_short_enabled": False,
         }
         if margin_mode == "cash":
@@ -545,7 +544,7 @@ def _validate_closed_profile(profile: dict[str, object], contract: Mapping[str, 
         account, {"settlement_currency", "margin", "fx_conversion"}, "$.profile.account"
     )
     margin = _require_mapping(account["margin"], "invalid_record", "$.profile.account.margin")
-    margin_fields = {"policy", "leverage", "borrow_enabled", "naked_short_enabled"}
+    margin_fields = {"policy", "leverage", "naked_short_enabled"}
     _reject_unexpected_fields(margin, margin_fields, "$.profile.account.margin")
     _require_fields(margin, margin_fields, "$.profile.account.margin")
     fx_conversion = account["fx_conversion"]
@@ -1366,7 +1365,7 @@ def test_open_profile_objects_and_strategy_payload_preserve_neutral_extensions()
     assert json.loads(loaded.canonical_json_bytes()) == translated
     assert loaded.fingerprint() == reordered_loaded.fingerprint()
     assert loaded.fingerprint() == (
-        "54cc12fe364913de13d5533ba43a2f8025ff601e0b4544047409418624dfb339"
+        "03510bb2c99e03578093687a27359c87e5dfc6d2457de0be735b5688157de9dc"
     )
     assert translated["data"]["neutral_extension"]["nested"] == [1, True, None]
     assert translated["workspace"]["neutral_extension"]["value"] == "workspace"
@@ -1587,7 +1586,6 @@ def test_margin_declaration_projection_constructs_native_specs_without_runtime_b
     assert output["account"]["margin"] == {
         "policy": "cross",
         "leverage": 1,
-        "borrow_enabled": False,
         "naked_short_enabled": False,
     }
     assert output["liquidation_policy"] == {"maintenance_margin_rate": 0.01}

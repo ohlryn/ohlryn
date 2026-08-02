@@ -8,7 +8,6 @@ from datetime import datetime
 from pathlib import Path
 
 from ohlryn import __version__
-from ohlryn.backtest import BacktestRunError, BacktestRunInputs, run_backtest
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -24,17 +23,34 @@ def build_parser() -> argparse.ArgumentParser:
     doctor.set_defaults(func=run_doctor)
 
     backtest = subcommands.add_parser(
-        "backtest", help="Run the narrow explicit-input causal bar-event toy tracer."
+        "backtest",
+        help="Run the backtest one config describes and publish its run artifact.",
+        description=(
+            "The config states the run: its account, costs, instruments, calendar, "
+            "strategies, and where its candles and strategy sources live. The "
+            "options below only override where those inputs are read from and "
+            "where the artifact is written, so the same config reproduces the "
+            "same run wherever it is checked out."
+        ),
     )
     backtest.add_argument("--config", type=Path, required=True)
-    backtest.add_argument("--workspace", type=Path, required=True)
-    backtest.add_argument("--strategy-class", required=True)
-    backtest.add_argument("--data", type=Path, required=True)
-    backtest.add_argument("--output", type=Path, required=True)
-    backtest.add_argument("--run-id", required=True)
-    backtest.add_argument("--created-at", required=True)
-    backtest.add_argument("--build-version", required=True)
-    backtest.add_argument("--seed", type=int, required=True)
+    backtest.add_argument(
+        "--data", type=Path, help="Override the candle directory the config declares."
+    )
+    backtest.add_argument(
+        "--workspace",
+        type=Path,
+        help="Override the strategy source directory the config declares.",
+    )
+    backtest.add_argument(
+        "--output",
+        type=Path,
+        help="Root the run artifact is published under. Defaults to ./runs.",
+    )
+    backtest.add_argument("--run-id", help="Name this run. Generated when unstated.")
+    backtest.add_argument(
+        "--created-at", help="Artifact timestamp as ISO-8601 UTC. Defaults to now."
+    )
     backtest.set_defaults(func=run_backtest_command)
 
     return parser
@@ -48,39 +64,64 @@ def run_doctor(_args: argparse.Namespace) -> int:
 
 
 def run_backtest_command(args: argparse.Namespace) -> int:
+    from ohlryn.backtest.engine import EngineArtifactError, publish_engine_run
+    from ohlryn.backtest.engine.assembly import EngineAssemblyError, build_engine
+
     try:
-        created_at = _parse_utc_timestamp(args.created_at)
-        result = run_backtest(
-            BacktestRunInputs(
-                config_path=args.config,
-                workspace_path=args.workspace,
-                strategy_class_name=args.strategy_class,
-                data_path=args.data,
-                output_root=args.output,
-                run_id=args.run_id,
-                created_at=created_at,
-                build_version=args.build_version,
-                seed=args.seed,
-            )
+        spec = _load_spec(args.config)
+        created_at = (
+            None if args.created_at is None else _parse_utc_timestamp(args.created_at)
         )
-    except BacktestRunError as exc:
+        engine = build_engine(
+            spec,
+            config_root=args.config.parent.resolve(),
+            data_dir=args.data,
+            workspace_path=args.workspace,
+        )
+        engine.run()
+        publication = publish_engine_run(
+            engine,
+            spec=spec,
+            output_root=args.output if args.output is not None else Path("runs"),
+            run_id=args.run_id,
+            created_at=created_at,
+        )
+    except (EngineAssemblyError, EngineArtifactError) as exc:
         print(f"backtest error: {exc}", file=sys.stderr)
         return 2
-    print(f"run_id: {result.artifact.manifest.run_id}")
-    print(f"status: {result.report['status']}")
-    print(f"trades: {result.report['trade_count']}")
-    print(f"final_cash: {result.report['final_cash']}")
-    print(f"artifact: {result.artifact_path}")
+    report = publication.report
+    print(f"run_id: {publication.artifact.manifest.run_id}")
+    print(f"trades: {report['trade_count']}")
+    print(f"artifact: {publication.artifact_path}")
     return 0
 
 
+def _load_spec(path: Path):
+    from ohlryn.backtest._validation import SpecValidationError
+    from ohlryn.backtest.engine.assembly import EngineAssemblyError
+    from ohlryn.config import load_backtest_spec
+
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise EngineAssemblyError(f"cannot read config {path}: {exc}") from exc
+    try:
+        return load_backtest_spec(text)
+    except SpecValidationError as exc:
+        raise EngineAssemblyError(f"invalid backtest config: {exc}") from exc
+
+
 def _parse_utc_timestamp(value: str) -> datetime:
+    from ohlryn.backtest.engine.assembly import EngineAssemblyError
+
     if type(value) is not str or not value.endswith("Z"):
-        raise BacktestRunError("created_at must be an explicit ISO-8601 UTC timestamp ending in Z")
+        raise EngineAssemblyError(
+            "created_at must be an explicit ISO-8601 UTC timestamp ending in Z"
+        )
     try:
         return datetime.fromisoformat(value[:-1] + "+00:00")
     except ValueError as exc:
-        raise BacktestRunError("created_at must be a valid ISO-8601 UTC timestamp") from exc
+        raise EngineAssemblyError("created_at must be a valid ISO-8601 UTC timestamp") from exc
 
 
 def main(argv: list[str] | None = None) -> int:

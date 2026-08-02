@@ -15,6 +15,11 @@ from pathlib import Path
 from types import MappingProxyType, ModuleType
 from typing import Protocol
 
+# Where a discovered strategy class records the file it was read from. A
+# workspace module is unregistered again once it has run, so nothing downstream
+# can ask the import system for that file afterwards.
+SOURCE_PATH_ATTRIBUTE = "__ohlryn_source_path__"
+
 
 class DiagnosticStatus(StrEnum):
     """Outcome of importing and inspecting one strategy file."""
@@ -299,6 +304,15 @@ class StrategyLoader[StrategyT]:
                         value.__name__, (path, f"abstract callbacks are not implemented: {missing}")
                     )
                     continue
+                # A workspace module is unregistered again once it has run, so
+                # the import system can no longer name the file this class came
+                # from. Record it here, where it is known, so a later consumer
+                # can attest the source of a class that defines no code of its
+                # own to be found through.
+                try:
+                    setattr(value, SOURCE_PATH_ATTRIBUTE, str(path))
+                except (AttributeError, TypeError):  # pragma: no cover - exotic metaclass
+                    pass
                 discovered.append(value)
 
             file_duplicates = []

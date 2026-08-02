@@ -1,19 +1,23 @@
 # Causal Bar-Event Toy Backtest
 
-Ohlryn currently exposes one intentionally narrow vertical path. It proves the
-public composition from an external workspace through callbacks, canonical
-candles, existing accounting/risk/provenance kernels, and atomic artifacts. It
-does not claim a generalized engine. Here, `bar-event` means that each OHLCV
-candle advances one causal execution step; it does not imply an event bus,
-arbitrary event types, or a production order-event architecture.
+This is a narrow vertical path kept alongside the engine. It proves the public
+composition from an external workspace through callbacks, canonical candles,
+existing accounting/risk/provenance kernels, and atomic artifacts, and it does
+not claim a generalized engine. Here, `bar-event` means that each OHLCV candle
+advances one causal execution step; it does not imply an event bus, arbitrary
+event types, or a production order-event architecture.
+
+**`ohlryn backtest` no longer runs this path.** The shipped command runs the
+event-driven engine; see the repository README. What follows describes the
+library entry point `ohlryn.backtest.run_backtest`, which is how this tracer is
+reached and the only way it is still exercised.
 
 ## Explicit inputs
 
-`ohlryn backtest` requires all nine inputs: absolute config, workspace, local
-data, and output paths; an explicit strategy class; run ID; UTC creation time;
-build version; and unsigned 64-bit seed. The runner never searches the current
-directory, chooses a class, generates a run ID/time/seed, or chooses an output
-location.
+`run_backtest` takes a `BacktestRunInputs` naming absolute config, workspace,
+local data, and output paths, an explicit strategy class, a run ID, and a UTC
+creation time. It never searches the current directory, chooses a class,
+generates a run ID or time, or chooses an output location.
 
 The complete JSONC config may contain one strategy or several, each referencing
 one instrument or several. Every declared instrument must be referenced by some
@@ -22,8 +26,8 @@ all strategies must share one timeframe because candle storage holds one
 document per instrument. Strategy-instrument pairs sharing a timestamp are
 resolved in sorted instrument-then-strategy order, which keeps a run
 reproducible no matter how the configuration listed either. The explicit
-`--strategy-class` must name one of the declared classes; the run result reports
-that attested class.
+`strategy_class_name` must name one of the declared classes; the run result
+reports that attested class.
 
 Each strategy payload has the exact required fields `id`, `class_name`,
 `instrument_ids`, `timeframe`, `direction` (`"long_only"` or
@@ -404,7 +408,7 @@ ledger identifies an application by what produced it, so the dataset's ordering
 key is assigned on publication rather than reused from the application id.
 
 Output-root paths are not serialized. With identical config/workspace source,
-data, run identity/time/build/seed inputs, two different output roots contain
+data, and run identity/time inputs, two different output roots contain
 byte-identical `manifest.json` and dataset files.
 
 A referenced `ParameterScheduleSpec` determines results, and the spec snapshot
@@ -414,8 +418,8 @@ bytes the run read, the way `data_fingerprints` covers each instrument's
 candles. Two runs whose schedule documents differ therefore attest differently,
 and a run with no schedule carries an empty mapping. Without it a run would
 prove reproducibility it does not have: everything else — config bytes,
-strategy source, candles, run identity, build, seed — can be identical across
-two runs that trade differently.
+strategy source, candles, run identity — can be identical across two runs that
+trade differently.
 The manually auditable fixture and expected bytes live in
 `examples/event-driven-toy`. The query-time generic summary golden is stored
 beside the v1 artifact fixture as `expected-generic-summary-v1.json`; it is not

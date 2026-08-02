@@ -9,7 +9,6 @@
         "margin": {
           "policy": "cash",
           "leverage": 1,
-          "borrow_enabled": false,
           "naked_short_enabled": false
         },
         "fx_conversion": null
@@ -75,7 +74,6 @@
         "margin": {
           "policy": "cash",
           "leverage": 1,
-          "borrow_enabled": false,
           "naked_short_enabled": false
         },
         "fx_conversion": null
@@ -125,7 +123,6 @@
         "margin": {
           "policy": "cash",
           "leverage": 1,
-          "borrow_enabled": false,
           "naked_short_enabled": false
         },
         "fx_conversion": null
@@ -181,7 +178,6 @@
         "margin": {
           "policy": "cash",
           "leverage": 1,
-          "borrow_enabled": false,
           "naked_short_enabled": false
         },
         "fx_conversion": null
@@ -225,9 +221,9 @@
     }
   },
   "expected_fingerprints": {
-    "single": "971e92e4a27ec4a12697b5547df1bce9bc7e27c7f561d7a00e730d82465eec47",
-    "ordered-multi": "ebaa8ee3c5b0fbe8faf1aa5acb68f02cdd1ed572c3a8aac1a537c6fc40f491aa",
-    "explicit-profile": "508f08553ac94c0b6fc4c97dc70a948d28177f4ff12a15a90c2030eb676dd7ce"
+    "single": "fdd36073074056cf1e520125d65bad365ba4123328d311e6f18166dad00a7e3d",
+    "ordered-multi": "b23e1cd2edab07b7b84bbc5c8b46d6379836393f074e37cde2525a21349cc4c8",
+    "explicit-profile": "940c17aecb32e98a1e23d24a79d836b2ba64a0f40ae51c0933c3f4b4b8a1278e"
   },
   "source_id_cases": [
     {
@@ -559,7 +555,7 @@
     {
       "name": "margin-provenance-requires-origin",
       "mutations": [
-        {"op": "set", "path": ["profile", "account", "margin"], "value": {"policy": "cross", "leverage": 5, "borrow_enabled": true, "naked_short_enabled": false}},
+        {"op": "set", "path": ["profile", "account", "margin"], "value": {"policy": "cross", "leverage": 5, "naked_short_enabled": false}},
         {"op": "set", "path": ["profile", "liquidation_policy", "maintenance_margin_rate"], "value": 0.1},
         {"op": "set", "path": ["adapter_context", "profile_source_fields"], "value": ["maintenance_margin_rate"]}
       ],
@@ -578,7 +574,7 @@
     {
       "name": "changed-margin-profile-requires-explicit-origin",
       "mutations": [
-        {"op": "set", "path": ["profile", "account", "margin"], "value": {"policy": "cross", "leverage": 5, "borrow_enabled": true, "naked_short_enabled": false}},
+        {"op": "set", "path": ["profile", "account", "margin"], "value": {"policy": "cross", "leverage": 5, "naked_short_enabled": false}},
         {"op": "set", "path": ["profile", "liquidation_policy", "maintenance_margin_rate"], "value": 0.1},
         {"op": "delete", "path": ["adapter_context", "profile_field_origins", "account.margin"]}
       ],

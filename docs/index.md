@@ -87,7 +87,6 @@ aliases, cost defaults, or `USD == USDT` equivalence. The account's single
     "margin": {
       "policy": "cash", // cash | cross | isolated
       "leverage": 1,
-      "borrow_enabled": false,
       "naked_short_enabled": false,
     },
     // Required only when an instrument settles in another currency.
@@ -169,16 +168,15 @@ settlement currency requires an exact directed `from_currency` → reporting
 `TradingCalendarSpec` identifies one canonical order-eligibility profile. The
 public runtime supports `always_open`, `us_rth`, `cme_globex`, and
 `off_us_rth`, including DST-aware next openings and separate candle interval
-filtering. The toy runner filters its candles into the
-declared profile at load time, keeping every bar whose interval overlaps an
-order-eligible instant; session judgement never enters its execution loop.
-Holiday, early-close, custom-provider, and reaggregation behavior remain
-unsupported. See the
+filtering. Candles are filtered into the declared profile at load time, keeping
+every bar whose interval overlaps an order-eligible instant, so session
+judgement never enters an execution loop. Holiday, early-close,
+custom-provider, and reaggregation behavior remain unsupported. See the
 [trading calendar runtime contract](trading-calendar.md). The public spec can
-declare external FX inputs, but the toy runner rejects them because it has no
-FX value/application adapter. The toy runner owns proportional cost application
-at market entry and exit fills; funding and broader execution timing remain
-unsupported.
+declare external FX inputs, but no runtime applies them, so a run declaring one
+is refused rather than run without it. Proportional cost application is owned at
+market entry and exit fills; execution timing other than the next candle's open
+remains unsupported.
 
 ## Execution Policy and Stage Order
 
@@ -320,12 +318,13 @@ definition. Validation belongs to the public boundary, not to the kernel's
 per-candle evaluation loop, so the kernel reaches that shared arithmetic
 directly from values its own specs already validated.
 
-`margin.cash` is `supported` only through the causal bar-event toy tracer's one
-long cash position, entry sufficiency check, and per-event cash risk evaluation.
-`margin.cross` and `margin.isolated` remain `unsupported`; the corresponding
-pure decisions are not applied by a public engine. This kernel does not implement partial
-liquidation, ADL, engine/accounting integration, artifact persistence, Rust
-execution, or a vector-backtester adapter.
+`margin.cash` covers one long cash position, the entry sufficiency check, and
+per-event cash risk evaluation; the event-driven runtime refuses a cash account
+outright, because it resolves no cash-account liquidation. `margin.cross` and
+`margin.isolated` are applied by that runtime, long and short alike, at the
+leverage each strategy declares. This kernel does not implement partial
+liquidation or ADL, and the capability manifest states what each runtime applies
+of what it offers.
 
 ## Cost Accounting Kernel
 
@@ -369,28 +368,33 @@ semantics remain unsupported.
 ## Run Artifacts and Randomness
 
 `ohlryn.backtest.RunManifest` records artifact schema version `1`, one safe
-run ID, an exact UTC creation timestamp, the Ohlryn package version, a
-caller-supplied build version, a detached canonical `BacktestSpec` snapshot and
-its SHA-256 fingerprint, sorted strategy/data/funding fingerprint maps, and the
-final resolved unsigned 64-bit seed. Every strategy payload must declare a
-non-empty unique `id`, and strategy fingerprint keys must exactly equal those
-IDs. Data fingerprint keys must exactly equal the declared instrument IDs; v1
-records one aggregate normalized `CandleFrame`/data fingerprint per run
-instrument. Funding currently supports only disabled `none` or enabled
-`fixed_rate`, both fully represented in the spec, so funding fingerprints must
-be empty. A future external funding-series contract will extend this coverage
-rule instead of accepting unbound provenance today.
+run ID, an exact UTC creation timestamp, the Ohlryn package version, a detached
+canonical `BacktestSpec` snapshot and its SHA-256 fingerprint, and sorted
+strategy, data, schedule and series fingerprint maps. Every strategy payload
+must declare a non-empty unique `id`, and strategy fingerprint keys must exactly
+equal those IDs. Data fingerprint keys must exactly equal the declared
+instrument IDs; v1 records one aggregate normalized `CandleFrame`/data
+fingerprint per run instrument.
+
+The manifest records no build version and no seed. Neither is a fact about the
+run: the loop consumes no randomness, so a seed recorded here would attest a
+number nothing could have used, and a release identity is something only a
+caller that has one can state. Funding likewise carries no fingerprint map --
+funding is fully represented in the spec as disabled `none` or enabled
+`fixed_rate`, and a field that could only ever be empty attested nothing. A
+future external funding-series contract will introduce coverage rather than
+reserve a slot for it now.
 
 Fingerprint-map keys are exact trimmed UTF-8 strings of at most 4096 encoded
-bytes; values are lowercase 64-character SHA-256 hex strings. Stable keys and
-build-version contexts reject every Unicode `Cc` control, including C0, DEL,
-and C1. Surrogates are rejected as `SpecValidationError` rather than failing
+bytes; values are lowercase 64-character SHA-256 hex strings. Stable keys reject
+every Unicode `Cc` control, including C0, DEL, and C1. Surrogates are rejected as `SpecValidationError` rather than failing
 later during serialization. Multiple strategies remain separately keyed rather
 than collapsed into one aggregate fingerprint.
 
-An explicit seed, including `0`, is preserved. Omitting it resolves 64 bits from
-the operating system's cryptographic entropy source at manifest construction,
-and that resolved value is serialized. `derive_child_seed(parent, stable_key)`
+`resolve_seed` preserves an explicit seed, including `0`, and resolves 64 bits
+from the operating system's cryptographic entropy source when given none. It is
+consumed by the validation tools, which genuinely draw randomness.
+`derive_child_seed(parent, stable_key)`
 is independent of Python hash randomization and iteration order. Its exact v1
 preimage is the ASCII domain `ohlryn.backtest.child-seed.v1` plus a NUL byte,
 the parent as eight big-endian bytes, the UTF-8 key length as eight big-endian

@@ -141,7 +141,6 @@ def build_multi_instrument_inputs(
             "margin": {
                 "policy": margin_policy,
                 "leverage": leverage,
-                "borrow_enabled": False,
                 "naked_short_enabled": naked_short,
             },
         },
@@ -202,8 +201,6 @@ def build_multi_instrument_inputs(
         output_root=tmp_path / "output",
         run_id="toy-run",
         created_at=datetime(2026, 1, 2, tzinfo=UTC),
-        build_version="test-build",
-        seed=7,
     )
 
 
@@ -257,7 +254,6 @@ def build_inputs(
             "margin": {
                 "policy": margin_policy,
                 "leverage": leverage,
-                "borrow_enabled": False,
                 "naked_short_enabled": naked_short,
             },
         },
@@ -340,8 +336,6 @@ def build_inputs(
         output_root=tmp_path / "output",
         run_id="toy-run",
         created_at=datetime(2026, 1, 2, tzinfo=UTC),
-        build_version="test-build",
-        seed=7,
     )
 
 

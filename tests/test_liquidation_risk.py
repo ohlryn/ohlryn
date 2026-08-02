@@ -37,7 +37,6 @@ def _complete_payload(
             "margin": {
                 "policy": margin_policy,
                 "leverage": account_leverage,
-                "borrow_enabled": margin_policy != "cash",
                 "naked_short_enabled": margin_policy != "cash",
             },
         },
@@ -79,7 +78,6 @@ def _account(policy: str, *, leverage: int | float = 10):
         margin=MarginSpec(
             policy=policy,
             leverage=1 if policy == "cash" else leverage,
-            borrow_enabled=policy != "cash",
             naked_short_enabled=policy != "cash",
         ),
     )

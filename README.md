@@ -46,10 +46,11 @@ cycles, ranks candidates across instruments, and settles a shared account across
 several strategies at once. Fill and liquidation prices come from the published
 resolvers, and capital and positions from the account ledger.
 
-The two paths coexist deliberately while the engine's coverage grows: the older
-path completes exactly one entry-to-exit cycle per strategy and instrument,
-which the engine does not. `## Scope` above states the intended range, and
-neither path should be read as having reached it.
+`ohlryn backtest` runs the event-driven engine. The older path is still present
+and still reachable as a library call, but nothing ships pointing at it: it
+completes exactly one entry-to-exit cycle per strategy and instrument, which the
+engine does not, and it is on its way out. `## Scope` above states the intended
+range, and neither path should be read as having reached it.
 
 ## Trading calendar runtime
 
@@ -84,41 +85,57 @@ still a separate startup boundary and retains trusted namespace and symlink
 helper compatibility; the narrow runner composes a stricter attested execution
 profile explicitly. See the [strategy loader contract](docs/strategy-loader.md).
 
-## Causal bar-event toy tracer
+## Running a backtest
 
-The committed fixture under `examples/event-driven-toy` is runnable from any
-working directory when every path and reproducibility input is explicit:
+A config states the whole run -- account, costs, instruments, calendar,
+strategies -- and where its own inputs live, so nothing has to be restated on
+the command line:
+
+```bash
+ohlryn backtest --config examples/engine-backtest/config.jsonc
+```
+
+The committed fixture under `examples/engine-backtest` is runnable from any
+working directory, and the artifact it publishes is committed beside it. The
+remaining options only move locations and name the run:
 
 ```bash
 ohlryn backtest \
-  --config /absolute/path/to/ohlryn/examples/event-driven-toy/config.jsonc \
-  --workspace /absolute/path/to/ohlryn/examples/event-driven-toy/workspace \
-  --strategy-class PublicToyStrategy \
-  --data /absolute/path/to/ohlryn/examples/event-driven-toy/candles.json \
-  --output /absolute/path/to/output \
-  --run-id public-toy-run \
-  --created-at 2026-01-02T00:00:00Z \
-  --build-version docs-example \
-  --seed 7
+  --config path/to/config.jsonc \
+  --data path/to/candles \
+  --workspace path/to/strategies \
+  --output path/to/output \
+  --run-id my-run \
+  --created-at 2026-01-02T00:00:00Z
 ```
 
-The expected canonical v1 artifact (`manifest.json` plus indexed raw JSONL
-datasets under `data/`) is committed beside the fixture. The three
-strategy callbacks preserve the existing vector-backtester Python strategy
-surface by receiving and returning pandas DataFrames. Strategies can therefore
-use vectorized `rolling`, `shift`, and column operations while adding boolean
+`--data` and `--workspace` override the locations the config declares; the rest
+of the run cannot be overridden, because changing it would make the config
+describe something other than what ran. A config that declares a field this
+runtime does not read is refused rather than run, so a setting that would have
+been silently ignored fails instead.
+
+The published artifact is the canonical v1 layout: `manifest.json` plus indexed
+raw JSONL datasets under `data/`.
+
+The three strategy callbacks receive and return pandas DataFrames, so a strategy
+can use vectorized `rolling`, `shift`, and column operations while adding boolean
 `enter_long` / `exit_long` signal columns. Each callback receives the
-instrument's whole executed timeline once per run, so a signal must be a
-function of its own row rather than of how many rows the callback was handed,
-and a signal can fill only at the next candle open. The event loop reads the row
-it has reached, which is what keeps the run causal now that the argument no
-longer bounds it.
-Stop-loss and take-profit levels, position adjustment, and grid ladders are
-declared in the strategy payload and executed as engine stages. The strategy
-callbacks that would own those decisions instead — custom entry/exit/order,
-custom risk levels, ranking, and filters — still fail capability preflight, as
-do reaggregation inputs.
-The runner also requires a canonical non-symlink `workspace/strategies` tree of
+instrument's whole executed timeline once per run, so a signal must be a function
+of its own row rather than of how many rows the callback was handed, and a signal
+can fill only at the next candle open.
+
+Strategy sources are loaded from a canonical non-symlink `strategies` tree of
 ordinary source modules and regular packages; namespace packages, symlinked
 sources, and non-source local loaders fail before callbacks or artifacts.
+
+## Causal bar-event toy tracer
+
+The narrow tracer is a library entry point (`ohlryn.backtest.run_backtest`) and
+no longer has a command of its own. Its committed fixture lives under
+`examples/event-driven-toy`. Stop-loss and take-profit levels, position
+adjustment, and grid ladders are declared in its strategy payload and executed
+as engine stages; the callbacks that would own those decisions instead -- custom
+entry/exit/order, custom risk levels, ranking, and filters -- still fail its
+capability preflight, as do reaggregation inputs.
 See [the exact tracer contract](docs/event-driven-toy.md).

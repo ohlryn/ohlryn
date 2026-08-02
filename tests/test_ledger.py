@@ -22,7 +22,6 @@ def _account(initial_cash: int | float = 1000, policy: str = "cash") -> AccountS
         margin=MarginSpec(
             policy=policy,
             leverage=leverage,
-            borrow_enabled=False,
             naked_short_enabled=False,
         ),
     )
@@ -122,7 +121,6 @@ class TestLedgerConstruction:
             margin=MarginSpec(
                 policy="cash",
                 leverage=0.5,
-                borrow_enabled=False,
                 naked_short_enabled=False,
             ),
         )
@@ -139,7 +137,6 @@ class TestLedgerConstruction:
             margin=MarginSpec(
                 policy="cash",
                 leverage=1,
-                borrow_enabled=False,
                 naked_short_enabled=False,
             ),
             fx_conversion=FxConversionSpec(
@@ -627,7 +624,6 @@ def _isolated_ledger(initial_cash: int | float = 1000, leverage: int | float = 5
         margin=MarginSpec(
             policy="isolated",
             leverage=leverage,
-            borrow_enabled=False,
             naked_short_enabled=False,
         ),
     )
@@ -797,7 +793,6 @@ def _isolated_funding_ledger(rate: float = 0.0001):
         margin=MarginSpec(
             policy="isolated",
             leverage=5,
-            borrow_enabled=False,
             naked_short_enabled=False,
         ),
     )
@@ -906,7 +901,6 @@ class TestFundingWithMultiplier:
             margin=MarginSpec(
                 policy="isolated",
                 leverage=5,
-                borrow_enabled=False,
                 naked_short_enabled=False,
             ),
         )
@@ -941,7 +935,6 @@ def _cross_ledger(initial_cash: int | float = 1000, leverage: int | float = 5):
         margin=MarginSpec(
             policy="cross",
             leverage=leverage,
-            borrow_enabled=False,
             naked_short_enabled=False,
         ),
     )
@@ -1416,7 +1409,6 @@ def _short_ledger(policy: str = "isolated", naked_short: bool = True, leverage: 
         margin=MarginSpec(
             policy=policy,
             leverage=leverage,
-            borrow_enabled=False,
             naked_short_enabled=naked_short,
         ),
     )
@@ -1523,7 +1515,7 @@ class TestShortPositions:
             settlement_currency="USDT",
             initial_cash=1000,
             margin=MarginSpec(
-                policy="isolated", leverage=5, borrow_enabled=False, naked_short_enabled=True
+                policy="isolated", leverage=5, naked_short_enabled=True
             ),
         )
         ledger = AccountLedger(account, (_instrument(),), _funding_cost_model(0.0001))

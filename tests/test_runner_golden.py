@@ -114,11 +114,11 @@ _CASES: dict[str, dict[str, object]] = {
 #
 # See the module docstring before changing any value here.
 _EXPECTED_DIGESTS = {
-    "signal_entry_and_exit": "152e06b480159c48c95d81ec1473865b2ac82b6335f967cc0a02facad443ade5",
-    "stop_loss_and_take_profit": "94b8889708e18fdc4abb6e6377c2abe9480b63e66ae21112c48da3bb1c5e1124",
-    "grid_ladder": "c99f1d5492b6716e9edbecd25f3a8159df9275705e7a1fed3b409252c45e574e",
-    "short_on_isolated_margin": "f3f62608b77c2b88e785ba16d2464c471b90a6a2e04d81237006dc9573031ad0",
-    "position_adjustment": "32f64c9fea57c9aa193f511e3327a458a1d8a6f698b801eddbbea195cc407b73",
+    "signal_entry_and_exit": "64a2e9436ce4373fc1bf635fd98fb29f2627b6a95d761b3ec035e55fe5edd788",
+    "stop_loss_and_take_profit": "9e6d371aff93200daa8cdded0037dec3315a81b3c2f8caa75cd57c796f7b1cb9",
+    "grid_ladder": "633eede80ebfdb0fb4cdf395b565441891bcdf5aad3a160d32299bda8fa8d920",
+    "short_on_isolated_margin": "d479c31163bd82ecac40bde4af6f9a8f9ca1536d2a9fa9e3734d974e18f5d1f3",
+    "position_adjustment": "0a3d70480abf37769aebfefd777fc86d9c39281b54f9ea4e7706fb22464a0299",
 }
 
 # The observations the runner started writing so that a report can measure
@@ -140,11 +140,11 @@ _RISK_OBSERVATIONS = frozenset(
 # behavioral drift, and the only evidence that they did not would be a
 # one-time manual check.
 _DIGESTS_WITHOUT_RISK_OBSERVATIONS = {
-    "signal_entry_and_exit": "284ae90c0466318382e5d4325d20cb7fde18a872ad14ff11cee50225f3c37898",
-    "stop_loss_and_take_profit": "d53ea47c369901f21486e3048543dc98973e469da3ea821efa7a9cbb83d676d2",
-    "grid_ladder": "bb818e88aa8461a45ac34c4ceef9cba1497f07af8fd57937733c014e24ff907d",
-    "short_on_isolated_margin": "b302df1f834605101cdb063ec8f7f399a31dba990fdffc404a133d6b0a0c53ae",
-    "position_adjustment": "d115991576b880c652d21d632968305bc5eb78d715e391124142ae1f33b4ea18",
+    "signal_entry_and_exit": "4ed48b62a87e909b48fd2259ebe3f2b1cf26fce06ea97ab9e57c14ea1d3b1cf6",
+    "stop_loss_and_take_profit": "c963010aa34f5d0c2fa5c466212d80df542953c59ec05a8725e29cbe38efec39",
+    "grid_ladder": "ed5b218ceafb24d7a9ed1d1958573b04a84ed4a153758a9378d9cfe37ea19ee1",
+    "short_on_isolated_margin": "40922da03ffdb6df4fba5411555c1d33ef14b8567c0a58291a0f31840ae4a0b2",
+    "position_adjustment": "a82415bfde023473f0ac61de046fee46d6b514f5a167096ff379f9aaf3d5fc70",
 }
 
 

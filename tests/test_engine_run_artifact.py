@@ -216,7 +216,7 @@ def _spec(
         account=AccountSpec(
             settlement_currency="USDT",
             initial_cash=initial_cash,
-            margin=MarginSpec(margin_policy, 100, False, True),
+            margin=MarginSpec(margin_policy, 100, True),
         ),
         instruments=tuple(
             InstrumentSpec(instrument, "TOY", "USDT", "perpetual", 1, 0.01, 0.001)
@@ -237,8 +237,6 @@ def _spec(
 def _publish(engine, tmp_path: Path, *, spec=None, **overrides):
     kwargs = {
         "spec": spec if spec is not None else _spec(),
-        "build_version": "test-build",
-        "seed": 7,
         "output_root": tmp_path / "runs",
     }
     kwargs.update(overrides)
@@ -528,9 +526,9 @@ def test_a_non_price_series_the_run_read_is_attested(tmp_path):
 
 
 def test_a_funding_series_is_not_attested_as_a_market_series(tmp_path):
-    # The manifest keeps a separate funding field that the artifact contract
-    # requires to stay empty while funding carries no external series. Recording
-    # funding here would move that decision without saying so.
+    # The canonical series vocabulary has no funding kind, so a run that pays
+    # funding has nowhere honest to attest it. Filing it under one of the kinds
+    # that does exist would claim the run read a series it never read.
     perp = "TOY/USDT:USDT"
     engine = _build(
         _EnterThenExitStrategy,
@@ -546,7 +544,6 @@ def test_a_funding_series_is_not_attested_as_a_market_series(tmp_path):
     )
 
     assert published.artifact.manifest.series_fingerprints == {}
-    assert published.artifact.manifest.funding_fingerprints == {}
 
 
 class _InformativeSource(_FrameDataSource):
@@ -624,13 +621,11 @@ def test_a_stated_identity_is_carried_through_unchanged(tmp_path):
     engine = _build(_EnterThenExitStrategy, [100.0, 100.0, 110.0, 120.0, 120.0])
     trades, equity = engine.run()
 
-    published = _publish(engine, tmp_path, run_id="stated-run", created_at=moment, seed=99)
+    published = _publish(engine, tmp_path, run_id="stated-run", created_at=moment)
 
     manifest = json.loads((published.artifact_path / "manifest.json").read_text("utf-8"))
     assert manifest["run_id"] == "stated-run"
     assert manifest["created_at"] == "2026-05-04T03:02:01.123456Z"
-    assert manifest["seed"] == 99
-    assert manifest["build_version"] == "test-build"
 
 
 def test_the_run_summary_names_no_runtime(tmp_path):
@@ -704,16 +699,15 @@ def test_a_specification_disagreeing_with_the_run_about_a_number_is_refused(
         _publish(engine, tmp_path, spec=_spec(**{field: value}))
 
 
-def test_a_run_is_published_under_a_seed_its_caller_states(tmp_path):
-    # The loop consumes no randomness, so a seed minted here would be a number
-    # that came into existence after the run and that nothing could have used.
-    # Only a caller that owns the strategies can say what the run was drawn
-    # under, which is why this is required rather than defaulted.
-    engine = _build(_EnterThenExitStrategy, [100.0, 100.0, 110.0, 120.0, 120.0])
-    engine.run()
+def test_a_published_manifest_attests_no_seed_and_no_build(tmp_path):
+    # The loop consumes no randomness and this layer knows no release identity,
+    # so neither field exists to be filled in. Their absence from the manifest
+    # is the statement; a value would have been one nothing could have used.
+    _engine, _trades, _equity, published = _run_and_publish(tmp_path)
 
-    with pytest.raises(EngineArtifactError, match="seed must be an explicit"):
-        _publish(engine, tmp_path, seed=None)
+    manifest = json.loads((published.artifact_path / "manifest.json").read_text("utf-8"))
+    assert "seed" not in manifest
+    assert "build_version" not in manifest
 
 
 def test_every_published_trade_field_describes_the_position_it_came_from(tmp_path):
@@ -893,12 +887,61 @@ def test_the_strategy_fingerprint_covers_the_classes_it_inherits_from(tmp_path):
     )
 
 
+def test_two_strategies_written_in_one_file_are_attested_apart(tmp_path):
+    # The digest covers the whole file, which two classes in that file share.
+    # Only their names separate them, so this fails if the digest stops naming
+    # the class -- and an artifact that attested both with one value could not
+    # say which source decided which trades.
+    import importlib
+    import linecache
+    import sys
+
+    module_root = tmp_path / "sources"
+    module_root.mkdir()
+    (module_root / "paired_strategies.py").write_text(
+        "from test_engine_run_artifact import _EnterThenExitStrategy\n"
+        "\n"
+        "\n"
+        "class Alpha(_EnterThenExitStrategy):\n"
+        '    """One of two written together."""\n'
+        "\n"
+        "\n"
+        "class Beta(_EnterThenExitStrategy):\n"
+        '    """The other."""\n',
+        encoding="utf-8",
+    )
+    sys.path.insert(0, str(module_root))
+    try:
+        sys.modules.pop("paired_strategies", None)
+        importlib.invalidate_caches()
+        linecache.clearcache()
+        module = importlib.import_module("paired_strategies")
+        engine = _build(module.Alpha, [100.0, 100.0, 110.0, 120.0, 120.0])
+        engine.run()
+        first = _publish(engine, tmp_path / "a")
+
+        other = _build(module.Beta, [100.0, 100.0, 110.0, 120.0, 120.0])
+        other.run()
+        second = _publish(other, tmp_path / "b")
+    finally:
+        sys.path.remove(str(module_root))
+        sys.modules.pop("paired_strategies", None)
+
+    assert (
+        first.artifact.manifest.strategy_fingerprints["toy"]
+        != second.artifact.manifest.strategy_fingerprints["toy"]
+    )
+
+
 def test_a_strategy_class_with_no_readable_source_is_refused(tmp_path):
+    # Assembled at runtime, so it inherits `__module__` from this file and a
+    # file can be located for it -- one that never mentions it. Attesting that
+    # file would digest source the run never executed.
     strategy_cls = type("_Generated", (_EnterThenExitStrategy,), {})
     engine = _build(strategy_cls, [100.0, 100.0, 110.0, 120.0, 120.0])
     engine.run()
 
-    with pytest.raises(EngineArtifactError, match="no readable source"):
+    with pytest.raises(EngineArtifactError, match="no source file that defines it"):
         _publish(engine, tmp_path)
 
 

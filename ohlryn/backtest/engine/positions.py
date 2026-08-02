@@ -37,6 +37,10 @@ from ohlryn.models.trade import (
 from ohlryn.strategy.services import Repository
 
 _LEDGER_SETTLEMENT = "QUOTE"
+# Stands for "no account-level cap". The loop has no account leverage of its
+# own -- each strategy declares its own -- so a caller that states no permission
+# gets a ledger that refuses none.
+_UNBOUNDED_LEVERAGE = 1_000_000
 
 
 def _numeric_or_zero(value: object) -> float:
@@ -155,17 +159,24 @@ class PositionManager:
         )
         # Cash and the position book are owned by the canonical ledger. The
         # cross policy permits margin-style accounting, account stop and
-        # funding together, which matches this manager's single convention;
-        # there is no leverage cap here, so the ledger's is left effectively
-        # unbounded. Instruments register lazily on first fill.
+        # funding together, which matches this manager's single convention, and
+        # is deliberately not the account's declared policy: what the ledger
+        # needs here is an accounting mode, while liquidation semantics are
+        # decided by the loop from the declared policy.
+        # The permissions below are deliberately permissive, and that is a gap
+        # rather than a guarantee: a configuration is held against the account
+        # before a run starts, but a strategy that reassigns its own leverage or
+        # its willingness to short while running is past that point and is not
+        # stopped here either. Closing it means refusing at the fill, which
+        # changes what a run does and is decided on its own.
+        # Instruments register lazily on first fill.
         self._ledger = AccountLedger(
             AccountSpec(
                 settlement_currency=_LEDGER_SETTLEMENT,
                 initial_cash=_numeric_or_zero(initial_capital),
                 margin=MarginSpec(
                     policy=MarginPolicy.CROSS,
-                    leverage=1_000_000,
-                    borrow_enabled=False,
+                    leverage=_UNBOUNDED_LEVERAGE,
                     naked_short_enabled=True,
                 ),
             ),

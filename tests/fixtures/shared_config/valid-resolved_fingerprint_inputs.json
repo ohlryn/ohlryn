@@ -76,7 +76,6 @@
         "margin": {
           "policy": "cross",
           "leverage": 3,
-          "borrow_enabled": true,
           "naked_short_enabled": true
         }
       },

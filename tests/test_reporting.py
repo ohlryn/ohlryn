@@ -35,7 +35,6 @@ def _synthetic_source() -> ReportSourceIdentity:
         artifact_content_fingerprint="a" * 64,
         manifest_fingerprint="b" * 64,
         engine_version="test",
-        build_version="test",
         reporting_currency="USDT",
     )
 
@@ -287,7 +286,6 @@ def test_generic_summary_serialization_is_deterministic_and_preserves_availabili
         "artifact_content_fingerprint": model.source.artifact_content_fingerprint,
         "manifest_fingerprint": model.source.manifest_fingerprint,
         "engine_version": "0.0.1a0",
-        "build_version": "docs-example",
         "reporting_currency": "USDT",
     }
     assert payload["metrics"]["mtm_mdd"] == {
@@ -471,7 +469,9 @@ def test_artifact_reader_wraps_host_json_integer_parser_limit(tmp_path: Path) ->
     artifact_path = _copy_v1_artifact(tmp_path)
     manifest_path = artifact_path / "manifest.json"
     manifest_path.write_bytes(
-        manifest_path.read_bytes().replace(b'"seed":7', b'"seed":' + (b"1" * 5000))
+        manifest_path.read_bytes().replace(
+            b'"row_count":1', b'"row_count":' + (b"1" * 5000)
+        )
     )
 
     with pytest.raises(SpecValidationError, match="strict JSON"):

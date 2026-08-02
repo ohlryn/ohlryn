@@ -1644,20 +1644,23 @@ def test_shared_contract_document_closes_ownership_and_non_executable_boundaries
         assert statement in normalized
 
 
-def test_shared_target_contracts_remain_outside_the_supported_toy_slice() -> None:
+def test_shared_target_contracts_remain_outside_the_supported_backtest_slice() -> None:
     from ohlryn.strategy.capabilities import CapabilityState, load_capability_manifest
 
     manifest = load_capability_manifest()
-    supported_toy_terms = {
-        "config.backtest_spec": ("toy tracer", "deployment"),
-        "account.instrument": ("toy tracer", "live"),
-        "data.candle_frame": ("toy tracer", "informative"),
-        "report.run_artifact": ("toy tracer", "release"),
+    # Each pair is a scope marker and the neighbouring surface that scope does
+    # not reach. A supported state here must never be read as covering the
+    # second term.
+    supported_scope_terms = {
+        "config.backtest_spec": ("backtest", "deployment"),
+        "account.instrument": ("backtest", "live"),
+        "data.candle_frame": ("backtest", "reaggregat"),
+        "report.run_artifact": ("run", "release"),
     }
-    for capability_id, terms in supported_toy_terms.items():
+    for capability_id, terms in supported_scope_terms.items():
         capability = manifest.capabilities[capability_id]
         assert capability.state is CapabilityState.SUPPORTED
-        assert all(term in capability.notes for term in terms)
+        assert all(term in capability.notes.lower() for term in terms)
 
     unsupported_terms = {
         "wfa.orchestration": ("ParameterScheduleSpec", "schedule", "not authority"),

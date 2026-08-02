@@ -96,7 +96,6 @@ class ToyStrategy(IStrategy):
             "margin": {
                 "policy": "cash",
                 "leverage": 1,
-                "borrow_enabled": False,
                 "naked_short_enabled": False,
             },
         },
@@ -174,9 +173,12 @@ def _inputs(tmp_path: Path):
         output_root=tmp_path / "output",
         run_id="toy-run",
         created_at=datetime(2026, 1, 2, tzinfo=UTC),
-        build_version="test-build",
-        seed=7,
     )
+
+
+# The shipped command runs the engine; the tracer keeps its own driver so the
+# checks below still observe a cold import in a process of its own.
+_TOY_CLI = Path(__file__).parent / "_toy_cli.py"
 
 
 def _cli_arguments(inputs) -> list[str]:
@@ -196,10 +198,6 @@ def _cli_arguments(inputs) -> list[str]:
         inputs.run_id,
         "--created-at",
         "2026-01-02T00:00:00Z",
-        "--build-version",
-        inputs.build_version,
-        "--seed",
-        str(inputs.seed),
     ]
 
 
@@ -384,8 +382,6 @@ def test_run_inputs_require_absolute_paths(tmp_path: Path) -> None:
             output_root=tmp_path / "output",
             run_id="toy-run",
             created_at=datetime(2026, 1, 2, tzinfo=UTC),
-            build_version="test-build",
-            seed=7,
         )
 
 
@@ -421,7 +417,7 @@ def test_real_cli_normalizes_object_strategy_identity_to_exit_two(tmp_path: Path
     inputs.config_path.write_text(json.dumps(config), encoding="utf-8")
 
     result = subprocess.run(
-        [sys.executable, "-m", "ohlryn.cli", *_cli_arguments(inputs)],
+        [sys.executable, str(_TOY_CLI), *_cli_arguments(inputs)],
         cwd=Path(__file__).parents[1],
         capture_output=True,
         text=True,
@@ -486,7 +482,7 @@ def test_parser_and_numeric_failures_are_bounded_public_errors(tmp_path: Path, c
 
 
 def test_cli_normalizes_invalid_utf8_to_exit_two(tmp_path: Path, capsys) -> None:
-    from ohlryn.cli import main
+    from _toy_cli import main
 
     inputs = _inputs(tmp_path)
     inputs.data_path.write_bytes(b"\xff")
@@ -613,7 +609,7 @@ def test_real_cli_cash_leverage_failure_exits_two(tmp_path: Path) -> None:
     inputs.config_path.write_text(json.dumps(config), encoding="utf-8")
 
     result = subprocess.run(
-        [sys.executable, "-m", "ohlryn.cli", *_cli_arguments(inputs)],
+        [sys.executable, str(_TOY_CLI), *_cli_arguments(inputs)],
         cwd=Path(__file__).parents[1],
         capture_output=True,
         text=True,
@@ -749,7 +745,7 @@ def test_real_cli_normalizes_malformed_required_capabilities_to_exit_two(
     )
 
     result = subprocess.run(
-        [sys.executable, "-m", "ohlryn.cli", *_cli_arguments(inputs)],
+        [sys.executable, str(_TOY_CLI), *_cli_arguments(inputs)],
         cwd=Path(__file__).parents[1],
         capture_output=True,
         text=True,
@@ -1325,7 +1321,7 @@ class ToyStrategy(IStrategy):
     )
 
     result = subprocess.run(
-        [sys.executable, "-m", "ohlryn.cli", *_cli_arguments(inputs)],
+        [sys.executable, str(_TOY_CLI), *_cli_arguments(inputs)],
         cwd=Path(__file__).parents[1],
         capture_output=True,
         text=True,
@@ -1658,7 +1654,7 @@ def test_real_cli_allows_top_level_source_helper_without_strategy(tmp_path: Path
     _write_helper_exit_strategy(inputs, f"from {module_name} import EXIT_AT")
 
     result = subprocess.run(
-        [sys.executable, "-m", "ohlryn.cli", *_cli_arguments(inputs)],
+        [sys.executable, str(_TOY_CLI), *_cli_arguments(inputs)],
         cwd=Path(__file__).parents[1],
         capture_output=True,
         text=True,
@@ -1840,7 +1836,7 @@ sys.meta_path.insert(0, Finder())
     environment["PYTHONPATH"] = str(startup)
 
     result = subprocess.run(
-        [sys.executable, "-m", "ohlryn.cli", *_cli_arguments(inputs)],
+        [sys.executable, str(_TOY_CLI), *_cli_arguments(inputs)],
         cwd=Path(__file__).parents[1],
         env=environment,
         capture_output=True,
@@ -1965,7 +1961,7 @@ sys.meta_path.insert(0, Finder())
     environment["PYTHONPATH"] = str(startup)
 
     result = subprocess.run(
-        [sys.executable, "-m", "ohlryn.cli", *_cli_arguments(inputs)],
+        [sys.executable, str(_TOY_CLI), *_cli_arguments(inputs)],
         cwd=Path(__file__).parents[1],
         env=environment,
         capture_output=True,
@@ -2039,7 +2035,7 @@ def test_real_cli_executes_same_size_same_mtime_helper_source_not_stale_pyc(
     cached_bytes = helper_cache.read_bytes()
 
     first = subprocess.run(
-        [sys.executable, "-m", "ohlryn.cli", *_cli_arguments(inputs)],
+        [sys.executable, str(_TOY_CLI), *_cli_arguments(inputs)],
         cwd=Path(__file__).parents[1],
         capture_output=True,
         text=True,
@@ -2053,7 +2049,7 @@ def test_real_cli_executes_same_size_same_mtime_helper_source_not_stale_pyc(
     )
     second_inputs = replace(inputs, output_root=tmp_path / "second-output")
     second = subprocess.run(
-        [sys.executable, "-m", "ohlryn.cli", *_cli_arguments(second_inputs)],
+        [sys.executable, str(_TOY_CLI), *_cli_arguments(second_inputs)],
         cwd=Path(__file__).parents[1],
         capture_output=True,
         text=True,
@@ -2132,7 +2128,7 @@ def test_real_cli_rejects_ambient_split_namespace_source(tmp_path: Path) -> None
     environment["PYTHONPATH"] = str(ambient_package.parent)
 
     result = subprocess.run(
-        [sys.executable, "-m", "ohlryn.cli", *_cli_arguments(inputs)],
+        [sys.executable, str(_TOY_CLI), *_cli_arguments(inputs)],
         cwd=Path(__file__).parents[1],
         env=environment,
         capture_output=True,
@@ -2353,7 +2349,7 @@ def test_real_cli_rejects_strict_attested_source_shapes(
         )
 
     result = subprocess.run(
-        [sys.executable, "-m", "ohlryn.cli", *_cli_arguments(inputs)],
+        [sys.executable, str(_TOY_CLI), *_cli_arguments(inputs)],
         cwd=Path(__file__).parents[1],
         capture_output=True,
         text=True,
@@ -2387,7 +2383,7 @@ def test_real_cli_rejects_local_sourceless_bytecode(tmp_path: Path) -> None:
     )
 
     result = subprocess.run(
-        [sys.executable, "-m", "ohlryn.cli", *_cli_arguments(inputs)],
+        [sys.executable, str(_TOY_CLI), *_cli_arguments(inputs)],
         cwd=Path(__file__).parents[1],
         capture_output=True,
         text=True,
@@ -2464,7 +2460,7 @@ def test_real_cli_rejects_dangling_directory_symlink_before_callbacks(
     )
 
     result = subprocess.run(
-        [sys.executable, "-m", "ohlryn.cli", *_cli_arguments(inputs)],
+        [sys.executable, str(_TOY_CLI), *_cli_arguments(inputs)],
         cwd=Path(__file__).parents[1],
         capture_output=True,
         text=True,
@@ -2517,7 +2513,7 @@ def test_strategy_provenance_io_errors_fail_closed(
 
 
 def test_cli_runs_external_workspace_config_data_and_output(tmp_path: Path, capsys) -> None:
-    from ohlryn.cli import main
+    from _toy_cli import main
 
     inputs = _inputs(tmp_path)
     assert main(_cli_arguments(inputs)) == 0
@@ -2596,8 +2592,6 @@ def test_committed_public_toy_fixture_matches_expected_artifact(tmp_path: Path) 
             output_root=tmp_path / "output",
             run_id="public-toy-run",
             created_at=datetime(2026, 1, 2, tzinfo=UTC),
-            build_version="docs-example",
-            seed=7,
         )
     )
 

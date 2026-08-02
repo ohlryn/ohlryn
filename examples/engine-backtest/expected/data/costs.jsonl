@@ -1,0 +1,8 @@
+{"amount":0.5,"component":"commission","event_id":"example-run:cost:00000000","timestamp":"2026-01-01T03:00:00.000000Z"}
+{"amount":0.0,"component":"slippage","event_id":"example-run:cost:00000001","timestamp":"2026-01-01T03:00:00.000000Z"}
+{"amount":0.5096153846153846,"component":"commission","event_id":"example-run:cost:00000002","timestamp":"2026-01-01T05:00:00.000000Z"}
+{"amount":0.0,"component":"slippage","event_id":"example-run:cost:00000003","timestamp":"2026-01-01T05:00:00.000000Z"}
+{"amount":0.49999999999999994,"component":"commission","event_id":"example-run:cost:00000004","timestamp":"2026-01-01T08:00:00.000000Z"}
+{"amount":0.0,"component":"slippage","event_id":"example-run:cost:00000005","timestamp":"2026-01-01T08:00:00.000000Z"}
+{"amount":0.5194174757281553,"component":"commission","event_id":"example-run:cost:00000006","timestamp":"2026-01-01T09:00:00.000000Z"}
+{"amount":0.0,"component":"slippage","event_id":"example-run:cost:00000007","timestamp":"2026-01-01T09:00:00.000000Z"}

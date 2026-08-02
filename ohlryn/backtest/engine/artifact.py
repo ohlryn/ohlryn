@@ -18,7 +18,7 @@ What the caller states and what this layer derives is the whole design:
   provenance and another run's numbers.
 - **Run identity** -- the run's name, when the artifact was made -- may be left
   unstated, because neither names anything the run consumed. Anything the run
-  did consume is either derived or required.
+  did consume is either derived or stated in the specification.
 
 Everything the caller does state is then held against the run that actually
 happened, on names and on numbers both: a specification that disagrees with the
@@ -29,6 +29,7 @@ different runs is worse than no artifact.
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import inspect
 import json
@@ -55,6 +56,8 @@ from ohlryn.backtest.spec import BacktestSpec
 from ohlryn.data import CandleFrame, format_timeframe, parse_timeframe
 from ohlryn.data.series import MarketSeriesFrame
 from ohlryn.models.trade import Order, PositionEffect, PositionSide, Trade
+from ohlryn.strategy import IStrategy
+from ohlryn.strategy.loader import SOURCE_PATH_ATTRIBUTE
 
 _LIQUIDATION_TAG = "liquidation"
 # The non-price series this layer knows how to attest, keyed by the suffix the
@@ -63,11 +66,9 @@ _LIQUIDATION_TAG = "liquidation"
 # the failure an artifact exists to rule out, so a new one has to be taught here
 # before a run carrying it can publish.
 _SERIES_KIND_BY_SUFFIX = {"oi": "open_interest", "taker_volume": "taker_volume"}
-# Funding is the one series deliberately left out rather than refused. The
-# manifest keeps a separate funding field that the artifact contract requires to
-# stay empty, and the canonical series vocabulary has no funding kind, so there
-# is nowhere honest to record it. See the module's known gap in
-# `_series_fingerprints`.
+# Funding is the one series deliberately left out rather than refused: the
+# canonical series vocabulary has no funding kind, so there is nowhere honest to
+# record it. See the module's known gap in `_series_fingerprints`.
 _UNATTESTED_SERIES_SUFFIXES = frozenset({"funding_rate"})
 _DATA_FINGERPRINT_DOMAIN = b"ohlryn.engine-run.data-fingerprint.v1\0"
 _STRATEGY_FINGERPRINT_DOMAIN = b"ohlryn.engine-run.strategy-fingerprint.v1\0"
@@ -102,8 +103,6 @@ def publish_engine_run(
     engine: Backtester,
     *,
     spec: BacktestSpec,
-    build_version: str,
-    seed: int,
     output_root: Path,
     run_id: str | None = None,
     created_at: datetime | None = None,
@@ -118,20 +117,10 @@ def publish_engine_run(
         engine: the backtester that has already run.
         spec: the resolved specification this run was configured from. Held
             against the engine before anything is written.
-        build_version: the caller's build identity. Required rather than
-            defaulted because the manifest already records the engine's own
-            version separately, so a default would make the two fields say one
-            thing twice.
-        seed: the stochastic seed this run declares. Required, and deliberately
-            not defaulted: the loop consumes no randomness of its own, so a seed
-            minted here would be a number that came into existence after the run
-            and that nothing could have used. Only a caller that owns the
-            strategies can say what seed the run was drawn under. A caller that
-            wants one chosen for it has to choose before running, not here.
         output_root: the store root a new run directory is created under.
         run_id: this run's name. Generated when unstated; either way the
-            manifest records it. Unlike the seed a name is not an input the run
-            could have consumed, so inventing one attests nothing false.
+            manifest records it. A name is not an input the run could have
+            consumed, so inventing one attests nothing false.
         created_at: when this artifact was made. Defaults to now. This is the
             artifact's own timestamp, not a measurement of when the simulated
             run began -- the run's window lives in the specification.
@@ -147,8 +136,6 @@ def publish_engine_run(
         raise EngineArtifactError("a run artifact is published from a Backtester")
     if not isinstance(spec, BacktestSpec):
         raise EngineArtifactError("a run artifact is published against a BacktestSpec")
-    if type(seed) is not int or not 0 <= seed < 2**64:
-        raise EngineArtifactError("seed must be an explicit unsigned 64-bit integer")
 
     resolved_run_id = run_id if run_id is not None else _generate_run_id()
     moment = created_at if created_at is not None else datetime.now(UTC)
@@ -158,8 +145,6 @@ def publish_engine_run(
         spec=spec,
         run_id=resolved_run_id,
         created_at=moment,
-        build_version=build_version,
-        seed=seed,
     )
     trades = engine.repository.trades
     try:
@@ -189,8 +174,6 @@ def _build_manifest(
     spec: BacktestSpec,
     run_id: str,
     created_at: datetime,
-    build_version: str,
-    seed: int,
 ) -> RunManifest:
     _require_same_membership(
         "strategy",
@@ -208,17 +191,11 @@ def _build_manifest(
         return RunManifest(
             run_id=run_id,
             created_at=created_at,
-            build_version=build_version,
             spec=spec,
             strategy_fingerprints=_strategy_fingerprints(engine),
             data_fingerprints=_data_fingerprints(engine, instrument_ids),
-            # Required to stay empty by the artifact contract, which reserves
-            # this field until funding carries a canonical external series.
-            # The gap that leaves is stated in `_series_fingerprints`.
-            funding_fingerprints={},
             schedule_fingerprints=_schedule_fingerprints(engine),
             series_fingerprints=_series_fingerprints(engine),
-            seed=seed,
         )
     except SpecValidationError as exc:
         raise EngineArtifactError(f"invalid run provenance: {exc}") from exc
@@ -338,9 +315,9 @@ def _strategy_fingerprints(engine: Backtester) -> dict[str, str]:
     libraries, imported utilities. The digest attests the strategy's own
     definition, not the closure of everything it can reach.
 
-    A class the interpreter cannot show source for -- one built at runtime
-    rather than written down -- is refused instead of being attested by name,
-    because a name attests nothing.
+    A class whose defining file cannot be located -- one built at runtime rather
+    than written down -- is refused instead of being attested by name, because a
+    name attests nothing.
     """
 
     fingerprints: dict[str, str] = {}
@@ -355,20 +332,125 @@ def _strategy_fingerprints(engine: Backtester) -> dict[str, str]:
             )
         digest = hashlib.sha256()
         digest.update(_STRATEGY_FINGERPRINT_DOMAIN)
-        for ancestor in reversed(classes.pop().__mro__):
-            if ancestor is object:
-                continue
-            try:
-                source = inspect.getsource(ancestor)
-            except (OSError, TypeError) as exc:
+        for ancestor in reversed(_attested_ancestors(classes.pop())):
+            source = _defining_source(ancestor)
+            if source is None:
                 raise EngineArtifactError(
                     f"cannot attest strategy {strategy_id}: {ancestor.__name__} has no "
-                    "readable source"
-                ) from exc
-            digest.update(f"{ancestor.__module__}.{ancestor.__qualname__}\0".encode())
-            digest.update(source.encode("utf-8"))
+                    "source file that defines it"
+                )
+            # Named by qualname and not by module: a class loaded from a
+            # caller's workspace takes a synthetic module name derived from the
+            # directory it was read from, so including it would make the same
+            # strategy attest differently after being moved or copied. The file
+            # itself already separates two classes that share a name.
+            digest.update(f"{ancestor.__qualname__}\0".encode())
+            digest.update(source)
         fingerprints[strategy_id] = digest.hexdigest()
     return fingerprints
+
+
+def _attested_ancestors(cls: type) -> list[type]:
+    """The classes a strategy was assembled from, down to the contract it implements.
+
+    Everything the strategy contract itself is built on is left out, because it
+    is the language's rather than anyone's strategy: digesting `abc` would make
+    a run's provenance a function of the interpreter's patch release, so an
+    upgrade that touched a comment there would change every artifact ever
+    published while no strategy had changed at all.
+
+    They are excluded by identity rather than by a guess about which files look
+    like the interpreter's. A guess would have to be wrong quietly -- a class it
+    misjudged would be skipped rather than refused -- and a class assembled at
+    runtime is not distinguishable from the interpreter's own by module or by
+    file. The contract itself is kept: it is ours, and a change to it changes
+    what every strategy is.
+    """
+
+    # Everything the contract itself stands on is excluded by identity rather
+    # than by position: `IStrategy` is not last in the ancestry once a mixin is
+    # present, so truncating there would drop the mixin -- skipping a class that
+    # someone wrote, which is the outcome this is meant to rule out. The
+    # contract is kept, because it is ours and a change to it changes what every
+    # strategy is.
+    beneath_the_contract = set(IStrategy.__mro__) - {IStrategy}
+    return [
+        ancestor
+        for ancestor in cls.__mro__
+        if ancestor is not object and ancestor not in beneath_the_contract
+    ]
+
+
+def _defining_source(cls: type) -> bytes | None:
+    """Read the file a class was written in, or refuse if it was not written.
+
+    Two things have to be true and they are checked separately. A file has to be
+    locatable, which ``inspect`` alone cannot always do here: the canonical
+    strategy loader unregisters a workspace module once it has run, precisely so
+    a caller's directory cannot shadow later imports, and after that the import
+    system can no longer name the file. The class objects outlive that, and the
+    functions they define still carry the file they were compiled from.
+
+    The class also has to be *defined* in that file. A class assembled at
+    runtime inherits its ``__module__`` from wherever ``type()`` was called, so
+    locating a file for it succeeds and attests a file that never mentions it.
+    Parsing settles that question directly rather than trusting the name.
+
+    The whole file is digested rather than the class's own lines. A strategy is
+    not separable from the module-level constants and helpers it was written
+    against, so hashing the file is the stricter answer as well as the simpler
+    one.
+    """
+
+    filename = _defining_file(cls)
+    if filename is None:
+        return None
+    try:
+        source = Path(filename).read_bytes()
+    except OSError:
+        return None
+    if not _defines_class(source, cls.__name__):
+        return None
+    return source
+
+
+def _defining_file(cls: type) -> str | None:
+    """Name the file a class was written in, by three lookups in order.
+
+    A class the canonical loader read from a workspace carries the path it was
+    read from, because after that load the import system can no longer name the
+    file. Otherwise the import system answers, which is right even for a class
+    that defines nothing of its own. Only when both are silent are the class's
+    own functions asked, and then only functions it declared itself: a class
+    body carries machinery the metaclass put there, and that machinery's file
+    is not the class's.
+    """
+
+    recorded = cls.__dict__.get(SOURCE_PATH_ATTRIBUTE)
+    if isinstance(recorded, str):
+        return recorded
+    try:
+        return inspect.getfile(cls)
+    except (OSError, TypeError):
+        pass
+    for name, attribute in vars(cls).items():
+        function = getattr(attribute, "__func__", attribute)
+        code = getattr(function, "__code__", None)
+        if code is not None and getattr(function, "__qualname__", "").endswith(f".{name}"):
+            return code.co_filename
+    return None
+
+
+def _defines_class(source: bytes, name: str) -> bool:
+    """Whether this source actually contains a class statement of that name."""
+
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return False
+    return any(
+        isinstance(node, ast.ClassDef) and node.name == name for node in ast.walk(tree)
+    )
 
 
 def _data_fingerprints(engine: Backtester, instrument_ids: set[str]) -> dict[str, str]:
@@ -464,12 +546,11 @@ def _series_fingerprints(engine: Backtester) -> dict[str, str]:
 
     Known gap: funding rates are read from disk by the run and charged against
     open positions, but nothing here or in the manifest attests them. The
-    artifact contract reserves ``funding_fingerprints`` and requires it empty,
-    and the canonical series vocabulary has no funding kind, so there is no
-    honest place to put them. The consequence is that an artifact cannot
-    currently distinguish an instrument that paid no funding from one whose
-    funding file was missing. Closing this needs a contract change rather than a
-    change here.
+    canonical series vocabulary has no funding kind, so there is no honest place
+    to put them. The consequence is that an artifact cannot currently
+    distinguish an instrument that paid no funding from one whose funding file
+    was missing. Closing this needs a vocabulary change rather than a change
+    here.
     """
 
     fingerprints: dict[str, str] = {}

@@ -32,15 +32,12 @@ _DATASET_NAMES = ("trades", "equity", "costs", "liquidations")
 _COST_COMPONENTS = frozenset(component.value for component in CostComponent)
 _V1_MANIFEST_KEYS = {
     "artifact_content_fingerprint",
-    "build_version",
     "created_at",
     "data_fingerprints",
     "engine_version",
-    "funding_fingerprints",
     "run_id",
     "schedule_fingerprints",
     "schema_version",
-    "seed",
     "spec",
     "spec_fingerprint",
     "strategy_fingerprints",
@@ -78,7 +75,6 @@ class ReportSourceIdentity:
     artifact_content_fingerprint: str
     manifest_fingerprint: str
     engine_version: str
-    build_version: str
     reporting_currency: str
 
 
@@ -249,7 +245,6 @@ class GenericReport:
                     ),
                     "manifest_fingerprint": self.source.manifest_fingerprint,
                     "engine_version": self.source.engine_version,
-                    "build_version": self.source.build_version,
                     "reporting_currency": self.source.reporting_currency,
                 },
                 "metrics": metrics,
@@ -410,21 +405,13 @@ def _read_v1(
         manifest["engine_version"],
         "run artifact engine_version",
     )
-    build_version = _require_string(
-        manifest["build_version"],
-        "run artifact build_version",
-    )
     spec_payload = _require_mapping(manifest["spec"], "run artifact spec")
     spec = load_backtest_spec(
         _canonical_json_bytes(_thaw_json(spec_payload)).decode("utf-8")
     )
-    seed = manifest["seed"]
-    if seed is not None and type(seed) is not int:
-        raise SpecValidationError("run artifact seed must be an exact integer or null")
     validated_manifest = RunManifest(
         run_id=run_id,
         created_at=created_at,
-        build_version=build_version,
         spec=spec,
         strategy_fingerprints=_require_mapping(
             manifest["strategy_fingerprints"],
@@ -434,11 +421,6 @@ def _read_v1(
             manifest["data_fingerprints"],
             "run artifact data_fingerprints",
         ),
-        funding_fingerprints=_require_mapping(
-            manifest["funding_fingerprints"],
-            "run artifact funding_fingerprints",
-        ),
-        seed=seed,
     )
     if manifest["spec_fingerprint"] != validated_manifest.spec_fingerprint:
         raise SpecValidationError("run artifact spec_fingerprint does not match spec")
@@ -482,7 +464,6 @@ def _read_v1(
         artifact_content_fingerprint=content_fingerprint,
         manifest_fingerprint=hashlib.sha256(manifest_bytes).hexdigest(),
         engine_version=engine_version,
-        build_version=build_version,
         reporting_currency=cast(AccountSpec, spec.account).settlement_currency,
     )
     equity = _read_v1_equity(payloads["equity"])

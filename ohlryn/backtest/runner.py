@@ -147,7 +147,7 @@ class BacktestRunError(ValueError):
 
 @dataclass(frozen=True, slots=True)
 class BacktestRunInputs:
-    """Every filesystem, identity, time, build, and seed input for one run."""
+    """Every filesystem, identity, and time input for one run."""
 
     config_path: Path
     workspace_path: Path
@@ -156,15 +156,13 @@ class BacktestRunInputs:
     output_root: Path
     run_id: str
     created_at: datetime
-    build_version: str
-    seed: int
 
     def __post_init__(self) -> None:
         for name in ("config_path", "workspace_path", "data_path", "output_root"):
             value = getattr(self, name)
             if not isinstance(value, Path) or not value.is_absolute():
                 raise BacktestRunError(f"{name} must be an explicit absolute Path")
-        for name in ("strategy_class_name", "run_id", "build_version"):
+        for name in ("strategy_class_name", "run_id"):
             value = getattr(self, name)
             if type(value) is not str or not value.strip():
                 raise BacktestRunError(f"{name} must be an explicit non-empty string")
@@ -173,8 +171,6 @@ class BacktestRunInputs:
         except SpecValidationError as exc:
             raise BacktestRunError(str(exc)) from exc
         object.__setattr__(self, "created_at", created_at)
-        if type(self.seed) is not int or not 0 <= self.seed < 2**64:
-            raise BacktestRunError("seed must be an explicit unsigned 64-bit integer")
 
 
 @dataclass(slots=True)
@@ -2527,7 +2523,6 @@ def _build_manifest(
     return RunManifest(
         run_id=inputs.run_id,
         created_at=inputs.created_at,
-        build_version=inputs.build_version,
         spec=spec,
         strategy_fingerprints={
             strategy.payload["id"]: strategy_fingerprint
@@ -2537,12 +2532,10 @@ def _build_manifest(
             instrument_id: frame.fingerprint()
             for instrument_id, frame in sorted(frames.items())
         },
-        funding_fingerprints={},
         schedule_fingerprints=schedule_fingerprints,
         series_fingerprints=(
             {} if series_reader is None else series_reader.fingerprints()
         ),
-        seed=inputs.seed,
     )
 
 

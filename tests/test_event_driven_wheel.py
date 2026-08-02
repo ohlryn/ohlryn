@@ -1,4 +1,9 @@
-"""Fresh no-index wheel receipt for the external-cwd causal bar-event tracer."""
+"""Fresh no-index wheel receipt for the shipped backtest command.
+
+An installed wheel run from an unrelated working directory is the only way to
+see what a user sees: that the command resolves its own package, reads a config
+by path, and publishes an artifact without the repository being anywhere near.
+"""
 
 from __future__ import annotations
 
@@ -61,7 +66,7 @@ def test_wheel_declares_dataframe_dependency_and_external_cwd_preserves_identity
     )
 
     fixture = tmp_path / "external-inputs"
-    shutil.copytree(repository / "examples" / "event-driven-toy", fixture)
+    shutil.copytree(repository / "examples" / "engine-backtest", fixture)
     external_cwd = tmp_path / "unrelated-cwd"
     external_cwd.mkdir()
     output = tmp_path / "artifact-output"
@@ -74,22 +79,12 @@ def test_wheel_declares_dataframe_dependency_and_external_cwd_preserves_identity
             "backtest",
             "--config",
             str(fixture / "config.jsonc"),
-            "--workspace",
-            str(fixture / "workspace"),
-            "--strategy-class",
-            "PublicToyStrategy",
-            "--data",
-            str(fixture / "candles.json"),
             "--output",
             str(output),
             "--run-id",
-            "public-toy-run",
+            "example-run",
             "--created-at",
             "2026-01-02T00:00:00Z",
-            "--build-version",
-            "docs-example",
-            "--seed",
-            "7",
         ],
         cwd=external_cwd,
         env=environment,
@@ -102,7 +97,7 @@ def test_wheel_declares_dataframe_dependency_and_external_cwd_preserves_identity
         if expected.is_file():
             relative_path = expected.relative_to(fixture / "expected")
             assert (
-                output / "public-toy-run" / relative_path
+                output / "example-run" / relative_path
             ).read_bytes() == expected.read_bytes()
 
     identity = subprocess.run(
@@ -116,7 +111,7 @@ def test_wheel_declares_dataframe_dependency_and_external_cwd_preserves_identity
                 "assert ohlryn.__file__.startswith(sys.prefix); "
                 "from ohlryn.strategy import IStrategy, StrategyLoader, WorkspaceStrategySource; "
                 "catalog=StrategyLoader(IStrategy).load(WorkspaceStrategySource(sys.argv[1])); "
-                "selected=catalog.select('PublicToyStrategy'); "
+                "selected=catalog.select('ExampleStrategy'); "
                 "assert selected.__mro__[1] is IStrategy"
             ),
             str(fixture / "workspace"),

@@ -45,7 +45,6 @@ class MarginSpec:
 
     policy: MarginPolicy
     leverage: int | float
-    borrow_enabled: bool
     naked_short_enabled: bool
 
     def __post_init__(self) -> None:
@@ -57,13 +56,10 @@ class MarginSpec:
         _require_finite_number(self.leverage, "margin leverage")
         if self.leverage <= 0:
             raise SpecValidationError("margin leverage must be greater than zero")
-        _require_bool(self.borrow_enabled, "margin borrow_enabled")
         _require_bool(self.naked_short_enabled, "margin naked_short_enabled")
         if policy is MarginPolicy.CASH:
             if self.leverage > 1:
                 raise SpecValidationError("cash margin rejects leverage greater than 1")
-            if self.borrow_enabled:
-                raise SpecValidationError("cash margin rejects borrow_enabled")
             if self.naked_short_enabled:
                 raise SpecValidationError("cash margin rejects naked_short_enabled")
 
@@ -454,12 +450,11 @@ def _coerce_margin(value: object, label: str) -> MarginSpec:
     _validate_mapping_fields(
         mapping,
         label,
-        required={"policy", "leverage", "borrow_enabled", "naked_short_enabled"},
+        required={"policy", "leverage", "naked_short_enabled"},
     )
     return MarginSpec(
         policy=mapping["policy"],
         leverage=mapping["leverage"],
-        borrow_enabled=mapping["borrow_enabled"],
         naked_short_enabled=mapping["naked_short_enabled"],
     )
 
@@ -765,7 +760,6 @@ def _to_plain(value: object) -> object:
         return {
             "policy": value.policy.value,
             "leverage": value.leverage,
-            "borrow_enabled": value.borrow_enabled,
             "naked_short_enabled": value.naked_short_enabled,
         }
     if isinstance(value, FxConversionSpec):
