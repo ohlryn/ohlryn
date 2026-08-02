@@ -485,8 +485,15 @@ class PositionManager:
         price: float,
         current_time: datetime,
         tag: str | None = None,
+        strategy_id: str | None = None,
     ) -> Trade | None:
-        """Close the open position on a pair."""
+        """Close the open position on a pair.
+
+        This manager keys the book by pair alone and so does not read
+        ``strategy_id``. The parameter is here to hold the place: a subclass that
+        widens the key to ``(pair, strategy_id)`` needs parent logic -- the full
+        close a reduce is promoted to, above all -- to keep carrying the key.
+        """
         self.current_trades.setdefault(pair, None)
         trade = self.current_trades[pair]
         if trade is None:
@@ -708,6 +715,13 @@ class PositionManager:
         timestamp: datetime,
         tag: str | None = None,
     ) -> Order | None:
+        """Reduce an open position, promoting an oversized reduce to a full close.
+
+        ``strategy_id`` is derived from ``trade`` rather than taken as a
+        parameter. A subclass keying the book by ``(pair, strategy_id)`` keeps
+        its key through the promotion, and no caller can hand over an id that
+        disagrees with the trade being reduced.
+        """
         execution_price = self._apply_slippage(
             price, PositionSide.SHORT if trade.side == PositionSide.LONG else PositionSide.LONG
         )
@@ -716,7 +730,9 @@ class PositionManager:
 
         # A reduce larger than the position becomes a full close.
         if requested_amount >= trade.current_amount:
-            closed_trade = await self.close_position(trade.pair, price, timestamp)
+            closed_trade = await self.close_position(
+                trade.pair, price, timestamp, strategy_id=trade.strategy_id
+            )
             if closed_trade is None:
                 raise ValueError("Failed to close position")
 

@@ -1,0 +1,199 @@
+"""Position-manager fills: the reduce that a position cannot cover.
+
+A reduce larger than the position is promoted to a full close. The promotion
+runs in the parent :class:`PositionManager`, but the book it closes against is
+keyed by the subclass, so the close has to carry the key the subclass uses.
+"""
+
+import asyncio
+import inspect
+from datetime import datetime
+
+import pytest
+
+from ohlryn.backtest.engine.market import MarketType
+from ohlryn.backtest.engine.positions import EnsemblePositionManager, PositionManager
+from ohlryn.backtest.engine.repository import InMemoryRepository
+from ohlryn.models.trade import PositionEffect, PositionSide
+
+TS = datetime(2024, 1, 1)
+
+
+def make_epm(
+    initial_capital: float = 1000.0,
+    strategy_weights: dict[str, float] | None = None,
+    commission_rate: float = 0.0,
+    slippage_rate: float = 0.0,
+) -> EnsemblePositionManager:
+    return EnsemblePositionManager(
+        initial_capital=initial_capital,
+        commission_rate=commission_rate,
+        slippage_rate=slippage_rate,
+        market_type=MarketType.CRYPTO,
+        repository=InMemoryRepository(),
+        strategy_weights=strategy_weights or {"A": 0.5, "B": 0.5},
+    )
+
+
+def test_decrease_beyond_holding_closes_the_ensemble_position() -> None:
+    """A reduce past the holding closes it instead of failing on the book key."""
+
+    async def exercise() -> None:
+        epm = make_epm(initial_capital=2000.0)
+        await epm.open_position("BTC/USDT", PositionSide.LONG, 100.0, TS, 200.0, strategy_id="A")
+
+        order = await epm.adjust_position(
+            "BTC/USDT", -500.0, 110.0, TS, tag="full_exit", strategy_id="A"
+        )
+
+        assert order is not None
+        assert order.position_effect == PositionEffect.CLOSE
+        assert order.tag == "full_exit"
+        assert epm.get_position("BTC/USDT", strategy_id="A") is None
+
+    asyncio.run(exercise())
+
+
+def test_a_reduce_promotes_at_exactly_the_held_amount() -> None:
+    """The threshold is inclusive: an exact-size reduce closes, one below it reduces.
+
+    Zero slippage is load-bearing, not incidental. The requested size is measured
+    at the slipped exit price while the holding is measured at the slipped entry
+    price, so under any nonzero rate no round stake lands on the boundary and the
+    exact leg would quietly become another oversized-reduce case.
+    """
+
+    async def exercise() -> None:
+        exact = make_epm(initial_capital=2000.0, slippage_rate=0.0)
+        await exact.open_position("BTC/USDT", PositionSide.LONG, 100.0, TS, 200.0, strategy_id="A")
+        exact_order = await exact.adjust_position("BTC/USDT", -200.0, 100.0, TS, strategy_id="A")
+
+        assert exact_order is not None
+        assert exact_order.position_effect == PositionEffect.CLOSE
+        assert exact.get_position("BTC/USDT", strategy_id="A") is None
+
+        under = make_epm(initial_capital=2000.0, slippage_rate=0.0)
+        await under.open_position("BTC/USDT", PositionSide.LONG, 100.0, TS, 200.0, strategy_id="A")
+        under_order = await under.adjust_position("BTC/USDT", -199.0, 100.0, TS, strategy_id="A")
+
+        assert under_order is not None
+        assert under_order.position_effect == PositionEffect.REDUCE
+        assert under.get_position("BTC/USDT", strategy_id="A") is not None
+
+    asyncio.run(exercise())
+
+
+def test_decrease_beyond_holding_leaves_the_other_strategy_untouched() -> None:
+    """The promoted close settles one strategy's leg of the pair, not both."""
+
+    async def exercise() -> None:
+        epm = make_epm(initial_capital=2000.0)
+        await epm.open_position("BTC/USDT", PositionSide.LONG, 100.0, TS, 200.0, strategy_id="A")
+        await epm.open_position("BTC/USDT", PositionSide.SHORT, 100.0, TS, 200.0, strategy_id="B")
+
+        await epm.adjust_position("BTC/USDT", -500.0, 110.0, TS, strategy_id="A")
+
+        assert epm.get_position("BTC/USDT", strategy_id="A") is None
+        remaining = epm.get_position("BTC/USDT", strategy_id="B")
+        assert remaining is not None
+        assert remaining.side == PositionSide.SHORT
+
+    asyncio.run(exercise())
+
+
+def test_decrease_beyond_holding_settles_the_same_way_for_both_managers() -> None:
+    """Amount, fees, slippage, fill price, capital and PnL do not depend on the manager."""
+
+    async def exercise() -> None:
+        single = PositionManager(
+            initial_capital=2000.0,
+            commission_rate=0.001,
+            slippage_rate=0.0005,
+            market_type=MarketType.CRYPTO,
+            repository=InMemoryRepository(),
+        )
+        ensemble = make_epm(
+            initial_capital=2000.0,
+            strategy_weights={"A": 1.0},
+            commission_rate=0.001,
+            slippage_rate=0.0005,
+        )
+
+        await single.open_position("BTC/USDT", PositionSide.LONG, 100.0, TS, 200.0)
+        await ensemble.open_position(
+            "BTC/USDT", PositionSide.LONG, 100.0, TS, 200.0, strategy_id="A"
+        )
+
+        single_order = await single.adjust_position("BTC/USDT", -500.0, 110.0, TS, tag="full_exit")
+        ensemble_order = await ensemble.adjust_position(
+            "BTC/USDT", -500.0, 110.0, TS, tag="full_exit", strategy_id="A"
+        )
+
+        assert single_order is not None
+        assert ensemble_order is not None
+
+        # The single-strategy path is pinned by absolute value. Comparing the two
+        # managers alone would pass a regression in the shared parent that moved
+        # both of them the same way. Measured against the pre-fix code.
+        assert single_order.amount == pytest.approx(1.999000499750125)
+        assert single_order.avg_price == pytest.approx(109.945)
+        assert single_order.fees == pytest.approx(0.21978010994502747)
+        assert single_order.slippage == pytest.approx(0.1)
+        assert single.current_capital == pytest.approx(2019.3603298350824)
+
+        assert ensemble_order.position_effect == single_order.position_effect
+        assert ensemble_order.amount == pytest.approx(single_order.amount)
+        assert ensemble_order.fees == pytest.approx(single_order.fees)
+        assert ensemble_order.slippage == pytest.approx(single_order.slippage)
+        assert ensemble_order.avg_price == pytest.approx(single_order.avg_price)
+        assert ensemble.current_capital == pytest.approx(single.current_capital)
+
+        single_trade = (await single.repository.get_trades())[0]
+        ensemble_trade = (await ensemble.repository.get_trades())[0]
+        assert single_trade.pnl == pytest.approx(19.78010994502748)
+        assert ensemble_trade.pnl == pytest.approx(single_trade.pnl)
+
+    asyncio.run(exercise())
+
+
+def test_decrease_beyond_holding_closes_a_short_position() -> None:
+    """A short promotes the same way: the exit flips side and books the gain."""
+
+    async def exercise() -> None:
+        epm = make_epm(initial_capital=2000.0, strategy_weights={"A": 1.0})
+        await epm.open_position("BTC/USDT", PositionSide.SHORT, 100.0, TS, 200.0, strategy_id="A")
+
+        order = await epm.adjust_position(
+            "BTC/USDT", -500.0, 90.0, TS, tag="full_exit", strategy_id="A"
+        )
+
+        assert order is not None
+        assert order.position_effect == PositionEffect.CLOSE
+        assert order.side == PositionSide.LONG
+        assert epm.get_position("BTC/USDT", strategy_id="A") is None
+        closed = (await epm.repository.get_trades())[0]
+        assert closed.pnl == pytest.approx(20.0)
+
+    asyncio.run(exercise())
+
+
+def test_close_position_carries_strategy_id_through_the_hierarchy() -> None:
+    """Parent logic can only keep a widened key if the close accepts one.
+
+    Dropping ``strategy_id`` from the base signature brings this crash back, so
+    the parameter is pinned here, and so is the pairing: a subclass that widens
+    the book key has to accept the same argument on its own close.
+    """
+    assert "strategy_id" in inspect.signature(PositionManager.close_position).parameters
+
+    def subclasses(cls: type) -> "list[type]":
+        found = []
+        for sub in cls.__subclasses__():
+            found.append(sub)
+            found.extend(subclasses(sub))
+        return found
+
+    for cls in subclasses(PositionManager):
+        if "_trade_key" not in vars(cls) or "close_position" not in vars(cls):
+            continue
+        assert "strategy_id" in inspect.signature(cls.close_position).parameters, cls.__name__
