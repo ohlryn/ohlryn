@@ -8,6 +8,11 @@ and position book-keeping from :class:`ohlryn.backtest.ledger.AccountLedger`;
 this package owns the ordering and the account state those primitives act on.
 """
 
+from ohlryn.backtest.engine.artifact import (
+    EngineArtifactError,
+    EngineRunPublication,
+    publish_engine_run,
+)
 from ohlryn.backtest.engine.candle_cache import CandleCache, build_candle_cache
 from ohlryn.backtest.engine.data import (
     HistoricalDataSource,
@@ -32,6 +37,8 @@ from ohlryn.backtest.engine.sessions import normalize_session_name
 __all__ = [
     "Backtester",
     "CandleCache",
+    "EngineArtifactError",
+    "EngineRunPublication",
     "EnsemblePositionManager",
     "EntryTarget",
     "HistoricalDataSource",
@@ -49,4 +56,5 @@ __all__ = [
     "build_parameter_schedule",
     "exact_number",
     "normalize_session_name",
+    "publish_engine_run",
 ]

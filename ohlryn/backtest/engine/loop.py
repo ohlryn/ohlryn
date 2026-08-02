@@ -293,6 +293,11 @@ class Backtester:
             self._has_ranking[strategy_id] = has_custom_rank or has_max_open
             self._has_grid[strategy_id] = _declares_own(type(sample_strategy), "grid_entries")
 
+    @property
+    def applies_funding_fee(self) -> bool:
+        """Whether this run charges funding against the positions it holds open."""
+        return self._apply_funding_fee
+
     def _count_open_trades(self, strategy_id: str) -> int:
         """How many positions this strategy currently holds."""
         count = 0

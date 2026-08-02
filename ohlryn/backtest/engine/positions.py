@@ -13,7 +13,7 @@ import math
 from datetime import UTC, datetime
 from itertools import count
 
-from ohlryn.backtest.accounting import calculate_fill_cost, calculate_funding_cost
+from ohlryn.backtest.accounting import CostEvent, calculate_fill_cost, calculate_funding_cost
 from ohlryn.backtest.engine.market import MarketType
 from ohlryn.backtest.engine.numbers import exact_number
 from ohlryn.backtest.ledger import AccountLedger
@@ -183,6 +183,20 @@ class PositionManager:
         self.equity_curve: list[dict] = []
         self.market_type = market_type
         self._order_id_counter = count(1)
+
+    def recorded_cost_events(self) -> tuple[CostEvent, ...]:
+        """Every cost application the account ledger recorded during this run.
+
+        Published so a run's costs can be read back without reaching into the
+        ledger this manager owns. Commission and slippage also appear on the
+        orders attached to each trade; funding does not, because it settles
+        against an open position rather than against a fill.
+
+        A method rather than a property because it rebuilds the ledger's whole
+        snapshot -- every fill, trade and equity mark of the run -- to reach the
+        cost stream. It is meant to be asked once, after the run.
+        """
+        return self._ledger.snapshot().costs.events
 
     @property
     def current_capital(self) -> float:

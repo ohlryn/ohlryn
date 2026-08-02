@@ -1,0 +1,812 @@
+"""Project a finished engine run into the canonical run artifact and publish it.
+
+The engine answers a run with the trades it closed and the equity it marked,
+both held in memory. The canonical artifact is a different thing: an immutable
+directory that attests what produced those numbers, so that reading it later
+answers "what was run" and not only "what came out". This module is the seam
+between the two, and it owns no simulation of its own.
+
+What the caller states and what this layer derives is the whole design:
+
+- The **specification** is stated. It carries instrument metadata -- settlement
+  currency, tick size, quantity step -- that the loop never sees, because the
+  loop trades instruments named by string. Deriving a specification here would
+  invent those values and the manifest would attest a fiction.
+- **The results and their provenance** are taken from the finished run and never
+  from the caller. Trades, equity, data digests and strategy digests all come off
+  the engine that was handed in, so there is no way to hand this layer one run's
+  provenance and another run's numbers.
+- **Run identity** -- the run's name, when the artifact was made -- may be left
+  unstated, because neither names anything the run consumed. Anything the run
+  did consume is either derived or required.
+
+Everything the caller does state is then held against the run that actually
+happened, on names and on numbers both: a specification that disagrees with the
+run about its instruments, its strategies, its capital or its costs is refused
+rather than published, because an artifact whose manifest and datasets describe
+different runs is worse than no artifact.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import inspect
+import json
+import math
+import secrets
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+
+from ohlryn.backtest._validation import SpecValidationError
+from ohlryn.backtest.accounting import CostComponent
+from ohlryn.backtest.artifacts import (
+    ArtifactDataset,
+    LocalRunArtifactStore,
+    RunArtifact,
+    RunManifest,
+)
+from ohlryn.backtest.engine.loop import Backtester
+from ohlryn.backtest.spec import BacktestSpec
+from ohlryn.data import CandleFrame, format_timeframe, parse_timeframe
+from ohlryn.data.series import MarketSeriesFrame
+from ohlryn.models.trade import Order, PositionEffect, PositionSide, Trade
+
+_LIQUIDATION_TAG = "liquidation"
+# The non-price series this layer knows how to attest, keyed by the suffix the
+# run's data source files them under. A suffix absent from this map is refused
+# rather than skipped: a series that decided the result and went unattested is
+# the failure an artifact exists to rule out, so a new one has to be taught here
+# before a run carrying it can publish.
+_SERIES_KIND_BY_SUFFIX = {"oi": "open_interest", "taker_volume": "taker_volume"}
+# Funding is the one series deliberately left out rather than refused. The
+# manifest keeps a separate funding field that the artifact contract requires to
+# stay empty, and the canonical series vocabulary has no funding kind, so there
+# is nowhere honest to record it. See the module's known gap in
+# `_series_fingerprints`.
+_UNATTESTED_SERIES_SUFFIXES = frozenset({"funding_rate"})
+_DATA_FINGERPRINT_DOMAIN = b"ohlryn.engine-run.data-fingerprint.v1\0"
+_STRATEGY_FINGERPRINT_DOMAIN = b"ohlryn.engine-run.strategy-fingerprint.v1\0"
+
+
+class EngineArtifactError(ValueError):
+    """Any reason a finished engine run could not be published as an artifact.
+
+    Covers a specification that disagrees with the run, provenance that cannot
+    be attested, a result the canonical record vocabulary refuses, and a store
+    that could not be written. They are one type because the caller's move is
+    the same for all of them: nothing was published, and the run has to be
+    described or stored differently before it can be.
+    """
+
+
+@dataclass(frozen=True, slots=True)
+class EngineRunPublication:
+    """The published artifact, where it landed, and this run's summary.
+
+    ``report`` is a convenience for the caller of this one run and never an
+    artifact member, which is why it lives here rather than on the artifact it
+    was derived from.
+    """
+
+    artifact: RunArtifact
+    artifact_path: Path
+    report: Mapping[str, Any]
+
+
+def publish_engine_run(
+    engine: Backtester,
+    *,
+    spec: BacktestSpec,
+    build_version: str,
+    seed: int,
+    output_root: Path,
+    run_id: str | None = None,
+    created_at: datetime | None = None,
+) -> EngineRunPublication:
+    """Publish one finished engine run as an immutable canonical artifact.
+
+    Call this after ``engine.run()`` has returned. The results are read back off
+    the engine rather than passed in, so the artifact's datasets and its
+    provenance cannot come from two different runs.
+
+    Args:
+        engine: the backtester that has already run.
+        spec: the resolved specification this run was configured from. Held
+            against the engine before anything is written.
+        build_version: the caller's build identity. Required rather than
+            defaulted because the manifest already records the engine's own
+            version separately, so a default would make the two fields say one
+            thing twice.
+        seed: the stochastic seed this run declares. Required, and deliberately
+            not defaulted: the loop consumes no randomness of its own, so a seed
+            minted here would be a number that came into existence after the run
+            and that nothing could have used. Only a caller that owns the
+            strategies can say what seed the run was drawn under. A caller that
+            wants one chosen for it has to choose before running, not here.
+        output_root: the store root a new run directory is created under.
+        run_id: this run's name. Generated when unstated; either way the
+            manifest records it. Unlike the seed a name is not an input the run
+            could have consumed, so inventing one attests nothing false.
+        created_at: when this artifact was made. Defaults to now. This is the
+            artifact's own timestamp, not a measurement of when the simulated
+            run began -- the run's window lives in the specification.
+
+    Returns:
+        The published artifact, its path, and this run's summary.
+
+    Raises:
+        EngineArtifactError: for every reason the run could not be published.
+    """
+
+    if not isinstance(engine, Backtester):
+        raise EngineArtifactError("a run artifact is published from a Backtester")
+    if not isinstance(spec, BacktestSpec):
+        raise EngineArtifactError("a run artifact is published against a BacktestSpec")
+    if type(seed) is not int or not 0 <= seed < 2**64:
+        raise EngineArtifactError("seed must be an explicit unsigned 64-bit integer")
+
+    resolved_run_id = run_id if run_id is not None else _generate_run_id()
+    moment = created_at if created_at is not None else datetime.now(UTC)
+
+    manifest = _build_manifest(
+        engine,
+        spec=spec,
+        run_id=resolved_run_id,
+        created_at=moment,
+        build_version=build_version,
+        seed=seed,
+    )
+    trades = engine.repository.trades
+    try:
+        artifact = RunArtifact(
+            manifest,
+            ArtifactDataset.present(_trade_records(resolved_run_id, trades)),
+            ArtifactDataset.present(_equity_records(engine.executor.equity_curve)),
+            ArtifactDataset.present(_cost_records(resolved_run_id, engine, trades)),
+            ArtifactDataset.present(_liquidation_records(resolved_run_id, trades)),
+        )
+    except SpecValidationError as exc:
+        # The canonical record vocabulary is narrower than what the engine holds
+        # -- it closes the equity keys and floors a close mark at zero -- so a
+        # run can produce observations it refuses. That is a publishing failure
+        # rather than a foreign error escaping this call.
+        raise EngineArtifactError(f"the run cannot be recorded canonically: {exc}") from exc
+    try:
+        artifact_path = LocalRunArtifactStore(output_root).write(artifact)
+    except (OSError, SpecValidationError, RuntimeError) as exc:
+        raise EngineArtifactError(f"could not publish run artifact: {exc}") from exc
+    return EngineRunPublication(artifact, artifact_path, _report(manifest, engine, trades))
+
+
+def _build_manifest(
+    engine: Backtester,
+    *,
+    spec: BacktestSpec,
+    run_id: str,
+    created_at: datetime,
+    build_version: str,
+    seed: int,
+) -> RunManifest:
+    _require_same_membership(
+        "strategy",
+        stated=_stated_strategy_ids(spec),
+        executed=set(_engine_strategy_ids(engine)),
+    )
+    instrument_ids = {instrument.id for instrument in spec.instruments}
+    _require_same_membership(
+        "instrument",
+        stated=instrument_ids,
+        executed=set(engine.pairs),
+    )
+    _require_same_configuration(spec, engine)
+    try:
+        return RunManifest(
+            run_id=run_id,
+            created_at=created_at,
+            build_version=build_version,
+            spec=spec,
+            strategy_fingerprints=_strategy_fingerprints(engine),
+            data_fingerprints=_data_fingerprints(engine, instrument_ids),
+            # Required to stay empty by the artifact contract, which reserves
+            # this field until funding carries a canonical external series.
+            # The gap that leaves is stated in `_series_fingerprints`.
+            funding_fingerprints={},
+            schedule_fingerprints=_schedule_fingerprints(engine),
+            series_fingerprints=_series_fingerprints(engine),
+            seed=seed,
+        )
+    except SpecValidationError as exc:
+        raise EngineArtifactError(f"invalid run provenance: {exc}") from exc
+
+
+def _require_same_membership(label: str, *, stated: set[str], executed: set[str]) -> None:
+    """Refuse a specification that describes a different run than the one executed.
+
+    Both directions matter and they fail differently. Something stated but not
+    executed makes the manifest attest work that never happened; something
+    executed but not stated leaves real trades outside the provenance the
+    artifact claims to cover.
+    """
+
+    if stated == executed:
+        return
+    unexecuted = sorted(stated - executed)
+    unstated = sorted(executed - stated)
+    detail = []
+    if unexecuted:
+        detail.append(f"stated but not executed: {unexecuted}")
+    if unstated:
+        detail.append(f"executed but not stated: {unstated}")
+    raise EngineArtifactError(f"{label} membership differs from the run; {'; '.join(detail)}")
+
+
+def _require_same_configuration(spec: BacktestSpec, engine: Backtester) -> None:
+    """Refuse a specification whose numbers are not the ones the run used.
+
+    Matching instrument and strategy names is not enough. Every value below was
+    handed to the engine as well as written down in the specification, and a
+    report reading the manifest computes returns, leverage and cost ratios from
+    the written-down copy. A specification claiming capital the run never had
+    would publish a run whose own summary contradicts its manifest, with nothing
+    anywhere reporting an error.
+
+    Only values that exist on both sides are checked. What does not, and so
+    remains the caller's uncorroborated word: every instrument's metadata, the
+    calendar, the execution and mark policies, the settlement currency and any
+    FX conversion, the funding *rate* (the run reads funding from data rather
+    than from the specification), and the account's margin permissions.
+
+    The margin leverage is the one worth naming, because it looks checkable and
+    is not: the run has no account-level leverage at all. Leverage is a property
+    of each strategy, so a specification can state one the run never applied and
+    a report computing leverage ratios from the manifest will be wrong. The
+    engine's portfolio-margin setting is the mirror image -- an input the run
+    used that the specification has no field for, so the manifest cannot say
+    whether collateral was netted across instruments.
+    """
+
+    for label, stated, executed in (
+        ("account initial_cash", spec.account.initial_cash, engine.executor.initial_capital),
+        # A disabled cost component is already pinned to a zero rate by the
+        # specification itself, so the rate alone carries both cases.
+        (
+            "cost_model commission rate",
+            spec.cost_model.commission.rate,
+            engine.executor.commission_rate,
+        ),
+        (
+            "cost_model slippage rate",
+            spec.cost_model.slippage.rate,
+            engine.executor.slippage_rate,
+        ),
+        (
+            "liquidation_policy maintenance_margin_rate",
+            spec.liquidation_policy.maintenance_margin_rate,
+            engine.maintenance_margin_rate,
+        ),
+    ):
+        if float(stated) != float(executed):
+            raise EngineArtifactError(
+                f"stated {label} {stated!r} is not the {executed!r} the run used"
+            )
+    if spec.cost_model.funding.enabled != engine.applies_funding_fee:
+        raise EngineArtifactError(
+            f"stated cost_model funding enabled {spec.cost_model.funding.enabled!r} is not "
+            f"the {engine.applies_funding_fee!r} the run used"
+        )
+    if spec.account.margin.policy is not engine.margin_mode:
+        raise EngineArtifactError(
+            f"stated account margin policy {spec.account.margin.policy.value!r} is not the "
+            f"{engine.margin_mode.value!r} the run used"
+        )
+
+
+def _stated_strategy_ids(spec: BacktestSpec) -> set[str]:
+    ids: set[str] = set()
+    for strategy in spec.strategies:
+        identifier = strategy.payload.get("id")
+        if type(identifier) is not str or not identifier:
+            raise EngineArtifactError("every stated strategy needs a string id")
+        ids.add(identifier)
+    return ids
+
+
+def _engine_strategy_ids(engine: Backtester) -> list[str]:
+    return sorted({strategy_id for _pair, strategy_id in engine.strategy_map})
+
+
+def _strategy_classes(engine: Backtester, strategy_id: str) -> set[type]:
+    return {
+        type(strategy)
+        for (_pair, sid), strategy in engine.strategy_map.items()
+        if sid == strategy_id
+    }
+
+
+def _strategy_fingerprints(engine: Backtester) -> dict[str, str]:
+    """Attest each strategy by the source of every class it was assembled from.
+
+    The whole inheritance chain is covered, not only the class the run named:
+    signal logic put on a base class would otherwise be free to change while the
+    fingerprint stood still. What is still not covered, and cannot be from here,
+    is anything the class merely calls -- module-level helpers, indicator
+    libraries, imported utilities. The digest attests the strategy's own
+    definition, not the closure of everything it can reach.
+
+    A class the interpreter cannot show source for -- one built at runtime
+    rather than written down -- is refused instead of being attested by name,
+    because a name attests nothing.
+    """
+
+    fingerprints: dict[str, str] = {}
+    for strategy_id in _engine_strategy_ids(engine):
+        classes = _strategy_classes(engine, strategy_id)
+        if len(classes) != 1:
+            # One name over two definitions cannot be attested by either: the
+            # artifact would name a source that decided only some of the trades.
+            named = sorted(strategy_class.__name__ for strategy_class in classes)
+            raise EngineArtifactError(
+                f"strategy {strategy_id} ran as more than one class: {named}"
+            )
+        digest = hashlib.sha256()
+        digest.update(_STRATEGY_FINGERPRINT_DOMAIN)
+        for ancestor in reversed(classes.pop().__mro__):
+            if ancestor is object:
+                continue
+            try:
+                source = inspect.getsource(ancestor)
+            except (OSError, TypeError) as exc:
+                raise EngineArtifactError(
+                    f"cannot attest strategy {strategy_id}: {ancestor.__name__} has no "
+                    "readable source"
+                ) from exc
+            digest.update(f"{ancestor.__module__}.{ancestor.__qualname__}\0".encode())
+            digest.update(source.encode("utf-8"))
+        fingerprints[strategy_id] = digest.hexdigest()
+    return fingerprints
+
+
+def _data_fingerprints(engine: Backtester, instrument_ids: set[str]) -> dict[str, str]:
+    """Attest each instrument by the candles the run actually read for it.
+
+    An instrument may be read at more than one timeframe, because a strategy
+    can ask for an informative series alongside the one it trades. All of them
+    decided the result, so all of them are covered, combined under a domain
+    separator so the digest cannot be confused with a single frame's own.
+    """
+
+    fingerprints: dict[str, str] = {}
+    for instrument_id in sorted(instrument_ids):
+        frames = _candle_fingerprints(engine, instrument_id)
+        if not frames:
+            raise EngineArtifactError(
+                f"cannot attest instrument {instrument_id}: the run read no candles for it"
+            )
+        if len(frames) == 1:
+            fingerprints[instrument_id] = frames[0][1]
+            continue
+        digest = hashlib.sha256()
+        digest.update(_DATA_FINGERPRINT_DOMAIN)
+        for timeframe, fingerprint in frames:
+            digest.update(f"{timeframe}:{fingerprint}\n".encode())
+        fingerprints[instrument_id] = digest.hexdigest()
+    return fingerprints
+
+
+def _candle_fingerprints(engine: Backtester, instrument_id: str) -> list[tuple[str, str]]:
+    """Fingerprint one instrument's price frames, keyed by the duration each covers.
+
+    The duration rather than the spelling identifies a frame, because the reader
+    the values are read back through is duration-keyed: two spellings of one
+    duration name one frame, and covering both would attest the same candles
+    twice under different names.
+    """
+
+    found: dict[str, str] = {}
+    for key, frame in sorted(engine.data_provider.dataframes.items(), key=_sortable_key):
+        # The run's data source files price frames under (instrument, timeframe)
+        # and everything else under a third element naming the series.
+        if len(key) != 2:
+            continue
+        pair, timeframe = key
+        if pair != instrument_id or frame.empty:
+            continue
+        duration = format_timeframe(parse_timeframe(timeframe))
+        if duration in found:
+            # The reader these are read back through is duration-keyed, so one
+            # of two spellings of one duration would answer every read and the
+            # other would vanish. Publishing either as though it were the frame
+            # the run used would attest a choice nothing recorded.
+            raise EngineArtifactError(
+                f"the run read {instrument_id} at {duration} under more than one spelling; "
+                "only one of them is readable back"
+            )
+        candles = _read_whole_frame(engine, instrument_id, timeframe, frame)
+        if candles is None:
+            raise EngineArtifactError(
+                f"cannot attest instrument {instrument_id} at {timeframe}: the run's "
+                "candles are not readable through the point-in-time contract"
+            )
+        found[duration] = candles.fingerprint()
+    return sorted(found.items())
+
+
+def _read_whole_frame(
+    engine: Backtester,
+    instrument_id: str,
+    timeframe: str,
+    frame: pd.DataFrame,
+) -> CandleFrame | None:
+    """Read back every candle of one loaded frame through the canonical reader.
+
+    The reader answers point in time, so it is asked as of the close of the last
+    candle the frame holds; anything earlier would attest a prefix of what the
+    run read. It answers nothing at all for a frame it never published, which is
+    why the return is optional.
+    """
+
+    duration = parse_timeframe(timeframe)
+    last_open = _as_utc(frame["date"].iloc[-1])
+    return engine.data_provider.read_candles(
+        instrument_id,
+        duration,
+        as_of=last_open + duration,
+    )
+
+
+def _series_fingerprints(engine: Backtester) -> dict[str, str]:
+    """Attest every non-price series the run read, keyed as the canonical reader keys them.
+
+    Known gap: funding rates are read from disk by the run and charged against
+    open positions, but nothing here or in the manifest attests them. The
+    artifact contract reserves ``funding_fingerprints`` and requires it empty,
+    and the canonical series vocabulary has no funding kind, so there is no
+    honest place to put them. The consequence is that an artifact cannot
+    currently distinguish an instrument that paid no funding from one whose
+    funding file was missing. Closing this needs a contract change rather than a
+    change here.
+    """
+
+    fingerprints: dict[str, str] = {}
+    for key, frame in sorted(engine.data_provider.dataframes.items(), key=_sortable_key):
+        if len(key) != 3:
+            continue
+        pair, timeframe, suffix = key
+        if suffix in _UNATTESTED_SERIES_SUFFIXES:
+            continue
+        kind = _SERIES_KIND_BY_SUFFIX.get(suffix)
+        if kind is None:
+            raise EngineArtifactError(
+                f"cannot attest the {suffix!r} series the run read for {pair}: this layer "
+                "has no canonical series kind for it"
+            )
+        if frame.empty:
+            continue
+        duration = parse_timeframe(timeframe)
+        try:
+            series = MarketSeriesFrame(pair, kind, duration, frame)
+        except SpecValidationError as exc:
+            raise EngineArtifactError(
+                f"cannot attest the {kind} series the run read for {pair}: {exc}"
+            ) from exc
+        fingerprints[f"{pair}:{kind}:{format_timeframe(duration)}"] = series.fingerprint()
+    return fingerprints
+
+
+def _schedule_fingerprints(engine: Backtester) -> dict[str, str]:
+    """Attest the parameter schedule of every strategy that runs on one.
+
+    A schedule takes its values from a document the configuration only names, so
+    the name alone would attest a run whose parameters it cannot rebuild. Only
+    scheduled strategies appear; the rest carry nothing.
+
+    One strategy can run on more than one schedule, because a per-instrument
+    parameter override gives that instrument its own instance. All of them are
+    digested together, which attests every schedule the run used without
+    recording which instrument took which. That is lossless for the question the
+    fingerprint answers -- whether the scheduled inputs changed -- so it is
+    covered here rather than refused. It is deliberately unlike the strategy
+    digest, which refuses one name over two classes: there the sources are what
+    is being attested, and neither could stand for the run.
+    """
+
+    fingerprints: dict[str, str] = {}
+    for strategy_id in _engine_strategy_ids(engine):
+        schedules = {
+            _canonical_schedule_text(strategy.param_schedule)
+            for (_pair, sid), strategy in engine.strategy_map.items()
+            if sid == strategy_id and getattr(strategy, "param_schedule", None)
+        }
+        if not schedules:
+            continue
+        digest = hashlib.sha256()
+        for text in sorted(schedules):
+            digest.update(text.encode("utf-8"))
+        fingerprints[strategy_id] = digest.hexdigest()
+    return fingerprints
+
+
+def _canonical_schedule_text(schedule: Sequence[Mapping[str, Any]]) -> str:
+    try:
+        return json.dumps(
+            [dict(entry) for entry in schedule],
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            default=str,
+        )
+    except (TypeError, ValueError) as exc:
+        raise EngineArtifactError(f"cannot attest a parameter schedule: {exc}") from exc
+
+
+def _trade_id(run_id: str, index: int) -> str:
+    return f"{run_id}:trade:{index:08d}"
+
+
+def _ordered_trades(trades: Sequence[Trade]) -> list[Trade]:
+    """Number the run's positions the way it opened them.
+
+    The engine identifies a position by the instrument and strategy holding it,
+    which repeats across a run that re-enters, so the datasets need an order of
+    their own. Opening time gives one that is the same on every read.
+    """
+
+    return sorted(trades, key=lambda held: held.entry_date)
+
+
+def _trade_records(run_id: str, trades: Sequence[Trade]) -> list[dict[str, Any]]:
+    """Project the run's positions into the canonical trade dataset."""
+
+    records: list[dict[str, Any]] = []
+    for index, trade in enumerate(_ordered_trades(trades)):
+        entered = sum(
+            order.amount
+            for order in trade.orders
+            if order.is_filled
+            and order.position_effect in {PositionEffect.OPEN, PositionEffect.ADD}
+        )
+        record: dict[str, Any] = {
+            "trade_id": _trade_id(run_id, index),
+            "strategy_id": trade.strategy_id,
+            "instrument_id": trade.pair,
+            "side": "long" if trade.side is PositionSide.LONG else "short",
+            # The round trip's aggregate: a position that scaled in entered more
+            # than it opened with, and a report measuring exposure has to see
+            # everything that was filled.
+            "quantity": _number(entered),
+            "entry_time": _timestamp(trade.entry_date),
+            # What the position risked when it opened, never overwritten by a
+            # later scale-in, so pricing the opening stop against them measures
+            # the risk actually taken. The stop is written even when null: "this
+            # position stated no risk" is an answer, and an omitted key could not
+            # be told from a producer that records no stops at all.
+            "initial_quantity": _number(trade.amount),
+            "initial_entry_price": _number(trade.entry_price),
+            "initial_stop_loss": _optional_number(trade.initial_stop_loss),
+            # Price profit before costs. Slippage is already inside the fill
+            # prices this is measured from, so only commission and funding are
+            # subtracted for the net.
+            "gross_pnl": _number(trade.pnl),
+            "net_pnl": _number(trade.pnl - trade.fees - trade.funding_fee),
+        }
+        if trade.exit_date is not None:
+            record["exit_time"] = _timestamp(trade.exit_date)
+        if not trade.is_open:
+            record["exit_reason"] = trade.custom_data.get("exit_tag") or "signal"
+        records.append(record)
+    return records
+
+
+def _equity_records(equity_curve: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Project the engine's equity observations into the canonical equity records.
+
+    The canonical record keys are closed, so the curve's other columns are
+    dropped rather than carried: ``max_equity`` has no report definition that
+    reads an upside excursion, and ``unrealized_pnl`` and ``realized_pnl`` are
+    both differences between columns already recorded. What survives is the close
+    mark, the worst mark inside the candle, and the capital actually banked,
+    which is what lets a report tell a decline the account took from one its open
+    marks only implied.
+    """
+
+    if not equity_curve:
+        raise EngineArtifactError("an engine run publishes at least one equity observation")
+    records: list[dict[str, Any]] = []
+    for observation in equity_curve:
+        record: dict[str, Any] = {
+            "timestamp": _timestamp(observation["timestamp"]),
+            "equity": _number(observation["equity"]),
+        }
+        if "min_equity" in observation:
+            record["min_equity"] = _number(observation["min_equity"])
+        if "capital" in observation:
+            record["realized_equity"] = _number(observation["capital"])
+        records.append(record)
+    return records
+
+
+def _cost_records(
+    run_id: str,
+    engine: Backtester,
+    trades: Sequence[Trade],
+) -> list[dict[str, Any]]:
+    """Project every cost the run charged into the canonical cost dataset.
+
+    Commission and slippage are read from the orders that were filled, because
+    those are the same numbers the trade dataset reports; the account ledger
+    keeps its own cost stream, but it prices slippage from the already-slipped
+    fill price it is handed, so publishing it would put two disagreeing totals
+    for one run inside one artifact.
+
+    Funding has no order to be read from -- it settles against an open position
+    rather than a fill -- so it comes from the ledger, whose funding amounts are
+    exactly the ones the positions accumulated.
+    """
+
+    applications: list[tuple[datetime, str, str, float]] = []
+    for trade in trades:
+        for order in trade.orders:
+            if not order.is_filled:
+                continue
+            moment = _as_utc(order.timestamp)
+            for component, amount in (
+                (CostComponent.COMMISSION, order.fees),
+                (CostComponent.SLIPPAGE, order.slippage),
+            ):
+                applications.append(
+                    (moment, _cost_ordering_key(order, component), component.value, amount)
+                )
+    for event in engine.executor.recorded_cost_events():
+        if event.component is not CostComponent.FUNDING:
+            continue
+        applications.append(
+            (
+                _as_utc(event.timestamp),
+                f"funding:{event.application_id}",
+                event.component.value,
+                event.amount,
+            )
+        )
+
+    applications.sort(key=lambda application: (application[0], application[1]))
+    return [
+        {
+            "event_id": f"{run_id}:cost:{index:08d}",
+            "timestamp": _timestamp(moment),
+            "component": component,
+            "amount": _number(amount),
+        }
+        for index, (moment, _key, component, amount) in enumerate(applications)
+    ]
+
+
+def _cost_ordering_key(order: Order, component: CostComponent) -> str:
+    """Break ties between costs charged at the same instant, reproducibly.
+
+    Order ids are unique within a run and are issued in charging order, so they
+    settle every fill-borne charge. The run numbers them, and a numeric id is
+    zero-padded here because comparing those as text would put order 10 before
+    order 9 and publish a row order that is not the order the run charged in.
+
+    Every format gets its own prefix rather than sharing one namespace: an id
+    that is not a number still orders reproducibly, but not by when it was
+    charged, and comparing it against a padded number would decide the published
+    numbering by an accident of string shape. Funding is separated for the same
+    reason -- it is identified by the ledger application that recorded it, not by
+    an order.
+    """
+
+    identifier = order.order_id
+    if identifier.isdecimal():
+        return f"fill:{int(identifier):020d}:{component.value}"
+    return f"fill-unnumbered:{identifier}:{component.value}"
+
+
+def _liquidation_records(run_id: str, trades: Sequence[Trade]) -> list[dict[str, Any]]:
+    """Project every forced close into the canonical liquidation dataset.
+
+    A position closed because its margin ran out is tagged by the stage that
+    closed it, which is what tells a forced close apart from an exit the strategy
+    asked for. Each record names the position by the same id the trade dataset
+    gives it, so the two streams join; naming it by instrument and strategy would
+    repeat across every re-entry and join to nothing.
+    """
+
+    forced = [
+        (_trade_id(run_id, index), trade)
+        for index, trade in enumerate(_ordered_trades(trades))
+        if trade.custom_data.get("exit_tag") == _LIQUIDATION_TAG and trade.exit_date is not None
+    ]
+    forced.sort(key=lambda entry: (entry[1].exit_date, entry[0]))
+    return [
+        {
+            "event_id": f"{run_id}:liquidation:{index:08d}",
+            "timestamp": _timestamp(trade.exit_date),
+            "position_id": trade_id,
+            "instrument_id": trade.pair,
+        }
+        for index, (trade_id, trade) in enumerate(forced)
+    ]
+
+
+def _report(
+    manifest: RunManifest,
+    engine: Backtester,
+    trades: Sequence[Trade],
+) -> dict[str, Any]:
+    """Summarize this run for the caller that asked for it.
+
+    The summary names no runtime. Which engine ran is a fact about the
+    installation rather than about the run, and the manifest already records the
+    engine version that produced the artifact.
+    """
+
+    final_cash = _number(engine.executor.current_capital)
+    return {
+        "run_id": manifest.run_id,
+        # The loop wipes a cross-margined account by assigning exactly zero when
+        # it runs through its maintenance margin, and that is the only assignment
+        # that puts it there; an account that merely lost keeps a residue. The
+        # test is exact equality because the value it looks for is a literal.
+        "status": "account_stopped" if final_cash == 0 else "completed",
+        "trade_count": len(trades),
+        "initial_cash": _number(manifest.spec.account.initial_cash),
+        "final_cash": final_cash,
+        "gross_profit": _number(sum(trade.pnl for trade in trades)),
+        "commission_total": _number(sum(trade.fees for trade in trades)),
+        "slippage_total": _number(sum(trade.slippage for trade in trades)),
+        "funding_total": _number(sum(trade.funding_fee for trade in trades)),
+        "net_profit": _number(
+            sum(trade.pnl - trade.fees - trade.funding_fee for trade in trades)
+        ),
+    }
+
+
+def _generate_run_id() -> str:
+    return f"run-{secrets.token_hex(16)}"
+
+
+def _sortable_key(item: tuple[tuple, pd.DataFrame]) -> tuple[str, ...]:
+    return tuple(str(part) for part in item[0])
+
+
+def _as_utc(value: Any) -> datetime:
+    moment = pd.Timestamp(value).to_pydatetime()
+    if moment.tzinfo is None:
+        return moment.replace(tzinfo=UTC)
+    return moment.astimezone(UTC)
+
+
+def _timestamp(value: Any) -> str:
+    return _as_utc(value).isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
+def _number(value: Any) -> float:
+    """Narrow one observation to an exact finite Python float.
+
+    Values arrive from pandas as its own numeric types, which strict JSON
+    serialization refuses. Converting here rather than at the boundary keeps a
+    non-finite value -- the shape a division by an emptied account leaves --
+    from reaching the artifact as a literal the reader cannot parse.
+    """
+
+    number = float(value)
+    if not math.isfinite(number):
+        raise EngineArtifactError("run artifact numbers must be finite")
+    return number
+
+
+def _optional_number(value: Any) -> float | None:
+    return None if value is None else _number(value)
+
+
+__all__ = [
+    "EngineArtifactError",
+    "EngineRunPublication",
+    "publish_engine_run",
+]
