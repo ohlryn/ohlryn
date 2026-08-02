@@ -70,7 +70,7 @@ reload mechanism.
 
 ## Phase 2.1 attested execution profile
 
-The causal bar-event toy runner deliberately accepts a smaller source shape than
+The attested strategy profile deliberately accepts a smaller source shape than
 the generic loader. It first validates one canonical, non-symlink
 `workspace/strategies` tree, then calls the loader with `attested_sources=True`
 to prevent an imported local root from falling through to external or

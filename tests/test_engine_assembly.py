@@ -29,6 +29,12 @@ class ExampleStrategy(IStrategy):
     # that knows the key type, because the document can only spell keys as text.
     weekday_weights: dict = {}
     per_instrument: dict = {"SEED/USDT": 1.0}
+    # One declaration of each shape a document can spell, so the type a
+    # parameter must arrive as has somewhere to be read from.
+    entry_on: int = 1
+    threshold: float = 0.5
+    enabled: bool = True
+    label: str = "base"
 
     async def calculate_indicators(self, pair, dataframe):
         return dataframe.copy()
@@ -268,7 +274,7 @@ def test_a_profile_field_this_runtime_does_not_read_is_refused(
 def test_a_strategy_field_this_runtime_does_not_read_is_refused(
     workspace: Path, field: str
 ) -> None:
-    # These belong to the narrow tracer's declarative surface. Passing them
+    # These name a declarative surface this runtime has no stage for. Passing them
     # through would run a strategy nobody configured: a declared stop loss the
     # loop never applies is worse than a rejected document.
     document = _spec_document()
@@ -323,7 +329,6 @@ def test_a_declared_location_resolves_beside_its_config(tmp_path: Path, workspac
 
 
 def test_an_overridden_location_wins_over_the_document(tmp_path: Path, workspace: Path) -> None:
-    from ohlryn.backtest.engine.assembly import build_engine as build
 
     document = _spec_document()
     document["data"]["dir"] = "nowhere"
@@ -331,7 +336,7 @@ def test_an_overridden_location_wins_over_the_document(tmp_path: Path, workspace
     path = tmp_path / "config.json"
     path.write_text(json.dumps(document), encoding="utf-8")
 
-    engine = build(
+    engine = build_engine(
         load_backtest_spec(path.read_text(encoding="utf-8")),
         config_root=tmp_path,
         data_dir=workspace / "data",
@@ -562,3 +567,324 @@ def test_a_mixin_beside_the_contract_is_still_attested(workspace: Path) -> None:
     assert Mixin in attested
     assert IStrategy in attested
     assert not set(attested) & (set(IStrategy.__mro__) - {IStrategy})
+
+
+def _with_params(document: dict, **payload) -> dict:
+    document["strategies"][0].update(payload)
+    return document
+
+
+def test_a_declared_parameter_reaches_the_strategy(workspace: Path) -> None:
+    document = _with_params(_spec_document(), strategy_params={"entry_on": 3})
+
+    engine = _build(workspace, document)
+
+    assert engine.strategy_map[(_PAIR, "example")].entry_on == 3
+
+
+@pytest.mark.parametrize(
+    ("params", "attribute", "expected"),
+    [
+        ({"entry_on": 3}, "entry_on", 3),
+        ({"threshold": 0.25}, "threshold", 0.25),
+        # A whole number satisfies a declaration made with a fractional one.
+        ({"threshold": 1}, "threshold", 1),
+        ({"enabled": False}, "enabled", False),
+        ({"label": "other"}, "label", "other"),
+        ({"per_instrument": {"AAA/USDT": 2}}, "per_instrument", {"AAA/USDT": 2}),
+    ],
+)
+def test_every_declared_shape_is_configurable(
+    workspace: Path, params: dict, attribute: str, expected: object
+) -> None:
+    # The refusals below are only correct if they let each declared shape
+    # through, so each one is stated as a value that must arrive.
+    document = _with_params(_spec_document(), strategy_params=params)
+
+    engine = _build(workspace, document)
+
+    assert getattr(engine.strategy_map[(_PAIR, "example")], attribute) == expected
+
+
+def test_a_parameter_the_strategy_does_not_declare_is_refused(workspace: Path) -> None:
+    # A typo, or a key left over from an older revision, would otherwise attach
+    # an attribute nothing reads and let the run report the class default as if
+    # it were the configured one.
+    document = _with_params(_spec_document(), strategy_params={"entry_onn": 3})
+
+    with pytest.raises(EngineAssemblyError, match="does not declare"):
+        _build(workspace, document)
+
+
+@pytest.mark.parametrize(
+    ("params", "expected"),
+    [
+        ({"entry_on": 2.5}, "not an integer"),
+        ({"entry_on": True}, "not an integer"),
+        ({"enabled": 1}, "not a boolean"),
+        ({"threshold": "0.25"}, "not a number"),
+        ({"threshold": True}, "not a number"),
+        ({"label": 3}, "not a string"),
+        ({"weekday_weights": [1, 2]}, "not an object"),
+    ],
+)
+def test_a_parameter_of_the_wrong_declared_type_is_refused(
+    workspace: Path, params: dict, expected: str
+) -> None:
+    # The class default carries the type as well as the value. A value of the
+    # wrong one reaches the strategy and then fails to match anything it is
+    # compared against, which is a run that trades nothing and reports no error.
+    document = _with_params(_spec_document(), strategy_params=params)
+
+    with pytest.raises(EngineAssemblyError, match=expected):
+        _build(workspace, document)
+
+
+def test_a_parameter_cannot_replace_a_callable(workspace: Path) -> None:
+    document = _with_params(
+        _spec_document(), strategy_params={"calculate_indicators": 1}
+    )
+
+    with pytest.raises(EngineAssemblyError, match="cannot replace the callable"):
+        _build(workspace, document)
+
+
+def test_a_private_attribute_cannot_be_set(workspace: Path) -> None:
+    document = _with_params(_spec_document(), strategy_params={"_secret": 1})
+
+    with pytest.raises(EngineAssemblyError, match="private attribute"):
+        _build(workspace, document)
+
+
+def test_an_override_for_an_instrument_the_strategy_does_not_trade_is_refused(
+    workspace: Path,
+) -> None:
+    # Silently ignored, the override reads as applied and the instrument it
+    # names runs on the base parameters instead.
+    document = _with_params(
+        _spec_document(), pair_params={"GHOST/USDT": {"entry_on": 2}}
+    )
+
+    with pytest.raises(EngineAssemblyError, match="does not trade"):
+        _build(workspace, document)
+
+
+def test_an_override_is_held_to_the_same_declaration_rule(workspace: Path) -> None:
+    document = _with_params(_spec_document(), pair_params={_PAIR: {"entry_onn": 2}})
+
+    with pytest.raises(EngineAssemblyError, match="does not declare"):
+        _build(workspace, document)
+
+
+def test_a_schedule_window_is_held_to_the_same_declaration_rule(
+    workspace: Path,
+) -> None:
+    # A window replaces parameters part-way through a run, so it is the third
+    # way a value reaches a strategy and carries the same way of being wrong.
+    document = _with_params(
+        _spec_document(),
+        parameter_schedule=[
+            {
+                "start": "2026-01-01T00:00:00Z",
+                "end": "2026-01-01T04:00:00Z",
+                "params": {"entry_onn": 2},
+            }
+        ],
+    )
+
+    with pytest.raises(EngineAssemblyError, match="does not declare"):
+        _build(workspace, document)
+
+
+_SMUGGLED = [
+    {
+        "start": "2026-01-01T00:00:00Z",
+        "end": "2026-01-01T04:00:00Z",
+        "params": {"entry_on": 7},
+    }
+]
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"strategy_params": {"param_schedule": _SMUGGLED}},
+        {"pair_params": {_PAIR: {"param_schedule": _SMUGGLED}}},
+        {
+            "parameter_schedule": [
+                {
+                    "start": "2026-01-01T00:00:00Z",
+                    "end": "2026-01-01T04:00:00Z",
+                    "params": {"param_schedule": _SMUGGLED},
+                }
+            ]
+        },
+    ],
+)
+def test_a_schedule_cannot_be_smuggled_in_as_an_ordinary_parameter(
+    workspace: Path, payload: dict
+) -> None:
+    """`parameter_schedule` is the one place a schedule is stated.
+
+    The strategy contract declares `param_schedule` as an ordinary attribute, so
+    a document naming it under any of the three surfaces that carry parameters
+    would be assigned like any other value -- past the window checks, and over
+    whatever the declared field had already put there.
+
+    All three are refused, because a schedule reaching a strategy this way
+    changes what the run trades while reporting nothing: stating one in both
+    `parameter_schedule` and an instrument's overrides runs to completion with
+    the override winning, and which one won is decided by assignment order.
+    """
+
+    document = _with_params(_spec_document(), **payload)
+
+    with pytest.raises(EngineAssemblyError, match="parameter_schedule"):
+        _build(workspace, document)
+
+
+@pytest.mark.parametrize("override", [[1, 2], 5, "entry_on"])
+def test_an_override_that_is_not_an_object_is_refused(
+    workspace: Path, override: object
+) -> None:
+    """The outer field being an object says nothing about what is under each key.
+
+    Left unchecked these reach the parameter walk as-is: a string is iterated
+    character by character and refused for setting a private attribute, which is
+    a confident answer to a question nobody asked. Forgetting the braces around
+    an override is an ordinary mistake and deserves to be named.
+    """
+
+    document = _with_params(_spec_document(), pair_params={_PAIR: override})
+
+    with pytest.raises(EngineAssemblyError, match="must be an object"):
+        _build(workspace, document)
+
+
+@pytest.mark.parametrize(
+    ("schedule", "message"),
+    [
+        # A mapping and a string are both iterable, so a walk that only checked
+        # each element would step through keys or characters and report on
+        # "window 0" -- naming something the document does not contain.
+        ({"params": {"entry_on": 2}}, "parameter_schedule must be a list of windows"),
+        ("every-hour", "parameter_schedule must be a list of windows"),
+        (["nope"], "parameter_schedule window 0 must be an object"),
+        (
+            [{"start": "2026-01-01T00:00:00Z", "end": "2026-01-01T04:00:00Z", "params": [1]}],
+            "parameter_schedule window 0 params must be an object",
+        ),
+    ],
+)
+def test_a_schedule_that_is_not_a_list_of_windows_is_refused(
+    workspace: Path, schedule: object, message: str
+) -> None:
+    """A window this layer cannot read must be refused, never skipped.
+
+    Skipping one silently is the worse half: the run assembles, reports nothing
+    wrong, and then fails inside the loop where the document that caused it is
+    no longer in view -- or, for a mapping, walks its keys and drops the whole
+    schedule while the configuration still says a schedule is in force.
+    """
+
+    document = _with_params(_spec_document(), parameter_schedule=schedule)
+
+    with pytest.raises(EngineAssemblyError, match=message):
+        _build(workspace, document)
+
+
+@pytest.mark.parametrize(
+    ("params", "attribute", "expected"),
+    [
+        # A list default: the branch a legitimate sequence parameter takes.
+        ({"indicator_param_keys": ["threshold"]}, "indicator_param_keys", ["threshold"]),
+        # A default of None states no type, so it constrains nothing.
+        ({"max_position_adjustments": 3}, "max_position_adjustments", 3),
+    ],
+)
+def test_a_declared_default_that_is_a_sequence_or_none_still_configures(
+    workspace: Path, params: dict, attribute: str, expected: object
+) -> None:
+    # The two branches most likely to refuse a legitimate configuration, and the
+    # two the shape check above does not reach.
+    document = _with_params(_spec_document(), strategy_params=params)
+
+    engine = _build(workspace, document)
+
+    assert getattr(engine.strategy_map[(_PAIR, "example")], attribute) == expected
+
+
+@pytest.mark.parametrize(
+    ("window", "message"),
+    [
+        ({"params": {"entry_on": 2}}, "window 0 requires field: end"),
+        ({"start": "2026-01-01T00:00:00Z", "params": {"entry_on": 2}}, "requires field: end"),
+        (
+            {"start": "2026-01-01T00:00:00Z", "end": "2026-01-01T04:00:00Z"},
+            "requires field: params",
+        ),
+        (
+            {
+                "start": "2026-01-01T00:00:00Z",
+                "end": "2026-01-01T04:00:00Z",
+                "parameters": {"entry_on": 2},
+                "effects": {"entry_on": "recompute-indicators"},
+            },
+            "does not read",
+        ),
+    ],
+)
+def test_a_window_missing_or_exceeding_what_a_window_is_gets_refused(
+    workspace: Path, window: dict, message: str
+) -> None:
+    """Nothing upstream constrains this field, so it is refused here or nowhere.
+
+    No schema declares `parameter_schedule` and the specification does not model
+    it, which leaves assembly the only gate. A window short of the fields that
+    make it one reaches the loop and dies there on a `KeyError`, where the
+    document that caused it is out of view.
+
+    The last case is the canonical schedule document's own window vocabulary
+    (`parameters`/`effects`) pasted into the inline field, which reads exactly
+    like a working schedule and applies nothing.
+    """
+
+    document = _with_params(_spec_document(), parameter_schedule=[window])
+
+    with pytest.raises(EngineAssemblyError, match=message):
+        _build(workspace, document)
+
+
+def test_a_well_formed_schedule_still_assembles_and_runs(workspace: Path) -> None:
+    """The control for everything this surface now refuses.
+
+    Five refusals guard the schedule field, and each is only correct while the
+    sanctioned way of stating one still works. Assembly returning is not enough
+    to show that: the schedule is assigned onto the strategy after the checks
+    have read the payload, and the loop reads it off the instance, so the run
+    itself is what proves the two halves still meet.
+    """
+
+    document = _spec_document()
+    document["strategies"][0]["parameter_schedule"] = [
+        {
+            "start": "2026-01-01T00:00:00Z",
+            "end": "2026-01-01T03:00:00Z",
+            "params": {"entry_on": 2},
+        },
+        {
+            "start": "2026-01-01T03:00:00Z",
+            "end": "2026-01-01T06:00:00Z",
+            "params": {"entry_on": 5},
+        },
+    ]
+
+    engine = _build(workspace, document)
+    strategy = engine.strategy_map[(_PAIR, "example")]
+    assert len(strategy.param_schedule) == 2
+
+    engine.run()
+
+    # The last window holds past its end, so the value it put in effect is the
+    # one the run finished on rather than the class default of 1.
+    assert strategy.entry_on == 5

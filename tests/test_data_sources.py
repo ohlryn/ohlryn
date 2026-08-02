@@ -13,7 +13,7 @@ from ohlryn.data import (
 
 
 def test_local_json_and_tabular_sources_produce_the_same_candle_frame() -> None:
-    path = Path(__file__).parents[1] / "examples" / "event-driven-toy" / "candles.json"
+    path = Path(__file__).parents[1] / "examples" / "sample-run" / "candles.json"
     expected = LocalJsonCandleSource(path).load_candles()
     table = to_strategy_frame(expected).iloc[::-1].reset_index(drop=True)
 
@@ -30,7 +30,7 @@ def test_local_json_and_tabular_sources_produce_the_same_candle_frame() -> None:
 def test_the_same_candles_fingerprint_identically_across_every_storage_format(
     tmp_path: Path,
 ) -> None:
-    path = Path(__file__).parents[1] / "examples" / "event-driven-toy" / "candles.json"
+    path = Path(__file__).parents[1] / "examples" / "sample-run" / "candles.json"
     expected = LocalJsonCandleSource(path).load_candles()
     table = to_strategy_frame(expected).reset_index(drop=True)
     feather_path = tmp_path / "candles.feather"
@@ -60,7 +60,7 @@ def test_the_same_candles_fingerprint_identically_across_every_storage_format(
 def test_tabular_loader_rejects_a_table_without_the_declared_time_column(
     tmp_path: Path,
 ) -> None:
-    path = Path(__file__).parents[1] / "examples" / "event-driven-toy" / "candles.json"
+    path = Path(__file__).parents[1] / "examples" / "sample-run" / "candles.json"
     expected = LocalJsonCandleSource(path).load_candles()
     table = to_strategy_frame(expected).reset_index(drop=True).drop(columns=["date"])
     feather_path = tmp_path / "candles.feather"
@@ -76,7 +76,7 @@ def test_tabular_loader_rejects_a_table_without_the_declared_time_column(
 
 
 def test_tabular_loader_rejects_a_partitioned_directory(tmp_path: Path) -> None:
-    path = Path(__file__).parents[1] / "examples" / "event-driven-toy" / "candles.json"
+    path = Path(__file__).parents[1] / "examples" / "sample-run" / "candles.json"
     expected = LocalJsonCandleSource(path).load_candles()
     table = to_strategy_frame(expected).reset_index(drop=True)
     dataset = tmp_path / "candles.parquet"
@@ -109,7 +109,7 @@ def test_tabular_loader_reports_an_unreadable_path_as_a_candle_data_error(
 
 
 def test_tabular_source_does_not_materialize_one_series_per_row(monkeypatch) -> None:
-    path = Path(__file__).parents[1] / "examples" / "event-driven-toy" / "candles.json"
+    path = Path(__file__).parents[1] / "examples" / "sample-run" / "candles.json"
     expected = LocalJsonCandleSource(path).load_candles()
     table = to_strategy_frame(expected)
 

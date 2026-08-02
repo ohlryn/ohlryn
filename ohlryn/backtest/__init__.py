@@ -83,12 +83,6 @@ from ohlryn.backtest.risk import (
     evaluate_liquidation,
     resolve_isolated_liquidation_price,
 )
-from ohlryn.backtest.runner import (
-    BacktestRunError,
-    BacktestRunInputs,
-    BacktestRunResult,
-    run_backtest,
-)
 from ohlryn.backtest.spec import (
     MAX_INTEGER_DIGITS,
     MAX_NESTING_DEPTH,
@@ -147,9 +141,6 @@ __all__ = [
     "ArtifactDatasetState",
     "ArtifactReader",
     "BacktestSpec",
-    "BacktestRunError",
-    "BacktestRunInputs",
-    "BacktestRunResult",
     "Candle",
     "CandleFrame",
     "CalendarKind",
@@ -211,5 +202,4 @@ __all__ = [
     "resolve_grid_entry_fill_price",
     "resolve_stop_loss_fill_price",
     "resolve_take_profit_fill_price",
-    "run_backtest",
 ]

@@ -46,7 +46,7 @@ def _trade(
     net_pnl: float | None = None,
     side: str = "long",
     instrument_id: str | None = "TOY-USDT",
-    strategy_id: str | None = "toy",
+    strategy_id: str | None = "example",
     opened_at: datetime | None = _EPOCH,
     closed_at: datetime | None = None,
     quantity: float | None = 1.0,
@@ -147,8 +147,8 @@ def _report_with(
 
 
 def _copy_v1_artifact(tmp_path: Path) -> Path:
-    source = Path(__file__).parents[1] / "examples" / "event-driven-toy" / "expected"
-    target = tmp_path / "public-toy-run"
+    source = Path(__file__).parents[1] / "examples" / "sample-run" / "expected"
+    target = tmp_path / "published-run"
     shutil.copytree(source, target)
     return target
 
@@ -270,7 +270,7 @@ def test_generic_summary_serialization_is_deterministic_and_preserves_availabili
     golden = (
         Path(__file__).parents[1]
         / "examples"
-        / "event-driven-toy"
+        / "sample-run"
         / "expected-generic-summary-v1.json"
     ).read_bytes()
 
@@ -1398,13 +1398,13 @@ def test_reader_reads_an_artifact_written_before_the_optional_observations(
     )
 
 
-def test_the_runners_own_artifact_reaches_the_new_definitions(tmp_path: Path) -> None:
-    """End to end on the committed fixture: this repo's runner wrote these bytes.
+def test_the_committed_artifact_reaches_the_new_definitions(tmp_path: Path) -> None:
+    """End to end on the committed fixture: a real run of this repo wrote these bytes.
 
-    Pins what the runner path actually reports today, including the two readings
+    Pins what the definitions report over it today, including the two readings
     that are honest but currently degenerate on it: the intrabar decline equals
     the mark-to-market one because the observation loop marks at closes only,
-    and the risk-adjusted result declines because the toy run is three hours
+    and the risk-adjusted result declines because the example run is three hours
     long and annualizing that would multiply its edge by nearly three thousand.
     """
 

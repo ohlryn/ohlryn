@@ -14,8 +14,8 @@ from _engine_backtest import (
     _build,
     _BuyingStrategy,
     _EnterThenExitStrategy,
+    _frame,
     _SellingStrategy,
-    _toy_frame,
 )
 
 
@@ -33,7 +33,7 @@ def _hedged_equity(portfolio_margin: bool, long_stake=100.0, short_stake=100.0, 
         _BuyingStrategy,
         closes,
         portfolio_margin=portfolio_margin,
-        pair_frames={_SHORT_LEG: _toy_frame(closes, band=short_band)},
+        pair_frames={_SHORT_LEG: _frame(closes, band=short_band)},
         strategy_runs=[
             StrategyRun(
                 timeframe=_TIMEFRAME,

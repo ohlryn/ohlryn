@@ -121,7 +121,7 @@ semantics remain deferred.
 ## Callback inventory
 
 All callbacks are asynchronous. The three signal methods are abstract. Other
-methods have neutral source-compatible defaults. The toy runner executes the
+methods have neutral source-compatible defaults. The engine executes the
 signal and lifecycle groups only; presence of any other callback does not claim
 general engine execution.
 
@@ -141,7 +141,7 @@ object-dtype extension columns are not recursively copied and remain
 strategy-owned.
 Analyzed column names must be unique exact strings. An explicit point-in-time
 read includes only bars whose interval end is less than or equal to the cutoff;
-its toy lifecycle is defined in `event-driven-toy.md`.
+the lifecycle that consumes it is defined in `backtest-engine.md`.
 
 Python source adapters that already hold the canonical strategy DataFrame may
 publish that raw frame directly through `StrategyDataView.publish_raw`. This is
@@ -150,10 +150,9 @@ round trip. It applies the composed clock's interval-complete cutoff and does
 not weaken the canonical columns, UTC index, interval, or Copy-on-Write
 isolation contract.
 
-Interface compatibility does not imply capability parity. The current toy
-runner still rejects the optional strategy features listed below before the
-first callback; those strategies become executable only as later capability
-slices land.
+Interface compatibility does not imply capability parity. What the executable
+runtime does with each optional group is stated in its capability manifest;
+a group it does not execute is refused rather than silently ignored.
 
 | Group | Callback | Baseline overrides | Contract/default |
 |---|---|---:|---|
@@ -185,9 +184,8 @@ legacy filter request is unsupported and must fail instead of being ignored.
 The baseline contains four Python `bot_end` overrides, but its Python
 `IStrategy` did not declare the method and no audited baseline Python call site
 invoked it. Ohlryn declares a Python no-op for source compatibility. The public
-toy runner now invokes `bot_start` and `bot_end` exactly once and guarantees
-`bot_end` cleanup after callback failure, so `strategy.callback.lifecycle` is
-`supported` for that runner only. Private Rust behavior and broader runtimes are
+engine invokes `bot_start` exactly once and does not invoke `bot_end`, so
+`strategy.callback.lifecycle` is `supported` with that qualification. Private Rust behavior and broader runtimes are
 not implied by this narrow lifecycle contract.
 
 ## Callback domain values
@@ -208,7 +206,7 @@ callback annotations and returns:
   order counts, strategy ID, and custom data.
 
 The contract defines construction and observation needed by strategy source.
-The toy runner additionally owns exactly one long cash market entry and exit,
+The engine additionally owns market entry and exit,
 proportional fill accounting, and artifact serialization. General trade
 execution and liquidation application still belong to later engine
 capabilities.
@@ -236,9 +234,8 @@ duplicating counters that can drift.
   them, bounded by each series' own timeframe rather than by the reading
   strategy's; see the [market data contract](market-data.md). Public mutable
   `dataframes` storage and `start_date`/`end_date` lifecycle fields are not part
-  of the minimal protocol. In the toy runner, market reads are empty during
-  `bot_start`; each candle event advances them only to the current prefix, and
-  `bot_end` retains the last prefix reached.
+  of the minimal protocol. In the engine, market reads are empty during
+  `bot_start`; each candle event advances them only to the current prefix.
 - `Repository` exposes key/value state and trade history. It is the executable
   trade-history dependency; it is not interchangeable with the concrete
   executor.
@@ -251,7 +248,7 @@ duplicating counters that can drift.
   a resting ladder and an addition to an open position are unscaled.
   Thresholds and production decisions behind every answer are private inputs.
 
-These protocols describe what strategy source can ask for. The toy runner
+These protocols describe what strategy source can ask for. The engine
 injects minimal in-memory implementations for one local candle frame and one
 long cash trade; no general storage, market data, risk, or execution service is
 claimed.
@@ -273,14 +270,15 @@ attributes, and explicit `required_capabilities`. `preflight_strategy` then
 accepts either a class or an initialized instance and rejects any unavailable
 group before execution. Engines must run instance preflight after constructor
 injection and before the first callback, because only the instance exposes
-non-empty legacy `filters`. The narrow causal bar-event toy tracer supports the
-mandatory signals and lifecycle group. Optional entry-control, order,
-risk-exit, adjustment, grid, ranking, and filter groups still fail preflight.
+non-empty legacy `filters`. The event-driven engine executes the mandatory
+signal group, `bot_start`, and the optional entry-control, risk-exit,
+adjustment, grid and ranking callbacks. The order and filter groups remain
+unsupported.
 
 Current public support includes the strategy source contract, callback domain
 values, injected service protocols, identity-preserving imports, capability
-preflight, trusted external workspace loader, and the exact toy path in
-`event-driven-toy.md`. That path supports only one long cash entry→exit over one
+preflight, trusted external workspace loader, and the executable path in
+`backtest-engine.md`. That path supports repeated entry-to-exit cycles over
 local `CandleFrame`, one public calendar profile, explicit seed, proportional
 fills, a canonical non-symlink strategy tree of ordinary modules and regular
 packages, and local `RunArtifact`. General account/margin/calendar execution and

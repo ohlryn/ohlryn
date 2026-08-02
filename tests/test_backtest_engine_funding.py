@@ -28,7 +28,7 @@ def _funded_run(pair, rate, apply_funding_fee=True, leverage=1, closes=None):
                 timeframe=_TIMEFRAME,
                 pairs=[pair],
                 strategy_cls=_EnterThenExitStrategy,
-                strategy_id="toy",
+                strategy_id="example",
                 strategy_params={"custom_leverage": leverage},
             )
         ],

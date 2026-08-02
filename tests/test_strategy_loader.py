@@ -804,7 +804,7 @@ def test_external_workspace_discovery_works_in_a_fresh_process_outside_repo(
 ) -> None:
     repository = Path(__file__).parents[1]
     workspace = tmp_path / "external-workspace"
-    _write_strategy(workspace / "strategies" / "toy.py", "FreshProcessStrategy")
+    _write_strategy(workspace / "strategies" / "example.py", "FreshProcessStrategy")
     runner_cwd = tmp_path / "fresh-process-cwd"
     runner_cwd.mkdir()
     script = textwrap.dedent(

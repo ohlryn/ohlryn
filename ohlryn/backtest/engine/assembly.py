@@ -65,6 +65,9 @@ _REQUIRED_STRATEGY_FIELDS = frozenset({"id", "class_name", "instrument_ids", "ti
 _OPTIONAL_STRATEGY_FIELDS = frozenset(
     {"strategy_params", "pair_params", "capital_weight", "parameter_schedule"}
 )
+# What one window of an inline schedule is. Nothing upstream declares this
+# field -- no schema, no specification type -- so it is held here or nowhere.
+_SCHEDULE_WINDOW_FIELDS = frozenset({"start", "end", "params"})
 
 
 class EngineAssemblyError(ValueError):
@@ -259,10 +262,54 @@ def _strategy_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
         value = declared.get(field)
         if value is not None and not isinstance(value, Mapping):
             raise EngineAssemblyError(f"strategy {field} must be an object")
+    # The outer field being an object says nothing about what is under each key.
+    # An override that is not one reaches the parameter walk as-is and is then
+    # refused for whatever that walk happens to make of it -- a string is
+    # iterated character by character -- which answers a question nobody asked.
+    for instrument_id, override in (declared.get("pair_params") or {}).items():
+        if not isinstance(override, Mapping):
+            raise EngineAssemblyError(
+                f"strategy pair_params for {instrument_id} must be an object"
+            )
+    _require_schedule_shape(declared.get("parameter_schedule"))
     weight = declared.get("capital_weight")
     if weight is not None and not _is_positive_number(weight):
         raise EngineAssemblyError("strategy capital_weight must be a number above zero")
     return declared
+
+
+def _require_schedule_shape(schedule: object) -> None:
+    """Refuse a schedule this layer cannot read, rather than stepping over it.
+
+    Skipping a window that is not the expected shape is the worse half of the
+    problem: the run assembles, reports nothing wrong, and fails inside the loop
+    where the document that caused it is no longer in view. A mapping is the
+    sharpest case -- iterating it walks its keys, so every window disappears
+    while the configuration still says a schedule is in force.
+    """
+
+    if schedule is None:
+        return
+    if isinstance(schedule, Mapping) or not isinstance(schedule, (list, tuple)):
+        raise EngineAssemblyError("strategy parameter_schedule must be a list of windows")
+    for index, window in enumerate(schedule):
+        label = f"strategy parameter_schedule window {index}"
+        if not isinstance(window, Mapping):
+            raise EngineAssemblyError(f"{label} must be an object")
+        # An unread field is reported before a missing one: a window carrying
+        # the canonical schedule document's own vocabulary is missing `params`
+        # and naming `parameters`, and only the second says what went wrong.
+        unread = sorted(set(window) - _SCHEDULE_WINDOW_FIELDS)
+        if unread:
+            raise EngineAssemblyError(
+                f"{label} states {unread[0]!r}, which this runtime does not read; "
+                f"the canonical schedule document spells a window differently"
+            )
+        missing = sorted(_SCHEDULE_WINDOW_FIELDS - set(window))
+        if missing:
+            raise EngineAssemblyError(f"{label} requires field: {missing[0]}")
+        if not isinstance(window["params"], Mapping):
+            raise EngineAssemblyError(f"{label} params must be an object")
 
 
 def _is_positive_number(value: object) -> bool:
@@ -325,10 +372,9 @@ def _parameter_sets(payload: Mapping[str, Any]) -> list[tuple[str | None, Mappin
     base = payload.get("strategy_params") or {}
     sets: list[tuple[str | None, Mapping[str, Any]]] = [(None, base)]
     for instrument_id, overrides in (payload.get("pair_params") or {}).items():
-        sets.append((instrument_id, {**base, **(overrides or {})}))
+        sets.append((instrument_id, {**base, **overrides}))
     for entry in payload.get("parameter_schedule") or ():
-        if isinstance(entry, Mapping):
-            sets.append((None, {**base, **(entry.get("params") or {})}))
+        sets.append((None, {**base, **entry["params"]}))
     return sets
 
 
@@ -353,9 +399,108 @@ def _plain(value: Any) -> Any:
     return value
 
 
+def _declared_parameter_type(default: Any, value: Any) -> str | None:
+    """Name the type a parameter must arrive as, or None when the value fits.
+
+    The class default carries the type as well as the value. A default of
+    ``None`` carries no type, so it constrains nothing.
+    """
+
+    if default is None:
+        return None
+    if isinstance(default, bool):
+        return None if isinstance(value, bool) else "a boolean"
+    # bool is an int in Python, so every numeric case excludes it explicitly.
+    if isinstance(default, int):
+        fits = isinstance(value, int) and not isinstance(value, bool)
+        return None if fits else "an integer"
+    if isinstance(default, float):
+        fits = isinstance(value, (int, float)) and not isinstance(value, bool)
+        return None if fits else "a number"
+    if isinstance(default, str):
+        return None if isinstance(value, str) else "a string"
+    if isinstance(default, Mapping):
+        return None if isinstance(value, Mapping) else "an object"
+    if isinstance(default, (list, tuple)):
+        return None if isinstance(value, (list, tuple)) else "an array"
+    return None
+
+
+def _require_declared_parameters(
+    strategy_cls: type[IStrategy], params: Mapping[str, Any], label: str
+) -> None:
+    """Refuse parameters the strategy class does not declare, or declares otherwise.
+
+    A parameter is configurable only where the class declares it, and the
+    declaration is also the type it must arrive as. That makes the class the one
+    source of a parameter's existence and shape. Without it the assignment still
+    succeeds -- a typo attaches an attribute nothing reads, and a value of the
+    wrong type reaches a comparison it can never satisfy -- and the run reports
+    the class defaults as though they had been configured.
+
+    Values reach a strategy three ways: the payload's own parameters, an
+    instrument's overrides, and each window of a schedule. All three are held
+    here, because a key is no more configurable for arriving later.
+    """
+
+    for key in sorted(params):
+        if key.startswith("_"):
+            raise EngineAssemblyError(f"{label} cannot set the private attribute {key}")
+        if key == "param_schedule":
+            # The contract declares it as an ordinary attribute, so it satisfies
+            # every check below and lands on the instance like any other value:
+            # past the window checks, and over whatever `parameter_schedule` had
+            # already put there. A document stating a schedule twice then runs to
+            # completion with one of them silently winning on assignment order.
+            raise EngineAssemblyError(
+                f"{label} sets param_schedule; state a schedule as parameter_schedule, "
+                f"which is the field this runtime reads"
+            )
+        if not hasattr(strategy_cls, key):
+            raise EngineAssemblyError(
+                f"{label} sets {key}, which {strategy_cls.__name__} does not declare"
+            )
+        default = getattr(strategy_cls, key)
+        if callable(default):
+            raise EngineAssemblyError(f"{label} cannot replace the callable {key}")
+        expected = _declared_parameter_type(default, params[key])
+        if expected is not None:
+            raise EngineAssemblyError(
+                f"{label} sets {key} to a value that is not {expected}"
+            )
+
+
+def _require_configurable_parameters(
+    payload: Mapping[str, Any], strategy_cls: type[IStrategy]
+) -> None:
+    """Hold every way a document configures one strategy to its declarations."""
+
+    strategy_id = payload["id"]
+    label = f"strategy {strategy_id!r}"
+    _require_declared_parameters(strategy_cls, payload.get("strategy_params") or {}, label)
+
+    traded = set(payload["instrument_ids"])
+    for instrument_id, overrides in (payload.get("pair_params") or {}).items():
+        if instrument_id not in traded:
+            raise EngineAssemblyError(
+                f"{label} overrides {instrument_id}, which it does not trade"
+            )
+        _require_declared_parameters(
+            strategy_cls, overrides, f"{label} overriding {instrument_id}"
+        )
+
+    # The shape was settled when the payload was read, so every window here is
+    # one this layer can walk; nothing is skipped for failing to match.
+    for index, window in enumerate(payload.get("parameter_schedule") or ()):
+        _require_declared_parameters(
+            strategy_cls, window["params"], f"{label} in schedule window {index}"
+        )
+
+
 def _strategy_run(
     payload: Mapping[str, Any], strategy_types: Mapping[str, type[IStrategy]]
 ) -> StrategyRun:
+    _require_configurable_parameters(payload, strategy_types[payload["class_name"]])
     parameters = _plain(payload.get("strategy_params") or {})
     schedule = payload.get("parameter_schedule")
     if schedule is not None:

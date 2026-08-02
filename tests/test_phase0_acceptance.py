@@ -1799,7 +1799,6 @@ def test_phase0_capability_ownership_is_preserved_as_a_runtime_upgrade_baseline(
         "calendar.trading",
         "cost.model",
         "data.candle_frame",
-        "margin.cash",
         "margin.cross",
         "margin.isolated",
         "backtest.event_driven",
@@ -1815,6 +1814,10 @@ def test_phase0_capability_ownership_is_preserved_as_a_runtime_upgrade_baseline(
     }
     for capability in upgraded_after_phase0:
         phase0_runtime[capability] = "unsupported"
+    # Cash margin was upgraded after phase 0 and then withdrawn: the runtime
+    # that ran it is gone, and the one that remains refuses a cash account. It
+    # is back where phase 0 left it rather than counted as an upgrade.
+    phase0_runtime["margin.cash"] = "unsupported"
     assert declared == phase0_runtime
     assert declared["loader.workspace"] == "unsupported"
     assert all(actual[capability] == "supported" for capability in upgraded_after_phase0)

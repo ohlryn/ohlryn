@@ -43,14 +43,14 @@ def test_the_loop_records_one_equity_point_per_stepped_candle():
 def test_a_strategy_inheriting_the_default_is_not_treated_as_ranking():
     engine = _build(_EnterThenExitStrategy, [100.0, 100.0, 110.0, 120.0, 120.0])
 
-    assert engine._has_ranking["toy"] is False
-    assert engine._has_grid["toy"] is False
+    assert engine._has_ranking["example"] is False
+    assert engine._has_grid["example"] is False
 
 
 def test_a_strategy_declaring_its_own_candidate_ranking_is_detected():
     engine = _build(_RankingStrategy, [100.0, 100.0, 110.0, 120.0, 120.0])
 
-    assert engine._has_ranking["toy"] is True
+    assert engine._has_ranking["example"] is True
 
 
 def test_capability_detection_reads_the_declaring_class_not_one_named_base():
@@ -69,7 +69,7 @@ def test_a_cash_account_is_refused_rather_than_skipping_liquidation():
 def test_a_missing_bar_answers_empty_rather_than_absent():
     # Callers ask `bar.empty`; answering None would invert that branch.
     engine = _build(_EnterThenExitStrategy, [100.0, 101.0, 102.0])
-    proxy = engine.strategy_map[(_PAIR, "toy")].dp
+    proxy = engine.strategy_map[(_PAIR, "example")].dp
     proxy.load_ohlcv_data(_PAIR, _TIMEFRAME)
 
     bar = proxy.get_latest_bar(_PAIR, _TIMEFRAME, _EPOCH - timedelta(days=1))
@@ -77,3 +77,24 @@ def test_a_missing_bar_answers_empty_rather_than_absent():
     assert bar is not None
     assert bar.empty
 
+
+class _LifecycleStrategy(_EnterThenExitStrategy):
+    """Record what the run had told it by the time it was started."""
+
+    started: list[object] = []
+
+    async def bot_start(self):
+        type(self).started.append(self.dp.get_latest_bar(_PAIR, _TIMEFRAME, _EPOCH))
+
+
+def test_a_strategy_is_started_before_the_run_has_any_market_time_to_offer():
+    # `bot_start` is the strategy's chance to set itself up, and it happens
+    # before the walk. A run that had already served a candle by then would let
+    # a strategy read the market outside the causal path everything else takes.
+    strategy_cls = type("_Lifecycle", (_LifecycleStrategy,), {"started": []})
+
+    _build(strategy_cls, [100.0, 100.0, 110.0, 120.0, 120.0]).run()
+
+    assert len(strategy_cls.started) == 1
+    bar = strategy_cls.started[0]
+    assert bar is None or bar.empty

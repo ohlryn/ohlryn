@@ -20,7 +20,7 @@ def _warmed_run(strategy_cls):
     """Run over candles that begin well before the run window."""
     engine = _build(strategy_cls, [100.0] * 16, frame_start_offset=-12)
     _trades, equity = engine.run()
-    strategy = engine.strategy_map[(_PAIR, "toy")]
+    strategy = engine.strategy_map[(_PAIR, "example")]
     return engine, strategy, equity
 
 
@@ -52,8 +52,11 @@ def test_a_warmup_is_counted_in_bars_of_the_timeframe_it_runs_on():
     hourly.run()
     four_hourly.run()
 
-    assert min(hourly.strategy_map[(_PAIR, "toy")].seen_first) == _EPOCH - timedelta(hours=5)
-    assert min(four_hourly.strategy_map[(_PAIR, "toy")].seen_first) == _EPOCH - timedelta(hours=20)
+    def earliest(engine):
+        return min(engine.strategy_map[(_PAIR, "example")].seen_first)
+
+    assert earliest(hourly) == _EPOCH - timedelta(hours=5)
+    assert earliest(four_hourly) == _EPOCH - timedelta(hours=20)
 
 
 def test_the_longest_warmup_in_a_run_governs_the_window():

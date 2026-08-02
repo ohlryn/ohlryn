@@ -13,8 +13,8 @@ from _engine_backtest import (
     HistoricalDataSource,
     _build,
     _EnterThenExitStrategy,
+    _frame,
     _kwargs,
-    _toy_frame,
 )
 
 
@@ -57,7 +57,7 @@ def test_the_candle_file_layout_is_one_convention_for_both_asset_classes():
 
 
 def _write_candles(venue: Path, pair: str, hours: int, start_offset: int) -> None:
-    frame = _toy_frame([100.0] * hours, start_offset=start_offset)
+    frame = _frame([100.0] * hours, start_offset=start_offset)
     frame = frame[["date", "open", "high", "low", "close", "volume"]]
     frame.reset_index(drop=True).to_feather(venue / f"{pair}-1h.feather")
 
@@ -106,7 +106,7 @@ def test_a_stated_session_profile_reaches_whatever_loads_the_candles():
 
 
 def test_a_session_bound_pair_drops_its_out_of_session_candles(tmp_path):
-    # The toy candles are hourly from midnight UTC, outside US regular hours, so
+    # The candles are hourly from midnight UTC, outside US regular hours, so
     # a session-bound pair keeps none of them and an always-open pair keeps all.
     from ohlryn.backtest.engine.data import HistoricalDataSource
     from ohlryn.backtest.engine.market import MarketType

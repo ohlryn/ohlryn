@@ -167,7 +167,7 @@ for the cost ledger and the liquidation stream: `cost_total` and
 including its reason, and are computed only from indexed records. The generic
 report never infers either value from commission fields embedded in trade
 records, from in-memory summaries, or from configuration declarations. The
-committed toy fixture declares both datasets unavailable, so its report still
+committed example fixture declares both datasets unavailable, so its report still
 reports them that way.
 
 Because a metric now inherits its dataset's state verbatim, `cost_total` and

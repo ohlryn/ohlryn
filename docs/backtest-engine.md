@@ -1,0 +1,231 @@
+# Backtest engine
+
+`ohlryn backtest --config <path>` runs the event-driven engine. It is the only
+executable backtest path: the configuration states what the run is, the engine
+executes it, and a canonical run artifact is published from what it did.
+
+The loop walks the union timeline of every instrument's candles. Per candle it
+resolves, in a fixed order, funding accrual, liquidation, stop losses, entries,
+position adjustments, exit signals, grid levels and take profits, so an
+account-wide effect is decided before any instrument creates or increases
+exposure. Fill and liquidation prices come from the published resolvers, and
+capital and positions from the account ledger.
+
+`bar-event` here means that each OHLCV candle advances one causal execution
+step. It does not imply an event bus, arbitrary event types, or a production
+order-event architecture.
+
+## What a strategy declares, and what a configuration declares
+
+Execution behaviour is strategy code. A stop, a target, a resting ladder or an
+addition to an open position is expressed through the callback that owns it --
+`custom_stop_loss`, `custom_take_profit`, `grid_entries`,
+`adjust_trade_position` -- and not as a value in the configuration. A document
+that names a field this runtime does not read is refused rather than run,
+because a declared stop that nothing applies is worse than no stop at all.
+
+What a configuration does state is the run: the account and its margin
+permissions, costs, instruments, the calendar profile each one trades on, where
+the candles and strategy sources live, and each strategy's parameters. Those
+parameters are held to what the strategy class declares -- a name it does not
+declare, or a value of a type it did not declare, is refused. The same rule
+covers an instrument's overrides and each window of a parameter schedule.
+
+## Local data and signal shape
+
+The JSON data adapter accepts strict JSON (no comments, duplicate keys, extra
+keys, or non-finite numbers) with schema version 1, one instrument ID, one
+`Nm`/`Nh`/`Nd` timeframe no longer than seven days, and exact UTC-Z OHLCV rows.
+It constructs `CandleFrame`; it does not sort, fill, filter, or reaggregate.
+
+Each storage format carries at most one instrument per document, so a run over
+several instruments points its data path at a directory instead of a file. A
+JSON document declares its own instrument and needs no filename convention; a
+tabular file carries rows only, so its stem is that declaration. Every declared
+instrument needs exactly one document there.
+
+A feather or parquet file stores rows only, so it declares neither instrument
+nor timeframe: the configured instrument and the strategy timeframe are its
+declaration, and the file must carry an aware `date` column plus `open`,
+`high`, `low`, `close`, and `volume`. Extra columns are ignored, rows are
+sorted stably by time, and duplicate times are rejected. Every format
+normalizes into the same source-neutral `CandleFrame`, so the same candles
+carry the same `CandleFrame.fingerprint()` and the same manifest data
+fingerprint whichever format stored them. The declared format is part of the
+run spec, so the spec and artifact fingerprints still differ between them.
+
+A declared series axis is read from the same directory, from files named
+`{instrument}-{timeframe}-oi` and `{instrument}-{timeframe}-taker_volume` in
+the declared tabular format. Those are the conventional names for this data, so
+a workspace already storing it that way is read as-is. They are
+excluded from candle document discovery whether or not the axis was declared,
+so a directory that merely holds them still loads its candles unchanged. Every
+matching file is loaded and validated at startup, which keeps a malformed file
+a startup failure and keeps file I/O out of the run.
+
+Declaring an axis therefore requires the directory form: a single-instrument
+run that points its data path at one candle document has no directory for the
+series to sit in, and is rejected rather than run without them.
+
+Instrument ids contain hyphens, so a filename is attributed to the longest
+declared instrument id that prefixes it, and what remains must be a single
+timeframe segment. That is what stops `TOY-USDT` from claiming
+`TOY-USDT-PERP-4h-oi`. A file no declared instrument owns is skipped, since it
+is not this run's data.
+
+A strategy that asks for a series the run has no file for fails rather than
+receiving an empty frame. An empty frame is a legitimate answer -- the series
+exists and no interval of it has ended yet -- so a strategy that handles
+emptiness by proceeding without the data cannot distinguish the two, and a run
+whose source was never there would report success with that input silently
+absent.
+
+The manifest records one `series_fingerprints` entry per loaded series, keyed
+`{instrument}:{kind}:{timeframe}`. The field is omitted entirely when a run
+loaded none, so a run that never opened the axis stays byte-identical to the
+same run before the axis existed.
+
+The configured calendar narrows those candles once, at load time: a bar
+survives when its half-open `[open_time, open_time + timeframe)` interval
+overlaps an order-eligible instant, which is what the migrated historical path
+does with the same profiles. All four public profiles run. `always_open` admits
+every candle and skips the filter outright, so the existing path is untouched.
+Session judgement never enters the execution loop, so an excluded candle is
+absent from the run entirely — no callback prefix, no equity mark, no fill, and
+no liquidation evaluation. A signal on the last candle before a session break
+fills at the first candle of the next session, however long that gap is. Data
+that lies entirely outside the configured session fails closed.
+`is_order_eligible` remains a live-trading judgement and is not used here.
+
+The numeric input bounds are checked before that narrowing, so they still cover
+every supplied row. The manifest data fingerprint, however, is taken from the
+candles that actually ran: under a non-`always_open` calendar it identifies the
+executed frame rather than the whole input file.
+
+Signal callbacks retain the vector-backtester Python callback shape and receive
+a mutable `pandas.DataFrame` copy of the engine-owned canonical frame for the
+instrument's whole executed timeline. The pass runs once per run — and again
+only where a scheduled parameter change makes the published columns stale —
+rather than once per candle, so a signal must be a function of its own row
+rather than of how many rows the callback was handed.
+`calculate_indicators`, `calculate_entry_trend`, and `calculate_exit_trend`
+must each return a `pandas.DataFrame`; `list[dict]` and other compatibility
+shapes are rejected. The canonical comparison snapshot is never passed to
+strategy code, so in-place callback mutation cannot corrupt the validation
+source. The latest row may contain boolean `enter_long` and `exit_long`
+columns.
+A signal on candle N becomes a market fill at candle N+1 open, never on N. A
+final-candle signal fails because no next-open fill exists.
+
+The engine injects minimal in-memory implementations of the existing
+`TradeExecutor`, `DataProvider`, and `Repository` protocols. `bot_start` runs
+once; this runtime does not invoke `bot_end`, so a strategy that implements it
+is not called back. Entry control, risk exits, position adjustment, grid
+ladders and cross-instrument ranking are executed through the callbacks that
+declare them. Signal filters are not: the base contract declines them, and a
+run that sets them needs a strategy that resolves the names itself.
+`DataProvider` has no market timestamps or data during `bot_start`; its raw and
+analyzed methods return empty DataFrames. For the duration of a callback pass it
+exposes the whole executed timeline — of every instrument, not only the one the
+pass is about, since one clock bounds them all — and the analyzed frame starts
+as the raw frame so the first callback of a pass reads a published frame. Outside a pass
+every read is bounded by the candle the loop has reached, and an explicit
+`current_time` bounds a read anywhere. Each strategy instance owns its analyzed
+state, so two strategies on one instrument and timeframe cannot publish over
+each other; they share the one simulation clock. Provider DataFrames are
+defensive copies keyed by the exact pair and timeframe.
+`bot_start` brackets a strategy instance's participation in a run; this runtime
+does not invoke `bot_end`.
+Every callback may use vectorized pandas operations to add or update derived
+and signal columns, but its returned index, row count/order, `date`, OHLCV
+values, and canonical dtypes must exactly preserve the engine-owned
+`CandleFrame` it was passed. A mutation fails before artifact publication.
+
+Indicator and signal columns are calculated over the full DataFrame once and
+projected into immutable column buffers, and the event loop reads only the
+current position for fills, accounting, and risk. That is an O(n) run: the cost
+of a thousand candles is a thousand row reads plus one pass, not a thousand
+recalculations of a growing prefix. Keeping future rows out of a callback's
+argument is no longer what enforces causality, because the callback now receives
+them. Two things do. The loop's own read, and every provider read outside a
+pass, is bounded by the candle the simulation has reached; and
+`tests/test_indicator_pipeline_causality.py` pins each published row against
+what a recomputation bounded at that candle produces, including a non-causal
+strategy that must fail that comparison. A strategy that reduces over its whole
+argument therefore reports itself instead of silently trading on its own future.
+The runtime dependency is
+`pandas>=3,<4,!=3.0.4`; the yanked 3.0.4 build is excluded because its
+reported datetime-related segfault risk intersects this callback contract. The
+3.x-only range makes Copy-on-Write semantics part of the supported runtime
+contract. It changes the dependency baseline, not the callback interface; the
+existing vector-backtester runtime must be upgraded separately before both
+packages can share one environment. The contract was checked against the
+official pandas 3.0 documentation and distribution metadata on 2026-07-21.
+
+```python
+async def calculate_indicators(self, pair, dataframe):
+    dataframe["sma_20"] = dataframe["close"].rolling(20).mean()
+    return dataframe
+
+async def calculate_entry_trend(self, pair, dataframe):
+    dataframe["enter_long"] = dataframe["close"] > dataframe["sma_20"]
+    return dataframe
+```
+
+Execution-affecting class and constructed-instance metadata must retain the
+same neutral values, including leverage `1`, disabled exit-profit-only
+behavior, zero warmup bars, empty contracts/legacy keys/charts, and an empty
+parameter schedule.
+
+## Capability inventory alignment
+
+These coarse package capabilities are `supported` only with the qualifications
+below. The bundled manifest notes remain the machine-readable authority; this
+table prevents "supported" from being read as a broader claim than the engine
+makes.
+
+| Capability | Manifest state | Exact public qualification |
+|---|---|---|
+| `strategy.callback.lifecycle` | `supported` | `bot_start` only |
+| `margin.cash` | `unsupported` | no executable path resolves a cash liquidation |
+| `margin.isolated` | `supported` | per-position liquidation at the resolved price |
+| `margin.cross` | `supported` | shared collateral, breach wipes equity and stops the run |
+| `calendar.trading` | `supported` | four profiles, load-time interval-overlap filtering |
+| `cost.model` | `supported` | market entry and exit fills only |
+
+## Strategy source
+
+Each manifest strategy fingerprint is a
+conservative source-set receipt rather than a claimed selected-class transitive
+closure. It hashes sorted, UTF-8 logical paths relative to `workspace/strategies`
+and the exact bytes of every supported physical `.py` source. Every directory
+that contains Python source beneath the root must be a regular package with a
+physical `__init__.py`; directory names such as `build`, `dist`, or `.venv` do
+not exclude valid regular-package source. Non-Python artifacts such as normal
+`__pycache__` contents, JSON metadata, and wheels do not participate. The
+bounded workspace import transaction compiles supported local Python source
+directly, so an existing timestamp-based bytecode cache is neither executed nor
+deleted.
+
+The explicit workspace directory and its `strategies` child must be physical
+directories and neither path entry may itself be a symlink; the loader resolves
+their physical root before scanning and import confinement. Namespace packages;
+file, directory, helper, or workspace-root symlinks; sourceless bytecode;
+extension, originless, or custom local loaders; and outside-tree local
+resolution fail before strategy callbacks and artifact publication. A
+colliding unsupported local candidate never falls through to ambient
+`sys.path`. Standard-library and installed imports remain available when no
+colliding local-root candidate exists. Traversal, inspection, and source-read
+failures also fail closed.
+This deterministic boundary assumes cooperative trusted strategy code; it is
+not a sandbox. Intentional strategy self-mutation of `sys.meta_path` during
+module import remains outside Phase 2.1 and requires process isolation.
+Consequently an unrelated trusted Python source anywhere below
+`workspace/strategies` may conservatively change the fingerprint.
+
+## Unsupported scope
+
+Signal filters, reaggregation inputs, walk-forward orchestration, and
+live/paper/deploy execution are outside this path and fail closed where
+applicable. A cash margin account is refused at construction rather than run
+without a liquidation rule.

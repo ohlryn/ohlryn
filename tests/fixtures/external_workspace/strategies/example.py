@@ -1,9 +1,9 @@
-"""Public toy strategy used by installed-package discovery probes."""
+"""Public example strategy used by installed-package discovery probes."""
 
 from ohlryn.strategy import IStrategy
 
 
-class WheelToyStrategy(IStrategy):
+class WheelExampleStrategy(IStrategy):
     async def calculate_indicators(self, pair, dataframe):
         return dataframe
 

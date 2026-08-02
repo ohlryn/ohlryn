@@ -27,7 +27,7 @@ from ohlryn.backtest.engine.market import MarketType
 from ohlryn.strategy import IStrategy
 
 _EPOCH = datetime(2026, 1, 1, tzinfo=UTC)
-_PAIR = "TOY/USDT"
+_PAIR = "EXAMPLE/USDT"
 _OTHER_PAIR = "OTHER/USDT"
 _TIMEFRAME = "1h"
 _COMMISSION = 0.0005
@@ -152,7 +152,7 @@ def _build(
         end_date=end,
         data_dir="/nonexistent",
         market_type=MarketType.CRYPTO,
-        exchange="toy",
+        exchange="example-venue",
         pair_session_map=session_map,
     )
     kwargs = {
@@ -163,13 +163,13 @@ def _build(
                 timeframe=_TIMEFRAME,
                 pairs=pairs,
                 strategy_cls=strategy_cls,
-                strategy_id="toy",
+                strategy_id="example",
                 pair_params=pair_params,
             )
         ],
         "data_dir": "/nonexistent",
         "market_type": "crypto",
-        "exchange": "toy",
+        "exchange": "example",
         "initial_capital": 1_000.0,
         "commission_rate": _COMMISSION,
         "slippage_rate": _SLIPPAGE,
@@ -186,7 +186,7 @@ def _build(
 def _spec(
     *,
     instruments=(_PAIR,),
-    strategy_ids=("toy",),
+    strategy_ids=("example",),
     initial_cash=1_000,
     commission_rate=_COMMISSION,
     slippage_rate=_SLIPPAGE,
@@ -340,7 +340,7 @@ def test_funding_is_published_even_though_no_order_carries_it(tmp_path):
     # Funding settles against an open position rather than against a fill, so
     # it has no order to be read from. Reading costs from the orders alone
     # would drop it silently, and a perpetual run pays it on every candle.
-    perp = "TOY/USDT:USDT"
+    perp = "EXAMPLE/USDT:USDT"
     engine = _build(
         _EnterThenExitStrategy,
         [100.0, 100.0, 110.0, 120.0, 120.0],
@@ -455,7 +455,7 @@ def test_a_specification_naming_a_strategy_the_run_never_ran_is_refused(tmp_path
     trades, equity = engine.run()
 
     with pytest.raises(EngineArtifactError, match="strategy membership"):
-        _publish(engine, tmp_path, spec=_spec(strategy_ids=("toy", "other")))
+        _publish(engine, tmp_path, spec=_spec(strategy_ids=("example", "other")))
 
 
 def test_the_data_fingerprint_attests_the_candles_the_run_actually_read(tmp_path):
@@ -529,7 +529,7 @@ def test_a_funding_series_is_not_attested_as_a_market_series(tmp_path):
     # The canonical series vocabulary has no funding kind, so a run that pays
     # funding has nowhere honest to attest it. Filing it under one of the kinds
     # that does exist would claim the run read a series it never read.
-    perp = "TOY/USDT:USDT"
+    perp = "EXAMPLE/USDT:USDT"
     engine = _build(
         _EnterThenExitStrategy,
         [100.0, 100.0, 110.0, 120.0, 120.0],
@@ -542,6 +542,42 @@ def test_a_funding_series_is_not_attested_as_a_market_series(tmp_path):
     published = _publish(
         engine, tmp_path, spec=_spec(instruments=(perp,), funding_enabled=True)
     )
+
+    assert published.artifact.manifest.series_fingerprints == {}
+
+
+def test_a_run_that_read_no_series_omits_the_attestation_entirely(tmp_path):
+    # Absent rather than empty: a run that never opened one of these axes stays
+    # byte-identical to the same run before the axis existed.
+    engine = _build(_EnterThenExitStrategy, [100.0, 100.0, 110.0, 120.0, 120.0])
+    engine.run()
+
+    published = _publish(engine, tmp_path)
+    manifest = json.loads(published.artifact.serialized_files()["manifest.json"])
+
+    assert "series_fingerprints" not in manifest
+
+
+class _EmptySeriesSource(_FrameDataSource):
+    """Answer the open-interest enquiry the way a missing file does."""
+
+    def load_oi_data(self, pair: str, timeframe: str) -> pd.DataFrame:
+        return pd.DataFrame()
+
+
+def test_a_series_the_strategy_asked_for_and_did_not_get_is_not_attested(tmp_path):
+    # A file that is absent reads as an empty frame rather than an error, so a
+    # strategy consuming this axis runs on nothing and the artifact says only
+    # that the axis was never read. Nothing here distinguishes that from a run
+    # whose strategy never asked.
+    engine = _build(
+        _OpenInterestStrategy,
+        [100.0, 100.0, 110.0, 120.0, 120.0],
+        source_cls=_EmptySeriesSource,
+    )
+    engine.run()
+
+    published = _publish(engine, tmp_path)
 
     assert published.artifact.manifest.series_fingerprints == {}
 
@@ -600,8 +636,8 @@ def test_the_strategy_fingerprint_attests_the_source_that_produced_the_signals(t
     )
 
     assert (
-        plain.artifact.manifest.strategy_fingerprints["toy"]
-        != levered.artifact.manifest.strategy_fingerprints["toy"]
+        plain.artifact.manifest.strategy_fingerprints["example"]
+        != levered.artifact.manifest.strategy_fingerprints["example"]
     )
 
 
@@ -825,10 +861,10 @@ def test_a_parameter_schedule_is_attested(tmp_path):
     first = publish(5)
     second = publish(9)
 
-    assert set(first.artifact.manifest.schedule_fingerprints) == {"toy"}
+    assert set(first.artifact.manifest.schedule_fingerprints) == {"example"}
     assert (
-        first.artifact.manifest.schedule_fingerprints["toy"]
-        != second.artifact.manifest.schedule_fingerprints["toy"]
+        first.artifact.manifest.schedule_fingerprints["example"]
+        != second.artifact.manifest.schedule_fingerprints["example"]
     )
 
 
@@ -882,8 +918,8 @@ def test_the_strategy_fingerprint_covers_the_classes_it_inherits_from(tmp_path):
 
     assert first_source == second_source
     assert (
-        first.artifact.manifest.strategy_fingerprints["toy"]
-        != second.artifact.manifest.strategy_fingerprints["toy"]
+        first.artifact.manifest.strategy_fingerprints["example"]
+        != second.artifact.manifest.strategy_fingerprints["example"]
     )
 
 
@@ -928,8 +964,8 @@ def test_two_strategies_written_in_one_file_are_attested_apart(tmp_path):
         sys.modules.pop("paired_strategies", None)
 
     assert (
-        first.artifact.manifest.strategy_fingerprints["toy"]
-        != second.artifact.manifest.strategy_fingerprints["toy"]
+        first.artifact.manifest.strategy_fingerprints["example"]
+        != second.artifact.manifest.strategy_fingerprints["example"]
     )
 
 
@@ -1058,7 +1094,7 @@ def test_a_stated_opening_stop_is_recorded(tmp_path):
 def test_a_specification_disagreeing_about_funding_is_refused(tmp_path):
     # A run that charged funding under a specification saying funding was off
     # publishes a summary whose funding total contradicts its own manifest.
-    perp = "TOY/USDT:USDT"
+    perp = "EXAMPLE/USDT:USDT"
     engine = _build(
         _EnterThenExitStrategy,
         [100.0, 100.0, 110.0, 120.0, 120.0],
@@ -1088,7 +1124,7 @@ def test_one_strategy_name_over_two_definitions_is_refused(tmp_path):
         pairs=[_PAIR, _OTHER_PAIR],
     )
     engine.run()
-    engine.strategy_map[(_OTHER_PAIR, "toy")] = _LeveredStrategy(
+    engine.strategy_map[(_OTHER_PAIR, "example")] = _LeveredStrategy(
         timeframe=_TIMEFRAME,
         data_provider=engine.data_provider,
         trade_executor=engine.executor,
@@ -1119,11 +1155,11 @@ def test_one_strategy_running_two_schedules_attests_both(tmp_path):
         return _publish(engine, tmp_path, spec=_spec(instruments=(_PAIR, _OTHER_PAIR)))
 
     def digest(publication):
-        return publication.artifact.manifest.schedule_fingerprints["toy"]
+        return publication.artifact.manifest.schedule_fingerprints["example"]
 
     baseline = publish(1, 2)
 
-    assert set(baseline.artifact.manifest.schedule_fingerprints) == {"toy"}
+    assert set(baseline.artifact.manifest.schedule_fingerprints) == {"example"}
     # Moving either schedule has to move the digest, and the two variations are
     # chosen to move opposite ends of the sorted set: one raises the highest
     # schedule text, the other lowers the lowest. A projection covering only one

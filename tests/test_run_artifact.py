@@ -1105,32 +1105,20 @@ def test_present_empty_trade_dataset_is_distinct_from_a_missing_one(tmp_path: Pa
     assert model.trades == ()
 
 
-def test_run_result_owns_the_in_memory_summary_and_the_artifact_does_not() -> None:
-    from ohlryn.backtest import BacktestRunResult, RunArtifact
+def test_the_run_summary_lives_with_the_publication_and_not_in_the_artifact() -> None:
+    """A summary is a convenience for one caller; the artifact is for every reader.
+
+    Known gap: the publication holds its report as an ordinary attribute. The
+    narrow runner deep-froze it and checked it was strict-JSON representable, so
+    a summary carrying a NaN or aliasing a caller's mutable mapping was refused
+    at construction. Nothing does that now.
+    """
+
+    from ohlryn.backtest import RunArtifact
+    from ohlryn.backtest.engine import EngineRunPublication
 
     assert "report" not in RunArtifact.__dataclass_fields__
-    assert "report" in BacktestRunResult.__dataclass_fields__
-
-
-def test_run_result_report_is_strict_json_checked_and_detached() -> None:
-    from ohlryn.backtest import BacktestRunResult, SpecValidationError
-
-    source = {"nested": {"values": [1, 2]}}
-    result = BacktestRunResult(_artifact(), Path("/runs/run-001"), object, source)
-    source["nested"]["values"].append(3)
-
-    assert result.report["nested"]["values"] == (1, 2)
-    with pytest.raises(TypeError):
-        result.report["nested"] = {}  # type: ignore[index]
-    with pytest.raises(SpecValidationError, match="finite|JSON"):
-        BacktestRunResult(_artifact(), Path("/runs/x"), object, {"bad": float("nan")})
-
-
-def test_run_result_report_must_be_an_object() -> None:
-    from ohlryn.backtest import BacktestRunResult, SpecValidationError
-
-    with pytest.raises(SpecValidationError, match="run report must be an object"):
-        BacktestRunResult(_artifact(), Path("/runs/x"), object, [])  # type: ignore[arg-type]
+    assert "report" in EngineRunPublication.__dataclass_fields__
 
 
 @pytest.mark.parametrize(

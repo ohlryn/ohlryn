@@ -1,10 +1,9 @@
 """Cost contracts that keep per-candle work independent of the frame length.
 
 These are mostly assertions about *how often* work happens, plus one
-end-to-end wall-clock guard: candle structure validation is owned by
-``Candle``/``CandleFrame`` at load time, so nothing on the candle-stepping
-path may revalidate an already validated frame, and one analyzed row read
-must not materialize every column.
+end-to-end wall-clock guard. A frame is validated where it enters the run, so
+nothing on the candle-stepping path may revalidate an already validated frame,
+and one analyzed row read must not materialize every column.
 """
 
 from __future__ import annotations
@@ -15,12 +14,14 @@ from datetime import UTC, datetime, timedelta
 
 import pandas as pd
 import pytest
-from _toy_backtest import build_inputs, entry_and_exit_strategy
+from _engine_backtest import _build_on_disk, _EnterThenExitStrategy, _frame
 
 import ohlryn.strategy.data as strategy_data
 from ohlryn.data import CandleFrame, InMemoryCandleReader, to_strategy_frame
 from ohlryn.strategy import StrategyDataView
 from ohlryn.strategy.data import _AnalyzedRow
+
+_PAIR = "EXAMPLE/USDT"
 
 
 class _Tally:
@@ -41,19 +42,6 @@ def _count_strategy_frame_validations(monkeypatch: pytest.MonkeyPatch) -> _Tally
         return original(frame)
 
     monkeypatch.setattr(strategy_data, "validate_strategy_frame", counted)
-    return tally
-
-
-def _count_candle_validations(monkeypatch: pytest.MonkeyPatch) -> _Tally:
-    original = CandleFrame.__post_init__
-    tally = _Tally()
-
-    def counted(self) -> None:
-        tally.calls += 1
-        tally.rows += len(self.candles)
-        original(self)
-
-    monkeypatch.setattr(CandleFrame, "__post_init__", counted)
     return tally
 
 
@@ -80,14 +68,11 @@ def _view_over(source: CandleFrame) -> StrategyDataView:
     return StrategyDataView(InMemoryCandleReader([source]), clock=lambda: cutoff)
 
 
-def _toy_inputs(tmp_path, length: int):
-    return build_inputs(
-        tmp_path,
-        candles=[
-            {"open": 100, "high": 110, "low": 90, "close": 105} for _ in range(length)
-        ],
-        strategy_source=entry_and_exit_strategy(length - 1),
-    )
+def _run_of(tmp_path, length: int, strategy_cls=_EnterThenExitStrategy):
+    """One run over ``length`` hourly candles read from disk."""
+
+    frame = _frame([100.0 + step * 0.1 for step in range(length)])
+    return _build_on_disk(strategy_cls, {_PAIR: frame}, tmp_path)
 
 
 def test_publishing_analyzed_does_not_revalidate_the_preserved_raw_candles(
@@ -175,76 +160,46 @@ def test_analyzed_row_keeps_the_full_mapping_contract() -> None:
         row["signal"] = 9  # type: ignore[index]
 
 
-def test_toy_run_validates_every_candle_exactly_once(
+def test_a_run_validates_its_strategy_frame_once_not_once_per_candle(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from ohlryn.backtest import run_backtest
-
-    length = 40
-    inputs = _toy_inputs(tmp_path, length)
-    tally = _count_candle_validations(monkeypatch)
-
-    run_backtest(inputs)
-
-    assert (tally.calls, tally.rows) == (1, length)
-
-
-def test_toy_run_does_not_revalidate_strategy_frames_while_stepping_candles(
-    tmp_path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from ohlryn.backtest import run_backtest
-
-    inputs = _toy_inputs(tmp_path, 40)
+    engine = _run_of(tmp_path, 40)
     tally = _count_strategy_frame_validations(monkeypatch)
 
-    run_backtest(inputs)
+    engine.run()
 
-    assert tally.calls == 0
+    # One validation of the frame a run was served, not one per step across it.
+    assert tally.calls == 1
 
 
-def test_toy_run_stays_within_the_thousand_candle_budget(tmp_path) -> None:
-    from ohlryn.backtest import run_backtest
-
-    inputs = _toy_inputs(tmp_path, 1000)
+def test_a_run_stays_within_the_thousand_candle_budget(tmp_path) -> None:
+    engine = _run_of(tmp_path, 1000)
 
     started = time.perf_counter()
-    run_backtest(inputs)
+    engine.run()
     elapsed = time.perf_counter() - started
 
-    # The measured cost is 0.06s, down from 2.35s while indicators were
-    # recomputed on a growing prefix every candle; 1s leaves headroom for a
-    # loaded machine while still failing anything that restores per-candle
-    # frame work.
+    # The measured cost is 0.02s. A second leaves room for a loaded machine
+    # while still failing anything that restores per-candle frame work.
     assert elapsed < 1
 
 
-def _counting_strategy(record_path) -> str:
-    return f"""
-from ohlryn.strategy import IStrategy
+class _CountingStrategy(_EnterThenExitStrategy):
+    """Record the length of the frame each callback is handed."""
 
-class ToyStrategy(IStrategy):
-    can_short = False
-
-    def _record(self, stage, rows):
-        with open({str(record_path)!r}, "a", encoding="utf-8") as handle:
-            handle.write(stage + ":" + str(len(rows)) + "\\n")
+    seen: list[tuple[str, int]] = []
 
     async def calculate_indicators(self, pair, dataframe):
-        self._record("indicators", dataframe)
-        return dataframe.copy()
+        type(self).seen.append(("indicators", len(dataframe)))
+        return await super().calculate_indicators(pair, dataframe)
 
     async def calculate_entry_trend(self, pair, dataframe):
-        self._record("entry", dataframe)
-        rows = dataframe.copy()
-        rows["enter_long"] = [position == 0 for position in range(len(rows))]
-        return rows
+        type(self).seen.append(("entry", len(dataframe)))
+        return await super().calculate_entry_trend(pair, dataframe)
 
     async def calculate_exit_trend(self, pair, dataframe):
-        self._record("exit", dataframe)
-        rows = dataframe.copy()
-        rows["exit_long"] = [position + 1 == 2 for position in range(len(rows))]
-        return rows
-""".lstrip()
+        type(self).seen.append(("exit", len(dataframe)))
+        return await super().calculate_exit_trend(pair, dataframe)
 
 
 def test_the_callback_pass_runs_once_over_the_whole_frame(tmp_path) -> None:
@@ -255,43 +210,13 @@ def test_the_callback_pass_runs_once_over_the_whole_frame(tmp_path) -> None:
     per-candle recomputation fails here by arithmetic rather than by stopwatch.
     """
 
-    from ohlryn.backtest import run_backtest
-
     length = 200
-    records = tmp_path / "callbacks.txt"
-    inputs = build_inputs(
-        tmp_path,
-        candles=[{"open": 100, "high": 110, "low": 90, "close": 105} for _ in range(length)],
-        strategy_source=_counting_strategy(records),
-    )
+    counting = type("_Counting", (_CountingStrategy,), {"seen": []})
 
-    run_backtest(inputs)
+    _run_of(tmp_path, length, counting).run()
 
-    assert records.read_text(encoding="utf-8").splitlines() == [
-        f"indicators:{length}",
-        f"entry:{length}",
-        f"exit:{length}",
+    assert counting.seen == [
+        ("indicators", length),
+        ("entry", length),
+        ("exit", length),
     ]
-
-
-def test_one_run_objectifies_its_candle_frame_once(
-    tmp_path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Rebuilding the strategy frame per candle was the larger half of the old cost."""
-
-    from ohlryn.backtest import run_backtest
-
-    length = 200
-    original = strategy_data.to_strategy_frame
-    tally = _Tally()
-
-    def counted(candles):
-        tally.calls += 1
-        tally.rows += len(candles.candles)
-        return original(candles)
-
-    monkeypatch.setattr(strategy_data, "to_strategy_frame", counted)
-
-    run_backtest(_toy_inputs(tmp_path, length))
-
-    assert (tally.calls, tally.rows) == (1, length)

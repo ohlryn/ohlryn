@@ -29,8 +29,8 @@ The documentation is English-first. Korean translations live under `ko/`.
 
 ## Backtest Run Specs
 
-- [Causal bar-event toy backtest](event-driven-toy.md) — the only executable
-  backtest slice, with explicit inputs, pandas DataFrame strategy callbacks,
+- [Backtest engine](backtest-engine.md) — the executable backtest, with the
+  fixed per-candle stage order, pandas DataFrame strategy callbacks,
   point-in-time signals, next-open fills, deterministic artifacts, a canonical
   physical regular-source strategy profile, and fail-closed unsupported scope.
 - [Run artifact reporting](run-artifact-reporting.md) — strict v1 artifact
@@ -49,8 +49,8 @@ The documentation is English-first. Korean translations live under `ko/`.
 
 `ohlryn.backtest.ledger` owns the canonical single-settlement-currency cash
 account ledger: additive cash movement, position lifecycle,
-realized/unrealized PnL, and deterministic fill/trade/equity events. The toy
-runner consumes it for every fill and equity observation, resolving per-candle
+realized/unrealized PnL, and deterministic fill/trade/equity events. The engine
+consumes it for every fill and equity observation, resolving per-candle
 stages through the `candle_event_order_v1` execution policy, including
 declared stop-loss/take-profit stage closes with historical gap semantics; cash and isolated
 margin are supported (isolated applies the risk kernel's liquidation
@@ -360,7 +360,7 @@ snapshot cannot affect the ledger or a later snapshot. Its `cash_delta` is
 slippage is deliberately excluded because execution prices already realize it.
 Snapshot aggregation is deterministic and may raise `SpecValidationError` if a
 mixed numeric sum is not finite; such a failure does not alter recorded events.
-The pure kernel remains engine-agnostic. The causal bar-event toy tracer now owns
+The pure kernel remains engine-agnostic. The event-driven engine now owns
 market entry/exit application timing and therefore supports `cost.model` only
 for its narrow proportional-fill path. Funding and all broader execution
 semantics remain unsupported.
@@ -430,7 +430,7 @@ prevent an unrelated process from racing publication with an arbitrary empty
 target. The store does not implement a general security boundary or cloud
 storage.
 
-The causal bar-event toy tracer supports `report.run_artifact` and
+The event-driven engine supports `report.run_artifact` and
 `randomness.seeded` by requiring an explicit seed and producing this exact local
 artifact. The kernel itself remains reusable and storage-agnostic. Existing v1
 artifacts can be read into an immutable canonical report model and queried for

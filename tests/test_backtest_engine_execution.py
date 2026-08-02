@@ -30,7 +30,7 @@ def test_a_grid_level_the_candle_reaches_opens_a_position_without_an_entry_signa
 
     trades, _ = engine.run()
 
-    assert engine._has_grid["toy"] is True
+    assert engine._has_grid["example"] is True
     assert len(trades) == 1
     assert trades[0].entry_price == pytest.approx(92.0)
 
@@ -42,7 +42,7 @@ def test_a_level_the_market_never_reaches_stays_unfilled():
 
     # Asserting the ladder was consulted separates "the market stayed above the
     # level" from "the grid stage never ran", which look the same from here.
-    assert engine._has_grid["toy"] is True
+    assert engine._has_grid["example"] is True
     assert trades == []
 
 
@@ -66,7 +66,7 @@ def test_an_adjustment_budget_of_zero_leaves_the_position_as_opened():
                 timeframe=_TIMEFRAME,
                 pairs=[_PAIR],
                 strategy_cls=_AdjustingStrategy,
-                strategy_id="toy",
+                strategy_id="example",
                 strategy_params={"max_position_adjustments": 0},
             )
         ],
@@ -87,7 +87,7 @@ def _exit_profit_only_run(flag: bool):
                 timeframe=_TIMEFRAME,
                 pairs=[_PAIR],
                 strategy_cls=_EnterThenExitStrategy,
-                strategy_id="toy",
+                strategy_id="example",
                 strategy_params={"exit_profit_only": flag},
             )
         ],
@@ -112,7 +112,7 @@ def test_a_ranked_run_fills_its_open_position_budget_in_ranked_order():
 
     trades, _ = engine.run()
 
-    assert engine._has_ranking["toy"] is True
+    assert engine._has_ranking["example"] is True
     assert [trade.pair for trade in trades] == ["BBB/USDT"]
 
 
@@ -128,7 +128,7 @@ def test_a_position_cap_of_two_lets_both_instruments_trade():
                 timeframe=_TIMEFRAME,
                 pairs=["AAA/USDT", "BBB/USDT"],
                 strategy_cls=_CappedStrategy,
-                strategy_id="toy",
+                strategy_id="example",
                 strategy_params={"max_open_trades": 2},
             )
         ],
@@ -181,3 +181,114 @@ def test_a_levered_position_is_liquidated_when_the_market_runs_through_its_margi
     assert trades[0].custom_data.get("exit_tag") == "liquidation"
     assert trades[0].exit_date == _EPOCH + timedelta(hours=3)
 
+
+
+class _LadderStrategy(_redacted_22519de132dfa21e):
+    """Rest several levels below the market and never signal an entry."""
+
+    levels: tuple[float, ...] = (95.0, 90.0)
+
+    async def grid_entries(self, current_time, pair):
+        from ohlryn.models.trade import GridEntry, PositionSide
+
+        return [
+            GridEntry(
+                level=index + 1,
+                price=price,
+                position_side=PositionSide.LONG,
+                stake_amount=100.0,
+            )
+            for index, price in enumerate(type(self).levels)
+        ]
+
+
+def _ladder(**attributes) -> type:
+    return type("_Ladder", (_LadderStrategy,), attributes)
+
+
+def test_one_candle_reaching_several_levels_fills_all_of_them():
+    # A candle that spans the whole ladder fills every level on it. Filling one
+    # per candle would spread the entries across a move the market made once.
+    engine = _build(
+        _ladder(levels=(95.0, 90.0)),
+        [100.0, 100.0, 88.0, 88.0],
+        opens=[100.0, 100.0, 99.0, 88.0],
+    )
+
+    trades, _ = engine.run()
+
+    # Both levels land on the one position the pair holds, so what shows two
+    # fills is the entry count rather than a second trade.
+    assert len(trades) == 1
+    assert trades[0].nr_of_successful_entries == 2
+
+
+def test_a_level_fills_at_most_once_however_often_the_market_returns_to_it():
+    # Three candles cross the same level. A ladder that refilled would open a
+    # position per crossing and report an exposure nobody laddered for.
+    engine = _build(
+        _ladder(levels=(95.0,)),
+        [100.0, 100.0, 94.0, 100.0, 94.0, 100.0],
+        opens=[100.0, 100.0, 99.0, 94.0, 99.0, 94.0],
+    )
+
+    trades, _ = engine.run()
+
+    assert len(trades) == 1
+
+
+def test_a_candle_that_opens_below_a_level_fills_it_at_the_open():
+    # A resting order takes the price the market opened at, not the one it
+    # never traded back up to.
+    engine = _build(
+        _ladder(levels=(95.0,)),
+        [100.0, 100.0, 90.0, 90.0],
+        opens=[100.0, 100.0, 92.0, 90.0],
+    )
+
+    trades, _ = engine.run()
+
+    assert [trade.entry_price for trade in trades] == pytest.approx([92.0])
+
+
+class _RecordingAdjustingStrategy(_AdjustingStrategy):
+    """Add twice, recording the average the position carried at each enquiry."""
+
+    seen_averages: list[float] = []
+
+    async def adjust_trade_position(
+        self, current_time, trade, current_rate, current_profit,
+        min_stake=None, max_stake=None, **kwargs
+    ):
+        type(self).seen_averages.append(trade.current_average_price)
+        if trade.nr_of_successful_entries > 2:
+            return None
+        return 100.0
+
+
+def test_a_second_addition_measures_from_the_average_the_first_one_made():
+    # Each addition moves the average it is judged against, so a strategy that
+    # was still shown the opening price would size the second one wrongly.
+    strategy_cls = type("_Adding", (_RecordingAdjustingStrategy,), {"seen_averages": []})
+    engine = _build(strategy_cls, [100.0, 100.0, 90.0, 80.0, 80.0, 80.0])
+
+    trades, _ = engine.run()
+
+    assert trades[0].nr_of_successful_entries == 3
+    # The first enquiry sees the price the position opened at; the later ones
+    # see an average that has already moved with the additions.
+    assert strategy_cls.seen_averages[0] == pytest.approx(trades[0].entry_price)
+    assert strategy_cls.seen_averages[-1] < trades[0].entry_price
+
+
+def test_equity_is_marked_on_everything_a_position_has_added():
+    # Marking only the opening quantity would understate both the gain and the
+    # exposure for the whole life of a scaled-in position.
+    added, added_equity = _build(_AdjustingStrategy, [100.0, 100.0, 100.0, 110.0, 110.0]).run()
+    plain, plain_equity = _build(
+        _EnterThenExitStrategy, [100.0, 100.0, 100.0, 110.0, 110.0]
+    ).run()
+
+    assert added[0].nr_of_successful_entries == 2
+    assert plain[0].nr_of_successful_entries == 1
+    assert added_equity["equity"].iloc[-1] > plain_equity["equity"].iloc[-1]

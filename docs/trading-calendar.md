@@ -113,7 +113,7 @@ that can shift the true next opening by one hour. Ohlryn intentionally corrects
 this behavior; fixture cases classify the divergence as `vector-bug` rather
 than preserving it as compatibility.
 
-The causal bar-event toy tracer executes all four public profiles. It applies
+The event-driven engine executes all four public profiles. It applies
 them the way the migrated historical path does: interval-overlap filtering at
 load time, never an instant check inside the execution loop. `is_order_eligible`
 stays a live-trading judgement. An excluded candle is absent from the run

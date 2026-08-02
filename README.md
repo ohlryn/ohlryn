@@ -128,14 +128,3 @@ can fill only at the next candle open.
 Strategy sources are loaded from a canonical non-symlink `strategies` tree of
 ordinary source modules and regular packages; namespace packages, symlinked
 sources, and non-source local loaders fail before callbacks or artifacts.
-
-## Causal bar-event toy tracer
-
-The narrow tracer is a library entry point (`ohlryn.backtest.run_backtest`) and
-no longer has a command of its own. Its committed fixture lives under
-`examples/event-driven-toy`. Stop-loss and take-profit levels, position
-adjustment, and grid ladders are declared in its strategy payload and executed
-as engine stages; the callbacks that would own those decisions instead -- custom
-entry/exit/order, custom risk levels, ranking, and filters -- still fail its
-capability preflight, as do reaggregation inputs.
-See [the exact tracer contract](docs/event-driven-toy.md).

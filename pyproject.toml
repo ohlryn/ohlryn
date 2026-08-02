@@ -58,5 +58,5 @@ ignore_missing_imports = true
 show_error_codes = true
 
 [[tool.mypy.overrides]]
-module = ["ohlryn.backtest.runner", "ohlryn.backtest.engine.*"]
+module = ["ohlryn.backtest.engine.*"]
 ignore_errors = true

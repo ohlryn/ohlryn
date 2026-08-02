@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
+
 from _engine_backtest import (
+    _EPOCH,
     _PAIR,
     _TIMEFRAME,
     StrategyRun,
     _build,
+    _EnterThenExitStrategy,
     _ScheduledStrategy,
     _WeightedStrategy,
 )
@@ -14,7 +18,7 @@ from _engine_backtest import (
 
 def test_a_scheduled_parameter_reaches_the_strategy_while_its_interval_owns_the_clock():
     engine = _build(_ScheduledStrategy, [100.0] * 6)
-    strategy = engine.strategy_map[(_PAIR, "toy")]
+    strategy = engine.strategy_map[(_PAIR, "example")]
 
     engine.run()
 
@@ -36,13 +40,13 @@ def test_a_mapping_the_strategy_keys_by_integer_survives_a_text_keyed_document()
                 timeframe=_TIMEFRAME,
                 pairs=[_PAIR],
                 strategy_cls=_WeightedStrategy,
-                strategy_id="toy",
+                strategy_id="example",
                 strategy_params={"hour_weights": {"9": 0.5, "14": 1.5}},
             )
         ],
     )
 
-    strategy = engine.strategy_map[(_PAIR, "toy")]
+    strategy = engine.strategy_map[(_PAIR, "example")]
 
     assert strategy.hour_weights == {9: 0.5, 14: 1.5}
     assert strategy.hour_weights.get(9) == 0.5
@@ -59,15 +63,15 @@ def test_an_instrument_with_its_own_overrides_gets_its_own_strategy_instance():
                 timeframe=_TIMEFRAME,
                 pairs=["AAA/USDT", "BBB/USDT"],
                 strategy_cls=_WeightedStrategy,
-                strategy_id="toy",
+                strategy_id="example",
                 strategy_params={"custom_risk": {"AAA/USDT": 0.01}, "hour_weights": {"9": 0.5}},
                 pair_params={"AAA/USDT": {"custom_risk": {"AAA/USDT": 0.05}}},
             )
         ],
     )
 
-    overridden = engine.strategy_map[("AAA/USDT", "toy")]
-    plain = engine.strategy_map[("BBB/USDT", "toy")]
+    overridden = engine.strategy_map[("AAA/USDT", "example")]
+    plain = engine.strategy_map[("BBB/USDT", "example")]
 
     assert overridden is not plain
     assert overridden.custom_risk == {"AAA/USDT": 0.05}
@@ -87,11 +91,174 @@ def test_an_instrument_keyed_mapping_keeps_its_own_keys():
                 timeframe=_TIMEFRAME,
                 pairs=[_PAIR],
                 strategy_cls=_WeightedStrategy,
-                strategy_id="toy",
+                strategy_id="example",
                 strategy_params={"custom_risk": {_PAIR: 0.02}},
             )
         ],
     )
 
-    assert engine.strategy_map[(_PAIR, "toy")].custom_risk == {_PAIR: 0.02}
+    assert engine.strategy_map[(_PAIR, "example")].custom_risk == {_PAIR: 0.02}
 
+
+class _ScheduledExitStrategy(_EnterThenExitStrategy):
+    """Enter on the second candle and exit on the candle ``exit_on`` names.
+
+    ``exit_on`` is scheduled, so which candle carries the exit signal is decided
+    by whichever window owns the clock -- and outside every window, by whatever
+    the run configured.
+    """
+
+    exit_on = 4
+    note = 0.0
+    seen: list[tuple[int, float]] = []
+
+    async def calculate_indicators(self, pair, dataframe):
+        type(self).seen.append((self.exit_on, self.note))
+        return dataframe.copy()
+
+    async def calculate_exit_trend(self, pair, dataframe):
+        rows = dataframe.copy()
+        rows["exit_long"] = [int(position == self.exit_on) for position in range(len(rows))]
+        return rows
+
+
+def _window(start_hour: int, end_hour: int, **params) -> dict:
+    return {
+        "start": f"2026-01-01T{start_hour:02d}:00:00+00:00",
+        "end": f"2026-01-01T{end_hour:02d}:00:00+00:00",
+        "params": params,
+    }
+
+
+def _scheduled(windows: list[dict], **attributes) -> type:
+    """One recording strategy carrying its own schedule and configured values."""
+
+    return type(
+        "_Scheduled",
+        (_ScheduledExitStrategy,),
+        {"seen": [], "param_schedule": windows, **attributes},
+    )
+
+
+def _run_scheduled(strategy_cls, candles: int = 8, **overrides):
+    engine = _build(strategy_cls, [100.0] * candles, **overrides)
+    return engine.run()
+
+
+def test_each_analyzed_parameter_set_a_schedule_switches_between_is_built_once():
+    # A window states values; what costs a pass is the distinct analyzed set
+    # behind it. Two windows naming the same values share one, so a schedule
+    # that returns to values it has already used pays nothing to go back.
+    strategy_cls = _scheduled(
+        [_window(0, 3, exit_on=5), _window(3, 6, exit_on=6), _window(6, 8, exit_on=5)]
+    )
+
+    _run_scheduled(strategy_cls)
+
+    # The configured set, plus one for each of the two distinct scheduled ones.
+    assert strategy_cls.seen == [(4, 0.0), (5, 0.0), (6, 0.0)]
+
+
+def test_the_pass_count_does_not_grow_with_the_candles_the_windows_cover():
+    strategy_cls = _scheduled([_window(0, 4, exit_on=5), _window(4, 8, exit_on=6)])
+    longer = _scheduled([_window(0, 4, exit_on=5), _window(4, 8, exit_on=6)])
+
+    _run_scheduled(strategy_cls, candles=8)
+    _run_scheduled(longer, candles=40)
+
+    assert strategy_cls.seen == longer.seen == [(4, 0.0), (5, 0.0), (6, 0.0)]
+
+
+def test_a_window_decides_which_candle_carries_the_signal_it_feeds():
+    # Configured to exit on the fifth candle; the window in effect says the
+    # third, and a fill lands on the candle after the signal.
+    strategy_cls = _scheduled([_window(0, 8, exit_on=2)], exit_on=4)
+
+    trades, _ = _run_scheduled(strategy_cls)
+
+    assert trades[0].exit_date == _EPOCH + timedelta(hours=3)
+
+
+def test_a_gap_restores_the_configured_set_but_not_the_signals_it_would_have_fired():
+    """A known gap in the mechanism, pinned as it behaves rather than as it reads.
+
+    Two windows with an uncovered stretch between them. Resolution is right --
+    the cursor answers "base parameters" for 02:00 through 04:00 -- and the
+    configured set is analyzed and swapped in. What does not happen is the exit
+    that set carries at 04:00: the position stays open until the run ends and is
+    closed there instead.
+
+    So a schedule with a gap runs the gap on parameters that produce signals the
+    run then does not act on. Correcting it moves numbers, which is a decision
+    of its own; this states today's answer so that fixing it is visible here.
+    """
+
+    strategy_cls = _scheduled(
+        [_window(0, 2, exit_on=7), _window(5, 8, exit_on=7)], exit_on=4
+    )
+
+    trades, _ = _run_scheduled(strategy_cls)
+
+    # The configured set was analyzed, so its exit column exists to be read.
+    assert (4, 0.0) in strategy_cls.seen
+    # Had it been read at 04:00 the fill would have landed at 05:00. Instead the
+    # position survives to the last candle of the run.
+    assert trades[0].exit_date == _EPOCH + timedelta(hours=7)
+
+
+def test_past_its_last_window_a_schedule_holds_what_that_window_put_in_effect():
+    # Distinguished from the gap above by covering the clock up to the exit it
+    # names: holding gives candle 4, falling back to the configured 6 would not.
+    strategy_cls = _scheduled([_window(0, 4, exit_on=4)], exit_on=6)
+
+    trades, _ = _run_scheduled(strategy_cls)
+
+    assert trades[0].exit_date == _EPOCH + timedelta(hours=5)
+
+
+def test_a_boundary_reaches_every_instrument_the_strategy_trades():
+    # A schedule belongs to a strategy rather than to one of its instruments,
+    # so each instrument carries its own analyzed set per window.
+    strategy_cls = _scheduled([_window(0, 4, exit_on=5), _window(4, 8, exit_on=6)])
+
+    _run_scheduled(strategy_cls, pairs=["AAA/USDT", "BBB/USDT"])
+
+    assert strategy_cls.seen == [
+        (4, 0.0),
+        (5, 0.0),
+        (6, 0.0),
+        (4, 0.0),
+        (5, 0.0),
+        (6, 0.0),
+    ]
+
+
+def test_the_key_that_excludes_a_parameter_from_rebuilding_is_undeclared():
+    """The loop asks a question the public strategy contract has no word for.
+
+    Whether a scheduled key rebuilds indicator state is decided twice on
+    different vocabularies. `build_parameter_schedule` reads
+    `indicator_param_keys`, which `IStrategy` declares. The variant
+    precomputation reads `runtime_only_param_keys`, which it does not, so a
+    strategy has to invent the name to reach it and a configuration cannot state
+    it at all -- assembly refuses a parameter the class does not declare.
+
+    Pinned rather than fixed: reconciling the two changes how many analyzed sets
+    a scheduled run builds, and that is a decision of its own.
+    """
+
+    from ohlryn.strategy import IStrategy
+
+    assert not hasattr(IStrategy, "runtime_only_param_keys")
+
+    windows = [_window(0, 4, exit_on=4, note=1.0), _window(4, 8, exit_on=4, note=2.0)]
+    # The two windows differ only in a value that changes no indicator, so what
+    # the exclusion buys is visible as the number of sets that get analyzed.
+    without = _scheduled(windows)
+    with_exclusion = _scheduled(windows, runtime_only_param_keys=["note"])
+
+    _run_scheduled(without)
+    _run_scheduled(with_exclusion)
+
+    assert without.seen == [(4, 0.0), (4, 1.0), (4, 2.0)]
+    assert with_exclusion.seen == [(4, 0.0)]

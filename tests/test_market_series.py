@@ -2,7 +2,7 @@ from datetime import UTC, datetime, timedelta
 
 import pandas as pd
 import pytest
-from _toy_backtest import open_interest_series
+from _market_series import open_interest_series
 
 from ohlryn._validation import SpecValidationError
 from ohlryn.data import (

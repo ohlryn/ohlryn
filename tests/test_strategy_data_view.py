@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 import numpy as np
 import pandas as pd
 import pytest
-from _toy_backtest import open_interest_series
+from _market_series import open_interest_series
 
 from ohlryn.data import (
     CandleFrame,

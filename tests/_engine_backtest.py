@@ -17,9 +17,10 @@ from ohlryn.data import parse_timeframe
 from ohlryn.strategy import IStrategy
 
 _EPOCH = datetime(2026, 1, 1, tzinfo=UTC)
-_PAIR = "TOY/USDT"
-_PERPETUAL = "TOY/USDT:USDT"
+_PAIR = "EXAMPLE/USDT"
+_PERPETUAL = "EXAMPLE/USDT:USDT"
 _TIMEFRAME = "1h"
+_VENUE = "example-venue"
 # Two instruments on one underlying: the case the netting rule is written for.
 _LONG_LEG = "AAA/USDT"
 _SHORT_LEG = "AAA/USDT:USDT"
@@ -85,18 +86,19 @@ class _SellingStrategy(_BuyingStrategy):
         return rows
 
 
-def _toy_frame(
+def _frame(
     closes: list[float],
     start_offset: int = 0,
     opens: list[float] | None = None,
     band: float = 0.01,
     step_hours: int = 1,
+    start: datetime = _EPOCH,
 ) -> pd.DataFrame:
     # Candles are spaced by the timeframe they claim to be, or the frame states
     # intervals that overlap.
     dates = pd.DatetimeIndex(
         [
-            _EPOCH + timedelta(hours=start_offset + offset * step_hours)
+            start + timedelta(hours=start_offset + offset * step_hours)
             for offset in range(len(closes))
         ]
     ).as_unit("ns")
@@ -179,6 +181,7 @@ def _kwargs(
     pair_frames=None,
     frame_start_offset=0,
     timeframe=_TIMEFRAME,
+    start=_EPOCH,
     **overrides,
 ):
     from ohlryn.backtest.engine.market import MarketType
@@ -191,13 +194,16 @@ def _kwargs(
     pairs = list(dict.fromkeys(pairs))
     step = parse_timeframe(timeframe)
     step_hours, remainder = divmod(int(step.total_seconds()), 3600)
-    assert step_hours and not remainder, f"the toy frame steps in whole hours, not {timeframe}"
-    start = _EPOCH
-    end = _EPOCH + timedelta(hours=len(closes) * step_hours)
+    assert step_hours and not remainder, f"the frame steps in whole hours, not {timeframe}"
+    end = start + timedelta(hours=len(closes) * step_hours)
     session_map = dict.fromkeys(pairs, session)
     provider = _FrameDataSource(
-        _toy_frame(
-            closes, start_offset=frame_start_offset, opens=opens, step_hours=step_hours
+        _frame(
+            closes,
+            start_offset=frame_start_offset,
+            opens=opens,
+            step_hours=step_hours,
+            start=start,
         ),
         funding_rate=funding_rate,
         pair_frames=pair_frames,
@@ -205,7 +211,7 @@ def _kwargs(
         end_date=end,
         data_dir="/nonexistent",
         market_type=MarketType.CRYPTO,
-        exchange="toy",
+        exchange="example-venue",
         pair_session_map=session_map,
     )
     kwargs = {
@@ -216,12 +222,12 @@ def _kwargs(
                 timeframe=timeframe,
                 pairs=pairs,
                 strategy_cls=strategy_cls,
-                strategy_id="toy",
+                strategy_id="example",
             )
         ],
         "data_dir": "/nonexistent",
         "market_type": "crypto",
-        "exchange": "toy",
+        "exchange": _VENUE,
         "initial_capital": 1_000.0,
         "commission_rate": 0.0,
         "slippage_rate": 0.0,
@@ -245,6 +251,7 @@ def _build(
     pair_frames=None,
     frame_start_offset=0,
     timeframe=_TIMEFRAME,
+    start=_EPOCH,
     **overrides,
 ):
     return Backtester(
@@ -258,9 +265,72 @@ def _build(
             pair_frames=pair_frames,
             frame_start_offset=frame_start_offset,
             timeframe=timeframe,
+            start=start,
             **overrides,
         )
     )
+
+
+def _build_on_disk(
+    strategy_cls,
+    frames: dict[str, pd.DataFrame],
+    data_dir,
+    *,
+    session="always_open",
+    timeframe=_TIMEFRAME,
+    **overrides,
+):
+    """Build a run over candles written to the canonical file layout.
+
+    The in-memory source above seeds the frame cache directly, which is what
+    makes it cheap -- and what puts it past everything the loading path does.
+    A check about load-time work, or about a calendar profile, has to come
+    through here or it observes none of it.
+    """
+
+    from ohlryn.backtest.engine.data import resolve_data_file
+
+    for pair, frame in frames.items():
+        path = resolve_data_file(
+            pair,
+            timeframe,
+            data_dir=data_dir,
+            exchange=_VENUE,
+            market_type="crypto",
+        )
+        path.parent.mkdir(parents=True, exist_ok=True)
+        columns = frame[["date", "open", "high", "low", "close", "volume"]]
+        columns.reset_index(drop=True).to_feather(path)
+
+    opens = [frame["date"] for frame in frames.values()]
+    start = min(column.iloc[0] for column in opens).to_pydatetime()
+    end = max(column.iloc[-1] for column in opens).to_pydatetime() + parse_timeframe(timeframe)
+    pairs = list(frames)
+    session_map = dict.fromkeys(pairs, session)
+    kwargs = {
+        "start_date": start,
+        "end_date": end,
+        "strategy_runs": [
+            StrategyRun(
+                timeframe=timeframe,
+                pairs=pairs,
+                strategy_cls=strategy_cls,
+                strategy_id="example",
+            )
+        ],
+        "data_dir": data_dir,
+        "market_type": "crypto",
+        "exchange": _VENUE,
+        "initial_capital": 1_000.0,
+        "commission_rate": 0.0,
+        "slippage_rate": 0.0,
+        "margin_mode": "cross",
+        "maintenance_margin_rate": 0.01,
+        "apply_funding_fee": False,
+        "pair_session_map": session_map,
+    }
+    kwargs.update(overrides)
+    return Backtester(**kwargs)
 
 
 class _ScheduledStrategy(_EnterThenExitStrategy):

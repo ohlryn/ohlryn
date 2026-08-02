@@ -23,7 +23,7 @@
     },
     "strategy.callback.lifecycle": {
       "state": "supported",
-      "notes": "bot_start and bot_end bracket a strategy instance's participation in a run. Which of them a runtime invokes is stated by that runtime."
+      "notes": "bot_start and bot_end bracket a strategy instance's participation in a run. This runtime invokes bot_start only; a strategy implementing bot_end is not called back."
     },
     "strategy.callback.signals": {
       "state": "supported",
@@ -82,8 +82,8 @@
       "notes": "Candles load into canonical CandleFrames through the candle adapter for a backtest run, from a venue-partitioned local store holding one file per instrument and timeframe, and a strategy may read coarser informative frames alongside its own. Reaggregating one timeframe into another remains unsupported: a frame that was not stored is not derived."
     },
     "margin.cash": {
-      "state": "supported",
-      "notes": "Cash entry sufficiency and the public cash risk kernel are composed for same-currency settlement at exact leverage 1; shorting and external FX application fail closed. Which runtimes accept a cash account is stated by each runtime."
+      "state": "unsupported",
+      "notes": "Cash entry sufficiency and the public cash risk kernel remain composed for same-currency settlement at exact leverage 1, but no executable path runs them: the event-driven loop resolves no cash-account liquidation and refuses a cash account at construction rather than skipping the check."
     },
     "margin.cross": {
       "state": "supported",

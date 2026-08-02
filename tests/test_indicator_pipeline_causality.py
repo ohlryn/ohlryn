@@ -19,7 +19,6 @@ from typing import Any
 
 import pandas as pd
 import pytest
-from _toy_backtest import ENTRY_ONLY_STRATEGY, entry_and_exit_strategy
 
 from ohlryn.data import STRATEGY_CANDLE_COLUMNS
 
@@ -29,10 +28,45 @@ _EPOCH = pd.Timestamp("2026-01-01", tz="UTC")
 _CLOSES = (11.0, 12.5, 18.0, 10.0, 13.0, 12.0, 9.5, 14.0)
 _SIGNALS = ("enter_long", "exit_long", "enter_short", "exit_short")
 
+# Signals are a function of each row's own position, never of how many rows the
+# callback happens to receive. A strategy that reads its argument's length reads
+# the clock, which is exactly what a frame-wide pass no longer carries, so a
+# length-dependent example would mean something different on the two sides of
+# the comparison below.
+_ENTRY_ONLY_STRATEGY = """
+from ohlryn.strategy import IStrategy
+
+class ExampleStrategy(IStrategy):
+    can_short = False
+
+    async def calculate_indicators(self, pair, dataframe):
+        return dataframe.copy()
+
+    async def calculate_entry_trend(self, pair, dataframe):
+        rows = dataframe.copy()
+        rows["enter_long"] = [position == 0 for position in range(len(rows))]
+        return rows
+
+    async def calculate_exit_trend(self, pair, dataframe):
+        rows = dataframe.copy()
+        rows["exit_long"] = False
+        return rows
+"""
+
+
+def _entry_and_exit_strategy(exit_on_candle: int) -> str:
+    """Exit on the 1-indexed candle ``exit_on_candle``, whatever the frame length."""
+
+    return _ENTRY_ONLY_STRATEGY.replace(
+        'rows["exit_long"] = False',
+        f'rows["exit_long"] = [position + 1 == {exit_on_candle} for position in range(len(rows))]',
+    )
+
+
 _ROLLING_STRATEGY = """
 from ohlryn.strategy import IStrategy
 
-class ToyStrategy(IStrategy):
+class ExampleStrategy(IStrategy):
     can_short = False
 
     async def calculate_indicators(self, pair, dataframe):
@@ -55,7 +89,7 @@ class ToyStrategy(IStrategy):
 _LOOKAHEAD_STRATEGY = """
 from ohlryn.strategy import IStrategy
 
-class ToyStrategy(IStrategy):
+class ExampleStrategy(IStrategy):
     can_short = False
 
     async def calculate_indicators(self, pair, dataframe):
@@ -94,19 +128,19 @@ def _canonical_frame() -> pd.DataFrame:
 
 
 def _strategy(source: str) -> Any:
-    """Build one toy strategy from its source, with only its callbacks reachable."""
+    """Build one strategy from its source, with only its callbacks reachable."""
 
     namespace: dict[str, Any] = {}
-    exec(compile(source, "<toy-strategy>", "exec"), namespace)  # noqa: S102
-    return namespace["ToyStrategy"]("1h", None, None, None)
+    exec(compile(source, "<example-strategy>", "exec"), namespace)  # noqa: S102
+    return namespace["ExampleStrategy"]("1h", None, None, None)
 
 
 def _publish(source: str, frame: pd.DataFrame) -> pd.DataFrame:
     async def run() -> pd.DataFrame:
         strategy = _strategy(source)
-        analyzed = await strategy.calculate_indicators("TOY-USDT", frame.copy(deep=True))
-        analyzed = await strategy.calculate_entry_trend("TOY-USDT", analyzed)
-        return await strategy.calculate_exit_trend("TOY-USDT", analyzed)
+        analyzed = await strategy.calculate_indicators("EXAMPLE-USDT", frame.copy(deep=True))
+        analyzed = await strategy.calculate_entry_trend("EXAMPLE-USDT", analyzed)
+        return await strategy.calculate_exit_trend("EXAMPLE-USDT", analyzed)
 
     return asyncio.run(run())
 
@@ -131,8 +165,8 @@ def _per_candle_rows(source: str, frame: pd.DataFrame) -> list[dict[str, Any]]:
 @pytest.mark.parametrize(
     ("label", "source"),
     [
-        ("entry_only_fixture", ENTRY_ONLY_STRATEGY),
-        ("entry_and_exit_fixture", entry_and_exit_strategy(3)),
+        ("entry_only", _ENTRY_ONLY_STRATEGY),
+        ("entry_and_exit", _entry_and_exit_strategy(3)),
         ("rolling_indicators", _ROLLING_STRATEGY),
     ],
 )
@@ -145,12 +179,12 @@ def test_a_frame_wide_pass_publishes_the_per_candle_rows(label: str, source: str
     assert published == _per_candle_rows(source, frame)
 
 
-def test_the_toy_fixtures_signal_on_their_declared_candle() -> None:
+def test_the_example_strategies_signal_on_their_declared_candle() -> None:
     """The comparison above is only meaningful where the signals actually fire."""
 
     frame = _canonical_frame()
 
-    whole = _publish(entry_and_exit_strategy(3), frame)
+    whole = _publish(_entry_and_exit_strategy(3), frame)
     rows = [_signal_row(whole, position) for position in range(len(frame))]
 
     assert [position for position, row in enumerate(rows) if row["enter_long"]] == [0]

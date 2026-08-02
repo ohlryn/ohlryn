@@ -33,9 +33,11 @@ def test_bundled_manifest_distinguishes_current_and_private_capabilities():
     assert cost_model.state is CapabilityState.SUPPORTED
     assert "Funding under cash margin remains unsupported" in cost_model.notes
     cash_margin = manifest.capabilities["margin.cash"]
-    assert cash_margin.state is CapabilityState.SUPPORTED
+    # The kernel still composes cash settlement; no runtime executes it, and a
+    # manifest that kept saying "supported" would promise a path that refuses.
+    assert cash_margin.state is CapabilityState.UNSUPPORTED
     assert "exact leverage 1" in cash_margin.notes
-    assert "external FX application fail closed" in cash_margin.notes
+    assert "refuses a cash account at construction" in cash_margin.notes
     cross_margin = manifest.capabilities["margin.cross"]
     assert cross_margin.state is CapabilityState.SUPPORTED
     assert "wipes equity to exactly zero" in cross_margin.notes
@@ -58,9 +60,9 @@ def test_bundled_manifest_distinguishes_current_and_private_capabilities():
     assert "filtering candles into the calendar at load time" in calendar.notes
 
 
-def test_canonical_toy_docs_match_narrow_supported_capability_states() -> None:
+def test_the_public_docs_match_the_capability_states_they_qualify() -> None:
     repository = Path(__file__).resolve().parents[1]
-    document = (repository / "docs" / "event-driven-toy.md").read_text(encoding="utf-8")
+    document = (repository / "docs" / "backtest-engine.md").read_text(encoding="utf-8")
     index = (repository / "docs" / "index.md").read_text(encoding="utf-8")
     strategy_contract = (repository / "docs" / "strategy-contract.md").read_text(encoding="utf-8")
     rows = {}
@@ -72,8 +74,8 @@ def test_canonical_toy_docs_match_narrow_supported_capability_states() -> None:
 
     payload = _bundled_payload()["capabilities"]
     expected_qualifications = {
-        "strategy.callback.lifecycle": "toy runner only",
-        "margin.cash": "one long cash position",
+        "strategy.callback.lifecycle": "`bot_start` only",
+        "margin.cash": "no executable path resolves a cash liquidation",
         "calendar.trading": "four profiles, load-time interval-overlap filtering",
         "cost.model": "market entry and exit fills only",
     }
@@ -81,7 +83,6 @@ def test_canonical_toy_docs_match_narrow_supported_capability_states() -> None:
         assert rows[capability_id] == (payload[capability_id]["state"], qualification)
     assert "Candles are filtered into the declared profile at load time" in index
     assert "Proportional cost application is owned at" in index
-    assert "toy runner executes the\nsignal and lifecycle groups only" in strategy_contract
     assert "canonical non-symlink strategy tree" in strategy_contract
     assert "Namespace packages;\nfile, directory, helper," in document
     assert "A\ncolliding unsupported local candidate never falls through" in document
