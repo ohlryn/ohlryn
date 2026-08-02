@@ -83,6 +83,37 @@ def test_a_reduce_promotes_at_exactly_the_held_amount() -> None:
     asyncio.run(exercise())
 
 
+def test_the_promoted_close_settles_the_strategy_being_reduced() -> None:
+    """A promoted close settles the leg being reduced and no other.
+
+    Both legs are long and identically sized, so the strategy id is the only
+    thing that can tell them apart. Reducing the second strategy's leg has to
+    close that leg: an id fixed anywhere but the trade under reduction settles
+    the wrong position. Whether the id travels as a parameter or is derived from
+    the trade is not observable from here -- the caller's id and the trade's are
+    the same value by construction -- so that choice is the reviewer's to keep.
+    """
+
+    async def exercise() -> None:
+        epm = make_epm(initial_capital=2000.0)
+        await epm.open_position("BTC/USDT", PositionSide.LONG, 100.0, TS, 200.0, strategy_id="A")
+        await epm.open_position("BTC/USDT", PositionSide.LONG, 100.0, TS, 200.0, strategy_id="B")
+
+        order = await epm.adjust_position("BTC/USDT", -500.0, 110.0, TS, strategy_id="B")
+
+        assert order is not None
+        assert order.position_effect == PositionEffect.CLOSE
+        assert epm.get_position("BTC/USDT", strategy_id="B") is None
+        remaining = epm.get_position("BTC/USDT", strategy_id="A")
+        assert remaining is not None
+        assert remaining.strategy_id == "A"
+
+        closed = await epm.repository.get_trades()
+        assert [trade.strategy_id for trade in closed] == ["B"]
+
+    asyncio.run(exercise())
+
+
 def test_decrease_beyond_holding_leaves_the_other_strategy_untouched() -> None:
     """The promoted close settles one strategy's leg of the pair, not both."""
 
@@ -197,3 +228,14 @@ def test_close_position_carries_strategy_id_through_the_hierarchy() -> None:
         if "_trade_key" not in vars(cls) or "close_position" not in vars(cls):
             continue
         assert "strategy_id" in inspect.signature(cls.close_position).parameters, cls.__name__
+
+
+def test_the_reduce_seam_takes_no_strategy_id() -> None:
+    """``_decrease_position`` derives the id; it must not also accept one.
+
+    Accepting one would let a caller pass an id that disagrees with the trade
+    being reduced, and the promoted close would settle a different leg. The
+    absence is the whole guarantee, and nothing else enforces it -- mypy is
+    switched off for this package -- so it is asserted rather than assumed.
+    """
+    assert "strategy_id" not in inspect.signature(PositionManager._decrease_position).parameters
