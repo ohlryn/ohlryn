@@ -78,7 +78,7 @@ def load_local_candle_frame(path: Path) -> tuple[CandleFrame, str]:
                 f"local candle JSON row {index} open_time is invalid"
             ) from exc
         normalized.append({**row, "open_time": parsed_time})
-    return CandleFrame(payload["instrument_id"], timeframe, normalized), timeframe_text
+    return CandleFrame(payload["instrument_id"], timeframe, tuple(normalized)), timeframe_text
 
 
 def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:

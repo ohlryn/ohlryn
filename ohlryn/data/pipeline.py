@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import pandas as pd
 
@@ -34,7 +34,8 @@ def reaggregate_candles(
 
     expected_count = target_us // source_us
     buckets: dict[datetime, list[Candle]] = defaultdict(list)
-    for candle in frame.candles:
+    source_candles = cast(tuple[Candle, ...], frame.candles)
+    for candle in source_candles:
         elapsed = candle.open_time - _EPOCH
         elapsed_us = _timedelta_microseconds(elapsed)
         bucket_start = _EPOCH + timedelta(
@@ -62,7 +63,7 @@ def reaggregate_candles(
         )
     if not aggregated:
         return None
-    return CandleFrame(frame.instrument_id, target_timeframe, aggregated)
+    return CandleFrame(frame.instrument_id, target_timeframe, tuple(aggregated))
 
 
 def filter_candles_by_calendar(
@@ -71,13 +72,14 @@ def filter_candles_by_calendar(
 ) -> CandleFrame | None:
     """Filter a CandleFrame without changing its canonical identity."""
 
-    table = pd.DataFrame({"open_time": [candle.open_time for candle in frame.candles]})
+    candles = cast(tuple[Candle, ...], frame.candles)
+    table = pd.DataFrame({"open_time": [candle.open_time for candle in candles]})
     visible = filter_calendar_overlaps(table, calendar, frame.timeframe)
     if visible.empty:
         return None
     visible_times = set(visible["open_time"])
     candles = tuple(
-        candle for candle in frame.candles if candle.open_time in visible_times
+        candle for candle in candles if candle.open_time in visible_times
     )
     return CandleFrame(frame.instrument_id, frame.timeframe, candles)
 

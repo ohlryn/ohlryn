@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, cast
 
 from ohlryn.backtest._validation import _require_mapping, _require_sequence
 from ohlryn.backtest.spec import (
@@ -131,7 +131,7 @@ def load_backtest_spec(text: str) -> BacktestSpec:
         strategies=tuple(
             _load_strategy_payload(strategy, "strategies item") for strategy in strategies
         ),
-        **_profile_payload(config),
+        **cast(Any, _profile_payload(config)),
     )
 
 
@@ -163,7 +163,7 @@ def compose_backtest_spec(profile_text: str, strategy_texts: Sequence[str]) -> B
     return BacktestSpec(
         schema_version=SCHEMA_VERSION,
         strategies=tuple(strategies),
-        **_profile_payload(profile),
+        **cast(Any, _profile_payload(profile)),
     )
 
 

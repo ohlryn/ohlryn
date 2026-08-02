@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from typing import cast
+
 import numpy as np
 import pandas as pd
 from pandas.api.types import is_bool_dtype, is_numeric_dtype
 
-from ohlryn.data.candles import CandleFrame
+from ohlryn.data.candles import Candle, CandleFrame
 
 STRATEGY_CANDLE_COLUMNS = ("date", "open", "high", "low", "close", "volume")
 
@@ -14,7 +16,7 @@ STRATEGY_CANDLE_COLUMNS = ("date", "open", "high", "low", "close", "volume")
 def to_strategy_frame(frame: CandleFrame) -> pd.DataFrame:
     """Project a CandleFrame into the stable strategy callback shape."""
 
-    candles = frame.candles
+    candles = cast(tuple[Candle, ...], frame.candles)
     result = pd.DataFrame(
         {
             "date": [candle.open_time for candle in candles],

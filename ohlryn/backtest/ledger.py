@@ -21,6 +21,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
+from typing import cast
 
 from ohlryn.backtest._validation import (
     SpecValidationError,
@@ -44,6 +45,7 @@ from ohlryn.backtest.spec import (
     CostModelSpec,
     InstrumentSpec,
     MarginPolicy,
+    MarginSpec,
 )
 from ohlryn.models.trade import PositionEffect, PositionSide
 
@@ -225,18 +227,20 @@ class AccountLedger:
             raise SpecValidationError("account ledger account must be an exact AccountSpec")
         if type(cost_model) is not CostModelSpec:
             raise SpecValidationError("account ledger cost_model must be an exact CostModelSpec")
-        if account.margin.policy is MarginPolicy.CASH and account.margin.leverage != 1:
+        margin = cast(MarginSpec, account.margin)
+        if margin.policy is MarginPolicy.CASH and margin.leverage != 1:
             raise SpecValidationError("cash account ledger requires leverage exactly 1")
         if account.fx_conversion is not None:
             raise SpecValidationError(
                 "external FX conversion application is unsupported by the account ledger"
             )
-        if cost_model.funding.enabled and account.margin.policy is MarginPolicy.CASH:
+        if cost_model.funding.enabled and margin.policy is MarginPolicy.CASH:
             raise SpecValidationError(
                 "funding application is unsupported by the cash account ledger; "
                 "enabled funding requires isolated margin"
             )
         self._account = account
+        self._margin = margin
         self._instruments: dict[str, InstrumentSpec] = {}
         for value in _require_sequence(instruments, "account ledger instruments"):
             self.register_instrument(value)
@@ -300,7 +304,7 @@ class AccountLedger:
         leverage = _require_finite_number(leverage, "ledger position leverage")
         if leverage < 1:
             raise SpecValidationError("ledger position leverage must be at least 1")
-        if leverage > self._account.margin.leverage:
+        if leverage > self._margin.leverage:
             raise SpecValidationError(
                 "ledger position leverage exceeds the account margin leverage limit"
             )
@@ -314,9 +318,9 @@ class AccountLedger:
         if side is PositionSide.SHORT:
             # A naked short needs margin-style accounting: cash margin has no
             # borrow model, so it stays rejected regardless of the flag.
-            if self._account.margin.policy is MarginPolicy.CASH:
+            if self._margin.policy is MarginPolicy.CASH:
                 raise SpecValidationError("cash margin rejects short entry")
-            if not self._account.margin.naked_short_enabled:
+            if not self._margin.naked_short_enabled:
                 raise SpecValidationError(
                     "short entry requires naked_short_enabled margin"
                 )
@@ -506,7 +510,7 @@ class AccountLedger:
             * position.side.value
         )
         _require_finite_number(realized, "ledger reduce realized_pnl")
-        if self._account.margin.policy is MarginPolicy.CASH:
+        if self._margin.policy is MarginPolicy.CASH:
             cash_delta = fill_cost.execution_notional - fill_cost.commission
         else:
             cash_delta = realized - fill_cost.commission
@@ -594,7 +598,7 @@ class AccountLedger:
         # settles only the final leg.
         gross_pnl = final_leg_pnl + position.realized_pnl
         _require_finite_number(gross_pnl, "ledger trade gross_pnl")
-        if self._account.margin.policy is MarginPolicy.CASH:
+        if self._margin.policy is MarginPolicy.CASH:
             cash_delta = fill_cost.execution_notional - fill_cost.commission
         else:
             cash_delta = final_leg_pnl - fill_cost.commission
@@ -657,7 +661,7 @@ class AccountLedger:
         exactly zero once a shared-collateral breach closes every position.
         """
 
-        if self._account.margin.policy is not MarginPolicy.CROSS:
+        if self._margin.policy is not MarginPolicy.CROSS:
             raise SpecValidationError("account stop applies only to cross margin accounts")
         if self._open:
             raise SpecValidationError(
@@ -791,7 +795,7 @@ class AccountLedger:
         capital and no arithmetic over the mark is needed.
         """
 
-        if self._account.margin.policy is MarginPolicy.CASH:
+        if self._margin.policy is MarginPolicy.CASH:
             return _require_finite_number(
                 self._cash + (position_value - unrealized_pnl),
                 "ledger realized_equity",
@@ -823,7 +827,7 @@ class AccountLedger:
                 * instrument.multiplier
                 * position.side.value
             )
-        if self._account.margin.policy is MarginPolicy.CASH:
+        if self._margin.policy is MarginPolicy.CASH:
             equity = self._cash + position_value
         else:
             equity = self._cash + unrealized_pnl
@@ -850,7 +854,7 @@ class AccountLedger:
 
         margin = fill_cost.execution_notional / leverage
         _require_finite_number(margin, "ledger position margin")
-        if self._account.margin.policy is MarginPolicy.CASH:
+        if self._margin.policy is MarginPolicy.CASH:
             debit = fill_cost.execution_notional + fill_cost.commission
             if debit > self._cash:
                 raise SpecValidationError(

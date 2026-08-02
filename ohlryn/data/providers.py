@@ -5,10 +5,10 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime, timedelta
-from typing import Protocol
+from typing import Protocol, cast
 
 from ohlryn._validation import require_utc_datetime
-from ohlryn.data.candles import CandleFrame
+from ohlryn.data.candles import Candle, CandleFrame
 from ohlryn.data.readers import CandleReader, InMemoryCandleReader
 
 
@@ -87,12 +87,10 @@ class LiveCandleProvider:
         if task is None:
             task = asyncio.create_task(self._refresh_once(instrument_id, timeframe))
             self._inflight[key] = task
-            task.add_done_callback(
-                lambda completed, refresh_key=key: self._finish_refresh(
-                    refresh_key,
-                    completed,
-                )
-            )
+            def finish(completed: asyncio.Task[CandleFrame | None]) -> None:
+                self._finish_refresh(key, completed)
+
+            task.add_done_callback(finish)
         return await asyncio.shield(task)
 
     def _finish_refresh(
@@ -122,9 +120,14 @@ class LiveCandleProvider:
         current = self._frames.get(key)
         merged = {
             candle.open_time: candle
-            for candle in (() if current is None else current.candles)
+            for candle in (() if current is None else cast(tuple[Candle, ...], current.candles))
         }
-        merged.update({candle.open_time: candle for candle in incoming.candles})
+        merged.update(
+            {
+                candle.open_time: candle
+                for candle in cast(tuple[Candle, ...], incoming.candles)
+            }
+        )
         candles = tuple(merged[open_time] for open_time in sorted(merged))
         if self._max_candles is not None:
             candles = candles[-self._max_candles :]

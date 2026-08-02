@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import Any, cast
 
 from ohlryn.backtest.accounting import CostComponent
 from ohlryn.backtest.artifacts import (
@@ -25,7 +25,7 @@ from ohlryn.backtest.artifacts import (
     _thaw_json,
     _validate_dataset_records,
 )
-from ohlryn.backtest.spec import SpecValidationError
+from ohlryn.backtest.spec import AccountSpec, SpecValidationError
 
 GENERIC_REPORT_SCHEMA_VERSION = 1
 _DATASET_NAMES = ("trades", "equity", "costs", "liquidations")
@@ -483,7 +483,7 @@ def _read_v1(
         manifest_fingerprint=hashlib.sha256(manifest_bytes).hexdigest(),
         engine_version=engine_version,
         build_version=build_version,
-        reporting_currency=spec.account.settlement_currency,
+        reporting_currency=cast(AccountSpec, spec.account).settlement_currency,
     )
     equity = _read_v1_equity(payloads["equity"])
     trades = _read_v1_trades(payloads["trades"])
@@ -528,7 +528,7 @@ def _read_dataset_state(
 ) -> ArtifactDatasetState:
     raw_state = descriptor.get("availability")
     try:
-        state = ArtifactDatasetState(raw_state)
+        state = ArtifactDatasetState(cast(str, raw_state))
     except (TypeError, ValueError) as exc:
         raise SpecValidationError(
             f"run artifact {name} availability is invalid"
@@ -819,9 +819,12 @@ def _optional_number(value: object, label: str) -> int | float | None:
 
 
 def _require_finite_number(value: object, label: str) -> int | float:
-    if type(value) not in {int, float} or not math.isfinite(value):
+    if type(value) not in {int, float}:
         raise SpecValidationError(f"{label} must be a finite number")
-    return value
+    number = cast(int | float, value)
+    if not math.isfinite(number):
+        raise SpecValidationError(f"{label} must be a finite number")
+    return number
 
 
 def _require_positive_number(value: object, label: str) -> int | float:

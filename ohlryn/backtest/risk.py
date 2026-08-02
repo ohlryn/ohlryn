@@ -6,6 +6,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from fractions import Fraction
+from typing import cast
 
 from ohlryn.backtest._validation import (
     SpecValidationError,
@@ -20,6 +21,7 @@ from ohlryn.backtest.spec import (
     InstrumentSpec,
     LiquidationPolicySpec,
     MarginPolicy,
+    MarginSpec,
     MarkPolicy,
     MarkPolicySpec,
     _validate_risk_policy_compatibility,
@@ -194,7 +196,7 @@ def evaluate_liquidation(
     candle_registry = _build_candle_registry(candles, position_values)
     marks = _resolve_marks(position_values, registry, candle_registry, mark_policy)
 
-    margin_policy = account.margin.policy
+    margin_policy = cast(MarginSpec, account.margin).policy
     if margin_policy is MarginPolicy.CASH:
         return _decision_without_liquidation(position_values, marks)
     if margin_policy is MarginPolicy.CROSS:
@@ -266,7 +268,7 @@ def _copy_positions(
             raise SpecValidationError(
                 f"liquidation position references missing instrument: {position.instrument_id}"
             )
-        if position.leverage > account.margin.leverage:
+        if position.leverage > cast(MarginSpec, account.margin).leverage:
             raise SpecValidationError(
                 f"risk position leverage exceeds account limit: {position.position_id}"
             )

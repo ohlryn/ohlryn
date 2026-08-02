@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from enum import StrEnum
+from typing import cast
 
 from ohlryn.backtest._validation import SpecValidationError, _require_finite_number
 from ohlryn.backtest.spec import (
@@ -51,7 +52,7 @@ def resolve_execution_stage_order(
 
 def _coerce_execution_stage(value: object) -> ExecutionStage:
     try:
-        return ExecutionStage(value)
+        return ExecutionStage(cast(str, value))
     except Exception as exc:
         raise SpecValidationError("unknown execution stage") from exc
 

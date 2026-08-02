@@ -254,7 +254,7 @@ def rma(dataframe: pd.DataFrame, window: int = 10) -> pd.Series:
 
 
 def pwma(dataframe: pd.DataFrame, window: int = 10) -> pd.Series:
-    weights = np.arange(1, window + 1) ** 2
+    weights = np.arange(1, window + 1, dtype=float) ** 2
     weights = weights / weights.sum()
     pwma = dataframe["close"].rolling(window=window).apply(lambda x: np.sum(weights * x), raw=True)
     return pwma
@@ -838,9 +838,9 @@ def roc(dataframe: pd.DataFrame, length: int = 10, scalar: float = 100) -> pd.Se
 
 def rsx(dataframe: pd.DataFrame, length: int = 14) -> pd.Series:
     close = dataframe["close"]
-    f0, f8, f10, f18, f20, f28, f30, f38 = (0, 0, 0, 0, 0, 0, 0, 0)
-    f40, f48, f50, f58, f60, f68, f70, f78 = (0, 0, 0, 0, 0, 0, 0, 0)
-    f80, f88, f90 = (0, 0, 0)
+    f0, f8, f10, f18, f20, f28, f30, f38 = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    f40, f48, f50, f58, f60, f68, f70, f78 = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    f80, f88, f90 = (0.0, 0.0, 0.0)
     rsx_line = pd.Series(index=close.index)
     for i in range(length - 1, len(close)):
         if f90 == 0:

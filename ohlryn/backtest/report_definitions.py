@@ -19,6 +19,7 @@ import math
 from bisect import bisect_right
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import datetime
+from typing import cast
 
 import numpy as np
 
@@ -244,9 +245,17 @@ def _build_trade_quality_metrics(
 
     trades = model.trades
     scored = tuple(trade for trade in trades if trade.net_pnl is not None)
-    winning_total = sum(trade.net_pnl for trade in scored if trade.net_pnl > 0)
-    losing_total = -sum(trade.net_pnl for trade in scored if trade.net_pnl < 0)
-    wins = sum(1 for trade in scored if trade.net_pnl > 0)
+    winning_total = sum(
+        cast(int | float, trade.net_pnl)
+        for trade in scored
+        if cast(int | float, trade.net_pnl) > 0
+    )
+    losing_total = -sum(
+        cast(int | float, trade.net_pnl)
+        for trade in scored
+        if cast(int | float, trade.net_pnl) < 0
+    )
+    wins = sum(1 for trade in scored if cast(int | float, trade.net_pnl) > 0)
     if scored:
         win_rate = _available(_round_metric(wins / len(scored) * 100), "percent")
     else:
@@ -267,14 +276,19 @@ def _build_trade_quality_metrics(
         "scored_trade_count": _available(len(scored), "count"),
         "win_rate": win_rate,
         "net_pnl_total": _available(
-            _round_metric(sum(trade.net_pnl for trade in scored)),
+            _round_metric(sum(cast(int | float, trade.net_pnl) for trade in scored)),
             "amount",
         ),
         "winning_pnl_total": _available(_round_metric(winning_total), "amount"),
         "losing_pnl_total": _available(_round_metric(losing_total), "amount"),
         "profit_factor": profit_factor,
         "trade_cost_total": _available(
-            _round_metric(sum(trade.gross_pnl - trade.net_pnl for trade in costed)),
+            _round_metric(
+                sum(
+                    cast(int | float, trade.gross_pnl) - cast(int | float, trade.net_pnl)
+                    for trade in costed
+                )
+            ),
             "amount",
         ),
         "long_trade_count": _available(
@@ -676,15 +690,25 @@ def _attribution(
 def _group_stats(trades: Sequence[TradeResult]) -> Mapping[str, object]:
     """One attribution group's gross result, in the same shape for every group."""
 
-    winning = sum(trade.gross_pnl for trade in trades if trade.gross_pnl > 0)
-    losing = -sum(trade.gross_pnl for trade in trades if trade.gross_pnl < 0)
-    wins = sum(1 for trade in trades if trade.gross_pnl > 0)
+    winning = sum(
+        cast(int | float, trade.gross_pnl)
+        for trade in trades
+        if cast(int | float, trade.gross_pnl) > 0
+    )
+    losing = -sum(
+        cast(int | float, trade.gross_pnl)
+        for trade in trades
+        if cast(int | float, trade.gross_pnl) < 0
+    )
+    wins = sum(1 for trade in trades if cast(int | float, trade.gross_pnl) > 0)
     longs = tuple(trade for trade in trades if trade.side == "long")
     shorts = tuple(trade for trade in trades if trade.side == "short")
     return {
         "trade_count": len(trades),
         "win_rate": _round_metric(wins / len(trades) * 100),
-        "gross_pnl_total": _round_metric(sum(trade.gross_pnl for trade in trades)),
+        "gross_pnl_total": _round_metric(
+            sum(cast(int | float, trade.gross_pnl) for trade in trades)
+        ),
         "winning_pnl_total": _round_metric(winning),
         "losing_pnl_total": _round_metric(losing),
         # Divided from the unrounded sums, then rounded once — the same shape
@@ -698,8 +722,12 @@ def _group_stats(trades: Sequence[TradeResult]) -> Mapping[str, object]:
         "profit_factor": _round_metric(winning / losing) if losing > 0 else None,
         "long_trade_count": len(longs),
         "short_trade_count": len(shorts),
-        "long_pnl_total": _round_metric(sum(trade.gross_pnl for trade in longs)),
-        "short_pnl_total": _round_metric(sum(trade.gross_pnl for trade in shorts)),
+        "long_pnl_total": _round_metric(
+            sum(cast(int | float, trade.gross_pnl) for trade in longs)
+        ),
+        "short_pnl_total": _round_metric(
+            sum(cast(int | float, trade.gross_pnl) for trade in shorts)
+        ),
     }
 
 
@@ -805,13 +833,16 @@ def _running_capital_returns(model: CanonicalReportModel) -> list[float]:
         if trade.gross_pnl is not None
         and (trade.closed_at is not None or trade.opened_at is not None)
     ]
-    ordered = sorted(scored, key=lambda trade: trade.closed_at or trade.opened_at)
+    ordered = sorted(
+        scored,
+        key=lambda trade: cast(datetime, trade.closed_at or trade.opened_at),
+    )
     capital = float(model.equity[0].equity)
     returns: list[float] = []
     for trade in ordered:
         if capital > 0:
-            returns.append(trade.gross_pnl / capital)
-        capital += trade.gross_pnl
+            returns.append(cast(int | float, trade.gross_pnl) / capital)
+        capital += cast(int | float, trade.gross_pnl)
     return returns
 
 
@@ -882,16 +913,17 @@ def _marked_drawdown(
 
     if any(value is None for value in (*peaks, *marks)):
         return _unavailable(missing_reason)
-    if peaks[0] <= 0:
+    first_peak = cast(int | float, peaks[0])
+    if first_peak <= 0:
         # The running peak never falls below the first observation, so a
         # non-positive opening level is the one case where the ratio below has
         # no denominator to divide by.
         return _unavailable(non_positive_peak_reason)
-    peak = float(peaks[0])
-    worst = ((float(marks[0]) / peak) - 1) * 100
+    peak = float(first_peak)
+    worst = ((float(cast(int | float, marks[0])) / peak) - 1) * 100
     for peak_value, mark in zip(peaks[1:], marks[1:], strict=True):
-        peak = max(peak, float(peak_value))
-        worst = min(worst, ((float(mark) / peak) - 1) * 100)
+        peak = max(peak, float(cast(int | float, peak_value)))
+        worst = min(worst, ((float(cast(int | float, mark)) / peak) - 1) * 100)
     return _available(_round_metric(worst), "percent")
 
 
@@ -1010,7 +1042,7 @@ def _r_multiples(
     multiples: list[float] = []
     for trade, risk in zip(trades, risks, strict=True):
         effective = substitute if risk is None else risk
-        multiples.append(trade.gross_pnl / effective if effective > 0 else 0.0)
+        multiples.append(cast(int | float, trade.gross_pnl) / effective if effective > 0 else 0.0)
     return multiples
 
 
@@ -1038,15 +1070,15 @@ def _average_loss_multiples(
         if capital == 0:
             # Every later trade would be scored against no capital at all.
             return None
-        returns.append(trade.gross_pnl / capital)
-        capital += trade.gross_pnl
+        returns.append(cast(int | float, trade.gross_pnl) / capital)
+        capital += cast(int | float, trade.gross_pnl)
     # Losing trades are selected by their result, not by their return: against
     # negative capital a loss produces a positive return, and calling that a
     # win would flip the sign of the unit of risk.
     losing = tuple(
         value
         for trade, value in zip(ordered, returns, strict=True)
-        if trade.gross_pnl < 0
+        if cast(int | float, trade.gross_pnl) < 0
     )
     if not losing:
         return [0.0] * len(returns)
@@ -1056,11 +1088,21 @@ def _average_loss_multiples(
     return [value / average_loss for value in returns]
 
 
-_COST_BREAKDOWN_COMPONENTS = (
+_COST_BREAKDOWN_COMPONENTS: tuple[tuple[str, str], ...] = (
     ("commission_cost_total", "commission"),
     ("slippage_cost_total", "slippage"),
     ("funding_cost_total", "funding"),
 )
+
+
+def _cost_component_total(model: CanonicalReportModel, component: str) -> float:
+    return _round_metric(
+        sum(record.amount for record in model.costs if record.component == component)
+    )
+
+
+def _cost_component_metric(model: CanonicalReportModel, component: str) -> Callable[[], float]:
+    return lambda: _cost_component_total(model, component)
 
 
 def _build_cost_breakdown_metrics(
@@ -1076,13 +1118,7 @@ def _build_cost_breakdown_metrics(
     return {
         name: _from_dataset(
             model.costs_availability,
-            lambda component=component: _round_metric(
-                sum(
-                    record.amount
-                    for record in model.costs
-                    if record.component == component
-                )
-            ),
+            _cost_component_metric(model, component),
             "amount",
         )
         for name, component in _COST_BREAKDOWN_COMPONENTS

@@ -16,7 +16,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import Any, cast
 
 import ohlryn.backtest.randomness as _randomness
 from ohlryn import __version__
@@ -29,7 +29,7 @@ from ohlryn.backtest._validation import (
     _require_stable_key,
     require_utc_datetime,
 )
-from ohlryn.backtest.spec import BacktestSpec
+from ohlryn.backtest.spec import BacktestSpec, InstrumentSpec
 
 RUN_ARTIFACT_SCHEMA_VERSION = 1
 _RUN_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
@@ -184,7 +184,10 @@ class ArtifactDataset:
         # Pass records through untouched: coercing here would turn a mapping or
         # a string into a silently valid record sequence and defeat the array
         # check that __post_init__ is responsible for.
-        return cls(ArtifactDatasetState.PRESENT, records)
+        return cls(
+            ArtifactDatasetState.PRESENT,
+            cast(tuple[Mapping[str, Any], ...], records),
+        )
 
     @classmethod
     def not_applicable(cls, reason: str) -> ArtifactDataset:
@@ -383,7 +386,9 @@ def _validate_provenance_coverage(
             "run manifest strategy_fingerprints keys must exactly match strategy ids"
         )
 
-    instrument_ids = {instrument.id for instrument in spec.instruments}
+    instrument_ids = {
+        instrument.id for instrument in cast(tuple[InstrumentSpec, ...], spec.instruments)
+    }
     if set(data_fingerprints) != instrument_ids:
         raise SpecValidationError(
             "run manifest data_fingerprints keys must exactly match instrument ids"

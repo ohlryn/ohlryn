@@ -8,7 +8,7 @@ import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, ClassVar, cast
 
 from ohlryn._validation import (
     SpecValidationError,
@@ -63,7 +63,7 @@ class Candle:
 class CandleFrame:
     """Ordered candles for one instrument and one fixed positive timeframe."""
 
-    __hash__ = None
+    __hash__: ClassVar[None] = None  # type: ignore[assignment]
 
     instrument_id: str
     timeframe: timedelta
@@ -136,7 +136,7 @@ class CandleFrame:
                     "close": candle.close,
                     "volume": candle.volume,
                 }
-                for candle in self.candles
+                for candle in cast(tuple[Candle, ...], self.candles)
             ],
         }
         return json.dumps(

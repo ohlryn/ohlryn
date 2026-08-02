@@ -294,7 +294,7 @@ class StrategyLoader[StrategyT]:
                     continue
                 if inspect.isabstract(value):
                     abstract_strategies.append(value)
-                    missing = ", ".join(sorted(value.__abstractmethods__))
+                    missing = ", ".join(sorted(getattr(value, "__abstractmethods__", ())))
                     invalid_candidates.setdefault(
                         value.__name__, (path, f"abstract callbacks are not implemented: {missing}")
                     )
@@ -323,7 +323,7 @@ class StrategyLoader[StrategyT]:
             elif abstract_strategies:
                 details = "; ".join(
                     f"{candidate.__name__}: abstract callbacks are not implemented: "
-                    f"{', '.join(sorted(candidate.__abstractmethods__))}"
+                    f"{', '.join(sorted(getattr(candidate, "__abstractmethods__", ())))}"
                     for candidate in sorted(
                         abstract_strategies, key=lambda candidate: candidate.__name__
                     )

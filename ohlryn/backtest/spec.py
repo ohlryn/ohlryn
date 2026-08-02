@@ -9,7 +9,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Any
+from typing import Any, ClassVar, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from ohlryn.backtest._validation import (
@@ -310,7 +310,7 @@ class StrategyConfig:
 class BacktestSpec:
     """Resolved immutable backtest run specification."""
 
-    __hash__ = None
+    __hash__: ClassVar[None] = None  # type: ignore[assignment]
 
     schema_version: int
     strategies: tuple[StrategyConfig, ...]
@@ -349,7 +349,8 @@ class BacktestSpec:
         )
         if not self.instruments:
             raise SpecValidationError("instruments must contain at least one instrument")
-        ids = [instrument.id for instrument in self.instruments]
+        instruments = cast(tuple[InstrumentSpec, ...], self.instruments)
+        ids = [instrument.id for instrument in instruments]
         if len(ids) != len(set(ids)):
             raise SpecValidationError("duplicate instrument id")
         _validate_strategy_instrument_ids(self.strategies, set(ids))
@@ -371,11 +372,11 @@ class BacktestSpec:
             _coerce_liquidation_policy(self.liquidation_policy, "liquidation_policy"),
         )
         _validate_risk_policy_compatibility(
-            self.account,
-            self.mark_policy,
-            self.liquidation_policy,
+            cast(AccountSpec, self.account),
+            cast(MarkPolicySpec, self.mark_policy),
+            cast(LiquidationPolicySpec, self.liquidation_policy),
         )
-        _validate_settlement_currencies(self.account, self.instruments)
+        _validate_settlement_currencies(cast(AccountSpec, self.account), instruments)
         for name in _OPAQUE_PROFILE_FIELDS:
             value = _require_mapping(getattr(self, name), name)
             object.__setattr__(self, name, _freeze_mapping(value))
@@ -611,7 +612,7 @@ def _validate_risk_policy_compatibility(
     mark_policy: MarkPolicySpec,
     liquidation_policy: LiquidationPolicySpec,
 ) -> None:
-    margin_policy = account.margin.policy
+    margin_policy = cast(MarginSpec, account.margin).policy
     mark = mark_policy.policy
     rate = liquidation_policy.maintenance_margin_rate
     if margin_policy is MarginPolicy.CASH:
@@ -636,7 +637,10 @@ def _validate_settlement_currencies(
 ) -> None:
     conversion = account.fx_conversion
     routes = (
-        {(rate.from_currency, rate.to_currency) for rate in conversion.rates}
+        {
+            (rate.from_currency, rate.to_currency)
+            for rate in cast(FxConversionSpec, conversion).rates
+        }
         if conversion is not None
         else set()
     )

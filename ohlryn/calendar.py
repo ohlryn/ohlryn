@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime, time, timedelta
 from enum import StrEnum
 from functools import cache
-from typing import Never
+from typing import Never, cast
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -81,7 +81,7 @@ def get_calendar(
     spec = calendar_id if isinstance(calendar_id, TradingCalendarSpec) else None
     requested_id = spec.id if spec is not None else calendar_id
     try:
-        normalized = CalendarId(requested_id)
+        normalized = CalendarId(cast(str, requested_id))
         calendar = _calendars()[normalized]
     except (KeyError, ValueError) as exc:
         available = ", ".join(calendar.value for calendar in CalendarId)
