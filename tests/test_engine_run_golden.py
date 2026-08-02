@@ -68,11 +68,19 @@ _CASES: dict[str, dict[str, object]] = {
     },
 }
 
+# A digest moves for two different reasons, and telling them apart is the whole
+# point of recording one. Either the run decided something else -- which is a
+# divergence and needs deciding -- or the artifact attests the same run
+# differently. The second happens whenever the contract source changes, because
+# a strategy is attested by the source of every class it inherits from. Only the
+# per-file comparison separates them, so a re-baseline states which kind it is:
+# either the datasets are unchanged and the manifest alone moved, or a
+# behavioural divergence was reviewed and decided.
 _EXPECTED_DIGESTS: dict[str, str] = {
-    "levered_liquidation": "7b8b5e5d12b298db15fbf7d729ae575eabb081bbfe7da0441ba9146bbbb03267",
-    "scale_in": "a0244f94c0efd2637ef2774958e09ae27478243e6778596a9c1b87d50dabf5da",
-    "short_round_trip": "a440ba51de6443a90b992fe06e639873c06e9ac189fcd5ab2b55499c4a2a7f7f",
-    "signal_entry_and_exit": "3429f3537a22745e0e1465b2f65d644fd94ca7d7104e12544e658c72efb211d0",
+    "levered_liquidation": "82be55b4b44db7b2a0c30b0b46c90e8f81b14ef33dbbb6c7297530752e291205",
+    "scale_in": "9bf1ebe780cac0e6d43ca7013a66624a573a88d9a97a313243bb820a94e7d301",
+    "short_round_trip": "b37676ea7e755a5f3dd0cfce6f8242d212d6f5a838c1869cdef4bc7d01238e72",
+    "signal_entry_and_exit": "70f23c25adea7fb057261039102d3d60925e69ce2a825d619a24db5d11cff62d",
 }
 
 

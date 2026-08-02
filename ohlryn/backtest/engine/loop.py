@@ -44,6 +44,7 @@ from ohlryn.models.trade import (
     Trade,
 )
 from ohlryn.strategy import IStrategy
+from ohlryn.strategy.capabilities import preflight_strategy
 from ohlryn.strategy.services import RiskManager
 
 logger = logging.getLogger(__name__)
@@ -105,9 +106,11 @@ class StrategyRun:
     # document format that can only spell keys as text.
     strategy_params: dict | None = None
     pair_params: dict[str, dict] | None = None
-    # Named signal filters, handed to the strategy untouched. The base contract
-    # declines them, so a run that sets this needs a strategy that overrides
-    # `apply_filters` and resolves the names itself.
+    # Named signal filters. Resolving a name into a function is not part of this
+    # contract and no capability provides it, so a run that states a non-empty
+    # list here is refused when it is built rather than run with the names
+    # ignored. A strategy that filters does so inside the signal callbacks it
+    # already owns.
     filters: list[tuple[str, str]] | None = None
     capital_weight: float = 1.0
     strategy_id: str | None = None
@@ -281,6 +284,14 @@ class Backtester:
             for pair in strategy_run.pairs:
                 if (pair, sid) in self.strategy_map:
                     self.strategy_map[(pair, sid)].strategy_id = sid
+
+        # The check is on the built instance and not on the class, because only
+        # the instance carries what the constructor was handed. It runs here,
+        # below injection and above the walk, so a strategy needing a capability
+        # this runtime does not provide is refused rather than run with that
+        # part of its behaviour dropped in silence.
+        for strategy in self.strategies:
+            preflight_strategy(strategy)
 
         # Detect which strategies rank candidates or place grid levels.
         self._has_ranking: dict[str, bool] = {}
@@ -883,7 +894,7 @@ class Backtester:
         _schedule_original_set_keys: dict[tuple[str, str], tuple] = {}
 
         async def _analyze(strategy: IStrategy, pair: str, df: pd.DataFrame) -> pd.DataFrame:
-            """Indicators, then signals, then filters."""
+            """Indicators, then signals."""
             df = await strategy.calculate_indicators(pair, df)
             df["enter_long"] = 0
             df["enter_short"] = 0
@@ -891,7 +902,6 @@ class Backtester:
             df["exit_short"] = 0
             df = await strategy.calculate_entry_trend(pair, df)
             df = await strategy.calculate_exit_trend(pair, df)
-            df = await strategy.apply_filters(pair, df)
             df.index = pd.to_datetime(df["date"])
             return df
 

@@ -77,6 +77,14 @@ _STRATEGY_CALLBACK_GROUPS = {
 }
 
 
+# Names the contract once carried and has since dropped, mapped to the capability
+# that would have to exist for them to mean anything. A dropped name is not the
+# same as an absent one: source written against the older shape still defines it,
+# and because nothing calls it any more that code is unreachable rather than
+# wrong. Detecting the definition is what turns the removal into a refusal.
+_RETIRED_CALLBACKS = {"apply_filters": "strategy.filters"}
+
+
 class ManifestValidationError(ValueError):
     """Raised when a capability manifest has an unknown shape or value."""
 
@@ -227,6 +235,11 @@ def capabilities_for_strategy_type(strategy_type: type[Any]) -> frozenset[str]:
         required.add("strategy.callback.position_adjustment")
     if strategy_type.max_open_trades is not None:
         required.add("strategy.callback.ranking")
+    for name, capability in _RETIRED_CALLBACKS.items():
+        # The contract no longer declares the name, so defining it at all is the
+        # override; there is no inherited default to compare against.
+        if hasattr(strategy_type, name):  # inherited or declared here alike
+            required.add(capability)
 
     required.update(_validated_required_capabilities(strategy_type.required_capabilities))
     return frozenset(required)
@@ -246,6 +259,9 @@ def capabilities_for_strategy(strategy: object) -> frozenset[str]:
             required.add(capability)
     if "adjust_trade_position" in instance_attributes:
         required.add("strategy.callback.position_adjustment")
+    for name, capability in _RETIRED_CALLBACKS.items():
+        if name in instance_attributes:
+            required.add(capability)
     if strategy.filters:
         required.add("strategy.filters")
     required.update(_validated_required_capabilities(strategy.required_capabilities))

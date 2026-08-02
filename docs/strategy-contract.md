@@ -176,10 +176,14 @@ a group it does not execute is refused rather than silently ignored.
 | grid | `grid_entries(current_time, pair)` | 8 | empty list |
 | ranking | `rank_candidates(current_time, candidates)` | 3 | input order unchanged |
 
-`apply_filters` and `get_grid_entries_cache` are inherited helpers in the
-baseline rather than user overrides. Ohlryn keeps the cache helper contract.
-The vector builder/filter coupling is deliberately not copied: a non-empty
-legacy filter request is unsupported and must fail instead of being ignored.
+`get_grid_entries_cache` is an inherited helper in the baseline rather than a
+user override, and Ohlryn keeps that cache helper contract. The baseline's
+filter callback is not kept: the builder/filter coupling behind it is
+deliberately not copied. A non-empty legacy filter request is unsupported and
+fails instead of being ignored, and so does a strategy that still defines that
+callback -- nothing calls it, so defining it would otherwise leave that code
+unreachable rather than wrong. A strategy that filters does so inside the signal
+callbacks it already owns.
 
 The baseline contains four Python `bot_end` overrides, but its Python
 `IStrategy` did not declare the method and no audited baseline Python call site
@@ -266,14 +270,19 @@ schema version is `1`, and every capability has exactly one state:
 The bundled manifest is validated when loaded. Unknown schema versions, fields,
 states, and capability IDs are errors. `capabilities_for_strategy_type` detects
 the mandatory signal group, optional callback overrides, adjustment/ranking
-attributes, and explicit `required_capabilities`. `preflight_strategy` then
+attributes, explicit `required_capabilities`, and any name the contract has
+retired -- `apply_filters` is reserved for that reason, whether the strategy
+declares it or inherits it. `preflight_strategy` then
 accepts either a class or an initialized instance and rejects any unavailable
 group before execution. Engines must run instance preflight after constructor
 injection and before the first callback, because only the instance exposes
-non-empty legacy `filters`. The event-driven engine executes the mandatory
-signal group, `bot_start`, and the optional entry-control, risk-exit,
-adjustment, grid and ranking callbacks. The order and filter groups remain
-unsupported.
+non-empty legacy `filters`. The event-driven engine does so for every strategy
+it builds, so a strategy needing a capability the manifest does not mark
+supported is refused before the run walks a candle rather than executed with
+that part of its behaviour dropped. That engine executes the mandatory signal
+group, `bot_start`, and the
+optional entry-control, risk-exit, adjustment, grid and ranking callbacks. The
+order and filter groups remain unsupported.
 
 Current public support includes the strategy source contract, callback domain
 values, injected service protocols, identity-preserving imports, capability

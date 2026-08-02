@@ -7,15 +7,19 @@ from datetime import timedelta
 import pytest
 from _engine_backtest import (
     _EPOCH,
+    _LONG_LEG,
     _PAIR,
     _TIMEFRAME,
     _build,
     _EnterThenExitStrategy,
+    _redacted_22519de132dfa21e,
     _RankingStrategy,
 )
 
-from ohlryn.backtest.engine.loop import _declares_own
+from ohlryn.backtest.engine.loop import StrategyRun, _declares_own
+from ohlryn.models.trade import OrderSpec, OrderType
 from ohlryn.strategy import IStrategy
+from ohlryn.strategy.capabilities import UnavailableCapabilityError
 
 
 def test_the_loop_opens_and_closes_a_round_trip_on_its_signals():
@@ -98,3 +102,87 @@ def test_a_strategy_is_started_before_the_run_has_any_market_time_to_offer():
     assert len(strategy_cls.started) == 1
     bar = strategy_cls.started[0]
     assert bar is None or bar.empty
+
+
+class _OrderPlacingStrategy(_EnterThenExitStrategy):
+    """Place its entries as resting limits instead of taking the next open."""
+
+    async def get_entry_order(self, current_time, pair, price, side, retry_count, tag):
+        return OrderSpec(order_type=OrderType.LIMIT, price=price)
+
+
+def test_a_run_refuses_a_strategy_needing_a_capability_it_does_not_provide():
+    # A strategy that decides its own order placement is not half-run with that
+    # decision dropped: nothing would report that the run ignored it.
+    with pytest.raises(UnavailableCapabilityError, match="strategy.callback.orders"):
+        _build(_OrderPlacingStrategy, [100.0, 100.0, 110.0])
+
+
+def test_a_run_refuses_a_capability_only_the_built_strategy_reveals():
+    # Named filters are handed to the instance, so a check on the class alone
+    # sees nothing: what the run has to preflight is what it built.
+    run = StrategyRun(
+        timeframe=_TIMEFRAME,
+        pairs=[_PAIR],
+        strategy_cls=_EnterThenExitStrategy,
+        strategy_id="example",
+        filters=[("legacy", "long_enter")],
+    )
+
+    with pytest.raises(UnavailableCapabilityError, match="strategy.filters"):
+        _build(_EnterThenExitStrategy, [100.0, 100.0, 110.0], strategy_runs=[run])
+
+
+def test_a_run_refuses_a_capability_only_one_instruments_instance_carries():
+    # An instrument with its own parameters gets its own strategy instance, and
+    # a capability can reach that one alone. Checking the instance the rest of
+    # the run shares would clear it on the strength of a clean sibling.
+    run = StrategyRun(
+        timeframe=_TIMEFRAME,
+        pairs=[_PAIR, _LONG_LEG],
+        strategy_cls=_EnterThenExitStrategy,
+        strategy_id="example",
+        pair_params={_LONG_LEG: {"required_capabilities": frozenset({"strategy.filters"})}},
+    )
+
+    with pytest.raises(UnavailableCapabilityError, match="strategy.filters"):
+        _build(_EnterThenExitStrategy, [100.0, 100.0, 110.0], strategy_runs=[run])
+
+
+class _StartedOrderPlacingStrategy(_OrderPlacingStrategy):
+    """Record having been started, while needing what the run cannot provide."""
+
+    started: list[bool] = []
+
+    async def bot_start(self):
+        type(self).started.append(True)
+
+
+def test_a_refusal_lands_before_the_strategy_is_started():
+    # Building the run is where the refusal belongs. Checking any later would
+    # have started -- and so let set itself up -- a strategy the run refuses.
+    strategy_cls = type("_StartedOrderPlacing", (_StartedOrderPlacingStrategy,), {"started": []})
+
+    with pytest.raises(UnavailableCapabilityError):
+        _build(strategy_cls, [100.0, 100.0, 110.0]).run()
+
+    assert strategy_cls.started == []
+
+
+class _FullyProvidedStrategy(_redacted_22519de132dfa21e):
+    """Rest a ladder, rank the candidates for it, and add to what it holds."""
+
+    position_adjustment_enable = True
+
+    async def rank_candidates(self, current_time, candidates):
+        return candidates
+
+
+def test_a_run_accepts_a_strategy_on_the_callback_groups_it_does_provide():
+    # The refusal is specific to what is unprovided. Four groups the manifest
+    # marks supported at once -- entry control, the ladder, ranking and position
+    # adjustment -- have to build, or preflight denies the delivered contract.
+    engine = _build(_FullyProvidedStrategy, [100.0, 100.0, 110.0])
+
+    assert engine._has_grid["example"] is True
+    assert engine._has_ranking["example"] is True

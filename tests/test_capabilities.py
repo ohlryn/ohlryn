@@ -226,3 +226,72 @@ def test_instance_preflight_includes_constructor_required_capabilities():
 
     with pytest.raises(UnavailableCapabilityError, match="strategy.callback.orders"):
         preflight_strategy(strategy)
+
+
+def test_a_retired_callback_is_detected_on_a_base_the_strategy_inherits():
+    # The shape this guard is for: source written against the older contract
+    # keeps the name on a base, and the strategy that runs declares only its
+    # signals. Asking what the class itself defines would see nothing.
+    from ohlryn.strategy import IStrategy
+    from ohlryn.strategy.capabilities import capabilities_for_strategy_type
+
+    class FilteringBase(IStrategy):
+        async def apply_filters(self, pair, dataframe):
+            return dataframe
+
+    class Strategy(FilteringBase):
+        async def calculate_indicators(self, pair, dataframe):
+            return dataframe
+
+        async def calculate_entry_trend(self, pair, dataframe):
+            return dataframe
+
+        async def calculate_exit_trend(self, pair, dataframe):
+            return dataframe
+
+    assert "strategy.filters" in capabilities_for_strategy_type(Strategy)
+
+
+def test_preflight_refuses_a_strategy_written_against_a_retired_callback():
+    # Dropping the callback from the contract is what makes this necessary: the
+    # name no longer resolves to anything the run calls, so a class still
+    # defining it would be run with that code never reached.
+    from ohlryn.strategy import IStrategy
+    from ohlryn.strategy.capabilities import UnavailableCapabilityError, preflight_strategy
+
+    class FilteringStrategy(IStrategy):
+        async def calculate_indicators(self, pair, dataframe):
+            return dataframe
+
+        async def calculate_entry_trend(self, pair, dataframe):
+            return dataframe
+
+        async def calculate_exit_trend(self, pair, dataframe):
+            return dataframe
+
+        async def apply_filters(self, pair, dataframe):
+            return dataframe
+
+    with pytest.raises(UnavailableCapabilityError, match="strategy.filters"):
+        preflight_strategy(FilteringStrategy)
+
+
+def test_instance_preflight_sees_a_retired_callback_bound_at_construction():
+    from ohlryn.strategy import IStrategy
+    from ohlryn.strategy.capabilities import UnavailableCapabilityError, preflight_strategy
+
+    class Strategy(IStrategy):
+        async def calculate_indicators(self, pair, dataframe):
+            return dataframe
+
+        async def calculate_entry_trend(self, pair, dataframe):
+            return dataframe
+
+        async def calculate_exit_trend(self, pair, dataframe):
+            return dataframe
+
+    strategy = Strategy("1h", object(), object(), object())
+    strategy.apply_filters = lambda pair, dataframe: dataframe
+
+    with pytest.raises(UnavailableCapabilityError, match="strategy.filters"):
+        preflight_strategy(strategy)

@@ -78,7 +78,6 @@ def test_public_callback_and_class_attribute_surface_is_complete():
     assert callbacks == {
         "adjust_trade_position",
         "after_close_position",
-        "apply_filters",
         "bot_end",
         "bot_start",
         "calculate_entry_trend",

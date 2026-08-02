@@ -122,8 +122,12 @@ The engine injects minimal in-memory implementations of the existing
 once; this runtime does not invoke `bot_end`, so a strategy that implements it
 is not called back. Entry control, risk exits, position adjustment, grid
 ladders and cross-instrument ranking are executed through the callbacks that
-declare them. Signal filters are not: the base contract declines them, and a
-run that sets them needs a strategy that resolves the names itself.
+declare them. No callback executes named signal filters: resolving a filter name
+into a function is not part of this contract. A run that states a non-empty
+filter list is refused when it is built rather than run with those names
+ignored, and so is a strategy still defining the filter callback the contract
+used to carry. A strategy that filters does so inside the signal callbacks it
+already owns.
 `DataProvider` has no market timestamps or data during `bot_start`; its raw and
 analyzed methods return empty DataFrames. For the duration of a callback pass it
 exposes the whole executed timeline — of every instrument, not only the one the
@@ -225,7 +229,13 @@ Consequently an unrelated trusted Python source anywhere below
 
 ## Unsupported scope
 
-Signal filters, reaggregation inputs, walk-forward orchestration, and
-live/paper/deploy execution are outside this path and fail closed where
-applicable. A cash margin account is refused at construction rather than run
-without a liquidation rule.
+Named signal filters, order placement, reaggregation inputs, walk-forward
+orchestration, and live/paper/deploy execution are outside this path and fail
+closed where applicable. A run that reaches for one of them is refused when it
+is built, before any callback is asked, rather than run with that part of its
+behaviour dropped in silence: order placement from a strategy overriding the
+callbacks that decide it, named filters from a run stating a non-empty filter
+list or a strategy still carrying the retired filter callback, and the rest from
+a strategy declaring the capability outright. A cash
+margin account is refused at construction rather than run without a liquidation
+rule.

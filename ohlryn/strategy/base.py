@@ -148,13 +148,6 @@ class IStrategy(ABC):
     ) -> bool | tuple[bool, str | None]:
         return False
 
-    async def apply_filters(self, pair: str, dataframe: pd.DataFrame) -> pd.DataFrame:
-        if self.filters:
-            raise NotImplementedError(
-                "strategy filters are not implemented by this capability slice"
-            )
-        return dataframe
-
     async def custom_stake_amount(
         self,
         current_time: datetime,
