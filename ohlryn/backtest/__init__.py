@@ -22,6 +22,8 @@ from ohlryn.backtest.execution import (
     ExecutionStage,
     resolve_execution_stage_order,
     resolve_grid_entry_fill_price,
+    resolve_long_entry_target_fill_price,
+    resolve_short_entry_target_fill_price,
     resolve_stop_loss_fill_price,
     resolve_take_profit_fill_price,
 )
@@ -200,6 +202,8 @@ __all__ = [
     "resolve_execution_stage_order",
     "resolve_seed",
     "resolve_grid_entry_fill_price",
+    "resolve_long_entry_target_fill_price",
+    "resolve_short_entry_target_fill_price",
     "resolve_stop_loss_fill_price",
     "resolve_take_profit_fill_price",
 ]

@@ -14,6 +14,7 @@ from _engine_backtest import (
     _EnterThenExitStrategy,
     _redacted_22519de132dfa21e,
     _RankingStrategy,
+    _SellingStrategy,
 )
 
 from ohlryn.backtest.engine.loop import StrategyRun, _declares_own
@@ -176,6 +177,114 @@ class _FullyProvidedStrategy(_redacted_22519de132dfa21e):
 
     async def rank_candidates(self, current_time, candidates):
         return candidates
+
+
+class _LongBreakoutEntryStrategy(_EnterThenExitStrategy):
+    """Use the canonical long target as a high-breakout trigger."""
+
+    async def calculate_exit_trend(self, pair, dataframe):
+        rows = dataframe.copy()
+        rows["exit_long"] = 0
+        return rows
+
+    async def long_entry_target(self, current_time, pair, current_rate, tag):
+        return 110.0
+
+
+class _TupleLongBreakoutEntryStrategy(_LongBreakoutEntryStrategy):
+    """The existing tuple form follows the same canonical long contract."""
+
+    async def long_entry_target(self, current_time, pair, current_rate, tag):
+        return (110.0, "generic")
+
+
+class _RankedLongBreakoutEntryStrategy(_LongBreakoutEntryStrategy):
+    async def rank_candidates(self, current_time, candidates):
+        return candidates
+
+
+class _CandidateLongBreakoutEntryStrategy(_RankedLongBreakoutEntryStrategy):
+    async def long_entry_target(self, current_time, pair, current_rate, tag):
+        from ohlryn.models.trade import EntryCandidate, PositionSide
+
+        return EntryCandidate(
+            pair=pair,
+            strategy_id="example",
+            side=PositionSide.LONG,
+            entry_price=110.0,
+            tag=tag,
+        )
+
+
+class _ShortBreakoutEntryStrategy(_SellingStrategy):
+    async def short_entry_target(self, current_time, pair, current_rate, tag):
+        return 90.0
+
+
+def test_a_long_entry_target_fills_a_gap_at_the_candle_open():
+    trades, _ = _build(
+        _LongBreakoutEntryStrategy,
+        [100.0, 100.0, 115.0],
+        opens=[100.0, 100.0, 115.0],
+    ).run()
+
+    assert len(trades) == 1
+    assert trades[0].entry_price == 115.0
+
+
+def test_a_long_entry_target_fills_an_intrabar_trigger_at_its_trigger():
+    trades, _ = _build(
+        _LongBreakoutEntryStrategy,
+        [100.0, 100.0, 111.0],
+        opens=[100.0, 100.0, 100.0],
+    ).run()
+
+    assert len(trades) == 1
+    assert trades[0].entry_price == 110.0
+
+
+def test_a_tuple_long_entry_target_uses_the_same_gap_fill():
+    trades, _ = _build(
+        _TupleLongBreakoutEntryStrategy,
+        [100.0, 100.0, 115.0],
+        opens=[100.0, 100.0, 115.0],
+    ).run()
+
+    assert len(trades) == 1
+    assert trades[0].entry_price == 115.0
+
+
+def test_a_ranked_long_entry_target_uses_the_same_gap_fill():
+    trades, _ = _build(
+        _RankedLongBreakoutEntryStrategy,
+        [100.0, 100.0, 115.0],
+        opens=[100.0, 100.0, 115.0],
+    ).run()
+
+    assert len(trades) == 1
+    assert trades[0].entry_price == 115.0
+
+
+def test_a_long_entry_candidate_uses_the_same_gap_fill():
+    trades, _ = _build(
+        _CandidateLongBreakoutEntryStrategy,
+        [100.0, 100.0, 115.0],
+        opens=[100.0, 100.0, 115.0],
+    ).run()
+
+    assert len(trades) == 1
+    assert trades[0].entry_price == 115.0
+
+
+def test_a_short_entry_target_fills_a_gap_at_the_candle_open():
+    trades, _ = _build(
+        _ShortBreakoutEntryStrategy,
+        [100.0, 100.0, 85.0],
+        opens=[100.0, 100.0, 85.0],
+    ).run()
+
+    assert len(trades) == 1
+    assert trades[0].entry_price == 85.0
 
 
 def test_a_run_accepts_a_strategy_on_the_callback_groups_it_does_provide():

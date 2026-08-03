@@ -154,6 +154,54 @@ def resolve_grid_entry_fill_price(
     return open_price if open_price > level_price else level_price
 
 
+def resolve_long_entry_target_fill_price(
+    *,
+    trigger_price: int | float,
+    open_price: int | float,
+    low_price: int | float,
+    high_price: int | float,
+) -> int | float | None:
+    """Return the fill for the canonical long entry target, or ``None``.
+
+    An opening price at or above the trigger is a gap-through market fill at the
+    open. Otherwise the candle must reach the trigger and fills there.
+    """
+
+    trigger_price, open_price, low_price, high_price = _require_trigger_inputs(
+        "long entry target",
+        PositionSide.LONG,
+        trigger_price,
+        open_price,
+        low_price,
+        high_price,
+    )
+    if high_price < trigger_price:
+        return None
+    return open_price if open_price >= trigger_price else trigger_price
+
+
+def resolve_short_entry_target_fill_price(
+    *,
+    trigger_price: int | float,
+    open_price: int | float,
+    low_price: int | float,
+    high_price: int | float,
+) -> int | float | None:
+    """Return the fill for the canonical short entry target, or ``None``."""
+
+    trigger_price, open_price, low_price, high_price = _require_trigger_inputs(
+        "short entry target",
+        PositionSide.SHORT,
+        trigger_price,
+        open_price,
+        low_price,
+        high_price,
+    )
+    if low_price > trigger_price:
+        return None
+    return open_price if open_price <= trigger_price else trigger_price
+
+
 def _require_trigger_inputs(
     label: str,
     side: PositionSide,
@@ -186,6 +234,8 @@ __all__ = [
     "ExecutionStage",
     "resolve_execution_stage_order",
     "resolve_grid_entry_fill_price",
+    "resolve_long_entry_target_fill_price",
+    "resolve_short_entry_target_fill_price",
     "resolve_stop_loss_fill_price",
     "resolve_take_profit_fill_price",
 ]

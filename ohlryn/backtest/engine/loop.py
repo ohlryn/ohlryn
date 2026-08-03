@@ -29,6 +29,8 @@ from ohlryn.backtest.engine.schedule_params import build_parameter_schedule
 from ohlryn.backtest.engine.sessions import normalize_session_name
 from ohlryn.backtest.execution import (
     resolve_grid_entry_fill_price,
+    resolve_long_entry_target_fill_price,
+    resolve_short_entry_target_fill_price,
     resolve_stop_loss_fill_price,
     resolve_take_profit_fill_price,
 )
@@ -48,6 +50,29 @@ from ohlryn.strategy.capabilities import preflight_strategy
 from ohlryn.strategy.services import RiskManager
 
 logger = logging.getLogger(__name__)
+
+
+def _resolve_entry_target_fill_price(
+    signal: EntryTarget,
+    side: PositionSide,
+    open_price: float,
+    low_price: float,
+    high_price: float,
+) -> float | None:
+    """Resolve the side-mirrored canonical entry target contracts."""
+    if side is PositionSide.LONG:
+        return resolve_long_entry_target_fill_price(
+            trigger_price=signal.target_price,
+            open_price=open_price,
+            low_price=low_price,
+            high_price=high_price,
+        )
+    return resolve_short_entry_target_fill_price(
+        trigger_price=signal.target_price,
+        open_price=open_price,
+        low_price=low_price,
+        high_price=high_price,
+    )
 
 
 def _as_utc(value: datetime) -> datetime:
@@ -352,17 +377,32 @@ class Backtester:
             if isinstance(signal_result, EntryCandidate):
                 candidate = signal_result
                 candidate.strategy_id = strategy_id
-                if low_price <= candidate.entry_price <= high_price:
+                fill_price = _resolve_entry_target_fill_price(
+                    EntryTarget(candidate.entry_price),
+                    side,
+                    target_price,
+                    low_price,
+                    high_price,
+                )
+                if fill_price is not None:
+                    candidate.entry_price = fill_price
                     return candidate
                 continue
 
             signal = EntryTarget.from_result(signal_result, default_tag=enter_tag)
-            if signal and low_price <= signal.target_price <= high_price:
+            fill_price = (
+                _resolve_entry_target_fill_price(
+                    signal, side, target_price, low_price, high_price
+                )
+                if signal
+                else None
+            )
+            if fill_price is not None:
                 return EntryCandidate(
                     pair=pair,
                     strategy_id=strategy_id,
                     side=side,
-                    entry_price=signal.target_price,
+                    entry_price=fill_price,
                     tag=signal.tag if signal.tag else enter_tag,
                 )
         return None
@@ -1261,14 +1301,20 @@ class Backtester:
                                 long_signal_result, default_tag=enter_tag
                             )
                             if long_signal:
-                                signal_price = long_signal.target_price
+                                signal_price = _resolve_entry_target_fill_price(
+                                    long_signal,
+                                    PositionSide.LONG,
+                                    target_price,
+                                    low_price,
+                                    high_price,
+                                )
                                 _risk_scale = (
                                     self.risk_manager.get_entry_scale(strategy_id, current_time)
                                     if self.risk_manager
                                     else 1.0
                                 )
                                 if (
-                                    low_price <= signal_price <= high_price
+                                    signal_price is not None
                                     and _risk_scale > 0.0
                                     and await strategy.confirm_trade_entry(
                                         current_time=current_time,
@@ -1311,14 +1357,20 @@ class Backtester:
                                 short_signal_result, default_tag=enter_tag
                             )
                             if short_signal:
-                                signal_price = short_signal.target_price
+                                signal_price = _resolve_entry_target_fill_price(
+                                    short_signal,
+                                    PositionSide.SHORT,
+                                    target_price,
+                                    low_price,
+                                    high_price,
+                                )
                                 _risk_scale = (
                                     self.risk_manager.get_entry_scale(strategy_id, current_time)
                                     if self.risk_manager
                                     else 1.0
                                 )
                                 if (
-                                    low_price <= signal_price <= high_price
+                                    signal_price is not None
                                     and _risk_scale > 0.0
                                     and await strategy.confirm_trade_entry(
                                         current_time=current_time,

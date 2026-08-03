@@ -346,6 +346,51 @@ class TestGridEntryFillPrice:
         assert self._resolve(9.9, 10.0, 9.9, 10.2) == 9.9
 
 
+class TestLongEntryTargetFillPrice:
+    @staticmethod
+    def _resolve(trigger, open_, low, high):
+        from ohlryn.backtest import resolve_long_entry_target_fill_price
+
+        return resolve_long_entry_target_fill_price(
+            trigger_price=trigger,
+            open_price=open_,
+            low_price=low,
+            high_price=high,
+        )
+
+    def test_unreached_trigger_does_not_fill(self) -> None:
+        assert self._resolve(110.0, 100.0, 99.0, 109.0) is None
+
+    def test_intrabar_trigger_fills_at_the_trigger_price(self) -> None:
+        assert self._resolve(110.0, 100.0, 99.0, 112.0) == 110.0
+
+    def test_touching_the_trigger_exactly_fills(self) -> None:
+        assert self._resolve(110.0, 100.0, 99.0, 110.0) == 110.0
+
+    def test_gap_above_trigger_fills_at_the_open(self) -> None:
+        assert self._resolve(110.0, 115.0, 114.0, 116.0) == 115.0
+
+
+class TestShortEntryTargetFillPrice:
+    @staticmethod
+    def _resolve(trigger, open_, low, high):
+        from ohlryn.backtest import resolve_short_entry_target_fill_price
+
+        return resolve_short_entry_target_fill_price(
+            trigger_price=trigger,
+            open_price=open_,
+            low_price=low,
+            high_price=high,
+        )
+
+    def test_unreached_trigger_does_not_fill(self) -> None:
+        assert self._resolve(90.0, 100.0, 91.0, 101.0) is None
+
+    def test_intrabar_trigger_fills_at_the_trigger_price(self) -> None:
+        assert self._resolve(90.0, 100.0, 88.0, 101.0) == 90.0
+
+    def test_gap_below_trigger_fills_at_the_open(self) -> None:
+        assert self._resolve(90.0, 85.0, 84.0, 86.0) == 85.0
 class TestShortRiskFillPrices:
     @staticmethod
     def _sl(stop, open_, low, high):

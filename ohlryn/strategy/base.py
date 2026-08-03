@@ -164,6 +164,7 @@ class IStrategy(ABC):
         current_rate: float,
         tag: str | None,
     ) -> float | tuple[float, str | None] | EntryCandidate | None:
+        """Return the long high-breakout trigger price, or ``None`` to decline."""
         return current_rate
 
     async def short_entry_target(
@@ -173,6 +174,7 @@ class IStrategy(ABC):
         current_rate: float,
         tag: str | None,
     ) -> float | tuple[float, str | None] | EntryCandidate | None:
+        """Return the short low-breakout trigger price, or ``None`` to decline."""
         return current_rate
 
     async def custom_stop_loss(

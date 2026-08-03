@@ -163,8 +163,8 @@ a group it does not execute is refused rather than silently ignored.
 | signals | `calculate_exit_trend(pair, dataframe)` | 47 | abstract |
 | entry | `confirm_trade_entry(current_time, pair, side)` | 6 | `True` |
 | entry | `custom_stake_amount(current_time, pair, current_rate, side)` | 45 | injected capital |
-| entry | `long_entry_target(current_time, pair, current_rate, tag)` | 2 | current rate; ranking may return `EntryCandidate` |
-| entry | `short_entry_target(current_time, pair, current_rate, tag)` | 2 | current rate; ranking may return `EntryCandidate` |
+| entry | `long_entry_target(current_time, pair, current_rate, tag)` | 2 | long high-breakout trigger; gap=open, intrabar=target; ranking may return `EntryCandidate` |
+| entry | `short_entry_target(current_time, pair, current_rate, tag)` | 2 | short low-breakout trigger; gap=open, intrabar=target; ranking may return `EntryCandidate` |
 | order | `get_entry_order(...)` | 1 | market order at supplied price |
 | order | `get_exit_order(...)` | 0 | market order at supplied price |
 | order | `get_adjust_order(...)` | 0 | market order at supplied price |
