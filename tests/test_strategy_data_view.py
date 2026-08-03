@@ -8,6 +8,8 @@ import pandas as pd
 import pytest
 from _market_series import open_interest_series
 
+from ohlryn.backtest.engine.data import HistoricalDataSource, StrategyDataProxy
+from ohlryn.backtest.engine.market import MarketType
 from ohlryn.data import (
     CandleFrame,
     InMemoryCandleReader,
@@ -340,6 +342,33 @@ def test_strategy_view_reads_share_buffers_until_copy_on_write() -> None:
     assert first["signal"].tolist() == [-1, -1]
     assert second["signal"].tolist() == [1, 2]
     assert view.get_analyzed_dataframe("BTC-USDT", "1h")["signal"].tolist() == [1, 2]
+
+
+def test_strategy_data_proxies_isolate_in_place_signals_over_one_raw_source() -> None:
+    source = HistoricalDataSource(
+        start_date=datetime(2026, 1, 1, tzinfo=UTC),
+        end_date=datetime(2026, 1, 1, 2, tzinfo=UTC),
+        data_dir="/nonexistent",
+        market_type=MarketType.CRYPTO,
+        exchange="example-venue",
+        pair_session_map={"BTC-USDT": "always_open"},
+    )
+    source.dataframes[("BTC-USDT", "1h")] = to_strategy_frame(_frame())
+    first = StrategyDataProxy(source)
+    second = StrategyDataProxy(source)
+
+    first_analyzed = first.load_ohlcv_data("BTC-USDT", "1h")
+    second_analyzed = second.load_ohlcv_data("BTC-USDT", "1h")
+    first_analyzed["enter_long"] = [1, 0]
+    second_analyzed["enter_long"] = [0, 1]
+    first.dataframes[("BTC-USDT", "1h")] = first_analyzed
+    second.dataframes[("BTC-USDT", "1h")] = second_analyzed
+
+    assert "enter_long" not in source.dataframes[("BTC-USDT", "1h")]
+    assert "enter_long" not in first.load_ohlcv_data("BTC-USDT", "1h")
+    assert "enter_long" not in second.load_ohlcv_data("BTC-USDT", "1h")
+    assert first.get_analyzed_dataframe("BTC-USDT", "1h")["enter_long"].tolist() == [1, 0]
+    assert second.get_analyzed_dataframe("BTC-USDT", "1h")["enter_long"].tolist() == [0, 1]
 
 
 def test_strategy_view_rejects_non_exact_timeframe_for_existing_snapshot() -> None:
