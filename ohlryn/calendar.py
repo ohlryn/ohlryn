@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 from enum import StrEnum
 from functools import cache
 from typing import Never, cast
@@ -11,6 +12,7 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
+import pandas_market_calendars as mcal
 
 from ohlryn.backtest.spec import CalendarKind, TradingCalendarSpec
 
@@ -23,6 +25,7 @@ class CalendarId(StrEnum):
 
     ALWAYS_OPEN = "always_open"
     US_RTH = "us_rth"
+    NYSE_RTH = "nyse_rth"
     CME_GLOBEX = "cme_globex"
     OFF_US_RTH = "off_us_rth"
 
@@ -30,6 +33,7 @@ class CalendarId(StrEnum):
 _PROFILE_METADATA = {
     CalendarId.ALWAYS_OPEN: ("always_open", "1", "UTC"),
     CalendarId.US_RTH: ("exchange", "1", "America/New_York"),
+    CalendarId.NYSE_RTH: ("exchange", "1", "America/New_York"),
     CalendarId.CME_GLOBEX: ("exchange", "1", "America/New_York"),
     CalendarId.OFF_US_RTH: ("custom_weekly", "1", "America/New_York"),
 }
@@ -58,6 +62,20 @@ class TradingCalendar:
                 f"trading calendar {self.id.value!r} must use canonical profile metadata "
                 f"kind={expected[0]!r}, version={expected[1]!r}, timezone={expected[2]!r}"
             )
+
+
+@dataclass(frozen=True)
+class SessionBounds:
+    """One timezone-aware, half-open regular trading session."""
+
+    opens_at: datetime
+    closes_at: datetime
+
+    def __post_init__(self) -> None:
+        _require_aware(self.opens_at)
+        _require_aware(self.closes_at)
+        if self.opens_at >= self.closes_at:
+            raise ValueError("session bounds must have an open before their close")
 
 
 @cache
@@ -105,22 +123,82 @@ def get_calendar(
     return calendar
 
 
-def is_order_eligible(calendar: TradingCalendar, at: datetime) -> bool:
+@cache
+def _nyse_schedule_for(session_date: date) -> SessionBounds | None:
+    schedule = mcal.get_calendar("NYSE").schedule(
+        start_date=session_date,
+        end_date=session_date,
+        tz="America/New_York",
+    )
+    if schedule.empty:
+        return None
+    row = schedule.iloc[0]
+    return SessionBounds(
+        opens_at=row["market_open"].to_pydatetime(),
+        closes_at=row["market_close"].to_pydatetime(),
+    )
+
+
+def session_bounds(
+    calendar: TradingCalendar,
+    session_date: date,
+    *,
+    closure_overrides: Collection[date] = (),
+) -> SessionBounds | None:
+    """Return a profile's scheduled bounds, or ``None`` for a closed NYSE date.
+
+    Only the library-backed ``nyse_rth`` profile has date-level session bounds.
+    Explicit closure overrides take precedence over the provider schedule.
+    """
+
+    if calendar.id is not CalendarId.NYSE_RTH:
+        _raise_unsupported_session_bounds_profile(calendar.id)
+    if not isinstance(session_date, date) or isinstance(session_date, datetime):
+        raise ValueError("session date must be a date without a time")
+    if session_date in closure_overrides:
+        return None
+    return _nyse_schedule_for(session_date)
+
+
+def is_order_eligible(
+    calendar: TradingCalendar,
+    at: datetime,
+    *,
+    closure_overrides: Collection[date] = (),
+) -> bool:
     """Return whether an aware instant is open for new orders."""
 
     _require_aware(at)
     local = at.astimezone(calendar.timezone)
+    if calendar.id is CalendarId.NYSE_RTH:
+        bounds = session_bounds(calendar, local.date(), closure_overrides=closure_overrides)
+        return bounds is not None and bounds.opens_at <= local < bounds.closes_at
     minutes = local.hour * 60 + local.minute
     return _is_local_minute_eligible(calendar.id, local.weekday(), minutes)
 
 
-def next_open(calendar: TradingCalendar, at: datetime) -> datetime:
+def next_open(
+    calendar: TradingCalendar,
+    at: datetime,
+    *,
+    closure_overrides: Collection[date] = (),
+) -> datetime:
     """Return the first order-eligible instant at or after an aware instant."""
 
     _require_aware(at)
-    if is_order_eligible(calendar, at):
+    if is_order_eligible(calendar, at, closure_overrides=closure_overrides):
         return at
     local = at.astimezone(calendar.timezone)
+    if calendar.id is CalendarId.NYSE_RTH:
+        for offset in range(370):
+            bounds = session_bounds(
+                calendar,
+                local.date() + timedelta(days=offset),
+                closure_overrides=closure_overrides,
+            )
+            if bounds is not None and bounds.opens_at >= local:
+                return bounds.opens_at.astimezone(at.tzinfo)
+        raise RuntimeError(f"calendar {calendar.id.value} has no opening within one year")
     if calendar.id is CalendarId.OFF_US_RTH:
         candidate = datetime.combine(
             local.date(),
@@ -151,6 +229,8 @@ def intervals_overlap_open(
     calendar: TradingCalendar,
     starts: pd.DatetimeIndex,
     duration: timedelta,
+    *,
+    closure_overrides: Collection[date] = (),
 ) -> np.ndarray:
     """Return a mask for intervals containing an order-eligible instant."""
 
@@ -164,6 +244,8 @@ def intervals_overlap_open(
         return np.zeros(0, dtype=bool)
     if calendar.id is CalendarId.ALWAYS_OPEN:
         return np.ones(len(starts), dtype=bool)
+    if calendar.id is CalendarId.NYSE_RTH:
+        return _nyse_intervals_overlap_open(calendar, starts, duration, closure_overrides)
 
     local = starts.tz_convert(calendar.timezone)
     minute_of_week = (
@@ -185,6 +267,30 @@ def intervals_overlap_open(
         open_utc = starts[closed].tz_convert("UTC")
         mask[closed] = (following_open - open_utc) < duration
     return mask
+
+
+def _nyse_intervals_overlap_open(
+    calendar: TradingCalendar,
+    starts: pd.DatetimeIndex,
+    duration: timedelta,
+    closure_overrides: Collection[date],
+) -> np.ndarray:
+    result = np.zeros(len(starts), dtype=bool)
+    for index, start in enumerate(starts):
+        start_at = start.to_pydatetime()
+        end_at = start_at + duration
+        local_start = start_at.astimezone(calendar.timezone)
+        local_end = end_at.astimezone(calendar.timezone)
+        for offset in range((local_end.date() - local_start.date()).days + 1):
+            bounds = session_bounds(
+                calendar,
+                local_start.date() + timedelta(days=offset),
+                closure_overrides=closure_overrides,
+            )
+            if bounds is not None and start_at < bounds.closes_at and end_at > bounds.opens_at:
+                result[index] = True
+                break
+    return result
 
 
 def _require_aware(at: datetime) -> None:
@@ -220,6 +326,11 @@ def _raise_unsupported_profile(calendar_id: object) -> Never:
     raise ValueError(f"unsupported trading calendar profile: {value!r}")
 
 
+def _raise_unsupported_session_bounds_profile(calendar_id: object) -> Never:
+    value = getattr(calendar_id, "value", calendar_id)
+    raise ValueError(f"trading calendar profile has no session-boundary API: {value!r}")
+
+
 @cache
 def _minutes_to_next_open(calendar_id: CalendarId) -> np.ndarray:
     open_mask = np.fromiter(
@@ -252,9 +363,11 @@ def _minutes_to_next_open(calendar_id: CalendarId) -> np.ndarray:
 
 __all__ = [
     "CalendarId",
+    "SessionBounds",
     "TradingCalendar",
     "get_calendar",
     "intervals_overlap_open",
     "is_order_eligible",
     "next_open",
+    "session_bounds",
 ]

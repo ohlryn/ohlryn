@@ -17,7 +17,7 @@ The documentation is English-first. Korean translations live under `ko/`.
   deterministic catalog diagnostics, and explicit class selection.
 - [Trading calendar runtime](trading-calendar.md) — canonical profiles,
   order-eligibility and next-open semantics, candle-overlap filtering, and
-  unsupported holiday behavior.
+  library-backed NYSE holiday and early-close boundaries.
 - [Market data contract](market-data.md) — canonical CandleFrame identity,
   interval-complete reads, strategy DataFrame projection, source adapters,
   historical/live lifecycle, and application query boundary.
@@ -166,12 +166,12 @@ settlement currency requires an exact directed `from_currency` → reporting
 `to_currency` route; reverse routes and currency aliases are not inferred.
 
 `TradingCalendarSpec` identifies one canonical order-eligibility profile. The
-public runtime supports `always_open`, `us_rth`, `cme_globex`, and
+public runtime supports `always_open`, `us_rth`, `nyse_rth`, `cme_globex`, and
 `off_us_rth`, including DST-aware next openings and separate candle interval
-filtering. Candles are filtered into the declared profile at load time, keeping
-every bar whose interval overlaps an order-eligible instant, so session
-judgement never enters an execution loop. Holiday, early-close,
-custom-provider, and reaggregation behavior remain unsupported. See the
+filtering. `nyse_rth` adds library-backed NYSE holiday and early-close session
+boundaries; `us_rth` remains weekday-only. Candles are filtered into the declared profile at load time, keeping every bar whose interval overlaps an order-eligible instant, so session judgement never enters an execution loop.
+Custom-provider, custom early-close override, and reaggregation behavior remain
+unsupported. See the
 [trading calendar runtime contract](trading-calendar.md). The public spec can
 declare external FX inputs, but no runtime applies them, so a run declaring one
 is refused rather than run without it. Proportional cost application is owned at

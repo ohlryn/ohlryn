@@ -76,13 +76,16 @@ def test_public_docs_include_the_trading_calendar_runtime_contract():
         "from ohlryn.calendar import",
         "always_open",
         "us_rth",
+        "nyse_rth",
         "cme_globex",
         "off_us_rth",
         "from ohlryn.data import",
         "compatibility-only",
         "half-open",
         "DST",
-        "holiday and early-close calendars remain unsupported",
+        "pandas_market_calendars",
+        "SessionBounds",
+        "closure_overrides",
         "vector-bug",
     ):
         assert statement in calendar_doc

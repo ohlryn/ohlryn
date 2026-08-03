@@ -14,11 +14,13 @@ from datetime import UTC, datetime, timedelta
 
 from ohlryn.calendar import (
     CalendarId,
+    SessionBounds,
     TradingCalendar,
     get_calendar,
     intervals_overlap_open,
     is_order_eligible,
     next_open,
+    session_bounds,
 )
 
 calendar = get_calendar(CalendarId.US_RTH)
@@ -58,11 +60,43 @@ rejected.
 | --- | --- | --- | --- |
 | `always_open` | `always_open` | `UTC` | Every instant |
 | `us_rth` | `exchange` | `America/New_York` | Monday–Friday, 09:30–16:00 |
+| `nyse_rth` | `exchange` | `America/New_York` | NYSE schedule, including holidays and early closes |
 | `cme_globex` | `exchange` | `America/New_York` | Sunday 18:00–Friday 17:00, with a daily 17:00–18:00 break and a Friday 17:00–Sunday 18:00 weekend break |
 | `off_us_rth` | `custom_weekly` | `America/New_York` | Every instant outside Monday–Friday, 09:30–16:00 |
 
 Session ends are exclusive. For example, 16:00 New York time is closed for
-`us_rth` and open for `off_us_rth`.
+`us_rth` and open for `off_us_rth`. `us_rth` remains a weekday-only wall-clock
+profile; it does not gain NYSE holiday or early-close semantics.
+
+## NYSE schedule boundaries
+
+`nyse_rth` is the library-backed profile for a strategy that needs NYSE regular
+trading days rather than the weekday-only `us_rth` profile. Ohlryn uses
+`pandas_market_calendars` 5.x and its `NYSE` schedule internally, but does not
+expose provider objects or DataFrames. Use `session_bounds` to obtain the
+normalized `SessionBounds` for one local session date:
+
+```python
+from datetime import date
+
+calendar = get_calendar(CalendarId.NYSE_RTH)
+bounds = session_bounds(calendar, date(2026, 11, 27))
+assert bounds is not None
+assert bounds.opens_at.tzinfo is not None
+assert bounds.closes_at.tzinfo is not None
+```
+
+`SessionBounds.opens_at` and `.closes_at` are aware `America/New_York`
+datetimes. `None` means that the date is closed, including a provider holiday.
+The provider schedule recognizes early closes; its close remains exclusive.
+`session_bounds` currently supports only `nyse_rth`; other profiles retain
+their eligibility-only contract.
+
+An operations caller can pass `closure_overrides={date(...)}` to
+`session_bounds`, `is_order_eligible`, `next_open`, or
+`intervals_overlap_open`. The explicit closure wins over a provider-open date.
+This is the seam for an exceptional unscheduled closure; it cannot reopen a
+provider holiday or invent a custom early close.
 
 ## Instant semantics
 
@@ -80,9 +114,9 @@ durations change correctly across DST boundaries.
 half-open intervals as one bulk operation. Candle filtering consumes this
 public calendar seam instead of depending on calendar implementation details.
 
-The profiles are weekly schedules, not exchange holiday datasets; holiday and
-early-close calendars remain unsupported. Ad-hoc session providers and
-user-defined calendar metadata are also outside this version.
+Except for `nyse_rth`, profiles are weekly schedules rather than exchange
+holiday datasets. Ad-hoc session providers, user-defined calendar metadata,
+and custom early-close overrides remain outside this version.
 
 ## Candle interval overlap
 
@@ -113,7 +147,7 @@ that can shift the true next opening by one hour. Ohlryn intentionally corrects
 this behavior; fixture cases classify the divergence as `vector-bug` rather
 than preserving it as compatibility.
 
-The event-driven engine executes all four public profiles. It applies
+The event-driven engine executes all five public profiles. It applies
 them the way the migrated historical path does: interval-overlap filtering at
 load time, never an instant check inside the execution loop. `is_order_eligible`
 stays a live-trading judgement. An excluded candle is absent from the run

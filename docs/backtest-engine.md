@@ -194,7 +194,7 @@ makes.
 | `margin.cash` | `unsupported` | no executable path resolves a cash liquidation |
 | `margin.isolated` | `supported` | per-position liquidation at the resolved price |
 | `margin.cross` | `supported` | shared collateral, breach wipes equity and stops the run |
-| `calendar.trading` | `supported` | four profiles, load-time interval-overlap filtering |
+| `calendar.trading` | `supported` | five profiles, load-time interval-overlap filtering |
 | `cost.model` | `supported` | market entry and exit fills only |
 
 ## Strategy source

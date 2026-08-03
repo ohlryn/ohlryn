@@ -2,7 +2,7 @@
 
 import subprocess
 import sys
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import get_type_hints
 from zoneinfo import ZoneInfo
 
@@ -17,6 +17,7 @@ from ohlryn.calendar import (
     intervals_overlap_open,
     is_order_eligible,
     next_open,
+    session_bounds,
 )
 
 
@@ -52,11 +53,85 @@ def test_always_open_profile_has_canonical_public_identity() -> None:
     assert calendar.timezone.key == "UTC"
 
 
+def test_nyse_rth_exposes_normalized_regular_session_boundaries() -> None:
+    bounds = session_bounds(get_calendar(CalendarId.NYSE_RTH), date(2026, 7, 2))
+
+    assert bounds is not None
+    assert bounds.opens_at == datetime(2026, 7, 2, 9, 30, tzinfo=ZoneInfo("America/New_York"))
+    assert bounds.closes_at == datetime(2026, 7, 2, 16, 0, tzinfo=ZoneInfo("America/New_York"))
+
+
+def test_nyse_rth_session_bounds_report_holidays_and_early_closes() -> None:
+    calendar = get_calendar(CalendarId.NYSE_RTH)
+
+    assert session_bounds(calendar, date(2026, 7, 3)) is None
+    early_close = session_bounds(calendar, date(2026, 11, 27))
+    assert early_close is not None
+    assert early_close.opens_at == datetime(
+        2026, 11, 27, 9, 30, tzinfo=ZoneInfo("America/New_York")
+    )
+    assert early_close.closes_at == datetime(
+        2026, 11, 27, 13, 0, tzinfo=ZoneInfo("America/New_York")
+    )
+
+
+def test_session_bounds_fail_closed_for_weekly_only_profiles() -> None:
+    with pytest.raises(ValueError, match="no session-boundary API"):
+        session_bounds(get_calendar(CalendarId.US_RTH), date(2026, 7, 2))
+
+
+def test_nyse_rth_closure_override_takes_precedence_over_provider_schedule() -> None:
+    calendar = get_calendar(CalendarId.NYSE_RTH)
+    closure = date(2026, 7, 2)
+
+    assert session_bounds(calendar, closure, closure_overrides={closure}) is None
+    assert not is_order_eligible(
+        calendar,
+        datetime(2026, 7, 2, 14, 0, tzinfo=UTC),
+        closure_overrides={closure},
+    )
+    assert next_open(
+        calendar,
+        datetime(2026, 7, 2, 14, 0, tzinfo=UTC),
+        closure_overrides={closure},
+    ) == datetime(2026, 7, 6, 13, 30, tzinfo=UTC)
+
+
+def test_nyse_rth_uses_early_close_boundaries_without_changing_us_rth() -> None:
+    nyse = get_calendar(CalendarId.NYSE_RTH)
+    us_rth = get_calendar(CalendarId.US_RTH)
+    last_open_quarter_hour = datetime(2026, 11, 27, 17, 45, tzinfo=UTC)
+    closing_instant = datetime(2026, 11, 27, 18, 0, tzinfo=UTC)
+    independence_day_holiday = datetime(2026, 7, 3, 14, 0, tzinfo=UTC)
+
+    assert is_order_eligible(nyse, last_open_quarter_hour)
+    assert not is_order_eligible(nyse, closing_instant)
+    assert not is_order_eligible(nyse, independence_day_holiday)
+    assert is_order_eligible(us_rth, independence_day_holiday)
+
+    starts = pd.DatetimeIndex([last_open_quarter_hour, closing_instant])
+    assert intervals_overlap_open(nyse, starts, timedelta(minutes=15)).tolist() == [True, False]
+
+
+@pytest.mark.parametrize(
+    ("at", "eligible"),
+    [
+        (datetime(2026, 3, 6, 14, 29, tzinfo=UTC), False),
+        (datetime(2026, 3, 6, 14, 30, tzinfo=UTC), True),
+        (datetime(2026, 3, 9, 13, 29, tzinfo=UTC), False),
+        (datetime(2026, 3, 9, 13, 30, tzinfo=UTC), True),
+    ],
+)
+def test_nyse_rth_eligibility_tracks_open_across_dst(at: datetime, eligible: bool) -> None:
+    assert is_order_eligible(get_calendar(CalendarId.NYSE_RTH), at) is eligible
+
+
 @pytest.mark.parametrize(
     ("calendar_id", "kind", "timezone"),
     [
         (CalendarId.ALWAYS_OPEN, CalendarKind.ALWAYS_OPEN, "UTC"),
         (CalendarId.US_RTH, CalendarKind.EXCHANGE, "America/New_York"),
+        (CalendarId.NYSE_RTH, CalendarKind.EXCHANGE, "America/New_York"),
         (CalendarId.CME_GLOBEX, CalendarKind.EXCHANGE, "America/New_York"),
         (CalendarId.OFF_US_RTH, CalendarKind.CUSTOM_WEEKLY, "America/New_York"),
     ],

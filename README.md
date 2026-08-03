@@ -54,12 +54,12 @@ range, and neither path should be read as having reached it.
 
 ## Trading calendar runtime
 
-The public runtime resolves four canonical, versioned profiles:
-`always_open`, `us_rth`, `cme_globex`, and `off_us_rth`. It evaluates
+The public runtime resolves five canonical, versioned profiles:
+`always_open`, `us_rth`, `nyse_rth`, `cme_globex`, and `off_us_rth`. It evaluates
 order-eligible instants, finds DST-aware next openings, and filters candle
 intervals by half-open session overlap. See the
 [trading calendar contract](docs/trading-calendar.md) for exact metadata,
-imports, boundaries, and unsupported holiday behavior.
+imports, boundaries, and library-backed NYSE holiday behavior.
 
 ## External strategy discovery
 

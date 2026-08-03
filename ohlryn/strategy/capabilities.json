@@ -71,7 +71,7 @@
     },
     "calendar.trading": {
       "state": "supported",
-      "notes": "Public order eligibility and DST-aware next-open behavior support always_open, us_rth, cme_globex, and off_us_rth; interval-overlap filtering lives in the candle adapter. Every profile is executed by filtering candles into the calendar at load time. Holiday, early-close, custom-provider, and reaggregation behavior remain unsupported."
+      "notes": "Public order eligibility and DST-aware next-open behavior support always_open, us_rth, nyse_rth, cme_globex, and off_us_rth; nyse_rth exposes library-backed holiday and early-close SessionBounds plus explicit closure overrides, while interval-overlap filtering lives in the candle adapter. Every profile is executed by filtering candles into the calendar at load time. Custom providers, custom early-close overrides, and reaggregation remain unsupported."
     },
     "cost.model": {
       "state": "supported",

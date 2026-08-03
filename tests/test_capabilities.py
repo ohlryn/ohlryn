@@ -54,7 +54,7 @@ def test_bundled_manifest_distinguishes_current_and_private_capabilities():
     assert seeded.state is CapabilityState.SUPPORTED
     assert "explicit seed" in seeded.notes
     calendar = manifest.capabilities["calendar.trading"]
-    for calendar_id in ("always_open", "us_rth", "cme_globex", "off_us_rth"):
+    for calendar_id in ("always_open", "us_rth", "nyse_rth", "cme_globex", "off_us_rth"):
         assert calendar_id in calendar.notes
     assert "Every profile is executed" in calendar.notes
     assert "filtering candles into the calendar at load time" in calendar.notes
@@ -76,7 +76,7 @@ def test_the_public_docs_match_the_capability_states_they_qualify() -> None:
     expected_qualifications = {
         "strategy.callback.lifecycle": "`bot_start` only",
         "margin.cash": "no executable path resolves a cash liquidation",
-        "calendar.trading": "four profiles, load-time interval-overlap filtering",
+        "calendar.trading": "five profiles, load-time interval-overlap filtering",
         "cost.model": "market entry and exit fills only",
     }
     for capability_id, qualification in expected_qualifications.items():
