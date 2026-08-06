@@ -223,7 +223,7 @@ def test_parameter_contract_declaration_is_supported_without_claiming_consumers(
 
 
 def test_optional_callbacks_keep_neutral_source_compatible_defaults():
-    from ohlryn.models.trade import PositionSide
+    from ohlryn.models.trade import EntryTargetContext, PositionSide
     from ohlryn.strategy import IStrategy
 
     class Executor:
@@ -247,12 +247,18 @@ def test_optional_callbacks_keep_neutral_source_compatible_defaults():
 
     strategy = Strategy("1h", Executor(), object(), object())
     now = datetime(2026, 1, 1, tzinfo=UTC)
+    entry_context = EntryTargetContext(
+        time=now,
+        pair="TOY/USD",
+        market_price=10.0,
+        candle_open=9.5,
+    )
 
     async def exercise_defaults():
         assert await strategy.confirm_trade_entry(now, "TOY/USD", PositionSide.LONG)
         assert await strategy.custom_stake_amount(now, "TOY/USD", 10.0, PositionSide.LONG) == 250.0
-        assert await strategy.long_entry_target(now, "TOY/USD", 10.0, None) == 10.0
-        assert await strategy.short_entry_target(now, "TOY/USD", 10.0, None) == 10.0
+        assert await strategy.long_entry_target(entry_context, None) == 10.0
+        assert await strategy.short_entry_target(entry_context, None) == 10.0
         assert await strategy.custom_exit(now, "TOY/USD", object(), 10.0) is False
         assert await strategy.grid_entries(now, "TOY/USD") == []
 
@@ -298,6 +304,7 @@ def test_data_provider_keeps_optional_market_data_out_of_minimal_contract() -> N
 
     assert not hasattr(DataProvider, "load_oi_data")
     assert not hasattr(DataProvider, "load_taker_volume_data")
+    assert not hasattr(DataProvider, "get_current_candle_open")
     assert hasattr(OpenInterestProvider, "load_oi_data")
     assert hasattr(TakerVolumeProvider, "load_taker_volume_data")
     assert hasattr(FundingRateProvider, "load_funding_rate_data")

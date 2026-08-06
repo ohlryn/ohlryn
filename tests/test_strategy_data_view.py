@@ -371,6 +371,21 @@ def test_strategy_data_proxies_isolate_in_place_signals_over_one_raw_source() ->
     assert second.get_analyzed_dataframe("BTC-USDT", "1h")["enter_long"].tolist() == [0, 1]
 
 
+def test_strategy_data_proxy_does_not_expose_current_candle_open() -> None:
+    source = HistoricalDataSource(
+        start_date=datetime(2026, 1, 1, tzinfo=UTC),
+        end_date=datetime(2026, 1, 1, 2, tzinfo=UTC),
+        data_dir="/nonexistent",
+        market_type=MarketType.CRYPTO,
+        exchange="example-venue",
+        pair_session_map={"BTC-USDT": "always_open"},
+    )
+    proxy = StrategyDataProxy(source)
+
+    assert not hasattr(source, "get_current_candle_open")
+    assert not hasattr(proxy, "get_current_candle_open")
+
+
 def test_strategy_view_rejects_non_exact_timeframe_for_existing_snapshot() -> None:
     class StringSubclass(str):
         pass

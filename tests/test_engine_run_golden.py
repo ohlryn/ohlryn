@@ -77,10 +77,10 @@ _CASES: dict[str, dict[str, object]] = {
 # either the datasets are unchanged and the manifest alone moved, or a
 # behavioural divergence was reviewed and decided.
 _EXPECTED_DIGESTS: dict[str, str] = {
-    "levered_liquidation": "9905644945f6cdd6567f82a002dca49d0785f199806ade90423955b4e2826555",
-    "scale_in": "aabe21cb6a9d4c8b7b7949208cef1690794e7e3a0479233a1ced3344badfde95",
-    "short_round_trip": "10cf1581cca59e65794bbb52ab2ffddc5e4ccd39b7a64463079ba120cd3dc890",
-    "signal_entry_and_exit": "ff81f345037b022dbaa143734be2306ed1d177bede484d3886d8ee57e99a224d",
+    "levered_liquidation": "f589ffb3b1a07e568b483106b6c46a32bee8183bd6021753d94ee9b6ea1714dd",
+    "scale_in": "4d3fb37b8702491b2a1e8254570a57e66a4306bad055982dd872162f5c1f4345",
+    "short_round_trip": "3622d1ae516aa99184105d89b9056d8d5f06616031061c9003302764c56f0aba",
+    "signal_entry_and_exit": "45eb25dd6a9a1663c38c5886ee53fa95a6aa895346d08d94322c6bfe86ffa735",
 }
 
 

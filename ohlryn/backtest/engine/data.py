@@ -660,7 +660,11 @@ class StrategyDataProxy:
     def __init__(self, delegate: HistoricalDataSource) -> None:
         self._delegate = delegate
         self._reader = _HistoricalFrameReader()
-        self._view = StrategyDataView(self._reader, clock=lambda: _LATEST_UTC)
+        self._market_time: datetime | None = None
+        self._view = StrategyDataView(
+            self._reader,
+            clock=lambda: _LATEST_UTC if self._market_time is None else self._market_time,
+        )
         self._raw_keys: set[tuple[str, str]] = set()
         self.dataframes: MutableMapping[tuple[str, str], pd.DataFrame] = _AnalyzedFrameStore(self)
 
@@ -679,6 +683,10 @@ class StrategyDataProxy:
     @property
     def exchange(self) -> str:
         return self._delegate.exchange
+
+    def _set_market_time(self, current_time: datetime) -> None:
+        """Bound subsequent strategy reads to the engine's active candle."""
+        self._market_time = _as_utc(current_time)
 
     def load_ohlcv_data(self, pair: str, timeframe: str) -> pd.DataFrame:
         """Load shared raw candles through the canonical frame seam."""

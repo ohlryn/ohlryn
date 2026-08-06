@@ -13,6 +13,7 @@ import pandas as pd
 
 from ohlryn.models.trade import (
     EntryCandidate,
+    EntryTargetContext,
     GridEntry,
     OrderSpec,
     OrderType,
@@ -159,23 +160,19 @@ class IStrategy(ABC):
 
     async def long_entry_target(
         self,
-        current_time: datetime,
-        pair: str,
-        current_rate: float,
+        context: EntryTargetContext,
         tag: str | None,
     ) -> float | tuple[float, str | None] | EntryCandidate | None:
         """Return the long high-breakout trigger price, or ``None`` to decline."""
-        return current_rate
+        return context.market_price
 
     async def short_entry_target(
         self,
-        current_time: datetime,
-        pair: str,
-        current_rate: float,
+        context: EntryTargetContext,
         tag: str | None,
     ) -> float | tuple[float, str | None] | EntryCandidate | None:
         """Return the short low-breakout trigger price, or ``None`` to decline."""
-        return current_rate
+        return context.market_price
 
     async def custom_stop_loss(
         self,

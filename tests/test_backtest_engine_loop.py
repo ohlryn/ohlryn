@@ -187,14 +187,42 @@ class _LongBreakoutEntryStrategy(_EnterThenExitStrategy):
         rows["exit_long"] = 0
         return rows
 
-    async def long_entry_target(self, current_time, pair, current_rate, tag):
+    async def long_entry_target(self, context, tag):
         return 110.0
+
+
+class _CurrentCandleOpenTargetStrategy(_EnterThenExitStrategy):
+    """Calculate the target from the callback-visible current candle open."""
+
+    observations: list[tuple[object, str, float, float | None, int, int]] = []
+
+    async def calculate_exit_trend(self, pair, dataframe):
+        rows = dataframe.copy()
+        rows["exit_long"] = 0
+        return rows
+
+    async def long_entry_target(self, context, tag):
+        analyzed = self.dp.get_analyzed_dataframe(
+            context.pair, self.timeframe, context.time
+        )
+        raw = self.dp.load_ohlcv_data(context.pair, self.timeframe)
+        type(self).observations.append(
+            (
+                context.time,
+                context.pair,
+                context.market_price,
+                context.candle_open,
+                len(analyzed),
+                len(raw),
+            )
+        )
+        return None if context.candle_open is None else context.candle_open + 5.0
 
 
 class _TupleLongBreakoutEntryStrategy(_LongBreakoutEntryStrategy):
     """The existing tuple form follows the same canonical long contract."""
 
-    async def long_entry_target(self, current_time, pair, current_rate, tag):
+    async def long_entry_target(self, context, tag):
         return (110.0, "generic")
 
 
@@ -204,11 +232,11 @@ class _RankedLongBreakoutEntryStrategy(_LongBreakoutEntryStrategy):
 
 
 class _CandidateLongBreakoutEntryStrategy(_RankedLongBreakoutEntryStrategy):
-    async def long_entry_target(self, current_time, pair, current_rate, tag):
+    async def long_entry_target(self, context, tag):
         from ohlryn.models.trade import EntryCandidate, PositionSide
 
         return EntryCandidate(
-            pair=pair,
+            pair=context.pair,
             strategy_id="example",
             side=PositionSide.LONG,
             entry_price=110.0,
@@ -217,7 +245,7 @@ class _CandidateLongBreakoutEntryStrategy(_RankedLongBreakoutEntryStrategy):
 
 
 class _ShortBreakoutEntryStrategy(_SellingStrategy):
-    async def short_entry_target(self, current_time, pair, current_rate, tag):
+    async def short_entry_target(self, context, tag):
         return 90.0
 
 
@@ -228,6 +256,31 @@ def test_a_long_entry_target_fills_a_gap_at_the_candle_open():
         opens=[100.0, 100.0, 115.0],
     ).run()
 
+    assert len(trades) == 1
+    assert trades[0].entry_price == 115.0
+
+
+def test_a_target_callback_reads_current_open_without_seeing_current_analyzed_candle():
+    strategy_cls = type(
+        "_CurrentCandleOpenTarget",
+        (_CurrentCandleOpenTargetStrategy,),
+        {"observations": []},
+    )
+    engine = _build(
+        strategy_cls,
+        [100.0, 100.0, 120.0],
+        opens=[100.0, 100.0, 110.0],
+    )
+    assert not hasattr(
+        engine.strategy_map[(_PAIR, "example")].dp,
+        "get_current_candle_open",
+    )
+
+    trades, _ = engine.run()
+
+    assert strategy_cls.observations == [
+        (_EPOCH + timedelta(hours=2), _PAIR, 110.0, 110.0, 2, 2)
+    ]
     assert len(trades) == 1
     assert trades[0].entry_price == 115.0
 

@@ -45,6 +45,16 @@ class PositionEffect(StrEnum):
     REDUCE = "reduce"
 
 
+@dataclass(frozen=True, slots=True)
+class EntryTargetContext:
+    """Market information exposed to a long or short entry-target callback."""
+
+    time: datetime
+    pair: str
+    market_price: float
+    candle_open: float | None
+
+
 @dataclass
 class OrderSpec:
     """Strategy request for market or limit order execution."""

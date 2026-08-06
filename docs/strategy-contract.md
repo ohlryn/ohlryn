@@ -127,9 +127,13 @@ general engine execution.
 
 The three signal callbacks retain the vector-backtester Python strategy
 surface as an explicit `pandas.DataFrame → pandas.DataFrame` contract. An
-existing strategy can keep its callback shape while changing the canonical
-base-class import to Ohlryn. Strategies may add derived indicator and boolean
-signal columns with vectorized pandas operations. The strategy view uses an
+existing strategy can keep its three signal callback shapes while changing the
+canonical base-class import to Ohlryn. Entry target callbacks instead receive
+an explicit `EntryTargetContext(time, pair, market_price, candle_open)` plus
+their existing `tag`: `market_price` preserves the runtime's executable price,
+while `candle_open` is the only current-candle value exposed. Strategies may
+add derived indicator and boolean signal columns with vectorized pandas
+operations. The strategy view uses an
 aware UTC `date` column and an identical stable ascending unique UTC
 `DatetimeIndex`; the domain `CandleFrame` retains `open_time`. Engine-owned
 index, row order, `date`, OHLCV values, and canonical dtypes are immutable at
@@ -142,6 +146,12 @@ strategy-owned.
 Analyzed column names must be unique exact strings. An explicit point-in-time
 read includes only bars whose interval end is less than or equal to the cutoff;
 the lifecycle that consumes it is defined in `backtest-engine.md`.
+`EntryTargetContext` is engine-owned: the backtest loop creates it from its
+current raw candle and a live engine creates it from its own raw current-candle
+source. `DataProvider` intentionally exposes no current-candle raw field, so a
+strategy cannot bypass the context to read high, low, or close. The former
+positional `current_rate` target callback signature has no compatibility adapter
+because its live tick and backtest-open meanings differ.
 
 Python source adapters that already hold the canonical strategy DataFrame may
 publish that raw frame directly through `StrategyDataView.publish_raw`. This is
@@ -163,8 +173,8 @@ a group it does not execute is refused rather than silently ignored.
 | signals | `calculate_exit_trend(pair, dataframe)` | 47 | abstract |
 | entry | `confirm_trade_entry(current_time, pair, side)` | 6 | `True` |
 | entry | `custom_stake_amount(current_time, pair, current_rate, side)` | 45 | injected capital |
-| entry | `long_entry_target(current_time, pair, current_rate, tag)` | 2 | long high-breakout trigger; gap=open, intrabar=target; ranking may return `EntryCandidate` |
-| entry | `short_entry_target(current_time, pair, current_rate, tag)` | 2 | short low-breakout trigger; gap=open, intrabar=target; ranking may return `EntryCandidate` |
+| entry | `long_entry_target(context, tag)` | 2 | `EntryTargetContext` long high-breakout trigger; gap=open, intrabar=target; ranking may return `EntryCandidate` |
+| entry | `short_entry_target(context, tag)` | 2 | `EntryTargetContext` short low-breakout trigger; gap=open, intrabar=target; ranking may return `EntryCandidate` |
 | order | `get_entry_order(...)` | 1 | market order at supplied price |
 | order | `get_exit_order(...)` | 0 | market order at supplied price |
 | order | `get_adjust_order(...)` | 0 | market order at supplied price |

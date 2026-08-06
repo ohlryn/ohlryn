@@ -40,6 +40,7 @@ from ohlryn.backtest.spec import MarginPolicy
 from ohlryn.data import parse_timeframe
 from ohlryn.models.trade import (
     EntryCandidate,
+    EntryTargetContext,
     PositionSide,
     StopLossTakeProfitContext,
     TakeProfitRequest,
@@ -342,6 +343,24 @@ class Backtester:
                 count += 1
         return count
 
+    def _entry_target_context(
+        self,
+        strategy: IStrategy,
+        current_time: datetime,
+        pair: str,
+        market_price: float,
+        candle_open: float,
+    ) -> EntryTargetContext:
+        """Build the only market-data input supplied to an entry-target callback."""
+        if isinstance(strategy.dp, StrategyDataProxy):
+            strategy.dp._set_market_time(current_time)
+        return EntryTargetContext(
+            time=current_time,
+            pair=pair,
+            market_price=market_price,
+            candle_open=candle_open,
+        )
+
     async def _collect_entry_candidate(
         self,
         current_time: datetime,
@@ -352,6 +371,7 @@ class Backtester:
         prev_enter_short: int,
         prev_enter_tag: str | None,
         target_price: float,
+        candle_open: float,
         low_price: float,
         high_price: float,
     ) -> EntryCandidate | None:
@@ -367,10 +387,10 @@ class Backtester:
 
             enter_tag = prev_enter_tag
             signal_result = await entry_target_fn(
-                current_time=current_time,
-                pair=pair,
-                current_rate=target_price,
-                tag=enter_tag,
+                self._entry_target_context(
+                    strategy, current_time, pair, target_price, candle_open
+                ),
+                enter_tag,
             )
 
             # The callback may answer with a candidate directly.
@@ -1256,7 +1276,8 @@ class Backtester:
                     current_position = self.executor.get_position(pair, strategy_id=strategy_id)
 
                     # Trading happens against this candle's open.
-                    target_price = float(cache.open[key][ci])
+                    candle_open = float(cache.open[key][ci])
+                    target_price = candle_open
                     low_price = float(cache.low[key][ci])
                     high_price = float(cache.high[key][ci])
                     candle_inputs[key] = (target_price, low_price, high_price)
@@ -1283,6 +1304,7 @@ class Backtester:
                             prev_enter_short,
                             prev_enter_tag,
                             target_price,
+                            candle_open,
                             low_price,
                             high_price,
                         )
@@ -1292,10 +1314,10 @@ class Backtester:
                         if current_position is None and prev_enter_long == 1:
                             enter_tag = prev_enter_tag
                             long_signal_result = await strategy.long_entry_target(
-                                current_time=current_time,
-                                pair=pair,
-                                current_rate=target_price,
-                                tag=enter_tag,
+                                self._entry_target_context(
+                                    strategy, current_time, pair, target_price, candle_open
+                                ),
+                                enter_tag,
                             )
                             long_signal = EntryTarget.from_result(
                                 long_signal_result, default_tag=enter_tag
@@ -1348,10 +1370,10 @@ class Backtester:
                         ):
                             enter_tag = prev_enter_tag
                             short_signal_result = await strategy.short_entry_target(
-                                current_time=current_time,
-                                pair=pair,
-                                current_rate=target_price,
-                                tag=enter_tag,
+                                self._entry_target_context(
+                                    strategy, current_time, pair, target_price, candle_open
+                                ),
+                                enter_tag,
                             )
                             short_signal = EntryTarget.from_result(
                                 short_signal_result, default_tag=enter_tag
