@@ -4,12 +4,13 @@
 realized result survives resampling. It runs outside the execution path: it
 reads a finished run and never influences one.
 
-The package draws one line. **Randomizing, resampling and perturbing are
-mechanism and live here. Deciding what counts as too risky is policy and stays
-with the caller.** Every threshold that a verdict would read — ruin level,
-confidence level, iteration budget, noise size, block length — is a required
-argument with no default, so no cutoff can be inherited by accident. Retention
-gates, pass/flag verdicts and their calibration are not part of this package.
+The package draws one line. **Randomizing, resampling, perturbing and testing
+are mechanism and live here. Deciding what counts as too risky is policy and
+stays with the caller.** Every threshold that a verdict would read — ruin level,
+confidence level, iteration budget, noise size, block length, null rate — is a
+required argument with no default, so no cutoff can be inherited by accident.
+Retention gates, pass/flag verdicts and their calibration are not part of this
+package.
 
 ## `ohlryn.validation.monte_carlo`
 
@@ -64,6 +65,28 @@ The noise scale is a private ATR that reports from the first bar.
 `ohlryn.indicators.atr` is the canonical indicator and leaves its warm-up window
 undefined, which is right for a strategy reading it as a signal and wrong here,
 where every bar has to be perturbable.
+
+## `ohlryn.validation.significance`
+
+`binomial_test_p_value(successes, trials, null_rate) -> float` is the exact
+two-sided binomial test: the probability of an outcome no more likely than the
+one observed, under independent trials each succeeding at `null_rate`. It sums
+every such outcome directly rather than approximating with a normal, which
+drifts precisely where the question is usually asked — few trials, or a rate far
+from even. Outcomes within a relative `1e-7` of the observed probability are
+admitted, so the two halves of a symmetric tail are not split by a last-bit
+difference. No trials returns `1.0`.
+
+`null_rate` is required, like every other cutoff here: the rate being tested
+against is the claim itself, and a default would let two runs be compared as
+though they had asked the same question.
+
+Two policy decisions stay outside this function, and both change the answer.
+**What counts as a success** is the caller's — scoring a trade a win by the sign
+of its result and scoring it by whether the account measurably moved are
+different questions, and they produce different counts on the same run.
+**Where to put the threshold** on the returned probability is the caller's too;
+this returns a probability, never a verdict.
 
 ## Reproducibility
 

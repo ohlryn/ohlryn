@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from ohlryn.validation import monte_carlo, perturbation
+from ohlryn.validation import monte_carlo, perturbation, significance
 from ohlryn.validation.monte_carlo import MonteCarloResult, run_monte_carlo
 from ohlryn.validation.perturbation import (
     PerturbationSpec,
@@ -16,6 +16,7 @@ from ohlryn.validation.perturbation import (
     perturb_ohlcv,
     require_valid_ohlc,
 )
+from ohlryn.validation.significance import binomial_test_p_value
 
 GOLDEN = json.loads((Path(__file__).parent / "fixtures" / "validation-golden.json").read_text())
 
@@ -220,11 +221,13 @@ def test_the_package_exposes_mechanism_without_a_verdict() -> None:
         "OriginalMetrics",
         "PerturbationSpec",
         "ShuffleResult",
+        "binomial_test_p_value",
         "original_percentile",
         "perturb_ohlcv",
         "require_valid_ohlc",
         "run_monte_carlo",
     ]
+    assert significance.__all__ == ["binomial_test_p_value"]
     assert monte_carlo.__all__ == [
         "BootstrapResult",
         "MonteCarloResult",
@@ -511,3 +514,73 @@ def test_non_positive_prices_are_reported() -> None:
 
     with pytest.raises(ValueError, match="invalid OHLC: non-positive price"):
         require_valid_ohlc(frame)
+
+
+# --- significance ----------------------------------------------------------
+
+
+def test_the_binomial_test_is_exact_for_even_odds() -> None:
+    # Eight wins in ten fair flips. Two-sided, the tail is every outcome at
+    # least as lopsided: 2 * (C(10,8) + C(10,9) + C(10,10)) / 2**10 = 7/64.
+    # Pinned as a dyadic literal because a normal approximation would land near
+    # 0.109 without ever being exactly it.
+    assert binomial_test_p_value(8, 10, 0.5) == pytest.approx(7 / 64, rel=1e-12)
+    assert binomial_test_p_value(2, 10, 0.5) == pytest.approx(7 / 64, rel=1e-12)
+
+
+def test_the_binomial_test_admits_both_halves_of_a_symmetric_tail() -> None:
+    # Under even odds the distribution is symmetric, so an outcome and its
+    # mirror are equally likely. Computed in floating point the two can differ
+    # by an ulp, and a strict comparison would drop one of them and halve the
+    # answer.
+    assert binomial_test_p_value(0, 21, 0.5) == pytest.approx(2 / 2**21, rel=1e-12)
+    assert binomial_test_p_value(10, 20, 0.5) == 1.0
+
+
+def test_the_binomial_test_is_lopsided_under_a_lopsided_null() -> None:
+    # Away from even odds the two tails are not mirror images, so the answer
+    # cannot be a doubled one-sided tail.
+    low = binomial_test_p_value(1, 10, 0.9)
+    high = binomial_test_p_value(9, 10, 0.9)
+
+    assert low < 1e-6
+    assert high == pytest.approx(1.0, rel=1e-9)
+    assert low != high
+
+
+def test_the_binomial_test_says_nothing_about_no_trials() -> None:
+    assert binomial_test_p_value(0, 0, 0.5) == 1.0
+
+
+@pytest.mark.parametrize(
+    ("successes", "trials", "null_rate", "message"),
+    [
+        (0, -1, 0.5, "non-negative number of trials"),
+        (0, 10, 0.0, "null rate strictly between 0 and 1"),
+        (0, 10, 1.0, "null rate strictly between 0 and 1"),
+        (11, 10, 0.5, "successes within the trials"),
+        (-1, 10, 0.5, "successes within the trials"),
+    ],
+)
+def test_the_binomial_test_rejects_an_unusable_argument(
+    successes: int,
+    trials: int,
+    null_rate: float,
+    message: str,
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        binomial_test_p_value(successes, trials, null_rate)
+
+
+def test_the_null_rate_has_no_default() -> None:
+    import inspect
+
+    defaults = {
+        name: parameter.default
+        for name, parameter in inspect.signature(binomial_test_p_value).parameters.items()
+        if parameter.default is not inspect.Parameter.empty
+    }
+
+    # The rate being tested against is the claim itself. A default would let two
+    # runs be compared as though they had asked the same question.
+    assert defaults == {}

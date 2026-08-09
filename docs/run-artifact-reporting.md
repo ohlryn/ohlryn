@@ -453,7 +453,7 @@ marking" reads the producer, not this metric: on this producer the value is
 present and equal, while an artifact that never wrote the field declines with
 `intrabar-equity-not-recorded`.
 
-## Gross r multiple version 1
+## Gross r multiple version 2
 
 `gross-r-multiple` annualizes the average trade result expressed in units of its
 own risk. One R is what a trade stood to lose: its size times the distance from
@@ -464,7 +464,28 @@ frequency turns per-trade edge into a yearly figure.
 | Metric | Input | Unit |
 |---|---|---|
 | `scored_trade_count` | trades carrying a gross result and an entry time | `count` |
+| `trade_r_multiples` | each scored trade's R, keyed by `trade_id` | `r_multiple` |
+| `mean_r_multiple` | the centre of that distribution | `r_multiple` |
+| `r_multiple_std_dev` | its sample spread, one degree of freedom spent on the mean | `r_multiple` |
+| `r_multiple_signal_to_noise` | mean over spread | `ratio` |
+| `annual_trade_frequency` | scored trades per observed year | `trades_per_year` |
 | `annualized_r_multiple` | mean R per trade times trades per observed year | `r_multiple_per_year` |
+
+
+Version 2 added everything above except the last two rows' inputs, which version
+1 already computed on its way to the annual figure without reporting them. A
+single annual number cannot say whether it came from a steady edge or from one
+outlier, and a caller re-deriving the spread would be reimplementing the
+scoring. Every version 1 metric keeps its arithmetic and its value.
+
+Each metric declines for its own reason rather than sharing one. An observation
+window under a day stops the annualizing but not the scoring; a run whose
+reconstructed capital reaches zero stops the scoring but not the frequency. A
+single scored trade has a mean but no spread, so `r_multiple_std_dev` and
+`r_multiple_signal_to_noise` decline with `fewer-than-two-scored-trades`. Trades
+that all scored the same R have a spread of exactly zero, which leaves the ratio
+without a denominator — `r-multiples-do-not-vary`, not `0`, because zero would
+report an absence of signal that an unvarying distribution does not show.
 
 Every term of the declared risk is anchored at entry — `initial_quantity` times
 the distance from `initial_entry_price` to `initial_stop_loss` — never the round
@@ -500,6 +521,117 @@ Trades that opened at the same instant are ordered by identity, so the capital
 each one faced is a property of the run rather than of how the projection sorted.
 The consumer this basis matches orders by entry time alone and leaves ties
 unspecified, so a run with simultaneous entries is where the two can disagree.
+
+## Gross running capital quality version 1
+
+`gross-running-capital-quality` scores trades against the capital the run had
+built when each one opened. `gross-trade-quality` measures a trade against the
+equity *observed* at its entry, which includes whatever open positions were
+worth at that moment; this one reconstructs capital from realized results alone
+and asks what share of it each trade returned. The two answer different
+questions — what the account was worth, and what the run had actually banked —
+and they give different numbers on the same trades, so the denominator is part
+of the ID.
+
+| Metric | Input | Unit |
+|---|---|---|
+| `win_rate` | share of scored trades that returned something | `percent` |
+| `avg_trade_return` | mean return over running capital | `percent` |
+| `avg_winning_return` | mean over the trades that returned something | `percent` |
+| `avg_losing_return` | mean over the trades that cost something, as a magnitude | `percent` |
+| `reward_to_risk_ratio` | average win over average loss | `ratio` |
+| `profit_factor` | winning returns over losing returns | `ratio` |
+| `max_consecutive_losses` | longest unbroken run of non-winners | `count` |
+
+Trades are walked in the order they opened, which is what makes the denominator
+the capital that sized the trade. `statistical-validation` walks the same
+capital in closing order, because a bootstrap asks what the run realized rather
+than what it committed.
+
+**Simultaneous entries are ordered by `trade_id`.** A strategy that enters a
+whole cross-section on one bar gives many trades the same entry timestamp, and
+which of them faces the smaller capital changes every metric here. Sorting on
+the timestamp alone leaves that to the sort's stability, so the tie-break is
+part of the definition.
+
+Once the reconstructed capital reaches zero the whole set declines with
+`running-capital-reaches-zero`: every later trade would be scored against
+nothing. A run with no losing trade has no denominator for either ratio
+(`no-losing-trades`), and one with no winning trade has no `avg_winning_return`
+(`no-winning-trades`). A run that neither won nor lost divides nothing by
+nothing, which the arithmetic states as a `profit_factor` of `0`.
+
+
+## Annual drawdown profile version 1
+
+`annual-drawdown-profile` breaks the run's declines down by the calendar year
+they happened in. `generic-summary` and `drawdown-profile` answer for the whole
+observation, so a run that lost a third of itself once and then compounded
+quietly for two years reports the same worst decline as one that loses a third
+every year.
+
+| Metric | Input | Unit |
+|---|---|---|
+| `annual_mtm_drawdown` | close marks, compounded within each year | `percent` |
+| `annual_intrabar_drawdown` | worst intrabar mark against the year's running peak of closes | `percent` |
+| `annual_realized_drawdown` | banked capital, compounded within each year | `percent` |
+
+Each is an ordered series of `{"period": "<year>", "drawdown": <percent>}` and
+each declines for its own input, as in `drawdown-profile`.
+
+Every year is measured on its own, and a decline straddling the boundary lands
+in neither. Measuring it would mean seeding each year's peak from the year
+before, which is the different question the whole-run `drawdown-profile`
+already answers — how far below an older high the account sat.
+
+The two compounded marks do carry the change into a year's first observation
+from the last observation of the year before, but that carry is almost always
+inert: the year's path is rebased to 1 and a drawdown is a ratio, so scaling the
+whole year by a constant cannot move it. It buys exactly one case — a year that
+opens by losing everything has no peak to fall from and is reported as
+unanswerable rather than as a year that declined by nothing.
+
+A year that cannot be answered carries `null` rather than a state of its own —
+availability stays per metric, so the vocabulary is never nested. That happens
+when a year has no peak to fall from, and when a year's own path compounds off
+a negative base: the sign inverts there, so a fall would register as a gain.
+`realized_equity` is the mark that can go negative. Reporting `0` in either
+case would say the year lost nothing.
+
+The whole-run `drawdown-profile` draws that line differently — stricter in one
+way and looser in another. It declines the whole metric when the *first* mark
+is non-positive, and otherwise answers a series that turns negative later. Here
+only the year that turns is lost, and a negative mark carried in from the year
+before costs nothing: the carry is dropped and the year is measured on its own
+path.
+
+## Gross annual attribution version 1
+
+`gross-annual-attribution` breaks gross trade results down by the year the
+position was **opened**, which puts a trade where the risk was taken. A position
+held across a boundary counts once rather than being split by when it closed.
+
+The single `annual_stats` metric is a mapping keyed by year, in the shape
+`gross-attribution` uses for instruments and strategies. It carries no unit,
+for the same reason that one does not — the entries mix counts and percentages:
+
+| Entry | Meaning |
+|---|---|
+| `trade_count` | trades opened that year |
+| `long_trade_count` / `short_trade_count` | split by the side taken |
+| `win_rate` | share of that year's trades with a positive gross result |
+| `long_win_rate` / `short_win_rate` | the same, per side |
+
+A side nobody traded that year has a `null` win rate, not a zero: "there were
+none" and "every one of them lost" are different claims. The metric declines
+with `no-scored-trades` when no trade carries both a gross result and an entry
+time.
+
+`trade_count` counts the trades this metric could score, which is narrower than
+`generic-summary.trade_count`: a record without a gross result or without an
+entry time is in the run but cannot be attributed to a year. The two agree
+whenever every record carries both.
+
 
 ## Scope boundary
 

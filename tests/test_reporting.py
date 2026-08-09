@@ -1766,6 +1766,144 @@ def test_gross_r_multiple_declines_a_run_with_no_scored_trade() -> None:
     assert metrics["annualized_r_multiple"].reason == "no-scored-trades"
 
 
+def test_gross_r_multiple_publishes_the_distribution_it_annualizes() -> None:
+    model = _synthetic_model(
+        _daily_equity(*([1000.0] * 10 + [1100.0])),
+        (
+            # Risk 2 x |100 - 95| = 10, made 20 -> +2R.
+            _trade(
+                "t1",
+                gross_pnl=20.0,
+                quantity=2.0,
+                initial_entry_price=100.0,
+                initial_stop_loss=95.0,
+            ),
+            # Risk 1 x |55 - 50| = 5, lost its stop distance -> -1R.
+            _trade(
+                "t2",
+                gross_pnl=-5.0,
+                quantity=1.0,
+                initial_entry_price=50.0,
+                initial_stop_loss=55.0,
+                opened_at=_EPOCH + timedelta(days=1),
+            ),
+        ),
+    )
+
+    metrics = _metrics(model, "gross-r-multiple")
+
+    # The annualized figure is a mean times a frequency, and both were already
+    # computed to reach it. Publishing them turns one number into a
+    # distribution a caller can read the spread of.
+    assert metrics["mean_r_multiple"].value == pytest.approx(0.5)
+    assert metrics["annual_trade_frequency"].value == pytest.approx(2 / 10 * 365)
+    assert metrics["trade_r_multiples"].value == (
+        {"trade_id": "t1", "r_multiple": 2.0},
+        {"trade_id": "t2", "r_multiple": -1.0},
+    )
+    # Sample standard deviation of {2, -1}: the spread of the two around 0.5 is
+    # 1.5 each, and dividing by one degree of freedom leaves 1.5 x sqrt(2).
+    assert metrics["r_multiple_std_dev"].value == pytest.approx(1.5 * 2**0.5)
+    assert metrics["r_multiple_signal_to_noise"].value == pytest.approx(
+        0.5 / (1.5 * 2**0.5)
+    )
+
+
+def test_gross_r_multiple_needs_two_trades_to_report_a_spread() -> None:
+    model = _synthetic_model(
+        _daily_equity(*([1000.0] * 10 + [1100.0])),
+        (
+            _trade(
+                "only",
+                gross_pnl=20.0,
+                quantity=2.0,
+                initial_entry_price=100.0,
+                initial_stop_loss=95.0,
+            ),
+        ),
+    )
+
+    metrics = _metrics(model, "gross-r-multiple")
+
+    # One observation has no spread around its own mean. The mean itself is
+    # still a fact about the run, so only the two metrics that need a second
+    # trade decline.
+    assert metrics["mean_r_multiple"].value == pytest.approx(2.0)
+    assert metrics["r_multiple_std_dev"].reason == "fewer-than-two-scored-trades"
+    assert metrics["r_multiple_signal_to_noise"].reason == "fewer-than-two-scored-trades"
+
+
+def test_gross_r_multiple_declines_a_ratio_over_an_unvarying_distribution() -> None:
+    model = _synthetic_model(
+        _daily_equity(*([1000.0] * 10 + [1100.0])),
+        tuple(
+            _trade(
+                f"t{index}",
+                gross_pnl=20.0,
+                quantity=2.0,
+                initial_entry_price=100.0,
+                initial_stop_loss=95.0,
+                opened_at=_EPOCH + timedelta(days=index),
+            )
+            for index in range(3)
+        ),
+    )
+
+    metrics = _metrics(model, "gross-r-multiple")
+
+    # Every trade scored the same R, so the spread is zero and the ratio has no
+    # denominator. Reporting it as zero would say the run had no signal, which
+    # is the opposite of what an unvarying distribution shows.
+    assert metrics["r_multiple_std_dev"].value == 0.0
+    assert metrics["r_multiple_signal_to_noise"].reason == "r-multiples-do-not-vary"
+
+
+def test_gross_r_multiple_reports_a_distribution_over_a_window_under_one_day() -> None:
+    model = _synthetic_model(
+        ((_EPOCH, 1000.0), (_EPOCH + timedelta(hours=6), 1100.0)),
+        (
+            _trade(
+                "t1",
+                gross_pnl=100.0,
+                quantity=1.0,
+                initial_entry_price=100.0,
+                initial_stop_loss=90.0,
+            ),
+        ),
+    )
+
+    metrics = _metrics(model, "gross-r-multiple")
+
+    # Only annualizing needs a whole day. The R the trade scored does not, and
+    # declining it alongside would hide a result the caller could have had.
+    assert metrics["mean_r_multiple"].value == pytest.approx(10.0)
+    assert metrics["annual_trade_frequency"].reason == "observation-window-spans-no-whole-day"
+    assert metrics["annualized_r_multiple"].reason == "observation-window-spans-no-whole-day"
+
+
+def test_gross_r_multiple_declines_the_whole_distribution_without_a_unit_of_risk() -> None:
+    model = _synthetic_model(
+        _daily_equity(*([1000.0] * 10 + [0.0])),
+        (
+            _trade("t1", gross_pnl=-1000.0),
+            _trade("t2", gross_pnl=5.0, opened_at=_EPOCH + timedelta(days=1)),
+        ),
+    )
+
+    metrics = _metrics(model, "gross-r-multiple")
+
+    for name in (
+        "mean_r_multiple",
+        "r_multiple_std_dev",
+        "r_multiple_signal_to_noise",
+        "trade_r_multiples",
+        "annualized_r_multiple",
+    ):
+        assert metrics[name].reason == "running-capital-reaches-zero"
+    # The frequency is a property of the window and the count, so it survives.
+    assert metrics["annual_trade_frequency"].value == pytest.approx(2 / 10 * 365)
+
+
 def test_gross_r_multiple_scores_before_costs() -> None:
     """The `gross-` in the ID: commission does not move the risk-adjusted result."""
 
@@ -1909,3 +2047,453 @@ def test_growth_profile_declines_a_compound_it_cannot_represent() -> None:
         metric.reason == "growth-exceeds-representable-range"
         for metric in metrics.values()
     )
+
+
+def _sequenced_model(*pnls: float) -> CanonicalReportModel:
+    """Trades opening one day apart, so the running capital walk has an order."""
+
+    return _synthetic_model(
+        _daily_equity(*([1000.0] * (len(pnls) + 2))),
+        tuple(
+            _trade(f"t{index}", gross_pnl=pnl, opened_at=_EPOCH + timedelta(days=index))
+            for index, pnl in enumerate(pnls)
+        ),
+    )
+
+
+def test_running_capital_quality_scores_against_the_capital_that_sized_each_trade() -> None:
+    metrics = _metrics(_sequenced_model(100.0, -110.0), "gross-running-capital-quality")
+
+    # The first trade faces 1000 and returns 10%. The second faces 1100 -- the
+    # capital the first one built -- and returns -10%. Scoring both against the
+    # opening 1000 would report -11% for the second.
+    assert metrics["avg_winning_return"].value == pytest.approx(10.0)
+    assert metrics["avg_losing_return"].value == pytest.approx(10.0)
+    assert metrics["avg_trade_return"].value == pytest.approx(0.0)
+    assert metrics["win_rate"].value == pytest.approx(50.0)
+    assert metrics["reward_to_risk_ratio"].value == pytest.approx(1.0)
+    assert metrics["profit_factor"].value == pytest.approx(1.0)
+
+
+def test_running_capital_quality_walks_trades_in_the_order_they_opened() -> None:
+    """The bootstrap walks the same capital in closing order; this one does not."""
+
+    early_winner = _trade("winner", gross_pnl=500.0, opened_at=_EPOCH,
+                          closed_at=_EPOCH + timedelta(days=300))
+    later_loser = _trade("loser", gross_pnl=-100.0, opened_at=_EPOCH + timedelta(days=10),
+                         closed_at=_EPOCH + timedelta(days=20))
+    model = _synthetic_model(_daily_equity(*([1000.0] * 400)), (early_winner, later_loser))
+
+    metrics = _metrics(model, "gross-running-capital-quality")
+
+    # Opening order puts the winner first, so the loser faces 1500 and returns
+    # -6.66%. Closing order would put the loser first, against 1000, at -10%.
+    assert metrics["avg_losing_return"].value == pytest.approx(100 / 15)
+
+
+def test_running_capital_quality_counts_the_longest_run_of_non_winners() -> None:
+    metrics = _metrics(
+        _sequenced_model(100.0, -10.0, -10.0, -10.0, 50.0, -10.0),
+        "gross-running-capital-quality",
+    )
+
+    assert metrics["max_consecutive_losses"].value == 3
+    assert metrics["max_consecutive_losses"].unit == "count"
+
+
+def test_running_capital_quality_declines_ratios_without_a_losing_trade() -> None:
+    metrics = _metrics(_sequenced_model(100.0, 50.0), "gross-running-capital-quality")
+
+    # A run that never lost has no denominator for either ratio. Both are
+    # narrowed by the consumer, not answered with a zero here.
+    assert metrics["profit_factor"].reason == "no-losing-trades"
+    assert metrics["reward_to_risk_ratio"].reason == "no-losing-trades"
+    assert metrics["avg_losing_return"].reason == "no-losing-trades"
+    assert metrics["win_rate"].value == pytest.approx(100.0)
+    assert metrics["max_consecutive_losses"].value == 0
+
+
+def test_running_capital_quality_declines_averages_without_a_winning_trade() -> None:
+    metrics = _metrics(_sequenced_model(-100.0, -50.0), "gross-running-capital-quality")
+
+    assert metrics["avg_winning_return"].reason == "no-winning-trades"
+    assert metrics["reward_to_risk_ratio"].reason == "no-winning-trades"
+    assert metrics["profit_factor"].value == 0.0
+    assert metrics["win_rate"].value == 0.0
+
+
+def test_running_capital_quality_declines_a_run_whose_capital_reaches_zero() -> None:
+    metrics = _metrics(_sequenced_model(-1000.0, 25.0), "gross-running-capital-quality")
+
+    # The second trade faces exactly nothing, so its return is not a number.
+    # Every metric here is built from those returns.
+    for name in (
+        "win_rate",
+        "avg_trade_return",
+        "avg_winning_return",
+        "avg_losing_return",
+        "reward_to_risk_ratio",
+        "profit_factor",
+        "max_consecutive_losses",
+    ):
+        assert metrics[name].reason == "running-capital-reaches-zero"
+
+
+def test_running_capital_quality_declines_a_run_with_no_scored_trade() -> None:
+    metrics = _metrics(_sequenced_model(), "gross-running-capital-quality")
+
+    assert metrics["win_rate"].reason == "no-scored-trades"
+
+
+def test_running_capital_quality_orders_simultaneous_entries_by_identity() -> None:
+    """Two trades opening at the same instant still face a defined capital."""
+
+    def model_with(order: tuple[str, ...]) -> CanonicalReportModel:
+        by_id = {
+            "a": _trade("a", gross_pnl=100.0, opened_at=_EPOCH),
+            "b": _trade("b", gross_pnl=-100.0, opened_at=_EPOCH),
+        }
+        return _synthetic_model(_daily_equity(1000.0, 1000.0, 1000.0),
+                                tuple(by_id[key] for key in order))
+
+    forward = _metrics(model_with(("a", "b")), "gross-running-capital-quality")
+    reversed_ = _metrics(model_with(("b", "a")), "gross-running-capital-quality")
+
+    # Whichever order the projection happened to hand them over, "a" is walked
+    # first, so it faces 1000 and "b" faces 1100. A consumer that sorts on the
+    # timestamp alone leaves this to its sort's stability and can report either.
+    assert forward["avg_winning_return"].value == pytest.approx(10.0)
+    assert forward["avg_losing_return"].value == pytest.approx(100 / 11)
+    assert forward["avg_trade_return"].value == reversed_["avg_trade_return"].value
+
+
+def _two_year_equity() -> tuple[EquityPoint, ...]:
+    """Daily closes straddling a year boundary, marked three ways."""
+
+    marks = (
+        # 2024: rises to 1200, falls to 900.
+        (_EPOCH, 1000.0, 1000.0, 1000.0),
+        (_EPOCH + timedelta(days=1), 1200.0, 1150.0, 1100.0),
+        (_EPOCH + timedelta(days=2), 900.0, 800.0, 1050.0),
+        # 2025: opens lower, recovers.
+        (datetime(2025, 1, 1, tzinfo=UTC), 950.0, 940.0, 1000.0),
+        (datetime(2025, 1, 2, tzinfo=UTC), 1100.0, 1090.0, 1150.0),
+    )
+    return tuple(
+        EquityPoint(timestamp=stamp, equity=close, min_equity=worst, realized_equity=realized)
+        for stamp, close, worst, realized in marks
+    )
+
+
+def test_annual_drawdown_profile_measures_each_year_on_its_own_marks() -> None:
+    model = _synthetic_model((), equity_points=_two_year_equity())
+
+    metrics = _metrics(model, "annual-drawdown-profile")
+
+    # 2024 compounds +20% then -25%, so the close-marked path peaks at 1.2 and
+    # ends at 0.9 -- a 25% decline. 2025 opens with the carried-in change from
+    # the last 2024 close (+5.55%) and only rises after, so it never declines.
+    assert metrics["annual_mtm_drawdown"].value == (
+        {"period": "2024", "drawdown": -25.0},
+        {"period": "2025", "drawdown": 0.0},
+    )
+    # The worst intrabar mark is measured against the year's own running peak of
+    # closes: 800 against 1200 in 2024, and 940 against 950 in 2025.
+    assert metrics["annual_intrabar_drawdown"].value == (
+        {"period": "2024", "drawdown": round((800 / 1200 - 1) * 100, 10)},
+        {"period": "2025", "drawdown": round((940 / 950 - 1) * 100, 10)},
+    )
+    # Banked capital peaked at 1100 inside 2024 and ended the year at 1050.
+    assert metrics["annual_realized_drawdown"].value[0] == {
+        "period": "2024",
+        "drawdown": round((1050 / 1100 - 1) * 100, 10),
+    }
+
+
+def test_annual_drawdown_profile_declines_a_mark_its_producer_never_wrote() -> None:
+    model = _synthetic_model(
+        (),
+        equity_points=tuple(
+            EquityPoint(timestamp=point.timestamp, equity=point.equity)
+            for point in _two_year_equity()
+        ),
+    )
+
+    metrics = _metrics(model, "annual-drawdown-profile")
+
+    assert metrics["annual_mtm_drawdown"].state is DatasetState.PRESENT
+    assert metrics["annual_intrabar_drawdown"].reason == "intrabar-equity-not-recorded"
+    assert metrics["annual_realized_drawdown"].reason == "realized-equity-not-recorded"
+
+
+def test_annual_drawdown_profile_says_nothing_of_a_year_that_opens_at_nothing() -> None:
+    model = _synthetic_model(
+        (),
+        equity_points=(
+            EquityPoint(timestamp=_EPOCH, equity=1000.0),
+            EquityPoint(timestamp=_EPOCH + timedelta(days=1), equity=500.0),
+            EquityPoint(timestamp=datetime(2025, 1, 1, tzinfo=UTC), equity=0.0),
+            EquityPoint(timestamp=datetime(2025, 1, 2, tzinfo=UTC), equity=0.0),
+        ),
+    )
+
+    metrics = _metrics(model, "annual-drawdown-profile")
+
+    # 2025 opens by losing everything, so its compounded path starts at zero and
+    # never has a peak to fall from. Availability stays per metric, so the year
+    # that cannot be answered is a null inside the series rather than a state of
+    # its own -- and reporting it as `0` would say the year lost nothing.
+    assert metrics["annual_mtm_drawdown"].value == (
+        {"period": "2024", "drawdown": -50.0},
+        {"period": "2025", "drawdown": None},
+    )
+
+
+def test_gross_annual_attribution_groups_trades_by_the_year_they_opened() -> None:
+    trades = (
+        _trade("a", gross_pnl=10.0, side="long", opened_at=_EPOCH,
+               closed_at=datetime(2025, 6, 1, tzinfo=UTC)),
+        _trade("b", gross_pnl=-5.0, side="long", opened_at=_EPOCH + timedelta(days=1)),
+        _trade("c", gross_pnl=20.0, side="short", opened_at=datetime(2025, 2, 1, tzinfo=UTC)),
+    )
+    model = _synthetic_model((), trades, equity_points=_two_year_equity())
+
+    stats = _metrics(model, "gross-annual-attribution")["annual_stats"].value
+
+    # The first trade closed in 2025 but opened in 2024, and it is counted where
+    # the risk was taken.
+    assert stats["2024"] == {
+        "trade_count": 2,
+        "long_trade_count": 2,
+        "short_trade_count": 0,
+        "win_rate": 50.0,
+        "long_win_rate": 50.0,
+        "short_win_rate": None,
+    }
+    assert stats["2025"]["short_trade_count"] == 1
+    assert stats["2025"]["short_win_rate"] == 100.0
+    # A year with no short trade has no short win rate, which is a null inside
+    # the group rather than a zero that would read as "every short lost".
+    assert stats["2024"]["short_win_rate"] is None
+
+
+def test_gross_annual_attribution_declines_without_a_scored_trade() -> None:
+    model = _synthetic_model((), (), equity_points=_two_year_equity())
+
+    metric = _metrics(model, "gross-annual-attribution")["annual_stats"]
+
+    assert metric.state is DatasetState.UNAVAILABLE
+    assert metric.reason == "no-scored-trades"
+
+
+def test_gross_r_multiple_keys_each_score_to_its_own_trade_on_either_basis() -> None:
+    """The fallback basis walks in opening order; the published pairing must not."""
+
+    model = _synthetic_model(
+        _daily_equity(*([1000.0] * 10 + [1200.0])),
+        (
+            # Handed over late-first, and with no stop anywhere, so the average
+            # loss basis reorders internally.
+            _trade("late", gross_pnl=-100.0, opened_at=_EPOCH + timedelta(days=5)),
+            _trade("early", gross_pnl=300.0, opened_at=_EPOCH),
+        ),
+    )
+
+    scores = {
+        entry["trade_id"]: entry["r_multiple"]
+        for entry in _metrics(model, "gross-r-multiple")["trade_r_multiples"].value
+    }
+
+    # "early" made money and "late" lost it. Pairing positionally against the
+    # walk's own order would publish the winner's R under the loser's id.
+    assert scores["early"] > 0
+    assert scores["late"] < 0
+
+
+def test_gross_r_multiple_prefers_the_window_when_both_terms_are_missing() -> None:
+    model = _synthetic_model(
+        ((_EPOCH, 1000.0), (_EPOCH + timedelta(hours=6), 0.0)),
+        (
+            _trade("t1", gross_pnl=-1000.0),
+            _trade("t2", gross_pnl=5.0, opened_at=_EPOCH + timedelta(hours=1)),
+        ),
+    )
+
+    metrics = _metrics(model, "gross-r-multiple")
+
+    # The run spans less than a day *and* walks its capital to zero. The window
+    # is the reason this metric gave before the distribution existed, and a
+    # consumer branching on the other one renders a different number.
+    assert metrics["annualized_r_multiple"].reason == "observation-window-spans-no-whole-day"
+    assert metrics["mean_r_multiple"].reason == "running-capital-reaches-zero"
+
+
+def test_annual_drawdown_profile_declines_a_year_measured_from_below_zero() -> None:
+    model = _synthetic_model(
+        (),
+        equity_points=(
+            EquityPoint(timestamp=_EPOCH, equity=100.0, realized_equity=-100.0),
+            EquityPoint(
+                timestamp=_EPOCH + timedelta(days=1), equity=100.0, realized_equity=-200.0
+            ),
+        ),
+    )
+
+    metrics = _metrics(model, "annual-drawdown-profile")
+
+    # Banked capital fell from -100 to -200. Dividing by a negative base flips
+    # the sign, so the fall would register as a gain and the year would report
+    # no decline at all -- a zero that reads as "lost nothing". The whole-run
+    # `drawdown-profile` declines this same input rather than answering it.
+    assert metrics["annual_realized_drawdown"].value == (
+        {"period": "2024", "drawdown": None},
+    )
+
+
+def test_running_capital_quality_states_a_zero_factor_for_a_run_that_did_neither() -> None:
+    metrics = _metrics(_sequenced_model(0.0, 0.0), "gross-running-capital-quality")
+
+    # Nothing won and nothing lost. Unlike the run that only won, this ratio is
+    # nothing over nothing, and zero is what that arithmetic says.
+    assert metrics["profit_factor"].value == 0.0
+    assert metrics["win_rate"].value == 0.0
+
+
+def test_running_capital_quality_does_not_let_a_flat_trade_break_a_streak() -> None:
+    metrics = _metrics(
+        _sequenced_model(-10.0, 0.0, -10.0, 100.0), "gross-running-capital-quality"
+    )
+
+    # The flat trade did not win, so it belongs to the run of non-winners it
+    # sits in rather than splitting it into two runs of one.
+    assert metrics["max_consecutive_losses"].value == 3
+
+
+def test_running_capital_quality_declines_without_an_equity_dataset() -> None:
+    model = _synthetic_model(_daily_equity(1000.0, 1100.0), (_trade("t1", gross_pnl=10.0),))
+    without_equity = replace(
+        model,
+        equity=(),
+        equity_availability=DatasetAvailability(DatasetState.UNAVAILABLE, "no-equity-stream"),
+    )
+
+    metric = _metrics(without_equity, "gross-running-capital-quality")["win_rate"]
+
+    # The walk starts from the first equity mark, so an absent stream has to be
+    # declined rather than indexed into.
+    assert metric.state is DatasetState.UNAVAILABLE
+    assert metric.reason == "no-equity-stream"
+
+
+def test_gross_annual_attribution_counts_a_breakeven_trade_as_no_win() -> None:
+    trades = (
+        _trade("flat", gross_pnl=0.0, opened_at=_EPOCH),
+        _trade("winner", gross_pnl=10.0, opened_at=_EPOCH + timedelta(days=1)),
+    )
+    model = _synthetic_model((), trades, equity_points=_two_year_equity())
+
+    stats = _metrics(model, "gross-annual-attribution")["annual_stats"].value
+
+    # A trade that returned exactly nothing did not win.
+    assert stats["2024"]["win_rate"] == 50.0
+
+
+def test_gross_annual_attribution_orders_years_however_the_trades_arrive() -> None:
+    trades = (
+        _trade("later", gross_pnl=10.0, opened_at=datetime(2025, 3, 1, tzinfo=UTC)),
+        _trade("earlier", gross_pnl=10.0, opened_at=_EPOCH),
+    )
+    model = _synthetic_model((), trades, equity_points=_two_year_equity())
+
+    stats = _metrics(model, "gross-annual-attribution")["annual_stats"].value
+
+    # The grouping is wire-visible, so it cannot depend on the order the
+    # projection happened to hand the trades over.
+    assert list(stats) == ["2024", "2025"]
+
+
+def test_running_capital_quality_counts_a_streak_that_reversal_would_shorten() -> None:
+    metrics = _metrics(
+        _sequenced_model(-10.0, -10.0, 100.0, -10.0), "gross-running-capital-quality"
+    )
+
+    # Two losses, a win, one more loss. Walked backwards the longest run would
+    # be one, so this pins that the returns keep the order the capital was
+    # walked in rather than whichever order they were collected.
+    assert metrics["max_consecutive_losses"].value == 2
+
+
+def test_gross_r_multiple_selects_losers_by_result_not_by_return() -> None:
+    # No stop anywhere, so the run is scored against the loss it averaged. The
+    # first trade takes capital negative, so the second one's loss divides by a
+    # negative base and comes out as a positive return.
+    metrics = _metrics(_sequenced_model(-1500.0, -100.0, 50.0), "gross-r-multiple")
+
+    scores = {
+        entry["trade_id"]: entry["r_multiple"]
+        for entry in metrics["trade_r_multiples"].value
+    }
+
+    # Returns are -1.5, +0.2 and -0.083. Averaging the two trades that lost
+    # money gives a unit of 0.65; averaging the two with negative returns would
+    # give 0.7917 and score the first trade at -1.89R instead.
+    assert scores["t0"] == pytest.approx(-1.5 / 0.65)
+    assert scores["t1"] == pytest.approx(0.2 / 0.65)
+
+
+def test_annual_drawdown_profile_measures_a_year_after_a_negative_one() -> None:
+    model = _synthetic_model(
+        (),
+        equity_points=(
+            EquityPoint(timestamp=_EPOCH, equity=100.0, realized_equity=-100.0),
+            EquityPoint(
+                timestamp=_EPOCH + timedelta(days=1), equity=100.0, realized_equity=-200.0
+            ),
+            EquityPoint(
+                timestamp=datetime(2025, 1, 1, tzinfo=UTC), equity=100.0, realized_equity=100.0
+            ),
+            EquityPoint(
+                timestamp=datetime(2025, 1, 2, tzinfo=UTC), equity=100.0, realized_equity=50.0
+            ),
+        ),
+    )
+
+    metrics = _metrics(model, "annual-drawdown-profile")
+
+    # 2024 compounded off its own negative base and is lost. 2025 only carried
+    # one in, and dropping the carry rebases the year on its own path, which is
+    # measurable. Declining 2025 too would lose an answer the run actually has.
+    assert metrics["annual_realized_drawdown"].value == (
+        {"period": "2024", "drawdown": None},
+        {"period": "2025", "drawdown": -50.0},
+    )
+
+
+def test_annual_drawdown_profile_says_nothing_of_a_year_never_above_zero() -> None:
+    model = _synthetic_model(
+        (),
+        equity_points=(
+            EquityPoint(timestamp=_EPOCH, equity=0.0, min_equity=-5.0),
+            EquityPoint(timestamp=_EPOCH + timedelta(days=1), equity=0.0, min_equity=-10.0),
+        ),
+    )
+
+    metrics = _metrics(model, "annual-drawdown-profile")
+
+    # The closes never rose above zero, so there is no peak the intrabar marks
+    # could be measured against.
+    assert metrics["annual_intrabar_drawdown"].value == (
+        {"period": "2024", "drawdown": None},
+    )
+
+
+def test_gross_annual_attribution_carries_no_unit() -> None:
+    model = _synthetic_model(
+        (),
+        (_trade("t1", gross_pnl=10.0),),
+        equity_points=_two_year_equity(),
+    )
+
+    # The entries mix counts and percentages, so labelling the group with one of
+    # them would be wrong for the other -- as in `gross-attribution`.
+    assert _metrics(model, "gross-annual-attribution")["annual_stats"].unit is None

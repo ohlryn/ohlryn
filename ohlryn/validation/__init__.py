@@ -1,8 +1,9 @@
-"""Generic post-run validation tools: trade resampling and candle perturbation.
+"""Generic post-run validation tools: resampling, perturbation, significance.
 
 These are analysis mechanisms, not risk policy. Every cutoff a caller might use
 to call a result acceptable — ruin level, confidence level, iteration budget,
-noise size — is a required argument here and stays owned by the caller.
+noise size, null rate, what counts as a win — is a required argument here and
+stays owned by the caller.
 """
 
 from ohlryn.validation.monte_carlo import (
@@ -19,6 +20,7 @@ from ohlryn.validation.perturbation import (
     perturb_ohlcv,
     require_valid_ohlc,
 )
+from ohlryn.validation.significance import binomial_test_p_value
 
 __all__ = [
     "OHLC_COLUMNS",
@@ -27,6 +29,7 @@ __all__ = [
     "OriginalMetrics",
     "PerturbationSpec",
     "ShuffleResult",
+    "binomial_test_p_value",
     "original_percentile",
     "perturb_ohlcv",
     "require_valid_ohlc",

@@ -53,8 +53,17 @@ COST_BREAKDOWN_DEFINITION_ID = "cost-breakdown"
 COST_BREAKDOWN_DEFINITION_VERSION = 1
 DRAWDOWN_PROFILE_DEFINITION_ID = "drawdown-profile"
 DRAWDOWN_PROFILE_DEFINITION_VERSION = 1
+ANNUAL_DRAWDOWN_PROFILE_DEFINITION_ID = "annual-drawdown-profile"
+ANNUAL_DRAWDOWN_PROFILE_DEFINITION_VERSION = 1
+GROSS_ANNUAL_ATTRIBUTION_DEFINITION_ID = "gross-annual-attribution"
+GROSS_ANNUAL_ATTRIBUTION_DEFINITION_VERSION = 1
+GROSS_RUNNING_CAPITAL_QUALITY_DEFINITION_ID = "gross-running-capital-quality"
+GROSS_RUNNING_CAPITAL_QUALITY_DEFINITION_VERSION = 1
 GROSS_R_MULTIPLE_DEFINITION_ID = "gross-r-multiple"
-GROSS_R_MULTIPLE_DEFINITION_VERSION = 1
+# Version 2 reports the distribution behind the annualized figure. The metric
+# set is part of what a definition promises, so widening it is a bump even
+# though every version 1 metric keeps its arithmetic and its value.
+GROSS_R_MULTIPLE_DEFINITION_VERSION = 2
 
 _DAYS_PER_YEAR = 365.25
 _SECONDS_PER_DAY = 86400.0
@@ -97,6 +106,12 @@ _NON_POSITIVE_FIRST_EQUITY_REASON = "non-positive-first-equity"
 _NON_POSITIVE_FIRST_REALIZED_REASON = "non-positive-first-realized-equity"
 _ZERO_RUNNING_CAPITAL_REASON = "running-capital-reaches-zero"
 _NO_SCORED_TRADES_REASON = "no-scored-trades"
+_NO_WINNING_TRADES_REASON = "no-winning-trades"
+_NO_LOSING_TRADES_REASON = "no-losing-trades"
+# A spread needs a second observation, and a ratio over it needs that
+# spread to be non-zero.
+_TOO_FEW_FOR_SPREAD_REASON = "fewer-than-two-scored-trades"
+_UNVARYING_R_MULTIPLES_REASON = "r-multiples-do-not-vary"
 
 
 def _round_metric(value: float) -> float:
@@ -269,7 +284,7 @@ def _build_trade_quality_metrics(
     if losing_total > 0:
         profit_factor = _available(_round_metric(winning_total / losing_total), "ratio")
     else:
-        profit_factor = _unavailable("no-losing-trades")
+        profit_factor = _unavailable(_NO_LOSING_TRADES_REASON)
 
     return {
         "trade_count": _available(len(trades), "count"),
@@ -927,18 +942,414 @@ def _marked_drawdown(
     return _available(_round_metric(worst), "percent")
 
 
-_GROSS_R_MULTIPLE_METRIC_NAMES = ("scored_trade_count", "annualized_r_multiple")
+_ANNUAL_DRAWDOWN_PROFILE_METRIC_NAMES = (
+    "annual_mtm_drawdown",
+    "annual_intrabar_drawdown",
+    "annual_realized_drawdown",
+)
+
+
+def _build_annual_drawdown_profile_metrics(
+    model: CanonicalReportModel,
+) -> Mapping[str, ReportMetric]:
+    """Break the run's declines down by the calendar year they happened in.
+
+    `generic-summary` and `drawdown-profile` answer for the whole observation.
+    A run that lost a third of itself once and then compounded quietly for two
+    years reports the same worst decline as one that loses a third every year,
+    and only a per-year view tells them apart.
+
+    Each mark declines for its own input, as in `drawdown-profile`: a producer
+    that records intrabar bounds but not banked capital still gets the one it
+    can support.
+    """
+
+    declined = _declined_inputs(
+        model,
+        _ANNUAL_DRAWDOWN_PROFILE_METRIC_NAMES,
+        "equity_availability",
+    )
+    if declined is not None:
+        return declined
+    return {
+        "annual_mtm_drawdown": _annual_compounded_drawdown(
+            model.equity,
+            lambda point: point.equity,
+            _EMPTY_EQUITY_REASON,
+        ),
+        "annual_intrabar_drawdown": _annual_marked_drawdown(model.equity),
+        "annual_realized_drawdown": _annual_compounded_drawdown(
+            model.equity,
+            lambda point: point.realized_equity,
+            _NO_REALIZED_EQUITY_REASON,
+        ),
+    }
+
+
+def _annual_compounded_drawdown(
+    equity: Sequence[EquityPoint],
+    mark: Callable[[EquityPoint], int | float | None],
+    missing_reason: str,
+) -> ReportMetric:
+    """Worst decline inside each year, off a path compounded within that year.
+
+    The change into a year's first observation is measured from the last
+    observation of the year before. That carry is almost always inert: the
+    year's path is rebased to 1 and a drawdown is a ratio, so scaling the whole
+    year by a constant cannot move it. What it does buy is the one case where
+    the scale is zero -- a year that opens by losing everything has no peak to
+    fall from and is reported as unanswerable, where dropping the carry would
+    report it as a year that declined by nothing.
+
+    The straddling fall itself lands in neither year. Measuring it would mean
+    seeding each year's peak from the year before, which is a different question
+    -- how far below an older high the account sat -- and one the whole-run
+    `drawdown-profile` already answers.
+
+    A year is declined when its own path compounds off a negative base, because
+    the sign inverts there and a fall would register as a gain. The whole-run
+    profile is stricter in one way and looser in another: it declines the entire
+    metric when the *first* mark is non-positive, and otherwise answers a series
+    that goes negative later. Per year, only the year that does so is lost.
+    """
+
+    by_year: dict[str, list[float]] = {}
+    unmeasurable: set[str] = set()
+    previous: float | None = None
+    previous_year: str | None = None
+    for point in equity:
+        value = mark(point)
+        if value is None:
+            return _unavailable(missing_reason)
+        current = float(value)
+        year = str(point.timestamp.year)
+        if previous is None or previous == 0.0:
+            change = 0.0
+        elif previous < 0:
+            # Dividing by a negative base inverts the sign, so a fall would
+            # compound as a gain. Across a boundary that only costs the carry,
+            # which rebases the year at 1 -- the year's own path is still its
+            # own and stays measurable. Within a year it costs the answer.
+            change = 0.0
+            if year == previous_year:
+                unmeasurable.add(year)
+        else:
+            change = (current - previous) / previous
+        by_year.setdefault(year, []).append(change)
+        previous = current
+        previous_year = year
+    # Sorted rather than left in encounter order. The reader hands over
+    # chronological marks, so this changes nothing for an artifact; a projection
+    # that skips the reader owes that ordering, and this series is wire-visible
+    # either way.
+    return _period_drawdowns(
+        (year, None if year in unmeasurable else _worst_compounded_decline(changes))
+        for year, changes in sorted(by_year.items())
+    )
+
+
+def _worst_compounded_decline(changes: Sequence[float]) -> float | None:
+    """Compound the year's changes and measure the deepest fall off its peak."""
+
+    wealth = 1.0
+    peak: float | None = None
+    worst = 0.0
+    answered = False
+    for change in changes:
+        wealth *= 1 + change
+        peak = wealth if peak is None else max(peak, wealth)
+        if peak == 0:
+            # The path spent the year at nothing, so there is no peak to
+            # measure a fall from.
+            continue
+        answered = True
+        worst = min(worst, (wealth - peak) / peak)
+    return worst if answered else None
+
+
+def _annual_marked_drawdown(equity: Sequence[EquityPoint]) -> ReportMetric:
+    """Worst intrabar mark of each year, against that year's running peak of closes.
+
+    The peak restarts each year rather than carrying, because this asks how far
+    the account fell inside the year, not how far below an older high it sat.
+    """
+
+    by_year: dict[str, list[tuple[float, float]]] = {}
+    for point in equity:
+        if point.min_equity is None:
+            return _unavailable(_NO_INTRABAR_MARK_REASON)
+        by_year.setdefault(str(point.timestamp.year), []).append(
+            (float(point.equity), float(point.min_equity))
+        )
+    return _period_drawdowns(
+        (year, _worst_marked_decline(observations))
+        for year, observations in sorted(by_year.items())
+    )
+
+
+def _worst_marked_decline(observations: Sequence[tuple[float, float]]) -> float | None:
+    """Worst mark of one year against that year's running peak of closes.
+
+    A year whose closes never rose above zero has no peak to measure against,
+    and `None` says so rather than reporting that it declined by nothing.
+    """
+
+    peak = 0.0
+    worst = 0.0
+    answered = False
+    for close, marked in observations:
+        peak = max(peak, close)
+        if peak <= 0:
+            continue
+        answered = True
+        worst = min(worst, (marked - peak) / peak)
+    return worst if answered else None
+
+
+def _period_drawdowns(labelled: Iterable[tuple[str, float | None]]) -> ReportMetric:
+    """One ordered series of labelled declines, as percentages.
+
+    A year that cannot be answered is `null` rather than a state of its own:
+    availability stays per metric, so the vocabulary is never nested.
+    """
+
+    return _available(
+        tuple(
+            {
+                "period": label,
+                "drawdown": None if value is None else _round_metric(value * 100),
+            }
+            for label, value in labelled
+        ),
+        "percent",
+    )
+
+
+_GROSS_ANNUAL_ATTRIBUTION_METRIC_NAMES = ("annual_stats",)
+
+
+def _build_gross_annual_attribution_metrics(
+    model: CanonicalReportModel,
+) -> Mapping[str, ReportMetric]:
+    """Break gross trade results down by the year the position was opened.
+
+    Attributing to the opening year puts a trade where the risk was taken, so a
+    position held across a boundary counts once rather than being split by when
+    it happened to close.
+    """
+
+    declined = _declined_inputs(
+        model,
+        _GROSS_ANNUAL_ATTRIBUTION_METRIC_NAMES,
+        "trades_availability",
+    )
+    if declined is not None:
+        return declined
+
+    by_year: dict[str, list[TradeResult]] = {}
+    for trade in model.trades:
+        if trade.gross_pnl is None or trade.opened_at is None:
+            continue
+        by_year.setdefault(str(trade.opened_at.year), []).append(trade)
+    if not by_year:
+        return _declined(_GROSS_ANNUAL_ATTRIBUTION_METRIC_NAMES, _NO_SCORED_TRADES_REASON)
+    # No unit: the entries mix counts and percentages, as in `gross-attribution`.
+    return {
+        "annual_stats": _available(
+            {year: _annual_trade_stats(trades) for year, trades in sorted(by_year.items())}
+        )
+    }
+
+
+def _annual_trade_stats(trades: Sequence[TradeResult]) -> Mapping[str, object]:
+    """Counts and win rates for one year, split by the side each trade took."""
+
+    def win_rate(group: Sequence[TradeResult]) -> float | None:
+        # A side nobody traded has no rate. Reporting zero would read as "every
+        # one of them lost", which is a different claim from "there were none".
+        if not group:
+            return None
+        winners = sum(1 for trade in group if cast(int | float, trade.gross_pnl) > 0)
+        return _round_metric(winners / len(group) * 100)
+
+    longs = [trade for trade in trades if trade.side == "long"]
+    shorts = [trade for trade in trades if trade.side == "short"]
+    return {
+        "trade_count": len(trades),
+        "long_trade_count": len(longs),
+        "short_trade_count": len(shorts),
+        "win_rate": win_rate(trades),
+        "long_win_rate": win_rate(longs),
+        "short_win_rate": win_rate(shorts),
+    }
+
+
+_GROSS_RUNNING_CAPITAL_QUALITY_METRIC_NAMES = (
+    "win_rate",
+    "avg_trade_return",
+    "avg_winning_return",
+    "avg_losing_return",
+    "reward_to_risk_ratio",
+    "profit_factor",
+    "max_consecutive_losses",
+)
+
+
+def _build_gross_running_capital_quality_metrics(
+    model: CanonicalReportModel,
+) -> Mapping[str, ReportMetric]:
+    """Score trades against the capital the run had built when each one opened.
+
+    `gross-trade-quality` measures a trade against the equity observed at its
+    entry, which includes whatever open positions were worth at that moment.
+    This one reconstructs capital from realized results alone, walked in the
+    order trades opened, and asks what share of it each trade returned. The two
+    answer different questions -- what the account was worth, and what the run
+    had actually banked -- and they give different numbers on the same trades,
+    so the denominator is part of the ID.
+
+    Walking in opening order is what makes the denominator the capital that
+    sized the trade. `statistical-validation` walks the same capital in closing
+    order, because a bootstrap asks what the run realized, not what it committed.
+    """
+
+    declined = _declined_inputs(
+        model,
+        _GROSS_RUNNING_CAPITAL_QUALITY_METRIC_NAMES,
+        "trades_availability",
+        "equity_availability",
+    )
+    if declined is not None:
+        return declined
+
+    returns = _opening_order_returns(model)
+    if returns is None:
+        return _declined(
+            _GROSS_RUNNING_CAPITAL_QUALITY_METRIC_NAMES,
+            _ZERO_RUNNING_CAPITAL_REASON,
+        )
+    if not returns:
+        return _declined(
+            _GROSS_RUNNING_CAPITAL_QUALITY_METRIC_NAMES,
+            _NO_SCORED_TRADES_REASON,
+        )
+
+    winning = tuple(value for value in returns if value > 0)
+    losing = tuple(value for value in returns if value < 0)
+    average_win = sum(winning) / len(winning) if winning else None
+    # Reported as a magnitude: "the average loss was 2%" reads as a size, and
+    # the ratios below divide by it.
+    average_loss = abs(sum(losing) / len(losing)) if losing else None
+
+    return {
+        "win_rate": _available(_round_metric(len(winning) / len(returns) * 100), "percent"),
+        "avg_trade_return": _available(
+            _round_metric(sum(returns) / len(returns) * 100),
+            "percent",
+        ),
+        "avg_winning_return": _percent_or_unavailable(average_win, _NO_WINNING_TRADES_REASON),
+        "avg_losing_return": _percent_or_unavailable(average_loss, _NO_LOSING_TRADES_REASON),
+        "reward_to_risk_ratio": _reward_to_risk(average_win, average_loss),
+        "profit_factor": _running_capital_profit_factor(winning, losing),
+        "max_consecutive_losses": _available(_longest_losing_streak(returns), "count"),
+    }
+
+
+def _running_capital_profit_factor(
+    winning: Sequence[float],
+    losing: Sequence[float],
+) -> ReportMetric:
+    """What the winners returned per unit the losers cost.
+
+    No losing trade leaves the ratio without a denominator. A run that also
+    never won divides nothing by nothing, and zero is what that arithmetic
+    says -- unlike the run that only won, where zero would be a lie.
+    """
+
+    if losing:
+        return _available(_round_metric(abs(sum(winning) / sum(losing))), "ratio")
+    if winning:
+        return _unavailable(_NO_LOSING_TRADES_REASON)
+    return _available(0.0, "ratio")
+
+
+def _percent_or_unavailable(value: float | None, reason: str) -> ReportMetric:
+    if value is None:
+        return _unavailable(reason)
+    return _available(_round_metric(value * 100), "percent")
+
+
+def _reward_to_risk(average_win: float | None, average_loss: float | None) -> ReportMetric:
+    """How much the typical winner returned per unit the typical loser cost."""
+
+    if average_win is None:
+        return _unavailable(_NO_WINNING_TRADES_REASON)
+    if average_loss is None or average_loss == 0:
+        return _unavailable(_NO_LOSING_TRADES_REASON)
+    return _available(_round_metric(average_win / average_loss), "ratio")
+
+
+def _opening_order_returns(model: CanonicalReportModel) -> list[float] | None:
+    """Each trade's result over the realized capital standing when it opened.
+
+    Kept in the order the walk visited them. The losing streak below counts
+    adjacent trades, so any reordering changes which of them are neighbours --
+    except a straight reversal, which leaves every run's length intact and is
+    indistinguishable here.
+    """
+
+    scored = [
+        trade
+        for trade in model.trades
+        if trade.gross_pnl is not None and trade.opened_at is not None
+    ]
+    walked = _entry_order_capital_returns(scored, float(model.equity[0].equity))
+    if walked is None:
+        return None
+    return [value for _position, value in walked]
+
+
+def _longest_losing_streak(returns: Sequence[float]) -> int:
+    """The longest unbroken run of trades that did not return anything.
+
+    A trade that returned exactly nothing breaks no streak and starts none
+    either -- it did not win, so it belongs to whatever run of non-winners it
+    sits in.
+    """
+
+    longest = 0
+    current = 0
+    for value in returns:
+        current = 0 if value > 0 else current + 1
+        longest = max(longest, current)
+    return longest
+
+
+_GROSS_R_MULTIPLE_METRIC_NAMES = (
+    "scored_trade_count",
+    "trade_r_multiples",
+    "mean_r_multiple",
+    "r_multiple_std_dev",
+    "r_multiple_signal_to_noise",
+    "annual_trade_frequency",
+    "annualized_r_multiple",
+)
 
 
 def _build_gross_r_multiple_metrics(
     model: CanonicalReportModel,
 ) -> Mapping[str, ReportMetric]:
-    """Annualize the average trade result expressed in units of its own risk.
+    """Score every trade in units of its own risk, and describe the distribution.
 
     One R is what a trade stood to lose: its size times the distance from entry
     to the stop it was opened with. Scoring in R rather than in currency makes a
     small careful trade and a large reckless one comparable, and annualizing by
     the observed trade frequency turns per-trade edge into a yearly figure.
+
+    The annualized number is a mean times a frequency, and both terms plus the
+    per-trade scores are reported alongside it. A single annual figure cannot
+    say whether it came from a steady edge or from one outlier, and a caller
+    that had to re-derive the spread would be reimplementing the scoring.
 
     Results are gross, before commission and funding, matching the other
     `gross-` definitions — the ID says so because picking the wrong basis
@@ -961,36 +1372,111 @@ def _build_gross_r_multiple_metrics(
         for trade in model.trades
         if trade.gross_pnl is not None and trade.opened_at is not None
     )
-    count = _available(len(scored), "count")
-
-    def declined_annualization(reason: str) -> Mapping[str, ReportMetric]:
-        """Keep the count that was computable and decline only the annual figure."""
-
-        return {
-            "scored_trade_count": count,
-            "annualized_r_multiple": _unavailable(reason),
-        }
-
-    if not scored:
-        return declined_annualization(_NO_SCORED_TRADES_REASON)
+    # Each metric declines for its own reason. A window under a day stops the
+    # annualizing but not the scoring, and a run whose capital reaches zero
+    # stops the scoring but not the frequency -- collapsing them into one
+    # decline would hide results the caller could have had.
     whole_days, _ = _observation_window(model.equity)
-    if whole_days <= 0:
-        # Annualizing over a window shorter than a day would multiply the
-        # observed edge by an arbitrarily large frequency.
-        return declined_annualization(_NO_WHOLE_DAY_REASON)
-    multiples = _r_multiples(scored, float(model.equity[0].equity))
-    if multiples is None:
-        return declined_annualization(_ZERO_RUNNING_CAPITAL_REASON)
+    if not scored:
+        frequency: ReportMetric = _unavailable(_NO_SCORED_TRADES_REASON)
+        multiples: list[float] | None = None
+        absent_distribution_reason = _NO_SCORED_TRADES_REASON
+    else:
+        multiples = _r_multiples(scored, float(model.equity[0].equity))
+        # Scoring only fails once the reconstructed capital reaches zero; every
+        # other way of having nothing to score was already handled above.
+        absent_distribution_reason = _ZERO_RUNNING_CAPITAL_REASON
+        frequency = (
+            # Annualizing over a window shorter than a day would multiply the
+            # observed edge by an arbitrarily large frequency.
+            _unavailable(_NO_WHOLE_DAY_REASON)
+            if whole_days <= 0
+            else _available(
+                _round_metric(len(scored) / whole_days * _CALENDAR_DAYS_PER_YEAR),
+                "trades_per_year",
+            )
+        )
 
-    mean_r = sum(multiples) / len(multiples)
-    trades_per_year = len(scored) / whole_days * _CALENDAR_DAYS_PER_YEAR
+    distribution = _r_multiple_distribution(scored, multiples, absent_distribution_reason)
     return {
-        "scored_trade_count": count,
-        "annualized_r_multiple": _available(
-            _round_metric(mean_r * trades_per_year),
-            "r_multiple_per_year",
+        "scored_trade_count": _available(len(scored), "count"),
+        **distribution,
+        "annual_trade_frequency": frequency,
+        "annualized_r_multiple": _annualized_r_multiple(
+            distribution["mean_r_multiple"],
+            frequency,
         ),
     }
+
+
+def _r_multiple_distribution(
+    scored: Sequence[TradeResult],
+    multiples: list[float] | None,
+    absent_reason: str,
+) -> Mapping[str, ReportMetric]:
+    """Describe the scored R distribution: the scores, their centre and spread."""
+
+    names = (
+        "trade_r_multiples",
+        "mean_r_multiple",
+        "r_multiple_std_dev",
+        "r_multiple_signal_to_noise",
+    )
+    if multiples is None:
+        return _declined(names, absent_reason)
+
+    mean = sum(multiples) / len(multiples)
+    if len(multiples) < 2:
+        spread: ReportMetric = _unavailable(_TOO_FEW_FOR_SPREAD_REASON)
+        ratio: ReportMetric = _unavailable(_TOO_FEW_FOR_SPREAD_REASON)
+    else:
+        # One degree of freedom is spent on the mean these deviations are taken
+        # from, so the run's own trades are treated as a sample of what the
+        # strategy does rather than as the whole population.
+        variance = sum((value - mean) ** 2 for value in multiples) / (len(multiples) - 1)
+        deviation = math.sqrt(variance)
+        spread = _available(_round_metric(deviation), "r_multiple")
+        ratio = (
+            _available(_round_metric(mean / deviation), "ratio")
+            if deviation > 0
+            # A distribution with no spread has no denominator. Answering zero
+            # would report the absence of signal, which is the opposite of what
+            # trades that all scored alike show.
+            else _unavailable(_UNVARYING_R_MULTIPLES_REASON)
+        )
+    return {
+        "trade_r_multiples": _available(
+            tuple(
+                {"trade_id": trade.trade_id, "r_multiple": _round_metric(value)}
+                for trade, value in zip(scored, multiples, strict=True)
+            ),
+            "r_multiple",
+        ),
+        "mean_r_multiple": _available(_round_metric(mean), "r_multiple"),
+        "r_multiple_std_dev": spread,
+        "r_multiple_signal_to_noise": ratio,
+    }
+
+
+def _annualized_r_multiple(
+    mean: ReportMetric,
+    frequency: ReportMetric,
+) -> ReportMetric:
+    """Turn per-trade edge into a yearly figure, or say which term was missing.
+
+    The frequency is asked first. When a run both spans less than a day and
+    walks its capital to zero, the window is the answer this metric gave before
+    the distribution existed, and consumers branch on it -- reporting the
+    capital instead would move a rendered value under an unchanged metric name.
+    """
+
+    for term in (frequency, mean):
+        if term.state is not DatasetState.PRESENT:
+            return _absent(DatasetAvailability(term.state, term.reason))
+    return _available(
+        _round_metric(cast(float, mean.value) * cast(float, frequency.value)),
+        "r_multiple_per_year",
+    )
 
 
 def _declared_risk(trade: TradeResult) -> float | None:
@@ -1056,36 +1542,67 @@ def _average_loss_multiples(
     entry order — the capital that sized it. A run that never lost has no loss
     to measure against, and neither does one whose losses averaged out to
     nothing; both score every trade at zero R rather than dividing by nothing.
+
+    The result is ordered like the trades handed in, not like the walk. Callers
+    pair these scores back onto their trades positionally, and returning the
+    walk's own order would publish each score under whichever trade happened to
+    sit at that index.
     """
 
-    # Trades that opened at the same instant are ordered by identity, so the
-    # capital each one faced is a property of the run rather than of how the
-    # projection happened to sort. The consumer this basis matches sorts by entry
-    # time alone and leaves ties unspecified, so a run with simultaneous entries
-    # is where the two can disagree.
-    ordered = sorted(trades, key=lambda trade: (trade.opened_at, trade.trade_id))
-    capital = initial_equity
-    returns: list[float] = []
-    for trade in ordered:
-        if capital == 0:
-            # Every later trade would be scored against no capital at all.
-            return None
-        returns.append(cast(int | float, trade.gross_pnl) / capital)
-        capital += cast(int | float, trade.gross_pnl)
+    walked = _entry_order_capital_returns(trades, initial_equity)
+    if walked is None:
+        return None
     # Losing trades are selected by their result, not by their return: against
     # negative capital a loss produces a positive return, and calling that a
     # win would flip the sign of the unit of risk.
     losing = tuple(
         value
-        for trade, value in zip(ordered, returns, strict=True)
-        if cast(int | float, trade.gross_pnl) < 0
+        for position, value in walked
+        if cast(int | float, trades[position].gross_pnl) < 0
     )
-    if not losing:
-        return [0.0] * len(returns)
-    average_loss = abs(sum(losing) / len(losing))
-    if average_loss == 0:
-        return [0.0] * len(returns)
-    return [value / average_loss for value in returns]
+    average_loss = abs(sum(losing) / len(losing)) if losing else 0.0
+    # Paired back by position rather than by `trade_id`. Two records sharing an
+    # id would collapse into one score and publish it under both, which is the
+    # mislabeling this ordering exists to prevent.
+    scores = [0.0] * len(trades)
+    for position, value in walked:
+        scores[position] = value / average_loss if average_loss else 0.0
+    return scores
+
+
+def _entry_order_capital_returns(
+    trades: Sequence[TradeResult],
+    initial_capital: float,
+) -> list[tuple[int, float]] | None:
+    """Walk realized capital in opening order, yielding each trade's return.
+
+    Each entry carries the trade's position in the sequence handed in, so a
+    caller can pair the walk's results back onto its own order without relying
+    on trade identity being unique.
+
+    Returns `None` once that capital reaches zero: every later trade would be
+    scored against nothing, and there is no share of nothing to report.
+
+    Trades that opened at the same instant are ordered by identity, so the
+    capital each one faced is a property of the run rather than of how the
+    projection happened to sort. A consumer that sorts on the entry time alone
+    leaves ties to its sort's stability, so a run with simultaneous entries is
+    where the two can disagree.
+    """
+
+    order = sorted(
+        range(len(trades)),
+        key=lambda position: (trades[position].opened_at, trades[position].trade_id),
+    )
+    capital = initial_capital
+    walked: list[tuple[int, float]] = []
+    for position in order:
+        if capital == 0:
+            return None
+        result = cast(int | float, trades[position].gross_pnl)
+        walked.append((position, result / capital))
+        capital += result
+    return walked
 
 
 _COST_BREAKDOWN_COMPONENTS: tuple[tuple[str, str], ...] = (
@@ -1189,9 +1706,32 @@ REPORT_DEFINITIONS.register(
         build_metrics=_build_gross_r_multiple_metrics,
     )
 )
+REPORT_DEFINITIONS.register(
+    ReportDefinition(
+        definition_id=GROSS_RUNNING_CAPITAL_QUALITY_DEFINITION_ID,
+        definition_version=GROSS_RUNNING_CAPITAL_QUALITY_DEFINITION_VERSION,
+        build_metrics=_build_gross_running_capital_quality_metrics,
+    )
+)
+REPORT_DEFINITIONS.register(
+    ReportDefinition(
+        definition_id=ANNUAL_DRAWDOWN_PROFILE_DEFINITION_ID,
+        definition_version=ANNUAL_DRAWDOWN_PROFILE_DEFINITION_VERSION,
+        build_metrics=_build_annual_drawdown_profile_metrics,
+    )
+)
+REPORT_DEFINITIONS.register(
+    ReportDefinition(
+        definition_id=GROSS_ANNUAL_ATTRIBUTION_DEFINITION_ID,
+        definition_version=GROSS_ANNUAL_ATTRIBUTION_DEFINITION_VERSION,
+        build_metrics=_build_gross_annual_attribution_metrics,
+    )
+)
 
 
 __all__ = [
+    "ANNUAL_DRAWDOWN_PROFILE_DEFINITION_ID",
+    "ANNUAL_DRAWDOWN_PROFILE_DEFINITION_VERSION",
     "COST_BREAKDOWN_DEFINITION_ID",
     "COST_BREAKDOWN_DEFINITION_VERSION",
     "DRAWDOWN_PROFILE_DEFINITION_ID",
@@ -1200,8 +1740,12 @@ __all__ = [
     "GENERIC_SUMMARY_DEFINITION_VERSION",
     "GROSS_ATTRIBUTION_DEFINITION_ID",
     "GROSS_ATTRIBUTION_DEFINITION_VERSION",
+    "GROSS_ANNUAL_ATTRIBUTION_DEFINITION_ID",
+    "GROSS_ANNUAL_ATTRIBUTION_DEFINITION_VERSION",
     "GROSS_R_MULTIPLE_DEFINITION_ID",
     "GROSS_R_MULTIPLE_DEFINITION_VERSION",
+    "GROSS_RUNNING_CAPITAL_QUALITY_DEFINITION_ID",
+    "GROSS_RUNNING_CAPITAL_QUALITY_DEFINITION_VERSION",
     "GROSS_TRADE_QUALITY_DEFINITION_ID",
     "GROSS_TRADE_QUALITY_DEFINITION_VERSION",
     "GROWTH_PROFILE_DEFINITION_ID",

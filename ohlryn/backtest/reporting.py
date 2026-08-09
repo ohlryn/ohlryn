@@ -773,12 +773,6 @@ def _require_mapping(value: object, label: str) -> Mapping[str, Any]:
     return value
 
 
-def _require_list(value: object, label: str) -> list[Any]:
-    if type(value) is not list:
-        raise SpecValidationError(f"{label} must be an array")
-    return value
-
-
 def _require_string(value: object, label: str) -> str:
     if type(value) is not str or not value.strip():
         raise SpecValidationError(f"{label} must be a non-empty string")
