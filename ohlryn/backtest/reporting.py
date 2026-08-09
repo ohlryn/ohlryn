@@ -6,7 +6,7 @@ import hashlib
 import json
 import math
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
@@ -15,6 +15,7 @@ from typing import Any, cast
 
 from ohlryn.backtest.accounting import CostComponent
 from ohlryn.backtest.artifacts import (
+    _ORDERING_KEYS,
     ArtifactDataset,
     ArtifactDatasetState,
     RunManifest,
@@ -28,7 +29,18 @@ from ohlryn.backtest.artifacts import (
 from ohlryn.backtest.spec import AccountSpec, SpecValidationError
 
 GENERIC_REPORT_SCHEMA_VERSION = 1
-_DATASET_NAMES = ("trades", "equity", "costs", "liquidations")
+# The reader's own vocabulary, deliberately not the writer's: this is the set of
+# names it knows how to project, and an artifact may legitimately index fewer.
+# The ordering keys below are imported instead, because those are one v1 fact
+# that both sides must agree on rather than two independent positions.
+_DATASET_NAMES = ("trades", "equity", "orders", "costs", "liquidations")
+# The canonical layout requires these two; the rest are streams a producer
+# may or may not keep.
+_REQUIRED_DATASET_NAMES = ("trades", "equity")
+# A dataset the index never mentions. Distinct from a producer declaring it
+# unavailable, which is a statement about the run rather than about the
+# vocabulary the artifact was written against.
+_NOT_INDEXED_REASON = "dataset-not-indexed"
 _COST_COMPONENTS = frozenset(component.value for component in CostComponent)
 _V1_MANIFEST_KEYS = {
     "artifact_content_fingerprint",
@@ -113,6 +125,11 @@ class TradeResult:
 
     All three are optional: a trade may have been opened without a declared
     stop, and an artifact written before they existed carries none of them.
+
+    ``entry_execution_price`` is the average cost the position was carrying when
+    it closed, which is the basis its results were priced against. A scale-in
+    moves it and a partial exit leaves it alone, so it is not the entry notional
+    divided by ``quantity`` once a trade did both.
     """
 
     trade_id: str
@@ -128,6 +145,33 @@ class TradeResult:
     initial_quantity: int | float | None = None
     initial_entry_price: int | float | None = None
     initial_stop_loss: int | float | None = None
+    entry_execution_price: int | float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class OrderRecord:
+    """One fill that built or unwound a position, as the run executed it.
+
+    The trade dataset states a round trip; this states the fills it was made of,
+    which is what a report needs to ask anything about how a position was
+    entered or unwound rather than only how it ended.
+
+    ``requested_price`` is what the order asked for and ``fill_price`` is what
+    it got: the two differ by whatever the run charged in slippage, and both are
+    kept because a report about execution quality needs the pair, not either
+    alone. ``realized_pnl`` is what this fill banked, priced against the average
+    the position held at that moment -- summed over a trade's fills it is that
+    trade's gross result exactly.
+    """
+
+    event_id: str
+    trade_id: str | None
+    timestamp: datetime
+    effect: str | None
+    requested_price: int | float | None
+    fill_price: int | float | None
+    quantity: int | float | None
+    realized_pnl: int | float | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,6 +207,13 @@ class CanonicalReportModel:
     liquidations_availability: DatasetAvailability
     costs: tuple[CostRecord, ...] = ()
     liquidations: tuple[LiquidationRecord, ...] = ()
+    orders_availability: DatasetAvailability = field(
+        default_factory=lambda: DatasetAvailability(
+            DatasetState.UNAVAILABLE,
+            _NOT_INDEXED_REASON,
+        )
+    )
+    orders: tuple[OrderRecord, ...] = ()
 
 
 ReportMetricValue = (
@@ -426,13 +477,25 @@ def _read_v1(
         raise SpecValidationError("run artifact spec_fingerprint does not match spec")
 
     descriptors = _require_mapping(manifest["datasets"], "run artifact datasets")
-    if set(descriptors) != set(_DATASET_NAMES):
-        raise SpecValidationError("run artifact v1 datasets must be complete and closed")
+    # Unknown names are refused for the reason the equity record keys are
+    # closed: a misspelling must not read as a stream nobody wrote. Known names
+    # may be missing, so an artifact published before a stream was indexed keeps
+    # reading -- a published artifact is immutable and cannot be rewritten.
+    if not set(descriptors) <= set(_DATASET_NAMES):
+        raise SpecValidationError("run artifact v1 datasets must be known")
+    if not set(_REQUIRED_DATASET_NAMES) <= set(descriptors):
+        raise SpecValidationError("run artifact v1 datasets must index trades and equity")
     _validate_v1_layout(path, descriptors)
 
     payloads: dict[str, list[Any]] = {}
     availability: dict[str, DatasetAvailability] = {}
     for name in _DATASET_NAMES:
+        if name not in descriptors:
+            availability[name] = DatasetAvailability(
+                DatasetState.UNAVAILABLE,
+                _NOT_INDEXED_REASON,
+            )
+            continue
         descriptor = _require_mapping(
             descriptors[name],
             f"run artifact {name} descriptor",
@@ -478,6 +541,8 @@ def _read_v1(
         liquidations_availability=availability["liquidations"],
         costs=_read_v1_costs(payloads.get("costs", [])),
         liquidations=_read_v1_liquidations(payloads.get("liquidations", [])),
+        orders_availability=availability["orders"],
+        orders=_read_v1_orders(payloads.get("orders", [])),
     )
 
 
@@ -490,11 +555,12 @@ def _validate_v1_layout(
     data_path = artifact_path / "data"
     if data_path.is_symlink() or not data_path.is_dir():
         raise SpecValidationError("run artifact v1 data path must be a non-symlink directory")
+    # Every descriptor, not every known name: the caller has already refused
+    # names this reader does not know, and a known name may be absent.
     expected_files = {
         f"{name}.jsonl"
-        for name in _DATASET_NAMES
-        if isinstance(descriptors[name], Mapping)
-        and descriptors[name].get("availability") == "present"
+        for name, descriptor in descriptors.items()
+        if isinstance(descriptor, Mapping) and descriptor.get("availability") == "present"
     }
     entries = tuple(data_path.iterdir())
     if {entry.name for entry in entries} != expected_files:
@@ -557,12 +623,7 @@ def _read_present_dataset(
     records = _strict_jsonl_loads(payload, f"run artifact {name}")
     if type(descriptor["row_count"]) is not int or descriptor["row_count"] != len(records):
         raise SpecValidationError(f"run artifact {name} row_count mismatch")
-    expected_ordering_key = {
-        "trades": "trade_id",
-        "equity": "timestamp",
-        "costs": "event_id",
-        "liquidations": "event_id",
-    }[name]
+    expected_ordering_key = _ORDERING_KEYS[name]
     if descriptor["ordering_key"] != expected_ordering_key:
         raise SpecValidationError(f"run artifact {name} ordering_key mismatch")
     validated = _freeze_record_sequence(records, f"run artifact {name}")
@@ -654,9 +715,45 @@ def _read_v1_trades(
                     record.get("initial_stop_loss"),
                     "trade initial_stop_loss",
                 ),
+                entry_execution_price=_optional_number(
+                    record.get("entry_execution_price"),
+                    "trade entry_execution_price",
+                ),
             )
         )
     return tuple(trades)
+
+
+def _read_v1_orders(payload: list[Any]) -> tuple[OrderRecord, ...]:
+    orders: list[OrderRecord] = []
+    previous_id: str | None = None
+    for index, value in enumerate(payload):
+        record = _require_mapping(value, f"run artifact orders item {index}")
+        event_id = _require_string(record.get("event_id"), "order event_id")
+        if previous_id is not None and event_id <= previous_id:
+            raise SpecValidationError(
+                "run artifact v1 order event IDs must be strictly ordered"
+            )
+        previous_id = event_id
+        orders.append(
+            OrderRecord(
+                event_id=event_id,
+                trade_id=_optional_string(record.get("trade_id")),
+                timestamp=_parse_utc(record.get("timestamp"), "order timestamp"),
+                effect=_optional_string(record.get("effect")),
+                requested_price=_optional_number(
+                    record.get("requested_price"),
+                    "order requested_price",
+                ),
+                fill_price=_optional_number(record.get("fill_price"), "order fill_price"),
+                quantity=_optional_number(record.get("quantity"), "order quantity"),
+                realized_pnl=_optional_number(
+                    record.get("realized_pnl"),
+                    "order realized_pnl",
+                ),
+            )
+        )
+    return tuple(orders)
 
 
 def _read_v1_costs(payload: list[Any]) -> tuple[CostRecord, ...]:

@@ -1380,7 +1380,7 @@ def test_reader_reads_an_artifact_written_before_the_optional_observations(
             {
                 key: value
                 for key, value in record.items()
-                if not key.startswith("initial_")
+                if not key.startswith("initial_") and key != "entry_execution_price"
             }
             for record in _read_dataset(artifact_path, "trades")
         ],
@@ -1393,6 +1393,7 @@ def test_reader_reads_an_artifact_written_before_the_optional_observations(
     assert all(trade.initial_stop_loss is None for trade in model.trades)
     assert all(trade.initial_quantity is None for trade in model.trades)
     assert all(trade.initial_entry_price is None for trade in model.trades)
+    assert all(trade.entry_execution_price is None for trade in model.trades)
     assert _metrics(model, "drawdown-profile")["intrabar_mdd"].reason == (
         "intrabar-equity-not-recorded"
     )
@@ -1440,6 +1441,9 @@ def test_reader_projects_the_trade_risk_fields(tmp_path: Path) -> None:
     ]
     assert [trade.initial_entry_price for trade in model.trades] == [
         record["initial_entry_price"] for record in trades
+    ]
+    assert [trade.entry_execution_price for trade in model.trades] == [
+        record["entry_execution_price"] for record in trades
     ]
 
 
@@ -2497,3 +2501,83 @@ def test_gross_annual_attribution_carries_no_unit() -> None:
     # The entries mix counts and percentages, so labelling the group with one of
     # them would be wrong for the other -- as in `gross-attribution`.
     assert _metrics(model, "gross-annual-attribution")["annual_stats"].unit is None
+
+
+def test_the_reader_still_reads_an_artifact_written_before_orders_existed(
+    tmp_path: Path,
+) -> None:
+    from ohlryn.backtest import ArtifactReader
+
+    artifact_path = _copy_v1_artifact(tmp_path)
+    manifest = json.loads((artifact_path / "manifest.json").read_bytes())
+    assert "orders" not in manifest["datasets"]
+
+    model = ArtifactReader().read(artifact_path)
+
+    # A published artifact is immutable, so one written before this stream was
+    # indexed has to keep reading. Its silence is not an empty order stream.
+    assert model.orders_availability.state is DatasetState.UNAVAILABLE
+    assert model.orders_availability.reason == "dataset-not-indexed"
+    assert model.orders == ()
+
+
+def test_the_reader_refuses_a_dataset_it_does_not_know(tmp_path: Path) -> None:
+    from ohlryn.backtest import ArtifactReader, SpecValidationError
+
+    artifact_path = _copy_v1_artifact(tmp_path)
+
+    def add_unknown(manifest: dict) -> None:
+        manifest["datasets"]["speculation"] = {
+            "availability": "unavailable",
+            "reason": "invented",
+        }
+
+    _rewrite_manifest(artifact_path, add_unknown)
+
+    # A misspelled or invented dataset name must not read as a stream nobody
+    # wrote, for the reason the equity record keys are closed.
+    with pytest.raises(SpecValidationError, match="datasets must be known"):
+        ArtifactReader().read(artifact_path)
+
+
+def test_the_reader_projects_the_order_stream(tmp_path: Path) -> None:
+    from ohlryn.backtest import ArtifactReader
+
+    artifact_path = _copy_v1_artifact(tmp_path)
+    _present_dataset(
+        artifact_path,
+        "orders",
+        [
+            {
+                "event_id": "order-001",
+                "trade_id": "toy-run:trade:00000000",
+                "timestamp": "2026-01-01T01:00:00.000000Z",
+                "effect": "open",
+                "requested_price": 100.0,
+                "fill_price": 100.5,
+                "quantity": 2.0,
+                "realized_pnl": 0.0,
+            },
+            {
+                "event_id": "order-002",
+                "trade_id": "toy-run:trade:00000000",
+                "timestamp": "2026-01-01T02:00:00.000000Z",
+                "effect": "close",
+                "requested_price": 110.0,
+                "fill_price": 109.5,
+                "quantity": 2.0,
+                "realized_pnl": 18.0,
+            },
+        ],
+    )
+
+    model = ArtifactReader().read(artifact_path)
+
+    assert model.orders_availability.state is DatasetState.PRESENT
+    assert len(model.orders) == 2
+    assert model.orders[1].effect == "close"
+    assert model.orders[1].realized_pnl == 18.0
+    # The fill is what the position was actually valued at; the request is what
+    # was asked for, and the two differ by whatever the run charged in slippage.
+    assert model.orders[0].requested_price == 100.0
+    assert model.orders[0].fill_price == 100.5

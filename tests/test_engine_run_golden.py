@@ -76,11 +76,22 @@ _CASES: dict[str, dict[str, object]] = {
 # per-file comparison separates them, so a re-baseline states which kind it is:
 # either the datasets are unchanged and the manifest alone moved, or a
 # behavioural divergence was reviewed and decided.
-_EXPECTED_DIGESTS: dict[str, str] = {
+# The digests this artifact produced before the order stream was indexed. Not a
+# second golden: nothing re-baselines these, and the additive check below is the
+# only reader. It exists so the one refresh that introduced the stream could not
+# absorb an unrelated drift, and it can be deleted once that refresh is history.
+_PRE_ORDER_STREAM_DIGESTS: dict[str, str] = {
     "levered_liquidation": "f589ffb3b1a07e568b483106b6c46a32bee8183bd6021753d94ee9b6ea1714dd",
     "scale_in": "4d3fb37b8702491b2a1e8254570a57e66a4306bad055982dd872162f5c1f4345",
     "short_round_trip": "3622d1ae516aa99184105d89b9056d8d5f06616031061c9003302764c56f0aba",
     "signal_entry_and_exit": "45eb25dd6a9a1663c38c5886ee53fa95a6aa895346d08d94322c6bfe86ffa735",
+}
+
+_EXPECTED_DIGESTS: dict[str, str] = {
+    "levered_liquidation": "8492da1bcc05064429a0860608f567a320ed46e564cfb38341cc6c6422a023ec",
+    "scale_in": "58a838013e5cab539b8597863a3ef379e40b12201f34de2f7cad7979c001ff82",
+    "short_round_trip": "a2342fcd5fffdbe256a2f49ddb7f3a419a4501b53beb010fafa9e3929afcdf64",
+    "signal_entry_and_exit": "9163333be350439d8f04afa26aacb1bce7a97a763b5cc3e011040cc9274dd3e5",
 }
 
 
@@ -199,8 +210,12 @@ def _publish_case(case: dict, tmp_path: Path):
 def artifact_digest(artifact) -> str:
     """Hash every serialized artifact file, name and payload alike."""
 
+    return _digest_files(artifact.serialized_files())
+
+
+def _digest_files(files) -> str:
     digest = hashlib.sha256()
-    for name, payload in artifact.serialized_files().items():
+    for name, payload in files.items():
         digest.update(name.encode("utf-8"))
         digest.update(b"\0")
         digest.update(payload)
@@ -235,7 +250,7 @@ def test_the_published_files_match_the_in_memory_artifact(tmp_path: Path) -> Non
         "manifest.json": (root / "manifest.json").read_bytes(),
         **{
             f"data/{name}.jsonl": (root / "data" / f"{name}.jsonl").read_bytes()
-            for name in ("trades", "equity", "costs", "liquidations")
+            for name in ("trades", "equity", "orders", "costs", "liquidations")
         },
     }
 
@@ -260,3 +275,57 @@ def test_a_changed_run_changes_its_digest(tmp_path: Path) -> None:
     assert artifact_digest(
         _publish_case(_CASES["signal_entry_and_exit"], tmp_path / "base").artifact
     ) != artifact_digest(_publish_case(moved, tmp_path / "moved").artifact)
+
+
+@pytest.mark.parametrize("case_name", sorted(_CASES))
+def test_the_order_stream_only_adds_to_the_artifact(case_name: str, tmp_path: Path) -> None:
+    """Strip what this stream introduced and the previous digest has to return.
+
+    A golden digest moving is expected when a new dataset is indexed -- the
+    artifact's identity is supposed to follow its contents. What the digest
+    cannot tell us is whether anything *else* moved with it. Rebuilding the
+    published bytes without the order stream and without the trade field it
+    brought, then recomputing the content fingerprint over that, answers it: any
+    drift in the numbers already published would survive the stripping and show
+    up here.
+    """
+
+    published = _publish_case(_CASES[case_name], tmp_path)
+
+    stripped = _digest_before_the_order_stream(published.artifact)
+
+    assert stripped == _PRE_ORDER_STREAM_DIGESTS[case_name]
+
+
+def _digest_before_the_order_stream(artifact) -> str:
+    """Reconstruct the artifact's published bytes as they were before orders."""
+
+    import json as _json
+
+    from ohlryn.backtest.artifacts import (
+        _compute_artifact_content_fingerprint,
+        _strict_json_bytes,
+        _strict_jsonl_bytes,
+    )
+
+    files = dict(artifact.serialized_files())
+    files.pop("data/orders.jsonl", None)
+    trades = [
+        {key: value for key, value in record.items() if key != "entry_execution_price"}
+        for record in artifact.trades.records
+    ]
+    files["data/trades.jsonl"] = _strict_jsonl_bytes(trades)
+
+    manifest = _json.loads(files["manifest.json"])
+    manifest["datasets"].pop("orders", None)
+    manifest["datasets"]["trades"]["sha256"] = hashlib.sha256(
+        files["data/trades.jsonl"]
+    ).hexdigest()
+    manifest.pop("artifact_content_fingerprint")
+    manifest["artifact_content_fingerprint"] = _compute_artifact_content_fingerprint(manifest)
+    files["manifest.json"] = _strict_json_bytes(manifest)
+
+    # Hashed by the same function the golden uses, so the two cannot drift into
+    # comparing digests taken different ways. Removing the order stream leaves
+    # exactly the file sequence the artifact had before it existed.
+    return _digest_files(files)

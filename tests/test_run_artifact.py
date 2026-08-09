@@ -1130,3 +1130,59 @@ def test_manifest_fingerprint_mappings_must_be_objects(field: str) -> None:
 
     with pytest.raises(SpecValidationError, match=f"{field} must be an object"):
         replace(_manifest(), **{field: [("alpha", _FINGERPRINT_A)]})
+
+
+def _order_record(index: int, **overrides):
+    record = {
+        "event_id": f"run-001:order:{index:08d}",
+        "trade_id": "trade-0001",
+        "timestamp": "2026-07-18T00:00:00.000000Z",
+        "effect": "open",
+        "requested_price": 100.0,
+        "fill_price": 100.5,
+        "quantity": 2.0,
+        "realized_pnl": 0.0,
+    }
+    record.update(overrides)
+    return record
+
+
+def test_a_run_artifact_carries_the_orders_that_built_its_trades() -> None:
+    from dataclasses import replace as dataclass_replace
+
+    from ohlryn.backtest import ArtifactDataset
+
+    artifact = dataclass_replace(
+        _artifact(),
+        orders=ArtifactDataset.present([_order_record(0), _order_record(1, effect="close")]),
+    )
+
+    files = artifact.serialized_files()
+    manifest = json.loads(files["manifest.json"])
+
+    assert "data/orders.jsonl" in files
+    assert manifest["datasets"]["orders"]["ordering_key"] == "event_id"
+    assert manifest["datasets"]["orders"]["row_count"] == 2
+
+
+def test_orders_default_to_a_declared_absence_like_the_other_optional_streams() -> None:
+    artifact = _artifact()
+
+    manifest = json.loads(artifact.serialized_files()["manifest.json"])
+
+    # A run that indexes no order stream says so, the same way costs and
+    # liquidations do. Silence is not the same claim as an empty stream.
+    assert manifest["datasets"]["orders"]["availability"] == "unavailable"
+    assert manifest["datasets"]["orders"]["reason"]
+
+
+def test_orders_require_strictly_increasing_event_ids() -> None:
+    from dataclasses import replace as dataclass_replace
+
+    from ohlryn.backtest import ArtifactDataset, SpecValidationError
+
+    with pytest.raises(SpecValidationError, match="strictly increasing event_id"):
+        dataclass_replace(
+            _artifact(),
+            orders=ArtifactDataset.present([_order_record(1), _order_record(0)]),
+        )

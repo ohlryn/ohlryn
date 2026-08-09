@@ -33,13 +33,14 @@ from ohlryn.backtest.spec import BacktestSpec, InstrumentSpec
 RUN_ARTIFACT_SCHEMA_VERSION = 1
 _RUN_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 _FINGERPRINT_PATTERN = re.compile(r"[0-9a-f]{64}\Z")
-_DATASET_NAMES = ("trades", "equity", "costs", "liquidations")
+_DATASET_NAMES = ("trades", "equity", "orders", "costs", "liquidations")
 _DATASET_PATHS = {
     name: f"data/{name}.jsonl" for name in _DATASET_NAMES
 }
 _ORDERING_KEYS = {
     "trades": "trade_id",
     "equity": "timestamp",
+    "orders": "event_id",
     "costs": "event_id",
     "liquidations": "event_id",
 }
@@ -189,7 +190,7 @@ class RunArtifact:
     applies uniformly: a present but empty dataset stays distinct from one that
     was never produced, for the trade and equity streams as much as for the
     cost ledger. ``trades`` and ``equity`` must be present because the canonical
-    layout requires them; the other two may declare why they are absent.
+    layout requires them; the others may declare why they are absent.
     """
 
     manifest: RunManifest
@@ -203,6 +204,11 @@ class RunArtifact:
     liquidations: ArtifactDataset = field(
         default_factory=lambda: ArtifactDataset.unavailable(
             "v1-liquidation-events-unavailable"
+        )
+    )
+    orders: ArtifactDataset = field(
+        default_factory=lambda: ArtifactDataset.unavailable(
+            "v1-order-stream-unavailable"
         )
     )
 
@@ -291,12 +297,13 @@ class LocalRunArtifactStore:
 
         if type(artifact) is not RunArtifact:
             raise SpecValidationError("local run artifact store requires an exact RunArtifact")
+        # Rebuilt so a subclass cannot smuggle state past validation. Every
+        # dataset is carried by name: listing them here positionally once
+        # dropped a stream the caller had published, and the artifact still
+        # looked valid without it.
         artifact = RunArtifact(
             artifact.manifest,
-            artifact.trades,
-            artifact.equity,
-            artifact.costs,
-            artifact.liquidations,
+            **{name: getattr(artifact, name) for name in _DATASET_NAMES},
         )
         files = artifact.serialized_files()
         root = self.root

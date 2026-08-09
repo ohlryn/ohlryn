@@ -1212,3 +1212,116 @@ def test_one_duration_under_two_spellings_is_refused(tmp_path):
 
     with pytest.raises(EngineArtifactError, match="more than one spelling"):
         _publish(engine, tmp_path)
+
+
+def _fill(trade, effect, price, amount, hour, order_id):
+    """Apply one fill to a trade the way the engine's position manager does."""
+
+    from datetime import UTC, datetime
+
+    from ohlryn.models.trade import Order, OrderType
+
+    order = Order(
+        order_id=order_id,
+        client_order_id=order_id,
+        timestamp=datetime(2026, 1, 1, hour, tzinfo=UTC),
+        order_type=OrderType.MARKET,
+        position_effect=effect,
+        symbol=trade.pair,
+        side=trade.side,
+        price=price,
+        avg_price=price,
+        amount=amount,
+        stake_amount=price * amount,
+    )
+    trade.add_order(order)
+    return order
+
+
+def _scaled_and_reduced_trade():
+    """A position that opened, partly closed, scaled in at a new price, then closed."""
+
+    from datetime import UTC, datetime
+
+    from ohlryn.models.trade import PositionEffect, PositionSide, Trade
+
+    trade = Trade(
+        pair="EXAMPLE/USDT",
+        entry_date=datetime(2026, 1, 1, 1, tzinfo=UTC),
+        entry_price=100.0,
+        side=PositionSide.LONG,
+        stake_amount=1_000.0,
+        amount=10.0,
+        leverage=1,
+        strategy_id="example",
+    )
+    _fill(trade, PositionEffect.OPEN, 100.0, 10.0, 1, "1")
+    _fill(trade, PositionEffect.REDUCE, 120.0, 4.0, 2, "2")
+    _fill(trade, PositionEffect.ADD, 200.0, 5.0, 3, "3")
+    _fill(trade, PositionEffect.CLOSE, 210.0, 11.0, 4, "4")
+    return trade
+
+
+def test_the_trade_record_states_the_cost_the_position_carried_not_its_opening_price() -> None:
+    from ohlryn.backtest.engine.artifact import _trade_records
+
+    record = _trade_records("run", [_scaled_and_reduced_trade()])[0]
+
+    # Opened 10 at 100, sold 4, then added 5 at 200. The remaining 6 still cost
+    # 100 each, so the position went on carrying (6*100 + 5*200) / 11.
+    assert record["initial_entry_price"] == 100.0
+    assert record["entry_execution_price"] == pytest.approx((6 * 100.0 + 5 * 200.0) / 11)
+    assert record["entry_execution_price"] != record["initial_entry_price"]
+    # And it is not the entry notional over the round trip's size: that would be
+    # (10*100 + 5*200) / 15, which this trade never paid.
+    assert record["entry_execution_price"] != pytest.approx((10 * 100.0 + 5 * 200.0) / 15)
+
+
+def test_every_fill_the_run_banked_sums_to_the_trade_it_belongs_to() -> None:
+    from collections import defaultdict
+
+    from ohlryn.backtest.engine.artifact import _order_records, _trade_records
+
+    trades = [_scaled_and_reduced_trade()]
+    orders = _order_records("run", trades)
+    records = _trade_records("run", trades)
+
+    banked: dict[str, float] = defaultdict(float)
+    for order in orders:
+        banked[order["trade_id"]] += order["realized_pnl"]
+
+    # The contract the order stream is published on: a fill's result is priced
+    # against the average the position held at that moment, so the fills of a
+    # trade add up to that trade exactly. Re-pricing them against an average the
+    # position only reached later would not reconcile.
+    assert [order["effect"] for order in orders] == ["open", "reduce", "add", "close"]
+    for record in records:
+        assert banked[record["trade_id"]] == pytest.approx(record["gross_pnl"])
+
+
+def test_fills_at_one_instant_are_numbered_by_order_rather_than_by_text() -> None:
+    from datetime import UTC, datetime
+
+    from ohlryn.backtest.engine.artifact import _order_records
+    from ohlryn.models.trade import PositionEffect, PositionSide, Trade
+
+    trade = Trade(
+        pair="EXAMPLE/USDT",
+        entry_date=datetime(2026, 1, 1, 1, tzinfo=UTC),
+        entry_price=100.0,
+        side=PositionSide.LONG,
+        stake_amount=100.0,
+        amount=1.0,
+        leverage=1,
+        strategy_id="example",
+    )
+    _fill(trade, PositionEffect.OPEN, 100.0, 1.0, 1, "9")
+    for identifier in range(10, 21):
+        _fill(trade, PositionEffect.ADD, 100.0, 1.0, 1, str(identifier))
+
+    effects = [order["effect"] for order in _order_records("run", [trade])]
+
+    # Twelve fills share one instant, so only the id breaks the tie. Compared as
+    # text, order "10" sorts before order "9" and the run's opening fill would be
+    # published last, after every scale-in it preceded.
+    assert effects == ["open"] + ["add"] * 11

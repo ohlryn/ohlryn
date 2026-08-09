@@ -94,6 +94,7 @@ created.
   data/
     trades.jsonl
     equity.jsonl
+    orders.jsonl         # only when availability is present
     costs.jsonl          # only when availability is present
     liquidations.jsonl   # only when availability is present
 ```
@@ -103,13 +104,67 @@ records is an empty file and remains distinct from `unavailable` or
 `not_applicable`, which have a stable reason in the manifest and no placeholder
 file. Reports are never authoritative artifact members.
 
-`RunArtifact` carries all four datasets as `ArtifactDataset` values, so that
+`RunArtifact` carries every dataset as an `ArtifactDataset` value, so that
 distinction is uniform: a run that traded nothing declares a present empty trade
 dataset, which is not the same claim as a producer that never emitted one.
 `trades` and `equity` must still be present because the canonical layout
 requires them, and `equity` must be non-empty. The in-memory run summary lives
 on `BacktestRunResult.report`, not on the artifact — it was never a persisted
 member, and keeping it on the artifact implied otherwise.
+
+### The index may be narrower than the vocabulary
+
+A dataset name the reader does not know is refused, for the reason the equity
+record keys are closed: a misspelling must not read as a stream nobody wrote.
+
+A name the reader *does* know may be missing from the index entirely, and reads
+as `unavailable` with the reason `dataset-not-indexed`. Published artifacts are
+immutable, so one written before a stream existed cannot be rewritten to declare
+it — and refusing to read it would make every earlier run unreadable each time
+the vocabulary grows. That absence is distinct from a producer declaring a
+stream unavailable, which is a statement about the run rather than about the
+vocabulary the artifact was written against. A producer writing today declares
+every stream it knows, so `dataset-not-indexed` only ever describes an artifact
+older than the name.
+
+### `orders`
+
+The trade dataset states a round trip. The order dataset states the fills it was
+made of, which is what a report needs to ask anything about how a position was
+entered or unwound rather than only how it ended — a strategy that scales in or
+unwinds in pieces has its whole behavior inside a trade.
+
+| Field | Meaning |
+|---|---|
+| `event_id` | ordering key, unique within the run |
+| `trade_id` | the trade this fill belongs to, joining to the trade dataset |
+| `timestamp` | when the fill executed |
+| `effect` | `open` · `add` · `reduce` · `close` |
+| `requested_price` | what the order asked for |
+| `fill_price` | what it got |
+| `quantity` | how much filled |
+| `realized_pnl` | what this fill banked |
+
+`requested_price` and `fill_price` are both kept: they differ by whatever the
+run charged in slippage on that fill, and either alone loses it.
+
+`realized_pnl` is priced against the average the position held **at that
+moment**. Summed over a trade's fills it is exactly that trade's `gross_pnl`, so
+a report can attribute a result to when it was taken rather than to when the
+position happened to close. Re-pricing a fill against an average the position
+only reached later is a different number and does not reconcile.
+
+Only filled orders are published — an order that never filled moved no position
+and banked nothing, and admitting it would put rows in the stream that no other
+dataset joins against.
+
+The trade dataset gains `entry_execution_price` alongside it: the average cost
+the position was carrying when it closed, which is the basis its results were
+priced against. A scale-in moves it and a partial exit leaves it alone, so it is
+**not** the entry notional divided by `quantity` once a trade did both — a
+report wanting that has to sum the entry fills itself, which is what the order
+stream is for. The name is the one the sibling producer already publishes for
+the same quantity.
 
 ## Generic summary version 1
 
@@ -245,10 +300,15 @@ The trade projection reads three more optional fields, which together describe
 what one position risked when it opened: `initial_quantity`,
 `initial_entry_price`, and `initial_stop_loss`.
 
-These are deliberately separate from `quantity` and `entry_execution_price`,
-which describe the round trip as a whole. A position that scales in ends larger
-and at a different average price than it opened with; one that partly closes ends
-smaller while its `gross_pnl` still covers the whole exposure. Pricing an opening
+These are deliberately separate from `quantity` and `entry_execution_price`.
+Each of those describes the round trip rather than the opening, but they are not
+a matched pair and their product is not a cost basis: `entry_execution_price` is
+the cost the position was still carrying at close, while what `quantity` counts
+is producer-dependent — the engine reports everything that entered, the ledger
+reports what remained. A report that wants entry notional sums the entry fills
+in the order stream. A position that scales in ends larger and at a different
+carried cost than it opened with; one that partly closes ends smaller while its
+`gross_pnl` still covers the whole exposure. Pricing an opening
 stop against either aggregate measures a risk the position never took — nearly
 double it after an add, and half of it after a partial close, which would then
 double the reported result per unit of risk.

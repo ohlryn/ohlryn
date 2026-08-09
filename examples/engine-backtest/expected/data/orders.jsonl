@@ -1,0 +1,4 @@
+{"effect":"open","event_id":"example-run:order:00000000","fill_price":104.0,"quantity":4.8076923076923075,"realized_pnl":0.0,"requested_price":104.0,"timestamp":"2026-01-01T03:00:00.000000Z","trade_id":"example-run:trade:00000000"}
+{"effect":"close","event_id":"example-run:order:00000001","fill_price":106.0,"quantity":4.8076923076923075,"realized_pnl":9.615384615384615,"requested_price":106.0,"timestamp":"2026-01-01T05:00:00.000000Z","trade_id":"example-run:trade:00000000"}
+{"effect":"open","event_id":"example-run:order:00000002","fill_price":103.0,"quantity":4.854368932038835,"realized_pnl":0.0,"requested_price":103.0,"timestamp":"2026-01-01T08:00:00.000000Z","trade_id":"example-run:trade:00000001"}
+{"effect":"close","event_id":"example-run:order:00000003","fill_price":107.0,"quantity":4.854368932038835,"realized_pnl":19.41747572815534,"requested_price":107.0,"timestamp":"2026-01-01T09:00:00.000000Z","trade_id":"example-run:trade:00000001"}

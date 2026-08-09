@@ -150,10 +150,13 @@ def publish_engine_run(
     try:
         artifact = RunArtifact(
             manifest,
-            ArtifactDataset.present(_trade_records(resolved_run_id, trades)),
-            ArtifactDataset.present(_equity_records(engine.executor.equity_curve)),
-            ArtifactDataset.present(_cost_records(resolved_run_id, engine, trades)),
-            ArtifactDataset.present(_liquidation_records(resolved_run_id, trades)),
+            trades=ArtifactDataset.present(_trade_records(resolved_run_id, trades)),
+            equity=ArtifactDataset.present(_equity_records(engine.executor.equity_curve)),
+            costs=ArtifactDataset.present(_cost_records(resolved_run_id, engine, trades)),
+            liquidations=ArtifactDataset.present(
+                _liquidation_records(resolved_run_id, trades)
+            ),
+            orders=ArtifactDataset.present(_order_records(resolved_run_id, trades)),
         )
     except SpecValidationError as exc:
         # The canonical record vocabulary is narrower than what the engine holds
@@ -626,7 +629,13 @@ def _canonical_schedule_text(schedule: Sequence[Mapping[str, Any]]) -> str:
 
 
 def _trade_id(run_id: str, index: int) -> str:
-    return f"{run_id}:trade:{index:08d}"
+    return _event_id(run_id, "trade", index)
+
+
+def _event_id(run_id: str, kind: str, index: int) -> str:
+    """Number one stream's records within a run, in one shape for every stream."""
+
+    return f"{run_id}:{kind}:{index:08d}"
 
 
 def _ordered_trades(trades: Sequence[Trade]) -> list[Trade]:
@@ -660,6 +669,12 @@ def _trade_records(run_id: str, trades: Sequence[Trade]) -> list[dict[str, Any]]
             # than it opened with, and a report measuring exposure has to see
             # everything that was filled.
             "quantity": _number(entered),
+            # The average cost the position was carrying when it closed, which
+            # is the basis its results were priced against. A scale-in moves it;
+            # a partial exit leaves it alone, so it is not the entry notional
+            # divided by `quantity` once a trade did both. The sibling producer
+            # publishes the same quantity under this name.
+            "entry_execution_price": _number(trade.current_average_price),
             "entry_time": _timestamp(trade.entry_date),
             # What the position risked when it opened, never overwritten by a
             # later scale-in, so pricing the opening stop against them measures
@@ -681,6 +696,77 @@ def _trade_records(run_id: str, trades: Sequence[Trade]) -> list[dict[str, Any]]
             record["exit_reason"] = trade.custom_data.get("exit_tag") or "signal"
         records.append(record)
     return records
+
+
+# The published effect vocabulary, pinned rather than read off the enum. The
+# values happen to match today, and writing `position_effect.value` would emit
+# the same bytes -- but then renaming an enum member would silently rewrite
+# every artifact's order stream.
+_ORDER_EFFECTS = {
+    PositionEffect.OPEN: "open",
+    PositionEffect.ADD: "add",
+    PositionEffect.REDUCE: "reduce",
+    PositionEffect.CLOSE: "close",
+}
+
+
+def _order_records(run_id: str, trades: Sequence[Trade]) -> list[dict[str, Any]]:
+    """Project every fill the run executed into the canonical order dataset.
+
+    The trade dataset states a round trip, which is enough to say what a
+    position ended up doing but not how it got there. A strategy that scales in
+    or unwinds in pieces has its whole behavior inside a trade, and without the
+    fills a report can only see the aggregate.
+
+    Only filled orders are published: an order that never filled moved no
+    position and banked nothing, and admitting it would put rows in the stream
+    that no other dataset can be joined against.
+
+    Each record names the trade it belongs to with the same id the trade dataset
+    gives it, so the two streams join. `realized_pnl` is the amount this fill
+    banked against the average the position held at that moment -- summed over a
+    trade's fills it is exactly that trade's `gross_pnl`, which is what lets a
+    report attribute a result to when it was taken rather than to when the
+    position happened to close.
+    """
+
+    fills: list[tuple[datetime, str, str, Order]] = []
+    for index, trade in enumerate(_ordered_trades(trades)):
+        trade_id = _trade_id(run_id, index)
+        for order in trade.orders:
+            if not order.is_filled:
+                continue
+            fills.append((_as_utc(order.timestamp), _order_ordering_key(order), trade_id, order))
+
+    fills.sort(key=lambda fill: (fill[0], fill[1]))
+    return [
+        {
+            "event_id": _event_id(run_id, "order", index),
+            "trade_id": trade_id,
+            "timestamp": _timestamp(moment),
+            "effect": _ORDER_EFFECTS[order.position_effect],
+            # What was asked for and what it got. The pair is the run's own
+            # record of slippage on this fill; either alone loses it.
+            "requested_price": _number(order.price),
+            "fill_price": _number(order.avg_price),
+            "quantity": _number(order.amount),
+            "realized_pnl": _number(order.realized_pnl),
+        }
+        for index, (moment, _key, trade_id, order) in enumerate(fills)
+    ]
+
+
+def _order_ordering_key(order: Order) -> str:
+    """Break ties between fills executed at the same instant, reproducibly.
+
+    Padding and the per-format prefix carry the same reasoning as
+    `_cost_ordering_key`, which states it in full.
+    """
+
+    identifier = order.order_id
+    if identifier.isdecimal():
+        return f"fill:{int(identifier):020d}"
+    return f"fill-unnumbered:{identifier}"
 
 
 def _equity_records(equity_curve: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
@@ -757,7 +843,7 @@ def _cost_records(
     applications.sort(key=lambda application: (application[0], application[1]))
     return [
         {
-            "event_id": f"{run_id}:cost:{index:08d}",
+            "event_id": _event_id(run_id, "cost", index),
             "timestamp": _timestamp(moment),
             "component": component,
             "amount": _number(amount),
@@ -806,7 +892,7 @@ def _liquidation_records(run_id: str, trades: Sequence[Trade]) -> list[dict[str,
     forced.sort(key=lambda entry: (entry[1].exit_date, entry[0]))
     return [
         {
-            "event_id": f"{run_id}:liquidation:{index:08d}",
+            "event_id": _event_id(run_id, "liquidation", index),
             "timestamp": _timestamp(trade.exit_date),
             "position_id": trade_id,
             "instrument_id": trade.pair,
