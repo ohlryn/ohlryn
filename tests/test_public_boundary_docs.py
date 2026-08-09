@@ -118,6 +118,57 @@ def test_public_docs_include_the_market_data_contract():
         assert statement in data_doc
 
 
+def test_public_docs_include_the_market_data_acquisition_contract():
+    repository = Path(__file__).parents[1]
+    index = " ".join((repository / "docs" / "index.md").read_text(encoding="utf-8").split())
+    acquisition_doc = " ".join(
+        (repository / "docs" / "market-data-acquisition.md").read_text(encoding="utf-8").split()
+    )
+
+    assert "market-data-acquisition.md" in index
+    for statement in (
+        "ohlryn.acquisition",
+        # The optional dependency and what says so.
+        "pip install 'ohlryn[download]'",
+        "AcquisitionDependencyError",
+        "No API key is read, required, or accepted",
+        # The two undeclared archive properties, and that neither follows the market.
+        "Neither is a function of the market",
+        "checking rather than thresholding",
+        "factor of a thousand",
+        "report milliseconds on **both** markets",
+        # Integrity, and that declining it is explicit.
+        "Verification is therefore fail-closed",
+        "verify_checksums=False",
+        # The three answers a download can give.
+        "Absence, failure, and gaps are three different answers",
+        "CandleAcquisitionResult",
+        "never interpolated or carried forward",
+        # The limits this layer has, stated rather than left to be discovered.
+        "Gap filling is scoped to the window that was asked for",
+        "A genuine absence keeps reporting incomplete",
+        "An interval already stored is not re-verified",
+        "cannot interleave into one buffer",
+        # The visibility rule, reused rather than approximated.
+        "open_time + timeframe <= as_of",
+        # The mechanism/policy line this package draws differently from the gates.
+        "transport parameters, not research policy",
+        "silently clamps `limit` to 1000",
+        "cursor stops advancing",
+        # The venues disagree, and each disagreement is silent.
+        "truncated from opposite ends",
+        "OKX aligns bars to Hong Kong midnight",
+        "the reverse of the words",
+        "Only OKX states completeness",
+        "close before high",
+        "retention floor rather than a page ceiling",
+        "quotes `vol` in *contracts*",
+        "changes a *value* rather than a shape",
+        "A rate limit does not always arrive as a status",
+    ):
+        assert statement in acquisition_doc
+
+
 def test_public_docs_describe_the_maintenance_margin_primitive():
     """유지증거금 primitive의 공개 계약이 문서에 고정돼 있어야 한다."""
 

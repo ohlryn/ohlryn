@@ -26,5 +26,10 @@ deploy/
 *.csv
 uv.lock
 
+# Captured exchange responses are the substitute oracle for the acquisition
+# layer, so they are committed despite the blanket data-file rules above.
+!tests/fixtures/**/*.csv
+!tests/fixtures/**/*.parquet
+
 # Working review notes stay with the worktree that produced them.
 review-findings.md

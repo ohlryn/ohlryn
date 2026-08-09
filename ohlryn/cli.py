@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import argparse
 import sys
-from datetime import datetime
+from dataclasses import replace
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 from ohlryn import __version__
@@ -53,6 +54,75 @@ def build_parser() -> argparse.ArgumentParser:
     )
     backtest.set_defaults(func=run_backtest_command)
 
+    download = subcommands.add_parser(
+        "download",
+        help="Acquire public exchange candles into the directory a run reads.",
+        description=(
+            "Downloads public exchange candles into the same layout the backtest "
+            "loader opens, so a run needs no further conversion. Existing files "
+            "are merged with rather than replaced, and only candles whose "
+            "interval has closed are stored. Needs the optional download "
+            "dependency: pip install 'ohlryn[download]'"
+        ),
+    )
+    download.add_argument(
+        "--pair",
+        nargs="+",
+        required=True,
+        metavar="PAIR",
+        help="Pairs to acquire. BTC/USDT is spot, BTC/USDT:USDT is a USD-margined future.",
+    )
+    download.add_argument(
+        "--timeframe",
+        nargs="+",
+        required=True,
+        metavar="TIMEFRAME",
+        help="Candle timeframes, such as 1h 4h 1d.",
+    )
+    download.add_argument(
+        "--start",
+        required=True,
+        help="First day to acquire, as YYYY-MM-DD or an ISO-8601 UTC timestamp ending in Z.",
+    )
+    download.add_argument(
+        "--end",
+        help="Last instant to acquire. Defaults to now.",
+    )
+    download.add_argument(
+        "--data",
+        type=Path,
+        default=Path("data"),
+        help="Candle directory to write into. Defaults to ./data.",
+    )
+    download.add_argument(
+        "--source",
+        default="binance",
+        choices=sorted(_DOWNLOADERS),
+        help="Exchange to read from. Defaults to binance.",
+    )
+    download.add_argument(
+        "--venue",
+        help=(
+            "Directory name a run declares as its exchange. Defaults to the "
+            "source's own name, which is what a run normally declares."
+        ),
+    )
+    download.add_argument(
+        "--concurrency",
+        type=int,
+        help="Archive files fetched at once. Defaults to the transfer policy.",
+    )
+    download.add_argument(
+        "--no-verify-checksums",
+        action="store_true",
+        help=(
+            "Accept archives the published checksum cannot be read for. "
+            "Corrupted or since-corrected files then reach the run unnoticed. "
+            "Only meaningful for binance, the one source with an archive."
+        ),
+    )
+    download.set_defaults(func=run_download_command)
+
     return parser
 
 
@@ -94,6 +164,116 @@ def run_backtest_command(args: argparse.Namespace) -> int:
     print(f"trades: {report['trade_count']}")
     print(f"artifact: {publication.artifact_path}")
     return 0
+
+
+def run_download_command(args: argparse.Namespace) -> int:
+    """Acquire every requested pair and timeframe, reporting what is incomplete.
+
+    An incomplete acquisition exits non-zero without being an error: the files
+    are written and usable, and the exit code is what lets a caller notice that
+    a source did not answer instead of reading the gap as a quiet market.
+    """
+
+    from ohlryn.acquisition import AcquisitionError, TransferPolicy
+
+    download = _resolve_downloader(args.source)
+    venue = args.venue if args.venue is not None else args.source
+
+    try:
+        start = _parse_utc_moment(args.start, label="start")
+        end = (
+            datetime.now(tz=UTC)
+            if args.end is None
+            else _parse_utc_moment(args.end, label="end")
+        )
+    except ValueError as exc:
+        print(f"download error: {exc}", file=sys.stderr)
+        return 2
+
+    policy = TransferPolicy()
+    if args.concurrency is not None:
+        try:
+            policy = replace(policy, concurrency=args.concurrency)
+        except AcquisitionError as exc:
+            print(f"download error: {exc}", file=sys.stderr)
+            return 2
+
+    # Only the archive-backed source has anything to verify a checksum against.
+    checksum_option = (
+        {"verify_checksums": not args.no_verify_checksums} if args.source == "binance" else {}
+    )
+    if args.no_verify_checksums and args.source != "binance":
+        print(
+            f"download error: {args.source} publishes no archive checksums to skip",
+            file=sys.stderr,
+        )
+        return 2
+
+    incomplete = False
+    for pair in args.pair:
+        for timeframe in args.timeframe:
+            try:
+                result = download(
+                    pair,
+                    timeframe,
+                    start=start,
+                    end=end,
+                    data_dir=args.data,
+                    venue=venue,
+                    policy=policy,
+                    **checksum_option,
+                )
+            except AcquisitionError as exc:
+                print(f"download error: {pair} {timeframe}: {exc}", file=sys.stderr)
+                return 2
+            print(f"{pair} {timeframe}: {result.candle_count} candles -> {result.path}")
+            for segment in result.unavailable_segments:
+                print(f"  unavailable: {segment.name}: {segment.reason}", file=sys.stderr)
+            for first_missing, last_missing in result.remaining_gaps:
+                print(
+                    f"  gap: {first_missing.isoformat()} .. {last_missing.isoformat()}",
+                    file=sys.stderr,
+                )
+            incomplete = incomplete or not result.complete
+    return 1 if incomplete else 0
+
+
+# Named here rather than imported at module scope so ``--help`` and every other
+# command keep working without the optional download dependency installed.
+_DOWNLOADERS: dict[str, str] = {
+    "binance": "download_binance_candles",
+    "bybit": "download_bybit_candles",
+    "hyperliquid": "download_hyperliquid_candles",
+    "okx": "download_okx_candles",
+}
+
+
+def _resolve_downloader(source: str):
+    import ohlryn.acquisition as acquisition
+
+    return getattr(acquisition, _DOWNLOADERS[source])
+
+
+def _parse_utc_moment(value: str, *, label: str) -> datetime:
+    """Read a bare UTC day or an explicit UTC timestamp.
+
+    A bare day is the common case for a download window and reads as its start
+    instant; anything with a time has to state UTC so the window a caller wrote
+    down does not depend on the machine that ran it.
+    """
+
+    try:
+        parsed = date.fromisoformat(value)
+    except ValueError:
+        pass
+    else:
+        return datetime(parsed.year, parsed.month, parsed.day, tzinfo=UTC)
+    if not value.endswith("Z"):
+        raise ValueError(f"{label} must be YYYY-MM-DD or an ISO-8601 UTC timestamp ending in Z")
+    try:
+        return datetime.fromisoformat(value[:-1] + "+00:00")
+    except ValueError as exc:
+        raise ValueError(f"{label} must be a valid ISO-8601 UTC timestamp") from exc
 
 
 def _load_spec(path: Path):

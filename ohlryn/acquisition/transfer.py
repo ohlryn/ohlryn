@@ -1,0 +1,161 @@
+"""HTTP transfer policy and the guarded optional dependency behind it.
+
+The numbers here are transport parameters, not research policy. Changing a
+retry count or a concurrency limit does not change *which* candles a caller
+ends up with — it changes how quickly and how reliably they arrive — so unlike
+the validation gate thresholds these carry defaults instead of being promoted
+to required arguments. Rate limiting in particular is a fact the exchange
+publishes rather than a choice this package makes, and every consumer that
+reimplemented it would earn its own ban.
+"""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from ohlryn import __version__
+from ohlryn.acquisition.errors import AcquisitionDependencyError, AcquisitionError
+
+_USER_AGENT = f"ohlryn/{__version__}"
+
+# Statuses that mean "ask again later" rather than "this will never work".
+_RETRYABLE_STATUSES = frozenset({408, 418, 429, 500, 502, 503, 504})
+
+
+@dataclass(frozen=True, slots=True)
+class TransferPolicy:
+    """How hard, how fast, and how patiently a source is asked."""
+
+    max_attempts: int = 4
+    initial_backoff: float = 1.0
+    backoff_multiplier: float = 2.0
+    max_backoff: float = 60.0
+    timeout: float = 30.0
+    concurrency: int = 8
+
+    def __post_init__(self) -> None:
+        if self.max_attempts < 1:
+            raise AcquisitionError("transfer policy max_attempts must be at least 1")
+        if self.concurrency < 1:
+            raise AcquisitionError("transfer policy concurrency must be at least 1")
+        if self.backoff_multiplier < 1:
+            raise AcquisitionError("transfer policy backoff_multiplier must be at least 1")
+        for name in ("initial_backoff", "max_backoff", "timeout"):
+            value = getattr(self, name)
+            if not value >= 0:
+                raise AcquisitionError(f"transfer policy {name} must not be negative")
+
+    def backoff_for(self, attempt: int) -> float:
+        """Seconds to wait after ``attempt`` failed attempts, capped."""
+
+        delay = self.initial_backoff * (self.backoff_multiplier ** max(attempt - 1, 0))
+        return min(delay, self.max_backoff)
+
+
+def require_httpx() -> Any:
+    """Return the ``httpx`` module, or say what to install."""
+
+    try:
+        import httpx
+    except ImportError as exc:  # pragma: no cover - exercised only without the extra
+        raise AcquisitionDependencyError(
+            "acquiring market data needs the optional download dependency. "
+            "Install it with: pip install 'ohlryn[download]'"
+        ) from exc
+    return httpx
+
+
+def open_client(policy: TransferPolicy) -> Any:
+    """Open an HTTP client the caller is responsible for closing."""
+
+    httpx = require_httpx()
+    return httpx.Client(
+        timeout=httpx.Timeout(policy.timeout),
+        follow_redirects=True,
+        headers={"User-Agent": _USER_AGENT},
+    )
+
+
+def fetch(
+    client: Any,
+    url: str,
+    *,
+    policy: TransferPolicy,
+    params: Mapping[str, str | int] | None = None,
+    json_body: Mapping[str, Any] | None = None,
+    retryable_body: Any = None,
+    absent_statuses: frozenset[int] = frozenset({404}),
+    sleep: Any = time.sleep,
+) -> bytes | None:
+    """Retrieve ``url``, returning ``None`` when the source reports absence.
+
+    ``retryable_body`` inspects a 200 body and says whether it is a transient
+    refusal; a venue that reports rate limits through its envelope supplies one.
+
+    Absence and failure are kept apart on purpose. A missing archive segment is
+    an ordinary answer — the symbol was not listed yet, or that day was never
+    published — while an exhausted retry budget means we do not know what is
+    there. Collapsing the two is how a download reports a hole in the data as
+    a quiet period in the market.
+    """
+
+    httpx = require_httpx()
+    last_failure = ""
+    for attempt in range(1, policy.max_attempts + 1):
+        try:
+            # A body means the source answers reads over POST, as Hyperliquid
+            # does; the retry and back-off rules are the same either way.
+            response = (
+                client.get(url, params=params)
+                if json_body is None
+                else client.post(url, json=json_body)
+            )
+        except httpx.HTTPError as exc:
+            last_failure = f"{type(exc).__name__}: {exc}"
+        else:
+            if response.status_code == 200:
+                content = bytes(response.content)
+                # Some venues report a rate limit inside a 200 body rather than
+                # with a status. Without asking the caller about the body, the
+                # back-off this policy exists for would never run for them.
+                if retryable_body is None or not retryable_body(content):
+                    return content
+                last_failure = "rate limited in the response envelope"
+            elif response.status_code in absent_statuses:
+                return None
+            elif response.status_code not in _RETRYABLE_STATUSES:
+                raise AcquisitionError(f"HTTP {response.status_code} for {url}")
+            else:
+                last_failure = f"HTTP {response.status_code}"
+                retry_after = _retry_after_seconds(response.headers)
+                if retry_after is not None and attempt < policy.max_attempts:
+                    sleep(min(retry_after, policy.max_backoff))
+                    continue
+        if attempt < policy.max_attempts:
+            sleep(policy.backoff_for(attempt))
+    raise AcquisitionError(
+        f"gave up on {url} after {policy.max_attempts} attempts ({last_failure})"
+    )
+
+
+def _retry_after_seconds(headers: Mapping[str, str]) -> float | None:
+    """Read the wait the exchange asked for, in seconds.
+
+    Binance sends this with 429 and 418 and states it in seconds; a value it
+    does not state that way is ignored rather than guessed at.
+    """
+
+    raw = headers.get("Retry-After")
+    if raw is None:
+        return None
+    try:
+        seconds = float(raw)
+    except ValueError:
+        return None
+    return seconds if seconds >= 0 else None
+
+
+__all__ = ["TransferPolicy", "fetch", "open_client", "require_httpx"]

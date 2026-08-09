@@ -52,6 +52,27 @@ completes exactly one entry-to-exit cycle per strategy and instrument, which the
 engine does not, and it is on its way out. `## Scope` above states the intended
 range, and neither path should be read as having reached it.
 
+## Acquiring candles
+
+`ohlryn download` obtains public Binance candles into the same layout a run
+reads, so nothing converts in between:
+
+```bash
+pip install 'ohlryn[download]'
+ohlryn download --pair BTC/USDT:USDT --timeframe 1h 4h --start 2024-01-01 --data ./data
+```
+
+The pair states its market — `BTC/USDT` is spot, `BTC/USDT:USDT` is a
+USD-margined future. Only public endpoints are used and no API key is read or
+accepted. Bulk archives are verified against their published checksum, only
+closed candles are stored, and a source that did not answer is reported rather
+than left to look like a quiet market: the command exits 1 when it wrote a file
+that is incomplete. See the
+[market data acquisition contract](docs/market-data-acquisition.md).
+
+The network client is an optional extra, so a default install still has no
+dependency that can open a socket.
+
 ## Trading calendar runtime
 
 The public runtime resolves five canonical, versioned profiles:

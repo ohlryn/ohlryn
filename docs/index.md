@@ -21,6 +21,10 @@ The documentation is English-first. Korean translations live under `ko/`.
 - [Market data contract](market-data.md) — canonical CandleFrame identity,
   interval-complete reads, strategy DataFrame projection, source adapters,
   historical/live lifecycle, and application query boundary.
+- [Market data acquisition](market-data-acquisition.md) — obtaining public
+  exchange candles into that same layout: the two Binance sources, the archive
+  format properties that are undeclared and have changed, checksum
+  verification, and how absence, failure and gaps are kept apart.
 - [Strategy dependency ownership](strategy-dependency-ownership.json) — audited
   public/private/external/deferred disposition for migration dependencies.
 - [Generic validation tools](validation-tools.md) — Monte Carlo trade

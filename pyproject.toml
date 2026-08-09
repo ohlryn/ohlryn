@@ -24,7 +24,11 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+download = [
+  "httpx>=0.28,<1",
+]
 test = [
+  "httpx>=0.28,<1",
   "jsonschema>=4.22,<5",
   "pip>=25,<26",
   "pyarrow>=18,<20",
