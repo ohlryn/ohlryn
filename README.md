@@ -7,6 +7,30 @@ separated from `vector-backtester`. This repository starts private while the
 engine boundary, examples, documentation, and monitoring client are scrubbed for
 public release.
 
+## Install
+
+Ohlryn requires Python 3.12 or newer.
+
+Ohlryn is not on a package index yet, so it installs from a checkout.
+
+```bash
+pip install .               # from a clone of this repository
+ohlryn doctor               # names every input a run reads, and what is missing
+```
+
+`doctor` opens what a run opens rather than only importing the package, so an
+installation it calls `ok` is one the next command can actually run on. Given a
+config it also answers for the run:
+
+```bash
+ohlryn doctor --config examples/guide-walkthrough/config.jsonc
+```
+
+It resolves the config, loads every strategy, holds each to the capability
+manifest, and names the candle file each instrument resolves to -- then stops
+without executing anything. Nearly everything a run refuses, it refuses before
+the first candle, so there is no reason to walk six months of them to find out.
+
 ## Scope
 
 - Python core package and CLI
@@ -136,8 +160,34 @@ describe something other than what ran. A config that declares a field this
 runtime does not read is refused rather than run, so a setting that would have
 been silently ignored fails instead.
 
+A finished run prints a metric set — `generic-summary` by default, another with
+`--report <name>`, none with `--no-report`.
+
 The published artifact is the canonical v1 layout: `manifest.json` plus indexed
-raw JSONL datasets under `data/`.
+raw JSONL datasets under `data/`. `ohlryn report` queries a published artifact
+for any registered metric set later:
+
+```bash
+ohlryn report --list
+ohlryn report runs/<run-id> --definition generic-summary
+```
+
+Each metric answers with its own availability, so a number a run cannot support
+is named rather than reported as zero.
+
+Candles live in local tabular files under `data.dir` -- feather for a crypto
+venue, parquet for an equity one -- one instrument and one timeframe per file.
+The run's own values decide the path, and an instrument id is spelled for a
+filesystem with `/` and `:` each becoming `_`:
+
+```
+<data.dir>/<exchange>/EXAMPLE_USDT-1h.feather                    # spot
+<data.dir>/<exchange>/futures/EXAMPLE_USDT_USDT-1h-futures.feather  # perpetual
+<data.dir>/stocks/<exchange>/1d/AAPL.parquet                     # equity
+```
+
+See the [backtest engine contract](docs/backtest-engine.md) for the non-price
+series a strategy may read beside them, and for what an absent file means.
 
 The three strategy callbacks receive and return pandas DataFrames, so a strategy
 can use vectorized `rolling`, `shift`, and column operations while adding boolean

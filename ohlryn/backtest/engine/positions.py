@@ -9,6 +9,7 @@ weights, stake-denominated slippage and commission statistics, and the marking
 policy behind the equity curve.
 """
 
+import logging
 import math
 from datetime import UTC, datetime
 from itertools import count
@@ -35,6 +36,8 @@ from ohlryn.models.trade import (
     Trade,
 )
 from ohlryn.strategy.services import Repository
+
+logger = logging.getLogger(__name__)
 
 _LEDGER_SETTLEMENT = "QUOTE"
 # Stands for "no account-level cap". The loop has no account leverage of its
@@ -283,17 +286,19 @@ class PositionManager:
             except SpecValidationError as exc:
                 if "free margin" in str(exc):
                     continue
-                print(f"{timestamp}: {pair} ledger rejected entry: {exc}")
+                logger.info("%s: %s ledger rejected entry: %s", timestamp, pair, exc)
                 return None
             self._ledger_ids[key] = position_id
             return attempt_amount
-        print(f"{timestamp}: {pair} ledger rejected entry: insufficient free margin")
+        logger.info("%s: %s ledger rejected entry: insufficient free margin", timestamp, pair)
         return None
 
     def _ledger_close(self, key: object, price: float, timestamp: datetime) -> None:
         position_id = self._ledger_ids.pop(key, None)
         if position_id is None:
-            print(f"{timestamp}: no ledger position for {key}; close skipped in the ledger")
+            logger.info(
+                "%s: no ledger position for %s; close skipped in the ledger", timestamp, key
+            )
             return
         moment = _as_utc(timestamp)
         self._ledger.close_position(
@@ -320,10 +325,10 @@ class PositionManager:
             except SpecValidationError as exc:
                 if "free margin" in str(exc):
                     continue
-                print(f"{timestamp}: {key} ledger rejected increase: {exc}")
+                logger.info("%s: %s ledger rejected increase: %s", timestamp, key, exc)
                 return None
             return attempt_amount
-        print(f"{timestamp}: {key} ledger rejected increase: insufficient free margin")
+        logger.info("%s: %s ledger rejected increase: insufficient free margin", timestamp, key)
         return None
 
     def _ledger_reduce(
@@ -334,7 +339,7 @@ class PositionManager:
         try:
             self._ledger_reduce_call(key, amount, price, moment)
         except SpecValidationError as exc:
-            print(f"{timestamp}: {key} ledger rejected reduce: {exc}")
+            logger.info("%s: %s ledger rejected reduce: %s", timestamp, key, exc)
             return None
         return amount
 
@@ -411,7 +416,7 @@ class PositionManager:
         """Open a position for a pair that does not already hold one."""
         self.current_trades.setdefault(pair, None)
         if self.current_trades[pair] is not None:
-            print(f"pair {pair} already has a position")
+            logger.info("pair %s already has a position", pair)
             return None
 
         execution_price = self._apply_slippage(price, side)
@@ -422,9 +427,12 @@ class PositionManager:
         used_margin = self.get_used_margin()
         available_capital = self.current_capital - used_margin
         if stake_amount > available_capital:
-            print(
-                f"{timestamp}: {pair} Insufficient capital. "
-                f"Required: {stake_amount:.2f}, Available: {available_capital:.2f}"
+            logger.info(
+                "%s: %s stake reduced to available capital. Requested: %.2f, Placed: %.2f",
+                timestamp,
+                pair,
+                stake_amount,
+                available_capital,
             )
             stake_amount = available_capital
 
@@ -646,9 +654,12 @@ class PositionManager:
             used_margin = self.get_used_margin()
             available_capital = self.current_capital - used_margin
             if stake_amount > available_capital:
-                print(
-                    f"{timestamp}: {pair} Insufficient capital for adjustment. "
-                    f"Required: {stake_amount:.2f}, Available: {available_capital:.2f}"
+                logger.info(
+                    "%s: %s adjustment skipped, capital short. Required: %.2f, Available: %.2f",
+                    timestamp,
+                    pair,
+                    stake_amount,
+                    available_capital,
                 )
                 return None
 
@@ -914,7 +925,7 @@ class EnsemblePositionManager(PositionManager):
         key = (pair, sid)
         self.current_trades.setdefault(key, None)
         if self.current_trades[key] is not None:
-            print(f"pair {pair} (strategy {sid}) already has a position")
+            logger.info("pair %s (strategy %s) already has a position", pair, sid)
             return None
 
         # The stake already comes from weighted capital, so the strategy's own
@@ -924,15 +935,24 @@ class EnsemblePositionManager(PositionManager):
         strategy_available = self.current_capital - strategy_margin
         if stake_amount > strategy_available:
             if strategy_available <= 0:
-                print(
-                    f"{timestamp}: {pair} [{sid}] Strategy capital exhausted. "
-                    f"Margin used: {strategy_margin:.2f}, "
-                    f"Capital: {self.current_capital:.2f}"
+                logger.info(
+                    "%s: %s [%s] entry skipped, strategy capital exhausted. "
+                    "Margin used: %.2f, Capital: %.2f",
+                    timestamp,
+                    pair,
+                    sid,
+                    strategy_margin,
+                    self.current_capital,
                 )
                 return None
-            print(
-                f"{timestamp}: {pair} [{sid}] Strategy capital insufficient. "
-                f"Required: {stake_amount:.2f}, Available: {strategy_available:.2f}"
+            logger.info(
+                "%s: %s [%s] stake reduced to the strategy's capital. "
+                "Requested: %.2f, Placed: %.2f",
+                timestamp,
+                pair,
+                sid,
+                stake_amount,
+                strategy_available,
             )
             stake_amount = strategy_available
 
@@ -941,14 +961,24 @@ class EnsemblePositionManager(PositionManager):
         overall_available = self.current_capital - used_margin
         if stake_amount > overall_available:
             if overall_available <= 0:
-                print(
-                    f"{timestamp}: {pair} [{sid}] Overall capital exhausted. "
-                    f"Total margin: {used_margin:.2f}, Capital: {self.current_capital:.2f}"
+                logger.info(
+                    "%s: %s [%s] entry skipped, account capital exhausted. "
+                    "Total margin: %.2f, Capital: %.2f",
+                    timestamp,
+                    pair,
+                    sid,
+                    used_margin,
+                    self.current_capital,
                 )
                 return None
-            print(
-                f"{timestamp}: {pair} [{sid}] Overall capital insufficient. "
-                f"Required: {stake_amount:.2f}, Available: {overall_available:.2f}"
+            logger.info(
+                "%s: %s [%s] stake reduced to the account's capital. "
+                "Requested: %.2f, Placed: %.2f",
+                timestamp,
+                pair,
+                sid,
+                stake_amount,
+                overall_available,
             )
             stake_amount = overall_available
 

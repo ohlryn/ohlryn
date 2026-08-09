@@ -1,0 +1,127 @@
+# config가 진술하는 것
+
+config 하나가 런 전체입니다. 계좌, 거래 대상, 비용, 개장 시간, 입력 위치,
+그리고 어떤 전략이 무엇을 거래하는지.
+
+**진술하지 않은 것을 엔진이 대신 정해주지 않습니다.** 기본 계좌 통화도, 기본
+비용도, 기본 실행 정책도 없습니다. 빠지면 거부됩니다.
+
+```jsonc
+{
+  "schema_version": 1,
+
+  "account": {
+    "settlement_currency": "USDT",
+    "initial_cash": 20000,
+    "margin": {"policy": "cross", "leverage": 2, "naked_short_enabled": false}
+  },
+
+  "instruments": [
+    {"id": "DEMO/USDT", "currency": "DEMO", "settlement_currency": "USDT",
+     "type": "spot", "multiplier": 1, "tick_size": 0.01, "quantity_step": 0.001}
+  ],
+
+  "cost_model": {
+    "commission": {"enabled": true, "model": "proportional", "rate": 0.0006},
+    "slippage": {"enabled": true, "model": "proportional", "rate": 0.0002},
+    "funding": {"enabled": true, "model": "fixed_rate", "rate": 0.0001}
+  },
+
+  "calendar": {"id": "always_open", "kind": "always_open", "version": "1", "timezone": "UTC"},
+  "execution_policy": {"event_order": "candle_event_order_v1"},
+  "mark_policy": {"policy": "position_worst"},
+  "liquidation_policy": {"maintenance_margin_rate": 0.005},
+
+  "data": {"dir": "data", "exchange": "demo-venue", "market_type": "crypto"},
+  "workspace": {"source": "external", "path": "workspace"},
+
+  "strategies": [
+    {"id": "crossover-spot", "class_name": "CrossoverStrategy",
+     "instrument_ids": ["DEMO/USDT"], "timeframe": "1d"}
+  ]
+}
+```
+
+전체 실물은 `examples/guide-walkthrough/config.jsonc`에 주석과 함께 있습니다.
+필드별 허용값은
+[backtest config JSON Schema](../backtest-config-schema.md)와
+[docs/index.md](../index.md)가 소유합니다.
+
+## 무엇을 반드시 써야 하는가
+
+빠지면 **거부됩니다.** 대신할 기본값이 없습니다.
+
+| 필드 | 무엇을 정하는가 |
+|---|---|
+| `schema_version` | 해석 규칙 식별자. 현재 `1` |
+| `account` | 초기 자본·정산 통화·마진 정책. 정산 통화가 곧 리포트 통화입니다 |
+| `instruments` | 거래 대상 등록부. 여기 없는 id는 전략이 쓸 수 없습니다 |
+| `cost_model` | 수수료·슬리피지·funding |
+| `calendar` | 개장 구간. 로드 시점에 캔들을 거릅니다 |
+| `execution_policy` | 한 캔들 안에서 단계가 풀리는 순서 |
+| `mark_policy` | 열린 포지션을 **어느 가격으로 평가**하는가 |
+| `liquidation_policy` | 유지증거금률 |
+| `strategies` | 최소 하나 |
+
+`data`와 `workspace`는 스키마상 선택이지만 **사실상 필수**입니다. `data`가 없으면
+`market_type`이 없다고 거부되고, `workspace`가 없으면 config 옆의 `strategies/`를
+찾다가 없다고 거부됩니다.
+
+## 생략하면 무엇이 되는가
+
+| 필드 | 생략 시 |
+|---|---|
+| `data.dir` | config 파일이 있는 디렉터리 |
+| `data.start` · `data.end` | 파일이 가진 구간 전체 |
+| `workspace.source` | `external` — 이 런타임이 아는 유일한 값 |
+| `workspace.path` | config 파일이 있는 디렉터리 |
+| `strategies[].capital_weight` | `1.0` |
+| `strategies[].strategy_params` | 전략 클래스의 기본값 |
+| `strategies[].pair_params` | 없음 |
+| `strategies[].parameter_schedule` | 없음 |
+
+전략 하나는 `id` · `class_name` · `instrument_ids` · `timeframe` 넷을 반드시
+가집니다.
+
+## 읽을 때 걸리기 쉬운 것
+
+**`account.margin.policy`는 `cross` 또는 `isolated`입니다.** `cash`는 스키마상
+유효하지만 이 실행 경로가 현금 계좌 청산을 해석하지 않으므로 거부됩니다.
+`settlement_currency`는 계좌의 정산 통화이자 **리포트 통화**입니다.
+
+**비율은 소수이지 베이시스 포인트가 아닙니다.** `0.0006`은 6bp입니다.
+
+**세 비용 성분을 모두 진술합니다.** 비용 없는 런도 `enabled: false`,
+`model: "none"`, `rate: 0`을 씁니다. "적지 않았다"와 "0이라고 적었다"를 구분하기
+위해서입니다.
+
+**`funding`은 `fixed_rate`가 유일한 모델이고, 그 rate가 캔들을 넘길 때마다
+누적됩니다.** perpetual(id에 `:`가 있는 종목)에만 적용됩니다.
+
+**세 정책 필드는 결과를 바꿉니다.** `execution_policy`는 한 캔들 안에서 단계가
+풀리는 순서를, `mark_policy`는 열린 포지션을 어느 가격으로 평가할지를,
+`liquidation_policy`는 유지증거금률을 정합니다. 처음에는 예제 값을 그대로
+쓰셔도 됩니다 — 무엇을 고르면 무엇이 달라지는지는
+[정책 필드 심화](advanced.md)에 모아두었습니다.
+
+**`instrument_ids`의 값은 `instruments`에 등록된 id여야 합니다.** 그리고
+`timeframe`은 전략이 선언하며, [데이터 준비](data.md)에서 보듯 **데이터 파일 경로의 일부**가 됩니다.
+
+**`capital_weight`** (walkthrough의 `crossover-perp`가 `0.5`)는 그 전략이 쓸 수
+있는 계좌 지분입니다. 계좌는 공유되고 가중치는 정규화되지 않습니다.
+
+## 입력 위치
+
+`data.dir`와 `workspace.path`는 **config 파일이 있는 디렉터리 기준**으로
+풀립니다. 그래서 예제가 어디서든 돕니다. 위치만 바꾸고 싶으면:
+
+```bash
+ohlryn backtest --config path/to/config.jsonc \
+  --data path/to/candles --workspace path/to/strategies
+```
+
+**이 두 개와 `--output`·`--run-id`·`--created-at` 외에는 명령줄로 덮어쓸 수
+없습니다.** 나머지를 덮어쓰면 config가 실제로 돈 것과 다른 것을 서술하게 되기
+때문입니다.
+
+---

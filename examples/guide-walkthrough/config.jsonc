@@ -1,0 +1,96 @@
+{
+  // The whole run: what the account is, what it trades, what trading costs,
+  // when the market is open, and where this run's own inputs live.
+  // `ohlryn backtest --config <this file>` needs nothing else.
+  "schema_version": 1,
+
+  "account": {
+    "settlement_currency": "USDT",
+    "initial_cash": 20000,
+    "margin": {
+      // cross shares collateral across both instruments. cash is refused: this
+      // runtime resolves no cash-account liquidation.
+      "policy": "cross",
+      "leverage": 2,
+      "naked_short_enabled": false
+    }
+  },
+
+  // One spot instrument and one perpetual. The perpetual's id carries its
+  // settlement currency after `:`, which is also what makes it accrue funding.
+  "instruments": [
+    {
+      "id": "DEMO/USDT",
+      "currency": "DEMO",
+      "settlement_currency": "USDT",
+      "type": "spot",
+      "multiplier": 1,
+      "tick_size": 0.01,
+      "quantity_step": 0.001
+    },
+    {
+      "id": "DEMOPERP/USDT:USDT",
+      "currency": "DEMOPERP",
+      "settlement_currency": "USDT",
+      "type": "perpetual",
+      "multiplier": 1,
+      "tick_size": 0.01,
+      "quantity_step": 0.001
+    }
+  ],
+
+  // All three components are stated even when one is off, so a zero-cost run
+  // says it is zero rather than leaving it unsaid. Rates are decimal
+  // fractions: 0.0006 is 6 basis points, not 0.0006 of one.
+  "cost_model": {
+    "commission": {"enabled": true, "model": "proportional", "rate": 0.0006},
+    "slippage": {"enabled": true, "model": "proportional", "rate": 0.0002},
+    "funding": {"enabled": true, "model": "fixed_rate", "rate": 0.0001}
+  },
+
+  "calendar": {"id": "always_open", "kind": "always_open", "version": "1", "timezone": "UTC"},
+  "execution_policy": {"event_order": "candle_event_order_v1"},
+  "mark_policy": {"policy": "position_worst"},
+  "liquidation_policy": {"maintenance_margin_rate": 0.005},
+
+  // Where the candles are. The run window is left unstated, so the run walks
+  // whatever the files hold.
+  "data": {"dir": "data", "exchange": "demo-venue", "market_type": "crypto"},
+  "workspace": {"source": "external", "path": "workspace"},
+
+  "strategies": [
+    {
+      "id": "crossover-spot",
+      "class_name": "CrossoverStrategy",
+      "instrument_ids": ["DEMO/USDT"],
+      "timeframe": "1d",
+      "strategy_params": {"fast": 10, "slow": 40, "stake_amount": 4000.0},
+      // A walk-forward schedule states its windows here. Each is half-open,
+      // ordered and non-overlapping, and may only move parameters the class
+      // declares schedulable.
+      "parameter_schedule": [
+        {
+          "start": "2026-01-01T00:00:00Z",
+          "end": "2026-04-01T00:00:00Z",
+          "params": {"fast": 10, "slow": 40}
+        },
+        {
+          "start": "2026-04-01T00:00:00Z",
+          "end": "2026-07-01T00:00:00Z",
+          "params": {"fast": 5, "slow": 20}
+        }
+      ]
+    },
+    {
+      "id": "crossover-perp",
+      // A different class: the same crossover, plus the open-interest series
+      // this instrument has a file for.
+      "class_name": "OpenInterestCrossoverStrategy",
+      "instrument_ids": ["DEMOPERP/USDT:USDT"],
+      "timeframe": "1d",
+      // Half the shared account is this strategy's to spend.
+      "capital_weight": 0.5,
+      "strategy_params": {"fast": 8, "slow": 30, "stake_amount": 3000.0}
+    }
+  ]
+}

@@ -173,7 +173,10 @@ def test_public_docs_describe_the_maintenance_margin_primitive():
     """유지증거금 primitive의 공개 계약이 문서에 고정돼 있어야 한다."""
 
     repository = Path(__file__).parents[1]
-    index = " ".join((repository / "docs" / "index.md").read_text(encoding="utf-8").split())
+    # The risk kernel has its own contract now; the index links to it.
+    kernel = " ".join(
+        (repository / "docs" / "risk-kernel.md").read_text(encoding="utf-8").split()
+    )
 
     for statement in (
         "ohlryn.backtest.calculate_maintenance_margin",
@@ -184,4 +187,56 @@ def test_public_docs_describe_the_maintenance_margin_primitive():
         "from the same single arithmetic definition",
         "Validation belongs to the public boundary, not to the kernel's per-candle evaluation loop",
     ):
-        assert statement in index
+        assert statement in kernel
+
+
+def test_public_docs_describe_the_data_layout_the_engine_reads():
+    """The engine reads tabular files under a venue directory, and only those.
+
+    The contract described a JSON adapter, a `spec.data.format` dispatch and a
+    series axis declared in the config -- all of which this runtime refuses. A
+    reader following it would have written a document the engine rejects, and
+    laid out files it never opens.
+    """
+
+    repository = Path(__file__).parents[1]
+    engine_doc = " ".join(
+        (repository / "docs" / "backtest-engine.md").read_text(encoding="utf-8").split()
+    )
+    readme = " ".join((repository / "README.md").read_text(encoding="utf-8").split())
+
+    for statement in (
+        "feather for a crypto venue, parquet for an equity one",
+        "`/` and `:` each become `_`",
+        "{exchange}/EXAMPLE_USDT-{timeframe}.feather",
+        "stocks/{exchange}/{timeframe}/AAPL.parquet",
+        "refused, and the refusal names the path it looked for",
+        "only funding a configuration declares",
+        "All five public profiles run.",
+    ):
+        assert statement in engine_doc, statement
+
+    # A document naming these would be refused, so the contract cannot teach them.
+    for withdrawn in ("JSON data adapter", "All four public profiles"):
+        assert withdrawn not in engine_doc, withdrawn
+
+    for statement in (
+        # Not `pip install ohlryn`: the package is not on an index, so that
+        # command fails and the README would be leading with something broken.
+        "pip install .",
+        "ohlryn doctor",
+        "ohlryn doctor --config",
+        "ohlryn report --list",
+    ):
+        assert statement in readme, statement
+    assert "pip install ohlryn" not in readme
+
+
+def test_public_docs_state_that_the_engine_consumes_the_scheduling_contract():
+    repository = Path(__file__).parents[1]
+    contract = " ".join(
+        (repository / "docs" / "strategy-contract.md").read_text(encoding="utf-8").split()
+    )
+
+    assert "The event-driven engine consumes the declaration." in contract
+    assert "schedule consumption remain later" not in contract

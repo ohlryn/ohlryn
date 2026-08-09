@@ -3,12 +3,27 @@
 from __future__ import annotations
 
 import argparse
+import importlib
+import logging
 import sys
 from dataclasses import replace
 from datetime import UTC, date, datetime
 from pathlib import Path
+from types import ModuleType
 
 from ohlryn import __version__
+from ohlryn.backtest.report_render import DEFAULT_RENDERER, plain_value, renderer_names
+
+# What a run opens before it can read a single candle. `doctor` answers for the
+# installation, so it has to name the same set the engine reaches for: a check
+# that only imports `ohlryn` reports an installation healthy that dies on its
+# first run.
+_RUNTIME_IMPORTS: tuple[tuple[str, str], ...] = (
+    ("pandas", "candle frames and the strategy callback view"),
+    ("numpy", "numeric kernels"),
+    ("pandas_market_calendars", "exchange trading-calendar profiles"),
+    ("pyarrow", "feather and parquet candle files"),
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -20,7 +35,22 @@ def build_parser() -> argparse.ArgumentParser:
 
     subcommands = parser.add_subparsers(dest="command")
 
-    doctor = subcommands.add_parser("doctor", help="Check the local Ohlryn installation.")
+    doctor = subcommands.add_parser(
+        "doctor",
+        help="Check the local installation, and a config without running it.",
+        description=(
+            "Without a config this answers for the installation. With one it "
+            "answers the question a run is about to ask anyway -- does this "
+            "config resolve, do its strategies load and pass the capability "
+            "preflight, and is every candle file where the config says it is -- "
+            "and stops before executing anything."
+        ),
+    )
+    doctor.add_argument(
+        "--config",
+        type=Path,
+        help="Check this run's config, strategies and candle files without running it.",
+    )
     doctor.set_defaults(func=run_doctor)
 
     backtest = subcommands.add_parser(
@@ -52,8 +82,57 @@ def build_parser() -> argparse.ArgumentParser:
     backtest.add_argument(
         "--created-at", help="Artifact timestamp as ISO-8601 UTC. Defaults to now."
     )
+    backtest.add_argument(
+        "--report",
+        action="append",
+        metavar="DEFINITION",
+        help=(
+            "Metric set to print in full below the summary. Repeatable. "
+            "Defaults to none -- the summary alone."
+        ),
+    )
+    backtest.add_argument(
+        "--renderer",
+        default=DEFAULT_RENDERER,
+        choices=renderer_names(),
+        help=(
+            "How the finished run is drawn. "
+            f"Defaults to {DEFAULT_RENDERER}, the vector-backtester layout."
+        ),
+    )
+    backtest.add_argument(
+        "--no-report",
+        action="store_true",
+        help="Publish the artifact without printing the summary.",
+    )
     backtest.set_defaults(func=run_backtest_command)
 
+    report = subcommands.add_parser(
+        "report",
+        help="Build a registered metric set over a published run artifact.",
+        description=(
+            "Artifacts are the canonical raw record; a report is a query over one. "
+            "Every metric set registered in this package is available here, and "
+            "each metric answers with its own availability, so a number this run "
+            "cannot support is named rather than reported as zero."
+        ),
+    )
+    report.add_argument(
+        "artifact",
+        type=Path,
+        nargs="?",
+        help="Directory one run was published to. Not needed with --list.",
+    )
+    report.add_argument(
+        "--definition",
+        help="Metric set to build. Defaults to every registered set.",
+    )
+    report.add_argument(
+        "--list",
+        action="store_true",
+        help="List the registered metric sets and exit.",
+    )
+    report.set_defaults(func=run_report_command)
     download = subcommands.add_parser(
         "download",
         help="Acquire public exchange candles into the directory a run reads.",
@@ -126,22 +205,159 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def run_doctor(_args: argparse.Namespace) -> int:
+def _import_module(name: str) -> ModuleType:
+    """Import one runtime dependency. Seam so `doctor` can be tested."""
+
+    return importlib.import_module(name)
+
+
+def run_doctor(args: argparse.Namespace) -> int:
     print(f"Ohlryn {__version__}")
     print(f"Python {sys.version.split()[0]}")
+
+    missing: list[str] = []
+    for name, purpose in _RUNTIME_IMPORTS:
+        try:
+            module = _import_module(name)
+        except ImportError:
+            missing.append(name)
+            print(f"  {name}: missing -- {purpose} cannot be read")
+            continue
+        print(f"  {name} {getattr(module, '__version__', 'unknown')}")
+
+    if missing:
+        print("status: error")
+        print(f"fix: pip install {' '.join(sorted(missing))}")
+        return 1
+
+    if getattr(args, "config", None) is not None and not _check_config(args.config):
+        print("status: error")
+        return 1
+
     print("status: ok")
     return 0
 
 
-def run_backtest_command(args: argparse.Namespace) -> int:
-    from ohlryn.backtest.engine import EngineArtifactError, publish_engine_run
-    from ohlryn.backtest.engine.assembly import EngineAssemblyError, build_engine
+def _check_config(path: Path) -> bool:
+    """Answer whether this config would start, without letting it run.
 
+    Everything a run refuses before executing -- an unread field, a strategy the
+    capability manifest will not serve, a candle file that is not where the
+    config says -- is decided by assembling the engine. Assembling and stopping
+    is therefore the whole check, and it is the one thing a caller could not ask
+    for before: the only way to find out was to run the backtest.
+    """
+
+    from ohlryn.backtest.engine.assembly import build_engine
+
+    _route_diagnostics_to_stderr()
+    print(f"config: {path}")
+    try:
+        spec = _load_spec(path)
+        located = _report_declared_inputs(spec, path.parent.resolve())
+        engine = build_engine(spec, config_root=path.parent.resolve())
+    except _boundary_errors() as exc:
+        print(f"  refused: {exc}")
+        return False
+
+    print(f"  window: {_stamp(engine.start_date)} .. {_stamp(engine.data_provider.end_date)}")
+    if not located:
+        return False
+    print("  every strategy loaded and passed the capability preflight")
+    return True
+
+
+def _report_declared_inputs(spec: object, config_root: Path) -> bool:
+    """Print each strategy and the candle file its instruments resolve to.
+
+    The path is assembled from the venue, the instrument id and the strategy's
+    timeframe, so a run that finds nothing is usually a config that spelled one
+    of the three differently from the directory. Printing the resolved path is
+    what turns that into a comparison the caller can make.
+    """
+
+    from ohlryn.backtest.engine.data import resolve_data_file
+
+    data = dict(spec.data)  # type: ignore[attr-defined]
+    data_dir = (config_root / str(data.get("dir", "."))).resolve()
+    exchange = str(data.get("exchange", ""))
+    market_type = str(data.get("market_type", ""))
+
+    complete = True
+    for strategy in spec.strategies:  # type: ignore[attr-defined]
+        payload = dict(strategy.payload)
+        timeframe = str(payload.get("timeframe", ""))
+        print(f"  strategy {payload.get('id')!r} -> {payload.get('class_name')} @ {timeframe}")
+        for instrument in payload.get("instrument_ids") or ():
+            try:
+                candles = resolve_data_file(
+                    str(instrument),
+                    timeframe,
+                    data_dir=data_dir,
+                    exchange=exchange,
+                    market_type=market_type,
+                )
+            except ValueError as exc:
+                print(f"    {instrument}: cannot resolve a candle path -- {exc}")
+                complete = False
+                continue
+            found = candles.exists()
+            complete = complete and found
+            print(f"    {'ok     ' if found else 'MISSING'} {instrument}  {candles}")
+    return complete
+
+
+def _stamp(value: object) -> str:
+    return getattr(value, "isoformat", lambda: str(value))()
+
+
+def _boundary_errors() -> tuple[type[BaseException], ...]:
+    """Every refusal a caller can cause, answered as an error rather than a trace.
+
+    The engine refuses from more than one layer -- the spec rejects a field, the
+    capability manifest rejects a callback, the schedule rejects an interval --
+    and a caller who mis-stated the run has the same thing to fix whichever
+    layer caught it. Anything outside this set is a defect in Ohlryn, and a
+    traceback is the honest report for that.
+    """
+
+    from ohlryn.backtest._validation import SpecValidationError
+    from ohlryn.backtest.engine import EngineArtifactError
+    from ohlryn.backtest.engine.assembly import EngineAssemblyError
+    from ohlryn.backtest.engine.data import MissingSeriesError
+    from ohlryn.backtest.engine.schedule_params import ScheduleContractError
+    from ohlryn.strategy.capabilities import (
+        ManifestValidationError,
+        UnavailableCapabilityError,
+        UnknownCapabilityError,
+    )
+
+    return (
+        EngineAssemblyError,
+        EngineArtifactError,
+        ManifestValidationError,
+        MissingSeriesError,
+        ScheduleContractError,
+        SpecValidationError,
+        UnavailableCapabilityError,
+        UnknownCapabilityError,
+    )
+
+
+def _report_boundary_errors() -> tuple[type[BaseException], ...]:
+    """The refusals reading an artifact adds: the path itself may not be readable."""
+
+    return (*_boundary_errors(), OSError)
+
+
+def run_backtest_command(args: argparse.Namespace) -> int:
+    from ohlryn.backtest.engine import publish_engine_run
+    from ohlryn.backtest.engine.assembly import build_engine
+
+    _route_diagnostics_to_stderr()
     try:
         spec = _load_spec(args.config)
-        created_at = (
-            None if args.created_at is None else _parse_utc_timestamp(args.created_at)
-        )
+        created_at = None if args.created_at is None else _parse_utc_timestamp(args.created_at)
         engine = build_engine(
             spec,
             config_root=args.config.parent.resolve(),
@@ -156,16 +372,110 @@ def run_backtest_command(args: argparse.Namespace) -> int:
             run_id=args.run_id,
             created_at=created_at,
         )
-    except (EngineAssemblyError, EngineArtifactError) as exc:
+    except _boundary_errors() as exc:
         print(f"backtest error: {exc}", file=sys.stderr)
         return 2
     report = publication.report
     print(f"run_id: {publication.artifact.manifest.run_id}")
     print(f"trades: {report['trade_count']}")
     print(f"artifact: {publication.artifact_path}")
+    if args.no_report:
+        return 0
+    try:
+        _print_run(args.renderer, args.report or [], publication.artifact_path)
+    except _report_boundary_errors() as exc:
+        # The run is published either way. A metric set that cannot be built
+        # says so without turning a finished run into a failed command.
+        print(f"report error: {exc}", file=sys.stderr)
     return 0
 
 
+def _print_run(renderer: str, requested: list[str], artifact_path: Path) -> None:
+    """Print how the run that just finished did.
+
+    A backtest exists to answer that, so it answers here rather than leaving a
+    second command between the caller and the number. Which shape the answer
+    takes is the renderer's to decide, not this command's.
+    """
+
+    from ohlryn.backtest import ArtifactReader
+    from ohlryn.backtest.report_render import render
+
+    model = ArtifactReader().read(artifact_path)
+    for line in render(renderer, model, requested):
+        print(line)
+
+
+def run_report_command(args: argparse.Namespace) -> int:
+    import json
+
+    from ohlryn.backtest import REPORT_DEFINITIONS, ArtifactReader
+
+    if args.list:
+        for definition_id in REPORT_DEFINITIONS.definition_ids():
+            print(definition_id)
+        return 0
+
+    if args.artifact is None:
+        print("report error: state the artifact directory to read", file=sys.stderr)
+        return 2
+
+    _route_diagnostics_to_stderr()
+    try:
+        model = ArtifactReader().read(args.artifact)
+        if args.definition is None:
+            reports = REPORT_DEFINITIONS.build_all(model)
+        else:
+            reports = (REPORT_DEFINITIONS.build(args.definition, model),)
+    except _report_boundary_errors() as exc:
+        print(f"report error: {exc}", file=sys.stderr)
+        return 2
+
+    print(json.dumps([_report_payload(report) for report in reports], indent=2, sort_keys=True))
+    return 0
+
+
+def _report_payload(report: object) -> dict[str, object]:
+    """Project one report onto plain JSON, keeping each metric's availability.
+
+    A metric that is absent, not applicable, or undefined says so here. Flattening
+    those to a number would hand the reader a value the run never supported.
+    """
+
+    metrics = {
+        name: {
+            "state": str(metric.state),
+            "value": plain_value(metric.value),
+            "unit": metric.unit,
+            "reason": metric.reason,
+        }
+        for name, metric in report.metrics.items()  # type: ignore[attr-defined]
+    }
+    return {
+        "definition_id": report.definition_id,  # type: ignore[attr-defined]
+        "definition_version": report.definition_version,  # type: ignore[attr-defined]
+        "run_id": report.source.run_id,  # type: ignore[attr-defined]
+        "reporting_currency": report.source.reporting_currency,  # type: ignore[attr-defined]
+        "metrics": metrics,
+    }
+
+
+def _route_diagnostics_to_stderr() -> None:
+    """Keep the run's own narration off the stream the command's result uses.
+
+    stdout carries what a caller parses; a run that also narrates there cannot be
+    piped. Only this entry point decides that, so importing Ohlryn as a library
+    leaves logging configuration to its host.
+    """
+
+    logger = logging.getLogger("ohlryn")
+    for existing in [h for h in logger.handlers if getattr(h, "_ohlryn_cli", False)]:
+        logger.removeHandler(existing)
+    handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    handler._ohlryn_cli = True  # type: ignore[attr-defined]
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
 def run_download_command(args: argparse.Namespace) -> int:
     """Acquire every requested pair and timeframe, reporting what is incomplete.
 

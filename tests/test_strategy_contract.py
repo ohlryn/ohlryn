@@ -189,7 +189,7 @@ def test_strategy_contract_documents_parameter_metadata_ownership_and_extraction
         (repository / "docs" / "strategy-contract.md").read_text(encoding="utf-8").split()
     )
     shared_contract = " ".join(
-        (repository / "docs" / "shared-backtest-live-config.md").read_text(encoding="utf-8").split()
+        (repository / "spec" / "shared-backtest-live-config.md").read_text(encoding="utf-8").split()
     )
 
     for statement in (

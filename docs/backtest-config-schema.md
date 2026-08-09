@@ -23,10 +23,10 @@ register all four packaged resources locally and perform no network retrieval.
 
 ## Input shapes
 
-The [Backtest Run Specs](index.md#backtest-run-specs) section contains the full
+[Configuration, account and costs](config-and-account.md) contains the full
 Complete config example, including every required typed object. Its root owns
 `schema_version`, `strategies`, the required Profile config fields, and optional
-`data`, `workspace`, and `report` objects.
+`data` and `workspace` objects.
 
 A Profile config has the same root as that Complete config with `strategies`
 removed. Composition adds Strategy config files in caller-provided order. For
@@ -141,8 +141,8 @@ schema `$id` URL.
 The Complete config, Profile config, and Strategy config roots have the same
 exact fields and required fields as `ohlryn.config`. Typed account, margin, FX,
 instrument, cost, calendar, execution, mark, and liquidation objects are closed
-to unknown fields. Strategy payloads and the optional `data`, `workspace`, and
-`report` objects remain open JSON objects by design.
+to unknown fields. Strategy payloads and the optional `data` and `workspace` objects remain open
+JSON objects by design.
 
 The schemas express the structural rules that JSON Schema can represent:
 

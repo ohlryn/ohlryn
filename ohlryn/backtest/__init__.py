@@ -64,6 +64,13 @@ from ohlryn.backtest.report_definitions import (
     TRADE_QUALITY_DEFINITION_VERSION,
     build_generic_summary,
 )
+from ohlryn.backtest.report_render import (
+    DEFAULT_RENDERER,
+    RENDERERS,
+    ReportRenderer,
+    render,
+    renderer_names,
+)
 from ohlryn.backtest.reporting import (
     GENERIC_REPORT_SCHEMA_VERSION,
     ArtifactReader,
@@ -139,6 +146,11 @@ __all__ = [
     "GROWTH_PROFILE_DEFINITION_ID",
     "GROWTH_PROFILE_DEFINITION_VERSION",
     "REPORT_DEFINITIONS",
+    "RENDERERS",
+    "DEFAULT_RENDERER",
+    "ReportRenderer",
+    "render",
+    "renderer_names",
     "STATISTICAL_VALIDATION_DEFINITION_ID",
     "STATISTICAL_VALIDATION_DEFINITION_VERSION",
     "TRADE_QUALITY_DEFINITION_ID",

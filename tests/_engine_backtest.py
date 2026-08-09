@@ -234,6 +234,9 @@ def _kwargs(
         "margin_mode": "cross",
         "maintenance_margin_rate": 0.01,
         "apply_funding_fee": False,
+        # The rate a run accrues is the one its configuration declares, so it
+        # reaches the loop the same way here as it does from a document.
+        "funding_rate": funding_rate,
         "pair_session_map": session_map,
         "data_provider": provider,
     }

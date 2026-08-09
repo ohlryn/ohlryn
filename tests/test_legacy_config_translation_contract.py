@@ -27,7 +27,7 @@ REPOSITORY = Path(__file__).parents[1]
 CONTRACT_ROOT = Path(__file__).parent / "fixtures" / "legacy_config_translation"
 CONTRACT_PATH = CONTRACT_ROOT / "contract.json"
 CASES_PATH = CONTRACT_ROOT / "cases.json"
-DOCUMENTATION_PATH = REPOSITORY / "docs" / "legacy-config-translation-contract.md"
+DOCUMENTATION_PATH = REPOSITORY / "spec" / "legacy-config-translation-contract.md"
 TEST_CONTRACT_SCHEMA_PATH = CONTRACT_ROOT / "test-contract.schema.json"
 SCHEMA_NAMES = (
     "common.schema.json",
@@ -611,7 +611,7 @@ def _validate_closed_profile(profile: dict[str, object], contract: Mapping[str, 
             not isinstance(data[field], str) or not data[field] or not data[field].strip()
         ):
             _fail("invalid_record", f"$.profile.data.{field}")
-    for field in ("workspace", "report"):
+    for field in ("workspace", "data"):
         _require_mapping(profile[field], "invalid_record", f"$.profile.{field}")
 
     policy = margin["policy"]
@@ -848,9 +848,9 @@ def test_legacy_translation_contract_artifacts_are_present() -> None:
     expected = (CONTRACT_PATH, CASES_PATH, TEST_CONTRACT_SCHEMA_PATH, DOCUMENTATION_PATH)
 
     assert all(path.is_file() for path in expected)
-    assert "legacy-config-translation-contract.md" in (REPOSITORY / "docs" / "index.md").read_text(
-        encoding="utf-8"
-    )
+    assert "legacy-config-translation-contract.md" in (
+        REPOSITORY / "spec" / "README.md"
+    ).read_text(encoding="utf-8")
 
 
 def test_contract_is_closed_and_separates_raw_audit_from_normalized_envelope() -> None:
@@ -1355,7 +1355,6 @@ def test_open_profile_objects_and_strategy_payload_preserve_neutral_extensions()
     envelope = copy.deepcopy(cases["base_envelope"])
     envelope["profile"]["data"]["neutral_extension"] = {"nested": [1, True, None]}
     envelope["profile"]["workspace"]["neutral_extension"] = {"value": "workspace"}
-    envelope["profile"]["report"]["neutral_extension"] = {"value": "report"}
     envelope["strategy_records"][0]["payload"]["neutral_extension"] = {"value": "payload"}
 
     translated = _translate_test_only(envelope, contract)
@@ -1365,11 +1364,10 @@ def test_open_profile_objects_and_strategy_payload_preserve_neutral_extensions()
     assert json.loads(loaded.canonical_json_bytes()) == translated
     assert loaded.fingerprint() == reordered_loaded.fingerprint()
     assert loaded.fingerprint() == (
-        "03510bb2c99e03578093687a27359c87e5dfc6d2457de0be735b5688157de9dc"
+        "8ce2c3a536314932e852cafb4686573310b1960d14f99290cf9cabc9a9affb14"
     )
     assert translated["data"]["neutral_extension"]["nested"] == [1, True, None]
     assert translated["workspace"]["neutral_extension"]["value"] == "workspace"
-    assert translated["report"]["neutral_extension"]["value"] == "report"
     assert translated["strategies"][0]["neutral_extension"]["value"] == "payload"
 
 

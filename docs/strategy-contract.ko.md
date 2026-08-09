@@ -1,0 +1,293 @@
+# 전략 소스 계약
+
+이 문서는 전략 소스를 `vector-backtester`에서 Ohlryn으로 이관하기 위한
+canonical 목록입니다. **공개 메커니즘만** 서술합니다. 전략 구현, 파라미터,
+데이터, 결과, 운영 임계값, 선택 방법론은 담지 않습니다.
+
+목록의 기준선은 `vector-backtester` `origin/main`의 `4327cba`입니다. 조사는 base
+인터페이스, 백테스트와 라이브 호출 지점, 추적 중인 전략 서브클래스 58개의 모양을
+다뤘습니다. 아래 개수는 **호환성 증거이지 어떤 전략이나 파라미터에 대한 보증이
+아닙니다.**
+
+The companion
+`audit/strategy-dependency-ownership.json`
+가 직접·추이적 소스 의존성 감사 전체를 기록하고, 각 표면을 공개 Ohlryn, private
+vector 확장, 외부 workspace, 또는 명시적으로 유보된 패키지 결정 중 하나에
+배정합니다.
+
+## import와 정체성 계약
+
+새 전략 소스는 콜백 계약을 `ohlryn.strategy` 파사드에서, 콜백에 보이는
+canonical 도메인 값을 `ohlryn.models.trade`에서 import합니다. 기존 전략의 이관은
+**import만 바꾸는 재작성**입니다.
+
+| 기존 import | canonical Ohlryn import |
+|---|---|
+| `vector_backtester.simulator.interface.IStrategy` | `ohlryn.strategy.IStrategy` |
+| `vector_backtester.models.trade`의 콜백 타입 | `ohlryn.models.trade`의 같은 이름 |
+| `vector_backtester.simulator.data.DataProvider` | `ohlryn.strategy.DataProvider` |
+| `vector_backtester.interfaces.IRepository` | `ohlryn.strategy.Repository` |
+| `vector_backtester.simulator.position_manager.PositionManager` | `ohlryn.strategy.TradeExecutor` |
+| `vector_backtester.simulator.risk_manager.RiskManager` | `ohlryn.strategy.RiskManager` |
+
+`ohlryn.strategy.interface`는 Ohlryn의 호환 모듈입니다. 계약 객체를 재수출할 뿐
+래퍼 서브클래스를 결코 만들지 않습니다. 따라서
+`ohlryn.strategy.interface.IStrategy is ohlryn.strategy.IStrategy`입니다. 콜백
+도메인 값은 `ohlryn.models.trade`에서 canonical화되며, `ohlryn.strategy`도
+`ohlryn.strategy.interface`도 그 이름들을 수출하지 않습니다. 나중에 vector 소비자
+import를 갱신할 때는 `ohlryn.models.trade`를 직접 가리켜야 하고 어떤 호환 타입
+모듈도 들이지 말아야 합니다. 그 소비자 변경은 Ohlryn 밖에 남으며 전략 계약
+패키지에 구현되어서는 안 됩니다.
+
+구체적인 vector 전용 타입, 라이브 거래소 객체, 전략 카탈로그, builder/filter
+구현은 Ohlryn 의존성이 되지 않습니다. 그런 구체 객체를 import하거나 그것에 대해
+타입 검사를 하는 전략은 private 어댑터나 의도된 이후의 공개 계약이 필요합니다.
+**import 정체성을 래퍼 서브클래스로 흉내 내서는 안 됩니다.**
+
+## 클래스 속성
+
+소스 호환 base 클래스는 아래 클래스 속성을 노출합니다.
+
+| 속성 | 기본값 | 의미 |
+|---|---:|---|
+| `custom_leverage` | `1` | 전략이 요청하는 레버리지 |
+| `can_short` | `True` | 숏 진입을 낼 수 있는지 |
+| `position_adjustment_enable` | `False` | 포지션 조정 콜백 활성화 |
+| `max_position_adjustments` | `None` | 선택적 조정 횟수 상한 |
+| `exit_profit_only` | `False` | 일반 청산 시그널을 이익 포지션으로 제한 |
+| `max_open_trades` | `None` | 선택적 종목 간 동시 보유 상한 |
+| `warmup_bars` | `0` | 요청된 시뮬레이션 구간 이전에 필요한 봉 수 |
+| `param_schedule` | `[]` | legacy 파라미터 스케줄 입력. 해석은 아직 공개가 아님 |
+| `parameter_contracts` | `{}` | 전략 구현이 소유하는 canonical 클래스 수준 스케줄링 메타데이터 |
+| `indicator_param_keys` | `[]` | legacy 소스 호환 속성. canonical 스케줄링 권위가 아님 |
+| `charts` | `{}` | 표시용 메타데이터. 실행 입력이 아님 |
+| `required_capabilities` | `frozenset()` | 실행 전에 요구되는 추가 manifest capability ID |
+
+### 파라미터 메타데이터 소유권
+
+`IStrategy.parameter_contracts`가 파라미터 스케줄링 동작에 대한 **유일한**
+canonical 선언 표면입니다. 파라미터 이름에서 닫힌 `ParameterContract` 모양으로
+가는 클래스 수준 매핑이며, 그 모양은 `kind`(`number` 또는 `boolean`),
+`schedulable`(불리언), `effect`(`runtime-only` 또는 `recompute-indicators`)입니다.
+base 클래스는 읽기 전용 빈 기본값을 제공하고, 구체 전략은 평범한 typed dict
+리터럴을 쓸 수 있습니다.
+
+```python
+from typing import ClassVar
+
+from ohlryn.strategy import IStrategy, ParameterContract
+
+
+class MomentumStrategy(IStrategy):
+    parameter_contracts: ClassVar[dict[str, ParameterContract]] = {
+        "lookback": {
+            "kind": "number",
+            "schedulable": True,
+            "effect": "recompute-indicators",
+        },
+        "risk_percent": {
+            "kind": "number",
+            "schedulable": True,
+            "effect": "runtime-only",
+        },
+    }
+```
+
+향후의 resolver는 선택된 전략의 클래스 수준 선언을 읽고, 지문 계산 전에 그것을
+검증하고 canonical화해 해석된 전략 소스 메타데이터로 만듭니다. 추출을 위해 전략을
+인스턴스화하지 않습니다. **전략 구현 소스가 권위**이며, 사용자 JSONC와 스케줄이
+그것을 작성하거나 override하는 일은 결코 없습니다. resolver 구현은 이후의
+capability로 남습니다.
+
+이벤트 기반 엔진이 이 선언을 소비합니다. 클래스가 `schedulable: False`로 선언한
+파라미터를 스케줄하는 설정은 런 이전에 거부되고, 선언된 `kind`가 아닌 타입의
+스케줄 값도 마찬가지이며, 선언된 `effect`가 구간의 변경이 지표 상태를 다시
+만들지를 결정합니다.
+
+`indicator_param_keys`는 legacy 소스 호환 전용입니다 — canonical 권위가 아니고
+`IStrategy.parameter_contracts`를 보강하지도 않습니다. 어떤 계약도 지목하지 않은
+파라미터에 대해서만, 그리고 계약을 아예 선언하지 않은 클래스에 대해서만
+답합니다. legacy 전용 스케줄은 `parameter_contracts`로의 private 이관 변환이
+필요합니다. 두 선언이 함께 있고 충돌하면, private 이관은 조용히 병합하는 대신
+실패합니다. 이 계약은 import 호환을 위해 legacy 속성을 유지하지만 공개 이관
+어댑터를 더하지는 않습니다.
+
+기준선 조사에서 `custom_leverage`는 45개 서브클래스, `can_short`는 17개,
+`position_adjustment_enable`은 23개, `max_position_adjustments`는 1개,
+`exit_profit_only`는 2개, `max_open_trades`는 2개, `warmup_bars`는 3개, `charts`는
+31개에서 override되어 있었습니다. 이 개수들이 과거 속성들을 소스 이관 표면의
+일부로 만듭니다. canonical 파라미터 메타데이터 소유권은 위에 정의돼 있고,
+resolver는 유보로 남습니다.
+
+## 콜백 목록
+
+모든 콜백은 비동기입니다. 세 시그널 메서드는 추상입니다. 나머지 메서드는 중립적인
+소스 호환 기본값을 가집니다. 엔진은 시그널과 생애주기 그룹만 실행하며, 다른 콜백이
+존재한다는 사실이 범용 엔진 실행을 주장하지 않습니다.
+
+세 시그널 콜백은 vector-backtester의 Python 전략 표면을 명시적인
+`pandas.DataFrame → pandas.DataFrame` 계약으로 유지합니다. 기존 전략은 canonical
+base 클래스 import만 Ohlryn으로 바꾸고 세 시그널 콜백 모양은 그대로 둘 수
+있습니다. 반면 entry target 콜백은 명시적인
+`EntryTargetContext(time, pair, market_price, candle_open)`와 기존 `tag`를
+받습니다 — `market_price`는 런타임의 체결 가능한 가격을 보존하고, `candle_open`은
+노출되는 유일한 현재 캔들 값입니다. 전략은 벡터화된 pandas 연산으로 파생 지표와
+불리언 시그널 컬럼을 더할 수 있습니다. 전략 뷰는 aware UTC `date` 컬럼과 그와
+동일한, 안정적으로 오름차순인 유일한 UTC `DatetimeIndex`를 씁니다. 도메인
+`CandleFrame`은 `open_time`을 유지합니다. 엔진이 소유하는 인덱스, 행 순서,
+`date`, OHLCV 값, canonical dtype은 콜백 경계에서 불변입니다. `DataProvider`는
+raw와 analyzed 프레임을 변경이 격리된 pandas Copy-on-Write 스냅샷으로
+노출합니다. 읽기 전용 스냅샷은 물리 버퍼를 공유하고 pandas가 관리하는 쓰기에서
+분리됩니다 — 호출자는 저수준 NumPy 버퍼에 강제로 써서는 안 됩니다. object-dtype
+확장 컬럼 안에 중첩된 변경 가능한 Python 객체는 재귀 복사되지 않고 전략 소유로
+남습니다.
+analyzed 컬럼 이름은 유일한 정확 문자열이어야 합니다. 명시적 point-in-time
+읽기는 구간 종료가 컷오프 이하인 봉만 포함하며, 그것을 소비하는 생애주기는
+`backtest-engine.md`에 정의돼 있습니다. `EntryTargetContext`는 엔진 소유입니다 —
+백테스트 루프는 자기 현재 raw 캔들에서, 라이브 엔진은 자기 raw 현재 캔들
+소스에서 그것을 만듭니다. `DataProvider`는 현재 캔들 raw 필드를 **의도적으로**
+노출하지 않으므로, 전략이 context를 우회해 고가·저가·종가를 읽을 수 없습니다.
+예전의 위치 인자 `current_rate` target 콜백 시그니처에는 호환 어댑터가
+없습니다 — 라이브 틱과 백테스트 시가의 의미가 다르기 때문입니다.
+
+이미 canonical 전략 DataFrame을 가진 Python 소스 어댑터는 그 raw 프레임을
+`StrategyDataView.publish_raw`로 직접 publish할 수 있습니다. DataFrame →
+`CandleFrame` → DataFrame 왕복을 피하는 검증된 빠른 경로입니다. 조립된 시계의
+interval-complete 컷오프를 적용하며, canonical 컬럼·UTC 인덱스·구간·
+Copy-on-Write 격리 계약을 약화시키지 않습니다.
+
+인터페이스 호환이 capability 패리티를 뜻하지는 않습니다. 실행 가능한 런타임이 각
+선택 그룹으로 무엇을 하는지는 그 capability manifest가 진술하며, 실행하지 않는
+그룹은 조용히 무시되는 대신 **거부**됩니다.
+
+| 그룹 | 콜백 | 기준선 override 수 | 계약/기본값 |
+|---|---|---:|---|
+| lifecycle | `bot_start()` | 15 | 무동작 |
+| lifecycle | `bot_end()` | 4 | 호환용 무동작. 아래 불일치 참조 |
+| signals | `calculate_indicators(pair, dataframe)` | 51 | 추상 |
+| signals | `calculate_entry_trend(pair, dataframe)` | 49 | 추상 |
+| signals | `calculate_exit_trend(pair, dataframe)` | 47 | 추상 |
+| entry | `confirm_trade_entry(current_time, pair, side)` | 6 | `True` |
+| entry | `custom_stake_amount(current_time, pair, current_rate, side)` | 45 | 주입된 자본 |
+| entry | `long_entry_target(context, tag)` | 2 | `EntryTargetContext` 롱 고가 돌파 트리거. gap이면 시가, 캔들 내면 목표가. 랭킹은 `EntryCandidate`를 돌려줄 수 있음 |
+| entry | `short_entry_target(context, tag)` | 2 | `EntryTargetContext` 숏 저가 돌파 트리거. gap이면 시가, 캔들 내면 목표가. 랭킹은 `EntryCandidate`를 돌려줄 수 있음 |
+| order | `get_entry_order(...)` | 1 | 주어진 가격의 시장가 주문 |
+| order | `get_exit_order(...)` | 0 | 주어진 가격의 시장가 주문 |
+| order | `get_adjust_order(...)` | 0 | 주어진 가격의 시장가 주문 |
+| exit/risk | `custom_exit(current_time, pair, trade, current_rate)` | 20 | `False` |
+| exit/risk | `custom_stop_loss(current_time, trade, current_rate, side, context)` | 41 | `None` |
+| exit/risk | `custom_take_profit(current_time, trade, current_rate, side, context)` | 16 | `None` |
+| exit/risk | `after_close_position(current_time, pair, trade)` | 11 | 무동작 |
+| adjustment | `adjust_trade_position(...)` | 16 | `None` |
+| grid | `grid_entries(current_time, pair)` | 8 | 빈 리스트 |
+| ranking | `rank_candidates(current_time, candidates)` | 3 | 입력 순서 그대로 |
+
+`get_grid_entries_cache`는 기준선에서 사용자 override가 아니라 상속된 헬퍼이며,
+Ohlryn은 그 캐시 헬퍼 계약을 유지합니다. 기준선의 filter 콜백은 유지하지
+않습니다 — 그 뒤의 builder/filter 결합을 **의도적으로** 복제하지 않기
+때문입니다. 비어 있지 않은 legacy filter 요청은 미지원이라 무시되는 대신
+실패하며, 그 콜백을 여전히 정의하는 전략도 마찬가지입니다. 아무것도 그것을
+호출하지 않으므로, 정의만 해두면 그 코드는 틀린 게 아니라 **도달 불가능한 채로**
+남게 됩니다. 필터링하는 전략은 이미 소유한 시그널 콜백 안에서 그렇게 합니다.
+
+기준선에는 Python `bot_end` override가 넷 있지만, 그 Python `IStrategy`는 그
+메서드를 선언하지 않았고 감사된 어떤 기준선 Python 호출 지점도 그것을 호출하지
+않았습니다. Ohlryn은 소스 호환을 위해 Python 무동작을 선언합니다. 공개 엔진은
+`bot_start`를 정확히 한 번 호출하고 `bot_end`는 호출하지 않으므로,
+`strategy.callback.lifecycle`은 그 단서와 함께 `supported`입니다. private Rust
+동작이나 더 넓은 런타임은 이 좁은 생애주기 계약이 함의하지 않습니다.
+
+## 콜백 도메인 값
+
+canonical `ohlryn.models.trade` 모듈은 콜백 주석과 반환에 쓰이는 정확한 객체들을
+수출합니다.
+
+- `PositionSide`: `LONG=1`, `SHORT=-1`.
+- `StopLossTakeProfitContext`: `initial_entry`, `position_adjustment`, `update`.
+- `OrderType`·`PositionEffect`·`OrderSpec`·`Order`: 전략의 주문 의도와 콜백에
+  보이는 실행 기록입니다. 실행은 유보돼 있습니다. `ohlryn.models.trade`에
+  있습니다.
+- `TakeProfitRequest`: 가격과 선택적 `percent`·`amount`·`tag`.
+- `EntryCandidate`: pair, 전략 ID, side, 진입가, tag, 랭킹 데이터.
+- `GridEntry`: 레벨, 가격, side, stake 금액, 체결 상태.
+- `Trade`: 콜백에 보이는 변경 가능한 포지션 뷰. 진입/청산 필드, 현재
+  수량/stake/평균가, 스톱·익절 상태, 실현 지표, 주문 개수, 전략 ID, custom
+  데이터를 포함합니다.
+
+이 계약은 전략 소스가 필요로 하는 생성과 관측을 정의합니다. 엔진은 여기에 더해
+시장 진입과 청산, 비례 체결 회계, 아티팩트 직렬화를 소유합니다. 범용 거래 실행과
+청산 적용은 여전히 이후 엔진 capability에 속합니다.
+
+## 주입되는 서비스와 실제 사용 표면
+
+`IStrategy(timeframe, trade_executor, data_provider, repository, filters=None)`가
+위치 인자 생성자 모양을 보존합니다. 엔진은 생성 이후에 `risk_manager`와
+`strategy_id`를 설정합니다.
+
+Exact executable AST counts live in
+`audit/strategy-dependency-ownership.json`.
+그 감사는 기준선 `4327cba`에서 파싱된 속성 노드를 세며 주석과 docstring은
+제외합니다. 여기의 산문은 어긋날 수 있는 카운터를 복제하는 대신 **지속되는
+경계**를 서술합니다.
+
+- `TradeExecutor`는 가중된 `get_capital`, raw `current_capital`, `has_position`을
+  노출합니다. 실행 가능한 전략 소스는 raw 자본과 포지션 상태를 직접 읽지만
+  `executor.get_trades`를 호출하지는 않습니다. 구체 executor에만 있는 접근은 이관
+  위험으로 남으므로 새 코드는 프로토콜 표면을 써야 합니다.
+- `DataProvider`는 방어적 OHLCV·analyzed DataFrame과, 자족적이고 불변인
+  point-in-time 최신 봉 매핑을 노출합니다. `OpenInterestProvider`·
+  `TakerVolumeProvider`·`FundingRateProvider`는 별도의 선택적 capability입니다.
+  앞의 둘은 런이 그것을 진술한 곳에서 제공되며, 읽는 전략의 timeframe이 아니라
+  **각 시리즈 자신의 timeframe**으로 한정됩니다 — [market data
+  계약](market-data.md)을 보세요. 공개 변경 가능 `dataframes` 저장소와
+  `start_date`/`end_date` 생애주기 필드는 최소 프로토콜의 일부가 아닙니다.
+  엔진에서 시장 읽기는 `bot_start` 동안 비어 있고, 캔들 이벤트마다 현재 prefix까지만
+  전진합니다.
+- `Repository`는 키/값 상태와 거래 이력을 노출합니다. 실행 가능한 거래 이력
+  의존성이며, 구체 executor와 교체 가능하지 않습니다.
+- `RiskManager`는 선택적이며 주입됩니다. 런을 모는 엔진은 캔들마다
+  `should_close_positions`를, 시그널이나 랭킹 진입을 고려할 때마다
+  `get_entry_scale`을 묻고, 서비스가 답하지 않는 것이 처음 필요해지는 캔들에서
+  멈춥니다. `is_defensive`는 전략 소스가 자기가 건네받은 서비스에 묻는 것이지
+  엔진이 묻는 것이 결코 아닙니다. entry scale은 시그널·랭킹 진입에만
+  도달합니다 — 대기 사다리에 체결되는 그리드 레벨과 열린 포지션에 대한 증량은
+  scale이 적용되지 않습니다. 모든 답 뒤의 임계값과 프로덕션 결정은 private
+  입력입니다.
+
+이 프로토콜들은 전략 소스가 **무엇을 요청할 수 있는지**를 서술합니다. 엔진은
+로컬 캔들 프레임 하나와 롱 현금 거래 하나를 위한 최소 인메모리 구현을 주입하며,
+범용 저장소·시장 데이터·리스크·실행 서비스를 주장하지 않습니다.
+
+## capability preflight
+
+설치된 패키지 안에 실려 나가는 `ohlryn/strategy/capabilities.json`이 현재 제공
+상태와 소유 상태의 기계 판독 소스입니다. 스키마 버전은 `1`이고, 모든
+capability는 정확히 하나의 상태를 가집니다.
+
+- `supported`: 현재 공개 패키지에서 사용 가능합니다.
+- `unsupported`: 공개 목표의 일부지만 아직 구현되지 않았습니다.
+- `private-extension`: 의도적으로 공개 Ohlryn 밖에서 소유됩니다.
+
+번들된 manifest는 로드될 때 검증됩니다. 알 수 없는 스키마 버전·필드·상태·
+capability ID는 오류입니다. `capabilities_for_strategy_type`은 필수 시그널 그룹,
+선택적 콜백 override, adjustment/ranking 속성, 명시적 `required_capabilities`,
+그리고 계약이 **퇴역시킨 이름**을 감지합니다 — `apply_filters`가 그 이유로
+예약돼 있으며, 전략이 그것을 선언했든 상속했든 마찬가지입니다. 이어서
+`preflight_strategy`가 클래스 또는 초기화된 인스턴스를 받아 사용 불가능한 그룹을
+실행 전에 거부합니다. 엔진은 생성자 주입 이후, 첫 콜백 이전에 인스턴스
+preflight를 돌려야 합니다 — 비어 있지 않은 legacy `filters`는 인스턴스만이
+노출하기 때문입니다. 이벤트 기반 엔진은 자기가 만드는 모든 전략에 대해 그렇게
+하므로, manifest가 supported로 표시하지 않은 capability를 필요로 하는 전략은 그
+동작 일부가 빠진 채 실행되는 대신 **런이 캔들 하나를 걷기도 전에** 거부됩니다.
+그 엔진은 필수 시그널 그룹, `bot_start`, 그리고 선택적 entry-control·risk-exit·
+adjustment·grid·ranking 콜백을 실행합니다. order와 filter 그룹은 미지원으로
+남습니다.
+
+현재 공개 지원 범위는 전략 소스 계약, 콜백 도메인 값, 주입 서비스 프로토콜,
+정체성을 보존하는 import, capability preflight, 신뢰 외부 workspace 로더, 그리고
+`backtest-engine.md`의 실행 가능한 경로입니다. 그 경로는 로컬 `CandleFrame` 위의
+반복적인 진입→청산 사이클, 공개 캘린더 프로필, 명시적 seed, 비례 체결, 평범한
+모듈과 일반 패키지로 이루어진 canonical 비심볼릭 전략 트리, 로컬 `RunArtifact`를
+지원합니다. 범용 account/margin/calendar 실행과 공개 WFA는 미지원으로
+남습니다. ESS와 neighbor selection, vector legacy 어댑터, 프로덕션 전략 카탈로그,
+Rust 전략 가속은 private 확장입니다.

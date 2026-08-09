@@ -1,14 +1,15 @@
-# Trade Runtime Contract
+# Trade runtime contract
 
-This document records the canonical runtime contract for the 10 callback-visible
-domain types in `ohlryn.models.trade`: `PositionSide`, `OrderType`,
-`StopLossTakeProfitContext`, `PositionEffect`, `OrderSpec`,
-`TakeProfitRequest`, `Order`, `Trade`, `EntryCandidate`, and `GridEntry`.
+The domain types a strategy callback receives and returns, and exactly what each
+one does.
 
-The goal of this contract is migration parity with the existing `vector-backtester`
-consumer behavior, not new engine scope. Ohlryn owns the canonical public
-types; vector-only helper types, simulator/live runtime objects, and adapter
-subclasses remain excluded.
+`ohlryn.models.trade` owns ten callback-visible types: `PositionSide`,
+`OrderType`, `StopLossTakeProfitContext`, `PositionEffect`, `OrderSpec`,
+`TakeProfitRequest`, `Order`, `Trade`, `EntryCandidate`, and `GridEntry`. A
+strategy meets them through its callbacks — an entry callback answers with an
+`OrderSpec`, a risk callback is handed a `Trade`, a grid callback returns
+`GridEntry` values — so this is the reference for what those objects carry and
+how they behave.
 
 ## Public runtime contract
 

@@ -33,15 +33,17 @@ def build_parameter_schedule(
     *,
     strategy_id: str,
     indicator_param_keys: Iterable[str] = (),
+    parameter_contracts: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> ParameterSchedule:
     """Convert declared ``{start, end, params}`` intervals into a schedule.
 
-    Effects are derived from the strategy's ``indicator_param_keys``: a key in
-    that list rebuilds indicator state when it changes, every other key only
-    affects runtime reads. A strategy declaring ``parameter_contracts`` states
-    the same fact canonically; this list is the fallback until it does.
+    A strategy that declares ``parameter_contracts`` states each parameter's
+    effect canonically, and that declaration is the authority. The legacy
+    ``indicator_param_keys`` list answers for every key the contracts do not
+    name, and for a strategy that declares none at all.
     """
 
+    contracts = parameter_contracts or {}
     indicator_keys = frozenset(indicator_param_keys)
     parsed: list[ScheduleEntry] = []
     previous_end: datetime | None = None
@@ -64,9 +66,7 @@ def build_parameter_schedule(
                 end=end,
                 parameters=parameters,
                 effects={
-                    name: (
-                        "recompute-indicators" if name in indicator_keys else "runtime-only"
-                    )
+                    name: _effect_of(name, contracts, indicator_keys)
                     for name in parameters
                 },
             )
@@ -81,6 +81,19 @@ def build_parameter_schedule(
         # make the attestation false.
         provenance={},
     )
+
+
+def _effect_of(
+    name: str,
+    contracts: Mapping[str, Mapping[str, Any]],
+    indicator_keys: frozenset[str],
+) -> str:
+    """What moving one parameter costs, preferring the strategy's own statement."""
+
+    contract = contracts.get(name)
+    if contract is not None:
+        return str(contract["effect"])
+    return "recompute-indicators" if name in indicator_keys else "runtime-only"
 
 
 def _parse(value: Any, index: int, field: str) -> datetime:

@@ -1,0 +1,73 @@
+# 거래 런타임 계약
+
+전략 콜백이 주고받는 도메인 타입과, 각각이 정확히 무엇을 하는지.
+
+`ohlryn.models.trade`가 콜백에 보이는 타입 10종을 소유합니다: `PositionSide`,
+`OrderType`, `StopLossTakeProfitContext`, `PositionEffect`, `OrderSpec`,
+`TakeProfitRequest`, `Order`, `Trade`, `EntryCandidate`, `GridEntry`. 전략은
+자기 콜백을 통해 이것들을 만납니다 — 진입 콜백은 `OrderSpec`으로 답하고, 리스크
+콜백은 `Trade`를 건네받고, 그리드 콜백은 `GridEntry` 값을 돌려줍니다. 그
+객체들이 무엇을 담고 어떻게 동작하는지가 이 문서입니다.
+
+## 공개 런타임 계약
+
+- `OrderSpec.market(price)`와 `OrderSpec.limit(price, time_in_force_seconds=60)`가
+  공개 팩토리 헬퍼로 남습니다.
+- `TakeProfitRequest.to_dict()`·`from_dict()`·`from_result()`는 스칼라 또는
+  구조화 take-profit 요청에 대해 legacy 소비자 모양을 보존합니다.
+- `Order.__post_init__()`는 `order_id`가 falsey면 UUID를 생성합니다.
+- `Order.to_dict()`는 legacy write 페이로드를 내보내며 `id`와 `order_type`을
+  **의도적으로 생략**합니다. `Order.from_dict()`는 빠진 `order_type`을
+  `MARKET`으로 채웁니다.
+- `Trade.add_order()`는 `OPEN`·`ADD`·`REDUCE`·`CLOSE` 주문에 대해 포지션 뷰를
+  변경합니다 — 가중평균 갱신, 실현 손익, 성공한 진입/청산 카운터, custom 태그,
+  청산 상태 전이를 포함합니다.
+- `Trade.to_dict()` / `Trade.from_dict()`는 legacy 코덱 필드를 보존하고,
+  `take_profit_request`가 없을 때 스칼라 `take_profit` 읽기 fallback을
+  받아들입니다.
+- `Trade.from_dict()`는 공개 생성자 경로로 dataclass를 재구성한 뒤 직렬화된
+  동적 포지션 필드를 복원합니다. 그래서 legacy 페이로드가 여전히 `id`를
+  생략하더라도 라이브 포지션 상태가 승인된 코덱 필드 안에서 무손실
+  왕복합니다.
+- `Trade.calculate_unrealized_pnl()`은 `current_average_price <= 0`일 때
+  `entry_price`로 되돌아갑니다.
+- `Trade.calculate_unrealized_pnl_pct()`는 `current_average_price <= 0`일 때
+  `ValueError("current_average_price must be greater than 0")`로 fail-close
+  합니다.
+- `Trade.get_entry_orders()`·`get_filled_orders()`·`get_exit_orders()`·
+  `duration_str`·`__str__`는 런타임을 향한 동작의 일부로 남습니다.
+- `GridEntry.to_dict()` / `from_dict()`는 그리드 전략 소비자가 쓰는 그리드
+  레벨 직렬화 모양을 보존합니다.
+
+## Legacy 호환 사항
+
+아래 legacy 읽기/쓰기 동작은 이관 패리티(migration parity)를 위해 유지됩니다.
+
+- `Trade.from_dict()`는 스칼라 `take_profit` fallback을 받아들이고, 구조화된
+  요청이 없을 때 그것을 `TakeProfitRequest(price=...)`로 변환합니다.
+- `Trade.to_dict()`는 여전히 `take_profit_request`와 스칼라 `take_profit` 호환
+  필드를 **둘 다** 씁니다.
+- `Trade.from_dict()`는 생성자 초기화 이후 직렬화된 페이로드에서
+  `current_amount`·`current_stake_amount`·`current_average_price`·
+  `max_stake_amount`·`nr_of_successful_entries`·`nr_of_successful_exits`·
+  `orders`·`custom_data`를 복원합니다.
+- `Trade.from_dict()`는 빠진 `funding_fee`를 `0.0`으로 받아들입니다.
+- `Order.from_dict()`는 빠진 `fees`·`slippage`·`is_filled`·`tag`·
+  `realized_pnl`을 legacy 기본값으로 받아들입니다.
+
+이 호환 선택들은 **쓰기 쪽 생략과 읽기 쪽 fallback뿐**입니다. 더 넓은 공개
+이관 어댑터나, 패키지 루트의 호환 모듈이나, vector 전용 DTO 표면을 뜻하지
+않습니다.
+
+## 명시적으로 제외되는 범위
+
+이 계약은 다음을 추가하지도 함의하지도 않습니다.
+
+- `EntryTarget`·`OrderStatus`·`MarketType`·`MarginMode`·`PendingOrder`·
+  `get_order_position_effect`
+- 시뮬레이터·라이브·WFA·리포팅·거래소·배포 동작
+- vector-backtester import 호환 모듈이나 서브클래스 어댑터
+- 위의 정확한 공개 생성자·코덱·변경 헬퍼를 넘어서는 런타임 의미
+
+canonical 런타임 소유자는 `ohlryn.models.trade`입니다. vector 전용 동작은 이
+패키지 경계 밖에 남으며 이후 소비자 이관 작업이 소유합니다.

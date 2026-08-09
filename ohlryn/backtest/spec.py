@@ -28,7 +28,7 @@ from ohlryn.backtest._validation import (
 )
 
 SCHEMA_VERSION = 1
-_OPAQUE_PROFILE_FIELDS = frozenset({"data", "workspace", "report"})
+_OPAQUE_PROFILE_FIELDS = frozenset({"data", "workspace"})
 
 
 class MarginPolicy(StrEnum):
@@ -319,7 +319,6 @@ class BacktestSpec:
     liquidation_policy: LiquidationPolicySpec | Mapping[str, Any]
     data: Mapping[str, Any] = field(default_factory=_empty_mapping)
     workspace: Mapping[str, Any] = field(default_factory=_empty_mapping)
-    report: Mapping[str, Any] = field(default_factory=_empty_mapping)
 
     def __post_init__(self) -> None:
         _validate_schema_version(self.schema_version)
@@ -744,7 +743,6 @@ def _to_plain(value: object) -> object:
             "liquidation_policy": _to_plain(value.liquidation_policy),
             "data": _to_plain(value.data),
             "workspace": _to_plain(value.workspace),
-            "report": _to_plain(value.report),
             "strategies": [_to_plain(strategy) for strategy in value.strategies],
         }
     if isinstance(value, StrategyConfig):

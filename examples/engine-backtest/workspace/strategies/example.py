@@ -1,8 +1,10 @@
 """A minimal external strategy, written to be read rather than to make money.
 
-It buys the first time the close rises and sells the first time it falls back,
-so the published artifact contains exactly one round trip whose numbers can be
-checked against the candle file by hand.
+It buys each time the close starts rising and sells when it falls back, so the
+published artifact contains two round trips whose numbers can be checked against
+the candle file by hand. The second one is still open when the candles run out,
+so the run flattens it and the record names that close `end_of_data` rather than
+attributing it to a signal the strategy never gave.
 """
 
 from __future__ import annotations

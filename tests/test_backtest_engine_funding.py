@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
-
 import pytest
 from _engine_backtest import (
     _PAIR,
@@ -16,9 +14,10 @@ from _engine_backtest import (
 )
 
 
-def _funded_run(pair, rate, apply_funding_fee=True, leverage=1, closes=None):
+def _funded_run(pair, rate, apply_funding_fee=True, leverage=1, closes=None, exit_at=3):
+    strategy_cls = _EnterThenExitStrategy if exit_at == 3 else _exiting_at(exit_at)
     return _build(
-        _EnterThenExitStrategy,
+        strategy_cls,
         closes or [100.0, 100.0, 100.0, 100.0, 100.0],
         pairs=[pair],
         funding_rate=rate,
@@ -27,12 +26,24 @@ def _funded_run(pair, rate, apply_funding_fee=True, leverage=1, closes=None):
             StrategyRun(
                 timeframe=_TIMEFRAME,
                 pairs=[pair],
-                strategy_cls=_EnterThenExitStrategy,
+                strategy_cls=strategy_cls,
                 strategy_id="example",
                 strategy_params={"custom_leverage": leverage},
             )
         ],
     ).run()
+
+
+def _exiting_at(position: int):
+    """The same strategy, holding until a later candle."""
+
+    class _HoldingStrategy(_EnterThenExitStrategy):
+        async def calculate_exit_trend(self, pair, dataframe):
+            rows = dataframe.copy()
+            rows["exit_long"] = [int(row == position) for row in range(len(rows))]
+            return rows
+
+    return _HoldingStrategy
 
 
 def test_a_position_held_across_candles_settles_the_funding_it_accrues():
@@ -95,30 +106,18 @@ def test_a_short_receives_the_funding_a_long_pays():
     assert short_leg[0].funding_fee == pytest.approx(-0.2)
 
 
-def test_each_funding_enquiry_covers_exactly_the_candle_just_stepped():
-    # A source sums the settlements falling in the interval it is handed, so the
-    # interval is the loop's whole obligation to it. Handing the same instant
-    # twice, or the two the wrong way round, silently stops funding; handing the
-    # run start every time charges every settlement again on every candle.
-    engine = _build(
-        _EnterThenExitStrategy,
-        [100.0, 100.0, 100.0, 100.0, 100.0],
-        pairs=[_PERPETUAL],
-        funding_rate=0.001,
-        apply_funding_fee=True,
+def test_funding_accrues_once_per_carried_candle():
+    # The rate is per carried candle, so what a position owes is linear in how
+    # many it carried. Pinning one length would pass over a run that charged
+    # every candle twice, or charged the whole run once; two lengths of the same
+    # position fix the per-candle frequency between them.
+    two_candles, _ = _funded_run(_PERPETUAL, 0.001)
+    four_candles, _ = _funded_run(
+        _PERPETUAL, 0.001, closes=[100.0] * 7, exit_at=5
     )
 
-    engine.run()
-
-    enquiries = engine.data_provider.funding_enquiries
-    assert enquiries, "no funding enquiry was made"
-    for _pair, previous, current in enquiries:
-        assert current - previous == timedelta(hours=1)
-    # One instrument is open, so the records are already one chain; more than
-    # one would interleave them and this would have to group by instrument.
-    starts = [previous for _pair, previous, _current in enquiries]
-    ends = [current for _pair, _previous, current in enquiries]
-    assert starts[1:] == ends[:-1]
+    assert two_candles[0].funding_fee == pytest.approx(0.2)
+    assert four_candles[0].funding_fee == pytest.approx(0.4)
 
 
 def test_only_a_perpetual_accrues_funding():

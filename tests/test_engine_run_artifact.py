@@ -345,7 +345,7 @@ def test_funding_is_published_even_though_no_order_carries_it(tmp_path):
         _EnterThenExitStrategy,
         [100.0, 100.0, 110.0, 120.0, 120.0],
         pairs=[perp],
-        source_cls=_FundingFrameDataSource,
+        funding_rate=0.001,
         apply_funding_fee=True,
     )
     trades, equity = engine.run()
@@ -758,6 +758,32 @@ def test_every_published_trade_field_describes_the_position_it_came_from(tmp_pat
     assert record["entry_time"] == _timestamp_of(trade.entry_date)
     assert record["exit_time"] == _timestamp_of(trade.exit_date)
     assert record["exit_reason"] == "signal"
+
+
+class _NeverExitingStrategy(_EnterThenExitStrategy):
+    """Enters and never signals an exit, so the run's candles end around it."""
+
+    async def calculate_exit_trend(self, pair, dataframe):
+        rows = dataframe.copy()
+        rows["exit_long"] = 0
+        return rows
+
+
+def test_a_position_the_data_outlived_is_not_published_as_a_signal_exit(tmp_path):
+    """The run flattens what is still open on its last candle.
+
+    That close is a fact about the input, not a decision the strategy made.
+    Published as `signal` it is indistinguishable from an exit the strategy
+    asked for, so a reader counting exit reasons -- or judging whether a
+    strategy closes its own positions -- is counting the engine's own cleanup.
+    """
+
+    _engine, trades, _equity, published = _run_and_publish(
+        tmp_path, strategy_cls=_NeverExitingStrategy
+    )
+
+    assert [trade.exit_date is not None for trade in trades] == [True]
+    assert _records(published.artifact_path, "trades")[0]["exit_reason"] == "end_of_data"
 
 
 def test_a_scaled_in_position_reports_everything_it_entered(tmp_path):

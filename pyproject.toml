@@ -21,6 +21,10 @@ dependencies = [
   "numpy>=2,<3",
   "pandas>=3,<4,!=3.0.4",
   "pandas_market_calendars>=5,<6",
+  # The engine reads candles from feather and parquet only, so this is what a
+  # run opens rather than an optional accelerator. As an extra it would make
+  # the shipped example unrunnable on a default install.
+  "pyarrow>=18,<20",
 ]
 
 [project.optional-dependencies]
@@ -31,12 +35,23 @@ test = [
   "httpx>=0.28,<1",
   "jsonschema>=4.22,<5",
   "pip>=25,<26",
-  "pyarrow>=18,<20",
   "pytest>=8,<9",
+  # The anchor check slugifies headings with the site's own slugifier rather
+  # than a copy of its rules, so a link can only pass here if it resolves there.
+  "pymdown-extensions>=10,<11",
 ]
 dev = [
   "mypy>=2.3,<3",
   "pre-commit>=4,<5",
+]
+docs = [
+  "mkdocs>=1.6,<2",
+  "mkdocs-material>=9,<10",
+  # The Korean tree's anchors are Unicode; this supplies the slugifier that
+  # keeps them, which the default one drops.
+  "pymdown-extensions>=10,<11",
+  # Same nav in both languages, with untranslated pages falling back.
+  "mkdocs-static-i18n>=1.2,<2",
 ]
 
 [project.urls]

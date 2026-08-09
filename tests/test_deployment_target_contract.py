@@ -1057,7 +1057,7 @@ def test_plan_preflight_does_not_reserve_schema_version_in_opaque_user_data() ->
         "schedulable": False,
         "effect": "runtime-only",
     }
-    resolved["backtest_profile"]["content"]["report"]["schema_version"] = 2
+    resolved["backtest_profile"]["content"]["workspace"]["schema_version"] = 2
     target = {
         "reference": config["live"]["deployment_target"],
         "content": _load_fixture("valid-deployment_target-server-paper.json"),
@@ -1646,9 +1646,9 @@ def test_generated_deployment_artifacts_use_strict_json_and_exact_versions() -> 
 def test_deployment_contract_document_and_capabilities_remain_target_only() -> None:
     repository = Path(__file__).parents[1]
     documentation = " ".join(
-        (repository / "docs" / "deployment-target-contract.md").read_text(encoding="utf-8").split()
+        (repository / "spec" / "deployment-target-contract.md").read_text(encoding="utf-8").split()
     )
-    index = (repository / "docs" / "index.md").read_text(encoding="utf-8")
+    target_index = (repository / "spec" / "README.md").read_text(encoding="utf-8")
     for statement in (
         "trust and location are orthogonal",
         "live.deployment_target",
@@ -1667,7 +1667,7 @@ def test_deployment_contract_document_and_capabilities_remain_target_only() -> N
         "Full config provenance remains the plan projection preflight responsibility",
     ):
         assert statement in documentation
-    assert "deployment-target-contract.md" in index
+    assert "deployment-target-contract.md" in target_index
 
     from ohlryn.strategy.capabilities import CapabilityState, load_capability_manifest
 

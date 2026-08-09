@@ -11,7 +11,7 @@ survey covered the base interface, backtest and live call sites, and the shape o
 endorsement of any strategy or parameter.
 
 The companion
-[`strategy-dependency-ownership.json`](strategy-dependency-ownership.json)
+`audit/strategy-dependency-ownership.json`
 records the complete direct and transitive source-dependency audit and assigns
 each surface to public Ohlryn, the private vector extension, an external
 workspace, or an explicitly deferred package decision.
@@ -100,23 +100,29 @@ A future resolver reads the selected strategy class-level declaration, then
 validates and canonicalizes it into resolved strategy-source metadata before
 fingerprinting. It does not instantiate the strategy for extraction. Strategy
 implementation source is the authority: user JSONC and schedules never author
-or override it. Resolver implementation and schedule consumption remain later
-capabilities.
+or override it. Resolver implementation remains a later capability.
+
+The event-driven engine consumes the declaration. A configuration that
+schedules a parameter the class declares `schedulable: False` is refused before
+the run, as is a scheduled value whose type is not the declared `kind`, and the
+declared `effect` decides whether a window's change rebuilds indicator state.
 
 `indicator_param_keys` is legacy source-compatibility only; it is not canonical
-authority and does not augment `IStrategy.parameter_contracts`. Legacy-only
-schedules require private migration translation to `parameter_contracts`.
-When both declarations exist and conflict, private migration fails rather than
-silently merging them. This contract retains the legacy attribute for import
-compatibility but adds no public migration adapter.
+authority and does not augment `IStrategy.parameter_contracts`. It answers only
+for a parameter no contract names, and for a class that declares none at all.
+Legacy-only schedules require private migration translation to
+`parameter_contracts`. When both declarations exist and conflict, private
+migration fails rather than silently merging them. This contract retains the
+legacy attribute for import compatibility but adds no public migration
+adapter.
 
 The baseline survey found overrides of `custom_leverage` in 45 subclasses,
 `can_short` in 17, `position_adjustment_enable` in 23,
 `max_position_adjustments` in 1, `exit_profit_only` in 2,
 `max_open_trades` in 2, `warmup_bars` in 3, and `charts` in 31. These
 counts make the historical attributes part of the source migration surface.
-Canonical parameter metadata ownership is defined above; resolver and execution
-semantics remain deferred.
+Canonical parameter metadata ownership is defined above; the resolver remains
+deferred.
 
 ## Callback inventory
 
@@ -232,7 +238,7 @@ preserves the positional constructor shape. The engine sets `risk_manager` and
 `strategy_id` after construction.
 
 Exact executable AST counts live in
-[`strategy-dependency-ownership.json`](strategy-dependency-ownership.json).
+`audit/strategy-dependency-ownership.json`.
 That audit counts parsed attribute nodes at baseline `4327cba`, excluding
 comments and docstrings; prose here describes the durable boundary rather than
 duplicating counters that can drift.
@@ -269,7 +275,7 @@ claimed.
 
 ## Capability preflight
 
-[`ohlryn/strategy/capabilities.json`](../ohlryn/strategy/capabilities.json) is
+`ohlryn/strategy/capabilities.json`, shipped inside the installed package, is
 the machine-readable source for current delivery and ownership state. Its
 schema version is `1`, and every capability has exactly one state:
 

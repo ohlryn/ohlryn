@@ -15,7 +15,7 @@ def _entries_by_surface(dependencies):
 
 
 def test_dependency_inventory_closes_every_audited_source_surface():
-    inventory_path = Path(__file__).parents[1] / "docs" / "strategy-dependency-ownership.json"
+    inventory_path = Path(__file__).parents[1] / "audit" / "strategy-dependency-ownership.json"
     payload = json.loads(inventory_path.read_text(encoding="utf-8"))
 
     assert payload["baseline"] == {

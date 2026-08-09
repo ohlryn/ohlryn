@@ -3,7 +3,9 @@
   "contract_id": "ohlryn.phase0.legacy-config-translation.v1-test-only",
   "stability": "test-only-private-adapter-input-contract",
   "target": "canonical-BacktestSpec",
-  "supported_contract_versions": [1],
+  "supported_contract_versions": [
+    1
+  ],
   "raw_reference": {
     "repo_identity": "vector-backtester",
     "path": "scripts/backtest.py",
@@ -14,45 +16,279 @@
     "sorted_names_sha256": "6e4b8812736fc6e8edfcfe1a15b0b7e55318251a4316360f7c3fa99b0127d922"
   },
   "raw_top_level_semantics": [
-    {"name": "strategy_name", "disposition": "strategy-payload", "target": "strategy_records[].payload", "owner": "strategy-record", "reason": "implementation metadata remains inside the one open payload"},
-    {"name": "strategy_path", "disposition": "private", "target": "private-discovery", "owner": "private-adapter", "reason": "filesystem discovery cannot cross the normalized boundary"},
-    {"name": "timeframe", "disposition": "explicit-context", "target": "adapter_context.strategy_markets[].timeframe", "owner": "adapter-context", "reason": "losslessness must be checked against explicit profile data"},
-    {"name": "informative_timeframes", "disposition": "target-promotion", "target": "strategy_records[].payload.data_requirements.informative_timeframes", "owner": "strategy-record", "reason": "the target contract intentionally promotes a pinned legacy backtest no-op into explicit strategy data requirements"},
-    {"name": "pairs", "disposition": "explicit-context", "target": "adapter_context.strategy_instruments", "owner": "adapter-context", "reason": "references must resolve through the explicit profile registry"},
-    {"name": "pair_universe", "disposition": "explicit-context", "target": "profile.instruments", "owner": "profile", "reason": "the normalized profile is the sole instrument registry owner"},
-    {"name": "strategy_params", "disposition": "strategy-payload", "target": "strategy_records[].payload", "owner": "strategy-record", "reason": "strategy-specific opaque data stays in the open payload"},
-    {"name": "pair_params", "disposition": "strategy-payload", "target": "strategy_records[].payload", "owner": "strategy-record", "reason": "strategy-specific opaque data stays in the open payload"},
-    {"name": "param_grid", "disposition": "private", "target": "private-research-workflow", "owner": "private-adapter", "reason": "optimization workflow is not a BacktestSpec concern"},
-    {"name": "filters", "disposition": "strategy-payload", "target": "strategy_records[].payload", "owner": "strategy-record", "reason": "strategy-specific opaque data stays in the open payload"},
-    {"name": "initial_capital", "disposition": "map", "target": "profile.account.initial_cash", "owner": "profile", "reason": "direct account-capital semantic rename"},
-    {"name": "capital_weight", "disposition": "strategy-payload", "target": "strategy_records[].payload", "owner": "strategy-record", "reason": "per-strategy allocation metadata is not a second profile owner"},
-    {"name": "commission_rate", "disposition": "map", "target": "profile.cost_model.commission", "owner": "profile", "reason": "the rate constructs a coupled disabled-none or enabled-proportional component"},
-    {"name": "slippage_rate", "disposition": "map", "target": "profile.cost_model.slippage", "owner": "profile", "reason": "the nonnegative rate constructs a coupled disabled-none or enabled-proportional component"},
-    {"name": "margin_mode", "disposition": "map", "target": "profile.account.margin.policy", "owner": "profile", "reason": "public MarginSpec owns cash, cross, and isolated declaration; leverage and runtime margin behavior are not inferred"},
-    {"name": "maintenance_margin_rate", "disposition": "map", "target": "profile.liquidation_policy.maintenance_margin_rate", "owner": "profile", "reason": "public LiquidationPolicySpec owns the declaration while liquidation calculation remains runtime behavior"},
-    {"name": "custom_leverage", "disposition": "strategy-payload", "target": "strategy_records[].payload.strategy_params.custom_leverage", "owner": "strategy-record", "reason": "compatibility alias folds into strategy params while nested explicit value wins"},
-    {"name": "limit_capital_usdt", "disposition": "reject", "target": "none", "owner": "profile", "reason": "currency-specific implicit account ownership is not inferred"},
-    {"name": "live_data", "disposition": "private", "target": "private-runtime-io", "owner": "private-adapter", "reason": "live data access remains outside the public contract"},
-    {"name": "market_type", "disposition": "explicit-context", "target": "profile.instruments", "owner": "profile", "reason": "instrument type must be explicit in the profile registry"},
-    {"name": "exchange", "disposition": "private", "target": "private-discovery", "owner": "private-adapter", "reason": "venue discovery and credentials stay private"},
-    {"name": "portfolio_margin", "disposition": "explicit-context", "target": "future-public-netting-declaration-or-private-adapter-rejection", "owner": "adapter-context", "reason": "the current public MarginSpec has no portfolio-netting field, so the adapter must not invent one"},
-    {"name": "apply_funding_fee", "disposition": "explicit-context", "target": "profile.cost_model.funding", "owner": "profile", "reason": "enabled state alone cannot invent model or rate defaults"},
-    {"name": "n_seconds_before_close", "disposition": "private", "target": "future-typed-event-timing", "owner": "private-adapter", "reason": "untyped timing cannot cross the public boundary until a typed timing contract exists"},
-    {"name": "stoploss_on_exchange", "disposition": "private", "target": "private-live-execution", "owner": "private-adapter", "reason": "venue-side order behavior is not a BacktestSpec input"},
-    {"name": "rth_only", "disposition": "explicit-context", "target": "private-session-normalization-or-unsupported", "owner": "adapter-context", "reason": "session semantics must resolve to one explicit profile calendar or fail"},
-    {"name": "session", "disposition": "explicit-context", "target": "private-session-normalization-or-unsupported", "owner": "adapter-context", "reason": "session is distinct from calendar kind and is never discarded"},
-    {"name": "param_schedule", "disposition": "private", "target": "future-private-adapter-input", "owner": "private-adapter", "reason": "the ignored legacy top-level schedule is not promoted; nested strategy_params.param_schedule is a distinct private adapter input until a typed shared schedule contract exists"},
-    {"name": "param_schedule_file", "disposition": "private", "target": "private-io", "owner": "private-adapter", "reason": "the ignored legacy top-level schedule file is not promoted; nested strategy_params.param_schedule_file path loading finishes before the normalized boundary"},
-    {"name": "wfa", "disposition": "private", "target": "private-research-workflow", "owner": "private-adapter", "reason": "walk-forward orchestration is not a BacktestSpec concern"},
-    {"name": "risk_manager", "disposition": "private", "target": "private-methodology", "owner": "private-adapter", "reason": "private risk methodology is not copied into the public contract"},
-    {"name": "strategies", "disposition": "private", "target": "private-ensemble-discovery", "owner": "private-adapter", "reason": "legacy ensemble path indirection is not a normalized-record alias"},
-    {"name": "config", "disposition": "private", "target": "private-first-file-global-resolution", "owner": "private-adapter", "reason": "nested loading and first-file ownership end before normalization"},
-    {"name": "start_date", "disposition": "private", "target": "private-cli-validation-window", "owner": "private-adapter", "reason": "legacy config parsing ignores this workflow metadata while CLI run-window ownership remains private"},
-    {"name": "end_date", "disposition": "private", "target": "private-cli-validation-window", "owner": "private-adapter", "reason": "legacy config parsing ignores this workflow metadata while CLI end-date conversion remains private"},
-    {"name": "is_start", "disposition": "private", "target": "private-validation-split", "owner": "private-adapter", "reason": "research split bookkeeping is private workflow state"},
-    {"name": "is_end", "disposition": "private", "target": "private-validation-split", "owner": "private-adapter", "reason": "research split bookkeeping is private workflow state"},
-    {"name": "oos_start", "disposition": "private", "target": "private-validation-split", "owner": "private-adapter", "reason": "research split bookkeeping is private workflow state"},
-    {"name": "oos_end", "disposition": "private", "target": "private-validation-split", "owner": "private-adapter", "reason": "research split bookkeeping is private workflow state"}
+    {
+      "name": "strategy_name",
+      "disposition": "strategy-payload",
+      "target": "strategy_records[].payload",
+      "owner": "strategy-record",
+      "reason": "implementation metadata remains inside the one open payload"
+    },
+    {
+      "name": "strategy_path",
+      "disposition": "private",
+      "target": "private-discovery",
+      "owner": "private-adapter",
+      "reason": "filesystem discovery cannot cross the normalized boundary"
+    },
+    {
+      "name": "timeframe",
+      "disposition": "explicit-context",
+      "target": "adapter_context.strategy_markets[].timeframe",
+      "owner": "adapter-context",
+      "reason": "losslessness must be checked against explicit profile data"
+    },
+    {
+      "name": "informative_timeframes",
+      "disposition": "target-promotion",
+      "target": "strategy_records[].payload.data_requirements.informative_timeframes",
+      "owner": "strategy-record",
+      "reason": "the target contract intentionally promotes a pinned legacy backtest no-op into explicit strategy data requirements"
+    },
+    {
+      "name": "pairs",
+      "disposition": "explicit-context",
+      "target": "adapter_context.strategy_instruments",
+      "owner": "adapter-context",
+      "reason": "references must resolve through the explicit profile registry"
+    },
+    {
+      "name": "pair_universe",
+      "disposition": "explicit-context",
+      "target": "profile.instruments",
+      "owner": "profile",
+      "reason": "the normalized profile is the sole instrument registry owner"
+    },
+    {
+      "name": "strategy_params",
+      "disposition": "strategy-payload",
+      "target": "strategy_records[].payload",
+      "owner": "strategy-record",
+      "reason": "strategy-specific opaque data stays in the open payload"
+    },
+    {
+      "name": "pair_params",
+      "disposition": "strategy-payload",
+      "target": "strategy_records[].payload",
+      "owner": "strategy-record",
+      "reason": "strategy-specific opaque data stays in the open payload"
+    },
+    {
+      "name": "param_grid",
+      "disposition": "private",
+      "target": "private-research-workflow",
+      "owner": "private-adapter",
+      "reason": "optimization workflow is not a BacktestSpec concern"
+    },
+    {
+      "name": "filters",
+      "disposition": "strategy-payload",
+      "target": "strategy_records[].payload",
+      "owner": "strategy-record",
+      "reason": "strategy-specific opaque data stays in the open payload"
+    },
+    {
+      "name": "initial_capital",
+      "disposition": "map",
+      "target": "profile.account.initial_cash",
+      "owner": "profile",
+      "reason": "direct account-capital semantic rename"
+    },
+    {
+      "name": "capital_weight",
+      "disposition": "strategy-payload",
+      "target": "strategy_records[].payload",
+      "owner": "strategy-record",
+      "reason": "per-strategy allocation metadata is not a second profile owner"
+    },
+    {
+      "name": "commission_rate",
+      "disposition": "map",
+      "target": "profile.cost_model.commission",
+      "owner": "profile",
+      "reason": "the rate constructs a coupled disabled-none or enabled-proportional component"
+    },
+    {
+      "name": "slippage_rate",
+      "disposition": "map",
+      "target": "profile.cost_model.slippage",
+      "owner": "profile",
+      "reason": "the nonnegative rate constructs a coupled disabled-none or enabled-proportional component"
+    },
+    {
+      "name": "margin_mode",
+      "disposition": "map",
+      "target": "profile.account.margin.policy",
+      "owner": "profile",
+      "reason": "public MarginSpec owns cash, cross, and isolated declaration; leverage and runtime margin behavior are not inferred"
+    },
+    {
+      "name": "maintenance_margin_rate",
+      "disposition": "map",
+      "target": "profile.liquidation_policy.maintenance_margin_rate",
+      "owner": "profile",
+      "reason": "public LiquidationPolicySpec owns the declaration while liquidation calculation remains runtime behavior"
+    },
+    {
+      "name": "custom_leverage",
+      "disposition": "strategy-payload",
+      "target": "strategy_records[].payload.strategy_params.custom_leverage",
+      "owner": "strategy-record",
+      "reason": "compatibility alias folds into strategy params while nested explicit value wins"
+    },
+    {
+      "name": "limit_capital_usdt",
+      "disposition": "reject",
+      "target": "none",
+      "owner": "profile",
+      "reason": "currency-specific implicit account ownership is not inferred"
+    },
+    {
+      "name": "live_data",
+      "disposition": "private",
+      "target": "private-runtime-io",
+      "owner": "private-adapter",
+      "reason": "live data access remains outside the public contract"
+    },
+    {
+      "name": "market_type",
+      "disposition": "explicit-context",
+      "target": "profile.instruments",
+      "owner": "profile",
+      "reason": "instrument type must be explicit in the profile registry"
+    },
+    {
+      "name": "exchange",
+      "disposition": "private",
+      "target": "private-discovery",
+      "owner": "private-adapter",
+      "reason": "venue discovery and credentials stay private"
+    },
+    {
+      "name": "portfolio_margin",
+      "disposition": "explicit-context",
+      "target": "future-public-netting-declaration-or-private-adapter-rejection",
+      "owner": "adapter-context",
+      "reason": "the current public MarginSpec has no portfolio-netting field, so the adapter must not invent one"
+    },
+    {
+      "name": "apply_funding_fee",
+      "disposition": "explicit-context",
+      "target": "profile.cost_model.funding",
+      "owner": "profile",
+      "reason": "enabled state alone cannot invent model or rate defaults"
+    },
+    {
+      "name": "n_seconds_before_close",
+      "disposition": "private",
+      "target": "future-typed-event-timing",
+      "owner": "private-adapter",
+      "reason": "untyped timing cannot cross the public boundary until a typed timing contract exists"
+    },
+    {
+      "name": "stoploss_on_exchange",
+      "disposition": "private",
+      "target": "private-live-execution",
+      "owner": "private-adapter",
+      "reason": "venue-side order behavior is not a BacktestSpec input"
+    },
+    {
+      "name": "rth_only",
+      "disposition": "explicit-context",
+      "target": "private-session-normalization-or-unsupported",
+      "owner": "adapter-context",
+      "reason": "session semantics must resolve to one explicit profile calendar or fail"
+    },
+    {
+      "name": "session",
+      "disposition": "explicit-context",
+      "target": "private-session-normalization-or-unsupported",
+      "owner": "adapter-context",
+      "reason": "session is distinct from calendar kind and is never discarded"
+    },
+    {
+      "name": "param_schedule",
+      "disposition": "private",
+      "target": "future-private-adapter-input",
+      "owner": "private-adapter",
+      "reason": "the ignored legacy top-level schedule is not promoted; nested strategy_params.param_schedule is a distinct private adapter input until a typed shared schedule contract exists"
+    },
+    {
+      "name": "param_schedule_file",
+      "disposition": "private",
+      "target": "private-io",
+      "owner": "private-adapter",
+      "reason": "the ignored legacy top-level schedule file is not promoted; nested strategy_params.param_schedule_file path loading finishes before the normalized boundary"
+    },
+    {
+      "name": "wfa",
+      "disposition": "private",
+      "target": "private-research-workflow",
+      "owner": "private-adapter",
+      "reason": "walk-forward orchestration is not a BacktestSpec concern"
+    },
+    {
+      "name": "risk_manager",
+      "disposition": "private",
+      "target": "private-methodology",
+      "owner": "private-adapter",
+      "reason": "private risk methodology is not copied into the public contract"
+    },
+    {
+      "name": "strategies",
+      "disposition": "private",
+      "target": "private-ensemble-discovery",
+      "owner": "private-adapter",
+      "reason": "legacy ensemble path indirection is not a normalized-record alias"
+    },
+    {
+      "name": "config",
+      "disposition": "private",
+      "target": "private-first-file-global-resolution",
+      "owner": "private-adapter",
+      "reason": "nested loading and first-file ownership end before normalization"
+    },
+    {
+      "name": "start_date",
+      "disposition": "private",
+      "target": "private-cli-validation-window",
+      "owner": "private-adapter",
+      "reason": "legacy config parsing ignores this workflow metadata while CLI run-window ownership remains private"
+    },
+    {
+      "name": "end_date",
+      "disposition": "private",
+      "target": "private-cli-validation-window",
+      "owner": "private-adapter",
+      "reason": "legacy config parsing ignores this workflow metadata while CLI end-date conversion remains private"
+    },
+    {
+      "name": "is_start",
+      "disposition": "private",
+      "target": "private-validation-split",
+      "owner": "private-adapter",
+      "reason": "research split bookkeeping is private workflow state"
+    },
+    {
+      "name": "is_end",
+      "disposition": "private",
+      "target": "private-validation-split",
+      "owner": "private-adapter",
+      "reason": "research split bookkeeping is private workflow state"
+    },
+    {
+      "name": "oos_start",
+      "disposition": "private",
+      "target": "private-validation-split",
+      "owner": "private-adapter",
+      "reason": "research split bookkeeping is private workflow state"
+    },
+    {
+      "name": "oos_end",
+      "disposition": "private",
+      "target": "private-validation-split",
+      "owner": "private-adapter",
+      "reason": "research split bookkeeping is private workflow state"
+    }
   ],
   "migration_divergences": [
     {
@@ -64,13 +300,46 @@
       "evidence": "vector-backtester@06b916383a292bd733826d2df4c56f924d6db4cb:scripts/backtest.py::parse_config_files"
     }
   ],
-  "normalized_envelope_fields": ["contract_version", "profile", "strategy_records", "adapter_context"],
-  "profile_owned_fields": ["account", "instruments", "cost_model", "calendar", "execution_policy", "mark_policy", "liquidation_policy", "data", "workspace", "report"],
-  "strategy_record_fields": ["source_id", "payload"],
-  "adapter_context_fields": ["strategy_instruments", "strategy_markets", "profile_source_fields", "strategy_source_fields", "profile_field_origins"],
-  "strategy_market_fields": ["calendar_id", "timeframe"],
+  "normalized_envelope_fields": [
+    "contract_version",
+    "profile",
+    "strategy_records",
+    "adapter_context"
+  ],
+  "profile_owned_fields": [
+    "account",
+    "instruments",
+    "cost_model",
+    "calendar",
+    "execution_policy",
+    "mark_policy",
+    "liquidation_policy",
+    "data",
+    "workspace"
+  ],
+  "strategy_record_fields": [
+    "source_id",
+    "payload"
+  ],
+  "adapter_context_fields": [
+    "strategy_instruments",
+    "strategy_markets",
+    "profile_source_fields",
+    "strategy_source_fields",
+    "profile_field_origins"
+  ],
+  "strategy_market_fields": [
+    "calendar_id",
+    "timeframe"
+  ],
   "safe_aliases": [
-    {"scope": "normalized-envelope-compatibility", "alias_path": "profile.account.initial_capital", "canonical_path": "profile.account.initial_cash", "conflict_policy": "reject-even-when-equal", "evidence": "direct account-capital semantic rename without discovery or shape inference"}
+    {
+      "scope": "normalized-envelope-compatibility",
+      "alias_path": "profile.account.initial_capital",
+      "canonical_path": "profile.account.initial_cash",
+      "conflict_policy": "reject-even-when-equal",
+      "evidence": "direct account-capital semantic rename without discovery or shape inference"
+    }
   ],
   "source_id_policy": {
     "required": true,
@@ -84,12 +353,38 @@
     "guidance_scope": "non-executable-private-pre-boundary",
     "legacy_generation": "generate-once-persist-private-migration-manifest-reuse",
     "same_implementation_instances_require_distinct_ids": true,
-    "forbidden_derivations": ["per-run-random-uuid", "parameter-hash", "filename-only", "class-name-only"]
+    "forbidden_derivations": [
+      "per-run-random-uuid",
+      "parameter-hash",
+      "filename-only",
+      "class-name-only"
+    ]
   },
-  "unsupported_dimensions": ["calendar_id", "timeframe", "session"],
+  "unsupported_dimensions": [
+    "calendar_id",
+    "timeframe",
+    "session"
+  ],
   "error_record": {
-    "required_fields": ["category", "path", "source_id"],
+    "required_fields": [
+      "category",
+      "path",
+      "source_id"
+    ],
     "source_id": "required-nullable-stable-key"
   },
-  "error_categories": ["invalid_contract", "unknown_root", "ownership_conflict", "alias_conflict", "invalid_record", "duplicate_source_id", "missing_source_id", "unresolved_reference", "missing_context", "missing_required", "unsupported_heterogeneity", "private_boundary"]
+  "error_categories": [
+    "invalid_contract",
+    "unknown_root",
+    "ownership_conflict",
+    "alias_conflict",
+    "invalid_record",
+    "duplicate_source_id",
+    "missing_source_id",
+    "unresolved_reference",
+    "missing_context",
+    "missing_required",
+    "unsupported_heterogeneity",
+    "private_boundary"
+  ]
 }

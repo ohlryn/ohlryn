@@ -19,9 +19,17 @@
   "strategy_config": {
     "schema_version": 1,
     "strategy_id": "momentum-btc",
-    "params": {"lookback": 20, "risk_percent": 0.01},
-    "instrument_ids": ["BTC-USDT"],
-    "margin": {"mode": "cross", "leverage": 3}
+    "params": {
+      "lookback": 20,
+      "risk_percent": 0.01
+    },
+    "instrument_ids": [
+      "BTC-USDT"
+    ],
+    "margin": {
+      "mode": "cross",
+      "leverage": 3
+    }
   },
   "parameter_schedule": {
     "reference": "momentum.schedule.jsonc",
@@ -39,7 +47,10 @@
         {
           "start": "2026-01-01T00:00:00Z",
           "end": "2026-02-01T00:00:00Z",
-          "parameters": {"lookback": 20, "risk_percent": 0.01},
+          "parameters": {
+            "lookback": 20,
+            "risk_percent": 0.01
+          },
           "effects": {
             "lookback": "recompute-indicators",
             "risk_percent": "runtime-only"
@@ -51,7 +62,10 @@
   "data": {
     "requirements": {
       "primary_timeframe": "15m",
-      "informative_timeframes": ["1h", "4h"],
+      "informative_timeframes": [
+        "1h",
+        "4h"
+      ],
       "required_history_bars": 500,
       "event_timing": "closed-candle-only"
     },
@@ -91,9 +105,21 @@
         }
       ],
       "cost_model": {
-        "commission": {"enabled": false, "model": "none", "rate": 0},
-        "slippage": {"enabled": false, "model": "none", "rate": 0},
-        "funding": {"enabled": true, "model": "fixed_rate", "rate": -0.0001}
+        "commission": {
+          "enabled": false,
+          "model": "none",
+          "rate": 0
+        },
+        "slippage": {
+          "enabled": false,
+          "model": "none",
+          "rate": 0
+        },
+        "funding": {
+          "enabled": true,
+          "model": "fixed_rate",
+          "rate": -0.0001
+        }
       },
       "calendar": {
         "id": "crypto-24x7",
@@ -101,12 +127,17 @@
         "version": "1",
         "timezone": "UTC"
       },
-      "execution_policy": {"event_order": "candle_event_order_v1"},
-      "mark_policy": {"policy": "underlying_netting"},
-      "liquidation_policy": {"maintenance_margin_rate": 0.01},
+      "execution_policy": {
+        "event_order": "candle_event_order_v1"
+      },
+      "mark_policy": {
+        "policy": "underlying_netting"
+      },
+      "liquidation_policy": {
+        "maintenance_margin_rate": 0.01
+      },
       "data": {},
-      "workspace": {},
-      "report": {}
+      "workspace": {}
     }
   },
   "live_account_profile": {

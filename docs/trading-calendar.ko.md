@@ -1,0 +1,147 @@
+# trading calendar 런타임
+
+Ohlryn은 주문 가능성과 캔들 구간 필터링을 위한 작고 결정적인 trading-calendar
+런타임을 소유합니다. 캘린더 선언은 **버전이 매겨진 정체성**입니다 — 호출자는
+임의의 세션 규칙을 공급하는 대신 canonical 프로필을 선택합니다.
+
+## 공개 import
+
+프로필 해석과 시점 평가는 캘린더 모듈에서 직접 합니다.
+
+```python
+from datetime import UTC, datetime, timedelta
+
+from ohlryn.calendar import (
+    CalendarId,
+    SessionBounds,
+    TradingCalendar,
+    get_calendar,
+    intervals_overlap_open,
+    is_order_eligible,
+    next_open,
+    session_bounds,
+)
+
+calendar = get_calendar(CalendarId.US_RTH)
+instant = datetime(2026, 7, 23, 14, 0, tzinfo=UTC)
+
+eligible = is_order_eligible(calendar, instant)
+opening = next_open(calendar, instant)
+```
+
+canonical 캔들 필터링 import는 `ohlryn.data`가 소유합니다.
+
+```python
+from datetime import timedelta
+
+from ohlryn.data import filter_calendar_overlaps
+
+filtered = filter_calendar_overlaps(
+    frame,
+    calendar,
+    timedelta(minutes=15),
+)
+```
+
+`ohlryn.backtest.candle_adapter`는 기존 소비자를 위한 호환 전용 파사드로
+남습니다. 캘린더 객체는 `ohlryn`·`ohlryn.backtest`·`ohlryn.config`에서 재수출되지
+않습니다. 직접적인 `ohlryn.calendar` 경로와 canonical `ohlryn.data` 파이프라인이
+안정적인 공개 경계입니다.
+
+## canonical 프로필
+
+모든 프로필은 `version="1"`입니다. `get_calendar`는 `CalendarId`, 그 문자열 값,
+또는 `TradingCalendarSpec`을 받습니다. spec은 canonical 메타데이터 필드를 전부
+일치시켜야 하며, 익숙한 ID라도 kind·version·timezone이 다르면 거부됩니다.
+
+| ID | Kind | Timezone | 주문 가능한 현지 벽시계 시간 |
+| --- | --- | --- | --- |
+| `always_open` | `always_open` | `UTC` | 모든 시점 |
+| `us_rth` | `exchange` | `America/New_York` | 월–금 09:30–16:00 |
+| `nyse_rth` | `exchange` | `America/New_York` | NYSE 일정. 휴장과 조기 종료 포함 |
+| `cme_globex` | `exchange` | `America/New_York` | 일 18:00–금 17:00. 매일 17:00–18:00 휴식과 금 17:00–일 18:00 주말 휴식 |
+| `off_us_rth` | `custom_weekly` | `America/New_York` | 월–금 09:30–16:00 **밖의** 모든 시점 |
+
+세션의 끝은 배제됩니다. 예를 들어 뉴욕 시간 16:00은 `us_rth`에서 닫혀 있고
+`off_us_rth`에서 열려 있습니다. `us_rth`는 평일 기준 벽시계 프로필로 남으며,
+NYSE 휴장이나 조기 종료 의미를 얻지 않습니다.
+
+## NYSE 일정 경계
+
+`nyse_rth`는 평일 기준 `us_rth`가 아니라 NYSE 정규 거래일이 필요한 전략을 위한
+라이브러리 기반 프로필입니다. Ohlryn은 내부적으로 `pandas_market_calendars` 5.x와
+그 `NYSE` 일정을 쓰지만, provider 객체나 DataFrame을 노출하지 않습니다. 현지
+세션 날짜 하나에 대한 정규화된 `SessionBounds`를 얻으려면 `session_bounds`를
+쓰세요.
+
+```python
+from datetime import date
+
+calendar = get_calendar(CalendarId.NYSE_RTH)
+bounds = session_bounds(calendar, date(2026, 11, 27))
+assert bounds is not None
+assert bounds.opens_at.tzinfo is not None
+assert bounds.closes_at.tzinfo is not None
+```
+
+`SessionBounds.opens_at`과 `.closes_at`은 aware `America/New_York`
+datetime입니다. `None`은 그 날짜가 닫혀 있다는 뜻이며 provider 휴장도
+포함합니다. provider 일정은 조기 종료를 인식하고, 그 종료도 배제적으로
+남습니다. `session_bounds`는 현재 `nyse_rth`만 지원하고, 다른 프로필은 주문
+가능성만 다루는 계약을 유지합니다.
+
+운영 호출자는 `session_bounds`·`is_order_eligible`·`next_open`·
+`intervals_overlap_open`에 `closure_overrides={date(...)}`를 넘길 수 있습니다.
+명시적 휴장이 provider가 열려 있다고 한 날짜를 이깁니다. 이것은 예외적인 비정기
+휴장을 위한 seam입니다 — provider 휴장을 다시 열거나 커스텀 조기 종료를 지어낼
+수는 없습니다.
+
+## 시점 의미
+
+`is_order_eligible`과 `next_open`은 timezone-aware `datetime` 값을 요구합니다.
+가능성 판정은 현지 요일과 분을 평가하기 전에 시점을 프로필 타임존으로
+변환합니다. 주문 가능한 분 안의 초는 계속 가능합니다.
+
+`next_open`은 이미 주문 가능하면 입력 객체를 그대로 돌려줍니다. 아니면 입력
+타임존으로 표현된 첫 번째 주문 가능한 벽시계 개장을 돌려줍니다. 개장은 프로필
+타임존에서 구성되므로, DST 경계를 넘을 때 UTC 기간이 올바르게 바뀝니다.
+
+`intervals_overlap_open`은 양의 반열린 구간으로 이루어진 aware
+`DatetimeIndex`를 한 번의 벌크 연산으로 평가합니다. 캔들 필터링은 캘린더 구현
+세부에 의존하는 대신 이 공개 캘린더 seam을 소비합니다.
+
+`nyse_rth`를 제외하면 프로필은 거래소 휴장 데이터셋이 아니라 주간 일정입니다.
+임시 세션 provider, 사용자 정의 캘린더 메타데이터, 커스텀 조기 종료 override는
+이 버전 밖에 남습니다.
+
+## 캔들 구간 겹침
+
+`filter_calendar_overlaps`는 pandas `DataFrame`, 해석된 `TradingCalendar`,
+양의 `timedelta` timeframe을 받습니다. 캔들의 반열린 구간
+`[open_time, open_time + timeframe)`이 주문 가능한 시점을 하나 이상 포함하면 그
+캔들을 남깁니다. 다음 개장에서 정확히 끝나는 캔들은 그것과 겹치지 않습니다.
+
+기본적으로 aware 타임스탬프는 `open_time` 컬럼에서 옵니다. legacy 어댑터는
+`open_time_column=...`으로 다른 이름을 명시할 수 있으며, **컬럼 추측은 공개
+계약의 일부가 아닙니다.** 필터링이 필요한 비어 있지 않은 프로필은 naive
+타임스탬프와 빠진 타임스탬프를 거부합니다. UTC offset이 다른 aware 값은 캘린더
+변환 전에 UTC로 정규화됩니다. 모든 프로필은 양수가 아닌 timeframe을 거부합니다.
+빈 프레임과 `always_open` 프레임은 그대로 반환되고, 걸러진 결과는 새 위치
+인덱스를 가집니다.
+
+파이프라인은 구간 판정을 공개 캘린더 겹침 술어에 위임하며, 그것이 봄·가을 DST
+전환에서도 정확한 판정을 보존합니다. 캔들 파일을 읽지 않고, timeframe을 추론하지
+않고, 봉을 합치지 않고, 공백을 메우지 않고, 입력 프레임을 변경하지 않습니다.
+
+## 호환 경계
+
+이관된 기준선은 닫힌 세션의 공백을 현지 벽시계 분으로 재고 그 수치를 절대 UTC
+기간으로 취급했습니다. DST 전환 부근에서 그것은 실제 다음 개장을 한 시간
+어긋나게 할 수 있습니다. Ohlryn은 이 동작을 **의도적으로 교정**하며, fixture
+케이스는 그 divergence를 호환으로 보존하는 대신 `vector-bug`로 분류합니다.
+
+이벤트 기반 엔진은 공개 프로필 다섯 종을 전부 실행합니다. 적용 방식은 이관된
+과거 경로와 같습니다 — 로드 시점의 구간 겹침 필터링이고, 실행 루프 안의 시점
+검사는 결코 아닙니다. `is_order_eligible`은 라이브 거래 판정으로 남습니다.
+제외된 캔들은 런에서 아예 없으므로 자본 마크도, 체결도, 청산 평가도 지니지
+않습니다 — 그것은 별도의 세션 규칙이 아니라 **필터의 귀결**입니다.

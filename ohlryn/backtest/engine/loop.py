@@ -52,6 +52,11 @@ from ohlryn.strategy.services import RiskManager
 
 logger = logging.getLogger(__name__)
 
+# The reason a position closed because the run's candles ended. It is a fact
+# about the data, not a decision the strategy made, and the two have to be
+# distinguishable in the published trade record.
+END_OF_DATA_EXIT = "end_of_data"
+
 
 def _resolve_entry_target_fill_price(
     signal: EntryTarget,
@@ -166,6 +171,7 @@ class Backtester:
         maintenance_margin_rate: float,
         apply_funding_fee: bool,
         pair_session_map: dict[str, str],
+        funding_rate: float = 0.0,
         portfolio_margin: bool = False,
         data_provider: HistoricalDataSource | None = None,
         risk_manager: RiskManager | None = None,
@@ -190,6 +196,12 @@ class Backtester:
         market_type = MarketType(market_type)
         self.market_type = market_type
         self._apply_funding_fee = apply_funding_fee
+        # The one funding model a configuration can declare is a fixed rate, so
+        # that rate is what accrues per carried candle. Reading it from an
+        # external series instead left the declared rate unapplied: a run
+        # stating funding accrued none, reported success, and attested the rate
+        # it never used.
+        self._funding_rate = float(funding_rate)
         self.repository = InMemoryRepository()
         # Without an explicit override, each pair takes its (asset class, venue)
         # from the strategy that trades it, falling back to the run-level pair.
@@ -335,6 +347,11 @@ class Backtester:
         """Whether this run charges funding against the positions it holds open."""
         return self._apply_funding_fee
 
+    @property
+    def funding_rate(self) -> float:
+        """The fixed rate this run accrues per carried candle."""
+        return self._funding_rate
+
     def _count_open_trades(self, strategy_id: str) -> int:
         """How many positions this strategy currently holds."""
         count = 0
@@ -457,7 +474,7 @@ class Backtester:
             current_rate=price,
         )
         if stake_amount is None or pd.isna(stake_amount) or np.isinf(stake_amount):
-            print(f"{current_time}: {pair} stake_amount is None or nan: {stake_amount}")
+            logger.info("%s: %s stake_amount is None or nan: %s", current_time, pair, stake_amount)
             return None
         if risk_scale != 1.0:
             stake_amount *= risk_scale
@@ -885,9 +902,12 @@ class Backtester:
                     )
 
                     if low_price <= liq_price:
-                        print(
-                            f"{current_time}: {pair} Isolated Liquidation (Long). "
-                            f"Low Price: {low_price}, Liq Price: {liq_price}"
+                        logger.info(
+                            "%s: %s Isolated Liquidation (Long). Low Price: %s, Liq Price: %s",
+                            current_time,
+                            pair,
+                            low_price,
+                            liq_price,
                         )
                         await self.close_position(
                             pair=pair,
@@ -906,9 +926,12 @@ class Backtester:
                     )
 
                     if high_price >= liq_price:
-                        print(
-                            f"{current_time}: {pair} Isolated Liquidation (Short). "
-                            f"High Price: {high_price}, Liq Price: {liq_price}"
+                        logger.info(
+                            "%s: %s Isolated Liquidation (Short). High Price: %s, Liq Price: %s",
+                            current_time,
+                            pair,
+                            high_price,
+                            liq_price,
                         )
                         await self.close_position(
                             pair=pair,
@@ -1095,6 +1118,7 @@ class Backtester:
                 strat.param_schedule,
                 strategy_id=sid,
                 indicator_param_keys=getattr(strat, "indicator_param_keys", ()),
+                parameter_contracts=type(strat).parameter_contracts,
             )
             all_param_keys: set[str] = set(schedule.scheduled_keys)
             _schedule_map[sid] = schedule
@@ -1143,7 +1167,7 @@ class Backtester:
                         strat.dp.dataframes[(pair, strat.timeframe)] = _indicator_dfs[ind_key]
                         cache.swap_key((pair, sid), ind_key)
 
-        for step, (prev_time, current_time) in enumerate(
+        for step, (_prev_time, current_time) in enumerate(
             zip(common_timestamps[:-1], common_timestamps[1:], strict=True)
         ):
             if progress_callback and step % update_interval == 0:
@@ -1175,7 +1199,7 @@ class Backtester:
                 for pair, sid, funding_position in self.executor.get_all_positions():
                     if ":" not in pair:
                         continue
-                    rate = self.data_provider.get_funding_rate(pair, prev_time, current_time)
+                    rate = self._funding_rate
                     if rate != 0.0:
                         current_price = prices.get(pair, funding_position.entry_price)
                         self.executor.apply_funding_fee(
@@ -1716,7 +1740,10 @@ class Backtester:
                         strategy_id=strategy_id,
                     )
 
-            # Flatten everything still open on the final candle.
+            # Flatten everything still open on the final candle. The close is
+            # named, because the data running out is not a decision the strategy
+            # made: left untagged it is published as an ordinary signal exit,
+            # and nothing downstream can tell the two apart.
             if current_time == common_timestamps[-1]:
                 for pair, strategy_id in list(self.strategy_map.keys()):
                     if pair not in prices:
@@ -1727,6 +1754,7 @@ class Backtester:
                             price=prices[pair],
                             current_time=current_time,
                             strategy_id=strategy_id,
+                            tag=END_OF_DATA_EXIT,
                         )
 
             self.executor.update_equity(
@@ -1744,4 +1772,4 @@ class Backtester:
         )
 
 
-__all__ = ["Backtester", "StrategyRun"]
+__all__ = ["END_OF_DATA_EXIT", "Backtester", "StrategyRun"]

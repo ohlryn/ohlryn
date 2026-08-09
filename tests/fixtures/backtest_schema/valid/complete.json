@@ -21,9 +21,21 @@
     }
   ],
   "cost_model": {
-    "commission": {"enabled": true, "model": "proportional", "rate": -0.0001},
-    "slippage": {"enabled": true, "model": "proportional", "rate": 0.0002},
-    "funding": {"enabled": false, "model": "none", "rate": 0}
+    "commission": {
+      "enabled": true,
+      "model": "proportional",
+      "rate": -0.0001
+    },
+    "slippage": {
+      "enabled": true,
+      "model": "proportional",
+      "rate": 0.0002
+    },
+    "funding": {
+      "enabled": false,
+      "model": "none",
+      "rate": 0
+    }
   },
   "calendar": {
     "id": "crypto-24x7",
@@ -31,17 +43,40 @@
     "version": "1",
     "timezone": "UTC"
   },
-  "execution_policy": {"event_order": "candle_event_order_v1"},
-  "mark_policy": {"policy": "position_worst"},
-  "liquidation_policy": {"maintenance_margin_rate": 0},
-  "data": {"adapter": {"name": "fixture", "options": [1, true, null]}},
-  "workspace": {"strategy_root": "strategies"},
-  "report": {"format": "json", "metadata": {"owner": "fixture"}},
+  "execution_policy": {
+    "event_order": "candle_event_order_v1"
+  },
+  "mark_policy": {
+    "policy": "position_worst"
+  },
+  "liquidation_policy": {
+    "maintenance_margin_rate": 0
+  },
+  "data": {
+    "adapter": {
+      "name": "fixture",
+      "options": [
+        1,
+        true,
+        null
+      ]
+    }
+  },
+  "workspace": {
+    "strategy_root": "strategies"
+  },
   "strategies": [
     {
       "id": "demo",
-      "instrument_ids": ["BTC-USDT"],
-      "params": {"window": 20, "nested": {"enabled": true}}
+      "instrument_ids": [
+        "BTC-USDT"
+      ],
+      "params": {
+        "window": 20,
+        "nested": {
+          "enabled": true
+        }
+      }
     }
   ]
 }

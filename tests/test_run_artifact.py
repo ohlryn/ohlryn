@@ -48,7 +48,6 @@ def _spec():
         liquidation_policy=LiquidationPolicySpec(0),
         data={"timeframe": "1h"},
         workspace={"strategy_root": "strategies"},
-        report={"format": "json"},
     )
 
 

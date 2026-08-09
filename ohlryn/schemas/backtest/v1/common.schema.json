@@ -436,9 +436,6 @@
         },
         "workspace": {
           "$ref": "#/$defs/jsonObject"
-        },
-        "report": {
-          "$ref": "#/$defs/jsonObject"
         }
       },
       "allOf": [

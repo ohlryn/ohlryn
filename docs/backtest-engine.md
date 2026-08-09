@@ -33,62 +33,66 @@ covers an instrument's overrides and each window of a parameter schedule.
 
 ## Local data and signal shape
 
-The JSON data adapter accepts strict JSON (no comments, duplicate keys, extra
-keys, or non-finite numbers) with schema version 1, one instrument ID, one
-`Nm`/`Nh`/`Nd` timeframe no longer than seven days, and exact UTC-Z OHLCV rows.
-It constructs `CandleFrame`; it does not sort, fill, filter, or reaggregate.
+Candles are read from local tabular files: feather for a crypto venue, parquet
+for an equity one. A run points `data.dir` at a directory rather than at a file,
+because each file holds one instrument and one timeframe.
 
-Each storage format carries at most one instrument per document, so a run over
-several instruments points its data path at a directory instead of a file. A
-JSON document declares its own instrument and needs no filename convention; a
-tabular file carries rows only, so its stem is that declaration. Every declared
-instrument needs exactly one document there.
+A tabular file stores rows only, so it declares neither instrument nor
+timeframe. Its path is that declaration, and the run's own values decide the
+path: `data.exchange` names the venue directory, the instrument registry names
+the instrument, and the strategy that trades it names the timeframe. The layout
+under `data.dir` is
 
-A feather or parquet file stores rows only, so it declares neither instrument
-nor timeframe: the configured instrument and the strategy timeframe are its
-declaration, and the file must carry an aware `date` column plus `open`,
-`high`, `low`, `close`, and `volume`. Extra columns are ignored, rows are
-sorted stably by time, and duplicate times are rejected. Every format
-normalizes into the same source-neutral `CandleFrame`, so the same candles
-carry the same `CandleFrame.fingerprint()` and the same manifest data
-fingerprint whichever format stored them. The declared format is part of the
-run spec, so the spec and artifact fingerprints still differ between them.
+| Instrument | Path |
+|---|---|
+| spot, `EXAMPLE/USDT` | `{exchange}/EXAMPLE_USDT-{timeframe}.feather` |
+| perpetual, `EXAMPLE/USDT:USDT` | `{exchange}/futures/EXAMPLE_USDT_USDT-{timeframe}-futures.feather` |
+| equity, `AAPL` | `stocks/{exchange}/{timeframe}/AAPL.parquet` |
 
-A declared series axis is read from the same directory, from files named
-`{instrument}-{timeframe}-oi` and `{instrument}-{timeframe}-taker_volume` in
-the declared tabular format. Those are the conventional names for this data, so
-a workspace already storing it that way is read as-is. They are
-excluded from candle document discovery whether or not the axis was declared,
-so a directory that merely holds them still loads its candles unchanged. Every
-matching file is loaded and validated at startup, which keeps a malformed file
-a startup failure and keeps file I/O out of the run.
+An instrument id is a market's spelling, not a filename: `/` and `:` each become
+`_`. Nothing infers an instrument from a filename in the other direction, so a
+file no declared instrument resolves to is simply never opened.
 
-Declaring an axis therefore requires the directory form: a single-instrument
-run that points its data path at one candle document has no directory for the
-series to sit in, and is rejected rather than run without them.
+Every file must carry an aware `date` column plus `open`, `high`, `low`,
+`close`, and `volume`. Extra columns are ignored. An equity file may also carry
+`adjusted_close`, and where it does the OHLC is split- and dividend-adjusted by
+that factor; an intraday equity file takes the factor from the daily series
+beside it.
 
-Instrument ids contain hyphens, so a filename is attributed to the longest
-declared instrument id that prefixes it, and what remains must be a single
-timeframe segment. That is what stops `TOY-USDT` from claiming
-`TOY-USDT-PERP-4h-oi`. A file no declared instrument owns is skipped, since it
-is not this run's data.
+`data.start` and `data.end` bound the run window. Left unstated, the window is
+the extent of the files themselves -- the latest start and the earliest end
+across the run's instruments, so no instrument is walked past the data it has.
 
-A strategy that asks for a series the run has no file for fails rather than
-receiving an empty frame. An empty frame is a legitimate answer -- the series
-exists and no interval of it has ended yet -- so a strategy that handles
-emptiness by proceeding without the data cannot distinguish the two, and a run
-whose source was never there would report success with that input silently
+A strategy may read three non-price series alongside its candles: open
+interest, taker volume, and the observed funding series. They sit under the same
+venue as the candles, in `{exchange}/futures/`, named
+`{instrument}-{timeframe}-oi`, `{instrument}-{timeframe}-taker_volume`, and
+`{instrument}-8h-funding_rate`, with the same `_` spelling and the same feather
+format. Each is read once at startup and cached, which keeps file I/O out of the
+loop.
+
+A strategy that asks for a series the run has no file for is refused, and the
+refusal names the path it looked for. An empty frame is a legitimate answer --
+the series exists and no interval of it has ended yet -- so a strategy that
+handles emptiness by proceeding without the data cannot distinguish the two, and
+a run whose source was never there would report success with that input silently
 absent.
 
-The manifest records one `series_fingerprints` entry per loaded series, keyed
-`{instrument}:{kind}:{timeframe}`. The field is omitted entirely when a run
-loaded none, so a run that never opened the axis stays byte-identical to the
-same run before the axis existed.
+The manifest records one `series_fingerprints` entry per series a run actually
+opened, keyed `{instrument}:{kind}:{timeframe}`. The field is omitted entirely
+when a run opened none, so a run that never read one stays byte-identical to the
+same run before the axis existed. The observed funding series is the one
+deliberate gap: the canonical series vocabulary has no funding kind, so there is
+nowhere honest to record it.
+
+What a run accrues as funding is not that series. `cost_model.funding` is the
+only funding a configuration declares, its only model is `fixed_rate`, and that
+rate is what accrues per carried candle on a perpetual.
 
 The configured calendar narrows those candles once, at load time: a bar
 survives when its half-open `[open_time, open_time + timeframe)` interval
 overlaps an order-eligible instant, which is what the migrated historical path
-does with the same profiles. All four public profiles run. `always_open` admits
+does with the same profiles. All five public profiles run. `always_open` admits
 every candle and skips the filter outright, so the existing path is untouched.
 Session judgement never enters the execution loop, so an excluded candle is
 absent from the run entirely — no callback prefix, no equity mark, no fill, and

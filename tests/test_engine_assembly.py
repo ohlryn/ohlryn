@@ -112,7 +112,6 @@ def _spec_document(**overrides) -> dict:
         "liquidation_policy": {"maintenance_margin_rate": 0.004},
         "data": {"dir": "data", "exchange": "example-venue", "market_type": "crypto"},
         "workspace": {"source": "external", "path": "workspace"},
-        "report": {"format": "run-artifact-v1"},
         "strategies": [
             {
                 "id": "example",
@@ -888,3 +887,199 @@ def test_a_well_formed_schedule_still_assembles_and_runs(workspace: Path) -> Non
     # The last window holds past its end, so the value it put in effect is the
     # one the run finished on rather than the class default of 1.
     assert strategy.entry_on == 5
+
+
+_CONTRACTED_STRATEGY = '''
+from types import MappingProxyType
+
+from ohlryn.strategy import IStrategy
+
+
+class ContractedStrategy(IStrategy):
+    """A strategy that publishes which of its parameters a schedule may move."""
+
+    can_short = False
+    custom_leverage = 1
+    entry_on: int = 1
+    threshold: float = 0.5
+    enabled: bool = True
+    # The legacy list says the opposite of the contract for both keys, so a run
+    # that consulted it rather than the contract is visible in the effect.
+    indicator_param_keys = ["threshold"]
+    parameter_contracts = MappingProxyType({
+        "entry_on": {
+            "kind": "number",
+            "schedulable": True,
+            "effect": "recompute-indicators",
+        },
+        "threshold": {
+            "kind": "number",
+            "schedulable": False,
+            "effect": "runtime-only",
+        },
+        "enabled": {"kind": "boolean", "schedulable": True, "effect": "runtime-only"},
+    })
+
+    async def calculate_indicators(self, pair, dataframe):
+        return dataframe.copy()
+
+    async def calculate_entry_trend(self, pair, dataframe):
+        rows = dataframe.copy()
+        rows["enter_long"] = 0
+        return rows
+
+    async def calculate_exit_trend(self, pair, dataframe):
+        rows = dataframe.copy()
+        rows["exit_long"] = 0
+        return rows
+'''
+
+
+@pytest.fixture
+def contracted_workspace(workspace: Path) -> Path:
+    (workspace / "workspace" / "strategies" / "contracted.py").write_text(
+        _CONTRACTED_STRATEGY, encoding="utf-8"
+    )
+    return workspace
+
+
+def _contracted(document: dict, windows: list[dict]) -> dict:
+    document["strategies"][0]["class_name"] = "ContractedStrategy"
+    document["strategies"][0]["parameter_schedule"] = windows
+    return document
+
+
+def _window(**params) -> dict:
+    return {
+        "start": "2026-01-01T00:00:00Z",
+        "end": "2026-01-01T04:00:00Z",
+        "params": params,
+    }
+
+
+def test_a_schedule_is_held_to_the_scheduling_contract_the_strategy_declares(
+    contracted_workspace: Path,
+) -> None:
+    """`parameter_contracts` states which parameters a schedule may move.
+
+    Without this the declaration is a comment: a strategy stating a parameter is
+    not schedulable is scheduled anyway, and the run reports the swapped values
+    as though its author had allowed them.
+    """
+
+    document = _contracted(_spec_document(), [_window(threshold=0.9)])
+
+    with pytest.raises(EngineAssemblyError, match="not schedulable"):
+        _build(contracted_workspace, document)
+
+
+def test_a_parameter_the_contract_does_not_name_is_not_schedulable(
+    contracted_workspace: Path,
+) -> None:
+    """Declaring contracts is a closed statement, not a list of exceptions.
+
+    `can_short` is an ordinary configurable attribute the fixture never gives a
+    contract. Left open, a class that carefully listed which parameters a
+    schedule may move has every parameter it forgot moved anyway.
+    """
+
+    document = _contracted(_spec_document(), [_window(can_short=True)])
+
+    with pytest.raises(EngineAssemblyError, match="does not declare a scheduling contract"):
+        _build(contracted_workspace, document)
+
+
+def test_a_scheduled_value_is_held_to_the_declared_kind(
+    contracted_workspace: Path,
+) -> None:
+    document = _contracted(_spec_document(), [_window(enabled=1)])
+
+    with pytest.raises(EngineAssemblyError, match="not a boolean"):
+        _build(contracted_workspace, document)
+
+
+def test_a_schedulable_parameter_still_runs(contracted_workspace: Path) -> None:
+    """The contract narrows what a schedule may do; it does not forbid schedules."""
+
+    document = _contracted(_spec_document(), [_window(entry_on=3)])
+
+    engine = _build(contracted_workspace, document)
+
+    assert engine.strategy_map[(_PAIR, "example")].param_schedule == [_window(entry_on=3)]
+
+
+def test_the_declared_contract_owns_the_effect_the_legacy_list_guessed(
+    contracted_workspace: Path,
+) -> None:
+    """`indicator_param_keys` is source compatibility, not authority.
+
+    The fixture's list names `threshold` and omits `entry_on`, which is the
+    opposite of both contracts, so a schedule built from the list would rebuild
+    indicator state for the wrong parameter.
+    """
+
+    from ohlryn.backtest.engine.schedule_params import build_parameter_schedule
+    from ohlryn.strategy import IStrategy, StrategyLoader, WorkspaceStrategySource
+
+    catalog = StrategyLoader(IStrategy).load(
+        WorkspaceStrategySource(contracted_workspace / "workspace")
+    )
+    strategy_cls = catalog.select("ContractedStrategy")
+
+    schedule = build_parameter_schedule(
+        [_window(entry_on=3)],
+        strategy_id="example",
+        indicator_param_keys=strategy_cls.indicator_param_keys,
+        parameter_contracts=strategy_cls.parameter_contracts,
+    )
+
+    assert schedule.entries[0].effects == {"entry_on": "recompute-indicators"}
+
+
+def test_a_strategy_without_contracts_keeps_the_legacy_effect_list(
+    workspace: Path,
+) -> None:
+    """Nothing is narrowed for a class that publishes no contracts."""
+
+    from ohlryn.backtest.engine.schedule_params import build_parameter_schedule
+
+    schedule = build_parameter_schedule(
+        [_window(entry_on=3, threshold=0.9)],
+        strategy_id="example",
+        indicator_param_keys=["threshold"],
+        parameter_contracts={},
+    )
+
+    assert schedule.entries[0].effects == {
+        "entry_on": "runtime-only",
+        "threshold": "recompute-indicators",
+    }
+
+
+def test_the_declared_funding_rate_reaches_the_run(workspace: Path) -> None:
+    """`cost_model.funding.rate` is the one funding model a document can state.
+
+    Left unread the loop took its rate from an external series this package
+    does not document and a configuration cannot name, so a run declaring
+    funding accrued none of it, reported success, and attested in its manifest
+    the rate it never applied.
+    """
+
+    document = _spec_document()
+    document["cost_model"]["funding"] = {
+        "enabled": True,
+        "model": "fixed_rate",
+        "rate": 0.01,
+    }
+
+    engine = _build(workspace, document)
+
+    assert engine.applies_funding_fee is True
+    assert engine.funding_rate == 0.01
+
+
+def test_disabled_funding_reaches_the_run_as_no_rate(workspace: Path) -> None:
+    engine = _build(workspace, _spec_document())
+
+    assert engine.applies_funding_fee is False
+    assert engine.funding_rate == 0.0

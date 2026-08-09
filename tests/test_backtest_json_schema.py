@@ -102,10 +102,9 @@ def test_schema_roots_match_the_exact_config_authoring_surfaces() -> None:
         "liquidation_policy",
         "data",
         "workspace",
-        "report",
     }
     assert set(profile_fields["properties"]) == profile_names
-    assert set(profile_fields["required"]) == profile_names - {"data", "workspace", "report"}
+    assert set(profile_fields["required"]) == profile_names - {"data", "workspace"}
 
     complete = _load_schema("complete-config.schema.json")
     assert complete["unevaluatedProperties"] is False

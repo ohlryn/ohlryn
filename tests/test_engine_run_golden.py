@@ -76,22 +76,15 @@ _CASES: dict[str, dict[str, object]] = {
 # per-file comparison separates them, so a re-baseline states which kind it is:
 # either the datasets are unchanged and the manifest alone moved, or a
 # behavioural divergence was reviewed and decided.
-# The digests this artifact produced before the order stream was indexed. Not a
-# second golden: nothing re-baselines these, and the additive check below is the
-# only reader. It exists so the one refresh that introduced the stream could not
-# absorb an unrelated drift, and it can be deleted once that refresh is history.
-_PRE_ORDER_STREAM_DIGESTS: dict[str, str] = {
-    "levered_liquidation": "f589ffb3b1a07e568b483106b6c46a32bee8183bd6021753d94ee9b6ea1714dd",
-    "scale_in": "4d3fb37b8702491b2a1e8254570a57e66a4306bad055982dd872162f5c1f4345",
-    "short_round_trip": "3622d1ae516aa99184105d89b9056d8d5f06616031061c9003302764c56f0aba",
-    "signal_entry_and_exit": "45eb25dd6a9a1663c38c5886ee53fa95a6aa895346d08d94322c6bfe86ffa735",
-}
-
+# 2026-08-09 re-baseline, on withdrawing the `report` field from the config
+# contract. The spec a manifest attests no longer carries it, so every manifest
+# moves and every content fingerprint with it. The datasets do not: nothing
+# these runs decide depended on a field nothing read.
 _EXPECTED_DIGESTS: dict[str, str] = {
-    "levered_liquidation": "8492da1bcc05064429a0860608f567a320ed46e564cfb38341cc6c6422a023ec",
-    "scale_in": "58a838013e5cab539b8597863a3ef379e40b12201f34de2f7cad7979c001ff82",
-    "short_round_trip": "a2342fcd5fffdbe256a2f49ddb7f3a419a4501b53beb010fafa9e3929afcdf64",
-    "signal_entry_and_exit": "9163333be350439d8f04afa26aacb1bce7a97a763b5cc3e011040cc9274dd3e5",
+    "levered_liquidation": "48513d2ff266e34f793289f618478fc9b3b0428b0b44e199fc8044c2352a29f9",
+    "scale_in": "c16cc3aab60c3d69df5ba6cdbe4bef221b617b7d1147fda9342afa4af698eba0",
+    "short_round_trip": "5cf14053ba1926d1654fc1f417b733851df09d942a1394cd35ba21b951e4bba7",
+    "signal_entry_and_exit": "5c3a3811869e2f9e0acfea8ca994a4fea6a6a1c4949a11c668f485340ade622d",
 }
 
 
@@ -275,57 +268,3 @@ def test_a_changed_run_changes_its_digest(tmp_path: Path) -> None:
     assert artifact_digest(
         _publish_case(_CASES["signal_entry_and_exit"], tmp_path / "base").artifact
     ) != artifact_digest(_publish_case(moved, tmp_path / "moved").artifact)
-
-
-@pytest.mark.parametrize("case_name", sorted(_CASES))
-def test_the_order_stream_only_adds_to_the_artifact(case_name: str, tmp_path: Path) -> None:
-    """Strip what this stream introduced and the previous digest has to return.
-
-    A golden digest moving is expected when a new dataset is indexed -- the
-    artifact's identity is supposed to follow its contents. What the digest
-    cannot tell us is whether anything *else* moved with it. Rebuilding the
-    published bytes without the order stream and without the trade field it
-    brought, then recomputing the content fingerprint over that, answers it: any
-    drift in the numbers already published would survive the stripping and show
-    up here.
-    """
-
-    published = _publish_case(_CASES[case_name], tmp_path)
-
-    stripped = _digest_before_the_order_stream(published.artifact)
-
-    assert stripped == _PRE_ORDER_STREAM_DIGESTS[case_name]
-
-
-def _digest_before_the_order_stream(artifact) -> str:
-    """Reconstruct the artifact's published bytes as they were before orders."""
-
-    import json as _json
-
-    from ohlryn.backtest.artifacts import (
-        _compute_artifact_content_fingerprint,
-        _strict_json_bytes,
-        _strict_jsonl_bytes,
-    )
-
-    files = dict(artifact.serialized_files())
-    files.pop("data/orders.jsonl", None)
-    trades = [
-        {key: value for key, value in record.items() if key != "entry_execution_price"}
-        for record in artifact.trades.records
-    ]
-    files["data/trades.jsonl"] = _strict_jsonl_bytes(trades)
-
-    manifest = _json.loads(files["manifest.json"])
-    manifest["datasets"].pop("orders", None)
-    manifest["datasets"]["trades"]["sha256"] = hashlib.sha256(
-        files["data/trades.jsonl"]
-    ).hexdigest()
-    manifest.pop("artifact_content_fingerprint")
-    manifest["artifact_content_fingerprint"] = _compute_artifact_content_fingerprint(manifest)
-    files["manifest.json"] = _strict_json_bytes(manifest)
-
-    # Hashed by the same function the golden uses, so the two cannot drift into
-    # comparing digests taken different ways. Removing the order stream leaves
-    # exactly the file sequence the artifact had before it existed.
-    return _digest_files(files)

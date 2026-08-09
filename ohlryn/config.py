@@ -72,7 +72,6 @@ _PROFILE_FIELDS = frozenset(
         "liquidation_policy",
         "data",
         "workspace",
-        "report",
     }
 )
 _REQUIRED_PROFILE_FIELDS = frozenset(

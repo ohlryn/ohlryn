@@ -38,10 +38,11 @@ logger = logging.getLogger(__name__)
 
 _LATEST_UTC = datetime.max.replace(tzinfo=UTC)
 
-# Funding and open-interest series are published per venue; the layout below is
-# the one this engine currently reads. Widening it to other venues is a data
-# source change, not a loop change.
-_DERIVATIVE_SERIES_VENUE = "binance"
+# Funding, open-interest and taker-volume series are published per venue, and
+# the venue a run reads is the one it declares. Pinning one venue here meant a
+# run on any other found nothing, and the absent file answered as an empty
+# series rather than as a missing input.
+_DERIVATIVE_SERIES_DIR = "futures"
 
 
 class StrategyDataProvider(StrategyDataReads, Protocol):
@@ -62,6 +63,8 @@ class StrategyDataProvider(StrategyDataReads, Protocol):
     def exchange(self) -> str: ...
 
     def load_oi_data(self, pair: str, timeframe: str) -> pd.DataFrame: ...
+
+    def load_taker_volume_data(self, pair: str, timeframe: str) -> pd.DataFrame: ...
 
     def load_funding_rate(self, pair: str) -> pd.DataFrame: ...
 
@@ -458,6 +461,58 @@ def load_stock_data(
     return pd.DataFrame()
 
 
+class MissingSeriesError(FileNotFoundError):
+    """A strategy asked for a series this run has no file for.
+
+    An empty frame is a legitimate answer -- the series exists and no interval
+    of it has ended yet -- so a strategy that handles emptiness by proceeding
+    cannot tell it apart from a source that was never there. Answering the two
+    the same way lets a run report success with an input silently absent.
+    """
+
+
+def resolve_series_file(
+    pair: str,
+    timeframe: str,
+    kind: str,
+    *,
+    data_dir: Path,
+    exchange: str,
+) -> Path:
+    """Where one non-price series for a pair lives, in the run's own venue."""
+
+    return (
+        data_dir
+        / exchange
+        / _DERIVATIVE_SERIES_DIR
+        / f"{_pair_to_filename(pair)}-{timeframe}-{kind}.feather"
+    )
+
+
+def load_series_data(
+    pair: str,
+    timeframe: str,
+    kind: str,
+    start_date: datetime,
+    end_date: datetime,
+    *,
+    data_dir: Path,
+    exchange: str,
+) -> pd.DataFrame:
+    """Read one non-price series bounded to the run window, or fail loudly."""
+    file_path = resolve_series_file(
+        pair, timeframe, kind, data_dir=data_dir, exchange=exchange
+    )
+    if not file_path.exists():
+        raise MissingSeriesError(
+            f"{kind} series for {pair} {timeframe} was asked for and this run has "
+            f"no file for it: {file_path}"
+        )
+
+    df = pd.read_feather(file_path)
+    return df[(df["date"] >= start_date) & (df["date"] <= end_date)].reset_index(drop=True)
+
+
 def load_oi_data(
     pair: str,
     timeframe: str,
@@ -465,20 +520,33 @@ def load_oi_data(
     end_date: datetime,
     *,
     data_dir: Path,
+    exchange: str,
 ) -> pd.DataFrame:
     """Read the open-interest series bounded to the run window."""
-    file_path = (
-        data_dir
-        / _DERIVATIVE_SERIES_VENUE
-        / "futures"
-        / f"{_pair_to_filename(pair)}-{timeframe}-oi.feather"
+    return load_series_data(
+        pair, timeframe, "oi", start_date, end_date, data_dir=data_dir, exchange=exchange
     )
-    if not file_path.exists():
-        logger.warning("Open interest file not found: %s", file_path)
-        return pd.DataFrame()
 
-    df = pd.read_feather(file_path)
-    return df[(df["date"] >= start_date) & (df["date"] <= end_date)]
+
+def load_taker_volume_data(
+    pair: str,
+    timeframe: str,
+    start_date: datetime,
+    end_date: datetime,
+    *,
+    data_dir: Path,
+    exchange: str,
+) -> pd.DataFrame:
+    """Read the taker-volume series bounded to the run window."""
+    return load_series_data(
+        pair,
+        timeframe,
+        "taker_volume",
+        start_date,
+        end_date,
+        data_dir=data_dir,
+        exchange=exchange,
+    )
 
 
 class HistoricalDataSource:
@@ -586,38 +654,38 @@ class HistoricalDataSource:
         )
 
     def load_oi_data(self, pair: str, timeframe: str) -> pd.DataFrame:
-        key = (pair, timeframe, "oi")
+        return self._load_series(pair, timeframe, "oi")
+
+    def load_taker_volume_data(self, pair: str, timeframe: str) -> pd.DataFrame:
+        return self._load_series(pair, timeframe, "taker_volume")
+
+    def _load_series(self, pair: str, timeframe: str, kind: str) -> pd.DataFrame:
+        key = (pair, timeframe, kind)
         if key in self.dataframes:
             return self.dataframes[key]
 
-        df = load_oi_data(
-            pair, timeframe, self.start_date, self.end_date, data_dir=self._data_dir
+        _pair_mt, pair_ex = self.pair_market_map.get(pair, (self.market_type, self.exchange))
+        df = load_series_data(
+            pair,
+            timeframe,
+            kind,
+            self.start_date,
+            self.end_date,
+            data_dir=self._data_dir,
+            exchange=pair_ex,
         )
         self.dataframes[key] = df
         return df
 
     def load_funding_rate(self, pair: str) -> pd.DataFrame:
-        """Read the 8h funding series, caching an empty frame when absent."""
-        key = (pair, "8h", "funding_rate")
-        if key in self.dataframes:
-            return self.dataframes[key]
+        """Read the observed 8h funding series a strategy asks for.
 
-        filepath = (
-            self._data_dir
-            / _DERIVATIVE_SERIES_VENUE
-            / "futures"
-            / f"{_pair_to_filename(pair)}-8h-funding_rate.feather"
-        )
-        if not filepath.exists():
-            logger.debug("Funding rate file not found: %s", filepath)
-            df = pd.DataFrame(columns=["date", "funding_rate"])
-        else:
-            df = pd.read_feather(filepath)
-            df = df[(df["date"] >= self.start_date) & (df["date"] <= self.end_date)]
-            df = df.reset_index(drop=True)
+        What a run accrues is the fixed rate its configuration declares. This
+        series is the separate, observed one a strategy may read, and it is
+        answered the same way as any other: absent means absent.
+        """
 
-        self.dataframes[key] = df
-        return df
+        return self._load_series(pair, "8h", "funding_rate")
 
     def _build_funding_index(self, pair: str) -> tuple[np.ndarray, np.ndarray]:
         """Cache the funding series as arrays so lookup is O(log n) per candle."""
@@ -701,6 +769,9 @@ class StrategyDataProxy:
     def load_oi_data(self, pair: str, timeframe: str) -> pd.DataFrame:
         return self._delegate.load_oi_data(pair, timeframe)
 
+    def load_taker_volume_data(self, pair: str, timeframe: str) -> pd.DataFrame:
+        return self._delegate.load_taker_volume_data(pair, timeframe)
+
     def load_funding_rate(self, pair: str) -> pd.DataFrame:
         return self._delegate.load_funding_rate(pair)
 
@@ -752,11 +823,15 @@ __all__ = [
     "HistoricalDataSource",
     "StrategyDataProvider",
     "StrategyDataProxy",
+    "MissingSeriesError",
     "load_ohlcv_data",
     "load_oi_data",
+    "load_series_data",
+    "load_taker_volume_data",
     "load_stock_data",
     "get_data_end_date",
     "get_data_start_date",
     "normalize_ohlcv_dates_for_calendar",
     "resolve_data_file",
+    "resolve_series_file",
 ]

@@ -29,7 +29,6 @@
   "liquidation_policy": {"maintenance_margin_rate": 0},
   "data": {"format": "ohlryn-candle-frame-json-v1"},
   "workspace": {"source": "external"},
-  "report": {"format": "run-artifact-v1"},
   "strategies": [{
     "id": "public-toy",
     "class_name": "PublicToyStrategy",

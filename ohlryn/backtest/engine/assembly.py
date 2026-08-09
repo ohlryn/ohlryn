@@ -183,6 +183,7 @@ def build_engine(
             margin_mode=margin.policy,
             maintenance_margin_rate=spec.liquidation_policy.maintenance_margin_rate,
             apply_funding_fee=bool(cost_model.funding.enabled),
+            funding_rate=_rate(cost_model.funding),
             pair_session_map=pair_session_map,
             # Netting the marks of one underlying's positions against each other
             # is what the run's mark policy declares, and the only thing this
@@ -492,9 +493,61 @@ def _require_configurable_parameters(
     # The shape was settled when the payload was read, so every window here is
     # one this layer can walk; nothing is skipped for failing to match.
     for index, window in enumerate(payload.get("parameter_schedule") or ()):
-        _require_declared_parameters(
-            strategy_cls, window["params"], f"{label} in schedule window {index}"
-        )
+        window_label = f"{label} in schedule window {index}"
+        _require_declared_parameters(strategy_cls, window["params"], window_label)
+        _require_schedulable_parameters(strategy_cls, window["params"], window_label)
+
+
+def _require_schedulable_parameters(
+    strategy_cls: type[IStrategy], params: Mapping[str, Any], label: str
+) -> None:
+    """Hold a schedule to the scheduling contract the strategy class declares.
+
+    ``parameter_contracts`` is the strategy's own statement of which parameters
+    a schedule may move, and of what a move costs -- whether it only changes a
+    runtime read or invalidates indicator state. A strategy that states
+    ``schedulable: False`` and is scheduled anyway is being run outside the
+    contract it published, and the run would report the swapped values as
+    though the author had allowed them.
+
+    Once a class declares contracts, the declaration is the whole statement:
+    a parameter it does not name is not schedulable either, because a class
+    that listed what a schedule may move did not leave the rest open. A class
+    declaring no contracts constrains nothing here, and the legacy
+    ``indicator_param_keys`` list still names the recompute effect for it.
+    """
+
+    contracts = strategy_cls.parameter_contracts
+    if not contracts:
+        return
+    for key in sorted(params):
+        contract = contracts.get(key)
+        if contract is None:
+            raise EngineAssemblyError(
+                f"{label} schedules {key}, which {strategy_cls.__name__} does not "
+                f"declare a scheduling contract for"
+            )
+        if not contract["schedulable"]:
+            raise EngineAssemblyError(
+                f"{label} schedules {key}, which {strategy_cls.__name__} declares "
+                f"is not schedulable"
+            )
+        expected = "a boolean" if contract["kind"] == "boolean" else "a number"
+        if _contract_kind_of(params[key]) != contract["kind"]:
+            raise EngineAssemblyError(
+                f"{label} sets {key} to a value that is not {expected}, "
+                f"which is the kind {strategy_cls.__name__} declares for it"
+            )
+
+
+def _contract_kind_of(value: Any) -> str | None:
+    """Name a value's scheduling kind, or None when it is neither."""
+
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, (int, float)):
+        return "number"
+    return None
 
 
 def _strategy_run(

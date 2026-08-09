@@ -1,0 +1,101 @@
+site_name: Ohlryn
+site_description: Research-to-live trading framework for external strategies
+repo_url: https://github.com/ohlryn/ohlryn
+docs_dir: docs
+
+theme:
+  name: material
+  language: en
+  features:
+    - navigation.sections
+    # A reader following a journey needs the next step at the bottom of the
+    # page they just finished, not a trip back to the sidebar.
+    - navigation.footer
+    - navigation.indexes
+    - navigation.top
+    - content.code.copy
+    - toc.follow
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      toggle: {icon: material/weather-night, name: Dark mode}
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      toggle: {icon: material/weather-sunny, name: Light mode}
+
+markdown_extensions:
+  # The Korean tree's in-page links are Unicode. python-markdown's default
+  # slugify drops non-ASCII, which silently kills every table of contents in
+  # `ko/`; this keeps the anchors the Markdown already renders on GitHub.
+  - toc:
+      slugify: !!python/object/apply:pymdownx.slugs.slugify {kwds: {case: lower}}
+      permalink: true
+  - admonition
+  - attr_list
+  - tables
+  - pymdownx.superfences
+  - pymdownx.details
+
+plugins:
+  - search
+  # One nav, one page per item, and a language switcher between them: a reader
+  # who picks a language sees the same items in that language. A page with no
+  # translation yet falls back to the default locale rather than disappearing
+  # from the navigation.
+  - i18n:
+      docs_structure: suffix
+      languages:
+        - locale: en
+          default: true
+          name: English
+          build: true
+        - locale: ko
+          name: 한국어
+          build: true
+          # Section labels live in this file rather than in a page, so they are
+          # the one part of the navigation a translated page cannot carry.
+          nav_translations:
+            Home: 홈
+            Guide: 가이드
+            Contracts: 계약 문서
+            Writing a strategy: 전략 작성과 실행
+            Configuring a run: 런 설정
+            What the engine decides: 엔진이 정하는 것
+            Data in, artifacts out: 데이터와 아티팩트
+            Validation: 검증
+
+nav:
+  - Home: index.md
+  - Guide:
+      - guide/index.md
+      - guide/installation.md
+      - guide/configuration.md
+      - guide/writing-a-strategy.md
+      - guide/data.md
+      - guide/reading-results.md
+      - guide/parameter-schedule.md
+      - guide/troubleshooting.md
+      - guide/advanced.md
+  - Contracts:
+      - Writing a strategy:
+          - strategy-contract.md
+          - strategy-loader.md
+          - indicators.md
+          - backtest-engine.md
+      - Configuring a run:
+          - config-and-account.md
+          - backtest-config-schema.md
+      - What the engine decides:
+          - execution-policy.md
+          - risk-kernel.md
+          - cost-kernel.md
+          - trade-runtime-contract.md
+      - Data in, artifacts out:
+          - candles.md
+          - market-data.md
+          - market-data-acquisition.md
+          - trading-calendar.md
+          - run-artifacts.md
+          - run-artifact-reporting.md
+      - Validation:
+          - validation-tools.md

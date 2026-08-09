@@ -15,9 +15,32 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).parents[1]
-PACKET_PATH = ROOT / "docs" / "phase0-verification.json"
-HANDOFF_PATH = ROOT / "docs" / "phase0-handoff.md"
-SQUASH_RECEIPT_PATH = ROOT / "docs" / "phase0-squash-merge-receipt.json"
+PACKET_PATH = ROOT / "audit" / "phase0" / "phase0-verification.json"
+# Where the packet lived when the squash receipt was written. A receipt names
+# objects in history, and history does not move when a file does, so the route
+# read out of past commits stays what those commits actually contained.
+HISTORICAL_PACKET_ROUTE = "docs/phase0-verification.json"
+# The packet is frozen: the squash receipt names its object, so editing it would
+# make the receipt attest something that no longer exists. Its own evidence
+# routes therefore still point at where these files were written, and the move
+# is resolved here rather than in the record.
+_MOVED_ROUTES = {
+    "docs/phase0-verification.json": "audit/phase0/phase0-verification.json",
+    "docs/phase0-handoff.md": "audit/phase0/phase0-handoff.md",
+    "docs/phase0-squash-merge-receipt.json": "audit/phase0/phase0-squash-merge-receipt.json",
+    "docs/strategy-dependency-ownership.json": "audit/strategy-dependency-ownership.json",
+    "docs/shared-backtest-live-config.md": "spec/shared-backtest-live-config.md",
+    "docs/deployment-target-contract.md": "spec/deployment-target-contract.md",
+    "docs/legacy-config-translation-contract.md": "spec/legacy-config-translation-contract.md",
+}
+
+
+def _current_route(route: str) -> str:
+    """Where an evidence route recorded in the packet lives today."""
+
+    return _MOVED_ROUTES.get(route, route)
+HANDOFF_PATH = ROOT / "audit" / "phase0" / "phase0-handoff.md"
+SQUASH_RECEIPT_PATH = ROOT / "audit" / "phase0" / "phase0-squash-merge-receipt.json"
 
 EXPECTED_SLICES = {
     "0.1": "63c2c21c030ccb184710e37d2ee41dd8a62e98d2",
@@ -861,7 +884,7 @@ def _validate_squash_receipt(
     }
     _skip_unavailable_historical_commit_objects(availability)
 
-    route = str(PACKET_PATH.relative_to(ROOT))
+    route = HISTORICAL_PACKET_ROUTE
     assert (
         run_git("rev-parse", f"{receipt['source_head']}^{{tree}}").stdout.strip()
         == receipt["source_tree"]
@@ -927,7 +950,7 @@ def test_packet_schema_slice_receipts_and_evidence_routes_are_complete() -> None
         assert item["receipt_evidence_routes"]
         assert item["current_evidence_routes"]
         for route in item["current_evidence_routes"]:
-            assert (ROOT / route).exists(), route
+            assert (ROOT / _current_route(route)).exists(), route
     slice06 = next(item for item in slices if item["id"] == "0.6")
     review_notes = slice06["nonblocking_review_notes"]
     assert len(review_notes) == 4
@@ -1067,7 +1090,7 @@ def test_acceptance_ledger_has_every_phase0_item_and_honest_status_evidence() ->
         if item["status"] == "verified":
             assert item["evidence"]
             for route in item["evidence"]:
-                assert (ROOT / route).exists(), route
+                assert (ROOT / _current_route(route)).exists(), route
         else:
             assert set(item) >= {"id", "concern", "status", "implementation_level", "work_item_id"}
             assert "owner" not in item and "target_phase" not in item and "next_action" not in item
@@ -1084,7 +1107,7 @@ def test_acceptance_ledger_has_every_phase0_item_and_honest_status_evidence() ->
     cost = next(item for item in items if item["id"] == "P0-11")
     assert cost["implementation_level"] == "signed-cost-kernel-contract-execution-deferred"
     for route in cost["evidence"]:
-        assert (ROOT / route).exists(), route
+        assert (ROOT / _current_route(route)).exists(), route
 
     for item_id in ("P0-04", "P0-05", "P0-11", "P0-13"):
         acceptance_item = next(item for item in items if item["id"] == item_id)
@@ -2062,6 +2085,41 @@ def test_leak_inventory_is_bounded_and_requires_manual_semantic_review() -> None
 
 
 def test_packet_is_repo_audit_data_not_a_packaged_runtime_resource() -> None:
-    assert PACKET_PATH.relative_to(ROOT).parts[0] == "docs"
-    assert HANDOFF_PATH.relative_to(ROOT).parts[0] == "docs"
-    assert "docs" not in (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    """The packet is audit data for this repository, not something the wheel ships.
+
+    Checked against what decides it -- the build backend's own inclusion
+    settings -- rather than against the whole file. Reading the file for the
+    substring "docs" also matched the optional dependency group that installs
+    the documentation toolchain, which packages nothing and lives in a section
+    the build backend never consults for file inclusion.
+    """
+
+    import tomllib
+
+    # 이 패킷은 감사 기록이지 문서가 아니다. `docs/`는 공개 사이트가 빌드되는
+    # 곳이라, 프로젝트의 내부 전환 상태가 거기 있으면 그대로 발행된다.
+    assert PACKET_PATH.relative_to(ROOT).parts[0] == "audit"
+    assert HANDOFF_PATH.relative_to(ROOT).parts[0] == "audit"
+
+    manifest = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    build = manifest.get("tool", {}).get("hatch", {}).get("build", {})
+    inclusions = [
+        entry
+        for key in ("include", "artifacts", "force-include", "only-include")
+        for entry in _flatten(build.get(key, []))
+    ]
+    for target in build.get("targets", {}).values():
+        for key in ("include", "artifacts", "force-include", "only-include"):
+            inclusions.extend(_flatten(target.get(key, [])))
+
+    assert not [entry for entry in inclusions if "docs" in entry], inclusions
+
+
+def _flatten(value: object) -> list[str]:
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        return [str(item) for item in value]
+    if isinstance(value, (list, tuple)):
+        return [str(item) for item in value]
+    return []

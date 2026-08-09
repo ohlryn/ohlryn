@@ -1,0 +1,71 @@
+# Execution policy and stage order
+
+The order the stages of one candle resolve in, and why liquidation is resolved before a declared stop.
+
+Every run must declare `execution_policy.event_order`; there is no implicit
+default. The only public identifier is currently `candle_event_order_v1`, resolved
+as an immutable `ExecutionPolicySpec`. Missing fields, extra fields, and unknown
+policy identifiers fail before execution.
+
+`ohlryn.backtest.resolve_execution_stage_order` exposes the deterministic stage
+precedence for later engine use. Its complete order is:
+
+1. `funding`
+2. `liquidation`
+3. `stop_loss`
+4. `entry`
+5. `position_adjustment`
+6. `exit`
+7. `grid`
+8. `ranking_entry`
+9. `take_profit`
+
+The resolver accepts only a list or tuple of stage identifiers. It preserves
+duplicates and Python's stable relative order for equal stages, while rejecting
+unknown identifiers. Funding is the pre-resolution account accrual stage;
+price-event resolution is risk-first from liquidation through take profit.
+Because the risk stages precede entry and position adjustment, runtimes must
+separately re-evaluate risk in the same candle after opening or increasing
+exposure; moving one risk callback ahead of entry is not sufficient. The
+resolver only orders stage declarations; callback execution, position
+accounting, cost application, funding settlement, and liquidation application
+remain outside the resolver. Mark and liquidation calculations are the separate
+pure-kernel contract below.
+
+### Why liquidation precedes the declared stop
+
+Intuitively a long's stop-loss sits above its liquidation price, so on a real
+path the stop would usually trigger first. `candle_event_order_v1` still
+resolves liquidation before `stop_loss` as a deliberate, conservative modeling
+choice for candle-resolution research:
+
+- **The intra-candle path is unknown.** When one candle's low breaches both
+  the stop and the liquidation price, assuming the stop filled first at its
+  declared price picks the most optimistic reconstruction of the worst candle.
+- **Stops have no fill guarantee; liquidation engines do not wait.** In a
+  crash or wick candle a stop market order can fill far through its trigger
+  or lose the race entirely, while an exchange liquidation engine acts
+  unconditionally on the mark price.
+- **Bias the error against the strategy.** Treating any candle that touched
+  the liquidation price as liquidated understates rather than overstates
+  performance, which is the correct default for research results that gate
+  real deployment.
+
+The historical simulator ran liquidation last in the candle for a different
+reason: later stages such as grid fills add exposure mid-candle, and a single
+end-of-candle check was the one place that saw all of it. `candle_event_order_v1`
+replaces that design with the re-application rule above — every fill that opens
+or increases exposure (entry, position adjustment, and grid when it ships)
+re-applies the same candle's liquidation decision immediately, so late-stage
+exposure keeps exactly the coverage the end-of-candle check provided, while
+carried exposure is judged before any exit can rescue it at a better price.
+
+For the same reason a liquidation decision is never skipped because a safer
+declared stop exists on the position; the historical simulator's stop-safer
+skip was deliberately removed when this contract was adopted. A path-aware
+variant — fill the stop first whenever the candle opens above it, since a
+monotonic path must cross the stop before reaching the liquidation price, and
+keep liquidation-first only for gap-through opens — is a recognized sound
+alternative. It is intentionally not part of `candle_event_order_v1`; if
+adopted it will ship as a new versioned policy identifier rather than a
+behavior change to this one.

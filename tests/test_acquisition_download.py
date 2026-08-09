@@ -487,7 +487,6 @@ def _spec_document() -> dict:
         "liquidation_policy": {"maintenance_margin_rate": 0.004},
         "data": {"dir": "data", "exchange": "binance", "market_type": "crypto"},
         "workspace": {"source": "external", "path": "workspace"},
-        "report": {"format": "run-artifact-v1"},
         "strategies": [
             {
                 "id": "redacted_0b5fba314f889c17",

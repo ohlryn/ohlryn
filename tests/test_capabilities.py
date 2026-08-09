@@ -63,7 +63,6 @@ def test_bundled_manifest_distinguishes_current_and_private_capabilities():
 def test_the_public_docs_match_the_capability_states_they_qualify() -> None:
     repository = Path(__file__).resolve().parents[1]
     document = (repository / "docs" / "backtest-engine.md").read_text(encoding="utf-8")
-    index = (repository / "docs" / "index.md").read_text(encoding="utf-8")
     strategy_contract = (repository / "docs" / "strategy-contract.md").read_text(encoding="utf-8")
     rows = {}
     for line in document.splitlines():
@@ -81,8 +80,9 @@ def test_the_public_docs_match_the_capability_states_they_qualify() -> None:
     }
     for capability_id, qualification in expected_qualifications.items():
         assert rows[capability_id] == (payload[capability_id]["state"], qualification)
-    assert "Candles are filtered into the declared profile at load time" in index
-    assert "Proportional cost application is owned at" in index
+    configuration = (repository / "docs" / "config-and-account.md").read_text(encoding="utf-8")
+    assert "Candles are filtered into the declared profile at load time" in configuration
+    assert "Proportional cost application is owned at" in configuration
     assert "canonical non-symlink strategy tree" in strategy_contract
     assert "Namespace packages;\nfile, directory, helper," in document
     assert "A\ncolliding unsupported local candidate never falls through" in document

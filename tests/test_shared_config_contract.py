@@ -1429,7 +1429,7 @@ def test_production_combined_and_live_only_bundles_bind_verified_release_meaning
     combined_with_unrelated_backtest_resolved["backtest_profile"]["reference"] = (
         "profiles/other.jsonc"
     )
-    combined_with_unrelated_backtest_resolved["backtest_profile"]["content"]["report"] = {
+    combined_with_unrelated_backtest_resolved["backtest_profile"]["content"]["workspace"] = {
         "label": "unrelated-backtest"
     }
     _validate_verified_release_bound_live_preflight(
@@ -1520,7 +1520,7 @@ def test_semantic_and_mode_specific_run_fingerprints_have_distinct_ownership() -
     ):
         drift = copy.deepcopy(resolved)
         if mode == "backtest":
-            drift[profile_component]["content"]["report"]["label"] = "changed"
+            drift[profile_component]["content"]["workspace"]["label"] = "changed"
         else:
             drift[profile_component]["content"]["position_mode"] = "one-way"
         assert _semantic_fingerprint(drift) == semantic
@@ -1603,12 +1603,12 @@ def test_resolved_fingerprint_inputs_preserve_optional_schedule_as_null() -> Non
 
 def test_shared_contract_document_closes_ownership_and_non_executable_boundaries() -> None:
     repository = Path(__file__).parents[1]
-    document_path = repository / "docs" / "shared-backtest-live-config.md"
+    document_path = repository / "spec" / "shared-backtest-live-config.md"
     documentation = document_path.read_text(encoding="utf-8")
-    index = (repository / "docs" / "index.md").read_text(encoding="utf-8")
+    target_index = (repository / "spec" / "README.md").read_text(encoding="utf-8")
     normalized = " ".join(documentation.split())
 
-    assert "shared-backtest-live-config.md" in index
+    assert "shared-backtest-live-config.md" in target_index
     for statement in (
         "StrategyDataRequirements",
         "ParameterScheduleSpec",

@@ -33,7 +33,6 @@
   // run window is left unstated, so the run walks whatever the files hold.
   "data": {"dir": "data", "exchange": "example-venue", "market_type": "crypto"},
   "workspace": {"source": "external", "path": "workspace"},
-  "report": {"format": "run-artifact-v1"},
   "strategies": [{
     "id": "example",
     "class_name": "ExampleStrategy",
