@@ -87,12 +87,46 @@ def test_a_translation_points_at_the_same_documents(english: Path, korean: Path)
 
     앵커는 뺀다. 헤딩이 번역되면 슬러그도 번역되므로, 두 언어의 앵커가 같으면
     오히려 한쪽이 자기 문서에 없는 곳을 가리키고 있다는 뜻이다.
+
+    **한국어 문서도 `.md`를 가리킨다. 그게 맞다** — 자세한 근거는
+    `test_a_translation_does_not_link_to_the_translated_filename`에 있다.
     """
 
     def documents(path: Path) -> list[str]:
         return sorted(target.split("#")[0] for target in _links(path) if target.split("#")[0])
 
     assert documents(english) == documents(korean), english.name
+
+
+@pytest.mark.parametrize(
+    "korean", [pair[1] for pair in _translated_pairs()], ids=lambda p: p.name
+)
+def test_a_translation_does_not_link_to_the_translated_filename(korean: Path) -> None:
+    """한국어 문서는 `.ko.md`가 아니라 `.md`를 가리킨다.
+
+    소스만 보면 이것은 정확히 버그로 읽힌다 — 한국어로 읽다가 눌렀는데 영문으로
+    떨어질 것처럼 보인다. 그래서 그 오해가 실제로 두 번 제기됐고, 고쳤다면 멀쩡한
+    링크 59개를 깼을 것이다. 이 검사는 그 수정을 막기 위해 있다.
+
+    `mkdocs-static-i18n`을 `docs_structure: suffix`로 쓰면 `/ko/` 아래에 **평행
+    트리**가 지어진다. `installation.md`는 `/ko/guide/installation/`으로 렌더되고,
+    링크는 상대 경로라 `/ko/` 안에 머문다. `.ko.md`라는 이름은 **빌드 산출물에
+    존재하지 않으므로** 그렇게 쓰면 오히려 끊긴다.
+
+    실측 (2026-08-10, `mkdocs build` 산출물의 ko 트리 전체): 본문 내부 링크 59개 중
+    영문 트리로 새는 것 0, 대상 없는 것 0. `/ko/guide/index.html`의 「설치와 첫
+    실행」은 `<title>설치와 첫 실행 - Ohlryn</title>`으로 간다.
+
+    영문에만 있는 문서를 가리킬 때도 구분이 필요 없다. `fallback_to_default`가
+    번역 없는 페이지를 `/ko/` 경로로 영문 내용을 실어 서빙하므로, 링크는 언제나
+    `.md` 하나로 통일된다.
+    """
+
+    offenders = sorted({target for target in _links(korean) if ".ko.md" in target})
+    assert not offenders, (
+        f"{korean.name}이(가) 번역본 파일명을 가리킨다: {offenders}. "
+        "빌드 산출물에 그 이름은 없다 — `.md`로 두면 ko 트리 안에서 해석된다."
+    )
 
 
 @pytest.mark.parametrize(
