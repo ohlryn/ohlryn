@@ -42,9 +42,9 @@ Ohlryn(올린)은 외부 전략을 위한 research-to-live 트레이딩 프레�
 - [market data 계약](market-data.md) — canonical CandleFrame 정체성,
   interval-complete 읽기, 전략 DataFrame 투영, 소스 어댑터, historical/live
   생애주기, 애플리케이션 질의 경계.
-- [시장 데이터 수집](market-data-acquisition.md) — 공개 거래소 캔들을 바로 그
-  레이아웃으로 받아오기: Binance의 두 소스, 선언되지 않은 채 바뀌어 온 아카이브
-  포맷 속성, checksum 검증, 그리고 부재·실패·구멍을 어떻게 갈라 두는지.
+- [시장 데이터 수집](market-data-acquisition.md) — 공개 거래소 캔들과 파생
+  시리즈를 바로 그 레이아웃으로 받아오기: 검증된 아카이브, 현재 REST 계약,
+  그리고 부재·실패·구멍을 어떻게 갈라 두는지.
 - [trading calendar 런타임](trading-calendar.md) — canonical 프로필,
   주문 가능성과 다음 개장 의미, 캔들 겹침 필터링, 라이브러리 기반 NYSE 휴장·
   조기 종료 경계.

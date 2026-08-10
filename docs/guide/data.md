@@ -96,6 +96,12 @@ A strategy can read three series alongside its candles. They live under the
 `{instrument}-{timeframe}-taker_volume` and `{instrument}-8h-funding_rate`, with
 the same id spelling and the same feather format.
 
+The acquisition library now writes these reader-owned files directly:
+`download_binance_funding_rate`, `download_binance_open_interest`,
+`download_binance_taker_volume`, `download_bybit_funding_rate` and
+`download_okx_funding_rate`. The current CLI acquisition surface remains
+candle-only.
+
 ```python
 class OpenInterestCrossoverStrategy(CrossoverStrategy):
     async def calculate_indicators(self, pair, dataframe):

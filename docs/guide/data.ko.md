@@ -94,6 +94,11 @@ pd.DataFrame({
 `{종목}-{timeframe}-taker_volume`, `{종목}-8h-funding_rate`이며 종목 표기 규칙과
 feather 형식은 같습니다.
 
+수집 라이브러리는 이제 `download_binance_funding_rate`,
+`download_binance_open_interest`, `download_binance_taker_volume`,
+`download_bybit_funding_rate`, `download_okx_funding_rate`로 reader가 소유한 이
+파일들을 직접 씁니다. 현재 CLI의 수집 표면은 여전히 캔들만 지원합니다.
+
 ```python
 class OpenInterestCrossoverStrategy(CrossoverStrategy):
     async def calculate_indicators(self, pair, dataframe):

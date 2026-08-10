@@ -165,6 +165,19 @@ def test_public_docs_include_the_market_data_acquisition_contract():
         "quotes `vol` in *contracts*",
         "changes a *value* rather than a shape",
         "A rate limit does not always arrive as a status",
+        # Derivative series land in the same reader-owned layout without
+        # pretending settlement events are fixed-interval candles.
+        "SeriesAcquisitionResult",
+        "download_binance_open_interest",
+        "download_binance_taker_volume",
+        "download_bybit_funding_rate",
+        "download_okx_funding_rate",
+        "A zero-row feather file",
+        "Funding is a settlement-event series",
+        "`realizedRate`",
+        "up to three months",
+        "period end",
+        "latest-one-month",
     ):
         assert statement in acquisition_doc
 

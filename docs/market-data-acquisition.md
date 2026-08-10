@@ -1,13 +1,13 @@
 # Market Data Acquisition Contract
 
-`ohlryn.acquisition` obtains candles from public exchange sources — Binance,
-Bybit, OKX and Hyperliquid — and writes them into the layout the backtest
-loader already reads. It owns transport,
+`ohlryn.acquisition` obtains candles and derivative series from public exchange
+sources — Binance, Bybit, OKX and Hyperliquid — and writes them into the layout
+the backtest loader already reads. It owns transport,
 source formats, and the decision of what is safe to store. It does not own the
-candle value contract, the storage layout, or any credential: everything it
-writes goes through the canonical validation in
+candle or series value contracts, the storage layout, or any credential:
+everything it writes goes through the canonical validation in
 [the market data contract](market-data.md), and where it writes is answered by
-`resolve_data_file` rather than restated here.
+`resolve_data_file` or `resolve_series_file` rather than restated here.
 
 This is the only part of Ohlryn that opens a network connection. The client it
 needs is an optional extra:
@@ -62,6 +62,79 @@ closed by the gap pass.
 A repeated download resumes from the last stored candle. A request that reaches
 further back than anything stored is honoured from its own start instead, so a
 backfill actually backfills; the overlap is fetched again and merged away.
+
+## Derivative series are first-class files
+
+The acquisition library also closes the read/write asymmetry for funding, open
+interest and taker volume. These are the public entry points and sources:
+
+| series | Binance | Bybit | OKX | Hyperliquid |
+| --- | --- | --- | --- | --- |
+| funding | monthly `fundingRate` archive + `/fapi/v1/fundingRate` | `/v5/market/funding/history` | `/api/v5/public/funding-rate-history` | not published here |
+| open interest | daily `metrics` archive + the recent `/futures/data/openInterestHist` tail | — | — | — |
+| taker volume | kline archive + `/fapi/v1/klines`, retaining base and quote taker-buy totals | — | — | — |
+
+`download_binance_open_interest` and `download_binance_taker_volume` accept the
+series timeframe. `download_binance_funding_rate`,
+`download_bybit_funding_rate` and `download_okx_funding_rate` write the observed
+funding events. These are library entry points; the `ohlryn download` series
+CLI surface is a separate change and is not claimed here.
+
+All five writers follow the path the reader already resolves under
+`{venue}/futures/`: `{instrument}-{timeframe}-oi`,
+`{instrument}-{timeframe}-taker_volume`, and
+`{instrument}-8h-funding_rate`. The file is feather, timestamps are aware UTC,
+and companion values the source actually publishes — open-interest value,
+total base volume, and taker-buy quote volume — stay in the file. This change
+does not make the manifest attest those files; it leaves a stable path and
+canonical content for the later fingerprint contract to identify.
+When a legacy file lacks a companion column, newly acquired companion values
+do not invent history: old rows remain null for that optional field.
+
+`SeriesAcquisitionResult` carries the same evidence split as the candle result:
+source ranges that failed are in `unavailable_segments`, actual missing closed
+slots in fixed-interval observations are in `remaining_gaps`, and neither is rendered
+as a number. A zero-row feather file is deliberately published when the source
+answered with no observations. That means “the series exists and this window
+has no settlement or completed observation” remains different from “the file
+does not exist.” A failed source or a missing closed interval never creates a
+new zero-row file, because those bytes would falsely attest the empty answer.
+
+Open interest and taker volume are interval series. Their row is stored only
+when `date + timeframe <= as_of`, and a missing interior interval is reported
+rather than interpolated or carried forward. Funding is a settlement-event
+series: a row is final at `fundingTime <= as_of`. Bybit states that every symbol
+can have a different funding interval, and OKX states that volatile contracts
+can move from eight hours to six, four, two or one. The existing reader path
+still spells the file `8h`, but acquisition never turns that spelling into a
+gap rule. Two settlements sixteen hours apart are two published events, not an
+invented missing event between them.
+
+Binance labels REST open-interest statistics with the **period end**, while the
+canonical reader labels interval rows with their open time. Acquisition
+subtracts the requested period before validation and storage; otherwise the
+same observation would become visible one full interval late. Any pagination
+cursor that stops advancing is a source failure, never a successful partial
+page. The undocumented archive uses the opposite label: its `create_time` is
+the interval open. A simultaneous 2026-08-08 capture pinned that archive
+`00:00` value to the identical REST `00:05` value, so the two sources normalize
+to and deduplicate at the same canonical slot.
+
+One migrated field was not carried over. The current OKX contract calls
+`fundingRate` the predicted rate and `realizedRate` the actual rate. The writer
+stores `realizedRate` and fails closed if it is absent; storing the prediction
+would make a backtest charge a number that was never settled. The endpoint can
+return data up to three months, so a requested prefix older than that is named
+as source unavailability instead of being returned as an empty market. A
+pre-existing row-only file has no source-coverage provenance yet, so its old
+rows are preserved but do not silently clear that conservative incomplete
+result; the later manifest-attestation change owns that evidence boundary.
+
+The Binance public-data README documents kline columns and checksums but does
+not document the `fundingRate` or `metrics` CSV tables. Their live headers and
+rows were therefore captured on 2026-08-10, alongside the three REST response
+shapes. They are fixtures rather than assumptions, and every archive still goes
+through its published checksum before a row is used.
 
 ## What the sources do not declare
 
@@ -203,7 +276,7 @@ that day was never published. An exhausted retry budget or a failed digest is
 not — it means we do not know what is there. A gap between two stored candles
 is a third thing again.
 
-`CandleAcquisitionResult` carries all three. One unreadable segment does not
+`CandleAcquisitionResult` and `SeriesAcquisitionResult` carry all three. One unreadable segment does not
 invalidate a long download, so the candles that did arrive are still written,
 and `unavailable_segments` and `remaining_gaps` say what is missing.
 `complete` is true only when every source answered and no gap is left inside
@@ -236,7 +309,7 @@ Three consequences worth stating plainly:
   archive cannot be pulled in over candles already held. Only genuine holes and
   the tail are re-asked.
 
-## Only closed candles are stored
+## Only closed candles and observations are stored
 
 A candle is written once `open_time + timeframe <= as_of` — the same visibility
 rule the readers apply, applied one step earlier so a still-forming candle is
@@ -262,6 +335,11 @@ instead of reading them as still forming and truncating the file back to that
 window. What it does re-fetch is the last stored candle, which is how one
 written before it closed gets corrected.
 
+The derivative writers apply the analogous rule only to rows fetched in this
+run. Fixed-interval OI and taker rows wait for their interval end; funding waits
+only for its settlement timestamp. An earlier acquisition never cuts later
+rows already on disk.
+
 ## Rate limits and retries belong to this package
 
 `TransferPolicy` carries retry count, backoff, timeout and concurrency with
@@ -283,7 +361,8 @@ loop that read a short page as the end would stop after one page.
 
 ## Sources
 
-Checked 2026-08-09 against the live endpoints and the published documentation:
+Checked the candle sources on 2026-08-09 and the derivative sources and
+changelogs on 2026-08-10 against live endpoints and official documentation:
 
 - <https://github.com/binance/binance-public-data> — archive layout, `.CHECKSUM`
   verification, the microsecond effective date, and the corrections notice.
@@ -293,6 +372,19 @@ Checked 2026-08-09 against the live endpoints and the published documentation:
   — 429/418 handling and the `Retry-After` header.
 - <https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Kline-Candlestick-Data>
   — `/fapi/v1/klines`.
+- <https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Get-Funding-Rate-History>,
+  <https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Open-Interest-Statistics>,
+  and <https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Taker-BuySell-Volume>
+  — USD-M funding and statistics parameters, page ceilings, and the documented
+  latest-one-month statistics retention. The official connector changelog was also
+  checked; it records no newer replacement for these endpoints.
+- <https://bybit-exchange.github.io/docs/v5/market/history-fund-rate> and the
+  <https://bybit-exchange.github.io/docs/changelog/v5> official changelog —
+  newest-first history, 200-row pages, and symbol-specific funding intervals.
+- <https://www.okx.com/docs-v5/en/#public-data-rest-api-get-funding-rate-history>
+  and the <https://www.okx.com/docs-v5/log_en/> official changelog — actual
+  `realizedRate`, three-month history, reverse `after` pagination, the 400-row
+  limit effective 2025-06-19, and variable funding frequency.
 
 Where the live endpoints disagreed with the documentation, the measurement is
 recorded above and pinned by a captured response in

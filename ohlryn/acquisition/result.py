@@ -11,7 +11,7 @@ import pandas as pd
 
 @dataclass(frozen=True, slots=True)
 class UnavailableSegment:
-    """A source file that was reachable in principle and was not retrieved."""
+    """A requested source range that could not be retrieved or attested."""
 
     name: str
     reason: str
@@ -45,4 +45,29 @@ class CandleAcquisitionResult:
         return not self.unavailable_segments and not self.remaining_gaps
 
 
-__all__ = ["CandleAcquisitionResult", "UnavailableSegment"]
+@dataclass(frozen=True, slots=True)
+class SeriesAcquisitionResult:
+    """A stored non-price series and the evidence about its completeness.
+
+    An empty ``frame`` is still a successful observation when the source
+    answered and published no settlements or interval observations. The
+    corresponding empty file is deliberately written so a reader can tell
+    that answer from a series nobody acquired at all.
+    """
+
+    path: Path
+    frame: pd.DataFrame
+    written: bool
+    unavailable_segments: tuple[UnavailableSegment, ...] = ()
+    remaining_gaps: tuple[tuple[datetime, datetime], ...] = ()
+
+    @property
+    def row_count(self) -> int:
+        return len(self.frame)
+
+    @property
+    def complete(self) -> bool:
+        return not self.unavailable_segments and not self.remaining_gaps
+
+
+__all__ = ["CandleAcquisitionResult", "SeriesAcquisitionResult", "UnavailableSegment"]

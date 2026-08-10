@@ -1,0 +1,4 @@
+create_time,symbol,sum_open_interest,sum_open_interest_value,count_toptrader_long_short_ratio,sum_toptrader_long_short_ratio,count_long_short_ratio,sum_taker_long_short_vol_ratio
+2026-08-08 00:00:00,BTCUSDT,106964.058,6940865634.4026,1.17050042,1.538173,1.1026335,0.578381
+2026-08-08 00:05:00,BTCUSDT,106956.117,6938649743.0346,1.17257469,1.538874,1.10487392,1.270383
+2026-08-08 00:10:00,BTCUSDT,106952.522,6937828282.8526,1.17180946,1.538687,1.10393078,0.86824

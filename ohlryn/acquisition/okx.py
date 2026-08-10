@@ -43,16 +43,29 @@ import pandas as pd
 
 from ohlryn.acquisition.errors import AcquisitionError
 from ohlryn.acquisition.pipeline import acquire_candles
-from ohlryn.acquisition.result import CandleAcquisitionResult
+from ohlryn.acquisition.result import (
+    CandleAcquisitionResult,
+    SeriesAcquisitionResult,
+    UnavailableSegment,
+)
+from ohlryn.acquisition.series import (
+    canonical_series_frame,
+    empty_series_frame,
+    publish_series,
+    read_stored_series,
+    resolve_series_destination,
+)
 from ohlryn.acquisition.store import CANDLE_COLUMNS, canonical_candle_frame, empty_candle_frame
 from ohlryn.acquisition.transfer import TransferPolicy, fetch, open_client
 from ohlryn.data import parse_timeframe
 
 OKX_VENUE: Final = "okx"
 HISTORY_CANDLES_URL: Final = "https://www.okx.com/api/v5/market/history-candles"
+FUNDING_HISTORY_URL: Final = "https://www.okx.com/api/v5/public/funding-rate-history"
 
 # The endpoint clamps a larger request to this without saying so.
 MAX_CANDLES_PER_REQUEST: Final = 300
+MAX_FUNDING_PER_REQUEST: Final = 400
 
 _SETTLE_CURRENCIES: Final = frozenset({"USDT", "USDC"})
 
@@ -165,6 +178,94 @@ def download_okx_candles(
             read_range=read_range,
             max_candles_per_window=MAX_CANDLES_PER_REQUEST,
             as_of=as_of,
+        )
+    finally:
+        if owns_client:
+            session.close()
+
+
+def download_okx_funding_rate(
+    pair: str,
+    *,
+    start: datetime,
+    end: datetime,
+    data_dir: Path,
+    venue: str = OKX_VENUE,
+    policy: TransferPolicy | None = None,
+    as_of: datetime | None = None,
+    client: Any | None = None,
+) -> SeriesAcquisitionResult:
+    """Acquire realized funding events within OKX's documented retention."""
+
+    if ":" not in pair:
+        raise AcquisitionError(f"{pair} is spot; funding requires a perpetual swap pair")
+    transfer = TransferPolicy() if policy is None else policy
+    inst_id = inst_id_for_pair(pair)
+    window_start = start.replace(tzinfo=UTC) if start.tzinfo is None else start.astimezone(UTC)
+    window_end = end.replace(tzinfo=UTC) if end.tzinfo is None else end.astimezone(UTC)
+    moment = (
+        datetime.now(tz=UTC)
+        if as_of is None
+        else (as_of.replace(tzinfo=UTC) if as_of.tzinfo is None else as_of.astimezone(UTC))
+    )
+    # The official endpoint contract says it returns up to three months. This
+    # is source unavailability, not an empty settlement interval or an inferred
+    # gap, so the unreachable prefix is named explicitly.
+    retention_floor = (pd.Timestamp(moment) - pd.DateOffset(months=3)).to_pydatetime()
+    unavailable: list[UnavailableSegment] = []
+    if window_start < retention_floor:
+        unavailable.append(
+            UnavailableSegment(
+                f"OKX funding history before {retention_floor.isoformat()}",
+                "the public funding history endpoint retains up to three months",
+            )
+        )
+
+    destination = resolve_series_destination(
+        pair,
+        "8h",
+        "funding_rate",
+        data_dir=data_dir,
+        venue=venue,
+    )
+    stored = read_stored_series(destination, kind="funding_rate", timeframe="8h")
+    fetch_start = max(window_start, retention_floor)
+    if not stored.empty and fetch_start >= stored["date"].min().to_pydatetime():
+        fetch_start = max(fetch_start, stored["date"].max().to_pydatetime())
+
+    session: Any = open_client(transfer) if client is None else client
+    owns_client = client is None
+    frames: list[pd.DataFrame] = []
+    try:
+        if fetch_start <= min(window_end, moment):
+            try:
+                frames.append(
+                    read_funding_rates(
+                        session,
+                        inst_id=inst_id,
+                        start=fetch_start,
+                        end=min(window_end, moment),
+                        policy=transfer,
+                    )
+                )
+            except AcquisitionError as exc:
+                unavailable.append(
+                    UnavailableSegment(
+                        f"OKX funding REST {fetch_start.isoformat()}..{window_end.isoformat()}",
+                        str(exc),
+                    )
+                )
+        return publish_series(
+            pair=pair,
+            timeframe="8h",
+            kind="funding_rate",
+            start=window_start,
+            end=window_end,
+            data_dir=data_dir,
+            venue=venue,
+            frames=frames,
+            unavailable_segments=tuple(unavailable),
+            as_of=moment,
         )
     finally:
         if owns_client:
@@ -287,6 +388,85 @@ def _decode_envelope(body: bytes, *, inst_id: str) -> Mapping[str, Any]:
 def _to_millis(value: datetime) -> int:
     moment = value if value.tzinfo is not None else value.replace(tzinfo=UTC)
     return int(moment.timestamp() * 1000)
+
+
+def read_funding_rates(
+    client: Any,
+    *,
+    inst_id: str,
+    start: datetime,
+    end: datetime,
+    policy: TransferPolicy,
+) -> pd.DataFrame:
+    """Read actual settled rates, not the separately published prediction."""
+
+    first = _to_millis(start)
+    cursor = _to_millis(end) + 1
+    rows: list[Mapping[str, Any]] = []
+    while cursor >= first:
+        body = fetch(
+            client,
+            FUNDING_HISTORY_URL,
+            policy=policy,
+            params={
+                "instId": inst_id,
+                # OKX `after` means records earlier than this timestamp.
+                "after": cursor,
+                "limit": MAX_FUNDING_PER_REQUEST,
+            },
+            absent_statuses=frozenset(),
+            retryable_body=_is_rate_limited,
+        )
+        if body is None:  # pragma: no cover - no absent status is accepted
+            break
+        payload = _decode_envelope(body, inst_id=inst_id)
+        page = payload.get("data", [])
+        if not isinstance(page, list):
+            raise AcquisitionError(f"OKX funding response for {inst_id} carries no list")
+        if any(not isinstance(row, dict) for row in page):
+            raise AcquisitionError(f"OKX funding row for {inst_id} is not an object")
+        if not page:
+            break
+        if any("realizedRate" not in row for row in page):
+            raise AcquisitionError(
+                f"OKX funding row for {inst_id} carries no realizedRate; "
+                "fundingRate is a prediction, not an actual settlement"
+            )
+        rows.extend(page)
+        try:
+            oldest = min(int(row["fundingTime"]) for row in page)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise AcquisitionError(
+                f"OKX funding row for {inst_id} has no whole fundingTime"
+            ) from exc
+        next_cursor = oldest
+        if next_cursor >= cursor:
+            raise AcquisitionError(
+                f"OKX funding pagination for {inst_id} did not advance"
+            )
+        cursor = next_cursor
+        if oldest <= first:
+            break
+    if not rows:
+        return empty_series_frame("funding_rate")
+    try:
+        frame = pd.DataFrame(
+            {
+                "date": pd.to_datetime(
+                    pd.Series([row["fundingTime"] for row in rows], dtype="int64"),
+                    unit="ms",
+                    utc=True,
+                ),
+                "funding_rate": [row["realizedRate"] for row in rows],
+            }
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise AcquisitionError(f"invalid OKX funding row for {inst_id}: {exc}") from exc
+    canonical = canonical_series_frame(frame, kind="funding_rate", timeframe="8h")
+    return canonical[
+        (canonical["date"] >= pd.Timestamp(start))
+        & (canonical["date"] <= pd.Timestamp(end))
+    ].reset_index(drop=True)
 
 
 __all__ = [

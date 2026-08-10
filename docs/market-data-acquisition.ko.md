@@ -1,11 +1,12 @@
 # 시장 데이터 수집 계약
 
 `ohlryn.acquisition`은 공개 거래소 소스 — Binance, Bybit, OKX, Hyperliquid —
-에서 캔들을 받아와, 백테스트 로더가 이미 읽는 그 레이아웃에 씁니다. 전송,
+에서 캔들과 파생 시리즈를 받아와, 백테스트 로더가 이미 읽는 그 레이아웃에 씁니다. 전송,
 소스 포맷, 그리고 무엇을 저장해도 안전한지에 대한 판단을 소유합니다. 캔들 값
-계약도, 저장 레이아웃도, 어떤 자격증명도 소유하지 않습니다. 이 패키지가 쓰는
+또는 시리즈 값 계약도, 저장 레이아웃도, 어떤 자격증명도 소유하지 않습니다. 이 패키지가 쓰는
 모든 것은 [시장 데이터 계약](market-data.md)의 canonical 검증을 거치며, 어디에
-쓰는지는 여기서 다시 진술하지 않고 `resolve_data_file`이 답합니다.
+쓰는지는 여기서 다시 진술하지 않고 `resolve_data_file` 또는
+`resolve_series_file`이 답합니다.
 
 Ohlryn에서 네트워크 연결을 여는 유일한 부분입니다. 필요한 클라이언트는 선택
 extra입니다.
@@ -56,6 +57,70 @@ open time**에서 재개하므로, 벌크 파일이 이미 담은 것을 다시 
 같은 다운로드를 반복하면 마지막으로 저장된 캔들에서 재개합니다. 저장된 무엇보다
 더 과거로 닿는 요청은 자기 시작점에서 이행되므로, 백필이 실제로 백필합니다.
 겹치는 부분은 다시 받아 병합으로 지워집니다.
+
+## 파생 시리즈도 일급 파일이다
+
+수집 라이브러리는 funding·open interest·taker volume의 읽기/쓰기 비대칭도
+닫습니다. 공개 진입점과 소스는 다음과 같습니다.
+
+| 시리즈 | Binance | Bybit | OKX | Hyperliquid |
+| --- | --- | --- | --- | --- |
+| funding | 월 `fundingRate` 아카이브 + `/fapi/v1/fundingRate` | `/v5/market/funding/history` | `/api/v5/public/funding-rate-history` | 여기서는 미발행 |
+| open interest | 일 `metrics` 아카이브 + 최근 `/futures/data/openInterestHist` 꼬리 | — | — | — |
+| taker volume | kline 아카이브 + `/fapi/v1/klines`, base·quote taker-buy 합계 보존 | — | — | — |
+
+`download_binance_open_interest`와 `download_binance_taker_volume`은 시리즈
+timeframe을 받습니다. `download_binance_funding_rate`,
+`download_bybit_funding_rate`, `download_okx_funding_rate`는 관측된 funding
+이벤트를 씁니다. 이들은 라이브러리 진입점입니다. `ohlryn download`의 시리즈 CLI
+표면은 별도 변경이며 여기서 지원한다고 주장하지 않습니다.
+
+다섯 writer 모두 리더가 이미 `{venue}/futures/` 아래에서 푸는 경로를 따릅니다:
+`{종목}-{timeframe}-oi`, `{종목}-{timeframe}-taker_volume`,
+`{종목}-8h-funding_rate`. 파일은 feather이고 타임스탬프는 aware UTC입니다.
+소스가 실제로 주는 동반 값 — open-interest value, 전체 base volume,
+taker-buy quote volume — 도 파일에 남습니다. 이 변경은 manifest 증언을 만들지
+않습니다. 후속 fingerprint 계약이 식별할 안정된 경로와 canonical 내용만 남깁니다.
+legacy 파일에 동반 column이 없으면 새로 받은 값으로 과거를 지어내지 않습니다.
+그 optional field의 과거 행은 null로 남습니다.
+
+`SeriesAcquisitionResult`는 캔들 결과와 같은 증거 구분을 담습니다. 실패한 소스
+구간은 `unavailable_segments`, 고정 간격 관측의 실제 마감 누락 구간은
+`remaining_gaps`에 있고, 어느 쪽도 숫자로 렌더되지 않습니다. 소스가 정상적으로
+답했지만 관측이 없으면 0행 feather 파일을 의도적으로 발행합니다. 그래서
+"시리즈는 있고 이 구간에는 정산/마감 관측이 없음"과 "파일이 없음"이 갈립니다.
+실패한 소스나 마감 구간 gap은 새 0행 파일을 만들지 않습니다. 같은 바이트를 쓰면
+나중 reader가 실패를 정상적인 빈 답으로 오인하기 때문입니다.
+
+OI와 taker volume은 interval 시리즈입니다. `date + timeframe <= as_of`일 때만
+행을 저장하고, 빠진 내부 구간은 보간·이월하지 않고 보고합니다. Funding은 정산
+이벤트 시리즈라 `fundingTime <= as_of`에 확정됩니다. Bybit는 심볼마다 정산 주기가
+다를 수 있다고 하고, OKX는 변동성 큰 계약이 8시간에서 6·4·2·1시간으로 바뀔 수
+있다고 합니다. 기존 reader 경로 이름은 여전히 `8h`지만 수집은 그 표기를 gap
+규칙으로 쓰지 않습니다. 16시간 떨어진 정산 둘은 발행된 이벤트 둘이지, 사이에
+지어낸 누락 이벤트가 아닙니다.
+
+Binance REST open-interest 통계는 timestamp를 **period end**로 붙이지만 canonical
+reader는 interval open time을 씁니다. 수집기는 검증·저장 전에 요청 period를
+빼서 변환합니다. 그러지 않으면 같은 관측이 한 interval 늦게 보입니다. 어떤
+pagination cursor든 전진하지 않으면 부분 성공이 아니라 소스 실패입니다. 문서에
+없는 archive는 반대로 `create_time`이 interval open입니다. 2026-08-08 동시점
+capture에서 archive `00:00` 값과 REST `00:05` 값이 정확히 같음을 고정했으므로,
+두 소스는 같은 canonical slot으로 normalize·dedupe됩니다.
+
+이관원의 필드 하나는 승계하지 않았습니다. 현재 OKX 계약에서 `fundingRate`는
+예측값이고 `realizedRate`가 실제 정산값입니다. writer는 `realizedRate`를 저장하며
+그 필드가 없으면 fail-closed합니다. 예측값을 저장하면 실제로 정산되지 않은
+숫자를 백테스트가 물리게 됩니다. 이 엔드포인트는 최대 3개월 이력을 반환하므로,
+그보다 오래된 요청 prefix는 빈 시장으로 답하지 않고 소스 부재로 이름 붙입니다.
+기존 row-only 파일에는 아직 소스 coverage provenance가 없으므로 과거 행은
+보존하되 보수적인 incomplete 판정을 조용히 지우지는 않습니다. 그 증거 경계는
+후속 manifest 증언 변경이 소유합니다.
+
+Binance public-data README는 kline 컬럼과 checksum을 문서화하지만 `fundingRate`와
+`metrics` CSV 테이블은 문서화하지 않습니다. 그래서 2026-08-10 라이브 헤더·행과
+REST 응답 세 형태를 포착했습니다. 가정 대신 fixture로 고정했고, 모든 아카이브는
+여전히 행을 쓰기 전에 발행 checksum을 통과합니다.
 
 ## 소스가 진술하지 않는 것
 
@@ -186,7 +251,7 @@ discovered issues"라고 진술합니다. 런의 `data_fingerprints`는 어떤 �
 거기에 무엇이 있는지 우리가 모른다는 뜻입니다. 저장된 두 캔들 사이의 구멍은 또
 다른 세 번째입니다.
 
-`CandleAcquisitionResult`가 셋 다 담습니다. 읽을 수 없는 구간 하나가 긴 다운로드
+`CandleAcquisitionResult`와 `SeriesAcquisitionResult`가 셋 다 담습니다. 읽을 수 없는 구간 하나가 긴 다운로드
 전체를 무효로 만들지 않으므로 도착한 캔들은 그대로 쓰이고,
 `unavailable_segments`와 `remaining_gaps`가 무엇이 빠졌는지 말합니다.
 `complete`는 모든 소스가 답했고 요청 구간 안에 구멍이 남지 않았을 때만
@@ -216,7 +281,7 @@ discovered issues"라고 진술합니다. 런의 `data_fingerprints`는 어떤 �
   요청은 그 범위에 대해 아무 요청도 내지 않으므로, 정정된 아카이브를 이미 가진
   캔들 위로 끌어올 수 없습니다. 진짜 구멍과 꼬리만 다시 묻습니다.
 
-## 마감된 캔들만 저장한다
+## 마감된 캔들과 관측만 저장한다
 
 캔들은 `open_time + timeframe <= as_of`가 되면 쓰입니다 — 리더가 적용하는 바로
 그 가시성 규칙을 한 단계 앞에서 적용해, 형성 중인 캔들이 애초에 저장되지 않게
@@ -239,6 +304,10 @@ writer마다 자기 임시 이름을 쓰므로, 같은 시리즈를 동시에 �
 일 없이 그대로 남습니다. 다시 받는 것은 마지막으로 저장된 캔들이고, 마감 전에
 쓰인 캔들은 그렇게 정정됩니다.
 
+파생 writer도 이번 실행에서 받은 행에만 대응하는 규칙을 적용합니다. 고정 간격
+OI·taker 행은 자기 interval 끝을 기다리고, funding은 정산 시각만 기다립니다.
+더 이른 구간을 수집해도 이미 디스크에 있는 이후 행을 자르지 않습니다.
+
 ## rate limit과 재시도는 이 패키지의 것이다
 
 `TransferPolicy`가 재시도 횟수·backoff·timeout·동시성을 기본값과 함께 담습니다.
@@ -258,7 +327,8 @@ futures 엔드포인트는 1500을 넘으면 `-1130`으로 거부합니다. 짧�
 
 ## 출처
 
-2026-08-09에 라이브 엔드포인트와 공식 문서를 대조해 확인:
+캔들 소스는 2026-08-09, 파생 시리즈 소스와 changelog는 2026-08-10에 라이브
+엔드포인트와 공식 문서를 대조해 확인:
 
 - <https://github.com/binance/binance-public-data> — 아카이브 레이아웃,
   `.CHECKSUM` 검증, 마이크로초 적용일, 정정 고지.
@@ -268,6 +338,17 @@ futures 엔드포인트는 1500을 넘으면 `-1130`으로 거부합니다. 짧�
   — 429/418 처리와 `Retry-After` 헤더.
 - <https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Kline-Candlestick-Data>
   — `/fapi/v1/klines`.
+- <https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Get-Funding-Rate-History>,
+  <https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Open-Interest-Statistics>,
+  <https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Taker-BuySell-Volume>
+  — USD-M funding·통계 파라미터, 페이지 상한, 통계의 최근 1개월 보존. 공식 connector
+  changelog도 확인했고 이 엔드포인트를 대체하는 더 새 변경은 없었습니다.
+- <https://bybit-exchange.github.io/docs/v5/market/history-fund-rate>와 공식
+  <https://bybit-exchange.github.io/docs/changelog/v5> — 최신순 이력, 200행 페이지,
+  심볼별 funding 주기.
+- <https://www.okx.com/docs-v5/en/#public-data-rest-api-get-funding-rate-history>와
+  공식 <https://www.okx.com/docs-v5/log_en/> — 실제 `realizedRate`, 3개월 이력,
+  반대 방향 `after` 페이지네이션, 2025-06-19 적용 400행 상한, 가변 funding 주기.
 
 라이브 엔드포인트가 문서와 어긋난 지점은 위에 실측으로 기록했고,
 `tests/fixtures/binance_archive`와 `tests/fixtures/binance_rest`의 포착된 응답이

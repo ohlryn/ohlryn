@@ -32,17 +32,30 @@ import pandas as pd
 
 from ohlryn.acquisition.errors import AcquisitionError
 from ohlryn.acquisition.pipeline import acquire_candles
-from ohlryn.acquisition.result import CandleAcquisitionResult
+from ohlryn.acquisition.result import (
+    CandleAcquisitionResult,
+    SeriesAcquisitionResult,
+    UnavailableSegment,
+)
+from ohlryn.acquisition.series import (
+    canonical_series_frame,
+    empty_series_frame,
+    publish_series,
+    read_stored_series,
+    resolve_series_destination,
+)
 from ohlryn.acquisition.store import CANDLE_COLUMNS, canonical_candle_frame, empty_candle_frame
 from ohlryn.acquisition.transfer import TransferPolicy, fetch, open_client
 from ohlryn.data import parse_timeframe
 
 BYBIT_VENUE: Final = "bybit"
 KLINE_URL: Final = "https://api.bybit.com/v5/market/kline"
+FUNDING_HISTORY_URL: Final = "https://api.bybit.com/v5/market/funding/history"
 
 # The endpoint clamps a larger request to this without saying so, and answers
 # an over-large window from its newest end.
 MAX_CANDLES_PER_REQUEST: Final = 1000
+MAX_FUNDING_PER_REQUEST: Final = 200
 
 _SETTLE_CURRENCIES: Final = frozenset({"USDT", "USDC"})
 
@@ -163,6 +176,83 @@ def download_bybit_candles(
             session.close()
 
 
+def download_bybit_funding_rate(
+    pair: str,
+    *,
+    start: datetime,
+    end: datetime,
+    data_dir: Path,
+    venue: str = BYBIT_VENUE,
+    policy: TransferPolicy | None = None,
+    as_of: datetime | None = None,
+    client: Any | None = None,
+) -> SeriesAcquisitionResult:
+    """Acquire actual funding settlements for a linear perpetual."""
+
+    category = category_for_pair(pair)
+    if category is not BybitCategory.LINEAR:
+        raise AcquisitionError(f"{pair} is spot; funding requires a linear perpetual pair")
+    transfer = TransferPolicy() if policy is None else policy
+    symbol = symbol_for_pair(pair)
+    window_start = start.replace(tzinfo=UTC) if start.tzinfo is None else start.astimezone(UTC)
+    window_end = end.replace(tzinfo=UTC) if end.tzinfo is None else end.astimezone(UTC)
+    moment = (
+        datetime.now(tz=UTC)
+        if as_of is None
+        else (as_of.replace(tzinfo=UTC) if as_of.tzinfo is None else as_of.astimezone(UTC))
+    )
+    destination = resolve_series_destination(
+        pair,
+        "8h",
+        "funding_rate",
+        data_dir=data_dir,
+        venue=venue,
+    )
+    stored = read_stored_series(destination, kind="funding_rate", timeframe="8h")
+    fetch_start = window_start
+    if not stored.empty and window_start >= stored["date"].min().to_pydatetime():
+        fetch_start = max(window_start, stored["date"].max().to_pydatetime())
+
+    session: Any = open_client(transfer) if client is None else client
+    owns_client = client is None
+    frames: list[pd.DataFrame] = []
+    unavailable: tuple[UnavailableSegment, ...] = ()
+    try:
+        try:
+            frames.append(
+                read_funding_rates(
+                    session,
+                    symbol=symbol,
+                    category=category.value,
+                    start=fetch_start,
+                    end=min(window_end, moment),
+                    policy=transfer,
+                )
+            )
+        except AcquisitionError as exc:
+            unavailable = (
+                UnavailableSegment(
+                    f"Bybit funding REST {fetch_start.isoformat()}..{window_end.isoformat()}",
+                    str(exc),
+                ),
+            )
+        return publish_series(
+            pair=pair,
+            timeframe="8h",
+            kind="funding_rate",
+            start=window_start,
+            end=window_end,
+            data_dir=data_dir,
+            venue=venue,
+            frames=frames,
+            unavailable_segments=unavailable,
+            as_of=moment,
+        )
+    finally:
+        if owns_client:
+            session.close()
+
+
 def read_klines(
     client: Any,
     *,
@@ -256,6 +346,84 @@ def _decode_envelope(body: bytes, *, symbol: str) -> Mapping[str, Any]:
 def _to_millis(value: datetime) -> int:
     moment = value if value.tzinfo is not None else value.replace(tzinfo=UTC)
     return int(moment.timestamp() * 1000)
+
+
+def read_funding_rates(
+    client: Any,
+    *,
+    symbol: str,
+    category: str,
+    start: datetime,
+    end: datetime,
+    policy: TransferPolicy,
+) -> pd.DataFrame:
+    """Read settled funding events, paging the newest-first response backwards."""
+
+    first = _to_millis(start)
+    current_end = _to_millis(end)
+    rows: list[Mapping[str, Any]] = []
+    while current_end >= first:
+        body = fetch(
+            client,
+            FUNDING_HISTORY_URL,
+            policy=policy,
+            params={
+                "category": category,
+                "symbol": symbol,
+                "startTime": first,
+                "endTime": current_end,
+                "limit": MAX_FUNDING_PER_REQUEST,
+            },
+            absent_statuses=frozenset(),
+            retryable_body=_is_rate_limited,
+        )
+        if body is None:  # pragma: no cover - no absent status is accepted
+            break
+        payload = _decode_envelope(body, symbol=symbol)
+        page = payload.get("result", {}).get("list", [])
+        if not isinstance(page, list):
+            raise AcquisitionError(f"Bybit funding response for {symbol} carries no list")
+        if any(not isinstance(row, dict) for row in page):
+            raise AcquisitionError(f"Bybit funding row for {symbol} is not an object")
+        if not page:
+            break
+        rows.extend(page)
+        try:
+            oldest = min(int(row["fundingRateTimestamp"]) for row in page)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise AcquisitionError(
+                f"Bybit funding row for {symbol} has no whole timestamp"
+            ) from exc
+        if oldest <= first:
+            break
+        next_end = oldest - 1
+        if next_end >= current_end:
+            raise AcquisitionError(
+                f"Bybit funding pagination for {symbol} did not advance"
+            )
+        current_end = next_end
+    if not rows:
+        return empty_series_frame("funding_rate")
+    try:
+        frame = pd.DataFrame(
+            {
+                "date": pd.to_datetime(
+                    pd.Series(
+                        [row["fundingRateTimestamp"] for row in rows], dtype="int64"
+                    ),
+                    unit="ms",
+                    utc=True,
+                ),
+                "funding_rate": [row["fundingRate"] for row in rows],
+            }
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise AcquisitionError(f"invalid Bybit funding row for {symbol}: {exc}") from exc
+    canonical = canonical_series_frame(frame, kind="funding_rate", timeframe="8h")
+    return canonical[
+        (canonical["date"] >= pd.Timestamp(start))
+        & (canonical["date"] <= pd.Timestamp(end))
+    ].reset_index(drop=True)
 
 
 __all__ = [

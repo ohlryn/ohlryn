@@ -47,9 +47,9 @@ to: what is true, stated normatively, for when you need the exact rule.
   interval-complete reads, strategy DataFrame projection, source adapters,
   historical/live lifecycle, and application query boundary.
 - [Market data acquisition](market-data-acquisition.md) — obtaining public
-  exchange candles into that same layout: the two Binance sources, the archive
-  format properties that are undeclared and have changed, checksum
-  verification, and how absence, failure and gaps are kept apart.
+  exchange candles and derivative series into that same layout: verified
+  archives, current REST contracts, and how absence, failure and gaps are kept
+  apart.
 - [Trading calendar runtime](trading-calendar.md) — canonical profiles,
   order-eligibility and next-open semantics, candle-overlap filtering, and
   library-backed NYSE holiday and early-close boundaries.

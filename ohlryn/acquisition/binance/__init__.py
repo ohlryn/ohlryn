@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import logging
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Final
@@ -33,9 +33,29 @@ from ohlryn.acquisition.binance._archive import (
     verify_checksum,
 )
 from ohlryn.acquisition.binance._rest import FUTURES_KLINES_URL, SPOT_KLINES_URL, fetch_klines
+from ohlryn.acquisition.binance._series import (
+    _require_statistics_timeframe,
+    fetch_funding_rates,
+    fetch_open_interest,
+    fetch_taker_volume,
+    plan_funding_archive_segments,
+    plan_metrics_archive_segments,
+    read_funding_archive,
+    read_metrics_archive,
+    read_taker_archive,
+)
 from ohlryn.acquisition.errors import AcquisitionDependencyError, AcquisitionError
-from ohlryn.acquisition.pipeline import BulkOutcome, acquire_candles
-from ohlryn.acquisition.result import CandleAcquisitionResult, UnavailableSegment
+from ohlryn.acquisition.pipeline import BulkOutcome, acquire_candles, as_utc
+from ohlryn.acquisition.result import (
+    CandleAcquisitionResult,
+    SeriesAcquisitionResult,
+    UnavailableSegment,
+)
+from ohlryn.acquisition.series import (
+    publish_series,
+    read_stored_series,
+    resolve_series_destination,
+)
 from ohlryn.acquisition.transfer import TransferPolicy, fetch, open_client
 from ohlryn.data import parse_timeframe
 
@@ -275,11 +295,372 @@ def _read_segment(
     return read_archive_frame(payload, segment=segment, timeframe=timeframe)
 
 
+def _require_derivative_pair(pair: str) -> str:
+    market = market_for_pair(pair)
+    if market is not BinanceMarket.USD_M_FUTURES:
+        raise AcquisitionError(
+            f"{pair} is spot; funding, open interest and taker volume require "
+            "a USD-margined futures pair"
+        )
+    return symbol_for_pair(pair)
+
+
+def _series_resume_point(
+    pair: str,
+    timeframe: str,
+    kind: str,
+    *,
+    data_dir: Path,
+    venue: str,
+    requested_start: datetime,
+) -> datetime:
+    destination = resolve_series_destination(
+        pair,
+        timeframe,
+        kind,
+        data_dir=data_dir,
+        venue=venue,
+    )
+    stored = read_stored_series(destination, kind=kind, timeframe=timeframe)
+    if stored.empty or requested_start < stored["date"].min().to_pydatetime():
+        return requested_start
+    return max(requested_start, stored["date"].max().to_pydatetime())
+
+
+def _download_series_segments(
+    client: Any,
+    segments: tuple[ArchiveSegment, ...],
+    *,
+    policy: TransferPolicy,
+    verify_checksums: bool,
+    reader: Any,
+) -> tuple[
+    list[pd.DataFrame],
+    tuple[UnavailableSegment, ...],
+    tuple[ArchiveSegment, ...],
+]:
+    """Read independent archives while retaining every unpublished segment."""
+
+    def read(
+        segment: ArchiveSegment,
+    ) -> tuple[pd.DataFrame | None, UnavailableSegment | None, datetime | None]:
+        try:
+            payload = fetch(client, segment.url, policy=policy)
+            if payload is None:
+                return None, None, segment.start
+            if verify_checksums:
+                published = fetch(client, segment.checksum_url, policy=policy)
+                if published is None:
+                    raise AcquisitionError(
+                        f"archive {segment.name} publishes no checksum to verify it against; "
+                        "pass verify_checksums=False to accept it unverified"
+                    )
+                verify_checksum(payload, published, name=segment.name)
+            return reader(payload, segment), None, None
+        except AcquisitionDependencyError:
+            raise
+        except AcquisitionError as exc:
+            logger.warning("archive segment %s unavailable: %s", segment.name, exc)
+            return None, UnavailableSegment(segment.name, str(exc)), segment.start
+
+    with ThreadPoolExecutor(max_workers=policy.concurrency) as pool:
+        outcomes = list(pool.map(read, segments))
+    uncovered_starts = {start for _, _, start in outcomes if start is not None}
+    return (
+        [frame for frame, _, _ in outcomes if frame is not None and not frame.empty],
+        tuple(failure for _, failure, _ in outcomes if failure is not None),
+        tuple(segment for segment in segments if segment.start in uncovered_starts),
+    )
+
+
+def _rest_outcome(
+    read: Any,
+    *,
+    name: str,
+) -> tuple[pd.DataFrame | None, tuple[UnavailableSegment, ...]]:
+    try:
+        return read(), ()
+    except AcquisitionDependencyError:
+        raise
+    except AcquisitionError as exc:
+        logger.warning("%s unavailable: %s", name, exc)
+        return None, (UnavailableSegment(name, str(exc)),)
+
+
+def download_binance_funding_rate(
+    pair: str,
+    *,
+    start: datetime,
+    end: datetime,
+    data_dir: Path,
+    venue: str = BINANCE_VENUE,
+    policy: TransferPolicy | None = None,
+    verify_checksums: bool = True,
+    as_of: datetime | None = None,
+    client: Any | None = None,
+) -> SeriesAcquisitionResult:
+    """Acquire actual USD-M funding settlements from archive plus REST."""
+
+    transfer = TransferPolicy() if policy is None else policy
+    symbol = _require_derivative_pair(pair)
+    moment = datetime.now(tz=UTC) if as_of is None else as_utc(as_of)
+    window_start, window_end = as_utc(start), as_utc(end)
+    fetch_start = _series_resume_point(
+        pair,
+        "8h",
+        "funding_rate",
+        data_dir=data_dir,
+        venue=venue,
+        requested_start=window_start,
+    )
+
+    session: Any = open_client(transfer) if client is None else client
+    owns_client = client is None
+    try:
+        archive_end = min(window_end, moment - _ARCHIVE_PUBLICATION_LAG)
+        segments = plan_funding_archive_segments(
+            symbol=symbol,
+            start=fetch_start.date(),
+            end=archive_end.date(),
+        )
+        frames, unavailable, uncovered = _download_series_segments(
+            session,
+            segments,
+            policy=transfer,
+            verify_checksums=verify_checksums,
+            reader=lambda payload, segment: read_funding_archive(
+                payload,
+                segment=segment,
+            ),
+        )
+        delivered = [frame["date"].max().to_pydatetime() for frame in frames]
+        tail_start = max(delivered) + timedelta(milliseconds=1) if delivered else fetch_start
+        if uncovered:
+            tail_start = min(tail_start, min(segment.start for segment in uncovered))
+        rest, rest_unavailable = _rest_outcome(
+            lambda: fetch_funding_rates(
+                session,
+                symbol=symbol,
+                start=tail_start,
+                end=min(window_end, moment),
+                policy=transfer,
+            ),
+            name=f"Binance funding REST {tail_start.isoformat()}..{window_end.isoformat()}",
+        )
+        if rest is not None:
+            frames.append(rest)
+        return publish_series(
+            pair=pair,
+            timeframe="8h",
+            kind="funding_rate",
+            start=window_start,
+            end=window_end,
+            data_dir=data_dir,
+            venue=venue,
+            frames=frames,
+            unavailable_segments=(*unavailable, *rest_unavailable),
+            as_of=moment,
+        )
+    finally:
+        if owns_client:
+            session.close()
+
+
+def download_binance_open_interest(
+    pair: str,
+    timeframe: str,
+    *,
+    start: datetime,
+    end: datetime,
+    data_dir: Path,
+    venue: str = BINANCE_VENUE,
+    policy: TransferPolicy | None = None,
+    verify_checksums: bool = True,
+    as_of: datetime | None = None,
+    client: Any | None = None,
+) -> SeriesAcquisitionResult:
+    """Acquire five-minute metrics, resampled to a published OI interval."""
+
+    step = _require_statistics_timeframe(timeframe)
+    transfer = TransferPolicy() if policy is None else policy
+    symbol = _require_derivative_pair(pair)
+    moment = datetime.now(tz=UTC) if as_of is None else as_utc(as_of)
+    window_start, window_end = as_utc(start), as_utc(end)
+    fetch_start = _series_resume_point(
+        pair,
+        timeframe,
+        "oi",
+        data_dir=data_dir,
+        venue=venue,
+        requested_start=window_start,
+    )
+
+    session: Any = open_client(transfer) if client is None else client
+    owns_client = client is None
+    try:
+        archive_end = min(window_end, moment - _ARCHIVE_PUBLICATION_LAG)
+        segments = plan_metrics_archive_segments(
+            symbol=symbol,
+            start=fetch_start.date(),
+            end=archive_end.date(),
+        )
+        frames, unavailable, uncovered = _download_series_segments(
+            session,
+            segments,
+            policy=transfer,
+            verify_checksums=verify_checksums,
+            reader=lambda payload, segment: read_metrics_archive(
+                payload,
+                segment=segment,
+                timeframe=step,
+            ),
+        )
+        # The REST statistics endpoint explicitly retains the latest month.
+        retention_floor = (
+            pd.Timestamp(moment) - pd.DateOffset(months=1)
+        ).to_pydatetime()
+        rest_start = max(fetch_start, retention_floor)
+        unreachable = tuple(
+            UnavailableSegment(
+                segment.name,
+                "the archive was not published and the REST endpoint retains "
+                "only the latest one month",
+            )
+            for segment in uncovered
+            if segment.start < rest_start
+            and segment.name not in {failure.name for failure in unavailable}
+        )
+        rest: pd.DataFrame | None = None
+        rest_unavailable: tuple[UnavailableSegment, ...] = ()
+        if rest_start <= min(window_end, moment):
+            rest, rest_unavailable = _rest_outcome(
+                lambda: fetch_open_interest(
+                    session,
+                    symbol=symbol,
+                    timeframe=timeframe,
+                    start=rest_start,
+                    end=min(window_end, moment),
+                    policy=transfer,
+                ),
+                name=(
+                    f"Binance open-interest REST {rest_start.isoformat()}"
+                    f"..{window_end.isoformat()}"
+                ),
+            )
+        if rest is not None:
+            frames.append(rest)
+        return publish_series(
+            pair=pair,
+            timeframe=timeframe,
+            kind="oi",
+            start=window_start,
+            end=window_end,
+            data_dir=data_dir,
+            venue=venue,
+            frames=frames,
+            unavailable_segments=(*unavailable, *unreachable, *rest_unavailable),
+            as_of=moment,
+        )
+    finally:
+        if owns_client:
+            session.close()
+
+
+def download_binance_taker_volume(
+    pair: str,
+    timeframe: str,
+    *,
+    start: datetime,
+    end: datetime,
+    data_dir: Path,
+    venue: str = BINANCE_VENUE,
+    policy: TransferPolicy | None = None,
+    verify_checksums: bool = True,
+    as_of: datetime | None = None,
+    client: Any | None = None,
+) -> SeriesAcquisitionResult:
+    """Acquire kline taker-buy totals from archive plus the REST tail."""
+
+    interval = binance_interval(timeframe)
+    step = parse_timeframe(timeframe)
+    transfer = TransferPolicy() if policy is None else policy
+    symbol = _require_derivative_pair(pair)
+    moment = datetime.now(tz=UTC) if as_of is None else as_utc(as_of)
+    window_start, window_end = as_utc(start), as_utc(end)
+    fetch_start = _series_resume_point(
+        pair,
+        timeframe,
+        "taker_volume",
+        data_dir=data_dir,
+        venue=venue,
+        requested_start=window_start,
+    )
+
+    session: Any = open_client(transfer) if client is None else client
+    owns_client = client is None
+    try:
+        archive_end = min(window_end, moment - _ARCHIVE_PUBLICATION_LAG)
+        segments = plan_archive_segments(
+            symbol=symbol,
+            interval=interval,
+            market_segment=BinanceMarket.USD_M_FUTURES.vision_segment,
+            start=fetch_start.date(),
+            end=archive_end.date(),
+        )
+        frames, unavailable, uncovered = _download_series_segments(
+            session,
+            segments,
+            policy=transfer,
+            verify_checksums=verify_checksums,
+            reader=lambda payload, segment: read_taker_archive(
+                payload,
+                segment=segment,
+                timeframe=step,
+            ),
+        )
+        delivered = [frame["date"].max().to_pydatetime() for frame in frames]
+        tail_start = max(delivered) + step if delivered else fetch_start
+        if uncovered:
+            tail_start = min(tail_start, min(segment.start for segment in uncovered))
+        rest, rest_unavailable = _rest_outcome(
+            lambda: fetch_taker_volume(
+                session,
+                symbol=symbol,
+                timeframe=timeframe,
+                interval=interval,
+                start=tail_start,
+                end=min(window_end, moment),
+                policy=transfer,
+            ),
+            name=f"Binance taker REST {tail_start.isoformat()}..{window_end.isoformat()}",
+        )
+        if rest is not None:
+            frames.append(rest)
+        return publish_series(
+            pair=pair,
+            timeframe=timeframe,
+            kind="taker_volume",
+            start=window_start,
+            end=window_end,
+            data_dir=data_dir,
+            venue=venue,
+            frames=frames,
+            unavailable_segments=(*unavailable, *rest_unavailable),
+            as_of=moment,
+        )
+    finally:
+        if owns_client:
+            session.close()
+
+
 __all__ = [
     "BINANCE_VENUE",
     "BinanceMarket",
     "binance_interval",
     "download_binance_candles",
+    "download_binance_funding_rate",
+    "download_binance_open_interest",
+    "download_binance_taker_volume",
     "market_for_pair",
     "symbol_for_pair",
 ]
