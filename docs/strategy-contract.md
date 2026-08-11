@@ -267,11 +267,18 @@ duplicating counters that can drift.
   scale reaches signalled and ranked entries only: a grid level filling against
   a resting ladder and an addition to an open position are unscaled.
   Thresholds and production decisions behind every answer are private inputs.
+  `ohlryn.backtest.CircuitBreakerRiskManager` is one concrete implementation:
+  it derives normal, defensive, and blocked states from explicit reference
+  observations and closed trades. It supplies no policy defaults. A disabled
+  subsystem has its own explicit spec, while an enabled subsystem requires
+  every threshold, resume condition, scale, and trigger action to be stated.
 
 These protocols describe what strategy source can ask for. The engine
 injects minimal in-memory implementations for one local candle frame and one
-long cash trade; no general storage, market data, risk, or execution service is
-claimed.
+long cash trade; it claims no general storage, market-data, or execution
+service. It does not construct or choose a general risk policy: a caller that
+wants the concrete risk-state service constructs it with an explicit spec and
+injects it through the same protocol as any other implementation.
 
 ## Capability preflight
 
