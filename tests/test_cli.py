@@ -308,12 +308,12 @@ def test_a_finished_run_prints_how_it_did(tmp_path: Path, capsys) -> None:
     assert "Commission:" in out
     assert "P&L Impact:" in out
     # 월별 성적은 목록이 아니라 연×월 격자다 -- 나쁜 달을 읽지 않고 보게 한다.
-    assert "월간 수익률" in out
-    grid = [line for line in out.splitlines() if line.startswith("2026년|")]
+    assert "Monthly Returns" in out
+    grid = [line for line in out.splitlines() if line.startswith("2026  |")]
     assert len(grid) == 1
     # 총합 + 12개월, 그리고 관측이 없는 달은 값이 아니라 공백이다.
     assert grid[0].count("|") == 14
-    assert grid[0].startswith("2026년| 14.24% |  0.0%  | 1.26%")
+    assert grid[0].startswith("2026  | 14.24% |  0.0%  | 1.26%")
     assert grid[0].endswith("|        |")
 
 
@@ -337,7 +337,7 @@ def test_a_named_metric_set_prints_in_full_beside_the_summary(tmp_path: Path, ca
     out = capsys.readouterr().out
     # 요약은 그대로 나오고,
     assert "ROI" in out
-    assert "월간 수익률" in out
+    assert "Monthly Returns" in out
     # 요청한 묶음만 아래에 붙는다.
     assert "gross-attribution (USDT)" in out
     assert "instrument_stats" in out

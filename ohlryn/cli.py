@@ -97,7 +97,8 @@ def build_parser() -> argparse.ArgumentParser:
         choices=renderer_names(),
         help=(
             "How the finished run is drawn. "
-            f"Defaults to {DEFAULT_RENDERER}, the vector-backtester layout."
+            f"Defaults to {DEFAULT_RENDERER}, a two-column summary with a "
+            "year-by-month returns grid."
         ),
     )
     backtest.add_argument(

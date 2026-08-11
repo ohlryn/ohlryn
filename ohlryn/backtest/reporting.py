@@ -195,6 +195,26 @@ class LiquidationRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class ReportBenchmark:
+    """One caller-supplied comparison return carried into presentation.
+
+    A benchmark is not derivable from a run artifact's result ledgers: its
+    market path and weighting policy are separate inputs. Keeping that value on
+    the report model lets a renderer remain model-only without pretending the
+    engine observed prices the artifact does not contain.
+    """
+
+    benchmark_id: str
+    label: str
+    return_percent: int | float
+
+    def __post_init__(self) -> None:
+        _require_string(self.benchmark_id, "report benchmark id")
+        _require_string(self.label, "report benchmark label")
+        _require_finite_number(self.return_percent, "report benchmark return")
+
+
+@dataclass(frozen=True, slots=True)
 class CanonicalReportModel:
     """Immutable typed view constructed from canonical artifact inputs."""
 
@@ -214,6 +234,7 @@ class CanonicalReportModel:
         )
     )
     orders: tuple[OrderRecord, ...] = ()
+    benchmark: ReportBenchmark | None = None
 
 
 ReportMetricValue = (
@@ -916,6 +937,7 @@ __all__ = [
     "EquityPoint",
     "GenericReport",
     "LiquidationRecord",
+    "ReportBenchmark",
     "ReportDefinition",
     "ReportDefinitionRegistry",
     "ReportMetric",

@@ -76,7 +76,7 @@ of them you see and in what shape.
 
 | `--renderer` | Draws |
 | --- | --- |
-| `vector` (default) | The summary above: headline metrics in two columns, then the year-by-month grid |
+| `summary-grid` (default) | The summary above: headline metrics in two columns, then the year-by-month grid |
 | `plain` | Every metric of every set, one per line, nothing derived or left out |
 
 ```bash
