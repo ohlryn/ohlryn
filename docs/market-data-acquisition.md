@@ -136,6 +136,142 @@ rows were therefore captured on 2026-08-10, alongside the three REST response
 shapes. They are fixtures rather than assumptions, and every archive still goes
 through its published checksum before a row is used.
 
+## Instrument metadata is an observation, not a rule with a start date
+
+An exchange publishes the price and quantity increments an order has to respect.
+Those are facts about the venue rather than choices a user should copy into a
+config, so `ohlryn download` records them beside the candles it already writes:
+one file per pair, because an increment belongs to the instrument and not to a
+timeframe.
+
+```text
+{venue}/{instrument}-instrument.jsonl
+{venue}/futures/{instrument}-instrument.jsonl
+```
+
+The file is line-delimited JSON rather than a frame. What each venue publishes
+differs by venue, the venue's own entry is kept verbatim beside the reading, and
+this file is meant to be read by a person checking what was claimed.
+
+Each line records the identified instrument, when it was observed, and six
+values: the price increment, the quantity increment, the minimum quantity, the
+minimum order value, the settlement currency and the contract multiplier.
+**Values are stored as the exact decimal strings the exchange published.**
+`0.00001` has no exact float, and no consumer needs a number yet, so rounding
+here would only bake an error into the record that a later quantization change
+has to trust. Parse them with `Decimal`, never with `float`.
+
+**A value the venue does not publish stays absent.** Filling in `1` for a
+contract multiplier or `0` for a minimum would be indistinguishable from the
+exchange having declared it. Each absent field names why it is absent in
+`unavailable_fields`, so "this venue does not publish it" stays different from
+"nobody looked".
+
+**This change collects and attests; it applies nothing.** Nothing in the
+backtest reads these files, no order is quantized against them, and no existing
+candle, funding, open-interest or taker file changes path or bytes. Applying an
+increment to sizing or fills is a separate contract with a separate question to
+answer first, which is the next one.
+
+### `observed_at` is not `effective_from`
+
+A snapshot says when *we* first saw this content. That bounds the rule's start
+from one side and says nothing at all about the other, so a snapshot taken today
+cannot be applied to a candle from last year. The storage is shaped so that this
+stays true rather than merely stated:
+
+- **The file is a function of the content, not of the request.** Re-observing an
+  unchanged instrument writes nothing at all — same bytes, same modification
+  time. The re-observation is still a fact the run knows, and it is carried by
+  `InstrumentAcquisitionResult` instead of by rewriting a file to say the same
+  thing with a newer timestamp.
+- **The file is append-only.** A rule that changes appends a line and leaves the
+  earlier observation in place, because overwriting it would erase the only
+  evidence that the rule was ever different. A rule that changes and later
+  changes back is recorded three times: those are three observations, and
+  collapsing them would claim it never moved.
+
+Two digests keep those roles apart. `fingerprint` covers the identified
+instrument and the six values, and is the **only** thing that decides whether a
+line is appended — the reasons absent fields are absent are our prose rather
+than the exchange's statement, and an exchange field this snapshot does not
+model is not part of what it claims. `payload_fingerprint` covers the venue's
+entry verbatim and is the **evidence**: it says which response a recorded value
+was read out of. So Bybit moving a risk ceiling changes the second and not the
+first, and the recorded line keeps pointing at the response its values came
+from.
+
+Both are recomputed when a file is read back, and a line that no longer matches
+either one is refused rather than read as something the exchange said. Be
+precise about what that covers: the identified instrument, the six values, and
+the venue's entry. It does **not** cover `observed_at` or the absence reasons —
+those are deliberately outside `fingerprint` so that a run happening, or our
+rewording a sentence, does not append an observation, and the consequence is
+that neither is attested. These digests catch a damaged or hand-edited line;
+they are not tamper-evidence against someone who can edit the file, who can
+recompute them as easily as we can.
+
+### The four markets disagree about every field
+
+Measured against the live endpoints on 2026-08-13. Every difference here fails
+by producing `None` rather than by raising.
+
+| | Binance spot | Binance USDⓈ-M | Bybit spot | Bybit linear |
+| --- | --- | --- | --- | --- |
+| endpoint | `/api/v3/exchangeInfo` | `/fapi/v1/exchangeInfo` | `/v5/market/instruments-info` | same, `category=linear` |
+| honours `symbol` | yes | **no — answers with all 865 symbols, 1.07 MB** | yes | yes |
+| price increment | `PRICE_FILTER.tickSize` | `PRICE_FILTER.tickSize` | `priceFilter.tickSize` | `priceFilter.tickSize` |
+| quantity increment | `LOT_SIZE.stepSize` | `LOT_SIZE.stepSize` | **`lotSizeFilter.basePrecision`** | `lotSizeFilter.qtyStep` |
+| minimum quantity | `LOT_SIZE.minQty` | `LOT_SIZE.minQty` | `lotSizeFilter.minOrderQty` | `lotSizeFilter.minOrderQty` |
+| minimum order value | **`NOTIONAL.minNotional`** | **`MIN_NOTIONAL.notional`** | `lotSizeFilter.minOrderAmt` | `lotSizeFilter.minNotionalValue` |
+| settlement currency | not published | `marginAsset` | not published | `settleCoin` |
+| contract multiplier | not published | not published | not published | not published |
+
+Three of those need saying in full.
+
+**Binance spells the minimum order value differently on each of its own
+markets.** Spot publishes a `NOTIONAL` filter carrying `minNotional`; USDⓈ-M
+publishes a `MIN_NOTIONAL` filter carrying `notional`. Reading one spelling for
+both loses the value on the other, and the result is indistinguishable from a
+venue that publishes no minimum at all. The older spot `MIN_NOTIONAL` filter is
+still documented and still read.
+
+**Precision is not increment.** The published USDⓈ-M documentation says of
+`pricePrecision`: "please do not use it as tickSize". The capture shows why —
+two declared decimals against a `0.10` tick. Only the filters are read.
+
+**Bybit spot publishes no step at all.** Its quantity increment is
+`basePrecision` and its minimum order value is `minOrderAmt`, where linear
+publishes `qtyStep` and `minNotionalValue`. Neither spot market publishes a
+settlement currency, and none of the four publishes a contract multiplier, so
+that field is carried and named absent rather than filled in. It is also where a
+market that does have one — an option, an equity with banded ticks — would put
+it without a second envelope.
+
+### What is asked, and what happens when it fails
+
+The USDⓈ-M response is fetched **once per run** and shared by every futures pair,
+because asking again per pair costs a megabyte for nothing. Spot and Bybit are
+asked for by name, so one unlisted symbol cannot refuse the whole batch — a
+`symbols=[...]` batch containing one invalid symbol answers HTTP 400 for all of
+them.
+
+A failed observation never becomes a file. An unreachable endpoint, a refusal
+delivered inside a 200 body, a symbol the response does not list, a delisted
+symbol answering `retCode: 0` with an empty list, a missing `PRICE_FILTER`, an
+increment that is not a positive number — each is reported through
+`InstrumentAcquisitionResult.unavailable_reason` with nothing written, because a
+zero-length or half-filled file would later be read as the venue's answer.
+
+The two acquisitions fail independently and are reported that way.
+`CandleAcquisitionResult.complete` continues to answer about candles alone:
+translating a metadata failure into candle incompleteness would make a candle
+consumer doubt candles that are correct. The command prints each on its own line
+and its exit code is the conjunction, so a metadata failure exits 1 with the
+candles written. `--no-instrument-metadata` declines the pass entirely, and a
+source whose instrument information this package does not read yet says so
+rather than passing over it in silence.
+
 ## What the sources do not declare
 
 Two properties of the archive are undeclared and have both changed. Measured
@@ -381,6 +517,22 @@ changelogs on 2026-08-10 against live endpoints and official documentation:
 - <https://bybit-exchange.github.io/docs/v5/market/history-fund-rate> and the
   <https://bybit-exchange.github.io/docs/changelog/v5> official changelog —
   newest-first history, 200-row pages, and symbol-specific funding intervals.
+
+Checked the instrument-metadata sources on 2026-08-13 against live endpoints and
+official documentation:
+
+- <https://developers.binance.com/docs/binance-spot-api-docs/rest-api/general-endpoints>
+  — `/api/v3/exchangeInfo` parameters, the `NOTIONAL` and `MIN_NOTIONAL` filter
+  types, and the `symbol`/`symbols` filtering it honours.
+- <https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Exchange-Information>
+  — `/fapi/v1/exchangeInfo`, its `MIN_NOTIONAL.notional` spelling, `marginAsset`,
+  and the "please do not use it as tickSize" note on `pricePrecision`.
+- <https://bybit-exchange.github.io/docs/v5/market/instrument> — the
+  `category`-specific `lotSizeFilter` shape, `settleCoin`, and the `Trading`
+  default that makes a delisted symbol answer with an empty list.
+
+The four captured responses behind those rows are in
+`tests/fixtures/instrument_metadata`.
 - <https://www.okx.com/docs-v5/en/#public-data-rest-api-get-funding-rate-history>
   and the <https://www.okx.com/docs-v5/log_en/> official changelog — actual
   `realizedRate`, three-month history, reverse `after` pagination, the 400-row

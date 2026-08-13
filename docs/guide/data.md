@@ -52,6 +52,31 @@ Three things worth knowing before you rely on it:
   interval asked for is present, `1` that files were written with gaps left,
   `2` that nothing usable arrived. A gap is reported, never interpolated.
 
+## What else it records
+
+Alongside the candles, each pair's published execution constraints are recorded
+in `{venue}/{instrument}-instrument.jsonl` — the price and quantity increments
+an order has to respect, the minimums, and the settlement currency where the
+venue declares one. You do not put these in a config: the exchange already
+publishes them, so the download collects them.
+
+You can read the file, and it is worth knowing what it does and does not say:
+
+- **It says when we looked, not when the rule started.** A line records the
+  first moment we saw that content. It is not an effective date, so it cannot be
+  applied to a candle from before it — and nothing in a backtest applies it at
+  all yet.
+- **Running again writes nothing** when the exchange says the same thing. When
+  the exchange changes something, a line is appended and the earlier one stays.
+- **A value the venue does not publish is absent, not zero.** Binance spot
+  declares no settlement currency and none of the supported markets declares a
+  contract multiplier; each blank names why it is blank.
+
+It is collected for `binance` and `bybit`; other sources say so and carry on.
+`--no-instrument-metadata` skips the pass, which costs one request per pair.
+A pair whose metadata could not be read exits `1` with the candles still
+written, and names the pair on the error stream.
+
 What each source does differently — and each one does something differently —
 is in [Market data acquisition](../market-data-acquisition.md).
 

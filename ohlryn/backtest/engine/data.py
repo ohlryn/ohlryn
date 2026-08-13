@@ -489,6 +489,22 @@ def resolve_series_file(
     )
 
 
+def resolve_instrument_file(pair: str, *, data_dir: Path, exchange: str) -> Path:
+    """Where the observed execution constraints for a pair are recorded.
+
+    Answered here beside the candle and series paths so one module keeps saying
+    where a pair's files live. Increments belong to the instrument rather than
+    to a timeframe, so there is one file per pair rather than one per series,
+    and it is line-delimited JSON rather than a frame because what a venue
+    publishes differs by venue and is kept verbatim alongside the reading.
+    """
+
+    name = f"{_pair_to_filename(pair)}-instrument.jsonl"
+    if ":" in pair:
+        return data_dir / exchange / _DERIVATIVE_SERIES_DIR / name
+    return data_dir / exchange / name
+
+
 def load_series_data(
     pair: str,
     timeframe: str,

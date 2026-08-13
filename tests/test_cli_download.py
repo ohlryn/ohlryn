@@ -4,6 +4,11 @@ The interesting part is the exit code. A download that could not reach a source
 still writes the candles it did get, so "it wrote a file" is not the same as
 "the series is complete" and only the exit code carries that difference to a
 script.
+
+The command acquires two different things, and they fail independently. Candles
+that arrived stay correct when the instrument's published increments could not
+be read, and the reverse holds too, so each is reported on its own line and the
+exit code is the conjunction.
 """
 
 from __future__ import annotations
@@ -14,8 +19,36 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from ohlryn.acquisition import AcquisitionError, CandleAcquisitionResult, UnavailableSegment
+from ohlryn.acquisition import (
+    AcquisitionError,
+    CandleAcquisitionResult,
+    InstrumentAcquisitionResult,
+    InstrumentSnapshot,
+    UnavailableSegment,
+)
 from ohlryn.cli import main
+
+
+def _snapshot(pair: str = "BTC/USDT") -> InstrumentSnapshot:
+    return InstrumentSnapshot(
+        source="binance",
+        market="spot",
+        symbol="BTCUSDT",
+        pair=pair,
+        observed_at=datetime(2026, 8, 13, 12, tzinfo=UTC),
+        price_increment="0.01000000",
+        quantity_increment="0.00001000",
+    )
+
+
+def _instrument(pair: str = "BTC/USDT", **overrides) -> InstrumentAcquisitionResult:
+    defaults = {
+        "pair": pair,
+        "path": Path(f"data/binance/{pair.replace('/', '_')}-instrument.jsonl"),
+        "snapshot": _snapshot(pair),
+        "written": True,
+    }
+    return InstrumentAcquisitionResult(**{**defaults, **overrides})
 
 
 def _result(**overrides) -> CandleAcquisitionResult:
@@ -38,7 +71,23 @@ def _result(**overrides) -> CandleAcquisitionResult:
 
 
 @pytest.fixture
-def calls(monkeypatch):
+def instruments(monkeypatch):
+    """Record what the command asked the instrument downloader for."""
+
+    recorded: list[dict] = []
+    outcomes: list[InstrumentAcquisitionResult] = []
+
+    def download(pairs, **kwargs):
+        recorded.append({"pairs": list(pairs), **kwargs})
+        return tuple(outcomes) if outcomes else tuple(_instrument(pair) for pair in pairs)
+
+    for name in ("binance", "bybit"):
+        monkeypatch.setattr(f"ohlryn.acquisition.download_{name}_instruments", download)
+    return recorded, outcomes
+
+
+@pytest.fixture
+def calls(monkeypatch, instruments):
     """Record what the command asked the downloader for."""
 
     recorded: list[dict] = []
@@ -217,7 +266,7 @@ def test_a_source_that_cannot_be_read_at_all_is_an_error_rather_than_an_incomple
 
 
 @pytest.fixture
-def venue_calls(monkeypatch):
+def venue_calls(monkeypatch, instruments):
     """Record which venue downloader the command reached for."""
 
     recorded: list[dict] = []
@@ -332,3 +381,129 @@ def test_declining_checksums_on_a_source_that_publishes_none_is_refused(
 
     assert code == 2
     assert "publishes no archive checksums" in capsys.readouterr().err
+
+
+# --------------------------------------------------------------------------
+# The instrument metadata acquired alongside the candles
+# --------------------------------------------------------------------------
+
+
+def test_each_pair_is_asked_about_once_however_many_timeframes_it_has(calls, instruments) -> None:
+    # An increment belongs to the instrument, not to a timeframe. Asking per
+    # timeframe would repeat an identical request, and on USDⓈ-M each repeat is
+    # a megabyte.
+    recorded, _ = instruments
+
+    main(
+        [
+            "download",
+            "--pair",
+            "BTC/USDT",
+            "ETH/USDT",
+            "--timeframe",
+            "1h",
+            "1d",
+            "--start",
+            "2025-03-01",
+            "--data",
+            "candles",
+        ]
+    )
+
+    assert len(recorded) == 1
+    assert recorded[0]["pairs"] == ["BTC/USDT", "ETH/USDT"]
+    assert recorded[0]["data_dir"] == Path("candles")
+    assert recorded[0]["venue"] == "binance"
+
+
+def test_a_recorded_snapshot_and_an_unchanged_one_are_told_apart(
+    calls, instruments, capsys
+) -> None:
+    _, outcomes = instruments
+    outcomes.append(_instrument("BTC/USDT", written=False))
+
+    code = main(["download", "--pair", "BTC/USDT", "--timeframe", "1d", "--start", "2025-03-01"])
+
+    assert code == 0
+    assert "BTC/USDT instrument: unchanged ->" in capsys.readouterr().out
+
+
+def test_metadata_that_could_not_be_read_does_not_hide_behind_the_candles(
+    calls, instruments, capsys
+) -> None:
+    _, outcomes = instruments
+    outcomes.append(
+        _instrument(
+            "BTC/USDT",
+            snapshot=None,
+            written=False,
+            unavailable_reason="Binance spot exchange information does not list BTCUSDT",
+        )
+    )
+
+    code = main(["download", "--pair", "BTC/USDT", "--timeframe", "1d", "--start", "2025-03-01"])
+
+    captured = capsys.readouterr()
+    # The candles are still written and still reported; only the exit code and
+    # the error stream say the run is not complete.
+    assert "3 candles" in captured.out
+    assert "instrument unavailable: BTC/USDT: Binance spot exchange information" in captured.err
+    assert code == 1
+
+
+def test_the_metadata_pass_can_be_declined(calls, instruments, capsys) -> None:
+    recorded, _ = instruments
+
+    code = main(
+        [
+            "download",
+            "--pair",
+            "BTC/USDT",
+            "--timeframe",
+            "1d",
+            "--start",
+            "2025-03-01",
+            "--no-instrument-metadata",
+        ]
+    )
+
+    assert code == 0
+    assert recorded == []
+    assert "instrument" not in capsys.readouterr().out
+
+
+def test_a_run_wide_metadata_failure_is_one_sentence_rather_than_a_traceback(
+    calls, monkeypatch, capsys
+) -> None:
+    def refuse(pairs, **kwargs):
+        raise AcquisitionError("acquiring market data needs the optional download dependency")
+
+    monkeypatch.setattr("ohlryn.acquisition.download_binance_instruments", refuse)
+
+    code = main(["download", "--pair", "BTC/USDT", "--timeframe", "1d", "--start", "2025-03-01"])
+
+    captured = capsys.readouterr()
+    assert code == 1
+    assert "3 candles" in captured.out
+    assert "instrument metadata error: acquiring market data needs" in captured.err
+
+
+def test_a_source_whose_instrument_information_is_not_read_yet_says_so(venue_calls, capsys) -> None:
+    code = main(
+        [
+            "download",
+            "--pair",
+            "BTC/USDT:USDT",
+            "--timeframe",
+            "1d",
+            "--start",
+            "2025-03-01",
+            "--source",
+            "okx",
+        ]
+    )
+
+    # Not collecting it is not an incomplete acquisition; saying nothing at all
+    # would be the part that misleads.
+    assert code == 0
+    assert "no instrument metadata is collected for okx" in capsys.readouterr().err

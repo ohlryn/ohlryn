@@ -25,12 +25,20 @@ import json
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
+from functools import partial
 from pathlib import Path
 from typing import Any, Final
 
 import pandas as pd
 
 from ohlryn.acquisition.errors import AcquisitionError
+from ohlryn.acquisition.instruments import (
+    InstrumentAcquisitionResult,
+    InstrumentSnapshot,
+    acquire_instrument,
+    build_snapshot,
+    require_pairs,
+)
 from ohlryn.acquisition.pipeline import acquire_candles
 from ohlryn.acquisition.result import (
     CandleAcquisitionResult,
@@ -51,6 +59,7 @@ from ohlryn.data import parse_timeframe
 BYBIT_VENUE: Final = "bybit"
 KLINE_URL: Final = "https://api.bybit.com/v5/market/kline"
 FUNDING_HISTORY_URL: Final = "https://api.bybit.com/v5/market/funding/history"
+INSTRUMENTS_URL: Final = "https://api.bybit.com/v5/market/instruments-info"
 
 # The endpoint clamps a larger request to this without saying so, and answers
 # an over-large window from its newest end.
@@ -253,6 +262,195 @@ def download_bybit_funding_rate(
             session.close()
 
 
+def download_bybit_instruments(
+    pairs: Any,
+    *,
+    data_dir: Path,
+    venue: str = BYBIT_VENUE,
+    policy: TransferPolicy | None = None,
+    as_of: datetime | None = None,
+    client: Any | None = None,
+) -> tuple[InstrumentAcquisitionResult, ...]:
+    """Record what Bybit publishes about each pair's execution constraints.
+
+    The endpoint honours ``symbol`` in both categories and answers in a few
+    hundred bytes, so each pair is asked for by name and one unlisted symbol
+    costs only its own snapshot.
+    """
+
+    requested = require_pairs(pairs)
+    transfer = TransferPolicy() if policy is None else policy
+    moment = (
+        datetime.now(tz=UTC)
+        if as_of is None
+        else (as_of.replace(tzinfo=UTC) if as_of.tzinfo is None else as_of.astimezone(UTC))
+    )
+    session: Any = open_client(transfer) if client is None else client
+    owns_client = client is None
+    try:
+        return tuple(
+            acquire_instrument(
+                pair,
+                data_dir=data_dir,
+                venue=venue,
+                read=partial(
+                    _read_bybit_instrument,
+                    session,
+                    pair=pair,
+                    policy=transfer,
+                    observed_at=moment,
+                ),
+            )
+            for pair in requested
+        )
+    finally:
+        if owns_client:
+            session.close()
+
+
+def _read_bybit_instrument(
+    client: Any,
+    *,
+    pair: str,
+    policy: TransferPolicy,
+    observed_at: datetime,
+) -> InstrumentSnapshot:
+    category = category_for_pair(pair)
+    symbol = symbol_for_pair(pair)
+    return normalize_instrument(
+        read_instrument_entry(
+            client,
+            symbol=symbol,
+            category=category,
+            policy=policy,
+        ),
+        category=category,
+        symbol=symbol,
+        pair=pair,
+        observed_at=observed_at,
+    )
+
+
+def read_instrument_entry(
+    client: Any,
+    *,
+    symbol: str,
+    category: BybitCategory,
+    policy: TransferPolicy,
+) -> Mapping[str, Any]:
+    """Read one instrument's published entry, or the reason there is none.
+
+    ``status`` defaults to ``Trading``, so a delisted symbol answers with
+    ``retCode: 0`` and an empty list — success with nothing in it, which is the
+    same shape a quiet market has elsewhere in this package and is a failure
+    here. There is nothing to snapshot and no file to write.
+    """
+
+    body = fetch(
+        client,
+        INSTRUMENTS_URL,
+        policy=policy,
+        params={"category": category.value, "symbol": symbol},
+        absent_statuses=frozenset(),
+        retryable_body=_is_rate_limited,
+    )
+    if body is None:  # pragma: no cover - unreachable while absent_statuses is empty
+        raise AcquisitionError(f"Bybit returned no instrument information for {symbol}")
+    payload = _decode_envelope(body, symbol=symbol)
+    # ``.get("result", {})`` returns None when the key is present and null, and
+    # the chained read then raises an AttributeError past the per-pair result
+    # this entry point promises. A null result is simply no list.
+    result = payload.get("result")
+    listing = result.get("list") if isinstance(result, Mapping) else None
+    if not isinstance(listing, list):
+        raise AcquisitionError(f"Bybit instrument response for {symbol} carries no list")
+    for entry in listing:
+        if isinstance(entry, dict) and entry.get("symbol") == symbol:
+            return entry
+    raise AcquisitionError(f"Bybit lists no trading {symbol} in {category.value}")
+
+
+def normalize_instrument(
+    entry: Mapping[str, Any],
+    *,
+    category: BybitCategory,
+    symbol: str,
+    pair: str,
+    observed_at: datetime,
+) -> InstrumentSnapshot:
+    """Read one published entry into a snapshot, naming what it does not carry.
+
+    Spot and linear disagree about the quantity increment in a way that reads as
+    absent rather than as an error. Linear publishes ``qtyStep``; spot publishes
+    no step at all and states the increment as ``basePrecision``. Spot likewise
+    states its minimum order value as ``minOrderAmt`` where linear states
+    ``minNotionalValue``, and publishes no ``settleCoin`` at all.
+    """
+
+    spot = category is BybitCategory.SPOT
+    lot = _nested_filter(entry, "lotSizeFilter")
+    price = _nested_filter(entry, "priceFilter")
+    values: dict[str, str | None] = {
+        "price_increment": _text(price.get("tickSize")),
+        "quantity_increment": _text(lot.get("basePrecision" if spot else "qtyStep")),
+        "min_quantity": _text(lot.get("minOrderQty")),
+        "min_notional": _text(lot.get("minOrderAmt" if spot else "minNotionalValue")),
+        "settlement_currency": None if spot else _text(entry.get("settleCoin")),
+        "contract_multiplier": None,
+    }
+    unavailable = {
+        "contract_multiplier": (
+            f"the {category.value} instruments-info entry publishes no contract multiplier"
+        )
+    }
+    if spot:
+        unavailable["settlement_currency"] = (
+            "the spot instruments-info entry publishes no settleCoin"
+        )
+    elif values["settlement_currency"] is None:
+        unavailable["settlement_currency"] = "this entry publishes no settleCoin"
+    if values["min_quantity"] is None:
+        unavailable["min_quantity"] = f"this {category.value} entry publishes no minOrderQty"
+    if values["min_notional"] is None:
+        unavailable["min_notional"] = (
+            f"this {category.value} entry publishes no minimum order value"
+        )
+    return build_snapshot(
+        source=BYBIT_VENUE,
+        market=category.value,
+        symbol=symbol,
+        pair=pair,
+        observed_at=observed_at,
+        payload=entry,
+        values=values,
+        unavailable=unavailable,
+    )
+
+
+def _nested_filter(entry: Mapping[str, Any], name: str) -> Mapping[str, Any]:
+    """One of the nested filter objects, or an empty one when it is not there.
+
+    Falling back to empty rather than raising is what makes a changed response
+    shape read as "this venue publishes no minimum" — an absence the snapshot
+    records a reason for — instead of an exception. Required fields still fail
+    closed, so a filter that carries the increments cannot vanish this quietly.
+    """
+
+    nested = entry.get(name)
+    return nested if isinstance(nested, Mapping) else {}
+
+
+def _text(value: Any) -> str | None:
+    """Keep a published string as published, and refuse anything else.
+
+    A number here would mean the endpoint changed shape. Coercing it would store
+    a rounded value under the same contract that promises the exchange's own
+    digits, so it is left absent and reported instead.
+    """
+
+    return value if type(value) is str and value else None
+
+
 def read_klines(
     client: Any,
     *,
@@ -423,12 +621,15 @@ def read_funding_rates(
 
 __all__ = [
     "BYBIT_VENUE",
+    "INSTRUMENTS_URL",
     "KLINE_URL",
     "MAX_CANDLES_PER_REQUEST",
     "BybitCategory",
     "bybit_interval",
     "category_for_pair",
     "download_bybit_candles",
+    "download_bybit_instruments",
+    "read_instrument_entry",
     "read_klines",
     "symbol_for_pair",
 ]

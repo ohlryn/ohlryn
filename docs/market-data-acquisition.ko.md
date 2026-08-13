@@ -122,6 +122,127 @@ Binance public-data README는 kline 컬럼과 checksum을 문서화하지만 `fu
 REST 응답 세 형태를 포착했습니다. 가정 대신 fixture로 고정했고, 모든 아카이브는
 여전히 행을 쓰기 전에 발행 checksum을 통과합니다.
 
+## 종목 metadata는 관측이지, 시작일 있는 규칙이 아니다
+
+거래소는 주문이 지켜야 할 가격·수량 increment를 공개합니다. 그것은 사용자가
+config에 옮겨 적을 선택지가 아니라 venue에 관한 사실이므로, `ohlryn download`가
+이미 쓰고 있는 캔들 옆에 함께 기록합니다. 페어당 파일 하나입니다 — increment는
+timeframe이 아니라 종목에 속하기 때문입니다.
+
+```text
+{venue}/{instrument}-instrument.jsonl
+{venue}/futures/{instrument}-instrument.jsonl
+```
+
+프레임이 아니라 줄 단위 JSON입니다. venue마다 공개하는 것이 다르고, venue 자신의
+entry를 읽은 값 옆에 원문 그대로 보존하며, 이 파일은 무엇이 주장됐는지 사람이
+확인하라고 있는 파일이기 때문입니다.
+
+각 줄은 식별된 종목, 관측 시각, 그리고 여섯 값을 기록합니다 — 가격 increment,
+수량 increment, 최소 수량, 최소 주문 금액, settlement 통화, contract multiplier.
+**값은 거래소가 발행한 decimal 문자열 그대로 저장합니다.** `0.00001`은 float으로
+정확히 표현되지 않고 아직 숫자를 필요로 하는 소비자도 없으므로, 여기서 반올림하면
+나중에 quantization이 신뢰해야 할 기록에 오차를 미리 구워 넣는 일밖에 되지
+않습니다. `float`이 아니라 `Decimal`로 파싱하십시오.
+
+**venue가 발행하지 않는 값은 부재로 남습니다.** contract multiplier에 `1`을,
+최소값에 `0`을 채우면 거래소가 그렇게 선언한 것과 구별되지 않습니다. 부재 필드는
+저마다 `unavailable_fields`에 부재 사유를 적으므로, "이 venue는 발행하지 않는다"와
+"아무도 조회하지 않았다"가 계속 다른 답으로 남습니다.
+
+**이 변경은 수집하고 증언할 뿐, 적용하지 않습니다.** 백테스트는 이 파일들을 읽지
+않고, 어떤 주문도 이 값으로 quantize되지 않으며, 기존 캔들·funding·open
+interest·taker 파일의 경로도 바이트도 변하지 않습니다. increment를 sizing이나
+체결에 적용하는 것은 먼저 답해야 할 질문이 따로 있는 별개의 계약이고, 그것이 다음
+차례입니다.
+
+### `observed_at`은 `effective_from`이 아니다
+
+snapshot은 *우리가* 이 내용을 처음 본 시각을 말합니다. 그것은 규칙의 시작을 한쪽
+방향으로만 한정하고 반대쪽에 대해서는 아무 말도 하지 않으므로, 오늘 찍은
+snapshot을 작년 캔들에 적용할 수 없습니다. 저장 방식 자체가 그 사실을 문장이
+아니라 구조로 유지합니다.
+
+- **파일은 요청이 아니라 내용의 함수입니다.** 바뀌지 않은 종목을 다시 관측하면
+  아무것도 쓰지 않습니다 — 같은 바이트, 같은 수정 시각입니다. 재관측은 여전히 런이
+  아는 사실이며, 같은 내용을 더 새로운 timestamp로 다시 쓰는 대신
+  `InstrumentAcquisitionResult`가 전달합니다.
+- **파일은 append-only입니다.** 규칙이 바뀌면 줄을 덧붙이고 이전 관측을 그대로
+  둡니다. 덮어쓰면 규칙이 달랐다는 유일한 증거가 사라지기 때문입니다. 바뀌었다가
+  되돌아온 규칙은 세 번 기록됩니다 — 그것은 관측 세 건이고, 합치면 규칙이 움직인
+  적 없다고 주장하는 셈입니다.
+
+두 digest가 그 역할을 갈라 둡니다. `fingerprint`는 식별된 종목과 여섯 값을 덮고,
+줄을 덧붙일지 결정하는 **유일한** 기준입니다 — 부재 사유는 거래소의 진술이 아니라
+우리 산문이고, 이 snapshot이 모델링하지 않는 거래소 필드는 이 파일이 주장하는
+내용이 아닙니다. `payload_fingerprint`는 venue의 entry 원문을 덮는 **증거**로,
+기록된 값이 어느 응답에서 나왔는지 말합니다. 그래서 Bybit이 리스크 상한을 옮기면
+둘째만 바뀌고 첫째는 그대로이며, 기록된 줄은 자기 값이 나온 응답을 계속
+가리킵니다.
+
+파일을 다시 읽을 때 둘 다 재계산하고, 어느 쪽과도 맞지 않는 줄은 거래소가 한 말로
+읽히지 않고 거부됩니다. 무엇이 덮이는지는 정확히 말해 둡니다 — 식별된 종목, 여섯
+값, venue의 entry입니다. `observed_at`과 부재 사유는 **덮지 않습니다.** 둘은 런이
+일어났다는 이유로, 또는 우리가 문장을 고쳤다는 이유로 관측이 덧붙지 않도록 일부러
+`fingerprint` 밖에 두었고, 그 대가로 어느 쪽도 증명되지 않습니다. 이 digest들은
+손상되거나 손으로 고친 줄을 잡을 뿐, 파일을 편집할 수 있는 사람에 대한 변조
+증거는 아닙니다 — 그 사람은 우리만큼 쉽게 digest도 다시 계산할 수 있습니다.
+
+### 네 시장은 모든 필드에서 어긋난다
+
+2026-08-13 라이브 엔드포인트 실측입니다. 여기 있는 차이는 전부 예외가 아니라
+`None`으로 조용히 실패합니다.
+
+| | Binance spot | Binance USDⓈ-M | Bybit spot | Bybit linear |
+| --- | --- | --- | --- | --- |
+| 엔드포인트 | `/api/v3/exchangeInfo` | `/fapi/v1/exchangeInfo` | `/v5/market/instruments-info` | 같은 곳, `category=linear` |
+| `symbol` 반영 | 함 | **안 함 — 865개 전량 1.07 MB로 답함** | 함 | 함 |
+| 가격 increment | `PRICE_FILTER.tickSize` | `PRICE_FILTER.tickSize` | `priceFilter.tickSize` | `priceFilter.tickSize` |
+| 수량 increment | `LOT_SIZE.stepSize` | `LOT_SIZE.stepSize` | **`lotSizeFilter.basePrecision`** | `lotSizeFilter.qtyStep` |
+| 최소 수량 | `LOT_SIZE.minQty` | `LOT_SIZE.minQty` | `lotSizeFilter.minOrderQty` | `lotSizeFilter.minOrderQty` |
+| 최소 주문 금액 | **`NOTIONAL.minNotional`** | **`MIN_NOTIONAL.notional`** | `lotSizeFilter.minOrderAmt` | `lotSizeFilter.minNotionalValue` |
+| settlement 통화 | 발행 안 함 | `marginAsset` | 발행 안 함 | `settleCoin` |
+| contract multiplier | 발행 안 함 | 발행 안 함 | 발행 안 함 | 발행 안 함 |
+
+셋은 온전히 말해 둘 필요가 있습니다.
+
+**Binance는 자기 두 시장에서 최소 주문 금액을 서로 다르게 씁니다.** spot은
+`NOTIONAL` filter에 `minNotional`을, USDⓈ-M은 `MIN_NOTIONAL` filter에 `notional`을
+담습니다. 한쪽 표기로 양쪽을 읽으면 반대쪽 값이 사라지고, 그 결과는 최소값을 아예
+발행하지 않는 venue와 구별되지 않습니다. spot의 구형 `MIN_NOTIONAL` filter도 여전히
+문서에 있고 여전히 읽습니다.
+
+**precision은 increment가 아닙니다.** 공식 USDⓈ-M 문서는 `pricePrecision`에 대해
+"please do not use it as tickSize"라고 못박습니다. 포착본이 그 이유를 보여줍니다 —
+선언된 소수 두 자리 대 `0.10` tick. filter만 읽습니다.
+
+**Bybit spot은 step을 아예 발행하지 않습니다.** 수량 increment는 `basePrecision`,
+최소 주문 금액은 `minOrderAmt`이고, linear는 `qtyStep`과 `minNotionalValue`입니다.
+두 spot 시장 모두 settlement 통화를 발행하지 않고, 넷 중 어느 것도 contract
+multiplier를 발행하지 않으므로 그 필드는 채우지 않고 부재로 이름 붙여 남깁니다.
+그리고 그 자리는 실제로 multiplier가 있는 시장 — 옵션, 가격 구간 tick을 쓰는 주식 —
+이 봉투를 새로 만들지 않고 값을 넣을 자리이기도 합니다.
+
+### 무엇을 묻고, 실패하면 어떻게 되는가
+
+USDⓈ-M 응답은 런당 **한 번** 가져와 모든 선물 페어가 공유합니다. 페어마다 다시
+묻는 것은 아무 이득 없이 1 MB를 쓰는 일이기 때문입니다. spot과 Bybit은 이름으로
+묻습니다. 그래야 목록에 없는 심볼 하나가 전체를 거부하지 못합니다 — 잘못된 심볼이
+하나 섞인 `symbols=[...]` 묶음 요청은 전체에 HTTP 400으로 답합니다.
+
+실패한 관측은 결코 파일이 되지 않습니다. 닿지 않는 엔드포인트, 200 본문 안에 담겨
+온 거부, 응답에 없는 심볼, `retCode: 0`과 빈 목록으로 답하는 상장폐지 심볼, 빠진
+`PRICE_FILTER`, 양수가 아닌 increment — 모두 아무것도 쓰지 않고
+`InstrumentAcquisitionResult.unavailable_reason`으로 보고됩니다. 길이 0이거나 반만
+찬 파일은 나중에 venue의 답으로 읽히기 때문입니다.
+
+두 수집은 서로 독립적으로 실패하고, 보고도 그렇게 합니다.
+`CandleAcquisitionResult.complete`는 계속 캔들에 대해서만 답합니다. metadata 실패를
+캔들 미완성으로 번역하면 멀쩡한 캔들을 캔들 소비자가 의심하게 됩니다. 명령은 둘을
+각자의 줄에 출력하고 종료 코드는 그 둘의 논리곱이므로, metadata 실패는 캔들을 쓴 채
+1로 끝납니다. `--no-instrument-metadata`는 이 단계를 통째로 거절하고, 이 패키지가
+아직 종목 정보를 읽지 않는 소스는 조용히 넘어가는 대신 그렇다고 말합니다.
+
 ## 소스가 진술하지 않는 것
 
 아카이브의 두 속성이 선언되지 않은 채 둘 다 바뀌었습니다. 2026-08-09 실측:
@@ -346,6 +467,20 @@ futures 엔드포인트는 1500을 넘으면 `-1130`으로 거부합니다. 짧�
 - <https://bybit-exchange.github.io/docs/v5/market/history-fund-rate>와 공식
   <https://bybit-exchange.github.io/docs/changelog/v5> — 최신순 이력, 200행 페이지,
   심볼별 funding 주기.
+
+종목 metadata 소스는 2026-08-13에 라이브 엔드포인트와 공식 문서로 확인했습니다.
+
+- <https://developers.binance.com/docs/binance-spot-api-docs/rest-api/general-endpoints>
+  — `/api/v3/exchangeInfo` 파라미터, `NOTIONAL`·`MIN_NOTIONAL` filter 타입, 그리고
+  이 엔드포인트가 반영하는 `symbol`·`symbols` 필터링.
+- <https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Exchange-Information>
+  — `/fapi/v1/exchangeInfo`, `MIN_NOTIONAL.notional` 표기, `marginAsset`, 그리고
+  `pricePrecision`에 달린 "please do not use it as tickSize" 주석.
+- <https://bybit-exchange.github.io/docs/v5/market/instrument> — `category`별
+  `lotSizeFilter` 형태, `settleCoin`, 그리고 상장폐지 심볼이 빈 목록으로 답하게
+  만드는 `Trading` 기본값.
+
+위 표의 근거가 된 포착 응답 네 건은 `tests/fixtures/instrument_metadata`에 있습니다.
 - <https://www.okx.com/docs-v5/en/#public-data-rest-api-get-funding-rate-history>와
   공식 <https://www.okx.com/docs-v5/log_en/> — 실제 `realizedRate`, 3개월 이력,
   반대 방향 `after` 페이지네이션, 2025-06-19 적용 400행 상한, 가변 funding 주기.

@@ -201,6 +201,15 @@ def build_parser() -> argparse.ArgumentParser:
             "Only meaningful for binance, the one source with an archive."
         ),
     )
+    download.add_argument(
+        "--no-instrument-metadata",
+        action="store_true",
+        help=(
+            "Acquire only the candles. By default each pair's published price "
+            "and quantity increments are recorded beside them, which costs one "
+            "further request per pair. Nothing reads them yet."
+        ),
+    )
     download.set_defaults(func=run_download_command)
 
     return parser
@@ -544,7 +553,54 @@ def run_download_command(args: argparse.Namespace) -> int:
                     file=sys.stderr,
                 )
             incomplete = incomplete or not result.complete
+    if not args.no_instrument_metadata:
+        incomplete = _record_instruments(args, venue=venue, policy=policy) or incomplete
     return 1 if incomplete else 0
+
+
+def _record_instruments(args: argparse.Namespace, *, venue: str, policy: object) -> bool:
+    """Record what the source publishes about each pair, and say what it did not.
+
+    Asked once per pair rather than once per pair and timeframe: an increment is
+    a property of the instrument, and the USDⓈ-M endpoint answers with every
+    listed contract whatever is asked of it.
+
+    A failure here is reported and counted as an incomplete acquisition, but it
+    never turns into the exit code for "nothing usable": the candles this run
+    wrote are still on disk and still correct.
+    """
+
+    from ohlryn.acquisition import AcquisitionError
+
+    downloader = _resolve_instrument_downloader(args.source)
+    if downloader is None:
+        print(
+            f"note: no instrument metadata is collected for {args.source} yet",
+            file=sys.stderr,
+        )
+        return False
+
+    try:
+        results = downloader(args.pair, data_dir=args.data, venue=venue, policy=policy)
+    except AcquisitionError as exc:
+        # Per-pair failures are already results rather than exceptions, so what
+        # reaches here is about the run as a whole -- a missing download
+        # dependency, which has one sentence worth printing rather than one per
+        # pair. The candles keep their exit code either way.
+        print(f"instrument metadata error: {exc}", file=sys.stderr)
+        return True
+    incomplete = False
+    for result in results:
+        if result.complete:
+            state = "recorded" if result.written else "unchanged"
+            print(f"{result.pair} instrument: {state} -> {result.path}")
+            continue
+        print(
+            f"  instrument unavailable: {result.pair}: {result.unavailable_reason}",
+            file=sys.stderr,
+        )
+        incomplete = True
+    return incomplete
 
 
 # Named here rather than imported at module scope so ``--help`` and every other
@@ -556,11 +612,25 @@ _DOWNLOADERS: dict[str, str] = {
     "okx": "download_okx_candles",
 }
 
+# Only the two venues whose published instrument information this package reads.
+# A source absent here is said so rather than passed over in silence.
+_INSTRUMENT_DOWNLOADERS: dict[str, str] = {
+    "binance": "download_binance_instruments",
+    "bybit": "download_bybit_instruments",
+}
+
 
 def _resolve_downloader(source: str):
     import ohlryn.acquisition as acquisition
 
     return getattr(acquisition, _DOWNLOADERS[source])
+
+
+def _resolve_instrument_downloader(source: str):
+    import ohlryn.acquisition as acquisition
+
+    name = _INSTRUMENT_DOWNLOADERS.get(source)
+    return None if name is None else getattr(acquisition, name)
 
 
 def _parse_utc_moment(value: str, *, label: str) -> datetime:

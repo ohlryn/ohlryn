@@ -18,9 +18,11 @@ handed bounded windows by ``ohlryn.acquisition.pipeline``.
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
+from functools import partial
 from pathlib import Path
 from typing import Any, Final
 
@@ -31,6 +33,13 @@ from ohlryn.acquisition.binance._archive import (
     plan_archive_segments,
     read_archive_frame,
     verify_checksum,
+)
+from ohlryn.acquisition.binance._instruments import (
+    FUTURES_EXCHANGE_INFO_URL,
+    SPOT_EXCHANGE_INFO_URL,
+    normalize_instrument,
+    read_exchange_info,
+    select_entry,
 )
 from ohlryn.acquisition.binance._rest import FUTURES_KLINES_URL, SPOT_KLINES_URL, fetch_klines
 from ohlryn.acquisition.binance._series import (
@@ -45,6 +54,12 @@ from ohlryn.acquisition.binance._series import (
     read_taker_archive,
 )
 from ohlryn.acquisition.errors import AcquisitionDependencyError, AcquisitionError
+from ohlryn.acquisition.instruments import (
+    InstrumentAcquisitionResult,
+    InstrumentSnapshot,
+    acquire_instrument,
+    require_pairs,
+)
 from ohlryn.acquisition.pipeline import BulkOutcome, acquire_candles, as_utc
 from ohlryn.acquisition.result import (
     CandleAcquisitionResult,
@@ -219,6 +234,122 @@ def download_binance_candles(
     finally:
         if owns_client:
             session.close()
+
+
+def download_binance_instruments(
+    pairs: Any,
+    *,
+    data_dir: Path,
+    venue: str = BINANCE_VENUE,
+    policy: TransferPolicy | None = None,
+    as_of: datetime | None = None,
+    client: Any | None = None,
+) -> tuple[InstrumentAcquisitionResult, ...]:
+    """Record what Binance publishes about each pair's execution constraints.
+
+    Every pair is answered, including one that fails: a metadata failure is a
+    result rather than an exception, so it can neither take down the candles a
+    caller already has nor hide inside their success.
+
+    Pairs are taken together rather than one at a time because the USDⓈ-M
+    endpoint ignores ``symbol`` and answers with every listed contract. One
+    response therefore serves every futures pair in the request, while spot is
+    asked for by name so one unlisted symbol cannot refuse the whole batch.
+    """
+
+    requested = require_pairs(pairs)
+    transfer = TransferPolicy() if policy is None else policy
+    moment = datetime.now(tz=UTC) if as_of is None else as_utc(as_of)
+    session: Any = open_client(transfer) if client is None else client
+    owns_client = client is None
+    by_market: dict[BinanceMarket, Mapping[str, Any] | AcquisitionError] = {}
+    # ``partial`` rather than a lambda: these closures are built one per pair in
+    # a loop, and a lambda would leave every one of them reading the last pair.
+    read_instrument = partial(
+        _read_binance_instrument,
+        session,
+        policy=transfer,
+        observed_at=moment,
+        by_market=by_market,
+    )
+    try:
+        return tuple(
+            acquire_instrument(
+                pair,
+                data_dir=data_dir,
+                venue=venue,
+                read=partial(read_instrument, pair=pair),
+            )
+            for pair in requested
+        )
+    finally:
+        if owns_client:
+            session.close()
+
+
+def _read_binance_instrument(
+    client: Any,
+    *,
+    pair: str,
+    policy: TransferPolicy,
+    observed_at: datetime,
+    by_market: dict[BinanceMarket, Mapping[str, Any] | AcquisitionError],
+) -> InstrumentSnapshot:
+    market = market_for_pair(pair)
+    symbol = symbol_for_pair(pair)
+    spot = market is BinanceMarket.SPOT
+    # Spot answers about the symbol it was asked for, so it is asked per pair
+    # and a failure belongs to that pair alone. Futures answers about every
+    # listed contract whatever it is asked, so one response serves them all.
+    payload = (
+        _exchange_info(client, market=market, symbol=symbol, policy=policy)
+        if spot
+        else _shared_exchange_info(client, market=market, policy=policy, by_market=by_market)
+    )
+    return normalize_instrument(
+        select_entry(payload, symbol=symbol, market=market.value),
+        market=market.value,
+        symbol=symbol,
+        pair=pair,
+        observed_at=observed_at,
+        spot=spot,
+    )
+
+
+def _shared_exchange_info(
+    client: Any,
+    *,
+    market: BinanceMarket,
+    policy: TransferPolicy,
+    by_market: dict[BinanceMarket, Mapping[str, Any] | AcquisitionError],
+) -> Mapping[str, Any]:
+    """One response per market per run, and one outage per market too.
+
+    The megabyte the futures endpoint returns is paid for once. The failure is
+    remembered as well as the success: ten futures pairs would otherwise each
+    spend the whole retry budget rediscovering the same outage.
+    """
+
+    if market not in by_market:
+        try:
+            by_market[market] = _exchange_info(client, market=market, symbol=None, policy=policy)
+        except AcquisitionError as exc:
+            by_market[market] = exc
+    remembered = by_market[market]
+    if isinstance(remembered, AcquisitionError):
+        raise remembered
+    return remembered
+
+
+def _exchange_info(
+    client: Any,
+    *,
+    market: BinanceMarket,
+    symbol: str | None,
+    policy: TransferPolicy,
+) -> Mapping[str, Any]:
+    url = SPOT_EXCHANGE_INFO_URL if market is BinanceMarket.SPOT else FUTURES_EXCHANGE_INFO_URL
+    return read_exchange_info(client, url=url, symbol=symbol, policy=policy)
 
 
 def _download_archive(
@@ -652,10 +783,13 @@ def download_binance_taker_volume(
 
 __all__ = [
     "BINANCE_VENUE",
+    "FUTURES_EXCHANGE_INFO_URL",
+    "SPOT_EXCHANGE_INFO_URL",
     "BinanceMarket",
     "binance_interval",
     "download_binance_candles",
     "download_binance_funding_rate",
+    "download_binance_instruments",
     "download_binance_open_interest",
     "download_binance_taker_volume",
     "market_for_pair",
