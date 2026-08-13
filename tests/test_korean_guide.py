@@ -20,6 +20,7 @@ import pytest
 
 _REPOSITORY = Path(__file__).parents[1]
 _GUIDE_DIR = _REPOSITORY / "docs" / "guide"
+_DOCS_ROOT = _REPOSITORY / "docs"
 _WALKTHROUGH = _REPOSITORY / "examples" / "guide-walkthrough"
 # 여정의 순서. 장 하나가 언어마다 파일 하나이고, index가 이 순서를 선언한다.
 _CHAPTERS = (
@@ -270,7 +271,13 @@ def test_every_chapter_leads_with_its_own_title(name: str, locale: str) -> None:
     assert "\n# " not in body, f"{name} ({locale}): 한 파일에 최상위 제목은 하나다"
 
 
-def _refuse(tmp_path: Path, mutate, *, strategy_source: str | None = None) -> str:
+def _refuse(
+    tmp_path: Path,
+    mutate,
+    *,
+    strategy_source: str | None = None,
+    drop_candles: bool = False,
+) -> str:
     """Run a mutated copy of the walkthrough and answer with what it printed."""
 
     import shutil
@@ -279,6 +286,9 @@ def _refuse(tmp_path: Path, mutate, *, strategy_source: str | None = None) -> st
 
     root = tmp_path / "example"
     shutil.copytree(_WALKTHROUGH, root, ignore=shutil.ignore_patterns("expected"))
+    if drop_candles:
+        for candle in (root / "data").rglob("*.feather"):
+            candle.unlink()
     if strategy_source is not None:
         (root / "workspace" / "strategies" / "extra.py").write_text(
             strategy_source, encoding="utf-8"
@@ -347,6 +357,25 @@ def _schedule_an_uncontracted_parameter(document: dict) -> None:
     document["strategies"][0]["parameter_schedule"][1]["params"] = {"can_short": True}
 
 
+def _ask_for_cash_liquidation(document: dict) -> None:
+    """cash 마진을 나머지 정책과 정합하게 진술한다.
+
+    레버리지만 낮추면 다른 검사에 먼저 걸려 이 거부에 도달하지 못한다.
+    """
+
+    document["account"]["margin"] = {
+        "policy": "cash",
+        "leverage": 1,
+        "naked_short_enabled": False,
+    }
+    document["liquidation_policy"] = {"maintenance_margin_rate": 0}
+    document["mark_policy"] = {"policy": "position_worst"}
+
+
+def _declare_an_unknown_field(document: dict) -> None:
+    document["max_open_trades"] = 3
+
+
 def _use_an_unsupported_callback(document: dict) -> None:
     for strategy in document["strategies"]:
         strategy["class_name"] = "OrdersStrategy"
@@ -369,6 +398,14 @@ def _use_an_unsupported_callback(document: dict) -> None:
         (
             _misspell_a_parameter,
             "sets fast_ma, which CrossoverStrategy does not declare",
+        ),
+        (
+            _ask_for_cash_liquidation,
+            "this runtime resolves no cash-account liquidation; state cross or isolated margin",
+        ),
+        (
+            _declare_an_unknown_field,
+            "unknown top-level field: max_open_trades",
         ),
         (
             _schedule_an_uncontracted_parameter,
@@ -506,3 +543,161 @@ def test_the_guide_shows_the_output_the_run_actually_prints(tmp_path, capsys) ->
         assert documented == comparable(printed), (
             f"{name}의 출력 블록이 실제 실행과 다르다. 코드가 움직였으면 블록을 다시 붙여넣어라."
         )
+
+
+def test_every_command_the_guide_shows_is_one_the_cli_accepts() -> None:
+    """가이드가 보여주는 명령과 플래그가 실제 CLI에 있어야 한다.
+
+    실행 출력은 `test_the_guide_shows_the_output_the_run_actually_prints`가
+    지킨다. 그런데 출력 블록이 없는 명령 -- `doctor --config`, `download` -- 은
+    아무것도 지키지 않는다. 서브커맨드 이름이나 플래그가 바뀌면 가이드는
+    붙여넣어도 안 도는 명령을 계속 보여준다.
+
+    파서에서 실제 표면을 읽어 대조하므로, 규칙을 옮겨 적지 않는다.
+    """
+
+    import shlex
+
+    from ohlryn.cli import build_parser
+
+    subcommands = next(
+        action.choices
+        for action in build_parser()._actions
+        if getattr(action, "choices", None) and "backtest" in action.choices
+    )
+    accepted = {
+        name: {
+            option
+            for action in parser._actions
+            for option in action.option_strings
+            if option.startswith("--")
+        }
+        for name, parser in subcommands.items()
+    }
+
+    fence = re.compile(r"```(?:bash|console|shell)?\n(.*?)```", re.S)
+    checked = 0
+    for page in sorted(_DOCS_ROOT.rglob("*.md")):
+        for block in fence.findall(page.read_text(encoding="utf-8")):
+            for line in block.replace("\\\n", " ").splitlines():
+                line = line.strip()
+                if not line.startswith("ohlryn "):
+                    continue
+                try:
+                    tokens = shlex.split(line)
+                except ValueError:
+                    continue
+                if len(tokens) < 2 or tokens[1].startswith("-"):
+                    continue
+                name = tokens[1]
+                assert name in accepted, f"{page.name}: `ohlryn {name}`은 없는 서브커맨드다"
+                used = {token for token in tokens if token.startswith("--")}
+                unknown = used - accepted[name] - {"--help"}
+                assert not unknown, (
+                    f"{page.name}: `ohlryn {name}`이 받지 않는 플래그 {sorted(unknown)}"
+                )
+                checked += 1
+
+    assert checked, "가이드에서 ohlryn 명령을 하나도 찾지 못했다"
+
+
+def test_the_missing_candle_refusal_the_guide_quotes_is_the_real_one(
+    guide: str, tmp_path: Path
+) -> None:
+    """캔들 파일이 없을 때의 거부 문구가 실제로 나오는 것이어야 한다.
+
+    이 거부는 앞에 진단 로그 두 줄이 먼저 붙는다. 그래서 「stderr 첫 줄이
+    거부다」를 가정한 검사로는 잡히지 않고, 실제로 그 상황을 만들어 마지막
+    줄을 봐야 한다.
+    """
+
+    quoted = "no candle file was found for this run, so its window cannot be read"
+
+    assert quoted in guide
+
+    def unchanged(document: dict) -> None:
+        """설정은 그대로 둔다. 사라지는 것은 캔들 파일뿐이다."""
+
+    printed = _refuse(tmp_path, unchanged, drop_candles=True)
+
+    assert quoted in printed
+    assert "Traceback" not in printed
+
+
+def test_every_strategy_callback_the_guide_names_is_one_that_exists() -> None:
+    """가이드가 이름 댄 전략 콜백이 `IStrategy`에 실제로 있어야 한다.
+
+    콜백 이름이 바뀌거나 사라지면 가이드는 아무도 부르지 않는 메서드를 쓰라고
+    계속 가르친다. 전략을 쓰는 장에서 그것보다 나쁜 오류는 없다 — 독자가 쓴
+    코드가 조용히 호출되지 않는다.
+
+    표면을 `IStrategy`에서 직접 읽으므로 규칙을 옮겨 적지 않는다.
+    """
+
+    from ohlryn.strategy import IStrategy
+
+    surface = {name for name in dir(IStrategy) if not name.startswith("_")}
+    prefixes = ("calculate_", "custom_", "adjust_", "grid_", "bot_", "confirm_", "rank_")
+
+    # 가이드는 콜백을 인라인 백틱이 아니라 **예제 코드 안에서** 보여준다. 독자가
+    # 베껴 쓰는 것이 그쪽이므로 검사도 그쪽을 본다.
+    named = set()
+    for locale in ("en", "ko"):
+        page = _pages(locale).get("writing-a-strategy", "")
+        for block in re.findall(r"```(?:python)?\n(.*?)```", page, re.S):
+            named |= {
+                name
+                for name in re.findall(r"\b([a-z_][a-z0-9_]*)\b", block)
+                if name.startswith(prefixes)
+            }
+        named |= {
+            name for name in re.findall(r"`([a-z_][a-z0-9_]*)`", page) if name.startswith(prefixes)
+        }
+
+    assert named, "가이드에서 콜백 이름을 하나도 찾지 못했다"
+    missing = sorted(named - surface)
+    assert not missing, f"IStrategy에 없는 콜백을 가이드가 가르친다: {missing}"
+
+
+def test_the_advanced_chapter_names_exactly_the_policy_values_the_schema_allows() -> None:
+    """심화 장이 나열한 정책 값이 스키마의 enum과 정확히 같아야 한다.
+
+    양방향으로 본다. **스키마에 있는데 문서에 없으면** 독자는 쓸 수 있는 값을
+    모른 채로 남고, **문서에 있는데 스키마에 없으면** 거부당할 설정을 쓰라고
+    가르친다. 어느 쪽도 나열의 실패다.
+
+    값 목록을 옮겨 적지 않고 스키마의 enum에서 읽는다. 처음에 하드코딩한
+    목록으로 짰더니 이름이 바뀐 값을 **그냥 건너뛰어** 검사가 공허했다.
+    """
+
+    import json
+
+    schema = json.loads(
+        (_REPOSITORY / "ohlryn" / "schemas" / "backtest" / "v1" / "common.schema.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    marks = set(schema["$defs"]["markPolicy"]["properties"]["policy"]["enum"])
+    margins = set(schema["$defs"]["margin"]["properties"]["policy"]["enum"])
+
+    for locale in ("en", "ko"):
+        advanced = _pages(locale).get("advanced", "")
+        assert advanced, f"{locale} 심화 장이 없다"
+        quoted = set(re.findall(r"`([a-z_][a-z0-9_]*)`", advanced))
+
+        missing = sorted(marks - quoted)
+        assert not missing, (
+            f"{locale}: 스키마가 받는 마크 정책인데 심화 장이 나열하지 않는다: {missing}"
+        )
+
+        # 마크 정책처럼 보이는 이름을 문서가 지어내지 않았는가.
+        invented = sorted(
+            name
+            for name in quoted
+            if name.startswith("position_") or name.endswith("_netting")
+            if name not in marks
+        )
+        assert not invented, f"{locale}: 스키마에 없는 마크 정책을 심화 장이 이름 댄다: {invented}"
+
+        stated = sorted(name for name in margins if name in quoted)
+        assert stated, f"{locale}: 심화 장이 마진 정책을 하나도 이름 대지 않는다"
