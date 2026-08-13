@@ -181,6 +181,48 @@ def test_protocol_answers_preserve_lag_and_the_discrete_close_event():
     assert manager.is_defensive("missing", missing_time) is False
 
 
+def test_same_timestamp_reference_points_preserve_stable_order_and_legacy_boundaries():
+    timestamp = datetime(2026, 1, 1, tzinfo=UTC)
+    manager = CircuitBreakerRiskManager(
+        RiskManagerSpec(
+            circuit_breaker=EnabledCircuitBreakerSpec(
+                trigger_pct=0.20,
+                resume_pct=0.10,
+                resume_win_rate=0.35,
+                resume_min_trades=5,
+                on_trigger=CircuitBreakerAction.CLOSE,
+            ),
+            defensive=DisabledDefensiveSpec(),
+            drawdown_basis=DrawdownBasis.REALIZED,
+        ),
+        initial_capital=1000.0,
+    )
+    manager.set_reference(
+        "strategy",
+        trades=[
+            _closed_trade(timestamp, 500.0),
+            _closed_trade(timestamp, -400.0),
+        ],
+        points=[
+            RiskReferencePoint(timestamp, 1500.0, 1500.0, 1500.0),
+            RiskReferencePoint(timestamp, 1100.0, 1100.0, 1100.0),
+        ],
+    )
+
+    assert manager.state_at("strategy", timestamp) is None
+    after_timestamp = manager.state_at(
+        "strategy",
+        timestamp + timedelta(microseconds=1),
+    )
+    assert after_timestamp is not None
+    assert after_timestamp.peak_value == 1500.0
+    assert after_timestamp.current_value == 1100.0
+    assert after_timestamp.drawdown_pct == pytest.approx(-400.0 / 1500.0)
+    assert after_timestamp.state is RiskState.BLOCKED
+    assert after_timestamp.trigger_close is True
+    assert manager.should_close_positions("strategy", timestamp) is False
+
+
 def _closed_trade(exit_date: datetime, pnl: float) -> Trade:
     return Trade(
         pair="EXAMPLE/USDT",
@@ -195,6 +237,29 @@ def _closed_trade(exit_date: datetime, pnl: float) -> Trade:
         pnl=pnl,
         is_open=False,
     )
+
+
+def test_reference_points_still_reject_decreasing_timestamps():
+    timestamp = datetime(2026, 1, 1, tzinfo=UTC)
+    manager = CircuitBreakerRiskManager(
+        _circuit_breaker_spec(DrawdownBasis.REALIZED),
+        initial_capital=1000.0,
+    )
+
+    with pytest.raises(SpecValidationError, match="non-decreasing"):
+        manager.set_reference(
+            "strategy",
+            trades=[],
+            points=[
+                RiskReferencePoint(
+                    timestamp + timedelta(microseconds=1),
+                    1000.0,
+                    1000.0,
+                    1000.0,
+                ),
+                RiskReferencePoint(timestamp, 1000.0, 1000.0, 1000.0),
+            ],
+        )
 
 
 def test_circuit_breaker_uses_strict_trigger_and_trade_qualified_resume():

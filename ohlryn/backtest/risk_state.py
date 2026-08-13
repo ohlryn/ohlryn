@@ -231,8 +231,8 @@ class CircuitBreakerRiskManager:
         if any(type(point) is not RiskReferencePoint for point in reference_points):
             raise SpecValidationError("risk reference points must be RiskReferencePoint values")
         timestamps = tuple(point.timestamp for point in reference_points)
-        if any(right <= left for left, right in zip(timestamps, timestamps[1:], strict=False)):
-            raise SpecValidationError("risk reference point timestamps must be strictly increasing")
+        if any(right < left for left, right in zip(timestamps, timestamps[1:], strict=False)):
+            raise SpecValidationError("risk reference point timestamps must be non-decreasing")
 
         closed_trades: list[_ClosedTradeResult] = []
         for trade in trades:
