@@ -78,7 +78,7 @@
   "execution": {
     "event_order": "candle_event_order_v1",
     "cost_model_fingerprint": "ca2eb8535b3ee06d5c47b1bd6a1df6e58c387c4019ff51b86caed561bdaa342a",
-    "calendar_fingerprint": "ddf33d571f611f97da243435d2ebafa6736165de381cd228159e6515d1bde073"
+    "calendar_fingerprint": "f0378d366182be09461da2a9a4a65ecd3b8fe150e6109c5e707500183b565197"
   },
   "backtest_profile": {
     "reference": "profiles/research-usdt.jsonc",
@@ -99,9 +99,7 @@
           "currency": "BTC",
           "settlement_currency": "USDT",
           "type": "perpetual",
-          "multiplier": 1,
-          "tick_size": 0.1,
-          "quantity_step": 0.001
+          "multiplier": 1
         }
       ],
       "cost_model": {
@@ -117,12 +115,7 @@
         },
         "funding": {"enabled": true}
       },
-      "calendar": {
-        "id": "crypto-24x7",
-        "kind": "always_open",
-        "version": "1",
-        "timezone": "UTC"
-      },
+      "calendar": "always_open",
       "execution_policy": {
         "event_order": "candle_event_order_v1"
       },

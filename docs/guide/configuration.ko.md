@@ -18,7 +18,7 @@ config 하나가 런 전체입니다. 계좌, 거래 대상, 비용, 개장 시�
 
   "instruments": [
     {"id": "DEMO/USDT", "currency": "DEMO", "settlement_currency": "USDT",
-     "type": "spot", "multiplier": 1, "tick_size": 0.01, "quantity_step": 0.001}
+     "type": "spot", "multiplier": 1}
   ],
 
   "cost_model": {
@@ -27,7 +27,7 @@ config 하나가 런 전체입니다. 계좌, 거래 대상, 비용, 개장 시�
     "funding": {"enabled": true}
   },
 
-  "calendar": {"id": "always_open", "kind": "always_open", "version": "1", "timezone": "UTC"},
+  "calendar": "always_open",
   "execution_policy": {"event_order": "candle_event_order_v1"},
   "mark_policy": {"policy": "position_worst"},
   "liquidation_policy": {"maintenance_margin_rate": 0.005},
@@ -90,6 +90,9 @@ config 하나가 런 전체입니다. 계좌, 거래 대상, 비용, 개장 시�
 `settlement_currency`는 계좌의 정산 통화이자 **리포트 통화**입니다.
 
 **비율은 소수이지 베이시스 포인트가 아닙니다.** `0.0006`은 6bp입니다.
+
+**`calendar`에는 registry ID 하나만 씁니다.** registry가 kind·version·timezone을
+해석하며 manifest에는 해석된 전체 정체성이 계속 기록됩니다.
 
 **세 비용 성분을 모두 진술합니다.** 수수료와 슬리피지는 `enabled: false`,
 `model: "none"`, `rate: 0`을 쓰고 funding은 `enabled: false`를 씁니다. 그래서

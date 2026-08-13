@@ -2,8 +2,8 @@
   "verified_run_artifact": {
     "run_id": "run-verified-01",
     "manifest_fingerprint": "9999999999999999999999999999999999999999999999999999999999999999",
-    "verified_run_fingerprint": "a19945548ee5fa7c100e794590e119ee3a5a6425e0678783be7a47aaca6c0f95",
-    "semantic_fingerprint": "64877f67e45153fb2bde320108e9af692eefb816ac73b6a3e21e4cf68de38cf1",
+    "verified_run_fingerprint": "e4d88fa1111cd74b391a8c302ab52e9a95709a356b10b2815bd10d65901354ec",
+    "semantic_fingerprint": "875e2dcab33dc68608c3edf846c7f8e1293cef16d7ae4ce0f7b4f4d1063c5955",
     "engine": {
       "package_version": "0.0.1a0",
       "build_version": "build-2026-01",
@@ -14,7 +14,7 @@
       "strategy_config_fingerprint": "c27997bed4075414c411e49d7617ccc115590bfc27d46d66e9499ceff3333bb5",
       "parameter_schedule_fingerprint": "ef47a8ba0b990d8c25752a09ee447be696e1320f80174ec1f9f16f290854c056",
       "data_fingerprint": "c336b6d51617e6d5cd4bfc8ed468b058caaf48a1ee839ab5b093cdbc983f2a55",
-      "execution_fingerprint": "a25e0ea3feaff458ec03fd95262fb102c73ed77a1f4ed8be27e71e465c575f80"
+      "execution_fingerprint": "90da3e0cbf3ce77fc508e53929669c4f80e1231d70d3c79bb166d79e2c357e5d"
     }
   },
   "engine_build": {
@@ -26,7 +26,7 @@
     "subject": {
       "run_id": "run-verified-01",
       "manifest_fingerprint": "9999999999999999999999999999999999999999999999999999999999999999",
-      "verified_run_fingerprint": "a19945548ee5fa7c100e794590e119ee3a5a6425e0678783be7a47aaca6c0f95"
+      "verified_run_fingerprint": "e4d88fa1111cd74b391a8c302ab52e9a95709a356b10b2815bd10d65901354ec"
     },
     "artifact_fingerprint": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
     "verdict": "verified"

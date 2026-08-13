@@ -130,16 +130,13 @@ class InstrumentSpec:
     settlement_currency: str
     instrument_type: str
     multiplier: int | float
-    tick_size: int | float
-    quantity_step: int | float
 
     def __post_init__(self) -> None:
         for field_name in ("id", "currency", "settlement_currency", "instrument_type"):
             _require_nonempty_string(getattr(self, field_name), f"instrument {field_name}")
-        for field_name in ("multiplier", "tick_size", "quantity_step"):
-            value = _require_finite_number(getattr(self, field_name), f"instrument {field_name}")
-            if value <= 0:
-                raise SpecValidationError(f"instrument {field_name} must be greater than zero")
+        multiplier = _require_finite_number(self.multiplier, "instrument multiplier")
+        if multiplier <= 0:
+            raise SpecValidationError("instrument multiplier must be greater than zero")
 
 
 @dataclass(frozen=True)
@@ -522,15 +519,7 @@ def _coerce_instrument(value: object, label: str) -> InstrumentSpec:
     _validate_mapping_fields(
         mapping,
         label,
-        required={
-            "id",
-            "currency",
-            "settlement_currency",
-            "type",
-            "multiplier",
-            "tick_size",
-            "quantity_step",
-        },
+        required={"id", "currency", "settlement_currency", "type", "multiplier"},
     )
     return InstrumentSpec(
         id=mapping["id"],
@@ -538,8 +527,6 @@ def _coerce_instrument(value: object, label: str) -> InstrumentSpec:
         settlement_currency=mapping["settlement_currency"],
         instrument_type=mapping["type"],
         multiplier=mapping["multiplier"],
-        tick_size=mapping["tick_size"],
-        quantity_step=mapping["quantity_step"],
     )
 
 
@@ -582,6 +569,19 @@ def _coerce_cost_model(value: object, label: str) -> CostModelSpec:
 def _coerce_calendar(value: object, label: str) -> TradingCalendarSpec:
     if isinstance(value, TradingCalendarSpec):
         return value
+    if type(value) is str:
+        from ohlryn.calendar import get_calendar
+
+        try:
+            calendar = get_calendar(value)
+        except ValueError as exc:
+            raise SpecValidationError(str(exc)) from exc
+        return TradingCalendarSpec(
+            id=calendar.id.value,
+            kind=calendar.kind,
+            version=calendar.version,
+            timezone=calendar.timezone.key,
+        )
     mapping = _require_mapping(value, label)
     _validate_mapping_fields(
         mapping,
@@ -797,8 +797,6 @@ def _to_plain(value: object) -> object:
             "settlement_currency": value.settlement_currency,
             "type": value.instrument_type,
             "multiplier": value.multiplier,
-            "tick_size": value.tick_size,
-            "quantity_step": value.quantity_step,
         }
     if isinstance(value, CostModelSpec):
         return {

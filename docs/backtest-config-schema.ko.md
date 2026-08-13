@@ -139,8 +139,9 @@ Profile config 파일을 `profile.schema.json`에, Strategy config 파일을
 
 Complete config·Profile config·Strategy config 루트는 `ohlryn.config`와 정확히
 같은 필드와 필수 필드를 가집니다. typed account·margin·FX·instrument·cost·
-calendar·execution·mark·liquidation 객체는 알 수 없는 필드에 대해 닫혀
-있습니다. 전략 페이로드와 선택적 `data`·`workspace` 객체는 **설계상** 열린 JSON
+execution·mark·liquidation 객체는 알 수 없는 필드에 대해 닫혀 있습니다.
+`calendar`는 registry ID 5개 중 하나입니다. 전략 페이로드와 선택적
+`data`·`workspace` 객체는 **설계상** 열린 JSON
 객체로 남습니다.
 
 스키마는 JSON Schema가 표현할 수 있는 구조 규칙을 표현합니다.
@@ -172,7 +173,7 @@ v1 스키마는 `schema_version`에 `const: 1`을 씁니다. JSON Schema의 수�
 아래 관계들도 등록부, 외부 지식, 여러 값, 또는 조합 이력에 의존하므로 런타임
 전용으로 남습니다.
 
-- IANA 타임존 소속 여부
+- 선택한 registry ID에서 calendar metadata 해석
 - instrument ID 유일성과 instrument 등록부에 대한 전략의 소속
 - FX 경로 유일성과 정산 통화 → 리포트 통화의 정확한 커버리지
 - FX rate 안에서의 `from_currency != to_currency`

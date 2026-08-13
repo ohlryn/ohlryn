@@ -60,8 +60,6 @@ account·instrument·cost·calendar 입력은 필수이고 불변 공개 타입�
       "settlement_currency": "USD",
       "type": "perpetual",
       "multiplier": 1,
-      "tick_size": 0.1,
-      "quantity_step": 0.001,
     },
   ],
   "cost_model": {
@@ -69,12 +67,7 @@ account·instrument·cost·calendar 입력은 필수이고 불변 공개 타입�
     "slippage": {"enabled": true, "model": "proportional", "rate": 0.0002},
     "funding": {"enabled": false},
   },
-  "calendar": {
-    "id": "always_open",
-    "kind": "always_open", // always_open | exchange | custom_weekly
-    "version": "1",
-    "timezone": "UTC",
-  },
+  "calendar": "always_open",
   "execution_policy": {
     "event_order": "candle_event_order_v1",
   },
@@ -118,7 +111,9 @@ funding을 `enabled: false`로 진술합니다.
 `TradingCalendarSpec`은 canonical한 주문 가능성 프로필 하나를 식별합니다. 공개
 런타임은 `always_open`·`us_rth`·`nyse_rth`·`cme_globex`·`off_us_rth`를
 지원하며, DST를 아는 다음 개장과 별도의 캔들 구간 필터링을 포함합니다.
-`nyse_rth`는 라이브러리 기반 NYSE 휴장·조기 종료 세션 경계를 더하고, `us_rth`는
+config에는 이 ID 하나만 씁니다. registry가 kind·version·timezone을 해석하고,
+run manifest는 해석된 네 필드를 모두 기록합니다. `nyse_rth`는 라이브러리 기반
+NYSE 휴장·조기 종료 세션 경계를 더하고, `us_rth`는
 평일 기준으로 남습니다. 캔들은 로드 시점에 선언된 프로필로 걸러지며, 구간이
 주문 가능한 순간과 겹치는 봉을 전부 남기므로 세션 판단이 실행 루프에 들어가는
 일이 없습니다. 커스텀 provider, 커스텀 조기 종료 override, 재집계 동작은

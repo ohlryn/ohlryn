@@ -47,8 +47,6 @@ def _complete_payload(
                 "settlement_currency": "USDT",
                 "type": "perpetual",
                 "multiplier": 1,
-                "tick_size": 0.1,
-                "quantity_step": 0.001,
             }
         ],
         "cost_model": {
@@ -56,12 +54,7 @@ def _complete_payload(
             "slippage": disabled,
             "funding": {"enabled": False},
         },
-        "calendar": {
-            "id": "crypto-24x7",
-            "kind": "always_open",
-            "version": "1",
-            "timezone": "UTC",
-        },
+        "calendar": "always_open",
         "execution_policy": {"event_order": "candle_event_order_v1"},
         "mark_policy": {"policy": mark_policy},
         "liquidation_policy": {"maintenance_margin_rate": maintenance_margin_rate},
@@ -98,8 +91,6 @@ def _instrument(
         settlement_currency=settlement_currency,
         instrument_type="perpetual",
         multiplier=multiplier,
-        tick_size=0.1,
-        quantity_step=0.001,
     )
 
 

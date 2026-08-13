@@ -127,7 +127,6 @@ def test_schema_roots_match_the_exact_config_authoring_surfaces() -> None:
         "signedCostComponent",
         "fundingCost",
         "costModel",
-        "calendar",
         "executionPolicy",
         "markPolicy",
         "liquidationPolicy",
@@ -135,6 +134,19 @@ def test_schema_roots_match_the_exact_config_authoring_surfaces() -> None:
         assert common["$defs"][definition]["additionalProperties"] is False
     for definition in ("strategyPayload", "jsonObject"):
         assert common["$defs"][definition]["additionalProperties"] is True
+
+    instrument = common["$defs"]["instrument"]
+    assert set(instrument["required"]) == {
+        "id",
+        "currency",
+        "settlement_currency",
+        "type",
+        "multiplier",
+    }
+    assert set(instrument["properties"]) == set(instrument["required"])
+    assert common["$defs"]["calendar"] == {
+        "enum": ["always_open", "us_rth", "nyse_rth", "cme_globex", "off_us_rth"]
+    }
 
 
 def test_entry_schemas_resolve_only_from_the_offline_relative_ref_registry() -> None:
@@ -270,7 +282,7 @@ def test_schema_documentation_names_all_three_surfaces_and_runtime_only_checks()
         "1.0",
         "duplicate",
         "non-finite",
-        "IANA timezone",
+        "registry ID",
         "instrument registry",
         "FX route",
         "composition order",

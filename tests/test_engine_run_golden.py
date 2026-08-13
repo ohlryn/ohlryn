@@ -80,10 +80,10 @@ _CASES: dict[str, dict[str, object]] = {
 # the config contract. These cases disable funding, so their datasets do not
 # move; only the canonical spec and the fingerprints that attest it change.
 _EXPECTED_DIGESTS: dict[str, str] = {
-    "levered_liquidation": "f68546d327fad3042dcc9e8d38ef40a534d8a623059f138f7d116eb94e5b5a7b",
-    "scale_in": "f7951f3fb9a79d60ded14d92967119b254ff8f94e6ebd27df331a9f5b77d72dc",
-    "short_round_trip": "11ef2c79dd98c9e88f1df6c26649d31c838e5a40adc89ff6b175cc8d54f0cd62",
-    "signal_entry_and_exit": "4955a4bfa5452ab859c91b9a42682cc1223e5787fec8f2e37e945d0f981f5988",
+    "levered_liquidation": "a71f4cbce76cdb8accfb75d557c079f1226bc80a177d06d2e19bc0e52f8ba85d",
+    "scale_in": "8405209b5a68c4db0332269b1568afaf60c598695a1e89ae56f05f25c77987da",
+    "short_round_trip": "ab498fc4126004d17659e73b130b232ae0ed42a70e2bae938728a00d6659f805",
+    "signal_entry_and_exit": "3d0f0dd7dfd102dd7f89438495600011be6958936cc289f6152aabadb2a1586a",
 }
 
 
@@ -120,8 +120,6 @@ def _spec(*, naked_short: bool = False, margin_policy: str = "cross"):
                 settlement_currency="USDT",
                 instrument_type="spot",
                 multiplier=1,
-                tick_size=0.01,
-                quantity_step=0.001,
             ),
         ),
         cost_model=CostModelSpec(

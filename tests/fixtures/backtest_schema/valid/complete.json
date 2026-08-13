@@ -15,9 +15,7 @@
       "currency": "BTC",
       "settlement_currency": "USDT",
       "type": "perpetual",
-      "multiplier": 1,
-      "tick_size": 0.1,
-      "quantity_step": 0.001
+      "multiplier": 1
     }
   ],
   "cost_model": {
@@ -33,12 +31,7 @@
     },
     "funding": {"enabled": false}
   },
-  "calendar": {
-    "id": "crypto-24x7",
-    "kind": "always_open",
-    "version": "1",
-    "timezone": "UTC"
-  },
+  "calendar": "always_open",
   "execution_policy": {
     "event_order": "candle_event_order_v1"
   },

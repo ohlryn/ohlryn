@@ -30,11 +30,11 @@
       "reason": "JSON Schema treats 1.0 as integer-equivalent to const 1; runtime requires exact Python int 1."
     },
     {
-      "file": "boundary/unknown-timezone-complete.json",
+      "file": "invalid/unknown-calendar-id-complete.json",
       "surface": "complete",
-      "schema_valid": true,
+      "schema_valid": false,
       "runtime_valid": false,
-      "reason": "IANA timezone membership is a runtime-only semantic check."
+      "reason": "Calendar IDs are closed to the five registry-backed profiles."
     },
     {
       "file": "boundary/duplicate-instrument-id-complete.json",

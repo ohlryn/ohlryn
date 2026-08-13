@@ -148,9 +148,7 @@
         "currency",
         "settlement_currency",
         "type",
-        "multiplier",
-        "tick_size",
-        "quantity_step"
+        "multiplier"
       ],
       "properties": {
         "id": {
@@ -166,14 +164,6 @@
           "$ref": "#/$defs/nonBlankString"
         },
         "multiplier": {
-          "type": "number",
-          "exclusiveMinimum": 0
-        },
-        "tick_size": {
-          "type": "number",
-          "exclusiveMinimum": 0
-        },
-        "quantity_step": {
           "type": "number",
           "exclusiveMinimum": 0
         }
@@ -309,32 +299,13 @@
       "additionalProperties": false
     },
     "calendar": {
-      "type": "object",
-      "required": [
-        "id",
-        "kind",
-        "version",
-        "timezone"
-      ],
-      "properties": {
-        "id": {
-          "$ref": "#/$defs/nonBlankString"
-        },
-        "kind": {
-          "enum": [
-            "always_open",
-            "exchange",
-            "custom_weekly"
-          ]
-        },
-        "version": {
-          "$ref": "#/$defs/nonBlankString"
-        },
-        "timezone": {
-          "$ref": "#/$defs/nonBlankString"
-        }
-      },
-      "additionalProperties": false
+      "enum": [
+        "always_open",
+        "us_rth",
+        "nyse_rth",
+        "cme_globex",
+        "off_us_rth"
+      ]
     },
     "executionPolicy": {
       "type": "object",

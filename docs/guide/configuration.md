@@ -19,7 +19,7 @@ refusal.
 
   "instruments": [
     {"id": "DEMO/USDT", "currency": "DEMO", "settlement_currency": "USDT",
-     "type": "spot", "multiplier": 1, "tick_size": 0.01, "quantity_step": 0.001}
+     "type": "spot", "multiplier": 1}
   ],
 
   "cost_model": {
@@ -28,7 +28,7 @@ refusal.
     "funding": {"enabled": true}
   },
 
-  "calendar": {"id": "always_open", "kind": "always_open", "version": "1", "timezone": "UTC"},
+  "calendar": "always_open",
   "execution_policy": {"event_order": "candle_event_order_v1"},
   "mark_policy": {"policy": "position_worst"},
   "liquidation_policy": {"maintenance_margin_rate": 0.005},
@@ -93,6 +93,9 @@ liquidation. `settlement_currency` is the account's settlement currency and also
 the **reporting currency**.
 
 **Rates are decimal fractions, not basis points.** `0.0006` is 6 bp.
+
+**`calendar` is one registry ID.** The registry resolves its kind, version, and
+timezone; the manifest still records that complete resolved identity.
 
 **All three cost components are stated even when one is off.** Commission and
 slippage use `enabled: false`, `model: "none"`, `rate: 0`; funding uses

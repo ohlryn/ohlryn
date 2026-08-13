@@ -39,8 +39,6 @@ def _instrument(
         settlement_currency=settlement_currency,
         instrument_type="spot",
         multiplier=multiplier,
-        tick_size=0.01,
-        quantity_step=0.01,
     )
 
 

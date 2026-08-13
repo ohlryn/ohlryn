@@ -19,9 +19,7 @@
           "currency": "ASSET",
           "settlement_currency": "UNIT",
           "type": "synthetic",
-          "multiplier": 1,
-          "tick_size": 1,
-          "quantity_step": 1
+          "multiplier": 1
         }
       ],
       "cost_model": {
@@ -37,12 +35,7 @@
         },
         "funding": {"enabled": false}
       },
-      "calendar": {
-        "id": "calendar-neutral",
-        "kind": "always_open",
-        "version": "1",
-        "timezone": "UTC"
-      },
+      "calendar": "always_open",
       "execution_policy": {
         "event_order": "candle_event_order_v1"
       },
@@ -74,7 +67,7 @@
       },
       "strategy_markets": {
         "source-one": {
-          "calendar_id": "calendar-neutral",
+          "calendar_id": "always_open",
           "timeframe": "1h"
         }
       },
@@ -111,9 +104,7 @@
           "currency": "ASSET",
           "settlement_currency": "UNIT",
           "type": "synthetic",
-          "multiplier": 1,
-          "tick_size": 1,
-          "quantity_step": 1
+          "multiplier": 1
         }
       ],
       "cost_model": {
@@ -129,12 +120,7 @@
         },
         "funding": {"enabled": false}
       },
-      "calendar": {
-        "id": "calendar-neutral",
-        "kind": "always_open",
-        "version": "1",
-        "timezone": "UTC"
-      },
+      "calendar": "always_open",
       "execution_policy": {
         "event_order": "candle_event_order_v1"
       },
@@ -177,9 +163,7 @@
           "currency": "ASSET",
           "settlement_currency": "UNIT",
           "type": "synthetic",
-          "multiplier": 1,
-          "tick_size": 1,
-          "quantity_step": 1
+          "multiplier": 1
         }
       ],
       "cost_model": {
@@ -195,12 +179,7 @@
         },
         "funding": {"enabled": false}
       },
-      "calendar": {
-        "id": "calendar-neutral",
-        "kind": "always_open",
-        "version": "1",
-        "timezone": "UTC"
-      },
+      "calendar": "always_open",
       "execution_policy": {
         "event_order": "candle_event_order_v1"
       },
@@ -251,9 +230,7 @@
           "currency": "ASSET",
           "settlement_currency": "UNIT",
           "type": "synthetic",
-          "multiplier": 1,
-          "tick_size": 1,
-          "quantity_step": 1
+          "multiplier": 1
         }
       ],
       "cost_model": {
@@ -269,12 +246,7 @@
         },
         "funding": {"enabled": false}
       },
-      "calendar": {
-        "id": "calendar-neutral",
-        "kind": "always_open",
-        "version": "1",
-        "timezone": "UTC"
-      },
+      "calendar": "always_open",
       "execution_policy": {
         "event_order": "candle_event_order_v1"
       },
@@ -303,9 +275,9 @@
     }
   },
   "expected_fingerprints": {
-    "single": "e17b2870388f07bce15f0f10edbbe87ee0cc2ba177559956d6d8e14bc16a8b61",
-    "ordered-multi": "a54dcf403fba2c33a1494ce4d782b6e2bb2d67554a638544e7c3346c80483778",
-    "explicit-profile": "960b2602786caecba739e3de0664cb29fe29af609637e6df6bad21987b437adb"
+    "single": "23d48434c6ff3777ec6648d06619a51417aad329e89933975fdfb2e8abd35912",
+    "ordered-multi": "c307ec8f9c333255e9248670d44a11cca37433113d3fb25ae8d2f5cce1b54366",
+    "explicit-profile": "70518897f2983e565efe9f281ad4f056d5282e686536605e87a6c23a18024ea2"
   },
   "source_id_cases": [
     {
@@ -546,11 +518,11 @@
           ],
           "value": {
             "source-two": {
-              "calendar_id": "calendar-neutral",
+              "calendar_id": "always_open",
               "timeframe": "1h"
             },
             "source-one": {
-              "calendar_id": "calendar-neutral",
+              "calendar_id": "always_open",
               "timeframe": "1h"
             }
           }
@@ -937,11 +909,11 @@
           ],
           "value": {
             "source-one": {
-              "calendar_id": "calendar-neutral",
+              "calendar_id": "always_open",
               "timeframe": "1h"
             },
             "source-two": {
-              "calendar_id": "calendar-neutral",
+              "calendar_id": "always_open",
               "timeframe": "2h"
             }
           }

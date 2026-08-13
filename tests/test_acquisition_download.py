@@ -471,8 +471,6 @@ def _spec_document() -> dict:
                 "settlement_currency": "USDT",
                 "type": "spot",
                 "multiplier": 1,
-                "tick_size": 0.01,
-                "quantity_step": 0.00001,
             }
         ],
         "cost_model": {
@@ -480,12 +478,7 @@ def _spec_document() -> dict:
             "slippage": {"enabled": False, "model": "none", "rate": 0},
             "funding": {"enabled": False},
         },
-        "calendar": {
-            "id": "always_open",
-            "kind": "always_open",
-            "version": "1",
-            "timezone": "UTC",
-        },
+        "calendar": "always_open",
         "execution_policy": {"event_order": "candle_event_order_v1"},
         "mark_policy": {"policy": "position_worst"},
         "liquidation_policy": {"maintenance_margin_rate": 0.004},

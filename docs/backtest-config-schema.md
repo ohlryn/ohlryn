@@ -140,8 +140,9 @@ schema `$id` URL.
 
 The Complete config, Profile config, and Strategy config roots have the same
 exact fields and required fields as `ohlryn.config`. Typed account, margin, FX,
-instrument, cost, calendar, execution, mark, and liquidation objects are closed
-to unknown fields. Strategy payloads and the optional `data` and `workspace` objects remain open
+instrument, cost, execution, mark, and liquidation objects are closed to
+unknown fields. `calendar` is one of the five registry IDs. Strategy payloads
+and the optional `data` and `workspace` objects remain open
 JSON objects by design.
 
 The schemas express the structural rules that JSON Schema can represent:
@@ -175,7 +176,7 @@ this intentional schema-valid/runtime-invalid boundary.
 The following relations also remain runtime-only because they depend on a
 registry, external knowledge, multiple values, or composition history:
 
-- IANA timezone membership;
+- calendar metadata resolution from the selected registry ID;
 - instrument ID uniqueness and strategy membership in the instrument registry;
 - FX route uniqueness and exact settlement-currency-to-reporting-currency
   coverage;

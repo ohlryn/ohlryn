@@ -241,8 +241,7 @@ def _spec(
             margin=MarginSpec(margin_policy, 100, True),
         ),
         instruments=tuple(
-            InstrumentSpec(instrument, "TOY", "USDT", "perpetual", 1, 0.01, 0.001)
-            for instrument in instruments
+            InstrumentSpec(instrument, "TOY", "USDT", "perpetual", 1) for instrument in instruments
         ),
         cost_model=CostModelSpec(
             CostComponentSpec(True, "proportional", commission_rate),

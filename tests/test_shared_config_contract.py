@@ -1018,7 +1018,7 @@ def test_resolved_bundle_preflight_binds_complete_authoring_dependencies() -> No
     mutations.append(("cost model fingerprint", cost_content_drift))
 
     calendar_content_drift = copy.deepcopy(resolved)
-    calendar_content_drift["backtest_profile"]["content"]["calendar"]["version"] = "2"
+    calendar_content_drift["backtest_profile"]["content"]["calendar"] = "us_rth"
     mutations.append(("calendar fingerprint", calendar_content_drift))
 
     account_reference_mismatch = copy.deepcopy(resolved)

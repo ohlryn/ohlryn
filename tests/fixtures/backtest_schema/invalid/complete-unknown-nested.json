@@ -6,14 +6,14 @@
     "margin": {"policy": "cash", "leverage": 1, "naked_short_enabled": false, "simple": "v1"}
   },
   "instruments": [
-    {"id": "BTC-USDT", "currency": "BTC", "settlement_currency": "USDT", "type": "perpetual", "multiplier": 1, "tick_size": 0.1, "quantity_step": 0.001}
+    {"id": "BTC-USDT", "currency": "BTC", "settlement_currency": "USDT", "type": "perpetual", "multiplier": 1}
   ],
   "cost_model": {
     "commission": {"enabled": false, "model": "none", "rate": 0},
     "slippage": {"enabled": false, "model": "none", "rate": 0},
     "funding": {"enabled": false}
   },
-  "calendar": {"id": "crypto-24x7", "kind": "always_open", "version": "1", "timezone": "UTC"},
+  "calendar": "always_open",
   "execution_policy": {"event_order": "candle_event_order_v1"},
   "mark_policy": {"policy": "position_worst"},
   "liquidation_policy": {"maintenance_margin_rate": 0},

@@ -25,8 +25,6 @@ def _required_profile_payload():
                 "settlement_currency": "USDT",
                 "type": "perpetual",
                 "multiplier": 1,
-                "tick_size": 0.1,
-                "quantity_step": 0.001,
             }
         ],
         "cost_model": {
@@ -34,12 +32,7 @@ def _required_profile_payload():
             "slippage": disabled,
             "funding": {"enabled": False},
         },
-        "calendar": {
-            "id": "crypto-24x7",
-            "kind": "always_open",
-            "version": "1",
-            "timezone": "UTC",
-        },
+        "calendar": "always_open",
         "execution_policy": {"event_order": "candle_event_order_v1"},
         "mark_policy": {"policy": "position_worst"},
         "liquidation_policy": {"maintenance_margin_rate": 0},
@@ -279,7 +272,7 @@ def test_fingerprint_is_stable_under_key_ordering_differences():
         json.dumps(
             {
                 "strategies": [{"source": {"class": "Y", "module": "x"}, "id": "a"}],
-                "calendar": dict(reversed(list(profile["calendar"].items()))),
+                "calendar": profile["calendar"],
                 "cost_model": dict(reversed(list(profile["cost_model"].items()))),
                 "execution_policy": dict(reversed(list(profile["execution_policy"].items()))),
                 "mark_policy": dict(reversed(list(profile["mark_policy"].items()))),

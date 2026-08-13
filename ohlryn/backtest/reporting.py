@@ -26,7 +26,7 @@ from ohlryn.backtest.artifacts import (
     _thaw_json,
     _validate_dataset_records,
 )
-from ohlryn.backtest.spec import AccountSpec, SpecValidationError
+from ohlryn.backtest.spec import AccountSpec, BacktestSpec, SpecValidationError
 
 GENERIC_REPORT_SCHEMA_VERSION = 1
 # The reader's own vocabulary, deliberately not the writer's: this is the set of
@@ -443,8 +443,6 @@ def _read_v1(
     manifest_bytes: bytes,
     manifest: Mapping[str, Any],
 ) -> CanonicalReportModel:
-    from ohlryn.config import load_backtest_spec
-
     if set(manifest) - _V1_OPTIONAL_MANIFEST_KEYS != _V1_MANIFEST_KEYS:
         raise SpecValidationError("run artifact v1 manifest must be complete and closed")
     content_fingerprint = _require_string(
@@ -461,7 +459,7 @@ def _read_v1(
         "run artifact engine_version",
     )
     spec_payload = _require_mapping(manifest["spec"], "run artifact spec")
-    spec = load_backtest_spec(_canonical_json_bytes(_thaw_json(spec_payload)).decode("utf-8"))
+    spec = BacktestSpec(**cast(Any, _thaw_json(spec_payload)))
     validated_manifest = RunManifest(
         run_id=run_id,
         created_at=created_at,

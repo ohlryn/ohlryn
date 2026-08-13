@@ -15,7 +15,7 @@ import pytest
 
 from ohlryn.backtest.engine.assembly import EngineAssemblyError, build_engine
 from ohlryn.backtest.spec import MarginPolicy
-from ohlryn.config import load_backtest_spec
+from ohlryn.config import SpecValidationError, load_backtest_spec
 
 _PAIR = "EXAMPLE/USDT"
 _STRATEGY = '''
@@ -92,8 +92,6 @@ def _spec_document(**overrides) -> dict:
                 "settlement_currency": "USDT",
                 "type": "spot",
                 "multiplier": 1,
-                "tick_size": 0.01,
-                "quantity_step": 0.001,
             }
         ],
         "cost_model": {
@@ -101,12 +99,7 @@ def _spec_document(**overrides) -> dict:
             "slippage": {"enabled": True, "model": "proportional", "rate": 0.0003},
             "funding": {"enabled": False},
         },
-        "calendar": {
-            "id": "always_open",
-            "kind": "always_open",
-            "version": "1",
-            "timezone": "UTC",
-        },
+        "calendar": "always_open",
         "execution_policy": {"event_order": "candle_event_order_v1"},
         "mark_policy": {"policy": "position_worst"},
         "liquidation_policy": {"maintenance_margin_rate": 0.004},
@@ -414,10 +407,7 @@ def test_the_mark_policy_decides_whether_an_underlying_nets(
     assert engine.portfolio_margin is netted
 
 
-def test_a_calendar_that_contradicts_itself_is_refused(workspace: Path) -> None:
-    # Only the whole declaration can disagree with itself. Resolved by name
-    # alone, this document would have run around the clock while its manifest
-    # attested a custom weekly calendar in another timezone.
+def test_a_calendar_object_is_refused_at_the_config_boundary(workspace: Path) -> None:
     document = _spec_document()
     document["calendar"] = {
         "id": "always_open",
@@ -426,20 +416,15 @@ def test_a_calendar_that_contradicts_itself_is_refused(workspace: Path) -> None:
         "timezone": "Asia/Seoul",
     }
 
-    with pytest.raises(EngineAssemblyError, match="calendar"):
+    with pytest.raises(SpecValidationError, match="calendar.*id string"):
         _build(workspace, document)
 
 
 def test_an_unknown_calendar_is_refused(workspace: Path) -> None:
     document = _spec_document()
-    document["calendar"] = {
-        "id": "mars_open",
-        "kind": "always_open",
-        "version": "1",
-        "timezone": "UTC",
-    }
+    document["calendar"] = "mars_open"
 
-    with pytest.raises(EngineAssemblyError, match="calendar"):
+    with pytest.raises(SpecValidationError, match="unknown trading calendar"):
         _build(workspace, document)
 
 

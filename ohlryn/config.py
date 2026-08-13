@@ -297,6 +297,7 @@ def _profile_payload(config: Mapping[str, object]) -> dict[str, object]:
         if name not in config:
             raise SpecValidationError(f"profile requires {name}")
     payload = {name: config[name] for name in _REQUIRED_PROFILE_FIELDS}
+    payload["calendar"] = _resolve_calendar_declaration(payload["calendar"])
     payload.update(
         {
             name: _require_mapping(config.get(name, {}), name)
@@ -304,6 +305,12 @@ def _profile_payload(config: Mapping[str, object]) -> dict[str, object]:
         }
     )
     return payload
+
+
+def _resolve_calendar_declaration(value: object) -> str:
+    if type(value) is not str:
+        raise SpecValidationError("calendar must be declared as an id string")
+    return value
 
 
 def _load_strategy_payload(value: object, label: str) -> StrategyConfig:

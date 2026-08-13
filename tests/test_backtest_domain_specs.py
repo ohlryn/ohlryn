@@ -33,8 +33,6 @@ def _complete_config(
                     "settlement_currency": instrument_settlement,
                     "type": "perpetual",
                     "multiplier": 1,
-                    "tick_size": 0.1,
-                    "quantity_step": 0.001,
                 }
             ],
             "cost_model": {
@@ -42,12 +40,7 @@ def _complete_config(
                 "slippage": {"enabled": False, "model": "none", "rate": 0},
                 "funding": {"enabled": False},
             },
-            "calendar": {
-                "id": "crypto-24x7",
-                "kind": "always_open",
-                "version": "1",
-                "timezone": "UTC",
-            },
+            "calendar": "always_open",
             "execution_policy": {"event_order": "candle_event_order_v1"},
             "mark_policy": {"policy": "position_worst"},
             "liquidation_policy": {"maintenance_margin_rate": 0},
@@ -108,7 +101,7 @@ def test_margin_policy_vocabulary_is_exact():
     assert {policy.value for policy in MarginPolicy} == {"cash", "cross", "isolated"}
 
 
-def test_instrument_requires_explicit_identity_currency_and_precision_metadata():
+def test_instrument_requires_explicit_identity_currency_and_multiplier():
     from ohlryn.config import InstrumentSpec, SpecValidationError
 
     instrument = InstrumentSpec(
@@ -117,22 +110,18 @@ def test_instrument_requires_explicit_identity_currency_and_precision_metadata()
         settlement_currency="USDT",
         instrument_type="perpetual",
         multiplier=1,
-        tick_size=0.1,
-        quantity_step=0.001,
     )
 
     assert instrument.id == "BTC-USDT"
     assert instrument.settlement_currency == "USDT"
 
-    with pytest.raises(SpecValidationError, match="tick_size"):
+    with pytest.raises(SpecValidationError, match="multiplier"):
         InstrumentSpec(
             id="BTC-USDT",
             currency="BTC",
             settlement_currency="USDT",
             instrument_type="perpetual",
-            multiplier=1,
-            tick_size=0,
-            quantity_step=0.001,
+            multiplier=0,
         )
 
 
@@ -282,6 +271,72 @@ def test_complete_config_resolves_typed_domain_specs():
     assert isinstance(spec.cost_model, CostModelSpec)
     assert isinstance(spec.calendar, TradingCalendarSpec)
     assert spec.strategies[0].payload["instrument_ids"] == ("BTC-USDT",)
+
+
+def test_complete_config_accepts_only_consumed_instrument_fields_and_calendar_id():
+    from ohlryn.config import load_backtest_spec, parse_jsonc
+
+    payload = parse_jsonc(_complete_config())
+
+    spec = load_backtest_spec(json.dumps(payload))
+
+    assert vars(spec.instruments[0]) == {
+        "id": "BTC-USDT",
+        "currency": "BTC",
+        "settlement_currency": "USDT",
+        "instrument_type": "perpetual",
+        "multiplier": 1,
+    }
+
+
+@pytest.mark.parametrize(
+    ("calendar_id", "kind", "timezone"),
+    [
+        ("always_open", "always_open", "UTC"),
+        ("us_rth", "exchange", "America/New_York"),
+        ("nyse_rth", "exchange", "America/New_York"),
+        ("cme_globex", "exchange", "America/New_York"),
+        ("off_us_rth", "custom_weekly", "America/New_York"),
+    ],
+)
+def test_complete_config_resolves_calendar_id_to_manifest_metadata(calendar_id, kind, timezone):
+    from ohlryn.config import load_backtest_spec, parse_jsonc
+
+    payload = parse_jsonc(_complete_config())
+    payload["calendar"] = calendar_id
+
+    calendar = load_backtest_spec(json.dumps(payload)).calendar
+
+    assert calendar.id == calendar_id
+    assert calendar.kind.value == kind
+    assert calendar.version == "1"
+    assert calendar.timezone == timezone
+
+
+def test_complete_config_rejects_calendar_object_with_id_string_guidance():
+    from ohlryn.config import SpecValidationError, load_backtest_spec, parse_jsonc
+
+    payload = parse_jsonc(_complete_config())
+    payload["calendar"] = {
+        "id": "always_open",
+        "kind": "always_open",
+        "version": "1",
+        "timezone": "UTC",
+    }
+
+    with pytest.raises(SpecValidationError, match="calendar.*id string"):
+        load_backtest_spec(json.dumps(payload))
+
+
+@pytest.mark.parametrize(("field", "value"), [("tick_size", 0.1), ("quantity_step", 0.001)])
+def test_complete_config_rejects_removed_instrument_precision_fields(field, value):
+    from ohlryn.config import SpecValidationError, load_backtest_spec, parse_jsonc
+
+    payload = parse_jsonc(_complete_config())
+    payload["instruments"][0][field] = value
+
+    with pytest.raises(SpecValidationError, match=f"instruments item.*{field}"):
+        load_backtest_spec(json.dumps(payload))
 
 
 @pytest.mark.parametrize(
@@ -454,16 +509,6 @@ def test_strategy_payload_may_omit_instrument_ids_for_contract_compatibility():
     assert load_backtest_spec(json.dumps(payload)).strategies[0].payload["id"] == "demo"
 
 
-def test_calendar_rejects_candle_storage_or_adapter_fields():
-    from ohlryn.config import SpecValidationError, load_backtest_spec, parse_jsonc
-
-    payload = parse_jsonc(_complete_config())
-    payload["calendar"]["storage_format"] = "parquet"
-
-    with pytest.raises(SpecValidationError, match="calendar.*storage_format"):
-        load_backtest_spec(json.dumps(payload))
-
-
 def test_backtest_spec_constructor_detaches_typed_inputs_from_mutable_mappings():
     from ohlryn.config import BacktestSpec
 
@@ -491,13 +536,12 @@ def test_backtest_spec_constructor_detaches_typed_inputs_from_mutable_mappings()
     fingerprint = spec.fingerprint()
 
     account["margin"]["policy"] = "cross"
-    instruments[0]["tick_size"] = 999
+    instruments[0]["multiplier"] = 999
     cost_model["commission"]["rate"] = 0.5
-    calendar["timezone"] = "Asia/Seoul"
     strategy["instrument_ids"].append("MUTATED")
 
     assert spec.account.margin.policy.value == "cash"
-    assert spec.instruments[0].tick_size == 0.1
+    assert spec.instruments[0].multiplier == 1
     assert spec.cost_model.commission.rate == 0
     assert spec.calendar.timezone == "UTC"
     assert spec.strategies[0].payload["instrument_ids"] == ("BTC-USDT",)
@@ -537,8 +581,6 @@ def test_domain_numeric_validation_accepts_large_integers_within_resource_bound(
         settlement_currency="USDT",
         instrument_type="spot",
         multiplier=huge,
-        tick_size=huge,
-        quantity_step=huge,
     )
 
     assert account.initial_cash == huge

@@ -63,8 +63,6 @@ aliases, cost defaults, or `USD == USDT` equivalence. The account's single
       "settlement_currency": "USD",
       "type": "perpetual",
       "multiplier": 1,
-      "tick_size": 0.1,
-      "quantity_step": 0.001,
     },
   ],
   "cost_model": {
@@ -72,12 +70,7 @@ aliases, cost defaults, or `USD == USDT` equivalence. The account's single
     "slippage": {"enabled": true, "model": "proportional", "rate": 0.0002},
     "funding": {"enabled": false},
   },
-  "calendar": {
-    "id": "always_open",
-    "kind": "always_open", // always_open | exchange | custom_weekly
-    "version": "1",
-    "timezone": "UTC",
-  },
+  "calendar": "always_open",
   "execution_policy": {
     "event_order": "candle_event_order_v1",
   },
@@ -124,7 +117,9 @@ settlement currency requires an exact directed `from_currency` → reporting
 `TradingCalendarSpec` identifies one canonical order-eligibility profile. The
 public runtime supports `always_open`, `us_rth`, `nyse_rth`, `cme_globex`, and
 `off_us_rth`, including DST-aware next openings and separate candle interval
-filtering. `nyse_rth` adds library-backed NYSE holiday and early-close session
+filtering. A config states only this ID; the registry resolves kind, version,
+and timezone, and the run manifest records all four resolved fields.
+`nyse_rth` adds library-backed NYSE holiday and early-close session
 boundaries; `us_rth` remains weekday-only. Candles are filtered into the declared profile at load time, keeping every bar whose interval overlaps an order-eligible instant, so session judgement never enters an execution loop.
 Custom-provider, custom early-close override, and reaggregation behavior remain
 unsupported. See the

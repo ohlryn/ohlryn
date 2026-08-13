@@ -228,6 +228,17 @@ def _validate_envelope_stable_keys(envelope: Mapping[str, object]) -> None:
             raise ValueError(f"strategy_source_fields for {source_id} must be sorted and unique")
 
 
+def _resolved_expected_output(value: Mapping[str, object]) -> dict[str, object]:
+    expected = copy.deepcopy(value)
+    expected["calendar"] = {
+        "id": "always_open",
+        "kind": "always_open",
+        "version": "1",
+        "timezone": "UTC",
+    }
+    return expected
+
+
 def _at_path(root: object, path: Sequence[str | int]) -> object:
     current = root
     for component in path:
@@ -578,8 +589,6 @@ def _validate_closed_profile(profile: dict[str, object], contract: Mapping[str, 
         "settlement_currency",
         "type",
         "multiplier",
-        "tick_size",
-        "quantity_step",
     }
     for index, instrument_value in enumerate(instruments):
         path = f"$.profile.instruments[{index}]"
@@ -602,8 +611,11 @@ def _validate_closed_profile(profile: dict[str, object], contract: Mapping[str, 
     _reject_unexpected_fields(funding, {"enabled"}, funding_path)
     _require_fields(funding, {"enabled"}, funding_path)
 
+    calendar = profile["calendar"]
+    if not isinstance(calendar, str) or not calendar.strip():
+        _fail("invalid_record", "$.profile.calendar")
+
     typed_profile_fields = {
-        "calendar": {"id", "kind", "version", "timezone"},
         "execution_policy": {"event_order"},
         "mark_policy": {"policy"},
         "liquidation_policy": {"maintenance_margin_rate"},
@@ -788,7 +800,7 @@ def _translate_test_only(
         instrument.get("id") for instrument in instruments if isinstance(instrument, dict)
     }
     expected_market = {
-        "calendar_id": profile["calendar"]["id"],
+        "calendar_id": profile["calendar"],
         "timeframe": profile["data"].get("timeframe"),
     }
 
@@ -969,7 +981,7 @@ def test_success_cases_resolve_through_schema_load_and_compose_with_fingerprint_
         composed = compose_backtest_spec(json.dumps(profile), strategy_documents)
         assert composed == loaded
         assert composed.fingerprint() == loaded.fingerprint()
-        assert json.loads(loaded.canonical_json_bytes()) == expected
+        assert json.loads(loaded.canonical_json_bytes()) == _resolved_expected_output(expected)
         assert loaded.fingerprint() == cases["expected_fingerprints"][case["expected_output"]]
 
         source_ids = [record["source_id"] for record in envelope["strategy_records"]]
@@ -1085,7 +1097,7 @@ def test_raw_legacy_top_level_audit_classifies_the_exact_39_reference_names() ->
         "No public legacy default",
         "normalized-envelope compatibility alias",
         "non-executable private pre-boundary",
-        "Session is never compared to `calendar.kind`",
+        "Session is never compared to inferred calendar metadata",
         "nullable, not optional",
         "un-packaged Draft 2020-12",
     ):
@@ -1313,7 +1325,7 @@ def test_representable_raw_semantics_have_accurate_executable_targets() -> None:
                 == case["raw_input"]["maintenance_margin_rate"]
             )
         loaded = load_backtest_spec(json.dumps(translated))
-        assert json.loads(loaded.canonical_json_bytes()) == translated
+        assert json.loads(loaded.canonical_json_bytes()) == _resolved_expected_output(translated)
 
     for case in cases["raw_unsupported_cases"]:
         covered_fields.add(case["field"])
@@ -1373,10 +1385,10 @@ def test_open_profile_objects_and_strategy_payload_preserve_neutral_extensions()
     loaded = load_backtest_spec(json.dumps(translated))
     reordered_loaded = load_backtest_spec(json.dumps(translated, sort_keys=True))
 
-    assert json.loads(loaded.canonical_json_bytes()) == translated
+    assert json.loads(loaded.canonical_json_bytes()) == _resolved_expected_output(translated)
     assert loaded.fingerprint() == reordered_loaded.fingerprint()
     assert loaded.fingerprint() == (
-        "094dce50b23210d4c7a548e74065aa00ec2d91a04476f9bcee814b5d56a41486"
+        "a56479324b95cc4b2b2c7681f9a02b8816c2690b266a767a1594d1e1850a28cf"
     )
     assert translated["data"]["neutral_extension"]["nested"] == [1, True, None]
     assert translated["workspace"]["neutral_extension"]["value"] == "workspace"
@@ -1474,7 +1486,7 @@ def test_provenance_is_split_by_semantic_owner_and_tracks_profile_origins() -> N
     ]
     assert cases["base_envelope"]["adapter_context"] == {
         "strategy_instruments": {"source-one": ["SYNTH-A"]},
-        "strategy_markets": {"source-one": {"calendar_id": "calendar-neutral", "timeframe": "1h"}},
+        "strategy_markets": {"source-one": {"calendar_id": "always_open", "timeframe": "1h"}},
         "profile_source_fields": [],
         "strategy_source_fields": {"source-one": ["strategy_name", "timeframe"]},
         "profile_field_origins": {
@@ -1580,7 +1592,7 @@ def test_cost_rate_projection_constructs_native_coupled_components() -> None:
         assert output["cost_model"]["commission"] == case["expected_commission"]
         assert output["cost_model"]["slippage"] == case["expected_slippage"]
         loaded = load_backtest_spec(json.dumps(output))
-        assert json.loads(loaded.canonical_json_bytes()) == output
+        assert json.loads(loaded.canonical_json_bytes()) == _resolved_expected_output(output)
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -1635,7 +1647,7 @@ def test_margin_declaration_projection_constructs_native_specs_without_runtime_b
         "liquidation_policy": "legacy-translation",
     }
     loaded = load_backtest_spec(json.dumps(output))
-    assert json.loads(loaded.canonical_json_bytes()) == output
+    assert json.loads(loaded.canonical_json_bytes()) == _resolved_expected_output(output)
 
 
 @pytest.mark.parametrize(
@@ -1741,7 +1753,7 @@ def test_numeric_projection_at_canonical_limit_always_native_loads(field: str) -
     output = _translate_test_only(envelope, contract)
     loaded = load_backtest_spec(json.dumps(output))
 
-    assert json.loads(loaded.canonical_json_bytes()) == output
+    assert json.loads(loaded.canonical_json_bytes()) == _resolved_expected_output(output)
 
 
 @pytest.mark.parametrize(

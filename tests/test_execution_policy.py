@@ -40,8 +40,6 @@ def _complete_payload() -> dict[str, object]:
                 "settlement_currency": "USDT",
                 "type": "perpetual",
                 "multiplier": 1,
-                "tick_size": 0.1,
-                "quantity_step": 0.001,
             }
         ],
         "cost_model": {
@@ -49,12 +47,7 @@ def _complete_payload() -> dict[str, object]:
             "slippage": disabled,
             "funding": {"enabled": False},
         },
-        "calendar": {
-            "id": "crypto-24x7",
-            "kind": "always_open",
-            "version": "1",
-            "timezone": "UTC",
-        },
+        "calendar": "always_open",
         "execution_policy": {"event_order": "candle_event_order_v1"},
         "mark_policy": {"policy": "position_worst"},
         "liquidation_policy": {"maintenance_margin_rate": 0},

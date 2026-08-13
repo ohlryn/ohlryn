@@ -233,8 +233,6 @@ def _build_instrument_registry(
             settlement_currency=value.settlement_currency,
             instrument_type=value.instrument_type,
             multiplier=value.multiplier,
-            tick_size=value.tick_size,
-            quantity_step=value.quantity_step,
         )
         if instrument.id in registry:
             raise SpecValidationError(f"duplicate liquidation instrument id: {instrument.id}")

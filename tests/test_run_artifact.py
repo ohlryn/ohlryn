@@ -41,7 +41,7 @@ def _spec():
             initial_cash=10_000,
             margin=MarginSpec("cash", 1, False),
         ),
-        instruments=(InstrumentSpec("BTC-USDT", "BTC", "USDT", "perpetual", 1, 0.1, 0.001),),
+        instruments=(InstrumentSpec("BTC-USDT", "BTC", "USDT", "perpetual", 1),),
         cost_model=CostModelSpec(disabled, disabled, FundingCostSpec(False)),
         calendar=TradingCalendarSpec("crypto-24x7", "always_open", "1", "UTC"),
         execution_policy=ExecutionPolicySpec("candle_event_order_v1"),

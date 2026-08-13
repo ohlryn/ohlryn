@@ -242,8 +242,6 @@ class PositionManager:
                 settlement_currency=_LEDGER_SETTLEMENT,
                 instrument_type="perp",
                 multiplier=1,
-                tick_size=1e-12,
-                quantity_step=1e-12,
             )
         )
         self._ledger_pairs.add(pair)
