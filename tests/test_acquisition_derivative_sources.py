@@ -224,9 +224,7 @@ def test_binance_oi_archive_open_time_and_rest_end_time_share_one_slot() -> None
         segment=_segment(name, _utc("2026-08-08"), _utc("2026-08-09")),
         timeframe=timedelta(minutes=5),
     )
-    with _client(
-        (FIXTURES / "binance_rest" / "open-interest-5m.json").read_bytes()
-    ) as client:
+    with _client((FIXTURES / "binance_rest" / "open-interest-5m.json").read_bytes()) as client:
         rest = fetch_open_interest(
             client,
             symbol="BTCUSDT",
@@ -241,9 +239,7 @@ def test_binance_oi_archive_open_time_and_rest_end_time_share_one_slot() -> None
         pd.Timestamp("2026-08-08T00:00Z"),
         pd.Timestamp("2026-08-08T00:05Z"),
     ]
-    assert list(overlap["open_interest_archive"]) == list(
-        overlap["open_interest_rest"]
-    )
+    assert list(overlap["open_interest_archive"]) == list(overlap["open_interest_rest"])
     merged = merge_series((archive, rest), kind="oi", timeframe="5m")
     assert len(merged) == 3
 
@@ -518,9 +514,7 @@ def test_binance_taker_volume_preserves_archive_companions(tmp_path: Path) -> No
     assert not result.complete
     assert result.path.name == "BTC_USDT_USDT-1d-taker_volume.feather"
     assert "taker_buy_quote_volume" in result.frame
-    assert result.remaining_gaps == (
-        (_utc("2025-03-04"), _utc("2025-03-31")),
-    )
+    assert result.remaining_gaps == ((_utc("2025-03-04"), _utc("2025-03-31")),)
 
 
 @pytest.mark.parametrize(

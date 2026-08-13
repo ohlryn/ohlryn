@@ -167,9 +167,7 @@ def test_the_published_schemas_own_valid_example_loads() -> None:
     one document that must round-trip here, or the two halves have drifted.
     """
 
-    fixture = (
-        Path(__file__).parent / "fixtures" / "shared_config" / "valid-parameter_schedule.json"
-    )
+    fixture = Path(__file__).parent / "fixtures" / "shared_config" / "valid-parameter_schedule.json"
 
     schedule = load_parameter_schedule(fixture.read_text(encoding="utf-8"))
 

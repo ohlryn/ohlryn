@@ -157,12 +157,8 @@ def load_parameter_schedule(text: str) -> ParameterSchedule:
     # alone would read as if it accepted a boolean.
     if type(version) is not int or version != 1:
         raise SpecValidationError("parameter schedule schema_version must be 1")
-    schedule_id = _require_identity(
-        document["schedule_id"], "parameter schedule schedule_id"
-    )
-    strategy_id = _require_identity(
-        document["strategy_id"], "parameter schedule strategy_id"
-    )
+    schedule_id = _require_identity(document["schedule_id"], "parameter schedule schedule_id")
+    strategy_id = _require_identity(document["strategy_id"], "parameter schedule strategy_id")
     gap_policy = _require_choice(
         document["gap_policy"], _GAP_POLICIES, "parameter schedule gap_policy"
     )
@@ -196,9 +192,7 @@ def _parse_entries(value: object) -> tuple[ScheduleEntry, ...]:
         if start >= end:
             raise SpecValidationError(f"schedule entry {index} must start before it ends")
         if previous_end is not None and start < previous_end:
-            raise SpecValidationError(
-                f"schedule entry {index} overlaps or is out of order"
-            )
+            raise SpecValidationError(f"schedule entry {index} overlaps or is out of order")
         previous_end = end
         parameters = _parse_parameters(item["parameters"], index)
         entries.append(
@@ -214,9 +208,7 @@ def _parse_entries(value: object) -> tuple[ScheduleEntry, ...]:
 
 def _parse_parameters(value: object, index: int) -> Mapping[str, Any]:
     if not isinstance(value, Mapping) or not value:
-        raise SpecValidationError(
-            f"schedule entry {index} parameters must be a non-empty object"
-        )
+        raise SpecValidationError(f"schedule entry {index} parameters must be a non-empty object")
     parameters: dict[str, Any] = {}
     for key in sorted(value):
         _require_text(key, f"schedule entry {index} parameter name")
@@ -230,18 +222,14 @@ def _parse_parameters(value: object, index: int) -> Mapping[str, Any]:
     return parameters
 
 
-def _parse_effects(
-    value: object, parameters: Mapping[str, Any], index: int
-) -> Mapping[str, str]:
+def _parse_effects(value: object, parameters: Mapping[str, Any], index: int) -> Mapping[str, str]:
     if not isinstance(value, Mapping) or set(value) != set(parameters):
         raise SpecValidationError(
             f"schedule entry {index} effect keys must be exactly its parameter keys"
         )
     effects: dict[str, str] = {}
     for key in sorted(value):
-        effects[key] = _require_choice(
-            value[key], _EFFECTS, f"schedule entry {index} effect {key}"
-        )
+        effects[key] = _require_choice(value[key], _EFFECTS, f"schedule entry {index} effect {key}")
     return effects
 
 
@@ -269,9 +257,7 @@ def _parse_instant(value: object, index: int, field: str) -> datetime:
     # calendrically impossible instant like 2024-02-30 matches it and only fails
     # when it is read. That failure is this document's, so it leaves as one.
     if type(value) is not str or not _UTC_INSTANT.match(value):
-        raise SpecValidationError(
-            f"schedule entry {index} {field} must be an RFC 3339 UTC instant"
-        )
+        raise SpecValidationError(f"schedule entry {index} {field} must be an RFC 3339 UTC instant")
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError as exc:

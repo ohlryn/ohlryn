@@ -400,9 +400,7 @@ class Backtester:
 
             enter_tag = prev_enter_tag
             signal_result = await entry_target_fn(
-                self._entry_target_context(
-                    strategy, current_time, pair, target_price, candle_open
-                ),
+                self._entry_target_context(strategy, current_time, pair, target_price, candle_open),
                 enter_tag,
             )
 
@@ -424,9 +422,7 @@ class Backtester:
 
             signal = EntryTarget.from_result(signal_result, default_tag=enter_tag)
             fill_price = (
-                _resolve_entry_target_fill_price(
-                    signal, side, target_price, low_price, high_price
-                )
+                _resolve_entry_target_fill_price(signal, side, target_price, low_price, high_price)
                 if signal
                 else None
             )
@@ -734,9 +730,7 @@ class Backtester:
         strategy_id = self._resolve_strategy_id(current_position.pair, strategy_id)
         strategy = self._get_strategy(current_position.pair, strategy_id)
         if strategy.max_position_adjustments is not None and (
-            current_position.nr_of_successful_entries
-            + current_position.nr_of_successful_exits
-            - 1
+            current_position.nr_of_successful_entries + current_position.nr_of_successful_exits - 1
             >= strategy.max_position_adjustments
         ):
             return False
@@ -1270,11 +1264,7 @@ class Backtester:
                         # out at the last known price, because an exit signal is
                         # handled inside this per-pair loop and would never fire
                         # once the pair stops producing candles.
-                        if (
-                            ci > 0
-                            and cache.valid[key][ci - 1]
-                            and ci > last_valid_idx.get(key, -1)
-                        ):
+                        if ci > 0 and cache.valid[key][ci - 1] and ci > last_valid_idx.get(key, -1):
                             position = self.executor.get_position(pair, strategy_id=strategy_id)
                             if position is not None and pair in prices:
                                 await self.close_position(
@@ -1379,9 +1369,7 @@ class Backtester:
                                         opened_position = True
 
                         # Re-read: the long branch above may have opened one.
-                        current_position = self.executor.get_position(
-                            pair, strategy_id=strategy_id
-                        )
+                        current_position = self.executor.get_position(pair, strategy_id=strategy_id)
 
                         if (
                             current_position is None
@@ -1443,9 +1431,7 @@ class Backtester:
                         account_liquidated = self.margin_mode == MarginPolicy.CROSS and bool(
                             liquidated_this_candle
                         )
-                        current_position = self.executor.get_position(
-                            pair, strategy_id=strategy_id
-                        )
+                        current_position = self.executor.get_position(pair, strategy_id=strategy_id)
                         if current_position is not None:
                             await self._handle_stop_loss(
                                 current_time=current_time,
@@ -1556,9 +1542,7 @@ class Backtester:
                         has_position=self.executor.has_position(pair, strategy_id=strategy_id),
                     )
                     for grid_entry in entries:
-                        current_position = self.executor.get_position(
-                            pair, strategy_id=strategy_id
-                        )
+                        current_position = self.executor.get_position(pair, strategy_id=strategy_id)
                         exposure_changed = False
                         # The canonical resolver owns level fill semantics: a
                         # level the candle gapped through fills at the open,
@@ -1694,9 +1678,7 @@ class Backtester:
                         )
                         if candidate_key in liquidated_this_candle or account_liquidated:
                             open_count = (
-                                self._count_open_trades(strategy_id)
-                                if max_open is not None
-                                else 0
+                                self._count_open_trades(strategy_id) if max_open is not None else 0
                             )
                             continue
                         current_position = self.executor.get_position(

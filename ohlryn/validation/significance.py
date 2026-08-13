@@ -57,9 +57,7 @@ def binomial_test_p_value(successes: int, trials: int, null_rate: float) -> floa
     admitted = probability(successes) * (1 + _TIE_TOLERANCE)
     # Summed exactly and rounded once. Accumulating term by term would let the
     # far tail's rounding error reach the reported probability.
-    total = math.fsum(
-        value for value in map(probability, range(trials + 1)) if value <= admitted
-    )
+    total = math.fsum(value for value in map(probability, range(trials + 1)) if value <= admitted)
     # When every outcome is admitted the terms should sum to one, and they do so
     # only up to the error in each. Reporting a probability above one would be
     # false on its face.

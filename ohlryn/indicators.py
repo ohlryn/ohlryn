@@ -261,7 +261,6 @@ def pwma(dataframe: pd.DataFrame, window: int = 10) -> pd.Series:
 
 
 def linreg(dataframe: pd.DataFrame, window: int = 10) -> pd.Series:
-
     def linear_regression_end_point(x):
         if len(x) < 2:
             return x[-1] if len(x) > 0 else np.nan
@@ -274,7 +273,6 @@ def linreg(dataframe: pd.DataFrame, window: int = 10) -> pd.Series:
 
 
 def fwma(dataframe: pd.DataFrame, window: int = 10) -> pd.Series:
-
     def fibonacci_weights(n):
         fib = [1, 1]
         for i in range(2, n):
@@ -597,7 +595,6 @@ def traditional_stochastic_oscillator(dataframe: pd.DataFrame, k_period=14, d_pe
 
 
 def svapo(dataframe: pd.DataFrame, window=8, cutoff=1, dev_h=1.5, dev_l=1.3, stdevper=100):
-
     def calc_tema(s, length):
         ema1 = s.ewm(span=length, adjust=False).mean()
         ema2 = ema1.ewm(span=length, adjust=False).mean()
@@ -651,7 +648,6 @@ def vhf(dataframe: pd.DataFrame, period=120):
 
 
 def cti(dataframe: pd.DataFrame, length=12) -> pd.Series:
-
     def pearson_r(values):
         x = np.arange(len(values), dtype=float)
         x_centered = x - x.mean()

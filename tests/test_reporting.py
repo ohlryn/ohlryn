@@ -84,9 +84,7 @@ def _synthetic_model(
         source=_synthetic_source(),
         equity=equity_points
         if equity_points is not None
-        else tuple(
-            EquityPoint(timestamp=timestamp, equity=value) for timestamp, value in equity
-        ),
+        else tuple(EquityPoint(timestamp=timestamp, equity=value) for timestamp, value in equity),
         trades=trades,
         equity_availability=present,
         trades_availability=present,
@@ -101,9 +99,7 @@ def _synthetic_model(
 
 
 def _daily_equity(*values: float) -> tuple[tuple[datetime, float], ...]:
-    return tuple(
-        (_EPOCH + timedelta(days=offset), value) for offset, value in enumerate(values)
-    )
+    return tuple((_EPOCH + timedelta(days=offset), value) for offset, value in enumerate(values))
 
 
 def _marked_equity(
@@ -159,9 +155,7 @@ def _rewrite_manifest(artifact_path: Path, mutate) -> None:
     manifest_path = artifact_path / "manifest.json"
     manifest = json.loads(manifest_path.read_bytes())
     mutate(manifest)
-    manifest["artifact_content_fingerprint"] = (
-        _compute_artifact_content_fingerprint(manifest)
-    )
+    manifest["artifact_content_fingerprint"] = _compute_artifact_content_fingerprint(manifest)
     manifest_path.write_text(
         json.dumps(
             manifest,
@@ -268,10 +262,7 @@ def test_generic_summary_serialization_is_deterministic_and_preserves_availabili
     second = build_generic_summary(model).canonical_json_bytes()
     payload = json.loads(first)
     golden = (
-        Path(__file__).parents[1]
-        / "examples"
-        / "sample-run"
-        / "expected-generic-summary-v1.json"
+        Path(__file__).parents[1] / "examples" / "sample-run" / "expected-generic-summary-v1.json"
     ).read_bytes()
 
     assert first == second == golden
@@ -399,8 +390,7 @@ def test_artifact_reader_rejects_v1_payload_outside_writer_resource_bounds(
     artifact_path = _copy_v1_artifact(tmp_path)
     oversized_integer = "1" + ("0" * MAX_INTEGER_DIGITS)
     payload = (
-        '{"trade_id":"public-toy-run:trade:00000001",'
-        f'"oversized_integer":{oversized_integer}}}\n'
+        f'{{"trade_id":"public-toy-run:trade:00000001","oversized_integer":{oversized_integer}}}\n'
     ).encode()
     (artifact_path / "data" / "trades.jsonl").write_bytes(payload)
 
@@ -469,9 +459,7 @@ def test_artifact_reader_wraps_host_json_integer_parser_limit(tmp_path: Path) ->
     artifact_path = _copy_v1_artifact(tmp_path)
     manifest_path = artifact_path / "manifest.json"
     manifest_path.write_bytes(
-        manifest_path.read_bytes().replace(
-            b'"row_count":1', b'"row_count":' + (b"1" * 5000)
-        )
+        manifest_path.read_bytes().replace(b'"row_count":1', b'"row_count":' + (b"1" * 5000))
     )
 
     with pytest.raises(SpecValidationError, match="strict JSON"):
@@ -705,17 +693,19 @@ def test_trade_quality_carries_absent_trade_dataset_into_every_metric(
     artifact_path = _copy_v1_artifact(tmp_path)
     _rewrite_dataset(artifact_path, "trades", [])
     model = ArtifactReader().read(artifact_path)
-    absent = replace(model, trades=(), trades_availability=DatasetAvailability(
-        DatasetState.UNAVAILABLE, "producer-did-not-create-dataset"
-    ))
+    absent = replace(
+        model,
+        trades=(),
+        trades_availability=DatasetAvailability(
+            DatasetState.UNAVAILABLE, "producer-did-not-create-dataset"
+        ),
+    )
 
     metrics = REPORT_DEFINITIONS.build("trade-quality", absent).metrics
 
     assert metrics
     assert all(metric.state is DatasetState.UNAVAILABLE for metric in metrics.values())
-    assert all(
-        metric.reason == "producer-did-not-create-dataset" for metric in metrics.values()
-    )
+    assert all(metric.reason == "producer-did-not-create-dataset" for metric in metrics.values())
 
 
 @pytest.mark.parametrize(
@@ -949,9 +939,7 @@ def test_metric_envelope_rejects_a_cyclic_structured_value() -> None:
 
 
 def test_growth_profile_annualizes_the_observed_equity_path() -> None:
-    model = _synthetic_model(
-        ((_EPOCH, 1000.0), (_EPOCH + timedelta(days=365, hours=12), 1200.0))
-    )
+    model = _synthetic_model(((_EPOCH, 1000.0), (_EPOCH + timedelta(days=365, hours=12), 1200.0)))
 
     metrics = _metrics(model, "growth-profile")
 
@@ -977,9 +965,7 @@ def test_growth_profile_declines_an_equity_path_that_leaves_zero() -> None:
     metrics = _metrics(model, "growth-profile")
 
     assert all(metric.state is DatasetState.UNAVAILABLE for metric in metrics.values())
-    assert all(
-        metric.reason == "equity-recovers-from-zero" for metric in metrics.values()
-    )
+    assert all(metric.reason == "equity-recovers-from-zero" for metric in metrics.values())
 
 
 def test_growth_profile_declines_growth_it_cannot_represent() -> None:
@@ -1000,9 +986,7 @@ def test_growth_profile_declines_a_non_positive_opening_mark() -> None:
     metrics = _metrics(model, "growth-profile")
 
     assert all(metric.state is DatasetState.UNAVAILABLE for metric in metrics.values())
-    assert all(
-        metric.reason == "non-positive-first-equity" for metric in metrics.values()
-    )
+    assert all(metric.reason == "non-positive-first-equity" for metric in metrics.values())
 
 
 def test_growth_profile_fills_months_with_no_observation() -> None:
@@ -1331,9 +1315,7 @@ def test_cost_breakdown_carries_an_absent_ledger_into_every_component() -> None:
     metrics = _metrics(model, "cost-breakdown")
 
     assert metrics
-    assert all(
-        metric.state is DatasetState.NOT_APPLICABLE for metric in metrics.values()
-    )
+    assert all(metric.state is DatasetState.NOT_APPLICABLE for metric in metrics.values())
     assert all(metric.reason == "cash-account" for metric in metrics.values())
 
 
@@ -1564,9 +1546,7 @@ def test_drawdown_profile_carries_an_absent_equity_dataset() -> None:
     metrics = _metrics(model, "drawdown-profile")
 
     assert metrics
-    assert all(
-        metric.reason == "producer-wrote-no-dataset" for metric in metrics.values()
-    )
+    assert all(metric.reason == "producer-wrote-no-dataset" for metric in metrics.values())
 
 
 def test_gross_r_multiple_scores_trades_against_their_declared_risk() -> None:
@@ -1626,10 +1606,7 @@ def test_gross_r_multiple_ignores_what_the_position_grew_into() -> None:
 
     # Risk 2 x |100 - 95| = 10, made 20 -> +2R, once in 10 days.
     assert scaled_in["annualized_r_multiple"].value == pytest.approx(2.0 * 36.5)
-    assert (
-        partly_closed["annualized_r_multiple"].value
-        == scaled_in["annualized_r_multiple"].value
-    )
+    assert partly_closed["annualized_r_multiple"].value == scaled_in["annualized_r_multiple"].value
 
 
 def test_gross_r_multiple_scores_a_declared_stop_it_cannot_price_at_zero() -> None:
@@ -1755,10 +1732,7 @@ def test_gross_r_multiple_declines_a_window_under_one_day() -> None:
     metrics = _metrics(model, "gross-r-multiple")
 
     assert metrics["scored_trade_count"].value == 1
-    assert (
-        metrics["annualized_r_multiple"].reason
-        == "observation-window-spans-no-whole-day"
-    )
+    assert metrics["annualized_r_multiple"].reason == "observation-window-spans-no-whole-day"
 
 
 def test_gross_r_multiple_declines_a_run_with_no_scored_trade() -> None:
@@ -1808,9 +1782,7 @@ def test_gross_r_multiple_publishes_the_distribution_it_annualizes() -> None:
     # Sample standard deviation of {2, -1}: the spread of the two around 0.5 is
     # 1.5 each, and dividing by one degree of freedom leaves 1.5 x sqrt(2).
     assert metrics["r_multiple_std_dev"].value == pytest.approx(1.5 * 2**0.5)
-    assert metrics["r_multiple_signal_to_noise"].value == pytest.approx(
-        0.5 / (1.5 * 2**0.5)
-    )
+    assert metrics["r_multiple_signal_to_noise"].value == pytest.approx(0.5 / (1.5 * 2**0.5))
 
 
 def test_gross_r_multiple_needs_two_trades_to_report_a_spread() -> None:
@@ -2017,9 +1989,7 @@ def test_each_definition_declines_exactly_the_datasets_it_reads(
 
     metrics = _metrics(replace(base, **{field: absent}), definition_id)
     declined = [
-        metric
-        for metric in metrics.values()
-        if metric.reason == "producer-wrote-no-dataset"
+        metric for metric in metrics.values() if metric.reason == "producer-wrote-no-dataset"
     ]
 
     # Guard against a vacuous `all()`: a definition that returned nothing would
@@ -2040,17 +2010,12 @@ def test_growth_profile_declines_a_compound_it_cannot_represent() -> None:
     # month's factor is 1e600. The definition's stated policy is to say why a
     # value is missing rather than serialize an infinity, and the envelope
     # rejects one anyway.
-    model = _synthetic_model(
-        ((_EPOCH, 1e-300), (_EPOCH + timedelta(days=1), 1e300))
-    )
+    model = _synthetic_model(((_EPOCH, 1e-300), (_EPOCH + timedelta(days=1), 1e300)))
 
     metrics = _metrics(model, "growth-profile")
 
     assert all(metric.state is DatasetState.UNAVAILABLE for metric in metrics.values())
-    assert all(
-        metric.reason == "growth-exceeds-representable-range"
-        for metric in metrics.values()
-    )
+    assert all(metric.reason == "growth-exceeds-representable-range" for metric in metrics.values())
 
 
 def _sequenced_model(*pnls: float) -> CanonicalReportModel:
@@ -2082,10 +2047,15 @@ def test_running_capital_quality_scores_against_the_capital_that_sized_each_trad
 def test_running_capital_quality_walks_trades_in_the_order_they_opened() -> None:
     """The bootstrap walks the same capital in closing order; this one does not."""
 
-    early_winner = _trade("winner", gross_pnl=500.0, opened_at=_EPOCH,
-                          closed_at=_EPOCH + timedelta(days=300))
-    later_loser = _trade("loser", gross_pnl=-100.0, opened_at=_EPOCH + timedelta(days=10),
-                         closed_at=_EPOCH + timedelta(days=20))
+    early_winner = _trade(
+        "winner", gross_pnl=500.0, opened_at=_EPOCH, closed_at=_EPOCH + timedelta(days=300)
+    )
+    later_loser = _trade(
+        "loser",
+        gross_pnl=-100.0,
+        opened_at=_EPOCH + timedelta(days=10),
+        closed_at=_EPOCH + timedelta(days=20),
+    )
     model = _synthetic_model(_daily_equity(*([1000.0] * 400)), (early_winner, later_loser))
 
     metrics = _metrics(model, "gross-running-capital-quality")
@@ -2157,8 +2127,9 @@ def test_running_capital_quality_orders_simultaneous_entries_by_identity() -> No
             "a": _trade("a", gross_pnl=100.0, opened_at=_EPOCH),
             "b": _trade("b", gross_pnl=-100.0, opened_at=_EPOCH),
         }
-        return _synthetic_model(_daily_equity(1000.0, 1000.0, 1000.0),
-                                tuple(by_id[key] for key in order))
+        return _synthetic_model(
+            _daily_equity(1000.0, 1000.0, 1000.0), tuple(by_id[key] for key in order)
+        )
 
     forward = _metrics(model_with(("a", "b")), "gross-running-capital-quality")
     reversed_ = _metrics(model_with(("b", "a")), "gross-running-capital-quality")
@@ -2255,8 +2226,13 @@ def test_annual_drawdown_profile_says_nothing_of_a_year_that_opens_at_nothing() 
 
 def test_gross_annual_attribution_groups_trades_by_the_year_they_opened() -> None:
     trades = (
-        _trade("a", gross_pnl=10.0, side="long", opened_at=_EPOCH,
-               closed_at=datetime(2025, 6, 1, tzinfo=UTC)),
+        _trade(
+            "a",
+            gross_pnl=10.0,
+            side="long",
+            opened_at=_EPOCH,
+            closed_at=datetime(2025, 6, 1, tzinfo=UTC),
+        ),
         _trade("b", gross_pnl=-5.0, side="long", opened_at=_EPOCH + timedelta(days=1)),
         _trade("c", gross_pnl=20.0, side="short", opened_at=datetime(2025, 2, 1, tzinfo=UTC)),
     )
@@ -2337,9 +2313,7 @@ def test_annual_drawdown_profile_declines_a_year_measured_from_below_zero() -> N
         (),
         equity_points=(
             EquityPoint(timestamp=_EPOCH, equity=100.0, realized_equity=-100.0),
-            EquityPoint(
-                timestamp=_EPOCH + timedelta(days=1), equity=100.0, realized_equity=-200.0
-            ),
+            EquityPoint(timestamp=_EPOCH + timedelta(days=1), equity=100.0, realized_equity=-200.0),
         ),
     )
 
@@ -2349,9 +2323,7 @@ def test_annual_drawdown_profile_declines_a_year_measured_from_below_zero() -> N
     # the sign, so the fall would register as a gain and the year would report
     # no decline at all -- a zero that reads as "lost nothing". The whole-run
     # `drawdown-profile` declines this same input rather than answering it.
-    assert metrics["annual_realized_drawdown"].value == (
-        {"period": "2024", "drawdown": None},
-    )
+    assert metrics["annual_realized_drawdown"].value == ({"period": "2024", "drawdown": None},)
 
 
 def test_running_capital_quality_states_a_zero_factor_for_a_run_that_did_neither() -> None:
@@ -2364,9 +2336,7 @@ def test_running_capital_quality_states_a_zero_factor_for_a_run_that_did_neither
 
 
 def test_running_capital_quality_does_not_let_a_flat_trade_break_a_streak() -> None:
-    metrics = _metrics(
-        _sequenced_model(-10.0, 0.0, -10.0, 100.0), "gross-running-capital-quality"
-    )
+    metrics = _metrics(_sequenced_model(-10.0, 0.0, -10.0, 100.0), "gross-running-capital-quality")
 
     # The flat trade did not win, so it belongs to the run of non-winners it
     # sits in rather than splitting it into two runs of one.
@@ -2434,8 +2404,7 @@ def test_gross_r_multiple_selects_losers_by_result_not_by_return() -> None:
     metrics = _metrics(_sequenced_model(-1500.0, -100.0, 50.0), "gross-r-multiple")
 
     scores = {
-        entry["trade_id"]: entry["r_multiple"]
-        for entry in metrics["trade_r_multiples"].value
+        entry["trade_id"]: entry["r_multiple"] for entry in metrics["trade_r_multiples"].value
     }
 
     # Returns are -1.5, +0.2 and -0.083. Averaging the two trades that lost
@@ -2450,9 +2419,7 @@ def test_annual_drawdown_profile_measures_a_year_after_a_negative_one() -> None:
         (),
         equity_points=(
             EquityPoint(timestamp=_EPOCH, equity=100.0, realized_equity=-100.0),
-            EquityPoint(
-                timestamp=_EPOCH + timedelta(days=1), equity=100.0, realized_equity=-200.0
-            ),
+            EquityPoint(timestamp=_EPOCH + timedelta(days=1), equity=100.0, realized_equity=-200.0),
             EquityPoint(
                 timestamp=datetime(2025, 1, 1, tzinfo=UTC), equity=100.0, realized_equity=100.0
             ),
@@ -2486,9 +2453,7 @@ def test_annual_drawdown_profile_says_nothing_of_a_year_never_above_zero() -> No
 
     # The closes never rose above zero, so there is no peak the intrabar marks
     # could be measured against.
-    assert metrics["annual_intrabar_drawdown"].value == (
-        {"period": "2024", "drawdown": None},
-    )
+    assert metrics["annual_intrabar_drawdown"].value == ({"period": "2024", "drawdown": None},)
 
 
 def test_gross_annual_attribution_carries_no_unit() -> None:

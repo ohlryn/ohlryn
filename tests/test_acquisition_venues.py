@@ -78,9 +78,7 @@ def test_every_candle_in_the_range_falls_inside_some_window(offset: timedelta) -
 
     start = datetime(2025, 3, 1, tzinfo=UTC) + offset
     end = start + timedelta(hours=20)
-    windows = list(
-        request_windows(start, end, timeframe=_HOUR, max_candles_per_window=4)
-    )
+    windows = list(request_windows(start, end, timeframe=_HOUR, max_candles_per_window=4))
 
     grid = [
         datetime(2025, 3, 1, tzinfo=UTC) + _HOUR * step
@@ -89,9 +87,9 @@ def test_every_candle_in_the_range_falls_inside_some_window(offset: timedelta) -
     ]
     assert grid
     for candle in grid:
-        assert any(
-            window_start <= candle <= window_end for window_start, window_end in windows
-        ), candle
+        assert any(window_start <= candle <= window_end for window_start, window_end in windows), (
+            candle
+        )
 
 
 def test_an_endpoint_that_honours_the_whole_range_is_handed_it_whole() -> None:

@@ -441,9 +441,7 @@ def read_funding_rates(
             ) from exc
         next_cursor = oldest
         if next_cursor >= cursor:
-            raise AcquisitionError(
-                f"OKX funding pagination for {inst_id} did not advance"
-            )
+            raise AcquisitionError(f"OKX funding pagination for {inst_id} did not advance")
         cursor = next_cursor
         if oldest <= first:
             break
@@ -464,8 +462,7 @@ def read_funding_rates(
         raise AcquisitionError(f"invalid OKX funding row for {inst_id}: {exc}") from exc
     canonical = canonical_series_frame(frame, kind="funding_rate", timeframe="8h")
     return canonical[
-        (canonical["date"] >= pd.Timestamp(start))
-        & (canonical["date"] <= pd.Timestamp(end))
+        (canonical["date"] >= pd.Timestamp(start)) & (canonical["date"] <= pd.Timestamp(end))
     ].reset_index(drop=True)
 
 

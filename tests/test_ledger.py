@@ -855,12 +855,8 @@ class TestFundingAccrual:
         ledger = _isolated_funding_ledger()
         self._open(ledger)
 
-        ledger.apply_funding(
-            position_id="pos-1", reference_price=100, timestamp=_t(2), rate=0.0001
-        )
-        ledger.apply_funding(
-            position_id="pos-1", reference_price=102, timestamp=_t(3), rate=0.0001
-        )
+        ledger.apply_funding(position_id="pos-1", reference_price=100, timestamp=_t(2), rate=0.0001)
+        ledger.apply_funding(position_id="pos-1", reference_price=102, timestamp=_t(3), rate=0.0001)
 
         costs = ledger.snapshot().costs
         funding_events = [event for event in costs.events if event.component.value == "funding"]
@@ -1166,9 +1162,7 @@ class TestIncreasePositionCashMargin:
         assert position.entry_execution_price == pytest.approx(8.0)
         assert position.adjustment_count == 2
         commission_events = [
-            event
-            for event in snapshot.costs.events
-            if event.component.value == "commission"
+            event for event in snapshot.costs.events if event.component.value == "commission"
         ]
         assert len(commission_events) == 3
         assert len({event.application_id for event in commission_events}) == 3
@@ -1519,9 +1513,7 @@ class TestShortPositions:
         account = AccountSpec(
             settlement_currency="USDT",
             initial_cash=1000,
-            margin=MarginSpec(
-                policy="isolated", leverage=5, naked_short_enabled=True
-            ),
+            margin=MarginSpec(policy="isolated", leverage=5, naked_short_enabled=True),
         )
         ledger = AccountLedger(account, (_instrument(),), _funding_cost_model())
         _open_short(ledger)

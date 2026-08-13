@@ -296,20 +296,26 @@ def test_market_series_fingerprint_tracks_its_identity_and_its_values() -> None:
     baseline = _open_interest()
 
     assert baseline.fingerprint() == _open_interest().fingerprint()
-    assert baseline.fingerprint() != MarketSeriesFrame(
-        "ETH-USDT",
-        baseline.kind,
-        baseline.timeframe,
-        baseline.observations,
-    ).fingerprint()
+    assert (
+        baseline.fingerprint()
+        != MarketSeriesFrame(
+            "ETH-USDT",
+            baseline.kind,
+            baseline.timeframe,
+            baseline.observations,
+        ).fingerprint()
+    )
     moved = baseline.observations.copy()
     moved.loc[moved.index[0], "open_interest"] = 999.0
-    assert baseline.fingerprint() != MarketSeriesFrame(
-        baseline.instrument_id,
-        baseline.kind,
-        baseline.timeframe,
-        moved,
-    ).fingerprint()
+    assert (
+        baseline.fingerprint()
+        != MarketSeriesFrame(
+            baseline.instrument_id,
+            baseline.kind,
+            baseline.timeframe,
+            moved,
+        ).fingerprint()
+    )
 
 
 @pytest.mark.parametrize("text", ["1m", "15m", "90m", "1h", "4h", "1d", "7d"])

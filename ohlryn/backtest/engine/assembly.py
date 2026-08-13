@@ -164,9 +164,7 @@ def build_engine(
         calendar_id = get_calendar(spec.calendar).id.value
     except (ValueError, LookupError) as exc:
         raise EngineAssemblyError(f"the run's calendar cannot be resolved: {exc}") from exc
-    pair_session_map = {
-        pair: calendar_id for run in strategy_runs for pair in run.pairs
-    }
+    pair_session_map = {pair: calendar_id for run in strategy_runs for pair in run.pairs}
 
     cost_model = spec.cost_model
     try:
@@ -268,9 +266,7 @@ def _strategy_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
     # iterated character by character -- which answers a question nobody asked.
     for instrument_id, override in (declared.get("pair_params") or {}).items():
         if not isinstance(override, Mapping):
-            raise EngineAssemblyError(
-                f"strategy pair_params for {instrument_id} must be an object"
-            )
+            raise EngineAssemblyError(f"strategy pair_params for {instrument_id} must be an object")
     _require_schedule_shape(declared.get("parameter_schedule"))
     weight = declared.get("capital_weight")
     if weight is not None and not _is_positive_number(weight):
@@ -465,9 +461,7 @@ def _require_declared_parameters(
             raise EngineAssemblyError(f"{label} cannot replace the callable {key}")
         expected = _declared_parameter_type(default, params[key])
         if expected is not None:
-            raise EngineAssemblyError(
-                f"{label} sets {key} to a value that is not {expected}"
-            )
+            raise EngineAssemblyError(f"{label} sets {key} to a value that is not {expected}")
 
 
 def _require_configurable_parameters(
@@ -482,12 +476,8 @@ def _require_configurable_parameters(
     traded = set(payload["instrument_ids"])
     for instrument_id, overrides in (payload.get("pair_params") or {}).items():
         if instrument_id not in traded:
-            raise EngineAssemblyError(
-                f"{label} overrides {instrument_id}, which it does not trade"
-            )
-        _require_declared_parameters(
-            strategy_cls, overrides, f"{label} overriding {instrument_id}"
-        )
+            raise EngineAssemblyError(f"{label} overrides {instrument_id}, which it does not trade")
+        _require_declared_parameters(strategy_cls, overrides, f"{label} overriding {instrument_id}")
 
     # The shape was settled when the payload was read, so every window here is
     # one this layer can walk; nothing is skipped for failing to match.
@@ -571,9 +561,7 @@ def _strategy_run(
     )
 
 
-def _load_strategy_types(
-    workspace_path: Path, class_names: set[str]
-) -> dict[str, type[IStrategy]]:
+def _load_strategy_types(workspace_path: Path, class_names: set[str]) -> dict[str, type[IStrategy]]:
     try:
         catalog = StrategyLoader(IStrategy).load(
             WorkspaceStrategySource(workspace_path), attested_sources=True

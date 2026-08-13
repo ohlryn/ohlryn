@@ -26,9 +26,7 @@ class CandleQuery:
             "as_of",
             require_utc_datetime(self.as_of, "candle query as_of"),
         )
-        if self.limit is not None and (
-            type(self.limit) is not int or self.limit <= 0
-        ):
+        if self.limit is not None and (type(self.limit) is not int or self.limit <= 0):
             raise ValueError("candle query limit must be a positive integer")
 
 

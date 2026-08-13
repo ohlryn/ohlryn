@@ -206,9 +206,7 @@ def _build_generic_summary_metrics(
     first = model.equity[0]
     last = model.equity[-1]
     if first.equity <= 0:
-        raise SpecValidationError(
-            "generic summary requires a positive first equity observation"
-        )
+        raise SpecValidationError("generic summary requires a positive first equity observation")
     roi = _round_metric(((last.equity / first.equity) - 1) * 100)
     peak = float(first.equity)
     minimum_drawdown = 0.0
@@ -261,14 +259,10 @@ def _build_trade_quality_metrics(
     trades = model.trades
     scored = tuple(trade for trade in trades if trade.net_pnl is not None)
     winning_total = sum(
-        cast(int | float, trade.net_pnl)
-        for trade in scored
-        if cast(int | float, trade.net_pnl) > 0
+        cast(int | float, trade.net_pnl) for trade in scored if cast(int | float, trade.net_pnl) > 0
     )
     losing_total = -sum(
-        cast(int | float, trade.net_pnl)
-        for trade in scored
-        if cast(int | float, trade.net_pnl) < 0
+        cast(int | float, trade.net_pnl) for trade in scored if cast(int | float, trade.net_pnl) < 0
     )
     wins = sum(1 for trade in scored if cast(int | float, trade.net_pnl) > 0)
     if scored:
@@ -276,9 +270,7 @@ def _build_trade_quality_metrics(
     else:
         win_rate = _unavailable(_NO_SCORED_TRADES_REASON)
     costed = tuple(
-        trade
-        for trade in trades
-        if trade.gross_pnl is not None and trade.net_pnl is not None
+        trade for trade in trades if trade.gross_pnl is not None and trade.net_pnl is not None
     )
 
     if losing_total > 0:
@@ -401,9 +393,7 @@ def _build_growth_profile_metrics(
         "monthly_returns": _period_returns(
             (f"{year:04d}-{month:02d}", value) for (year, month), value in monthly
         ),
-        "yearly_returns": _period_returns(
-            (f"{year:04d}", value) for year, value in yearly
-        ),
+        "yearly_returns": _period_returns((f"{year:04d}", value) for year, value in yearly),
     }
 
 
@@ -411,10 +401,7 @@ def _period_returns(labelled: Iterable[tuple[str, float]]) -> ReportMetric:
     """One ordered series of labelled period returns, as percentages."""
 
     return _available(
-        tuple(
-            {"period": label, "return": _round_metric(value * 100)}
-            for label, value in labelled
-        ),
+        tuple({"period": label, "return": _round_metric(value * 100)} for label, value in labelled),
         "percent",
     )
 
@@ -517,10 +504,7 @@ def _monthly_growth(
 
     first = (equity[0].timestamp.year, equity[0].timestamp.month)
     last = (equity[-1].timestamp.year, equity[-1].timestamp.month)
-    return tuple(
-        (month, factors.get(month, 1.0) - 1.0)
-        for month in _calendar_months(first, last)
-    )
+    return tuple((month, factors.get(month, 1.0) - 1.0) for month in _calendar_months(first, last))
 
 
 def _calendar_months(
@@ -697,9 +681,7 @@ def _attribution(
     if len(grouped) < 2:
         return _unavailable(too_few_groups_reason)
     # No unit: the entries mix counts, amounts, percentages, and a ratio.
-    return _available(
-        {group: _group_stats(grouped[group]) for group in sorted(grouped)}
-    )
+    return _available({group: _group_stats(grouped[group]) for group in sorted(grouped)})
 
 
 def _group_stats(trades: Sequence[TradeResult]) -> Mapping[str, object]:
@@ -737,9 +719,7 @@ def _group_stats(trades: Sequence[TradeResult]) -> Mapping[str, object]:
         "profit_factor": _round_metric(winning / losing) if losing > 0 else None,
         "long_trade_count": len(longs),
         "short_trade_count": len(shorts),
-        "long_pnl_total": _round_metric(
-            sum(cast(int | float, trade.gross_pnl) for trade in longs)
-        ),
+        "long_pnl_total": _round_metric(sum(cast(int | float, trade.gross_pnl) for trade in longs)),
         "short_pnl_total": _round_metric(
             sum(cast(int | float, trade.gross_pnl) for trade in shorts)
         ),
@@ -1499,9 +1479,7 @@ def _declared_risk(trade: TradeResult) -> float | None:
         return None
     if trade.initial_quantity is None or trade.initial_entry_price is None:
         return 0.0
-    return trade.initial_quantity * abs(
-        trade.initial_entry_price - trade.initial_stop_loss
-    )
+    return trade.initial_quantity * abs(trade.initial_entry_price - trade.initial_stop_loss)
 
 
 def _r_multiples(
@@ -1556,9 +1534,7 @@ def _average_loss_multiples(
     # negative capital a loss produces a positive return, and calling that a
     # win would flip the sign of the unit of risk.
     losing = tuple(
-        value
-        for position, value in walked
-        if cast(int | float, trades[position].gross_pnl) < 0
+        value for position, value in walked if cast(int | float, trades[position].gross_pnl) < 0
     )
     average_loss = abs(sum(losing) / len(losing)) if losing else 0.0
     # Paired back by position rather than by `trade_id`. Two records sharing an

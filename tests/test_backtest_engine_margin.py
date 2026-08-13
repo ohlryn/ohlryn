@@ -93,4 +93,3 @@ def test_leg_by_leg_valuation_is_what_a_run_gets_without_asking():
     engine = _build(_EnterThenExitStrategy, [100.0] * 3)
 
     assert engine.portfolio_margin is False
-

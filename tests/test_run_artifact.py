@@ -409,9 +409,7 @@ def test_artifact_json_values_may_contain_valid_utf8_controls() -> None:
     artifact = RunArtifact(
         _manifest(),
         ArtifactDataset.present([{"trade_id": "a", "controls": "\x00\x7f\x80"}]),
-        ArtifactDataset.present(
-            [{"timestamp": "2026-07-18T00:00:00.000000Z", "equity": 1}]
-        ),
+        ArtifactDataset.present([{"timestamp": "2026-07-18T00:00:00.000000Z", "equity": 1}]),
     )
 
     assert artifact.trades.records[0]["controls"] == "\x00\x7f\x80"
@@ -447,9 +445,7 @@ def test_trade_outer_array_counts_toward_exact_nesting_limit() -> None:
     artifact = RunArtifact(
         _manifest(),
         ArtifactDataset.present([{"trade_id": "a", "nested": accepted}]),
-        ArtifactDataset.present(
-            [{"timestamp": "2026-07-18T00:00:00.000000Z", "equity": 1}]
-        ),
+        ArtifactDataset.present([{"timestamp": "2026-07-18T00:00:00.000000Z", "equity": 1}]),
     )
     assert "data/trades.jsonl" in artifact.serialized_files()
 
@@ -504,9 +500,7 @@ def test_artifact_requires_every_dataset_to_be_an_exact_dataset(
         ([1], "item.*object"),
     ],
 )
-def test_dataset_requires_exact_public_record_shapes(
-    records: object, message: str
-) -> None:
+def test_dataset_requires_exact_public_record_shapes(records: object, message: str) -> None:
     from ohlryn.backtest import ArtifactDataset, SpecValidationError
 
     with pytest.raises(SpecValidationError, match=message):
@@ -885,9 +879,7 @@ def test_canonical_v1_availability_controls_dataset_files(tmp_path: Path) -> Non
     artifact = RunArtifact(
         manifest=_manifest(),
         trades=ArtifactDataset.present(()),
-        equity=ArtifactDataset.present(
-            [{"timestamp": "2026-07-18T00:00:00.000000Z", "equity": 1}]
-        ),
+        equity=ArtifactDataset.present([{"timestamp": "2026-07-18T00:00:00.000000Z", "equity": 1}]),
         costs=ArtifactDataset.present(()),
         liquidations=ArtifactDataset.not_applicable("cash-account-has-no-liquidations"),
     )
@@ -1092,9 +1084,7 @@ def test_present_empty_trade_dataset_is_distinct_from_a_missing_one(tmp_path: Pa
     artifact = RunArtifact(
         manifest=_manifest("empty-trades"),
         trades=ArtifactDataset.present(()),
-        equity=ArtifactDataset.present(
-            [{"timestamp": "2026-07-18T00:00:00.000000Z", "equity": 1}]
-        ),
+        equity=ArtifactDataset.present([{"timestamp": "2026-07-18T00:00:00.000000Z", "equity": 1}]),
     )
 
     artifact_path = LocalRunArtifactStore(tmp_path / "runs").write(artifact)

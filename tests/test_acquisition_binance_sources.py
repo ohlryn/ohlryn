@@ -59,9 +59,7 @@ def _ids(archive: CapturedArchive) -> str:
 def test_every_published_archive_format_decodes_to_the_same_canonical_shape(
     archive: CapturedArchive,
 ) -> None:
-    frame = read_archive_frame(
-        archive_payload(archive), segment=_segment(archive), timeframe=_DAY
-    )
+    frame = read_archive_frame(archive_payload(archive), segment=_segment(archive), timeframe=_DAY)
 
     assert list(frame.columns) == ["date", "open", "high", "low", "close", "volume"]
     # A header read as data loses no candle; a header read as a candle loses one.
@@ -252,7 +250,11 @@ def test_an_endpoint_that_never_moves_forward_ends_the_read_instead_of_looping()
     stuck = [
         [
             int(datetime(2025, 3, 1, tzinfo=UTC).timestamp() * 1000),
-            "1", "2", "0.5", "1.5", "10",
+            "1",
+            "2",
+            "0.5",
+            "1.5",
+            "10",
         ]
     ]
     fake = FakeBinance(
@@ -296,9 +298,7 @@ def test_an_endpoint_that_never_moves_forward_ends_the_read_instead_of_looping()
 def test_a_response_row_that_is_not_a_candle_is_refused(page, message: str) -> None:
     # Whichever way the shape is wrong, the caller sees an AcquisitionError
     # rather than something raised from inside pandas.
-    fake = FakeBinance(
-        archives={}, checksums={}, responses=[httpx.Response(200, json=page)]
-    )
+    fake = FakeBinance(archives={}, checksums={}, responses=[httpx.Response(200, json=page)])
 
     with fake.client() as client, pytest.raises(AcquisitionError, match=message):
         fetch_klines(

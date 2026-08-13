@@ -268,9 +268,7 @@ class AccountLedger:
                 "account ledger instruments must contain exact InstrumentSpec values"
             )
         if instrument.id in self._instruments:
-            raise SpecValidationError(
-                f"duplicate account ledger instrument id: {instrument.id}"
-            )
+            raise SpecValidationError(f"duplicate account ledger instrument id: {instrument.id}")
         if instrument.settlement_currency != self._account.settlement_currency:
             raise SpecValidationError(
                 "account ledger requires a single settlement currency; instrument "
@@ -320,9 +318,7 @@ class AccountLedger:
             if self._margin.policy is MarginPolicy.CASH:
                 raise SpecValidationError("cash margin rejects short entry")
             if not self._margin.naked_short_enabled:
-                raise SpecValidationError(
-                    "short entry requires naked_short_enabled margin"
-                )
+                raise SpecValidationError("short entry requires naked_short_enabled margin")
         fill_cost = calculate_fill_cost(
             self._cost_model,
             reference_price=reference_price,
@@ -741,9 +737,7 @@ class AccountLedger:
             else equity
         )
         max_equity = (
-            self._evaluate_marks(best_marks, "best_marks")[0]
-            if best_marks is not None
-            else equity
+            self._evaluate_marks(best_marks, "best_marks")[0] if best_marks is not None else equity
         )
         # Caught where the marks are supplied, not where the observation is later
         # persisted: a caller that handed a long its candle high as the worst

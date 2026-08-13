@@ -391,6 +391,8 @@ class TestShortEntryTargetFillPrice:
 
     def test_gap_below_trigger_fills_at_the_open(self) -> None:
         assert self._resolve(90.0, 85.0, 84.0, 86.0) == 85.0
+
+
 class TestShortRiskFillPrices:
     @staticmethod
     def _sl(stop, open_, low, high):

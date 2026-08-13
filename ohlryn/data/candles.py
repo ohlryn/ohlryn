@@ -188,8 +188,9 @@ def _canonicalize_json_numbers(value: object, parent_depth: int = 0) -> object:
         container_depth = parent_depth + 1
         _require_nesting_depth(container_depth)
         return {
-            _require_exact_utf8_string(key, "candle fingerprint object key"):
-            _canonicalize_json_numbers(item, container_depth)
+            _require_exact_utf8_string(
+                key, "candle fingerprint object key"
+            ): _canonicalize_json_numbers(item, container_depth)
             for key, item in value.items()
         }
     if isinstance(value, tuple | list):

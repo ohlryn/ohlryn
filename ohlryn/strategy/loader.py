@@ -337,7 +337,7 @@ class StrategyLoader[StrategyT]:
             elif abstract_strategies:
                 details = "; ".join(
                     f"{candidate.__name__}: abstract callbacks are not implemented: "
-                    f"{', '.join(sorted(getattr(candidate, "__abstractmethods__", ())))}"
+                    f"{', '.join(sorted(getattr(candidate, '__abstractmethods__', ())))}"
                     for candidate in sorted(
                         abstract_strategies, key=lambda candidate: candidate.__name__
                     )

@@ -858,9 +858,9 @@ def test_legacy_translation_contract_artifacts_are_present() -> None:
     expected = (CONTRACT_PATH, CASES_PATH, TEST_CONTRACT_SCHEMA_PATH, DOCUMENTATION_PATH)
 
     assert all(path.is_file() for path in expected)
-    assert "legacy-config-translation-contract.md" in (
-        REPOSITORY / "spec" / "README.md"
-    ).read_text(encoding="utf-8")
+    assert "legacy-config-translation-contract.md" in (REPOSITORY / "spec" / "README.md").read_text(
+        encoding="utf-8"
+    )
 
 
 def test_contract_is_closed_and_separates_raw_audit_from_normalized_envelope() -> None:
@@ -1308,9 +1308,10 @@ def test_representable_raw_semantics_have_accurate_executable_targets() -> None:
         if "margin_mode" in case["raw_input"]:
             assert translated["account"]["margin"]["policy"] == case["raw_input"]["margin_mode"]
         if "maintenance_margin_rate" in case["raw_input"]:
-            assert translated["liquidation_policy"]["maintenance_margin_rate"] == case[
-                "raw_input"
-            ]["maintenance_margin_rate"]
+            assert (
+                translated["liquidation_policy"]["maintenance_margin_rate"]
+                == case["raw_input"]["maintenance_margin_rate"]
+            )
         loaded = load_backtest_spec(json.dumps(translated))
         assert json.loads(loaded.canonical_json_bytes()) == translated
 

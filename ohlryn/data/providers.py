@@ -64,9 +64,7 @@ class LiveCandleProvider:
         max_candles: int | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
-        if max_candles is not None and (
-            type(max_candles) is not int or max_candles <= 0
-        ):
+        if max_candles is not None and (type(max_candles) is not int or max_candles <= 0):
             raise ValueError("live candle retention must be a positive integer")
         self._source = source
         self._max_candles = max_candles
@@ -87,6 +85,7 @@ class LiveCandleProvider:
         if task is None:
             task = asyncio.create_task(self._refresh_once(instrument_id, timeframe))
             self._inflight[key] = task
+
             def finish(completed: asyncio.Task[CandleFrame | None]) -> None:
                 self._finish_refresh(key, completed)
 
@@ -111,10 +110,7 @@ class LiveCandleProvider:
         incoming = await self._source.fetch_candles(instrument_id, timeframe)
         if incoming is None:
             return self._frames.get((instrument_id, timeframe))
-        if (
-            incoming.instrument_id != instrument_id
-            or incoming.timeframe != timeframe
-        ):
+        if incoming.instrument_id != instrument_id or incoming.timeframe != timeframe:
             raise ValueError("live candle source returned a different key")
         key = (instrument_id, timeframe)
         current = self._frames.get(key)
@@ -123,10 +119,7 @@ class LiveCandleProvider:
             for candle in (() if current is None else cast(tuple[Candle, ...], current.candles))
         }
         merged.update(
-            {
-                candle.open_time: candle
-                for candle in cast(tuple[Candle, ...], incoming.candles)
-            }
+            {candle.open_time: candle for candle in cast(tuple[Candle, ...], incoming.candles)}
         )
         candles = tuple(merged[open_time] for open_time in sorted(merged))
         if self._max_candles is not None:

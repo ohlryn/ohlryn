@@ -83,9 +83,7 @@ def coin_for_pair(pair: str) -> str:
         )
     settle = pair.rsplit(":", 1)[1].upper()
     if settle not in _SETTLE_CURRENCIES:
-        raise AcquisitionError(
-            f"{pair} settles in {settle}; only USDC perpetuals are supported"
-        )
+        raise AcquisitionError(f"{pair} settles in {settle}; only USDC perpetuals are supported")
     return pair.rsplit(":", 1)[0].split("/", 1)[0]
 
 
@@ -197,9 +195,7 @@ def _parse_snapshot(body: bytes, *, coin: str) -> pd.DataFrame:
             raise AcquisitionError(f"Hyperliquid candle for {coin} is not an object")
         missing = [name for name in (_OPEN_TIME, *_PRICE_FIELDS) if name not in row]
         if missing:
-            raise AcquisitionError(
-                f"Hyperliquid candle for {coin} is missing field {missing[0]!r}"
-            )
+            raise AcquisitionError(f"Hyperliquid candle for {coin} is missing field {missing[0]!r}")
     frame = pd.DataFrame(
         [[row[_OPEN_TIME], *(row[name] for name in _PRICE_FIELDS)] for row in rows],
         columns=list(CANDLE_COLUMNS),

@@ -263,9 +263,7 @@ def test_yearly_report_preserves_unmeasurable_intrabar_legacy_text(model, mark, 
     unmeasurable = replace(model, equity=equity, trades=(), orders=(), costs=())
 
     year = next(
-        line
-        for line in render_yearly_report_table(unmeasurable)
-        if line.startswith("| 2025")
+        line for line in render_yearly_report_table(unmeasurable) if line.startswith("| 2025")
     )
 
     assert expected in year

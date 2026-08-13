@@ -187,9 +187,7 @@ def test_public_docs_describe_the_maintenance_margin_primitive():
 
     repository = Path(__file__).parents[1]
     # The risk kernel has its own contract now; the index links to it.
-    kernel = " ".join(
-        (repository / "docs" / "risk-kernel.md").read_text(encoding="utf-8").split()
-    )
+    kernel = " ".join((repository / "docs" / "risk-kernel.md").read_text(encoding="utf-8").split())
 
     for statement in (
         "ohlryn.backtest.calculate_maintenance_margin",

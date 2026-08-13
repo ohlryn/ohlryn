@@ -153,9 +153,7 @@ def publish_engine_run(
             trades=ArtifactDataset.present(_trade_records(resolved_run_id, trades)),
             equity=ArtifactDataset.present(_equity_records(engine.executor.equity_curve)),
             costs=ArtifactDataset.present(_cost_records(resolved_run_id, engine, trades)),
-            liquidations=ArtifactDataset.present(
-                _liquidation_records(resolved_run_id, trades)
-            ),
+            liquidations=ArtifactDataset.present(_liquidation_records(resolved_run_id, trades)),
             orders=ArtifactDataset.present(_order_records(resolved_run_id, trades)),
         )
     except SpecValidationError as exc:
@@ -330,9 +328,7 @@ def _strategy_fingerprints(engine: Backtester) -> dict[str, str]:
             # One name over two definitions cannot be attested by either: the
             # artifact would name a source that decided only some of the trades.
             named = sorted(strategy_class.__name__ for strategy_class in classes)
-            raise EngineArtifactError(
-                f"strategy {strategy_id} ran as more than one class: {named}"
-            )
+            raise EngineArtifactError(f"strategy {strategy_id} ran as more than one class: {named}")
         digest = hashlib.sha256()
         digest.update(_STRATEGY_FINGERPRINT_DOMAIN)
         for ancestor in reversed(_attested_ancestors(classes.pop())):
@@ -451,9 +447,7 @@ def _defines_class(source: bytes, name: str) -> bool:
         tree = ast.parse(source)
     except (SyntaxError, ValueError):
         return False
-    return any(
-        isinstance(node, ast.ClassDef) and node.name == name for node in ast.walk(tree)
-    )
+    return any(isinstance(node, ast.ClassDef) and node.name == name for node in ast.walk(tree))
 
 
 def _data_fingerprints(engine: Backtester, instrument_ids: set[str]) -> dict[str, str]:
@@ -921,9 +915,7 @@ def _report(
         "commission_total": _number(sum(trade.fees for trade in trades)),
         "slippage_total": _number(sum(trade.slippage for trade in trades)),
         "funding_total": _number(sum(trade.funding_fee for trade in trades)),
-        "net_profit": _number(
-            sum(trade.pnl - trade.fees - trade.funding_fee for trade in trades)
-        ),
+        "net_profit": _number(sum(trade.pnl - trade.fees - trade.funding_fee for trade in trades)),
     }
 
 

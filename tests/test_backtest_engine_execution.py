@@ -182,7 +182,6 @@ def test_a_levered_position_is_liquidated_when_the_market_runs_through_its_margi
     assert trades[0].exit_date == _EPOCH + timedelta(hours=3)
 
 
-
 class _LadderStrategy(_redacted_22519de132dfa21e):
     """Rest several levels below the market and never signal an entry."""
 
@@ -257,8 +256,14 @@ class _RecordingAdjustingStrategy(_AdjustingStrategy):
     seen_averages: list[float] = []
 
     async def adjust_trade_position(
-        self, current_time, trade, current_rate, current_profit,
-        min_stake=None, max_stake=None, **kwargs
+        self,
+        current_time,
+        trade,
+        current_rate,
+        current_profit,
+        min_stake=None,
+        max_stake=None,
+        **kwargs,
     ):
         type(self).seen_averages.append(trade.current_average_price)
         if trade.nr_of_successful_entries > 2:
@@ -285,9 +290,7 @@ def test_equity_is_marked_on_everything_a_position_has_added():
     # Marking only the opening quantity would understate both the gain and the
     # exposure for the whole life of a scaled-in position.
     added, added_equity = _build(_AdjustingStrategy, [100.0, 100.0, 100.0, 110.0, 110.0]).run()
-    plain, plain_equity = _build(
-        _EnterThenExitStrategy, [100.0, 100.0, 100.0, 110.0, 110.0]
-    ).run()
+    plain, plain_equity = _build(_EnterThenExitStrategy, [100.0, 100.0, 100.0, 110.0, 110.0]).run()
 
     assert added[0].nr_of_successful_entries == 2
     assert plain[0].nr_of_successful_entries == 1

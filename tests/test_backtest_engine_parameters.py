@@ -193,9 +193,7 @@ def test_a_gap_restores_the_configured_set_but_not_the_signals_it_would_have_fir
     of its own; this states today's answer so that fixing it is visible here.
     """
 
-    strategy_cls = _scheduled(
-        [_window(0, 2, exit_on=7), _window(5, 8, exit_on=7)], exit_on=4
-    )
+    strategy_cls = _scheduled([_window(0, 2, exit_on=7), _window(5, 8, exit_on=7)], exit_on=4)
 
     trades, _ = _run_scheduled(strategy_cls)
 

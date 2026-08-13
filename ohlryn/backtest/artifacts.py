@@ -34,9 +34,7 @@ RUN_ARTIFACT_SCHEMA_VERSION = 1
 _RUN_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 _FINGERPRINT_PATTERN = re.compile(r"[0-9a-f]{64}\Z")
 _DATASET_NAMES = ("trades", "equity", "orders", "costs", "liquidations")
-_DATASET_PATHS = {
-    name: f"data/{name}.jsonl" for name in _DATASET_NAMES
-}
+_DATASET_PATHS = {name: f"data/{name}.jsonl" for name in _DATASET_NAMES}
 _ORDERING_KEYS = {
     "trades": "trade_id",
     "equity": "timestamp",
@@ -197,19 +195,13 @@ class RunArtifact:
     trades: ArtifactDataset
     equity: ArtifactDataset
     costs: ArtifactDataset = field(
-        default_factory=lambda: ArtifactDataset.unavailable(
-            "v1-cost-ledger-unavailable"
-        )
+        default_factory=lambda: ArtifactDataset.unavailable("v1-cost-ledger-unavailable")
     )
     liquidations: ArtifactDataset = field(
-        default_factory=lambda: ArtifactDataset.unavailable(
-            "v1-liquidation-events-unavailable"
-        )
+        default_factory=lambda: ArtifactDataset.unavailable("v1-liquidation-events-unavailable")
     )
     orders: ArtifactDataset = field(
-        default_factory=lambda: ArtifactDataset.unavailable(
-            "v1-order-stream-unavailable"
-        )
+        default_factory=lambda: ArtifactDataset.unavailable("v1-order-stream-unavailable")
     )
 
     def __post_init__(self) -> None:
@@ -219,9 +211,7 @@ class RunArtifact:
         for name in _DATASET_NAMES:
             dataset = getattr(self, name)
             if type(dataset) is not ArtifactDataset:
-                raise SpecValidationError(
-                    f"run artifact {name} must be an exact ArtifactDataset"
-                )
+                raise SpecValidationError(f"run artifact {name} must be an exact ArtifactDataset")
             # The exact-type check above guarantees an already-frozen dataset,
             # so validate in place rather than paying another deep-freeze pass
             # over every record on each publish.
@@ -275,8 +265,8 @@ class RunArtifact:
                     "reason": dataset.reason,
                 }
         manifest_payload["datasets"] = descriptors
-        manifest_payload["artifact_content_fingerprint"] = (
-            _compute_artifact_content_fingerprint(manifest_payload)
+        manifest_payload["artifact_content_fingerprint"] = _compute_artifact_content_fingerprint(
+            manifest_payload
         )
         return MappingProxyType(
             {
@@ -443,9 +433,7 @@ def _validate_dataset_records(
     for index, record in enumerate(records):
         if name == "equity":
             if not _EQUITY_REQUIRED_KEYS <= set(record) <= _EQUITY_ALLOWED_KEYS:
-                raise SpecValidationError(
-                    "run artifact equity records must be complete and closed"
-                )
+                raise SpecValidationError("run artifact equity records must be complete and closed")
             value = _require_canonical_utc_timestamp(
                 record.get(ordering_key),
                 f"run artifact {name} record {index} {ordering_key}",

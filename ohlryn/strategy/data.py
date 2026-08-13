@@ -157,9 +157,7 @@ def _require_preserved_raw_candles(validated: pd.DataFrame, raw: pd.DataFrame) -
         raise ValueError("analyzed strategy view must preserve the raw candle rows")
     for name in STRATEGY_CANDLE_COLUMNS:
         if not validated[name].equals(raw[name]):
-            raise ValueError(
-                f"analyzed strategy view must preserve raw candle field {name}"
-            )
+            raise ValueError(f"analyzed strategy view must preserve raw candle field {name}")
 
 
 class StrategyDataView:
@@ -195,11 +193,7 @@ class StrategyDataView:
             # The retained frame anchors the trusted publish path, so the
             # reader's declared return type is enforced rather than assumed.
             raise ValueError("candle reader must return a CandleFrame or None")
-        result = (
-            empty_strategy_frame()
-            if candles is None
-            else to_strategy_frame(candles)
-        )
+        result = empty_strategy_frame() if candles is None else to_strategy_frame(candles)
         # Copy-on-write already isolates the retained candles from whatever
         # the caller does to the frame it receives, as it does in publish_raw.
         self._pending_raw[(pair, timeframe)] = result.copy(deep=False)
@@ -275,9 +269,7 @@ class StrategyDataView:
         latest_complete_open = cutoff - pd.Timedelta(duration)
         stop = _complete_prefix_stop(validated.index, latest_complete_open)
         canonical = (
-            validated.iloc[:stop]
-            .loc[:, STRATEGY_CANDLE_COLUMNS]
-            .copy(deep=False)
+            validated.iloc[:stop].loc[:, STRATEGY_CANDLE_COLUMNS].copy(deep=False)
             if stop
             else empty_strategy_frame()
         )

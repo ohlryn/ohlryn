@@ -182,12 +182,8 @@ def test_cancelling_one_live_refresh_waiter_does_not_cancel_shared_fetch() -> No
     async def exercise() -> None:
         source = Source()
         provider = LiveCandleProvider(source)
-        first = asyncio.create_task(
-            provider.refresh("BTC-USDT", timedelta(hours=1))
-        )
-        second = asyncio.create_task(
-            provider.refresh("BTC-USDT", timedelta(hours=1))
-        )
+        first = asyncio.create_task(provider.refresh("BTC-USDT", timedelta(hours=1)))
+        second = asyncio.create_task(provider.refresh("BTC-USDT", timedelta(hours=1)))
         await asyncio.sleep(0)
         first.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -214,17 +210,13 @@ def test_cancelled_live_refresh_waiter_keeps_single_flight_registered() -> None:
     async def exercise() -> None:
         source = Source()
         provider = LiveCandleProvider(source)
-        first = asyncio.create_task(
-            provider.refresh("BTC-USDT", timedelta(hours=1))
-        )
+        first = asyncio.create_task(provider.refresh("BTC-USDT", timedelta(hours=1)))
         await asyncio.sleep(0)
         first.cancel()
         with pytest.raises(asyncio.CancelledError):
             await first
 
-        replacement = asyncio.create_task(
-            provider.refresh("BTC-USDT", timedelta(hours=1))
-        )
+        replacement = asyncio.create_task(provider.refresh("BTC-USDT", timedelta(hours=1)))
         await asyncio.sleep(0)
         await asyncio.sleep(0)
         assert source.calls == 1

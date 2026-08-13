@@ -140,9 +140,7 @@ def test_the_rest_phase_resumes_where_the_archive_actually_stopped(tmp_path: Pat
     _download(tmp_path, fake)
 
     assert fake.requests is not None
-    tail = next(
-        request for request in fake.requests if request.url.host.endswith("binance.com")
-    )
+    tail = next(request for request in fake.requests if request.url.host.endswith("binance.com"))
     assert int(tail.url.params["startTime"]) == int(
         (_ARCHIVE_LAST + timedelta(days=1)).timestamp() * 1000
     )
@@ -266,7 +264,10 @@ def test_acquiring_an_earlier_window_does_not_delete_what_a_later_one_stored(
         klines_last=datetime(2025, 3, 30, tzinfo=UTC),
     )
     _download(
-        tmp_path, late, start=_START, end=datetime(2025, 3, 31, tzinfo=UTC),
+        tmp_path,
+        late,
+        start=_START,
+        end=datetime(2025, 3, 31, tzinfo=UTC),
         as_of=datetime(2025, 3, 31, tzinfo=UTC),
     )
 
@@ -277,8 +278,11 @@ def test_acquiring_an_earlier_window_does_not_delete_what_a_later_one_stored(
         klines_last=datetime(2025, 1, 30, tzinfo=UTC),
     )
     result = _download(
-        tmp_path, early, start=datetime(2025, 1, 1, tzinfo=UTC),
-        end=datetime(2025, 1, 31, tzinfo=UTC), as_of=datetime(2025, 1, 31, tzinfo=UTC),
+        tmp_path,
+        early,
+        start=datetime(2025, 1, 1, tzinfo=UTC),
+        end=datetime(2025, 1, 31, tzinfo=UTC),
+        as_of=datetime(2025, 1, 31, tzinfo=UTC),
     )
 
     assert (result.frame["date"] >= pd.Timestamp("2025-03-01", tz="UTC")).sum() == 30
@@ -426,7 +430,7 @@ def test_the_optional_download_dependency_says_what_to_install(monkeypatch) -> N
         require_httpx()
 
 
-_STRATEGY = '''
+_STRATEGY = """
 from ohlryn.strategy import IStrategy
 
 
@@ -449,7 +453,7 @@ class redacted_0394df5c8b59ca05(IStrategy):
 
     async def custom_stake_amount(self, current_time, pair, current_rate, side):
         return 100.0
-'''
+"""
 
 
 def _spec_document() -> dict:
@@ -569,6 +573,4 @@ def test_a_window_that_begins_before_the_data_does_is_reported(tmp_path: Path) -
         )
 
     assert not result.complete
-    assert result.remaining_gaps == (
-        (_START, datetime(2025, 3, 19, tzinfo=UTC)),
-    )
+    assert result.remaining_gaps == ((_START, datetime(2025, 3, 19, tzinfo=UTC)),)

@@ -49,11 +49,7 @@ def test_every_document_exists_in_both_languages() -> None:
     조용히 통과한다. 그래서 빠진 짝은 여기서만 드러난다.
     """
 
-    english = [
-        path
-        for path in sorted(_DOCS.rglob("*.md"))
-        if not path.name.endswith(".ko.md")
-    ]
+    english = [path for path in sorted(_DOCS.rglob("*.md")) if not path.name.endswith(".ko.md")]
     assert english
     untranslated = [
         path.relative_to(_DOCS).as_posix()
@@ -66,9 +62,7 @@ def test_every_document_exists_in_both_languages() -> None:
 @pytest.mark.parametrize(
     "english, korean", _translated_pairs(), ids=lambda p: p.name if isinstance(p, Path) else p
 )
-def test_a_translation_keeps_every_code_block_byte_identical(
-    english: Path, korean: Path
-) -> None:
+def test_a_translation_keeps_every_code_block_byte_identical(english: Path, korean: Path) -> None:
     """명령·코드·JSON은 번역 대상이 아니다.
 
     산문은 언어마다 다르지만 붙여넣는 것과 돌아온 것은 같아야 한다. 한쪽만
@@ -131,9 +125,7 @@ def test_a_translation_keeps_the_same_path_placeholders(english: Path, korean: P
     )
 
 
-@pytest.mark.parametrize(
-    "korean", [pair[1] for pair in _translated_pairs()], ids=lambda p: p.name
-)
+@pytest.mark.parametrize("korean", [pair[1] for pair in _translated_pairs()], ids=lambda p: p.name)
 def test_a_translation_does_not_link_to_the_translated_filename(korean: Path) -> None:
     """한국어 문서는 `.ko.md`가 아니라 `.md`를 가리킨다.
 

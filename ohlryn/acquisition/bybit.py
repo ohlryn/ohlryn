@@ -398,9 +398,7 @@ def read_funding_rates(
             break
         next_end = oldest - 1
         if next_end >= current_end:
-            raise AcquisitionError(
-                f"Bybit funding pagination for {symbol} did not advance"
-            )
+            raise AcquisitionError(f"Bybit funding pagination for {symbol} did not advance")
         current_end = next_end
     if not rows:
         return empty_series_frame("funding_rate")
@@ -408,9 +406,7 @@ def read_funding_rates(
         frame = pd.DataFrame(
             {
                 "date": pd.to_datetime(
-                    pd.Series(
-                        [row["fundingRateTimestamp"] for row in rows], dtype="int64"
-                    ),
+                    pd.Series([row["fundingRateTimestamp"] for row in rows], dtype="int64"),
                     unit="ms",
                     utc=True,
                 ),
@@ -421,8 +417,7 @@ def read_funding_rates(
         raise AcquisitionError(f"invalid Bybit funding row for {symbol}: {exc}") from exc
     canonical = canonical_series_frame(frame, kind="funding_rate", timeframe="8h")
     return canonical[
-        (canonical["date"] >= pd.Timestamp(start))
-        & (canonical["date"] <= pd.Timestamp(end))
+        (canonical["date"] >= pd.Timestamp(start)) & (canonical["date"] <= pd.Timestamp(end))
     ].reset_index(drop=True)
 
 

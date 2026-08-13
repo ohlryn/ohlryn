@@ -59,11 +59,18 @@ def test_every_pair_and_timeframe_pairing_is_acquired(calls, capsys) -> None:
     code = main(
         [
             "download",
-            "--pair", "BTC/USDT", "ETH/USDT",
-            "--timeframe", "1h", "1d",
-            "--start", "2025-03-01",
-            "--end", "2025-04-01",
-            "--data", "candles",
+            "--pair",
+            "BTC/USDT",
+            "ETH/USDT",
+            "--timeframe",
+            "1h",
+            "1d",
+            "--start",
+            "2025-03-01",
+            "--end",
+            "2025-04-01",
+            "--data",
+            "candles",
         ]
     )
 
@@ -92,9 +99,12 @@ def test_an_explicit_timestamp_has_to_state_utc(calls, capsys) -> None:
     code = main(
         [
             "download",
-            "--pair", "BTC/USDT",
-            "--timeframe", "1d",
-            "--start", "2025-03-01T06:00:00",
+            "--pair",
+            "BTC/USDT",
+            "--timeframe",
+            "1d",
+            "--start",
+            "2025-03-01T06:00:00",
         ]
     )
 
@@ -108,9 +118,12 @@ def test_an_explicit_utc_timestamp_is_accepted(calls) -> None:
     main(
         [
             "download",
-            "--pair", "BTC/USDT",
-            "--timeframe", "1d",
-            "--start", "2025-03-01T06:00:00Z",
+            "--pair",
+            "BTC/USDT",
+            "--timeframe",
+            "1d",
+            "--start",
+            "2025-03-01T06:00:00Z",
         ]
     )
 
@@ -136,9 +149,7 @@ def test_an_unanswered_source_writes_the_candles_it_got_and_still_exits_non_zero
 def test_a_gap_that_could_not_be_filled_is_named_on_the_error_stream(calls, capsys) -> None:
     _, outcomes = calls
     outcomes[0] = _result(
-        remaining_gaps=(
-            (datetime(2025, 3, 2, tzinfo=UTC), datetime(2025, 3, 7, tzinfo=UTC)),
-        )
+        remaining_gaps=((datetime(2025, 3, 2, tzinfo=UTC), datetime(2025, 3, 7, tzinfo=UTC)),)
     )
 
     code = main(["download", "--pair", "BTC/USDT", "--timeframe", "1d", "--start", "2025-03-01"])
@@ -153,12 +164,17 @@ def test_declining_checksum_verification_is_passed_through_explicitly(calls) -> 
     main(
         [
             "download",
-            "--pair", "BTC/USDT",
-            "--timeframe", "1d",
-            "--start", "2025-03-01",
+            "--pair",
+            "BTC/USDT",
+            "--timeframe",
+            "1d",
+            "--start",
+            "2025-03-01",
             "--no-verify-checksums",
-            "--venue", "binance-futures",
-            "--concurrency", "3",
+            "--venue",
+            "binance-futures",
+            "--concurrency",
+            "3",
         ]
     )
 
@@ -171,10 +187,14 @@ def test_a_concurrency_the_policy_refuses_is_reported_rather_than_applied(calls,
     code = main(
         [
             "download",
-            "--pair", "BTC/USDT",
-            "--timeframe", "1d",
-            "--start", "2025-03-01",
-            "--concurrency", "0",
+            "--pair",
+            "BTC/USDT",
+            "--timeframe",
+            "1d",
+            "--start",
+            "2025-03-01",
+            "--concurrency",
+            "0",
         ]
     )
 
@@ -210,9 +230,7 @@ def venue_calls(monkeypatch):
         return download
 
     for name in ("binance", "bybit", "okx", "hyperliquid"):
-        monkeypatch.setattr(
-            f"ohlryn.acquisition.download_{name}_candles", make(name), raising=True
-        )
+        monkeypatch.setattr(f"ohlryn.acquisition.download_{name}_candles", make(name), raising=True)
     return recorded
 
 
@@ -221,10 +239,14 @@ def test_the_source_decides_which_venue_is_asked(venue_calls, source: str) -> No
     code = main(
         [
             "download",
-            "--pair", "BTC/USDT:USDT",
-            "--timeframe", "1d",
-            "--start", "2025-03-01",
-            "--source", source,
+            "--pair",
+            "BTC/USDT:USDT",
+            "--timeframe",
+            "1d",
+            "--start",
+            "2025-03-01",
+            "--source",
+            source,
         ]
     )
 
@@ -233,15 +255,39 @@ def test_the_source_decides_which_venue_is_asked(venue_calls, source: str) -> No
 
 
 def test_the_storage_directory_defaults_to_the_source_a_run_would_declare(venue_calls) -> None:
-    main(["download", "--pair", "BTC/USDT:USDT", "--timeframe", "1d",
-          "--start", "2025-03-01", "--source", "okx"])
+    main(
+        [
+            "download",
+            "--pair",
+            "BTC/USDT:USDT",
+            "--timeframe",
+            "1d",
+            "--start",
+            "2025-03-01",
+            "--source",
+            "okx",
+        ]
+    )
 
     assert venue_calls[0]["venue"] == "okx"
 
 
 def test_the_storage_directory_can_still_be_named_explicitly(venue_calls) -> None:
-    main(["download", "--pair", "BTC/USDT:USDT", "--timeframe", "1d",
-          "--start", "2025-03-01", "--source", "okx", "--venue", "okx-swap"])
+    main(
+        [
+            "download",
+            "--pair",
+            "BTC/USDT:USDT",
+            "--timeframe",
+            "1d",
+            "--start",
+            "2025-03-01",
+            "--source",
+            "okx",
+            "--venue",
+            "okx-swap",
+        ]
+    )
 
     assert venue_calls[0]["venue"] == "okx-swap"
 
@@ -249,8 +295,19 @@ def test_the_storage_directory_can_still_be_named_explicitly(venue_calls) -> Non
 def test_only_the_archive_backed_source_takes_a_checksum_option(venue_calls) -> None:
     # Binance is the one venue with an archive to verify; passing the flag to a
     # REST-only source would silently do nothing.
-    main(["download", "--pair", "BTC/USDT:USDT", "--timeframe", "1d",
-          "--start", "2025-03-01", "--source", "bybit"])
+    main(
+        [
+            "download",
+            "--pair",
+            "BTC/USDT:USDT",
+            "--timeframe",
+            "1d",
+            "--start",
+            "2025-03-01",
+            "--source",
+            "bybit",
+        ]
+    )
 
     assert "verify_checksums" not in venue_calls[0]
 
@@ -258,8 +315,20 @@ def test_only_the_archive_backed_source_takes_a_checksum_option(venue_calls) -> 
 def test_declining_checksums_on_a_source_that_publishes_none_is_refused(
     venue_calls, capsys
 ) -> None:
-    code = main(["download", "--pair", "BTC/USDT:USDT", "--timeframe", "1d",
-                 "--start", "2025-03-01", "--source", "okx", "--no-verify-checksums"])
+    code = main(
+        [
+            "download",
+            "--pair",
+            "BTC/USDT:USDT",
+            "--timeframe",
+            "1d",
+            "--start",
+            "2025-03-01",
+            "--source",
+            "okx",
+            "--no-verify-checksums",
+        ]
+    )
 
     assert code == 2
     assert "publishes no archive checksums" in capsys.readouterr().err

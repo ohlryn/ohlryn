@@ -237,9 +237,7 @@ class CanonicalReportModel:
     benchmark: ReportBenchmark | None = None
 
 
-ReportMetricValue = (
-    str | int | float | bool | Mapping[str, Any] | Sequence[Any] | None
-)
+ReportMetricValue = str | int | float | bool | Mapping[str, Any] | Sequence[Any] | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -312,9 +310,7 @@ class GenericReport:
                 "source": {
                     "artifact_schema_version": self.source.artifact_schema_version,
                     "run_id": self.source.run_id,
-                    "artifact_content_fingerprint": (
-                        self.source.artifact_content_fingerprint
-                    ),
+                    "artifact_content_fingerprint": (self.source.artifact_content_fingerprint),
                     "manifest_fingerprint": self.source.manifest_fingerprint,
                     "engine_version": self.source.engine_version,
                     "reporting_currency": self.source.reporting_currency,
@@ -344,9 +340,7 @@ class ArtifactReader:
         if type(schema_version) is not int:
             raise SpecValidationError("run artifact schema_version must be an exact integer")
         if schema_version != 1:
-            raise SpecValidationError(
-                f"unsupported run artifact schema_version: {schema_version}"
-            )
+            raise SpecValidationError(f"unsupported run artifact schema_version: {schema_version}")
         return _read_v1(path, manifest_bytes, manifest)
 
 
@@ -376,13 +370,9 @@ class ReportDefinitionRegistry:
         """Add one definition, refusing to silently replace an existing name."""
 
         if type(definition) is not ReportDefinition:
-            raise SpecValidationError(
-                "report registry requires an exact ReportDefinition"
-            )
+            raise SpecValidationError("report registry requires an exact ReportDefinition")
         if definition.definition_id in self._definitions:
-            raise SpecValidationError(
-                f"duplicate report definition: {definition.definition_id}"
-            )
+            raise SpecValidationError(f"duplicate report definition: {definition.definition_id}")
         self._definitions[definition.definition_id] = definition
 
     def get(self, definition_id: str) -> ReportDefinition:
@@ -391,9 +381,7 @@ class ReportDefinitionRegistry:
         try:
             return self._definitions[definition_id]
         except KeyError as exc:
-            raise SpecValidationError(
-                f"unknown report definition: {definition_id!r}"
-            ) from exc
+            raise SpecValidationError(f"unknown report definition: {definition_id!r}") from exc
 
     def definition_ids(self) -> tuple[str, ...]:
         """Return every registered definition ID in canonical order."""
@@ -405,9 +393,7 @@ class ReportDefinitionRegistry:
 
         definition = self.get(definition_id)
         if type(model) is not CanonicalReportModel:
-            raise SpecValidationError(
-                "report input must be an exact CanonicalReportModel"
-            )
+            raise SpecValidationError("report input must be an exact CanonicalReportModel")
         return GenericReport(
             report_schema_version=GENERIC_REPORT_SCHEMA_VERSION,
             definition_id=definition.definition_id,
@@ -422,9 +408,7 @@ class ReportDefinitionRegistry:
     def build_all(self, model: CanonicalReportModel) -> tuple[GenericReport, ...]:
         """Project every registered definition in canonical definition-ID order."""
 
-        return tuple(
-            self.build(definition_id, model) for definition_id in self.definition_ids()
-        )
+        return tuple(self.build(definition_id, model) for definition_id in self.definition_ids())
 
 
 def _require_metric_mapping(
@@ -449,8 +433,7 @@ def _require_metric_mapping(
             )
         if type(metric) is not ReportMetric:
             raise SpecValidationError(
-                f"report definition {definition_id!r} metric {name!r} "
-                "must be an exact ReportMetric"
+                f"report definition {definition_id!r} metric {name!r} must be an exact ReportMetric"
             )
     return value
 
@@ -478,9 +461,7 @@ def _read_v1(
         "run artifact engine_version",
     )
     spec_payload = _require_mapping(manifest["spec"], "run artifact spec")
-    spec = load_backtest_spec(
-        _canonical_json_bytes(_thaw_json(spec_payload)).decode("utf-8")
-    )
+    spec = load_backtest_spec(_canonical_json_bytes(_thaw_json(spec_payload)).decode("utf-8"))
     validated_manifest = RunManifest(
         run_id=run_id,
         created_at=created_at,
@@ -538,9 +519,7 @@ def _read_v1(
 
     for name in ("trades", "equity"):
         if availability[name].state is not DatasetState.PRESENT:
-            raise SpecValidationError(
-                f"run artifact v1 {name} dataset must be present"
-            )
+            raise SpecValidationError(f"run artifact v1 {name} dataset must be present")
 
     source = ReportSourceIdentity(
         artifact_schema_version=1,
@@ -598,9 +577,7 @@ def _read_dataset_state(
     try:
         state = ArtifactDatasetState(cast(str, raw_state))
     except (TypeError, ValueError) as exc:
-        raise SpecValidationError(
-            f"run artifact {name} availability is invalid"
-        ) from exc
+        raise SpecValidationError(f"run artifact {name} availability is invalid") from exc
     if state is ArtifactDatasetState.PRESENT:
         expected = {
             "availability",
@@ -614,9 +591,7 @@ def _read_dataset_state(
     else:
         expected = {"availability", "reason"}
     if set(descriptor) != expected:
-        raise SpecValidationError(
-            f"run artifact {name} descriptor must be complete and closed"
-        )
+        raise SpecValidationError(f"run artifact {name} descriptor must be complete and closed")
     return state
 
 
@@ -635,9 +610,7 @@ def _read_present_dataset(
             f"run artifact {name} record_schema_version must be an exact integer"
         )
     if descriptor["record_schema_version"] != 1:
-        raise SpecValidationError(
-            f"unsupported run artifact {name} record_schema_version"
-        )
+        raise SpecValidationError(f"unsupported run artifact {name} record_schema_version")
     payload = _read_regular_file(artifact_path / expected_path)
     if descriptor["sha256"] != hashlib.sha256(payload).hexdigest():
         raise SpecValidationError(f"run artifact {name} SHA-256 mismatch")
@@ -708,9 +681,7 @@ def _read_v1_trades(
         record = _require_mapping(value, f"run artifact trades item {index}")
         trade_id = _require_string(record.get("trade_id"), "trade trade_id")
         if previous_id is not None and trade_id <= previous_id:
-            raise SpecValidationError(
-                "run artifact v1 trade IDs must be strictly ordered"
-            )
+            raise SpecValidationError("run artifact v1 trade IDs must be strictly ordered")
         previous_id = trade_id
         trades.append(
             TradeResult(
@@ -752,9 +723,7 @@ def _read_v1_orders(payload: list[Any]) -> tuple[OrderRecord, ...]:
         record = _require_mapping(value, f"run artifact orders item {index}")
         event_id = _require_string(record.get("event_id"), "order event_id")
         if previous_id is not None and event_id <= previous_id:
-            raise SpecValidationError(
-                "run artifact v1 order event IDs must be strictly ordered"
-            )
+            raise SpecValidationError("run artifact v1 order event IDs must be strictly ordered")
         previous_id = event_id
         orders.append(
             OrderRecord(
@@ -786,9 +755,7 @@ def _read_v1_costs(payload: list[Any]) -> tuple[CostRecord, ...]:
         record = _require_mapping(value, label)
         component = _require_string(record.get("component"), f"{label} component")
         if component not in _COST_COMPONENTS:
-            raise SpecValidationError(
-                f"{label} component must be commission, slippage, or funding"
-            )
+            raise SpecValidationError(f"{label} component must be commission, slippage, or funding")
         amount = _require_finite_number(record.get("amount"), f"{label} amount")
         if component == "slippage" and amount < 0:
             raise SpecValidationError(f"{label} slippage amount must be non-negative")

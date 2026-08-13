@@ -44,8 +44,7 @@ def auto_convert_strategy_params(strategy_instance: Any, params: dict) -> dict:
                 and (not existing_value or all(isinstance(k, int) for k in existing_value.keys()))
             ):
                 converted_params[key] = {
-                    int(k) if isinstance(k, str) and k.isdigit() else k: v
-                    for k, v in value.items()
+                    int(k) if isinstance(k, str) and k.isdigit() else k: v for k, v in value.items()
                 }
             else:
                 converted_params[key] = value

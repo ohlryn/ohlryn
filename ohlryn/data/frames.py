@@ -82,17 +82,13 @@ def validate_strategy_frame(frame: pd.DataFrame) -> pd.DataFrame:
                 or is_bool_dtype(values.dtype)
                 or not np.isfinite(values.to_numpy()).all()
             ):
-                raise ValueError(
-                    f"strategy candle view {name} must contain finite numbers"
-                )
+                raise ValueError(f"strategy candle view {name} must contain finite numbers")
         if (
             (result["high"] < result["low"]).any()
             or (result["low"] > result[["open", "close"]].min(axis=1)).any()
             or (result["high"] < result[["open", "close"]].max(axis=1)).any()
         ):
-            raise ValueError(
-                "strategy candle view OHLC values must form a valid price envelope"
-            )
+            raise ValueError("strategy candle view OHLC values must form a valid price envelope")
         if (result["volume"] < 0).any():
             raise ValueError("strategy candle view volume must not be negative")
     result["date"] = dates

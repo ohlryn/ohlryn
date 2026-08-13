@@ -362,9 +362,7 @@ def test_a_local_name_cannot_be_served_by_a_finder_already_on_the_path(
         # silent substitution.
         source = strategies / "smuggled_helper.py"
         source.write_text("THRESHOLD = 2\n", encoding="utf-8")
-        py_compile.compile(
-            str(source), cfile=str(strategies / "smuggled_helper.pyc"), doraise=True
-        )
+        py_compile.compile(str(source), cfile=str(strategies / "smuggled_helper.pyc"), doraise=True)
         source.unlink()
         _write_strategy(strategies, imports="from smuggled_helper import THRESHOLD")
 

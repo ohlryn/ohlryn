@@ -111,9 +111,7 @@ def _spec(*, naked_short: bool = False, margin_policy: str = "cross"):
         account=AccountSpec(
             settlement_currency="USDT",
             initial_cash=1_000,
-            margin=MarginSpec(
-                policy=margin_policy, leverage=50, naked_short_enabled=naked_short
-            ),
+            margin=MarginSpec(policy=margin_policy, leverage=50, naked_short_enabled=naked_short),
         ),
         instruments=(
             InstrumentSpec(
@@ -127,12 +125,8 @@ def _spec(*, naked_short: bool = False, margin_policy: str = "cross"):
             ),
         ),
         cost_model=CostModelSpec(
-            commission=CostComponentSpec(
-                enabled=True, model="proportional", rate=_COMMISSION
-            ),
-            slippage=CostComponentSpec(
-                enabled=True, model="proportional", rate=_SLIPPAGE
-            ),
+            commission=CostComponentSpec(enabled=True, model="proportional", rate=_COMMISSION),
+            slippage=CostComponentSpec(enabled=True, model="proportional", rate=_SLIPPAGE),
             funding=FundingCostSpec(enabled=False),
         ),
         calendar=TradingCalendarSpec(

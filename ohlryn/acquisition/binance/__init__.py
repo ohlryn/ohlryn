@@ -516,9 +516,7 @@ def download_binance_open_interest(
             ),
         )
         # The REST statistics endpoint explicitly retains the latest month.
-        retention_floor = (
-            pd.Timestamp(moment) - pd.DateOffset(months=1)
-        ).to_pydatetime()
+        retention_floor = (pd.Timestamp(moment) - pd.DateOffset(months=1)).to_pydatetime()
         rest_start = max(fetch_start, retention_floor)
         unreachable = tuple(
             UnavailableSegment(
@@ -543,8 +541,7 @@ def download_binance_open_interest(
                     policy=transfer,
                 ),
                 name=(
-                    f"Binance open-interest REST {rest_start.isoformat()}"
-                    f"..{window_end.isoformat()}"
+                    f"Binance open-interest REST {rest_start.isoformat()}..{window_end.isoformat()}"
                 ),
             )
         if rest is not None:

@@ -202,9 +202,7 @@ class _CurrentCandleOpenTargetStrategy(_EnterThenExitStrategy):
         return rows
 
     async def long_entry_target(self, context, tag):
-        analyzed = self.dp.get_analyzed_dataframe(
-            context.pair, self.timeframe, context.time
-        )
+        analyzed = self.dp.get_analyzed_dataframe(context.pair, self.timeframe, context.time)
         raw = self.dp.load_ohlcv_data(context.pair, self.timeframe)
         type(self).observations.append(
             (
@@ -278,9 +276,7 @@ def test_a_target_callback_reads_current_open_without_seeing_current_analyzed_ca
 
     trades, _ = engine.run()
 
-    assert strategy_cls.observations == [
-        (_EPOCH + timedelta(hours=2), _PAIR, 110.0, 110.0, 2, 2)
-    ]
+    assert strategy_cls.observations == [(_EPOCH + timedelta(hours=2), _PAIR, 110.0, 110.0, 2, 2)]
     assert len(trades) == 1
     assert trades[0].entry_price == 115.0
 

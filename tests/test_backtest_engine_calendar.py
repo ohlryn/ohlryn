@@ -109,9 +109,7 @@ def _run(
 ):
     """Run one strategy over candles on disk under one calendar profile."""
 
-    return _build_on_disk(
-        strategy_cls, {_PAIR: candles}, root, session=profile, **overrides
-    ).run()
+    return _build_on_disk(strategy_cls, {_PAIR: candles}, root, session=profile, **overrides).run()
 
 
 def _stepped_hours(root: Path, profile: str, start: datetime) -> tuple[int, ...]:
@@ -122,9 +120,7 @@ def _stepped_hours(root: Path, profile: str, start: datetime) -> tuple[int, ...]
 
 
 @pytest.mark.parametrize("profile", sorted(_OPEN_HOURS))
-def test_a_run_steps_only_the_candles_its_profile_calls_open(
-    tmp_path: Path, profile: str
-) -> None:
+def test_a_run_steps_only_the_candles_its_profile_calls_open(tmp_path: Path, profile: str) -> None:
     assert _stepped_hours(tmp_path, profile, _EST_MONDAY) == _OPEN_HOURS[profile][0]
 
 
@@ -153,9 +149,7 @@ def test_a_signal_before_a_session_break_fills_at_the_next_session_open(
     candles = _day(_EST_MONDAY + timedelta(hours=18), 8)
 
     def exit_of(profile: str) -> datetime:
-        trades, _ = _run(
-            tmp_path / profile, candles, profile, strategy_cls=_AcrossTheBreakStrategy
-        )
+        trades, _ = _run(tmp_path / profile, candles, profile, strategy_cls=_AcrossTheBreakStrategy)
         return trades[0].exit_date
 
     # A fill lands on the candle after the signal, so what the break changes is
@@ -221,4 +215,3 @@ def test_a_run_whose_candles_all_fall_outside_its_calendar_is_empty_not_refused(
     # was served its candles and signalled on none of them.
     assert not trades
     assert equity.empty
-

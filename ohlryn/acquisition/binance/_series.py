@@ -34,9 +34,7 @@ _STATISTICS_PAGE_SIZE: Final = 500
 _KLINE_PAGE_SIZE: Final = 1500
 _MILLISECOND = timedelta(milliseconds=1)
 
-_STATISTIC_INTERVALS: Final = frozenset(
-    {"5m", "15m", "30m", "1h", "2h", "4h", "6h", "12h", "1d"}
-)
+_STATISTIC_INTERVALS: Final = frozenset({"5m", "15m", "30m", "1h", "2h", "4h", "6h", "12h", "1d"})
 _KLINE_COLUMNS: Final = (
     "date",
     "open",
@@ -81,10 +79,7 @@ def plan_funding_archive_segments(
         name = f"{symbol}-fundingRate-{current.year}-{current.month:02d}.zip"
         segments.append(
             ArchiveSegment(
-                url=(
-                    f"{VISION_ROOT}/futures/um/monthly/fundingRate/"
-                    f"{symbol}/{name}"
-                ),
+                url=(f"{VISION_ROOT}/futures/um/monthly/fundingRate/{symbol}/{name}"),
                 name=name,
                 start=datetime.combine(current, datetime.min.time(), tzinfo=UTC),
                 end=datetime.combine(next_month, datetime.min.time(), tzinfo=UTC),
@@ -111,9 +106,7 @@ def plan_metrics_archive_segments(
         name = f"{symbol}-metrics-{current.isoformat()}.zip"
         segments.append(
             ArchiveSegment(
-                url=(
-                    f"{VISION_ROOT}/futures/um/daily/metrics/{symbol}/{name}"
-                ),
+                url=(f"{VISION_ROOT}/futures/um/daily/metrics/{symbol}/{name}"),
                 name=name,
                 start=datetime.combine(current, datetime.min.time(), tzinfo=UTC),
                 end=datetime.combine(next_day, datetime.min.time(), tzinfo=UTC),

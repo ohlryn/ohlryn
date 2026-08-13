@@ -477,6 +477,8 @@ def _route_diagnostics_to_stderr() -> None:
     handler._ohlryn_cli = True  # type: ignore[attr-defined]
     logger.addHandler(handler)
     logger.setLevel(logging.INFO)
+
+
 def run_download_command(args: argparse.Namespace) -> int:
     """Acquire every requested pair and timeframe, reporting what is incomplete.
 
@@ -492,11 +494,7 @@ def run_download_command(args: argparse.Namespace) -> int:
 
     try:
         start = _parse_utc_moment(args.start, label="start")
-        end = (
-            datetime.now(tz=UTC)
-            if args.end is None
-            else _parse_utc_moment(args.end, label="end")
-        )
+        end = datetime.now(tz=UTC) if args.end is None else _parse_utc_moment(args.end, label="end")
     except ValueError as exc:
         print(f"download error: {exc}", file=sys.stderr)
         return 2

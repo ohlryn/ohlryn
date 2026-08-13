@@ -290,10 +290,7 @@ def _yearly_rows(model: CanonicalReportModel) -> dict[str, dict[str, float | int
 
     growth = REPORT_DEFINITIONS.build("growth-profile", model).metrics["yearly_returns"]
     yearly_returns = _period_rows(growth) or {}
-    rows = {
-        period: _empty_yearly_row(round(value, 2))
-        for period, value in yearly_returns.items()
-    }
+    rows = {period: _empty_yearly_row(round(value, 2)) for period, value in yearly_returns.items()}
 
     drawdowns = REPORT_DEFINITIONS.build("annual-drawdown-profile", model).metrics
     intrabar_fallback: dict[str, float] | None = None

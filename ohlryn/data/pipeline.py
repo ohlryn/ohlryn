@@ -38,16 +38,13 @@ def reaggregate_candles(
     for candle in source_candles:
         elapsed = candle.open_time - _EPOCH
         elapsed_us = _timedelta_microseconds(elapsed)
-        bucket_start = _EPOCH + timedelta(
-            microseconds=(elapsed_us // target_us) * target_us
-        )
+        bucket_start = _EPOCH + timedelta(microseconds=(elapsed_us // target_us) * target_us)
         buckets[bucket_start].append(candle)
 
     aggregated: list[Candle] = []
     for bucket_start, candles in sorted(buckets.items()):
         expected_opens = tuple(
-            bucket_start + index * frame.timeframe
-            for index in range(expected_count)
+            bucket_start + index * frame.timeframe for index in range(expected_count)
         )
         if tuple(candle.open_time for candle in candles) != expected_opens:
             continue
@@ -78,9 +75,7 @@ def filter_candles_by_calendar(
     if visible.empty:
         return None
     visible_times = set(visible["open_time"])
-    candles = tuple(
-        candle for candle in candles if candle.open_time in visible_times
-    )
+    candles = tuple(candle for candle in candles if candle.open_time in visible_times)
     return CandleFrame(frame.instrument_id, frame.timeframe, candles)
 
 

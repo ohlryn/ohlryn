@@ -267,9 +267,7 @@ def test_a_profile_field_this_runtime_does_not_read_is_refused(
         _build(workspace, document)
 
 
-@pytest.mark.parametrize(
-    "field", ["direction", "stake_amount", "stop_loss_rate", "grid_levels"]
-)
+@pytest.mark.parametrize("field", ["direction", "stake_amount", "stop_loss_rate", "grid_levels"])
 def test_a_strategy_field_this_runtime_does_not_read_is_refused(
     workspace: Path, field: str
 ) -> None:
@@ -328,7 +326,6 @@ def test_a_declared_location_resolves_beside_its_config(tmp_path: Path, workspac
 
 
 def test_an_overridden_location_wins_over_the_document(tmp_path: Path, workspace: Path) -> None:
-
     document = _spec_document()
     document["data"]["dir"] = "nowhere"
     document["workspace"]["path"] = "nowhere"
@@ -640,9 +637,7 @@ def test_a_parameter_of_the_wrong_declared_type_is_refused(
 
 
 def test_a_parameter_cannot_replace_a_callable(workspace: Path) -> None:
-    document = _with_params(
-        _spec_document(), strategy_params={"calculate_indicators": 1}
-    )
+    document = _with_params(_spec_document(), strategy_params={"calculate_indicators": 1})
 
     with pytest.raises(EngineAssemblyError, match="cannot replace the callable"):
         _build(workspace, document)
@@ -660,9 +655,7 @@ def test_an_override_for_an_instrument_the_strategy_does_not_trade_is_refused(
 ) -> None:
     # Silently ignored, the override reads as applied and the instrument it
     # names runs on the base parameters instead.
-    document = _with_params(
-        _spec_document(), pair_params={"GHOST/USDT": {"entry_on": 2}}
-    )
+    document = _with_params(_spec_document(), pair_params={"GHOST/USDT": {"entry_on": 2}})
 
     with pytest.raises(EngineAssemblyError, match="does not trade"):
         _build(workspace, document)
@@ -743,9 +736,7 @@ def test_a_schedule_cannot_be_smuggled_in_as_an_ordinary_parameter(
 
 
 @pytest.mark.parametrize("override", [[1, 2], 5, "entry_on"])
-def test_an_override_that_is_not_an_object_is_refused(
-    workspace: Path, override: object
-) -> None:
+def test_an_override_that_is_not_an_object_is_refused(workspace: Path, override: object) -> None:
     """The outer field being an object says nothing about what is under each key.
 
     Left unchecked these reach the parameter walk as-is: a string is iterated

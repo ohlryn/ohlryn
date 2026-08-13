@@ -89,4 +89,3 @@ def test_the_longest_warmup_in_a_run_governs_the_window():
     # The strategy that asked for less is served the longer history too, which
     # is the consequence of one window rather than one per strategy.
     assert min(modest.seen_first) == _EPOCH - timedelta(hours=12)
-

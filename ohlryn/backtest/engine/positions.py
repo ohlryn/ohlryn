@@ -702,9 +702,7 @@ class PositionManager:
         )
 
         # The ledger fills first: if it refuses, the mirror is left untouched.
-        final_amount = self._ledger_increase(
-            self._trade_key(trade), order.amount, price, timestamp
-        )
+        final_amount = self._ledger_increase(self._trade_key(trade), order.amount, price, timestamp)
         if final_amount is None:
             return None
         order.amount = final_amount
@@ -968,8 +966,7 @@ class EnsemblePositionManager(PositionManager):
                 )
                 return None
             logger.info(
-                "%s: %s [%s] stake reduced to the account's capital. "
-                "Requested: %.2f, Placed: %.2f",
+                "%s: %s [%s] stake reduced to the account's capital. Requested: %.2f, Placed: %.2f",
                 timestamp,
                 pair,
                 sid,

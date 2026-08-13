@@ -161,9 +161,7 @@ def test_liquidation_resolves_before_a_stop_that_sits_further_away():
     # liquidation stage entirely.
     trade = _one_trade(
         [100.0, 100.0, 100.0, 60.0, 60.0],
-        strategy_cls=type(
-            "_LeveredStopped", (_LeveredStoppedStrategy,), {"stop_price": 90.0}
-        ),
+        strategy_cls=type("_LeveredStopped", (_LeveredStoppedStrategy,), {"stop_price": 90.0}),
         margin_mode="isolated",
     )
 

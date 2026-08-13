@@ -56,9 +56,7 @@ def test_the_writer_uses_the_exact_path_the_reader_resolves(tmp_path: Path) -> N
         venue="bybit",
     )
 
-    assert destination == (
-        tmp_path / "bybit" / "futures" / "BTC_USDT_USDT-1h-oi.feather"
-    )
+    assert destination == (tmp_path / "bybit" / "futures" / "BTC_USDT_USDT-1h-oi.feather")
 
 
 def test_interval_series_store_only_closed_rows_and_report_real_internal_gaps(
@@ -66,9 +64,7 @@ def test_interval_series_store_only_closed_rows_and_report_real_internal_gaps(
 ) -> None:
     frame = pd.DataFrame(
         {
-            "date": pd.to_datetime(
-                ["2025-03-01T00:00Z", "2025-03-01T02:00Z", "2025-03-01T03:00Z"]
-            ),
+            "date": pd.to_datetime(["2025-03-01T00:00Z", "2025-03-01T02:00Z", "2025-03-01T03:00Z"]),
             "open_interest": [10.0, 12.0, 13.0],
             "open_interest_value": [100.0, 120.0, 130.0],
         }
@@ -91,9 +87,7 @@ def test_interval_series_store_only_closed_rows_and_report_real_internal_gaps(
         pd.Timestamp("2025-03-01T00:00Z"),
         pd.Timestamp("2025-03-01T02:00Z"),
     ]
-    assert result.remaining_gaps == (
-        (_utc("2025-03-01T01:00"), _utc("2025-03-01T01:00")),
-    )
+    assert result.remaining_gaps == ((_utc("2025-03-01T01:00"), _utc("2025-03-01T01:00")),)
     assert not result.complete
 
 
@@ -166,9 +160,7 @@ def test_an_empty_interval_answer_reports_the_closed_requested_prefix_as_a_gap(
     )
 
     assert not result.path.exists()
-    assert result.remaining_gaps == (
-        (_utc("2025-03-01T00:00"), _utc("2025-03-01T02:00")),
-    )
+    assert result.remaining_gaps == ((_utc("2025-03-01T00:00"), _utc("2025-03-01T02:00")),)
     assert not result.complete
 
 
@@ -192,9 +184,7 @@ def test_a_closed_trailing_interval_suffix_is_reported_as_a_gap(tmp_path: Path) 
         as_of=_utc("2025-03-01T04:00"),
     )
 
-    assert result.remaining_gaps == (
-        (_utc("2025-03-01T01:00"), _utc("2025-03-01T03:00")),
-    )
+    assert result.remaining_gaps == ((_utc("2025-03-01T01:00"), _utc("2025-03-01T03:00")),)
     assert not result.complete
 
 
@@ -212,9 +202,7 @@ def test_gap_detection_uses_observation_grid_for_an_unaligned_request(
         frames=(
             pd.DataFrame(
                 {
-                    "date": pd.to_datetime(
-                        ["2025-03-01T01:00Z", "2025-03-01T03:00Z"]
-                    ),
+                    "date": pd.to_datetime(["2025-03-01T01:00Z", "2025-03-01T03:00Z"]),
                     "open_interest": [10.0, 12.0],
                 }
             ),
@@ -222,9 +210,7 @@ def test_gap_detection_uses_observation_grid_for_an_unaligned_request(
         as_of=_utc("2025-03-01T04:00"),
     )
 
-    assert result.remaining_gaps == (
-        (_utc("2025-03-01T02:00"), _utc("2025-03-01T02:00")),
-    )
+    assert result.remaining_gaps == ((_utc("2025-03-01T02:00"), _utc("2025-03-01T02:00")),)
 
 
 def test_an_earlier_run_does_not_delete_later_rows_already_on_disk(tmp_path: Path) -> None:

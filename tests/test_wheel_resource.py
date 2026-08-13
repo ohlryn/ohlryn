@@ -37,12 +37,12 @@ def test_built_wheel_exposes_the_validated_public_resources(tmp_path):
         [
             sys.executable,
             "-c",
-                (
-                    "from ohlryn.strategy.capabilities import load_capability_manifest; "
-                    "from ohlryn.application import CandleQueryService; "
-                    "from ohlryn.data import (DataFrameCandleSource, HistoricalCandleProvider, "
-                    "LiveCandleProvider, LocalJsonCandleSource, reaggregate_candles); "
-                    "from ohlryn.strategy import (IStrategy, ParameterContract, StrategyLoader, "
+            (
+                "from ohlryn.strategy.capabilities import load_capability_manifest; "
+                "from ohlryn.application import CandleQueryService; "
+                "from ohlryn.data import (DataFrameCandleSource, HistoricalCandleProvider, "
+                "LiveCandleProvider, LocalJsonCandleSource, reaggregate_candles); "
+                "from ohlryn.strategy import (IStrategy, ParameterContract, StrategyLoader, "
                 "WorkspaceStrategySource); "
                 "from importlib.resources import files; "
                 "import json, sys; "
@@ -90,11 +90,11 @@ def test_built_wheel_exposes_the_validated_public_resources(tmp_path):
                 "assert is_order_eligible(calendar, datetime(2026, 1, 1, tzinfo=UTC)); "
                 "assert next_open(calendar, datetime(2026, 1, 1, tzinfo=UTC)) == "
                 "datetime(2026, 1, 1, tzinfo=UTC); "
-                    "assert callable(filter_calendar_overlaps); "
-                    "assert callable(reaggregate_candles); "
-                    "assert all(value is not None for value in "
-                    "(CandleQueryService, DataFrameCandleSource, HistoricalCandleProvider, "
-                    "LiveCandleProvider, LocalJsonCandleSource)); "
+                "assert callable(filter_calendar_overlaps); "
+                "assert callable(reaggregate_candles); "
+                "assert all(value is not None for value in "
+                "(CandleQueryService, DataFrameCandleSource, HistoricalCandleProvider, "
+                "LiveCandleProvider, LocalJsonCandleSource)); "
                 "assert config.MarkPolicySpec is spec.MarkPolicySpec; "
                 "assert MarkPolicySpec('position_worst').policy is MarkPolicy.POSITION_WORST; "
                 "assert LiquidationPolicySpec(0).maintenance_margin_rate == 0; "

@@ -39,6 +39,8 @@ def _current_route(route: str) -> str:
     """Where an evidence route recorded in the packet lives today."""
 
     return _MOVED_ROUTES.get(route, route)
+
+
 HANDOFF_PATH = ROOT / "audit" / "phase0" / "phase0-handoff.md"
 SQUASH_RECEIPT_PATH = ROOT / "audit" / "phase0" / "phase0-squash-merge-receipt.json"
 
@@ -1898,43 +1900,43 @@ def test_every_ohlryn_python_source_has_one_public_owner_and_no_forbidden_import
             "pattern": "ohlryn/models/",
             "owner": "ohlryn-public",
         },
-            {
-                "id": "trading-calendar-runtime",
-                "match": "exact",
-                "pattern": "ohlryn/calendar.py",
-                "owner": "ohlryn-public",
-            },
-            {
-                "id": "shared-domain-validation",
-                "match": "exact",
-                "pattern": "ohlryn/_validation.py",
-                "owner": "ohlryn-public",
-            },
-            {
-                "id": "market-data-contracts",
-                "match": "python-prefix",
-                "pattern": "ohlryn/data/",
-                "owner": "ohlryn-public",
-            },
-            {
-                "id": "application-contracts",
-                "match": "python-prefix",
-                "pattern": "ohlryn/application/",
-                "owner": "ohlryn-public",
-            },
-            {
-                "id": "generic-validation-tools",
-                "match": "python-prefix",
-                "pattern": "ohlryn/validation/",
-                "owner": "ohlryn-public",
-            },
-            {
-                "id": "market-data-acquisition",
-                "match": "python-prefix",
-                "pattern": "ohlryn/acquisition/",
-                "owner": "ohlryn-public",
-            },
-        ]
+        {
+            "id": "trading-calendar-runtime",
+            "match": "exact",
+            "pattern": "ohlryn/calendar.py",
+            "owner": "ohlryn-public",
+        },
+        {
+            "id": "shared-domain-validation",
+            "match": "exact",
+            "pattern": "ohlryn/_validation.py",
+            "owner": "ohlryn-public",
+        },
+        {
+            "id": "market-data-contracts",
+            "match": "python-prefix",
+            "pattern": "ohlryn/data/",
+            "owner": "ohlryn-public",
+        },
+        {
+            "id": "application-contracts",
+            "match": "python-prefix",
+            "pattern": "ohlryn/application/",
+            "owner": "ohlryn-public",
+        },
+        {
+            "id": "generic-validation-tools",
+            "match": "python-prefix",
+            "pattern": "ohlryn/validation/",
+            "owner": "ohlryn-public",
+        },
+        {
+            "id": "market-data-acquisition",
+            "match": "python-prefix",
+            "pattern": "ohlryn/acquisition/",
+            "owner": "ohlryn-public",
+        },
+    ]
     sources = sorted(path for path in (ROOT / "ohlryn").rglob("*.py") if path.is_file())
     assert sources
     for source in sources:

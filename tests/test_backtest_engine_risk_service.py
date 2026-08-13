@@ -196,8 +196,6 @@ def _risk_service_without(omitted: str):
 
 
 @pytest.mark.parametrize("omitted", sorted(_callbacks_the_loop_consults()))
-
-
 def test_a_service_missing_a_published_callback_fails_on_the_candle_that_needs_it(omitted):
     # The contract is load-bearing, not advisory: a service that skips one of
     # its callbacks does not degrade quietly, it stops the run.
@@ -207,4 +205,3 @@ def test_a_service_missing_a_published_callback_fails_on_the_candle_that_needs_i
             [100.0, 100.0, 110.0, 120.0, 120.0],
             risk_manager=_risk_service_without(omitted),
         ).run()
-

@@ -189,9 +189,7 @@ def test_funding_accrues_once_per_carried_candle():
     # every candle twice, or charged the whole run once; two lengths of the same
     # position fix the per-candle frequency between them.
     two_candles, _ = _funded_run(_PERPETUAL, 0.001)
-    four_candles, _ = _funded_run(
-        _PERPETUAL, 0.001, closes=[100.0] * 7, exit_at=5
-    )
+    four_candles, _ = _funded_run(_PERPETUAL, 0.001, closes=[100.0] * 7, exit_at=5)
 
     assert two_candles[0].funding_fee == pytest.approx(0.2)
     assert four_candles[0].funding_fee == pytest.approx(0.4)

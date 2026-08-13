@@ -43,17 +43,24 @@ def test_the_candle_file_layout_is_one_convention_for_both_asset_classes():
 
     root = Path("/data")
 
-    assert resolve_data_file(
-        "ETH/USDT:USDT", "15m", data_dir=root, exchange="binance", market_type="crypto"
-    ) == root / "binance" / "futures" / "ETH_USDT_USDT-15m-futures.feather"
+    assert (
+        resolve_data_file(
+            "ETH/USDT:USDT", "15m", data_dir=root, exchange="binance", market_type="crypto"
+        )
+        == root / "binance" / "futures" / "ETH_USDT_USDT-15m-futures.feather"
+    )
 
-    assert resolve_data_file(
-        "ETH/USDT", "15m", data_dir=root, exchange="binance", market_type="crypto"
-    ) == root / "binance" / "ETH_USDT-15m.feather"
+    assert (
+        resolve_data_file(
+            "ETH/USDT", "15m", data_dir=root, exchange="binance", market_type="crypto"
+        )
+        == root / "binance" / "ETH_USDT-15m.feather"
+    )
 
-    assert resolve_data_file(
-        "AAPL", "1d", data_dir=root, exchange="us", market_type="stocks"
-    ) == root / "stocks" / "us" / "1d" / "AAPL.parquet"
+    assert (
+        resolve_data_file("AAPL", "1d", data_dir=root, exchange="us", market_type="stocks")
+        == root / "stocks" / "us" / "1d" / "AAPL.parquet"
+    )
 
 
 def _write_candles(venue: Path, pair: str, hours: int, start_offset: int) -> None:
@@ -127,4 +134,3 @@ def test_a_session_bound_pair_drops_its_out_of_session_candles(tmp_path):
 
     assert source("us_rth").load_ohlcv_data("AAA/USDT", "1h").empty
     assert not source("always_open").load_ohlcv_data("AAA/USDT", "1h").empty
-

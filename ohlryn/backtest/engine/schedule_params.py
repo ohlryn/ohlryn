@@ -65,10 +65,7 @@ def build_parameter_schedule(
                 start=start,
                 end=end,
                 parameters=parameters,
-                effects={
-                    name: _effect_of(name, contracts, indicator_keys)
-                    for name in parameters
-                },
+                effects={name: _effect_of(name, contracts, indicator_keys) for name in parameters},
             )
         )
     return ParameterSchedule(

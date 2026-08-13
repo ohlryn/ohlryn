@@ -118,9 +118,7 @@ def _walkthrough_config(tmp_path: Path, mutate) -> Path:
     source = _EXAMPLES / "guide-walkthrough"
     root = tmp_path / "example"
     shutil.copytree(source, root, ignore=shutil.ignore_patterns("expected"))
-    document = json.loads(
-        json.dumps(parse_jsonc((source / "config.jsonc").read_text("utf-8")))
-    )
+    document = json.loads(json.dumps(parse_jsonc((source / "config.jsonc").read_text("utf-8"))))
     mutate(document)
     config = root / "config.json"
     config.write_text(json.dumps(document), encoding="utf-8")
@@ -128,9 +126,7 @@ def _walkthrough_config(tmp_path: Path, mutate) -> Path:
 
 
 @pytest.mark.parametrize("example", sorted(_COMMITTED_EXAMPLES))
-def test_backtest_publishes_the_committed_example(
-    example: str, tmp_path: Path, capsys
-) -> None:
+def test_backtest_publishes_the_committed_example(example: str, tmp_path: Path, capsys) -> None:
     """커밋된 예제는 어느 디렉터리에서 실행하든 자기 골든을 재생산한다.
 
     가이드가 인용하는 수치는 전부 이 아티팩트에서 나온다. 재현되지 않으면
@@ -158,9 +154,7 @@ def test_backtest_publishes_the_committed_example(
 
     published = tmp_path / run_id
     expected = root / "expected"
-    assert (published / "manifest.json").read_bytes() == (
-        expected / "manifest.json"
-    ).read_bytes()
+    assert (published / "manifest.json").read_bytes() == (expected / "manifest.json").read_bytes()
     for name in ("trades", "equity", "costs", "liquidations"):
         assert (published / "data" / f"{name}.jsonl").read_bytes() == (
             expected / "data" / f"{name}.jsonl"
@@ -181,9 +175,7 @@ def test_the_walkthrough_data_is_what_its_generator_writes(tmp_path: Path) -> No
     shutil.copytree(root, staged)
     shutil.rmtree(staged / "data")
 
-    spec = importlib.util.spec_from_file_location(
-        "_walkthrough_make_data", staged / "make_data.py"
-    )
+    spec = importlib.util.spec_from_file_location("_walkthrough_make_data", staged / "make_data.py")
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -218,16 +210,12 @@ def test_a_refused_capability_is_reported_as_an_error_not_a_traceback(
     assert "Traceback" not in captured.err
 
 
-def test_a_broken_schedule_is_reported_as_an_error_not_a_traceback(
-    tmp_path: Path, capsys
-) -> None:
+def test_a_broken_schedule_is_reported_as_an_error_not_a_traceback(tmp_path: Path, capsys) -> None:
     """구간 계약 위반도 같은 경계에서 답한다."""
     config, _ = _example_with_strategy(
         tmp_path,
         class_name="ExampleStrategy",
-        source=(_EXAMPLE / "workspace" / "strategies" / "example.py").read_text(
-            encoding="utf-8"
-        ),
+        source=(_EXAMPLE / "workspace" / "strategies" / "example.py").read_text(encoding="utf-8"),
         strategy_extra={
             "parameter_schedule": [
                 {
@@ -252,9 +240,7 @@ def test_a_broken_schedule_is_reported_as_an_error_not_a_traceback(
     assert "Traceback" not in captured.err
 
 
-def test_engine_diagnostics_stay_off_the_machine_readable_stream(
-    tmp_path: Path, capsys
-) -> None:
+def test_engine_diagnostics_stay_off_the_machine_readable_stream(tmp_path: Path, capsys) -> None:
     """런 진단은 stdout의 기계 판독 요약과 섞이지 않는다.
 
     stdout은 `run_id`/`trades`/`artifact` 세 줄이 전부여야 파이프로 읽힌다.
@@ -262,9 +248,7 @@ def test_engine_diagnostics_stay_off_the_machine_readable_stream(
     config, _ = _example_with_strategy(
         tmp_path,
         class_name="ExampleStrategy",
-        source=(_EXAMPLE / "workspace" / "strategies" / "example.py").read_text(
-            encoding="utf-8"
-        ),
+        source=(_EXAMPLE / "workspace" / "strategies" / "example.py").read_text(encoding="utf-8"),
         account_cash=10,
     )
 
@@ -365,9 +349,7 @@ def test_a_run_can_publish_without_printing_a_metric_set(tmp_path: Path, capsys)
     assert out.count("\n") == 3
 
 
-def test_an_unbuildable_metric_set_does_not_fail_a_finished_run(
-    tmp_path: Path, capsys
-) -> None:
+def test_an_unbuildable_metric_set_does_not_fail_a_finished_run(tmp_path: Path, capsys) -> None:
     """런은 이미 발행됐다. 요약을 못 만든 것이 런을 실패로 만들지 않는다."""
     exit_code = main(
         [
@@ -415,12 +397,17 @@ def test_report_keeps_each_metric_s_availability(tmp_path: Path, capsys) -> None
     _publish_example(tmp_path)
     capsys.readouterr()
 
-    assert main([
-        "report",
-        str(tmp_path / "example-run"),
-        "--definition",
-        "trade-quality",
-    ]) == 0
+    assert (
+        main(
+            [
+                "report",
+                str(tmp_path / "example-run"),
+                "--definition",
+                "trade-quality",
+            ]
+        )
+        == 0
+    )
 
     metrics = json.loads(capsys.readouterr().out)[0]["metrics"]
     assert {"state", "value", "unit", "reason"} == set(next(iter(metrics.values())))
@@ -486,7 +473,7 @@ def _publish_example(tmp_path: Path) -> None:
     )
 
 
-_STRATEGY_USING_AN_UNSUPPORTED_CALLBACK = '''
+_STRATEGY_USING_AN_UNSUPPORTED_CALLBACK = """
 from __future__ import annotations
 
 from ohlryn.strategy import IStrategy
@@ -510,7 +497,7 @@ class OrdersStrategy(IStrategy):
 
     async def get_entry_order(self, *args, **kwargs):
         return None
-'''
+"""
 
 
 def _refusing_import(missing: set[str]):

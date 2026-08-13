@@ -257,9 +257,8 @@ def intervals_overlap_open(
     mask = gap_minutes == 0
     closed = ~mask
     if closed.any():
-        local_minute = (
-            local[closed].tz_localize(None).floor("min")
-            + pd.to_timedelta(gap_minutes[closed], unit="m")
+        local_minute = local[closed].tz_localize(None).floor("min") + pd.to_timedelta(
+            gap_minutes[closed], unit="m"
         )
         following_open = local_minute.tz_localize(
             calendar.timezone,

@@ -29,9 +29,7 @@ _END = datetime(2026, 1, 2, tzinfo=UTC)
 
 
 def _series(root: Path, pair: str, timeframe: str, kind: str, column: str) -> Path:
-    path = resolve_series_file(
-        pair, timeframe, kind, data_dir=root, exchange="example-venue"
-    )
+    path = resolve_series_file(pair, timeframe, kind, data_dir=root, exchange="example-venue")
     path.parent.mkdir(parents=True, exist_ok=True)
     pd.DataFrame(
         {
@@ -112,9 +110,7 @@ def test_taker_volume_is_served_to_a_strategy(tmp_path: Path) -> None:
 
 
 def test_a_series_read_is_bounded_by_the_run_window(tmp_path: Path) -> None:
-    path = resolve_series_file(
-        _PAIR, "1h", "oi", data_dir=tmp_path, exchange="example-venue"
-    )
+    path = resolve_series_file(_PAIR, "1h", "oi", data_dir=tmp_path, exchange="example-venue")
     path.parent.mkdir(parents=True, exist_ok=True)
     pd.DataFrame(
         {
@@ -136,9 +132,7 @@ def test_one_read_per_series_is_cached(tmp_path: Path) -> None:
     source = _source(tmp_path)
 
     first = source.load_oi_data(_PAIR, "1h")
-    path = resolve_series_file(
-        _PAIR, "1h", "oi", data_dir=tmp_path, exchange="example-venue"
-    )
+    path = resolve_series_file(_PAIR, "1h", "oi", data_dir=tmp_path, exchange="example-venue")
     path.unlink()
 
     assert source.load_oi_data(_PAIR, "1h") is first

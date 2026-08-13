@@ -55,9 +55,7 @@ def test_an_instrument_with_its_own_instants_widens_the_timeline_without_repeati
 def _ordered_run(pairs: list[str]):
     closes = [100.0, 100.0, 110.0, 120.0, 120.0]
     trades, _ = _build(_EnterThenExitStrategy, closes, pairs=pairs).run()
-    return sorted(
-        (trade.pair, trade.entry_price, trade.exit_price, trade.pnl) for trade in trades
-    )
+    return sorted((trade.pair, trade.entry_price, trade.exit_price, trade.pnl) for trade in trades)
 
 
 def test_the_order_instruments_are_listed_in_decides_nothing():

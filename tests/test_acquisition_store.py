@@ -187,9 +187,7 @@ def test_a_candle_is_stored_once_its_interval_has_ended_and_not_before() -> None
     frame = _candles(3)  # 00:00, 01:00, 02:00
 
     at_close = drop_forming_candles(frame, _HOUR, as_of=datetime(2025, 3, 1, 3, tzinfo=UTC))
-    mid_candle = drop_forming_candles(
-        frame, _HOUR, as_of=datetime(2025, 3, 1, 2, 30, tzinfo=UTC)
-    )
+    mid_candle = drop_forming_candles(frame, _HOUR, as_of=datetime(2025, 3, 1, 2, 30, tzinfo=UTC))
 
     # The rule is the readers' visibility rule, open_time + timeframe <= as_of,
     # so a candle that closed exactly at as_of counts as closed.
@@ -212,9 +210,7 @@ def test_a_gap_names_the_first_and_last_open_time_that_is_missing() -> None:
 
     gaps = find_gaps(canonical_candle_frame(present), _HOUR)
 
-    assert gaps == (
-        (datetime(2025, 3, 1, 2, tzinfo=UTC), datetime(2025, 3, 1, 4, tzinfo=UTC)),
-    )
+    assert gaps == ((datetime(2025, 3, 1, 2, tzinfo=UTC), datetime(2025, 3, 1, 4, tzinfo=UTC)),)
 
 
 def test_a_contiguous_series_reports_no_gaps() -> None:

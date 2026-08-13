@@ -236,9 +236,11 @@ def test_the_quoted_metrics_are_what_the_committed_run_reports(guide: str) -> No
 
 def test_the_quoted_trade_record_is_the_committed_one(guide: str) -> None:
     """거래 레코드는 지어낸 모양이 아니라 발행된 첫 행이다."""
-    first_line = (_WALKTHROUGH / "expected" / "data" / "trades.jsonl").read_text(
-        encoding="utf-8"
-    ).splitlines()[0]
+    first_line = (
+        (_WALKTHROUGH / "expected" / "data" / "trades.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()[0]
+    )
     published = json.loads(first_line)
 
     quoted = json.loads(
@@ -251,9 +253,7 @@ def test_the_quoted_trade_record_is_the_committed_one(guide: str) -> None:
 
 def test_the_guide_states_the_run_identity_its_numbers_came_from(guide: str) -> None:
     """다른 run id로 돈 아티팩트를 인용하면 재현이 안 된다."""
-    manifest = json.loads(
-        (_WALKTHROUGH / "expected" / "manifest.json").read_text(encoding="utf-8")
-    )
+    manifest = json.loads((_WALKTHROUGH / "expected" / "manifest.json").read_text(encoding="utf-8"))
 
     assert manifest["run_id"] == "walkthrough"
     assert f'"run_id": "{manifest["run_id"]}"' in guide
@@ -448,9 +448,7 @@ def test_the_missing_series_refusal_the_guide_quotes_is_the_real_one(
     assert "Traceback" not in printed
 
 
-def test_the_clamp_message_the_guide_quotes_is_the_real_one(
-    guide: str, tmp_path: Path
-) -> None:
+def test_the_clamp_message_the_guide_quotes_is_the_real_one(guide: str, tmp_path: Path) -> None:
     """7절은 자본 부족이 실패가 아니라 축소라고 주장한다. 그 문구도 실물이다."""
 
     quoted = "stake reduced to the strategy's"

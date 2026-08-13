@@ -96,9 +96,7 @@ def test_wheel_declares_dataframe_dependency_and_external_cwd_preserves_identity
     for expected in (fixture / "expected").rglob("*"):
         if expected.is_file():
             relative_path = expected.relative_to(fixture / "expected")
-            assert (
-                output / "example-run" / relative_path
-            ).read_bytes() == expected.read_bytes()
+            assert (output / "example-run" / relative_path).read_bytes() == expected.read_bytes()
 
     identity = subprocess.run(
         [

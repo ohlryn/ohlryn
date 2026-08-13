@@ -96,9 +96,7 @@ def canonical_series_frame(
         raise AcquisitionError("derivative series date must contain UTC timestamps")
     result["date"] = dates.dt.tz_convert("UTC")
     try:
-        result[value_column] = pd.to_numeric(result[value_column], errors="raise").astype(
-            "float64"
-        )
+        result[value_column] = pd.to_numeric(result[value_column], errors="raise").astype("float64")
     except (TypeError, ValueError) as exc:
         raise AcquisitionError(
             f"derivative series {value_column} must contain finite numbers"
@@ -107,9 +105,7 @@ def canonical_series_frame(
         if companion not in result:
             continue
         try:
-            result[companion] = pd.to_numeric(result[companion], errors="raise").astype(
-                "float64"
-            )
+            result[companion] = pd.to_numeric(result[companion], errors="raise").astype("float64")
         except (TypeError, ValueError) as exc:
             raise AcquisitionError(
                 f"derivative series {companion} must contain finite numbers"
@@ -214,9 +210,7 @@ def _gaps_within(
     start: datetime,
     end: datetime,
 ) -> tuple[tuple[datetime, datetime], ...]:
-    inside = frame[
-        (frame["date"] >= pd.Timestamp(start)) & (frame["date"] <= pd.Timestamp(end))
-    ]
+    inside = frame[(frame["date"] >= pd.Timestamp(start)) & (frame["date"] <= pd.Timestamp(end))]
     if len(inside) < 2:
         return ()
     dates = pd.DatetimeIndex(inside["date"])
@@ -245,13 +239,8 @@ def _leading_shortfall(
     closed_cutoff = min(end, as_of - timeframe)
     if closed_cutoff < start:
         return None
-    last_closed_start = start + timeframe * int(
-        (closed_cutoff - start) // timeframe
-    )
-    inside = frame[
-        (frame["date"] >= pd.Timestamp(start))
-        & (frame["date"] <= pd.Timestamp(end))
-    ]
+    last_closed_start = start + timeframe * int((closed_cutoff - start) // timeframe)
+    inside = frame[(frame["date"] >= pd.Timestamp(start)) & (frame["date"] <= pd.Timestamp(end))]
     if inside.empty:
         return (start, last_closed_start)
     earliest = inside["date"].min().to_pydatetime()
@@ -273,8 +262,7 @@ def _trailing_shortfall(
     if closed_cutoff < start:
         return None
     inside = frame[
-        (frame["date"] >= pd.Timestamp(start))
-        & (frame["date"] <= pd.Timestamp(closed_cutoff))
+        (frame["date"] >= pd.Timestamp(start)) & (frame["date"] <= pd.Timestamp(closed_cutoff))
     ]
     # The leading shortfall owns the whole closed window when nothing arrived.
     if inside.empty:
@@ -282,9 +270,7 @@ def _trailing_shortfall(
     first_missing = inside["date"].max().to_pydatetime() + timeframe
     if first_missing > closed_cutoff:
         return None
-    last_missing = first_missing + timeframe * int(
-        (closed_cutoff - first_missing) // timeframe
-    )
+    last_missing = first_missing + timeframe * int((closed_cutoff - first_missing) // timeframe)
     return (first_missing, last_missing)
 
 
@@ -356,17 +342,13 @@ def publish_series(
             as_of=moment,
         )
         remaining_gaps = tuple(
-            gap
-            for gap in (shortfall, *interior_gaps, trailing)
-            if gap is not None
+            gap for gap in (shortfall, *interior_gaps, trailing) if gap is not None
         )
 
     # A zero-row file attests a successful empty answer. If the run instead
     # failed or left a closed interval gap, publishing the same bytes would
     # make a later reader mistake failure for that legitimate empty answer.
-    publishable = not acquired.empty or (
-        not unavailable_segments and not remaining_gaps
-    )
+    publishable = not acquired.empty or (not unavailable_segments and not remaining_gaps)
     written = publishable and (not existed or not acquired.equals(stored))
     if written:
         write_series(acquired, destination, kind=kind, timeframe=timeframe)

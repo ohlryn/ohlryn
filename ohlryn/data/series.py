@@ -121,9 +121,7 @@ def validate_market_series_frame(
     dates = dates.dt.tz_convert("UTC")
     index = pd.DatetimeIndex(dates)
     if not index.is_monotonic_increasing or not index.is_unique:
-        raise SpecValidationError(
-            "market series dates must be strictly ascending and unique"
-        )
+        raise SpecValidationError("market series dates must be strictly ascending and unique")
     # Spacing rather than an epoch anchor: a gap is legal, so what identifies a
     # frame as belonging to this timeframe is that every step is a whole number
     # of intervals. That holds without assuming the series starts on an
@@ -217,8 +215,7 @@ class MarketSeriesFrame:
             "timeframe_microseconds": int(self.timeframe / timedelta(microseconds=1)),
             "dates": [timestamp.isoformat() for timestamp in self.observations.index],
             "values": {
-                name: [float(value) for value in self.observations[name]]
-                for name in required
+                name: [float(value) for value in self.observations[name]] for name in required
             },
         }
         return hashlib.sha256(
@@ -234,9 +231,7 @@ class MarketSeriesFrame:
             stop = int(index.searchsorted(cutoff, side="right"))
             return self.observations.iloc[:stop].copy(deep=False)
         try:
-            latest_open = (cutoff - pd.Timedelta(self.timeframe)).as_unit(
-                index.unit, round_ok=True
-            )
+            latest_open = (cutoff - pd.Timedelta(self.timeframe)).as_unit(index.unit, round_ok=True)
         except (pd.errors.OutOfBoundsDatetime, OverflowError, ValueError):
             # An empty slice of this frame, not the canonical empty view: the
             # companion columns the source shipped stay readable either way.

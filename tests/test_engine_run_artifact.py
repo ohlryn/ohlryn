@@ -70,8 +70,14 @@ class _AddingStrategy(_EnterThenExitStrategy):
     max_position_adjustments: int | None = None
 
     async def adjust_trade_position(
-        self, current_time, trade, current_rate, current_profit, min_stake=None,
-        max_stake=None, **kwargs
+        self,
+        current_time,
+        trade,
+        current_rate,
+        current_profit,
+        min_stake=None,
+        max_stake=None,
+        **kwargs,
     ):
         if trade.nr_of_successful_entries > 1:
             return None
@@ -228,9 +234,7 @@ def _spec(
 
     return BacktestSpec(
         schema_version=1,
-        strategies=tuple(
-            StrategyConfig({"id": strategy_id}) for strategy_id in strategy_ids
-        ),
+        strategies=tuple(StrategyConfig({"id": strategy_id}) for strategy_id in strategy_ids),
         account=AccountSpec(
             settlement_currency="USDT",
             initial_cash=initial_cash,
@@ -333,18 +337,14 @@ def test_the_published_costs_report_the_same_charges_the_trades_do(tmp_path):
         charged[record["component"]] += record["amount"]
 
     assert charged["commission"] == pytest.approx(sum(trade.fees for trade in trades), abs=1e-12)
-    assert charged["slippage"] == pytest.approx(
-        sum(trade.slippage for trade in trades), abs=1e-12
-    )
+    assert charged["slippage"] == pytest.approx(sum(trade.slippage for trade in trades), abs=1e-12)
 
 
 def test_every_filled_order_is_charged_including_a_scale_in(tmp_path):
     # A position that scales in is charged twice on the way in. Reading only
     # the opening and closing fills would under-report the run's costs while
     # still reconciling against a single-entry position.
-    _engine, trades, _equity, published = _run_and_publish(
-        tmp_path, strategy_cls=_AddingStrategy
-    )
+    _engine, trades, _equity, published = _run_and_publish(tmp_path, strategy_cls=_AddingStrategy)
     filled = sum(len([order for order in trade.orders if order.is_filled]) for trade in trades)
 
     costs = _records(published.artifact_path, "costs")
@@ -368,9 +368,7 @@ def test_funding_is_published_even_though_no_order_carries_it(tmp_path):
     )
     trades, equity = engine.run()
 
-    published = _publish(
-        engine, tmp_path, spec=_spec(instruments=(perp,), funding_enabled=True)
-    )
+    published = _publish(engine, tmp_path, spec=_spec(instruments=(perp,), funding_enabled=True))
     charged = [
         record
         for record in _records(published.artifact_path, "costs")
@@ -460,8 +458,9 @@ def test_a_specification_naming_an_instrument_the_run_never_traded_is_refused(tm
 
 
 def test_a_specification_omitting_an_instrument_the_run_traded_is_refused(tmp_path):
-    engine = _build(_EnterThenExitStrategy, [100.0, 100.0, 110.0, 120.0, 120.0],
-                    pairs=[_PAIR, _OTHER_PAIR])
+    engine = _build(
+        _EnterThenExitStrategy, [100.0, 100.0, 110.0, 120.0, 120.0], pairs=[_PAIR, _OTHER_PAIR]
+    )
     trades, equity = engine.run()
 
     with pytest.raises(EngineArtifactError, match="executed but not stated"):
@@ -593,13 +592,9 @@ def test_an_empty_funding_file_is_attested_as_present(tmp_path):
     )
     engine.run()
 
-    published = _publish(
-        engine, tmp_path, spec=_spec(instruments=(perp,), funding_enabled=True)
-    )
+    published = _publish(engine, tmp_path, spec=_spec(instruments=(perp,), funding_enabled=True))
 
-    assert set(published.artifact.manifest.series_fingerprints) == {
-        f"{perp}:funding:8h"
-    }
+    assert set(published.artifact.manifest.series_fingerprints) == {f"{perp}:funding:8h"}
 
 
 def test_disabled_funding_publishes_without_a_series_file_or_attestation(tmp_path):
@@ -862,9 +857,7 @@ def test_a_scaled_in_position_reports_everything_it_entered(tmp_path):
     # `quantity` is the round trip's aggregate, so a position that added to
     # itself has to exceed what it opened with. Reporting only the opening fill
     # would understate exposure without changing any other field.
-    _engine, trades, _equity, published = _run_and_publish(
-        tmp_path, strategy_cls=_AddingStrategy
-    )
+    _engine, trades, _equity, published = _run_and_publish(tmp_path, strategy_cls=_AddingStrategy)
 
     record = _records(published.artifact_path, "trades")[0]
 
@@ -916,12 +909,8 @@ def test_the_summary_reconciles_with_the_account_the_run_ended_on(tmp_path):
     assert report["final_cash"] == engine.executor.current_capital
     assert report["initial_cash"] == 1_000
     assert report["gross_profit"] == pytest.approx(sum(t.pnl for t in trades), abs=1e-12)
-    assert report["commission_total"] == pytest.approx(
-        sum(t.fees for t in trades), abs=1e-12
-    )
-    assert report["slippage_total"] == pytest.approx(
-        sum(t.slippage for t in trades), abs=1e-12
-    )
+    assert report["commission_total"] == pytest.approx(sum(t.fees for t in trades), abs=1e-12)
+    assert report["slippage_total"] == pytest.approx(sum(t.slippage for t in trades), abs=1e-12)
     assert report["net_profit"] == pytest.approx(
         report["gross_profit"] - report["commission_total"] - report["funding_total"],
         abs=1e-12,
@@ -1119,9 +1108,12 @@ def test_an_observation_the_canonical_record_refuses_is_reported_as_a_publish_fa
 
 
 def _timestamp_of(value) -> str:
-    return pd.Timestamp(value).to_pydatetime().isoformat(
-        timespec="microseconds"
-    ).replace("+00:00", "Z")
+    return (
+        pd.Timestamp(value)
+        .to_pydatetime()
+        .isoformat(timespec="microseconds")
+        .replace("+00:00", "Z")
+    )
 
 
 class _ScheduledStrategy(_EnterThenExitStrategy):
@@ -1179,9 +1171,7 @@ class _StopLossStrategy(_EnterThenExitStrategy):
 def test_a_stated_opening_stop_is_recorded(tmp_path):
     # The stop is written even when null, so a projection that always wrote null
     # would be indistinguishable from a producer that records no stops at all.
-    _engine, trades, _equity, published = _run_and_publish(
-        tmp_path, strategy_cls=_StopLossStrategy
-    )
+    _engine, trades, _equity, published = _run_and_publish(tmp_path, strategy_cls=_StopLossStrategy)
 
     record = _records(published.artifact_path, "trades")[0]
 
@@ -1218,7 +1208,8 @@ def test_one_strategy_name_over_two_definitions_is_refused(tmp_path):
     # A single name cannot be attested by either definition: the artifact would
     # name a source that decided only some of the run's trades.
     engine = _build(
-        _EnterThenExitStrategy, [100.0, 100.0, 110.0, 120.0, 120.0],
+        _EnterThenExitStrategy,
+        [100.0, 100.0, 110.0, 120.0, 120.0],
         pairs=[_PAIR, _OTHER_PAIR],
     )
     engine.run()

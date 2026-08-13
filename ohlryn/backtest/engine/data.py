@@ -500,9 +500,7 @@ def load_series_data(
     exchange: str,
 ) -> pd.DataFrame:
     """Read one non-price series bounded to the run window, or fail loudly."""
-    file_path = resolve_series_file(
-        pair, timeframe, kind, data_dir=data_dir, exchange=exchange
-    )
+    file_path = resolve_series_file(pair, timeframe, kind, data_dir=data_dir, exchange=exchange)
     if not file_path.exists():
         raise MissingSeriesError(
             f"{kind} series for {pair} {timeframe} was asked for and this run has "
@@ -649,9 +647,7 @@ class HistoricalDataSource:
                 ):
                     self._candle_reader.publish(instrument_id, candidate[1], cached)
                     break
-        return self._candle_reader.read_candles(
-            instrument_id, timeframe, as_of=as_of, limit=limit
-        )
+        return self._candle_reader.read_candles(instrument_id, timeframe, as_of=as_of, limit=limit)
 
     def load_oi_data(self, pair: str, timeframe: str) -> pd.DataFrame:
         return self._load_series(pair, timeframe, "oi")

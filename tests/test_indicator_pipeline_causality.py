@@ -110,9 +110,7 @@ class ExampleStrategy(IStrategy):
 
 
 def _canonical_frame() -> pd.DataFrame:
-    index = pd.DatetimeIndex(
-        [_EPOCH + pd.Timedelta(hours=hour) for hour in range(len(_CLOSES))]
-    )
+    index = pd.DatetimeIndex([_EPOCH + pd.Timedelta(hours=hour) for hour in range(len(_CLOSES))])
     return pd.DataFrame(
         {
             "date": index,
@@ -147,9 +145,7 @@ def _publish(source: str, frame: pd.DataFrame) -> pd.DataFrame:
 
 def _signal_row(analyzed: pd.DataFrame, position: int) -> dict[str, Any]:
     return {
-        name: bool(analyzed[name].iloc[position])
-        for name in _SIGNALS
-        if name in analyzed.columns
+        name: bool(analyzed[name].iloc[position]) for name in _SIGNALS if name in analyzed.columns
     }
 
 
@@ -157,8 +153,7 @@ def _per_candle_rows(source: str, frame: pd.DataFrame) -> list[dict[str, Any]]:
     """Recompute at every candle and keep the row each recomputation ends on."""
 
     return [
-        _signal_row(_publish(source, frame.iloc[:stop]), -1)
-        for stop in range(1, len(frame) + 1)
+        _signal_row(_publish(source, frame.iloc[:stop]), -1) for stop in range(1, len(frame) + 1)
     ]
 
 
