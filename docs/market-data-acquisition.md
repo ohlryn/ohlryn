@@ -13,7 +13,7 @@ This is the only part of Ohlryn that opens a network connection. The client it
 needs is an optional extra:
 
 ```bash
-pip install 'ohlryn[download]'
+uv sync --extra download
 ohlryn download --pair BTC/USDT:USDT --timeframe 1h --start 2024-01-01 --data ./data
 ohlryn download --source okx --pair BTC/USDT:USDT --timeframe 1d --start 2024-01-01
 ```

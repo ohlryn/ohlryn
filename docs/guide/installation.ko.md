@@ -2,12 +2,14 @@
 
 Python 3.12 이상이 필요합니다.
 
-Ohlryn은 아직 패키지 인덱스에 배포되지 않았습니다. 체크아웃에서 설치합니다.
+먼저 [uv](https://docs.astral.sh/uv/getting-started/installation/)를 설치하세요. Ohlryn은 아직
+패키지 인덱스에 배포되지 않았으므로 체크아웃에서 설치합니다.
 
 ```bash
-git clone https://github.com/ohlryn/ohlryn
+git clone git@github.com:ohlryn/ohlryn.git
 cd ohlryn
-pip install .
+uv sync
+source .venv/bin/activate
 
 ohlryn doctor
 ```
@@ -16,7 +18,7 @@ ohlryn doctor
 Ohlryn 0.0.1a0
 Python 3.12.6
   pandas 3.0.5
-  numpy 2.5.1
+  numpy 2.5.2
   pandas_market_calendars 5.4.0
   pyarrow 19.0.1
 status: ok
@@ -27,6 +29,23 @@ status: ok
 알려줍니다. 여기서 `ok`가 나왔다면 다음 명령이 임포트에서 죽지는 않습니다.
 
 config를 넘기면 **그 런이 시작될 수 있는지까지** 답합니다 — [막히는 지점 진단](troubleshooting.md)을 보세요.
+
+Windows에서는 `.venv\Scripts\activate`로 환경을 활성화하세요. uv를 설치하고 싶지 않다면
+표준 라이브러리의 가상 환경과 pip를 사용하면 됩니다.
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install -e .
+ohlryn doctor
+```
+
+레포를 clone하지 않고 기존 프로젝트 환경에 Ohlryn을 설치하려면 SSH URL을 사용하세요
+(레포는 private입니다).
+
+```bash
+uv pip install git+ssh://git@github.com/ohlryn/ohlryn
+```
 
 ## 커밋된 예제 그대로 돌리기
 

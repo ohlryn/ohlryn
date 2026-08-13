@@ -25,8 +25,14 @@ tabular 파일은 행만 저장하므로 자기가 어느 종목인지 말하지
 받은 것을 런이 읽기 전에 따로 변환할 필요가 없습니다.
 
 ```bash
-pip install 'ohlryn[download]'
+uv sync --extra download
 ohlryn download --pair BTC/USDT:USDT --timeframe 1h --start 2024-01-01 --data ./data
+```
+
+설치할 때 pip 대안을 사용했다면 그 editable checkout에 extra를 설치하세요.
+
+```bash
+python -m pip install -e '.[download]'
 ```
 
 페어가 시장을 진술합니다 — `BTC/USDT`는 spot, `BTC/USDT:USDT`는 USD 마진

@@ -12,7 +12,7 @@ Ohlryn에서 네트워크 연결을 여는 유일한 부분입니다. 필요한 
 extra입니다.
 
 ```bash
-pip install 'ohlryn[download]'
+uv sync --extra download
 ohlryn download --pair BTC/USDT:USDT --timeframe 1h --start 2024-01-01 --data ./data
 ohlryn download --source okx --pair BTC/USDT:USDT --timeframe 1d --start 2024-01-01
 ```

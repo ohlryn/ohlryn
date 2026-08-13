@@ -2,12 +2,14 @@
 
 Python 3.12 or newer is required.
 
-Ohlryn is not published to a package index yet, so it installs from a checkout.
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/) first. Ohlryn is not
+published to a package index yet, so it installs from a checkout.
 
 ```bash
-git clone https://github.com/ohlryn/ohlryn
+git clone git@github.com:ohlryn/ohlryn.git
 cd ohlryn
-pip install .
+uv sync
+source .venv/bin/activate
 
 ohlryn doctor
 ```
@@ -16,7 +18,7 @@ ohlryn doctor
 Ohlryn 0.0.1a0
 Python 3.12.6
   pandas 3.0.5
-  numpy 2.5.1
+  numpy 2.5.2
   pandas_market_calendars 5.4.0
   pyarrow 19.0.1
 status: ok
@@ -28,6 +30,23 @@ to install. An `ok` here means the next command will not die on an import.
 
 Given a config it also answers whether **that run can start** — see
 [When a run is refused](troubleshooting.md).
+
+On Windows, activate the environment with `.venv\Scripts\activate` instead. If you do not
+want to install uv, use the standard-library environment and pip:
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install -e .
+ohlryn doctor
+```
+
+To install Ohlryn into an existing project environment without cloning the repository, use
+the SSH URL (the repository is private):
+
+```bash
+uv pip install git+ssh://git@github.com/ohlryn/ohlryn
+```
 
 ## Running the committed example
 

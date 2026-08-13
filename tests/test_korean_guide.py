@@ -186,13 +186,22 @@ def test_the_guide_walks_one_example_end_to_end(guide: str) -> None:
 def test_the_install_step_matches_where_the_package_actually_is(guide: str) -> None:
     """설치 안내가 실제로 되는 것을 말해야 한다.
 
-    `pip install ohlryn`은 이 패키지가 인덱스에 없어서 실패한다 — 가이드의
-    첫 명령이 실패하면 나머지를 읽을 이유가 없다. PyPI에 배포하면 이 검사가
-    먼저 실패하므로, 그때 안내를 함께 고치게 된다.
+    이 패키지는 인덱스에 없고 레포는 private이다. clone 경로는 SSH여야 하며
+    checkout은 lock으로 동기화한다. 자기 프로젝트에 직접 설치하는 경로도
+    같은 이유로 SSH URL을 사용한다.
     """
 
-    assert "pip install ." in guide
-    assert "pip install ohlryn" not in guide
+    installation = _pages("ko")["installation"]
+    data = _pages("ko")["data"]
+
+    assert "git clone git@github.com:ohlryn/ohlryn.git" in installation
+    assert "uv sync" in installation
+    assert "source .venv/bin/activate" in installation
+    assert "uv pip install git+ssh://git@github.com/ohlryn/ohlryn" in installation
+    assert "ohlryn doctor\n```\n\n```\nOhlryn" in installation
+    assert "uv sync --extra download" in data
+    assert "python -m pip install -e '.[download]'" in data
+    assert re.search(r"pip install ['\"]?ohlryn", guide) is None
 
 
 def test_the_metric_set_list_is_the_registered_one(guide: str) -> None:

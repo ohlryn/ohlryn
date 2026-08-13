@@ -129,7 +129,7 @@ def test_public_docs_include_the_market_data_acquisition_contract():
     for statement in (
         "ohlryn.acquisition",
         # The optional dependency and what says so.
-        "pip install 'ohlryn[download]'",
+        "uv sync --extra download",
         "AcquisitionDependencyError",
         "No API key is read, required, or accepted",
         # The two undeclared archive properties, and that neither follows the market.

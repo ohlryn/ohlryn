@@ -25,8 +25,15 @@ instrument resolves to is simply never opened.
 what it writes needs no further conversion before a run reads it.
 
 ```bash
-pip install 'ohlryn[download]'
+uv sync --extra download
 ohlryn download --pair BTC/USDT:USDT --timeframe 1h --start 2024-01-01 --data ./data
+```
+
+If you used the pip fallback during installation, install the extra into that editable
+checkout instead:
+
+```bash
+python -m pip install -e '.[download]'
 ```
 
 The pair states the market: `BTC/USDT` is spot, `BTC/USDT:USDT` a USD-margined

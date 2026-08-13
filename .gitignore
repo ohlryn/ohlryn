@@ -26,8 +26,6 @@ deploy/
 *.db
 *.parquet
 *.csv
-uv.lock
-
 # Captured exchange responses are the substitute oracle for the acquisition
 # layer, so they are committed despite the blanket data-file rules above.
 !tests/fixtures/**/*.csv
