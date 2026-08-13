@@ -458,3 +458,51 @@ def test_the_clamp_message_the_guide_quotes_is_the_real_one(guide: str, tmp_path
     printed = _refuse(tmp_path, lambda document: document["account"].update(initial_cash=50))
 
     assert quoted in printed
+
+
+def test_the_guide_shows_the_output_the_run_actually_prints(tmp_path, capsys) -> None:
+    """가이드에 붙은 실행 출력이 지금 코드가 내는 것과 같아야 한다.
+
+    이 검사가 없는 동안 실제로 어긋났다. 리포트 렌더러가 월별 격자 라벨을
+    한국어에서 영문·숫자로 바꿨는데(`월간 수익률`→`Monthly Returns`,
+    `총합`→`Total`, `2026년`→`2026`, 구분선 125→124자) 문서의 그 여섯 줄만
+    따라오지 않았다. 수치는 사람이 챙겼고 라벨은 놓쳤다 — 둘 다 사람에게
+    맡겨져 있었기 때문이다.
+
+    「모든 실행 예시는 실제로 돌려본 것」이라는 규율은 **작성 시점에만**
+    지켜졌다. 그 뒤 코드가 움직이면 문서는 조용히 거짓이 된다. 그래서 규율을
+    사람이 아니라 이 검사가 소유한다.
+    """
+
+    from ohlryn.cli import main as cli_main
+
+    assert (
+        cli_main(
+            [
+                "backtest",
+                "--config",
+                str(_WALKTHROUGH / "config.jsonc"),
+                "--output",
+                str(tmp_path),
+                "--run-id",
+                "walkthrough",
+                "--created-at",
+                "2026-07-01T00:00:00Z",
+            ]
+        )
+        == 0
+    )
+    printed = capsys.readouterr().out
+
+    # 아티팩트 경로만 실행 위치에 따라 달라진다. 나머지는 전부 같아야 한다.
+    def comparable(text: str) -> list[str]:
+        return [line for line in text.strip().splitlines() if not line.startswith("artifact:")]
+
+    for name in ("installation.md", "installation.ko.md"):
+        page = (_GUIDE_DIR / name).read_text(encoding="utf-8")
+        block = re.search(r"```\nrun_id: walkthrough\n(.*?)\n```", page, re.S)
+        assert block, f"{name}에 실행 출력 블록이 없다"
+        documented = comparable("run_id: walkthrough\n" + block.group(1))
+        assert documented == comparable(printed), (
+            f"{name}의 출력 블록이 실제 실행과 다르다. 코드가 움직였으면 블록을 다시 붙여넣어라."
+        )
