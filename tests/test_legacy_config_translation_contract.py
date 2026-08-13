@@ -315,7 +315,6 @@ def _project_raw_semantics_test_only(
     unsupported_explicit_context = {
         "pair_universe",
         "market_type",
-        "apply_funding_fee",
         "portfolio_margin",
         "rth_only",
         "session",
@@ -355,6 +354,12 @@ def _project_raw_semantics_test_only(
             "model": "proportional" if rate != 0 else "none",
             "rate": copy.deepcopy(rate) if rate != 0 else 0,
         }
+
+    if "apply_funding_fee" in raw_input:
+        enabled = raw_input["apply_funding_fee"]
+        if type(enabled) is not bool:
+            _fail("invalid_record", "$.raw.apply_funding_fee", source_id)
+        profile["cost_model"]["funding"] = {"enabled": enabled}
 
     if "margin_mode" in raw_input:
         margin_mode = raw_input["margin_mode"]
@@ -417,6 +422,7 @@ def _project_raw_semantics_test_only(
         "initial_capital",
         "commission_rate",
         "slippage_rate",
+        "apply_funding_fee",
         "margin_mode",
         "maintenance_margin_rate",
     }
@@ -497,6 +503,7 @@ def _validate_raw_provenance(
         "initial_capital",
         "commission_rate",
         "slippage_rate",
+        "apply_funding_fee",
         "margin_mode",
         "maintenance_margin_rate",
     }
@@ -508,7 +515,6 @@ def _validate_raw_provenance(
     unsupported_explicit_context = {
         "pair_universe",
         "market_type",
-        "apply_funding_fee",
         "portfolio_margin",
         "rth_only",
         "session",
@@ -585,12 +591,16 @@ def _validate_closed_profile(profile: dict[str, object], contract: Mapping[str, 
     cost_fields = {"commission", "slippage", "funding"}
     _reject_unexpected_fields(cost_model, cost_fields, "$.profile.cost_model")
     _require_fields(cost_model, cost_fields, "$.profile.cost_model")
-    for component_name in sorted(cost_fields):
+    for component_name in ("commission", "slippage"):
         path = f"$.profile.cost_model.{component_name}"
         component = _require_mapping(cost_model[component_name], "invalid_record", path)
         component_fields = {"enabled", "model", "rate"}
         _reject_unexpected_fields(component, component_fields, path)
         _require_fields(component, component_fields, path)
+    funding_path = "$.profile.cost_model.funding"
+    funding = _require_mapping(cost_model["funding"], "invalid_record", funding_path)
+    _reject_unexpected_fields(funding, {"enabled"}, funding_path)
+    _require_fields(funding, {"enabled"}, funding_path)
 
     typed_profile_fields = {
         "calendar": {"id", "kind", "version", "timezone"},
@@ -1066,6 +1076,7 @@ def test_raw_legacy_top_level_audit_classifies_the_exact_39_reference_names() ->
     assert dispositions["initial_capital"] == "map"
     assert dispositions["margin_mode"] == "map"
     assert dispositions["maintenance_margin_rate"] == "map"
+    assert dispositions["apply_funding_fee"] == "map"
     assert dispositions["portfolio_margin"] == "explicit-context"
     documentation = DOCUMENTATION_PATH.read_text(encoding="utf-8")
     assert all(f"`{name}`" in documentation for name in RAW_TOP_LEVEL_NAMES)
@@ -1364,7 +1375,7 @@ def test_open_profile_objects_and_strategy_payload_preserve_neutral_extensions()
     assert json.loads(loaded.canonical_json_bytes()) == translated
     assert loaded.fingerprint() == reordered_loaded.fingerprint()
     assert loaded.fingerprint() == (
-        "8ce2c3a536314932e852cafb4686573310b1960d14f99290cf9cabc9a9affb14"
+        "094dce50b23210d4c7a548e74065aa00ec2d91a04476f9bcee814b5d56a41486"
     )
     assert translated["data"]["neutral_extension"]["nested"] == [1, True, None]
     assert translated["workspace"]["neutral_extension"]["value"] == "workspace"
@@ -1569,6 +1580,36 @@ def test_cost_rate_projection_constructs_native_coupled_components() -> None:
         assert output["cost_model"]["slippage"] == case["expected_slippage"]
         loaded = load_backtest_spec(json.dumps(output))
         assert json.loads(loaded.canonical_json_bytes()) == output
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_funding_switch_projection_maps_without_inventing_policy_defaults(enabled: bool) -> None:
+    contract = _load_json(CONTRACT_PATH)
+    cases = _load_json(CASES_PATH)
+    envelope = _project_raw_semantics_test_only(
+        cases["base_envelope"], {"apply_funding_fee": enabled}, contract
+    )
+    output = _translate_test_only(envelope, contract)
+
+    assert output["cost_model"]["funding"] == {"enabled": enabled}
+    assert envelope["adapter_context"]["profile_source_fields"] == ["apply_funding_fee"]
+
+
+@pytest.mark.parametrize("value", [0, 1, "true", None])
+def test_funding_switch_projection_rejects_non_boolean_values(value: object) -> None:
+    contract = _load_json(CONTRACT_PATH)
+    cases = _load_json(CASES_PATH)
+
+    with pytest.raises(TranslationFailure) as captured:
+        _project_raw_semantics_test_only(
+            cases["base_envelope"], {"apply_funding_fee": value}, contract
+        )
+
+    assert captured.value.record() == {
+        "category": "invalid_record",
+        "path": "$.raw.apply_funding_fee",
+        "source_id": "source-one",
+    }
 
 
 def test_margin_declaration_projection_constructs_native_specs_without_runtime_behavior() -> None:

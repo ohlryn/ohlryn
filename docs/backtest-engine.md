@@ -72,11 +72,10 @@ format. Each is read once at startup and cached, which keeps file I/O out of the
 loop.
 
 A strategy that asks for a series the run has no file for is refused, and the
-refusal names the path it looked for. An empty frame is a legitimate answer --
-the series exists and no interval of it has ended yet -- so a strategy that
-handles emptiness by proceeding without the data cannot distinguish the two, and
-a run whose source was never there would report success with that input silently
-absent.
+refusal names the path it looked for. Enabling funding applies the same preflight
+to every perpetual, even when no strategy reads the series. An empty frame is a
+legitimate answer -- the series exists and no settlement occurred in the
+window -- while a missing file is refused.
 
 The manifest records one `series_fingerprints` entry per series a run actually
 opened, keyed `{instrument}:{kind}:{timeframe}`. The field is omitted entirely
@@ -85,9 +84,10 @@ same run before the axis existed. The observed funding series is the one
 deliberate gap: the canonical series vocabulary has no funding kind, so there is
 nowhere honest to record it.
 
-What a run accrues as funding is not that series. `cost_model.funding` is the
-only funding a configuration declares, its only model is `fixed_rate`, and that
-rate is what accrues per carried candle on a perpetual.
+That observed series is the sole accounting source for funding. For every
+candle interval, the loop sums settlements in `(previous candle time, current
+candle time]` and applies that rate to open perpetual positions. Configuration
+only decides whether funding is enabled; it does not supply a model or rate.
 
 The configured calendar narrows those candles once, at load time: a bar
 survives when its half-open `[open_time, open_time + timeframe)` interval

@@ -39,13 +39,13 @@
     }
   ],
 
-  // All three components are stated even when one is off, so a zero-cost run
-  // says it is zero rather than leaving it unsaid. Rates are decimal
-  // fractions: 0.0006 is 6 basis points, not 0.0006 of one.
+  // All three components are stated even when one is off. Commission and
+  // slippage rates are decimal fractions: 0.0006 is 6 basis points. Funding
+  // has no configured rate; enabling it consumes the observed 8h series.
   "cost_model": {
     "commission": {"enabled": true, "model": "proportional", "rate": 0.0006},
     "slippage": {"enabled": true, "model": "proportional", "rate": 0.0002},
-    "funding": {"enabled": true, "model": "fixed_rate", "rate": 0.0001}
+    "funding": {"enabled": true}
   },
 
   "calendar": {"id": "always_open", "kind": "always_open", "version": "1", "timezone": "UTC"},

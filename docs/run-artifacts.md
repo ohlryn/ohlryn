@@ -14,11 +14,11 @@ fingerprint per run instrument.
 The manifest records no build version and no seed. Neither is a fact about the
 run: the loop consumes no randomness, so a seed recorded here would attest a
 number nothing could have used, and a release identity is something only a
-caller that has one can state. Funding likewise carries no fingerprint map --
-funding is fully represented in the spec as disabled `none` or enabled
-`fixed_rate`, and a field that could only ever be empty attested nothing. A
-future external funding-series contract will introduce coverage rather than
-reserve a slot for it now.
+caller that has one can state. Funding currently carries no fingerprint map
+even though the observed series now decides accounting. The engine deliberately
+omits that known series suffix rather than claiming it was attested; the v1
+series vocabulary has no funding kind. The config snapshot records only whether
+funding was enabled, not the observed rates it consumed.
 
 Fingerprint-map keys are exact trimmed UTF-8 strings of at most 4096 encoded
 bytes; values are lowercase 64-character SHA-256 hex strings. Stable keys reject

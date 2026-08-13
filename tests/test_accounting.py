@@ -3,7 +3,7 @@ from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 
-from ohlryn.backtest import CostComponentSpec, CostModelSpec
+from ohlryn.backtest import CostComponentSpec, CostModelSpec, FundingCostSpec
 from ohlryn.models.trade import PositionEffect, PositionSide
 
 
@@ -11,7 +11,6 @@ def _cost_model(
     *,
     commission_rate: int | float = 0.001,
     slippage_rate: int | float = 0.01,
-    funding_rate: int | float = 0.002,
     funding_enabled: bool = True,
 ) -> CostModelSpec:
     return CostModelSpec(
@@ -25,11 +24,7 @@ def _cost_model(
             model="proportional",
             rate=slippage_rate,
         ),
-        funding=CostComponentSpec(
-            enabled=funding_enabled,
-            model="fixed_rate" if funding_enabled else "none",
-            rate=funding_rate if funding_enabled else 0,
-        ),
+        funding=FundingCostSpec(enabled=funding_enabled),
     )
 
 
@@ -37,7 +32,7 @@ def _zero_cost_model() -> CostModelSpec:
     return CostModelSpec(
         commission=CostComponentSpec(enabled=False, model="none", rate=0),
         slippage=CostComponentSpec(enabled=False, model="none", rate=0),
-        funding=CostComponentSpec(enabled=False, model="none", rate=0),
+        funding=FundingCostSpec(enabled=False),
     )
 
 
@@ -223,7 +218,7 @@ def test_funding_cost_golden_signs(
     from ohlryn.backtest import calculate_funding_cost
 
     amount = calculate_funding_cost(
-        _cost_model(funding_rate=funding_rate),
+        funding_rate,
         notional=1_000,
         side=side,
     )
@@ -232,11 +227,11 @@ def test_funding_cost_golden_signs(
 
 
 @pytest.mark.parametrize("side", [PositionSide.LONG, PositionSide.SHORT])
-def test_disabled_funding_cost_is_zero(side: PositionSide) -> None:
+def test_zero_observed_funding_rate_has_no_cost(side: PositionSide) -> None:
     from ohlryn.backtest import calculate_funding_cost
 
     amount = calculate_funding_cost(
-        _cost_model(funding_enabled=False),
+        0,
         notional=1_000,
         side=side,
     )
@@ -250,7 +245,7 @@ def test_funding_cost_requires_positive_finite_notional(notional: object) -> Non
 
     with pytest.raises(SpecValidationError, match="funding notional"):
         calculate_funding_cost(
-            _cost_model(),
+            0.002,
             notional=notional,
             side=PositionSide.LONG,
         )
@@ -259,10 +254,10 @@ def test_funding_cost_requires_positive_finite_notional(notional: object) -> Non
 def test_funding_cost_requires_canonical_contract_types() -> None:
     from ohlryn.backtest import SpecValidationError, calculate_funding_cost
 
-    with pytest.raises(SpecValidationError, match="cost_model"):
+    with pytest.raises(SpecValidationError, match="funding rate"):
         calculate_funding_cost(None, notional=1, side=PositionSide.LONG)  # type: ignore[arg-type]
     with pytest.raises(SpecValidationError, match="side"):
-        calculate_funding_cost(_cost_model(), notional=1, side="long")  # type: ignore[arg-type]
+        calculate_funding_cost(0.002, notional=1, side="long")  # type: ignore[arg-type]
 
 
 def test_cost_event_is_immutable_normalized_utc_and_signed() -> None:
@@ -670,9 +665,9 @@ def test_public_accounting_arithmetic_failures_are_normalized() -> None:
             side=PositionSide.LONG,
             effect=PositionEffect.OPEN,
         )
-    with pytest.raises(SpecValidationError, match="funding cost.*finite"):
+    with pytest.raises(SpecValidationError, match="funding cost"):
         calculate_funding_cost(
-            _cost_model(),
+            huge,
             notional=huge,
             side=PositionSide.LONG,
         )

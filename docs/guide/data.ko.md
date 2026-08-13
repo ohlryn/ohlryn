@@ -93,6 +93,7 @@ pd.DataFrame({
 `futures/`에 두고, 이름은 `{instrument}-{timeframe}-oi`,
 `{instrument}-{timeframe}-taker_volume`, `{instrument}-8h-funding_rate`이며 종목 표기 규칙과
 feather 형식은 같습니다.
+walkthrough의 실제 파일은 `DEMOPERP_USDT_USDT-8h-funding_rate.feather`입니다.
 
 수집 라이브러리는 이제 `download_binance_funding_rate`,
 `download_binance_open_interest`, `download_binance_taker_volume`,
@@ -124,8 +125,8 @@ no file for it: .../data/demo-venue/futures/DEMOPERP_USDT_USDT-1d-oi.feather
 빈 프레임은 "시리즈는 있는데 아직 끝난 구간이 없다"라는 정당한 답이라서,
 없음을 그걸로 답하면 두 경우를 구분할 수 없게 됩니다.
 
-> **주의**: config의 `cost_model.funding`과 관측 funding 시리즈는 **다른
-> 것**입니다. 계좌가 실제로 물리는 것은 config가 선언한 `fixed_rate`이고,
-> 시리즈는 전략이 읽을 수 있는 관측값입니다.
+> **주의**: `cost_model.funding.enabled`가 회계에서 관측 funding 시리즈를 소비할지
+> 정합니다. 같은 파일을 전략도 읽을 수 있습니다. 존재하는 빈 파일은 그 구간에
+> 정산이 없다는 뜻이고, 파일 부재는 funding이 활성화된 런을 거부합니다.
 
 ---

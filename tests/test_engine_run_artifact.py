@@ -200,6 +200,7 @@ def _spec(
         CostComponentSpec,
         CostModelSpec,
         ExecutionPolicySpec,
+        FundingCostSpec,
         InstrumentSpec,
         LiquidationPolicySpec,
         MarginSpec,
@@ -225,7 +226,7 @@ def _spec(
         cost_model=CostModelSpec(
             CostComponentSpec(True, "proportional", commission_rate),
             CostComponentSpec(True, "proportional", slippage_rate),
-            CostComponentSpec(funding_enabled, "fixed_rate" if funding_enabled else "none", 0),
+            FundingCostSpec(funding_enabled),
         ),
         calendar=TradingCalendarSpec("crypto-24x7", "always_open", "1", "UTC"),
         execution_policy=ExecutionPolicySpec("candle_event_order_v1"),
@@ -345,7 +346,7 @@ def test_funding_is_published_even_though_no_order_carries_it(tmp_path):
         _EnterThenExitStrategy,
         [100.0, 100.0, 110.0, 120.0, 120.0],
         pairs=[perp],
-        funding_rate=0.001,
+        source_cls=_FundingFrameDataSource,
         apply_funding_fee=True,
     )
     trades, equity = engine.run()

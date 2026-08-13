@@ -313,7 +313,7 @@ def test_a_finished_run_prints_how_it_did(tmp_path: Path, capsys) -> None:
     assert len(grid) == 1
     # 총합 + 12개월, 그리고 관측이 없는 달은 값이 아니라 공백이다.
     assert grid[0].count("|") == 14
-    assert grid[0].startswith("2026  | 14.24% |  0.0%  | 1.26%")
+    assert grid[0].startswith("2026  | 13.84% |  0.0%  | 1.22%")
     assert grid[0].endswith("|        |")
 
 

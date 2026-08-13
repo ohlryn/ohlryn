@@ -5,8 +5,8 @@ and deterministic fill/trade/equity raw events for the public cash and
 isolated margin policies. Cash margin uses debit-notional accounting (entry
 debits execution notional plus commission); isolated margin uses margin-style
 accounting (entry reserves notional/leverage as position margin and debits
-only commission; close credits realized PnL minus commission; fixed-rate
-funding accrues per application against cash without touching trade PnL).
+only commission; close credits realized PnL minus commission; observed funding
+settlements accrue per application against cash without touching trade PnL).
 Cross margin shares the isolated
 margin-style accounting and adds the conservative account stop that wipes cash
 to zero after a shared-collateral breach. Add fills grow one open position
@@ -41,7 +41,6 @@ from ohlryn.backtest.accounting import (
 )
 from ohlryn.backtest.spec import (
     AccountSpec,
-    CostComponentSpec,
     CostModelSpec,
     InstrumentSpec,
     MarginPolicy,
@@ -675,22 +674,16 @@ class AccountLedger:
         position_id: str,
         reference_price: int | float,
         timestamp: datetime,
-        rate: int | float | None = None,
+        rate: int | float,
     ) -> CostEvent:
-        """Accrue one candle's fixed-rate funding for an open position.
+        """Accrue one observed funding settlement for an open position.
 
         A positive amount debits cash and a negative amount credits it; funding
         never touches realized PnL, matching the historical simulator where
-        funding is tracked separately from trade PnL. An explicit ``rate``
-        overrides the cost model's fixed rate for adapters whose funding rate
-        varies per application (e.g. exchange funding feeds).
+        funding is tracked separately from trade PnL. The rate belongs to this
+        settlement event rather than to the run's cost policy.
         """
 
-        if rate is None and not self._cost_model.funding.enabled:
-            raise SpecValidationError(
-                "funding application requires an enabled funding cost component "
-                "or an explicit rate override"
-            )
         _require_nonempty_string(position_id, "ledger position_id")
         position = self._open.get(position_id)
         if position is None:
@@ -702,17 +695,9 @@ class AccountLedger:
         timestamp = require_utc_datetime(timestamp, "ledger funding timestamp")
         notional = reference_price * position.quantity * instrument.multiplier
         _require_finite_number(notional, "ledger funding notional")
-        if rate is None:
-            cost_model = self._cost_model
-        else:
-            rate = _require_finite_number(rate, "ledger funding rate")
-            cost_model = CostModelSpec(
-                commission=self._cost_model.commission,
-                slippage=self._cost_model.slippage,
-                funding=CostComponentSpec(enabled=True, model="fixed_rate", rate=rate),
-            )
+        rate = _require_finite_number(rate, "ledger funding rate")
         amount = calculate_funding_cost(
-            cost_model,
+            rate,
             notional=notional,
             side=position.side,
         )

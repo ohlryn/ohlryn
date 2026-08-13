@@ -11,7 +11,7 @@
   "cost_model": {
     "commission": {"enabled": false, "model": "none", "rate": 0},
     "slippage": {"enabled": false, "model": "none", "rate": 0},
-    "funding": {"enabled": false, "model": "none", "rate": 0}
+    "funding": {"enabled": false}
   },
   "calendar": {"id": "crypto-24x7", "kind": "always_open", "version": "1", "timezone": "UTC"},
   "execution_policy": {"event_order": "candle_event_order_v1"},

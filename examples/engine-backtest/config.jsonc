@@ -23,7 +23,7 @@
   "cost_model": {
     "commission": {"enabled": true, "model": "proportional", "rate": 0.001},
     "slippage": {"enabled": false, "model": "none", "rate": 0},
-    "funding": {"enabled": false, "model": "none", "rate": 0}
+    "funding": {"enabled": false}
   },
   "calendar": {"id": "always_open", "kind": "always_open", "version": "1", "timezone": "UTC"},
   "execution_policy": {"event_order": "candle_event_order_v1"},

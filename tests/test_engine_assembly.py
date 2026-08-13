@@ -99,7 +99,7 @@ def _spec_document(**overrides) -> dict:
         "cost_model": {
             "commission": {"enabled": True, "model": "proportional", "rate": 0.0007},
             "slippage": {"enabled": True, "model": "proportional", "rate": 0.0003},
-            "funding": {"enabled": False, "model": "none", "rate": 0},
+            "funding": {"enabled": False},
         },
         "calendar": {
             "id": "always_open",
@@ -1056,30 +1056,17 @@ def test_a_strategy_without_contracts_keeps_the_legacy_effect_list(
     }
 
 
-def test_the_declared_funding_rate_reaches_the_run(workspace: Path) -> None:
-    """`cost_model.funding.rate` is the one funding model a document can state.
-
-    Left unread the loop took its rate from an external series this package
-    does not document and a configuration cannot name, so a run declaring
-    funding accrued none of it, reported success, and attested in its manifest
-    the rate it never applied.
-    """
-
+def test_the_funding_switch_reaches_the_run_without_a_policy_rate(workspace: Path) -> None:
     document = _spec_document()
-    document["cost_model"]["funding"] = {
-        "enabled": True,
-        "model": "fixed_rate",
-        "rate": 0.01,
-    }
+    document["cost_model"]["funding"] = {"enabled": True}
 
     engine = _build(workspace, document)
 
     assert engine.applies_funding_fee is True
-    assert engine.funding_rate == 0.01
+    assert not hasattr(engine, "funding_rate")
 
 
-def test_disabled_funding_reaches_the_run_as_no_rate(workspace: Path) -> None:
+def test_disabled_funding_reaches_the_run_without_opening_a_series(workspace: Path) -> None:
     engine = _build(workspace, _spec_document())
 
     assert engine.applies_funding_fee is False
-    assert engine.funding_rate == 0.0

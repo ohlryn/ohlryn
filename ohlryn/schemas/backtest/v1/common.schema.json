@@ -202,12 +202,16 @@
       ]
     },
     "fundingCost": {
-      "$ref": "#/$defs/signedCostComponent",
-      "allOf": [
-        {
-          "$ref": "#/$defs/fixedRateWhenEnabled"
+      "type": "object",
+      "required": [
+        "enabled"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
         }
-      ]
+      },
+      "additionalProperties": false
     },
     "signedCostComponent": {
       "type": "object",
@@ -280,22 +284,6 @@
         "properties": {
           "model": {
             "const": "proportional"
-          }
-        }
-      }
-    },
-    "fixedRateWhenEnabled": {
-      "if": {
-        "properties": {
-          "enabled": {
-            "const": true
-          }
-        }
-      },
-      "then": {
-        "properties": {
-          "model": {
-            "const": "fixed_rate"
           }
         }
       }

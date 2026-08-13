@@ -76,15 +76,14 @@ _CASES: dict[str, dict[str, object]] = {
 # per-file comparison separates them, so a re-baseline states which kind it is:
 # either the datasets are unchanged and the manifest alone moved, or a
 # behavioural divergence was reviewed and decided.
-# 2026-08-09 re-baseline, on withdrawing the `report` field from the config
-# contract. The spec a manifest attests no longer carries it, so every manifest
-# moves and every content fingerprint with it. The datasets do not: nothing
-# these runs decide depended on a field nothing read.
+# 2026-08-13 re-baseline, on withdrawing funding policy model/rate fields from
+# the config contract. These cases disable funding, so their datasets do not
+# move; only the canonical spec and the fingerprints that attest it change.
 _EXPECTED_DIGESTS: dict[str, str] = {
-    "levered_liquidation": "48513d2ff266e34f793289f618478fc9b3b0428b0b44e199fc8044c2352a29f9",
-    "scale_in": "c16cc3aab60c3d69df5ba6cdbe4bef221b617b7d1147fda9342afa4af698eba0",
-    "short_round_trip": "5cf14053ba1926d1654fc1f417b733851df09d942a1394cd35ba21b951e4bba7",
-    "signal_entry_and_exit": "5c3a3811869e2f9e0acfea8ca994a4fea6a6a1c4949a11c668f485340ade622d",
+    "levered_liquidation": "f68546d327fad3042dcc9e8d38ef40a534d8a623059f138f7d116eb94e5b5a7b",
+    "scale_in": "f7951f3fb9a79d60ded14d92967119b254ff8f94e6ebd27df331a9f5b77d72dc",
+    "short_round_trip": "11ef2c79dd98c9e88f1df6c26649d31c838e5a40adc89ff6b175cc8d54f0cd62",
+    "signal_entry_and_exit": "4955a4bfa5452ab859c91b9a42682cc1223e5787fec8f2e37e945d0f981f5988",
 }
 
 
@@ -95,6 +94,7 @@ def _spec(*, naked_short: bool = False, margin_policy: str = "cross"):
         CostComponentSpec,
         CostModelSpec,
         ExecutionPolicySpec,
+        FundingCostSpec,
         InstrumentSpec,
         LiquidationPolicySpec,
         MarginSpec,
@@ -133,7 +133,7 @@ def _spec(*, naked_short: bool = False, margin_policy: str = "cross"):
             slippage=CostComponentSpec(
                 enabled=True, model="proportional", rate=_SLIPPAGE
             ),
-            funding=CostComponentSpec(enabled=False, model="none", rate=0),
+            funding=FundingCostSpec(enabled=False),
         ),
         calendar=TradingCalendarSpec(
             id=calendar.id.value,

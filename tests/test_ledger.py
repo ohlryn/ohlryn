@@ -8,6 +8,7 @@ from ohlryn.backtest.spec import (
     AccountSpec,
     CostComponentSpec,
     CostModelSpec,
+    FundingCostSpec,
     InstrumentSpec,
     MarginSpec,
 )
@@ -55,11 +56,7 @@ def _cost_model(
             if slippage_rate
             else CostComponentSpec(enabled=False, model="none", rate=0)
         ),
-        funding=(
-            CostComponentSpec(enabled=True, model="fixed_rate", rate=0.0001)
-            if funding_enabled
-            else CostComponentSpec(enabled=False, model="none", rate=0)
-        ),
+        funding=FundingCostSpec(enabled=funding_enabled),
     )
 
 
@@ -776,15 +773,15 @@ class TestIsolatedMarginAccounting:
             )
 
 
-def _funding_cost_model(rate: float = 0.0001) -> CostModelSpec:
+def _funding_cost_model() -> CostModelSpec:
     return CostModelSpec(
         commission=CostComponentSpec(enabled=True, model="proportional", rate=0.001),
         slippage=CostComponentSpec(enabled=False, model="none", rate=0),
-        funding=CostComponentSpec(enabled=True, model="fixed_rate", rate=rate),
+        funding=FundingCostSpec(enabled=True),
     )
 
 
-def _isolated_funding_ledger(rate: float = 0.0001):
+def _isolated_funding_ledger():
     from ohlryn.backtest.ledger import AccountLedger
 
     account = AccountSpec(
@@ -796,7 +793,7 @@ def _isolated_funding_ledger(rate: float = 0.0001):
             naked_short_enabled=False,
         ),
     )
-    return AccountLedger(account, (_instrument(),), _funding_cost_model(rate))
+    return AccountLedger(account, (_instrument(),), _funding_cost_model())
 
 
 class TestFundingAccrual:
@@ -824,7 +821,7 @@ class TestFundingAccrual:
         assert ledger.cash == 1000
 
     def test_long_position_pays_positive_funding(self) -> None:
-        ledger = _isolated_funding_ledger(rate=0.0001)
+        ledger = _isolated_funding_ledger()
         self._open(ledger)
         cash_after_entry = ledger.cash
 
@@ -832,6 +829,7 @@ class TestFundingAccrual:
             position_id="pos-1",
             reference_price=100,
             timestamp=_t(2),
+            rate=0.0001,
         )
 
         # notional 1000 * rate 0.0001 = 0.1 debit for a long position.
@@ -839,7 +837,7 @@ class TestFundingAccrual:
         assert ledger.cash == pytest.approx(cash_after_entry - 0.1)
 
     def test_negative_rate_credits_a_long_position(self) -> None:
-        ledger = _isolated_funding_ledger(rate=-0.0001)
+        ledger = _isolated_funding_ledger()
         self._open(ledger)
         cash_after_entry = ledger.cash
 
@@ -847,6 +845,7 @@ class TestFundingAccrual:
             position_id="pos-1",
             reference_price=100,
             timestamp=_t(2),
+            rate=-0.0001,
         )
 
         assert event.amount == pytest.approx(-0.1)
@@ -856,8 +855,12 @@ class TestFundingAccrual:
         ledger = _isolated_funding_ledger()
         self._open(ledger)
 
-        ledger.apply_funding(position_id="pos-1", reference_price=100, timestamp=_t(2))
-        ledger.apply_funding(position_id="pos-1", reference_price=102, timestamp=_t(3))
+        ledger.apply_funding(
+            position_id="pos-1", reference_price=100, timestamp=_t(2), rate=0.0001
+        )
+        ledger.apply_funding(
+            position_id="pos-1", reference_price=102, timestamp=_t(3), rate=0.0001
+        )
 
         costs = ledger.snapshot().costs
         funding_events = [event for event in costs.events if event.component.value == "funding"]
@@ -870,11 +873,11 @@ class TestFundingAccrual:
         ledger = _isolated_funding_ledger()
 
         with pytest.raises(SpecValidationError, match="position"):
-            ledger.apply_funding(position_id="pos-1", reference_price=100, timestamp=_t(2))
+            ledger.apply_funding(
+                position_id="pos-1", reference_price=100, timestamp=_t(2), rate=0.0001
+            )
 
-    def test_funding_disabled_rejects_application(self) -> None:
-        from ohlryn.backtest.spec import SpecValidationError
-
+    def test_funding_requires_an_explicit_observed_rate(self) -> None:
         ledger = _isolated_ledger()
         ledger.open_position(
             position_id="pos-1",
@@ -887,7 +890,7 @@ class TestFundingAccrual:
             leverage=5,
         )
 
-        with pytest.raises(SpecValidationError, match="funding"):
+        with pytest.raises(TypeError, match="rate"):
             ledger.apply_funding(position_id="pos-1", reference_price=100, timestamp=_t(2))
 
 
@@ -907,7 +910,7 @@ class TestFundingWithMultiplier:
         ledger = AccountLedger(
             account,
             (_instrument(multiplier=10),),
-            _funding_cost_model(rate=0.0001),
+            _funding_cost_model(),
         )
         ledger.open_position(
             position_id="pos-1",
@@ -920,7 +923,9 @@ class TestFundingWithMultiplier:
             leverage=5,
         )
 
-        event = ledger.apply_funding(position_id="pos-1", reference_price=100, timestamp=_t(2))
+        event = ledger.apply_funding(
+            position_id="pos-1", reference_price=100, timestamp=_t(2), rate=0.0001
+        )
 
         # notional = 100 * 2 * 10 = 2000; funding = 0.2
         assert event.amount == pytest.approx(0.2)
@@ -1234,7 +1239,7 @@ class TestIncreasePositionIsolatedMargin:
         assert ledger.cash == pytest.approx(1000 - 0.1 - 0.08 + 60 - 0.24)
 
     def test_funding_after_add_accrues_on_full_quantity(self) -> None:
-        ledger = _isolated_funding_ledger(rate=0.0001)
+        ledger = _isolated_funding_ledger()
         ledger.open_position(
             position_id="pos-1",
             instrument_id="TOY-USDT",
@@ -1248,7 +1253,7 @@ class TestIncreasePositionIsolatedMargin:
         _add(ledger, price=8, quantity=10)
 
         event = ledger.apply_funding(
-            position_id="pos-1", reference_price=9, timestamp=_t(3)
+            position_id="pos-1", reference_price=9, timestamp=_t(3), rate=0.0001
         )
 
         # notional 9 * 20 = 180 -> funding 0.018
@@ -1518,10 +1523,12 @@ class TestShortPositions:
                 policy="isolated", leverage=5, naked_short_enabled=True
             ),
         )
-        ledger = AccountLedger(account, (_instrument(),), _funding_cost_model(0.0001))
+        ledger = AccountLedger(account, (_instrument(),), _funding_cost_model())
         _open_short(ledger)
 
-        event = ledger.apply_funding(position_id="pos-1", reference_price=10, timestamp=_t(2))
+        event = ledger.apply_funding(
+            position_id="pos-1", reference_price=10, timestamp=_t(2), rate=0.0001
+        )
 
         # short receives positive funding: amount negative, cash increases
         assert event.amount == pytest.approx(-0.01)
@@ -1693,9 +1700,9 @@ class TestIncreaseAfterReduce:
         assert trade.reduced_quantity == pytest.approx(4.0)
 
 
-class TestFundingRateOverride:
-    def test_override_rate_settles_through_the_ledger(self) -> None:
-        ledger = _isolated_funding_ledger(rate=0.0001)
+class TestFundingRateInput:
+    def test_event_rate_settles_through_the_ledger(self) -> None:
+        ledger = _isolated_funding_ledger()
         ledger.open_position(
             position_id="pos-1",
             instrument_id="TOY-USDT",
@@ -1711,14 +1718,14 @@ class TestFundingRateOverride:
             position_id="pos-1", reference_price=10, timestamp=_t(2), rate=0.0005
         )
 
-        # notional 100 at the overridden rate, not the model rate.
+        # notional 100 at the observed settlement rate.
         assert event.amount == pytest.approx(0.05)
         assert ledger.cash == pytest.approx(1000 - 0.1 - 0.05)
 
-    def test_override_requires_a_finite_number(self) -> None:
+    def test_rate_requires_a_finite_number(self) -> None:
         from ohlryn.backtest.spec import SpecValidationError
 
-        ledger = _isolated_funding_ledger(rate=0.0001)
+        ledger = _isolated_funding_ledger()
         ledger.open_position(
             position_id="pos-1",
             instrument_id="TOY-USDT",
@@ -1739,11 +1746,9 @@ class TestFundingRateOverride:
             )
 
 
-def test_funding_override_works_without_an_enabled_component() -> None:
-    # 어댑터(호출별 rate)는 funding 컴포넌트가 비활성인 모델에서도 override로
-    # 정산할 수 있어야 한다; override 없는 호출은 기존대로 거부된다.
-    from ohlryn.backtest.spec import SpecValidationError
-
+def test_funding_rate_works_without_an_enabled_component() -> None:
+    # Ledger arithmetic consumes the observed event rate. The engine-level
+    # funding switch decides whether this primitive is called.
     ledger = _short_ledger(policy="isolated", naked_short=True)
     _open_short(ledger)
 
@@ -1752,5 +1757,5 @@ def test_funding_override_works_without_an_enabled_component() -> None:
     )
     assert event.amount == pytest.approx(-0.01)
 
-    with pytest.raises(SpecValidationError, match="enabled funding"):
+    with pytest.raises(TypeError, match="rate"):
         ledger.apply_funding(position_id="pos-1", reference_price=10, timestamp=_t(3))

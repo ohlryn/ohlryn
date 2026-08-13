@@ -147,8 +147,8 @@ calendar·execution·mark·liquidation 객체는 알 수 없는 필드에 대해
 
 - 정확한 enum과 양수/비음수 수치 범위
 - Complete config의 strategies와 Profile config의 instruments에 대한 비어 있지 않은 배열
-- 부호 있는 수수료·funding 요율과 비음수 슬리피지를 포함한 정확한 비용
-  enabled/model/rate 결합
+- 부호 있는 수수료와 비음수 슬리피지의 정확한 enabled/model/rate 결합 및 funding
+  enabled 스위치
 - cash·cross·isolated 마진/리스크 조합
 - 전략 `instrument_ids`, 완전한 instrument 객체, 완전한 FX rate 객체에 대한
   `uniqueItems`

@@ -138,10 +138,10 @@ ohlryn report runs/walkthrough --definition generic-summary
     "definition_id": "generic-summary",
     "definition_version": 1,
     "metrics": {
-      "roi": {"reason": null, "state": "present", "unit": "percent", "value": 14.2412238739},
-      "mtm_mdd": {"reason": null, "state": "present", "unit": "percent", "value": -1.029147697},
+      "roi": {"reason": null, "state": "present", "unit": "percent", "value": 13.8374143677},
+      "mtm_mdd": {"reason": null, "state": "present", "unit": "percent", "value": -1.0684561287},
       "trade_count": {"reason": null, "state": "present", "unit": "count", "value": 5},
-      "cost_total": {"reason": null, "state": "present", "unit": "amount", "value": 70.9281343691}
+      "cost_total": {"reason": null, "state": "present", "unit": "amount", "value": 151.6900356163}
     },
     "reporting_currency": "USDT",
     "run_id": "walkthrough"

@@ -9,8 +9,8 @@ consumes it for every fill and equity observation, resolving per-candle
 stages through the `candle_event_order_v1` execution policy, including
 declared stop-loss/take-profit stage closes with historical gap semantics; cash and isolated
 margin are supported (isolated applies the risk kernel's liquidation
-decisions as forced closes); fixed-rate funding accrues per carried candle under
-isolated and cross margin; a cross breach wipes equity to zero, records the
+decisions as forced closes); observed funding settlements accrue under isolated
+and cross margin; a cross breach wipes equity to zero, records the
 terminal zero equity row, and stops the run. Funding under cash margin,
 shorting, and mixed settlement currencies fail fast before execution.
 
@@ -70,7 +70,7 @@ aliases, cost defaults, or `USD == USDT` equivalence. The account's single
   "cost_model": {
     "commission": {"enabled": true, "model": "proportional", "rate": 0.0004},
     "slippage": {"enabled": true, "model": "proportional", "rate": 0.0002},
-    "funding": {"enabled": false, "model": "none", "rate": 0},
+    "funding": {"enabled": false},
   },
   "calendar": {
     "id": "always_open",
@@ -109,12 +109,13 @@ list, or tuple has depth 1, each nested container adds 1, and scalar values do
 not add depth.
 
 Rates are decimal fractions, not basis points. Negative commission represents
-a rebate and slippage cannot be negative. A positive funding rate means longs
-pay and shorts receive; a negative rate reverses that direction. Enabled
-commission and slippage currently support only `model: "proportional"`, while
-enabled funding supports only `model: "fixed_rate"`. A zero-cost run still
-declares all three components with `enabled: false`, `model: "none"`, and
-`rate: 0`.
+a rebate and slippage cannot be negative. Enabled commission and slippage
+support only `model: "proportional"`. Funding has no configured model or rate:
+`enabled: true` consumes the perpetual's observed 8h settlement series, where a
+positive rate makes longs pay and shorts receive and a negative rate reverses
+that direction. A zero-cost run declares commission and slippage with
+`enabled: false`, `model: "none"`, `rate: 0`, and funding with
+`enabled: false`.
 
 The only supported FX conversion model is `external_series`. Each mixed
 settlement currency requires an exact directed `from_currency` → reporting

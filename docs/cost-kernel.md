@@ -18,7 +18,9 @@ economic owner of slippage: position PnL uses that price, while a slippage
 `ohlryn.backtest.calculate_funding_cost` accepts positive absolute notional.
 For a positive funding rate, a long receives a positive cost (pays) and a short
 receives a negative cost (is credited); a negative rate reverses those signs.
-Disabled funding returns zero.
+The caller supplies the observed settlement rate explicitly; zero means no
+settlement in that interval. Whether funding is enabled is an engine policy and
+is not represented as a fallback rate inside this pure calculation.
 
 Each `CostEvent` has an aware UTC timestamp, a non-empty application ID, one of
 the exact `commission`, `slippage`, or `funding` components, and a finite amount.
@@ -36,5 +38,5 @@ Snapshot aggregation is deterministic and may raise `SpecValidationError` if a
 mixed numeric sum is not finite; such a failure does not alter recorded events.
 The pure kernel remains engine-agnostic. The event-driven engine now owns
 market entry/exit application timing and therefore supports `cost.model` only
-for its narrow proportional-fill path. Funding and all broader execution
-semantics remain unsupported.
+for its narrow proportional-fill path. Funding settlement is driven separately
+by the observed series.

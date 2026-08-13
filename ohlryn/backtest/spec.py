@@ -161,21 +161,32 @@ class CostComponentSpec:
 
 
 @dataclass(frozen=True)
+class FundingCostSpec:
+    """Whether the run settles the observed funding series."""
+
+    enabled: bool
+
+    def __post_init__(self) -> None:
+        _require_bool(self.enabled, "funding cost enabled")
+
+
+@dataclass(frozen=True)
 class CostModelSpec:
-    """Explicit commission, slippage, and funding assumptions."""
+    """Explicit fill-cost policies and observed-funding settlement state."""
 
     commission: CostComponentSpec
     slippage: CostComponentSpec
-    funding: CostComponentSpec
+    funding: FundingCostSpec
 
     def __post_init__(self) -> None:
-        for field_name in ("commission", "slippage", "funding"):
+        for field_name in ("commission", "slippage"):
             if not isinstance(getattr(self, field_name), CostComponentSpec):
                 raise SpecValidationError(f"cost_model {field_name} must be a cost component")
+        if not isinstance(self.funding, FundingCostSpec):
+            raise SpecValidationError("cost_model funding must be a funding cost component")
         expected_models = {
             "commission": "proportional",
             "slippage": "proportional",
-            "funding": "fixed_rate",
         }
         for field_name, expected_model in expected_models.items():
             component = getattr(self, field_name)
@@ -544,6 +555,14 @@ def _coerce_cost_component(value: object, label: str) -> CostComponentSpec:
     )
 
 
+def _coerce_funding_cost(value: object, label: str) -> FundingCostSpec:
+    if isinstance(value, FundingCostSpec):
+        return value
+    mapping = _require_mapping(value, label)
+    _validate_mapping_fields(mapping, label, required={"enabled"})
+    return FundingCostSpec(enabled=mapping["enabled"])
+
+
 def _coerce_cost_model(value: object, label: str) -> CostModelSpec:
     if isinstance(value, CostModelSpec):
         return value
@@ -556,7 +575,7 @@ def _coerce_cost_model(value: object, label: str) -> CostModelSpec:
     return CostModelSpec(
         commission=_coerce_cost_component(mapping["commission"], "cost_model commission"),
         slippage=_coerce_cost_component(mapping["slippage"], "cost_model slippage"),
-        funding=_coerce_cost_component(mapping["funding"], "cost_model funding"),
+        funding=_coerce_funding_cost(mapping["funding"], "cost_model funding"),
     )
 
 
@@ -789,6 +808,8 @@ def _to_plain(value: object) -> object:
         }
     if isinstance(value, CostComponentSpec):
         return {"enabled": value.enabled, "model": value.model, "rate": value.rate}
+    if isinstance(value, FundingCostSpec):
+        return {"enabled": value.enabled}
     if isinstance(value, TradingCalendarSpec):
         return {
             "id": value.id,
@@ -846,6 +867,7 @@ __all__ = [
     "CalendarKind",
     "CostComponentSpec",
     "CostModelSpec",
+    "FundingCostSpec",
     "EventOrderPolicy",
     "ExecutionPolicySpec",
     "FxConversionSpec",

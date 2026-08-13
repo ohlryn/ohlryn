@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
+
+import pandas as pd
 import pytest
 from _engine_backtest import (
     _PAIR,
@@ -9,9 +12,34 @@ from _engine_backtest import (
     _TIMEFRAME,
     StrategyRun,
     _build,
+    _build_on_disk,
     _EnterThenExitStrategy,
+    _frame,
     _SellingStrategy,
 )
+
+from ohlryn.backtest.engine.data import MissingSeriesError, resolve_series_file
+
+
+def _write_funding_series(root, rates: list[tuple[int, float]]) -> None:
+    path = resolve_series_file(
+        _PERPETUAL,
+        "8h",
+        "funding_rate",
+        data_dir=root,
+        exchange="example-venue",
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    start = _frame([100.0])["date"].iloc[0]
+    pd.DataFrame(
+        {
+            "date": pd.DatetimeIndex(
+                [start + timedelta(hours=hour) for hour, _ in rates],
+                dtype="datetime64[ns, UTC]",
+            ),
+            "funding_rate": pd.Series([rate for _, rate in rates], dtype="float64"),
+        }
+    ).to_feather(path)
 
 
 def _funded_run(pair, rate, apply_funding_fee=True, leverage=1, closes=None, exit_at=3):
@@ -54,6 +82,55 @@ def test_a_position_held_across_candles_settles_the_funding_it_accrues():
     charged, _ = _funded_run(_PERPETUAL, 0.001)
 
     assert charged[0].funding_fee == pytest.approx(0.2)
+
+
+def test_the_loop_accrues_the_observed_funding_series(tmp_path):
+    _write_funding_series(tmp_path, [(3, 0.001), (4, 0.001)])
+    engine = _build_on_disk(
+        _EnterThenExitStrategy,
+        {_PERPETUAL: _frame([100.0] * 5)},
+        tmp_path,
+        apply_funding_fee=True,
+    )
+
+    trades, _equity = engine.run()
+
+    assert trades[0].funding_fee == pytest.approx(0.2)
+
+
+def test_enabled_funding_refuses_a_missing_observed_series_at_construction(tmp_path):
+    with pytest.raises(MissingSeriesError, match="no file for it"):
+        _build_on_disk(
+            _EnterThenExitStrategy,
+            {_PERPETUAL: _frame([100.0] * 5)},
+            tmp_path,
+            apply_funding_fee=True,
+        )
+
+
+def test_enabled_funding_accepts_a_present_series_with_no_settlements(tmp_path):
+    _write_funding_series(tmp_path, [])
+
+    engine = _build_on_disk(
+        _EnterThenExitStrategy,
+        {_PERPETUAL: _frame([100.0] * 5)},
+        tmp_path,
+        apply_funding_fee=True,
+    )
+    trades, _equity = engine.run()
+
+    assert trades[0].funding_fee == 0
+
+
+def test_disabled_funding_never_requires_a_series_file(tmp_path):
+    engine = _build_on_disk(
+        _EnterThenExitStrategy,
+        {_PERPETUAL: _frame([100.0] * 5)},
+        tmp_path,
+        apply_funding_fee=False,
+    )
+
+    assert engine.applies_funding_fee is False
 
 
 def test_funding_is_priced_at_the_candle_it_settles_on():
@@ -128,4 +205,3 @@ def test_only_a_perpetual_accrues_funding():
 
     assert perpetual[0].funding_fee > 0
     assert spot[0].funding_fee == 0
-

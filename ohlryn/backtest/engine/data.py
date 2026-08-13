@@ -678,12 +678,7 @@ class HistoricalDataSource:
         return df
 
     def load_funding_rate(self, pair: str) -> pd.DataFrame:
-        """Read the observed 8h funding series a strategy asks for.
-
-        What a run accrues is the fixed rate its configuration declares. This
-        series is the separate, observed one a strategy may read, and it is
-        answered the same way as any other: absent means absent.
-        """
+        """Read the observed 8h funding series used by strategies and accounting."""
 
         return self._load_series(pair, "8h", "funding_rate")
 

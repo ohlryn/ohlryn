@@ -224,7 +224,7 @@ def test_public_docs_describe_the_data_layout_the_engine_reads():
         "{exchange}/EXAMPLE_USDT-{timeframe}.feather",
         "stocks/{exchange}/{timeframe}/AAPL.parquet",
         "refused, and the refusal names the path it looked for",
-        "only funding a configuration declares",
+        "observed series is the sole accounting source for funding",
         "All five public profiles run.",
     ):
         assert statement in engine_doc, statement

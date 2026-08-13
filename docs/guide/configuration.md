@@ -25,7 +25,7 @@ refusal.
   "cost_model": {
     "commission": {"enabled": true, "model": "proportional", "rate": 0.0006},
     "slippage": {"enabled": true, "model": "proportional", "rate": 0.0002},
-    "funding": {"enabled": true, "model": "fixed_rate", "rate": 0.0001}
+    "funding": {"enabled": true}
   },
 
   "calendar": {"id": "always_open", "kind": "always_open", "version": "1", "timezone": "UTC"},
@@ -94,12 +94,14 @@ the **reporting currency**.
 
 **Rates are decimal fractions, not basis points.** `0.0006` is 6 bp.
 
-**All three cost components are stated even when one is off.** A zero-cost run
-still writes `enabled: false`, `model: "none"`, `rate: 0`, so that "left unsaid"
-and "said it was zero" stay distinguishable.
+**All three cost components are stated even when one is off.** Commission and
+slippage use `enabled: false`, `model: "none"`, `rate: 0`; funding uses
+`enabled: false`. Thus "left unsaid" and "disabled" stay distinguishable.
 
-**Funding's only model is `fixed_rate`, and that rate accrues per carried
-candle.** It applies to perpetuals — instruments whose id carries a `:`.
+**Funding has no configured model or rate.** Enabling it makes the account use
+the perpetual's observed `{instrument}-8h-funding_rate` settlement file. A
+missing file refuses the run; an existing empty file means no settlement in the
+window.
 
 **The three policy fields change your numbers.** `execution_policy` decides the
 order stages resolve in within a candle, `mark_policy` what price an open

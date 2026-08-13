@@ -474,7 +474,7 @@ def _spec_document() -> dict:
         "cost_model": {
             "commission": {"enabled": False, "model": "none", "rate": 0},
             "slippage": {"enabled": False, "model": "none", "rate": 0},
-            "funding": {"enabled": False, "model": "none", "rate": 0},
+            "funding": {"enabled": False},
         },
         "calendar": {
             "id": "always_open",

@@ -104,7 +104,7 @@ def test_swapping_the_renderer_does_not_change_what_was_measured(model) -> None:
     """
     summary_grid = "\n".join(render("summary-grid", model, []))
     plain = "\n".join(render("plain", model, list(SUMMARY_REPORTS)))
-    # summary grid는 `ROI  14.24%`로, plain은 `roi  14.24 percent`로 같은 값을 그린다.
+    # summary grid는 `ROI  13.84%`로, plain은 `roi  13.84 percent`로 같은 값을 그린다.
     assert "ROI" in summary_grid and "roi" in plain
     roi = next(line for line in plain.splitlines() if line.strip().startswith("roi "))
     value = roi.split()[1]
@@ -130,7 +130,7 @@ def test_the_summary_grid_uses_english_and_numeric_period_labels(model) -> None:
         "      | Total  |   01   |   02   |   03   |   04   |   05   |   06   |"
         "   07   |   08   |   09   |   10   |   11   |   12   |",
         "-" * 124,
-        "2026  | 14.24% |  0.0%  | 1.26%  | 1.98%  | 4.56%  | 1.86%  | 3.86%  |"
+        "2026  | 13.84% |  0.0%  | 1.22%  | 1.87%  | 4.53%  | 1.77%  | 3.77%  |"
         "        |        |        |        |        |        |",
         "-" * 124,
     ]
@@ -145,12 +145,12 @@ def test_only_the_monthly_grid_changes_around_the_existing_output(model) -> None
     assert lines[:start] == [
         "",
         "Time Range: 2026-01-01T00:00:00.000000Z ~ 2026-06-29T00:00:00.000000Z",
-        "  ROI                 14.24% │   MDD                 -1.03%",
-        "  CAGR                31.22% │   Trade MDD           -0.16%",
-        "  Win Rate             80.0% │   Calmar              195.58",
+        "  ROI                 13.84% │   MDD                 -1.07%",
+        "  CAGR                30.27% │   Trade MDD           -0.32%",
+        "  Win Rate             80.0% │   Calmar               95.27",
         "  Market In Time      77.65% │   Underwater             21d",
         "                             │   Trades                   5",
-        "  Commission: -23.3 │ Funding: -40.4 │ Slippage: -7.2 │ P&L Impact: -70.9",
+        "  Commission: -23.3 │ Funding: -121.1 │ Slippage: -7.2 │ P&L Impact: -151.7",
         "",
     ]
     assert lines[start + 6 :] == [
@@ -158,10 +158,10 @@ def test_only_the_monthly_grid_changes_around_the_existing_output(model) -> None
         "generic-summary (USDT)",
         "  period_start       2026-01-01T00:00:00.000000Z",
         "  period_end         2026-06-29T00:00:00.000000Z",
-        "  roi                14.24 percent",
-        "  mtm_mdd            -1.03 percent",
+        "  roi                13.84 percent",
+        "  mtm_mdd            -1.07 percent",
         "  trade_count        5",
-        "  cost_total         70.93",
+        "  cost_total         151.69",
         "  liquidation_count  0",
     ]
 
@@ -180,7 +180,7 @@ def test_statistical_validation_draws_only_from_the_canonical_model(model) -> No
         " — 거래 수 부족 또는 엣지 미약",
         "  CAGR 95% CI:   [\033[32m12.2%\033[0m ~ \033[32m55.2%\033[0m]"
         "  점추정: 32.0% — 순서 무관 양의 수익",
-        "  Buy & Hold:    \033[32m10.0%\033[0m  Alpha: \033[32m+4.2%\033[0m — 시장 대비 초과 수익",
+        "  Buy & Hold:    \033[32m10.0%\033[0m  Alpha: \033[32m+3.8%\033[0m — 시장 대비 초과 수익",
     ]
 
 
@@ -224,9 +224,9 @@ def test_yearly_report_table_is_derived_from_canonical_ledgers(model) -> None:
         "+-------+----------+--------+---------+-------+---------+---------+-------+-------+---------+---------+---------+---------+",
     ]
     assert lines[5] == (
-        "| 2026  |     \033[33m14.2%\033[0m|   \033[33m14.0%\033[0m|"
-        "     \033[91m0.0%\033[0m|  \033[32m-1.0%\033[0m|    \033[32m-1.2%\033[0m|"
-        "    \033[32m-0.2%\033[0m|      \033[36m5\033[0m|  \033[1m\033[92m80.0%\033[0m|"
+        "| 2026  |     \033[33m13.8%\033[0m|   \033[33m14.0%\033[0m|"
+        "     \033[91m0.0%\033[0m|  \033[32m-1.1%\033[0m|    \033[32m-1.2%\033[0m|"
+        "    \033[32m-0.3%\033[0m|      \033[36m5\033[0m|  \033[1m\033[92m80.0%\033[0m|"
         "        \033[36m5\033[0m|    \033[1m\033[92m80.0%\033[0m|        \033[36m0\033[0m|"
         "     \033[31m0.0%\033[0m|"
     )

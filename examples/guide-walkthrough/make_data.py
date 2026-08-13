@@ -64,7 +64,19 @@ def main() -> None:
         }
     ).to_feather(_VENUE / "futures" / "DEMOPERP_USDT_USDT-1d-oi.feather")
 
-    print(f"wrote {_DAYS} daily candles for two instruments under {_VENUE}")
+    settlement_dates = pd.date_range(
+        f"{_START} 08:00:00", periods=_DAYS * 3, freq="8h", tz="UTC"
+    )
+    pd.DataFrame(
+        {
+            "date": settlement_dates,
+            "funding_rate": [0.0001] * len(settlement_dates),
+        }
+    ).to_feather(
+        _VENUE / "futures" / "DEMOPERP_USDT_USDT-8h-funding_rate.feather"
+    )
+
+    print(f"wrote {_DAYS} daily candles and observed derivative series under {_VENUE}")
 
 
 if __name__ == "__main__":

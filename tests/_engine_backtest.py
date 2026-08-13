@@ -158,6 +158,16 @@ class _FrameDataSource(HistoricalDataSource):
         self.funding_enquiries.append((pair, prev_time, current_time))
         return self._funding_rate
 
+    def load_funding_rate(self, pair: str) -> pd.DataFrame:
+        """State that this in-memory source has a funding series capability."""
+
+        return pd.DataFrame(
+            {
+                "date": pd.DatetimeIndex([], tz="UTC"),
+                "funding_rate": pd.Series(dtype="float64"),
+            }
+        )
+
     def load_ohlcv_data(self, pair: str, timeframe: str) -> pd.DataFrame:
         # Each instrument gets its own copy so a stage that writes a column onto
         # one cannot reach the others through a frame they all share.
@@ -234,9 +244,6 @@ def _kwargs(
         "margin_mode": "cross",
         "maintenance_margin_rate": 0.01,
         "apply_funding_fee": False,
-        # The rate a run accrues is the one its configuration declares, so it
-        # reaches the loop the same way here as it does from a document.
-        "funding_rate": funding_rate,
         "pair_session_map": session_map,
         "data_provider": provider,
     }
@@ -503,4 +510,3 @@ class _WarmedStrategy(_RecordingStrategy):
 
 class _LongerWarmedStrategy(_RecordingStrategy):
     warmup_bars = 12
-

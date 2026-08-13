@@ -162,6 +162,7 @@ def test_every_example_path_the_guide_names_exists(guide: str) -> None:
         "data/demo-venue/DEMO_USDT-1d.feather",
         "data/demo-venue/futures/DEMOPERP_USDT_USDT-1d-futures.feather",
         "data/demo-venue/futures/DEMOPERP_USDT_USDT-1d-oi.feather",
+        "data/demo-venue/futures/DEMOPERP_USDT_USDT-8h-funding_rate.feather",
     ):
         assert (_WALKTHROUGH / relative).exists(), relative
         assert relative.rsplit("/", 1)[-1] in guide, relative

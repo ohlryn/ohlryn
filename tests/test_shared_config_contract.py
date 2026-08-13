@@ -1014,7 +1014,7 @@ def test_resolved_bundle_preflight_binds_complete_authoring_dependencies() -> No
     mutations.append(("backtest Profile", incomplete_profile))
 
     cost_content_drift = copy.deepcopy(resolved)
-    cost_content_drift["backtest_profile"]["content"]["cost_model"]["funding"]["rate"] = -0.0002
+    cost_content_drift["backtest_profile"]["content"]["cost_model"]["funding"]["enabled"] = False
     mutations.append(("cost model fingerprint", cost_content_drift))
 
     calendar_content_drift = copy.deepcopy(resolved)
@@ -1169,7 +1169,7 @@ def test_multi_config_composition_has_no_first_file_global_owner() -> None:
     conflicts.append(("live", margin_config, margin_resolved))
 
     execution_resolved = copy.deepcopy(second_resolved)
-    execution_resolved["backtest_profile"]["content"]["cost_model"]["funding"]["rate"] = -0.0002
+    execution_resolved["backtest_profile"]["content"]["cost_model"]["funding"]["enabled"] = False
     execution_resolved["execution"]["cost_model_fingerprint"] = _fingerprint(
         execution_resolved["backtest_profile"]["content"]["cost_model"]
     )

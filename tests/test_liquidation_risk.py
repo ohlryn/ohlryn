@@ -54,7 +54,7 @@ def _complete_payload(
         "cost_model": {
             "commission": disabled,
             "slippage": disabled,
-            "funding": disabled,
+            "funding": {"enabled": False},
         },
         "calendar": {
             "id": "crypto-24x7",

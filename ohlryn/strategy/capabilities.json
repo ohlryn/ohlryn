@@ -75,7 +75,7 @@
     },
     "cost.model": {
       "state": "supported",
-      "notes": "Proportional commission and slippage compose the fill-cost kernel for every entry and exit, and fixed-rate funding accrues per carried candle under cross and isolated margin. Funding under cash margin remains unsupported, as does any execution mode other than filling at the next candle's open."
+      "notes": "Proportional commission and slippage compose the fill-cost kernel for every entry and exit, and observed funding settlements accrue under cross and isolated margin. Enabling funding requires each perpetual's observed series; a missing file is refused while an existing empty series means no settlement. Funding under cash margin remains unsupported, as does any execution mode other than filling at the next candle's open."
     },
     "data.candle_frame": {
       "state": "supported",

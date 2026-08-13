@@ -95,6 +95,8 @@ A strategy can read three series alongside its candles. They live under the
 **same venue** as the candles, in `futures/`, named `{instrument}-{timeframe}-oi`,
 `{instrument}-{timeframe}-taker_volume` and `{instrument}-8h-funding_rate`, with
 the same id spelling and the same feather format.
+The walkthrough's concrete file is
+`DEMOPERP_USDT_USDT-8h-funding_rate.feather`.
 
 The acquisition library now writes these reader-owned files directly:
 `download_binance_funding_rate`, `download_binance_open_interest`,
@@ -128,8 +130,9 @@ An empty frame is a legitimate answer — "the series exists and no interval of 
 has ended yet" — so answering absence the same way makes the two
 indistinguishable.
 
-> **Note**: the config's `cost_model.funding` and the observed funding series are
-> **different things**. What the account is actually charged is the `fixed_rate`
-> the config declares; the series is an observation a strategy may read.
+> **Note**: `cost_model.funding.enabled` decides whether accounting consumes the
+> observed funding series. The same file may also be read by a strategy. A
+> present empty file means no settlement in the window; a missing file refuses
+> an enabled funding run.
 
 ---

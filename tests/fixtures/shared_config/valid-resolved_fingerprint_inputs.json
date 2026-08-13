@@ -77,7 +77,7 @@
   },
   "execution": {
     "event_order": "candle_event_order_v1",
-    "cost_model_fingerprint": "486d33972c09c80846918860a49a811025ac649ef2d8deae5849d95639fa5e1b",
+    "cost_model_fingerprint": "ca2eb8535b3ee06d5c47b1bd6a1df6e58c387c4019ff51b86caed561bdaa342a",
     "calendar_fingerprint": "ddf33d571f611f97da243435d2ebafa6736165de381cd228159e6515d1bde073"
   },
   "backtest_profile": {
@@ -115,11 +115,7 @@
           "model": "none",
           "rate": 0
         },
-        "funding": {
-          "enabled": true,
-          "model": "fixed_rate",
-          "rate": -0.0001
-        }
+        "funding": {"enabled": true}
       },
       "calendar": {
         "id": "crypto-24x7",

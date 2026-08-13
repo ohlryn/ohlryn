@@ -32,7 +32,7 @@ def _required_profile_payload():
         "cost_model": {
             "commission": disabled,
             "slippage": disabled,
-            "funding": disabled,
+            "funding": {"enabled": False},
         },
         "calendar": {
             "id": "crypto-24x7",
@@ -306,7 +306,6 @@ def test_fingerprint_canonicalizes_equal_int_and_float_values_recursively():
     right = _required_profile_payload()
     right["account"]["initial_cash"] = 10_000.0
     right["instruments"][0]["multiplier"] = 1.0
-    right["cost_model"]["funding"]["rate"] = -0.0
     right["data"] = {"nested": {"limit": 5.0, "zero": -0.0}}
     right["strategies"] = [{"id": "a", "params": {"window": 10.0, "threshold": 1.0}}]
 

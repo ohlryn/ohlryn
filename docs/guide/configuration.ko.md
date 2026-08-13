@@ -24,7 +24,7 @@ config 하나가 런 전체입니다. 계좌, 거래 대상, 비용, 개장 시�
   "cost_model": {
     "commission": {"enabled": true, "model": "proportional", "rate": 0.0006},
     "slippage": {"enabled": true, "model": "proportional", "rate": 0.0002},
-    "funding": {"enabled": true, "model": "fixed_rate", "rate": 0.0001}
+    "funding": {"enabled": true}
   },
 
   "calendar": {"id": "always_open", "kind": "always_open", "version": "1", "timezone": "UTC"},
@@ -91,12 +91,13 @@ config 하나가 런 전체입니다. 계좌, 거래 대상, 비용, 개장 시�
 
 **비율은 소수이지 베이시스 포인트가 아닙니다.** `0.0006`은 6bp입니다.
 
-**세 비용 성분을 모두 진술합니다.** 비용 없는 런도 `enabled: false`,
-`model: "none"`, `rate: 0`을 씁니다. "적지 않았다"와 "0이라고 적었다"를 구분하기
-위해서입니다.
+**세 비용 성분을 모두 진술합니다.** 수수료와 슬리피지는 `enabled: false`,
+`model: "none"`, `rate: 0`을 쓰고 funding은 `enabled: false`를 씁니다. 그래서
+"적지 않았다"와 "비활성화했다"를 구분합니다.
 
-**`funding`은 `fixed_rate`가 유일한 모델이고, 그 rate가 캔들을 넘길 때마다
-누적됩니다.** perpetual(id에 `:`가 있는 종목)에만 적용됩니다.
+**`funding`에는 설정된 model이나 rate가 없습니다.** 활성화하면 perpetual의 관측
+`{instrument}-8h-funding_rate` 정산 파일을 계좌가 사용합니다. 파일이 없으면 런을
+거부하고, 존재하는 빈 파일은 그 구간에 정산이 없다는 뜻입니다.
 
 **세 정책 필드는 결과를 바꿉니다.** `execution_policy`는 한 캔들 안에서 단계가
 풀리는 순서를, `mark_policy`는 열린 포지션을 어느 가격으로 평가할지를,

@@ -148,8 +148,8 @@ The schemas express the structural rules that JSON Schema can represent:
 
 - exact enums and positive/non-negative numeric ranges;
 - non-empty arrays for Complete config strategies and Profile config instruments;
-- exact cost enabled/model/rate coupling, including signed commission and
-  funding rates and non-negative slippage;
+- exact commission/slippage enabled/model/rate coupling, signed commission and
+  non-negative slippage, plus the funding enabled switch;
 - cash, cross, and isolated margin/risk combinations;
 - `uniqueItems` for strategy `instrument_ids`, complete instrument objects, and
   complete FX-rate objects.

@@ -22,6 +22,7 @@ from ohlryn.backtest.spec import (
     AccountSpec,
     CostComponentSpec,
     CostModelSpec,
+    FundingCostSpec,
     InstrumentSpec,
     MarginPolicy,
     MarginSpec,
@@ -79,12 +80,7 @@ def _proportional_component(rate: object) -> CostComponentSpec:
 
 def _canonical_funding_fee(notional: float, funding_rate: float, side: PositionSide) -> float:
     """Canonical funding sign: long pays a positive rate, short receives it."""
-    funding_model = CostModelSpec(
-        commission=CostComponentSpec(enabled=False, model="none", rate=0),
-        slippage=CostComponentSpec(enabled=False, model="none", rate=0),
-        funding=CostComponentSpec(enabled=True, model="fixed_rate", rate=float(funding_rate)),
-    )
-    return calculate_funding_cost(funding_model, notional=notional, side=side)
+    return calculate_funding_cost(funding_rate, notional=notional, side=side)
 
 
 def _net_worst_best_marks(
@@ -154,11 +150,11 @@ class PositionManager:
         self.slippage_rate = slippage_rate
         # Only the surface this manager actually consumes is configured here:
         # the execution price. Commission is a single multiplication owned by
-        # `_calculate_fees`, and funding builds a per-call model.
+        # `_calculate_fees`, and funding arrives as an observed per-call rate.
         self._ohlryn_cost_model = CostModelSpec(
             commission=_proportional_component(commission_rate),
             slippage=_proportional_component(slippage_rate),
-            funding=CostComponentSpec(enabled=False, model="none", rate=0),
+            funding=FundingCostSpec(enabled=False),
         )
         # Cash and the position book are owned by the canonical ledger. The
         # cross policy permits margin-style accounting, account stop and

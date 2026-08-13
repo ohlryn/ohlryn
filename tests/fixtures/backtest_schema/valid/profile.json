@@ -31,11 +31,7 @@
       "model": "none",
       "rate": 0
     },
-    "funding": {
-      "enabled": true,
-      "model": "fixed_rate",
-      "rate": -0.0001
-    }
+    "funding": {"enabled": true}
   },
   "calendar": {
     "id": "crypto-24x7",

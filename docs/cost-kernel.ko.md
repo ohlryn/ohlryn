@@ -17,8 +17,9 @@ slippage_rate`일 때 매수는 `reference_price + impact`에, 매도는
 
 `ohlryn.backtest.calculate_funding_cost`는 양의 절대 명목금액을 받습니다. 양의
 funding 요율에서 롱은 양의 비용을 받고(지불하고) 숏은 음의 비용을
-받습니다(수취합니다). 음의 요율은 그 부호를 뒤집습니다. 비활성 funding은 0을
-돌려줍니다.
+받습니다(수취합니다). 음의 요율은 그 부호를 뒤집습니다. 호출자가 관측 정산
+요율을 명시적으로 공급하며, 0은 그 구간에 정산이 없다는 뜻입니다. funding 활성
+여부는 엔진 정책이고 이 순수 계산 안의 fallback 요율로 표현되지 않습니다.
 
 각 `CostEvent`는 aware UTC 타임스탬프, 비어 있지 않은 application ID,
 `commission`·`slippage`·`funding` 중 정확히 하나의 성분, 그리고 유한한 금액을
@@ -35,4 +36,4 @@ application ID를 한 번만 받아들이고, 정렬이나 집계를 하지 않�
 `SpecValidationError`를 낼 수 있습니다. 그런 실패가 기록된 이벤트를 바꾸지는
 않습니다. 순수 커널은 엔진 비의존으로 남습니다. 이벤트 기반 엔진이 시장
 진입/청산의 적용 시점을 소유하므로, `cost.model`은 그 좁은 비례 체결 경로에
-대해서만 지원됩니다. funding과 더 넓은 실행 의미는 미지원입니다.
+대해서만 지원됩니다. Funding 정산은 관측 시리즈가 별도로 구동합니다.

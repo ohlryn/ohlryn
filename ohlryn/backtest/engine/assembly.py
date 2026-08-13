@@ -183,7 +183,6 @@ def build_engine(
             margin_mode=margin.policy,
             maintenance_margin_rate=spec.liquidation_policy.maintenance_margin_rate,
             apply_funding_fee=bool(cost_model.funding.enabled),
-            funding_rate=_rate(cost_model.funding),
             pair_session_map=pair_session_map,
             # Netting the marks of one underlying's positions against each other
             # is what the run's mark policy declares, and the only thing this

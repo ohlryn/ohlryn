@@ -172,10 +172,10 @@
     },
     {
       "name": "apply_funding_fee",
-      "disposition": "explicit-context",
-      "target": "profile.cost_model.funding",
+      "disposition": "map",
+      "target": "profile.cost_model.funding.enabled",
       "owner": "profile",
-      "reason": "enabled state alone cannot invent model or rate defaults"
+      "reason": "the boolean maps directly because observed funding has no policy model or rate default"
     },
     {
       "name": "n_seconds_before_close",

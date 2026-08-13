@@ -35,11 +35,7 @@
           "model": "none",
           "rate": 0
         },
-        "funding": {
-          "enabled": false,
-          "model": "none",
-          "rate": 0
-        }
+        "funding": {"enabled": false}
       },
       "calendar": {
         "id": "calendar-neutral",
@@ -131,11 +127,7 @@
           "model": "none",
           "rate": 0
         },
-        "funding": {
-          "enabled": false,
-          "model": "none",
-          "rate": 0
-        }
+        "funding": {"enabled": false}
       },
       "calendar": {
         "id": "calendar-neutral",
@@ -201,11 +193,7 @@
           "model": "none",
           "rate": 0
         },
-        "funding": {
-          "enabled": false,
-          "model": "none",
-          "rate": 0
-        }
+        "funding": {"enabled": false}
       },
       "calendar": {
         "id": "calendar-neutral",
@@ -279,11 +267,7 @@
           "model": "none",
           "rate": 0
         },
-        "funding": {
-          "enabled": false,
-          "model": "none",
-          "rate": 0
-        }
+        "funding": {"enabled": false}
       },
       "calendar": {
         "id": "calendar-neutral",
@@ -319,9 +303,9 @@
     }
   },
   "expected_fingerprints": {
-    "single": "54cfebe32fd46d1aedb9ae9d8fa87aea96d0d5d87a44110c7bd850d96d23c6aa",
-    "ordered-multi": "1493ebf407682a2af43730f54e8c78244154728e9014d2b383bae4b9eb78d90a",
-    "explicit-profile": "d797f37393c9d0b341286a821f340f10ea82426422e84fc0b9b4207f8ea41c60"
+    "single": "e17b2870388f07bce15f0f10edbbe87ee0cc2ba177559956d6d8e14bc16a8b61",
+    "ordered-multi": "a54dcf403fba2c33a1494ce4d782b6e2bb2d67554a638544e7c3346c80483778",
+    "explicit-profile": "960b2602786caecba739e3de0664cb29fe29af609637e6df6bad21987b437adb"
   },
   "source_id_cases": [
     {
@@ -417,6 +401,7 @@
         "capital_weight": 1,
         "commission_rate": 0,
         "slippage_rate": 0,
+        "apply_funding_fee": true,
         "margin_mode": "cross",
         "maintenance_margin_rate": 0.01,
         "custom_leverage": 3
@@ -454,10 +439,6 @@
     },
     {
       "field": "market_type",
-      "category": "unsupported_heterogeneity"
-    },
-    {
-      "field": "apply_funding_fee",
       "category": "unsupported_heterogeneity"
     },
     {

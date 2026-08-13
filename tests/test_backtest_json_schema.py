@@ -125,6 +125,7 @@ def test_schema_roots_match_the_exact_config_authoring_surfaces() -> None:
         "account",
         "instrument",
         "signedCostComponent",
+        "fundingCost",
         "costModel",
         "calendar",
         "executionPolicy",

@@ -40,7 +40,7 @@ def _complete_config(
             "cost_model": {
                 "commission": {"enabled": False, "model": "none", "rate": 0},
                 "slippage": {"enabled": False, "model": "none", "rate": 0},
-                "funding": {"enabled": False, "model": "none", "rate": 0},
+                "funding": {"enabled": False},
             },
             "calendar": {
                 "id": "crypto-24x7",
@@ -137,20 +137,49 @@ def test_instrument_requires_explicit_identity_currency_and_precision_metadata()
 
 
 def test_cost_model_requires_explicit_components_and_decimal_fraction_rates():
-    from ohlryn.config import CostComponentSpec, CostModelSpec
+    from ohlryn.config import CostComponentSpec, CostModelSpec, FundingCostSpec
 
     model = CostModelSpec(
         commission=CostComponentSpec(enabled=True, model="proportional", rate=-0.0001),
         slippage=CostComponentSpec(enabled=True, model="proportional", rate=0.0002),
-        funding=CostComponentSpec(enabled=True, model="fixed_rate", rate=-0.0003),
+        funding=FundingCostSpec(enabled=True),
     )
 
     assert model.commission.rate == -0.0001  # negative commission is a rebate
-    assert model.funding.rate == -0.0003  # signed rate models paid/received direction
+    assert model.funding.enabled is True
+
+
+def test_funding_declaration_has_only_enabled_state():
+    from ohlryn.config import CostComponentSpec, CostModelSpec, FundingCostSpec
+
+    funding = FundingCostSpec(enabled=True)
+    model = CostModelSpec(
+        commission=CostComponentSpec(enabled=False, model="none", rate=0),
+        slippage=CostComponentSpec(enabled=False, model="none", rate=0),
+        funding=funding,
+    )
+
+    assert model.funding.enabled is True
+    assert vars(model.funding) == {"enabled": True}
+
+
+def test_json_funding_declaration_rejects_policy_fields():
+    from ohlryn.config import SpecValidationError, load_backtest_spec, parse_jsonc
+
+    payload = parse_jsonc(_complete_config())
+    payload["cost_model"]["funding"] = {"enabled": True}
+
+    assert load_backtest_spec(json.dumps(payload)).cost_model.funding.enabled is True
+
+    for field, value in (("model", "fixed_rate"), ("rate", 0.001)):
+        payload["cost_model"]["funding"][field] = value
+        with pytest.raises(SpecValidationError, match=field):
+            load_backtest_spec(json.dumps(payload))
+        del payload["cost_model"]["funding"][field]
 
 
 def test_explicit_zero_cost_uses_disabled_none_components():
-    from ohlryn.config import CostComponentSpec, CostModelSpec
+    from ohlryn.config import CostComponentSpec, CostModelSpec, FundingCostSpec
 
     disabled = CostComponentSpec(enabled=False, model="none", rate=0)
 
@@ -158,7 +187,7 @@ def test_explicit_zero_cost_uses_disabled_none_components():
         CostModelSpec(
             commission=disabled,
             slippage=disabled,
-            funding=disabled,
+            funding=FundingCostSpec(enabled=False),
         ).slippage.rate
         == 0
     )
@@ -180,10 +209,15 @@ def test_cost_component_enabled_model_and_rate_are_consistent(kwargs, message):
 
 
 def test_slippage_rate_cannot_be_negative():
-    from ohlryn.config import CostComponentSpec, CostModelSpec, SpecValidationError
+    from ohlryn.config import (
+        CostComponentSpec,
+        CostModelSpec,
+        FundingCostSpec,
+        SpecValidationError,
+    )
 
     negative = CostComponentSpec(enabled=True, model="proportional", rate=-0.0001)
-    funding = CostComponentSpec(enabled=True, model="fixed_rate", rate=0.0001)
+    funding = FundingCostSpec(enabled=True)
 
     with pytest.raises(SpecValidationError, match="slippage"):
         CostModelSpec(commission=negative, slippage=negative, funding=funding)
@@ -361,16 +395,20 @@ def test_fx_conversion_constructor_normalizes_non_sequence_rates_errors(rates):
     [
         ("commission", "fixed_rate"),
         ("slippage", "fixed_rate"),
-        ("funding", "proportional"),
     ],
 )
 def test_enabled_cost_components_use_component_specific_models(component, model):
-    from ohlryn.config import CostComponentSpec, CostModelSpec, SpecValidationError
+    from ohlryn.config import (
+        CostComponentSpec,
+        CostModelSpec,
+        FundingCostSpec,
+        SpecValidationError,
+    )
 
     components = {
         "commission": CostComponentSpec(enabled=True, model="proportional", rate=0.0001),
         "slippage": CostComponentSpec(enabled=True, model="proportional", rate=0.0001),
-        "funding": CostComponentSpec(enabled=True, model="fixed_rate", rate=0.0001),
+        "funding": FundingCostSpec(enabled=True),
     }
     components[component] = CostComponentSpec(enabled=True, model=model, rate=0.0001)
 

@@ -47,7 +47,7 @@ def _complete_payload() -> dict[str, object]:
         "cost_model": {
             "commission": disabled,
             "slippage": disabled,
-            "funding": disabled,
+            "funding": {"enabled": False},
         },
         "calendar": {
             "id": "crypto-24x7",

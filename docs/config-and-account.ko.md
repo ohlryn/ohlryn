@@ -8,7 +8,7 @@
 캔들별 단계를 `candle_event_order_v1` 실행 정책으로 해석합니다. 여기에는 역사적
 gap 의미를 가진 선언형 손절/익절 단계 청산이 포함됩니다. cash와 isolated 마진이
 지원되고(isolated는 리스크 커널의 청산 판정을 강제 청산으로 적용합니다),
-고정 요율 funding은 isolated와 cross 마진에서 이월 캔들마다 누적됩니다. cross
+관측 funding 정산은 isolated와 cross 마진에서 누적됩니다. cross
 breach는 자본을 0으로 지우고 종단 zero equity 행을 기록하며 런을 멈춥니다.
 cash 마진에서의 funding, 숏, 혼합 정산 통화는 실행 전에 빠르게 실패합니다.
 
@@ -67,7 +67,7 @@ account·instrument·cost·calendar 입력은 필수이고 불변 공개 타입�
   "cost_model": {
     "commission": {"enabled": true, "model": "proportional", "rate": 0.0004},
     "slippage": {"enabled": true, "model": "proportional", "rate": 0.0002},
-    "funding": {"enabled": false, "model": "none", "rate": 0},
+    "funding": {"enabled": false},
   },
   "calendar": {
     "id": "always_open",
@@ -104,11 +104,12 @@ account·instrument·cost·calendar 입력은 필수이고 불변 공개 타입�
 더하지 않습니다.
 
 요율은 베이시스 포인트가 아니라 소수입니다. 음의 수수료는 리베이트를 뜻하고
-슬리피지는 음수일 수 없습니다. 양의 funding 요율은 롱이 지불하고 숏이
-수취한다는 뜻이며, 음의 요율은 그 방향을 뒤집습니다. 활성 수수료와 슬리피지는
-현재 `model: "proportional"`만 지원하고, 활성 funding은 `model: "fixed_rate"`만
-지원합니다. 비용이 0인 런도 세 성분 전부를 `enabled: false`, `model: "none"`,
-`rate: 0`으로 진술합니다.
+슬리피지는 음수일 수 없습니다. 활성 수수료와 슬리피지는
+`model: "proportional"`만 지원합니다. Funding에는 설정된 model이나 rate가
+없습니다. `enabled: true`면 perpetual의 관측 8시간 정산 시리즈를 소비하며, 양의
+요율은 롱이 지불하고 숏이 수취하고 음의 요율은 그 방향을 뒤집습니다. 비용이 0인
+런은 수수료와 슬리피지를 `enabled: false`, `model: "none"`, `rate: 0`으로,
+funding을 `enabled: false`로 진술합니다.
 
 지원되는 FX 변환 모델은 `external_series` 하나뿐입니다. 혼합 정산 통화마다
 `from_currency` → 리포트 `to_currency`의 정확한 방향 경로가 필요합니다. 역방향

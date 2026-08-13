@@ -179,20 +179,18 @@ def calculate_fill_cost(
 
 
 def calculate_funding_cost(
-    cost_model: CostModelSpec,
+    funding_rate: int | float,
     *,
     notional: int | float,
     side: PositionSide,
 ) -> int | float:
     """Calculate signed funding cost: positive costs debit the account."""
 
-    _require_cost_model(cost_model)
+    funding_rate = _require_finite_number(funding_rate, "funding rate")
     notional = _require_positive_number(notional, "funding notional")
     _require_position_side(side)
-    if not cost_model.funding.enabled:
-        return 0
     return _evaluate_finite_arithmetic(
-        lambda: notional * cost_model.funding.rate * side.value,
+        lambda: notional * funding_rate * side.value,
         "funding cost",
     )
 
