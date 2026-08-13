@@ -20,7 +20,7 @@ Python 3.12.6
   pandas 3.0.5
   numpy 2.5.2
   pandas_market_calendars 5.4.0
-  pyarrow 19.0.1
+  pyarrow 21.0.0
 status: ok
 ```
 

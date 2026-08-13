@@ -33,6 +33,7 @@ def test_wheel_declares_dataframe_dependency_and_external_cwd_preserves_identity
         metadata_name = next(name for name in archive.namelist() if name.endswith("METADATA"))
         metadata = archive.read(metadata_name).decode("utf-8")
     assert "Requires-Dist: pandas!=3.0.4,<4,>=3" in metadata
+    assert "Requires-Dist: pyarrow<22,>=21" in metadata
     assert pd.__version__.startswith("3.")
 
     environment_root = tmp_path / "venv"

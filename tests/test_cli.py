@@ -165,10 +165,13 @@ def test_the_walkthrough_data_is_what_its_generator_writes(tmp_path: Path) -> No
     """예제 데이터는 커밋된 바이트이자 재생성 가능한 산출물이다.
 
     생성기가 다른 것을 쓰기 시작하면, 다음 사람이 그걸 돌려 골든을 깨뜨리고
-    원인을 자기 변경에서 찾게 된다.
+    원인을 자기 변경에서 찾게 된다. 단, writer release는 입력의 일부가 아니다.
     """
     import importlib.util
+    import json
     import shutil
+
+    import pyarrow.feather as feather
 
     root = _EXAMPLES / "guide-walkthrough"
     staged = tmp_path / "guide-walkthrough"
@@ -183,6 +186,8 @@ def test_the_walkthrough_data_is_what_its_generator_writes(tmp_path: Path) -> No
 
     for committed in sorted((root / "data").rglob("*.feather")):
         regenerated = staged / "data" / committed.relative_to(root / "data")
+        pandas_metadata = json.loads(feather.read_table(regenerated).schema.metadata[b"pandas"])
+        assert "version" not in pandas_metadata["creator"]
         assert regenerated.read_bytes() == committed.read_bytes(), committed.name
 
 

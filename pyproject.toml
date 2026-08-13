@@ -24,7 +24,7 @@ dependencies = [
   # The engine reads candles from feather and parquet only, so this is what a
   # run opens rather than an optional accelerator. As an extra it would make
   # the shipped example unrunnable on a default install.
-  "pyarrow>=18,<20",
+  "pyarrow>=21,<22",
 ]
 
 [project.optional-dependencies]
