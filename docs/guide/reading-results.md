@@ -88,7 +88,7 @@ different facts.
   "created_at": "2026-07-01T00:00:00.000000Z",
   "data_fingerprints": {"DEMO/USDT": "...", "DEMOPERP/USDT:USDT": "..."},
   "schedule_fingerprints": {"crossover-spot": "..."},
-  "series_fingerprints": {"DEMOPERP/USDT:USDT:open_interest:1d": "..."},
+  "series_fingerprints": {"DEMOPERP/USDT:USDT:funding:8h": "...", "DEMOPERP/USDT:USDT:open_interest:1d": "..."},
   "strategy_fingerprints": {"crossover-spot": "...", "crossover-perp": "..."},
   "spec": { ... },
   "spec_fingerprint": "...",
@@ -99,7 +99,8 @@ different facts.
 
 **These fingerprints answer "why did the numbers change?"** Edit the config and
 `spec_fingerprint` moves; edit the strategy source and `strategy_fingerprints`
-moves; change the candles and `data_fingerprints` moves.
+moves; change the candles and `data_fingerprints` moves; change the observed
+funding settlements and the `funding:8h` series fingerprint moves.
 
 `strategy_fingerprints` attests the strategy's **source** — changing one line of
 a docstring moves it. The behaviour can be identical and the attestation still

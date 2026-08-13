@@ -74,8 +74,10 @@ taker volume, 관측 funding 시리즈. 캔들과 **같은 venue** 아래 `{exch
 manifest는 런이 **실제로 연** 시리즈마다 `series_fingerprints` 항목 하나를
 `{instrument}:{kind}:{timeframe}` 키로 기록합니다. 하나도 열지 않은 런에서는 이
 필드가 통째로 생략되므로, 시리즈를 읽지 않은 런은 그 축이 생기기 전의 같은 런과
-바이트 동일하게 남습니다. 관측 funding 시리즈가 의도된 공백 하나입니다 —
-canonical 시리즈 어휘에 funding kind가 없어서 정직하게 기록할 자리가 없습니다.
+바이트 동일하게 남습니다. 관측 funding은 `{instrument}:funding:8h`로 기록됩니다.
+부호 있는 행은 정산 이벤트입니다. `8h`는 reader 경로의 정체성을 보존하지만 실제
+정산 간격으로 강제되지 않습니다. 존재하는 빈 funding 파일은 지문을 받고, 파일
+부재는 시작 preflight에서 거부됩니다.
 
 그 관측 시리즈가 funding 회계의 유일한 출처입니다. 루프는 캔들 구간마다
 `(이전 캔들 시각, 현재 캔들 시각]`에 들어온 정산을 합쳐 열린 perpetual

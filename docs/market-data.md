@@ -65,18 +65,21 @@ provider.
 
 ## Non-price market series
 
-`MarketSeriesFrame` is the canonical value for an observation that is timed
-like a candle but is not a price: open interest and taker volume. It carries
-one instrument, one kind, one positive timeframe, and validated observations.
+`MarketSeriesFrame` is the canonical value for a timed observation that is not
+a price: interval-based open interest and taker volume, plus event-based
+funding. It carries one instrument, one kind, one positive timeframe label, and
+validated observations.
 
 Its value contract is its own, not the candle one. There is no OHLC envelope to
-satisfy, so the price-envelope rule does not apply; what it does require is an
-aware UTC `date` equal to a strictly ascending unique index, rows spaced by
-whole multiples of the series timeframe, and finite non-negative values in the
-columns its kind is named for — `open_interest`, or `taker_buy_volume`. Zero is
-a value rather than an error: an interval whose snapshot went missing is
-published as zero, and a quiet interval genuinely has no taker buys. Companion
-columns a source also ships are preserved rather than dropped.
+satisfy, so the price-envelope rule does not apply. Every kind requires an aware
+UTC `date` equal to a strictly ascending unique index and finite values in its
+named column. Open interest and taker volume additionally require rows spaced
+by whole multiples of the series timeframe and non-negative `open_interest` or
+`taker_buy_volume`. Zero is a value rather than an error: an interval whose
+snapshot went missing is published as zero, and a quiet interval genuinely has
+no taker buys. Funding requires signed `funding_rate` values and does not impose
+spacing: each row is a settlement event, and exchanges may vary its cadence.
+Companion columns a source also ships are preserved rather than dropped.
 
 Gaps are left alone, exactly as `CandleFrame` leaves a missing candle alone. A
 source that has no observation for an interval is reporting an absence, and
@@ -96,6 +99,16 @@ the value covers the whole interval. A strategy trading 15m candles that reads
 4h open interest is therefore bounded by 4h. `None` reports that the reader has
 no such series at all, which is a different answer from an empty frame: the
 series exists and no interval of it has ended yet.
+
+Funding uses event visibility instead:
+
+```text
+settlement.date <= as_of
+```
+
+The historical `8h` reader label remains part of source identity and the
+fingerprint key, but it is not a cadence promise. A settlement becomes knowable
+at its own timestamp.
 
 `load_local_tabular_market_series` reads one local feather or parquet file into
 that contract. Like its candle sibling, a tabular file stores rows only, so its

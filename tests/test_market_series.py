@@ -41,6 +41,43 @@ def test_market_series_read_is_bounded_by_its_own_timeframe() -> None:
     ]
 
 
+def test_funding_is_a_signed_event_series_with_exchange_defined_cadence() -> None:
+    series = MarketSeriesFrame(
+        "BTC-USDT-PERP",
+        "funding",
+        timedelta(hours=8),
+        _observations(
+            date=[
+                datetime(2026, 1, 1, 0, tzinfo=UTC),
+                datetime(2026, 1, 1, 6, tzinfo=UTC),
+                datetime(2026, 1, 1, 10, tzinfo=UTC),
+            ],
+            funding_rate=[0.0001, -0.0002, 0.0003],
+        ),
+    )
+
+    # The filename still carries the reader's historical "8h" label, but
+    # settlements are events: their cadence can change and each row is known at
+    # its own timestamp rather than one label-timeframe later.
+    visible = series.visible_through(datetime(2026, 1, 1, 6, tzinfo=UTC))
+
+    assert visible["funding_rate"].tolist() == [0.0001, -0.0002]
+
+
+@pytest.mark.parametrize("invalid_rate", [float("nan"), float("inf")])
+def test_funding_event_values_must_be_finite(invalid_rate: float) -> None:
+    with pytest.raises(SpecValidationError, match="funding_rate must contain finite numbers"):
+        MarketSeriesFrame(
+            "BTC-USDT-PERP",
+            "funding",
+            timedelta(hours=8),
+            _observations(
+                date=[datetime(2026, 1, 1, tzinfo=UTC)],
+                funding_rate=[invalid_rate],
+            ),
+        )
+
+
 def test_market_series_keeps_the_shape_a_real_exchange_file_has() -> None:
     # The shape an exchange open-interest export actually has: companion
     # columns, an interval the exchange recorded as zero, and a real gap.

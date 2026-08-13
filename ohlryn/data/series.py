@@ -13,6 +13,12 @@ only once its interval has ended. That is exactly ``CandleReader``'s
 interval-end rule, applied with the series' own timeframe rather than the
 timeframe of whatever strategy reads it: a strategy on 15m candles reading 4h
 open interest is bounded by 4h.
+
+Funding is different: each row is a settlement event, knowable at its own
+timestamp. Its reader path still carries the historical ``8h`` label, but that
+label is identity rather than a cadence promise because an exchange can vary a
+symbol's settlement interval. The canonical series vocabulary keeps both timing
+semantics explicit instead of forcing events through the interval contract.
 """
 
 from __future__ import annotations
@@ -39,6 +45,7 @@ from ohlryn.data.timeframes import format_timeframe
 MARKET_SERIES_VALUE_COLUMNS: Mapping[str, tuple[str, ...]] = {
     "open_interest": ("open_interest",),
     "taker_volume": ("taker_buy_volume",),
+    "funding": ("funding_rate",),
 }
 """The columns each series kind must carry, keyed by its canonical name.
 
@@ -49,6 +56,7 @@ a strategy might read is a decision the loader has no standing to make.
 """
 
 MARKET_SERIES_KINDS = tuple(MARKET_SERIES_VALUE_COLUMNS)
+_EVENT_SERIES_KINDS = frozenset({"funding"})
 
 
 def _require_series_kind(kind: object) -> str:
@@ -77,16 +85,17 @@ def validate_market_series_frame(
     kind: str,
     timeframe: timedelta,
 ) -> pd.DataFrame:
-    """Validate non-price interval observations for one instrument and timeframe.
+    """Validate non-price observations for one instrument and timeframe label.
 
-    Gaps are left alone. A source that is missing an interval is reporting that
-    it has no observation there, and inventing one -- by interpolating, by
-    carrying the previous value forward -- would hand a strategy a number no
-    exchange ever published. ``CandleFrame`` makes the same call for missing
-    candles.
+    Interval kinds require timestamp spacing in whole declared timeframes.
+    Funding is an event kind, so its timeframe identifies the reader path but
+    does not constrain exchange-defined settlement cadence. Gaps are left alone
+    for either timing model: inventing a row would hand a strategy or artifact a
+    number no exchange ever published.
     """
 
-    required = MARKET_SERIES_VALUE_COLUMNS[_require_series_kind(kind)]
+    canonical_kind = _require_series_kind(kind)
+    required = MARKET_SERIES_VALUE_COLUMNS[canonical_kind]
     require_positive_timeframe(timeframe, "market series timeframe")
     if not isinstance(frame, pd.DataFrame):
         raise SpecValidationError("market series must be a pandas DataFrame")
@@ -129,7 +138,7 @@ def validate_market_series_frame(
     # equal the timeframe would decide that ambiguity by rejecting valid sparse
     # data. What guards the coarser-than-declared case instead is provenance:
     # the timeframe comes from the filename and the manifest records it.
-    if len(index) > 1:
+    if canonical_kind not in _EVENT_SERIES_KINDS and len(index) > 1:
         steps = index[1:] - index[:-1]
         if (steps % pd.Timedelta(timeframe) != pd.Timedelta(0)).any():
             raise SpecValidationError(
@@ -144,10 +153,11 @@ def validate_market_series_frame(
             or (len(values) and not np.isfinite(values.to_numpy()).all())
         ):
             raise SpecValidationError(f"market series {name} must contain finite numbers")
-        # Exchanges publish a real zero -- an interval whose snapshot went
-        # missing is recorded as 0, and a quiet interval genuinely has no taker
-        # buys -- so zero is a value, not an error. Negative is neither.
-        if (values < 0).any():
+        # Interval sources publish a real zero -- a missing snapshot may be
+        # recorded as 0, and a quiet interval genuinely has no taker buys -- so
+        # zero is a value, not an error. Negative is not valid for those kinds;
+        # funding events are signed because either side can pay.
+        if canonical_kind not in _EVENT_SERIES_KINDS and (values < 0).any():
             raise SpecValidationError(f"market series {name} must not be negative")
 
     result["date"] = dates
@@ -159,6 +169,10 @@ def validate_market_series_frame(
 @dataclass(frozen=True, eq=False)
 class MarketSeriesFrame:
     """Validated non-price observations for one instrument, kind, and timeframe.
+
+    Interval kinds use ``timeframe`` as their observation duration. Event kinds
+    retain it as source identity without claiming their timestamps follow that
+    cadence.
 
     ``eq=False`` because the default dataclass comparison would compare the
     observations DataFrame, which has no truth value. Value equality is not
@@ -212,10 +226,13 @@ class MarketSeriesFrame:
         ).hexdigest()
 
     def visible_through(self, as_of: datetime) -> pd.DataFrame:
-        """Return the rows whose interval has ended at or before ``as_of``."""
+        """Return the rows knowable at ``as_of`` under this kind's timing model."""
 
         cutoff = pd.Timestamp(require_utc_datetime(as_of, "market series read as_of"))
         index = self.observations.index
+        if self.kind in _EVENT_SERIES_KINDS:
+            stop = int(index.searchsorted(cutoff, side="right"))
+            return self.observations.iloc[:stop].copy(deep=False)
         try:
             latest_open = (cutoff - pd.Timedelta(self.timeframe)).as_unit(
                 index.unit, round_ok=True

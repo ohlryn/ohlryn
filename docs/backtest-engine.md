@@ -80,9 +80,11 @@ window -- while a missing file is refused.
 The manifest records one `series_fingerprints` entry per series a run actually
 opened, keyed `{instrument}:{kind}:{timeframe}`. The field is omitted entirely
 when a run opened none, so a run that never read one stays byte-identical to the
-same run before the axis existed. The observed funding series is the one
-deliberate gap: the canonical series vocabulary has no funding kind, so there is
-nowhere honest to record it.
+same run before the axis existed. Observed funding is recorded as
+`{instrument}:funding:8h`. Its signed rows are settlement events: `8h` preserves
+the reader-path identity but is not enforced as their cadence. A present empty
+funding file receives a fingerprint while a missing file is refused by the
+startup preflight.
 
 That observed series is the sole accounting source for funding. For every
 candle interval, the loop sums settlements in `(previous candle time, current

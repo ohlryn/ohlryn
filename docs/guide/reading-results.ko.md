@@ -85,7 +85,7 @@ runs/walkthrough/data/liquidations.jsonl
   "created_at": "2026-07-01T00:00:00.000000Z",
   "data_fingerprints": {"DEMO/USDT": "...", "DEMOPERP/USDT:USDT": "..."},
   "schedule_fingerprints": {"crossover-spot": "..."},
-  "series_fingerprints": {"DEMOPERP/USDT:USDT:open_interest:1d": "..."},
+  "series_fingerprints": {"DEMOPERP/USDT:USDT:funding:8h": "...", "DEMOPERP/USDT:USDT:open_interest:1d": "..."},
   "strategy_fingerprints": {"crossover-spot": "...", "crossover-perp": "..."},
   "spec": { ... },
   "spec_fingerprint": "...",
@@ -96,7 +96,8 @@ runs/walkthrough/data/liquidations.jsonl
 
 **이 지문들이 "왜 결과가 달라졌지?"에 답합니다.** config를 고쳤으면
 `spec_fingerprint`가, 전략 소스를 고쳤으면 `strategy_fingerprints`가, 캔들을
-바꿨으면 `data_fingerprints`가 움직입니다.
+바꿨으면 `data_fingerprints`가 움직입니다. 관측 funding 정산을 바꾸면
+`funding:8h` 시리즈 지문이 움직입니다.
 
 `strategy_fingerprints`는 전략 **소스**를 증명합니다 — docstring 한 줄만 고쳐도
 움직입니다. 동작이 같아도 attestation은 달라지며, 그게 의도된 동작입니다.

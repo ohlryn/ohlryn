@@ -119,6 +119,8 @@ class _FundingFrameDataSource(_FrameDataSource):
     never opened a funding series at all.
     """
 
+    rate = 0.0001
+
     def load_funding_rate(self, pair: str) -> pd.DataFrame:
         key = (pair, "8h", "funding_rate")
         if key not in self.dataframes:
@@ -127,7 +129,22 @@ class _FundingFrameDataSource(_FrameDataSource):
                     "date": pd.DatetimeIndex(
                         [_EPOCH + timedelta(hours=offset) for offset in range(6)]
                     ).as_unit("ns"),
-                    "funding_rate": [0.0001] * 6,
+                    "funding_rate": [self.rate] * 6,
+                }
+            )
+        return self.dataframes[key]
+
+
+class _EmptyFundingFrameDataSource(_FrameDataSource):
+    """Serve a present funding file with no settlements in the run window."""
+
+    def load_funding_rate(self, pair: str) -> pd.DataFrame:
+        key = (pair, "8h", "funding_rate")
+        if key not in self.dataframes:
+            self.dataframes[key] = pd.DataFrame(
+                {
+                    "date": pd.Series(dtype="datetime64[ns, UTC]"),
+                    "funding_rate": pd.Series(dtype="float64"),
                 }
             )
         return self.dataframes[key]
@@ -526,25 +543,79 @@ def test_a_non_price_series_the_run_read_is_attested(tmp_path):
     )
 
 
-def test_a_funding_series_is_not_attested_as_a_market_series(tmp_path):
-    # The canonical series vocabulary has no funding kind, so a run that pays
-    # funding has nowhere honest to attest it. Filing it under one of the kinds
-    # that does exist would claim the run read a series it never read.
+def test_different_funding_files_produce_different_series_fingerprints(tmp_path):
+    # Config, candles and strategy stay fixed. The observed funding file is the
+    # only input that moves, so the manifest must identify which one decided the
+    # run instead of attesting both runs as the same input set.
+    perp = "EXAMPLE/USDT:USDT"
+
+    def publish(rate: float, output_name: str):
+        source_cls = type(
+            f"_FundingAt{rate}",
+            (_FundingFrameDataSource,),
+            {"rate": rate},
+        )
+        engine = _build(
+            _EnterThenExitStrategy,
+            [100.0, 100.0, 110.0, 120.0, 120.0],
+            pairs=[perp],
+            source_cls=source_cls,
+            apply_funding_fee=True,
+        )
+        engine.run()
+        return _publish(
+            engine,
+            tmp_path / output_name,
+            spec=_spec(instruments=(perp,), funding_enabled=True),
+        )
+
+    key = f"{perp}:funding:8h"
+    first = publish(0.0001, "first")
+    second = publish(-0.0002, "second")
+
+    assert set(first.artifact.manifest.series_fingerprints) == {key}
+    assert (
+        first.artifact.manifest.series_fingerprints[key]
+        != second.artifact.manifest.series_fingerprints[key]
+    )
+
+
+def test_an_empty_funding_file_is_attested_as_present(tmp_path):
+    # A zero-row file is the affirmative answer "there were no settlements".
+    # Omitting it would collapse that answer back into an absent input.
     perp = "EXAMPLE/USDT:USDT"
     engine = _build(
         _EnterThenExitStrategy,
         [100.0, 100.0, 110.0, 120.0, 120.0],
         pairs=[perp],
-        source_cls=_FundingFrameDataSource,
+        source_cls=_EmptyFundingFrameDataSource,
         apply_funding_fee=True,
     )
-    trades, equity = engine.run()
+    engine.run()
 
     published = _publish(
         engine, tmp_path, spec=_spec(instruments=(perp,), funding_enabled=True)
     )
 
-    assert published.artifact.manifest.series_fingerprints == {}
+    assert set(published.artifact.manifest.series_fingerprints) == {
+        f"{perp}:funding:8h"
+    }
+
+
+def test_disabled_funding_publishes_without_a_series_file_or_attestation(tmp_path):
+    perp = "EXAMPLE/USDT:USDT"
+    engine = _build(
+        _EnterThenExitStrategy,
+        [100.0, 100.0, 110.0, 120.0, 120.0],
+        pairs=[perp],
+        apply_funding_fee=False,
+    )
+    engine.run()
+
+    published = _publish(engine, tmp_path, spec=_spec(instruments=(perp,)))
+    manifest = json.loads(published.artifact.serialized_files()["manifest.json"])
+
+    assert "series_fingerprints" not in manifest
 
 
 def test_a_run_that_read_no_series_omits_the_attestation_entirely(tmp_path):

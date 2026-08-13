@@ -14,11 +14,15 @@ fingerprint per run instrument.
 The manifest records no build version and no seed. Neither is a fact about the
 run: the loop consumes no randomness, so a seed recorded here would attest a
 number nothing could have used, and a release identity is something only a
-caller that has one can state. Funding currently carries no fingerprint map
-even though the observed series now decides accounting. The engine deliberately
-omits that known series suffix rather than claiming it was attested; the v1
-series vocabulary has no funding kind. The config snapshot records only whether
-funding was enabled, not the observed rates it consumed.
+caller that has one can state. Observed funding is attested in the existing
+`series_fingerprints` map as `{instrument}:funding:8h`; there is no separate
+funding fingerprint field. Funding rows are signed settlement events, and the
+historical `8h` reader label identifies their path without promising that
+settlements have a uniform cadence. A present zero-row file receives an empty
+series fingerprint, a missing file is refused before a funded run starts, and a
+run with funding disabled opens no file and emits no entry. The config snapshot
+records only whether funding was enabled; it has no `fixed_rate` and does not
+duplicate the observed rates the series fingerprint covers.
 
 Fingerprint-map keys are exact trimmed UTF-8 strings of at most 4096 encoded
 bytes; values are lowercase 64-character SHA-256 hex strings. Stable keys reject

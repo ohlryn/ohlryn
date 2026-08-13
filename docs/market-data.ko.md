@@ -59,17 +59,19 @@ open interest, taker volume, funding rate는 최소 캔들 provider의 메서드
 
 ## 가격이 아닌 시장 시리즈
 
-`MarketSeriesFrame`은 캔들처럼 시간이 매겨지지만 가격이 아닌 관측 —
-open interest와 taker volume — 의 canonical 값입니다. 종목 하나, kind 하나, 양의
-timeframe 하나, 그리고 검증된 관측을 지닙니다.
+`MarketSeriesFrame`은 시간이 매겨지지만 가격이 아닌 관측의 canonical 값입니다.
+구간 기반 open interest·taker volume과 이벤트 기반 funding을 함께 표현합니다.
+종목 하나, kind 하나, 양의 timeframe 라벨 하나, 그리고 검증된 관측을 지닙니다.
 
 값 계약은 캔들의 것이 아니라 자기 것입니다. 만족시켜야 할 OHLC 봉투가 없으므로
-가격 봉투 규칙이 적용되지 않습니다. 대신 요구하는 것은 엄격히 오름차순인 유일
-인덱스와 같은 aware UTC `date`, 시리즈 timeframe의 정수배 간격으로 놓인 행,
-그리고 kind가 이름을 딴 컬럼(`open_interest` 또는 `taker_buy_volume`)의 유한한
-비음수 값입니다. **0은 오류가 아니라 값입니다** — 스냅샷이 누락된 구간은 0으로
-발행되고, 조용한 구간에는 실제로 taker 매수가 없습니다. 소스가 함께 싣는 동반
-컬럼은 버려지지 않고 보존됩니다.
+가격 봉투 규칙이 적용되지 않습니다. 모든 kind는 엄격히 오름차순인 유일 인덱스와
+같은 aware UTC `date`, 이름을 딴 컬럼의 유한한 값을 요구합니다. Open interest와
+taker volume은 추가로 시리즈 timeframe의 정수배 간격으로 놓인 행과 비음수
+`open_interest` 또는 `taker_buy_volume`을 요구합니다. **0은 오류가 아니라
+값입니다** — 스냅샷이 누락된 구간은 0으로 발행되고, 조용한 구간에는 실제로 taker
+매수가 없습니다. Funding은 부호 있는 `funding_rate`를 요구하고 간격은 강제하지
+않습니다. 행마다 정산 이벤트이며 거래소가 주기를 바꿀 수 있기 때문입니다. 소스가
+함께 싣는 동반 컬럼은 버려지지 않고 보존됩니다.
 
 공백은 `CandleFrame`이 빠진 캔들을 그대로 두는 것과 정확히 같이 그대로
 둡니다. 어떤 구간에 관측이 없는 소스는 **부재를 보고하는 것**이고, 보간하거나
@@ -88,6 +90,15 @@ observation.date + timeframe <= as_of
 때문입니다. 따라서 15m 캔들로 거래하면서 4h open interest를 읽는 전략은 4h로
 묶입니다. `None`은 리더에 그 시리즈가 아예 없다는 보고이며, 이는 빈 프레임과
 다른 답입니다 — 빈 프레임은 시리즈가 있고 아직 끝난 구간이 없다는 뜻입니다.
+
+Funding은 대신 이벤트 가시성을 씁니다.
+
+```text
+settlement.date <= as_of
+```
+
+과거부터 쓰던 `8h` reader 라벨은 소스 정체성과 지문 키의 일부로 남지만 cadence
+약속은 아닙니다. 정산은 자기 타임스탬프에 확정됩니다.
 
 `load_local_tabular_market_series`는 로컬 feather 또는 parquet 파일 하나를 그
 계약으로 읽어들입니다. 캔들 쪽 형제와 마찬가지로 tabular 파일은 행만 저장하므로,

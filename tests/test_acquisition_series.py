@@ -6,8 +6,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pandas as pd
+import pytest
 
 from ohlryn.acquisition import (
+    AcquisitionError,
     SeriesAcquisitionResult,
     publish_series,
     read_stored_series,
@@ -120,6 +122,32 @@ def test_funding_is_an_event_series_so_a_long_interval_is_not_an_invented_gap(
     assert result.remaining_gaps == ()
     assert result.complete
     assert list(result.frame["funding_rate"]) == [-0.0001, 0.0002]
+
+
+@pytest.mark.parametrize("invalid_rate", [float("nan"), float("inf")])
+def test_funding_acquisition_uses_the_canonical_finite_value_contract(
+    tmp_path: Path,
+    invalid_rate: float,
+) -> None:
+    frame = pd.DataFrame(
+        {
+            "date": pd.to_datetime(["2025-03-01T00:00Z"]),
+            "funding_rate": [invalid_rate],
+        }
+    )
+
+    with pytest.raises(AcquisitionError, match="funding_rate must contain finite numbers"):
+        publish_series(
+            pair="BTC/USDT:USDT",
+            timeframe="8h",
+            kind="funding_rate",
+            start=_utc("2025-03-01T00:00"),
+            end=_utc("2025-03-01T00:00"),
+            data_dir=tmp_path,
+            venue="okx",
+            frames=(frame,),
+            as_of=_utc("2025-03-01T00:00"),
+        )
 
 
 def test_an_empty_interval_answer_reports_the_closed_requested_prefix_as_a_gap(

@@ -65,11 +65,11 @@ _LIQUIDATION_TAG = "liquidation"
 # rather than skipped: a series that decided the result and went unattested is
 # the failure an artifact exists to rule out, so a new one has to be taught here
 # before a run carrying it can publish.
-_SERIES_KIND_BY_SUFFIX = {"oi": "open_interest", "taker_volume": "taker_volume"}
-# Funding is the one series deliberately left out rather than refused: the
-# canonical series vocabulary has no funding kind, so there is nowhere honest to
-# record it. See the module's known gap in `_series_fingerprints`.
-_UNATTESTED_SERIES_SUFFIXES = frozenset({"funding_rate"})
+_SERIES_KIND_BY_SUFFIX = {
+    "funding_rate": "funding",
+    "oi": "open_interest",
+    "taker_volume": "taker_volume",
+}
 _DATA_FINGERPRINT_DOMAIN = b"ohlryn.engine-run.data-fingerprint.v1\0"
 _STRATEGY_FINGERPRINT_DOMAIN = b"ohlryn.engine-run.strategy-fingerprint.v1\0"
 
@@ -545,31 +545,24 @@ def _read_whole_frame(
 
 
 def _series_fingerprints(engine: Backtester) -> dict[str, str]:
-    """Attest every non-price series the run read, keyed as the canonical reader keys them.
-
-    Known gap: funding rates are read from disk by the run and charged against
-    open positions, but nothing here or in the manifest attests them. The
-    canonical series vocabulary has no funding kind, so there is no honest place
-    to put them. The consequence is that an artifact cannot currently
-    distinguish an instrument that paid no funding from one whose funding file
-    was missing. Closing this needs a vocabulary change rather than a change
-    here.
-    """
+    """Attest every non-price series the run read, keyed as its canonical kind."""
 
     fingerprints: dict[str, str] = {}
     for key, frame in sorted(engine.data_provider.dataframes.items(), key=_sortable_key):
         if len(key) != 3:
             continue
         pair, timeframe, suffix = key
-        if suffix in _UNATTESTED_SERIES_SUFFIXES:
-            continue
         kind = _SERIES_KIND_BY_SUFFIX.get(suffix)
         if kind is None:
             raise EngineArtifactError(
                 f"cannot attest the {suffix!r} series the run read for {pair}: this layer "
                 "has no canonical series kind for it"
             )
-        if frame.empty:
+        # Funding preflight distinguishes a present zero-row file from a
+        # missing input before publication, so its empty canonical frame is an
+        # input receipt. Legacy strategy-loaded interval series still use an
+        # empty cache value for "not found" and therefore cannot attest it.
+        if frame.empty and kind != "funding":
             continue
         duration = parse_timeframe(timeframe)
         try:

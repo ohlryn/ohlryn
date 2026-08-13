@@ -10,19 +10,16 @@ from uuid import uuid4
 
 import numpy as np
 import pandas as pd
-from pandas.api.types import is_bool_dtype, is_numeric_dtype
 
 from ohlryn.acquisition.errors import AcquisitionError
 from ohlryn.acquisition.result import SeriesAcquisitionResult, UnavailableSegment
 from ohlryn.backtest.engine.data import resolve_series_file
 from ohlryn.data import parse_timeframe, validate_market_series_frame
 
-_SERIES_KINDS: dict[str, tuple[str | None, str]] = {
+_SERIES_KINDS: dict[str, tuple[str, str]] = {
     "oi": ("open_interest", "open_interest"),
     "taker_volume": ("taker_volume", "taker_buy_volume"),
-    # Funding is a settlement-event series, not an interval observation. Its
-    # signed value and variable cadence therefore have a separate validator.
-    "funding_rate": (None, "funding_rate"),
+    "funding_rate": ("funding", "funding_rate"),
 }
 _SERIES_COMPANIONS: dict[str, tuple[str, ...]] = {
     "oi": ("open_interest_value",),
@@ -31,7 +28,7 @@ _SERIES_COMPANIONS: dict[str, tuple[str, ...]] = {
 }
 
 
-def _kind_contract(kind: str) -> tuple[str | None, str]:
+def _kind_contract(kind: str) -> tuple[str, str]:
     try:
         return _SERIES_KINDS[kind]
     except KeyError as exc:
@@ -129,25 +126,15 @@ def canonical_series_frame(
     result = result.sort_values("date", kind="stable")
     result = result.drop_duplicates(subset=["date"], keep="last").reset_index(drop=True)
 
-    if market_kind is not None:
-        try:
-            validated = validate_market_series_frame(
-                result,
-                kind=market_kind,
-                timeframe=step,
-            )
-        except ValueError as exc:
-            raise AcquisitionError(f"acquired {kind} series is not canonical: {exc}") from exc
-        return validated.reset_index(drop=True)
-
-    values = result[value_column]
-    if (
-        not is_numeric_dtype(values.dtype)
-        or is_bool_dtype(values.dtype)
-        or (len(values) and not np.isfinite(values.to_numpy()).all())
-    ):
-        raise AcquisitionError("acquired funding_rate series must contain finite numbers")
-    return result
+    try:
+        validated = validate_market_series_frame(
+            result,
+            kind=market_kind,
+            timeframe=step,
+        )
+    except ValueError as exc:
+        raise AcquisitionError(f"acquired {kind} series is not canonical: {exc}") from exc
+    return validated.reset_index(drop=True)
 
 
 def read_stored_series(path: Path, *, kind: str, timeframe: str) -> pd.DataFrame:
