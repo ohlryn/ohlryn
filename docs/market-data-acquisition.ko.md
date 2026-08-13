@@ -76,8 +76,8 @@ timeframe을 받습니다. `download_binance_funding_rate`,
 표면은 별도 변경이며 여기서 지원한다고 주장하지 않습니다.
 
 다섯 writer 모두 리더가 이미 `{venue}/futures/` 아래에서 푸는 경로를 따릅니다:
-`{종목}-{timeframe}-oi`, `{종목}-{timeframe}-taker_volume`,
-`{종목}-8h-funding_rate`. 파일은 feather이고 타임스탬프는 aware UTC입니다.
+`{instrument}-{timeframe}-oi`, `{instrument}-{timeframe}-taker_volume`,
+`{instrument}-8h-funding_rate`. 파일은 feather이고 타임스탬프는 aware UTC입니다.
 소스가 실제로 주는 동반 값 — open-interest value, 전체 base volume,
 taker-buy quote volume — 도 파일에 남습니다. 이 변경은 manifest 증언을 만들지
 않습니다. 후속 fingerprint 계약이 식별할 안정된 경로와 canonical 내용만 남깁니다.

@@ -90,8 +90,8 @@ pd.DataFrame({
 ## 가격이 아닌 시리즈 (OI · taker volume · 관측 funding)
 
 전략은 캔들 외에 세 가지 시리즈를 읽을 수 있습니다. 캔들과 **같은 venue** 아래
-`futures/`에 두고, 이름은 `{종목}-{timeframe}-oi`,
-`{종목}-{timeframe}-taker_volume`, `{종목}-8h-funding_rate`이며 종목 표기 규칙과
+`futures/`에 두고, 이름은 `{instrument}-{timeframe}-oi`,
+`{instrument}-{timeframe}-taker_volume`, `{instrument}-8h-funding_rate`이며 종목 표기 규칙과
 feather 형식은 같습니다.
 
 수집 라이브러리는 이제 `download_binance_funding_rate`,

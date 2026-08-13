@@ -99,6 +99,39 @@ def test_a_translation_points_at_the_same_documents(english: Path, korean: Path)
 
 
 @pytest.mark.parametrize(
+    "english, korean", _translated_pairs(), ids=lambda p: p.name if isinstance(p, Path) else p
+)
+def test_a_translation_keeps_the_same_path_placeholders(english: Path, korean: Path) -> None:
+    """`{instrument}` 같은 자리표시자는 번역하지 않는다.
+
+    자리표시자는 독자가 실제 값으로 치환하는 자리다. 한 문서 안에서 어떤 것은
+    영문 키로 남고 어떤 것은 번역돼 있으면, 그것이 치환 대상인지 설명인지 가릴
+    근거가 사라진다. 실제로 그렇게 갈렸다 — `{exchange}`·`{timeframe}`은 남고
+    `{instrument}`만 `{종목}`이 되어, `{종목}-8h-funding_rate`처럼 경로 토큰 하나
+    안에서 언어가 섞였다.
+
+    산문이 아니라 **경로와 명령의 조각**을 보므로 인라인 코드 안만 검사한다.
+    `--report <이름>`처럼 꺾쇠로 쓴 설명형 자리표시자는 의미를 바꾸지 않으므로
+    번역할 수 있고, 여기서 걸리지 않는다.
+    """
+
+    def placeholders(path: Path) -> set[str]:
+        text = re.sub(r"```.*?```", "", path.read_text(encoding="utf-8"), flags=re.S)
+        return {
+            name
+            for snippet in re.findall(r"`([^`]+)`", text)
+            for name in re.findall(r"\{([^}]*)\}", snippet)
+        }
+
+    missing = placeholders(english) - placeholders(korean)
+    added = placeholders(korean) - placeholders(english)
+    assert not (missing or added), (
+        f"{korean.name}의 자리표시자가 원문과 다르다. "
+        f"원문에만: {sorted(missing)} / 번역본에만: {sorted(added)}"
+    )
+
+
+@pytest.mark.parametrize(
     "korean", [pair[1] for pair in _translated_pairs()], ids=lambda p: p.name
 )
 def test_a_translation_does_not_link_to_the_translated_filename(korean: Path) -> None:
