@@ -101,11 +101,11 @@ fail-close합니다. `is_order_eligible`은 라이브 거래 판정으로 남으
 식별합니다.
 
 시그널 콜백은 vector-backtester의 Python 콜백 모양을 유지하며, 그 종목의 실행된
-타임라인 **전체**에 대한 엔진 소유 canonical 프레임의 변경 가능한
-`pandas.DataFrame` 사본을 받습니다. 이 pass는 캔들마다가 아니라 **런당 한 번**
-돌고, 스케줄된 파라미터 변경이 발행된 컬럼을 낡게 만든 자리에서만 다시
-돕니다. 그래서 시그널은 콜백이 몇 행을 건네받았는지의 함수가 아니라 **자기 행의
-함수**여야 합니다. `calculate_indicators`·`calculate_entry_trend`·
+타임라인 **전체**에 대한 엔진 소유 canonical 프레임의 변경 가능한 shallow
+Copy-on-Write working frame을 받습니다. 이 pass는 캔들마다가 아니라 **런당 한 번**
+돌고, 스케줄된 파라미터 변경이 발행된 컬럼을 낡게 만든 자리에서만 다시 돕니다.
+그래서 시그널은 콜백이 몇 행을 건네받았는지의 함수가 아니라 **자기 행의 함수**여야
+합니다. `calculate_indicators`·`calculate_entry_trend`·
 `calculate_exit_trend`는 각각 `pandas.DataFrame`을 돌려줘야 하며, `list[dict]`
 같은 호환 모양은 거부됩니다. canonical 비교 스냅샷은 전략 코드에 결코 전달되지
 않으므로, 콜백의 제자리 변경이 검증 소스를 오염시킬 수 없습니다. 최신 행은 불리언
@@ -131,9 +131,14 @@ analyzed 메서드가 빈 DataFrame을 돌려줍니다. 콜백 pass가 도는 �
 읽기를 한정합니다. 각 전략 인스턴스가 자기 analyzed 상태를 소유하므로, 같은
 종목·timeframe의 두 전략이 서로를 덮어 publish할 수 없습니다 — 시뮬레이션 시계
 하나는 공유합니다. Provider DataFrame은 정확한 pair와 timeframe으로 키가 매겨진
-방어적 사본입니다.
+변경 격리된 Copy-on-Write snapshot입니다.
 `bot_start`는 전략 인스턴스가 런에 참여하는 구간을 엽니다. 이 런타임은
 `bot_end`를 호출하지 않습니다.
+analysis pass마다 엔진은 shallow Copy-on-Write working frame 하나를 만들고
+`indicators → entry → exit` 순서로 전달합니다. 콜백은 컬럼을 제자리에서 추가하거나
+수정하고 같은 frame을 반환할 수 있으며, 새 frame을 반환하는 방식도 지원합니다.
+서로 다른 parameter schedule variant는 별도 working frame을 받되 변경되지 않은 raw
+buffer를 공유합니다.
 모든 콜백은 파생 컬럼과 시그널 컬럼을 더하거나 갱신하는 데 벡터화된 pandas 연산을
 쓸 수 있지만, 반환하는 인덱스·행 수/순서·`date`·OHLCV 값·canonical dtype은
 건네받은 엔진 소유 `CandleFrame`을 **정확히 보존**해야 합니다. 변경은 아티팩트

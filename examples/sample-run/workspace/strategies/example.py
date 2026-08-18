@@ -9,16 +9,14 @@ class PublicToyStrategy(IStrategy):
     can_short = False
 
     async def calculate_indicators(self, pair: str, dataframe: pd.DataFrame) -> pd.DataFrame:
-        return dataframe.copy()
+        return dataframe
 
     async def calculate_entry_trend(self, pair: str, dataframe: pd.DataFrame) -> pd.DataFrame:
-        rows = dataframe.copy()
-        rows["enter_long"] = rows.index == rows.index[0]
-        return rows
+        dataframe["enter_long"] = dataframe.index == dataframe.index[0]
+        return dataframe
 
     async def calculate_exit_trend(self, pair: str, dataframe: pd.DataFrame) -> pd.DataFrame:
-        rows = dataframe.copy()
-        rows["exit_long"] = False
-        if len(rows) >= 3:
-            rows.loc[rows.index[2], "exit_long"] = True
-        return rows
+        dataframe["exit_long"] = False
+        if len(dataframe) >= 3:
+            dataframe.loc[dataframe.index[2], "exit_long"] = True
+        return dataframe

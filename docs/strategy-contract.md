@@ -139,8 +139,12 @@ an explicit `EntryTargetContext(time, pair, market_price, candle_open)` plus
 their existing `tag`: `market_price` preserves the runtime's executable price,
 while `candle_open` is the only current-candle value exposed. Strategies may
 add derived indicator and boolean signal columns with vectorized pandas
-operations. The strategy view uses an
-aware UTC `date` column and an identical stable ascending unique UTC
+operations. During one analysis pass, the engine owns one shallow Copy-on-Write
+working frame and passes it through the three signal callbacks in order. A
+callback may update it in place and return it, or return a new DataFrame; it
+does not need a defensive deep copy. Parameter-schedule variants receive
+separate working frames that share untouched raw buffers. The strategy view
+uses an aware UTC `date` column and an identical stable ascending unique UTC
 `DatetimeIndex`; the domain `CandleFrame` retains `open_time`. Engine-owned
 index, row order, `date`, OHLCV values, and canonical dtypes are immutable at
 the callback boundary. `DataProvider` exposes raw and analyzed frames as

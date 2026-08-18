@@ -132,8 +132,12 @@ base 클래스 import만 Ohlryn으로 바꾸고 세 시그널 콜백 모양은 �
 `EntryTargetContext(time, pair, market_price, candle_open)`와 기존 `tag`를
 받습니다 — `market_price`는 런타임의 체결 가능한 가격을 보존하고, `candle_open`은
 노출되는 유일한 현재 캔들 값입니다. 전략은 벡터화된 pandas 연산으로 파생 지표와
-불리언 시그널 컬럼을 더할 수 있습니다. 전략 뷰는 aware UTC `date` 컬럼과 그와
-동일한, 안정적으로 오름차순인 유일한 UTC `DatetimeIndex`를 씁니다. 도메인
+불리언 시그널 컬럼을 더할 수 있습니다. analysis pass 하나에서 엔진은 shallow
+Copy-on-Write working frame 하나를 소유하고 세 시그널 콜백에 순서대로 전달합니다.
+콜백은 제자리에서 수정한 같은 frame이나 새 DataFrame을 반환할 수 있으며 방어적
+deep copy는 필요 없습니다. parameter schedule variant는 서로 다른 working frame을
+받되 변경되지 않은 raw buffer를 공유합니다. 전략 뷰는 aware UTC `date` 컬럼과
+그와 동일한, 안정적으로 오름차순인 유일한 UTC `DatetimeIndex`를 씁니다. 도메인
 `CandleFrame`은 `open_time`을 유지합니다. 엔진이 소유하는 인덱스, 행 순서,
 `date`, OHLCV 값, canonical dtype은 콜백 경계에서 불변입니다. `DataProvider`는
 raw와 analyzed 프레임을 변경이 격리된 pandas Copy-on-Write 스냅샷으로

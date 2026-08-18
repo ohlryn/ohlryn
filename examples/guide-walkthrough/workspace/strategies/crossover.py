@@ -41,26 +41,23 @@ class CrossoverStrategy(IStrategy):
     )
 
     async def calculate_indicators(self, pair, dataframe):
-        rows = dataframe.copy()
-        rows["fast_ma"] = rows["close"].rolling(self.fast).mean()
-        rows["slow_ma"] = rows["close"].rolling(self.slow).mean()
+        dataframe["fast_ma"] = dataframe["close"].rolling(self.fast).mean()
+        dataframe["slow_ma"] = dataframe["close"].rolling(self.slow).mean()
         # A callback receives the instrument's whole executed timeline, so a
         # column has to be a function of its own row. `rolling` and `shift` are;
         # anything reading `len(dataframe)` is not.
-        rows["above"] = rows["fast_ma"] > rows["slow_ma"]
-        return rows
+        dataframe["above"] = dataframe["fast_ma"] > dataframe["slow_ma"]
+        return dataframe
 
     async def calculate_entry_trend(self, pair, dataframe):
-        rows = dataframe.copy()
-        crossed_up = rows["above"] & ~rows["above"].shift(1, fill_value=False)
-        rows["enter_long"] = crossed_up.astype(int)
-        return rows
+        crossed_up = dataframe["above"] & ~dataframe["above"].shift(1, fill_value=False)
+        dataframe["enter_long"] = crossed_up.astype(int)
+        return dataframe
 
     async def calculate_exit_trend(self, pair, dataframe):
-        rows = dataframe.copy()
-        crossed_down = ~rows["above"] & rows["above"].shift(1, fill_value=False)
-        rows["exit_long"] = crossed_down.astype(int)
-        return rows
+        crossed_down = ~dataframe["above"] & dataframe["above"].shift(1, fill_value=False)
+        dataframe["exit_long"] = crossed_down.astype(int)
+        return dataframe
 
     async def custom_stake_amount(self, current_time, pair, current_rate, side):
         return self.stake_amount

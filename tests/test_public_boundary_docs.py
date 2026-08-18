@@ -3,6 +3,26 @@
 from pathlib import Path
 
 
+def test_public_strategy_examples_use_the_engine_owned_working_frame():
+    repository = Path(__file__).parents[1]
+    examples = (
+        repository / "examples" / "sample-run" / "workspace" / "strategies" / "example.py",
+        repository / "examples" / "engine-backtest" / "workspace" / "strategies" / "example.py",
+        repository / "examples" / "guide-walkthrough" / "workspace" / "strategies" / "crossover.py",
+    )
+    for example in examples:
+        assert "dataframe.copy(" not in example.read_text(encoding="utf-8")
+
+    english = (repository / "docs" / "guide" / "writing-a-strategy.md").read_text(encoding="utf-8")
+    korean = (repository / "docs" / "guide" / "writing-a-strategy.ko.md").read_text(
+        encoding="utf-8"
+    )
+    assert "one pandas Copy-on-Write working frame" in english
+    assert "`dataframe.copy()` is unnecessary" in english
+    assert "Copy-on-Write working frame 하나" in korean
+    assert "`dataframe.copy()`는 필요 없습니다" in korean
+
+
 def test_public_entry_docs_keep_rust_strategy_acceleration_private():
     repository = Path(__file__).parents[1]
     readme = (repository / "README.md").read_text(encoding="utf-8")

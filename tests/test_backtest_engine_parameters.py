@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from datetime import timedelta
 
+import numpy as np
+import pytest
 from _engine_backtest import (
     _EPOCH,
     _PAIR,
@@ -157,6 +159,67 @@ def test_each_analyzed_parameter_set_a_schedule_switches_between_is_built_once()
 
     # The configured set, plus one for each of the two distinct scheduled ones.
     assert strategy_cls.seen == [(4, 0.0), (5, 0.0), (6, 0.0)]
+
+
+def test_parameter_variants_share_raw_buffers_until_their_working_frames_write():
+    class BufferSharingStrategy(_ScheduledExitStrategy):
+        raw_buffers: list[np.ndarray] = []
+        inherited_markers: list[bool] = []
+        markers_seen_by_entry: list[tuple[int, list[int]]] = []
+
+        async def calculate_indicators(self, pair, dataframe):
+            type(self).raw_buffers.append(dataframe["close"].to_numpy(copy=False))
+            type(self).inherited_markers.append("variant_marker" in dataframe)
+            dataframe["variant_marker"] = self.exit_on
+            return dataframe
+
+        async def calculate_entry_trend(self, pair, dataframe):
+            type(self).markers_seen_by_entry.append(
+                (self.exit_on, dataframe["variant_marker"].tolist())
+            )
+            return dataframe
+
+    strategy_cls = type(
+        "_BufferSharing",
+        (BufferSharingStrategy,),
+        {
+            "raw_buffers": [],
+            "inherited_markers": [],
+            "markers_seen_by_entry": [],
+            "param_schedule": [_window(0, 4, exit_on=5), _window(4, 8, exit_on=6)],
+        },
+    )
+
+    _run_scheduled(strategy_cls)
+
+    assert len(strategy_cls.raw_buffers) == 3
+    assert all(
+        np.shares_memory(strategy_cls.raw_buffers[0], candidate)
+        for candidate in strategy_cls.raw_buffers[1:]
+    )
+    assert strategy_cls.inherited_markers == [False, False, False]
+    assert strategy_cls.markers_seen_by_entry == [
+        (4, [4] * 8),
+        (5, [5] * 8),
+        (6, [6] * 8),
+    ]
+
+
+def test_a_scheduled_variant_must_preserve_raw_candles_before_it_is_swapped_in():
+    class RawMutatingScheduledStrategy(_ScheduledExitStrategy):
+        async def calculate_indicators(self, pair, dataframe):
+            if self.exit_on == 5:
+                dataframe.loc[:, "close"] = dataframe["close"] + 0.1
+            return dataframe
+
+    strategy_cls = type(
+        "_RawMutatingScheduled",
+        (RawMutatingScheduledStrategy,),
+        {"param_schedule": [_window(0, 4, exit_on=5)]},
+    )
+
+    with pytest.raises(ValueError, match="preserve raw candle field close"):
+        _run_scheduled(strategy_cls)
 
 
 def test_the_pass_count_does_not_grow_with_the_candles_the_windows_cover():

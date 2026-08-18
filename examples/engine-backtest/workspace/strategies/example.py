@@ -20,20 +20,17 @@ class ExampleStrategy(IStrategy):
     stake_amount = 500.0
 
     async def calculate_indicators(self, pair, dataframe):
-        rows = dataframe.copy()
-        rows["previous_close"] = rows["close"].shift(1)
-        return rows
+        dataframe["previous_close"] = dataframe["close"].shift(1)
+        return dataframe
 
     async def calculate_entry_trend(self, pair, dataframe):
-        rows = dataframe.copy()
-        rising = rows["close"] > rows["previous_close"]
-        rows["enter_long"] = (rising & ~rising.shift(1, fill_value=False)).astype(int)
-        return rows
+        rising = dataframe["close"] > dataframe["previous_close"]
+        dataframe["enter_long"] = (rising & ~rising.shift(1, fill_value=False)).astype(int)
+        return dataframe
 
     async def calculate_exit_trend(self, pair, dataframe):
-        rows = dataframe.copy()
-        rows["exit_long"] = (rows["close"] < rows["previous_close"]).astype(int)
-        return rows
+        dataframe["exit_long"] = (dataframe["close"] < dataframe["previous_close"]).astype(int)
+        return dataframe
 
     async def custom_stake_amount(self, current_time, pair, current_rate, side):
         return self.stake_amount

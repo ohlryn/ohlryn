@@ -27,21 +27,22 @@ class CrossoverStrategy(IStrategy):
     })
 
     async def calculate_indicators(self, pair, dataframe):
-        rows = dataframe.copy()
-        rows["fast_ma"] = rows["close"].rolling(self.fast).mean()
-        rows["slow_ma"] = rows["close"].rolling(self.slow).mean()
-        rows["above"] = rows["fast_ma"] > rows["slow_ma"]
-        return rows
+        dataframe["fast_ma"] = dataframe["close"].rolling(self.fast).mean()
+        dataframe["slow_ma"] = dataframe["close"].rolling(self.slow).mean()
+        dataframe["above"] = dataframe["fast_ma"] > dataframe["slow_ma"]
+        return dataframe
 
     async def calculate_entry_trend(self, pair, dataframe):
-        rows = dataframe.copy()
-        rows["enter_long"] = (rows["above"] & ~rows["above"].shift(1, fill_value=False)).astype(int)
-        return rows
+        dataframe["enter_long"] = (
+            dataframe["above"] & ~dataframe["above"].shift(1, fill_value=False)
+        ).astype(int)
+        return dataframe
 
     async def calculate_exit_trend(self, pair, dataframe):
-        rows = dataframe.copy()
-        rows["exit_long"] = (~rows["above"] & rows["above"].shift(1, fill_value=False)).astype(int)
-        return rows
+        dataframe["exit_long"] = (
+            ~dataframe["above"] & dataframe["above"].shift(1, fill_value=False)
+        ).astype(int)
+        return dataframe
 
     async def custom_stake_amount(self, current_time, pair, current_rate, side):
         return self.stake_amount
@@ -49,9 +50,16 @@ class CrossoverStrategy(IStrategy):
 
 ## 콜백이 언제 무엇을 받는가
 
-세 시그널 콜백은 **런당 한 번**, 그 종목의 실행된 타임라인 **전체**를 받습니다.
-캔들마다 한 번이 아닙니다. 그래서 `rolling`·`shift` 같은 벡터 연산을 그대로 쓸
-수 있습니다.
+세 시그널 콜백은 **분석 parameter set마다 한 번**, 그 종목의 실행된 타임라인
+**전체**를 받습니다. 캔들마다 한 번이 아니며 parameter schedule이 없으면 런당
+한 번입니다. 그래서 `rolling`·`shift` 같은 벡터 연산을 그대로 쓸 수 있습니다.
+
+엔진은 이 analysis pass를 위해 pandas Copy-on-Write working frame 하나를 소유하고
+`indicators → entry → exit` 순서로 이어서 전달합니다. 파생 컬럼과 시그널 컬럼을
+제자리에서 추가·수정한 뒤 같은 frame을 반환하면 됩니다. 방어적인
+`dataframe.copy()`는 필요 없습니다. 새 DataFrame을 만들어 반환하는 방식도 계속
+지원합니다. parameter schedule variant는 각각 별도 shallow working frame을 가지며,
+pandas가 관리하는 쓰기로 분리되기 전까지 raw OHLCV buffer를 공유합니다.
 
 이 설계에는 대가가 하나 있습니다. **시그널은 자기 행의 함수여야 하며, 받은
 프레임의 길이의 함수여서는 안 됩니다.** `dataframe.iloc[-1]`이나 `len(dataframe)`을

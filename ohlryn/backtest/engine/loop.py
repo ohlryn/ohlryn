@@ -967,16 +967,17 @@ class Backtester:
         _schedule_original_set_keys: dict[tuple[str, str], tuple] = {}
 
         async def _analyze(strategy: IStrategy, pair: str, df: pd.DataFrame) -> pd.DataFrame:
-            """Indicators, then signals."""
-            df = await strategy.calculate_indicators(pair, df)
-            df["enter_long"] = 0
-            df["enter_short"] = 0
-            df["exit_long"] = 0
-            df["exit_short"] = 0
-            df = await strategy.calculate_entry_trend(pair, df)
-            df = await strategy.calculate_exit_trend(pair, df)
-            df.index = pd.to_datetime(df["date"])
-            return df
+            """Run one analysis pass over an engine-owned Copy-on-Write frame."""
+            working = df.copy(deep=False)
+            working = await strategy.calculate_indicators(pair, working)
+            working["enter_long"] = 0
+            working["enter_short"] = 0
+            working["exit_long"] = 0
+            working["exit_short"] = 0
+            working = await strategy.calculate_entry_trend(pair, working)
+            working = await strategy.calculate_exit_trend(pair, working)
+            working.index = pd.to_datetime(working["date"])
+            return working
 
         keys = list(self.strategy_map.keys())  # [(pair, strategy_id), ...]
         if progress_callback:
@@ -1018,7 +1019,7 @@ class Backtester:
                     for key, value in values.items():
                         setattr(strategy, key, value)
                     _indicator_dfs[(strategy_id, pair, set_key)] = await _analyze(
-                        strategy, pair, raw_dataframe.copy()
+                        strategy, pair, raw_dataframe
                     )
                 for key, value in original_values.items():
                     setattr(strategy, key, value)

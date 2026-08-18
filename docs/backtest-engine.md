@@ -109,11 +109,11 @@ candles that actually ran: under a non-`always_open` calendar it identifies the
 executed frame rather than the whole input file.
 
 Signal callbacks retain the vector-backtester Python callback shape and receive
-a mutable `pandas.DataFrame` copy of the engine-owned canonical frame for the
-instrument's whole executed timeline. The pass runs once per run — and again
-only where a scheduled parameter change makes the published columns stale —
-rather than once per candle, so a signal must be a function of its own row
-rather than of how many rows the callback was handed.
+a mutable shallow Copy-on-Write working frame over the engine-owned canonical
+frame for the instrument's whole executed timeline. The pass runs once per run
+— and again only where a scheduled parameter change makes the published columns
+stale — rather than once per candle, so a signal must be a function of its own
+row rather than of how many rows the callback was handed.
 `calculate_indicators`, `calculate_entry_trend`, and `calculate_exit_trend`
 must each return a `pandas.DataFrame`; `list[dict]` and other compatibility
 shapes are rejected. The canonical comparison snapshot is never passed to
@@ -143,9 +143,14 @@ every read is bounded by the candle the loop has reached, and an explicit
 `current_time` bounds a read anywhere. Each strategy instance owns its analyzed
 state, so two strategies on one instrument and timeframe cannot publish over
 each other; they share the one simulation clock. Provider DataFrames are
-defensive copies keyed by the exact pair and timeframe.
+mutation-isolated Copy-on-Write snapshots keyed by the exact pair and timeframe.
 `bot_start` brackets a strategy instance's participation in a run; this runtime
 does not invoke `bot_end`.
+For each analysis pass, the engine creates one shallow Copy-on-Write working
+frame and passes it through `indicators → entry → exit`. The callbacks may add
+or update columns in place and return that same frame; returning a new frame is
+also supported. Distinct parameter-schedule variants receive distinct working
+frames while sharing untouched raw buffers.
 Every callback may use vectorized pandas operations to add or update derived
 and signal columns, but its returned index, row count/order, `date`, OHLCV
 values, and canonical dtypes must exactly preserve the engine-owned

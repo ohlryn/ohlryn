@@ -28,21 +28,22 @@ class CrossoverStrategy(IStrategy):
     })
 
     async def calculate_indicators(self, pair, dataframe):
-        rows = dataframe.copy()
-        rows["fast_ma"] = rows["close"].rolling(self.fast).mean()
-        rows["slow_ma"] = rows["close"].rolling(self.slow).mean()
-        rows["above"] = rows["fast_ma"] > rows["slow_ma"]
-        return rows
+        dataframe["fast_ma"] = dataframe["close"].rolling(self.fast).mean()
+        dataframe["slow_ma"] = dataframe["close"].rolling(self.slow).mean()
+        dataframe["above"] = dataframe["fast_ma"] > dataframe["slow_ma"]
+        return dataframe
 
     async def calculate_entry_trend(self, pair, dataframe):
-        rows = dataframe.copy()
-        rows["enter_long"] = (rows["above"] & ~rows["above"].shift(1, fill_value=False)).astype(int)
-        return rows
+        dataframe["enter_long"] = (
+            dataframe["above"] & ~dataframe["above"].shift(1, fill_value=False)
+        ).astype(int)
+        return dataframe
 
     async def calculate_exit_trend(self, pair, dataframe):
-        rows = dataframe.copy()
-        rows["exit_long"] = (~rows["above"] & rows["above"].shift(1, fill_value=False)).astype(int)
-        return rows
+        dataframe["exit_long"] = (
+            ~dataframe["above"] & dataframe["above"].shift(1, fill_value=False)
+        ).astype(int)
+        return dataframe
 
     async def custom_stake_amount(self, current_time, pair, current_rate, side):
         return self.stake_amount
@@ -50,9 +51,17 @@ class CrossoverStrategy(IStrategy):
 
 ## What a callback receives, and when
 
-The three signal callbacks run **once per run** and receive the instrument's
-**entire** executed timeline — not once per candle. That is what lets you use
-vectorised `rolling` and `shift` directly.
+The three signal callbacks run **once per analyzed parameter set** and receive
+the instrument's **entire** executed timeline — not once per candle. Without a
+parameter schedule that means once per run. That is what lets you use vectorised
+`rolling` and `shift` directly.
+
+The engine owns one pandas Copy-on-Write working frame for that analysis pass
+and sends it through `indicators → entry → exit` in order. Add or update derived
+and signal columns in place and return the same frame; a defensive
+`dataframe.copy()` is unnecessary. Returning a new DataFrame remains supported.
+Parameter-schedule variants get separate shallow working frames that share raw
+OHLCV buffers until pandas-managed writes detach them.
 
 The design has one cost. **A signal has to be a function of its own row, not of
 how many rows the callback was handed.** Reading `dataframe.iloc[-1]` or
