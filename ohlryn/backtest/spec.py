@@ -338,6 +338,7 @@ class BacktestSpec:
                 _coerce_strategy_config(strategy, "strategies item") for strategy in strategy_values
             ),
         )
+        _validate_strategy_ids_are_unique(self.strategies)
         if not self.strategies:
             raise SpecValidationError("strategies must contain at least one strategy")
         object.__setattr__(self, "account", _coerce_account(self.account, "account"))
@@ -686,6 +687,17 @@ def _validate_strategy_instrument_ids(
         unknown = sorted(set(instrument_ids) - registry_ids)
         if unknown:
             raise SpecValidationError(f"strategy references unknown instrument id: {unknown[0]}")
+
+
+def _validate_strategy_ids_are_unique(strategies: tuple[StrategyConfig, ...]) -> None:
+    seen: set[str] = set()
+    for strategy in strategies:
+        strategy_id = strategy.payload.get("id")
+        if type(strategy_id) is not str:
+            continue
+        if strategy_id in seen:
+            raise SpecValidationError(f"duplicate strategy id: {strategy_id}")
+        seen.add(strategy_id)
 
 
 def _coerce_strategy_config(value: object, label: str) -> StrategyConfig:

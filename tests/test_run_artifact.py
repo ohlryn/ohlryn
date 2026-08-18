@@ -284,11 +284,6 @@ def test_manifest_normalizes_hostile_cyclic_spec_copy_error() -> None:
     [
         (({"window": 20},), {"alpha": _FINGERPRINT_A}, "strategy payload id"),
         (({"id": ""},), {"alpha": _FINGERPRINT_A}, "strategy payload id"),
-        (
-            ({"id": "alpha"}, {"id": "alpha"}),
-            {"alpha": _FINGERPRINT_A},
-            "duplicate strategy id: alpha",
-        ),
         (({"id": "alpha"},), {"other": _FINGERPRINT_A}, "exactly match strategy ids"),
     ],
 )
@@ -302,6 +297,25 @@ def test_manifest_requires_exact_strategy_provenance_coverage(
     spec = replace(_spec(), strategies=tuple(StrategyConfig(item) for item in strategies))
     with pytest.raises(SpecValidationError, match=message):
         replace(_manifest(), spec=spec, strategy_fingerprints=fingerprints)
+
+
+def test_manifest_defensively_rejects_duplicate_strategy_ids_after_corrupt_spec_copy(
+    monkeypatch,
+) -> None:
+    from ohlryn.backtest import BacktestSpec, SpecValidationError, StrategyConfig
+
+    spec = _spec()
+    object.__setattr__(
+        spec,
+        "strategies",
+        (StrategyConfig({"id": "alpha"}), StrategyConfig({"id": "alpha"})),
+    )
+    # A canonical copy normally repairs hostile state through BacktestSpec validation.
+    # Bypass only that defense to prove RunManifest retains its independent guard.
+    monkeypatch.setattr(BacktestSpec, "copy", lambda self: self)
+
+    with pytest.raises(SpecValidationError, match="duplicate strategy id: alpha"):
+        replace(_manifest(), spec=spec, strategy_fingerprints={"alpha": _FINGERPRINT_A})
 
 
 @pytest.mark.parametrize(

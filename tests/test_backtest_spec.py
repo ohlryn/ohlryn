@@ -202,6 +202,40 @@ def test_strategy_configs_cannot_override_profile_scope_and_preserve_order():
     assert [strategy.payload["id"] for strategy in spec.strategies] == ["first", "second"]
 
 
+@pytest.mark.parametrize("surface", ["complete", "composed", "direct"])
+def test_resolved_spec_rejects_duplicate_strategy_ids_before_references(surface):
+    from ohlryn.config import (
+        BacktestSpec,
+        SpecValidationError,
+        compose_backtest_spec,
+        load_backtest_spec,
+    )
+
+    profile = _required_profile_payload()
+    strategies = [
+        {"id": "duplicate", "instrument_ids": ["BTC-USDT"]},
+        {"id": "duplicate", "instrument_ids": ["UNKNOWN"]},
+    ]
+
+    with pytest.raises(SpecValidationError) as error:
+        if surface == "complete":
+            load_backtest_spec(
+                json.dumps({"schema_version": 1, **profile, "strategies": strategies})
+            )
+        elif surface == "composed":
+            compose_backtest_spec(
+                json.dumps({"schema_version": 1, **profile}),
+                [
+                    json.dumps({"schema_version": 1, "strategy": strategy})
+                    for strategy in strategies
+                ],
+            )
+        else:
+            BacktestSpec(schema_version=1, strategies=tuple(strategies), **profile)
+
+    assert str(error.value) == "duplicate strategy id: duplicate"
+
+
 def test_compose_rejects_bare_strategy_document_string():
     from ohlryn.config import SpecValidationError, compose_backtest_spec
 

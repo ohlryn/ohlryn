@@ -160,6 +160,14 @@ def test_the_engine_is_configured_from_the_document_it_was_given(workspace: Path
     assert list(engine.strategy_map) == [(_PAIR, "example")]
 
 
+def test_duplicate_strategy_ids_fail_before_strategy_or_candle_io(tmp_path: Path) -> None:
+    document = _spec_document()
+    document["strategies"] = [document["strategies"][0], dict(document["strategies"][0])]
+
+    with pytest.raises(SpecValidationError, match="duplicate strategy id: example"):
+        _build(tmp_path, document)
+
+
 def test_disabled_cost_components_are_configured_as_no_cost(workspace: Path) -> None:
     # An enabled component states a rate; a disabled one states none, and the
     # engine takes a number either way.
