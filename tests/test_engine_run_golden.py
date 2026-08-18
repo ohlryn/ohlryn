@@ -67,6 +67,15 @@ _CASES: dict[str, dict[str, object]] = {
         "closes": _CRASH_CLOSES,
         "margin_mode": "isolated",
     },
+    # The same run as `signal_entry_and_exit` on a two-unit contract. Sizing is
+    # stake-driven, so the money is expected to match that case exactly and the
+    # quantities to be half of it; a separate digest is what records that the
+    # published bytes differ only where quantity is written down.
+    "contract_multiplier": {
+        "strategy_cls": _EnterThenExitStrategy,
+        "closes": _CLOSES,
+        "multiplier": 2,
+    },
 }
 
 # A digest moves for two different reasons, and telling them apart is the whole
@@ -80,7 +89,12 @@ _CASES: dict[str, dict[str, object]] = {
 # 2026-08-18 re-baseline, on renaming account permission fields to
 # max_leverage/short_enabled. The datasets do not move; only the canonical spec
 # and the fingerprints that attest it change.
+# 2026-08-18, on the engine reading the declared instrument registry. The four
+# cases above are byte-identical over that change: their registries declare
+# `multiplier: 1`, and a one-unit contract is what the engine assumed before it
+# was told. The new case is the first run on a contract worth more than one unit.
 _EXPECTED_DIGESTS: dict[str, str] = {
+    "contract_multiplier": "96edda932f4a8aa25d00abb8d33e75881061ffabb79ed0236b350e48cb80b895",
     "levered_liquidation": "d74eb0fdf25cc1868d459533fd7c1804a217719c87dddbe284b49cd44f97cf0e",
     "scale_in": "ff44d8464db38a2d39749536eb442667a355cafbb9f2d2e732fbda1840a40643",
     "short_round_trip": "89302d1d29b6be0b72764b0e5df45b150254bd04577bf449d69a2d6ce89eb3e4",
@@ -88,7 +102,7 @@ _EXPECTED_DIGESTS: dict[str, str] = {
 }
 
 
-def _spec(*, naked_short: bool = False, margin_policy: str = "cross"):
+def _spec(*, naked_short: bool = False, margin_policy: str = "cross", multiplier: int = 1):
     from ohlryn.backtest import (
         AccountSpec,
         BacktestSpec,
@@ -120,7 +134,7 @@ def _spec(*, naked_short: bool = False, margin_policy: str = "cross"):
                 currency="EXAMPLE",
                 settlement_currency="USDT",
                 instrument_type="spot",
-                multiplier=1,
+                multiplier=multiplier,
             ),
         ),
         cost_model=CostModelSpec(
@@ -180,6 +194,8 @@ def _run_case(case: dict) -> Backtester:
         apply_funding_fee=False,
         pair_session_map={_PAIR: "always_open"},
         data_provider=provider,
+        instruments=_spec(multiplier=int(case.get("multiplier", 1))).instruments,
+        settlement_currency="USDT",
     )
     engine.run()
     return engine
@@ -191,6 +207,7 @@ def _publish_case(case: dict, tmp_path: Path):
         spec=_spec(
             naked_short=bool(case.get("naked_short")),
             margin_policy=str(case.get("margin_mode", "cross")),
+            multiplier=int(case.get("multiplier", 1)),
         ),
         output_root=tmp_path / "runs",
         run_id=_RUN_ID,

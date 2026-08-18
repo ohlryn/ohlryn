@@ -234,13 +234,19 @@ def _require_same_configuration(spec: BacktestSpec, engine: Backtester) -> None:
     anywhere reporting an error.
 
     Only values that exist on both sides are checked. What does not, and so
-    remains the caller's uncorroborated word: every instrument's metadata, the
-    calendar, the execution and mark policies, the settlement currency and any
-    FX conversion, and the funding *rate* (the run reads funding from data rather
-    than from the specification). The account's margin permissions now do exist
-    on both sides: strategy leverage remains position-level, while the engine
-    carries the optional account ceiling and naked-short permission it enforced
-    at fills.
+    remains the caller's uncorroborated word: the calendar, the execution and
+    mark policies, the settlement currency and any FX conversion, and the
+    funding *rate* (the run reads funding from data rather than from the
+    specification). The account's margin permissions now do exist on both
+    sides: strategy leverage remains position-level, while the engine carries
+    the optional account ceiling and naked-short permission it enforced at
+    fills.
+
+    Instrument metadata is a narrower gap than it was. A run assembled from a
+    specification is handed that specification's registry, so its multipliers
+    and currencies cannot disagree with what is written down. An engine built
+    by hand and published against a specification still can, because nothing
+    below compares the two registries.
 
     The engine's portfolio-margin setting is the mirror image -- an input the
     run used that the specification has no field for, so the manifest cannot say

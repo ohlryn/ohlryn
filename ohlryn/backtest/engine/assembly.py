@@ -184,6 +184,10 @@ def build_engine(
             maintenance_margin_rate=spec.liquidation_policy.maintenance_margin_rate,
             apply_funding_fee=bool(cost_model.funding.enabled),
             pair_session_map=pair_session_map,
+            # The document's own instrument registry, rather than metadata the
+            # engine would otherwise invent per pair on its first fill.
+            instruments=spec.instruments,
+            settlement_currency=account.settlement_currency,
             # Netting the marks of one underlying's positions against each other
             # is what the run's mark policy declares, and the only thing this
             # engine varies about marking. Left unpassed, a run declaring netted

@@ -160,6 +160,7 @@ def test_trade_runtime_codecs_and_helpers_preserve_public_contract():
         "side",
         "stake_amount",
         "amount",
+        "multiplier",
         "leverage",
         "stop_loss",
         "initial_stop_loss",

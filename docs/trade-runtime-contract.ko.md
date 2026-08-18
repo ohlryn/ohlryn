@@ -29,6 +29,10 @@
   동적 포지션 필드를 복원합니다. 그래서 legacy 페이로드가 여전히 `id`를
   생략하더라도 라이브 포지션 상태가 승인된 코덱 필드 안에서 무손실
   왕복합니다.
+- `Trade.multiplier`는 `amount` 한 계약이 나타내는 base 단위 수다. 이 포지션이
+  뜻하는 notional은 언제나 `price * amount * multiplier`다. 기본값은 `1.0`이고,
+  이 필드가 없는 payload는 `Trade.from_dict()`가 `1.0`으로 읽는다 — 수량을
+  base asset 단위로 직접 센 포지션이다.
 - `Trade.calculate_unrealized_pnl()`은 `current_average_price <= 0`일 때
   `entry_price`로 되돌아갑니다.
 - `Trade.calculate_unrealized_pnl_pct()`는 `current_average_price <= 0`일 때

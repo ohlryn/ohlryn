@@ -10,6 +10,7 @@ pair is allowed to create or increase exposure.
 import asyncio
 import logging
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
@@ -36,7 +37,7 @@ from ohlryn.backtest.execution import (
 )
 from ohlryn.backtest.risk import resolve_isolated_liquidation_price
 from ohlryn.backtest.schedule import ParameterSchedule, ParameterScheduleCursor
-from ohlryn.backtest.spec import MarginPolicy, MarginSpec
+from ohlryn.backtest.spec import InstrumentSpec, MarginPolicy, MarginSpec
 from ohlryn.data import parse_timeframe
 from ohlryn.models.trade import (
     EntryCandidate,
@@ -152,6 +153,18 @@ class StrategyRun:
     market_type: MarketType | None = None
 
 
+def _stake_for_quantity(quantity: float, position: Trade, price: float) -> float:
+    """The stake a quantity of one position is worth at a price.
+
+    The inverse of the sizing the executor applies, so a reduce stated as a
+    quantity reduces that quantity. Both directions carry the contract
+    multiplier, or a take profit on a two-unit contract would close half of
+    what it asked for.
+    """
+
+    return (quantity * price * position.multiplier) / position.leverage
+
+
 class Backtester:
     """Run one or more strategies over a shared account and timeline."""
 
@@ -172,6 +185,8 @@ class Backtester:
         apply_funding_fee: bool,
         pair_session_map: dict[str, str],
         account_margin: MarginSpec | None = None,
+        instruments: Sequence[InstrumentSpec] | None = None,
+        settlement_currency: str | None = None,
         portfolio_margin: bool = False,
         data_provider: HistoricalDataSource | None = None,
         risk_manager: RiskManager | None = None,
@@ -309,6 +324,14 @@ class Backtester:
                 if ":" in pair:
                     self.data_provider.load_funding_rate(pair)
 
+        # A declared registry has to cover everything the run trades. Refusing
+        # here rather than at the first fill keeps a pair the document never
+        # declared from reaching the ledger under invented metadata, which is
+        # the whole reason the registry is handed over.
+        if instruments is not None:
+            undeclared = sorted(set(self.pairs) - {instrument.id for instrument in instruments})
+            if undeclared:
+                raise ValueError(f"the instrument registry declares nothing for {undeclared}")
         self.executor = EnsemblePositionManager(
             initial_capital=initial_capital,
             commission_rate=commission_rate,
@@ -317,6 +340,8 @@ class Backtester:
             repository=self.repository,
             strategy_weights=strategy_weights,
             account_margin=account_margin,
+            instruments=instruments,
+            settlement_currency=settlement_currency,
         )
         self.account_margin = self.executor.account_margin
         for strategy in self.strategies:
@@ -648,13 +673,13 @@ class Backtester:
                 if tp_req.percent < 1.0:
                     is_full_close = False
                     target_amount_to_reduce = current_position.current_amount * tp_req.percent
-                    reduce_stake = (
-                        target_amount_to_reduce * close_price
-                    ) / current_position.leverage
+                    reduce_stake = _stake_for_quantity(
+                        target_amount_to_reduce, current_position, close_price
+                    )
             elif tp_req.amount is not None:
                 if tp_req.amount < current_position.current_amount:
                     is_full_close = False
-                    reduce_stake = (tp_req.amount * close_price) / current_position.leverage
+                    reduce_stake = _stake_for_quantity(tp_req.amount, current_position, close_price)
 
             tag = tp_req.tag if tp_req.tag else "take_profit"
 
@@ -813,28 +838,12 @@ class Backtester:
                 # in that underlying's net direction, so a long spot and short
                 # perpetual on the same coin cancel instead of both being marked
                 # against themselves.
-                net_by_underlying: dict[str, float] = {}
-                pairs_by_underlying: dict[str, list[str]] = {}
-                for pair, _sid, position in self.executor.get_all_positions():
-                    underlying = pair.split("/")[0]
-                    notional = abs(position.current_amount) * prices.get(pair, 0.0)
-                    signed = notional if position.side == PositionSide.LONG else -notional
-                    net_by_underlying[underlying] = net_by_underlying.get(underlying, 0.0) + signed
-                    pairs_by_underlying.setdefault(underlying, []).append(pair)
-                for underlying, net in net_by_underlying.items():
-                    for pair in pairs_by_underlying[underlying]:
-                        cur = prices.get(pair, 0.0)
-                        if net > 0:  # net long -> worst case at the candle low
-                            worst_case_prices[pair] = min(
-                                worst_case_prices.get(pair, float("inf")),
-                                low_prices.get(pair, cur),
-                            )
-                        elif net < 0:  # net short -> worst case at the candle high
-                            worst_case_prices[pair] = max(
-                                worst_case_prices.get(pair, 0.0), high_prices.get(pair, cur)
-                            )
-                        else:  # net flat -> no worst-case shock
-                            worst_case_prices[pair] = cur
+                # The same marking the equity curve uses, asked for once rather
+                # than restated here: a run that nets a hedge for its equity and
+                # not for its liquidation is reporting one book as two.
+                marks = self.executor.net_worst_best_marks(prices, low_prices, high_prices)
+                for pair, (worst_price, _best_price) in marks.items():
+                    worst_case_prices[pair] = worst_price
             else:
                 # Separate accounts: each position is shocked against itself,
                 # so a hedge across two pairs is counted twice. A delta-neutral

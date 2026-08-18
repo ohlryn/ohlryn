@@ -323,7 +323,7 @@ class AccountLedger:
             self._cost_model,
             reference_price=reference_price,
             quantity=quantity,
-            multiplier=instrument.multiplier,
+            multiplier=instrument.contract_size,
             side=side,
             effect=PositionEffect.OPEN,
         )
@@ -394,7 +394,7 @@ class AccountLedger:
             self._cost_model,
             reference_price=reference_price,
             quantity=quantity,
-            multiplier=instrument.multiplier,
+            multiplier=instrument.contract_size,
             side=position.side,
             effect=PositionEffect.ADD,
         )
@@ -494,14 +494,14 @@ class AccountLedger:
             self._cost_model,
             reference_price=reference_price,
             quantity=quantity,
-            multiplier=instrument.multiplier,
+            multiplier=instrument.contract_size,
             side=position.side,
             effect=PositionEffect.REDUCE,
         )
         realized = (
             (fill_cost.execution_price - position.entry_execution_price)
             * quantity
-            * instrument.multiplier
+            * instrument.contract_size
             * position.side.value
         )
         _require_finite_number(realized, "ledger reduce realized_pnl")
@@ -577,14 +577,14 @@ class AccountLedger:
             self._cost_model,
             reference_price=reference_price,
             quantity=position.quantity,
-            multiplier=instrument.multiplier,
+            multiplier=instrument.contract_size,
             side=position.side,
             effect=PositionEffect.CLOSE,
         )
         final_leg_pnl = (
             (fill_cost.execution_price - position.entry_execution_price)
             * position.quantity
-            * instrument.multiplier
+            * instrument.contract_size
             * position.side.value
         )
         _require_finite_number(final_leg_pnl, "ledger trade final leg pnl")
@@ -689,7 +689,7 @@ class AccountLedger:
         if reference_price <= 0:
             raise SpecValidationError("ledger funding reference_price must be greater than zero")
         timestamp = require_utc_datetime(timestamp, "ledger funding timestamp")
-        notional = reference_price * position.quantity * instrument.multiplier
+        notional = reference_price * position.quantity * instrument.contract_size
         _require_finite_number(notional, "ledger funding notional")
         rate = _require_finite_number(rate, "ledger funding rate")
         amount = calculate_funding_cost(
@@ -799,11 +799,11 @@ class AccountLedger:
                 marks[position.instrument_id],
                 f"ledger equity {label} for {position.instrument_id}",
             )
-            position_value = position_value + (position.quantity * mark * instrument.multiplier)
+            position_value = position_value + (position.quantity * mark * instrument.contract_size)
             unrealized_pnl = unrealized_pnl + (
                 (mark - position.entry_execution_price)
                 * position.quantity
-                * instrument.multiplier
+                * instrument.contract_size
                 * position.side.value
             )
         if self._margin.policy is MarginPolicy.CASH:

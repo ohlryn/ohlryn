@@ -103,6 +103,51 @@ optional for compatibility with strategies whose existing public contract does
 not declare instrument ownership there. An executable `BacktestSpec` requires
 at least one strategy and one instrument.
 
+## What the instrument registry decides
+
+`instruments[]` is not provenance the run writes down and ignores. The engine
+reads it directly and never invents metadata for a pair it is asked to trade;
+a run whose registry omits a traded instrument is refused before it walks a
+candle.
+
+**`multiplier` is optional, and absent is not one.** No supported venue
+publishes a contract multiplier, so requiring one would make every document
+assert a contract convention it was never told about. An instrument that
+declares none is counted in its own base asset. Writing `1` instead would be
+indistinguishable from a document stating that this instrument's contract *is*
+one base unit, which is the same distinction the venue metadata pass keeps.
+
+**When declared, `multiplier` is the base units one contract stands for.** Quantity is counted
+in contracts everywhere -- fills, positions, the trade dataset -- so every
+notional is `price * quantity * multiplier`, and that one definition carries
+commission, slippage, realized and unrealized profit, position margin,
+maintenance margin and funding.
+
+Sizing is stake-driven: a strategy states the quote-currency margin it wants to
+commit, so `quantity = stake * leverage / (price * multiplier)`. The
+consequence is worth stating plainly, because it is easy to expect the
+opposite: **a multiplier changes the unit quantity is counted in and nothing
+about the money.** The same stake on a 2x contract buys half as many contracts
+over the same notional, pays the same commission, and realizes the same
+profit. What it buys is a quantity in the venue's own contract units rather
+than one this runtime made up.
+
+**`currency` is the underlying.** Under `underlying_netting` it is what decides
+which positions net against each other, rather than a prefix read off the
+instrument id -- so a hedge whose two legs are named differently still nets.
+
+**`settlement_currency` must be the account's.** This runtime converts nothing
+between currencies, so an instrument settling elsewhere needs an FX route the
+runtime then refuses to run; the boundary is preserved rather than crossed.
+
+**`type` is recorded and never executed on.** Nothing in a run branches on it.
+Whether funding accrues follows the settlement suffix in the instrument id, and
+where candles are read from follows the run's `data.market_type`. The
+vocabulary is closed to `spot`, `perpetual` and `synthetic` so the record stays
+comparable between runs -- an open string would let one document say
+`perpetual` and the next say `perp` about the same instrument with nothing able
+to disagree.
+
 Resolved values use JSON-compatible types with string object keys. Integers are
 limited to 512 decimal digits in both JSONC and direct constructors. This
 resource bound is far above domain-scale money and precision inputs while

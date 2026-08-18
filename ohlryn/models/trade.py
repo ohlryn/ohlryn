@@ -200,6 +200,11 @@ class Trade:
     stake_amount: float
     amount: float
     leverage: int
+    # Base units per contract. ``amount`` counts contracts, so every notional
+    # this position implies is ``price * amount * multiplier``. One is the
+    # ordinary case -- a pair quoted directly in its base asset -- and is the
+    # default so a caller with no contract to declare states nothing.
+    multiplier: float = 1.0
     id: int | None = None
     exit_date: datetime | None = None
     exit_price: float | None = None
@@ -258,7 +263,9 @@ class Trade:
             avg_price = (
                 self.current_average_price if self.current_average_price > 0 else self.entry_price
             )
-            realized_pnl = (order.avg_price - avg_price) * order.amount * self.side.value
+            realized_pnl = (
+                (order.avg_price - avg_price) * order.amount * self.multiplier * self.side.value
+            )
             order.realized_pnl = realized_pnl
             self.pnl += realized_pnl
             self.current_amount -= order.amount
@@ -276,7 +283,9 @@ class Trade:
             avg_price = (
                 self.current_average_price if self.current_average_price > 0 else self.entry_price
             )
-            realized_pnl = (order.avg_price - avg_price) * order.amount * self.side.value
+            realized_pnl = (
+                (order.avg_price - avg_price) * order.amount * self.multiplier * self.side.value
+            )
             order.realized_pnl = realized_pnl
             self.pnl += realized_pnl
             self.current_amount -= order.amount
@@ -323,7 +332,7 @@ class Trade:
         avg_price = (
             self.current_average_price if self.current_average_price > 0 else self.entry_price
         )
-        return (current_price - avg_price) * self.current_amount * self.side.value
+        return (current_price - avg_price) * self.current_amount * self.multiplier * self.side.value
 
     def calculate_unrealized_pnl_pct(self, current_price: float) -> float:
         if self.current_average_price <= 0:
@@ -373,6 +382,7 @@ class Trade:
             "side": self.side.name,
             "stake_amount": self.stake_amount,
             "amount": self.amount,
+            "multiplier": self.multiplier,
             "leverage": self.leverage,
             "stop_loss": self.stop_loss,
             "initial_stop_loss": self.initial_stop_loss,
@@ -415,6 +425,9 @@ class Trade:
             side=getattr(PositionSide, data["side"]),
             stake_amount=data["stake_amount"],
             amount=data["amount"],
+            # A payload written before instruments declared a contract size
+            # describes a position counted directly in its base asset.
+            multiplier=data.get("multiplier", 1.0),
             leverage=data["leverage"],
             stop_loss=data["stop_loss"],
             initial_stop_loss=data.get("initial_stop_loss"),

@@ -67,7 +67,7 @@
     },
     "account.instrument": {
       "state": "supported",
-      "notes": "A backtest run settles one or more instruments through a single account in one settlement currency. FX conversion between an instrument's currency and the account's, and live account behavior, remain unsupported."
+      "notes": "A backtest run settles one or more instruments through a single account in one settlement currency. The declared registry is what the run executes on: its contract multiplier decides how many contracts a stake buys and is applied to every notional, and its currency is the underlying positions net against. FX conversion between an instrument's currency and the account's, and live account behavior, remain unsupported."
     },
     "calendar.trading": {
       "state": "supported",

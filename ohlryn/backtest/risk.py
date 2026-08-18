@@ -578,7 +578,7 @@ def _unrealized_pnl(
         lambda: (
             (mark_price - position.entry_price)
             * position.quantity
-            * instrument.multiplier
+            * instrument.contract_size
             * position.side.value
         ),
         "liquidation unrealized PnL",
@@ -591,7 +591,7 @@ def _exact_signed_exposures(
     instrument: InstrumentSpec,
 ) -> tuple[Fraction, Fraction]:
     quantity = Fraction(str(position.quantity))
-    multiplier = Fraction(str(instrument.multiplier))
+    multiplier = Fraction(str(instrument.contract_size))
     direction = Fraction(position.side.value)
     signed_base = quantity * multiplier * direction
     signed_close_notional = abs(Fraction(str(candle.close))) * signed_base
@@ -648,7 +648,7 @@ def _maintenance_margin(
     instrument: InstrumentSpec,
     rate: int | float,
 ) -> int | float:
-    return _maintenance_margin_amount(price, position.quantity, instrument.multiplier, rate)
+    return _maintenance_margin_amount(price, position.quantity, instrument.contract_size, rate)
 
 
 def _liquidation_event(
@@ -671,7 +671,7 @@ def _liquidation_event(
         mark_price=mark_price,
         liquidation_price=liquidation_price,
         quantity=position.quantity,
-        multiplier=instrument.multiplier,
+        multiplier=instrument.contract_size,
         unrealized_pnl=unrealized_pnl,
         maintenance_margin=maintenance_margin,
     )

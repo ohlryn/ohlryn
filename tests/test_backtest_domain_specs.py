@@ -142,6 +142,37 @@ def test_instrument_requires_explicit_identity_currency_and_multiplier():
         )
 
 
+def test_instrument_type_is_a_closed_recorded_vocabulary():
+    """The type is recorded, never executed on, so it has to stay comparable.
+
+    Nothing branches on this value -- funding follows the settlement suffix in
+    the id and candle routing follows the run's `market_type` -- which is
+    exactly why an open string is worse here than elsewhere: two documents
+    could describe the same instrument as `perpetual` and `perp` and nothing
+    in a run would ever disagree with either.
+    """
+
+    from ohlryn.config import InstrumentSpec, SpecValidationError
+
+    instrument = InstrumentSpec(
+        id="BTC-USDT",
+        currency="BTC",
+        settlement_currency="USDT",
+        instrument_type="perpetual",
+        multiplier=1,
+    )
+    assert instrument.instrument_type == "perpetual"
+
+    with pytest.raises(SpecValidationError, match="instrument type"):
+        InstrumentSpec(
+            id="BTC-USDT",
+            currency="BTC",
+            settlement_currency="USDT",
+            instrument_type="perp",
+            multiplier=1,
+        )
+
+
 def test_cost_model_requires_explicit_components_and_decimal_fraction_rates():
     from ohlryn.config import CostComponentSpec, CostModelSpec, FundingCostSpec
 

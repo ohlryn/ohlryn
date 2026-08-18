@@ -11,6 +11,7 @@ policy behind the equity curve.
 
 import logging
 import math
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from itertools import count
 
@@ -24,6 +25,7 @@ from ohlryn.backtest.spec import (
     CostModelSpec,
     FundingCostSpec,
     InstrumentSpec,
+    InstrumentType,
     MarginPolicy,
     MarginSpec,
     SpecValidationError,
@@ -40,6 +42,9 @@ from ohlryn.strategy.services import Repository
 
 logger = logging.getLogger(__name__)
 
+# The settlement currency a direct engine caller gets when it states no
+# account. A caller that builds from a specification always states one, so
+# this stands in only where there is no document to read it from.
 _LEDGER_SETTLEMENT = "QUOTE"
 
 
@@ -84,6 +89,7 @@ def _net_worst_best_marks(
     prices: dict[str, float],
     low_prices: dict[str, float] | None,
     high_prices: dict[str, float] | None,
+    underlying_of: Callable[[str], str],
 ) -> dict[str, tuple[float, float]]:
     """Mark every position on one underlying by that underlying's net direction.
 
@@ -102,6 +108,7 @@ def _net_worst_best_marks(
     Args:
         positions: [(pair, position)] where each position carries a side and
             a current amount.
+        underlying_of: the asset a pair's exposure nets against.
 
     Returns:
         {pair: (worst_price, best_price)}
@@ -109,8 +116,8 @@ def _net_worst_best_marks(
     net_by_underlying: dict[str, float] = {}
     pairs_by_underlying: dict[str, list[str]] = {}
     for pair, position in positions:
-        underlying = pair.split("/")[0]
-        notional = abs(position.current_amount) * prices.get(pair, 0.0)
+        underlying = underlying_of(pair)
+        notional = abs(position.current_amount) * position.multiplier * prices.get(pair, 0.0)
         signed = notional if position.side == PositionSide.LONG else -notional
         net_by_underlying[underlying] = net_by_underlying.get(underlying, 0.0) + signed
         pairs_by_underlying.setdefault(underlying, []).append(pair)
@@ -141,6 +148,8 @@ class PositionManager:
         market_type: MarketType,
         repository: Repository,
         account_margin: MarginSpec | None = None,
+        instruments: Sequence[InstrumentSpec] | None = None,
+        settlement_currency: str | None = None,
     ):
         self.initial_capital = initial_capital
         self.commission_rate = commission_rate
@@ -169,10 +178,19 @@ class PositionManager:
         # The permissions below stay deliberately permissive because the ledger
         # describes accounting, not the public account contract. `_ledger_open`
         # enforces that contract before asking this ledger to mutate.
-        # Instruments register lazily on first fill.
+        # The declared registry is the instrument metadata this manager trades
+        # on. Without one -- a direct engine caller with no document behind it --
+        # instruments are still derived per pair on first fill, but only from
+        # what the pair itself already says.
+        self._settlement_currency = settlement_currency or _LEDGER_SETTLEMENT
+        self._registry: dict[str, InstrumentSpec] | None = (
+            {instrument.id: instrument for instrument in instruments}
+            if instruments is not None
+            else None
+        )
         self._ledger = AccountLedger(
             AccountSpec(
-                settlement_currency=_LEDGER_SETTLEMENT,
+                settlement_currency=self._settlement_currency,
                 initial_cash=_numeric_or_zero(initial_capital),
                 margin=MarginSpec(
                     policy=MarginPolicy.CROSS,
@@ -182,7 +200,9 @@ class PositionManager:
             self._ohlryn_cost_model,
         )
         self._ledger_ids: dict[object, str] = {}
-        self._ledger_pairs: set[str] = set()
+        # The instrument metadata every registered pair trades on, declared
+        # or derived. Doubles as the record of what the ledger already knows.
+        self._instrument_specs: dict[str, InstrumentSpec] = {}
         self._ledger_seq = count(1)
         # Cash movement settled outside the ledger. Only a position the ledger
         # does not hold reaches this path.
@@ -192,11 +212,66 @@ class PositionManager:
         self.equity_curve: list[dict] = []
         self.market_type = market_type
         self._order_id_counter = count(1)
+        # A declared instrument registers up front rather than on its first
+        # fill: settling in a currency the account does not hold is a property
+        # of the document, and it should be refused before a run walks candles
+        # rather than midway through one.
+        for instrument in (self._registry or {}).values():
+            self._register(instrument)
+
+    @property
+    def settlement_currency(self) -> str:
+        """The single currency this manager's account and instruments settle in."""
+        return self._settlement_currency
+
+    def instrument(self, pair: str) -> InstrumentSpec:
+        """The instrument metadata this manager trades ``pair`` on.
+
+        Answers the declared registry entry when a specification supplied one,
+        and otherwise the entry derived from the pair itself.
+        """
+        self._ensure_instrument(pair)
+        return self._instrument_specs[pair]
 
     @property
     def account_margin(self) -> MarginSpec:
         """Public permissions enforced before this manager mutates its ledger."""
         return self._account_margin
+
+    def _active_positions(self) -> list[tuple[str, Trade]]:
+        """Every open position as ``(pair, position)``, however the book is keyed."""
+        return [(pair, position) for pair, position in self.current_trades.items() if position]
+
+    def net_worst_best_marks(
+        self,
+        prices: dict[str, float],
+        low_prices: dict[str, float] | None = None,
+        high_prices: dict[str, float] | None = None,
+    ) -> dict[str, tuple[float, float]]:
+        """Worst and best mark per pair under underlying netting.
+
+        Published because the equity curve and the liquidation check mark the
+        same book and have to mark it the same way. Held apart they drifted:
+        one grouped by the declared underlying and the other by a prefix read
+        off the pair id, so one run could net a hedge for its equity and not
+        for its liquidation.
+        """
+        active = [
+            (pair, position)
+            for pair, position in self._active_positions()
+            if prices.get(pair) is not None
+        ]
+        return _net_worst_best_marks(active, prices, low_prices, high_prices, self._underlying)
+
+    def _underlying(self, pair: str) -> str:
+        """The asset a pair's exposure nets against under portfolio margin.
+
+        The declared registry names it as the instrument's currency. Netting
+        reads it from there rather than splitting the pair's id, so a document
+        that states an underlying its id does not spell -- an inverse contract,
+        a venue with its own symbol grammar -- still nets its hedge.
+        """
+        return self.instrument(pair).currency
 
     def recorded_cost_events(self) -> tuple[CostEvent, ...]:
         """Every cost application the account ledger recorded during this run.
@@ -235,20 +310,36 @@ class PositionManager:
     def _trade_key(self, trade: Trade) -> object:
         return trade.pair
 
+    def _register(self, instrument: InstrumentSpec) -> None:
+        self._ledger.register_instrument(instrument)
+        self._instrument_specs[instrument.id] = instrument
+
     def _ensure_instrument(self, pair: str) -> None:
-        if pair in self._ledger_pairs:
+        if pair in self._instrument_specs:
             return
-        base_currency = pair.split("/")[0] or pair
-        self._ledger.register_instrument(
-            InstrumentSpec(
-                id=pair,
-                currency=base_currency,
-                settlement_currency=_LEDGER_SETTLEMENT,
-                instrument_type="perp",
-                multiplier=1,
-            )
+        if self._registry is not None:
+            # Every declared instrument was registered at construction, so a
+            # pair still missing here is one the document never declared.
+            raise SpecValidationError(f"{pair} is not in the declared instrument registry")
+        self._register(self._derived_instrument(pair))
+
+    def _derived_instrument(self, pair: str) -> InstrumentSpec:
+        """Instrument metadata for a pair no document declared.
+
+        Nothing is invented that the pair does not already say. The base
+        currency is the pair's own base, and the instrument type follows the
+        `:` convention that already decides funding elsewhere in the loop --
+        the type is recorded rather than read, so deriving it from the same
+        convention keeps it from ever contradicting what the run does.
+        """
+
+        return InstrumentSpec(
+            id=pair,
+            currency=pair.split("/")[0] or pair,
+            settlement_currency=self._settlement_currency,
+            instrument_type=(InstrumentType.PERPETUAL if ":" in pair else InstrumentType.SPOT),
+            multiplier=1,
         )
-        self._ledger_pairs.add(pair)
 
     # The stake-to-quantity round trip leaves a float residue of about 1e-13,
     # which can push an exactly-full entry or increase past the ledger's free
@@ -359,21 +450,6 @@ class PositionManager:
             signal_time=moment,
         )
 
-    def _calculate_position_size(
-        self,
-        capital: float,
-        price: float,
-        leverage: int,
-        risk_per_trade: float = 1,
-    ) -> int | float:
-        """Size a position, rounding to whole shares for an equity."""
-        position_value = capital * risk_per_trade
-        if self.market_type == MarketType.STOCK:
-            return int(position_value / price) * leverage
-        elif self.market_type == MarketType.CRYPTO:
-            return position_value / price * leverage
-        raise ValueError(f"Invalid market type: {self.market_type}")
-
     def _apply_slippage(self, price: float, side: PositionSide) -> float:
         """Resolve the execution price through the canonical fill arithmetic.
 
@@ -441,14 +517,15 @@ class PositionManager:
             )
             stake_amount = available_capital
 
-        amount = (stake_amount / execution_price) * leverage
+        multiplier = self.instrument(pair).contract_size
+        amount = (stake_amount / execution_price) * leverage / multiplier
 
         # The ledger fills first: if it refuses, no trade mirror is created.
         final_amount = self._ledger_open(pair, pair, side, amount, price, timestamp, leverage)
         if final_amount is None:
             return None
         amount = final_amount
-        position_value = execution_price * amount
+        position_value = execution_price * amount * multiplier
         fees = self._calculate_fees(position_value)
 
         tp_req = None
@@ -461,6 +538,7 @@ class PositionManager:
             entry_price=execution_price,
             side=side,
             amount=amount,
+            multiplier=multiplier,
             leverage=leverage,
             stake_amount=stake_amount,
             fees=fees,
@@ -517,7 +595,7 @@ class PositionManager:
         )
 
         # Fees are charged on what remains of the position.
-        position_value = execution_price * trade.current_amount
+        position_value = execution_price * trade.current_amount * trade.multiplier
         exit_fees = self._calculate_fees(position_value)
         exit_slippage = (
             abs(execution_price - price) / price * trade.current_stake_amount * trade.leverage
@@ -583,12 +661,7 @@ class PositionManager:
 
         marks = None
         if portfolio_margin:
-            active = [
-                (p, pos)
-                for p, pos in self.current_trades.items()
-                if pos is not None and prices.get(p) is not None
-            ]
-            marks = _net_worst_best_marks(active, prices, low_prices, high_prices)
+            marks = self.net_worst_best_marks(prices, low_prices, high_prices)
 
         for pair, position in self.current_trades.items():
             if position is None:
@@ -687,8 +760,8 @@ class PositionManager:
         tag: str | None = None,
     ) -> Order | None:
         execution_price = self._apply_slippage(price, trade.side)
-        amount = (stake_amount / execution_price) * trade.leverage
-        position_value = execution_price * amount
+        amount = (stake_amount / execution_price) * trade.leverage / trade.multiplier
+        position_value = execution_price * amount * trade.multiplier
         fees = self._calculate_fees(position_value)
         slippage = abs(execution_price - price) / price * stake_amount * trade.leverage
 
@@ -715,7 +788,7 @@ class PositionManager:
         if final_amount is None:
             return None
         order.amount = final_amount
-        order.stake_amount = (final_amount / trade.leverage) * order.avg_price
+        order.stake_amount = (final_amount / trade.leverage) * order.avg_price * trade.multiplier
 
         trade.add_order(order)
 
@@ -740,7 +813,7 @@ class PositionManager:
             price, PositionSide.SHORT if trade.side == PositionSide.LONG else PositionSide.LONG
         )
 
-        requested_amount = (stake_amount / execution_price) * trade.leverage
+        requested_amount = (stake_amount / execution_price) * trade.leverage / trade.multiplier
 
         # A reduce larger than the position becomes a full close.
         if requested_amount >= trade.current_amount:
@@ -754,9 +827,9 @@ class PositionManager:
             return closed_trade.orders[-1]
 
         amount = requested_amount
-        position_value = execution_price * amount
+        position_value = execution_price * amount * trade.multiplier
         fees = self._calculate_fees(position_value)
-        slippage = abs(execution_price - price) / price * amount * trade.leverage
+        slippage = abs(execution_price - price) / price * amount * trade.multiplier * trade.leverage
 
         order_id = str(next(self._order_id_counter))
         order = Order(
@@ -824,7 +897,7 @@ class PositionManager:
         key = self._trade_key(trade)
         position_id = self._ledger_ids.get(key)
         if position_id is None:
-            notional = trade.current_amount * current_price
+            notional = trade.current_amount * current_price * trade.multiplier
             fee = _canonical_funding_fee(notional, funding_rate, trade.side)
             self._apply_capital_delta(-fee)
         else:
@@ -856,7 +929,7 @@ class PositionManager:
                 price = current_prices.get(pair)
                 if price is None:
                     continue
-                position_value = price * trade.current_amount
+                position_value = price * trade.current_amount * trade.multiplier
                 total_maintenance_margin += position_value * maintenance_margin_rate
         return total_maintenance_margin
 
@@ -885,6 +958,8 @@ class EnsemblePositionManager(PositionManager):
         repository: Repository,
         strategy_weights: dict[str, float],
         account_margin: MarginSpec | None = None,
+        instruments: Sequence[InstrumentSpec] | None = None,
+        settlement_currency: str | None = None,
     ):
         super().__init__(
             initial_capital,
@@ -893,6 +968,8 @@ class EnsemblePositionManager(PositionManager):
             market_type,
             repository,
             account_margin,
+            instruments,
+            settlement_currency,
         )
         self.strategy_weights = strategy_weights
         # The book is keyed by (pair, strategy_id) instead of by pair. Capital
@@ -902,6 +979,11 @@ class EnsemblePositionManager(PositionManager):
 
     def _trade_key(self, trade: Trade) -> object:
         return (trade.pair, trade.strategy_id)
+
+    def _active_positions(self) -> list[tuple[str, Trade]]:
+        return [
+            (pair, position) for (pair, _sid), position in self.current_trades.items() if position
+        ]
 
     def get_capital(self, strategy_id: str | None = None) -> float:
         """Capital available to a strategy after its weight."""
@@ -998,12 +1080,13 @@ class EnsemblePositionManager(PositionManager):
         execution_price = self._apply_slippage(price, side)
         entry_slippage = abs(execution_price - price) / price * stake_amount * leverage
 
-        amount = (stake_amount / execution_price) * leverage
+        multiplier = self.instrument(pair).contract_size
+        amount = (stake_amount / execution_price) * leverage / multiplier
         final_amount = self._ledger_open(key, pair, side, amount, price, timestamp, leverage)
         if final_amount is None:
             return None
         amount = final_amount
-        position_value = execution_price * amount
+        position_value = execution_price * amount * multiplier
         fees = self._calculate_fees(position_value)
 
         tp_req = None
@@ -1016,6 +1099,7 @@ class EnsemblePositionManager(PositionManager):
             entry_price=execution_price,
             side=side,
             amount=amount,
+            multiplier=multiplier,
             leverage=leverage,
             stake_amount=stake_amount,
             fees=fees,
@@ -1066,7 +1150,7 @@ class EnsemblePositionManager(PositionManager):
         execution_price = self._apply_slippage(
             price, PositionSide.SHORT if trade.side == PositionSide.LONG else PositionSide.LONG
         )
-        position_value = execution_price * trade.current_amount
+        position_value = execution_price * trade.current_amount * trade.multiplier
         exit_fees = self._calculate_fees(position_value)
         exit_slippage = (
             abs(execution_price - price) / price * trade.current_stake_amount * trade.leverage
@@ -1157,12 +1241,7 @@ class EnsemblePositionManager(PositionManager):
 
         marks = None
         if portfolio_margin:
-            active = [
-                (pair, pos)
-                for (pair, _sid), pos in self.current_trades.items()
-                if pos is not None and prices.get(pair) is not None
-            ]
-            marks = _net_worst_best_marks(active, prices, low_prices, high_prices)
+            marks = self.net_worst_best_marks(prices, low_prices, high_prices)
 
         for (pair, _sid), position in self.current_trades.items():
             if position is None:
@@ -1224,7 +1303,7 @@ class EnsemblePositionManager(PositionManager):
                 price = current_prices.get(pair)
                 if price is None:
                     continue
-                total += price * trade.current_amount * maintenance_margin_rate
+                total += price * trade.current_amount * trade.multiplier * maintenance_margin_rate
         return total
 
     def apply_funding_fee(

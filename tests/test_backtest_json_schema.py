@@ -141,9 +141,12 @@ def test_schema_roots_match_the_exact_config_authoring_surfaces() -> None:
         "currency",
         "settlement_currency",
         "type",
-        "multiplier",
     }
-    assert set(instrument["properties"]) == set(instrument["required"])
+    # A contract multiplier is declared only by an instrument that has one. No
+    # supported venue publishes it, so requiring it would make every document
+    # assert a contract convention it was never told about.
+    assert instrument["properties"]["multiplier"]["type"] == ["number", "null"]
+    assert set(instrument["properties"]) == set(instrument["required"]) | {"multiplier"}
     assert common["$defs"]["calendar"] == {
         "enum": ["always_open", "us_rth", "nyse_rth", "cme_globex", "off_us_rth"]
     }
@@ -356,3 +359,21 @@ def test_schema_documentation_names_all_three_surfaces_and_runtime_only_checks()
     example = offline_section.split("```python", 1)[1].split("```", 1)[0]
     assert "..." not in example
     exec(compile(example, "docs/backtest-config-schema.md", "exec"), {})
+
+
+def test_the_published_schema_closes_the_instrument_type_vocabulary():
+    """The document surface refuses a type the runtime records but never reads.
+
+    Closing it in the schema and not only in the runtime is what makes an
+    authoring tool reject `perp` before a run is ever assembled.
+    """
+
+    validator = Draft202012Validator(
+        _load_schema("complete-config.schema.json"), registry=_offline_registry()
+    )
+    document = json.loads((FIXTURE_ROOT / "valid" / "complete.json").read_text(encoding="utf-8"))
+    assert validator.is_valid(document)
+
+    document["instruments"][0]["type"] = "perp"
+
+    assert not validator.is_valid(document)

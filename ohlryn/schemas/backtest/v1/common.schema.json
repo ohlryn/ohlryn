@@ -145,8 +145,7 @@
         "id",
         "currency",
         "settlement_currency",
-        "type",
-        "multiplier"
+        "type"
       ],
       "properties": {
         "id": {
@@ -159,10 +158,14 @@
           "$ref": "#/$defs/nonBlankString"
         },
         "type": {
-          "$ref": "#/$defs/nonBlankString"
+          "enum": [
+            "spot",
+            "perpetual",
+            "synthetic"
+          ]
         },
         "multiplier": {
-          "type": "number",
+          "type": ["number", "null"],
           "exclusiveMinimum": 0
         }
       },

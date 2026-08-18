@@ -212,6 +212,8 @@ canonical `ohlryn.models.trade` 모듈은 콜백 주석과 반환에 쓰이는 �
   보이는 실행 기록입니다. 실행은 유보돼 있습니다. `ohlryn.models.trade`에
   있습니다.
 - `TakeProfitRequest`: 가격과 선택적 `percent`·`amount`·`tag`.
+  `amount`는 수량이며 다른 모든 수량과 마찬가지로 계약 수로 셉니다. 따라서
+  multiplier를 선언한 종목에서는 base 단위가 아니라 계약 수입니다.
 - `EntryCandidate`: pair, 전략 ID, side, 진입가, tag, 랭킹 데이터.
 - `GridEntry`: 레벨, 가격, side, stake 금액, 체결 상태.
 - `Trade`: 콜백에 보이는 변경 가능한 포지션 뷰. 진입/청산 필드, 현재

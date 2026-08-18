@@ -31,6 +31,10 @@ how they behave.
   path and then restores the serialized dynamic position fields so live
   position state round-trips losslessly within the approved codec fields even
   though the legacy payload still omits `id`.
+- `Trade.multiplier` is the base units one contract of `amount` stands for,
+  so every notional the position implies is `price * amount * multiplier`.
+  It defaults to `1.0`, and `Trade.from_dict()` reads a payload without it
+  as `1.0`, which is the position counted directly in its base asset.
 - `Trade.calculate_unrealized_pnl()` falls back to `entry_price` when
   `current_average_price <= 0`.
 - `Trade.calculate_unrealized_pnl_pct()` fails closed with

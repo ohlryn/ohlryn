@@ -223,6 +223,8 @@ callback annotations and returns:
   and callback-visible execution records. Execution is deferred. These live in
   `ohlryn.models.trade`.
 - `TakeProfitRequest`: price plus optional `percent`, `amount`, and `tag`.
+  `amount` is a quantity, counted in contracts like every other quantity,
+  so on an instrument declaring a multiplier it is contracts and not base units.
 - `EntryCandidate`: pair, strategy ID, side, entry price, tag, ranking data.
 - `GridEntry`: level, price, side, stake amount, and filled state.
 - `Trade`: callback-visible mutable position view, including entry/exit fields,

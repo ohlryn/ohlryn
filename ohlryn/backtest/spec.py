@@ -131,6 +131,22 @@ class AccountSpec:
             )
 
 
+class InstrumentType(StrEnum):
+    """What an instrument is, recorded rather than executed on.
+
+    Nothing in a run branches on this value. Whether funding accrues follows
+    the settlement suffix in the instrument id, and where candles are read from
+    follows the run's declared `market_type`; both are stated elsewhere and
+    would contradict a type read here rather than agree with it. The vocabulary
+    is closed so the record stays comparable across runs -- an open string lets
+    one document say `perpetual` and the next say `perp` about the same thing.
+    """
+
+    SPOT = "spot"
+    PERPETUAL = "perpetual"
+    SYNTHETIC = "synthetic"
+
+
 @dataclass(frozen=True)
 class InstrumentSpec:
     """Tradable instrument metadata independent of candle storage."""
@@ -138,15 +154,40 @@ class InstrumentSpec:
     id: str
     currency: str
     settlement_currency: str
-    instrument_type: str
-    multiplier: int | float
+    instrument_type: InstrumentType
+    # Base units one contract stands for, when the instrument has a contract
+    # convention at all. Left absent it stays absent: writing `1` in place of an
+    # undeclared multiplier would be indistinguishable from a document stating
+    # that this instrument's contract is one base unit, which is the same
+    # distinction the venue metadata pass keeps for the same reason.
+    multiplier: int | float | None = None
 
     def __post_init__(self) -> None:
-        for field_name in ("id", "currency", "settlement_currency", "instrument_type"):
+        for field_name in ("id", "currency", "settlement_currency"):
             _require_nonempty_string(getattr(self, field_name), f"instrument {field_name}")
+        try:
+            instrument_type = InstrumentType(self.instrument_type)
+        except ValueError as exc:
+            allowed = ", ".join(member.value for member in InstrumentType)
+            raise SpecValidationError(f"instrument type must be one of {allowed}") from exc
+        object.__setattr__(self, "instrument_type", instrument_type)
+        if self.multiplier is None:
+            return
         multiplier = _require_finite_number(self.multiplier, "instrument multiplier")
         if multiplier <= 0:
             raise SpecValidationError("instrument multiplier must be greater than zero")
+
+    @property
+    def contract_size(self) -> int | float:
+        """The base units one contract stands for, for arithmetic to multiply by.
+
+        A record can be absent; a notional cannot. An instrument that declares
+        no contract convention is counted in its own base asset, which is this
+        multiplication by one -- stated here once rather than as a default
+        written into the record.
+        """
+
+        return 1 if self.multiplier is None else self.multiplier
 
 
 @dataclass(frozen=True)
@@ -535,14 +576,15 @@ def _coerce_instrument(value: object, label: str) -> InstrumentSpec:
     _validate_mapping_fields(
         mapping,
         label,
-        required={"id", "currency", "settlement_currency", "type", "multiplier"},
+        required={"id", "currency", "settlement_currency", "type"},
+        optional={"multiplier"},
     )
     return InstrumentSpec(
         id=mapping["id"],
         currency=mapping["currency"],
         settlement_currency=mapping["settlement_currency"],
         instrument_type=mapping["type"],
-        multiplier=mapping["multiplier"],
+        multiplier=mapping.get("multiplier"),
     )
 
 
@@ -822,7 +864,7 @@ def _to_plain(value: object) -> object:
             "id": value.id,
             "currency": value.currency,
             "settlement_currency": value.settlement_currency,
-            "type": value.instrument_type,
+            "type": value.instrument_type.value,
             "multiplier": value.multiplier,
         }
     if isinstance(value, CostModelSpec):
