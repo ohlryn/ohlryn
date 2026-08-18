@@ -30,17 +30,26 @@ account·instrument·cost·calendar 입력은 필수이고 불변 공개 타입�
 동치도 없습니다. 계좌의 단일 `settlement_currency`는 그 런의 리포트 통화이기도
 합니다.
 
+cross·isolated 런에서 `max_leverage`는 모든 포지션에 적용하는 값이 아니라 계좌 권한
+상한입니다. 각 전략은 여전히 자체 `custom_leverage`를 요청합니다. 엔진은 entry fill마다
+전략 인스턴스의 현재 값을 검사하므로 런타임 재할당으로 계좌 상한을 넘을 수 없습니다.
+`short_enabled`도 같은 경계에서 검사합니다. 이것은 전략의 `can_short`와
+독립적입니다. 전략 플래그는 전략이 숏을 낼 수 있다는 뜻이고, 계좌 플래그는 그 체결을
+허용한다는 뜻입니다. 어느 권한이든 위반하면 ledger 변경 전에 런이 실패하며, 건너뛴
+entry나 성공 artifact로 기록되지 않습니다.
+
+`margin`에서는 `policy`만 필수입니다. cross·isolated 계좌는 계좌 수준 leverage
+상한이 없고 숏 체결을 허용하는 상태가 기본입니다. 계좌 guardrail이 필요할 때만
+`max_leverage`를 추가하거나 `short_enabled`를 `false`로 설정합니다. cash 정책은
+그 자체로 1배·롱 전용입니다.
+
 ```jsonc
 {
   "schema_version": 1,
   "account": {
     "settlement_currency": "USDT",
     "initial_cash": 10000,
-    "margin": {
-      "policy": "cash", // cash | cross | isolated
-      "leverage": 1,
-      "naked_short_enabled": false,
-    },
+    "margin": {"policy": "cash"}, // cash | cross | isolated
     // Required only when an instrument settles in another currency.
     "fx_conversion": {
       "model": "external_series",

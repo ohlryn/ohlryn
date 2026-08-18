@@ -63,6 +63,19 @@ class ShortingStrategy(ExampleStrategy):
         rows["enter_long"] = 0
         rows["enter_short"] = [int(position == 1) for position in range(len(rows))]
         return rows
+
+
+class RuntimeLeverageStrategy(ExampleStrategy):
+    """Raise leverage only after assembly has validated the declared value."""
+
+    async def calculate_entry_trend(self, pair, dataframe):
+        rows = dataframe.copy()
+        rows["enter_long"] = [int(position == 1) for position in range(len(rows))]
+        return rows
+
+    async def custom_stake_amount(self, current_time, pair, current_rate, side):
+        self.custom_leverage = 5
+        return await super().custom_stake_amount(current_time, pair, current_rate, side)
 '''
 
 
@@ -81,8 +94,8 @@ def _spec_document(**overrides) -> dict:
             "initial_cash": 5000,
             "margin": {
                 "policy": "cross",
-                "leverage": 1,
-                "naked_short_enabled": False,
+                "max_leverage": 1,
+                "short_enabled": False,
             },
         },
         "instruments": [
@@ -294,8 +307,8 @@ def test_cash_margin_is_refused_rather_than_run_without_liquidation(workspace: P
     document = _spec_document()
     document["account"]["margin"] = {
         "policy": "cash",
-        "leverage": 1,
-        "naked_short_enabled": False,
+        "max_leverage": 1,
+        "short_enabled": False,
     }
     # The document's own rule for a cash account; the point here is what happens
     # after it is satisfied.
@@ -350,39 +363,86 @@ def _run(root: Path, document: dict):
 
 
 def test_a_long_only_strategy_is_not_refused_by_a_short_ban(workspace: Path) -> None:
-    # `can_short` permits shorts by default, so a strategy that never mentions
-    # it has declared no intent to take one. Refusing on that would block the
-    # ordinary long-only run.
+    # `can_short` is strategy capability, not proof that this run will request a
+    # short. Refusing on the configured value would block an ordinary long-only
+    # run before any fill exists to judge.
     document = _spec_document()
-    document["account"]["margin"]["naked_short_enabled"] = False
+    document["account"]["margin"]["short_enabled"] = False
+    document["strategies"][0]["strategy_params"] = {"can_short": True}
 
     assert list(_build(workspace, document).strategy_map) == [(_PAIR, "example")]
 
 
 def test_a_strategy_that_shorts_in_an_account_that_permits_it_runs(workspace: Path) -> None:
     document = _shorting(_spec_document())
-    document["account"]["margin"]["naked_short_enabled"] = True
+    document["account"]["margin"]["short_enabled"] = True
 
     engine = _run(workspace, document)
 
     assert [trade.side.value for trade in engine.repository.trades] == [-1]
 
 
+def test_an_unrestricted_margin_account_allows_a_short_fill(workspace: Path) -> None:
+    document = _shorting(_spec_document())
+    document["account"]["margin"] = {"policy": "cross"}
+
+    engine = _run(workspace, document)
+
+    assert [trade.side.value for trade in engine.repository.trades] == [-1]
+
+
+def test_a_short_fill_is_refused_when_the_account_forbids_naked_shorts(
+    workspace: Path,
+) -> None:
+    document = _shorting(_spec_document())
+    document["account"]["margin"]["short_enabled"] = False
+    engine = _build(workspace, document)
+
+    with pytest.raises(SpecValidationError, match="short_enabled"):
+        engine.run()
+
+    assert engine.repository.trades == []
+    assert engine.executor.recorded_cost_events() == ()
+
+
 def test_a_strategy_above_the_permitted_leverage_is_refused(workspace: Path) -> None:
     # The declared leverage is a ceiling, not a setting: the strategy states
     # what it applies and the account states how far it may go.
     document = _spec_document()
-    document["account"]["margin"]["leverage"] = 1
+    document["account"]["margin"]["max_leverage"] = 1
     document["strategies"][0]["strategy_params"] = {"custom_leverage": 5}
 
     with pytest.raises(EngineAssemblyError, match="leverage 5"):
         _build(workspace, document)
 
 
+def test_a_runtime_leverage_change_cannot_exceed_the_account_limit(workspace: Path) -> None:
+    document = _spec_document()
+    document["account"]["margin"]["max_leverage"] = 3
+    document["strategies"][0]["class_name"] = "RuntimeLeverageStrategy"
+    engine = _build(workspace, document)
+
+    with pytest.raises(SpecValidationError, match="leverage.*account.*limit"):
+        engine.run()
+
+    assert engine.repository.trades == []
+    assert engine.executor.recorded_cost_events() == ()
+
+
+def test_an_unrestricted_margin_account_allows_runtime_leverage(workspace: Path) -> None:
+    document = _spec_document()
+    document["account"]["margin"] = {"policy": "cross"}
+    document["strategies"][0]["class_name"] = "RuntimeLeverageStrategy"
+
+    engine = _run(workspace, document)
+
+    assert [trade.leverage for trade in engine.repository.trades] == [5]
+
+
 def test_a_per_instrument_override_is_held_to_the_same_ceiling(workspace: Path) -> None:
     # A base within the ceiling says nothing about an override above it.
     document = _spec_document()
-    document["account"]["margin"]["leverage"] = 3
+    document["account"]["margin"]["max_leverage"] = 3
     document["strategies"][0]["strategy_params"] = {"custom_leverage": 2}
     document["strategies"][0]["pair_params"] = {_PAIR: {"custom_leverage": 9}}
 
@@ -392,8 +452,8 @@ def test_a_per_instrument_override_is_held_to_the_same_ceiling(workspace: Path) 
 
 def test_a_strategy_within_the_permitted_leverage_runs(workspace: Path) -> None:
     document = _shorting(_spec_document())
-    document["account"]["margin"]["naked_short_enabled"] = True
-    document["account"]["margin"]["leverage"] = 5
+    document["account"]["margin"]["short_enabled"] = True
+    document["account"]["margin"]["max_leverage"] = 5
     document["strategies"][0]["strategy_params"] = {"custom_leverage": 5}
 
     engine = _run(workspace, document)
@@ -503,7 +563,7 @@ def test_a_schedule_window_is_held_to_the_permitted_leverage(workspace: Path) ->
     # lifts leverage past the ceiling would otherwise pass a check that only
     # ever read the opening parameters.
     document = _spec_document()
-    document["account"]["margin"]["leverage"] = 3
+    document["account"]["margin"]["max_leverage"] = 3
     document["strategies"][0]["strategy_params"] = {"custom_leverage": 2}
     document["strategies"][0]["parameter_schedule"] = [
         {

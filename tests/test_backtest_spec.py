@@ -14,8 +14,8 @@ def _required_profile_payload():
             "initial_cash": 10_000,
             "margin": {
                 "policy": "cash",
-                "leverage": 1,
-                "naked_short_enabled": False,
+                "max_leverage": 1,
+                "short_enabled": False,
             },
         },
         "instruments": [

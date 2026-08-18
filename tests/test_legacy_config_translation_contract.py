@@ -378,8 +378,8 @@ def _project_raw_semantics_test_only(
             _fail("invalid_record", "$.raw.margin_mode", source_id)
         profile["account"]["margin"] = {
             "policy": margin_mode,
-            "leverage": 1,
-            "naked_short_enabled": False,
+            "max_leverage": 1,
+            "short_enabled": False,
         }
         if margin_mode == "cash":
             profile["liquidation_policy"]["maintenance_margin_rate"] = 0
@@ -561,7 +561,7 @@ def _validate_closed_profile(profile: dict[str, object], contract: Mapping[str, 
         account, {"settlement_currency", "margin", "fx_conversion"}, "$.profile.account"
     )
     margin = _require_mapping(account["margin"], "invalid_record", "$.profile.account.margin")
-    margin_fields = {"policy", "leverage", "naked_short_enabled"}
+    margin_fields = {"policy", "max_leverage", "short_enabled"}
     _reject_unexpected_fields(margin, margin_fields, "$.profile.account.margin")
     _require_fields(margin, margin_fields, "$.profile.account.margin")
     fx_conversion = account["fx_conversion"]
@@ -1388,7 +1388,7 @@ def test_open_profile_objects_and_strategy_payload_preserve_neutral_extensions()
     assert json.loads(loaded.canonical_json_bytes()) == _resolved_expected_output(translated)
     assert loaded.fingerprint() == reordered_loaded.fingerprint()
     assert loaded.fingerprint() == (
-        "a56479324b95cc4b2b2c7681f9a02b8816c2690b266a767a1594d1e1850a28cf"
+        "db3544259a05724bac1fc285a3ab2a791b7e9a77ff5228ca0d74ce6aeaa7a2c0"
     )
     assert translated["data"]["neutral_extension"]["nested"] == [1, True, None]
     assert translated["workspace"]["neutral_extension"]["value"] == "workspace"
@@ -1637,8 +1637,8 @@ def test_margin_declaration_projection_constructs_native_specs_without_runtime_b
 
     assert output["account"]["margin"] == {
         "policy": "cross",
-        "leverage": 1,
-        "naked_short_enabled": False,
+        "max_leverage": 1,
+        "short_enabled": False,
     }
     assert output["liquidation_policy"] == {"maintenance_margin_rate": 0.01}
     assert envelope["adapter_context"]["profile_field_origins"] == {

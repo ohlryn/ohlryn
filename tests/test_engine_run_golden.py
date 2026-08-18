@@ -38,6 +38,7 @@ from _golden_strategies import (
     _ShortStrategy,
 )
 
+from ohlryn.backtest import MarginSpec
 from ohlryn.backtest.engine import publish_engine_run
 from ohlryn.backtest.engine.market import MarketType
 
@@ -76,14 +77,14 @@ _CASES: dict[str, dict[str, object]] = {
 # per-file comparison separates them, so a re-baseline states which kind it is:
 # either the datasets are unchanged and the manifest alone moved, or a
 # behavioural divergence was reviewed and decided.
-# 2026-08-13 re-baseline, on withdrawing funding policy model/rate fields from
-# the config contract. These cases disable funding, so their datasets do not
-# move; only the canonical spec and the fingerprints that attest it change.
+# 2026-08-18 re-baseline, on renaming account permission fields to
+# max_leverage/short_enabled. The datasets do not move; only the canonical spec
+# and the fingerprints that attest it change.
 _EXPECTED_DIGESTS: dict[str, str] = {
-    "levered_liquidation": "a71f4cbce76cdb8accfb75d557c079f1226bc80a177d06d2e19bc0e52f8ba85d",
-    "scale_in": "8405209b5a68c4db0332269b1568afaf60c598695a1e89ae56f05f25c77987da",
-    "short_round_trip": "ab498fc4126004d17659e73b130b232ae0ed42a70e2bae938728a00d6659f805",
-    "signal_entry_and_exit": "3d0f0dd7dfd102dd7f89438495600011be6958936cc289f6152aabadb2a1586a",
+    "levered_liquidation": "d74eb0fdf25cc1868d459533fd7c1804a217719c87dddbe284b49cd44f97cf0e",
+    "scale_in": "ff44d8464db38a2d39749536eb442667a355cafbb9f2d2e732fbda1840a40643",
+    "short_round_trip": "89302d1d29b6be0b72764b0e5df45b150254bd04577bf449d69a2d6ce89eb3e4",
+    "signal_entry_and_exit": "7e04b001e5996f19ce3b8515592345685511b4614e28f3117fa134ac2ff5770f",
 }
 
 
@@ -111,7 +112,7 @@ def _spec(*, naked_short: bool = False, margin_policy: str = "cross"):
         account=AccountSpec(
             settlement_currency="USDT",
             initial_cash=1_000,
-            margin=MarginSpec(policy=margin_policy, leverage=50, naked_short_enabled=naked_short),
+            margin=MarginSpec(policy=margin_policy, max_leverage=50, short_enabled=naked_short),
         ),
         instruments=(
             InstrumentSpec(
@@ -170,6 +171,11 @@ def _run_case(case: dict) -> Backtester:
         commission_rate=_COMMISSION,
         slippage_rate=_SLIPPAGE,
         margin_mode=case.get("margin_mode", "cross"),
+        account_margin=MarginSpec(
+            policy=str(case.get("margin_mode", "cross")),
+            max_leverage=50,
+            short_enabled=bool(case.get("naked_short")),
+        ),
         maintenance_margin_rate=0.01,
         apply_funding_fee=False,
         pair_session_map={_PAIR: "always_open"},

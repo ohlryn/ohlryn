@@ -227,8 +227,8 @@ class AccountLedger:
         if type(cost_model) is not CostModelSpec:
             raise SpecValidationError("account ledger cost_model must be an exact CostModelSpec")
         margin = cast(MarginSpec, account.margin)
-        if margin.policy is MarginPolicy.CASH and margin.leverage != 1:
-            raise SpecValidationError("cash account ledger requires leverage exactly 1")
+        if margin.policy is MarginPolicy.CASH and margin.max_leverage != 1:
+            raise SpecValidationError("cash account ledger requires max_leverage exactly 1")
         if account.fx_conversion is not None:
             raise SpecValidationError(
                 "external FX conversion application is unsupported by the account ledger"
@@ -301,9 +301,9 @@ class AccountLedger:
         leverage = _require_finite_number(leverage, "ledger position leverage")
         if leverage < 1:
             raise SpecValidationError("ledger position leverage must be at least 1")
-        if leverage > self._margin.leverage:
+        if self._margin.max_leverage is not None and leverage > self._margin.max_leverage:
             raise SpecValidationError(
-                "ledger position leverage exceeds the account margin leverage limit"
+                "ledger position leverage exceeds the account max_leverage limit"
             )
 
         _require_nonempty_string(position_id, "ledger position_id")
@@ -317,8 +317,8 @@ class AccountLedger:
             # does not have, so it is rejected before the permission is read.
             if self._margin.policy is MarginPolicy.CASH:
                 raise SpecValidationError("cash margin rejects short entry")
-            if not self._margin.naked_short_enabled:
-                raise SpecValidationError("short entry requires naked_short_enabled margin")
+            if not self._margin.short_enabled:
+                raise SpecValidationError("short entry requires short_enabled margin")
         fill_cost = calculate_fill_cost(
             self._cost_model,
             reference_price=reference_price,

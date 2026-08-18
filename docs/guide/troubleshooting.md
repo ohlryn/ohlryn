@@ -60,7 +60,7 @@ backtest error: invalid backtest config: profile requires calendar
 ## Asking for something this runtime cannot do
 
 ```
-backtest error: cash margin rejects leverage greater than 1
+backtest error: cash margin rejects max_leverage greater than 1
 backtest error: this runtime resolves no cash-account liquidation; state cross or isolated margin
 ```
 

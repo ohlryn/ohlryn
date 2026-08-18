@@ -236,15 +236,14 @@ def _require_same_configuration(spec: BacktestSpec, engine: Backtester) -> None:
     Only values that exist on both sides are checked. What does not, and so
     remains the caller's uncorroborated word: every instrument's metadata, the
     calendar, the execution and mark policies, the settlement currency and any
-    FX conversion, the funding *rate* (the run reads funding from data rather
-    than from the specification), and the account's margin permissions.
+    FX conversion, and the funding *rate* (the run reads funding from data rather
+    than from the specification). The account's margin permissions now do exist
+    on both sides: strategy leverage remains position-level, while the engine
+    carries the optional account ceiling and naked-short permission it enforced
+    at fills.
 
-    The margin leverage is the one worth naming, because it looks checkable and
-    is not: the run has no account-level leverage at all. Leverage is a property
-    of each strategy, so a specification can state one the run never applied and
-    a report computing leverage ratios from the manifest will be wrong. The
-    engine's portfolio-margin setting is the mirror image -- an input the run
-    used that the specification has no field for, so the manifest cannot say
+    The engine's portfolio-margin setting is the mirror image -- an input the
+    run used that the specification has no field for, so the manifest cannot say
     whether collateral was netted across instruments.
     """
 
@@ -281,6 +280,18 @@ def _require_same_configuration(spec: BacktestSpec, engine: Backtester) -> None:
         raise EngineArtifactError(
             f"stated account margin policy {spec.account.margin.policy.value!r} is not the "
             f"{engine.margin_mode.value!r} the run used"
+        )
+    if spec.account.margin.max_leverage != engine.account_margin.max_leverage:
+        raise EngineArtifactError(
+            "stated account margin max_leverage "
+            f"{spec.account.margin.max_leverage!r} is not the "
+            f"{engine.account_margin.max_leverage!r} the run used"
+        )
+    if spec.account.margin.short_enabled is not engine.account_margin.short_enabled:
+        raise EngineArtifactError(
+            "stated account margin short_enabled "
+            f"{spec.account.margin.short_enabled!r} is not the "
+            f"{engine.account_margin.short_enabled!r} the run used"
         )
 
 

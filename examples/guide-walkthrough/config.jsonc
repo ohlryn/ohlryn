@@ -11,8 +11,8 @@
       // cross shares collateral across both instruments. cash is refused: this
       // runtime resolves no cash-account liquidation.
       "policy": "cross",
-      "leverage": 2,
-      "naked_short_enabled": false
+      "max_leverage": 2,
+      "short_enabled": false
     }
   },
 

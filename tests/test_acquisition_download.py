@@ -462,7 +462,7 @@ def _spec_document() -> dict:
         "account": {
             "settlement_currency": "USDT",
             "initial_cash": 5000,
-            "margin": {"policy": "cross", "leverage": 1, "naked_short_enabled": False},
+            "margin": {"policy": "cross", "max_leverage": 1, "short_enabled": False},
         },
         "instruments": [
             {

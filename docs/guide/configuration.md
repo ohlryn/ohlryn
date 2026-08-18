@@ -4,8 +4,9 @@ One config is the whole run: the account, what it trades, what trading costs,
 when the market is open, where its inputs live, and which strategy trades what.
 
 **The engine does not decide what you left unsaid.** There is no default account
-currency, no default cost, no default execution policy. A missing field is a
-refusal.
+currency, cost, or execution policy. Margin permissions are the deliberate
+exception: a cross or isolated account is unrestricted unless you opt into a
+`max_leverage` ceiling or `short_enabled: false`.
 
 ```jsonc
 {
@@ -14,7 +15,7 @@ refusal.
   "account": {
     "settlement_currency": "USDT",
     "initial_cash": 20000,
-    "margin": {"policy": "cross", "leverage": 2, "naked_short_enabled": false}
+    "margin": {"policy": "cross"}
   },
 
   "instruments": [

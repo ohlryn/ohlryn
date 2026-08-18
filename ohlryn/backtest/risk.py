@@ -266,7 +266,8 @@ def _copy_positions(
             raise SpecValidationError(
                 f"liquidation position references missing instrument: {position.instrument_id}"
             )
-        if position.leverage > cast(MarginSpec, account.margin).leverage:
+        max_leverage = cast(MarginSpec, account.margin).max_leverage
+        if max_leverage is not None and position.leverage > max_leverage:
             raise SpecValidationError(
                 f"risk position leverage exceeds account limit: {position.position_id}"
             )

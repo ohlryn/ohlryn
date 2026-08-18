@@ -33,17 +33,28 @@ immutable public types. There are no implicit account currencies, margin
 aliases, cost defaults, or `USD == USDT` equivalence. The account's single
 `settlement_currency` is also the run's reporting currency:
 
+For cross and isolated runs, `max_leverage` is an account permission ceiling rather
+than a value applied to every position; each strategy still requests its own
+`custom_leverage`. The engine checks the strategy instance's current value at
+each entry fill, so a runtime reassignment cannot exceed the account ceiling.
+`short_enabled` is checked at the same boundary. It is independent of
+strategy `can_short`: the strategy flag states whether the strategy may emit a
+short, while the account flag states whether such a fill is permitted. Either
+permission violation fails the run before the ledger mutates; it is not recorded
+as a skipped entry or a successful artifact.
+
+Only `policy` is required in `margin`. Cross and isolated accounts default to
+no account-level leverage ceiling and permit short fills; add `max_leverage` or set
+`short_enabled` to `false` only when the account should impose that
+guardrail. Cash policy remains inherently one-times and long-only.
+
 ```jsonc
 {
   "schema_version": 1,
   "account": {
     "settlement_currency": "USDT",
     "initial_cash": 10000,
-    "margin": {
-      "policy": "cash", // cash | cross | isolated
-      "leverage": 1,
-      "naked_short_enabled": false,
-    },
+    "margin": {"policy": "cash"}, // cash | cross | isolated
     // Required only when an instrument settles in another currency.
     "fx_conversion": {
       "model": "external_series",

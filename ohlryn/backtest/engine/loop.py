@@ -36,7 +36,7 @@ from ohlryn.backtest.execution import (
 )
 from ohlryn.backtest.risk import resolve_isolated_liquidation_price
 from ohlryn.backtest.schedule import ParameterSchedule, ParameterScheduleCursor
-from ohlryn.backtest.spec import MarginPolicy
+from ohlryn.backtest.spec import MarginPolicy, MarginSpec
 from ohlryn.data import parse_timeframe
 from ohlryn.models.trade import (
     EntryCandidate,
@@ -171,6 +171,7 @@ class Backtester:
         maintenance_margin_rate: float,
         apply_funding_fee: bool,
         pair_session_map: dict[str, str],
+        account_margin: MarginSpec | None = None,
         portfolio_margin: bool = False,
         data_provider: HistoricalDataSource | None = None,
         risk_manager: RiskManager | None = None,
@@ -179,6 +180,8 @@ class Backtester:
         self.start_date = start_date
         self.risk_manager = risk_manager
         margin_mode = MarginPolicy(margin_mode)
+        if account_margin is not None and account_margin.policy is not margin_mode:
+            raise ValueError("account_margin policy must match margin_mode")
         if margin_mode is MarginPolicy.CASH:
             raise ValueError(
                 "margin_mode must be cross or isolated; the loop resolves no cash-account "
@@ -313,7 +316,9 @@ class Backtester:
             market_type=market_type,
             repository=self.repository,
             strategy_weights=strategy_weights,
+            account_margin=account_margin,
         )
+        self.account_margin = self.executor.account_margin
         for strategy in self.strategies:
             strategy.executor = self.executor
             strategy.risk_manager = self.risk_manager

@@ -27,9 +27,7 @@
     "margin": {
       "type": "object",
       "required": [
-        "policy",
-        "leverage",
-        "naked_short_enabled"
+        "policy"
       ],
       "properties": {
         "policy": {
@@ -39,11 +37,11 @@
             "isolated"
           ]
         },
-        "leverage": {
-          "type": "number",
+        "max_leverage": {
+          "type": ["number", "null"],
           "exclusiveMinimum": 0
         },
-        "naked_short_enabled": {
+        "short_enabled": {
           "type": "boolean"
         }
       },
@@ -59,10 +57,10 @@
           },
           "then": {
             "properties": {
-              "leverage": {
-                "maximum": 1
+              "max_leverage": {
+                "const": 1
               },
-              "naked_short_enabled": {
+              "short_enabled": {
                 "const": false
               }
             }

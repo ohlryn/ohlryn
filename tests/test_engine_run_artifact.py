@@ -16,6 +16,7 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
+from ohlryn.backtest import MarginSpec
 from ohlryn.backtest.engine import (
     Backtester,
     EngineArtifactError,
@@ -197,6 +198,7 @@ def _build(
         "commission_rate": _COMMISSION,
         "slippage_rate": _SLIPPAGE,
         "margin_mode": "cross",
+        "account_margin": MarginSpec("cross", 100, True),
         "maintenance_margin_rate": 0.01,
         "apply_funding_fee": False,
         "pair_session_map": session_map,
@@ -215,6 +217,8 @@ def _spec(
     slippage_rate=_SLIPPAGE,
     maintenance_margin_rate=0.01,
     margin_policy="cross",
+    max_leverage=100,
+    short_enabled=True,
     funding_enabled=False,
 ):
     from ohlryn.backtest import (
@@ -238,7 +242,7 @@ def _spec(
         account=AccountSpec(
             settlement_currency="USDT",
             initial_cash=initial_cash,
-            margin=MarginSpec(margin_policy, 100, True),
+            margin=MarginSpec(margin_policy, max_leverage, short_enabled),
         ),
         instruments=tuple(
             InstrumentSpec(instrument, "TOY", "USDT", "perpetual", 1) for instrument in instruments
@@ -785,6 +789,9 @@ def test_the_publisher_takes_no_results_from_its_caller():
         ("slippage_rate", 0.8, "slippage rate"),
         ("maintenance_margin_rate", 0.5, "maintenance_margin_rate"),
         ("margin_policy", "isolated", "margin policy"),
+        ("max_leverage", 99, "max_leverage"),
+        ("max_leverage", None, "max_leverage"),
+        ("short_enabled", False, "short_enabled"),
     ],
 )
 def test_a_specification_disagreeing_with_the_run_about_a_number_is_refused(

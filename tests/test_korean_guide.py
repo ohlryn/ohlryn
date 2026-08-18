@@ -365,8 +365,8 @@ def _ask_for_cash_liquidation(document: dict) -> None:
 
     document["account"]["margin"] = {
         "policy": "cash",
-        "leverage": 1,
-        "naked_short_enabled": False,
+        "max_leverage": 1,
+        "short_enabled": False,
     }
     document["liquidation_policy"] = {"maintenance_margin_rate": 0}
     document["mark_policy"] = {"policy": "position_worst"}
@@ -389,7 +389,7 @@ def _use_an_unsupported_callback(document: dict) -> None:
         (_drop_calendar, "profile requires calendar"),
         (
             _cash_margin,
-            "cash margin rejects leverage greater than 1",
+            "cash margin rejects max_leverage greater than 1",
         ),
         (
             _declare_a_format,

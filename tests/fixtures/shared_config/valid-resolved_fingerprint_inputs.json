@@ -89,8 +89,8 @@
         "initial_cash": 10000,
         "margin": {
           "policy": "cross",
-          "leverage": 3,
-          "naked_short_enabled": true
+          "max_leverage": 3,
+          "short_enabled": true
         }
       },
       "instruments": [

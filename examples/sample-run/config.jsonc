@@ -5,8 +5,8 @@
     "initial_cash": 1000,
     "margin": {
       "policy": "cash",
-      "leverage": 1,
-      "naked_short_enabled": false
+      "max_leverage": 1,
+      "short_enabled": false
     }
   },
   "instruments": [{

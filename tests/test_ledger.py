@@ -22,8 +22,8 @@ def _account(initial_cash: int | float = 1000, policy: str = "cash") -> AccountS
         initial_cash=initial_cash,
         margin=MarginSpec(
             policy=policy,
-            leverage=leverage,
-            naked_short_enabled=False,
+            max_leverage=leverage,
+            short_enabled=False,
         ),
     )
 
@@ -115,8 +115,8 @@ class TestLedgerConstruction:
             initial_cash=1000,
             margin=MarginSpec(
                 policy="cash",
-                leverage=0.5,
-                naked_short_enabled=False,
+                max_leverage=0.5,
+                short_enabled=False,
             ),
         )
 
@@ -131,8 +131,8 @@ class TestLedgerConstruction:
             initial_cash=1000,
             margin=MarginSpec(
                 policy="cash",
-                leverage=1,
-                naked_short_enabled=False,
+                max_leverage=1,
+                short_enabled=False,
             ),
             fx_conversion=FxConversionSpec(
                 model="external_series",
@@ -618,8 +618,8 @@ def _isolated_ledger(initial_cash: int | float = 1000, leverage: int | float = 5
         initial_cash=initial_cash,
         margin=MarginSpec(
             policy="isolated",
-            leverage=leverage,
-            naked_short_enabled=False,
+            max_leverage=leverage,
+            short_enabled=False,
         ),
     )
     return AccountLedger(account, (_instrument(),), _cost_model())
@@ -787,8 +787,8 @@ def _isolated_funding_ledger():
         initial_cash=1000,
         margin=MarginSpec(
             policy="isolated",
-            leverage=5,
-            naked_short_enabled=False,
+            max_leverage=5,
+            short_enabled=False,
         ),
     )
     return AccountLedger(account, (_instrument(),), _funding_cost_model())
@@ -897,8 +897,8 @@ class TestFundingWithMultiplier:
             initial_cash=10_000,
             margin=MarginSpec(
                 policy="isolated",
-                leverage=5,
-                naked_short_enabled=False,
+                max_leverage=5,
+                short_enabled=False,
             ),
         )
         ledger = AccountLedger(
@@ -933,8 +933,8 @@ def _cross_ledger(initial_cash: int | float = 1000, leverage: int | float = 5):
         initial_cash=initial_cash,
         margin=MarginSpec(
             policy="cross",
-            leverage=leverage,
-            naked_short_enabled=False,
+            max_leverage=leverage,
+            short_enabled=False,
         ),
     )
     return AccountLedger(account, (_instrument(),), _cost_model())
@@ -1405,8 +1405,8 @@ def _short_ledger(policy: str = "isolated", naked_short: bool = True, leverage: 
         initial_cash=1000,
         margin=MarginSpec(
             policy=policy,
-            leverage=leverage,
-            naked_short_enabled=naked_short,
+            max_leverage=leverage,
+            short_enabled=naked_short,
         ),
     )
     return AccountLedger(account, (_instrument(),), _cost_model())
@@ -1426,18 +1426,18 @@ def _open_short(ledger, *, price: int | float = 10, quantity: int | float = 10, 
 
 
 class TestShortPositions:
-    def test_short_entry_requires_naked_short_enabled(self) -> None:
+    def test_short_entry_requires_short_enabled(self) -> None:
         from ohlryn.backtest.spec import SpecValidationError
 
-        with pytest.raises(SpecValidationError, match="naked_short"):
+        with pytest.raises(SpecValidationError, match="short_enabled"):
             _open_short(_short_ledger(naked_short=False))
 
     def test_cash_margin_short_stays_rejected(self) -> None:
         from ohlryn.backtest.spec import SpecValidationError
 
-        # The spec already rejects cash + naked_short_enabled at construction;
+        # The spec already rejects cash + short_enabled at construction;
         # a cash ledger without the flag still rejects the short entry itself.
-        with pytest.raises(SpecValidationError, match="naked_short"):
+        with pytest.raises(SpecValidationError, match="short_enabled"):
             _short_ledger(policy="cash", naked_short=True, leverage=1)
         ledger = _short_ledger(policy="cash", naked_short=False, leverage=1)
         with pytest.raises(SpecValidationError, match="short"):
@@ -1511,7 +1511,7 @@ class TestShortPositions:
         account = AccountSpec(
             settlement_currency="USDT",
             initial_cash=1000,
-            margin=MarginSpec(policy="isolated", leverage=5, naked_short_enabled=True),
+            margin=MarginSpec(policy="isolated", max_leverage=5, short_enabled=True),
         )
         ledger = AccountLedger(account, (_instrument(),), _funding_cost_model())
         _open_short(ledger)

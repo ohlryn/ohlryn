@@ -327,7 +327,7 @@ def _validate_shared_profile_agreement(
     profile_margin = profile["account"]["margin"]
     if (margin["mode"], margin["leverage"]) != (
         profile_margin["policy"],
-        profile_margin["leverage"],
+        profile_margin["max_leverage"],
     ):
         raise ValueError("shared margin requirement must match the explicit profile")
     if config["execution"] != profile["execution_policy"]:

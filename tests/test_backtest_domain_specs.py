@@ -16,8 +16,8 @@ def _complete_config(
         "initial_cash": 10_000,
         "margin": {
             "policy": "cash",
-            "leverage": 1,
-            "naked_short_enabled": False,
+            "max_leverage": 1,
+            "short_enabled": False,
         },
     }
     if fx_conversion is not None:
@@ -57,8 +57,8 @@ def test_account_requires_explicit_cash_currency_and_margin_policy():
         initial_cash=10_000,
         margin=MarginSpec(
             policy=MarginPolicy.CASH,
-            leverage=1,
-            naked_short_enabled=False,
+            max_leverage=1,
+            short_enabled=False,
         ),
     )
 
@@ -74,11 +74,30 @@ def test_account_requires_explicit_cash_currency_and_margin_policy():
         )
 
 
+@pytest.mark.parametrize("policy", ["cross", "isolated"])
+def test_margin_accounts_default_to_open_permissions(policy):
+    from ohlryn.config import MarginSpec
+
+    margin = MarginSpec(policy=policy)
+
+    assert margin.max_leverage is None
+    assert margin.short_enabled is True
+
+
+def test_cash_policy_supplies_its_inherent_permissions():
+    from ohlryn.config import MarginSpec
+
+    margin = MarginSpec(policy="cash")
+
+    assert margin.max_leverage == 1
+    assert margin.short_enabled is False
+
+
 @pytest.mark.parametrize(
     ("override", "message"),
     [
-        ({"leverage": 2}, "leverage"),
-        ({"naked_short_enabled": True}, "naked_short"),
+        ({"max_leverage": 2}, "max_leverage"),
+        ({"short_enabled": True}, "short_enabled"),
     ],
 )
 def test_cash_margin_rejects_leverage_and_naked_short(override, message):
@@ -86,8 +105,6 @@ def test_cash_margin_rejects_leverage_and_naked_short(override, message):
 
     values = {
         "policy": MarginPolicy.CASH,
-        "leverage": 1,
-        "naked_short_enabled": False,
         **override,
     }
 
@@ -554,8 +571,8 @@ def test_margin_accounts_can_explicitly_enable_leverage(policy):
 
     margin = MarginSpec(
         policy=policy,
-        leverage=3,
-        naked_short_enabled=True,
+        max_leverage=3,
+        short_enabled=True,
     )
 
     assert margin.policy.value == policy
@@ -567,8 +584,8 @@ def test_domain_numeric_validation_accepts_large_integers_within_resource_bound(
     huge = 10**499  # 500 decimal digits, below the public 512-digit bound
     margin = MarginSpec(
         policy="cross",
-        leverage=huge,
-        naked_short_enabled=True,
+        max_leverage=huge,
+        short_enabled=True,
     )
     account = AccountSpec(
         settlement_currency="USDT",

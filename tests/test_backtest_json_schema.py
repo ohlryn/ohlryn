@@ -148,6 +148,58 @@ def test_schema_roots_match_the_exact_config_authoring_surfaces() -> None:
         "enum": ["always_open", "us_rth", "nyse_rth", "cme_globex", "off_us_rth"]
     }
 
+    margin = common["$defs"]["margin"]
+    assert margin["required"] == ["policy"]
+    assert set(margin["properties"]) == {"policy", "max_leverage", "short_enabled"}
+
+
+def test_schema_and_runtime_accept_open_margin_permissions_by_default() -> None:
+    payload = json.loads((FIXTURE_ROOT / "valid" / "complete.json").read_text(encoding="utf-8"))
+    payload["account"]["margin"] = {"policy": "cross"}
+    payload["liquidation_policy"]["maintenance_margin_rate"] = 0.01
+    validator = Draft202012Validator(
+        _load_schema("complete-config.schema.json"), registry=_offline_registry()
+    )
+
+    assert validator.is_valid(payload)
+    assert _runtime_accepts("complete", payload)
+
+
+@pytest.mark.parametrize(
+    ("policy", "field"),
+    [("cash", "max_leverage"), ("cross", "short_enabled")],
+)
+def test_schema_and_runtime_reject_explicit_null_permissions(policy: str, field: str) -> None:
+    payload = json.loads((FIXTURE_ROOT / "valid" / "complete.json").read_text(encoding="utf-8"))
+    payload["account"]["margin"]["policy"] = policy
+    payload["account"]["margin"][field] = None
+    if policy == "cross":
+        payload["liquidation_policy"]["maintenance_margin_rate"] = 0.01
+    validator = Draft202012Validator(
+        _load_schema("complete-config.schema.json"), registry=_offline_registry()
+    )
+
+    assert not validator.is_valid(payload)
+    assert not _runtime_accepts("complete", payload)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("leverage", 3), ("naked_short_enabled", False)],
+)
+def test_schema_and_runtime_reject_removed_margin_permission_names(
+    field: str, value: object
+) -> None:
+    payload = json.loads((FIXTURE_ROOT / "valid" / "complete.json").read_text(encoding="utf-8"))
+    payload["account"]["margin"] = {"policy": "cross", field: value}
+    payload["liquidation_policy"]["maintenance_margin_rate"] = 0.01
+    validator = Draft202012Validator(
+        _load_schema("complete-config.schema.json"), registry=_offline_registry()
+    )
+
+    assert not validator.is_valid(payload)
+    assert not _runtime_accepts("complete", payload)
+
 
 def test_entry_schemas_resolve_only_from_the_offline_relative_ref_registry() -> None:
     registry = _offline_registry()
@@ -188,7 +240,7 @@ def _mutate_runtime_policy_case(payload: dict[str, object], case: str) -> None:
     costs = payload["cost_model"]
     match case:
         case "cash-leverage":
-            margin["leverage"] = 2
+            margin["max_leverage"] = 2
         case "cross-zero-maintenance":
             margin["policy"] = "cross"
             payload["liquidation_policy"]["maintenance_margin_rate"] = 0
@@ -236,8 +288,8 @@ def test_schema_accepts_the_runtime_isolated_policy_combination() -> None:
     isolated["account"]["margin"].update(
         {
             "policy": "isolated",
-            "leverage": 3,
-            "naked_short_enabled": True,
+            "max_leverage": 3,
+            "short_enabled": True,
         }
     )
     isolated["liquidation_policy"]["maintenance_margin_rate"] = 0.01

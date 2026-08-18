@@ -8,8 +8,8 @@
         "initial_cash": 1000,
         "margin": {
           "policy": "cash",
-          "leverage": 1,
-          "naked_short_enabled": false
+          "max_leverage": 1,
+          "short_enabled": false
         },
         "fx_conversion": null
       },
@@ -93,8 +93,8 @@
         "initial_cash": 1000,
         "margin": {
           "policy": "cash",
-          "leverage": 1,
-          "naked_short_enabled": false
+          "max_leverage": 1,
+          "short_enabled": false
         },
         "fx_conversion": null
       },
@@ -152,8 +152,8 @@
         "initial_cash": 1000,
         "margin": {
           "policy": "cash",
-          "leverage": 1,
-          "naked_short_enabled": false
+          "max_leverage": 1,
+          "short_enabled": false
         },
         "fx_conversion": null
       },
@@ -219,8 +219,8 @@
         "initial_cash": 2000,
         "margin": {
           "policy": "cash",
-          "leverage": 1,
-          "naked_short_enabled": false
+          "max_leverage": 1,
+          "short_enabled": false
         },
         "fx_conversion": null
       },
@@ -275,9 +275,9 @@
     }
   },
   "expected_fingerprints": {
-    "single": "23d48434c6ff3777ec6648d06619a51417aad329e89933975fdfb2e8abd35912",
-    "ordered-multi": "c307ec8f9c333255e9248670d44a11cca37433113d3fb25ae8d2f5cce1b54366",
-    "explicit-profile": "70518897f2983e565efe9f281ad4f056d5282e686536605e87a6c23a18024ea2"
+    "single": "51429228273f6c0fb703393845f6b4b91af2722f09c275362f9d1dac493fccc2",
+    "ordered-multi": "cd237a14252fda28e48cdd6d36a5bf1109a19b81435dd34842195ee7a9895e23",
+    "explicit-profile": "0e4b4b9a4dbc2a309af6a78e5e99aa3a3c2afba236e94df740993c8a5049f672"
   },
   "source_id_cases": [
     {
@@ -1132,8 +1132,8 @@
           ],
           "value": {
             "policy": "cross",
-            "leverage": 5,
-            "naked_short_enabled": false
+            "max_leverage": 5,
+            "short_enabled": false
           }
         },
         {
@@ -1214,8 +1214,8 @@
           ],
           "value": {
             "policy": "cross",
-            "leverage": 5,
-            "naked_short_enabled": false
+            "max_leverage": 5,
+            "short_enabled": false
           }
         },
         {

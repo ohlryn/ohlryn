@@ -19,10 +19,11 @@ says it -- read in the other direction:
   where a file sits is an operational fact and not a property of the run.
 
 The account's margin permissions are carried through rather than assumed: a run
-that declares no naked shorts is refused one, and a position may not exceed the
-leverage the account permits. What the account cannot state is a leverage it
-*applies* -- each strategy declares its own -- so the declared number is a
-ceiling and never a setting.
+that explicitly bans naked shorts is refused one, and a position may not exceed
+an explicit account leverage ceiling. Omitted restrictions leave strategy
+intent in charge. What the account cannot state is a leverage it *applies* --
+each strategy declares its own -- so a declared number is a ceiling and never a
+setting.
 
 What this layer will not do is fill in silence. A specification that declares
 something the engine does not read is refused rather than assembled: a config
@@ -179,6 +180,7 @@ def build_engine(
             commission_rate=_rate(cost_model.commission),
             slippage_rate=_rate(cost_model.slippage),
             margin_mode=margin.policy,
+            account_margin=margin,
             maintenance_margin_rate=spec.liquidation_policy.maintenance_margin_rate,
             apply_funding_fee=bool(cost_model.funding.enabled),
             pair_session_map=pair_session_map,
@@ -347,11 +349,11 @@ def _require_permitted_strategies(
                 if _is_positive_number(stated)
                 else getattr(strategy_type, "custom_leverage", 1)
             )
-            if leverage > margin.leverage:
+            if margin.max_leverage is not None and leverage > margin.max_leverage:
                 where = f" on {instrument_id}" if instrument_id else ""
                 raise EngineAssemblyError(
                     f"strategy {identity}{where} runs at leverage {leverage}, above the "
-                    f"{margin.leverage} this account permits"
+                    f"{margin.max_leverage} this account permits"
                 )
 
 

@@ -44,8 +44,8 @@ class MarginSpec:
     """Leverage permissions for one backtest account."""
 
     policy: MarginPolicy
-    leverage: int | float
-    naked_short_enabled: bool
+    max_leverage: int | float | None = None
+    short_enabled: bool | None = None
 
     def __post_init__(self) -> None:
         try:
@@ -53,15 +53,25 @@ class MarginSpec:
         except ValueError as exc:
             raise SpecValidationError("margin policy must be cash, cross, or isolated") from exc
         object.__setattr__(self, "policy", policy)
-        _require_finite_number(self.leverage, "margin leverage")
-        if self.leverage <= 0:
-            raise SpecValidationError("margin leverage must be greater than zero")
-        _require_bool(self.naked_short_enabled, "margin naked_short_enabled")
+        max_leverage = (
+            1 if policy is MarginPolicy.CASH and self.max_leverage is None else self.max_leverage
+        )
+        short_enabled = (
+            policy is not MarginPolicy.CASH if self.short_enabled is None else self.short_enabled
+        )
+        object.__setattr__(self, "max_leverage", max_leverage)
+        object.__setattr__(self, "short_enabled", short_enabled)
+        if max_leverage is not None:
+            _require_finite_number(max_leverage, "margin max_leverage")
+            if max_leverage <= 0:
+                raise SpecValidationError("margin max_leverage must be greater than zero")
+        _require_bool(short_enabled, "margin short_enabled")
         if policy is MarginPolicy.CASH:
-            if self.leverage > 1:
-                raise SpecValidationError("cash margin rejects leverage greater than 1")
-            if self.naked_short_enabled:
-                raise SpecValidationError("cash margin rejects naked_short_enabled")
+            assert max_leverage is not None
+            if max_leverage > 1:
+                raise SpecValidationError("cash margin rejects max_leverage greater than 1")
+            if short_enabled:
+                raise SpecValidationError("cash margin rejects short_enabled")
 
 
 @dataclass(frozen=True)
@@ -458,12 +468,17 @@ def _coerce_margin(value: object, label: str) -> MarginSpec:
     _validate_mapping_fields(
         mapping,
         label,
-        required={"policy", "leverage", "naked_short_enabled"},
+        required={"policy"},
+        optional={"max_leverage", "short_enabled"},
     )
+    if mapping.get("policy") == MarginPolicy.CASH and mapping.get("max_leverage", 1) is None:
+        raise SpecValidationError("cash margin max_leverage must be 1 when stated")
+    if "short_enabled" in mapping and mapping["short_enabled"] is None:
+        raise SpecValidationError("margin short_enabled must be a boolean when stated")
     return MarginSpec(
         policy=mapping["policy"],
-        leverage=mapping["leverage"],
-        naked_short_enabled=mapping["naked_short_enabled"],
+        max_leverage=mapping.get("max_leverage"),
+        short_enabled=mapping.get("short_enabled"),
     )
 
 
@@ -788,8 +803,8 @@ def _to_plain(value: object) -> object:
     if isinstance(value, MarginSpec):
         return {
             "policy": value.policy.value,
-            "leverage": value.leverage,
-            "naked_short_enabled": value.naked_short_enabled,
+            "max_leverage": value.max_leverage,
+            "short_enabled": value.short_enabled,
         }
     if isinstance(value, FxConversionSpec):
         return {

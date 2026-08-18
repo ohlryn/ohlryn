@@ -2,7 +2,7 @@
   "verified_run_artifact": {
     "run_id": "run-verified-01",
     "manifest_fingerprint": "9999999999999999999999999999999999999999999999999999999999999999",
-    "verified_run_fingerprint": "e4d88fa1111cd74b391a8c302ab52e9a95709a356b10b2815bd10d65901354ec",
+    "verified_run_fingerprint": "d99f6b8373a928633724ec92c3d74a0a64fb8de0127ef1d86a5b3d5174d4d1cc",
     "semantic_fingerprint": "875e2dcab33dc68608c3edf846c7f8e1293cef16d7ae4ce0f7b4f4d1063c5955",
     "engine": {
       "package_version": "0.0.1a0",
@@ -26,7 +26,7 @@
     "subject": {
       "run_id": "run-verified-01",
       "manifest_fingerprint": "9999999999999999999999999999999999999999999999999999999999999999",
-      "verified_run_fingerprint": "e4d88fa1111cd74b391a8c302ab52e9a95709a356b10b2815bd10d65901354ec"
+        "verified_run_fingerprint": "d99f6b8373a928633724ec92c3d74a0a64fb8de0127ef1d86a5b3d5174d4d1cc"
     },
     "artifact_fingerprint": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
     "verdict": "verified"

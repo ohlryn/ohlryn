@@ -474,7 +474,7 @@ def _validate_shared_profile_agreement(
     profile_margin = profile["account"]["margin"]
     if (margin["mode"], margin["leverage"]) != (
         profile_margin["policy"],
-        profile_margin["leverage"],
+        profile_margin["max_leverage"],
     ):
         raise ValueError("shared margin requirement must match the explicit profile")
     if config["execution"] != profile["execution_policy"]:
@@ -1053,7 +1053,9 @@ def test_fingerprints_canonicalize_equal_json_numeric_meanings() -> None:
     ] = 20.0
     integral_float_resolved["data"]["requirements"]["required_history_bars"] = 500.0
     integral_float_resolved["backtest_profile"]["content"]["account"]["initial_cash"] = 10000.0
-    integral_float_resolved["backtest_profile"]["content"]["account"]["margin"]["leverage"] = 3.0
+    integral_float_resolved["backtest_profile"]["content"]["account"]["margin"]["max_leverage"] = (
+        3.0
+    )
 
     _validate_resolved_bundle_preflight(config, resolved)
     _validate_resolved_bundle_preflight(integral_float_config, integral_float_resolved)
@@ -1164,7 +1166,7 @@ def test_multi_config_composition_has_no_first_file_global_owner() -> None:
     margin_resolved = copy.deepcopy(second_resolved)
     margin_config["margin"]["leverage"] = 2
     margin_resolved["strategy_config"]["margin"]["leverage"] = 2
-    margin_resolved["backtest_profile"]["content"]["account"]["margin"]["leverage"] = 2
+    margin_resolved["backtest_profile"]["content"]["account"]["margin"]["max_leverage"] = 2
     conflicts.append(("backtest", margin_config, margin_resolved))
     conflicts.append(("live", margin_config, margin_resolved))
 

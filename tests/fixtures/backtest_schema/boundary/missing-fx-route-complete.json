@@ -3,7 +3,7 @@
   "account": {
     "settlement_currency": "USDT",
     "initial_cash": 10000,
-    "margin": {"policy": "cash", "leverage": 1, "naked_short_enabled": false}
+    "margin": {"policy": "cash", "max_leverage": 1, "short_enabled": false}
   },
   "instruments": [
     {"id": "BTC-USD", "currency": "BTC", "settlement_currency": "USD", "type": "perpetual", "multiplier": 1}

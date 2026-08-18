@@ -41,10 +41,6 @@ from ohlryn.strategy.services import Repository
 logger = logging.getLogger(__name__)
 
 _LEDGER_SETTLEMENT = "QUOTE"
-# Stands for "no account-level cap". The loop has no account leverage of its
-# own -- each strategy declares its own -- so a caller that states no permission
-# gets a ledger that refuses none.
-_UNBOUNDED_LEVERAGE = 1_000_000
 
 
 def _numeric_or_zero(value: object) -> float:
@@ -144,6 +140,7 @@ class PositionManager:
         slippage_rate: float,
         market_type: MarketType,
         repository: Repository,
+        account_margin: MarginSpec | None = None,
     ):
         self.initial_capital = initial_capital
         self.commission_rate = commission_rate
@@ -156,18 +153,22 @@ class PositionManager:
             slippage=_proportional_component(slippage_rate),
             funding=FundingCostSpec(enabled=False),
         )
+        # Public account permissions are fill policy, distinct from the cross
+        # accounting mode used by the internal ledger below. Direct engine
+        # callers that have no public AccountSpec retain the historical
+        # permissive boundary; assembly always supplies the resolved margin.
+        self._account_margin = account_margin or MarginSpec(
+            policy=MarginPolicy.CROSS,
+        )
         # Cash and the position book are owned by the canonical ledger. The
         # cross policy permits margin-style accounting, account stop and
         # funding together, which matches this manager's single convention, and
         # is deliberately not the account's declared policy: what the ledger
         # needs here is an accounting mode, while liquidation semantics are
         # decided by the loop from the declared policy.
-        # The permissions below are deliberately permissive, and that is a gap
-        # rather than a guarantee: a configuration is held against the account
-        # before a run starts, but a strategy that reassigns its own leverage or
-        # its willingness to short while running is past that point and is not
-        # stopped here either. Closing it means refusing at the fill, which
-        # changes what a run does and is decided on its own.
+        # The permissions below stay deliberately permissive because the ledger
+        # describes accounting, not the public account contract. `_ledger_open`
+        # enforces that contract before asking this ledger to mutate.
         # Instruments register lazily on first fill.
         self._ledger = AccountLedger(
             AccountSpec(
@@ -175,8 +176,6 @@ class PositionManager:
                 initial_cash=_numeric_or_zero(initial_capital),
                 margin=MarginSpec(
                     policy=MarginPolicy.CROSS,
-                    leverage=_UNBOUNDED_LEVERAGE,
-                    naked_short_enabled=True,
                 ),
             ),
             (),
@@ -193,6 +192,11 @@ class PositionManager:
         self.equity_curve: list[dict] = []
         self.market_type = market_type
         self._order_id_counter = count(1)
+
+    @property
+    def account_margin(self) -> MarginSpec:
+        """Public permissions enforced before this manager mutates its ledger."""
+        return self._account_margin
 
     def recorded_cost_events(self) -> tuple[CostEvent, ...]:
         """Every cost application the account ledger recorded during this run.
@@ -262,6 +266,13 @@ class PositionManager:
         leverage: int | float,
     ) -> float | None:
         """Open in the ledger, answering the filled quantity or None if refused."""
+        if side is PositionSide.SHORT and not self._account_margin.short_enabled:
+            raise SpecValidationError("short entry requires short_enabled account permission")
+        if (
+            self._account_margin.max_leverage is not None
+            and leverage > self._account_margin.max_leverage
+        ):
+            raise SpecValidationError("fill leverage exceeds the account max_leverage limit")
         self._ensure_instrument(pair)
         position_id = f"{key}#{next(self._ledger_seq)}"
         moment = _as_utc(timestamp)
@@ -873,8 +884,16 @@ class EnsemblePositionManager(PositionManager):
         market_type: MarketType,
         repository: Repository,
         strategy_weights: dict[str, float],
+        account_margin: MarginSpec | None = None,
     ):
-        super().__init__(initial_capital, commission_rate, slippage_rate, market_type, repository)
+        super().__init__(
+            initial_capital,
+            commission_rate,
+            slippage_rate,
+            market_type,
+            repository,
+            account_margin,
+        )
         self.strategy_weights = strategy_weights
         # The book is keyed by (pair, strategy_id) instead of by pair. Capital
         # stays on the single shared ledger; a strategy's share is a weight

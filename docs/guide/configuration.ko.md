@@ -3,8 +3,9 @@
 config 하나가 런 전체입니다. 계좌, 거래 대상, 비용, 개장 시간, 입력 위치,
 그리고 어떤 전략이 무엇을 거래하는지.
 
-**진술하지 않은 것을 엔진이 대신 정해주지 않습니다.** 기본 계좌 통화도, 기본
-비용도, 기본 실행 정책도 없습니다. 빠지면 거부됩니다.
+**진술하지 않은 것을 엔진이 대신 정해주지 않습니다.** 기본 계좌 통화·비용·실행
+정책은 없습니다. margin 권한만 의도적인 예외입니다. cross·isolated 계좌는
+`max_leverage` 상한이나 `short_enabled: false`를 명시하지 않으면 제한하지 않습니다.
 
 ```jsonc
 {
@@ -13,7 +14,7 @@ config 하나가 런 전체입니다. 계좌, 거래 대상, 비용, 개장 시�
   "account": {
     "settlement_currency": "USDT",
     "initial_cash": 20000,
-    "margin": {"policy": "cross", "leverage": 2, "naked_short_enabled": false}
+    "margin": {"policy": "cross"}
   },
 
   "instruments": [
