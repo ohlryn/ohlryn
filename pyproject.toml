@@ -31,11 +31,29 @@ dependencies = [
 download = [
   "httpx>=0.28,<1",
 ]
+# Live exchange access is the only part of this package that authenticates and
+# opens a long-lived socket, so what it needs stays out of a default install.
+# These are the transports the connectors were written against; they are pinned
+# by major version because a live account is not the place to discover a
+# breaking change in a websocket client.
+live = [
+  "aiohttp>=3.12,<4",
+  "orjson>=3.11,<4",
+  "requests>=2.32,<3",
+  "websockets>=15,<17",
+]
 test = [
+  "aiohttp>=3.12,<4",
   "httpx>=0.28,<1",
   "jsonschema>=4.22,<5",
+  "orjson>=3.11,<4",
   "pip>=25,<26",
   "pytest>=8,<9",
+  # The live connectors are async, so their behaviour cannot be exercised
+  # without a loop to run the coroutine under test.
+  "pytest-asyncio>=1.3,<2",
+  "requests>=2.32,<3",
+  "websockets>=15,<17",
   # The anchor check slugifies headings with the site's own slugifier rather
   # than a copy of its rules, so a link can only pass here if it resolves there.
   "pymdown-extensions>=10,<11",
@@ -71,6 +89,11 @@ ignore = ["B008"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+# Async tests are detected by shape. Under the marker-based alternative a
+# coroutine test someone forgets to mark is collected and never awaited — it
+# reports as passing without having run, which is the failure worth avoiding.
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 
 [tool.mypy]
 python_version = "3.12"

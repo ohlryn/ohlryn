@@ -1,0 +1,931 @@
+"""What the Binance connector has to get right for live money to be safe.
+
+These pin the behaviours that fail quietly. A wrong average price does not
+raise, a truncated query window returns fewer rows rather than an error, and a
+dropped order update looks exactly like an order that never changed. Each test
+below is one of those.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import UTC, datetime, timedelta
+
+import pytest
+
+from ohlryn.live import (
+    AsyncRateLimiter,
+    BinanceAPIError,
+    BinanceFuturesClient,
+    MarginMode,
+    ObservedCostEvent,
+    OrderStatus,
+    UnsupportedOperation,
+)
+from ohlryn.models.trade import OrderType, PositionSide
+from tests._live_fixtures import (
+    client_with,
+    error,
+    exchange_info,
+    funding_income,
+    order_row,
+    position_row,
+    user_trade,
+    with_instruments,
+)
+
+_A_DAY = (datetime(2025, 1, 1, tzinfo=UTC), datetime(2025, 1, 2, tzinfo=UTC))
+
+
+@pytest.fixture(autouse=True)
+def _no_real_waiting(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Retry back-off is behaviour under test; waiting it out is not."""
+
+    async def _instant(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr("ohlryn.live.exchange.binance._rest.asyncio.sleep", _instant)
+
+
+# ---------------------------------------------------------------------------
+# Positions: margin is quoted at entry, not against the mark
+# ---------------------------------------------------------------------------
+
+
+async def test_position_margin_is_the_margin_committed_at_entry() -> None:
+    """A position whose mark ran up did not thereby commit more margin.
+
+    Binance's ``positionInitialMargin`` is computed against the mark notional,
+    so it grows as the position gains. A caller reconciling against its own
+    entries would read that as capital it never committed.
+    """
+
+    client, _ = client_with([position_row()])
+
+    (position,) = await client.get_positions()
+
+    # 25000 notional / 2500 raw margin = 10x, and 1.0 BTC entered at 20000
+    # committed 2000, not the 2500 the mark-based figure reports.
+    assert position.leverage == 10
+    assert position.initial_margin == pytest.approx(2000.0)
+    assert position.avg_price == pytest.approx(20000.0)
+    assert position.position_side is PositionSide.LONG
+
+
+async def test_a_flat_symbol_is_reported_as_no_position() -> None:
+    """Zero size is absence, not a position of size zero."""
+
+    client, _ = client_with([position_row(position_amt="0")])
+
+    assert await client.get_positions() == []
+
+
+async def test_a_short_position_reports_its_direction_and_absolute_size() -> None:
+    client, _ = client_with([position_row(position_amt="-2.0")])
+
+    (position,) = await client.get_positions()
+
+    assert position.position_side is PositionSide.SHORT
+    assert position.position_amount == pytest.approx(2.0)
+
+
+# ---------------------------------------------------------------------------
+# Orders: an acknowledgement is not a fill report
+# ---------------------------------------------------------------------------
+
+
+async def test_a_filled_order_missing_its_average_price_is_asked_about() -> None:
+    """Binance can acknowledge a filled order with ``avgPrice`` zero.
+
+    Believing the acknowledgement records a fill at price zero, which prices
+    the whole trade wrongly and never raises.
+    """
+
+    client, session = client_with(
+        order_row(status="FILLED", executed_qty="1.0", avg_price="0", cum_quote="0"),
+        [
+            user_trade(trade_id=1, price="20000", qty="0.5", commission="0.4"),
+            user_trade(trade_id=2, price="20100", qty="0.5", commission="0.4"),
+        ],
+    )
+
+    order = await client.get_order("BTC/USDT:USDT", order_id="1")
+
+    assert order is not None
+    assert order.avg_price == pytest.approx(20050.0)
+    assert order.exec_qty == pytest.approx(1.0)
+    assert order.exec_quote == pytest.approx(20050.0)
+    assert order.commission == pytest.approx(0.8)
+    assert order.commission_asset == "USDT"
+    assert len(order.fills) == 2
+    assert "/v1/userTrades" in session.endpoints()[1]
+
+
+async def test_an_order_the_venue_has_no_record_of_is_absent_not_an_error() -> None:
+    """``-2013`` is an answer: there is no such order."""
+
+    client, _ = client_with(error(-2013, "Order does not exist."))
+
+    assert await client.get_order("BTC/USDT:USDT", order_id="404") is None
+
+
+async def test_a_placed_order_survives_a_failed_follow_up_read() -> None:
+    """The order exists whether or not the fill read that follows succeeds.
+
+    Raising here would tell the caller the placement failed while an order is
+    live on the exchange, which is the most expensive mistake available.
+    """
+
+    client, _ = with_instruments_client(
+        order_row(status="FILLED", executed_qty="1.0"),
+        error(-1021, "timestamp for this request was outside recvWindow"),
+    )
+
+    order = await client.create_order("BTC/USDT:USDT", "buy", "limit", 1.0, price=20000)
+
+    assert order.order_id == "1"
+    assert order.status is OrderStatus.FILLED
+
+
+async def test_asking_for_an_order_without_either_id_is_refused() -> None:
+    client, _ = client_with()
+
+    with pytest.raises(ValueError, match="order_id or client_order_id"):
+        await client.get_order("BTC/USDT:USDT")
+
+
+# ---------------------------------------------------------------------------
+# Retry: which refusals are worth asking again about
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("code", [-1003, -1015, -1008])
+async def test_a_rate_limit_refusal_is_retried(code: int) -> None:
+    """These three mean "later", so the request is made again."""
+
+    client, session = client_with(error(code), [position_row()])
+
+    (position,) = await client.get_positions()
+
+    assert position.symbol == "BTCUSDT"
+    assert len(session.requests) == 2
+
+
+async def test_a_refusal_that_retrying_cannot_fix_is_raised_immediately() -> None:
+    """An invalid symbol will still be invalid on the next attempt."""
+
+    client, session = client_with(error(-1121, "Invalid symbol."))
+
+    with pytest.raises(BinanceAPIError) as caught:
+        await client.get_positions()
+
+    assert caught.value.code == -1121
+    assert len(session.requests) == 1
+
+
+async def test_a_low_priority_caller_can_decline_to_wait_out_a_rate_limit() -> None:
+    """A background read should fail fast rather than hold a slot."""
+
+    client, session = client_with(error(-1003))
+
+    with pytest.raises(BinanceAPIError):
+        await client.get_positions(retry_rate_limit=False)
+
+    assert len(session.requests) == 1
+
+
+async def test_every_attempt_is_signed_over_its_own_parameters() -> None:
+    """A retry cannot reuse the first attempt's signature.
+
+    Each attempt is stamped with the time it is actually sent, and the stamp is
+    part of what is signed. Reusing either would be rejected for falling
+    outside the receive window — after the back-off wait, which is exactly when
+    a retry happens.
+    """
+
+    client, session = client_with(error(-1003), [position_row()])
+
+    await client.get_positions()
+
+    assert len(session.requests) == 2
+    for index in (0, 1):
+        params = dict(session.params_at(index))
+        signature = params.pop("signature")
+        assert params["recvWindow"] == 5000
+        # Signing the request's own parameters reproduces what was sent, which
+        # it would not if a stale signature had been carried over.
+        assert client._sign(params) == signature
+
+    assert session.params_at(1)["timestamp"] >= session.params_at(0)["timestamp"]
+
+
+async def test_the_venues_own_usage_counters_are_kept() -> None:
+    """Weight headers are how an operator sees a ban coming."""
+
+    from tests._live_fixtures import FakeResponse
+
+    client, _ = client_with(FakeResponse([position_row()], headers={"X-MBX-USED-WEIGHT-1M": "42"}))
+
+    await client.get_positions()
+
+    assert client.last_rate_limit_headers == {"X-MBX-USED-WEIGHT-1M": "42"}
+
+
+# ---------------------------------------------------------------------------
+# Windows and paging: the limits the venue does not enforce loudly
+# ---------------------------------------------------------------------------
+
+
+async def test_a_long_history_is_split_into_windows_the_venue_accepts() -> None:
+    """Over seven days the venue truncates rather than refusing."""
+
+    start = datetime(2025, 1, 1, tzinfo=UTC)
+    end = start + timedelta(days=20)
+    client, session = client_with([], [], [])
+
+    await client.get_orders("BTC/USDT:USDT", start_date=start, end_date=end)
+
+    assert len(session.requests) == 3
+    for request in session.requests:
+        span = request["params"]["endTime"] - request["params"]["startTime"]
+        assert span < timedelta(days=7).total_seconds() * 1000
+
+
+async def test_windows_do_not_overlap_or_leave_a_gap() -> None:
+    start = datetime(2025, 1, 1, tzinfo=UTC)
+    end = start + timedelta(days=20)
+    client, session = client_with([], [], [])
+
+    await client.get_orders("BTC/USDT:USDT", start_date=start, end_date=end)
+
+    bounds = [(r["params"]["startTime"], r["params"]["endTime"]) for r in session.requests]
+    assert len(bounds) > 1
+    for (_, previous_end), (next_start, _) in zip(bounds, bounds[1:], strict=False):
+        assert next_start == previous_end + 1
+
+
+async def test_windowed_fill_collection_pages_by_id_not_by_time() -> None:
+    """``fromId`` cannot be sent with ``startTime`` or ``endTime``.
+
+    The documentation says so outright, and sending both is refused, so the
+    first page is asked by time and every page after it by id alone.
+    """
+
+    first_page = [user_trade(trade_id=i) for i in range(1, 1001)]
+    # ``fromId`` is inclusive, so the venue repeats trade 1000 on page two.
+    # A fixture that started page two at 1001 would let a missing dedup pass.
+    client, session = client_with(
+        first_page, [user_trade(trade_id=1000), user_trade(trade_id=1001)]
+    )
+
+    fills = await client.get_executions_window(
+        "BTC/USDT:USDT",
+        datetime(2025, 1, 1, tzinfo=UTC),
+        datetime(2025, 1, 5, tzinfo=UTC),
+    )
+
+    assert len(fills) == 1001
+    second_params = session.params_at(1)
+    assert second_params["fromId"] == 1000
+    assert "startTime" not in second_params
+    assert "endTime" not in second_params
+
+
+async def test_orders_are_rebuilt_from_fills_when_the_order_read_is_refused() -> None:
+    """``allOrders`` answers ``-1000`` for some symbols; the fills survive."""
+
+    client, _ = client_with(
+        error(-1000, "An unknown error occurred while processing the request."),
+        [
+            user_trade(trade_id=1, order_id="7", qty="0.5", price="20000"),
+            user_trade(trade_id=2, order_id="7", qty="0.5", price="20100"),
+        ],
+    )
+
+    orders = await client.get_orders(
+        "BTC/USDT:USDT",
+        start_date=datetime(2025, 1, 1, tzinfo=UTC),
+        end_date=datetime(2025, 1, 2, tzinfo=UTC),
+    )
+
+    (order,) = orders
+    assert order.order_id == "7"
+    assert order.exec_qty == pytest.approx(1.0)
+    assert order.avg_price == pytest.approx(20050.0)
+
+
+# ---------------------------------------------------------------------------
+# Funding: an observed cost, signed as a ledger reads
+# ---------------------------------------------------------------------------
+
+
+async def test_funding_received_is_a_negative_cost() -> None:
+    """Binance signs funding as income; a cost ledger signs it the other way."""
+
+    client, _ = client_with([funding_income(income="1.5")])
+
+    (event,) = await client.get_funding_fee_events(
+        "BTC/USDT:USDT",
+        datetime(2025, 1, 1, tzinfo=UTC),
+        datetime(2025, 1, 2, tzinfo=UTC),
+    )
+
+    assert isinstance(event, ObservedCostEvent)
+    assert event.amount == pytest.approx(-1.5)
+    assert event.event_type == "funding_fee"
+    assert event.exchange == "binance"
+
+
+async def test_funding_paid_is_a_positive_cost() -> None:
+    client, _ = client_with([funding_income(income="-2.25")])
+
+    (event,) = await client.get_funding_fee_events(
+        "BTC/USDT:USDT",
+        datetime(2025, 1, 1, tzinfo=UTC),
+        datetime(2025, 1, 2, tzinfo=UTC),
+    )
+
+    assert event.amount == pytest.approx(2.25)
+
+
+async def test_an_observed_cost_carries_no_account_and_no_raw_payload() -> None:
+    """The public fact is the charge, not who was charged or the row it came in.
+
+    An account identifier is a deployment's secret and the raw row is the
+    venue's private shape; putting either in a public value publishes it.
+    """
+
+    client, _ = client_with([funding_income()])
+
+    (event,) = await client.get_funding_fee_events(
+        "BTC/USDT:USDT",
+        datetime(2025, 1, 1, tzinfo=UTC),
+        datetime(2025, 1, 2, tzinfo=UTC),
+    )
+
+    fields = set(ObservedCostEvent.__dataclass_fields__)
+    assert "account" not in fields
+    assert "raw" not in fields
+    assert not hasattr(event, "raw")
+
+
+async def test_the_funding_ledger_pages_forward_until_it_is_exhausted() -> None:
+    """The endpoint has no page parameter, so the cursor is the last row's time."""
+
+    first_row_ms = int(datetime(2025, 1, 2, tzinfo=UTC).timestamp() * 1000)
+    full_page = [funding_income(time_ms=first_row_ms + i) for i in range(1000)]
+    last_row_ms = int(datetime(2025, 6, 1, tzinfo=UTC).timestamp() * 1000)
+    client, session = client_with(full_page, [funding_income(time_ms=last_row_ms)])
+
+    events = await client.get_funding_fee_events(
+        "BTC/USDT:USDT",
+        datetime(2025, 1, 1, tzinfo=UTC),
+        datetime(2026, 1, 1, tzinfo=UTC),
+    )
+
+    assert len(events) == 1001
+    # Resumes *at* the last row's instant, not after it, so a settlement run
+    # straddling the page boundary is not skipped.
+    assert session.params_at(1)["startTime"] == first_row_ms + 999
+
+
+async def test_the_account_wide_ledger_asks_without_a_symbol() -> None:
+    """One weighted call for every pair, rather than that weight per pair."""
+
+    client, session = client_with([funding_income()])
+
+    await client.get_account_funding_fee_events(
+        datetime(2025, 1, 1, tzinfo=UTC), datetime(2025, 1, 2, tzinfo=UTC)
+    )
+
+    assert "symbol" not in session.params_at(0)
+
+
+# ---------------------------------------------------------------------------
+# Capabilities the venue does not have
+# ---------------------------------------------------------------------------
+
+
+async def test_an_unsupported_ledger_read_refuses_rather_than_reporting_nothing() -> None:
+    """An empty list would say "this venue charged nothing", which is a lie."""
+
+    class VenueWithoutALedger(BinanceFuturesClient):
+        pass
+
+    client = VenueWithoutALedger(api_key="k", secret_key="s")
+    # Reach the base implementation, which is what a venue lacking the
+    # capability would inherit.
+    with pytest.raises(UnsupportedOperation):
+        await super(BinanceFuturesClient, client).get_funding_fee_events(
+            "BTC/USDT:USDT",
+            datetime(2025, 1, 1, tzinfo=UTC),
+            datetime(2025, 1, 2, tzinfo=UTC),
+        )
+
+
+async def test_an_unknown_maximum_leverage_is_none_so_entry_is_not_blocked() -> None:
+    """A failed bracket read must not look like "this pair allows none"."""
+
+    client, _ = client_with(
+        error(-1003), error(-1003), error(-1003), error(-1003), error(-1003), error(-1003)
+    )
+
+    assert await client.get_max_leverage("BTC/USDT:USDT") is None
+
+
+async def test_a_failed_bracket_read_is_not_cached() -> None:
+    """Caching a failure would keep every pair unknown for the process's life."""
+
+    client, _ = client_with(error(-1121, "Invalid symbol."))
+
+    assert await client.get_max_leverage("BTC/USDT:USDT") is None
+    assert client._max_leverage_cache is None
+
+
+async def test_the_bracket_table_is_fetched_once_for_every_symbol() -> None:
+    """Asking per pair spends IP weight the live account shares."""
+
+    client, session = client_with(
+        [
+            {"symbol": "BTCUSDT", "brackets": [{"initialLeverage": 125}]},
+            {"symbol": "ETHUSDT", "brackets": [{"initialLeverage": 100}]},
+        ]
+    )
+
+    assert await client.get_max_leverage("BTC/USDT:USDT") == 125
+    assert await client.get_max_leverage("ETH/USDT:USDT") == 100
+    assert len(session.requests) == 1
+
+
+# ---------------------------------------------------------------------------
+# Balance
+# ---------------------------------------------------------------------------
+
+
+async def test_committed_margin_is_derived_from_equity_and_availability() -> None:
+    """Binance's available balance already includes unrealized PnL."""
+
+    client, _ = client_with(
+        [
+            {
+                "asset": "USDT",
+                "balance": "1000",
+                "crossUnPnl": "100",
+                "availableBalance": "800",
+            },
+            {"asset": "BNB", "balance": "5", "crossUnPnl": "0", "availableBalance": "5"},
+        ]
+    )
+
+    balances = await client.get_balance()
+
+    assert set(balances) == {"USDT"}
+    usdt = balances["USDT"]
+    assert usdt.total_equity == pytest.approx(1100.0)
+    assert usdt.total == pytest.approx(1000.0)
+    assert usdt.free == pytest.approx(800.0)
+    assert usdt.used == pytest.approx(300.0)
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def with_instruments_client(*responses):
+    """An initialized client that knows BTCUSDT's constraints, for order tests.
+
+    Standing in for ``initialize()``: without a rate limiter the order path
+    initializes lazily, which would spend the queued responses on bootstrap
+    rather than on the behaviour under test.
+    """
+
+    client, session = client_with(*responses)
+    with_instruments(client, exchange_info())
+    client.rate_limiter = AsyncRateLimiter(max_calls=300, period=10.0)
+    return client, session
+
+
+async def test_orders_missing_their_fill_figures_are_completed_in_one_extra_call() -> None:
+    """``allOrders`` can report filled orders with no average price.
+
+    The fills are recoverable, but asking per order does not scale to a long
+    history — so one windowed read covers every incomplete order in the window.
+    """
+
+    client, session = client_with(
+        [
+            order_row(order_id="1", status="FILLED", executed_qty="1.0"),
+            order_row(order_id="2", status="FILLED", executed_qty="2.0"),
+        ],
+        [
+            user_trade(trade_id=1, order_id="1", qty="1.0", price="20000"),
+            user_trade(trade_id=2, order_id="2", qty="2.0", price="21000"),
+        ],
+    )
+
+    orders = await client.get_orders(
+        "BTC/USDT:USDT",
+        start_date=datetime(2025, 1, 1, tzinfo=UTC),
+        end_date=datetime(2025, 1, 2, tzinfo=UTC),
+    )
+
+    by_id = {order.order_id: order for order in orders}
+    assert by_id["1"].avg_price == pytest.approx(20000.0)
+    assert by_id["2"].avg_price == pytest.approx(21000.0)
+    # One allOrders read plus one userTrades read, not one read per order.
+    assert len(session.requests) == 2
+
+
+async def test_completing_an_order_keeps_its_own_identity_and_type() -> None:
+    """Only the fill figures come from the trades; the order stays itself."""
+
+    client, _ = client_with(
+        [order_row(order_id="9", status="FILLED", executed_qty="1.0", type="LIMIT")],
+        [user_trade(trade_id=1, order_id="9", qty="1.0", price="20000")],
+    )
+
+    (order,) = await client.get_orders(
+        "BTC/USDT:USDT",
+        start_date=datetime(2025, 1, 1, tzinfo=UTC),
+        end_date=datetime(2025, 1, 2, tzinfo=UTC),
+    )
+
+    assert order.client_order_id == "client-9"
+    assert order.type is OrderType.LIMIT
+    assert order.price == pytest.approx(20000.0)
+    assert order.avg_price == pytest.approx(20000.0)
+
+
+async def test_an_acknowledgement_that_already_has_its_fill_price_is_believed() -> None:
+    """A complete acknowledgement needs no follow-up read.
+
+    Asking anyway spends weight on every order and risks overwriting good
+    figures with a read that raced the fill.
+    """
+
+    client, session = with_instruments_client(
+        order_row(status="FILLED", executed_qty="1.0", avg_price="20050", cum_quote="20050")
+    )
+
+    order = await client.create_order("BTC/USDT:USDT", "buy", "limit", 1.0, price=20000)
+
+    assert order.avg_price == pytest.approx(20050.0)
+    assert len(session.requests) == 1
+
+
+async def test_reading_one_order_always_asks_for_its_fills() -> None:
+    """Legacy average fields are not a substitute for the fee-bearing fills.
+
+    ``avgPrice`` says what it filled at but not what it cost, and commission is
+    only on the trades.
+    """
+
+    client, session = client_with(
+        order_row(status="FILLED", executed_qty="1.0", avg_price="20050", cum_quote="20050"),
+        [user_trade(trade_id=1, qty="1.0", price="20050", commission="0.8")],
+    )
+
+    order = await client.get_order("BTC/USDT:USDT", order_id="1")
+
+    assert order is not None
+    assert order.commission == pytest.approx(0.8)
+    assert len(session.requests) == 2
+
+
+async def test_an_order_the_venue_says_filled_with_no_fills_is_an_error() -> None:
+    """Silently reporting a filled order with no fills would price it at zero."""
+
+    client, _ = client_with(
+        order_row(status="FILLED", executed_qty="1.0"),
+        [],
+    )
+
+    with pytest.raises(BinanceAPIError, match="no fills"):
+        await client.get_order("BTC/USDT:USDT", order_id="1")
+
+
+# ---------------------------------------------------------------------------
+# Account settings: which refusals mean "already done"
+# ---------------------------------------------------------------------------
+
+
+async def test_leverage_that_cannot_change_because_of_open_orders_is_tolerated() -> None:
+    """Not changing leverage is not the same as failing to trade.
+
+    Raising here would abort an entry over a setting the account may already
+    be at.
+    """
+
+    client, _ = client_with(error(-4067, "Order's position side does not match."))
+
+    await client.set_leverage("BTC/USDT:USDT", 10)
+
+
+async def test_a_leverage_refusal_we_do_not_recognise_is_raised() -> None:
+    """Swallowing every refusal would trade at whatever leverage was set."""
+
+    client, _ = client_with(error(-4028, "Leverage 200 is not valid."))
+
+    with pytest.raises(BinanceAPIError):
+        await client.set_leverage("BTC/USDT:USDT", 200)
+
+
+@pytest.mark.parametrize("code", [-4046, -4067])
+async def test_a_margin_mode_already_in_effect_is_not_an_error(code: int) -> None:
+    client, _ = client_with(error(code, "No need to change margin type."))
+
+    await client.set_margin_mode("BTC/USDT:USDT", MarginMode.ISOLATED)
+
+
+async def test_a_margin_mode_refusal_we_do_not_recognise_is_raised() -> None:
+    client, _ = client_with(error(-4141, "Symbol is closed."))
+
+    with pytest.raises(BinanceAPIError):
+        await client.set_margin_mode("BTC/USDT:USDT", MarginMode.CROSS)
+
+
+# ---------------------------------------------------------------------------
+# Open orders: conditional orders live somewhere else
+# ---------------------------------------------------------------------------
+
+
+async def test_open_orders_include_the_conditional_ones() -> None:
+    """A stop-loss resting on the exchange is on a separate endpoint.
+
+    Reading only the ordinary endpoint reports an unprotected position as
+    protected.
+    """
+
+    client, _ = client_with(
+        [order_row(order_id="1", status="NEW", executed_qty="0")],
+        {
+            "orders": [
+                {
+                    "algoId": "77",
+                    "symbol": "BTCUSDT",
+                    "side": "SELL",
+                    "triggerPrice": "18000",
+                    "quantity": "1.0",
+                }
+            ]
+        },
+    )
+
+    orders = await client.get_open_orders("BTC/USDT:USDT")
+
+    assert {order.order_id for order in orders} == {"1", "77"}
+
+
+async def test_ordinary_open_orders_survive_a_failed_conditional_read() -> None:
+    """Losing the orders we did read would be worse than missing the algo ones."""
+
+    client, _ = client_with(
+        [order_row(order_id="1", status="NEW", executed_qty="0")],
+        error(-1121, "Invalid symbol."),
+    )
+
+    orders = await client.get_open_orders("BTC/USDT:USDT")
+
+    assert [order.order_id for order in orders] == ["1"]
+
+
+# ---------------------------------------------------------------------------
+# Placing an order
+# ---------------------------------------------------------------------------
+
+
+async def test_an_amount_that_rounds_away_to_nothing_is_refused() -> None:
+    """Sending zero quantity is refused by the venue anyway, after the round trip."""
+
+    client, _ = with_instruments_client()
+
+    with pytest.raises(ValueError, match="rounds to zero"):
+        await client.create_order("BTC/USDT:USDT", "buy", "market", 0.0000001)
+
+
+async def test_a_limit_order_without_a_price_is_refused() -> None:
+    client, _ = with_instruments_client()
+
+    with pytest.raises(ValueError, match="price is required"):
+        await client.create_order("BTC/USDT:USDT", "buy", "limit", 1.0)
+
+
+async def test_cancelling_without_either_id_is_refused() -> None:
+    """Cancelling "some order" is not a thing to guess at."""
+
+    client, _ = client_with()
+
+    with pytest.raises(ValueError, match="order_id or client_order_id"):
+        await client.cancel_order("BTC/USDT:USDT")
+
+
+async def test_a_refusal_that_never_clears_eventually_gives_up() -> None:
+    """Retrying forever would hang a caller on a venue that stays angry.
+
+    Six attempts: the first, plus five retries.
+    """
+
+    client, session = client_with(*[error(-1003) for _ in range(6)])
+
+    with pytest.raises(BinanceAPIError) as caught:
+        await client.get_positions()
+
+    assert caught.value.code == -1003
+    assert len(session.requests) == 6
+
+
+async def test_a_transport_failure_is_retried_and_then_surfaced() -> None:
+    """A connection that never comes back is not silently reported as empty."""
+
+    import aiohttp
+
+    class AlwaysDropping:
+        def __init__(self) -> None:
+            self.attempts = 0
+
+        def request(self, *args: object, **kwargs: object):
+            self.attempts += 1
+            raise aiohttp.ClientError("connection reset")
+
+        async def close(self) -> None:
+            return None
+
+    client = BinanceFuturesClient(api_key="k", secret_key="s")
+    session = AlwaysDropping()
+    client.async_session = session
+
+    with pytest.raises(aiohttp.ClientError):
+        await client.get_positions()
+
+    assert session.attempts == 6
+
+
+async def test_a_repeated_boundary_fill_is_not_counted_twice() -> None:
+    """``fromId`` is inclusive, so every page after the first repeats one fill.
+
+    Counting it twice double-counts that fill's fee and quantity on every page
+    boundary — silently, and worse the longer the history.
+    """
+
+    first_page = [user_trade(trade_id=i) for i in range(1, 1001)]
+    client, _ = client_with(first_page, [user_trade(trade_id=1000)])
+
+    fills = await client.get_executions_window(
+        "BTC/USDT:USDT",
+        datetime(2025, 1, 1, tzinfo=UTC),
+        datetime(2025, 1, 5, tzinfo=UTC),
+    )
+
+    assert len(fills) == 1000
+    assert len({fill.execution_id for fill in fills}) == 1000
+
+
+async def test_windowed_fills_stop_at_the_window_even_while_paging_by_id() -> None:
+    """Later pages cannot carry ``endTime``, so the window is enforced locally.
+
+    Without it, a symbol with more than one page of fills keeps walking forward
+    and attributes fills from after the window to the period being reconciled.
+    """
+
+    inside = int(datetime(2025, 1, 3, tzinfo=UTC).timestamp() * 1000)
+    outside = int(datetime(2025, 2, 1, tzinfo=UTC).timestamp() * 1000)
+    first_page = [user_trade(trade_id=i, time=inside) for i in range(1, 1001)]
+    client, session = client_with(
+        first_page,
+        [user_trade(trade_id=1001, time=outside), user_trade(trade_id=1002, time=outside)],
+    )
+
+    fills = await client.get_executions_window(
+        "BTC/USDT:USDT",
+        datetime(2025, 1, 1, tzinfo=UTC),
+        datetime(2025, 1, 5, tzinfo=UTC),
+    )
+
+    assert len(fills) == 1000
+    assert "endTime" not in session.params_at(1)
+
+
+async def test_the_funding_cursor_does_not_step_over_a_settlement_instant() -> None:
+    """Funding settles every symbol at the same millisecond.
+
+    A page boundary can land inside that run. Resuming one millisecond later
+    would drop the rest of it for good, understating the cost this ledger
+    exists to measure.
+    """
+
+    settled_at = int(datetime(2025, 1, 2, 8, tzinfo=UTC).timestamp() * 1000)
+    earlier = settled_at - 60_000
+    page_one = [funding_income(time_ms=earlier, symbol=f"S{i}") for i in range(998)]
+    page_one += [funding_income(time_ms=settled_at, symbol="AAA")]
+    page_one += [funding_income(time_ms=settled_at, symbol="BBB")]
+    page_two = [
+        funding_income(time_ms=settled_at, symbol="AAA"),
+        funding_income(time_ms=settled_at, symbol="BBB"),
+        funding_income(time_ms=settled_at, symbol="CCC"),
+    ]
+    client, session = client_with(page_one, page_two)
+
+    events = await client.get_account_funding_fee_events(
+        datetime(2025, 1, 1, tzinfo=UTC), datetime(2025, 1, 3, tzinfo=UTC)
+    )
+
+    assert session.params_at(1)["startTime"] == settled_at
+    # The two rows the pages share are the same rows, not four charges.
+    assert len(events) == 1001
+    assert len({event.event_id for event in events}) == 1001
+
+
+async def test_reported_times_are_timezone_aware_and_in_utc() -> None:
+    """A naive timestamp cannot be compared with an aware one without raising.
+
+    Every datetime crossing this interface is UTC-aware, so rows from different
+    venues can be sorted and deduplicated together.
+    """
+
+    client, _ = client_with(
+        [order_row(order_id="1", status="FILLED", executed_qty="1.0", avg_price="20000")],
+        [funding_income()],
+    )
+
+    (order,) = await client.get_orders("BTC/USDT:USDT")
+    assert order.updated_at.tzinfo is not None
+    assert order.updated_at.utcoffset() == timedelta(0)
+
+    (event,) = await client.get_funding_fee_events("BTC/USDT:USDT", *_A_DAY)
+    assert event.event_time.tzinfo is not None
+    assert event.event_time.utcoffset() == timedelta(0)
+
+
+async def test_a_page_that_cannot_advance_the_cursor_stops_instead_of_spinning() -> None:
+    """A full page holding nothing past the cursor would ask the same question forever."""
+
+    stuck_page = [user_trade(trade_id=1) for _ in range(1000)]
+    client, session = client_with(stuck_page, stuck_page, stuck_page)
+
+    fills = await asyncio.wait_for(
+        client.get_executions_window(
+            "BTC/USDT:USDT",
+            datetime(2025, 1, 1, tzinfo=UTC),
+            datetime(2025, 1, 5, tzinfo=UTC),
+        ),
+        timeout=5,
+    )
+
+    assert len(fills) == 1000
+    assert len(session.requests) == 2
+
+
+async def test_two_charges_that_share_an_id_outside_the_boundary_are_both_kept() -> None:
+    """Only the re-read instant is deduplicated, and for a reason.
+
+    A row from a later millisecond cannot be a repeat of one already collected,
+    so its id is not consulted. Consulting it would make the venue's id
+    uniqueness load-bearing for the total: one collision would silently delete
+    a real charge, understating cost — the failure this path exists to avoid.
+    Keeping a suspected duplicate does not have that consequence.
+    """
+
+    settled_at = int(datetime(2025, 1, 2, 8, tzinfo=UTC).timestamp() * 1000)
+    later = settled_at + 60_000
+    collide = {"tranId": "same-id-from-the-venue"}
+    page_one = [funding_income(time_ms=settled_at, symbol=f"S{i}") for i in range(999)]
+    page_one += [funding_income(time_ms=settled_at, symbol="AAA") | collide]
+    page_two = [
+        funding_income(time_ms=settled_at, symbol="AAA") | collide,
+        funding_income(time_ms=later, symbol="BBB") | collide,
+    ]
+    client, _ = client_with(page_one, page_two)
+
+    events = await client.get_account_funding_fee_events(
+        datetime(2025, 1, 1, tzinfo=UTC), datetime(2025, 1, 3, tzinfo=UTC)
+    )
+
+    # The boundary repeat is dropped; the later row sharing its id is not.
+    assert len(events) == 1001
+    assert sum(1 for event in events if event.event_id == "same-id-from-the-venue") == 2
+
+
+async def test_a_millisecond_larger_than_a_page_stops_instead_of_asking_forever() -> None:
+    """When one instant overflows a page, the next query is the same query.
+
+    Continuing would depend on the venue returning identical rows for an
+    identical question. It does not promise that, and a reconcile that hangs
+    is worse than one that reports what it could read and says so.
+    """
+
+    settled_at = int(datetime(2025, 1, 2, 8, tzinfo=UTC).timestamp() * 1000)
+    overflowing = [funding_income(time_ms=settled_at, symbol=f"S{i}") for i in range(1000)]
+    client, session = client_with(overflowing, overflowing, overflowing)
+
+    events = await asyncio.wait_for(
+        client.get_account_funding_fee_events(
+            datetime(2025, 1, 1, tzinfo=UTC), datetime(2025, 1, 3, tzinfo=UTC)
+        ),
+        timeout=5,
+    )
+
+    assert len(events) == 1000
+    # Two reads, not more: the first cannot yet know the instant overflows, the
+    # second shows the cursor cannot get past it.
+    assert len(session.requests) == 2

@@ -97,6 +97,29 @@ that is incomplete. See the
 The network client is an optional extra, so a default install still has no
 dependency that can open a socket.
 
+## Live exchange access
+
+`ohlryn.live` reads and writes a real exchange account — balances, positions,
+orders, fills, funding, and the websocket streams that report them. Binance
+USDⓈ-M futures is implemented.
+
+```bash
+pip install 'ohlryn[live]'
+```
+
+Credentials are passed in as values. This package never reads an environment
+variable, never resolves an account profile, and never learns which account it
+is trading; a deployment resolves its own secrets and injects the results. That
+is also why nothing here can leak a credential into a run artifact.
+
+What an exchange charged is kept apart from what a backtest modeled:
+`ObservedCostEvent` is a venue's ledger fact, signed so that positive means
+paid, and it carries no account identifier and no raw payload.
+
+This is connector access and not a running strategy — there is no live engine,
+order lifecycle, position manager or scheduler in this package. See the
+[live exchange contract](docs/live-exchange.md).
+
 ## Trading calendar runtime
 
 The public runtime resolves five canonical, versioned profiles:

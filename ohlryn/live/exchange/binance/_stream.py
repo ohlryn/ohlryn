@@ -1,0 +1,275 @@
+"""Binance USDⓈ-M futures market and user-data streams.
+
+The base endpoint routes by path: ``/market`` for regular market data and
+``/private`` for user data (``/public`` carries the high-frequency feeds these
+managers do not subscribe to). Checked against the documentation on
+2026-08-18, which also states that a single connection is closed after 24
+hours — so a reconnect is ordinary operation here, not an incident.
+
+**Commission is absent, not zero, when there was none.** The order stream omits
+``n`` and ``N`` entirely on an event with no fee, so they are read defensively;
+see :func:`_parse_order_stream_payload`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from collections.abc import Mapping
+from datetime import UTC, datetime
+from typing import Any
+
+from ohlryn.live.exchange.binance._rest import BinanceFuturesClient, _float_field
+from ohlryn.live.exchange.stream import BaseStreamManager, _loads
+from ohlryn.live.models import (
+    ExchangeOrder,
+    ExchangePositionSide,
+    MarkPrice,
+    OrderFill,
+    OrderSide,
+    OrderStatus,
+    StreamData,
+    StreamType,
+    TimeInForce,
+)
+from ohlryn.models.trade import OrderType
+
+logger = logging.getLogger(__name__)
+
+
+def _parse_order_stream_payload(order_data: Mapping[str, Any]) -> ExchangeOrder:
+    """Read one ``ORDER_TRADE_UPDATE`` ``o`` object into an order.
+
+    Binance omits ``n`` (commission) and ``N`` (commission asset) entirely on
+    an event that carried no fee — a new or cancelled order, for instance — and
+    omits ``ps`` outside hedge mode. Reading them directly raises on exactly
+    those events, and because the read happens inside a handler the exception
+    is caught and logged rather than surfaced: the order update is dropped
+    silently. So every optional field is read with a documented default.
+    """
+
+    last_fill_qty = _float_field(order_data, "l")
+    last_fill_price = _float_field(order_data, "L")
+    last_fill_commission = _float_field(order_data, "n")
+    return ExchangeOrder(
+        order_id=str(order_data["i"]),
+        client_order_id=str(order_data["c"]),
+        symbol=order_data["s"],
+        status=OrderStatus(order_data["X"]),
+        type=OrderType(order_data["o"]),
+        side=OrderSide(order_data["S"]),
+        position_side=ExchangePositionSide(order_data.get("ps") or "BOTH"),
+        price=_float_field(order_data, "p"),
+        avg_price=_float_field(order_data, "ap"),
+        orig_qty=_float_field(order_data, "q"),
+        exec_qty=_float_field(order_data, "z"),
+        # The stream publishes no cumulative quote value; callers derive it.
+        exec_quote=0.0,
+        time_in_force=TimeInForce(order_data.get("f") or "GTC"),
+        updated_at=datetime.fromtimestamp(int(order_data["T"]) / 1000, tz=UTC),
+        commission=last_fill_commission,
+        commission_asset=order_data.get("N") or "",
+        last_fill_qty=last_fill_qty,
+        last_fill_price=last_fill_price,
+        last_fill_commission=last_fill_commission,
+        fills=(
+            (OrderFill(qty=last_fill_qty, price=last_fill_price, commission=last_fill_commission),)
+            if last_fill_qty > 0
+            else ()
+        ),
+    )
+
+
+class BinanceStreamManager(BaseStreamManager):
+    """Binance USDⓈ-M futures market and user-data streams.
+
+    The base endpoint routes by path: ``/market`` for regular market data and
+    ``/private`` for user data (``/public`` carries the high-frequency feeds
+    this manager does not subscribe to). Checked against the documentation on
+    2026-08-18.
+
+    A market connection carries a receive timeout because these streams push
+    continuously — silence means the venue stopped delivering, and only a
+    timeout distinguishes that from a healthy socket. A private stream has no
+    timeout: it is legitimately quiet whenever the account is idle, so a
+    timeout there would reconnect a working connection.
+    """
+
+    BASE_URL = "wss://fstream.binance.com"
+    MARKET_PATH = "/market/stream"
+    PRIVATE_PATH_PREFIX = "/private/ws"
+
+    #: Market streams push at least once a second; a minute of silence is a stall.
+    MARKET_RECV_TIMEOUT_SEC = 60.0
+
+    #: The venue closes a user data stream after 60 minutes; renew well inside that.
+    LISTEN_KEY_KEEPALIVE_SEC = 30 * 60
+
+    def __init__(
+        self,
+        stream_type: StreamType,
+        api_key: str | None = None,
+        secret_key: str | None = None,
+    ) -> None:
+        if stream_type not in (StreamType.FUTURES, StreamType.PRIVATE):
+            raise ValueError("stream type must be FUTURES or PRIVATE")
+        if stream_type == StreamType.PRIVATE and (api_key is None or secret_key is None):
+            raise ValueError("api_key and secret_key are required for a private stream")
+
+        super().__init__(
+            stream_type=stream_type,
+            api_key=api_key,
+            secret_key=secret_key,
+            recv_timeout=(
+                self.MARKET_RECV_TIMEOUT_SEC if stream_type == StreamType.FUTURES else None
+            ),
+        )
+        self.base_url = self.BASE_URL
+        self.keepalive_task: asyncio.Task[None] | None = None
+        # A private stream needs a REST client for the whole time it is open,
+        # to renew its listen key. The manager owns that client, so stopping
+        # the manager closes it.
+        self._listen_key_client: BinanceFuturesClient | None = None
+
+    async def start(self) -> None:
+        """Connect to the stream this manager was built for."""
+
+        if self.stream_type == StreamType.FUTURES:
+            await self._start(f"{self.base_url}{self.MARKET_PATH}")
+            return
+
+        assert self.api_key is not None
+        assert self.secret_key is not None
+        client = BinanceFuturesClient(api_key=self.api_key, secret_key=self.secret_key)
+        self._listen_key_client = client
+        try:
+            resp = await client._request_async("POST", "/fapi/v1/listenKey", signed=True)
+            listen_key = resp["listenKey"]
+            await self._start(f"{self.base_url}{self.PRIVATE_PATH_PREFIX}/{listen_key}")
+        except Exception:
+            # Opening the client already opened a session; a start that fails
+            # would otherwise leave it open with nothing left to close it.
+            await client.close()
+            self._listen_key_client = None
+            raise
+        self.keepalive_task = asyncio.create_task(self._keepalive(client))
+
+    async def _keepalive(self, client: BinanceFuturesClient) -> None:
+        """Renew the listen key before the venue expires it."""
+
+        while self.running:
+            await asyncio.sleep(self.LISTEN_KEY_KEEPALIVE_SEC)
+            try:
+                await client._request_async("PUT", "/fapi/v1/listenKey", signed=True)
+                logger.info("listen key keepalive ok")
+            except Exception as exc:
+                logger.error("listen key keepalive failed: %s", exc)
+
+    async def stop(self) -> None:
+        """Stop reading, end the keepalive, and close what it was using."""
+
+        await super().stop()
+        if self.keepalive_task:
+            await self._cancel_and_await(self.keepalive_task)
+            self.keepalive_task = None
+        if self._listen_key_client is not None:
+            await self._listen_key_client.close()
+            self._listen_key_client = None
+
+    def _parse_message(self, message: str) -> dict | None:
+        """Decode a frame, or ``None`` when it is not JSON.
+
+        The frame itself is never logged. On a private stream it is the
+        account's own user-data payload — balances, positions, fills — and the
+        error path is exactly where it would end up in a support bundle.
+        """
+
+        try:
+            return _loads(message)
+        except Exception as exc:
+            logger.error("failed to parse a %d-byte frame: %s", len(message), exc)
+            return None
+
+    async def _handle_exchange_message(self, data: dict) -> None:
+        """Route a frame: a subscription answer, a market push, or an event."""
+
+        if "id" in data and ("result" in data or "error" in data):
+            request_id = data.get("id")
+            if not isinstance(request_id, int):
+                logger.warning("subscription answer with non-integer id: %r", request_id)
+                return
+            if "error" in data:
+                error = data.get("error") or {}
+                await self.subscription_manager.handle_response_message(
+                    request_id, False, error.get("msg", "unknown")
+                )
+            else:
+                await self.subscription_manager.handle_response_message(request_id, True)
+            return
+
+        if "stream" in data and "data" in data:
+            await self.subscription_manager.handle_stream_message(
+                StreamData(
+                    stream=data["stream"],
+                    timestamp=int(time.time() * 1000),
+                    data=data["data"],
+                )
+            )
+            return
+
+        if "e" in data:
+            await self.subscription_manager.handle_user_data_stream_message(
+                StreamData(stream=data["e"], timestamp=int(time.time() * 1000), data=data)
+            )
+
+    async def subscribe(self, stream: str) -> int:
+        """Ask for a stream. ``-1`` when it is already subscribed."""
+
+        request_id = await self.subscription_manager.subscribe(stream)
+        if request_id == -1:
+            return -1
+        await self.connection_manager.send_message(
+            {"method": "SUBSCRIBE", "params": [stream], "id": request_id}
+        )
+        return request_id
+
+    async def unsubscribe(self, stream: str) -> int:
+        """Stop a stream. ``-1`` when it is not subscribed."""
+
+        request_id = await self.subscription_manager.unsubscribe(stream)
+        if request_id == -1:
+            return -1
+        await self.connection_manager.send_message(
+            {"method": "UNSUBSCRIBE", "params": [stream], "id": request_id}
+        )
+        return request_id
+
+    def parse_order_stream(self, stream_data: StreamData) -> ExchangeOrder | None:
+        """Read an ``ORDER_TRADE_UPDATE``, or ``None`` if it is not one."""
+
+        if stream_data.stream != "ORDER_TRADE_UPDATE":
+            logger.warning("not an order stream: %s", stream_data.stream)
+            return None
+        if not isinstance(stream_data.data, dict) or "o" not in stream_data.data:
+            logger.warning("order event without an order payload")
+            return None
+        return _parse_order_stream_payload(stream_data.data["o"])
+
+    def parse_mark_price_stream(self, stream_data: StreamData) -> MarkPrice | None:
+        """Read a mark price update, or ``None`` if it is not one."""
+
+        data = stream_data.data
+        if not isinstance(data, dict) or "p" not in data:
+            return None
+        return MarkPrice(
+            symbol=data.get("s", "UNKNOWN"),
+            price=float(data["p"]),
+            index_price=float(data["i"]),
+            funding_rate=float(data["r"]),
+            next_funding_time=int(data["T"]),
+            timestamp=int(data["E"]),
+        )
+
+
+__all__ = ["BinanceStreamManager"]

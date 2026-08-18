@@ -1,0 +1,137 @@
+# Live exchange access
+
+`ohlryn.live` reads and writes a real exchange account: balances, positions,
+orders, fills, funding, and the websocket streams that report them as they
+happen.
+
+It is the only part of this package that authenticates and opens a socket, so
+it is installed separately and it never resolves a credential itself.
+
+!!! warning "This is connector access, not a running strategy"
+
+    Nothing here decides what to trade. There is no live engine, no order
+    lifecycle, no position manager and no scheduler in this package — a
+    connector does what it is told, once, by whoever calls it. Wiring one to a
+    strategy is a consumer's job.
+
+## Installing
+
+```
+pip install 'ohlryn[live]'
+```
+
+A default install has no HTTP or websocket client at all, because a backtest
+never opens a socket. Calling into `ohlryn.live` without the extra raises
+`LiveDependencyError`, which names the command above rather than failing with
+an `ImportError` from inside a transport layer.
+
+## Credentials are given, never found
+
+A connector takes credential **values**:
+
+```python
+from ohlryn.live import BinanceFuturesClient
+
+client = BinanceFuturesClient(api_key=api_key, secret_key=secret_key)
+```
+
+`ohlryn.live` never reads an environment variable, never resolves an account
+profile, and never learns which account it is trading. A `LiveAccountProfile`
+records the *names* of the environment variables a deployment uses, and
+whatever resolves them passes the results in here.
+
+That split is what lets one connector serve more than one account, and it is
+why a credential cannot leak into a run artifact: this package never holds the
+mapping between an account and its secret.
+
+## Reading an account
+
+```python
+await client.initialize()
+
+balances = await client.get_balance()
+positions = await client.get_positions()
+
+for position in positions:
+    print(position.symbol, position.position_amount, position.unrealized_pnl)
+
+await client.close()
+```
+
+`initialize()` loads the venue's instrument constraints and its order rate
+limit. Do it once before trading: quantities and prices are quantized against
+what it loads, and an order that is not quantized is rejected.
+
+A pair may be spelled either way — `BTC/USDT:USDT` as Ohlryn writes it, or
+`BTCUSDT` as the venue does.
+
+## What a connector reports
+
+Exchange responses are their own values, separate from the domain types a
+strategy sees in `ohlryn.models.trade`. An `ExchangeOrder` is what the venue
+says about an order; an `Order` is what a strategy's accounting made of it.
+Converting between them is a consumer's policy, so no connector does it.
+
+Two of those values are worth reading carefully.
+
+**Position margin is quoted at entry.** Venues publish a position's initial
+margin against the *mark* notional, which moves with the market.
+`ExchangePosition.initial_margin` is instead the margin committed at the entry
+average — what a caller reconciling against its own entries actually needs.
+
+**An observed cost is not a modeled one.** `ObservedCostEvent` is a charge the
+exchange actually made. It is deliberately not the cost a backtest models, and
+the two must not be added together. Its `amount` is signed the way a ledger
+reads — **positive means paid, negative means received** — regardless of how
+the venue happened to sign it.
+
+An observed cost carries no account identifier and no raw payload. The account
+is a deployment's secret and the raw row is the venue's private shape; a
+consumer that needs either keeps its own record.
+
+## What a venue does not do
+
+Venues do not offer the same operations, and this contract does not pretend
+otherwise. Where a venue cannot answer, it says so rather than answering
+emptily:
+
+- An operation the venue does not provide raises `UnsupportedOperation`. An
+  unsupported ledger read is not an empty ledger, and reporting one as the
+  other would say the account was charged nothing.
+- `get_max_leverage()` returns `None` when the maximum is unknown. `None` means
+  unknown, not zero — a caller guarding order entry must let it through, or it
+  would block every pair on every venue that publishes no leverage brackets.
+- `get_all_futures_pairs()` returns an empty list when a connector does not
+  enumerate pairs, which is not the same as the venue listing none.
+
+## Streams
+
+A stream manager keeps a websocket connected and re-subscribes to what you
+asked for after any reconnect:
+
+```python
+from ohlryn.live import BinanceStreamManager, StreamType
+
+stream = BinanceStreamManager(stream_type=StreamType.FUTURES)
+await stream.start()
+stream.add_stream_data_handler("btcusdt@markPrice@1s", on_mark_price)
+await stream.subscribe("btcusdt@markPrice@1s")
+```
+
+What you subscribed to outlives the connection. Binance closes any single
+connection after 24 hours, so a reconnect is normal operation rather than an
+incident, and the manager replays your subscriptions onto the new socket.
+
+Market streams carry a receive timeout because they push continuously — silence
+means the venue stopped delivering, and only a timeout tells that apart from a
+healthy socket. A private stream has none: an idle account is legitimately
+quiet, and a timeout there would reconnect a connection that is working.
+
+## Related
+
+- [Configuration and accounts](config-and-account.md) — where account and
+  credential references are declared
+- [Market data acquisition](market-data-acquisition.md) — historical candles,
+  which are collected separately from live access
+- [Cost kernel](cost-kernel.md) — the modeled costs a backtest applies, which
+  observed costs are kept apart from

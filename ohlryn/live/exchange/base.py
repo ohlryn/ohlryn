@@ -1,0 +1,290 @@
+"""The operations every live venue connector provides, and those only some do.
+
+What is abstract here was decided by comparing two venues rather than one.
+Binance and Bybit both publish instrument constraints, positions, balances,
+order placement, cancellation, fills and funding, so those are required. Four
+capabilities exist on one venue and not the other, and making them abstract
+would force the other to answer a question it cannot:
+
+- ``get_max_leverage`` — Binance publishes leverage brackets on an endpoint
+  built for the question. Bybit states a maximum too, but by a different route,
+  so a connector may have nothing to answer with. ``None`` therefore has to
+  mean unknown.
+- ``get_all_futures_pairs`` — Binance's exchange info enumerates perpetuals
+  directly; not every venue offers that, and not every connector needs it.
+- ``get_executions_window`` and the funding ledger reads — both venues have
+  them, so these are optional for the narrower reason that a venue may have no
+  account ledger at all, and must be able to say so rather than answer empty.
+
+Those are not silently no-ops. A capability that returns a value returns one
+that *names itself as unknown* and is documented so a caller does not read it
+as a fact: ``None`` for an unknown maximum leverage, never a large number that
+would let an order through. A capability with no meaningful empty answer raises
+``UnsupportedOperation`` instead, so an unsupported ledger read fails loudly
+rather than reporting a venue as having charged nothing.
+"""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from datetime import datetime
+from typing import Any
+
+import pandas as pd
+
+from ohlryn.live.errors import LiveError
+from ohlryn.live.models import (
+    AccountBalance,
+    ExchangeExecution,
+    ExchangeOrder,
+    ExchangePosition,
+    MarginMode,
+    ObservedCostEvent,
+)
+
+
+class UnsupportedOperation(LiveError):
+    """Raised when a venue does not provide the capability that was asked for.
+
+    Loud on purpose. The alternative — answering an unsupported ledger read
+    with an empty list — reports "this venue charged nothing" for "this venue
+    was never asked", and the two are indistinguishable downstream.
+    """
+
+
+class IExchange(ABC):
+    """A live venue's account, instrument and order surface.
+
+    Credentials are constructor arguments. This class never learns an
+    environment variable name, an account profile, or where a deployment keeps
+    its secrets: resolving those is the caller's job, and keeping it the
+    caller's job is what lets one connector serve more than one deployment.
+
+    **Every datetime crossing this interface is timezone-aware and UTC**, in
+    both directions: the window arguments a caller passes and the timestamps a
+    connector reports. Naive datetimes are not accepted and not produced.
+    Without that rule, one venue reporting a naive local time and another an
+    aware one cannot be sorted, compared, or deduplicated together, and the
+    comparison raises only for some pairs of rows.
+
+    A reported timestamp is the venue's, not this host's. A connector that has
+    no venue timestamp for something says so rather than substituting
+    ``datetime.now``.
+    """
+
+    #: The venue's own short name, used in the events it reports and in the
+    #: refusals it raises. A default keeps an unfinished subclass from turning
+    #: "this venue does not support X" into an AttributeError.
+    name: str = "exchange"
+
+    #: The currency an account's equity is quoted in.
+    balance_currency: str = "USDT"
+
+    # ---- lifecycle -------------------------------------------------------
+
+    @abstractmethod
+    async def initialize(self) -> None:
+        """Load instrument constraints and rate limits before first use."""
+
+    @abstractmethod
+    async def close(self) -> None:
+        """Release the connector's transport resources."""
+
+    def clean_symbol(self, symbol: str) -> str:
+        """``BTC/USDT:USDT`` -> ``BTCUSDT``.
+
+        Ohlryn spells a perpetual with its settlement currency; exchanges want
+        the bare symbol. Both spellings are accepted so a caller may pass
+        either.
+        """
+
+        base_symbol = symbol.split(":")[0] if ":" in symbol else symbol
+        return base_symbol.replace("/", "")
+
+    # ---- instrument constraints -----------------------------------------
+
+    @abstractmethod
+    def get_min_order_quantity(self, symbol: str) -> float | None:
+        """Smallest quantity the venue will accept, or ``None`` if unknown."""
+
+    @abstractmethod
+    def get_min_notional_value(self, symbol: str) -> float | None:
+        """Smallest order value the venue will accept, or ``None`` if unknown."""
+
+    @abstractmethod
+    def get_price_precision(self, symbol: str) -> int:
+        """Decimal places the venue's price tick allows."""
+
+    def round_price(self, symbol: str, price: float) -> str:
+        """Quantize a price to the venue's tick, as the string to send."""
+
+        return str(price)
+
+    def round_amount(self, symbol: str, amount: float) -> str:
+        """Quantize a quantity to the venue's step, as the string to send."""
+
+        return str(amount)
+
+    # ---- account ---------------------------------------------------------
+
+    @abstractmethod
+    async def set_leverage(self, symbol: str, leverage: int) -> None:
+        """Set a symbol's leverage. Already being at it is not an error."""
+
+    @abstractmethod
+    async def set_margin_mode(self, symbol: str, margin_mode: MarginMode) -> None:
+        """Set a symbol's margin mode. Already being in it is not an error."""
+
+    async def get_max_leverage(self, symbol: str) -> int | None:
+        """The venue's maximum leverage for a symbol, or ``None`` if unknown.
+
+        ``None`` means unknown rather than zero, and a caller guarding order
+        entry must let an unknown through: refusing on ``None`` would block
+        every pair on every venue that does not publish brackets.
+        """
+
+        return None
+
+    @abstractmethod
+    async def get_balance(self) -> dict[str, AccountBalance]:
+        """Balances by currency."""
+
+    @abstractmethod
+    async def get_positions(self) -> list[ExchangePosition]:
+        """Every open position on the account."""
+
+    @abstractmethod
+    async def get_position(self, symbol: str) -> ExchangePosition | None:
+        """One symbol's open position, or ``None`` when flat."""
+
+    # ---- market ----------------------------------------------------------
+
+    @abstractmethod
+    async def fetch_ohlcv(
+        self,
+        symbol: str,
+        timeframe: str,
+        limit: int = 1000,
+        since: datetime | None = None,
+    ) -> pd.DataFrame:
+        """Recent candles as ``date, open, high, low, close, volume``.
+
+        Historical acquisition belongs to :mod:`ohlryn.acquisition`, which owns
+        the canonical candle contract and each venue's quirks. This is the
+        live read a running connector makes against the session it already has.
+        """
+
+    @abstractmethod
+    async def get_current_price(self, symbol: str) -> float:
+        """Last traded price."""
+
+    def get_all_futures_pairs(self) -> list[str]:
+        """Every tradable perpetual in Ohlryn pair spelling.
+
+        Empty means "this connector does not enumerate pairs", not "this venue
+        lists none"; a caller treating empty as an answer would silently trade
+        nothing.
+        """
+
+        return []
+
+    # ---- orders ----------------------------------------------------------
+
+    @abstractmethod
+    async def create_order(
+        self,
+        symbol: str,
+        side: str,
+        order_type: str,
+        amount: float,
+        client_order_id: str | None = None,
+        price: float | None = None,
+        params: dict | None = None,
+        reduce_only: bool = False,
+    ) -> ExchangeOrder:
+        """Place an order and report it as the venue accepted it."""
+
+    @abstractmethod
+    async def cancel_order(
+        self,
+        symbol: str,
+        order_id: str | None = None,
+        client_order_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Cancel one order, identified either way."""
+
+    @abstractmethod
+    async def cancel_all_open_orders(self, symbol: str) -> dict[str, Any]:
+        """Cancel every open order on a symbol."""
+
+    @abstractmethod
+    async def get_open_orders(self, symbol: str | None = None) -> list[ExchangeOrder]:
+        """Open orders, for one symbol or the whole account."""
+
+    @abstractmethod
+    async def get_order(
+        self,
+        symbol: str,
+        order_id: str | None = None,
+        client_order_id: str | None = None,
+    ) -> ExchangeOrder | None:
+        """One order, or ``None`` if the venue has no record of it."""
+
+    @abstractmethod
+    async def get_orders(
+        self,
+        symbol: str,
+        start_date: datetime | None = None,
+        end_date: datetime | None = None,
+        limit: int = 500,
+    ) -> list[ExchangeOrder]:
+        """Historical orders for a symbol over a window."""
+
+    # ---- fills and ledger ------------------------------------------------
+
+    @abstractmethod
+    async def get_executions(self, symbol: str, order_id: str) -> list[ExchangeExecution]:
+        """Every fill against one order, which is where its fees are."""
+
+    async def get_executions_window(
+        self,
+        symbol: str,
+        start_date: datetime,
+        end_date: datetime,
+    ) -> list[ExchangeExecution]:
+        """Every fill on a symbol over a window.
+
+        Window collection exists because asking once per order does not scale
+        to thousands of historical orders. Callers keep the window inside the
+        venue's limit, which is typically seven days.
+        """
+
+        raise UnsupportedOperation(f"{self.name} does not support windowed execution collection")
+
+    async def get_funding_fee_events(
+        self,
+        symbol: str,
+        start_date: datetime,
+        end_date: datetime,
+    ) -> list[ObservedCostEvent]:
+        """One symbol's funding ledger, signed as costs."""
+
+        raise UnsupportedOperation(f"{self.name} does not support funding fee ledger collection")
+
+    async def get_account_funding_fee_events(
+        self,
+        start_date: datetime,
+        end_date: datetime,
+    ) -> list[ObservedCostEvent]:
+        """The whole account's funding ledger, signed as costs.
+
+        One high-weight account-wide call instead of one call per symbol.
+        Rows carry their own symbol, so a caller distributes them itself.
+        """
+
+        raise UnsupportedOperation(
+            f"{self.name} does not support account-wide funding fee ledger collection"
+        )
+
+
+__all__ = ["IExchange", "UnsupportedOperation"]

@@ -1,0 +1,1390 @@
+"""Binance USDⓈ-M futures over REST.
+
+Checked against the official documentation on 2026-08-18. The behaviours below
+are the ones a reader would otherwise assume wrongly:
+
+- **Fills are not in the order response.** An order acknowledgement can come
+  back with no average price even when it filled, so a filled order is enriched
+  from ``userTrades`` rather than reported as having filled at zero.
+- **``fromId`` and a time range are mutually exclusive.** The documentation
+  states ``fromId`` "cannot be sent with ``startTime`` or ``endTime``", so
+  windowed fill collection asks by time once and then pages by id.
+- **A query window may not exceed seven days.** Longer ranges are split rather
+  than sent and silently truncated.
+- **Initial margin is republished at the entry average.** Binance reports
+  ``positionInitialMargin`` against the mark notional, which moves with the
+  market; a caller reconciling against its own entries needs the margin
+  committed at entry, so leverage is derived from the raw pair and the margin
+  is recomputed.
+
+The rate limits, retry delays and error classification below are chosen
+values, not defaults waiting to be tuned. They are transport behaviour a live
+account depends on, so changing one is a deliberate decision rather than a
+cleanup.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import logging
+import time
+from collections.abc import Mapping
+from datetime import UTC, datetime, timedelta
+from decimal import ROUND_HALF_UP, Decimal
+from typing import Any, Final
+from urllib.parse import urlencode
+
+import pandas as pd
+
+from ohlryn.live.errors import BinanceAPIError, LiveDependencyError
+from ohlryn.live.exchange.base import IExchange
+from ohlryn.live.exchange.rate_limit import AsyncRateLimiter
+from ohlryn.live.exchange.stream import _loads
+from ohlryn.live.models import (
+    AccountBalance,
+    ExchangeExecution,
+    ExchangeOrder,
+    ExchangePosition,
+    ExchangePositionSide,
+    MarginMode,
+    ObservedCostEvent,
+    OrderFill,
+    OrderSide,
+    OrderStatus,
+    TimeInForce,
+)
+from ohlryn.models.trade import OrderType, PositionSide
+
+logger = logging.getLogger(__name__)
+
+#: Binance rejects a query window of seven days or more, so windows stop just short.
+MAX_QUERY_WINDOW_MS: Final = int(
+    (timedelta(days=7) - timedelta(milliseconds=1)).total_seconds() * 1000
+)
+
+# Retryable refusals and the wait each one starts at. -1003 is an IP-level rate
+# limit, -1015 is too many new orders, -1008 is server-side throttling.
+_RATE_LIMITED: Final = -1003
+_TOO_MANY_ORDERS: Final = -1015
+_THROTTLED: Final = -1008
+
+_ORDER_NOT_FOUND: Final = -2013
+_UNKNOWN_ERROR: Final = -1000
+_LEVERAGE_HAS_OPEN_ORDERS: Final = -4067
+_MARGIN_TYPE_UNCHANGED: Final = -4046
+
+_MAX_RETRIES: Final = 5
+
+# The venue's own default when a symbol publishes no MIN_NOTIONAL filter. It is
+# a fallback for a missing field, not a rule this package asserts.
+_DEFAULT_MIN_NOTIONAL: Final = "5.0"
+
+_ALGO_ORDER_TYPES: Final = frozenset({"stop_market", "take_profit_market", "trailing_stop_market"})
+
+
+def require_aiohttp() -> Any:
+    """Return the ``aiohttp`` module, or say what to install."""
+
+    try:
+        import aiohttp
+    except ImportError as exc:  # pragma: no cover - exercised only without the extra
+        raise LiveDependencyError(
+            "live exchange access needs the optional live dependency. "
+            "Install it with: pip install 'ohlryn[live]'"
+        ) from exc
+    return aiohttp
+
+
+def require_requests() -> Any:
+    """Return the ``requests`` module, or say what to install."""
+
+    try:
+        import requests
+    except ImportError as exc:  # pragma: no cover - exercised only without the extra
+        raise LiveDependencyError(
+            "live exchange access needs the optional live dependency. "
+            "Install it with: pip install 'ohlryn[live]'"
+        ) from exc
+    return requests
+
+
+def _float_field(data: Mapping[str, Any], key: str, default: float = 0.0) -> float:
+    """Read a numeric field the venue sends as a string, tolerating absence."""
+
+    value = data.get(key)
+    if value in (None, ""):
+        return default
+    return float(str(value))
+
+
+class BinanceFuturesClient(IExchange):
+    """Binance USDⓈ-M futures account and order access.
+
+    ``api_key`` and ``secret_key`` are values, injected by whoever resolved
+    them. This class does not know the name of the environment variable they
+    came from, which account profile selected them, or how a deployment stores
+    them.
+    """
+
+    BASE_URL = "https://fapi.binance.com"
+    TESTNET_URL = "https://testnet.binancefuture.com"
+
+    def __init__(self, api_key: str, secret_key: str, testnet: bool = False) -> None:
+        self.name = "binance"
+        self.api_key = api_key
+        self.secret_key = secret_key
+        self.testnet = testnet
+        self.base_url = self.TESTNET_URL if testnet else self.BASE_URL
+
+        self._session: Any = None
+        self.async_session: Any = None
+        self.exchange_info: dict[str, Any] = {}
+        self.precisions: dict[str, dict[str, str]] = {}
+        # Populated on the first get_max_leverage call. None means "never
+        # fetched"; a failed fetch is not cached, so it is retried.
+        self._max_leverage_cache: dict[str, int] | None = None
+        self.rate_limiter: AsyncRateLimiter | None = None
+        self._all_orders_fallback_alerted_symbols: set[str] = set()
+        self.last_rate_limit_headers: dict[str, str] = {}
+
+    # ---- transport -------------------------------------------------------
+
+    @property
+    def session(self) -> Any:
+        """The synchronous session, opened on first use."""
+
+        if self._session is None:
+            requests = require_requests()
+            self._session = requests.Session()
+            self._session.headers.update(
+                {"X-MBX-APIKEY": self.api_key, "Content-Type": "application/json"}
+            )
+        return self._session
+
+    def _sign(self, params: dict[str, Any]) -> str:
+        query_string = urlencode(params)
+        return hmac.new(
+            self.secret_key.encode("utf-8"),
+            query_string.encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+
+    def _signed_params(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Stamp and sign a request. Freshly timestamped for every attempt."""
+
+        request_params = dict(params)
+        request_params["timestamp"] = int(time.time() * 1000)
+        request_params["recvWindow"] = 5000
+        request_params["signature"] = self._sign(request_params)
+        return request_params
+
+    def _record_rate_limit_headers(self, headers: Any) -> None:
+        """Remember the venue's own usage counters, for observability."""
+
+        if not isinstance(headers, Mapping):
+            return
+        rate_headers = {
+            str(key): str(value)
+            for key, value in headers.items()
+            if str(key).lower().startswith(("x-mbx-used-weight", "x-mbx-order-count"))
+        }
+        if rate_headers:
+            self.last_rate_limit_headers = rate_headers
+
+    async def _request_async(
+        self,
+        method: str,
+        endpoint: str,
+        params: dict[str, Any] | None = None,
+        signed: bool = False,
+        retry_rate_limit: bool = True,
+    ) -> Any:
+        """Send one request, retrying the refusals that are worth retrying.
+
+        ``retry_rate_limit=False`` lets a low-priority caller fail fast instead
+        of holding a slot while a rate limit clears.
+        """
+
+        aiohttp = require_aiohttp()
+        if not self.async_session:
+            self.async_session = aiohttp.ClientSession(
+                headers={"X-MBX-APIKEY": self.api_key, "Content-Type": "application/json"}
+            )
+
+        url = f"{self.base_url}{endpoint}"
+        params = params or {}
+
+        retry_delay_rate_limited = 5.0
+        retry_delay_too_many_orders = 1.0
+
+        for attempt in range(_MAX_RETRIES + 1):
+            request_params = self._signed_params(params) if signed else dict(params)
+            try:
+                async with self.async_session.request(
+                    method, url, params=request_params
+                ) as response:
+                    content = await response.read()
+                    self._record_rate_limit_headers(response.headers)
+                    if response.ok:
+                        return _loads(content)
+
+                    try:
+                        data = _loads(content)
+                        error_code = data.get("code", response.status)
+                        error_msg = data.get("msg", "unknown error")
+                    except Exception:
+                        error_code = response.status
+                        error_msg = content.decode("utf-8", errors="replace")
+
+                    if attempt < _MAX_RETRIES:
+                        delay = None
+                        if error_code == _RATE_LIMITED and retry_rate_limit:
+                            delay = retry_delay_rate_limited
+                            retry_delay_rate_limited *= 2
+                        elif error_code == _TOO_MANY_ORDERS:
+                            delay = retry_delay_too_many_orders
+                            retry_delay_too_many_orders *= 2
+                        elif error_code == _THROTTLED and retry_rate_limit:
+                            delay = 2.0 * (2**attempt)
+                        if delay is not None:
+                            logger.warning(
+                                "binance %s refused %s, retrying in %.1fs (attempt %d/%d)",
+                                error_code,
+                                endpoint,
+                                delay,
+                                attempt + 1,
+                                _MAX_RETRIES,
+                            )
+                            await asyncio.sleep(delay)
+                            continue
+
+                    raise BinanceAPIError(
+                        error_code,
+                        error_msg,
+                        status=response.status,
+                        endpoint=endpoint,
+                    )
+            except (TimeoutError, aiohttp.ClientError) as exc:
+                if attempt < _MAX_RETRIES:
+                    retry_delay = 1.0 * (2**attempt)
+                    logger.warning(
+                        "connection error to %s: %s, retrying in %.1fs (attempt %d/%d)",
+                        endpoint,
+                        exc,
+                        retry_delay,
+                        attempt + 1,
+                        _MAX_RETRIES,
+                    )
+                    await asyncio.sleep(retry_delay)
+                    continue
+                logger.error("connection error to %s after %d retries", endpoint, _MAX_RETRIES)
+                raise
+
+        raise AssertionError("unreachable: retry loop exhausted without raising")
+
+    def _request_sync(
+        self,
+        method: str,
+        endpoint: str,
+        params: dict[str, Any] | None = None,
+        signed: bool = False,
+    ) -> Any:
+        """A blocking request, used only to bootstrap instrument constraints."""
+
+        url = f"{self.base_url}{endpoint}"
+        request_params = self._signed_params(params or {}) if signed else dict(params or {})
+
+        response = self.session.request(method, url, params=request_params)
+        if not response.ok:
+            try:
+                data = _loads(response.content)
+            except Exception:
+                data = {"code": response.status_code, "msg": response.text}
+            raise BinanceAPIError(
+                data.get("code", response.status_code),
+                data.get("msg", "unknown error"),
+                status=response.status_code,
+                endpoint=endpoint,
+            )
+        return _loads(response.content)
+
+    # ---- lifecycle -------------------------------------------------------
+
+    async def initialize(self) -> None:
+        """Load instrument constraints and the account's order rate limit."""
+
+        self._load_exchange_info()
+        await self._init_rate_limiter()
+
+    async def _init_rate_limiter(self) -> None:
+        response = await self._request_async("GET", "/fapi/v1/rateLimit/order", signed=True)
+        for resp in response:
+            if resp["rateLimitType"] == "ORDERS" and resp["interval"] == "SECOND":
+                interval = resp["intervalNum"]
+                limit = resp["limit"]
+                logger.info("rate limiter: %d orders per %ss", limit, interval)
+                self.rate_limiter = AsyncRateLimiter(max_calls=limit, period=interval)
+                break
+
+        if not self.rate_limiter:
+            logger.warning("no order rate limit in response, using 300/10s")
+            self.rate_limiter = AsyncRateLimiter(max_calls=300, period=10.0)
+
+    async def _order_acquire(self) -> None:
+        """Take an order-rate slot, initializing the limiter if needed."""
+
+        if self.rate_limiter is None:
+            logger.warning("rate limiter not initialized, initializing now")
+            await self.initialize()
+        if self.rate_limiter:
+            await self.rate_limiter.acquire()
+
+    async def close(self) -> None:
+        """Close both transports."""
+
+        if self.async_session:
+            await self.async_session.close()
+            self.async_session = None
+        if self._session is not None:
+            self._session.close()
+            self._session = None
+
+    # ---- instrument constraints -----------------------------------------
+
+    def _load_exchange_info(self) -> None:
+        """Read every symbol's price tick, lot step and minimums.
+
+        Values are kept as the strings the venue published. Casting a tick like
+        ``0.00001`` to float and quantizing against it reintroduces the error
+        the tick exists to avoid.
+        """
+
+        try:
+            data = self._request_sync("GET", "/fapi/v1/exchangeInfo")
+        except Exception:
+            logger.exception("failed to load exchange info")
+            return
+
+        self.exchange_info = data
+        for symbol_data in data["symbols"]:
+            prec: dict[str, str] = {
+                "quantity_step": "0",
+                "price_tick": "0",
+                "min_qty": "0",
+                "min_notional": _DEFAULT_MIN_NOTIONAL,
+            }
+            for f in symbol_data["filters"]:
+                if f["filterType"] == "LOT_SIZE":
+                    prec["quantity_step"] = f["stepSize"]
+                    prec["min_qty"] = f["minQty"]
+                elif f["filterType"] == "PRICE_FILTER":
+                    prec["price_tick"] = f["tickSize"]
+                elif f["filterType"] == "MIN_NOTIONAL":
+                    prec["min_notional"] = f["notional"]
+            self.precisions[symbol_data["symbol"]] = prec
+
+    def _get_precision(self, symbol: str) -> dict[str, str] | None:
+        if not self.precisions:
+            self._load_exchange_info()
+        return self.precisions.get(self.clean_symbol(symbol))
+
+    def get_min_order_quantity(self, symbol: str) -> float | None:
+        """Smallest quantity the venue accepts, or ``None`` if unknown."""
+
+        prec = self._get_precision(symbol)
+        return float(prec["min_qty"]) if prec else None
+
+    def get_min_notional_value(self, symbol: str) -> float | None:
+        """Smallest order value the venue accepts, or ``None`` if unknown."""
+
+        prec = self._get_precision(symbol)
+        return float(prec["min_notional"]) if prec else None
+
+    def get_price_precision(self, symbol: str) -> int:
+        """Decimal places the price tick allows."""
+
+        precision = self._get_precision(symbol)
+        if not precision:
+            return 2
+        price_tick = str(precision["price_tick"])
+        if "." in price_tick:
+            return len(price_tick.split(".")[1].rstrip("0"))
+        return 0
+
+    @staticmethod
+    def _round_value(value: float, tick_size: str) -> str:
+        """Snap ``value`` to the nearest whole multiple of ``tick_size``."""
+
+        tick_decimal = Decimal(tick_size)
+        value_decimal = Decimal(str(value))
+        ticks = (value_decimal / tick_decimal).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+        rounded = ticks * tick_decimal
+        # Plain decimal notation: the venue does not accept 1E-5.
+        return f"{rounded:f}"
+
+    def round_price(self, symbol: str, price: float) -> str:
+        """Quantize a price to the symbol's tick."""
+
+        precision = self._get_precision(symbol)
+        if not precision:
+            logger.warning("no precision for %s", symbol)
+            return str(price)
+        return self._round_value(price, precision["price_tick"])
+
+    def round_amount(self, symbol: str, amount: float) -> str:
+        """Quantize a quantity to the symbol's step."""
+
+        precision = self._get_precision(symbol)
+        if not precision:
+            logger.warning("no precision for %s", symbol)
+            return str(amount)
+        return self._round_value(amount, precision["quantity_step"])
+
+    def get_all_futures_pairs(self) -> list[str]:
+        """Every trading USDT perpetual, in Ohlryn pair spelling."""
+
+        pairs = []
+        for symbol_data in self.exchange_info.get("symbols", []):
+            raw = symbol_data["symbol"]
+            if not raw.endswith("USDT"):
+                continue
+            if symbol_data.get("status") != "TRADING":
+                continue
+            if symbol_data.get("contractType") != "PERPETUAL":
+                continue
+            pairs.append(f"{raw[: -len('USDT')]}/USDT:USDT")
+        return pairs
+
+    # ---- account ---------------------------------------------------------
+
+    async def set_leverage(self, symbol: str, leverage: int) -> None:
+        """Set a symbol's leverage, tolerating open orders blocking it."""
+
+        try:
+            await self._request_async(
+                "POST",
+                "/fapi/v1/leverage",
+                params={"symbol": self.clean_symbol(symbol), "leverage": leverage},
+                signed=True,
+            )
+        except BinanceAPIError as exc:
+            if exc.code == _LEVERAGE_HAS_OPEN_ORDERS:
+                logger.warning("cannot change leverage for %s: open orders exist", symbol)
+            else:
+                raise
+
+    async def get_max_leverage(self, symbol: str) -> int | None:
+        """The symbol's maximum leverage, or ``None`` when it is not known.
+
+        The whole bracket table is fetched once and cached, because asking per
+        symbol would spend IP weight the live account shares. A failed fetch is
+        not cached: ``None`` means unknown, and the next call tries again.
+        """
+
+        if self._max_leverage_cache is None:
+            try:
+                data = await self._request_async("GET", "/fapi/v1/leverageBracket", signed=True)
+                if not isinstance(data, list):
+                    raise ValueError(f"unexpected leverageBracket response: {str(data)[:200]}")
+                cache: dict[str, int] = {}
+                for entry in data:
+                    brackets = entry.get("brackets") or []
+                    if brackets:
+                        cache[entry["symbol"]] = int(brackets[0]["initialLeverage"])
+            except Exception as exc:
+                logger.warning("failed to fetch leverageBracket: %s", exc)
+                return None
+            self._max_leverage_cache = cache
+        return self._max_leverage_cache.get(self.clean_symbol(symbol))
+
+    async def set_margin_mode(self, symbol: str, margin_mode: MarginMode) -> None:
+        """Set a symbol's margin mode, tolerating it already being set."""
+
+        margin_type = "ISOLATED" if margin_mode == MarginMode.ISOLATED else "CROSSED"
+        try:
+            await self._request_async(
+                "POST",
+                "/fapi/v1/marginType",
+                params={"symbol": self.clean_symbol(symbol), "marginType": margin_type},
+                signed=True,
+            )
+        except BinanceAPIError as exc:
+            if exc.code in (_MARGIN_TYPE_UNCHANGED, _LEVERAGE_HAS_OPEN_ORDERS):
+                logger.info("margin type %s already set for %s", margin_mode.value, symbol)
+            else:
+                raise
+
+    async def get_balance(self, *, retry_rate_limit: bool = True) -> dict[str, AccountBalance]:
+        """The account's USDT balance.
+
+        ``used`` is derived rather than read: what Binance calls available
+        already includes unrealized PnL, so committed margin is equity minus
+        available.
+        """
+
+        data = await self._request_async(
+            "GET", "/fapi/v2/balance", signed=True, retry_rate_limit=retry_rate_limit
+        )
+        balances = {}
+        for b in data:
+            asset = b["asset"]
+            if asset != self.balance_currency:
+                continue
+            wallet_balance = Decimal(b["balance"])
+            upnl = Decimal(b["crossUnPnl"])
+            available_balance = Decimal(b["availableBalance"])
+            total_equity = wallet_balance + upnl
+            balances[asset] = AccountBalance(
+                total_equity=float(total_equity),
+                total=float(wallet_balance),
+                free=float(available_balance),
+                used=float(total_equity - available_balance),
+                unrealized_pnl=float(upnl),
+            )
+        return balances
+
+    @staticmethod
+    def _entry_margin(avg_price: float, amount: float, leverage: int) -> float:
+        """Margin committed at the entry average, not against the mark."""
+
+        return avg_price * amount / leverage if leverage else avg_price * amount
+
+    def _parse_position(self, p: Mapping[str, Any]) -> ExchangePosition:
+        amt = float(p["positionAmt"])
+        entry_price = float(p["entryPrice"])
+        notional = float(p["notional"])
+        margin = float(p["positionInitialMargin"])
+        # The raw margin is mark-based, so it is used only to recover the
+        # leverage the position was opened with.
+        leverage = int(round(abs(notional / margin))) if margin > 0 else 1
+        amount = abs(amt)
+        return ExchangePosition(
+            symbol=p["symbol"],
+            leverage=leverage,
+            mark_price=float(p["markPrice"]),
+            avg_price=entry_price,
+            position_side=PositionSide.LONG if amt > 0 else PositionSide.SHORT,
+            position_amount=amount,
+            initial_margin=self._entry_margin(entry_price, amount, leverage),
+            maintenance_margin=float(p["maintMargin"]),
+            unrealized_pnl=float(p["unRealizedProfit"]),
+        )
+
+    async def get_positions(self, *, retry_rate_limit: bool = True) -> list[ExchangePosition]:
+        """Every open position, in one call."""
+
+        data = await self._request_async(
+            "GET", "/fapi/v3/positionRisk", signed=True, retry_rate_limit=retry_rate_limit
+        )
+        return [self._parse_position(p) for p in data if float(p["positionAmt"]) != 0]
+
+    async def get_position(self, symbol: str) -> ExchangePosition | None:
+        """One symbol's position, or ``None`` when flat."""
+
+        data = await self._request_async(
+            "GET",
+            "/fapi/v3/positionRisk",
+            params={"symbol": self.clean_symbol(symbol)},
+            signed=True,
+        )
+        for p in data or []:
+            if float(p["positionAmt"]) != 0:
+                return self._parse_position(p)
+        return None
+
+    # ---- market ----------------------------------------------------------
+
+    async def fetch_ohlcv(
+        self,
+        symbol: str,
+        timeframe: str,
+        limit: int = 1000,
+        since: datetime | None = None,
+    ) -> pd.DataFrame:
+        """Recent candles as ``date, open, high, low, close, volume``."""
+
+        params: dict[str, Any] = {
+            "symbol": self.clean_symbol(symbol),
+            "interval": timeframe,
+            "limit": limit,
+        }
+        if since:
+            params["startTime"] = int(since.timestamp() * 1000)
+
+        data = await self._request_async("GET", "/fapi/v1/klines", params=params)
+        df = pd.DataFrame(
+            data,
+            columns=[
+                "open_time",
+                "open",
+                "high",
+                "low",
+                "close",
+                "volume",
+                "close_time",
+                "quote_asset_volume",
+                "number_of_trades",
+                "taker_buy_base_asset_volume",
+                "taker_buy_quote_asset_volume",
+                "ignore",
+            ],
+        )
+        df["date"] = pd.to_datetime(df["open_time"], unit="ms")
+        for col in ("open", "high", "low", "close", "volume"):
+            df[col] = df[col].astype(float)
+        return df[["date", "open", "high", "low", "close", "volume"]]
+
+    async def get_current_price(self, symbol: str) -> float:
+        """Last traded price."""
+
+        data = await self._request_async(
+            "GET", "/fapi/v1/ticker/price", params={"symbol": self.clean_symbol(symbol)}
+        )
+        return float(data["price"])
+
+    # ---- order parsing ---------------------------------------------------
+
+    def _order_avg_price(self, order: Mapping[str, Any], exec_qty: float) -> float:
+        avg_price = _float_field(order, "avgPrice")
+        if avg_price > 0 or exec_qty <= 0:
+            return avg_price
+        exec_quote = _float_field(order, "cumQuote")
+        return exec_quote / exec_qty if exec_quote > 0 else 0.0
+
+    def _order_exec_quote(
+        self, order: Mapping[str, Any], exec_qty: float, avg_price: float
+    ) -> float:
+        exec_quote = _float_field(order, "cumQuote")
+        if exec_quote > 0:
+            return exec_quote
+        if exec_qty > 0 and avg_price > 0:
+            return exec_qty * avg_price
+        return 0.0
+
+    def _parse_rest_order(self, order: Mapping[str, Any]) -> ExchangeOrder:
+        exec_qty = _float_field(order, "executedQty", _float_field(order, "cumQty"))
+        avg_price = self._order_avg_price(order, exec_qty)
+        return ExchangeOrder(
+            order_id=str(order["orderId"]),
+            client_order_id=str(order["clientOrderId"]),
+            symbol=order["symbol"],
+            status=OrderStatus(order["status"]),
+            type=OrderType(order["type"]),
+            side=OrderSide(order["side"]),
+            position_side=ExchangePositionSide(order.get("positionSide") or "BOTH"),
+            price=_float_field(order, "price"),
+            avg_price=avg_price,
+            orig_qty=_float_field(order, "origQty"),
+            exec_qty=exec_qty,
+            exec_quote=self._order_exec_quote(order, exec_qty, avg_price),
+            time_in_force=TimeInForce(order.get("timeInForce") or "GTC"),
+            updated_at=datetime.fromtimestamp(int(order["updateTime"]) / 1000, tz=UTC),
+        )
+
+    @staticmethod
+    def _fills_from_trades(trades: list[Mapping[str, Any]]) -> dict[str, Any]:
+        """Aggregate raw fill rows into the totals an order reports."""
+
+        exec_qty = 0.0
+        exec_quote = 0.0
+        commission = 0.0
+        commission_asset = ""
+        fills: list[OrderFill] = []
+        for trade in trades:
+            qty = float(trade["qty"])
+            price = float(trade["price"])
+            quote_qty = _float_field(trade, "quoteQty", price * qty)
+            trade_commission = _float_field(trade, "commission")
+            exec_qty += qty
+            exec_quote += quote_qty
+            commission += trade_commission
+            fills.append(OrderFill(qty=qty, price=price, commission=trade_commission))
+            if not commission_asset:
+                commission_asset = trade.get("commissionAsset", "")
+        return {
+            "exec_qty": exec_qty,
+            "exec_quote": exec_quote,
+            "commission": commission,
+            "commission_asset": commission_asset,
+            "fills": tuple(fills),
+        }
+
+    @staticmethod
+    def _with_fills(order: ExchangeOrder, totals: Mapping[str, Any]) -> ExchangeOrder:
+        """Replace an order's fill-derived figures with aggregated ones."""
+
+        fills = totals["fills"]
+        exec_qty = totals["exec_qty"]
+        exec_quote = totals["exec_quote"]
+        return ExchangeOrder(
+            order_id=order.order_id,
+            client_order_id=order.client_order_id,
+            symbol=order.symbol,
+            status=order.status,
+            type=order.type,
+            side=order.side,
+            position_side=order.position_side,
+            price=order.price,
+            avg_price=exec_quote / exec_qty if exec_qty else 0.0,
+            orig_qty=order.orig_qty,
+            exec_qty=exec_qty,
+            exec_quote=exec_quote,
+            time_in_force=order.time_in_force,
+            updated_at=order.updated_at,
+            commission=totals["commission"],
+            commission_asset=totals["commission_asset"],
+            last_fill_qty=fills[-1].qty if fills else 0.0,
+            last_fill_price=fills[-1].price if fills else 0.0,
+            last_fill_commission=fills[-1].commission if fills else 0.0,
+            fills=fills,
+        )
+
+    async def _enrich_from_user_trades(
+        self,
+        symbol: str,
+        order: ExchangeOrder,
+        *,
+        raise_on_failure: bool = True,
+        require_fills: bool = False,
+    ) -> ExchangeOrder:
+        """Fill in an order's execution figures from its actual trades.
+
+        An acknowledgement can report a filled order with no average price, so
+        an order that filled is asked about rather than believed.
+        """
+
+        if order.exec_qty <= 0:
+            return order
+        if order.avg_price > 0 and order.exec_quote > 0 and not require_fills:
+            return order
+        if order.status not in (OrderStatus.FILLED, OrderStatus.PARTIALLY_FILLED):
+            return order
+
+        try:
+            trades = await self._request_async(
+                "GET",
+                "/fapi/v1/userTrades",
+                params={
+                    "symbol": self.clean_symbol(symbol),
+                    "orderId": order.order_id,
+                    "limit": 1000,
+                },
+                signed=True,
+            )
+        except Exception as exc:
+            if raise_on_failure:
+                raise
+            logger.warning("could not enrich order %s from userTrades: %s", order.order_id, exc)
+            return order
+
+        if not trades:
+            if raise_on_failure:
+                raise BinanceAPIError(
+                    _ORDER_NOT_FOUND,
+                    f"userTrades returned no fills for order {order.order_id}",
+                    endpoint="/fapi/v1/userTrades",
+                )
+            return order
+
+        totals = self._fills_from_trades(trades)
+        if totals["exec_qty"] <= 0:
+            if raise_on_failure:
+                raise BinanceAPIError(
+                    _ORDER_NOT_FOUND,
+                    f"userTrades returned zero-quantity fills for order {order.order_id}",
+                    endpoint="/fapi/v1/userTrades",
+                )
+            return order
+        return self._with_fills(order, totals)
+
+    # ---- orders ----------------------------------------------------------
+
+    async def create_order(
+        self,
+        symbol: str,
+        side: str,
+        order_type: str,
+        amount: float,
+        client_order_id: str | None = None,
+        price: float | None = None,
+        params: dict | None = None,
+        reduce_only: bool = False,
+    ) -> ExchangeOrder:
+        """Place an order and report it with whatever it has already filled."""
+
+        await self._order_acquire()
+
+        prec_amount = self.round_amount(symbol, amount)
+        if float(prec_amount) <= 0:
+            raise ValueError(
+                f"order amount {amount} for {symbol} rounds to zero at the venue's step"
+            )
+
+        is_algo_order = order_type.lower() in _ALGO_ORDER_TYPES
+        endpoint = "/fapi/v1/algoOrder" if is_algo_order else "/fapi/v1/order"
+
+        payload: dict[str, Any] = {
+            "symbol": self.clean_symbol(symbol),
+            "side": side.upper(),
+            "type": order_type.upper(),
+            "quantity": prec_amount,
+        }
+        if is_algo_order:
+            payload["algoType"] = "CONDITIONAL"
+        if reduce_only:
+            payload["reduceOnly"] = "true"
+
+        if order_type.lower() == "limit":
+            if price is None:
+                raise ValueError("price is required for limit orders")
+            payload["price"] = self.round_price(symbol, price)
+            payload["timeInForce"] = "GTC"
+        elif order_type.lower() == "stop_market":
+            if price is None:
+                raise ValueError("price (trigger price) is required for stop_market orders")
+            payload["triggerPrice"] = self.round_price(symbol, price)
+
+        if client_order_id:
+            payload["newClientOrderId"] = client_order_id
+        if params:
+            payload.update(params)
+
+        response = await self._request_async("POST", endpoint, params=payload, signed=True)
+
+        if is_algo_order:
+            # An algo acknowledgement has its own shape: an algoId rather than
+            # an orderId, and no execution figures at all.
+            return ExchangeOrder(
+                order_id=str(response.get("algoId", response.get("orderId", ""))),
+                client_order_id=response.get("clientAlgoId", client_order_id or ""),
+                symbol=self.clean_symbol(symbol),
+                status=OrderStatus.PENDING,
+                type=OrderType(order_type.upper()),
+                side=OrderSide(side.upper()),
+                position_side=ExchangePositionSide.BOTH,
+                price=price or 0.0,
+                avg_price=0.0,
+                orig_qty=float(prec_amount),
+                exec_qty=0.0,
+                exec_quote=0.0,
+                time_in_force=TimeInForce.GTC,
+                updated_at=datetime.now(tz=UTC),
+            )
+
+        order = self._parse_rest_order(response)
+        # A placement that succeeded is not failed by a follow-up read that
+        # did not: the order exists either way.
+        return await self._enrich_from_user_trades(symbol, order, raise_on_failure=False)
+
+    async def cancel_order(
+        self,
+        symbol: str,
+        order_id: str | None = None,
+        client_order_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Cancel one order, identified by either id."""
+
+        payload: dict[str, Any] = {"symbol": self.clean_symbol(symbol)}
+        if order_id:
+            payload["orderId"] = order_id
+        elif client_order_id:
+            payload["origClientOrderId"] = client_order_id
+        else:
+            raise ValueError("either order_id or client_order_id must be provided")
+
+        response = await self._request_async(
+            "DELETE", "/fapi/v1/order", params=payload, signed=True
+        )
+        return {"id": str(response["orderId"]), "status": "CANCELED"}
+
+    async def cancel_algo_order(self, symbol: str, algo_id: str) -> dict[str, Any]:
+        """Cancel a conditional order.
+
+        Binance-only: conditional orders live on their own endpoint, and no
+        equivalent is promised by the venue-neutral contract.
+        """
+
+        response = await self._request_async(
+            "DELETE",
+            "/fapi/v1/algoOrder",
+            params={"symbol": self.clean_symbol(symbol), "algoId": algo_id},
+            signed=True,
+        )
+        return {"id": str(response.get("algoId", algo_id)), "status": "CANCELED"}
+
+    async def cancel_all_open_orders(self, symbol: str) -> dict[str, Any]:
+        """Cancel every open order on a symbol."""
+
+        await self._request_async(
+            "DELETE",
+            "/fapi/v1/allOpenOrders",
+            params={"symbol": self.clean_symbol(symbol)},
+            signed=True,
+        )
+        return {"status": "CANCELED"}
+
+    async def get_open_orders(self, symbol: str | None = None) -> list[ExchangeOrder]:
+        """Open orders, including conditional ones.
+
+        Conditional orders are on a separate endpoint, so an account with a
+        stop-loss resting on the exchange would otherwise report none.
+        """
+
+        params = {"symbol": self.clean_symbol(symbol)} if symbol else {}
+        data = await self._request_async("GET", "/fapi/v1/openOrders", params=params, signed=True)
+        orders = [self._parse_rest_order(o) for o in data]
+
+        try:
+            algo_data = await self._request_async(
+                "GET", "/fapi/v1/openAlgoOrders", params=params, signed=True
+            )
+        except Exception as exc:
+            logger.warning("failed to fetch algo open orders: %s", exc)
+            return orders
+
+        algo_orders = (
+            algo_data.get("orders", algo_data) if isinstance(algo_data, dict) else algo_data
+        )
+        for o in algo_orders:
+            orders.append(
+                ExchangeOrder(
+                    order_id=str(o.get("algoId", o.get("orderId", ""))),
+                    client_order_id=str(o.get("clientAlgoId", "")),
+                    symbol=o.get("symbol", ""),
+                    status=OrderStatus.PENDING,
+                    type=OrderType.STOP_MARKET,
+                    side=OrderSide(o.get("side", "BUY")),
+                    position_side=ExchangePositionSide.BOTH,
+                    price=_float_field(o, "triggerPrice", _float_field(o, "price")),
+                    avg_price=0.0,
+                    orig_qty=_float_field(o, "quantity", _float_field(o, "origQty")),
+                    exec_qty=0.0,
+                    exec_quote=0.0,
+                    time_in_force=TimeInForce.GTC,
+                    updated_at=datetime.now(tz=UTC),
+                )
+            )
+        return orders
+
+    async def get_order(
+        self,
+        symbol: str,
+        order_id: str | None = None,
+        client_order_id: str | None = None,
+    ) -> ExchangeOrder | None:
+        """One order with its fills, or ``None`` if the venue has no record."""
+
+        params: dict[str, Any] = {"symbol": self.clean_symbol(symbol)}
+        if order_id:
+            params["orderId"] = order_id
+        elif client_order_id:
+            params["origClientOrderId"] = client_order_id
+        else:
+            raise ValueError("either order_id or client_order_id must be provided")
+
+        try:
+            order = await self._request_async("GET", "/fapi/v1/order", params=params, signed=True)
+        except BinanceAPIError as exc:
+            if exc.code == _ORDER_NOT_FOUND:
+                return None
+            raise
+
+        return await self._enrich_from_user_trades(
+            symbol, self._parse_rest_order(order), require_fills=True
+        )
+
+    def _query_windows(
+        self, start_date: datetime | None, end_date: datetime | None
+    ) -> list[tuple[int | None, int | None]]:
+        """Split a range into windows the venue will accept."""
+
+        if start_date is None:
+            return [(None, int(end_date.timestamp() * 1000) if end_date else None)]
+
+        if end_date is None:
+            end_date = datetime.now(tz=UTC)
+
+        start_ms = int(start_date.timestamp() * 1000)
+        end_ms = int(end_date.timestamp() * 1000)
+        if end_ms <= start_ms:
+            return [(start_ms, end_ms)]
+
+        windows: list[tuple[int | None, int | None]] = []
+        current_start = start_ms
+        while current_start <= end_ms:
+            current_end = min(end_ms, current_start + MAX_QUERY_WINDOW_MS)
+            windows.append((current_start, current_end))
+            current_start = current_end + 1
+        return windows
+
+    async def get_orders(
+        self,
+        symbol: str,
+        start_date: datetime | None = None,
+        end_date: datetime | None = None,
+        limit: int = 500,
+    ) -> list[ExchangeOrder]:
+        """Historical orders, with fills recovered where the venue omits them."""
+
+        clean_symbol = self.clean_symbol(symbol)
+        result_by_id: dict[str, ExchangeOrder] = {}
+
+        for start_ms, end_ms in self._query_windows(start_date, end_date):
+            window_start = _as_datetime(start_ms)
+            window_end = _as_datetime(end_ms)
+            params: dict[str, Any] = {"symbol": clean_symbol, "limit": limit}
+            if start_ms is not None:
+                params["startTime"] = start_ms
+            if end_ms is not None:
+                params["endTime"] = end_ms
+
+            try:
+                orders = await self._request_async(
+                    "GET", "/fapi/v1/allOrders", params=params, signed=True
+                )
+            except BinanceAPIError as exc:
+                if exc.code != _UNKNOWN_ERROR:
+                    raise
+                # allOrders answers -1000 for some symbols. The fills are still
+                # readable, so the orders are rebuilt from them rather than lost.
+                if clean_symbol not in self._all_orders_fallback_alerted_symbols:
+                    self._all_orders_fallback_alerted_symbols.add(clean_symbol)
+                    logger.error(
+                        "binance allOrders returned -1000 for %s; using userTrades "
+                        "fallback. This alert is emitted once per symbol per process.",
+                        clean_symbol,
+                    )
+                logger.warning(
+                    "binance allOrders returned -1000 for %s; falling back to userTrades",
+                    clean_symbol,
+                )
+                for order in await self._orders_from_user_trades(
+                    symbol, window_start, window_end, limit
+                ):
+                    result_by_id.setdefault(order.order_id, order)
+                continue
+
+            parsed = [self._parse_rest_order(order) for order in orders]
+            incomplete = [
+                order
+                for order in parsed
+                if order.exec_qty > 0
+                and order.status in (OrderStatus.FILLED, OrderStatus.PARTIALLY_FILLED)
+                and (order.avg_price <= 0 or order.exec_quote <= 0)
+            ]
+            # One windowed read covers every incomplete order in this window;
+            # asking per order would not scale to a long history.
+            trade_orders_by_id: dict[str, ExchangeOrder] = {}
+            if incomplete:
+                trade_orders_by_id = {
+                    order.order_id: order
+                    for order in await self._orders_from_user_trades(
+                        symbol, window_start, window_end, 1000
+                    )
+                }
+
+            for order in parsed:
+                merged = trade_orders_by_id.get(order.order_id)
+                if merged is not None:
+                    order = self._with_fills(
+                        order,
+                        {
+                            "exec_qty": merged.exec_qty,
+                            "exec_quote": merged.exec_quote,
+                            "commission": merged.commission,
+                            "commission_asset": merged.commission_asset,
+                            "fills": merged.fills,
+                        },
+                    )
+                result_by_id.setdefault(order.order_id, order)
+
+        return list(result_by_id.values())
+
+    async def _orders_from_user_trades(
+        self,
+        symbol: str,
+        start_date: datetime | None = None,
+        end_date: datetime | None = None,
+        limit: int = 500,
+    ) -> list[ExchangeOrder]:
+        """Rebuild orders by grouping their fills, when the order read fails."""
+
+        params: dict[str, Any] = {
+            "symbol": self.clean_symbol(symbol),
+            "limit": min(limit, 1000),
+        }
+        if start_date:
+            params["startTime"] = int(start_date.timestamp() * 1000)
+        if end_date:
+            params["endTime"] = int(end_date.timestamp() * 1000)
+
+        trades = await self._request_async("GET", "/fapi/v1/userTrades", params=params, signed=True)
+
+        grouped: dict[str, list[Mapping[str, Any]]] = {}
+        for trade in trades:
+            grouped.setdefault(str(trade["orderId"]), []).append(trade)
+
+        result = []
+        for order_id, rows in grouped.items():
+            totals = self._fills_from_trades(rows)
+            first = rows[0]
+            updated_at = datetime.fromtimestamp(
+                max(int(row["time"]) for row in rows) / 1000, tz=UTC
+            )
+            result.append(
+                self._with_fills(
+                    ExchangeOrder(
+                        order_id=order_id,
+                        # No client id is recoverable from a fill row.
+                        client_order_id=order_id,
+                        symbol=first["symbol"],
+                        status=OrderStatus.FILLED,
+                        type=OrderType.MARKET,
+                        side=OrderSide(first["side"]),
+                        position_side=ExchangePositionSide(first.get("positionSide") or "BOTH"),
+                        price=0.0,
+                        avg_price=0.0,
+                        orig_qty=totals["exec_qty"],
+                        exec_qty=0.0,
+                        exec_quote=0.0,
+                        time_in_force=TimeInForce.GTC,
+                        updated_at=updated_at,
+                    ),
+                    totals,
+                )
+            )
+        return result
+
+    # ---- fills and ledger ------------------------------------------------
+
+    @staticmethod
+    def _parse_user_trade(t: Mapping[str, Any]) -> ExchangeExecution:
+        return ExchangeExecution(
+            symbol=t["symbol"],
+            order_id=str(t["orderId"]),
+            execution_id=str(t["id"]),
+            price=float(t["price"]),
+            amount=float(t["qty"]),
+            quote_amount=float(t["quoteQty"]),
+            commission=float(t["commission"]),
+            commission_asset=t["commissionAsset"],
+            realized_pnl=float(t["realizedPnl"]),
+            side=OrderSide(t["side"]),
+            is_maker=t["maker"],
+        )
+
+    async def get_executions(self, symbol: str, order_id: str) -> list[ExchangeExecution]:
+        """Every fill against one order."""
+
+        trades = await self._request_async(
+            "GET",
+            "/fapi/v1/userTrades",
+            params={"symbol": self.clean_symbol(symbol), "orderId": order_id},
+            signed=True,
+        )
+        return [self._parse_user_trade(t) for t in trades]
+
+    async def get_executions_window(
+        self,
+        symbol: str,
+        start_date: datetime,
+        end_date: datetime,
+    ) -> list[ExchangeExecution]:
+        """Every fill on a symbol over a window, paging by trade id.
+
+        The documentation states ``fromId`` cannot be sent with ``startTime``
+        or ``endTime``, so the first page is asked by time and every page after
+        it by id. Callers keep the window within seven days.
+        """
+
+        limit = 1000
+        clean_symbol = self.clean_symbol(symbol)
+        end_ms = int(end_date.timestamp() * 1000)
+        result: list[ExchangeExecution] = []
+        from_id: int | None = None
+        while True:
+            if from_id is None:
+                page_params: dict[str, Any] = {
+                    "symbol": clean_symbol,
+                    "startTime": int(start_date.timestamp() * 1000),
+                    "endTime": end_ms,
+                    "limit": limit,
+                }
+            else:
+                page_params = {"symbol": clean_symbol, "fromId": from_id, "limit": limit}
+
+            rows = await self._request_async(
+                "GET", "/fapi/v1/userTrades", params=page_params, signed=True
+            )
+            # ``fromId`` is inclusive, so a page after the first repeats the
+            # trade the cursor names.
+            new_rows = [r for r in rows if from_id is None or int(r["id"]) > from_id]
+            # Later pages cannot carry ``endTime`` — the venue refuses it
+            # alongside ``fromId`` — so the window's far edge is enforced here.
+            # Without this, a symbol with more than one page of fills keeps
+            # walking forward and returns fills from after the window.
+            in_window = [r for r in new_rows if int(r["time"]) <= end_ms]
+            result.extend(self._parse_user_trade(r) for r in in_window)
+            if len(in_window) < len(new_rows):
+                break
+            if len(rows) < limit:
+                break
+            if not new_rows:
+                # A full page holding nothing past the cursor cannot advance
+                # it, and the next request would ask the same question. Stop
+                # rather than spin.
+                logger.warning(
+                    "binance userTrades returned a full page with nothing past id %s",
+                    from_id,
+                )
+                break
+            from_id = max(int(r["id"]) for r in rows)
+        return result
+
+    def _parse_funding_income(
+        self, row: Mapping[str, Any], fallback_symbol: str | None
+    ) -> ObservedCostEvent:
+        """Normalize one income row into a signed cost.
+
+        Binance signs funding from the account's point of view — positive when
+        received. A cost ledger reads the other way, so the sign is flipped.
+        """
+
+        income = _float_field(row, "income")
+        event_time_ms = int(row["time"])
+        row_symbol = row.get("symbol") or fallback_symbol or ""
+        event_id = str(
+            row.get("tranId") or f"{row_symbol}:{event_time_ms}:{row.get('income', '0')}"
+        )
+        return ObservedCostEvent(
+            exchange=self.name,
+            symbol=row_symbol,
+            event_type="funding_fee",
+            event_id=event_id,
+            amount=-income,
+            asset=row.get("asset", self.balance_currency),
+            event_time=datetime.fromtimestamp(event_time_ms / 1000, tz=UTC),
+        )
+
+    async def _funding_fee_events(
+        self,
+        start_date: datetime,
+        end_date: datetime,
+        symbol: str | None,
+    ) -> list[ObservedCostEvent]:
+        """Page the income ledger forward in time until it runs out.
+
+        The endpoint has no page parameter, so the cursor is a timestamp. It
+        resumes *at* the last row's time rather than one millisecond after it,
+        because funding settles every symbol in the same instant: an account
+        with many positions gets a run of rows sharing one millisecond, and a
+        page boundary can land inside that run. Skipping to the next
+        millisecond would drop the rest of it permanently, understating cost —
+        the one thing this ledger exists to measure. Resuming at the same
+        millisecond re-reads rows already collected, so those are matched on the
+        venue's own row id and dropped.
+
+        That matching is deliberately scoped to the one millisecond the cursor
+        names. A row from any later millisecond cannot be a re-read, so it is
+        kept whatever its id — because the id is only as unique as the venue
+        makes it, and a collision anywhere else would silently delete a real
+        charge. Dropping a charge understates cost, which is the failure this
+        whole path exists to avoid; keeping a suspected duplicate does not.
+        """
+
+        limit = 1000
+        end_ms = int(end_date.timestamp() * 1000)
+        cursor_ms = int(start_date.timestamp() * 1000)
+        events: list[ObservedCostEvent] = []
+        # Ids of the rows already collected *at* ``cursor_ms`` — the only rows
+        # a re-read can repeat. Bounded by one page, not by the window.
+        boundary_ids: set[str] = set()
+
+        while True:
+            params: dict[str, Any] = {
+                "incomeType": "FUNDING_FEE",
+                "startTime": cursor_ms,
+                "endTime": end_ms,
+                "limit": limit,
+            }
+            if symbol is not None:
+                params["symbol"] = symbol
+            rows = await self._request_async(
+                "GET",
+                "/fapi/v1/income",
+                params=params,
+                signed=True,
+                retry_rate_limit=False,
+            )
+            page = [(int(row["time"]), self._parse_funding_income(row, symbol)) for row in rows]
+            fresh = [
+                event
+                for row_ms, event in page
+                if not (row_ms == cursor_ms and event.event_id in boundary_ids)
+            ]
+            events.extend(fresh)
+
+            if len(rows) < limit:
+                break
+
+            last_time = page[-1][0]
+            if last_time < cursor_ms:
+                break
+            # Two ways to learn the same thing: a full page that carried nothing
+            # new, or a full page that did not reach past the cursor's own
+            # millisecond. Either means one instant holds more rows than a page
+            # can carry, and this endpoint has no way to reach past it — asking
+            # again would send the identical query. Stopping here is what makes
+            # the loop terminate without depending on the venue returning the
+            # same rows for the same question.
+            if not fresh or last_time == cursor_ms:
+                logger.warning(
+                    "binance funding ledger stalled at %d: a full page did not get "
+                    "past that millisecond, so some funding in it is unread",
+                    cursor_ms,
+                )
+                break
+
+            cursor_ms = last_time
+            boundary_ids = {event.event_id for row_ms, event in page if row_ms == last_time}
+        return events
+
+    async def get_funding_fee_events(
+        self,
+        symbol: str,
+        start_date: datetime,
+        end_date: datetime,
+    ) -> list[ObservedCostEvent]:
+        """One symbol's funding ledger, signed as costs."""
+
+        return await self._funding_fee_events(start_date, end_date, self.clean_symbol(symbol))
+
+    async def get_account_funding_fee_events(
+        self,
+        start_date: datetime,
+        end_date: datetime,
+    ) -> list[ObservedCostEvent]:
+        """The whole account's funding ledger, signed as costs.
+
+        ``symbol`` is optional on this endpoint and it costs weight 30, so a
+        reconcile covering many pairs asks once and distributes by row symbol
+        rather than paying that weight per pair.
+        """
+
+        return await self._funding_fee_events(start_date, end_date, None)
+
+
+def _as_datetime(ms: int | None) -> datetime | None:
+    """A millisecond timestamp as an aware datetime, passing ``None`` through."""
+
+    return None if ms is None else datetime.fromtimestamp(ms / 1000, tz=UTC)
+
+
+__all__ = [
+    "MAX_QUERY_WINDOW_MS",
+    "BinanceFuturesClient",
+    "require_aiohttp",
+    "require_requests",
+]

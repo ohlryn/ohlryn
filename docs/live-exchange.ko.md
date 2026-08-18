@@ -1,0 +1,130 @@
+# 라이브 거래소 접속
+
+`ohlryn.live`는 실제 거래소 계좌를 읽고 씁니다. 잔고, 포지션, 주문, 체결,
+펀딩, 그리고 그것들을 실시간으로 알려주는 WebSocket 스트림을 다룹니다.
+
+이 패키지에서 인증을 하고 소켓을 여는 곳은 여기뿐입니다. 그래서 설치가 분리되어
+있고, credential을 스스로 찾아내지 않습니다.
+
+!!! warning "이것은 커넥터 접속이지 실행 중인 전략이 아닙니다"
+
+    여기에는 무엇을 거래할지 정하는 것이 없습니다. 라이브 엔진도, 주문 생명주기도,
+    포지션 매니저도, 스케줄러도 이 패키지에는 없습니다. 커넥터는 호출한 쪽이 시킨
+    일을 한 번 할 뿐입니다. 전략에 연결하는 것은 소비자의 몫입니다.
+
+## 설치
+
+```
+pip install 'ohlryn[live]'
+```
+
+기본 설치에는 HTTP·WebSocket 클라이언트가 아예 없습니다. 백테스트는 소켓을 열지
+않기 때문입니다. extra 없이 `ohlryn.live`를 호출하면 `LiveDependencyError`가
+나며, transport 계층 내부에서 나온 `ImportError` 대신 위 명령을 알려줍니다.
+
+## credential은 주입받지, 찾지 않습니다
+
+커넥터는 credential **값**을 받습니다.
+
+```python
+from ohlryn.live import BinanceFuturesClient
+
+client = BinanceFuturesClient(api_key=api_key, secret_key=secret_key)
+```
+
+`ohlryn.live`는 환경변수를 읽지 않고, account profile을 해석하지 않으며, 자신이
+어느 계좌를 거래하는지 알지 못합니다. `LiveAccountProfile`은 배포가 사용하는
+환경변수의 **이름**을 기록하고, 그것을 해석한 쪽이 결과값을 여기로 넘깁니다.
+
+이 분리 덕분에 커넥터 하나가 여러 계좌를 감당할 수 있고, credential이 run
+artifact로 새어 나갈 수 없습니다. 이 패키지는 계좌와 비밀값의 대응 관계를 아예
+가지고 있지 않기 때문입니다.
+
+## 계좌 읽기
+
+```python
+await client.initialize()
+
+balances = await client.get_balance()
+positions = await client.get_positions()
+
+for position in positions:
+    print(position.symbol, position.position_amount, position.unrealized_pnl)
+
+await client.close()
+```
+
+`initialize()`는 거래소의 종목 제약과 주문 rate limit을 불러옵니다. 거래 전에 한
+번 호출하세요. 수량과 가격은 여기서 불러온 값에 맞춰 양자화되며, 양자화되지 않은
+주문은 거절됩니다.
+
+페어는 어느 쪽 표기든 됩니다. Ohlryn이 쓰는 `BTC/USDT:USDT`도, 거래소가 쓰는
+`BTCUSDT`도 받습니다.
+
+## 커넥터가 보고하는 값
+
+거래소 응답은 그 자체로 별도의 값이며, 전략이 보는 `ohlryn.models.trade`의 도메인
+타입과 분리되어 있습니다. `ExchangeOrder`는 거래소가 주문에 대해 말한 것이고,
+`Order`는 전략의 회계가 그것을 해석한 결과입니다. 둘 사이의 변환은 소비자의
+정책이므로 어떤 커넥터도 대신 하지 않습니다.
+
+그중 둘은 특히 주의해서 읽을 값입니다.
+
+**포지션 증거금은 진입 기준입니다.** 거래소는 포지션의 초기 증거금을 *mark* 명목
+기준으로 발표하는데, 이 값은 시세를 따라 움직입니다. `ExchangePosition.initial_margin`은
+대신 진입 평단 기준으로 실제로 투입된 증거금입니다. 자신의 진입 기록과 대조하는
+쪽이 필요로 하는 것은 이쪽입니다.
+
+**관측된 비용은 모델링된 비용이 아닙니다.** `ObservedCostEvent`는 거래소가 실제로
+청구한 금액입니다. 백테스트가 모델링하는 비용과는 의도적으로 다른 값이며, 둘을
+더해서는 안 됩니다. `amount`의 부호는 거래소가 어떻게 부호를 붙였든 상관없이
+원장이 읽는 방식을 따릅니다. **양수는 지불, 음수는 수취입니다.**
+
+관측된 비용에는 계좌 식별자도, raw payload도 들어 있지 않습니다. 계좌는 배포의
+비밀이고 raw row는 거래소의 사적인 형태입니다. 둘 중 하나가 필요한 소비자는 자기
+기록을 따로 가집니다.
+
+## 거래소가 하지 않는 일
+
+거래소마다 제공하는 기능이 다르고, 이 계약은 그렇지 않은 척하지 않습니다. 답할 수
+없는 곳에서는 빈 값으로 답하는 대신 그렇다고 말합니다.
+
+- 거래소가 제공하지 않는 기능은 `UnsupportedOperation`을 냅니다. 미지원 원장 조회는
+  빈 원장이 아니며, 둘을 같게 취급하면 계좌가 아무것도 청구받지 않았다고 말하는
+  셈이 됩니다.
+- `get_max_leverage()`는 최대 레버리지를 알 수 없을 때 `None`을 반환합니다. `None`은
+  0이 아니라 모른다는 뜻입니다. 주문 진입을 막는 가드는 이 값을 통과시켜야 합니다.
+  그러지 않으면 레버리지 구간을 발표하지 않는 거래소의 모든 페어가 막힙니다.
+- `get_all_futures_pairs()`는 커넥터가 페어를 열거하지 않을 때 빈 리스트를
+  반환합니다. 이는 거래소에 페어가 없다는 뜻이 아닙니다.
+
+## 스트림
+
+스트림 매니저는 WebSocket 연결을 유지하고, 재연결이 일어나면 요청했던 구독을 다시
+등록합니다.
+
+```python
+from ohlryn.live import BinanceStreamManager, StreamType
+
+stream = BinanceStreamManager(stream_type=StreamType.FUTURES)
+await stream.start()
+stream.add_stream_data_handler("btcusdt@markPrice@1s", on_mark_price)
+await stream.subscribe("btcusdt@markPrice@1s")
+```
+
+구독한 내용은 연결보다 오래 남습니다. Binance는 단일 연결을 24시간 후에 끊으므로
+재연결은 사고가 아니라 정상 동작이며, 매니저가 새 소켓에 구독을 다시 올립니다.
+
+시장 스트림에는 수신 타임아웃이 있습니다. 이 스트림은 계속 데이터를 밀어 넣기
+때문에 조용해졌다는 것은 거래소가 전송을 멈췄다는 뜻이고, 그것을 멀쩡한 소켓과
+구분해 주는 것은 타임아웃뿐입니다. private 스트림에는 타임아웃이 없습니다. 활동이
+없는 계좌는 원래 조용하며, 여기에 타임아웃을 두면 잘 동작하는 연결을 다시 맺게
+됩니다.
+
+## 관련 문서
+
+- [설정과 계좌](config-and-account.md) — 계좌와 credential 참조를 선언하는 곳
+- [시장 데이터 수집](market-data-acquisition.md) — 과거 캔들 수집. 라이브 접속과
+  분리되어 있습니다
+- [비용 커널](cost-kernel.md) — 백테스트가 적용하는 모델링된 비용. 관측된 비용과
+  구분됩니다

@@ -62,6 +62,7 @@ plugins:
             Configuring a run: 런 설정
             What the engine decides: 엔진이 정하는 것
             Data in, artifacts out: 데이터와 아티팩트
+            Trading live: 라이브 거래
             Validation: 검증
 
 nav:
@@ -97,5 +98,7 @@ nav:
           - trading-calendar.md
           - run-artifacts.md
           - run-artifact-reporting.md
+      - Trading live:
+          - live-exchange.md
       - Validation:
           - validation-tools.md

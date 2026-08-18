@@ -1,0 +1,290 @@
+"""What an exchange reports, in venue-neutral shape.
+
+These are *responses*, not domain values. ``ohlryn.models.trade`` owns what a
+strategy sees — ``Order``, ``Trade``, ``PositionSide`` — and those carry a
+backtest's accounting decisions with them (stake, slippage, position effect).
+An exchange reports none of that: it reports what it filled, at what price, for
+what fee. Keeping the two apart is what stops a modeled cost and an observed
+one from being added together, so nothing here converts itself into a domain
+value. That conversion is a consumer's accounting policy and lives with the
+consumer.
+
+Two conventions are worth stating because they are easy to misread:
+
+- **Absent is spelled zero, for now.** Where a venue does not publish a field
+  these connectors write ``0.0`` rather than ``None``, so a caller cannot yet
+  tell "no realized PnL" from "this venue never says". That is a known limit of
+  this version rather than an oversight, and the fields where it bites say so
+  in their own docstrings.
+- **Margin is quoted at entry.** Both venues publish a position's initial
+  margin against the *mark* notional, which moves with the market. What a
+  caller reconciling against its own entries needs is the margin that was
+  committed at the entry average, so that is what these carry.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime
+from enum import Enum, StrEnum
+
+from ohlryn.models.trade import OrderType, PositionSide
+
+
+class MarginMode(StrEnum):
+    """How margin is shared between a symbol's position and the account."""
+
+    ISOLATED = "isolated"
+    CROSS = "cross"
+
+
+class OrderSide(StrEnum):
+    """Which way an order transacts, as the exchange labels it."""
+
+    BUY = "BUY"
+    SELL = "SELL"
+
+
+class ExchangePositionSide(StrEnum):
+    """Which position an order or report applies to.
+
+    ``BOTH`` is one-way mode, where a symbol has a single net position. It is
+    not a third direction.
+    """
+
+    LONG = "LONG"
+    SHORT = "SHORT"
+    BOTH = "BOTH"
+
+
+class OrderStatus(StrEnum):
+    """An order's lifecycle state, normalized across venues.
+
+    ``PENDING`` is spelled ``NEW`` because that is the wire value Binance
+    sends; the name says what it means to a caller.
+
+    A status this enum does not list raises rather than being folded into a
+    catch-all. Folding would turn a venue adding a state — which has happened,
+    and is how ``EXPIRED_IN_MATCH`` arrived — into orders quietly reported as
+    something they are not.
+    """
+
+    PENDING = "NEW"
+    PARTIALLY_FILLED = "PARTIALLY_FILLED"
+    FILLED = "FILLED"
+    CANCELED = "CANCELED"
+    EXPIRED = "EXPIRED"
+    EXPIRED_IN_MATCH = "EXPIRED_IN_MATCH"
+    """Expired because self-trade prevention matched it against our own order."""
+    REJECTED = "REJECTED"
+
+
+class TimeInForce(StrEnum):
+    """How long an unfilled order stays on the book."""
+
+    GTC = "GTC"
+    """Good til canceled."""
+    IOC = "IOC"
+    """Immediate or cancel: fill what can fill now, cancel the rest."""
+    FOK = "FOK"
+    """Fill or kill: fill all of it now or none of it."""
+    GTX = "GTX"
+    """Post only: rejected rather than allowed to take."""
+
+
+@dataclass(frozen=True, slots=True)
+class AccountBalance:
+    """One currency's balance on a futures account."""
+
+    total_equity: float
+    """Wallet balance plus unrealized PnL."""
+    total: float
+    """Wallet balance, excluding unrealized PnL."""
+    free: float
+    """What is available to open with."""
+    used: float
+    """What is committed as margin."""
+    unrealized_pnl: float
+
+
+@dataclass(frozen=True, slots=True)
+class OrderFill:
+    """One execution against an order."""
+
+    qty: float
+    price: float
+    commission: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class ExchangeOrder:
+    """An order as the exchange currently reports it.
+
+    ``exec_quote`` is ``0.0`` when the venue did not publish a cumulative
+    quote value — Binance's order stream does not — so a caller reconciling
+    notional should prefer ``avg_price * exec_qty`` when it is zero and
+    ``exec_qty`` is not.
+    """
+
+    order_id: str
+    client_order_id: str
+    symbol: str
+    status: OrderStatus
+    type: OrderType
+    side: OrderSide
+    position_side: ExchangePositionSide
+    price: float
+    """The order's own price. Zero for a market order."""
+    avg_price: float
+    """Average fill price so far."""
+    orig_qty: float
+    exec_qty: float
+    """Cumulative filled quantity."""
+    exec_quote: float
+    """Cumulative filled quote value, or ``0.0`` when unpublished."""
+    time_in_force: TimeInForce
+    updated_at: datetime
+
+    commission: float = 0.0
+    commission_asset: str = ""
+    last_fill_qty: float = 0.0
+    last_fill_price: float = 0.0
+    last_fill_commission: float = 0.0
+    fills: tuple[OrderFill, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ExchangePosition:
+    """An open position as the exchange reports it."""
+
+    symbol: str
+    leverage: int
+    mark_price: float
+    avg_price: float
+    """Entry average."""
+    position_side: PositionSide
+    position_amount: float
+    """Absolute size. Direction is ``position_side``."""
+    initial_margin: float
+    """Margin committed at the entry average, not against the mark notional."""
+    maintenance_margin: float
+    unrealized_pnl: float
+
+
+@dataclass(frozen=True, slots=True)
+class ExchangeExecution:
+    """One fill, with the fee the exchange charged for it.
+
+    ``realized_pnl`` is ``0.0`` on venues that do not publish it per fill, which
+    is indistinguishable from a genuine zero.
+    """
+
+    symbol: str
+    order_id: str
+    execution_id: str
+    price: float
+    amount: float
+    quote_amount: float
+    commission: float
+    commission_asset: str
+    realized_pnl: float
+    side: OrderSide
+    is_maker: bool
+
+
+@dataclass(frozen=True, slots=True)
+class MarkPrice:
+    """A mark price update, with the funding it implies."""
+
+    symbol: str
+    price: float
+    index_price: float
+    funding_rate: float
+    next_funding_time: int
+    timestamp: int
+
+
+@dataclass(frozen=True, slots=True)
+class ObservedCostEvent:
+    """A cost the exchange actually charged, as a signed amount.
+
+    This is an *observation*, and deliberately not the modeled ``CostEvent`` a
+    backtest produces. Adding the two would report a simulation's assumption
+    and a venue's ledger as the same kind of fact.
+
+    ``amount`` is signed the way a ledger reads rather than the way the venue
+    happens to sign it: **positive means paid, negative means received**.
+    Funding income arrives from Binance positive-when-received, so it is
+    negated on the way in.
+
+    Neither the account it was charged to nor the raw payload it came from is
+    here. An account identifier is a deployment's secret, and the raw row is a
+    venue's private shape; a consumer that needs either owns its own record.
+    """
+
+    exchange: str
+    symbol: str
+    event_type: str
+    event_id: str
+    """The venue's identifier for this ledger row, for idempotent collection."""
+    amount: float
+    asset: str
+    event_time: datetime
+    order_id: str | None = None
+
+
+class ConnectionState(Enum):
+    """Where a stream connection is in its lifecycle."""
+
+    DISCONNECTED = "disconnected"
+    CONNECTING = "connecting"
+    CONNECTED = "connected"
+    RECONNECTING = "reconnecting"
+
+
+class StreamType(Enum):
+    """Which family of streams a manager is connected to."""
+
+    SPOT = "spot"
+    FUTURES = "futures"
+    OPTIONS = "options"
+    PRIVATE = "private"
+
+
+@dataclass(frozen=True, slots=True)
+class SubscriptionRequest:
+    """A subscribe or unsubscribe the server has not confirmed yet."""
+
+    id: int
+    stream: str
+    method: str
+    timestamp: int
+
+
+@dataclass(frozen=True, slots=True)
+class StreamData:
+    """One message routed to whatever registered for its stream."""
+
+    stream: str
+    timestamp: int
+    data: dict | list = field(default_factory=dict)
+
+
+__all__ = [
+    "AccountBalance",
+    "ConnectionState",
+    "ExchangeExecution",
+    "ExchangeOrder",
+    "ExchangePosition",
+    "ExchangePositionSide",
+    "MarginMode",
+    "MarkPrice",
+    "ObservedCostEvent",
+    "OrderFill",
+    "OrderSide",
+    "OrderStatus",
+    "StreamData",
+    "StreamType",
+    "SubscriptionRequest",
+    "TimeInForce",
+]
