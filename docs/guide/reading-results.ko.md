@@ -110,6 +110,9 @@ manifest는 seed와 build 버전을 기록하지 **않습니다.** 루프가 난
 
 ## 리포트 — 등록된 지표 묶음
 
+요약 격자의 모든 라벨, 비용 부호, drawdown 기준과 등록된 definition 전체 지도는
+[리포트 지표 레퍼런스](../report-metrics.md)를 확인하세요.
+
 ```bash
 ohlryn report --list
 ```

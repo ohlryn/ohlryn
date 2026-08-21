@@ -17,11 +17,11 @@ and a single run carries through — the run started in
 | [Parameter schedules](parameter-schedule.md) | Declaring and running walk-forward intervals |
 | [When a run is refused](troubleshooting.md) | Asking without running, and what each refusal means |
 
-Once a policy value starts changing your numbers:
+When the defaults stop being enough:
 
 | | |
 |---|---|
-| [Advanced — policy fields and why](advanced.md) | What the marking, execution and liquidation policies change; accounting basis; slippage |
+| [Advanced settings](advanced.md) | Optional account guardrails, strategy overrides and schedules; what policy choices change |
 
 ## The example
 
@@ -31,9 +31,12 @@ guide covers.
 
 ## Not covered yet
 
-Live execution, deployment and monitoring have no executable path yet.
-Backtesting is covered end to end, including acquiring the candles it reads —
-see [Preparing data](data.md).
+This guide does not cover live account access or end-to-end live strategy
+execution. Ohlryn now has a Binance USDⓈ-M connector, but it is connector access,
+not a live engine, position manager, or scheduler; see
+[Live exchange access](../live-exchange.md). Deployment and monitoring still
+have no executable guide path. Backtesting is covered end to end, including
+acquiring the candles it reads — see [Preparing data](data.md).
 
 ## When you need the exact rule
 

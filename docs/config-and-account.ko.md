@@ -6,11 +6,11 @@
 소유합니다 — 가산적 현금 이동, 포지션 생애주기, 실현/미실현 손익, 결정적
 체결/거래/자본 이벤트. 엔진은 모든 체결과 자본 관측에서 이것을 소비하며,
 캔들별 단계를 `candle_event_order_v1` 실행 정책으로 해석합니다. 여기에는 역사적
-gap 의미를 가진 선언형 손절/익절 단계 청산이 포함됩니다. cash와 isolated 마진이
+gap 의미를 가진 선언형 손절/익절 단계 청산이 포함됩니다. isolated와 cross 마진이
 지원되고(isolated는 리스크 커널의 청산 판정을 강제 청산으로 적용합니다),
 관측 funding 정산은 isolated와 cross 마진에서 누적됩니다. cross
 breach는 자본을 0으로 지우고 종단 zero equity 행을 기록하며 런을 멈춥니다.
-cash 마진에서의 funding, 숏, 혼합 정산 통화는 실행 전에 빠르게 실패합니다.
+cash 마진과 혼합 정산 통화는 실행 전에 빠르게 실패합니다.
 
 `ohlryn.backtest.spec`이 외부 workspace 백테스트를 위한 공개 run-spec 도메인
 계약을 소유합니다. `ohlryn.config`는 JSONC 파서/컴포저 파사드입니다 — 주석과
@@ -25,10 +25,17 @@ policy, data, workspace 입력을 소유합니다. Strategy config 파일은 `st
 페이로드 하나만 소유하며, strategy config 파일에 있는 profile 소유 필드는 알 수
 없는 top-level 필드로 거부됩니다.
 
+Field별 허용값과 현재 runtime이 실행하는 더 좁은 범위는
+[backtest config field reference](backtest-config-reference.md)를 참고하세요.
+
 account·instrument·cost·calendar 입력은 필수이고 불변 공개 타입으로
 해석됩니다. 암묵적인 계좌 통화도, 마진 별칭도, 비용 기본값도, `USD == USDT`
 동치도 없습니다. 계좌의 단일 `settlement_currency`는 그 런의 리포트 통화이기도
 합니다.
+
+아래 예제는 public spec의 전체 형태를 보여줍니다. `cash` margin과 FX conversion을
+모두 선언하므로 현재 event engine에서는 실행할 수 없습니다. 유효한 선언과 실행 가능한
+선언의 차이는 [field reference](backtest-config-reference.md)를 참고하세요.
 
 cross·isolated 런에서 `max_leverage`는 모든 포지션에 적용하는 값이 아니라 계좌 권한
 상한입니다. 각 전략은 여전히 자체 `custom_leverage`를 요청합니다. 엔진은 entry fill마다

@@ -1,0 +1,180 @@
+# Backtest config field reference
+
+This page answers two different questions for every v1 config field:
+
+1. What values does the config contract accept?
+2. Does the current `ohlryn backtest` runtime actually use that value?
+
+Those are not the same boundary. JSON Schema validation proves only structural
+validity; an open object may still contain a field this runtime refuses, and a
+valid public spec may describe a capability the current engine does not execute.
+See [Backtest Config JSON Schema v1](backtest-config-schema.md) for authoring and
+validation mechanics and [Configuration, account and costs](config-and-account.md)
+for the accounting model.
+
+Treat this page as a lookup, not a first-run checklist. Start with the
+[configuration guide](guide/configuration.md), rely on the documented defaults,
+use [Advanced settings](guide/advanced.md) to decide which control you need, and
+return here for its exact accepted values.
+
+## Support labels
+
+| Label | Meaning |
+|---|---|
+| **Executed** | The current event-driven engine reads the value and it can affect the run |
+| **Validated / recorded** | The value is validated and retained in the resolved spec or artifact, but the current engine does not fully apply it |
+| **Refused** | The public v1 spec can represent the value, but `ohlryn backtest` stops during engine assembly |
+| **Strategy-owned** | The engine supports the field shape, while the selected strategy class defines the permitted names or behavior |
+
+`schema_version` remains `1`. This reference documents the current contract; it
+does not change the schema.
+
+## Authoring surfaces and root fields
+
+A Complete config contains Profile fields plus `strategies`. A composed run uses
+one Profile config and one or more Strategy config files. A Strategy config has
+only `schema_version` and a single `strategy` payload.
+
+| Field | Required | Accepted value | Runtime status and meaning |
+|---|---:|---|---|
+| `schema_version` | yes | exact integer `1` | **Executed.** Selects the v1 interpretation. `1.0` is schema-valid but runtime-invalid |
+| `account` | yes, Profile/Complete | closed object | Account and reporting assumptions; fields are below |
+| `instruments` | yes, Profile/Complete | non-empty array of unique closed instrument objects | Registry against which strategy `instrument_ids` are checked and from which the engine reads trading metadata |
+| `cost_model` | yes, Profile/Complete | closed object | Commission, slippage, and observed funding switches |
+| `calendar` | yes, Profile/Complete | one of five IDs | Selects the session profile |
+| `execution_policy` | yes, Profile/Complete | closed object | Selects within-candle event order |
+| `mark_policy` | yes, Profile/Complete | closed object | Selects how open positions are marked for risk |
+| `liquidation_policy` | yes, Profile/Complete | closed object | Supplies the maintenance-margin rate |
+| `data` | no | object; schema-open | Runtime accepts only the fields listed under [Data](#data) |
+| `workspace` | no | object; schema-open | Runtime accepts only the fields listed under [Workspace](#workspace) |
+| `strategies` | yes, Complete only | non-empty array of strategy payloads | Strategies assembled into one shared-account run |
+| `strategy` | yes, Strategy config only | one strategy payload | Added to the composed run in caller-supplied document order |
+
+The current v1 contract still requires the top-level `instruments` registry.
+Putting an ID in `strategies[].instrument_ids` does not create its metadata.
+
+## Account and margin
+
+| Field | Required | Accepted value | Runtime status and meaning |
+|---|---:|---|---|
+| `account.settlement_currency` | yes | non-blank string | **Executed.** Account, ledger, and reporting currency. Every runnable instrument must settle in it because the runtime refuses FX conversion |
+| `account.initial_cash` | yes | finite number `>= 0` | **Executed.** Starting account capital |
+| `account.margin.policy` | yes | `cash`, `cross`, or `isolated` | `cross` and `isolated` are **Executed**. `cash` is **Refused** by this runtime |
+| `account.margin.max_leverage` | no | finite number `> 0` or `null`; cash permits only omitted or `1` | **Executed as an optional permission ceiling.** Omitted/`null` leaves cross and isolated uncapped. A finite value is checked against configured/default `custom_leverage` during assembly and again at each fill; it does not set strategy leverage |
+| `account.margin.short_enabled` | no | boolean; cash permits only omitted or `false` | **Executed as an account permission.** It defaults to `true` for cross/isolated and `false` for cash. Strategy `can_short` gates short-candidate generation; this account permission is checked at each short fill, and a violation fails the run before ledger mutation |
+| `account.fx_conversion` | no | `null` or FX object | `null` is runnable. Any conversion object is currently **Refused** |
+| `account.fx_conversion.model` | with FX object | `external_series` | Public-spec declaration only; no current runtime applies it |
+| `account.fx_conversion.rates` | with FX object | array of unique complete rate objects | Directed routes must cover every instrument settlement currency that differs from the account currency. Runtime also requires each `from_currency` → `to_currency` route to be unique even when `series` differs |
+| `account.fx_conversion.rates[].from_currency` | yes per rate | non-blank string | Source settlement currency; must differ from `to_currency` |
+| `account.fx_conversion.rates[].to_currency` | yes per rate | non-blank string | Destination/reporting currency |
+| `account.fx_conversion.rates[].series` | yes per rate | non-blank string | External series identifier; currently not consumed |
+
+For exact liquidation behavior, see the
+[engine capability inventory](backtest-engine.md).
+
+## Instruments
+
+Every instrument object is closed. `id`, `currency`, `settlement_currency`, and
+`type` are required; `multiplier` is optional. Instrument IDs are the join key
+between config, candle storage, strategy assignment, and run provenance. The
+engine reads this registry directly and refuses a traded ID that is absent from
+it.
+
+| Field | Required | Accepted value | Runtime status and meaning |
+|---|---:|---|---|
+| `instruments[].id` | yes | non-blank string; IDs must be unique at runtime | **Executed.** Strategy membership and candle lookup key |
+| `instruments[].currency` | yes | non-blank string | **Executed.** Declared underlying used to group positions when `mark_policy.policy` is `underlying_netting`; it is not inferred from the ID |
+| `instruments[].settlement_currency` | yes | non-blank string | **Executed.** Must match `account.settlement_currency` for a runnable engine because the runtime applies no FX conversion |
+| `instruments[].type` | yes | `spot`, `perpetual`, or `synthetic` | **Validated / recorded.** The vocabulary is closed, but the engine does not branch on this field. Funding follows the `:` suffix in the instrument ID and storage behavior follows `data.market_type` |
+| `instruments[].multiplier` | no | finite number `> 0` or `null` | **Executed when declared.** Base units represented by one contract. Quantity is contracts and notional is `price × quantity × multiplier`; stake sizing divides quantity by the multiplier. Omitted/`null` means no declared contract convention, so arithmetic uses a contract size of `1` |
+
+Tick size, quantity step, minimum quantity, and minimum notional are not v1
+backtest-config fields. The acquisition metadata surface and its venue coverage
+are documented separately in [Market data acquisition](market-data-acquisition.md).
+
+## Costs
+
+Rates are decimal fractions: `0.0006` means 6 bp. All three components are
+required, including disabled components.
+
+| Field | Required | Accepted value | Runtime status and meaning |
+|---|---:|---|---|
+| `cost_model.commission.enabled` | yes | boolean | **Executed.** Enables commission on executed fills |
+| `cost_model.commission.model` | yes | `proportional` when enabled; `none` when disabled | No other commission model is supported |
+| `cost_model.commission.rate` | yes | finite signed number; exactly `0` when disabled | Proportion of fill notional. A negative value is a rebate |
+| `cost_model.slippage.enabled` | yes | boolean | **Executed.** Enables adverse execution-price adjustment |
+| `cost_model.slippage.model` | yes | `proportional` when enabled; `none` when disabled | No other slippage model is supported |
+| `cost_model.slippage.rate` | yes | finite number `>= 0`; exactly `0` when disabled | Proportion applied to execution price; negative slippage is refused |
+| `cost_model.funding.enabled` | yes | boolean | **Executed.** When true, consumes observed 8-hour funding settlements for traded IDs containing `:`; there is no configured funding model or rate |
+
+See [Cost kernel](cost-kernel.md) for the arithmetic and
+[Report metric meanings](report-metrics.md) for report signs.
+
+## Calendar and policies
+
+| Field | Required | Accepted value | Runtime status and meaning |
+|---|---:|---|---|
+| `calendar` | yes | `always_open`, `us_rth`, `nyse_rth`, `cme_globex`, or `off_us_rth` | **Executed.** Filters candles by the resolved session profile |
+| `execution_policy.event_order` | yes | `candle_event_order_v1` | **Executed.** The only supported within-candle event sequence |
+| `mark_policy.policy` | yes | `position_worst` or `underlying_netting` | **Executed.** `isolated` margin requires `position_worst`; `cash` also permits only `position_worst` structurally |
+| `liquidation_policy.maintenance_margin_rate` | yes | finite number `>= 0` and `< 1` | **Executed.** Must be `> 0` for `cross`/`isolated`; must be `0` for `cash` |
+
+The behavioral differences are explained in
+[Advanced — policy fields](guide/advanced.md) and the exact session definitions
+in [Trading calendar](trading-calendar.md).
+
+## Data
+
+The schema intentionally leaves `data` open, but the current runtime refuses
+every field outside this table.
+
+| Field | Required | Accepted value | Runtime status and meaning |
+|---|---:|---|---|
+| `data.dir` | no | non-blank path string | **Executed.** Candle root; defaults to the config directory. `--data` overrides it |
+| `data.exchange` | yes in practice | non-blank string | **Executed.** Venue segment used to locate candle files |
+| `data.market_type` | yes in practice | `crypto` or `stock`; legacy alias `stocks` is also accepted | **Executed.** Selects storage layout and stock-versus-crypto position sizing behavior |
+| `data.start` | no | ISO-8601 UTC string ending in `Z` | **Executed.** Inclusive run start. If omitted, derived from available files |
+| `data.end` | no | ISO-8601 UTC string ending in `Z` | **Executed.** Inclusive run end. If omitted, derived from available files; it must be after `start` |
+
+The configured timeframe is not resampled. A matching stored frame must exist;
+see [Preparing data](guide/data.md).
+
+## Workspace
+
+The schema also leaves `workspace` open, but the runtime accepts only these two
+fields.
+
+| Field | Required | Accepted value | Runtime status and meaning |
+|---|---:|---|---|
+| `workspace.source` | no | `external` only | **Executed.** Defaults to `external`, the only supported strategy source |
+| `workspace.path` | no | non-blank path string | **Executed.** Workspace root; defaults to the config directory. `--workspace` overrides it |
+
+The selected class must be importable from a physical Python module or regular
+package under `workspace/strategies/`; see the
+[Strategy loader contract](strategy-loader.md).
+
+## Strategy payloads
+
+The JSON Schema leaves a strategy payload open for composition compatibility.
+The current runtime does not: it accepts exactly the fields below and refuses an
+unknown field rather than silently ignoring it.
+
+| Field | Required | Accepted value | Runtime status and meaning |
+|---|---:|---|---|
+| `id` | yes | non-blank string; IDs must be unique in the resolved run | **Executed.** Stable strategy-instance identity used for allocation, positions, caches, artifacts, and schedules. Resolved-spec preflight rejects a duplicate before strategy loading or candle I/O; artifact validation retains a defensive check |
+| `class_name` | yes | non-blank string | **Executed.** Exact `IStrategy` subclass selected from the workspace |
+| `instrument_ids` | yes | non-empty array of unique non-blank registered IDs | **Executed.** Instruments this strategy instance trades |
+| `timeframe` | yes | positive integer plus `m`, `h`, or `d`, at most `7d` | **Executed.** Candle frame requested for every assigned instrument |
+| `strategy_params` | no | object or `null`; omitted/`null` uses the class defaults | **Strategy-owned.** A name must be a non-callable public class attribute and the value must match the default's broad type |
+| `pair_params` | no | object keyed by this strategy's instrument IDs, or `null`; each keyed value is an object | **Strategy-owned.** Per-instrument overrides checked by the same rules as `strategy_params`; omitted/`null` means none |
+| `capital_weight` | no | finite number `> 0`; default `1.0` | **Executed.** Share of shared account capital available to this strategy. Weights are not normalized |
+| `parameter_schedule` | no | array of exact window objects, or `null` | **Executed.** Applies declared parameter changes over ordered, non-overlapping intervals; omitted/`null` means none |
+| `parameter_schedule[].start` | yes per window | ISO-8601 instant | Start-inclusive bound |
+| `parameter_schedule[].end` | yes per window | ISO-8601 instant later than `start` | End-exclusive bound |
+| `parameter_schedule[].params` | yes per window | object | **Strategy-owned.** Names must be declared and, where contracts exist, schedulable with the declared kind |
+
+For parameter type inference, gap behavior, and indicator recomputation, see
+[Parameter schedules](guide/parameter-schedule.md). Strategy class attributes
+such as `can_short`, `custom_leverage`, and `warmup_bars` are code-level strategy
+contracts; they are not additional root config fields unless the class exposes
+them through `strategy_params`.

@@ -31,6 +31,20 @@ manifest, and names the candle file each instrument resolves to -- then stops
 without executing anything. Nearly everything a run refuses, it refuses before
 the first candle, so there is no reason to walk six months of them to find out.
 
+## First backtest
+
+Run the committed example as-is:
+
+```bash
+ohlryn backtest --config examples/engine-backtest/config.jsonc
+```
+
+No path overrides or strategy parameters are needed. The config points to its
+own candles and strategy workspace, and the run prints its summary and publishes
+an artifact. Start with the [configuration guide](docs/guide/configuration.md)
+when creating your own run and [reading results](docs/guide/reading-results.md)
+when the first one finishes.
+
 ## Scope
 
 - Python core package and CLI
@@ -51,15 +65,17 @@ the first candle, so there is no reason to walk six months of them to find out.
 ## Development Status
 
 Pre-alpha. The executable backtest runs one or more external strategies over one
-or more instruments on a single shared timeframe, with same-currency cash, cross,
-or isolated margin; long or short entries; strategy parameters injected from the
+or more instruments and timeframes, with same-currency cross or isolated margin;
+long or short entries; strategy parameters injected from the
 configuration, per instrument where declared, and swapped mid-run where a
 referenced walk-forward parameter schedule declares intervals for them; and a
 local OHLCV input in JSON, feather, or parquet, alongside optional point-in-time
 open-interest and taker-volume series where the configuration declares them. It
 executes every public trading-calendar profile by filtering candles into the
-declared session at load time. The published artifact carries the cost ledger
-and the forced closes the run produced, alongside its trades and equity.
+declared session at load time. The public config can represent cash margin, but
+the current event-driven engine refuses it before execution. The published
+artifact carries the cost ledger and the forced closes the run produced,
+alongside its trades and equity.
 
 An event-driven engine runs alongside that path. It walks the union timeline of
 every instrument's candles and resolves, per candle in a fixed order, funding
@@ -153,19 +169,12 @@ still a separate startup boundary and retains trusted namespace and symlink
 helper compatibility; the narrow runner composes a stricter attested execution
 profile explicitly. See the [strategy loader contract](docs/strategy-loader.md).
 
-## Running a backtest
+## Configuring a backtest
 
 A config states the whole run -- account, costs, instruments, calendar,
 strategies -- and where its own inputs live, so nothing has to be restated on
-the command line:
-
-```bash
-ohlryn backtest --config examples/engine-backtest/config.jsonc
-```
-
-The committed fixture under `examples/engine-backtest` is runnable from any
-working directory, and the artifact it publishes is committed beside it. The
-remaining options only move locations and name the run:
+the command line. The optional CLI arguments only move locations and name the
+run:
 
 ```bash
 ohlryn backtest \
@@ -183,6 +192,12 @@ describe something other than what ran. A config that declares a field this
 runtime does not read is refused rather than run, so a setting that would have
 been silently ignored fails instead.
 
+The configuration guide starts with a runnable defaults-first shape and explains
+what omitted options become. When those defaults stop being enough, use
+[advanced settings](docs/guide/advanced.md) to find the control you need and the
+[field reference](docs/backtest-config-reference.md) for its exact accepted
+values. Neither is a checklist for the first run.
+
 A finished run prints a metric set — `generic-summary` by default, another with
 `--report <name>`, none with `--no-report`.
 
@@ -196,7 +211,9 @@ ohlryn report runs/<run-id> --definition generic-summary
 ```
 
 Each metric answers with its own availability, so a number a run cannot support
-is named rather than reported as zero.
+is named rather than reported as zero. See
+[report metric meanings](docs/report-metrics.md) for the summary grid,
+drawdowns, Calmar, costs, compounding, and the registered metric sets.
 
 Candles live in local tabular files under `data.dir` -- feather for a crypto
 venue, parquet for an equity one -- one instrument and one timeframe per file.
@@ -214,10 +231,15 @@ series a strategy may read beside them, and for what an absent file means.
 
 The three strategy callbacks receive and return pandas DataFrames, so a strategy
 can use vectorized `rolling`, `shift`, and column operations while adding boolean
-`enter_long` / `exit_long` signal columns. Each callback receives the
-instrument's whole executed timeline once per run, so a signal must be a function
-of its own row rather than of how many rows the callback was handed, and a signal
-can fill only at the next candle open.
+`enter_long` / `exit_long` signal columns. For each analyzed parameter set, the
+engine owns one shallow Copy-on-Write working frame and passes it through
+indicators, entry, and exit in order. A callback may mutate and return that frame;
+a defensive `dataframe.copy()` is unnecessary. Each callback receives the
+instrument's whole executed timeline, so a signal must be a function of its own
+row rather than of how many rows the callback was handed, and a signal can fill
+only at the next candle open. See
+[writing a strategy](docs/guide/writing-a-strategy.md) for the complete callback
+contract.
 
 Strategy sources are loaded from a canonical non-symlink `strategies` tree of
 ordinary source modules and regular packages; namespace packages, symlinked

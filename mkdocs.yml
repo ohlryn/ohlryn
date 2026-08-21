@@ -85,6 +85,7 @@ nav:
           - backtest-engine.md
       - Configuring a run:
           - config-and-account.md
+          - backtest-config-reference.md
           - backtest-config-schema.md
       - What the engine decides:
           - execution-policy.md
@@ -98,6 +99,7 @@ nav:
           - trading-calendar.md
           - run-artifacts.md
           - run-artifact-reporting.md
+          - report-metrics.md
       - Trading live:
           - live-exchange.md
       - Validation:

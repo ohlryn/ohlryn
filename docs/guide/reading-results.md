@@ -114,6 +114,10 @@ The full rules are owned by the
 
 ## Reports — registered metric sets
 
+For the meaning of every summary-grid label, cost signs, drawdown basis, and a
+map of all registered definitions, see the
+[report metric reference](../report-metrics.md).
+
 ```bash
 ohlryn report --list
 ```

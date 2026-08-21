@@ -1,12 +1,30 @@
-# Advanced — policy fields and why
+# Advanced settings — when defaults are not enough
 
 You do not need this chapter to follow the guide and run something. The example
-values are fine. What is here is **what changes when you pick a different
-value**, for when that starts to matter.
+defaults are enough. Come here when the run needs a constraint, an override, or
+a different policy.
 
 The permitted values and numeric rules themselves are owned by the contracts.
-What this chapter adds is **why they are the way they are** — a norm says what is
-true, not which option you should take.
+This chapter tells you **which control answers which need** and why policy
+choices change the result. Use the
+[field reference](../backtest-config-reference.md) for exact types, ranges, and
+runtime support.
+
+## Add only the control you need
+
+| When the default is not enough | Add | Read next |
+|---|---|---|
+| Cap strategy leverage at the account boundary | `account.margin.max_leverage` | [Account and margin fields](../backtest-config-reference.md) |
+| Refuse short fills at the account boundary | `account.margin.short_enabled: false` | [Account and margin fields](../backtest-config-reference.md) |
+| Count quantity in venue contract units instead of base units | `instruments[].multiplier` | [Instrument fields](../backtest-config-reference.md) |
+| Change a strategy class default | `strategies[].strategy_params` | [Writing a strategy](writing-a-strategy.md) |
+| Override a parameter for one instrument | `strategies[].pair_params` | [Strategy payload fields](../backtest-config-reference.md) |
+| Give strategies different shares of account capital | `strategies[].capital_weight` | [Strategy payload fields](../backtest-config-reference.md) |
+| Change parameters during the run | `strategies[].parameter_schedule` | [Parameter schedules](parameter-schedule.md) |
+| Restrict the data window or move input locations | `data.start`, `data.end`, `data.dir`, `workspace.path` | [Data and workspace fields](../backtest-config-reference.md) |
+
+If none of these needs applies, leave the fields out and keep the defaults from
+[What a config states](configuration.md).
 
 ## `mark_policy` — what price an open position is valued at
 

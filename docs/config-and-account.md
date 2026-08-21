@@ -7,12 +7,12 @@ account ledger: additive cash movement, position lifecycle,
 realized/unrealized PnL, and deterministic fill/trade/equity events. The engine
 consumes it for every fill and equity observation, resolving per-candle
 stages through the `candle_event_order_v1` execution policy, including
-declared stop-loss/take-profit stage closes with historical gap semantics; cash and isolated
-margin are supported (isolated applies the risk kernel's liquidation
+declared stop-loss/take-profit stage closes with historical gap semantics; isolated
+and cross margin are supported (isolated applies the risk kernel's liquidation
 decisions as forced closes); observed funding settlements accrue under isolated
 and cross margin; a cross breach wipes equity to zero, records the
-terminal zero equity row, and stops the run. Funding under cash margin,
-shorting, and mixed settlement currencies fail fast before execution.
+terminal zero equity row, and stops the run. Cash margin and mixed settlement
+currencies fail fast before execution.
 
 `ohlryn.backtest.spec` owns the public run-spec domain contract for external
 workspace backtests. `ohlryn.config` is the JSONC parser/composer facade: it
@@ -28,10 +28,18 @@ liquidation policy, data, and workspace inputs. Strategy config files
 only own a single `strategy` payload; profile-owned fields in strategy config
 files are rejected as unknown top-level fields.
 
+For a field-by-field list of accepted values and the narrower set the current
+runtime executes, see the [backtest config field reference](backtest-config-reference.md).
+
 Account, instrument, cost, and calendar inputs are required and resolve to
 immutable public types. There are no implicit account currencies, margin
 aliases, cost defaults, or `USD == USDT` equivalence. The account's single
-`settlement_currency` is also the run's reporting currency:
+`settlement_currency` is also the run's reporting currency.
+
+The following example shows the full public-spec shape. It is not runnable by
+the current event engine because it declares both `cash` margin and FX
+conversion; use the [field reference](backtest-config-reference.md) to separate
+valid declarations from executable ones.
 
 For cross and isolated runs, `max_leverage` is an account permission ceiling rather
 than a value applied to every position; each strategy still requests its own

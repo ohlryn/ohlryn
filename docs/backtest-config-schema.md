@@ -159,6 +159,10 @@ Schema validation does not enable an engine, loader, CLI, or default values.
 Successful validation means only that an authoring document satisfies this
 versioned structural contract.
 
+The [backtest config field reference](backtest-config-reference.md) lists the
+accepted values field by field and distinguishes structural validity from what
+the current event-driven runtime executes or refuses.
+
 ## JSONC and runtime-only validation
 
 JSON Schema evaluates a parsed JSON value, not JSONC source text. Ohlryn's

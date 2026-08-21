@@ -3,10 +3,14 @@
 One config is the whole run: the account, what it trades, what trading costs,
 when the market is open, where its inputs live, and which strategy trades what.
 
-**The engine does not decide what you left unsaid.** There is no default account
-currency, cost, or execution policy. Margin permissions are the deliberate
-exception: a cross or isolated account is unrestricted unless you opt into a
-`max_leverage` ceiling or `short_enabled: false`.
+Start with the runnable shape below. It states the facts needed to reproduce the
+run and leaves optional tuning alone: strategy parameters use their class
+defaults, strategy capital weight is `1.0`, and a cross or isolated account has
+no account-level leverage ceiling and permits short fills. Add a constraint or
+override only when the run needs one.
+
+Some facts cannot be inferred safely. There is no default account currency,
+cost model, calendar, or execution policy, so those remain explicit.
 
 ```jsonc
 {
@@ -20,7 +24,7 @@ exception: a cross or isolated account is unrestricted unless you opt into a
 
   "instruments": [
     {"id": "DEMO/USDT", "currency": "DEMO", "settlement_currency": "USDT",
-     "type": "spot", "multiplier": 1}
+     "type": "spot"}
   ],
 
   "cost_model": {
@@ -44,10 +48,14 @@ exception: a cross or isolated account is unrestricted unless you opt into a
 }
 ```
 
-The real thing, with comments, is `examples/guide-walkthrough/config.jsonc`.
-Per-field permitted values are owned by the
-[backtest config JSON Schema](../backtest-config-schema.md) and
-[docs/index.md](../index.md).
+The shape above is the defaults-first starting point. The committed
+`examples/guide-walkthrough/config.jsonc` adds strategy parameters, a parameter
+schedule, capital weighting, and account guardrails so later guide chapters have
+real features to explain; do not copy those options until you need them. For
+every field's accepted values and current runtime support, use the
+[backtest config field reference](../backtest-config-reference.md). The
+[backtest config JSON Schema](../backtest-config-schema.md) owns editor and
+structural validation mechanics.
 
 ## What you must state
 
@@ -78,6 +86,9 @@ refused when there is none.
 | `data.start` · `data.end` | Whatever extent the files hold |
 | `workspace.source` | `external` — the only source this runtime knows |
 | `workspace.path` | The directory the config file is in |
+| `account.margin.max_leverage` | No account-level ceiling for cross/isolated |
+| `account.margin.short_enabled` | `true` for cross/isolated |
+| `instruments[].multiplier` | No declared contract convention; arithmetic counts one quantity as one base unit |
 | `strategies[].capital_weight` | `1.0` |
 | `strategies[].strategy_params` | The strategy class's own defaults |
 | `strategies[].pair_params` | None |
@@ -85,6 +96,12 @@ refused when there is none.
 
 One strategy always carries `id`, `class_name`, `instrument_ids` and
 `timeframe`.
+
+These defaults are enough for the first run. When you need to cap leverage,
+forbid short fills, divide capital differently, override strategy parameters,
+or schedule parameter changes, continue to [Advanced settings](advanced.md).
+The [field reference](../backtest-config-reference.md) gives the exact accepted
+values and runtime boundary for each option.
 
 ## Easy things to get wrong
 
@@ -111,11 +128,16 @@ window.
 order stages resolve in within a candle, `mark_policy` what price an open
 position is valued at, and `liquidation_policy` the maintenance margin rate. The
 example values are a fine starting point — what changes when you pick something
-else is collected in [Advanced — policy fields](advanced.md).
+else is collected in [Advanced settings](advanced.md).
 
 **Every entry in `instrument_ids` must be a registered id.** The `timeframe` is
 declared by the strategy and, as [Preparing data](data.md) shows, becomes **part
 of the data file's path**.
+
+**Leave `multiplier` out unless the venue defines how many base units one
+contract represents.** If declared, it changes the unit in which quantity is
+counted; the engine still sizes the same stake to the same notional. See
+[Configuration, account and costs](../config-and-account.md) for the arithmetic.
 
 **`capital_weight`** (`0.5` for the walkthrough's `crossover-perp`) is the share
 of the account that strategy may spend. The account is shared and the weights

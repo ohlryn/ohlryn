@@ -157,6 +157,9 @@ execution·mark·liquidation 객체는 알 수 없는 필드에 대해 닫혀 �
 스키마 검증은 엔진·로더·CLI·기본값을 활성화하지 않습니다. 검증 성공은 작성
 문서가 이 버전이 매겨진 구조 계약을 만족한다는 것**만**을 뜻합니다.
 
+[Backtest config field reference](backtest-config-reference.md)는 field별 허용값을
+열거하고 구조적 유효성과 현재 event-driven runtime의 실행·거부 범위를 구분합니다.
+
 ## JSONC와 런타임 전용 검증
 
 JSON Schema는 JSONC 소스 텍스트가 아니라 파싱된 JSON 값을 평가합니다. JSONC

@@ -3,9 +3,13 @@
 config 하나가 런 전체입니다. 계좌, 거래 대상, 비용, 개장 시간, 입력 위치,
 그리고 어떤 전략이 무엇을 거래하는지.
 
-**진술하지 않은 것을 엔진이 대신 정해주지 않습니다.** 기본 계좌 통화·비용·실행
-정책은 없습니다. margin 권한만 의도적인 예외입니다. cross·isolated 계좌는
-`max_leverage` 상한이나 `short_enabled: false`를 명시하지 않으면 제한하지 않습니다.
+아래 실행 가능한 형태에서 시작하세요. 재현에 필요한 사실만 명시하고 선택적인 tuning은
+기본값에 맡깁니다. Strategy parameter는 class default를 사용하고, strategy capital
+weight는 `1.0`이며, cross·isolated 계좌에는 계좌 수준 leverage 상한이 없고 short fill을
+허용합니다. Run에 필요할 때만 제약이나 override를 추가하세요.
+
+안전하게 추론할 수 없는 사실은 명시해야 합니다. 기본 계좌 통화·cost model·calendar·
+execution policy는 없습니다.
 
 ```jsonc
 {
@@ -19,7 +23,7 @@ config 하나가 런 전체입니다. 계좌, 거래 대상, 비용, 개장 시�
 
   "instruments": [
     {"id": "DEMO/USDT", "currency": "DEMO", "settlement_currency": "USDT",
-     "type": "spot", "multiplier": 1}
+     "type": "spot"}
   ],
 
   "cost_model": {
@@ -43,10 +47,13 @@ config 하나가 런 전체입니다. 계좌, 거래 대상, 비용, 개장 시�
 }
 ```
 
-전체 실물은 `examples/guide-walkthrough/config.jsonc`에 주석과 함께 있습니다.
-필드별 허용값은
-[backtest config JSON Schema](../backtest-config-schema.md)와
-[docs/index.md](../index.md)가 소유합니다.
+위 형태가 기본값 중심의 출발점입니다. 실제
+`examples/guide-walkthrough/config.jsonc`에는 뒤쪽 가이드에서 설명할 기능을 실제로
+보여주기 위해 strategy parameter·parameter schedule·capital weight·계좌 guardrail을
+추가했습니다. 필요해지기 전에는 그 옵션을 복사하지 마세요. 각 field의 허용값과 현재
+runtime 지원 범위는
+[backtest config field reference](../backtest-config-reference.md)를 참고하세요.
+[backtest config JSON Schema](../backtest-config-schema.md)는 editor·구조 검증 방식을 소유합니다.
 
 ## 무엇을 반드시 써야 하는가
 
@@ -76,6 +83,9 @@ config 하나가 런 전체입니다. 계좌, 거래 대상, 비용, 개장 시�
 | `data.start` · `data.end` | 파일이 가진 구간 전체 |
 | `workspace.source` | `external` — 이 런타임이 아는 유일한 값 |
 | `workspace.path` | config 파일이 있는 디렉터리 |
+| `account.margin.max_leverage` | cross·isolated에는 계좌 수준 상한 없음 |
+| `account.margin.short_enabled` | cross·isolated에서는 `true` |
+| `instruments[].multiplier` | 선언된 contract convention 없음. 산술에서는 수량 하나를 base 단위 하나로 셈 |
 | `strategies[].capital_weight` | `1.0` |
 | `strategies[].strategy_params` | 전략 클래스의 기본값 |
 | `strategies[].pair_params` | 없음 |
@@ -83,6 +93,11 @@ config 하나가 런 전체입니다. 계좌, 거래 대상, 비용, 개장 시�
 
 전략 하나는 `id` · `class_name` · `instrument_ids` · `timeframe` 넷을 반드시
 가집니다.
+
+첫 run에는 이 기본값이면 충분합니다. Leverage를 제한하거나, short fill을 금지하거나,
+자본 배분을 바꾸거나, strategy parameter를 덮어쓰거나, parameter 변경을 예약해야 할 때
+[고급 설정](advanced.md)으로 이어가세요. 각 옵션의 정확한 허용값과 runtime 경계는
+[field reference](../backtest-config-reference.md)에 있습니다.
 
 ## 읽을 때 걸리기 쉬운 것
 
@@ -107,10 +122,14 @@ config 하나가 런 전체입니다. 계좌, 거래 대상, 비용, 개장 시�
 풀리는 순서를, `mark_policy`는 열린 포지션을 어느 가격으로 평가할지를,
 `liquidation_policy`는 유지증거금률을 정합니다. 처음에는 예제 값을 그대로
 쓰셔도 됩니다 — 무엇을 고르면 무엇이 달라지는지는
-[정책 필드 심화](advanced.md)에 모아두었습니다.
+[고급 설정](advanced.md)에 모아두었습니다.
 
 **`instrument_ids`의 값은 `instruments`에 등록된 id여야 합니다.** 그리고
 `timeframe`은 전략이 선언하며, [데이터 준비](data.md)에서 보듯 **데이터 파일 경로의 일부**가 됩니다.
+
+**한 계약이 몇 base 단위를 나타내는지 venue가 정의할 때만 `multiplier`를 추가하세요.**
+선언하면 quantity를 세는 단위가 바뀌지만 engine은 같은 stake를 같은 notional로
+sizing합니다. 산술은 [설정, 계좌와 비용](../config-and-account.md)을 참고하세요.
 
 **`capital_weight`** (walkthrough의 `crossover-perp`가 `0.5`)는 그 전략이 쓸 수
 있는 계좌 지분입니다. 계좌는 공유되고 가중치는 정규화되지 않습니다.

@@ -1,0 +1,171 @@
+# 백테스트 설정 field 레퍼런스
+
+이 문서는 v1 설정의 각 field에 대해 서로 다른 두 질문에 답합니다.
+
+1. 설정 계약은 어떤 값을 허용하는가?
+2. 현재 `ohlryn backtest` runtime이 그 값을 실제로 사용하는가?
+
+두 경계는 같지 않습니다. JSON Schema 검증은 구조가 유효하다는 것만 증명합니다.
+열린 object에도 현재 runtime이 거부하는 field가 들어갈 수 있고, 유효한 public spec이
+현재 engine이 실행하지 않는 capability를 서술할 수도 있습니다. 작성·검증 방식은
+[Backtest Config JSON Schema v1](backtest-config-schema.md), 회계 모델은
+[설정, 계좌와 비용](config-and-account.md)을 참고하세요.
+
+이 페이지는 첫 run을 위한 체크리스트가 아니라 조회용 문서입니다. 먼저
+[config 가이드](guide/configuration.md)의 기본값으로 실행하고,
+[고급 설정](guide/advanced.md)에서 필요한 제어를 고른 뒤 정확한 허용값을 확인할 때
+이 문서로 돌아오세요.
+
+## 지원 상태 표기
+
+| 표기 | 의미 |
+|---|---|
+| **실행 반영** | 현재 event-driven engine이 값을 읽으며 run 결과에 영향을 줄 수 있음 |
+| **검증·기록만** | resolved spec 또는 artifact에 검증·보존되지만 현재 engine이 완전히 적용하지 않음 |
+| **현재 거부** | public v1 spec으로 표현할 수 있지만 `ohlryn backtest`가 engine 조립 중 중단함 |
+| **전략 소유** | engine은 field 형태를 지원하고, 허용 이름이나 동작은 선택한 strategy class가 정의함 |
+
+`schema_version`은 계속 `1`입니다. 이 레퍼런스는 현재 계약을 설명할 뿐 schema를
+바꾸지 않습니다.
+
+## 작성 표면과 root field
+
+Complete config는 Profile field와 `strategies`를 함께 가집니다. 조합형 run은 Profile
+config 하나와 Strategy config 하나 이상을 사용합니다. Strategy config에는
+`schema_version`과 단일 `strategy` payload만 있습니다.
+
+| Field | 필수 | 허용값 | Runtime 지원과 의미 |
+|---|---:|---|---|
+| `schema_version` | 예 | 정확한 정수 `1` | **실행 반영.** v1 해석을 선택합니다. `1.0`은 schema-valid이지만 runtime-invalid입니다 |
+| `account` | Profile/Complete에서 예 | 닫힌 object | 계좌와 보고 가정. 하위 field는 아래에서 설명합니다 |
+| `instruments` | Profile/Complete에서 예 | 닫힌 instrument object로 이루어진 비어 있지 않은 unique array | strategy `instrument_ids`를 검증하고 engine이 거래 metadata를 읽는 registry |
+| `cost_model` | Profile/Complete에서 예 | 닫힌 object | Commission·slippage·observed funding switch |
+| `calendar` | Profile/Complete에서 예 | 5개 ID 중 하나 | session profile 선택 |
+| `execution_policy` | Profile/Complete에서 예 | 닫힌 object | candle 내부 event 순서 선택 |
+| `mark_policy` | Profile/Complete에서 예 | 닫힌 object | risk 계산에서 open position을 평가하는 방식 선택 |
+| `liquidation_policy` | Profile/Complete에서 예 | 닫힌 object | maintenance-margin rate 제공 |
+| `data` | 아니요 | object; schema에서는 열림 | Runtime은 [Data](#data)에 적힌 field만 허용합니다 |
+| `workspace` | 아니요 | object; schema에서는 열림 | Runtime은 [Workspace](#workspace)에 적힌 field만 허용합니다 |
+| `strategies` | Complete에서만 예 | strategy payload의 비어 있지 않은 array | 하나의 shared-account run으로 조립되는 전략들 |
+| `strategy` | Strategy config에서만 예 | strategy payload 하나 | 호출자가 전달한 문서 순서대로 composed run에 추가됨 |
+
+현재 v1 계약은 여전히 최상위 `instruments` registry를 요구합니다.
+`strategies[].instrument_ids`에 ID를 적는 것만으로 metadata가 만들어지지는 않습니다.
+
+## Account와 margin
+
+| Field | 필수 | 허용값 | Runtime 지원과 의미 |
+|---|---:|---|---|
+| `account.settlement_currency` | 예 | 공백이 아닌 문자열 | **실행 반영.** Account·ledger·reporting 통화입니다. Runtime이 FX conversion을 거부하므로 실행 가능한 모든 instrument가 이 통화로 결제되어야 합니다 |
+| `account.initial_cash` | 예 | 유한한 수 `>= 0` | **실행 반영.** 시작 계좌 자본 |
+| `account.margin.policy` | 예 | `cash`, `cross`, `isolated` | `cross`와 `isolated`는 **실행 반영**됩니다. `cash`는 현재 runtime이 **거부**합니다 |
+| `account.margin.max_leverage` | 아니요 | 유한한 수 `> 0` 또는 `null`; cash는 생략하거나 `1`만 허용 | **선택적 허용 상한으로 실행 반영.** 생략/`null`이면 cross·isolated에는 상한이 없습니다. 유한한 값은 assembly에서 설정/default `custom_leverage`와 비교하고 각 fill에서도 다시 검사하며, strategy leverage를 자동 설정하지 않습니다 |
+| `account.margin.short_enabled` | 아니요 | boolean; cash는 생략하거나 `false`만 허용 | **계좌 권한으로 실행 반영.** Cross·isolated에서는 기본 `true`, cash에서는 기본 `false`입니다. Strategy `can_short`는 short candidate 생성을 제한하고 이 계좌 권한은 각 short fill에서 검사하며, 위반하면 ledger 변경 전에 run이 실패합니다 |
+| `account.fx_conversion` | 아니요 | `null` 또는 FX object | `null`만 실행 가능합니다. Conversion object는 현재 모두 **거부**됩니다 |
+| `account.fx_conversion.model` | FX object에서 예 | `external_series` | Public-spec 선언일 뿐 현재 runtime은 적용하지 않습니다 |
+| `account.fx_conversion.rates` | FX object에서 예 | 완전한 rate object의 unique array | Account 통화와 다른 모든 instrument settlement currency에 대한 방향성 route가 필요합니다. Runtime은 `series`가 달라도 각 `from_currency` → `to_currency` route가 고유할 것을 추가로 요구합니다 |
+| `account.fx_conversion.rates[].from_currency` | rate마다 예 | 공백이 아닌 문자열 | 원천 settlement currency이며 `to_currency`와 달라야 합니다 |
+| `account.fx_conversion.rates[].to_currency` | rate마다 예 | 공백이 아닌 문자열 | 목적지/보고 통화 |
+| `account.fx_conversion.rates[].series` | rate마다 예 | 공백이 아닌 문자열 | External series 식별자이며 현재는 소비하지 않습니다 |
+
+정확한 liquidation 동작은 [engine capability 목록](backtest-engine.md)을 참고하세요.
+
+## Instruments
+
+각 instrument object는 닫혀 있습니다. `id`·`currency`·`settlement_currency`·`type`은
+필수이고 `multiplier`는 선택입니다. Instrument ID는 config·candle 저장소·strategy 배정·
+run provenance를 잇는 join key입니다. Engine은 이 registry를 직접 읽으며 여기에 없는
+ID를 거래하려는 run을 거부합니다.
+
+| Field | 필수 | 허용값 | Runtime 지원과 의미 |
+|---|---:|---|---|
+| `instruments[].id` | 예 | 공백이 아닌 문자열; runtime에서 ID가 고유해야 함 | **실행 반영.** Strategy membership과 candle 조회 key |
+| `instruments[].currency` | 예 | 공백이 아닌 문자열 | **실행 반영.** `mark_policy.policy`가 `underlying_netting`일 때 position을 묶는 선언된 underlying이며 ID에서 추론하지 않습니다 |
+| `instruments[].settlement_currency` | 예 | 공백이 아닌 문자열 | **실행 반영.** Runtime이 FX conversion을 적용하지 않으므로 실행 가능한 engine에서는 `account.settlement_currency`와 같아야 합니다 |
+| `instruments[].type` | 예 | `spot`, `perpetual`, `synthetic` | **검증·기록만.** 어휘는 닫혀 있지만 engine은 이 field로 분기하지 않습니다. Funding은 instrument ID의 `:` suffix를 따르고 storage 동작은 `data.market_type`을 따릅니다 |
+| `instruments[].multiplier` | 아니요 | 유한한 수 `> 0` 또는 `null` | **선언 시 실행 반영.** 계약 하나가 나타내는 base 단위 수입니다. Quantity는 계약 수이고 notional은 `price × quantity × multiplier`이며 stake sizing은 quantity를 multiplier로 나눕니다. 생략/`null`이면 선언된 contract convention이 없으며 산술에는 contract size `1`을 사용합니다 |
+
+Tick size, quantity step, minimum quantity, minimum notional은 v1 backtest-config field가
+아닙니다. Acquisition metadata 표면과 venue별 범위는
+[Market data acquisition](market-data-acquisition.md)에 별도로 설명합니다.
+
+## Costs
+
+Rate는 소수 비율입니다. `0.0006`은 6 bp입니다. 비활성 component도 포함해 세 component를
+모두 적어야 합니다.
+
+| Field | 필수 | 허용값 | Runtime 지원과 의미 |
+|---|---:|---|---|
+| `cost_model.commission.enabled` | 예 | boolean | **실행 반영.** 실행된 fill의 commission 활성화 |
+| `cost_model.commission.model` | 예 | 활성 시 `proportional`, 비활성 시 `none` | 다른 commission model은 지원하지 않습니다 |
+| `cost_model.commission.rate` | 예 | 유한한 signed number; 비활성 시 정확히 `0` | Fill notional의 비율이며 음수는 rebate입니다 |
+| `cost_model.slippage.enabled` | 예 | boolean | **실행 반영.** 불리한 execution-price 조정 활성화 |
+| `cost_model.slippage.model` | 예 | 활성 시 `proportional`, 비활성 시 `none` | 다른 slippage model은 지원하지 않습니다 |
+| `cost_model.slippage.rate` | 예 | 유한한 수 `>= 0`; 비활성 시 정확히 `0` | Execution price에 적용되는 비율이며 음수 slippage는 거부합니다 |
+| `cost_model.funding.enabled` | 예 | boolean | **실행 반영.** 참이면 `:`를 포함한 거래 ID의 observed 8-hour funding settlement를 소비합니다. 설정하는 funding model이나 rate는 없습니다 |
+
+계산식은 [Cost kernel](cost-kernel.md), report 부호는
+[Report metric meanings](report-metrics.md)을 참고하세요.
+
+## Calendar와 policy
+
+| Field | 필수 | 허용값 | Runtime 지원과 의미 |
+|---|---:|---|---|
+| `calendar` | 예 | `always_open`, `us_rth`, `nyse_rth`, `cme_globex`, `off_us_rth` | **실행 반영.** 해석된 session profile로 candle을 filtering합니다 |
+| `execution_policy.event_order` | 예 | `candle_event_order_v1` | **실행 반영.** 유일하게 지원하는 candle 내부 event 순서 |
+| `mark_policy.policy` | 예 | `position_worst` 또는 `underlying_netting` | **실행 반영.** `isolated` margin은 `position_worst`를 요구하며, `cash`도 구조적으로 `position_worst`만 허용합니다 |
+| `liquidation_policy.maintenance_margin_rate` | 예 | 유한한 수 `>= 0`, `< 1` | **실행 반영.** `cross`/`isolated`에서는 `> 0`, `cash`에서는 `0`이어야 합니다 |
+
+동작 차이는 [Advanced — policy fields](guide/advanced.md), 정확한 session 정의는
+[Trading calendar](trading-calendar.md)을 참고하세요.
+
+## Data
+
+Schema는 의도적으로 `data`를 열어 두지만 현재 runtime은 이 표 밖의 field를 모두 거부합니다.
+
+| Field | 필수 | 허용값 | Runtime 지원과 의미 |
+|---|---:|---|---|
+| `data.dir` | 아니요 | 공백이 아닌 path 문자열 | **실행 반영.** Candle root이며 기본값은 config 디렉터리입니다. `--data`가 덮어씁니다 |
+| `data.exchange` | 실제 실행에서는 예 | 공백이 아닌 문자열 | **실행 반영.** Candle file을 찾는 venue 경로 조각 |
+| `data.market_type` | 실제 실행에서는 예 | `crypto` 또는 `stock`; legacy alias `stocks`도 허용 | **실행 반영.** 저장 layout과 stock/crypto position sizing 동작 선택 |
+| `data.start` | 아니요 | `Z`로 끝나는 ISO-8601 UTC 문자열 | **실행 반영.** Inclusive run 시작점. 생략하면 파일 범위에서 유도합니다 |
+| `data.end` | 아니요 | `Z`로 끝나는 ISO-8601 UTC 문자열 | **실행 반영.** Inclusive run 종료점. 생략하면 파일 범위에서 유도하며 `start`보다 뒤여야 합니다 |
+
+설정 timeframe은 resample하지 않습니다. 일치하는 저장 frame이 있어야 합니다.
+[데이터 준비](guide/data.md)를 참고하세요.
+
+## Workspace
+
+Schema는 `workspace`도 열어 두지만 runtime은 아래 두 field만 허용합니다.
+
+| Field | 필수 | 허용값 | Runtime 지원과 의미 |
+|---|---:|---|---|
+| `workspace.source` | 아니요 | `external`만 | **실행 반영.** 기본값은 유일하게 지원하는 strategy source인 `external`입니다 |
+| `workspace.path` | 아니요 | 공백이 아닌 path 문자열 | **실행 반영.** Workspace root이며 기본값은 config 디렉터리입니다. `--workspace`가 덮어씁니다 |
+
+선택한 class는 `workspace/strategies/` 아래 physical Python module 또는 regular package에서
+import할 수 있어야 합니다. [Strategy loader contract](strategy-loader.md)를 참고하세요.
+
+## Strategy payload
+
+JSON Schema는 조합 호환성을 위해 strategy payload를 열어 둡니다. 현재 runtime은 그렇지
+않습니다. 아래 field만 허용하며 알 수 없는 field를 조용히 무시하지 않고 거부합니다.
+
+| Field | 필수 | 허용값 | Runtime 지원과 의미 |
+|---|---:|---|---|
+| `id` | 예 | 공백이 아닌 문자열; resolved run에서 ID가 고유해야 함 | **실행 반영.** Allocation·position·cache·artifact·schedule에 쓰는 안정적인 strategy instance 식별자입니다. Resolved-spec preflight가 strategy loading이나 candle I/O 전에 중복을 거부하며 artifact 검증도 방어 검사를 유지합니다 |
+| `class_name` | 예 | 공백이 아닌 문자열 | **실행 반영.** Workspace에서 선택할 정확한 `IStrategy` subclass |
+| `instrument_ids` | 예 | 등록된 공백 없는 ID의 비어 있지 않은 unique array | **실행 반영.** 이 strategy instance가 거래하는 instrument |
+| `timeframe` | 예 | 양의 정수와 `m`, `h`, `d` 중 하나의 조합, 최대 `7d` | **실행 반영.** 배정된 각 instrument에서 요청할 candle frame |
+| `strategy_params` | 아니요 | object 또는 `null`; 생략/`null`이면 class default 사용 | **전략 소유.** 이름은 callable이 아닌 public class attribute여야 하고 값은 default의 넓은 타입과 맞아야 합니다 |
+| `pair_params` | 아니요 | 이 strategy의 instrument ID를 key로 하고 각 값이 object인 object 또는 `null` | **전략 소유.** `strategy_params`와 같은 규칙으로 검사하는 instrument별 override이며 생략/`null`이면 없습니다 |
+| `capital_weight` | 아니요 | 유한한 수 `> 0`; 기본값 `1.0` | **실행 반영.** Shared account capital 중 이 strategy가 쓸 수 있는 몫. Weight는 normalize하지 않습니다 |
+| `parameter_schedule` | 아니요 | 정확한 window object의 array 또는 `null` | **실행 반영.** 정렬되고 겹치지 않는 interval에 선언된 parameter 변경을 적용하며 생략/`null`이면 없습니다 |
+| `parameter_schedule[].start` | window마다 예 | ISO-8601 instant | Start-inclusive bound |
+| `parameter_schedule[].end` | window마다 예 | `start`보다 뒤인 ISO-8601 instant | End-exclusive bound |
+| `parameter_schedule[].params` | window마다 예 | object | **전략 소유.** 이름이 선언되어야 하며 contract가 있으면 schedulable이고 선언된 kind와 맞아야 합니다 |
+
+Parameter 타입 추론, gap 동작, indicator 재계산은
+[Parameter schedules](guide/parameter-schedule.md)을 참고하세요. `can_short`,
+`custom_leverage`, `warmup_bars` 같은 strategy class attribute는 code-level strategy
+계약입니다. Class가 `strategy_params`로 노출하지 않는 한 추가 root config field가 아닙니다.

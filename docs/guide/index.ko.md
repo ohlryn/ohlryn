@@ -15,11 +15,11 @@
 | [파라미터 스케줄](parameter-schedule.md) | 워크포워드 구간 선언과 실행 |
 | [막히는 지점 진단](troubleshooting.md) | 돌리지 않고 물어보기, 거부 문구별 원인 |
 
-정책 값이 결과를 바꾸기 시작하면:
+기본값으로 충분하지 않을 때:
 
 | | |
 |---|---|
-| [심화 — 정책 필드와 그 이유](advanced.md) | 마킹·실행·청산 정책이 무엇을 바꾸는가, 회계 기준, 슬리피지 |
+| [고급 설정](advanced.md) | 선택적인 계좌 제약·전략 override·schedule, policy 선택이 바꾸는 것 |
 
 ## 예제
 
@@ -28,9 +28,11 @@
 
 ## 아직 다루지 않는 것
 
-라이브 실행, 배포, 모니터링은 실행 가능한 경로가 아직 없습니다. 백테스트는
-읽을 캔들을 받아오는 것까지 처음부터 끝까지 다룹니다 —
-[데이터 준비](data.md)를 보세요.
+이 가이드는 live account access나 end-to-end live strategy 실행을 다루지 않습니다.
+Ohlryn에는 이제 Binance USDⓈ-M connector가 있지만 이는 connector access이지 live
+engine·position manager·scheduler가 아닙니다. [Live exchange access](../live-exchange.md)를
+참고하세요. 배포와 모니터링에는 아직 실행 가능한 guide 경로가 없습니다. 백테스트는
+읽을 캔들을 받아오는 것까지 처음부터 끝까지 다룹니다 — [데이터 준비](data.md)를 보세요.
 
 ## 더 정확한 규칙이 필요할 때
 

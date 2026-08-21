@@ -1,12 +1,28 @@
-# 심화 — 정책 필드와 그 이유
+# 고급 설정 — 기본값으로 충분하지 않을 때
 
 가이드 본문을 따라 런을 돌리는 데는 이 장이 필요하지 않습니다. 예제 값을 그대로
-쓰면 됩니다. 여기 있는 것은 **어떤 값을 골랐을 때 무엇이 달라지는가**이고,
-그것이 결과를 바꾸기 시작할 때 읽으시면 됩니다.
+쓰면 됩니다. Run에 제약·override·다른 policy가 필요해질 때 이 장으로 오세요.
 
 허용값과 수치 규칙 자체는 계약 문서가 소유합니다. 이 장이 더하는 것은 **왜
-그렇게 되어 있는지**입니다 — 규범은 무엇이 참인지를 말하지만 어느 쪽을 골라야
-하는지는 말해주지 않기 때문입니다.
+어떤 필요에 어떤 제어를 추가하는지**, 그리고 policy 선택이 결과를 바꾸는 이유입니다.
+정확한 타입·범위·runtime 지원은
+[field reference](../backtest-config-reference.md)를 참고하세요.
+
+## 필요한 제어만 추가하기
+
+| 기본값으로 충분하지 않은 상황 | 추가할 설정 | 다음 문서 |
+|---|---|---|
+| Strategy leverage를 계좌 경계에서 제한 | `account.margin.max_leverage` | [Account와 margin field](../backtest-config-reference.md) |
+| 계좌 경계에서 short fill을 거부 | `account.margin.short_enabled: false` | [Account와 margin field](../backtest-config-reference.md) |
+| Quantity를 base 단위가 아니라 venue contract 단위로 셈 | `instruments[].multiplier` | [Instrument field](../backtest-config-reference.md) |
+| Strategy class default를 변경 | `strategies[].strategy_params` | [전략 작성](writing-a-strategy.md) |
+| Instrument 하나의 parameter만 override | `strategies[].pair_params` | [Strategy payload field](../backtest-config-reference.md) |
+| Strategy마다 다른 account capital 지분을 배정 | `strategies[].capital_weight` | [Strategy payload field](../backtest-config-reference.md) |
+| Run 도중 parameter를 변경 | `strategies[].parameter_schedule` | [파라미터 스케줄](parameter-schedule.md) |
+| Data 구간을 제한하거나 입력 위치를 이동 | `data.start`, `data.end`, `data.dir`, `workspace.path` | [Data와 Workspace field](../backtest-config-reference.md) |
+
+이 중 필요한 것이 없다면 field를 추가하지 말고
+[config가 진술하는 것](configuration.md)의 기본값을 유지하세요.
 
 ## `mark_policy` — 열린 포지션을 어느 가격으로 평가하는가
 
