@@ -38,6 +38,7 @@ from urllib.parse import urlencode
 
 import pandas as pd
 
+from ohlryn.live.credentials import Secret
 from ohlryn.live.errors import BinanceAPIError, LiveDependencyError
 from ohlryn.live.exchange.base import IExchange
 from ohlryn.live.exchange.rate_limit import AsyncRateLimiter
@@ -47,6 +48,7 @@ from ohlryn.live.models import (
     ExchangeExecution,
     ExchangeOrder,
     ExchangePosition,
+    ExchangePositionDirection,
     ExchangePositionSide,
     MarginMode,
     ObservedCostEvent,
@@ -55,7 +57,7 @@ from ohlryn.live.models import (
     OrderStatus,
     TimeInForce,
 )
-from ohlryn.models.trade import OrderType, PositionSide
+from ohlryn.models.trade import OrderType
 
 logger = logging.getLogger(__name__)
 
@@ -119,6 +121,23 @@ def _float_field(data: Mapping[str, Any], key: str, default: float = 0.0) -> flo
     return float(str(value))
 
 
+def _parse_time_in_force(value: Any) -> TimeInForce:
+    """Normalize Binance's wire spelling into the venue-neutral contract."""
+
+    wire_value = str(value or "GTC")
+    if wire_value == "GTX":
+        return TimeInForce.POST_ONLY
+    return TimeInForce(wire_value)
+
+
+def _time_in_force_wire(value: Any) -> str:
+    """Translate the neutral post-only spelling to Binance's ``GTX``."""
+
+    if value in (TimeInForce.POST_ONLY, "POST_ONLY", "GTX"):
+        return "GTX"
+    return value.value if isinstance(value, TimeInForce) else str(value)
+
+
 class BinanceFuturesClient(IExchange):
     """Binance USDⓈ-M futures account and order access.
 
@@ -130,8 +149,11 @@ class BinanceFuturesClient(IExchange):
 
     BASE_URL = "https://fapi.binance.com"
     TESTNET_URL = "https://testnet.binancefuture.com"
+    REQUIRED_CREDENTIALS = ("api_key", "secret_key")
 
-    def __init__(self, api_key: str, secret_key: str, testnet: bool = False) -> None:
+    def __init__(self, api_key: Secret, secret_key: Secret, testnet: bool = False) -> None:
+        if not isinstance(api_key, Secret) or not isinstance(secret_key, Secret):
+            raise TypeError("api_key and secret_key must be Secret values")
         self.name = "binance"
         self.api_key = api_key
         self.secret_key = secret_key
@@ -159,14 +181,14 @@ class BinanceFuturesClient(IExchange):
             requests = require_requests()
             self._session = requests.Session()
             self._session.headers.update(
-                {"X-MBX-APIKEY": self.api_key, "Content-Type": "application/json"}
+                {"X-MBX-APIKEY": self.api_key.reveal(), "Content-Type": "application/json"}
             )
         return self._session
 
     def _sign(self, params: dict[str, Any]) -> str:
         query_string = urlencode(params)
         return hmac.new(
-            self.secret_key.encode("utf-8"),
+            self.secret_key.reveal().encode("utf-8"),
             query_string.encode("utf-8"),
             hashlib.sha256,
         ).hexdigest()
@@ -210,7 +232,10 @@ class BinanceFuturesClient(IExchange):
         aiohttp = require_aiohttp()
         if not self.async_session:
             self.async_session = aiohttp.ClientSession(
-                headers={"X-MBX-APIKEY": self.api_key, "Content-Type": "application/json"}
+                headers={
+                    "X-MBX-APIKEY": self.api_key.reveal(),
+                    "Content-Type": "application/json",
+                }
             )
 
         url = f"{self.base_url}{endpoint}"
@@ -402,12 +427,12 @@ class BinanceFuturesClient(IExchange):
         prec = self._get_precision(symbol)
         return float(prec["min_notional"]) if prec else None
 
-    def get_price_precision(self, symbol: str) -> int:
-        """Decimal places the price tick allows."""
+    def get_price_precision(self, symbol: str) -> int | None:
+        """Decimal places the price tick allows, or ``None`` if unknown."""
 
         precision = self._get_precision(symbol)
         if not precision:
-            return 2
+            return None
         price_tick = str(precision["price_tick"])
         if "." in price_tick:
             return len(price_tick.split(".")[1].rstrip("0"))
@@ -517,7 +542,7 @@ class BinanceFuturesClient(IExchange):
                 raise
 
     async def get_balance(self, *, retry_rate_limit: bool = True) -> dict[str, AccountBalance]:
-        """The account's USDT balance.
+        """Every currency balance the account reports.
 
         ``used`` is derived rather than read: what Binance calls available
         already includes unrealized PnL, so committed margin is equity minus
@@ -530,8 +555,6 @@ class BinanceFuturesClient(IExchange):
         balances = {}
         for b in data:
             asset = b["asset"]
-            if asset != self.balance_currency:
-                continue
             wallet_balance = Decimal(b["balance"])
             upnl = Decimal(b["crossUnPnl"])
             available_balance = Decimal(b["availableBalance"])
@@ -546,7 +569,7 @@ class BinanceFuturesClient(IExchange):
         return balances
 
     @staticmethod
-    def _entry_margin(avg_price: float, amount: float, leverage: int) -> float:
+    def _entry_margin(avg_price: float, amount: float, leverage: float) -> float:
         """Margin committed at the entry average, not against the mark."""
 
         return avg_price * amount / leverage if leverage else avg_price * amount
@@ -558,14 +581,17 @@ class BinanceFuturesClient(IExchange):
         margin = float(p["positionInitialMargin"])
         # The raw margin is mark-based, so it is used only to recover the
         # leverage the position was opened with.
-        leverage = int(round(abs(notional / margin))) if margin > 0 else 1
+        leverage = float(round(abs(notional / margin))) if margin > 0 else 1.0
         amount = abs(amt)
         return ExchangePosition(
             symbol=p["symbol"],
             leverage=leverage,
             mark_price=float(p["markPrice"]),
             avg_price=entry_price,
-            position_side=PositionSide.LONG if amt > 0 else PositionSide.SHORT,
+            position_side=ExchangePositionSide(p["positionSide"]),
+            direction=(
+                ExchangePositionDirection.LONG if amt > 0 else ExchangePositionDirection.SHORT
+            ),
             position_amount=amount,
             initial_margin=self._entry_margin(entry_price, amount, leverage),
             maintenance_margin=float(p["maintMargin"]),
@@ -679,7 +705,7 @@ class BinanceFuturesClient(IExchange):
             orig_qty=_float_field(order, "origQty"),
             exec_qty=exec_qty,
             exec_quote=self._order_exec_quote(order, exec_qty, avg_price),
-            time_in_force=TimeInForce(order.get("timeInForce") or "GTC"),
+            time_in_force=_parse_time_in_force(order.get("timeInForce")),
             updated_at=datetime.fromtimestamp(int(order["updateTime"]) / 1000, tz=UTC),
         )
 
@@ -850,6 +876,8 @@ class BinanceFuturesClient(IExchange):
             payload["newClientOrderId"] = client_order_id
         if params:
             payload.update(params)
+        if "timeInForce" in payload:
+            payload["timeInForce"] = _time_in_force_wire(payload["timeInForce"])
 
         response = await self._request_async("POST", endpoint, params=payload, signed=True)
 

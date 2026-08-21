@@ -1,0 +1,578 @@
+"""Bybit V5 behavior pinned to deterministic public-schema fixtures."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+from datetime import UTC, datetime
+
+import pytest
+from aiohttp import ClientRequest
+from yarl import URL
+
+from ohlryn.live import (
+    BybitAPIError,
+    BybitFuturesClient,
+    ExchangePositionDirection,
+    ExchangePositionSide,
+    MarginMode,
+    TimeInForce,
+    UnsupportedOperation,
+)
+from tests._bybit_fixtures import (
+    FakeResponse,
+    FakeSession,
+    FakeSyncResponse,
+    FakeSyncSession,
+    secret_pair,
+)
+
+
+def client_with(*responses: FakeResponse) -> tuple[BybitFuturesClient, FakeSession]:
+    api_key, secret_key = secret_pair()
+    client = BybitFuturesClient(api_key=api_key, secret_key=secret_key)
+    session = FakeSession(list(responses))
+    client.async_session = session
+    return client, session
+
+
+def ok(result: dict) -> FakeResponse:
+    return FakeResponse({"retCode": 0, "retMsg": "OK", "result": result})
+
+
+def order_row(**overrides: object) -> dict[str, object]:
+    row: dict[str, object] = {
+        "orderId": "order-1",
+        "orderLinkId": "client-1",
+        "symbol": "BTCUSDT",
+        "orderStatus": "New",
+        "orderType": "Limit",
+        "side": "Buy",
+        "positionIdx": 1,
+        "price": "100",
+        "avgPrice": "",
+        "qty": "2",
+        "cumExecQty": "0",
+        "cumExecValue": "0",
+        "cumFeeDetail": {},
+        "timeInForce": "PostOnly",
+        "updatedTime": "1700000000000",
+    }
+    row.update(overrides)
+    return row
+
+
+def execution_row(exec_id: str = "fill-1", fee: str = "0.03") -> dict[str, object]:
+    return {
+        "symbol": "BTCUSDT",
+        "orderId": "order-1",
+        "execId": exec_id,
+        "execPrice": "100",
+        "execQty": "1",
+        "execValue": "100",
+        "execFee": fee,
+        "feeCurrency": "USDT",
+        "side": "Buy",
+        "isMaker": False,
+    }
+
+
+async def test_get_signs_the_sorted_query_string(monkeypatch: pytest.MonkeyPatch) -> None:
+    client, session = client_with(FakeResponse({"retCode": 0, "result": {}}))
+    monkeypatch.setattr("ohlryn.live.exchange.bybit._rest.time.time", lambda: 1_700_000_000.0)
+
+    await client._request_async(
+        "GET",
+        "/v5/order/realtime",
+        params={
+            "symbol": "BTCUSDT",
+            "cursor": "opaque/page+1 value",
+            "category": "linear",
+        },
+        signed=True,
+    )
+
+    request = session.requests[0]
+    prepared = ClientRequest("GET", URL(request["url"]), params=request["params"])
+    query = prepared.url.raw_query_string
+    assert query == "category=linear&cursor=opaque/page%2B1+value&symbol=BTCUSDT"
+    origin = f"1700000000000test-key5000{query}"
+    expected = hmac.new(b"test-secret", origin.encode(), hashlib.sha256).hexdigest()
+    assert request["headers"]["X-BAPI-SIGN"] == expected
+
+
+async def test_http_200_error_envelope_is_a_bybit_refusal() -> None:
+    client, _ = client_with(FakeResponse({"retCode": 110001, "retMsg": "Order not found"}))
+
+    with pytest.raises(BybitAPIError) as caught:
+        await client._request_async("GET", "/v5/order/history", signed=True)
+
+    assert caught.value.code == 110001
+    assert caught.value.status == 200
+    assert caught.value.endpoint == "/v5/order/history"
+
+
+async def test_post_signs_the_exact_json_body(monkeypatch: pytest.MonkeyPatch) -> None:
+    client, session = client_with(ok({}))
+    monkeypatch.setattr("ohlryn.live.exchange.bybit._rest.time.time", lambda: 1_700_000_000.0)
+
+    await client._request_async(
+        "POST", "/v5/order/create", params={"category": "linear", "qty": "1"}, signed=True
+    )
+
+    request = session.requests[0]
+    body = '{"category":"linear","qty":"1"}'
+    origin = f"1700000000000test-key5000{body}"
+    expected = hmac.new(b"test-secret", origin.encode(), hashlib.sha256).hexdigest()
+    assert request["data"] == body
+    assert request["params"] is None
+    assert request["headers"]["X-BAPI-SIGN"] == expected
+
+
+async def test_rate_limit_error_retries_with_fresh_requests(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, session = client_with(
+        FakeResponse({"retCode": 10006, "retMsg": "Too many visits"}), ok({"done": True})
+    )
+    waits: list[float] = []
+
+    async def record_wait(seconds: float) -> None:
+        waits.append(seconds)
+
+    monkeypatch.setattr("ohlryn.live.exchange.bybit._rest.asyncio.sleep", record_wait)
+
+    result = await client._request_async("GET", "/v5/position/list", signed=True)
+
+    assert result["result"] == {"done": True}
+    assert len(session.requests) == 2
+    assert waits == [1.0]
+
+
+async def test_low_priority_rate_limit_refusal_does_not_retry() -> None:
+    client, session = client_with(FakeResponse({"retCode": 10006, "retMsg": "Too many visits"}))
+
+    with pytest.raises(BybitAPIError):
+        await client._request_async(
+            "GET", "/v5/account/transaction-log", signed=True, retry_rate_limit=False
+        )
+
+    assert len(session.requests) == 1
+
+
+async def test_rate_limit_headers_are_recorded() -> None:
+    client, _ = client_with(
+        FakeResponse(
+            {"retCode": 0, "result": {}},
+            headers={"X-Bapi-Limit": "25", "X-Bapi-Limit-Status": "24"},
+        )
+    )
+
+    await client._request_async("GET", "/v5/position/list")
+
+    assert client.last_rate_limit_headers == {
+        "X-Bapi-Limit": "25",
+        "X-Bapi-Limit-Status": "24",
+    }
+
+
+def test_bybit_declares_its_secret_constructor_contract() -> None:
+    assert BybitFuturesClient.REQUIRED_CREDENTIALS == ("api_key", "secret_key")
+
+
+def test_instrument_info_pages_by_opaque_cursor_and_preserves_rounding() -> None:
+    api_key, secret_key = secret_pair()
+    client = BybitFuturesClient(api_key=api_key, secret_key=secret_key)
+    client._session = FakeSyncSession(
+        [
+            FakeSyncResponse(
+                {
+                    "retCode": 0,
+                    "result": {
+                        "list": [
+                            {
+                                "symbol": "BTCUSDT",
+                                "priceFilter": {"tickSize": "0.10"},
+                                "lotSizeFilter": {
+                                    "qtyStep": "0.001",
+                                    "minOrderQty": "0.001",
+                                    "minNotionalValue": "5",
+                                },
+                            }
+                        ],
+                        "nextPageCursor": "opaque/page+1",
+                    },
+                }
+            ),
+            FakeSyncResponse(
+                {
+                    "retCode": 0,
+                    "result": {
+                        "list": [
+                            {
+                                "symbol": "ETHUSDT",
+                                "priceFilter": {"tickSize": "0.01"},
+                                "lotSizeFilter": {
+                                    "qtyStep": "0.01",
+                                    "minOrderQty": "0.01",
+                                    "minNotionalValue": "5",
+                                },
+                            }
+                        ],
+                        "nextPageCursor": "",
+                    },
+                }
+            ),
+        ]
+    )
+
+    client._load_exchange_info()
+
+    assert client._session.requests[1]["params"]["cursor"] == "opaque/page+1"
+    assert client.round_price("BTC/USDT:USDT", 100.06) == "100.10"
+    assert client.round_amount("BTC/USDT:USDT", 0.0014) == "0.001"
+    assert client.get_price_precision("UNKNOWN") is None
+
+
+async def test_symbol_scoped_margin_mode_is_loudly_unsupported() -> None:
+    api_key, secret_key = secret_pair()
+    client = BybitFuturesClient(api_key=api_key, secret_key=secret_key)
+
+    with pytest.raises(UnsupportedOperation, match="account-wide"):
+        await client.set_margin_mode("BTC/USDT:USDT", MarginMode.ISOLATED)
+
+
+async def test_positions_keep_direction_slot_and_fractional_leverage() -> None:
+    client, _ = client_with(
+        ok(
+            {
+                "list": [
+                    {
+                        "symbol": "BTCUSDT",
+                        "side": "Sell",
+                        "positionIdx": 1,
+                        "leverage": "3.5",
+                        "markPrice": "150",
+                        "avgPrice": "100",
+                        "size": "2",
+                        "positionIM": "60",
+                        "positionMM": "1.5",
+                        "unrealisedPnl": "-100",
+                    }
+                ]
+            }
+        )
+    )
+
+    (position,) = await client.get_positions()
+
+    assert position.position_side is ExchangePositionSide.LONG
+    assert position.direction is ExchangePositionDirection.SHORT
+    assert position.leverage == pytest.approx(3.5)
+    assert position.initial_margin == pytest.approx(200 / 3.5)
+    assert position.position_amount == pytest.approx(2.0)
+
+
+async def test_positions_page_by_opaque_cursor() -> None:
+    base = {
+        "symbol": "BTCUSDT",
+        "side": "Buy",
+        "positionIdx": 0,
+        "leverage": "5",
+        "markPrice": "100",
+        "avgPrice": "100",
+        "size": "1",
+        "positionMM": "1",
+        "unrealisedPnl": "0",
+    }
+    client, session = client_with(
+        ok({"list": [base], "nextPageCursor": "position/page-2"}),
+        ok({"list": [{**base, "symbol": "ETHUSDT"}], "nextPageCursor": ""}),
+    )
+
+    positions = await client.get_positions()
+
+    assert [position.symbol for position in positions] == ["BTCUSDT", "ETHUSDT"]
+    assert session.requests[1]["params"]["cursor"] == "position/page-2"
+
+
+async def test_wallet_balance_returns_every_coin() -> None:
+    client, _ = client_with(
+        ok(
+            {
+                "list": [
+                    {
+                        "coin": [
+                            {
+                                "coin": "USDT",
+                                "walletBalance": "100",
+                                "equity": "102",
+                                "totalPositionIM": "10",
+                                "totalOrderIM": "2",
+                                "unrealisedPnl": "2",
+                            },
+                            {
+                                "coin": "BTC",
+                                "walletBalance": "1",
+                                "equity": "1",
+                                "totalPositionIM": "0",
+                                "totalOrderIM": "0",
+                                "unrealisedPnl": "0",
+                            },
+                        ]
+                    }
+                ]
+            }
+        )
+    )
+
+    balances = await client.get_balance()
+
+    assert set(balances) == {"USDT", "BTC"}
+    assert balances["USDT"].free == pytest.approx(90.0)
+    assert balances["USDT"].used == pytest.approx(12.0)
+
+
+async def test_open_orders_page_and_normalize_post_only_and_position_slot() -> None:
+    client, session = client_with(
+        ok({"list": [order_row()], "nextPageCursor": "cursor-2"}),
+        ok({"list": [order_row(orderId="order-2", positionIdx=2)], "nextPageCursor": ""}),
+    )
+    client._session = FakeSyncSession([])
+
+    first, second = await client.get_open_orders()
+
+    assert first.time_in_force is TimeInForce.POST_ONLY
+    assert first.position_side is ExchangePositionSide.LONG
+    assert second.position_side is ExchangePositionSide.SHORT
+    assert session.requests[1]["params"]["cursor"] == "cursor-2"
+    assert client._session.requests == []
+
+
+def test_triggered_conditional_order_is_not_reported_as_filled() -> None:
+    order = BybitFuturesClient._parse_order(order_row(orderStatus="Triggered"))
+
+    assert order.status.value == "NEW"
+
+
+async def test_order_history_pages_at_venue_limit_and_honors_requested_total() -> None:
+    client, session = client_with(
+        ok({"list": [order_row(orderId="order-1")], "nextPageCursor": "next"}),
+        ok({"list": [order_row(orderId="order-2")], "nextPageCursor": "unused"}),
+    )
+
+    orders = await client.get_orders("BTC/USDT", limit=2)
+
+    assert [order.order_id for order in orders] == ["order-1", "order-2"]
+    assert session.requests[0]["params"]["limit"] == 2
+    assert session.requests[1]["params"]["cursor"] == "next"
+    assert session.requests[1]["params"]["limit"] == 1
+
+
+async def test_create_order_reports_the_venues_acknowledgement_time() -> None:
+    client, session = client_with(
+        FakeResponse(
+            {
+                "retCode": 0,
+                "retMsg": "OK",
+                "result": {"orderId": "order-1", "orderLinkId": "client-1"},
+                "time": 1_700_000_000_123,
+            }
+        )
+    )
+    client.price_filters["BTCUSDT"] = {"tickSize": "0.10"}
+    client.lot_size_filters["BTCUSDT"] = {
+        "qtyStep": "0.001",
+        "minOrderQty": "0.001",
+        "minNotionalValue": "5",
+    }
+
+    order = await client.create_order(
+        "BTC/USDT:USDT",
+        "buy",
+        "limit",
+        0.1,
+        client_order_id="client-1",
+        price=100.06,
+    )
+
+    assert session.requests[0]["data"] == (
+        '{"category":"linear","symbol":"BTCUSDT","side":"Buy",'
+        '"orderType":"Limit","qty":"0.100","price":"100.10",'
+        '"timeInForce":"GTC","orderLinkId":"client-1"}'
+    )
+    assert order.updated_at == datetime.fromtimestamp(1_700_000_000.123, tz=UTC)
+
+
+async def test_create_order_translates_and_returns_the_effective_time_in_force() -> None:
+    client, session = client_with(
+        FakeResponse(
+            {
+                "retCode": 0,
+                "retMsg": "OK",
+                "result": {"orderId": "order-1"},
+                "time": 1_700_000_000_123,
+            }
+        )
+    )
+    client.price_filters["BTCUSDT"] = {"tickSize": "0.10"}
+    client.lot_size_filters["BTCUSDT"] = {
+        "qtyStep": "0.001",
+        "minOrderQty": "0.001",
+        "minNotionalValue": "5",
+    }
+
+    order = await client.create_order(
+        "BTC/USDT:USDT",
+        "buy",
+        "limit",
+        0.1,
+        price=100,
+        params={"timeInForce": TimeInForce.POST_ONLY},
+    )
+
+    assert '"timeInForce":"PostOnly"' in session.requests[0]["data"]
+    assert order.time_in_force is TimeInForce.POST_ONLY
+
+
+async def test_execution_pages_keep_fees_and_mark_realized_pnl_unpublished() -> None:
+    client, session = client_with(
+        ok({"list": [execution_row("fill-1", "0.04")], "nextPageCursor": "next"}),
+        ok({"list": [execution_row("fill-2", "0.03")], "nextPageCursor": ""}),
+    )
+
+    executions = await client.get_executions("BTC/USDT", "order-1")
+
+    assert [item.execution_id for item in executions] == ["fill-1", "fill-2"]
+    assert [item.realized_pnl for item in executions] == [None, None]
+    assert session.requests[1]["params"]["cursor"] == "next"
+
+
+async def test_funding_pages_normalize_venue_income_to_signed_cost() -> None:
+    client, session = client_with(
+        ok(
+            {
+                "list": [
+                    {
+                        "id": "funding-1",
+                        "symbol": "BTCUSDT",
+                        "funding": "0.8",
+                        "currency": "USDT",
+                        "transactionTime": "1704067200000",
+                        "displayType": "Funding",
+                    }
+                ],
+                "nextPageCursor": "next-funding",
+            }
+        ),
+        ok(
+            {
+                "list": [
+                    {
+                        "id": "funding-2",
+                        "symbol": "BTCUSDT",
+                        "funding": "-0.3",
+                        "currency": "USDT",
+                        "transactionTime": "1704096000000",
+                    }
+                ],
+                "nextPageCursor": "",
+            }
+        ),
+    )
+
+    events = await client.get_funding_fee_events(
+        "BTC/USDT",
+        datetime(2024, 1, 1, tzinfo=UTC),
+        datetime(2024, 1, 2, tzinfo=UTC),
+    )
+
+    assert [event.amount for event in events] == [pytest.approx(-0.8), pytest.approx(0.3)]
+    assert [event.event_id for event in events] == ["funding-1", "funding-2"]
+    assert "symbol" not in session.requests[0]["params"]
+    assert session.requests[1]["params"]["cursor"] == "next-funding"
+
+
+async def test_account_funding_collects_all_symbols_in_one_cursor_walk() -> None:
+    client, session = client_with(
+        ok(
+            {
+                "list": [
+                    {
+                        "id": "funding-btc",
+                        "symbol": "BTCUSDT",
+                        "funding": "0.8",
+                        "currency": "USDT",
+                        "transactionTime": "1704067200000",
+                    },
+                    {
+                        "id": "funding-eth",
+                        "symbol": "ETHUSDT",
+                        "funding": "-0.3",
+                        "currency": "USDT",
+                        "transactionTime": "1704096000000",
+                    },
+                ],
+                "nextPageCursor": "",
+            }
+        )
+    )
+
+    events = await client.get_account_funding_fee_events(
+        datetime(2024, 1, 1, tzinfo=UTC),
+        datetime(2024, 1, 2, tzinfo=UTC),
+    )
+
+    assert [event.symbol for event in events] == ["BTCUSDT", "ETHUSDT"]
+    assert "symbol" not in session.requests[0]["params"]
+
+
+async def test_pair_funding_filters_account_rows_without_api_symbol_filter() -> None:
+    client, session = client_with(
+        ok(
+            {
+                "list": [
+                    {
+                        "id": "funding-btc",
+                        "symbol": "BTCUSDT",
+                        "funding": "0.8",
+                        "currency": "USDT",
+                        "transactionTime": "1704067200000",
+                    },
+                    {
+                        "id": "funding-eth",
+                        "symbol": "ETHUSDT",
+                        "funding": "-0.3",
+                        "currency": "USDT",
+                        "transactionTime": "1704096000000",
+                    },
+                ],
+                "nextPageCursor": "",
+            }
+        )
+    )
+
+    events = await client.get_funding_fee_events(
+        "BTC/USDT",
+        datetime(2024, 1, 1, tzinfo=UTC),
+        datetime(2024, 1, 2, tzinfo=UTC),
+    )
+
+    assert [event.event_id for event in events] == ["funding-btc"]
+    assert "symbol" not in session.requests[0]["params"]
+
+
+async def test_funding_windows_advance_past_the_inclusive_boundary() -> None:
+    client, session = client_with(
+        ok({"list": [], "nextPageCursor": ""}),
+        ok({"list": [], "nextPageCursor": ""}),
+    )
+
+    await client.get_account_funding_fee_events(
+        datetime(2024, 1, 1, tzinfo=UTC),
+        datetime(2024, 1, 10, tzinfo=UTC),
+    )
+
+    assert session.requests[1]["params"]["startTime"] == (
+        session.requests[0]["params"]["endTime"] + 1
+    )

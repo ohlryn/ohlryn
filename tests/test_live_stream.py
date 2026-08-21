@@ -12,7 +12,7 @@ import asyncio
 
 import pytest
 
-from ohlryn.live import ConnectionState, StreamData, StreamType
+from ohlryn.live import ConnectionState, Secret, StreamData, StreamType
 from ohlryn.live.exchange.binance import BinanceStreamManager
 from ohlryn.live.exchange.stream import (
     MAX_CONSECUTIVE_FAILURES,
@@ -45,8 +45,8 @@ class RecordingStreamManager(BaseStreamManager):
     async def unsubscribe(self, stream: str) -> int:
         return await self.subscription_manager.unsubscribe(stream)
 
-    def parse_order_stream(self, stream_data: StreamData):  # pragma: no cover
-        return None
+    def parse_order_streams(self, stream_data: StreamData):  # pragma: no cover
+        return []
 
     def parse_mark_price_stream(self, stream_data: StreamData):  # pragma: no cover
         return None
@@ -405,7 +405,9 @@ def test_a_market_stream_uses_the_market_path() -> None:
 
 
 def test_a_private_stream_uses_the_private_path() -> None:
-    manager = BinanceStreamManager(stream_type=StreamType.PRIVATE, api_key="k", secret_key="s")
+    manager = BinanceStreamManager(
+        stream_type=StreamType.PRIVATE, api_key=Secret("k"), secret_key=Secret("s")
+    )
 
     assert manager.PRIVATE_PATH_PREFIX == "/private/ws"
 
@@ -421,7 +423,9 @@ def test_a_market_stream_expects_to_hear_something_within_the_minute() -> None:
 def test_a_private_stream_is_allowed_to_be_quiet() -> None:
     """An idle account says nothing; a timeout there would reconnect for no reason."""
 
-    manager = BinanceStreamManager(stream_type=StreamType.PRIVATE, api_key="k", secret_key="s")
+    manager = BinanceStreamManager(
+        stream_type=StreamType.PRIVATE, api_key=Secret("k"), secret_key=Secret("s")
+    )
 
     assert manager.connection_manager._recv_timeout is None
 
@@ -476,7 +480,9 @@ async def test_a_combined_market_frame_reaches_its_stream_handler() -> None:
 
 
 async def test_a_user_data_event_reaches_its_event_handler() -> None:
-    manager = BinanceStreamManager(stream_type=StreamType.PRIVATE, api_key="k", secret_key="s")
+    manager = BinanceStreamManager(
+        stream_type=StreamType.PRIVATE, api_key=Secret("k"), secret_key=Secret("s")
+    )
     seen: list[StreamData] = []
     manager.add_user_stream_event_handler("ORDER_TRADE_UPDATE", seen.append)
 
@@ -523,8 +529,10 @@ def test_an_event_that_is_not_an_order_update_is_not_read_as_one() -> None:
     manager = BinanceStreamManager(stream_type=StreamType.FUTURES)
 
     assert (
-        manager.parse_order_stream(StreamData(stream="ACCOUNT_UPDATE", timestamp=0, data={"a": {}}))
-        is None
+        manager.parse_order_streams(
+            StreamData(stream="ACCOUNT_UPDATE", timestamp=0, data={"a": {}})
+        )
+        == []
     )
 
 
@@ -577,7 +585,9 @@ async def test_stopping_a_private_stream_closes_the_client_it_kept(
     monkeypatch.setattr(
         "ohlryn.live.exchange.binance._stream.BinanceFuturesClient", lambda **kwargs: client
     )
-    manager = BinanceStreamManager(stream_type=StreamType.PRIVATE, api_key="k", secret_key="s")
+    manager = BinanceStreamManager(
+        stream_type=StreamType.PRIVATE, api_key=Secret("k"), secret_key=Secret("s")
+    )
 
     started: list[str] = []
 
@@ -603,7 +613,9 @@ async def test_a_private_stream_that_fails_to_start_does_not_leak_its_client(
     monkeypatch.setattr(
         "ohlryn.live.exchange.binance._stream.BinanceFuturesClient", lambda **kwargs: client
     )
-    manager = BinanceStreamManager(stream_type=StreamType.PRIVATE, api_key="k", secret_key="s")
+    manager = BinanceStreamManager(
+        stream_type=StreamType.PRIVATE, api_key=Secret("k"), secret_key=Secret("s")
+    )
 
     with pytest.raises(RuntimeError, match="listen key refused"):
         await manager.start()

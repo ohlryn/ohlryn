@@ -11,11 +11,9 @@ consumer.
 
 Two conventions are worth stating because they are easy to misread:
 
-- **Absent is spelled zero, for now.** Where a venue does not publish a field
-  these connectors write ``0.0`` rather than ``None``, so a caller cannot yet
-  tell "no realized PnL" from "this venue never says". That is a known limit of
-  this version rather than an oversight, and the fields where it bites say so
-  in their own docstrings.
+- **Absent is explicit where it changes meaning.** A venue that does not
+  publish realized PnL reports ``None`` rather than manufacturing zero.
+  Numeric fields whose documented fallback remains zero say so locally.
 - **Margin is quoted at entry.** Both venues publish a position's initial
   margin against the *mark* notional, which moves with the market. What a
   caller reconciling against its own entries needs is the margin that was
@@ -28,7 +26,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum, StrEnum
 
-from ohlryn.models.trade import OrderType, PositionSide
+from ohlryn.models.trade import OrderType
 
 
 class MarginMode(StrEnum):
@@ -55,6 +53,13 @@ class ExchangePositionSide(StrEnum):
     LONG = "LONG"
     SHORT = "SHORT"
     BOTH = "BOTH"
+
+
+class ExchangePositionDirection(StrEnum):
+    """Whether an open position is long or short."""
+
+    LONG = "LONG"
+    SHORT = "SHORT"
 
 
 class OrderStatus(StrEnum):
@@ -88,8 +93,12 @@ class TimeInForce(StrEnum):
     """Immediate or cancel: fill what can fill now, cancel the rest."""
     FOK = "FOK"
     """Fill or kill: fill all of it now or none of it."""
-    GTX = "GTX"
-    """Post only: rejected rather than allowed to take."""
+    GTD = "GTD"
+    """Good til date: stay open until the venue expiry timestamp."""
+    POST_ONLY = "POST_ONLY"
+    """Post only, independent of a venue's wire spelling."""
+    RPI = "RPI"
+    """Retail price improvement order."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,13 +167,15 @@ class ExchangePosition:
     """An open position as the exchange reports it."""
 
     symbol: str
-    leverage: int
+    leverage: float
     mark_price: float
     avg_price: float
     """Entry average."""
-    position_side: PositionSide
+    position_side: ExchangePositionSide
+    """The venue's position slot: one-way ``BOTH`` or hedge-mode side."""
+    direction: ExchangePositionDirection
     position_amount: float
-    """Absolute size. Direction is ``position_side``."""
+    """Absolute size. ``direction`` carries its sign independently of the slot."""
     initial_margin: float
     """Margin committed at the entry average, not against the mark notional."""
     maintenance_margin: float
@@ -175,8 +186,7 @@ class ExchangePosition:
 class ExchangeExecution:
     """One fill, with the fee the exchange charged for it.
 
-    ``realized_pnl`` is ``0.0`` on venues that do not publish it per fill, which
-    is indistinguishable from a genuine zero.
+    ``realized_pnl`` is ``None`` when the venue does not publish it per fill.
     """
 
     symbol: str
@@ -187,7 +197,7 @@ class ExchangeExecution:
     quote_amount: float
     commission: float
     commission_asset: str
-    realized_pnl: float
+    realized_pnl: float | None
     side: OrderSide
     is_maker: bool
 
@@ -276,6 +286,7 @@ __all__ = [
     "ExchangeExecution",
     "ExchangeOrder",
     "ExchangePosition",
+    "ExchangePositionDirection",
     "ExchangePositionSide",
     "MarginMode",
     "MarkPrice",

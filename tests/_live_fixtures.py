@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from ohlryn.live import Secret
 from ohlryn.live.exchange.binance import BinanceFuturesClient
 
 
@@ -91,7 +92,7 @@ def client_with(*responses: FakeResponse | Any) -> tuple[BinanceFuturesClient, F
     session = FakeSession(
         [r if isinstance(r, FakeResponse) else FakeResponse(r) for r in responses]
     )
-    client = BinanceFuturesClient(api_key="test-key", secret_key="test-secret")
+    client = BinanceFuturesClient(api_key=Secret("test-key"), secret_key=Secret("test-secret"))
     client.async_session = session
     return client, session
 
@@ -117,6 +118,7 @@ def position_row(
     position_initial_margin: str = "2500",
     maint_margin: str = "100",
     unrealized: str = "5000",
+    position_side: str = "BOTH",
 ) -> dict[str, str]:
     """A ``/fapi/v3/positionRisk`` row.
 
@@ -134,6 +136,7 @@ def position_row(
         "positionInitialMargin": position_initial_margin,
         "maintMargin": maint_margin,
         "unRealizedProfit": unrealized,
+        "positionSide": position_side,
     }
 
 

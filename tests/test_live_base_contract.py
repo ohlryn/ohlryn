@@ -45,8 +45,8 @@ class BareVenue(IExchange):
     def get_min_notional_value(self, symbol: str) -> float | None:
         return None
 
-    def get_price_precision(self, symbol: str) -> int:
-        return 2
+    def get_price_precision(self, symbol: str) -> int | None:
+        return None
 
     async def set_leverage(self, symbol: str, leverage: int) -> None: ...
 
@@ -138,7 +138,11 @@ def test_a_pair_is_accepted_in_the_spellings_ohlryn_and_venues_use(
     assert BareVenue().clean_symbol(given) == expected
 
 
-def test_equity_is_quoted_in_one_named_currency() -> None:
-    """A connector states its settlement currency rather than assuming one."""
+def test_an_unknown_price_precision_is_none_rather_than_invented() -> None:
+    assert BareVenue().get_price_precision("UNKNOWN") is None
+
+
+def test_a_connector_names_the_balance_currency_consumers_usually_select() -> None:
+    """Returning every balance does not hide the venue's settlement currency."""
 
     assert BareVenue().balance_currency == "USDT"

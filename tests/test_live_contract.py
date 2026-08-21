@@ -22,7 +22,16 @@ from pathlib import Path
 
 import pytest
 
-from ohlryn.live import BinanceFuturesClient, LiveDependencyError, LiveError
+from ohlryn.live import (
+    BinanceFuturesClient,
+    BinanceStreamManager,
+    ExchangeExecution,
+    LiveDependencyError,
+    LiveError,
+    OrderSide,
+    Secret,
+    StreamType,
+)
 from ohlryn.live.exchange.stream import require_websockets
 
 _LIVE_SOURCE = Path(__file__).parents[1] / "ohlryn" / "live"
@@ -46,10 +55,57 @@ def test_credentials_are_taken_as_values_not_read_from_the_environment(
     monkeypatch.setenv("BINANCE_API_KEY", "environment-key")
     monkeypatch.setenv("BINANCE_SECRET_KEY", "environment-secret")
 
-    client = BinanceFuturesClient(api_key="injected-key", secret_key="injected-secret")
+    client = BinanceFuturesClient(
+        api_key=Secret("injected-key"), secret_key=Secret("injected-secret")
+    )
 
-    assert client.api_key == "injected-key"
-    assert client.secret_key == "injected-secret"
+    assert client.api_key.reveal() == "injected-key"
+    assert client.secret_key.reveal() == "injected-secret"
+
+
+def test_secret_is_redacted_unless_explicitly_revealed() -> None:
+    secret = Secret("never-print-this")
+
+    assert str(secret) == "Secret(<redacted>)"
+    assert repr(secret) == "Secret(<redacted>)"
+    assert "never-print-this" not in repr({"credential": secret})
+    assert secret.reveal() == "never-print-this"
+
+
+def test_connector_rejects_plain_text_credentials_before_network_use() -> None:
+    with pytest.raises(TypeError, match="Secret"):
+        BinanceFuturesClient(api_key="plain-text", secret_key=Secret("wrapped"))  # type: ignore[arg-type]
+
+
+def test_stream_manager_never_stores_plain_text_credentials() -> None:
+    with pytest.raises(TypeError, match="Secret"):
+        BinanceStreamManager(
+            stream_type=StreamType.PRIVATE,
+            api_key="plain-text",  # type: ignore[arg-type]
+            secret_key=Secret("wrapped"),
+        )
+
+
+def test_connector_declares_the_credentials_a_resolver_must_supply() -> None:
+    assert BinanceFuturesClient.REQUIRED_CREDENTIALS == ("api_key", "secret_key")
+
+
+def test_an_execution_can_say_the_venue_did_not_publish_realized_pnl() -> None:
+    execution = ExchangeExecution(
+        symbol="BTCUSDT",
+        order_id="order-1",
+        execution_id="fill-1",
+        price=100.0,
+        amount=1.0,
+        quote_amount=100.0,
+        commission=0.01,
+        commission_asset="USDT",
+        realized_pnl=None,
+        side=OrderSide.BUY,
+        is_maker=False,
+    )
+
+    assert execution.realized_pnl is None
 
 
 def test_no_live_module_reads_the_environment() -> None:

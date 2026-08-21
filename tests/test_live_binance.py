@@ -17,12 +17,16 @@ from ohlryn.live import (
     AsyncRateLimiter,
     BinanceAPIError,
     BinanceFuturesClient,
+    ExchangePositionDirection,
+    ExchangePositionSide,
     MarginMode,
     ObservedCostEvent,
     OrderStatus,
+    Secret,
+    TimeInForce,
     UnsupportedOperation,
 )
-from ohlryn.models.trade import OrderType, PositionSide
+from ohlryn.models.trade import OrderType
 from tests._live_fixtures import (
     client_with,
     error,
@@ -69,7 +73,7 @@ async def test_position_margin_is_the_margin_committed_at_entry() -> None:
     assert position.leverage == 10
     assert position.initial_margin == pytest.approx(2000.0)
     assert position.avg_price == pytest.approx(20000.0)
-    assert position.position_side is PositionSide.LONG
+    assert position.position_side is ExchangePositionSide.BOTH
 
 
 async def test_a_flat_symbol_is_reported_as_no_position() -> None:
@@ -80,13 +84,22 @@ async def test_a_flat_symbol_is_reported_as_no_position() -> None:
     assert await client.get_positions() == []
 
 
-async def test_a_short_position_reports_its_direction_and_absolute_size() -> None:
-    client, _ = client_with([position_row(position_amt="-2.0")])
+async def test_a_position_uses_the_venues_side_and_reports_absolute_size() -> None:
+    client, _ = client_with([position_row(position_amt="-2.0", position_side="LONG")])
 
     (position,) = await client.get_positions()
 
-    assert position.position_side is PositionSide.SHORT
+    assert position.position_side is ExchangePositionSide.LONG
+    assert position.direction is ExchangePositionDirection.SHORT
     assert position.position_amount == pytest.approx(2.0)
+
+
+async def test_a_post_only_open_order_is_normalized_without_dropping_the_list() -> None:
+    client, _ = client_with([order_row(timeInForce="GTX")], {"orders": []})
+
+    (order,) = await client.get_open_orders()
+
+    assert order.time_in_force is TimeInForce.POST_ONLY
 
 
 # ---------------------------------------------------------------------------
@@ -412,7 +425,7 @@ async def test_an_unsupported_ledger_read_refuses_rather_than_reporting_nothing(
     class VenueWithoutALedger(BinanceFuturesClient):
         pass
 
-    client = VenueWithoutALedger(api_key="k", secret_key="s")
+    client = VenueWithoutALedger(api_key=Secret("k"), secret_key=Secret("s"))
     # Reach the base implementation, which is what a venue lacking the
     # capability would inherit.
     with pytest.raises(UnsupportedOperation):
@@ -479,12 +492,13 @@ async def test_committed_margin_is_derived_from_equity_and_availability() -> Non
 
     balances = await client.get_balance()
 
-    assert set(balances) == {"USDT"}
+    assert set(balances) == {"USDT", "BNB"}
     usdt = balances["USDT"]
     assert usdt.total_equity == pytest.approx(1100.0)
     assert usdt.total == pytest.approx(1000.0)
     assert usdt.free == pytest.approx(800.0)
     assert usdt.used == pytest.approx(300.0)
+    assert balances["BNB"].total == pytest.approx(5.0)
 
 
 # ---------------------------------------------------------------------------
@@ -572,6 +586,24 @@ async def test_an_acknowledgement_that_already_has_its_fill_price_is_believed() 
 
     assert order.avg_price == pytest.approx(20050.0)
     assert len(session.requests) == 1
+
+
+async def test_create_order_translates_neutral_post_only_to_binance_gtx() -> None:
+    client, session = with_instruments_client(
+        order_row(status="NEW", executed_qty="0", timeInForce="GTX")
+    )
+
+    order = await client.create_order(
+        "BTC/USDT:USDT",
+        "buy",
+        "limit",
+        1.0,
+        price=20000,
+        params={"timeInForce": TimeInForce.POST_ONLY},
+    )
+
+    assert session.params_at(0)["timeInForce"] == "GTX"
+    assert order.time_in_force is TimeInForce.POST_ONLY
 
 
 async def test_reading_one_order_always_asks_for_its_fills() -> None:
@@ -751,7 +783,7 @@ async def test_a_transport_failure_is_retried_and_then_surfaced() -> None:
         async def close(self) -> None:
             return None
 
-    client = BinanceFuturesClient(api_key="k", secret_key="s")
+    client = BinanceFuturesClient(api_key=Secret("k"), secret_key=Secret("s"))
     session = AlwaysDropping()
     client.async_session = session
 

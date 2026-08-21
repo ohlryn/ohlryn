@@ -27,14 +27,20 @@ pip install 'ohlryn[live]'
 커넥터는 credential **값**을 받습니다.
 
 ```python
-from ohlryn.live import BinanceFuturesClient
+from ohlryn.live import BinanceFuturesClient, BybitFuturesClient, Secret
 
-client = BinanceFuturesClient(api_key=api_key, secret_key=secret_key)
+client = BinanceFuturesClient(api_key=Secret(api_key), secret_key=Secret(secret_key))
+# The same credential boundary applies to Bybit.
+bybit = BybitFuturesClient(api_key=Secret(api_key), secret_key=Secret(secret_key))
 ```
 
 `ohlryn.live`는 환경변수를 읽지 않고, account profile을 해석하지 않으며, 자신이
 어느 계좌를 거래하는지 알지 못합니다. `LiveAccountProfile`은 배포가 사용하는
 환경변수의 **이름**을 기록하고, 그것을 해석한 쪽이 결과값을 여기로 넘깁니다.
+
+`Secret`은 문자열과 표현을 기본적으로 가리고, 서명·인증 transport 경계에서 명시적으로
+`reveal()`을 호출할 때만 원문을 반환합니다. 각 커넥터의 `REQUIRED_CREDENTIALS` 선언을
+사용하면 resolver가 거래소별 분기 없이 네트워크 접근 전에 설정을 검증할 수 있습니다.
 
 이 분리 덕분에 커넥터 하나가 여러 계좌를 감당할 수 있고, credential이 run
 artifact로 새어 나갈 수 없습니다. 이 패키지는 계좌와 비밀값의 대응 관계를 아예
@@ -46,10 +52,11 @@ artifact로 새어 나갈 수 없습니다. 이 패키지는 계좌와 비밀값
 await client.initialize()
 
 balances = await client.get_balance()
+settlement_balance = balances[client.balance_currency]
 positions = await client.get_positions()
 
 for position in positions:
-    print(position.symbol, position.position_amount, position.unrealized_pnl)
+    print(position.symbol, position.direction, position.position_amount)
 
 await client.close()
 ```
@@ -75,6 +82,12 @@ await client.close()
 대신 진입 평단 기준으로 실제로 투입된 증거금입니다. 자신의 진입 기록과 대조하는
 쪽이 필요로 하는 것은 이쪽입니다.
 
+**포지션 slot과 방향은 서로 다른 사실입니다.**
+`ExchangePosition.position_side`는 거래소가 준 position-mode slot을 보존합니다.
+one-way mode에서는 `BOTH`, hedge mode에서는 `LONG`/`SHORT`입니다. `direction`은
+실제 열린 수량이 long인지 short인지 나타내며, `position_amount`는 항상 절댓값입니다.
+거래소가 소수 레버리지를 줄 수 있으므로 leverage는 `float`입니다.
+
 **관측된 비용은 모델링된 비용이 아닙니다.** `ObservedCostEvent`는 거래소가 실제로
 청구한 금액입니다. 백테스트가 모델링하는 비용과는 의도적으로 다른 값이며, 둘을
 더해서는 안 됩니다. `amount`의 부호는 거래소가 어떻게 부호를 붙였든 상관없이
@@ -97,6 +110,9 @@ await client.close()
   그러지 않으면 레버리지 구간을 발표하지 않는 거래소의 모든 페어가 막힙니다.
 - `get_all_futures_pairs()`는 커넥터가 페어를 열거하지 않을 때 빈 리스트를
   반환합니다. 이는 거래소에 페어가 없다는 뜻이 아닙니다.
+- Bybit UTA는 margin mode를 계좌 전체 설정으로 제공합니다. 공용
+  `set_margin_mode(symbol, ...)`는 Bybit에서 명시적으로 미지원입니다. 이 호출이
+  관련 없는 포지션까지 바꾼다면 symbol-scoped 계약을 위반하기 때문입니다.
 
 ## 스트림
 
@@ -104,12 +120,16 @@ await client.close()
 등록합니다.
 
 ```python
-from ohlryn.live import BinanceStreamManager, StreamType
+from ohlryn.live import BinanceStreamManager, BybitStreamManager, StreamType
 
 stream = BinanceStreamManager(stream_type=StreamType.FUTURES)
 await stream.start()
 stream.add_stream_data_handler("btcusdt@markPrice@1s", on_mark_price)
 await stream.subscribe("btcusdt@markPrice@1s")
+
+bybit_stream = BybitStreamManager(stream_type=StreamType.FUTURES)
+await bybit_stream.start()
+await bybit_stream.subscribe("tickers.BTCUSDT")
 ```
 
 구독한 내용은 연결보다 오래 남습니다. Binance는 단일 연결을 24시간 후에 끊으므로
@@ -120,6 +140,21 @@ await stream.subscribe("btcusdt@markPrice@1s")
 구분해 주는 것은 타임아웃뿐입니다. private 스트림에는 타임아웃이 없습니다. 활동이
 없는 계좌는 원래 조용하며, 여기에 타임아웃을 두면 잘 동작하는 연결을 다시 맺게
 됩니다.
+
+Bybit private 소켓은 최초 연결뿐 아니라 재연결할 때마다 `auth` operation으로 다시
+인증합니다. 스트림 유지는 20초마다 JSON `ping` operation을 직접 보냅니다. Linear
+ticker는 snapshot 뒤에 부분 delta가 오므로, 매니저가 마지막 snapshot에 delta를
+병합하고 완전한 snapshot이 아직 없으면 값을 만들어 내지 않습니다.
+
+Private 주문 push에는 주문이 여러 개 들어올 수 있습니다. `parse_order_streams()`의
+반환 리스트를 모두 소비해야 하며, 주문 push가 아닌 메시지는 빈 리스트를 반환합니다.
+
+위 Bybit V5 동작은 2026-08-21 공식
+[API 문서](https://bybit-exchange.github.io/docs/v5/guide),
+[WebSocket 계약](https://bybit-exchange.github.io/docs/v5/ws/connect),
+[changelog](https://bybit-exchange.github.io/docs/changelog/v5)를 기준으로 확인했습니다.
+transport 테스트는 deterministic response fixture만 사용하며 계좌에 접속하거나 주문을
+내지 않습니다.
 
 ## 관련 문서
 

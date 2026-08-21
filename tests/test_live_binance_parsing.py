@@ -10,7 +10,13 @@ from __future__ import annotations
 
 import pytest
 
-from ohlryn.live import BinanceFuturesClient, ExchangePositionSide, OrderStatus
+from ohlryn.live import (
+    BinanceFuturesClient,
+    ExchangePositionSide,
+    OrderStatus,
+    Secret,
+    TimeInForce,
+)
 from ohlryn.live.exchange.binance._stream import _parse_order_stream_payload
 from tests._live_fixtures import exchange_info, order_trade_update, with_instruments
 
@@ -21,7 +27,7 @@ from tests._live_fixtures import exchange_info, order_trade_update, with_instrum
 
 def test_a_price_is_snapped_to_the_venues_tick() -> None:
     client = with_instruments(
-        BinanceFuturesClient(api_key="k", secret_key="s"),
+        BinanceFuturesClient(api_key=Secret("k"), secret_key=Secret("s")),
         exchange_info(tick_size="0.10"),
     )
 
@@ -35,7 +41,7 @@ def test_a_small_step_is_written_in_full_rather_than_as_an_exponent() -> None:
     """The venue rejects ``1E-5``; the string has to be plain decimal."""
 
     client = with_instruments(
-        BinanceFuturesClient(api_key="k", secret_key="s"),
+        BinanceFuturesClient(api_key=Secret("k"), secret_key=Secret("s")),
         exchange_info(step_size="0.00001"),
     )
 
@@ -47,7 +53,7 @@ def test_price_precision_counts_the_ticks_significant_decimals() -> None:
     """``0.10`` is a one-decimal tick, whatever its trailing zero suggests."""
 
     client = with_instruments(
-        BinanceFuturesClient(api_key="k", secret_key="s"),
+        BinanceFuturesClient(api_key=Secret("k"), secret_key=Secret("s")),
         exchange_info(tick_size="0.10"),
     )
 
@@ -58,7 +64,7 @@ def test_a_symbol_publishing_no_minimum_notional_falls_back_to_the_venue_default
     """Five is Binance's own default, not a rule this package invents."""
 
     client = with_instruments(
-        BinanceFuturesClient(api_key="k", secret_key="s"),
+        BinanceFuturesClient(api_key=Secret("k"), secret_key=Secret("s")),
         exchange_info(min_notional=None),
     )
 
@@ -66,14 +72,17 @@ def test_a_symbol_publishing_no_minimum_notional_falls_back_to_the_venue_default
 
 
 def test_an_unknown_symbol_has_no_constraints_rather_than_invented_ones() -> None:
-    client = with_instruments(BinanceFuturesClient(api_key="k", secret_key="s"), exchange_info())
+    client = with_instruments(
+        BinanceFuturesClient(api_key=Secret("k"), secret_key=Secret("s")), exchange_info()
+    )
 
     assert client.get_min_order_quantity("DOGE/USDT:USDT") is None
     assert client.get_min_notional_value("DOGE/USDT:USDT") is None
+    assert client.get_price_precision("DOGE/USDT:USDT") is None
 
 
 def test_only_trading_usdt_perpetuals_are_listed_as_pairs() -> None:
-    client = BinanceFuturesClient(api_key="k", secret_key="s")
+    client = BinanceFuturesClient(api_key=Secret("k"), secret_key=Secret("s"))
     client.exchange_info = {
         "symbols": [
             {"symbol": "BTCUSDT", "status": "TRADING", "contractType": "PERPETUAL"},
@@ -88,7 +97,7 @@ def test_only_trading_usdt_perpetuals_are_listed_as_pairs() -> None:
 
 @pytest.mark.parametrize("given", ["BTC/USDT:USDT", "BTC/USDT", "BTCUSDT"])
 def test_a_pair_is_accepted_in_either_spelling(given: str) -> None:
-    client = BinanceFuturesClient(api_key="k", secret_key="s")
+    client = BinanceFuturesClient(api_key=Secret("k"), secret_key=Secret("s"))
 
     assert client.clean_symbol(given) == "BTCUSDT"
 
@@ -120,6 +129,19 @@ def test_an_order_event_outside_hedge_mode_reports_the_net_position() -> None:
     order = _parse_order_stream_payload(order_trade_update()["o"])
 
     assert order.position_side is ExchangePositionSide.BOTH
+
+
+def test_binance_post_only_wire_value_is_normalized() -> None:
+    order = _parse_order_stream_payload(order_trade_update(f="GTX")["o"])
+
+    assert order.time_in_force is TimeInForce.POST_ONLY
+    assert order.time_in_force.value == "POST_ONLY"
+
+
+def test_binance_good_til_date_wire_value_is_preserved() -> None:
+    order = _parse_order_stream_payload(order_trade_update(f="GTD")["o"])
+
+    assert order.time_in_force is TimeInForce.GTD
 
 
 def test_a_filled_order_event_reports_its_fee_and_last_fill() -> None:

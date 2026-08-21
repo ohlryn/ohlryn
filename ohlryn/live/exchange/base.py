@@ -28,7 +28,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from datetime import datetime
-from typing import Any
+from typing import Any, ClassVar
 
 import pandas as pd
 
@@ -77,7 +77,12 @@ class IExchange(ABC):
     #: "this venue does not support X" into an AttributeError.
     name: str = "exchange"
 
-    #: The currency an account's equity is quoted in.
+    #: Keyword names a credential resolver must supply before constructing the
+    #: connector. Each venue declares its own tuple without teaching the
+    #: resolver venue-specific branches.
+    REQUIRED_CREDENTIALS: ClassVar[tuple[str, ...]] = ()
+
+    #: The settlement currency a consumer usually selects from ``get_balance``.
     balance_currency: str = "USDT"
 
     # ---- lifecycle -------------------------------------------------------
@@ -112,8 +117,8 @@ class IExchange(ABC):
         """Smallest order value the venue will accept, or ``None`` if unknown."""
 
     @abstractmethod
-    def get_price_precision(self, symbol: str) -> int:
-        """Decimal places the venue's price tick allows."""
+    def get_price_precision(self, symbol: str) -> int | None:
+        """Decimal places the venue's price tick allows, or ``None`` if unknown."""
 
     def round_price(self, symbol: str, price: float) -> str:
         """Quantize a price to the venue's tick, as the string to send."""
@@ -147,7 +152,7 @@ class IExchange(ABC):
 
     @abstractmethod
     async def get_balance(self) -> dict[str, AccountBalance]:
-        """Balances by currency."""
+        """Every balance the venue reports, keyed by currency."""
 
     @abstractmethod
     async def get_positions(self) -> list[ExchangePosition]:

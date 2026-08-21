@@ -1,0 +1,934 @@
+"""Bybit V5 linear futures over REST.
+
+Checked against the official V5 documentation and changelog on 2026-08-21.
+Bybit reports application errors in a successful HTTP response, signs GET
+query strings differently from POST JSON bodies, and paginates with opaque
+cursor tokens. Those are protocol rules here, not incidental implementation
+details.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import logging
+import time
+from collections.abc import Mapping
+from datetime import UTC, datetime, timedelta
+from decimal import ROUND_HALF_UP, Decimal
+from typing import Any, Final
+from urllib.parse import urlencode
+
+import pandas as pd
+
+from ohlryn.live.credentials import Secret
+from ohlryn.live.errors import BybitAPIError, LiveDependencyError
+from ohlryn.live.exchange.base import IExchange, UnsupportedOperation
+from ohlryn.live.exchange.rate_limit import AsyncRateLimiter
+from ohlryn.live.exchange.stream import _dumps, _loads
+from ohlryn.live.models import (
+    AccountBalance,
+    ExchangeExecution,
+    ExchangeOrder,
+    ExchangePosition,
+    ExchangePositionDirection,
+    ExchangePositionSide,
+    MarginMode,
+    ObservedCostEvent,
+    OrderSide,
+    OrderStatus,
+    TimeInForce,
+)
+from ohlryn.models.trade import OrderType
+
+logger = logging.getLogger(__name__)
+
+_MAX_RETRIES: Final = 5
+_RATE_LIMITED: Final = 10006
+_SERVER_ERRORS: Final = frozenset({10001, 10016})
+_ORDER_NOT_FOUND: Final = 110001
+_LEVERAGE_UNCHANGED: Final = 110043
+
+
+def require_aiohttp() -> Any:
+    """Return aiohttp, or name the optional extra that provides it."""
+
+    try:
+        import aiohttp
+    except ImportError as exc:  # pragma: no cover - only without the live extra
+        raise LiveDependencyError(
+            "live exchange access needs the optional live dependency. "
+            "Install it with: pip install 'ohlryn[live]'"
+        ) from exc
+    return aiohttp
+
+
+def require_requests() -> Any:
+    """Return requests, or name the optional extra that provides it."""
+
+    try:
+        import requests
+    except ImportError as exc:  # pragma: no cover - only without the live extra
+        raise LiveDependencyError(
+            "live exchange access needs the optional live dependency. "
+            "Install it with: pip install 'ohlryn[live]'"
+        ) from exc
+    return requests
+
+
+def _float(value: Any, default: float = 0.0) -> float:
+    return default if value in (None, "") else float(value)
+
+
+def _order_status(value: str) -> OrderStatus:
+    """Normalize documented Bybit order states without a misleading catch-all."""
+
+    mapping = {
+        "New": OrderStatus.PENDING,
+        "Untriggered": OrderStatus.PENDING,
+        "PartiallyFilled": OrderStatus.PARTIALLY_FILLED,
+        "Filled": OrderStatus.FILLED,
+        "Cancelled": OrderStatus.CANCELED,
+        "Rejected": OrderStatus.REJECTED,
+        "Deactivated": OrderStatus.CANCELED,
+        # Bybit documents this as the instantaneous transition from an
+        # untriggered conditional order to New, not as evidence of a fill.
+        "Triggered": OrderStatus.PENDING,
+    }
+    try:
+        return mapping[value]
+    except KeyError as exc:
+        raise ValueError(f"unknown Bybit order status: {value}") from exc
+
+
+def _time_in_force(value: str | None) -> TimeInForce:
+    if value == "PostOnly":
+        return TimeInForce.POST_ONLY
+    return TimeInForce((value or "GTC").upper())
+
+
+def _time_in_force_wire(value: Any) -> str:
+    """Translate the neutral spelling to Bybit's create-order wire value."""
+
+    if value == "PostOnly":
+        return "PostOnly"
+    normalized = value if isinstance(value, TimeInForce) else TimeInForce(str(value).upper())
+    if normalized is TimeInForce.POST_ONLY:
+        return "PostOnly"
+    return normalized.value
+
+
+def _position_side(position_idx: Any) -> ExchangePositionSide:
+    """Read Bybit's position slot rather than deriving it from order direction."""
+
+    index = int(position_idx or 0)
+    if index == 0:
+        return ExchangePositionSide.BOTH
+    if index == 1:
+        return ExchangePositionSide.LONG
+    if index == 2:
+        return ExchangePositionSide.SHORT
+    raise ValueError(f"unknown Bybit positionIdx: {position_idx}")
+
+
+def _position_direction(side: Any) -> ExchangePositionDirection:
+    """Read the position direction independently of its position-mode slot."""
+
+    if side == "Buy":
+        return ExchangePositionDirection.LONG
+    if side == "Sell":
+        return ExchangePositionDirection.SHORT
+    raise ValueError(f"unknown Bybit position side: {side}")
+
+
+def _fee_detail(value: Any) -> tuple[float, str]:
+    if not isinstance(value, Mapping) or not value:
+        return 0.0, ""
+    asset, amount = next(iter(value.items()))
+    if len(value) > 1:
+        logger.warning("multiple commission assets reported; using %s", asset)
+    return float(amount), str(asset)
+
+
+class BybitFuturesClient(IExchange):
+    """Bybit V5 linear futures account and order access."""
+
+    BASE_URL = "https://api.bybit.com"
+    REQUIRED_CREDENTIALS = ("api_key", "secret_key")
+
+    def __init__(self, api_key: Secret, secret_key: Secret) -> None:
+        if not isinstance(api_key, Secret) or not isinstance(secret_key, Secret):
+            raise TypeError("api_key and secret_key must be Secret values")
+        self.name = "bybit"
+        self.api_key = api_key
+        self.secret_key = secret_key
+        self._session: Any = None
+        self.async_session: Any = None
+        self.price_filters: dict[str, dict[str, str]] = {}
+        self.lot_size_filters: dict[str, dict[str, str]] = {}
+        self.last_rate_limit_headers: dict[str, str] = {}
+        self.rate_limiter = AsyncRateLimiter(max_calls=10, period=1.0)
+
+    @property
+    def session(self) -> Any:
+        if self._session is None:
+            self._session = require_requests().Session()
+        return self._session
+
+    def _sign(self, payload: str, timestamp: str, recv_window: str) -> str:
+        origin = f"{timestamp}{self.api_key.reveal()}{recv_window}{payload}"
+        return hmac.new(
+            self.secret_key.reveal().encode(), origin.encode(), hashlib.sha256
+        ).hexdigest()
+
+    def _record_rate_limit_headers(self, headers: Any) -> None:
+        if not isinstance(headers, Mapping):
+            return
+        values = {
+            str(key): str(value)
+            for key, value in headers.items()
+            if str(key).lower().startswith("x-bapi-limit")
+        }
+        if values:
+            self.last_rate_limit_headers = values
+
+    def _request_parts(
+        self,
+        method: str,
+        params: dict[str, Any],
+        signed: bool,
+        *,
+        query_payload: str | None = None,
+    ) -> tuple[dict[str, str], dict[str, Any] | None, str | None]:
+        timestamp = str(int(time.time() * 1000))
+        recv_window = "5000"
+        headers = {"Content-Type": "application/json"}
+        query: dict[str, Any] | None = None
+        body: str | None = None
+        if method == "GET":
+            query = dict(sorted(params.items())) if signed else params
+            payload = query_payload if query_payload is not None else urlencode(query)
+        else:
+            body = _dumps(params)
+            payload = body
+        if signed:
+            headers.update(
+                {
+                    "X-BAPI-API-KEY": self.api_key.reveal(),
+                    "X-BAPI-TIMESTAMP": timestamp,
+                    "X-BAPI-RECV-WINDOW": recv_window,
+                    "X-BAPI-SIGN": self._sign(payload, timestamp, recv_window),
+                }
+            )
+        return headers, query, body
+
+    @staticmethod
+    def _error(data: Mapping[str, Any], status: int, endpoint: str) -> BybitAPIError:
+        return BybitAPIError(
+            data.get("retCode", status),
+            str(data.get("retMsg", "Unknown error")),
+            status=status,
+            endpoint=endpoint,
+        )
+
+    async def _request_async(
+        self,
+        method: str,
+        endpoint: str,
+        params: dict[str, Any] | None = None,
+        signed: bool = False,
+        retry_rate_limit: bool = True,
+    ) -> Any:
+        aiohttp = require_aiohttp()
+        if self.async_session is None:
+            self.async_session = aiohttp.ClientSession()
+        request_params = params or {}
+        rate_delay = 1.0
+        for attempt in range(_MAX_RETRIES + 1):
+            query_params = dict(sorted(request_params.items())) if signed else request_params
+            query_payload = None
+            if method == "GET" and signed:
+                query_payload = (
+                    aiohttp.client_reqrep.URL(self.BASE_URL)
+                    .with_query(query_params)
+                    .raw_query_string
+                )
+            headers, query, body = self._request_parts(
+                method,
+                request_params,
+                signed,
+                query_payload=query_payload,
+            )
+            try:
+                async with self.async_session.request(
+                    method,
+                    f"{self.BASE_URL}{endpoint}",
+                    params=query,
+                    data=body,
+                    headers=headers,
+                ) as response:
+                    content = await response.read()
+                    self._record_rate_limit_headers(response.headers)
+                    try:
+                        data = _loads(content)
+                    except Exception:
+                        data = {
+                            "retCode": response.status,
+                            "retMsg": content.decode(errors="replace"),
+                        }
+                    code = int(data.get("retCode", 0))
+                    if response.ok and code == 0:
+                        return data
+                    error = self._error(data, response.status, endpoint)
+                    if response.status == 403:
+                        raise error
+                    retryable = code == _RATE_LIMITED or code in _SERVER_ERRORS
+                    if code == _RATE_LIMITED and not retry_rate_limit:
+                        raise error
+                    if retryable and attempt < _MAX_RETRIES:
+                        delay = rate_delay if code == _RATE_LIMITED else float(2**attempt)
+                        logger.warning(
+                            "Bybit API error %s on %s; retrying in %.1fs (%d/%d)",
+                            code,
+                            endpoint,
+                            delay,
+                            attempt + 1,
+                            _MAX_RETRIES,
+                        )
+                        await asyncio.sleep(delay)
+                        if code == _RATE_LIMITED:
+                            rate_delay *= 2
+                        continue
+                    raise error
+            except (aiohttp.ClientError, TimeoutError):
+                if attempt >= _MAX_RETRIES:
+                    raise
+                await asyncio.sleep(float(2**attempt))
+        raise AssertionError("unreachable")
+
+    def _request_sync(
+        self,
+        method: str,
+        endpoint: str,
+        params: dict[str, Any] | None = None,
+        signed: bool = False,
+    ) -> Any:
+        headers, query, body = self._request_parts(method, params or {}, signed)
+        response = self.session.request(
+            method,
+            f"{self.BASE_URL}{endpoint}",
+            params=query,
+            data=body,
+            headers=headers,
+        )
+        try:
+            data = _loads(response.content)
+        except Exception:
+            data = {"retCode": response.status_code, "retMsg": response.text}
+        if not response.ok or int(data.get("retCode", 0)) != 0:
+            raise self._error(data, response.status_code, endpoint)
+        return data
+
+    async def initialize(self) -> None:
+        self._load_exchange_info()
+
+    async def close(self) -> None:
+        if self.async_session is not None:
+            await self.async_session.close()
+            self.async_session = None
+        if self._session is not None:
+            self._session.close()
+            self._session = None
+
+    def _load_exchange_info(self) -> None:
+        params: dict[str, Any] = {"category": "linear", "limit": 1000}
+        cursor: str | None = None
+        try:
+            while True:
+                page_params = dict(params)
+                if cursor:
+                    page_params["cursor"] = cursor
+                response = self._request_sync(
+                    "GET", "/v5/market/instruments-info", params=page_params
+                )
+                result = response["result"]
+                for item in result.get("list", []):
+                    self.price_filters[item["symbol"]] = item["priceFilter"]
+                    self.lot_size_filters[item["symbol"]] = item["lotSizeFilter"]
+                cursor = result.get("nextPageCursor") or None
+                if not cursor:
+                    return
+        except Exception:
+            logger.exception("failed to load Bybit instrument info")
+
+    def _price_filter(self, symbol: str) -> dict[str, str] | None:
+        if not self.price_filters:
+            self._load_exchange_info()
+        return self.price_filters.get(self.clean_symbol(symbol))
+
+    def _lot_filter(self, symbol: str) -> dict[str, str] | None:
+        if not self.lot_size_filters:
+            self._load_exchange_info()
+        return self.lot_size_filters.get(self.clean_symbol(symbol))
+
+    def get_price_precision(self, symbol: str) -> int | None:
+        price_filter = self._price_filter(symbol)
+        if not price_filter:
+            return None
+        tick = str(price_filter["tickSize"])
+        return len(tick.split(".")[1]) if "." in tick else 0
+
+    def get_min_order_quantity(self, symbol: str) -> float | None:
+        lot_filter = self._lot_filter(symbol)
+        return float(lot_filter["minOrderQty"]) if lot_filter else None
+
+    def get_min_notional_value(self, symbol: str) -> float | None:
+        lot_filter = self._lot_filter(symbol)
+        return float(lot_filter.get("minNotionalValue", 0)) if lot_filter else None
+
+    @staticmethod
+    def _round_value(value: float, tick: str) -> str:
+        tick_decimal = Decimal(tick)
+        ticks = (Decimal(str(value)) / tick_decimal).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+        return str(ticks * tick_decimal)
+
+    def round_price(self, symbol: str, price: float) -> str:
+        price_filter = self._price_filter(symbol)
+        if not price_filter:
+            raise ValueError(f"price filter not found for symbol: {symbol}")
+        return self._round_value(price, price_filter["tickSize"])
+
+    def round_amount(self, symbol: str, amount: float) -> str:
+        lot_filter = self._lot_filter(symbol)
+        if not lot_filter:
+            raise ValueError(f"lot size filter not found for symbol: {symbol}")
+        return self._round_value(amount, lot_filter["qtyStep"])
+
+    async def set_leverage(self, symbol: str, leverage: int) -> None:
+        try:
+            await self._request_async(
+                "POST",
+                "/v5/position/set-leverage",
+                params={
+                    "category": "linear",
+                    "symbol": self.clean_symbol(symbol),
+                    "buyLeverage": str(leverage),
+                    "sellLeverage": str(leverage),
+                },
+                signed=True,
+            )
+        except BybitAPIError as exc:
+            if exc.code != _LEVERAGE_UNCHANGED:
+                raise
+
+    async def set_margin_mode(self, symbol: str, margin_mode: MarginMode) -> None:
+        """Refuse a symbol-scoped operation Bybit UTA cannot truthfully perform.
+
+        The old symbol endpoint is abandoned for UTA 2.0. The current endpoint
+        changes the account dimension, so calling it from this symbol-scoped
+        interface would silently affect unrelated positions.
+        """
+
+        raise UnsupportedOperation(
+            "bybit does not support symbol-scoped margin mode; UTA margin mode is account-wide"
+        )
+
+    async def fetch_ohlcv(
+        self,
+        symbol: str,
+        timeframe: str,
+        limit: int = 1000,
+        since: datetime | None = None,
+    ) -> pd.DataFrame:
+        intervals = {
+            "1m": "1",
+            "3m": "3",
+            "5m": "5",
+            "15m": "15",
+            "30m": "30",
+            "1h": "60",
+            "2h": "120",
+            "4h": "240",
+            "6h": "360",
+            "12h": "720",
+            "1d": "D",
+            "1w": "W",
+            "1M": "M",
+        }
+        params: dict[str, Any] = {
+            "category": "linear",
+            "symbol": self.clean_symbol(symbol),
+            "interval": intervals.get(timeframe, timeframe),
+            "limit": limit,
+        }
+        if since:
+            params["start"] = int(since.timestamp() * 1000)
+        response = await self._request_async("GET", "/v5/market/kline", params=params)
+        rows = list(reversed(response["result"]["list"]))
+        return pd.DataFrame(
+            [
+                {
+                    "date": pd.to_datetime(int(row[0]), unit="ms"),
+                    "open": float(row[1]),
+                    "high": float(row[2]),
+                    "low": float(row[3]),
+                    "close": float(row[4]),
+                    "volume": float(row[5]),
+                }
+                for row in rows
+            ]
+        )
+
+    async def get_current_price(self, symbol: str) -> float:
+        response = await self._request_async(
+            "GET",
+            "/v5/market/tickers",
+            params={"category": "linear", "symbol": self.clean_symbol(symbol)},
+        )
+        return float(response["result"]["list"][0]["lastPrice"])
+
+    @staticmethod
+    def _parse_position(row: Mapping[str, Any]) -> ExchangePosition:
+        leverage = _float(row.get("leverage"), 0)
+        average = _float(row.get("avgPrice"))
+        size = _float(row.get("size"))
+        return ExchangePosition(
+            symbol=str(row["symbol"]),
+            leverage=leverage,
+            mark_price=_float(row.get("markPrice")),
+            avg_price=average,
+            position_side=_position_side(row.get("positionIdx")),
+            direction=_position_direction(row.get("side")),
+            position_amount=size,
+            initial_margin=average * size / leverage if leverage else average * size,
+            maintenance_margin=_float(row.get("positionMM")),
+            unrealized_pnl=_float(row.get("unrealisedPnl")),
+        )
+
+    async def get_positions(self, *, retry_rate_limit: bool = True) -> list[ExchangePosition]:
+        positions: list[ExchangePosition] = []
+        cursor: str | None = None
+        while True:
+            params: dict[str, Any] = {
+                "category": "linear",
+                "settleCoin": "USDT",
+                "limit": 200,
+            }
+            if cursor:
+                params["cursor"] = cursor
+            response = await self._request_async(
+                "GET",
+                "/v5/position/list",
+                params=params,
+                signed=True,
+                retry_rate_limit=retry_rate_limit,
+            )
+            result = response["result"]
+            positions.extend(
+                self._parse_position(row)
+                for row in result.get("list", [])
+                if _float(row.get("size")) != 0
+            )
+            cursor = result.get("nextPageCursor") or None
+            if not cursor:
+                return positions
+
+    async def get_position(self, symbol: str) -> ExchangePosition | None:
+        clean = self.clean_symbol(symbol)
+        return next(
+            (position for position in await self.get_positions() if position.symbol == clean),
+            None,
+        )
+
+    async def get_balance(self, *, retry_rate_limit: bool = True) -> dict[str, AccountBalance]:
+        response = await self._request_async(
+            "GET",
+            "/v5/account/wallet-balance",
+            params={"accountType": "UNIFIED"},
+            signed=True,
+            retry_rate_limit=retry_rate_limit,
+        )
+        balances: dict[str, AccountBalance] = {}
+        accounts = response["result"].get("list", [])
+        if not accounts:
+            return balances
+        for row in accounts[0].get("coin", []):
+            equity = _float(row.get("equity"))
+            position_margin = _float(row.get("totalPositionIM"))
+            order_margin = _float(row.get("totalOrderIM"))
+            balances[str(row["coin"])] = AccountBalance(
+                total_equity=equity,
+                total=_float(row.get("walletBalance")),
+                free=equity - position_margin - order_margin,
+                used=position_margin + order_margin,
+                unrealized_pnl=_float(row.get("unrealisedPnl")),
+            )
+        return balances
+
+    @staticmethod
+    def _parse_order(row: Mapping[str, Any]) -> ExchangeOrder:
+        commission, commission_asset = _fee_detail(row.get("cumFeeDetail"))
+        return ExchangeOrder(
+            order_id=str(row["orderId"]),
+            client_order_id=str(row.get("orderLinkId") or ""),
+            symbol=str(row["symbol"]),
+            status=_order_status(str(row["orderStatus"])),
+            type=OrderType(str(row["orderType"]).upper()),
+            side=OrderSide(str(row["side"]).upper()),
+            position_side=_position_side(row.get("positionIdx")),
+            price=_float(row.get("price")),
+            avg_price=_float(row.get("avgPrice")),
+            orig_qty=_float(row.get("qty")),
+            exec_qty=_float(row.get("cumExecQty")),
+            exec_quote=_float(row.get("cumExecValue")),
+            time_in_force=_time_in_force(row.get("timeInForce")),
+            updated_at=datetime.fromtimestamp(int(row["updatedTime"]) / 1000, tz=UTC),
+            commission=commission,
+            commission_asset=commission_asset,
+        )
+
+    async def get_open_orders(self, symbol: str | None = None) -> list[ExchangeOrder]:
+        params: dict[str, Any] = {"category": "linear", "openOnly": 0, "limit": 50}
+        if symbol:
+            params["symbol"] = self.clean_symbol(symbol)
+        else:
+            params["settleCoin"] = "USDT"
+        orders: list[ExchangeOrder] = []
+        cursor: str | None = None
+        while True:
+            page_params = dict(params)
+            if cursor:
+                page_params["cursor"] = cursor
+            response = await self._request_async(
+                "GET", "/v5/order/realtime", params=page_params, signed=True
+            )
+            result = response["result"]
+            orders.extend(self._parse_order(row) for row in result.get("list", []))
+            cursor = result.get("nextPageCursor") or None
+            if not cursor:
+                return orders
+
+    def validate_order(self, symbol: str, amount: float, price: float | None = None) -> None:
+        lot_filter = self._lot_filter(symbol)
+        if not lot_filter:
+            raise ValueError(f"lot size filter not found for symbol: {symbol}")
+        minimum = float(lot_filter.get("minOrderQty", 0))
+        if amount < minimum:
+            raise ValueError(f"order amount {amount} is below minimum {minimum} for {symbol}")
+        min_notional = float(lot_filter.get("minNotionalValue", 0))
+        if price is not None and amount * price < min_notional:
+            raise ValueError(
+                f"order value {amount * price} is below minimum {min_notional} for {symbol}"
+            )
+
+    async def create_order(
+        self,
+        symbol: str,
+        side: str,
+        order_type: str,
+        amount: float,
+        client_order_id: str | None = None,
+        price: float | None = None,
+        params: dict | None = None,
+        reduce_only: bool = False,
+    ) -> ExchangeOrder:
+        await self.rate_limiter.acquire()
+        quantity = self.round_amount(symbol, amount)
+        self.validate_order(symbol, float(quantity), price)
+        payload: dict[str, Any] = {
+            "category": "linear",
+            "symbol": self.clean_symbol(symbol),
+            "side": side.capitalize(),
+            "orderType": order_type.capitalize(),
+            "qty": quantity,
+        }
+        if reduce_only:
+            payload["reduceOnly"] = True
+        if order_type.lower() == "limit":
+            if price is None:
+                raise ValueError("price is required for limit orders")
+            payload.update({"price": self.round_price(symbol, price), "timeInForce": "GTC"})
+        elif order_type.lower() == "stop_market":
+            if price is None:
+                raise ValueError("price is required for stop_market orders")
+            payload.update(
+                {
+                    "orderType": "Market",
+                    "triggerPrice": self.round_price(symbol, price),
+                    "triggerDirection": "1" if side.lower() == "buy" else "2",
+                }
+            )
+        if client_order_id:
+            payload["orderLinkId"] = client_order_id
+        if params:
+            payload.update(params)
+        if "timeInForce" in payload:
+            payload["timeInForce"] = _time_in_force_wire(payload["timeInForce"])
+            tif = _time_in_force(payload["timeInForce"])
+        else:
+            tif = TimeInForce.IOC
+        response = await self._request_async(
+            "POST", "/v5/order/create", params=payload, signed=True
+        )
+        result = response["result"]
+        return ExchangeOrder(
+            order_id=str(result["orderId"]),
+            client_order_id=str(result.get("orderLinkId") or ""),
+            symbol=self.clean_symbol(symbol),
+            status=OrderStatus.PENDING,
+            type=OrderType(order_type.upper()),
+            side=OrderSide(side.upper()),
+            position_side=_position_side(payload.get("positionIdx")),
+            price=price or 0.0,
+            avg_price=0.0,
+            orig_qty=float(quantity),
+            exec_qty=0.0,
+            exec_quote=0.0,
+            time_in_force=tif,
+            updated_at=datetime.fromtimestamp(int(response["time"]) / 1000, tz=UTC),
+        )
+
+    async def cancel_order(
+        self,
+        symbol: str,
+        order_id: str | None = None,
+        client_order_id: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"category": "linear", "symbol": self.clean_symbol(symbol)}
+        if order_id:
+            payload["orderId"] = order_id
+        elif client_order_id:
+            payload["orderLinkId"] = client_order_id
+        else:
+            raise ValueError("either order_id or client_order_id must be provided")
+        await self.rate_limiter.acquire()
+        response = await self._request_async(
+            "POST", "/v5/order/cancel", params=payload, signed=True
+        )
+        return {
+            "id": str(response["result"].get("orderId") or order_id or ""),
+            "status": "CANCELED",
+        }
+
+    async def cancel_all_open_orders(self, symbol: str) -> dict[str, Any]:
+        await self.rate_limiter.acquire()
+        await self._request_async(
+            "POST",
+            "/v5/order/cancel-all",
+            params={"category": "linear", "symbol": self.clean_symbol(symbol)},
+            signed=True,
+        )
+        return {"status": "CANCELED"}
+
+    async def get_order(
+        self,
+        symbol: str,
+        order_id: str | None = None,
+        client_order_id: str | None = None,
+    ) -> ExchangeOrder | None:
+        params: dict[str, Any] = {"category": "linear", "symbol": self.clean_symbol(symbol)}
+        if order_id:
+            params["orderId"] = order_id
+        elif client_order_id:
+            params["orderLinkId"] = client_order_id
+        else:
+            raise ValueError("either order_id or client_order_id must be provided")
+        try:
+            response = await self._request_async(
+                "GET", "/v5/order/history", params=params, signed=True
+            )
+            if not response["result"].get("list"):
+                response = await self._request_async(
+                    "GET", "/v5/order/realtime", params=params, signed=True
+                )
+        except BybitAPIError as exc:
+            if exc.code == _ORDER_NOT_FOUND:
+                return None
+            raise
+        rows = response["result"].get("list", [])
+        return self._parse_order(rows[0]) if rows else None
+
+    async def get_orders(
+        self,
+        symbol: str,
+        start_date: datetime | None = None,
+        end_date: datetime | None = None,
+        limit: int = 500,
+    ) -> list[ExchangeOrder]:
+        if limit <= 0:
+            return []
+
+        windows: list[tuple[int | None, int | None]] = []
+        if start_date is None:
+            windows.append((None, int(end_date.timestamp() * 1000) if end_date else None))
+        else:
+            start_ms = int(start_date.timestamp() * 1000)
+            end_ms = int((end_date or datetime.now(tz=UTC)).timestamp() * 1000)
+            if end_ms <= start_ms:
+                windows.append((start_ms, end_ms))
+            else:
+                seven_days_ms = int(timedelta(days=7).total_seconds() * 1000)
+                while start_ms <= end_ms:
+                    window_end = min(end_ms, start_ms + seven_days_ms)
+                    windows.append((start_ms, window_end))
+                    start_ms = window_end + 1
+
+        orders: list[ExchangeOrder] = []
+        for window_start_ms, window_end_ms in windows:
+            cursor: str | None = None
+            while len(orders) < limit:
+                params: dict[str, Any] = {
+                    "category": "linear",
+                    "symbol": self.clean_symbol(symbol),
+                    "limit": min(50, limit - len(orders)),
+                }
+                if window_start_ms is not None:
+                    params["startTime"] = window_start_ms
+                if window_end_ms is not None:
+                    params["endTime"] = window_end_ms
+                if cursor:
+                    params["cursor"] = cursor
+                response = await self._request_async(
+                    "GET", "/v5/order/history", params=params, signed=True
+                )
+                result = response["result"]
+                orders.extend(self._parse_order(row) for row in result.get("list", []))
+                cursor = result.get("nextPageCursor") or None
+                if not cursor:
+                    break
+            if len(orders) >= limit:
+                break
+        return orders[:limit]
+
+    @staticmethod
+    def _parse_execution(row: Mapping[str, Any]) -> ExchangeExecution:
+        return ExchangeExecution(
+            symbol=str(row["symbol"]),
+            order_id=str(row["orderId"]),
+            execution_id=str(row["execId"]),
+            price=float(row["execPrice"]),
+            amount=float(row["execQty"]),
+            quote_amount=float(row["execValue"]),
+            commission=float(row["execFee"]),
+            commission_asset=str(row.get("feeCurrency") or ""),
+            realized_pnl=None,
+            side=OrderSide(str(row["side"]).upper()),
+            is_maker=bool(row["isMaker"]),
+        )
+
+    async def _execution_list(self, base_params: dict[str, Any]) -> list[ExchangeExecution]:
+        executions: list[ExchangeExecution] = []
+        cursor: str | None = None
+        while True:
+            params = dict(base_params)
+            if cursor:
+                params["cursor"] = cursor
+            response = await self._request_async(
+                "GET", "/v5/execution/list", params=params, signed=True
+            )
+            result = response.get("result", {})
+            executions.extend(self._parse_execution(row) for row in result.get("list", []))
+            cursor = result.get("nextPageCursor") or None
+            if not cursor:
+                return executions
+
+    async def get_executions(self, symbol: str, order_id: str) -> list[ExchangeExecution]:
+        return await self._execution_list(
+            {
+                "category": "linear",
+                "symbol": self.clean_symbol(symbol),
+                "orderId": order_id,
+                "limit": 100,
+            }
+        )
+
+    async def get_executions_window(
+        self, symbol: str, start_date: datetime, end_date: datetime
+    ) -> list[ExchangeExecution]:
+        return await self._execution_list(
+            {
+                "category": "linear",
+                "symbol": self.clean_symbol(symbol),
+                "startTime": int(start_date.timestamp() * 1000),
+                "endTime": int(end_date.timestamp() * 1000),
+                "execType": "Trade",
+                "limit": 100,
+            }
+        )
+
+    async def _funding_events(
+        self, start_date: datetime, end_date: datetime, symbol: str | None
+    ) -> list[ObservedCostEvent]:
+        events: list[ObservedCostEvent] = []
+        window_start = start_date
+        while window_start < end_date:
+            window_end = min(window_start + timedelta(days=7), end_date)
+            cursor: str | None = None
+            while True:
+                params: dict[str, Any] = {
+                    "accountType": "UNIFIED",
+                    "category": "linear",
+                    "currency": self.balance_currency,
+                    "type": "SETTLEMENT",
+                    "startTime": int(window_start.timestamp() * 1000),
+                    "endTime": int(window_end.timestamp() * 1000),
+                    "limit": 50,
+                }
+                if cursor:
+                    params["cursor"] = cursor
+                response = await self._request_async(
+                    "GET",
+                    "/v5/account/transaction-log",
+                    params=params,
+                    signed=True,
+                    retry_rate_limit=False,
+                )
+                result = response.get("result", {})
+                for row in result.get("list", []):
+                    row_symbol = str(row.get("symbol") or symbol or "")
+                    if symbol is not None and row_symbol != symbol:
+                        continue
+                    raw_amount = _float(row.get("funding"))
+                    if raw_amount == 0:
+                        continue
+                    event_ms = int(
+                        row.get("transactionTime") or row.get("execTime") or row.get("createdTime")
+                    )
+                    event_id = str(
+                        row.get("id")
+                        or row.get("transactionId")
+                        or f"{row_symbol}:{event_ms}:{raw_amount}"
+                    )
+                    events.append(
+                        ObservedCostEvent(
+                            exchange=self.name,
+                            symbol=row_symbol,
+                            event_type="funding_fee",
+                            event_id=event_id,
+                            amount=-raw_amount,
+                            asset=str(row.get("currency") or self.balance_currency),
+                            event_time=datetime.fromtimestamp(event_ms / 1000, tz=UTC),
+                        )
+                    )
+                cursor = result.get("nextPageCursor") or None
+                if not cursor:
+                    break
+            # Both ends are inclusive. Cursor pagination has already drained
+            # every row at ``window_end``, so the next window starts one
+            # millisecond later and cannot duplicate a settlement.
+            window_start = window_end + timedelta(milliseconds=1)
+        return events
+
+    async def get_funding_fee_events(
+        self, symbol: str, start_date: datetime, end_date: datetime
+    ) -> list[ObservedCostEvent]:
+        return await self._funding_events(start_date, end_date, self.clean_symbol(symbol))
+
+    async def get_account_funding_fee_events(
+        self, start_date: datetime, end_date: datetime
+    ) -> list[ObservedCostEvent]:
+        return await self._funding_events(start_date, end_date, None)
+
+
+__all__ = ["BybitFuturesClient", "require_aiohttp", "require_requests"]

@@ -34,6 +34,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable
 from typing import Any
 
+from ohlryn.live.credentials import Secret
 from ohlryn.live.errors import LiveDependencyError
 from ohlryn.live.models import (
     ConnectionState,
@@ -443,10 +444,14 @@ class BaseStreamManager(ABC):
     def __init__(
         self,
         stream_type: StreamType,
-        api_key: str | None = None,
-        secret_key: str | None = None,
+        api_key: Secret | None = None,
+        secret_key: Secret | None = None,
         recv_timeout: float | None = None,
     ) -> None:
+        if api_key is not None and not isinstance(api_key, Secret):
+            raise TypeError("api_key must be a Secret value")
+        if secret_key is not None and not isinstance(secret_key, Secret):
+            raise TypeError("secret_key must be a Secret value")
         self.stream_type = stream_type
         self.connection_manager = ConnectionManager(recv_timeout=recv_timeout)
         self.subscription_manager = SubscriptionManager()
@@ -516,8 +521,8 @@ class BaseStreamManager(ABC):
         """Tell the venue to stop a stream."""
 
     @abstractmethod
-    def parse_order_stream(self, stream_data: StreamData) -> ExchangeOrder | None:
-        """Read an order update, or ``None`` when the message is not one."""
+    def parse_order_streams(self, stream_data: StreamData) -> list[ExchangeOrder]:
+        """Read every order update in a push, or an empty list when it is not one."""
 
     @abstractmethod
     def parse_mark_price_stream(self, stream_data: StreamData) -> MarkPrice | None:

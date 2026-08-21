@@ -30,15 +30,23 @@ an `ImportError` from inside a transport layer.
 A connector takes credential **values**:
 
 ```python
-from ohlryn.live import BinanceFuturesClient
+from ohlryn.live import BinanceFuturesClient, BybitFuturesClient, Secret
 
-client = BinanceFuturesClient(api_key=api_key, secret_key=secret_key)
+client = BinanceFuturesClient(api_key=Secret(api_key), secret_key=Secret(secret_key))
+# The same credential boundary applies to Bybit.
+bybit = BybitFuturesClient(api_key=Secret(api_key), secret_key=Secret(secret_key))
 ```
 
 `ohlryn.live` never reads an environment variable, never resolves an account
 profile, and never learns which account it is trading. A `LiveAccountProfile`
 records the *names* of the environment variables a deployment uses, and
 whatever resolves them passes the results in here.
+
+`Secret` redacts its string and representation; only its explicit `reveal()`
+method returns the raw value at a signing or authenticated transport boundary.
+Connector classes declare the required keyword names through
+`REQUIRED_CREDENTIALS`, so a resolver can validate configuration before any
+network access without branching on the venue.
 
 That split is what lets one connector serve more than one account, and it is
 why a credential cannot leak into a run artifact: this package never holds the
@@ -50,10 +58,11 @@ mapping between an account and its secret.
 await client.initialize()
 
 balances = await client.get_balance()
+settlement_balance = balances[client.balance_currency]
 positions = await client.get_positions()
 
 for position in positions:
-    print(position.symbol, position.position_amount, position.unrealized_pnl)
+    print(position.symbol, position.direction, position.position_amount)
 
 await client.close()
 ```
@@ -79,6 +88,13 @@ margin against the *mark* notional, which moves with the market.
 `ExchangePosition.initial_margin` is instead the margin committed at the entry
 average — what a caller reconciling against its own entries actually needs.
 
+**Position slot and direction are separate facts.**
+`ExchangePosition.position_side` preserves the venue's position-mode slot:
+`BOTH` in one-way mode, or `LONG`/`SHORT` in hedge mode. `direction` says
+whether the open quantity is actually long or short, and `position_amount` is
+always absolute. Leverage is a `float` because venues may publish fractional
+leverage.
+
 **An observed cost is not a modeled one.** `ObservedCostEvent` is a charge the
 exchange actually made. It is deliberately not the cost a backtest models, and
 the two must not be added together. Its `amount` is signed the way a ledger
@@ -103,6 +119,10 @@ emptily:
   would block every pair on every venue that publishes no leverage brackets.
 - `get_all_futures_pairs()` returns an empty list when a connector does not
   enumerate pairs, which is not the same as the venue listing none.
+- Bybit UTA exposes margin mode as an account-wide setting. The shared
+  `set_margin_mode(symbol, ...)` operation is deliberately unsupported there:
+  making that call change unrelated positions would violate its symbol-scoped
+  contract.
 
 ## Streams
 
@@ -110,12 +130,16 @@ A stream manager keeps a websocket connected and re-subscribes to what you
 asked for after any reconnect:
 
 ```python
-from ohlryn.live import BinanceStreamManager, StreamType
+from ohlryn.live import BinanceStreamManager, BybitStreamManager, StreamType
 
 stream = BinanceStreamManager(stream_type=StreamType.FUTURES)
 await stream.start()
 stream.add_stream_data_handler("btcusdt@markPrice@1s", on_mark_price)
 await stream.subscribe("btcusdt@markPrice@1s")
+
+bybit_stream = BybitStreamManager(stream_type=StreamType.FUTURES)
+await bybit_stream.start()
+await bybit_stream.subscribe("tickers.BTCUSDT")
 ```
 
 What you subscribed to outlives the connection. Binance closes any single
@@ -126,6 +150,23 @@ Market streams carry a receive timeout because they push continuously — silenc
 means the venue stopped delivering, and only a timeout tells that apart from a
 healthy socket. A private stream has none: an idle account is legitimately
 quiet, and a timeout there would reconnect a connection that is working.
+
+Bybit private sockets authenticate with an `auth` operation after every
+connection, including reconnects. Its streams use a JSON `ping` operation
+every twenty seconds. Linear ticker messages are a snapshot followed by
+partial deltas, so the manager merges deltas into the last snapshot and emits
+nothing if no complete snapshot is available yet.
+
+Private order pushes can contain more than one order. Call
+`parse_order_streams()` and consume every item in the returned list; a message
+that is not an order push returns an empty list.
+
+The Bybit V5 behavior above was checked against the official
+[API documentation](https://bybit-exchange.github.io/docs/v5/guide),
+[websocket contract](https://bybit-exchange.github.io/docs/v5/ws/connect), and
+[changelog](https://bybit-exchange.github.io/docs/changelog/v5) on 2026-08-21.
+Transport tests use deterministic response fixtures; they do not contact an
+account or place orders.
 
 ## Related
 

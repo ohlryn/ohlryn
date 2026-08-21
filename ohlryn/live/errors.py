@@ -66,8 +66,15 @@ class BinanceAPIError(ExchangeAPIError):
     venue = "binance"
 
 
+class BybitAPIError(ExchangeAPIError):
+    """A refusal from Bybit V5."""
+
+    venue = "bybit"
+
+
 __all__ = [
     "BinanceAPIError",
+    "BybitAPIError",
     "ExchangeAPIError",
     "LiveDependencyError",
     "LiveError",

@@ -15,14 +15,17 @@ serve more than one deployment.
 
 from __future__ import annotations
 
+from ohlryn.live.credentials import Secret
 from ohlryn.live.errors import (
     BinanceAPIError,
+    BybitAPIError,
     ExchangeAPIError,
     LiveDependencyError,
     LiveError,
 )
 from ohlryn.live.exchange.base import IExchange, UnsupportedOperation
 from ohlryn.live.exchange.binance import BinanceFuturesClient, BinanceStreamManager
+from ohlryn.live.exchange.bybit import BybitFuturesClient, BybitStreamManager
 from ohlryn.live.exchange.rate_limit import AsyncRateLimiter
 from ohlryn.live.exchange.stream import (
     BaseStreamManager,
@@ -35,6 +38,7 @@ from ohlryn.live.models import (
     ExchangeExecution,
     ExchangeOrder,
     ExchangePosition,
+    ExchangePositionDirection,
     ExchangePositionSide,
     MarginMode,
     MarkPrice,
@@ -55,12 +59,16 @@ __all__ = [
     "BinanceAPIError",
     "BinanceFuturesClient",
     "BinanceStreamManager",
+    "BybitAPIError",
+    "BybitFuturesClient",
+    "BybitStreamManager",
     "ConnectionManager",
     "ConnectionState",
     "ExchangeAPIError",
     "ExchangeExecution",
     "ExchangeOrder",
     "ExchangePosition",
+    "ExchangePositionDirection",
     "ExchangePositionSide",
     "IExchange",
     "LiveDependencyError",
@@ -71,6 +79,7 @@ __all__ = [
     "OrderFill",
     "OrderSide",
     "OrderStatus",
+    "Secret",
     "StreamData",
     "StreamType",
     "SubscriptionManager",

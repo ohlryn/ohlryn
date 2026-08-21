@@ -20,7 +20,12 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
 
-from ohlryn.live.exchange.binance._rest import BinanceFuturesClient, _float_field
+from ohlryn.live.credentials import Secret
+from ohlryn.live.exchange.binance._rest import (
+    BinanceFuturesClient,
+    _float_field,
+    _parse_time_in_force,
+)
 from ohlryn.live.exchange.stream import BaseStreamManager, _loads
 from ohlryn.live.models import (
     ExchangeOrder,
@@ -31,7 +36,6 @@ from ohlryn.live.models import (
     OrderStatus,
     StreamData,
     StreamType,
-    TimeInForce,
 )
 from ohlryn.models.trade import OrderType
 
@@ -66,7 +70,7 @@ def _parse_order_stream_payload(order_data: Mapping[str, Any]) -> ExchangeOrder:
         exec_qty=_float_field(order_data, "z"),
         # The stream publishes no cumulative quote value; callers derive it.
         exec_quote=0.0,
-        time_in_force=TimeInForce(order_data.get("f") or "GTC"),
+        time_in_force=_parse_time_in_force(order_data.get("f")),
         updated_at=datetime.fromtimestamp(int(order_data["T"]) / 1000, tz=UTC),
         commission=last_fill_commission,
         commission_asset=order_data.get("N") or "",
@@ -109,8 +113,8 @@ class BinanceStreamManager(BaseStreamManager):
     def __init__(
         self,
         stream_type: StreamType,
-        api_key: str | None = None,
-        secret_key: str | None = None,
+        api_key: Secret | None = None,
+        secret_key: Secret | None = None,
     ) -> None:
         if stream_type not in (StreamType.FUTURES, StreamType.PRIVATE):
             raise ValueError("stream type must be FUTURES or PRIVATE")
@@ -245,16 +249,16 @@ class BinanceStreamManager(BaseStreamManager):
         )
         return request_id
 
-    def parse_order_stream(self, stream_data: StreamData) -> ExchangeOrder | None:
-        """Read an ``ORDER_TRADE_UPDATE``, or ``None`` if it is not one."""
+    def parse_order_streams(self, stream_data: StreamData) -> list[ExchangeOrder]:
+        """Read an ``ORDER_TRADE_UPDATE``, or an empty list if it is not one."""
 
         if stream_data.stream != "ORDER_TRADE_UPDATE":
             logger.warning("not an order stream: %s", stream_data.stream)
-            return None
+            return []
         if not isinstance(stream_data.data, dict) or "o" not in stream_data.data:
             logger.warning("order event without an order payload")
-            return None
-        return _parse_order_stream_payload(stream_data.data["o"])
+            return []
+        return [_parse_order_stream_payload(stream_data.data["o"])]
 
     def parse_mark_price_stream(self, stream_data: StreamData) -> MarkPrice | None:
         """Read a mark price update, or ``None`` if it is not one."""
