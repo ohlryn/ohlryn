@@ -102,5 +102,6 @@ nav:
           - report-metrics.md
       - Trading live:
           - live-exchange.md
+          - live-execution.md
       - Validation:
           - validation-tools.md

@@ -54,6 +54,13 @@ Ohlryn(올린)은 외부 전략을 위한 research-to-live 트레이딩 프레�
   불변 canonical 리포트 입력, 스칼라와 구조화 metric 값, 그 위에 등록되는
   query-time 지표 묶음 definition.
 
+## 라이브 거래
+
+- [라이브 거래소 접속](live-exchange.md) — 인증된 connector transport, 정규화된
+  venue 관측, reconnect 동작.
+- [라이브 실행 생명주기](live-execution.md) — canonical 주문 identity, 단조 누적
+  체결, fail-closed cancel, checkpoint recovery, stateless query/command 경계.
+
 ## 검증
 
 - [범용 검증 도구](validation-tools.md) — 몬테카를로 거래 재표본추출과 캔들

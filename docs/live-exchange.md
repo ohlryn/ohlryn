@@ -7,12 +7,12 @@ happen.
 It is the only part of this package that authenticates and opens a socket, so
 it is installed separately and it never resolves a credential itself.
 
-!!! warning "This is connector access, not a running strategy"
+!!! warning "A connector is not the lifecycle owner"
 
-    Nothing here decides what to trade. There is no live engine, no order
-    lifecycle, no position manager and no scheduler in this package — a
-    connector does what it is told, once, by whoever calls it. Wiring one to a
-    strategy is a consumer's job.
+    Nothing here decides what to trade. A connector performs authenticated
+    transport and parsing. The separate [live execution lifecycle](live-execution.md)
+    owns canonical order state and recovery; strategy composition and scheduling
+    remain a consumer's job.
 
 ## Installing
 
@@ -170,6 +170,8 @@ account or place orders.
 
 ## Related
 
+- [Live execution lifecycle](live-execution.md) — canonical order identity,
+  cumulative fills, cancellation, recovery, and query/command boundaries
 - [Configuration and accounts](config-and-account.md) — where account and
   credential references are declared
 - [Market data acquisition](market-data-acquisition.md) — historical candles,

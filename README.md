@@ -132,9 +132,11 @@ What an exchange charged is kept apart from what a backtest modeled:
 `ObservedCostEvent` is a venue's ledger fact, signed so that positive means
 paid, and it carries no account identifier and no raw payload.
 
-This is connector access and not a running strategy — there is no live engine,
-order lifecycle, position manager or scheduler in this package. See the
-[live exchange contract](docs/live-exchange.md).
+The connector owns transport; the canonical `LiveExecutionCoordinator` owns
+order identity, cumulative fills, fail-closed cancellation and restart recovery.
+Strategy composition and scheduling remain consumer concerns. See the
+[live exchange contract](docs/live-exchange.md) and
+[live execution lifecycle](docs/live-execution.md).
 
 ## Trading calendar runtime
 

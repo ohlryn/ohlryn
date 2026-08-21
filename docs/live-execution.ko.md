@@ -1,0 +1,119 @@
+# 라이브 실행 생명주기
+
+`ohlryn.live.execution`은 라이브 주문의 정체성, 상태, 누적 체결 watermark,
+replay, timeout, restart recovery를 소유하는 canonical single source of truth입니다.
+`IExchange`를 조합하며 connector를 대체하거나 전략이 무엇을 거래할지 결정하지
+않습니다.
+
+## 공개 경계
+
+```python
+from ohlryn.live import (
+    ExecutionCheckpoint,
+    ExecutionPolicy,
+    ExecutionRepository,
+    EventSink,
+    LiveExecutionCoordinator,
+    OrderIntent,
+)
+```
+
+`LiveExecutionCoordinator`는 `submit()`, `cancel()`, `on_exchange_update()`,
+`tick()`, `recover()`, `reconcile_position()` 명령을 제공합니다. 소비자는
+`get_order()`, `orders()`, `pending_orders()`, `pending_pairs()`,
+`has_pending_order()`로 불변 snapshot을 질의합니다. 기존
+`ohlryn.strategy.RiskManager` protocol은 `get_entry_scale()`과
+`should_close_positions()`를 통해 소비합니다.
+
+stateless query/command adapter는 소비자 API를 이 메서드로 번역할 수 있습니다.
+하지만 state를 mirror하거나 두 번째 lifecycle owner가 되어서는 안 됩니다. Ohlryn은
+소비자의 account ID, bot 이름, credential resolver, database, notification vendor,
+deployment environment를 알지 않습니다.
+
+concrete risk service와 threshold는 composition 경계에 남습니다. coordinator는 두
+engine 질문을 위임하며, 두 번째 risk 구현을 정의하거나 승인된 `OrderIntent`의 크기를
+조용히 바꾸지 않습니다.
+
+## 주문 정체성과 상태
+
+`OrderIntent` 하나는 명시적인 `client_order_id`를 가진 한 번의 semantic attempt입니다.
+coordinator는 `create_order()`를 호출하기 전에 `SUBMITTING`을 checkpoint하므로,
+restart 후 불확실한 submission을 새 주문을 만들어 내지 않고 복구할 수 있습니다.
+관리 중인 client ID를 다시 쓰면 오류입니다.
+
+비종료 상태는 `SUBMITTING`, `PENDING`, `PARTIALLY_FILLED`, `CANCEL_PENDING`이고,
+종료 상태는 `FILLED`, `CANCELED`, `EXPIRED`, `REJECTED`입니다. 종료 상태는 바뀌지
+않습니다. 다만 retired identity 보존 기간 안의 늦은 관측은 fill watermark를 더
+진행시킬 수 있습니다.
+
+Cumulative filled quantity is a monotonic watermark. REST, WebSocket, recovery
+관측은 저장된 수량을 넘는 양의 차이만 적용합니다. 따라서 중복·out-of-order 관측은
+체결을 두 번 세거나 watermark를 뒤로 움직일 수 없습니다. 기본값으로 market order의
+부분 체결은 terminal cumulative 관측까지 미뤄 migration parity를 유지합니다.
+
+REST acknowledgement 전에 venue order ID만 가진 update가 오면 30초 동안 checkpoint해
+두었다가 identity를 알게 될 때 replay합니다. 단, 이 coordinator가 같은 pair의 pending
+order를 소유한 동안 들어온 partial 또는 filled 관측만 대상입니다. 소유하지 않은 account
+stream event는 흡수하지 않습니다. terminal identity는 늦은 fill 매칭을 위해 5분간
+유지합니다. connector가 받는 symbol alias는 같은 per-pair lock으로 합쳐집니다.
+
+`FILL_APPLIED`는 양의 quantity·quote delta, 파생 fill price, side, order role,
+strategy ID, 누적 watermark를 담습니다. stream에 cumulative quote가 없으면 coordinator가
+cumulative quantity와 average price로 파생합니다.
+
+## Timeout과 cancel
+
+A cancel response is only a transport acknowledgement. `cancel()`은 connector를
+호출하기 전에 `CANCEL_PENDING`으로 들어가고, REST나 WebSocket이 terminal status를
+확인할 때까지 pending ownership을 유지합니다.
+
+process가 `CANCEL_PENDING` checkpoint 뒤 transport 전에 멈추거나 connector가 자체
+transport retry를 소진하면, 이후 `tick()`이 주문을 조회하고 여전히 open일 때 cancel을
+다시 보냅니다. 같은 cancel command를 반복하는 것이며 replacement order가 아닙니다.
+
+order deadline이 지나면 `tick()`은 같은 주문을 읽고 여전히 open이면 cancel을
+요청합니다. That action never becomes a second semantic order attempt. query가 관측을
+돌려주지 않으면 coordinator는 ownership을 유지하고 `RECOVERY_REQUIRED`를 내보낸 뒤
+다시 확인합니다. 메모리에서 cancel 처리하거나 replacement를 만들지 않습니다.
+connector-level transport retry는 별개입니다.
+
+## Checkpoint, outbox, recovery
+
+`ExecutionRepository.save_checkpoint()`는 coordinator writer 하나에 대해 완전한
+`ExecutionCheckpoint` 하나를 atomic replace해야 합니다. 이 aggregate에는 주문,
+누적 watermark, unmatched update, pending event가 함께 들어갑니다.
+
+event는 `EventSink.emit()` 전에 checkpoint되고 호출 성공 전까지 pending으로 남습니다.
+sink 실패는 durable order command를 막지 않습니다. recovery나 이후 lifecycle pass가
+같은 `event_id`로 다시 전달합니다. 이는 at-least-once delivery 계약이며 sink-side
+idempotency가 필요합니다. It is not an exactly-once guarantee across the repository
+and an external database, notification, or other side effect. multi-writer fencing은
+이 계약 밖입니다.
+
+Absence from an open-order snapshot is not terminal evidence. `recover()`는 소유한
+주문을 명시적으로 식별하는 관측만 적용합니다. snapshot에 없는 주문은 이후 terminal
+관측이 결과를 확인할 때까지 계속 소유합니다.
+
+## Position reconciliation
+
+`reconcile_position()`은 소비자의 trade book을 바꾸지 않고 분류합니다. `MATCHED`,
+`DEFERRED_RECENT_FILL`, `MISSING`, `DISCOVERED`, `QUANTITY_CHANGED`, `SIDE_CHANGED`를
+반환합니다. fill 후 30초 동안 missing position은 `DEFERRED_RECENT_FILL`입니다.
+호출자가 venue minimum quantity를 넘기면 그보다 작은 dust는 absent로 취급합니다.
+일시적이지 않은 mismatch는 모두 persisted `POSITION_RECONCILIATION_REQUIRED` event를
+`INFO` severity로 발행하고 expected/observed direction과 quantity를 담습니다.
+recent-fill deferral은 legacy `WARNING` 가시성을 유지합니다. routing과 rendering은
+소비자가 소유하며 canonical 계층은 이를 새로운 critical alert 정책으로 승격하지
+않습니다.
+
+## 거래소 근거
+
+fail-closed cancel과 watermark 규칙은 현재 공식 venue 계약과 일치합니다.
+[Bybit cancellation](https://bybit-exchange.github.io/docs/v5/order/cancel-order)은
+비동기이며, [Bybit private order stream](https://bybit-exchange.github.io/docs/v5/websocket/private/order)은
+중복 terminal message와 cumulative execution quantity를 명시합니다.
+[Binance USD-M cancel response](https://developers.binance.com/docs/derivatives/usds-margined-futures/trade/rest-api/Cancel-Order)는
+누적 `executedQty`와 client order identity를 반환합니다.
+
+connector 설정과 parsing은
+[Live exchange access](live-exchange.md)에 계속 기록합니다.

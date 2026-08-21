@@ -59,6 +59,14 @@ to: what is true, stated normatively, for when you need the exact rule.
   reading, immutable canonical report inputs, scalar and structured metric
   values, and the query-time metric-set definitions registered over them.
 
+## Trading live
+
+- [Live exchange access](live-exchange.md) — authenticated connector transport,
+  normalized venue observations, and reconnect behavior.
+- [Live execution lifecycle](live-execution.md) — canonical order identity,
+  monotonic cumulative fills, fail-closed cancellation, checkpoint recovery,
+  and stateless query/command boundaries.
+
 ## Validation
 
 - [Generic validation tools](validation-tools.md) — Monte Carlo trade

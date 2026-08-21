@@ -1,0 +1,993 @@
+"""Canonical order lifecycle coordination over a live exchange connector.
+
+The coordinator owns the meaning of a pending order and its cumulative fill
+watermark.  A connector owns transport; a consumer owns strategy and account
+composition.  In particular, this module never resolves credentials and never
+knows a database or notification vendor.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import math
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from enum import StrEnum
+from typing import Protocol
+
+from ohlryn._validation import require_utc_datetime
+from ohlryn.live.exchange.base import IExchange
+from ohlryn.live.models import (
+    ExchangeOrder,
+    ExchangePosition,
+    ExchangePositionDirection,
+    OrderSide,
+    OrderStatus,
+)
+from ohlryn.models.trade import OrderType
+from ohlryn.strategy.services import RiskManager
+
+
+class ExecutionStatus(StrEnum):
+    """Canonical state of an order managed by the live execution loop."""
+
+    SUBMITTING = "submitting"
+    PENDING = "pending"
+    PARTIALLY_FILLED = "partially_filled"
+    CANCEL_PENDING = "cancel_pending"
+    FILLED = "filled"
+    CANCELED = "canceled"
+    EXPIRED = "expired"
+    REJECTED = "rejected"
+
+    @property
+    def is_terminal(self) -> bool:
+        return self in {
+            ExecutionStatus.FILLED,
+            ExecutionStatus.CANCELED,
+            ExecutionStatus.EXPIRED,
+            ExecutionStatus.REJECTED,
+        }
+
+
+class ExecutionOrderRole(StrEnum):
+    PRIMARY = "primary"
+    PROTECTIVE = "protective"
+
+
+class ExecutionEventKind(StrEnum):
+    """Facts emitted by the lifecycle, independent of an operations transport."""
+
+    SUBMISSION_REGISTERED = "submission_registered"
+    ORDER_ACCEPTED = "order_accepted"
+    FILL_APPLIED = "fill_applied"
+    CANCEL_REQUESTED = "cancel_requested"
+    TERMINAL_CONFIRMED = "terminal_confirmed"
+    RECOVERY_REQUIRED = "recovery_required"
+    POSITION_RECONCILIATION_REQUIRED = "position_reconciliation_required"
+
+
+class ExecutionEventSeverity(StrEnum):
+    INFO = "info"
+    WARNING = "warning"
+    CRITICAL = "critical"
+
+
+class PositionReconciliationKind(StrEnum):
+    MATCHED = "matched"
+    DEFERRED_RECENT_FILL = "deferred_recent_fill"
+    MISSING = "missing"
+    DISCOVERED = "discovered"
+    QUANTITY_CHANGED = "quantity_changed"
+    SIDE_CHANGED = "side_changed"
+
+
+class LiveExecutionError(Exception):
+    """Base error for canonical live execution."""
+
+
+class DuplicateOrderError(LiveExecutionError):
+    """Raised when a client order id is already owned by the coordinator."""
+
+
+class UnknownOrderError(LiveExecutionError):
+    """Raised when a command names no managed order."""
+
+
+@dataclass(frozen=True, slots=True)
+class ExecutionPolicy:
+    """Lifecycle timing policy; transport retry remains connector-owned."""
+
+    order_timeout: timedelta = timedelta(seconds=10)
+    cancel_confirmation_interval: timedelta = timedelta(seconds=10)
+    unmatched_update_ttl: timedelta = timedelta(seconds=30)
+    retired_order_ttl: timedelta = timedelta(minutes=5)
+    missing_position_grace: timedelta = timedelta(seconds=30)
+    defer_market_partial_fills: bool = True
+
+    def __post_init__(self) -> None:
+        for name in (
+            "order_timeout",
+            "cancel_confirmation_interval",
+            "unmatched_update_ttl",
+            "retired_order_ttl",
+            "missing_position_grace",
+        ):
+            value = getattr(self, name)
+            if not isinstance(value, timedelta) or value <= timedelta(0):
+                raise ValueError(f"execution policy {name} must be a positive timedelta")
+        if type(self.defer_market_partial_fills) is not bool:
+            raise TypeError("execution policy defer_market_partial_fills must be bool")
+
+
+@dataclass(frozen=True, slots=True)
+class OrderIntent:
+    """One explicit semantic order attempt.
+
+    ``client_order_id`` is supplied by the composition root so it can be
+    registered durably before the connector is called.  Reusing an id is never
+    interpreted as permission to create a replacement order.
+    """
+
+    client_order_id: str
+    symbol: str
+    side: OrderSide
+    order_type: OrderType
+    amount: float
+    price: float | None = None
+    reduce_only: bool = False
+    timeout: timedelta | None = None
+    role: ExecutionOrderRole = ExecutionOrderRole.PRIMARY
+    strategy_id: str | None = None
+
+    def __post_init__(self) -> None:
+        if type(self.client_order_id) is not str or not self.client_order_id.strip():
+            raise ValueError("order intent client_order_id must be a non-empty string")
+        if type(self.symbol) is not str or not self.symbol.strip():
+            raise ValueError("order intent symbol must be a non-empty string")
+        if not isinstance(self.side, OrderSide):
+            raise TypeError("order intent side must be OrderSide")
+        if not isinstance(self.order_type, OrderType):
+            raise TypeError("order intent order_type must be OrderType")
+        if not _positive_finite(self.amount):
+            raise ValueError("order intent amount must be positive and finite")
+        if self.price is not None and not _positive_finite(self.price):
+            raise ValueError("order intent price must be positive and finite when provided")
+        if self.order_type in {OrderType.LIMIT, OrderType.STOP_MARKET} and self.price is None:
+            raise ValueError(f"order intent price is required for {self.order_type.value}")
+        if self.timeout is not None and (
+            not isinstance(self.timeout, timedelta) or self.timeout <= timedelta(0)
+        ):
+            raise ValueError("order intent timeout must be a positive timedelta")
+        if not isinstance(self.role, ExecutionOrderRole):
+            raise TypeError("order intent role must be ExecutionOrderRole")
+        if self.strategy_id is not None and (
+            type(self.strategy_id) is not str or not self.strategy_id.strip()
+        ):
+            raise ValueError("order intent strategy_id must be a non-empty string when provided")
+
+
+@dataclass(frozen=True, slots=True)
+class ExecutionOrderSnapshot:
+    client_order_id: str
+    order_id: str | None
+    symbol: str
+    side: OrderSide
+    order_type: OrderType
+    amount: float
+    price: float | None
+    reduce_only: bool
+    role: ExecutionOrderRole
+    strategy_id: str | None
+    status: ExecutionStatus
+    cumulative_filled_quantity: float
+    cumulative_filled_quote: float
+    average_fill_price: float
+    created_at: datetime
+    updated_at: datetime
+    deadline: datetime
+    cancel_requested_at: datetime | None
+    last_fill_at: datetime | None
+    event_sequence: int
+
+
+@dataclass(frozen=True, slots=True)
+class ExecutionEvent:
+    event_id: str
+    kind: ExecutionEventKind
+    severity: ExecutionEventSeverity
+    client_order_id: str | None
+    order_id: str | None
+    symbol: str
+    occurred_at: datetime
+    status: ExecutionStatus | None
+    strategy_id: str | None = None
+    side: OrderSide | None = None
+    order_type: OrderType | None = None
+    role: ExecutionOrderRole | None = None
+    fill_quantity: float = 0.0
+    fill_quote: float = 0.0
+    fill_price: float = 0.0
+    cumulative_filled_quantity: float = 0.0
+    cumulative_filled_quote: float = 0.0
+    position_reconciliation: PositionReconciliationKind | None = None
+    expected_position_direction: ExchangePositionDirection | None = None
+    expected_position_quantity: float | None = None
+    observed_position_direction: ExchangePositionDirection | None = None
+    observed_position_quantity: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class BufferedExchangeUpdate:
+    received_at: datetime
+    update: ExchangeOrder
+
+
+@dataclass(frozen=True, slots=True)
+class PositionExpectation:
+    symbol: str
+    direction: ExchangePositionDirection
+    quantity: float
+
+    def __post_init__(self) -> None:
+        if type(self.symbol) is not str or not self.symbol.strip():
+            raise ValueError("position expectation symbol must be a non-empty string")
+        if not isinstance(self.direction, ExchangePositionDirection):
+            raise TypeError("position expectation direction must be ExchangePositionDirection")
+        if not _positive_finite(self.quantity):
+            raise ValueError("position expectation quantity must be positive and finite")
+
+
+@dataclass(frozen=True, slots=True)
+class PositionReconciliation:
+    kind: PositionReconciliationKind
+    expected: PositionExpectation | None
+    observed: ExchangePosition | None
+
+
+@dataclass(frozen=True, slots=True)
+class ExecutionCheckpoint:
+    """One atomically replaceable aggregate snapshot.
+
+    Saving one checkpoint must be atomic from the repository's perspective.
+    Event delivery is intentionally only at-least-once: an event remains in
+    ``pending_events`` until its sink call succeeds, so a crash may redeliver
+    the same ``event_id`` but cannot require the coordinator to invent a fill.
+    """
+
+    version: int
+    revision: int
+    saved_at: datetime
+    orders: tuple[ExecutionOrderSnapshot, ...]
+    unmatched_updates: tuple[BufferedExchangeUpdate, ...]
+    pending_events: tuple[ExecutionEvent, ...]
+    position_event_sequence: int
+
+
+class ExecutionRepository(Protocol):
+    """Durable checkpoint boundary supplied by the consumer."""
+
+    async def load_checkpoint(self) -> ExecutionCheckpoint | None: ...
+
+    async def save_checkpoint(self, checkpoint: ExecutionCheckpoint) -> None: ...
+
+
+class EventSink(Protocol):
+    """Idempotent consumer of canonical execution events."""
+
+    async def emit(self, event: ExecutionEvent) -> None: ...
+
+
+class Clock(Protocol):
+    def now(self) -> datetime: ...
+
+
+class SystemClock:
+    def now(self) -> datetime:
+        return datetime.now(tz=UTC)
+
+
+@dataclass(slots=True)
+class _ManagedOrder:
+    intent: OrderIntent
+    order_id: str | None
+    status: ExecutionStatus
+    cumulative_filled_quantity: float
+    cumulative_filled_quote: float
+    average_fill_price: float
+    created_at: datetime
+    updated_at: datetime
+    deadline: datetime
+    cancel_requested_at: datetime | None = None
+    last_fill_at: datetime | None = None
+    event_sequence: int = 0
+
+    def snapshot(self) -> ExecutionOrderSnapshot:
+        return ExecutionOrderSnapshot(
+            client_order_id=self.intent.client_order_id,
+            order_id=self.order_id,
+            symbol=self.intent.symbol,
+            side=self.intent.side,
+            order_type=self.intent.order_type,
+            amount=self.intent.amount,
+            price=self.intent.price,
+            reduce_only=self.intent.reduce_only,
+            role=self.intent.role,
+            strategy_id=self.intent.strategy_id,
+            status=self.status,
+            cumulative_filled_quantity=self.cumulative_filled_quantity,
+            cumulative_filled_quote=self.cumulative_filled_quote,
+            average_fill_price=self.average_fill_price,
+            created_at=self.created_at,
+            updated_at=self.updated_at,
+            deadline=self.deadline,
+            cancel_requested_at=self.cancel_requested_at,
+            last_fill_at=self.last_fill_at,
+            event_sequence=self.event_sequence,
+        )
+
+
+def _positive_finite(value: object) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+        and float(value) > 0
+    )
+
+
+def _pair_key(symbol: str) -> str:
+    """Collapse connector-accepted aliases onto one pair serialization key."""
+
+    base_symbol = symbol.split(":", maxsplit=1)[0]
+    return base_symbol.replace("/", "").upper()
+
+
+def _execution_status(status: OrderStatus) -> ExecutionStatus:
+    return {
+        OrderStatus.PENDING: ExecutionStatus.PENDING,
+        OrderStatus.PARTIALLY_FILLED: ExecutionStatus.PARTIALLY_FILLED,
+        OrderStatus.FILLED: ExecutionStatus.FILLED,
+        OrderStatus.CANCELED: ExecutionStatus.CANCELED,
+        OrderStatus.EXPIRED: ExecutionStatus.EXPIRED,
+        OrderStatus.EXPIRED_IN_MATCH: ExecutionStatus.EXPIRED,
+        OrderStatus.REJECTED: ExecutionStatus.REJECTED,
+    }[status]
+
+
+class LiveExecutionCoordinator:
+    """Single source of truth for live order lifecycle state."""
+
+    def __init__(
+        self,
+        exchange: IExchange,
+        repository: ExecutionRepository,
+        event_sink: EventSink,
+        *,
+        policy: ExecutionPolicy | None = None,
+        clock: Clock | None = None,
+        risk_manager: RiskManager | None = None,
+    ) -> None:
+        self._exchange = exchange
+        self._repository = repository
+        self._event_sink = event_sink
+        self._policy = policy or ExecutionPolicy()
+        self._clock = clock or SystemClock()
+        self._risk_manager = risk_manager
+        self._orders: dict[str, _ManagedOrder] = {}
+        self._client_id_by_order_id: dict[str, str] = {}
+        self._pair_locks: dict[str, asyncio.Lock] = {}
+        self._checkpoint_lock = asyncio.Lock()
+        self._unmatched_updates: list[BufferedExchangeUpdate] = []
+        self._pending_events: list[ExecutionEvent] = []
+        self._revision = 0
+        self._position_event_sequence = 0
+
+    def get_order(self, client_order_id: str) -> ExecutionOrderSnapshot | None:
+        """Return an immutable read model without exposing lifecycle storage."""
+
+        order = self._orders.get(client_order_id)
+        return order.snapshot() if order is not None else None
+
+    def orders(self, symbol: str | None = None) -> tuple[ExecutionOrderSnapshot, ...]:
+        return tuple(
+            order.snapshot()
+            for order in self._orders.values()
+            if symbol is None or _pair_key(order.intent.symbol) == _pair_key(symbol)
+        )
+
+    def pending_orders(
+        self,
+        symbol: str | None = None,
+        *,
+        strategy_id: str | None = None,
+        include_protective: bool = False,
+    ) -> tuple[ExecutionOrderSnapshot, ...]:
+        return tuple(
+            order.snapshot()
+            for order in self._orders.values()
+            if not order.status.is_terminal
+            and (symbol is None or _pair_key(order.intent.symbol) == _pair_key(symbol))
+            and (strategy_id is None or order.intent.strategy_id == strategy_id)
+            and (include_protective or order.intent.role is ExecutionOrderRole.PRIMARY)
+        )
+
+    def pending_pairs(
+        self,
+        symbols: set[str] | frozenset[str] | None = None,
+        *,
+        include_protective: bool = False,
+    ) -> frozenset[str]:
+        symbol_keys = None if symbols is None else {_pair_key(symbol) for symbol in symbols}
+        return frozenset(
+            order.symbol
+            for order in self.pending_orders(include_protective=include_protective)
+            if symbol_keys is None or _pair_key(order.symbol) in symbol_keys
+        )
+
+    def has_pending_order(
+        self,
+        symbol: str,
+        *,
+        strategy_id: str | None = None,
+        include_protective: bool = False,
+    ) -> bool:
+        return bool(
+            self.pending_orders(
+                symbol,
+                strategy_id=strategy_id,
+                include_protective=include_protective,
+            )
+        )
+
+    def get_entry_scale(self, strategy_id: str, current_time: datetime) -> float:
+        """Delegate the existing engine risk question without owning risk policy."""
+
+        query_time = require_utc_datetime(current_time, "risk entry-scale query time")
+        if self._risk_manager is None:
+            return 1.0
+        return float(self._risk_manager.get_entry_scale(strategy_id, query_time))
+
+    def should_close_positions(self, strategy_id: str, current_time: datetime) -> bool:
+        """Delegate the existing engine risk question without owning positions."""
+
+        query_time = require_utc_datetime(current_time, "risk close query time")
+        if self._risk_manager is None:
+            return False
+        return bool(self._risk_manager.should_close_positions(strategy_id, query_time))
+
+    async def submit(self, intent: OrderIntent) -> ExecutionOrderSnapshot:
+        """Register intent before transport use, then apply the venue acknowledgement."""
+
+        if not isinstance(intent, OrderIntent):
+            raise TypeError("live execution submit requires OrderIntent")
+        lock = self._pair_locks.setdefault(_pair_key(intent.symbol), asyncio.Lock())
+        async with lock:
+            if intent.client_order_id in self._orders:
+                raise DuplicateOrderError(
+                    f"client order id is already managed: {intent.client_order_id}"
+                )
+            now = require_utc_datetime(self._clock.now(), "execution clock now")
+            order = _ManagedOrder(
+                intent=intent,
+                order_id=None,
+                status=ExecutionStatus.SUBMITTING,
+                cumulative_filled_quantity=0.0,
+                cumulative_filled_quote=0.0,
+                average_fill_price=0.0,
+                created_at=now,
+                updated_at=now,
+                deadline=now + (intent.timeout or self._policy.order_timeout),
+            )
+            self._orders[intent.client_order_id] = order
+            self._append_event(order, ExecutionEventKind.SUBMISSION_REGISTERED)
+            await self._save_and_flush()
+
+            acknowledgement = await self._exchange.create_order(
+                symbol=intent.symbol,
+                side=intent.side.value,
+                order_type=intent.order_type.value,
+                amount=intent.amount,
+                client_order_id=intent.client_order_id,
+                price=intent.price,
+                reduce_only=intent.reduce_only,
+            )
+            self._apply_exchange_update(order, acknowledgement)
+            self._replay_unmatched_updates(order)
+            await self._save_and_flush()
+            return order.snapshot()
+
+    async def on_exchange_update(self, update: ExchangeOrder) -> ExecutionOrderSnapshot | None:
+        """Apply one REST or WebSocket observation through the cumulative watermark."""
+
+        if not isinstance(update, ExchangeOrder):
+            raise TypeError("live execution update requires ExchangeOrder")
+        order = self._find_order(update)
+        if order is None:
+            if (
+                update.order_id
+                and update.status
+                in {
+                    OrderStatus.PARTIALLY_FILLED,
+                    OrderStatus.FILLED,
+                }
+                and any(
+                    not pending.status.is_terminal
+                    and _pair_key(pending.intent.symbol) == _pair_key(update.symbol)
+                    for pending in self._orders.values()
+                )
+            ):
+                now = require_utc_datetime(self._clock.now(), "execution clock now")
+                self._expire_unmatched_updates(now)
+                self._unmatched_updates.append(BufferedExchangeUpdate(now, update))
+                await self._save_and_flush()
+            return None
+        lock = self._pair_locks.setdefault(_pair_key(order.intent.symbol), asyncio.Lock())
+        async with lock:
+            order = self._find_order(update)
+            if order is None:
+                return None
+            self._apply_exchange_update(order, update)
+            self._replay_unmatched_updates(order)
+            await self._save_and_flush()
+            return order.snapshot()
+
+    async def cancel(self, client_order_id: str) -> ExecutionOrderSnapshot:
+        """Request cancellation without treating its transport ACK as terminal."""
+
+        order = self._orders.get(client_order_id)
+        if order is None:
+            raise UnknownOrderError(f"managed order not found: {client_order_id}")
+        lock = self._pair_locks.setdefault(_pair_key(order.intent.symbol), asyncio.Lock())
+        async with lock:
+            order = self._orders.get(client_order_id)
+            if order is None:
+                raise UnknownOrderError(f"managed order not found: {client_order_id}")
+            if order.status.is_terminal:
+                return order.snapshot()
+            now = require_utc_datetime(self._clock.now(), "execution clock now")
+            await self._request_cancel_unlocked(order, now)
+            return order.snapshot()
+
+    async def tick(self, now: datetime) -> tuple[ExecutionOrderSnapshot, ...]:
+        """Poll due orders and request cancellation without semantic replacement."""
+
+        current = require_utc_datetime(now, "live execution tick now")
+        unmatched_count = len(self._unmatched_updates)
+        self._expire_unmatched_updates(current)
+        retired_count = self._expire_retired_orders(current)
+        if len(self._unmatched_updates) != unmatched_count or retired_count:
+            await self._save_and_flush()
+        due_client_ids = [
+            order.intent.client_order_id
+            for order in self._orders.values()
+            if not order.status.is_terminal and order.deadline <= current
+        ]
+        changed: list[ExecutionOrderSnapshot] = []
+        for client_order_id in due_client_ids:
+            order = self._orders.get(client_order_id)
+            if order is None:
+                continue
+            lock = self._pair_locks.setdefault(_pair_key(order.intent.symbol), asyncio.Lock())
+            async with lock:
+                order = self._orders.get(client_order_id)
+                if order is None or order.status.is_terminal or order.deadline > current:
+                    continue
+                observation = await self._exchange.get_order(
+                    symbol=order.intent.symbol,
+                    order_id=order.order_id,
+                    client_order_id=order.intent.client_order_id,
+                )
+                if observation is None:
+                    order.deadline = current + self._policy.cancel_confirmation_interval
+                    order.updated_at = max(order.updated_at, current)
+                    self._append_event(
+                        order,
+                        ExecutionEventKind.RECOVERY_REQUIRED,
+                        severity=ExecutionEventSeverity.WARNING,
+                    )
+                    await self._save_and_flush()
+                    changed.append(order.snapshot())
+                    continue
+
+                self._apply_exchange_update(order, observation)
+                self._replay_unmatched_updates(order)
+                await self._save_and_flush()
+                if order.status.is_terminal:
+                    changed.append(order.snapshot())
+                    continue
+                await self._request_cancel_unlocked(order, current)
+                changed.append(order.snapshot())
+        return tuple(changed)
+
+    async def recover(
+        self,
+        exchange_snapshot: list[ExchangeOrder] | tuple[ExchangeOrder, ...],
+    ) -> tuple[ExecutionOrderSnapshot, ...]:
+        """Restore one checkpoint and reconcile only explicitly observed orders.
+
+        Absence from an open-order snapshot is not terminal evidence.  A known
+        order remains owned until an exchange observation names a terminal
+        status, so restart cannot silently turn uncertainty into cancellation.
+        """
+
+        if self._orders:
+            raise LiveExecutionError("live execution recovery requires an empty coordinator")
+        checkpoint = await self._repository.load_checkpoint()
+        if checkpoint is None:
+            return ()
+        if not isinstance(checkpoint, ExecutionCheckpoint) or checkpoint.version != 1:
+            raise LiveExecutionError("unsupported live execution checkpoint version")
+
+        self._revision = checkpoint.revision
+        self._position_event_sequence = checkpoint.position_event_sequence
+        self._pending_events = list(checkpoint.pending_events)
+        self._unmatched_updates = list(checkpoint.unmatched_updates)
+        for snapshot in checkpoint.orders:
+            timeout = snapshot.deadline - snapshot.created_at
+            intent = OrderIntent(
+                client_order_id=snapshot.client_order_id,
+                symbol=snapshot.symbol,
+                side=snapshot.side,
+                order_type=snapshot.order_type,
+                amount=snapshot.amount,
+                price=snapshot.price,
+                reduce_only=snapshot.reduce_only,
+                role=snapshot.role,
+                strategy_id=snapshot.strategy_id,
+                timeout=timeout if timeout > timedelta(0) else self._policy.order_timeout,
+            )
+            recovered_order = _ManagedOrder(
+                intent=intent,
+                order_id=snapshot.order_id,
+                status=snapshot.status,
+                cumulative_filled_quantity=snapshot.cumulative_filled_quantity,
+                cumulative_filled_quote=snapshot.cumulative_filled_quote,
+                average_fill_price=snapshot.average_fill_price,
+                created_at=snapshot.created_at,
+                updated_at=snapshot.updated_at,
+                deadline=snapshot.deadline,
+                cancel_requested_at=snapshot.cancel_requested_at,
+                last_fill_at=snapshot.last_fill_at,
+                event_sequence=snapshot.event_sequence,
+            )
+            self._orders[intent.client_order_id] = recovered_order
+            self._pair_locks.setdefault(_pair_key(intent.symbol), asyncio.Lock())
+            if recovered_order.order_id:
+                self._client_id_by_order_id[recovered_order.order_id] = intent.client_order_id
+
+        if self._pending_events:
+            await self._save_and_flush()
+
+        for observation in exchange_snapshot:
+            matched_order = self._find_order(observation)
+            if matched_order is None:
+                continue
+            lock = self._pair_locks[_pair_key(matched_order.intent.symbol)]
+            async with lock:
+                matched_order = self._find_order(observation)
+                if matched_order is None:
+                    continue
+                self._apply_exchange_update(matched_order, observation)
+                self._replay_unmatched_updates(matched_order)
+                await self._save_and_flush()
+        return self.orders()
+
+    async def reconcile_position(
+        self,
+        expected: PositionExpectation | None,
+        observed: ExchangePosition | None,
+        *,
+        now: datetime,
+        minimum_quantity: float | None = None,
+    ) -> PositionReconciliation:
+        """Classify a position snapshot without mutating a consumer's trade book."""
+
+        current = require_utc_datetime(now, "position reconciliation now")
+        if expected is not None and not isinstance(expected, PositionExpectation):
+            raise TypeError("position reconciliation expected must be PositionExpectation")
+        if observed is not None and not isinstance(observed, ExchangePosition):
+            raise TypeError("position reconciliation observed must be ExchangePosition")
+        if minimum_quantity is not None and not _positive_finite(minimum_quantity):
+            raise ValueError("position reconciliation minimum_quantity must be positive and finite")
+        symbol = expected.symbol if expected is not None else observed.symbol if observed else ""
+        lock = self._pair_locks.setdefault(_pair_key(symbol), asyncio.Lock())
+        async with lock:
+            if (
+                observed is not None
+                and minimum_quantity is not None
+                and observed.position_amount < minimum_quantity
+            ):
+                observed = None
+            if expected is None:
+                kind = (
+                    PositionReconciliationKind.MATCHED
+                    if observed is None
+                    else PositionReconciliationKind.DISCOVERED
+                )
+            elif observed is None:
+                latest_fill = max(
+                    (
+                        order.last_fill_at
+                        for order in self._orders.values()
+                        if _pair_key(order.intent.symbol) == _pair_key(expected.symbol)
+                        and order.last_fill_at is not None
+                    ),
+                    default=None,
+                )
+                kind = (
+                    PositionReconciliationKind.DEFERRED_RECENT_FILL
+                    if latest_fill is not None
+                    and current - latest_fill <= self._policy.missing_position_grace
+                    else PositionReconciliationKind.MISSING
+                )
+            elif expected.direction is not observed.direction:
+                kind = PositionReconciliationKind.SIDE_CHANGED
+            elif not math.isclose(
+                expected.quantity,
+                observed.position_amount,
+                rel_tol=1e-9,
+                abs_tol=1e-12,
+            ):
+                kind = PositionReconciliationKind.QUANTITY_CHANGED
+            else:
+                kind = PositionReconciliationKind.MATCHED
+
+            result = PositionReconciliation(kind, expected, observed)
+            if kind is not PositionReconciliationKind.MATCHED:
+                self._append_position_event(result, symbol, current)
+                await self._save_and_flush()
+            return result
+
+    async def _request_cancel_unlocked(self, order: _ManagedOrder, now: datetime) -> None:
+        if order.status is not ExecutionStatus.CANCEL_PENDING:
+            order.status = ExecutionStatus.CANCEL_PENDING
+            order.cancel_requested_at = now
+            self._append_event(order, ExecutionEventKind.CANCEL_REQUESTED)
+        order.updated_at = max(order.updated_at, now)
+        order.deadline = now + self._policy.cancel_confirmation_interval
+        await self._save_and_flush()
+        await self._exchange.cancel_order(
+            symbol=order.intent.symbol,
+            order_id=order.order_id,
+            client_order_id=order.intent.client_order_id,
+        )
+
+    def checkpoint(self) -> ExecutionCheckpoint:
+        now = require_utc_datetime(self._clock.now(), "execution clock now")
+        return ExecutionCheckpoint(
+            version=1,
+            revision=self._revision,
+            saved_at=now,
+            orders=self.orders(),
+            unmatched_updates=tuple(self._unmatched_updates),
+            pending_events=tuple(self._pending_events),
+            position_event_sequence=self._position_event_sequence,
+        )
+
+    def _find_order(self, update: ExchangeOrder) -> _ManagedOrder | None:
+        if update.client_order_id and update.client_order_id in self._orders:
+            return self._orders[update.client_order_id]
+        client_order_id = self._client_id_by_order_id.get(str(update.order_id))
+        return self._orders.get(client_order_id) if client_order_id is not None else None
+
+    def _apply_exchange_update(self, order: _ManagedOrder, update: ExchangeOrder) -> None:
+        update_time = require_utc_datetime(update.updated_at, "exchange order updated_at")
+        if update.order_id:
+            order.order_id = str(update.order_id)
+            self._client_id_by_order_id[order.order_id] = order.intent.client_order_id
+        if (
+            self._policy.defer_market_partial_fills
+            and update.type is OrderType.MARKET
+            and update.status is OrderStatus.PARTIALLY_FILLED
+        ):
+            return
+
+        previous_quantity = order.cumulative_filled_quantity
+        previous_quote = order.cumulative_filled_quote
+        observed_quantity = float(update.exec_qty)
+        next_quantity = max(previous_quantity, observed_quantity)
+        fill_delta = next_quantity - previous_quantity
+        reported_quote = float(update.exec_quote)
+        if reported_quote <= 0 and update.avg_price > 0:
+            reported_quote = float(update.avg_price) * observed_quantity
+        quote_observation_is_current = observed_quantity > previous_quantity or (
+            math.isclose(observed_quantity, previous_quantity, rel_tol=1e-9, abs_tol=1e-12)
+            and update_time >= order.updated_at
+        )
+        next_quote = (
+            max(previous_quote, reported_quote) if quote_observation_is_current else previous_quote
+        )
+        order.cumulative_filled_quote = next_quote
+        if fill_delta > 0:
+            order.cumulative_filled_quantity = next_quantity
+            if update.avg_price > 0:
+                order.average_fill_price = float(update.avg_price)
+            order.last_fill_at = max(order.last_fill_at or update_time, update_time)
+
+        observed_status = _execution_status(update.status)
+        was_terminal = order.status.is_terminal
+        if not was_terminal:
+            if observed_status.is_terminal:
+                order.status = observed_status
+            elif order.status is ExecutionStatus.CANCEL_PENDING:
+                pass
+            elif next_quantity > 0 or observed_status is ExecutionStatus.PARTIALLY_FILLED:
+                order.status = ExecutionStatus.PARTIALLY_FILLED
+            else:
+                order.status = ExecutionStatus.PENDING
+        order.updated_at = max(order.updated_at, update_time)
+
+        if fill_delta > 0:
+            self._append_event(
+                order,
+                ExecutionEventKind.FILL_APPLIED,
+                fill_quantity=fill_delta,
+                fill_quote=max(0.0, next_quote - previous_quote),
+            )
+        if order.order_id is not None and order.status in {
+            ExecutionStatus.PENDING,
+            ExecutionStatus.PARTIALLY_FILLED,
+        }:
+            if order.event_sequence == 1:
+                self._append_event(order, ExecutionEventKind.ORDER_ACCEPTED)
+        if not was_terminal and order.status.is_terminal:
+            self._append_event(order, ExecutionEventKind.TERMINAL_CONFIRMED)
+
+    def _replay_unmatched_updates(self, order: _ManagedOrder) -> None:
+        if order.order_id is None:
+            return
+        now = require_utc_datetime(self._clock.now(), "execution clock now")
+        self._expire_unmatched_updates(now)
+        matching = [
+            buffered
+            for buffered in self._unmatched_updates
+            if str(buffered.update.order_id) == order.order_id
+        ]
+        self._unmatched_updates = [
+            buffered
+            for buffered in self._unmatched_updates
+            if str(buffered.update.order_id) != order.order_id
+        ]
+        for buffered in matching:
+            self._apply_exchange_update(order, buffered.update)
+
+    def _expire_unmatched_updates(self, now: datetime) -> None:
+        cutoff = now - self._policy.unmatched_update_ttl
+        self._unmatched_updates = [
+            buffered for buffered in self._unmatched_updates if buffered.received_at > cutoff
+        ]
+
+    def _expire_retired_orders(self, now: datetime) -> int:
+        cutoff = now - self._policy.retired_order_ttl
+        client_order_ids = [
+            client_order_id
+            for client_order_id, order in self._orders.items()
+            if order.status.is_terminal and order.updated_at <= cutoff
+        ]
+        for client_order_id in client_order_ids:
+            order = self._orders.pop(client_order_id)
+            if (
+                order.order_id is not None
+                and self._client_id_by_order_id.get(order.order_id) == client_order_id
+            ):
+                del self._client_id_by_order_id[order.order_id]
+        return len(client_order_ids)
+
+    def _append_event(
+        self,
+        order: _ManagedOrder,
+        kind: ExecutionEventKind,
+        *,
+        fill_quantity: float = 0.0,
+        severity: ExecutionEventSeverity = ExecutionEventSeverity.INFO,
+        fill_quote: float = 0.0,
+    ) -> None:
+        order.event_sequence += 1
+        self._pending_events.append(
+            ExecutionEvent(
+                event_id=f"{order.intent.client_order_id}:{order.event_sequence}",
+                kind=kind,
+                severity=severity,
+                client_order_id=order.intent.client_order_id,
+                order_id=order.order_id,
+                symbol=order.intent.symbol,
+                occurred_at=require_utc_datetime(self._clock.now(), "execution clock now"),
+                status=order.status,
+                strategy_id=order.intent.strategy_id,
+                side=order.intent.side,
+                order_type=order.intent.order_type,
+                role=order.intent.role,
+                fill_quantity=fill_quantity,
+                fill_quote=fill_quote,
+                fill_price=fill_quote / fill_quantity if fill_quantity > 0 else 0.0,
+                cumulative_filled_quantity=order.cumulative_filled_quantity,
+                cumulative_filled_quote=order.cumulative_filled_quote,
+            )
+        )
+
+    def _append_position_event(
+        self,
+        reconciliation: PositionReconciliation,
+        symbol: str,
+        occurred_at: datetime,
+    ) -> None:
+        self._position_event_sequence += 1
+        self._pending_events.append(
+            ExecutionEvent(
+                event_id=f"position:{_pair_key(symbol)}:{self._position_event_sequence}",
+                kind=ExecutionEventKind.POSITION_RECONCILIATION_REQUIRED,
+                severity=(
+                    ExecutionEventSeverity.WARNING
+                    if reconciliation.kind is PositionReconciliationKind.DEFERRED_RECENT_FILL
+                    else ExecutionEventSeverity.INFO
+                ),
+                client_order_id=None,
+                order_id=None,
+                symbol=symbol,
+                occurred_at=occurred_at,
+                status=None,
+                position_reconciliation=reconciliation.kind,
+                expected_position_direction=(
+                    reconciliation.expected.direction
+                    if reconciliation.expected is not None
+                    else None
+                ),
+                expected_position_quantity=(
+                    reconciliation.expected.quantity
+                    if reconciliation.expected is not None
+                    else None
+                ),
+                observed_position_direction=(
+                    reconciliation.observed.direction
+                    if reconciliation.observed is not None
+                    else None
+                ),
+                observed_position_quantity=(
+                    reconciliation.observed.position_amount
+                    if reconciliation.observed is not None
+                    else None
+                ),
+            )
+        )
+
+    async def _save_and_flush(self) -> None:
+        async with self._checkpoint_lock:
+            self._revision += 1
+            await self._repository.save_checkpoint(self.checkpoint())
+            while self._pending_events:
+                event = self._pending_events[0]
+                try:
+                    await self._event_sink.emit(event)
+                except Exception:
+                    # The durable outbox retains the event; operations delivery
+                    # cannot prevent the already-checkpointed order command.
+                    return
+                del self._pending_events[0]
+                self._revision += 1
+                await self._repository.save_checkpoint(self.checkpoint())
+
+
+__all__ = [
+    "BufferedExchangeUpdate",
+    "Clock",
+    "DuplicateOrderError",
+    "EventSink",
+    "ExecutionCheckpoint",
+    "ExecutionEvent",
+    "ExecutionEventKind",
+    "ExecutionEventSeverity",
+    "ExecutionOrderSnapshot",
+    "ExecutionOrderRole",
+    "ExecutionPolicy",
+    "ExecutionRepository",
+    "ExecutionStatus",
+    "LiveExecutionCoordinator",
+    "LiveExecutionError",
+    "OrderIntent",
+    "PositionExpectation",
+    "PositionReconciliation",
+    "PositionReconciliationKind",
+    "SystemClock",
+    "UnknownOrderError",
+]

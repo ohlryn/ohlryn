@@ -82,6 +82,33 @@ def test_public_docs_include_the_trade_runtime_contract_receipt():
         assert statement in trade_doc
 
 
+def test_public_docs_include_the_live_execution_contract():
+    repository = Path(__file__).parents[1]
+    index = " ".join((repository / "docs" / "index.md").read_text(encoding="utf-8").split())
+    live_doc = " ".join(
+        (repository / "docs" / "live-execution.md").read_text(encoding="utf-8").split()
+    )
+
+    assert "live-execution.md" in index
+    for statement in (
+        "LiveExecutionCoordinator",
+        "Cumulative filled quantity is a monotonic watermark",
+        "A cancel response is only a transport acknowledgement",
+        "never becomes a second semantic order attempt",
+        "at-least-once",
+        "not an exactly-once guarantee",
+        "Absence from an open-order snapshot is not terminal evidence",
+        "must not mirror state",
+        "DEFERRED_RECENT_FILL",
+        "get_entry_scale()",
+        "only for partial or filled observations",
+        "reissues cancellation",
+        "A sink failure does not block a durable order command",
+        "POSITION_RECONCILIATION_REQUIRED",
+    ):
+        assert statement in live_doc
+
+
 def test_public_docs_include_the_trading_calendar_runtime_contract():
     repository = Path(__file__).parents[1]
     readme = " ".join((repository / "README.md").read_text(encoding="utf-8").split())

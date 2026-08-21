@@ -6,11 +6,11 @@
 이 패키지에서 인증을 하고 소켓을 여는 곳은 여기뿐입니다. 그래서 설치가 분리되어
 있고, credential을 스스로 찾아내지 않습니다.
 
-!!! warning "이것은 커넥터 접속이지 실행 중인 전략이 아닙니다"
+!!! warning "커넥터는 lifecycle owner가 아닙니다"
 
-    여기에는 무엇을 거래할지 정하는 것이 없습니다. 라이브 엔진도, 주문 생명주기도,
-    포지션 매니저도, 스케줄러도 이 패키지에는 없습니다. 커넥터는 호출한 쪽이 시킨
-    일을 한 번 할 뿐입니다. 전략에 연결하는 것은 소비자의 몫입니다.
+    여기에는 무엇을 거래할지 정하는 것이 없습니다. 커넥터는 인증된 transport와
+    parsing을 수행합니다. 별도의 [라이브 실행 생명주기](live-execution.md)가 canonical
+    주문 상태와 recovery를 소유하며, 전략 조합과 scheduling은 소비자의 몫입니다.
 
 ## 설치
 
@@ -158,6 +158,8 @@ transport 테스트는 deterministic response fixture만 사용하며 계좌에 
 
 ## 관련 문서
 
+- [라이브 실행 생명주기](live-execution.md) — canonical 주문 identity, 누적 체결,
+  cancel, recovery, query/command 경계
 - [설정과 계좌](config-and-account.md) — 계좌와 credential 참조를 선언하는 곳
 - [시장 데이터 수집](market-data-acquisition.md) — 과거 캔들 수집. 라이브 접속과
   분리되어 있습니다

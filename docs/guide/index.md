@@ -31,12 +31,12 @@ guide covers.
 
 ## Not covered yet
 
-This guide does not cover live account access or end-to-end live strategy
-execution. Ohlryn now has a Binance USDⓈ-M connector, but it is connector access,
-not a live engine, position manager, or scheduler; see
-[Live exchange access](../live-exchange.md). Deployment and monitoring still
-have no executable guide path. Backtesting is covered end to end, including
-acquiring the candles it reads — see [Preparing data](data.md).
+This guide does not cover end-to-end live strategy deployment or monitoring.
+Ohlryn provides authenticated connectors and a canonical order lifecycle, but
+strategy composition and scheduling remain consumer concerns; see
+[Live exchange access](../live-exchange.md) and
+[Live execution lifecycle](../live-execution.md). Backtesting is covered end to
+end, including acquiring the candles it reads — see [Preparing data](data.md).
 
 ## When you need the exact rule
 

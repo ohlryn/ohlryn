@@ -28,11 +28,11 @@
 
 ## 아직 다루지 않는 것
 
-이 가이드는 live account access나 end-to-end live strategy 실행을 다루지 않습니다.
-Ohlryn에는 이제 Binance USDⓈ-M connector가 있지만 이는 connector access이지 live
-engine·position manager·scheduler가 아닙니다. [Live exchange access](../live-exchange.md)를
-참고하세요. 배포와 모니터링에는 아직 실행 가능한 guide 경로가 없습니다. 백테스트는
-읽을 캔들을 받아오는 것까지 처음부터 끝까지 다룹니다 — [데이터 준비](data.md)를 보세요.
+이 가이드는 end-to-end live strategy 배포나 monitoring을 다루지 않습니다. Ohlryn은
+인증된 connector와 canonical 주문 lifecycle을 제공하지만 전략 조합과 scheduling은
+소비자의 몫입니다. [Live exchange access](../live-exchange.md)와
+[Live execution lifecycle](../live-execution.md)을 참고하세요. 백테스트는 읽을 캔들을
+받아오는 것까지 처음부터 끝까지 다룹니다 — [데이터 준비](data.md)를 보세요.
 
 ## 더 정확한 규칙이 필요할 때
 

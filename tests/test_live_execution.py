@@ -1,0 +1,1081 @@
+import asyncio
+from datetime import UTC, datetime, timedelta
+
+import pytest
+
+from ohlryn.live import (
+    ExchangeOrder,
+    ExchangePosition,
+    ExchangePositionDirection,
+    ExchangePositionSide,
+    ExecutionEventKind,
+    ExecutionEventSeverity,
+    ExecutionOrderRole,
+    ExecutionStatus,
+    LiveExecutionCoordinator,
+    OrderIntent,
+    OrderSide,
+    OrderStatus,
+    PositionExpectation,
+    PositionReconciliationKind,
+    TimeInForce,
+)
+from ohlryn.models.trade import OrderType
+
+NOW = datetime(2026, 8, 21, 1, tzinfo=UTC)
+
+
+def exchange_order(
+    *,
+    status: OrderStatus,
+    executed_quantity: float,
+    updated_at: datetime = NOW,
+    order_type: OrderType = OrderType.LIMIT,
+    average_price: float = 100.0,
+    executed_quote: float | None = None,
+) -> ExchangeOrder:
+    return ExchangeOrder(
+        order_id="venue-1",
+        client_order_id="client-1",
+        symbol="BTC/USDT:USDT",
+        status=status,
+        type=order_type,
+        side=OrderSide.BUY,
+        position_side=ExchangePositionSide.BOTH,
+        price=100.0,
+        avg_price=average_price if executed_quantity else 0.0,
+        orig_qty=10.0,
+        exec_qty=executed_quantity,
+        exec_quote=(
+            executed_quantity * average_price if executed_quote is None else executed_quote
+        ),
+        time_in_force=TimeInForce.GTC,
+        updated_at=updated_at,
+    )
+
+
+class RecordingExchange:
+    def __init__(self) -> None:
+        self.created = 0
+        self.cancelled = []
+        self.observations = []
+        self.order_reads = []
+
+    async def create_order(self, **_kwargs: object) -> ExchangeOrder:
+        self.created += 1
+        return exchange_order(status=OrderStatus.PENDING, executed_quantity=0.0)
+
+    async def cancel_order(self, **kwargs: object) -> dict[str, str]:
+        self.cancelled.append(kwargs)
+        return {"id": "venue-1", "status": "CANCELED"}
+
+    async def get_order(self, **kwargs: object) -> ExchangeOrder | None:
+        self.order_reads.append(kwargs)
+        return self.observations.pop(0) if self.observations else None
+
+
+class MutableClock:
+    def __init__(self, now: datetime = NOW) -> None:
+        self.current = now
+
+    def now(self) -> datetime:
+        return self.current
+
+
+class BlockingCreateExchange(RecordingExchange):
+    def __init__(self) -> None:
+        super().__init__()
+        self.create_started = asyncio.Event()
+        self.release_create = asyncio.Event()
+
+    async def create_order(self, **_kwargs: object) -> ExchangeOrder:
+        self.created += 1
+        self.create_started.set()
+        await self.release_create.wait()
+        return exchange_order(status=OrderStatus.PENDING, executed_quantity=0.0)
+
+
+class InMemoryExecutionRepository:
+    def __init__(self) -> None:
+        self.checkpoint = None
+
+    async def load_checkpoint(self):
+        return self.checkpoint
+
+    async def save_checkpoint(self, checkpoint) -> None:
+        self.checkpoint = checkpoint
+
+
+class RecordingEventSink:
+    def __init__(self) -> None:
+        self.events = []
+
+    async def emit(self, event) -> None:
+        self.events.append(event)
+
+
+class FailingFillSink(RecordingEventSink):
+    async def emit(self, event) -> None:
+        if event.kind is ExecutionEventKind.FILL_APPLIED:
+            raise RuntimeError("sink unavailable")
+        await super().emit(event)
+
+
+class FailingCancelSink(RecordingEventSink):
+    async def emit(self, event) -> None:
+        if event.kind is ExecutionEventKind.CANCEL_REQUESTED:
+            raise RuntimeError("sink unavailable")
+        await super().emit(event)
+
+
+class FailingPositionSink(RecordingEventSink):
+    async def emit(self, event) -> None:
+        if event.kind is ExecutionEventKind.POSITION_RECONCILIATION_REQUIRED:
+            raise RuntimeError("sink unavailable")
+        await super().emit(event)
+
+
+class FailsFirstCancelExchange(RecordingExchange):
+    async def cancel_order(self, **kwargs: object) -> dict[str, str]:
+        self.cancelled.append(kwargs)
+        if len(self.cancelled) == 1:
+            raise RuntimeError("cancel transport unavailable")
+        return {"id": "venue-1", "status": "CANCELED"}
+
+
+class AliasConcurrencyExchange(RecordingExchange):
+    def __init__(self) -> None:
+        super().__init__()
+        self.active = 0
+        self.max_active = 0
+        self.release = asyncio.Event()
+
+    async def create_order(self, **kwargs: object) -> ExchangeOrder:
+        self.created += 1
+        self.active += 1
+        self.max_active = max(self.max_active, self.active)
+        await self.release.wait()
+        self.active -= 1
+        return ExchangeOrder(
+            order_id=f"venue-{self.created}",
+            client_order_id=str(kwargs["client_order_id"]),
+            symbol=str(kwargs["symbol"]),
+            status=OrderStatus.PENDING,
+            type=OrderType.LIMIT,
+            side=OrderSide.BUY,
+            position_side=ExchangePositionSide.BOTH,
+            price=100.0,
+            avg_price=0.0,
+            orig_qty=1.0,
+            exec_qty=0.0,
+            exec_quote=0.0,
+            time_in_force=TimeInForce.GTC,
+            updated_at=NOW,
+        )
+
+
+class FixedRiskManager:
+    def is_defensive(self, strategy_id, current_time) -> bool:
+        return False
+
+    def should_close_positions(self, strategy_id, current_time) -> bool:
+        return strategy_id == "close"
+
+    def get_entry_scale(self, strategy_id, current_time) -> float:
+        return 0.5 if strategy_id == "scaled" else 1.0
+
+
+@pytest.mark.asyncio
+async def test_out_of_order_cumulative_fill_cannot_move_the_public_watermark_backwards() -> None:
+    repository = InMemoryExecutionRepository()
+    sink = RecordingEventSink()
+    coordinator = LiveExecutionCoordinator(
+        exchange=RecordingExchange(),  # type: ignore[arg-type]
+        repository=repository,
+        event_sink=sink,
+    )
+    await coordinator.submit(
+        OrderIntent(
+            client_order_id="client-1",
+            symbol="BTC/USDT:USDT",
+            side=OrderSide.BUY,
+            order_type=OrderType.LIMIT,
+            amount=10.0,
+            price=100.0,
+        )
+    )
+
+    await coordinator.on_exchange_update(
+        exchange_order(
+            status=OrderStatus.PARTIALLY_FILLED,
+            executed_quantity=4.0,
+            updated_at=datetime(2026, 8, 21, 1, 0, 2, tzinfo=UTC),
+        )
+    )
+    await coordinator.on_exchange_update(
+        exchange_order(
+            status=OrderStatus.PARTIALLY_FILLED,
+            executed_quantity=2.0,
+            updated_at=datetime(2026, 8, 21, 1, 0, 1, tzinfo=UTC),
+        )
+    )
+
+    order = coordinator.get_order("client-1")
+    assert order is not None
+    assert order.status is ExecutionStatus.PARTIALLY_FILLED
+    assert order.cumulative_filled_quantity == pytest.approx(4.0)
+    assert [
+        event.fill_quantity
+        for event in sink.events
+        if event.kind is ExecutionEventKind.FILL_APPLIED
+    ] == [pytest.approx(4.0)]
+    fill_event = next(
+        event for event in sink.events if event.kind is ExecutionEventKind.FILL_APPLIED
+    )
+    assert fill_event.fill_quote == pytest.approx(400.0)
+    assert fill_event.fill_price == pytest.approx(100.0)
+    assert fill_event.side is OrderSide.BUY
+
+
+@pytest.mark.asyncio
+async def test_stale_fill_price_cannot_advance_the_cumulative_quote_watermark() -> None:
+    coordinator = LiveExecutionCoordinator(
+        exchange=RecordingExchange(),  # type: ignore[arg-type]
+        repository=InMemoryExecutionRepository(),
+        event_sink=RecordingEventSink(),
+    )
+    await coordinator.submit(
+        OrderIntent(
+            client_order_id="client-1",
+            symbol="BTC/USDT:USDT",
+            side=OrderSide.BUY,
+            order_type=OrderType.LIMIT,
+            amount=10.0,
+            price=100.0,
+        )
+    )
+    await coordinator.on_exchange_update(
+        exchange_order(
+            status=OrderStatus.PARTIALLY_FILLED,
+            executed_quantity=4.0,
+            average_price=200.0,
+            executed_quote=0.0,
+        )
+    )
+    await coordinator.on_exchange_update(
+        exchange_order(
+            status=OrderStatus.PARTIALLY_FILLED,
+            executed_quantity=2.0,
+            average_price=300.0,
+            executed_quote=0.0,
+        )
+    )
+
+    order = coordinator.get_order("client-1")
+    assert order is not None
+    assert order.cumulative_filled_quantity == pytest.approx(4.0)
+    assert order.cumulative_filled_quote == pytest.approx(800.0)
+    assert order.average_fill_price == pytest.approx(200.0)
+
+
+@pytest.mark.asyncio
+async def test_cancel_ack_waits_for_a_terminal_exchange_observation() -> None:
+    exchange = RecordingExchange()
+    coordinator = LiveExecutionCoordinator(
+        exchange=exchange,  # type: ignore[arg-type]
+        repository=InMemoryExecutionRepository(),
+        event_sink=RecordingEventSink(),
+    )
+    await coordinator.submit(
+        OrderIntent(
+            client_order_id="client-1",
+            symbol="BTC/USDT:USDT",
+            side=OrderSide.BUY,
+            order_type=OrderType.LIMIT,
+            amount=10.0,
+            price=100.0,
+        )
+    )
+
+    await coordinator.cancel("client-1")
+
+    waiting = coordinator.get_order("client-1")
+    assert waiting is not None
+    assert waiting.status is ExecutionStatus.CANCEL_PENDING
+    assert coordinator.has_pending_order("BTC/USDT:USDT") is True
+    assert exchange.created == 1
+    assert exchange.cancelled == [
+        {
+            "symbol": "BTC/USDT:USDT",
+            "order_id": "venue-1",
+            "client_order_id": "client-1",
+        }
+    ]
+
+    await coordinator.on_exchange_update(
+        exchange_order(status=OrderStatus.CANCELED, executed_quantity=0.0)
+    )
+
+    terminal = coordinator.get_order("client-1")
+    assert terminal is not None
+    assert terminal.status is ExecutionStatus.CANCELED
+    assert coordinator.has_pending_order("BTC/USDT:USDT") is False
+    assert exchange.created == 1
+
+
+@pytest.mark.asyncio
+async def test_timeout_cancels_once_and_never_creates_a_semantic_retry() -> None:
+    exchange = RecordingExchange()
+    clock = MutableClock()
+    coordinator = LiveExecutionCoordinator(
+        exchange=exchange,  # type: ignore[arg-type]
+        repository=InMemoryExecutionRepository(),
+        event_sink=RecordingEventSink(),
+        clock=clock,
+    )
+    await coordinator.submit(
+        OrderIntent(
+            client_order_id="client-1",
+            symbol="BTC/USDT:USDT",
+            side=OrderSide.BUY,
+            order_type=OrderType.LIMIT,
+            amount=10.0,
+            price=100.0,
+            timeout=timedelta(seconds=10),
+        )
+    )
+    exchange.observations.append(exchange_order(status=OrderStatus.PENDING, executed_quantity=0.0))
+    clock.current += timedelta(seconds=11)
+
+    await coordinator.tick(clock.current)
+
+    order = coordinator.get_order("client-1")
+    assert order is not None
+    assert order.status is ExecutionStatus.CANCEL_PENDING
+    assert len(exchange.cancelled) == 1
+    assert exchange.created == 1
+
+    exchange.observations.append(exchange_order(status=OrderStatus.CANCELED, executed_quantity=0.0))
+    clock.current += timedelta(seconds=11)
+    await coordinator.tick(clock.current)
+
+    terminal = coordinator.get_order("client-1")
+    assert terminal is not None
+    assert terminal.status is ExecutionStatus.CANCELED
+    assert len(exchange.cancelled) == 1
+    assert exchange.created == 1
+
+
+@pytest.mark.asyncio
+async def test_order_id_only_stream_fill_is_replayed_after_rest_ack() -> None:
+    exchange = BlockingCreateExchange()
+    repository = InMemoryExecutionRepository()
+    sink = RecordingEventSink()
+    coordinator = LiveExecutionCoordinator(
+        exchange=exchange,  # type: ignore[arg-type]
+        repository=repository,
+        event_sink=sink,
+    )
+    intent = OrderIntent(
+        client_order_id="client-1",
+        symbol="BTC/USDT:USDT",
+        side=OrderSide.BUY,
+        order_type=OrderType.LIMIT,
+        amount=10.0,
+        price=100.0,
+    )
+
+    submission = asyncio.create_task(coordinator.submit(intent))
+    await exchange.create_started.wait()
+    early_fill = exchange_order(
+        status=OrderStatus.PARTIALLY_FILLED,
+        executed_quantity=4.0,
+    )
+    object.__setattr__(early_fill, "client_order_id", "")
+    assert await coordinator.on_exchange_update(early_fill) is None
+
+    exchange.release_create.set()
+    await submission
+
+    order = coordinator.get_order("client-1")
+    assert order is not None
+    assert order.status is ExecutionStatus.PARTIALLY_FILLED
+    assert order.cumulative_filled_quantity == pytest.approx(4.0)
+    assert [
+        event.fill_quantity
+        for event in sink.events
+        if event.kind is ExecutionEventKind.FILL_APPLIED
+    ] == [pytest.approx(4.0)]
+    assert repository.checkpoint.unmatched_updates == ()
+
+
+@pytest.mark.asyncio
+async def test_recovery_resumes_from_the_durable_watermark_and_applies_only_the_delta() -> None:
+    repository = InMemoryExecutionRepository()
+    first = LiveExecutionCoordinator(
+        exchange=RecordingExchange(),  # type: ignore[arg-type]
+        repository=repository,
+        event_sink=RecordingEventSink(),
+    )
+    await first.submit(
+        OrderIntent(
+            client_order_id="client-1",
+            symbol="BTC/USDT:USDT",
+            side=OrderSide.BUY,
+            order_type=OrderType.LIMIT,
+            amount=10.0,
+            price=100.0,
+        )
+    )
+    await first.on_exchange_update(
+        exchange_order(status=OrderStatus.PARTIALLY_FILLED, executed_quantity=4.0)
+    )
+
+    recovered_sink = RecordingEventSink()
+    recovered = LiveExecutionCoordinator(
+        exchange=RecordingExchange(),  # type: ignore[arg-type]
+        repository=repository,
+        event_sink=recovered_sink,
+    )
+    await recovered.recover([exchange_order(status=OrderStatus.CANCELED, executed_quantity=6.0)])
+
+    order = recovered.get_order("client-1")
+    assert order is not None
+    assert order.status is ExecutionStatus.CANCELED
+    assert order.cumulative_filled_quantity == pytest.approx(6.0)
+    assert [
+        event.fill_quantity
+        for event in recovered_sink.events
+        if event.kind is ExecutionEventKind.FILL_APPLIED
+    ] == [pytest.approx(2.0)]
+
+    await recovered.on_exchange_update(
+        exchange_order(status=OrderStatus.CANCELED, executed_quantity=6.0)
+    )
+    assert [
+        event.fill_quantity
+        for event in recovered_sink.events
+        if event.kind is ExecutionEventKind.FILL_APPLIED
+    ] == [pytest.approx(2.0)]
+
+
+@pytest.mark.asyncio
+async def test_recovery_redelivers_a_checkpointed_event_with_the_same_id() -> None:
+    repository = InMemoryExecutionRepository()
+    first = LiveExecutionCoordinator(
+        exchange=RecordingExchange(),  # type: ignore[arg-type]
+        repository=repository,
+        event_sink=FailingFillSink(),
+    )
+    await first.submit(
+        OrderIntent(
+            client_order_id="client-1",
+            symbol="BTC/USDT:USDT",
+            side=OrderSide.BUY,
+            order_type=OrderType.LIMIT,
+            amount=10.0,
+            price=100.0,
+        )
+    )
+
+    await first.on_exchange_update(
+        exchange_order(status=OrderStatus.PARTIALLY_FILLED, executed_quantity=4.0)
+    )
+
+    (pending_event,) = repository.checkpoint.pending_events
+    assert pending_event.event_id == "client-1:3"
+    recovered_sink = RecordingEventSink()
+    recovered = LiveExecutionCoordinator(
+        exchange=RecordingExchange(),  # type: ignore[arg-type]
+        repository=repository,
+        event_sink=recovered_sink,
+    )
+
+    await recovered.recover([])
+
+    assert [event.event_id for event in recovered_sink.events] == [pending_event.event_id]
+    assert repository.checkpoint.pending_events == ()
+    order = recovered.get_order("client-1")
+    assert order is not None
+    assert order.cumulative_filled_quantity == pytest.approx(4.0)
+
+
+@pytest.mark.asyncio
+async def test_market_partial_is_deferred_until_the_cumulative_terminal_fill() -> None:
+    sink = RecordingEventSink()
+    coordinator = LiveExecutionCoordinator(
+        exchange=RecordingExchange(),  # type: ignore[arg-type]
+        repository=InMemoryExecutionRepository(),
+        event_sink=sink,
+    )
+    await coordinator.submit(
+        OrderIntent(
+            client_order_id="client-1",
+            symbol="BTC/USDT:USDT",
+            side=OrderSide.BUY,
+            order_type=OrderType.MARKET,
+            amount=10.0,
+        )
+    )
+
+    await coordinator.on_exchange_update(
+        exchange_order(
+            status=OrderStatus.PARTIALLY_FILLED,
+            executed_quantity=4.0,
+            order_type=OrderType.MARKET,
+        )
+    )
+    waiting = coordinator.get_order("client-1")
+    assert waiting is not None
+    assert waiting.cumulative_filled_quantity == 0.0
+
+    await coordinator.on_exchange_update(
+        exchange_order(
+            status=OrderStatus.FILLED,
+            executed_quantity=10.0,
+            order_type=OrderType.MARKET,
+        )
+    )
+    terminal = coordinator.get_order("client-1")
+    assert terminal is not None
+    assert terminal.status is ExecutionStatus.FILLED
+    assert terminal.cumulative_filled_quantity == pytest.approx(10.0)
+    assert [
+        event.fill_quantity
+        for event in sink.events
+        if event.kind is ExecutionEventKind.FILL_APPLIED
+    ] == [pytest.approx(10.0)]
+
+
+@pytest.mark.asyncio
+async def test_missing_position_is_deferred_during_the_recent_fill_grace() -> None:
+    clock = MutableClock()
+    sink = RecordingEventSink()
+    coordinator = LiveExecutionCoordinator(
+        exchange=RecordingExchange(),  # type: ignore[arg-type]
+        repository=InMemoryExecutionRepository(),
+        event_sink=sink,
+        clock=clock,
+    )
+    await coordinator.submit(
+        OrderIntent(
+            client_order_id="client-1",
+            symbol="BTC/USDT:USDT",
+            side=OrderSide.BUY,
+            order_type=OrderType.LIMIT,
+            amount=10.0,
+            price=100.0,
+        )
+    )
+    await coordinator.on_exchange_update(
+        exchange_order(status=OrderStatus.FILLED, executed_quantity=10.0)
+    )
+    expected = PositionExpectation(
+        symbol="BTC/USDT:USDT",
+        direction=ExchangePositionDirection.LONG,
+        quantity=10.0,
+    )
+
+    clock.current += timedelta(seconds=1)
+    recent = await coordinator.reconcile_position(expected, None, now=clock.current)
+    assert recent.kind is PositionReconciliationKind.DEFERRED_RECENT_FILL
+    assert sink.events[-1].severity is ExecutionEventSeverity.WARNING
+    assert (
+        sink.events[-1].position_reconciliation is PositionReconciliationKind.DEFERRED_RECENT_FILL
+    )
+
+    clock.current += timedelta(seconds=30)
+    stale = await coordinator.reconcile_position(expected, None, now=clock.current)
+    assert stale.kind is PositionReconciliationKind.MISSING
+
+
+@pytest.mark.asyncio
+async def test_pending_query_can_exclude_protective_orders_and_filter_strategy_owner() -> None:
+    coordinator = LiveExecutionCoordinator(
+        exchange=RecordingExchange(),  # type: ignore[arg-type]
+        repository=InMemoryExecutionRepository(),
+        event_sink=RecordingEventSink(),
+    )
+    await coordinator.submit(
+        OrderIntent(
+            client_order_id="client-1",
+            symbol="BTC/USDT:USDT",
+            side=OrderSide.SELL,
+            order_type=OrderType.STOP_MARKET,
+            amount=10.0,
+            price=90.0,
+            reduce_only=True,
+            role=ExecutionOrderRole.PROTECTIVE,
+            strategy_id="strategy-a",
+        )
+    )
+
+    assert coordinator.has_pending_order("BTC/USDT:USDT") is False
+    assert (
+        coordinator.has_pending_order(
+            "BTC/USDT:USDT",
+            strategy_id="strategy-a",
+            include_protective=True,
+        )
+        is True
+    )
+    assert (
+        coordinator.has_pending_order(
+            "BTC/USDT:USDT",
+            strategy_id="strategy-b",
+            include_protective=True,
+        )
+        is False
+    )
+
+
+@pytest.mark.asyncio
+async def test_unowned_exchange_update_is_not_absorbed_into_the_canonical_checkpoint() -> None:
+    clock = MutableClock()
+    repository = InMemoryExecutionRepository()
+    coordinator = LiveExecutionCoordinator(
+        exchange=RecordingExchange(),  # type: ignore[arg-type]
+        repository=repository,
+        event_sink=RecordingEventSink(),
+        clock=clock,
+    )
+    unmatched = exchange_order(status=OrderStatus.FILLED, executed_quantity=1.0)
+    object.__setattr__(unmatched, "client_order_id", "unknown")
+
+    assert await coordinator.on_exchange_update(unmatched) is None
+    assert repository.checkpoint is None
+
+
+@pytest.mark.asyncio
+async def test_owned_pair_unmatched_replay_buffer_expires_on_tick() -> None:
+    clock = MutableClock()
+    repository = InMemoryExecutionRepository()
+    coordinator = LiveExecutionCoordinator(
+        exchange=RecordingExchange(),  # type: ignore[arg-type]
+        repository=repository,
+        event_sink=RecordingEventSink(),
+        clock=clock,
+    )
+    await coordinator.submit(
+        OrderIntent(
+            client_order_id="client-1",
+            symbol="BTC/USDT:USDT",
+            side=OrderSide.BUY,
+            order_type=OrderType.LIMIT,
+            amount=10.0,
+            price=100.0,
+        )
+    )
+    unmatched = exchange_order(status=OrderStatus.FILLED, executed_quantity=1.0)
+    object.__setattr__(unmatched, "client_order_id", "unknown")
+    object.__setattr__(unmatched, "order_id", "unknown-venue-order")
+
+    assert await coordinator.on_exchange_update(unmatched) is None
+    assert len(repository.checkpoint.unmatched_updates) == 1
+
+    clock.current += timedelta(seconds=31)
+    await coordinator.tick(clock.current)
+
+    assert repository.checkpoint.unmatched_updates == ()
+
+
+@pytest.mark.asyncio
+async def test_terminal_order_identity_is_retained_only_for_the_late_fill_window() -> None:
+    clock = MutableClock()
+    repository = InMemoryExecutionRepository()
+    coordinator = LiveExecutionCoordinator(
+        exchange=RecordingExchange(),  # type: ignore[arg-type]
+        repository=repository,
+        event_sink=RecordingEventSink(),
+        clock=clock,
+    )
+    await coordinator.submit(
+        OrderIntent(
+            client_order_id="client-1",
+            symbol="BTC/USDT:USDT",
+            side=OrderSide.BUY,
+            order_type=OrderType.LIMIT,
+            amount=10.0,
+            price=100.0,
+        )
+    )
+    await coordinator.on_exchange_update(
+        exchange_order(status=OrderStatus.CANCELED, executed_quantity=0.0)
+    )
+    assert coordinator.get_order("client-1") is not None
+
+    clock.current += timedelta(minutes=5, seconds=1)
+    await coordinator.tick(clock.current)
+
+    assert coordinator.get_order("client-1") is None
+    assert repository.checkpoint.orders == ()
+
+
+@pytest.mark.asyncio
+async def test_terminal_status_is_immutable_while_a_greater_late_fill_advances() -> None:
+    sink = RecordingEventSink()
+    coordinator = LiveExecutionCoordinator(
+        exchange=RecordingExchange(),  # type: ignore[arg-type]
+        repository=InMemoryExecutionRepository(),
+        event_sink=sink,
+    )
+    await coordinator.submit(
+        OrderIntent(
+            client_order_id="client-1",
+            symbol="BTC/USDT:USDT",
+            side=OrderSide.BUY,
+            order_type=OrderType.LIMIT,
+            amount=10.0,
+            price=100.0,
+        )
+    )
+    await coordinator.on_exchange_update(
+        exchange_order(status=OrderStatus.CANCELED, executed_quantity=4.0)
+    )
+    await coordinator.on_exchange_update(
+        exchange_order(status=OrderStatus.FILLED, executed_quantity=10.0)
+    )
+
+    order = coordinator.get_order("client-1")
+    assert order is not None
+    assert order.status is ExecutionStatus.CANCELED
+    assert order.cumulative_filled_quantity == pytest.approx(10.0)
+    assert [
+        event.fill_quantity
+        for event in sink.events
+        if event.kind is ExecutionEventKind.FILL_APPLIED
+    ] == [pytest.approx(4.0), pytest.approx(6.0)]
+    assert sum(event.kind is ExecutionEventKind.TERMINAL_CONFIRMED for event in sink.events) == 1
+
+
+@pytest.mark.asyncio
+async def test_recovery_does_not_treat_absence_from_open_snapshot_as_terminal() -> None:
+    repository = InMemoryExecutionRepository()
+    first = LiveExecutionCoordinator(
+        exchange=RecordingExchange(),  # type: ignore[arg-type]
+        repository=repository,
+        event_sink=RecordingEventSink(),
+    )
+    await first.submit(
+        OrderIntent(
+            client_order_id="client-1",
+            symbol="BTC/USDT:USDT",
+            side=OrderSide.BUY,
+            order_type=OrderType.LIMIT,
+            amount=10.0,
+            price=100.0,
+        )
+    )
+
+    recovered = LiveExecutionCoordinator(
+        exchange=RecordingExchange(),  # type: ignore[arg-type]
+        repository=repository,
+        event_sink=RecordingEventSink(),
+    )
+    await recovered.recover([])
+
+    order = recovered.get_order("client-1")
+    assert order is not None
+    assert order.status is ExecutionStatus.PENDING
+    assert recovered.has_pending_order("BTC/USDT:USDT") is True
+
+
+@pytest.mark.asyncio
+async def test_cancel_sink_failure_does_not_prevent_the_durable_cancel_command() -> None:
+    exchange = RecordingExchange()
+    repository = InMemoryExecutionRepository()
+    coordinator = LiveExecutionCoordinator(
+        exchange=exchange,  # type: ignore[arg-type]
+        repository=repository,
+        event_sink=FailingCancelSink(),
+    )
+    await coordinator.submit(
+        OrderIntent(
+            client_order_id="client-1",
+            symbol="BTC/USDT:USDT",
+            side=OrderSide.BUY,
+            order_type=OrderType.LIMIT,
+            amount=10.0,
+            price=100.0,
+        )
+    )
+
+    order = await coordinator.cancel("client-1")
+
+    assert order.status is ExecutionStatus.CANCEL_PENDING
+    assert len(exchange.cancelled) == 1
+    assert [event.kind for event in repository.checkpoint.pending_events] == [
+        ExecutionEventKind.CANCEL_REQUESTED
+    ]
+
+
+@pytest.mark.asyncio
+async def test_recovery_reissues_an_unconfirmed_cancel_transport_command() -> None:
+    repository = InMemoryExecutionRepository()
+    first_exchange = FailsFirstCancelExchange()
+    clock = MutableClock()
+    first = LiveExecutionCoordinator(
+        exchange=first_exchange,  # type: ignore[arg-type]
+        repository=repository,
+        event_sink=RecordingEventSink(),
+        clock=clock,
+    )
+    await first.submit(
+        OrderIntent(
+            client_order_id="client-1",
+            symbol="BTC/USDT:USDT",
+            side=OrderSide.BUY,
+            order_type=OrderType.LIMIT,
+            amount=10.0,
+            price=100.0,
+        )
+    )
+    with pytest.raises(RuntimeError, match="cancel transport unavailable"):
+        await first.cancel("client-1")
+
+    recovered_exchange = RecordingExchange()
+    recovered_exchange.observations.append(
+        exchange_order(status=OrderStatus.PENDING, executed_quantity=0.0)
+    )
+    recovered = LiveExecutionCoordinator(
+        exchange=recovered_exchange,  # type: ignore[arg-type]
+        repository=repository,
+        event_sink=RecordingEventSink(),
+        clock=clock,
+    )
+    await recovered.recover([])
+    clock.current += timedelta(seconds=11)
+    await recovered.tick(clock.current)
+
+    assert len(recovered_exchange.cancelled) == 1
+    assert recovered.get_order("client-1").status is ExecutionStatus.CANCEL_PENDING
+
+
+@pytest.mark.asyncio
+async def test_first_post_recovery_identity_observation_replays_checkpointed_fill() -> None:
+    exchange = BlockingCreateExchange()
+    repository = InMemoryExecutionRepository()
+    first = LiveExecutionCoordinator(
+        exchange=exchange,  # type: ignore[arg-type]
+        repository=repository,
+        event_sink=RecordingEventSink(),
+    )
+    submission = asyncio.create_task(
+        first.submit(
+            OrderIntent(
+                client_order_id="client-1",
+                symbol="BTC/USDT:USDT",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                amount=10.0,
+                price=100.0,
+            )
+        )
+    )
+    await exchange.create_started.wait()
+    early_fill = exchange_order(status=OrderStatus.PARTIALLY_FILLED, executed_quantity=4.0)
+    object.__setattr__(early_fill, "client_order_id", "")
+    await first.on_exchange_update(early_fill)
+    submission.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await submission
+
+    recovered = LiveExecutionCoordinator(
+        exchange=RecordingExchange(),  # type: ignore[arg-type]
+        repository=repository,
+        event_sink=RecordingEventSink(),
+    )
+    await recovered.recover([])
+    await recovered.on_exchange_update(
+        exchange_order(status=OrderStatus.PENDING, executed_quantity=0.0)
+    )
+
+    order = recovered.get_order("client-1")
+    assert order is not None
+    assert order.cumulative_filled_quantity == pytest.approx(4.0)
+    assert repository.checkpoint.unmatched_updates == ()
+
+
+@pytest.mark.asyncio
+async def test_symbol_aliases_share_one_pair_lock() -> None:
+    exchange = AliasConcurrencyExchange()
+    coordinator = LiveExecutionCoordinator(
+        exchange=exchange,  # type: ignore[arg-type]
+        repository=InMemoryExecutionRepository(),
+        event_sink=RecordingEventSink(),
+    )
+    submissions = [
+        asyncio.create_task(
+            coordinator.submit(
+                OrderIntent(
+                    client_order_id=f"client-{index}",
+                    symbol=symbol,
+                    side=OrderSide.BUY,
+                    order_type=OrderType.LIMIT,
+                    amount=1.0,
+                    price=100.0,
+                )
+            )
+        )
+        for index, symbol in enumerate(("BTC/USDT:USDT", "BTCUSDT"), start=1)
+    ]
+    for _ in range(10):
+        await asyncio.sleep(0)
+    exchange.release.set()
+    await asyncio.gather(*submissions)
+
+    assert exchange.max_active == 1
+
+
+def test_live_execution_consumes_the_existing_risk_manager_protocol() -> None:
+    coordinator = LiveExecutionCoordinator(
+        exchange=RecordingExchange(),  # type: ignore[arg-type]
+        repository=InMemoryExecutionRepository(),
+        event_sink=RecordingEventSink(),
+        risk_manager=FixedRiskManager(),
+    )
+
+    assert coordinator.get_entry_scale("scaled", NOW) == pytest.approx(0.5)
+    assert coordinator.should_close_positions("close", NOW) is True
+
+
+@pytest.mark.asyncio
+async def test_position_mismatch_emits_a_canonical_info_event_with_context() -> None:
+    sink = RecordingEventSink()
+    coordinator = LiveExecutionCoordinator(
+        exchange=RecordingExchange(),  # type: ignore[arg-type]
+        repository=InMemoryExecutionRepository(),
+        event_sink=sink,
+    )
+    expected = PositionExpectation(
+        symbol="BTC/USDT:USDT",
+        direction=ExchangePositionDirection.LONG,
+        quantity=1.0,
+    )
+
+    result = await coordinator.reconcile_position(expected, None, now=NOW)
+
+    assert result.kind is PositionReconciliationKind.MISSING
+    event = sink.events[-1]
+    assert event.kind is ExecutionEventKind.POSITION_RECONCILIATION_REQUIRED
+    assert event.severity is ExecutionEventSeverity.INFO
+    assert event.position_reconciliation is PositionReconciliationKind.MISSING
+    assert event.expected_position_direction is ExchangePositionDirection.LONG
+    assert event.expected_position_quantity == pytest.approx(1.0)
+    assert event.observed_position_direction is None
+    assert event.observed_position_quantity is None
+
+
+@pytest.mark.asyncio
+async def test_observed_position_divergences_share_the_canonical_event_boundary() -> None:
+    expected = PositionExpectation(
+        symbol="BTC/USDT:USDT",
+        direction=ExchangePositionDirection.LONG,
+        quantity=1.0,
+    )
+    observed_long = ExchangePosition(
+        symbol="BTCUSDT",
+        leverage=1.0,
+        mark_price=100.0,
+        avg_price=100.0,
+        position_side=ExchangePositionSide.BOTH,
+        direction=ExchangePositionDirection.LONG,
+        position_amount=2.0,
+        initial_margin=200.0,
+        maintenance_margin=1.0,
+        unrealized_pnl=0.0,
+    )
+    observed_short = ExchangePosition(
+        symbol="BTCUSDT",
+        leverage=1.0,
+        mark_price=100.0,
+        avg_price=100.0,
+        position_side=ExchangePositionSide.BOTH,
+        direction=ExchangePositionDirection.SHORT,
+        position_amount=1.0,
+        initial_margin=100.0,
+        maintenance_margin=1.0,
+        unrealized_pnl=0.0,
+    )
+    cases = (
+        (None, observed_long, PositionReconciliationKind.DISCOVERED),
+        (expected, observed_long, PositionReconciliationKind.QUANTITY_CHANGED),
+        (expected, observed_short, PositionReconciliationKind.SIDE_CHANGED),
+    )
+    for expected_position, observed_position, expected_kind in cases:
+        sink = RecordingEventSink()
+        coordinator = LiveExecutionCoordinator(
+            exchange=RecordingExchange(),  # type: ignore[arg-type]
+            repository=InMemoryExecutionRepository(),
+            event_sink=sink,
+        )
+
+        result = await coordinator.reconcile_position(
+            expected_position,
+            observed_position,
+            now=NOW,
+        )
+
+        assert result.kind is expected_kind
+        assert sink.events[-1].position_reconciliation is expected_kind
+        assert sink.events[-1].severity is ExecutionEventSeverity.INFO
+
+
+@pytest.mark.asyncio
+async def test_position_dust_is_absent_without_emitting_a_mismatch() -> None:
+    sink = RecordingEventSink()
+    coordinator = LiveExecutionCoordinator(
+        exchange=RecordingExchange(),  # type: ignore[arg-type]
+        repository=InMemoryExecutionRepository(),
+        event_sink=sink,
+    )
+    dust = ExchangePosition(
+        symbol="BTCUSDT",
+        leverage=1.0,
+        mark_price=100.0,
+        avg_price=100.0,
+        position_side=ExchangePositionSide.BOTH,
+        direction=ExchangePositionDirection.LONG,
+        position_amount=0.001,
+        initial_margin=0.1,
+        maintenance_margin=0.0,
+        unrealized_pnl=0.0,
+    )
+
+    result = await coordinator.reconcile_position(
+        None,
+        dust,
+        now=NOW,
+        minimum_quantity=0.01,
+    )
+
+    assert result.kind is PositionReconciliationKind.MATCHED
+    assert sink.events == []
+
+
+@pytest.mark.asyncio
+async def test_position_event_keeps_its_id_across_sink_failure_and_recovery() -> None:
+    repository = InMemoryExecutionRepository()
+    first = LiveExecutionCoordinator(
+        exchange=RecordingExchange(),  # type: ignore[arg-type]
+        repository=repository,
+        event_sink=FailingPositionSink(),
+    )
+    expected = PositionExpectation(
+        symbol="BTC/USDT:USDT",
+        direction=ExchangePositionDirection.LONG,
+        quantity=1.0,
+    )
+    await first.reconcile_position(expected, None, now=NOW)
+    (pending_event,) = repository.checkpoint.pending_events
+
+    recovered_sink = RecordingEventSink()
+    recovered = LiveExecutionCoordinator(
+        exchange=RecordingExchange(),  # type: ignore[arg-type]
+        repository=repository,
+        event_sink=recovered_sink,
+    )
+    await recovered.recover([])
+
+    assert recovered_sink.events[0].event_id == pending_event.event_id
+    assert repository.checkpoint.pending_events == ()
