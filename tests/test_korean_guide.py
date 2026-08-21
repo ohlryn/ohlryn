@@ -701,3 +701,30 @@ def test_the_advanced_chapter_names_exactly_the_policy_values_the_schema_allows(
 
         stated = sorted(name for name in margins if name in quoted)
         assert stated, f"{locale}: 심화 장이 마진 정책을 하나도 이름 대지 않는다"
+
+
+def test_the_config_the_guide_shows_is_one_the_loader_accepts() -> None:
+    """가이드가 보여주는 설정이 실제 로더를 통과해야 한다.
+
+    설정 표면은 이 레포에서 가장 자주 좁아진 축이다. `report` 필드가 사라졌고,
+    `fixed_rate` funding이 사라졌고, 필수 필드 여럿이 선택으로 바뀌었다. 그때마다
+    가이드가 따라오지 않으면 독자는 **거부당하는 설정을 베껴 쓴다.**
+
+    문자열을 뒤지는 대신 `load_backtest_spec`에 그대로 먹인다. 스키마가 좁아지면
+    이 검사가 먼저 깨진다.
+    """
+
+    from ohlryn.config import load_backtest_spec
+
+    checked = 0
+    for locale in ("en", "ko"):
+        page = _pages(locale).get("configuration", "")
+        assert page, f"{locale} 설정 장이 없다"
+        for block in re.findall(r"```jsonc\n(.*?)```", page, re.S):
+            # `schema_version`이 없는 것은 한 절을 떼어 보여주는 조각이다.
+            if '"schema_version"' not in block:
+                continue
+            load_backtest_spec(block)
+            checked += 1
+
+    assert checked, "가이드에서 완결된 설정 예제를 찾지 못했다"
