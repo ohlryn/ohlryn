@@ -2546,3 +2546,26 @@ def test_the_reader_projects_the_order_stream(tmp_path: Path) -> None:
     # was asked for, and the two differ by whatever the run charged in slippage.
     assert model.orders[0].requested_price == 100.0
     assert model.orders[0].fill_price == 100.5
+
+
+def test_an_unstated_dataset_is_unavailable_rather_than_empty() -> None:
+    """A producer that said nothing and one that produced nothing differ.
+
+    Every metric set here distinguishes the two, so a projection that flattened
+    them would turn "this run charged no costs" into "nobody looked".
+    """
+
+    from ohlryn.backtest.reporting import ReportSourceIdentity, build_report_model
+
+    model = build_report_model(
+        ReportSourceIdentity.unpublished("projected", reporting_currency="USDT"),
+        trades=[],
+        equity=[{"timestamp": "2026-01-01T00:00:00Z", "equity": 1000.0}],
+        costs=[],
+    )
+
+    assert model.trades_availability.state is DatasetState.PRESENT
+    assert model.costs_availability.state is DatasetState.PRESENT
+    assert model.liquidations_availability.state is DatasetState.UNAVAILABLE
+    assert model.orders_availability.state is DatasetState.UNAVAILABLE
+    assert model.liquidations == ()

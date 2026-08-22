@@ -219,7 +219,11 @@ def test_parameter_contract_declaration_is_supported_without_claiming_consumers(
         "shared live and deployment resolution remains unsupported"
         in manifest.capabilities["config.backtest_spec"].notes.lower()
     )
-    assert manifest.capabilities["wfa.orchestration"].state is CapabilityState.UNSUPPORTED
+    # A search now consumes these declarations rather than only the engine, and
+    # it copies the effect they state instead of deciding one.
+    orchestration = manifest.capabilities["wfa.orchestration"]
+    assert orchestration.state is CapabilityState.SUPPORTED
+    assert "not authority for parameter behavior" in orchestration.notes
 
 
 def test_optional_callbacks_keep_neutral_source_compatible_defaults():

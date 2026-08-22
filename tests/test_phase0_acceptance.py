@@ -1836,6 +1836,10 @@ def test_phase0_capability_ownership_is_preserved_as_a_runtime_upgrade_baseline(
         "strategy.callback.position_adjustment",
         "strategy.callback.grid",
         "strategy.callback.ranking",
+        # Upgraded once the walk-forward producer landed: the engine no longer
+        # only consumes a parameter schedule, it can produce one.
+        "wfa.orchestration",
+        "wfa.fitness.standard",
     }
     for capability in upgraded_after_phase0:
         phase0_runtime[capability] = "unsupported"
@@ -1843,7 +1847,15 @@ def test_phase0_capability_ownership_is_preserved_as_a_runtime_upgrade_baseline(
     # that ran it is gone, and the one that remains refuses a cash account. It
     # is back where phase 0 left it rather than counted as an upgrade.
     phase0_runtime["margin.cash"] = "unsupported"
+    # Capabilities the packet never declared, because the surface they name did
+    # not exist at phase 0. A receipt cannot be asked about something that
+    # landed after it was signed, so they leave the comparison rather than being
+    # back-dated into it.
+    introduced_after_phase0 = {"wfa.windows"}
+    for capability in introduced_after_phase0:
+        del phase0_runtime[capability]
     assert declared == phase0_runtime
+    assert all(actual[capability] == "supported" for capability in introduced_after_phase0)
     assert declared["loader.workspace"] == "unsupported"
     assert all(actual[capability] == "supported" for capability in upgraded_after_phase0)
     for capability in (
@@ -1940,6 +1952,12 @@ def test_every_ohlryn_python_source_has_one_public_owner_and_no_forbidden_import
             "id": "live-exchange-connectors",
             "match": "python-prefix",
             "pattern": "ohlryn/live/",
+            "owner": "ohlryn-public",
+        },
+        {
+            "id": "walk-forward-contracts",
+            "match": "python-prefix",
+            "pattern": "ohlryn/wfa/",
             "owner": "ohlryn-public",
         },
     ]

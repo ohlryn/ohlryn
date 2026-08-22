@@ -1283,7 +1283,9 @@ def _opening_order_returns(model: CanonicalReportModel) -> list[float] | None:
         for trade in model.trades
         if trade.gross_pnl is not None and trade.opened_at is not None
     ]
-    walked = _entry_order_capital_returns(scored, float(model.equity[0].equity))
+    walked = entry_order_capital_returns(
+        scored, float(model.equity[0].equity), result_of=_gross_result
+    )
     if walked is None:
         return None
     return [value for _position, value in walked]
@@ -1527,7 +1529,7 @@ def _average_loss_multiples(
     sit at that index.
     """
 
-    walked = _entry_order_capital_returns(trades, initial_equity)
+    walked = entry_order_capital_returns(trades, initial_equity, result_of=_gross_result)
     if walked is None:
         return None
     # Losing trades are selected by their result, not by their return: against
@@ -1546,9 +1548,11 @@ def _average_loss_multiples(
     return scores
 
 
-def _entry_order_capital_returns(
+def entry_order_capital_returns(
     trades: Sequence[TradeResult],
     initial_capital: float,
+    *,
+    result_of: Callable[[TradeResult], int | float],
 ) -> list[tuple[int, float]] | None:
     """Walk realized capital in opening order, yielding each trade's return.
 
@@ -1564,6 +1568,13 @@ def _entry_order_capital_returns(
     projection happened to sort. A consumer that sorts on the entry time alone
     leaves ties to its sort's stability, so a run with simultaneous entries is
     where the two can disagree.
+
+    ``result_of`` names which result the walk prices and compounds. The walk is
+    one definition and the result is not: the `gross-` metric sets read the PnL
+    before the cost ledger, while a caller that has to answer for costs reads
+    the one after it. Passing the selector rather than fixing it here is what
+    keeps those two from becoming two walks that could drift apart. The caller
+    guarantees the trades it hands in carry the result it asks for.
     """
 
     order = sorted(
@@ -1575,10 +1586,14 @@ def _entry_order_capital_returns(
     for position in order:
         if capital == 0:
             return None
-        result = cast(int | float, trades[position].gross_pnl)
+        result = result_of(trades[position])
         walked.append((position, result / capital))
         capital += result
     return walked
+
+
+def _gross_result(trade: TradeResult) -> int | float:
+    return cast(int | float, trade.gross_pnl)
 
 
 _COST_BREAKDOWN_COMPONENTS: tuple[tuple[str, str], ...] = (
@@ -1706,6 +1721,7 @@ REPORT_DEFINITIONS.register(
 
 
 __all__ = [
+    "entry_order_capital_returns",
     "ANNUAL_DRAWDOWN_PROFILE_DEFINITION_ID",
     "ANNUAL_DRAWDOWN_PROFILE_DEFINITION_VERSION",
     "COST_BREAKDOWN_DEFINITION_ID",

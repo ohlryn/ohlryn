@@ -39,7 +39,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pandas as pd
 
@@ -52,7 +52,12 @@ from ohlryn.backtest.artifacts import (
     RunManifest,
 )
 from ohlryn.backtest.engine.loop import Backtester
-from ohlryn.backtest.spec import BacktestSpec
+from ohlryn.backtest.reporting import (
+    CanonicalReportModel,
+    ReportSourceIdentity,
+    build_report_model,
+)
+from ohlryn.backtest.spec import AccountSpec, BacktestSpec
 from ohlryn.data import CandleFrame, format_timeframe, parse_timeframe
 from ohlryn.data.series import MarketSeriesFrame
 from ohlryn.models.trade import Order, PositionEffect, PositionSide, Trade
@@ -167,6 +172,45 @@ def publish_engine_run(
     except (OSError, SpecValidationError, RuntimeError) as exc:
         raise EngineArtifactError(f"could not publish run artifact: {exc}") from exc
     return EngineRunPublication(artifact, artifact_path, _report(manifest, engine, trades))
+
+
+def project_engine_run(
+    engine: Backtester,
+    *,
+    spec: BacktestSpec,
+    run_id: str,
+) -> CanonicalReportModel:
+    """Read a finished run's results as a report model, writing nothing.
+
+    Call this after ``engine.run()`` has returned, in place of publishing, when
+    the run is a means rather than a result. A walk-forward search runs one
+    backtest per candidate per window -- tens of thousands of them -- and needs
+    each one only long enough to score it. Publishing every one would write an
+    artifact, a manifest and a fingerprint for a number that is discarded as
+    soon as the window has a winner.
+
+    The datasets are the same records ``publish_engine_run`` writes, read
+    through the same mappers the artifact reader uses, so a score computed here
+    and a report published from the same run cannot disagree.
+
+    What this does not produce is provenance. Nothing was written, so there is
+    no content to fingerprint and nothing to attest; the model says so rather
+    than carrying a digest of something that does not exist. A run whose result
+    has to be defensible is published, not projected.
+    """
+
+    trades = engine.repository.trades
+    return build_report_model(
+        ReportSourceIdentity.unpublished(
+            run_id,
+            reporting_currency=cast(AccountSpec, spec.account).settlement_currency,
+        ),
+        trades=cast("list[Any]", _trade_records(run_id, trades)),
+        equity=cast("list[Any]", _equity_records(engine.executor.equity_curve)),
+        costs=cast("list[Any]", _cost_records(run_id, engine, trades)),
+        liquidations=cast("list[Any]", _liquidation_records(run_id, trades)),
+        orders=cast("list[Any]", _order_records(run_id, trades)),
+    )
 
 
 def _build_manifest(

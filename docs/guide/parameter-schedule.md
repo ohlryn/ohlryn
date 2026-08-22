@@ -1,9 +1,9 @@
 # Parameter schedules
 
 What a walk-forward analysis produces is a list of intervals — "these parameters
-over this window". Ohlryn **consumes** that list. Running the walk-forward that
-produces it is not a public capability of this package (`wfa.orchestration` is
-`unsupported`).
+over this window". Ohlryn **consumes** that list, and now produces it too: see
+[Walk-forward windows](../wfa-windows.md) for where the intervals come from and
+[Walk-forward search](../wfa-search.md) for how their values are chosen.
 
 The intervals are stated inline in the strategy payload.
 

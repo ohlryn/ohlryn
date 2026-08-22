@@ -61,6 +61,15 @@ Ohlryn(올린)은 외부 전략을 위한 research-to-live 트레이딩 프레�
 - [라이브 실행 생명주기](live-execution.md) — canonical 주문 identity, 단조 누적
   체결, fail-closed cancel, checkpoint recovery, stateless query/command 경계.
 
+## 파라미터 선택
+
+- [워크포워드 윈도우](wfa-windows.md) — 윈도우 계획이 어떤 입력의 함수인지, 첫
+  윈도우가 지나서 여는 warm-up 예산, 자정 경계, 잘린 후미를 거부 대신 무엇으로
+  표시하는지.
+
+- [워크포워드 탐색](wfa-search.md) — 무엇을 시도할 수 있는지, 승자가 어떻게
+  정해지는지, 네 잣대와 그 숫자가 말해 주지 않는 것, 그리고 나오는 스케줄과 증언.
+
 ## 검증
 
 - [범용 검증 도구](validation-tools.md) — 몬테카를로 거래 재표본추출과 캔들

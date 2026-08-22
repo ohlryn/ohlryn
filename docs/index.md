@@ -67,6 +67,16 @@ to: what is true, stated normatively, for when you need the exact rule.
   monotonic cumulative fills, fail-closed cancellation, checkpoint recovery,
   and stateless query/command boundaries.
 
+## Choosing parameters
+
+- [Walk-forward windows](wfa-windows.md) — the declared inputs a window plan is
+  a function of, the warm-up budget the first window opens past, midnight
+  boundaries, and what a truncated tail is labelled rather than refused for.
+
+- [Walk-forward search](wfa-search.md) — what a search may try, how a winner
+  is chosen, the four comparisons and what their numbers do not carry, and the
+  schedule and witness that come out.
+
 ## Validation
 
 - [Generic validation tools](validation-tools.md) — Monte Carlo trade

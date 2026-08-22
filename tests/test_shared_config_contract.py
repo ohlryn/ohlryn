@@ -1664,10 +1664,9 @@ def test_shared_target_contracts_remain_outside_the_supported_backtest_slice() -
         assert capability.state is CapabilityState.SUPPORTED
         assert all(term in capability.notes.lower() for term in terms)
 
-    unsupported_terms = {
-        "wfa.orchestration": ("ParameterScheduleSpec", "schedule", "not authority"),
-    }
-    for capability_id, terms in unsupported_terms.items():
-        capability = manifest.capabilities[capability_id]
-        assert capability.state is CapabilityState.UNSUPPORTED
-        assert all(term in capability.notes for term in terms)
+    # Producing a schedule is supported; deciding what a parameter means is
+    # still not, and the note has to keep saying so.
+    orchestration = manifest.capabilities["wfa.orchestration"]
+    assert orchestration.state is CapabilityState.SUPPORTED
+    for term in ("ParameterScheduleSpec", "schedule", "not authority"):
+        assert term in orchestration.notes

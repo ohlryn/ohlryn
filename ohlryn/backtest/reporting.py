@@ -89,6 +89,28 @@ class ReportSourceIdentity:
     engine_version: str
     reporting_currency: str
 
+    @classmethod
+    def unpublished(cls, run_id: str, *, reporting_currency: str) -> ReportSourceIdentity:
+        """Identify a run that was never written to a store.
+
+        Its fingerprints are empty because there is no artifact to attest, and
+        empty is the one value a digest can never take -- so a report built on
+        this cannot be mistaken for a report built on a published run.
+        """
+
+        return cls(
+            artifact_schema_version=1,
+            run_id=run_id,
+            artifact_content_fingerprint="",
+            manifest_fingerprint="",
+            engine_version="",
+            reporting_currency=reporting_currency,
+        )
+
+    @property
+    def published(self) -> bool:
+        return bool(self.artifact_content_fingerprint)
+
 
 @dataclass(frozen=True, slots=True)
 class EquityPoint:
@@ -300,7 +322,7 @@ class GenericReport:
                 payload["reason"] = metric.reason
             metrics[name] = payload
 
-        return _canonical_json_bytes(
+        return canonical_json_bytes(
             {
                 "report_schema_version": self.report_schema_version,
                 "report_definition": {
@@ -636,6 +658,58 @@ def _strict_jsonl_loads(payload: bytes, label: str) -> list[Any]:
     return records
 
 
+def build_report_model(
+    source: ReportSourceIdentity,
+    *,
+    trades: list[Any],
+    equity: list[Any],
+    costs: list[Any] | None = None,
+    liquidations: list[Any] | None = None,
+    orders: list[Any] | None = None,
+) -> CanonicalReportModel:
+    """Read canonical v1 dataset records that were never written to a store.
+
+    A run whose results are only needed to be *compared* -- one candidate among
+    thousands in a search -- has no reason to become an artifact first. Reading
+    the same records the writer would have emitted, through the same mappers the
+    reader uses, is what keeps that shortcut from becoming a second projection
+    that could disagree with the published one on the same run.
+
+    A dataset left unstated is unavailable rather than empty. The two are not
+    the same answer, and every metric set here distinguishes them.
+
+    Args:
+        source: what this model is a view of. A run that was not published has
+            nothing to attest, which `ReportSourceIdentity.unpublished` says.
+        trades: canonical v1 trade records.
+        equity: canonical v1 equity records.
+        costs: canonical v1 cost records, or `None` if none were produced.
+        liquidations: canonical v1 liquidation records, or `None`.
+        orders: canonical v1 order records, or `None`.
+    """
+
+    present = DatasetAvailability(DatasetState.PRESENT)
+
+    def availability(records: list[Any] | None, name: str) -> DatasetAvailability:
+        if records is None:
+            return DatasetAvailability(DatasetState.UNAVAILABLE, f"{name} were not projected")
+        return present
+
+    return CanonicalReportModel(
+        source=source,
+        equity=_read_v1_equity(equity),
+        trades=_read_v1_trades(trades),
+        equity_availability=present,
+        trades_availability=present,
+        costs_availability=availability(costs, "costs"),
+        liquidations_availability=availability(liquidations, "liquidations"),
+        costs=_read_v1_costs(costs or []),
+        liquidations=_read_v1_liquidations(liquidations or []),
+        orders_availability=availability(orders, "orders"),
+        orders=_read_v1_orders(orders or []),
+    )
+
+
 def _read_v1_equity(payload: list[Any]) -> tuple[EquityPoint, ...]:
     """Project the equity stream, whose record contract the writer already owns.
 
@@ -824,7 +898,15 @@ def _strict_json_loads(payload: bytes, label: str) -> object:
         raise SpecValidationError(f"{label} must be strict JSON") from exc
 
 
-def _canonical_json_bytes(value: object) -> bytes:
+def canonical_json_bytes(value: object) -> bytes:
+    """The one strict-JSON byte form this package fingerprints and compares.
+
+    Sorted keys and no incidental whitespace make the bytes a function of the
+    value rather than of how it was built, which is what lets a digest of them
+    mean anything. A second spelling of "canonical" would give two digests for
+    one document.
+    """
+
     return (
         json.dumps(
             value,

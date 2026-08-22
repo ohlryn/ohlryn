@@ -1420,3 +1420,63 @@ def test_fills_at_one_instant_are_numbered_by_order_rather_than_by_text() -> Non
     # text, order "10" sorts before order "9" and the run's opening fill would be
     # published last, after every scale-in it preceded.
     assert effects == ["open"] + ["add"] * 11
+
+
+def test_projecting_a_run_reads_the_same_datasets_publishing_would_have_written(
+    tmp_path: Path,
+) -> None:
+    """A score computed without writing must equal one computed from the artifact.
+
+    A walk-forward search runs one backtest per candidate per window and needs
+    each only long enough to compare it. Reading those results through a second
+    projection would let the number a search selected on disagree with the
+    number a published report shows for the same run.
+    """
+
+    from ohlryn.backtest import ArtifactReader
+    from ohlryn.backtest.engine.artifact import project_engine_run
+
+    engine = _build(_EnterThenExitStrategy, [100.0, 100.0, 110.0, 120.0, 120.0])
+    engine.run()
+    spec = _spec()
+
+    published = _publish(engine, tmp_path, spec=spec, run_id="published-run")
+    from_artifact = ArtifactReader().read(published.artifact_path)
+    projected = project_engine_run(engine, spec=spec, run_id="published-run")
+
+    assert projected.trades == from_artifact.trades
+    assert projected.equity == from_artifact.equity
+    assert projected.costs == from_artifact.costs
+    assert projected.liquidations == from_artifact.liquidations
+    assert projected.orders == from_artifact.orders
+
+
+def test_a_projected_run_says_it_attests_nothing(tmp_path: Path) -> None:
+    """Nothing was written, so there is no content to fingerprint.
+
+    Carrying a digest of something that does not exist would let a projected
+    result be quoted as if it had been published.
+    """
+
+    from ohlryn.backtest.engine.artifact import project_engine_run
+
+    engine = _build(_EnterThenExitStrategy, [100.0, 100.0, 110.0, 120.0, 120.0])
+    engine.run()
+
+    projected = project_engine_run(engine, spec=_spec(), run_id="unpublished")
+
+    assert not projected.source.published
+    assert projected.source.artifact_content_fingerprint == ""
+    assert projected.source.run_id == "unpublished"
+    assert projected.source.reporting_currency == "USDT"
+
+
+def test_a_published_run_still_says_it_attests_something(tmp_path: Path) -> None:
+    from ohlryn.backtest import ArtifactReader
+
+    engine = _build(_EnterThenExitStrategy, [100.0, 100.0, 110.0, 120.0, 120.0])
+    engine.run()
+
+    model = ArtifactReader().read(_publish(engine, tmp_path).artifact_path)
+
+    assert model.source.published

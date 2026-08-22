@@ -158,17 +158,24 @@
           "propertyNames": {"$ref": "#/$defs/nonBlankString"},
           "additionalProperties": {"$ref": "#/$defs/parameterEffect"},
           "minProperties": 1
-        }
+        },
+        "origin": {"$ref": "#/$defs/scheduleEntryOrigin"}
       },
       "additionalProperties": false
     },
+    "scheduleEntryOrigin": {"enum": ["searched", "carried", "initial"]},
     "scheduleProvenance": {
       "type": "object",
-      "required": ["wfa_run_id", "run_artifact_fingerprint"],
+      "required": ["wfa_run_id"],
       "properties": {
         "wfa_run_id": {"$ref": "#/$defs/stableId"},
-        "run_artifact_fingerprint": {"$ref": "#/$defs/sha256"}
+        "run_artifact_fingerprint": {"$ref": "#/$defs/sha256"},
+        "witness_fingerprint": {"$ref": "#/$defs/sha256"}
       },
+      "anyOf": [
+        {"required": ["run_artifact_fingerprint"]},
+        {"required": ["witness_fingerprint"]}
+      ],
       "additionalProperties": false
     }
   }

@@ -2,8 +2,10 @@
 
 A ``ParameterScheduleSpec`` names the intervals in which a strategy runs with
 different parameter values. Ohlryn owns the mechanism -- the document shape, the
-interval semantics, and the resolution -- while which values a window carries,
-and the walk-forward search that produced them, stay with the caller.
+interval semantics, and the resolution -- and, since the walk-forward producer
+landed, can be the caller that fills one in: see ``ohlryn.wfa``. A schedule
+written by hand is no less valid for it, and says nothing about where its values
+came from.
 
 ``schemas/shared/v1/parameter-schedule.schema.json`` is the published contract
 and these checks are its executable half: the runtime carries no JSON Schema
@@ -43,7 +45,26 @@ _ROOT_FIELDS = frozenset(
     }
 )
 _ENTRY_FIELDS = frozenset({"start", "end", "parameters", "effects"})
-_PROVENANCE_FIELDS = frozenset({"wfa_run_id", "run_artifact_fingerprint"})
+# How an interval got its values. A schedule produced by a search covers every
+# moment between its first window and its planned end, but not every moment was
+# chosen: an interval no candidate could be scored on carries the values that
+# came before it, and the stretch before the first window carries the first
+# values chosen. Left unsaid, a file cannot be asked which of its intervals the
+# search actually decided -- so the reader would have to guess, and a carried
+# interval reads as a decision nobody made.
+SEARCHED = "searched"
+CARRIED = "carried"
+INITIAL = "initial"
+_ORIGINS = (SEARCHED, CARRIED, INITIAL)
+_OPTIONAL_ENTRY_FIELDS = frozenset({"origin"})
+_PROVENANCE_REQUIRED = frozenset({"wfa_run_id"})
+# What a schedule points at to say where its values came from. A caller that ran
+# one backtest names its artifact. A walk-forward search ran thousands and none
+# of them is "the" run, so naming one would be arbitrary -- it names the record
+# of the search instead. Either is evidence; neither is optional, so a document
+# carrying no digest at all is refused.
+_PROVENANCE_EVIDENCE = ("run_artifact_fingerprint", "witness_fingerprint")
+_PROVENANCE_FIELDS = _PROVENANCE_REQUIRED | frozenset(_PROVENANCE_EVIDENCE)
 _UTC_INSTANT = re.compile(
     r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|\+00:00)$"
 )
@@ -65,6 +86,7 @@ class ScheduleEntry:
     end: datetime
     parameters: Mapping[str, Any]
     effects: Mapping[str, str]
+    origin: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -183,9 +205,14 @@ def _parse_entries(value: object) -> tuple[ScheduleEntry, ...]:
     entries: list[ScheduleEntry] = []
     previous_end: datetime | None = None
     for index, item in enumerate(value):
-        if not isinstance(item, Mapping) or set(item) != _ENTRY_FIELDS:
+        if not isinstance(item, Mapping) or not _ENTRY_FIELDS <= set(item):
             raise SpecValidationError(
                 f"schedule entry {index} must declare exactly start, end, parameters, and effects"
+            )
+        unknown = sorted(set(item) - _ENTRY_FIELDS - _OPTIONAL_ENTRY_FIELDS)
+        if unknown:
+            raise SpecValidationError(
+                f"schedule entry {index} has an unsupported field: {unknown[0]}"
             )
         start = _parse_instant(item["start"], index, "start")
         end = _parse_instant(item["end"], index, "end")
@@ -201,6 +228,7 @@ def _parse_entries(value: object) -> tuple[ScheduleEntry, ...]:
                 end=end,
                 parameters=parameters,
                 effects=_parse_effects(item["effects"], parameters, index),
+                origin=_parse_origin(item.get("origin"), index),
             )
         )
     return tuple(entries)
@@ -233,23 +261,46 @@ def _parse_effects(value: object, parameters: Mapping[str, Any], index: int) -> 
     return effects
 
 
+def _parse_origin(value: object, index: int) -> str | None:
+    """How this interval got its values, when the producer said.
+
+    A hand-written schedule says nothing, which is not the same as claiming the
+    values were searched for. `None` is that silence.
+    """
+
+    if value is None:
+        return None
+    return _require_choice(value, _ORIGINS, f"schedule entry {index} origin")
+
+
 def _parse_provenance(value: object) -> Mapping[str, str]:
-    if not isinstance(value, Mapping) or set(value) != _PROVENANCE_FIELDS:
+    if not isinstance(value, Mapping) or not _PROVENANCE_REQUIRED <= set(value):
+        raise SpecValidationError("parameter schedule provenance must declare wfa_run_id")
+    unknown = sorted(set(value) - _PROVENANCE_FIELDS)
+    if unknown:
         raise SpecValidationError(
-            "parameter schedule provenance must declare exactly wfa_run_id and "
-            "run_artifact_fingerprint"
+            f"parameter schedule provenance has an unsupported field: {unknown[0]}"
         )
-    fingerprint = value["run_artifact_fingerprint"]
-    if type(fingerprint) is not str or not _SHA256.match(fingerprint):
-        raise SpecValidationError(
-            "parameter schedule run_artifact_fingerprint must be a lowercase sha256 digest"
-        )
-    return {
+    provenance = {
         "wfa_run_id": _require_identity(
             value["wfa_run_id"], "parameter schedule provenance wfa_run_id"
-        ),
-        "run_artifact_fingerprint": fingerprint,
+        )
     }
+    for name in _PROVENANCE_EVIDENCE:
+        if name not in value:
+            continue
+        digest = value[name]
+        if type(digest) is not str or not _SHA256.match(digest):
+            raise SpecValidationError(
+                f"parameter schedule {name} must be a lowercase sha256 digest"
+            )
+        provenance[name] = digest
+    if not any(name in provenance for name in _PROVENANCE_EVIDENCE):
+        raise SpecValidationError(
+            "parameter schedule provenance must name its evidence: "
+            "run_artifact_fingerprint or witness_fingerprint"
+        )
+    return provenance
 
 
 def _parse_instant(value: object, index: int, field: str) -> datetime:
@@ -298,10 +349,13 @@ def _require_choice(value: object, allowed: Sequence[str], label: str) -> str:
 
 __all__ = [
     "BASE_PARAMETERS",
+    "CARRIED",
+    "INITIAL",
     "RECOMPUTE_INDICATORS",
     "REJECTED_AFTER_END",
     "REJECTED_GAP",
     "RUNTIME_ONLY",
+    "SEARCHED",
     "ParameterSchedule",
     "ParameterScheduleCursor",
     "ScheduleEntry",

@@ -105,13 +105,17 @@
       "state": "supported",
       "notes": "An explicit seed is preserved and an unstated one resolves from system entropy, with domain-separated child seeds derived independently of hash randomization and iteration order. Backtest runs record no seed, because the loop consumes no randomness; the derivation is offered to any caller that does."
     },
+    "wfa.windows": {
+      "state": "supported",
+      "notes": "Walk-forward window boundaries are a deterministic function of a declared data range, warm-up budget and train/test lengths, published as WalkForwardWindowSpec with a shared v1 schema. The first window opens past the warm-up budget and every boundary is midnight-aligned; a range too short for warm-up plus one whole train and test window is refused. Searching a parameter space over these windows, scoring it, and writing the result out as a schedule are separate capabilities."
+    },
     "wfa.orchestration": {
-      "state": "unsupported",
-      "notes": "The public ParameterScheduleSpec schedule target may copy canonical effects for audit, but WFA is not authority for parameter behavior; generic walk-forward orchestration and engine schedule consumption are later capability work."
+      "state": "supported",
+      "notes": "A declared parameter space is searched over a declared window plan: candidates are fitted on each window's training interval and the winner measured on the interval that follows, windows in order and candidates optionally across worker processes. A candidate runs as a configuration in its own right, its values written into the run's own document and read back, so it faces the same declaration checks a hand-written config does. Three configurations are refused rather than searched: one declaring more than one strategy, because a finished run is read whole and the account's results are not the candidate's; one whose searched strategy already declares a parameter_schedule, because the schedule would override every candidate; and one whose window plan counts bars of a different timeframe than the strategy runs on. Selection is the declared fitness alone, tied on the candidate's own canonical form, and nothing is excluded. What comes out is a ParameterScheduleSpec covering every moment of the plan, each interval stating whether it was searched or carried forward, beside a witness recording every candidate's score. The public ParameterScheduleSpec schedule target may copy canonical effects for audit, but WFA is not authority for parameter behavior."
     },
     "wfa.fitness.standard": {
-      "state": "unsupported",
-      "notes": "Public standard fitness functions are a later capability PR."
+      "state": "supported",
+      "notes": "Four comparisons ship and a caller may pass its own. sqn and sortino are trade-unit: they read each trade's result after costs over the capital standing when it opened, walked in opening order, scaled by the square root of the sample capped at 100, which bounds how far trading more often can carry a candidate rather than removing the preference below that count. cagr and calmar are time-based and read the equity path through the published growth and drawdown definitions rather than recomputing either. Larger is better in every case, stated once so no implementation has to negate. A score with no value states why the arithmetic had none instead of ranking the candidate last. Only these names resolve from a document; a caller's own comparison is passed as an object, so no document names code the process reading it had not already imported."
     },
     "wfa.fitness.ess": {
       "state": "private-extension",

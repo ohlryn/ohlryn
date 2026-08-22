@@ -12,6 +12,7 @@ windows it was given is pinned where the runs are.
 
 from __future__ import annotations
 
+import copy
 import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -94,7 +95,7 @@ def test_a_well_formed_document_loads_the_windows_it_declares() -> None:
         ({"entries": []}, "entries must be a non-empty array"),
         (
             {"provenance": {"wfa_run_id": "wfa-2026-01"}},
-            "provenance must declare exactly",
+            "must name its evidence",
         ),
         ({"schedule_id": "  "}, "schedule_id must be a non-empty exact string"),
         (
@@ -248,3 +249,105 @@ def test_resolution_does_not_rescan_the_schedule_for_every_candle() -> None:
     assert resolved[-1] == windows - 1
     # A rescan would cost about windows * len(moments) / 2 reads.
     assert counter.count <= 2 * (windows + len(moments))
+
+
+class TestEntryOrigin:
+    """How an interval got its values, when the producer said."""
+
+    @staticmethod
+    def _entries(origin: str | None = None) -> list[dict[str, object]]:
+        entries = copy.deepcopy(_TWO_INTERVALS)
+        if origin is not None:
+            for entry in entries:
+                entry["origin"] = origin
+        return entries
+
+    def test_a_schedule_that_says_nothing_is_still_valid(self) -> None:
+        """A hand-written schedule was not produced by a search.
+
+        Silence is not a claim that the values were searched for, so the field
+        stays optional and absence reads as nothing said.
+        """
+
+        schedule = _load(_document(self._entries()))
+
+        assert all(entry.origin is None for entry in schedule.entries)
+
+    @pytest.mark.parametrize("origin", ["searched", "carried", "initial"])
+    def test_a_producer_can_say_how_each_interval_got_its_values(self, origin: str) -> None:
+        schedule = _load(_document(self._entries(origin)))
+
+        assert all(entry.origin == origin for entry in schedule.entries)
+
+    def test_an_origin_outside_the_vocabulary_is_refused(self) -> None:
+        with pytest.raises(SpecValidationError, match="origin must be"):
+            _load(_document(self._entries("guessed")))
+
+    def test_an_unsupported_entry_field_is_still_refused(self) -> None:
+        # Widening the shape for one named field must not open it to anything.
+        entries = self._entries()
+        entries[0]["confidence"] = 0.9
+
+        with pytest.raises(SpecValidationError, match="unsupported field: confidence"):
+            _load(_document(entries))
+
+
+class TestProvenanceEvidence:
+    """What a schedule points at to say where its values came from."""
+
+    @staticmethod
+    def _with(provenance: dict[str, object]):
+        return _load(_document(_TWO_INTERVALS, {"provenance": provenance}))
+
+    def test_a_schedule_may_name_a_run_artifact(self) -> None:
+        # A caller that ran one backtest names its artifact, as before.
+        schedule = self._with(
+            {"wfa_run_id": "wfa-2026-01", "run_artifact_fingerprint": _FINGERPRINT}
+        )
+
+        assert schedule.provenance["run_artifact_fingerprint"] == _FINGERPRINT
+        assert "witness_fingerprint" not in schedule.provenance
+
+    def test_a_schedule_may_name_a_search_record_instead(self) -> None:
+        """A walk-forward search is thousands of runs and none of them is the run.
+
+        Naming one arbitrarily would attest something that did not produce the
+        schedule; naming the record of the search is exact.
+        """
+
+        schedule = self._with({"wfa_run_id": "wfa-2026-01", "witness_fingerprint": _FINGERPRINT})
+
+        assert schedule.provenance["witness_fingerprint"] == _FINGERPRINT
+
+    def test_a_schedule_may_name_both(self) -> None:
+        schedule = self._with(
+            {
+                "wfa_run_id": "wfa-2026-01",
+                "run_artifact_fingerprint": _FINGERPRINT,
+                "witness_fingerprint": _FINGERPRINT,
+            }
+        )
+
+        assert set(schedule.provenance) == {
+            "wfa_run_id",
+            "run_artifact_fingerprint",
+            "witness_fingerprint",
+        }
+
+    def test_a_schedule_naming_no_evidence_at_all_is_refused(self) -> None:
+        with pytest.raises(SpecValidationError, match="must name its evidence"):
+            self._with({"wfa_run_id": "wfa-2026-01"})
+
+    def test_an_unsupported_provenance_field_is_refused(self) -> None:
+        with pytest.raises(SpecValidationError, match="unsupported field: source"):
+            self._with(
+                {
+                    "wfa_run_id": "wfa-2026-01",
+                    "witness_fingerprint": _FINGERPRINT,
+                    "source": "elsewhere",
+                }
+            )
+
+    def test_a_witness_fingerprint_must_still_be_a_digest(self) -> None:
+        with pytest.raises(SpecValidationError, match="witness_fingerprint must be a lowercase"):
+            self._with({"wfa_run_id": "wfa-2026-01", "witness_fingerprint": "A" * 64})

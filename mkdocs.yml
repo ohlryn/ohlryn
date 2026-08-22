@@ -63,6 +63,7 @@ plugins:
             What the engine decides: 엔진이 정하는 것
             Data in, artifacts out: 데이터와 아티팩트
             Trading live: 라이브 거래
+            Choosing parameters: 파라미터 선택
             Validation: 검증
 
 nav:
@@ -103,5 +104,8 @@ nav:
       - Trading live:
           - live-exchange.md
           - live-execution.md
+      - Choosing parameters:
+          - wfa-windows.md
+          - wfa-search.md
       - Validation:
           - validation-tools.md
