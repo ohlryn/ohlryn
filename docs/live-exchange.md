@@ -52,6 +52,41 @@ That split is what lets one connector serve more than one account, and it is
 why a credential cannot leak into a run artifact: this package never holds the
 mapping between an account and its secret.
 
+## Clock synchronization and bounded timestamp recovery
+
+`initialize()` first samples the venue's public server-time endpoint. The
+offset uses the midpoint between the local send and receive times, rather than
+pretending the response arrived with zero latency. Concurrent timestamp
+refusals share one refresh; a generation check keeps callers that were already
+waiting from starting another.
+
+| Venue | Explicit refusal | Automatic semantic retry |
+| --- | --- | --- |
+| Binance USDⓈ-M | signed `GET` returns `-1021` | synchronize, then send that read once more with a new timestamp and signature |
+| Binance USDⓈ-M | signed write returns `-1021` | none; surface the refusal |
+| Bybit V5 | any signed request returns `10002` | synchronize, then send the same query or JSON body once more with a new timestamp and signature |
+
+The recovery is triggered only by the parsed venue refusal above. A timeout,
+connection loss, ambiguous HTTP 5xx response, or unknown error never enters
+this recovery or starts a clock refresh; this change does not expand the
+connector's pre-existing transport/error retry policy. That pre-existing
+policy can separately replay signed writes after some connection, server, or
+rate-limit failures. The one request sent after timestamp recovery is final:
+its transport or application error is surfaced rather than entering that
+policy. If startup synchronization fails, initialization continues on the host
+clock. If refusal recovery cannot synchronize, the refusal is surfaced; if the
+retried request receives the timestamp refusal again, the second refusal is
+surfaced.
+
+This behavior was checked on 2026-08-23 against Binance's official
+[timing security](https://developers.binance.com/docs/derivatives/usds-margined-futures/general-info),
+[error codes](https://developers.binance.com/docs/derivatives/usds-margined-futures/error-code),
+and [server-time endpoint](https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Check-Server-Time),
+and Bybit's official [authentication window](https://bybit-exchange.github.io/docs/v5/guide),
+[`10002` definition](https://bybit-exchange.github.io/docs/v5/error),
+[server-time endpoint](https://bybit-exchange.github.io/docs/v5/market/time), and
+[`pybit` retry classification](https://github.com/bybit-exchange/pybit/blob/master/pybit/_http_manager.py).
+
 ## Reading an account
 
 ```python
@@ -67,9 +102,10 @@ for position in positions:
 await client.close()
 ```
 
-`initialize()` loads the venue's instrument constraints and its order rate
-limit. Do it once before trading: quantities and prices are quantized against
-what it loads, and an order that is not quantized is rejected.
+After the best-effort clock sample, `initialize()` loads the venue's instrument
+constraints and its order rate limit. Do it once before trading: quantities and
+prices are quantized against what it loads, and an order that is not quantized
+is rejected.
 
 A pair may be spelled either way — `BTC/USDT:USDT` as Ohlryn writes it, or
 `BTCUSDT` as the venue does.

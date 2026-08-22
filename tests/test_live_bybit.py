@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
+import itertools
 from datetime import UTC, datetime
+from unittest.mock import AsyncMock
 
 import pytest
-from aiohttp import ClientRequest
+from aiohttp import ClientConnectionError, ClientRequest
 from yarl import URL
 
 from ohlryn.live import (
@@ -38,6 +41,37 @@ def client_with(*responses: FakeResponse) -> tuple[BybitFuturesClient, FakeSessi
 
 def ok(result: dict) -> FakeResponse:
     return FakeResponse({"retCode": 0, "retMsg": "OK", "result": result})
+
+
+def timestamp_error() -> FakeResponse:
+    return FakeResponse(
+        {
+            "retCode": 10002,
+            "retMsg": "The request time exceeds the time window range.",
+        }
+    )
+
+
+def server_time() -> FakeResponse:
+    return FakeResponse(
+        {
+            "retCode": 0,
+            "retMsg": "OK",
+            "result": {"timeSecond": "1006", "timeNano": "1006200000000"},
+            "time": 1_006_200,
+        }
+    )
+
+
+def order_client_with(*responses: FakeResponse) -> tuple[BybitFuturesClient, FakeSession]:
+    client, session = client_with(*responses)
+    client.price_filters["BTCUSDT"] = {"tickSize": "0.10"}
+    client.lot_size_filters["BTCUSDT"] = {
+        "qtyStep": "0.001",
+        "minOrderQty": "0.001",
+        "minNotionalValue": "5",
+    }
+    return client, session
 
 
 def order_row(**overrides: object) -> dict[str, object]:
@@ -174,6 +208,56 @@ async def test_rate_limit_headers_are_recorded() -> None:
         "X-Bapi-Limit": "25",
         "X-Bapi-Limit-Status": "24",
     }
+
+
+async def test_initialize_synchronizes_time_before_instrument_bootstrap() -> None:
+    client, session = client_with(server_time())
+    client._session = FakeSyncSession(
+        [
+            FakeSyncResponse(
+                {
+                    "retCode": 0,
+                    "retMsg": "OK",
+                    "result": {
+                        "list": [],
+                        "nextPageCursor": "",
+                    },
+                }
+            )
+        ]
+    )
+
+    await client.initialize()
+
+    assert len(session.requests) == 1
+    assert session.requests[0]["url"].endswith("/v5/market/time")
+    assert client._session.requests[0]["url"].endswith("/v5/market/instruments-info")
+
+
+async def test_initialize_continues_when_server_time_is_unavailable() -> None:
+    client, session = client_with(
+        FakeResponse(
+            {"retCode": 10000, "retMsg": "Server timeout"},
+            status=500,
+        )
+    )
+    client._session = FakeSyncSession(
+        [
+            FakeSyncResponse(
+                {
+                    "retCode": 0,
+                    "retMsg": "OK",
+                    "result": {"list": [], "nextPageCursor": ""},
+                }
+            )
+        ]
+    )
+
+    await client.initialize()
+
+    assert len(session.requests) == 1
+    assert session.requests[0]["url"].endswith("/v5/market/time")
+    assert client._session.requests[0]["url"].endswith("/v5/market/instruments-info")
 
 
 def test_bybit_declares_its_secret_constructor_contract() -> None:
@@ -402,6 +486,270 @@ async def test_create_order_reports_the_venues_acknowledgement_time() -> None:
         '"timeInForce":"GTC","orderLinkId":"client-1"}'
     )
     assert order.updated_at == datetime.fromtimestamp(1_700_000_000.123, tz=UTC)
+
+
+async def test_signed_order_recovers_timestamp_rejection_with_server_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A timestamp-window refusal is safe to sign and send once more."""
+
+    client, session = order_client_with(
+        timestamp_error(),
+        server_time(),
+        FakeResponse(
+            {
+                "retCode": 0,
+                "retMsg": "OK",
+                "result": {"orderId": "order-1"},
+                "time": 1_006_400,
+            }
+        ),
+    )
+    acquire = AsyncMock()
+    monkeypatch.setattr(client.rate_limiter, "acquire", acquire)
+    local_times = iter((1_000_000, 1_000_100, 1_000_200, 1_000_300))
+    monkeypatch.setattr(client, "_local_time_ms", lambda: next(local_times))
+
+    order = await client.create_order(
+        "BTC/USDT:USDT",
+        "buy",
+        "limit",
+        0.1,
+        client_order_id="client-1",
+        price=100,
+    )
+
+    assert order.order_id == "order-1"
+    assert len(session.requests) == 3
+    assert session.requests[1]["url"].endswith("/v5/market/time")
+    assert session.requests[0]["headers"]["X-BAPI-TIMESTAMP"] == "1000000"
+    assert session.requests[2]["headers"]["X-BAPI-TIMESTAMP"] == "1006350"
+    assert session.requests[0]["data"] == session.requests[2]["data"]
+    assert '"orderLinkId":"client-1"' in session.requests[0]["data"]
+    assert acquire.await_count == 2
+    assert (
+        session.requests[0]["headers"]["X-BAPI-SIGN"]
+        != (session.requests[2]["headers"]["X-BAPI-SIGN"])
+    )
+
+
+async def test_signed_read_timestamp_replay_does_not_consume_a_write_slot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, session = client_with(timestamp_error(), server_time(), ok({"list": []}))
+    acquire = AsyncMock()
+    monkeypatch.setattr(client.rate_limiter, "acquire", acquire)
+    local_times = itertools.count(1_000_000, 100)
+    monkeypatch.setattr(client, "_local_time_ms", lambda: next(local_times))
+
+    assert await client.get_positions() == []
+
+    assert len(session.requests) == 3
+    assert session.requests[1]["url"].endswith("/v5/market/time")
+    assert acquire.await_count == 0
+
+
+async def test_second_timestamp_rejection_is_not_retried(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, session = order_client_with(
+        timestamp_error(),
+        server_time(),
+        timestamp_error(),
+    )
+    local_times = itertools.count(1_000_000, 100)
+    monkeypatch.setattr(client, "_local_time_ms", lambda: next(local_times))
+
+    with pytest.raises(BybitAPIError) as caught:
+        await client.create_order(
+            "BTC/USDT:USDT",
+            "buy",
+            "limit",
+            0.1,
+            price=100,
+        )
+
+    assert caught.value.code == 10002
+    assert len(session.requests) == 3
+
+
+async def test_shared_failed_time_sync_does_not_replay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, session = client_with(timestamp_error(), ok({"list": []}))
+
+    seen_generations: list[int | None] = []
+
+    async def shared_failure(*, expected_generation: int | None = None) -> bool:
+        seen_generations.append(expected_generation)
+        return False
+
+    monkeypatch.setattr(client, "_sync_server_time", shared_failure)
+
+    with pytest.raises(BybitAPIError) as caught:
+        await client.get_positions()
+
+    assert caught.value.code == 10002
+    assert len(session.requests) == 1
+    assert seen_generations == [0]
+
+
+async def test_failed_time_sync_surfaces_the_timestamp_refusal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, session = client_with(
+        timestamp_error(),
+        FakeResponse(
+            {"retCode": 10000, "retMsg": "Server timeout"},
+            status=500,
+        ),
+    )
+    local_times = iter((1_000_000, 1_000_100))
+    monkeypatch.setattr(client, "_local_time_ms", lambda: next(local_times))
+
+    with pytest.raises(BybitAPIError) as caught:
+        await client.get_positions()
+
+    assert caught.value.code == 10002
+    assert len(session.requests) == 2
+
+
+async def test_server_time_probe_is_not_retried_inside_midpoint_measurement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, session = client_with(
+        timestamp_error(),
+        FakeResponse({"retCode": 10016, "retMsg": "Server error"}, status=500),
+        server_time(),
+        ok({"list": []}),
+    )
+    local_times = iter((1_000_000, 1_000_100))
+    monkeypatch.setattr(client, "_local_time_ms", lambda: next(local_times))
+
+    with pytest.raises(BybitAPIError) as caught:
+        await client.get_positions()
+
+    assert caught.value.code == 10002
+    assert len(session.requests) == 2
+
+
+async def test_concurrent_timestamp_failures_share_one_server_time_sync(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, session = client_with(server_time())
+    local_times = iter((1_000_100, 1_000_200))
+    monkeypatch.setattr(client, "_local_time_ms", lambda: next(local_times))
+
+    results = await asyncio.gather(
+        client._sync_server_time(expected_generation=0),
+        client._sync_server_time(expected_generation=0),
+    )
+
+    assert results == [True, True]
+    assert len(session.requests) == 1
+    assert session.requests[0]["url"].endswith("/v5/market/time")
+
+
+async def test_concurrent_failed_time_sync_shares_the_failed_result() -> None:
+    client, session = client_with(
+        FakeResponse({"retCode": 10000, "retMsg": "Server timeout"}, status=500)
+    )
+
+    results = await asyncio.gather(
+        client._sync_server_time(expected_generation=0),
+        client._sync_server_time(expected_generation=0),
+        return_exceptions=True,
+    )
+
+    assert isinstance(results[0], BybitAPIError)
+    assert results[1] is False
+    assert len(session.requests) == 1
+
+
+async def test_timestamp_replay_is_final_after_an_application_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, session = order_client_with(
+        timestamp_error(),
+        server_time(),
+        FakeResponse({"retCode": 10016, "retMsg": "Server error"}, status=500),
+        ok({"orderId": "must-not-be-sent"}),
+    )
+    local_times = iter((1_000_000, 1_000_100, 1_000_200, 1_000_300))
+    monkeypatch.setattr(client, "_local_time_ms", lambda: next(local_times))
+
+    with pytest.raises(BybitAPIError) as caught:
+        await client.create_order(
+            "BTC/USDT:USDT",
+            "buy",
+            "limit",
+            0.1,
+            client_order_id="client-1",
+            price=100,
+        )
+
+    assert caught.value.code == 10016
+    assert len(session.requests) == 3
+
+
+async def test_timestamp_replay_is_final_after_a_connection_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class ConnectionFailure(FakeResponse):
+        async def __aenter__(self) -> FakeResponse:
+            raise ClientConnectionError("connection lost after timestamp recovery")
+
+    client, session = order_client_with(
+        timestamp_error(),
+        server_time(),
+        ConnectionFailure({}),
+        ok({"orderId": "must-not-be-sent"}),
+    )
+    local_times = iter((1_000_000, 1_000_100, 1_000_200, 1_000_300))
+    monkeypatch.setattr(client, "_local_time_ms", lambda: next(local_times))
+
+    with pytest.raises(ClientConnectionError):
+        await client.create_order(
+            "BTC/USDT:USDT",
+            "buy",
+            "limit",
+            0.1,
+            client_order_id="client-1",
+            price=100,
+        )
+
+    assert len(session.requests) == 3
+
+
+def test_server_time_parser_accepts_the_documented_result_fallback() -> None:
+    assert (
+        BybitFuturesClient._server_time_ms(
+            {"result": {"timeSecond": "1006", "timeNano": "1006200000000"}}
+        )
+        == 1_006_200
+    )
+
+
+async def test_ambiguous_server_failure_does_not_trigger_order_recovery() -> None:
+    client, session = order_client_with(
+        FakeResponse(
+            {"retCode": 10000, "retMsg": "Server timeout"},
+            status=500,
+        )
+    )
+
+    with pytest.raises(BybitAPIError) as caught:
+        await client.create_order(
+            "BTC/USDT:USDT",
+            "buy",
+            "limit",
+            0.1,
+            price=100,
+        )
+
+    assert caught.value.code == 10000
+    assert len(session.requests) == 1
+    assert session.requests[0]["url"].endswith("/v5/order/create")
 
 
 async def test_create_order_translates_and_returns_the_effective_time_in_force() -> None:

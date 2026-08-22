@@ -9,9 +9,11 @@ below is one of those.
 from __future__ import annotations
 
 import asyncio
+import itertools
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from aiohttp import ClientConnectionError
 
 from ohlryn.live import (
     AsyncRateLimiter,
@@ -28,6 +30,9 @@ from ohlryn.live import (
 )
 from ohlryn.models.trade import OrderType
 from tests._live_fixtures import (
+    FakeResponse,
+    FakeSyncResponse,
+    FakeSyncSession,
     client_with,
     error,
     exchange_info,
@@ -230,6 +235,274 @@ async def test_every_attempt_is_signed_over_its_own_parameters() -> None:
         assert client._sign(params) == signature
 
     assert session.params_at(1)["timestamp"] >= session.params_at(0)["timestamp"]
+
+
+async def test_signed_read_recovers_timestamp_rejection_with_server_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A signed read rejected as stale is synchronized and signed once more."""
+
+    client, session = client_with(
+        error(-1021, "Timestamp for this request is outside of the recvWindow."),
+        {"serverTime": 1_006_200},
+        [position_row()],
+    )
+    local_times = itertools.count(1_000_000, 100)
+    monkeypatch.setattr(client, "_local_time_ms", lambda: next(local_times))
+
+    (position,) = await client.get_positions()
+
+    assert position.symbol == "BTCUSDT"
+    assert len(session.requests) == 3
+    assert session.requests[1]["url"].endswith("/fapi/v1/time")
+    assert session.params_at(0)["timestamp"] == 1_000_000
+    assert session.params_at(2)["timestamp"] == 1_006_350
+    assert session.params_at(0)["signature"] != session.params_at(2)["signature"]
+
+
+async def test_initialize_synchronizes_time_before_signed_bootstrap() -> None:
+    client, session = client_with(
+        {"serverTime": 1_006_200},
+        [
+            {
+                "rateLimitType": "ORDERS",
+                "interval": "SECOND",
+                "intervalNum": 10,
+                "limit": 300,
+            }
+        ],
+    )
+    client._session = FakeSyncSession([FakeSyncResponse(exchange_info())])
+
+    await client.initialize()
+
+    assert session.requests[0]["url"].endswith("/fapi/v1/time")
+    assert session.requests[1]["url"].endswith("/fapi/v1/rateLimit/order")
+    assert client.rate_limiter is not None
+
+
+async def test_initialize_continues_when_server_time_is_unavailable() -> None:
+    client, session = client_with(
+        error(-1000, "server time unavailable", status=500),
+        [
+            {
+                "rateLimitType": "ORDERS",
+                "interval": "SECOND",
+                "intervalNum": 10,
+                "limit": 300,
+            }
+        ],
+    )
+    client._session = FakeSyncSession([FakeSyncResponse(exchange_info())])
+
+    await client.initialize()
+
+    assert [request["url"].rsplit("/fapi", 1)[-1] for request in session.requests] == [
+        "/v1/time",
+        "/v1/rateLimit/order",
+    ]
+    assert client.rate_limiter is not None
+
+
+async def test_timestamp_rejection_does_not_retry_an_order_write() -> None:
+    client, session = with_instruments_client(
+        error(-1021, "Timestamp for this request is outside of the recvWindow.")
+    )
+
+    with pytest.raises(BinanceAPIError) as caught:
+        await client.create_order(
+            "BTC/USDT:USDT",
+            "buy",
+            "limit",
+            1.0,
+            price=20_000,
+        )
+
+    assert caught.value.code == -1021
+    assert len(session.requests) == 1
+    assert session.requests[0]["url"].endswith("/fapi/v1/order")
+
+
+async def test_ambiguous_server_failure_does_not_trigger_order_recovery() -> None:
+    client, session = with_instruments_client(
+        error(-1000, "An unknown error occurred.", status=500)
+    )
+
+    with pytest.raises(BinanceAPIError) as caught:
+        await client.create_order(
+            "BTC/USDT:USDT",
+            "buy",
+            "limit",
+            1.0,
+            price=20_000,
+        )
+
+    assert caught.value.code == -1000
+    assert len(session.requests) == 1
+    assert session.requests[0]["url"].endswith("/fapi/v1/order")
+
+
+async def test_second_timestamp_rejection_is_not_retried(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, session = client_with(
+        error(-1021, "timestamp outside recvWindow"),
+        {"serverTime": 1_006_200},
+        error(-1021, "timestamp still outside recvWindow"),
+    )
+    local_times = itertools.count(1_000_000, 100)
+    monkeypatch.setattr(client, "_local_time_ms", lambda: next(local_times))
+
+    with pytest.raises(BinanceAPIError) as caught:
+        await client.get_positions()
+
+    assert caught.value.code == -1021
+    assert len(session.requests) == 3
+
+
+async def test_timestamp_replay_is_final_after_a_connection_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class ConnectionFailure(FakeResponse):
+        async def __aenter__(self) -> FakeResponse:
+            raise ClientConnectionError("connection lost after timestamp recovery")
+
+    client, session = client_with(
+        error(-1021, "timestamp outside recvWindow"),
+        {"serverTime": 1_006_200},
+        ConnectionFailure({}),
+        [position_row()],
+    )
+    local_times = itertools.count(1_000_000, 100)
+    monkeypatch.setattr(client, "_local_time_ms", lambda: next(local_times))
+
+    with pytest.raises(ClientConnectionError):
+        await client.get_positions()
+
+    assert len(session.requests) == 3
+
+
+async def test_shared_failed_time_sync_does_not_replay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, session = client_with(
+        error(-1021, "timestamp outside recvWindow"),
+        [position_row()],
+    )
+
+    seen_generations: list[int | None] = []
+
+    async def shared_failure(*, expected_generation: int | None = None) -> bool:
+        seen_generations.append(expected_generation)
+        return False
+
+    monkeypatch.setattr(client, "_sync_server_time", shared_failure)
+
+    with pytest.raises(BinanceAPIError) as caught:
+        await client.get_positions()
+
+    assert caught.value.code == -1021
+    assert len(session.requests) == 1
+    assert seen_generations == [0]
+
+
+async def test_failed_time_sync_surfaces_the_timestamp_refusal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, session = client_with(
+        error(-1021, "timestamp outside recvWindow"),
+        error(-1000, "server time unavailable", status=500),
+    )
+    local_times = iter((1_000_000, 1_000_100))
+    monkeypatch.setattr(client, "_local_time_ms", lambda: next(local_times))
+
+    with pytest.raises(BinanceAPIError) as caught:
+        await client.get_positions()
+
+    assert caught.value.code == -1021
+    assert len(session.requests) == 2
+
+
+async def test_server_time_probe_is_not_retried_inside_midpoint_measurement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, session = client_with(
+        error(-1021, "timestamp outside recvWindow"),
+        error(-1003, "server time probe was rate limited"),
+        {"serverTime": 1_006_200},
+        [position_row()],
+    )
+    local_times = iter((1_000_000, 1_000_100))
+    monkeypatch.setattr(client, "_local_time_ms", lambda: next(local_times))
+
+    with pytest.raises(BinanceAPIError) as caught:
+        await client.get_positions()
+
+    assert caught.value.code == -1021
+    assert len(session.requests) == 2
+    assert session.remaining == 2
+
+
+async def test_concurrent_timestamp_failures_share_one_server_time_sync(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, session = client_with({"serverTime": 1_006_200})
+    local_times = iter((1_000_100, 1_000_200))
+    monkeypatch.setattr(client, "_local_time_ms", lambda: next(local_times))
+
+    results = await asyncio.gather(
+        client._sync_server_time(expected_generation=0),
+        client._sync_server_time(expected_generation=0),
+    )
+
+    assert results == [True, True]
+    assert len(session.requests) == 1
+    assert session.requests[0]["url"].endswith("/fapi/v1/time")
+
+
+async def test_concurrent_failed_time_sync_shares_the_failed_result() -> None:
+    client, session = client_with(error(-1000, "server time unavailable", status=500))
+
+    results = await asyncio.gather(
+        client._sync_server_time(expected_generation=0),
+        client._sync_server_time(expected_generation=0),
+        return_exceptions=True,
+    )
+
+    assert isinstance(results[0], BinanceAPIError)
+    assert results[1] is False
+    assert len(session.requests) == 1
+
+
+async def test_timestamp_recovery_uses_the_generation_of_the_rejected_attempt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, session = client_with(
+        error(-1003, "rate limited"),
+        error(-1021, "timestamp outside recvWindow"),
+        {"serverTime": 1_006_200},
+        [position_row()],
+    )
+    local_times = iter((1_000_000, 1_000_100, 1_000_200, 1_000_300, 1_000_400))
+    monkeypatch.setattr(client, "_local_time_ms", lambda: next(local_times))
+
+    async def complete_concurrent_sync(_seconds: float) -> None:
+        client._time_offset_ms = 50
+        client._time_sync_generation += 1
+
+    monkeypatch.setattr(
+        "ohlryn.live.exchange.binance._rest.asyncio.sleep", complete_concurrent_sync
+    )
+
+    (position,) = await client.get_positions()
+
+    assert position.symbol == "BTCUSDT"
+    assert [request["url"].rsplit("/fapi", 1)[-1] for request in session.requests] == [
+        "/v3/positionRisk",
+        "/v3/positionRisk",
+        "/v1/time",
+        "/v3/positionRisk",
+    ]
 
 
 async def test_the_venues_own_usage_counters_are_kept() -> None:

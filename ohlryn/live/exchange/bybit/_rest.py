@@ -1,10 +1,12 @@
 """Bybit V5 linear futures over REST.
 
-Checked against the official V5 documentation and changelog on 2026-08-21.
+Checked against the official V5 documentation and client on 2026-08-23.
 Bybit reports application errors in a successful HTTP response, signs GET
 query strings differently from POST JSON bodies, and paginates with opaque
-cursor tokens. Those are protocol rules here, not incidental implementation
-details.
+cursor tokens. An explicit ``10002`` is an authentication-window refusal, so
+the same signed payload may be retried once with synchronized server time and
+a fresh signature. Those are protocol rules here, not incidental
+implementation details.
 """
 
 from __future__ import annotations
@@ -47,6 +49,8 @@ logger = logging.getLogger(__name__)
 _MAX_RETRIES: Final = 5
 _RATE_LIMITED: Final = 10006
 _SERVER_ERRORS: Final = frozenset({10001, 10016})
+_TIMESTAMP_OUTSIDE_WINDOW: Final = 10002
+_SERVER_TIME_ENDPOINT: Final = "/v5/market/time"
 _ORDER_NOT_FOUND: Final = 110001
 _LEVERAGE_UNCHANGED: Final = 110043
 
@@ -169,6 +173,10 @@ class BybitFuturesClient(IExchange):
         self.lot_size_filters: dict[str, dict[str, str]] = {}
         self.last_rate_limit_headers: dict[str, str] = {}
         self.rate_limiter = AsyncRateLimiter(max_calls=10, period=1.0)
+        self._time_offset_ms = 0
+        self._time_sync_generation = 0
+        self._last_time_sync_succeeded = False
+        self._time_sync_lock = asyncio.Lock()
 
     @property
     def session(self) -> Any:
@@ -181,6 +189,56 @@ class BybitFuturesClient(IExchange):
         return hmac.new(
             self.secret_key.reveal().encode(), origin.encode(), hashlib.sha256
         ).hexdigest()
+
+    @staticmethod
+    def _local_time_ms() -> int:
+        return int(time.time() * 1000)
+
+    def _timestamp_ms(self) -> int:
+        return self._local_time_ms() + self._time_offset_ms
+
+    @staticmethod
+    def _server_time_ms(data: Mapping[str, Any]) -> int:
+        if "time" in data:
+            return int(data["time"])
+        result = data.get("result", {})
+        if isinstance(result, Mapping):
+            if "timeNano" in result:
+                return int(result["timeNano"]) // 1_000_000
+            if "timeSecond" in result:
+                return int(result["timeSecond"]) * 1000
+        raise ValueError("Bybit server time response is missing a timestamp")
+
+    async def _sync_server_time(self, *, expected_generation: int | None = None) -> bool:
+        """Refresh the clock offset once for concurrent timestamp refusals."""
+
+        generation = (
+            self._time_sync_generation if expected_generation is None else expected_generation
+        )
+        async with self._time_sync_lock:
+            if generation != self._time_sync_generation:
+                return self._last_time_sync_succeeded
+
+            try:
+                started_ms = self._local_time_ms()
+                data = await self._request_async("GET", _SERVER_TIME_ENDPOINT)
+                finished_ms = self._local_time_ms()
+                midpoint_ms = (started_ms + finished_ms) // 2
+                offset_ms = self._server_time_ms(data) - midpoint_ms
+            except Exception:
+                self._last_time_sync_succeeded = False
+                self._time_sync_generation += 1
+                raise
+            self._time_offset_ms = offset_ms
+            self._last_time_sync_succeeded = True
+            self._time_sync_generation += 1
+            logger.info(
+                "Bybit server time synchronized: offset_ms=%d rtt_ms=%d generation=%d",
+                self._time_offset_ms,
+                finished_ms - started_ms,
+                self._time_sync_generation,
+            )
+            return True
 
     def _record_rate_limit_headers(self, headers: Any) -> None:
         if not isinstance(headers, Mapping):
@@ -201,7 +259,7 @@ class BybitFuturesClient(IExchange):
         *,
         query_payload: str | None = None,
     ) -> tuple[dict[str, str], dict[str, Any] | None, str | None]:
-        timestamp = str(int(time.time() * 1000))
+        timestamp = str(self._timestamp_ms()) if signed else ""
         recv_window = "5000"
         headers = {"Content-Type": "application/json"}
         query: dict[str, Any] | None = None
@@ -245,7 +303,10 @@ class BybitFuturesClient(IExchange):
             self.async_session = aiohttp.ClientSession()
         request_params = params or {}
         rate_delay = 1.0
-        for attempt in range(_MAX_RETRIES + 1):
+        timestamp_retry_used = False
+        max_retries = 0 if endpoint == _SERVER_TIME_ENDPOINT and not signed else _MAX_RETRIES
+        for attempt in range(max_retries + 1):
+            attempt_time_sync_generation = self._time_sync_generation
             query_params = dict(sorted(request_params.items())) if signed else request_params
             query_payload = None
             if method == "GET" and signed:
@@ -260,6 +321,8 @@ class BybitFuturesClient(IExchange):
                 signed,
                 query_payload=query_payload,
             )
+            timestamp_error: BybitAPIError | None = None
+            request_started_at = time.monotonic()
             try:
                 async with self.async_session.request(
                     method,
@@ -283,10 +346,14 @@ class BybitFuturesClient(IExchange):
                     error = self._error(data, response.status, endpoint)
                     if response.status == 403:
                         raise error
+                    if timestamp_retry_used:
+                        raise error
+                    if code == _TIMESTAMP_OUTSIDE_WINDOW and signed and attempt < max_retries:
+                        timestamp_error = error
                     retryable = code == _RATE_LIMITED or code in _SERVER_ERRORS
                     if code == _RATE_LIMITED and not retry_rate_limit:
                         raise error
-                    if retryable and attempt < _MAX_RETRIES:
+                    if timestamp_error is None and retryable and attempt < max_retries:
                         delay = rate_delay if code == _RATE_LIMITED else float(2**attempt)
                         logger.warning(
                             "Bybit API error %s on %s; retrying in %.1fs (%d/%d)",
@@ -294,15 +361,45 @@ class BybitFuturesClient(IExchange):
                             endpoint,
                             delay,
                             attempt + 1,
-                            _MAX_RETRIES,
+                            max_retries,
                         )
                         await asyncio.sleep(delay)
                         if code == _RATE_LIMITED:
                             rate_delay *= 2
                         continue
-                    raise error
+                    if timestamp_error is None:
+                        raise error
+
+                assert timestamp_error is not None
+                logger.warning(
+                    "Bybit timestamp rejected on %s %s; synchronizing and retrying once "
+                    "(elapsed_ms=%.1f recv_window_ms=5000 offset_ms=%d)",
+                    method.upper(),
+                    endpoint,
+                    (time.monotonic() - request_started_at) * 1000,
+                    self._time_offset_ms,
+                )
+                try:
+                    synchronized = await self._sync_server_time(
+                        expected_generation=attempt_time_sync_generation
+                    )
+                except Exception:
+                    logger.exception(
+                        "failed to synchronize Bybit server time after %s on %s",
+                        timestamp_error.code,
+                        endpoint,
+                    )
+                    raise timestamp_error from None
+                if not synchronized:
+                    raise timestamp_error
+                # Existing write callers acquire before their first attempt; the
+                # bounded semantic replay is another venue request and needs a slot.
+                if method.upper() != "GET":
+                    await self.rate_limiter.acquire()
+                timestamp_retry_used = True
+                continue
             except (aiohttp.ClientError, TimeoutError):
-                if attempt >= _MAX_RETRIES:
+                if timestamp_retry_used or attempt >= max_retries:
                     raise
                 await asyncio.sleep(float(2**attempt))
         raise AssertionError("unreachable")
@@ -331,6 +428,13 @@ class BybitFuturesClient(IExchange):
         return data
 
     async def initialize(self) -> None:
+        try:
+            await self._sync_server_time()
+        except Exception:
+            logger.warning(
+                "failed to synchronize Bybit server time; using host clock",
+                exc_info=True,
+            )
         self._load_exchange_info()
 
     async def close(self) -> None:

@@ -1,6 +1,6 @@
 """Binance USDⓈ-M futures over REST.
 
-Checked against the official documentation on 2026-08-18. The behaviours below
+Checked against the official documentation on 2026-08-23. The behaviours below
 are the ones a reader would otherwise assume wrongly:
 
 - **Fills are not in the order response.** An order acknowledgement can come
@@ -16,6 +16,9 @@ are the ones a reader would otherwise assume wrongly:
   market; a caller reconciling against its own entries needs the margin
   committed at entry, so leverage is derived from the raw pair and the margin
   is recomputed.
+- **Timestamp recovery is bounded to signed reads.** Server time is sampled at
+  the request RTT midpoint. An explicit ``-1021`` refreshes that offset and
+  signs a GET once more, but never turns an order write into another attempt.
 
 The rate limits, retry delays and error classification below are chosen
 values, not defaults waiting to be tuned. They are transport behaviour a live
@@ -71,6 +74,8 @@ MAX_QUERY_WINDOW_MS: Final = int(
 _RATE_LIMITED: Final = -1003
 _TOO_MANY_ORDERS: Final = -1015
 _THROTTLED: Final = -1008
+_TIMESTAMP_OUTSIDE_WINDOW: Final = -1021
+_SERVER_TIME_ENDPOINT: Final = "/fapi/v1/time"
 
 _ORDER_NOT_FOUND: Final = -2013
 _UNKNOWN_ERROR: Final = -1000
@@ -170,6 +175,10 @@ class BinanceFuturesClient(IExchange):
         self.rate_limiter: AsyncRateLimiter | None = None
         self._all_orders_fallback_alerted_symbols: set[str] = set()
         self.last_rate_limit_headers: dict[str, str] = {}
+        self._time_offset_ms = 0
+        self._time_sync_generation = 0
+        self._last_time_sync_succeeded = False
+        self._time_sync_lock = asyncio.Lock()
 
     # ---- transport -------------------------------------------------------
 
@@ -193,11 +202,51 @@ class BinanceFuturesClient(IExchange):
             hashlib.sha256,
         ).hexdigest()
 
+    @staticmethod
+    def _local_time_ms() -> int:
+        return int(time.time() * 1000)
+
+    def _timestamp_ms(self) -> int:
+        return self._local_time_ms() + self._time_offset_ms
+
+    async def _sync_server_time(self, *, expected_generation: int | None = None) -> bool:
+        """Refresh the clock offset once for concurrent timestamp refusals."""
+
+        generation = (
+            self._time_sync_generation if expected_generation is None else expected_generation
+        )
+        async with self._time_sync_lock:
+            if generation != self._time_sync_generation:
+                return self._last_time_sync_succeeded
+
+            try:
+                started_ms = self._local_time_ms()
+                data = await self._request_async("GET", _SERVER_TIME_ENDPOINT)
+                finished_ms = self._local_time_ms()
+                midpoint_ms = (started_ms + finished_ms) // 2
+                offset_ms = int(data["serverTime"]) - midpoint_ms
+            except Exception:
+                # A failed leader still completes this generation. Waiters must
+                # share that result instead of immediately starting the same probe.
+                self._last_time_sync_succeeded = False
+                self._time_sync_generation += 1
+                raise
+            self._time_offset_ms = offset_ms
+            self._last_time_sync_succeeded = True
+            self._time_sync_generation += 1
+            logger.info(
+                "Binance server time synchronized: offset_ms=%d rtt_ms=%d generation=%d",
+                self._time_offset_ms,
+                finished_ms - started_ms,
+                self._time_sync_generation,
+            )
+            return True
+
     def _signed_params(self, params: dict[str, Any]) -> dict[str, Any]:
         """Stamp and sign a request. Freshly timestamped for every attempt."""
 
         request_params = dict(params)
-        request_params["timestamp"] = int(time.time() * 1000)
+        request_params["timestamp"] = self._timestamp_ms()
         request_params["recvWindow"] = 5000
         request_params["signature"] = self._sign(request_params)
         return request_params
@@ -243,9 +292,16 @@ class BinanceFuturesClient(IExchange):
 
         retry_delay_rate_limited = 5.0
         retry_delay_too_many_orders = 1.0
+        timestamp_retry_used = False
+        max_retries = 0 if endpoint == _SERVER_TIME_ENDPOINT and not signed else _MAX_RETRIES
 
-        for attempt in range(_MAX_RETRIES + 1):
+        for attempt in range(max_retries + 1):
+            # Capture the generation atomically with signing: an earlier attempt
+            # may have waited while another caller completed a clock refresh.
+            attempt_time_sync_generation = self._time_sync_generation
             request_params = self._signed_params(params) if signed else dict(params)
+            timestamp_error: BinanceAPIError | None = None
+            request_started_at = time.monotonic()
             try:
                 async with self.async_session.request(
                     method, url, params=request_params
@@ -263,7 +319,30 @@ class BinanceFuturesClient(IExchange):
                         error_code = response.status
                         error_msg = content.decode("utf-8", errors="replace")
 
-                    if attempt < _MAX_RETRIES:
+                    error = BinanceAPIError(
+                        error_code,
+                        error_msg,
+                        status=response.status,
+                        endpoint=endpoint,
+                    )
+
+                    # The request immediately following timestamp recovery is the
+                    # one bounded semantic replay. Never feed its result back into
+                    # the connector's transport/application retry loop.
+                    if timestamp_retry_used:
+                        raise error
+
+                    if (
+                        error_code == _TIMESTAMP_OUTSIDE_WINDOW
+                        and signed
+                        # The approved Binance parity is read-only; signed writes surface
+                        # the refusal instead of creating another semantic order attempt.
+                        and method.upper() == "GET"
+                        and attempt < max_retries
+                    ):
+                        timestamp_error = error
+
+                    if timestamp_error is None and attempt < max_retries:
                         delay = None
                         if error_code == _RATE_LIMITED and retry_rate_limit:
                             delay = retry_delay_rate_limited
@@ -280,19 +359,43 @@ class BinanceFuturesClient(IExchange):
                                 endpoint,
                                 delay,
                                 attempt + 1,
-                                _MAX_RETRIES,
+                                max_retries,
                             )
                             await asyncio.sleep(delay)
                             continue
 
-                    raise BinanceAPIError(
-                        error_code,
-                        error_msg,
-                        status=response.status,
-                        endpoint=endpoint,
+                    if timestamp_error is None:
+                        raise error
+
+                # Leave the refused response context before opening the public
+                # time request, including with a connector limit of one socket.
+                assert timestamp_error is not None
+                logger.warning(
+                    "Binance timestamp rejected on %s; synchronizing and retrying the "
+                    "signed read once (elapsed_ms=%.1f recv_window_ms=5000 offset_ms=%d)",
+                    endpoint,
+                    (time.monotonic() - request_started_at) * 1000,
+                    self._time_offset_ms,
+                )
+                try:
+                    synchronized = await self._sync_server_time(
+                        expected_generation=attempt_time_sync_generation
                     )
+                except Exception:
+                    logger.exception(
+                        "failed to synchronize Binance server time after %s on %s",
+                        timestamp_error.code,
+                        endpoint,
+                    )
+                    raise timestamp_error from None
+                if not synchronized:
+                    raise timestamp_error
+                timestamp_retry_used = True
+                continue
             except (TimeoutError, aiohttp.ClientError) as exc:
-                if attempt < _MAX_RETRIES:
+                if timestamp_retry_used:
+                    raise
+                if attempt < max_retries:
                     retry_delay = 1.0 * (2**attempt)
                     logger.warning(
                         "connection error to %s: %s, retrying in %.1fs (attempt %d/%d)",
@@ -300,11 +403,11 @@ class BinanceFuturesClient(IExchange):
                         exc,
                         retry_delay,
                         attempt + 1,
-                        _MAX_RETRIES,
+                        max_retries,
                     )
                     await asyncio.sleep(retry_delay)
                     continue
-                logger.error("connection error to %s after %d retries", endpoint, _MAX_RETRIES)
+                logger.error("connection error to %s after %d retries", endpoint, max_retries)
                 raise
 
         raise AssertionError("unreachable: retry loop exhausted without raising")
@@ -340,6 +443,13 @@ class BinanceFuturesClient(IExchange):
     async def initialize(self) -> None:
         """Load instrument constraints and the account's order rate limit."""
 
+        try:
+            await self._sync_server_time()
+        except Exception:
+            logger.warning(
+                "failed to synchronize Binance server time; using host clock",
+                exc_info=True,
+            )
         self._load_exchange_info()
         await self._init_rate_limiter()
 

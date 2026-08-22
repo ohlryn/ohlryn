@@ -46,6 +46,39 @@ bybit = BybitFuturesClient(api_key=Secret(api_key), secret_key=Secret(secret_key
 artifact로 새어 나갈 수 없습니다. 이 패키지는 계좌와 비밀값의 대응 관계를 아예
 가지고 있지 않기 때문입니다.
 
+## 시계 동기화와 제한된 timestamp recovery
+
+`initialize()`는 먼저 거래소의 public server-time endpoint를 표본화합니다. offset은
+응답이 지연 없이 왔다고 가정하지 않고 local 전송·수신 시각의 midpoint를 사용합니다.
+동시에 발생한 timestamp refusal은 refresh 하나를 공유하며, 이미 기다리던 caller가
+또 다른 refresh를 시작하지 않도록 generation을 확인합니다.
+
+| 거래소 | 명시적 refusal | 자동 semantic retry |
+| --- | --- | --- |
+| Binance USDⓈ-M | signed `GET`이 `-1021` 반환 | 동기화한 뒤 새 timestamp와 signature로 그 read를 한 번 더 전송 |
+| Binance USDⓈ-M | signed write가 `-1021` 반환 | 없음. refusal을 그대로 올림 |
+| Bybit V5 | signed request가 `10002` 반환 | 동기화한 뒤 같은 query 또는 JSON body를 새 timestamp와 signature로 한 번 더 전송 |
+
+recovery는 위의 parsed venue refusal만으로 시작합니다. timeout, connection loss,
+ambiguous HTTP 5xx, unknown error는 이 recovery에 들어오거나 clock refresh를
+시작하지 않으며, 이번 변경은 connector의 기존 transport/error retry 정책을 넓히지
+않습니다. 그 기존 정책은 일부 connection·server·rate-limit 실패 뒤 signed write를
+별도로 다시 보낼 수 있습니다. timestamp recovery 직후 한 번 보낸 요청은 최종
+시도이며, 그 transport 또는 application error는 기존 정책에 다시 넣지 않고 그대로
+올립니다. startup 동기화가 실패하면 host clock으로 initialization을 계속합니다.
+refusal recovery 중 동기화하지 못하면 그 refusal을 올리고, 재시도한 요청도 timestamp
+refusal을 받으면 두 번째 refusal을 그대로 올립니다.
+
+이 동작은 2026-08-23에 Binance 공식
+[timing security](https://developers.binance.com/docs/derivatives/usds-margined-futures/general-info),
+[error codes](https://developers.binance.com/docs/derivatives/usds-margined-futures/error-code),
+[server-time endpoint](https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Check-Server-Time)와
+Bybit 공식 [authentication window](https://bybit-exchange.github.io/docs/v5/guide),
+[`10002` definition](https://bybit-exchange.github.io/docs/v5/error),
+[server-time endpoint](https://bybit-exchange.github.io/docs/v5/market/time),
+[`pybit` retry classification](https://github.com/bybit-exchange/pybit/blob/master/pybit/_http_manager.py)을
+대조했습니다.
+
 ## 계좌 읽기
 
 ```python
@@ -61,9 +94,9 @@ for position in positions:
 await client.close()
 ```
 
-`initialize()`는 거래소의 종목 제약과 주문 rate limit을 불러옵니다. 거래 전에 한
-번 호출하세요. 수량과 가격은 여기서 불러온 값에 맞춰 양자화되며, 양자화되지 않은
-주문은 거절됩니다.
+best-effort clock 표본화 뒤 `initialize()`는 거래소의 종목 제약과 주문 rate
+limit을 불러옵니다. 거래 전에 한 번 호출하세요. 수량과 가격은 여기서 불러온 값에
+맞춰 양자화되며, 양자화되지 않은 주문은 거절됩니다.
 
 페어는 어느 쪽 표기든 됩니다. Ohlryn이 쓰는 `BTC/USDT:USDT`도, 거래소가 쓰는
 `BTCUSDT`도 받습니다.
