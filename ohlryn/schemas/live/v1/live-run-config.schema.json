@@ -1,0 +1,88 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ohlryn.github.io/ohlryn/schemas/live/v1/live-run-config.schema.json",
+  "title": "Ohlryn live run config v1",
+  "type": "object",
+  "required": ["schema_version", "runtime", "account", "strategies"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "workspace": {"$ref": "../../shared/v1/shared-contracts.schema.json#/$defs/nonBlankString"},
+    "runtime": {"$ref": "#/$defs/runtime"},
+    "account": {"$ref": "#/$defs/account"},
+    "connector": {"$ref": "#/$defs/pluginReference"},
+    "strategies": {
+      "type": "array",
+      "minItems": 1,
+      "items": {"$ref": "#/$defs/strategy"}
+    },
+    "orders": {"$ref": "#/$defs/orders"},
+    "plugins": {"$ref": "#/$defs/plugins"}
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "pluginReference": {
+      "type": "string",
+      "pattern": "^\\s*[^:\\s][^:]*:[^:\\s][^:]*\\s*$"
+    },
+    "runtime": {
+      "type": "object",
+      "required": ["directory"],
+      "properties": {
+        "directory": {"$ref": "../../shared/v1/shared-contracts.schema.json#/$defs/nonBlankString"},
+        "tick_interval_seconds": {"type": "number", "exclusiveMinimum": 0}
+      },
+      "additionalProperties": false
+    },
+    "account": {
+      "type": "object",
+      "required": ["profile"],
+      "properties": {
+        "profile": {"$ref": "../../shared/v1/shared-contracts.schema.json#/$defs/nonBlankString"}
+      },
+      "additionalProperties": false
+    },
+    "strategy": {
+      "type": "object",
+      "required": ["strategy_id", "strategy", "instrument_ids"],
+      "properties": {
+        "strategy_id": {"$ref": "../../shared/v1/shared-contracts.schema.json#/$defs/stableId"},
+        "strategy": {"$ref": "#/$defs/strategySource"},
+        "instrument_ids": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {"$ref": "../../shared/v1/shared-contracts.schema.json#/$defs/stableId"}
+        }
+      },
+      "additionalProperties": false
+    },
+    "strategySource": {
+      "type": "object",
+      "required": ["loader"],
+      "properties": {
+        "loader": {"$ref": "#/$defs/pluginReference"},
+        "params": {"type": "object", "additionalProperties": true}
+      },
+      "additionalProperties": false
+    },
+    "orders": {
+      "type": "object",
+      "properties": {
+        "mode": {"enum": ["disabled", "enabled"]},
+        "release_lock": {"$ref": "../../shared/v1/shared-contracts.schema.json#/$defs/nonBlankString"}
+      },
+      "if": {"properties": {"mode": {"const": "enabled"}}, "required": ["mode"]},
+      "then": {"required": ["release_lock"]},
+      "additionalProperties": false
+    },
+    "plugins": {
+      "type": "object",
+      "properties": {
+        "repository": {"$ref": "#/$defs/pluginReference"},
+        "event_sink": {"$ref": "#/$defs/pluginReference"}
+      },
+      "minProperties": 1,
+      "additionalProperties": false
+    }
+  }
+}

@@ -76,6 +76,7 @@ nav:
       - guide/data.md
       - guide/reading-results.md
       - guide/parameter-schedule.md
+      - guide/live-trading.md
       - guide/troubleshooting.md
       - guide/advanced.md
   - Contracts:

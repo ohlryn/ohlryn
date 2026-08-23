@@ -134,9 +134,29 @@ paid, and it carries no account identifier and no raw payload.
 
 The connector owns transport; the canonical `LiveExecutionCoordinator` owns
 order identity, cumulative fills, fail-closed cancellation and restart recovery.
-Strategy composition and scheduling remain consumer concerns. See the
-[live exchange contract](docs/live-exchange.md) and
+Both are library seams: a host that composes its own process injects them
+itself. See the [live exchange contract](docs/live-exchange.md) and
 [live execution lifecycle](docs/live-execution.md).
+
+## Trading live
+
+`ohlryn live` is the process around those seams, so nothing else has to be
+written to run one. It reads a config, binds an account profile's environment
+references to secret values, loads external strategies and adapters, owns
+startup, the tick, shutdown and restart recovery, and keeps durable state
+without bringing a database.
+
+```bash
+uv sync --extra live
+ohlryn live doctor --config live.jsonc
+ohlryn live run --config live.jsonc
+```
+
+The default run **cannot** place an order: without an order-enabling config, an
+order-enabling command and an accepted release lock, the venue capability it
+holds has no order-writing method at all. What a strategy decides is still
+yours — the live decision is a plugin, and the live contract is not the
+vectorized backtest one. Start at [Trading live](docs/guide/live-trading.md).
 
 ## Trading calendar runtime
 

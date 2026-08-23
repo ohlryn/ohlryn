@@ -1,0 +1,171 @@
+"""An offline venue, so the live guide can be followed without an account.
+
+This is a teaching fixture, not a paper-trading venue. It answers from a fixed
+price and fills whatever it is given, it has no market, no latency and no
+rejections, and nothing here reaches a network. Do not point it at anything you
+care about, and do not read a run against it as evidence about a real one.
+
+A real deployment names ``binance`` or ``bybit`` as its account profile's
+exchange and needs no ``connector`` line at all; this file exists to show what
+the plugin seam is for.
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from typing import Any
+
+import pandas as pd
+
+from ohlryn.live import (
+    ExchangeOrder,
+    ExchangePositionSide,
+    IExchange,
+    MarginMode,
+    OrderSide,
+    OrderStatus,
+    Secret,
+    TimeInForce,
+)
+from ohlryn.models.trade import OrderType
+
+PRICE = 100.0
+
+
+class DemoVenue(IExchange):
+    """A venue that lives entirely in this process."""
+
+    name = "demo"
+    REQUIRED_CREDENTIALS = ("api_key", "secret_key")
+
+    def __init__(self, api_key: Secret, secret_key: Secret) -> None:
+        # Taken as values and never revealed: this fixture has nothing to sign.
+        self._credentials = (api_key, secret_key)
+        self._orders: dict[str, ExchangeOrder] = {}
+        self.opened = False
+
+    # ---- lifecycle -------------------------------------------------------
+
+    async def initialize(self) -> None:
+        self.opened = True
+
+    async def close(self) -> None:
+        self.opened = False
+
+    # ---- instrument constraints -----------------------------------------
+
+    def get_min_order_quantity(self, symbol: str) -> float | None:
+        return 0.001
+
+    def get_min_notional_value(self, symbol: str) -> float | None:
+        return 5.0
+
+    def get_price_precision(self, symbol: str) -> int | None:
+        return 2
+
+    # ---- account ---------------------------------------------------------
+
+    async def set_leverage(self, symbol: str, leverage: int) -> None:
+        return None
+
+    async def set_margin_mode(self, symbol: str, margin_mode: MarginMode) -> None:
+        return None
+
+    async def get_balance(self) -> dict[str, Any]:
+        return {}
+
+    async def get_positions(self) -> list[Any]:
+        return []
+
+    async def get_position(self, symbol: str) -> None:
+        return None
+
+    # ---- market ----------------------------------------------------------
+
+    async def fetch_ohlcv(
+        self, symbol: str, timeframe: str, limit: int = 1000, since: datetime | None = None
+    ) -> pd.DataFrame:
+        return pd.DataFrame(columns=["date", "open", "high", "low", "close", "volume"])
+
+    async def get_current_price(self, symbol: str) -> float:
+        return PRICE
+
+    # ---- orders ----------------------------------------------------------
+
+    async def create_order(
+        self,
+        symbol: str,
+        side: str,
+        order_type: str,
+        amount: float,
+        client_order_id: str | None = None,
+        price: float | None = None,
+        params: dict | None = None,
+        reduce_only: bool = False,
+    ) -> ExchangeOrder:
+        fill_price = PRICE if price is None else price
+        order = ExchangeOrder(
+            order_id=f"demo-{len(self._orders) + 1}",
+            client_order_id=client_order_id or "",
+            symbol=symbol,
+            status=OrderStatus.FILLED,
+            type=OrderType(order_type),
+            side=OrderSide(side),
+            position_side=ExchangePositionSide.BOTH,
+            price=0.0 if price is None else price,
+            avg_price=fill_price,
+            orig_qty=amount,
+            exec_qty=amount,
+            exec_quote=amount * fill_price,
+            time_in_force=TimeInForce.GTC,
+            updated_at=datetime.now(tz=UTC),
+        )
+        self._orders[order.order_id] = order
+        return order
+
+    async def cancel_order(
+        self,
+        symbol: str,
+        order_id: str | None = None,
+        client_order_id: str | None = None,
+    ) -> dict[str, Any]:
+        return {"status": "canceled"}
+
+    async def cancel_all_open_orders(self, symbol: str) -> dict[str, Any]:
+        return {"status": "canceled"}
+
+    async def get_open_orders(self, symbol: str | None = None) -> list[ExchangeOrder]:
+        return []
+
+    async def get_order(
+        self,
+        symbol: str,
+        order_id: str | None = None,
+        client_order_id: str | None = None,
+    ) -> ExchangeOrder | None:
+        return self._orders.get(order_id or "")
+
+    async def get_orders(
+        self,
+        symbol: str,
+        start_date: datetime | None = None,
+        end_date: datetime | None = None,
+        limit: int = 500,
+    ) -> list[ExchangeOrder]:
+        return list(self._orders.values())
+
+    # ---- fills and ledger ------------------------------------------------
+
+    async def get_executions(self, symbol: str, order_id: str) -> list[Any]:
+        return []
+
+
+def make_connector(api_key: Secret, secret_key: Secret) -> DemoVenue:
+    """What the live config's ``connector`` reference names.
+
+    The keywords are the ones the account profile's credential fields resolve
+    to, so a venue that needs a passphrase declares ``passphrase_env`` and
+    receives ``passphrase`` here.
+    """
+
+    return DemoVenue(api_key=api_key, secret_key=secret_key)

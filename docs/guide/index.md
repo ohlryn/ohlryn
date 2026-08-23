@@ -1,6 +1,6 @@
-# Backtest guide
+# Guide
 
-One strategy, from install to reading its results, in order. Read top to bottom
+One strategy, from install to trading it live, in order. Read top to bottom
 and a single run carries through — the run started in
 [Install and first run](installation.md) is the configuration explained in
 [What a config states](configuration.md), the strategy in
@@ -15,6 +15,7 @@ and a single run carries through — the run started in
 | [Preparing data](data.md) | How a file path is assembled, columns, the run window, calendars, non-price series |
 | [Reading results](reading-results.md) | Artifact datasets, manifest fingerprints, reports, what `unavailable` means |
 | [Parameter schedules](parameter-schedule.md) | Declaring and running walk-forward intervals |
+| [Trading live](live-trading.md) | The live process, the plugin seam, and the three gates in front of an order |
 | [When a run is refused](troubleshooting.md) | Asking without running, and what each refusal means |
 
 When the defaults stop being enough:
@@ -31,12 +32,11 @@ guide covers.
 
 ## Not covered yet
 
-This guide does not cover end-to-end live strategy deployment or monitoring.
-Ohlryn provides authenticated connectors and a canonical order lifecycle, but
-strategy composition and scheduling remain consumer concerns; see
-[Live exchange access](../live-exchange.md) and
-[Live execution lifecycle](../live-execution.md). Backtesting is covered end to
-end, including acquiring the candles it reads — see [Preparing data](data.md).
+[Trading live](live-trading.md) covers the live process end to end, but the
+live decision is a contract of its own: a backtest `IStrategy` is not driven
+live, so a strategy that has a backtest still needs its live half written. This
+guide also does not cover monitoring, or the deployment targets, plans and
+rollback receipts that are specified but not yet executable.
 
 ## When you need the exact rule
 

@@ -33,3 +33,6 @@ deploy/
 
 # Working review notes stay with the worktree that produced them.
 review-findings.md
+
+# The live example writes its checkpoint, event log and lock here when run.
+examples/live-walkthrough/runtime/

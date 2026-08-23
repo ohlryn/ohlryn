@@ -1,0 +1,190 @@
+"""What a standalone run's durable state has to survive.
+
+The coordinator's contract is that saving one checkpoint is atomic from the
+repository's perspective and that an event stays pending until its sink call
+succeeds. A portable default that is not atomic would turn a power cut into a
+checkpoint that names orders it has no fills for.
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+from ohlryn.application.live.errors import LiveRuntimeLockError
+from ohlryn.application.live.persistence import (
+    FileExecutionRepository,
+    JsonlEventSink,
+    RuntimeDirectory,
+)
+from ohlryn.live import (
+    BufferedExchangeUpdate,
+    ExchangeOrder,
+    ExchangePositionSide,
+    ExecutionCheckpoint,
+    ExecutionEvent,
+    ExecutionEventKind,
+    ExecutionEventSeverity,
+    ExecutionOrderRole,
+    ExecutionOrderSnapshot,
+    ExecutionStatus,
+    OrderSide,
+    OrderStatus,
+    TimeInForce,
+)
+from ohlryn.models.trade import OrderType
+
+_NOW = datetime(2026, 8, 23, 12, 0, tzinfo=UTC)
+
+
+def _snapshot() -> ExecutionOrderSnapshot:
+    return ExecutionOrderSnapshot(
+        client_order_id="demo-1",
+        order_id="venue-1",
+        symbol="BTC/USDT:USDT",
+        side=OrderSide.BUY,
+        order_type=OrderType.LIMIT,
+        amount=0.5,
+        price=60000.0,
+        reduce_only=False,
+        role=ExecutionOrderRole.PRIMARY,
+        strategy_id="demo",
+        status=ExecutionStatus.PARTIALLY_FILLED,
+        cumulative_filled_quantity=0.25,
+        cumulative_filled_quote=15000.0,
+        average_fill_price=60000.0,
+        created_at=_NOW,
+        updated_at=_NOW + timedelta(seconds=1),
+        deadline=_NOW + timedelta(seconds=10),
+        cancel_requested_at=None,
+        last_fill_at=_NOW + timedelta(seconds=1),
+        event_sequence=2,
+    )
+
+
+def _event() -> ExecutionEvent:
+    return ExecutionEvent(
+        event_id="demo-1:2",
+        kind=ExecutionEventKind.FILL_APPLIED,
+        severity=ExecutionEventSeverity.INFO,
+        client_order_id="demo-1",
+        order_id="venue-1",
+        symbol="BTC/USDT:USDT",
+        occurred_at=_NOW + timedelta(seconds=1),
+        status=ExecutionStatus.PARTIALLY_FILLED,
+        strategy_id="demo",
+        side=OrderSide.BUY,
+        order_type=OrderType.LIMIT,
+        role=ExecutionOrderRole.PRIMARY,
+        fill_quantity=0.25,
+        fill_quote=15000.0,
+        fill_price=60000.0,
+        cumulative_filled_quantity=0.25,
+        cumulative_filled_quote=15000.0,
+    )
+
+
+def _checkpoint() -> ExecutionCheckpoint:
+    return ExecutionCheckpoint(
+        version=1,
+        revision=7,
+        saved_at=_NOW,
+        orders=(_snapshot(),),
+        unmatched_updates=(
+            BufferedExchangeUpdate(
+                received_at=_NOW,
+                update=ExchangeOrder(
+                    order_id="venue-2",
+                    client_order_id="demo-2",
+                    symbol="BTC/USDT:USDT",
+                    status=OrderStatus.PENDING,
+                    type=OrderType.MARKET,
+                    side=OrderSide.SELL,
+                    position_side=ExchangePositionSide.BOTH,
+                    price=0.0,
+                    avg_price=0.0,
+                    orig_qty=0.1,
+                    exec_qty=0.0,
+                    exec_quote=0.0,
+                    time_in_force=TimeInForce.GTC,
+                    updated_at=_NOW,
+                ),
+            ),
+        ),
+        pending_events=(_event(),),
+        position_event_sequence=3,
+    )
+
+
+async def test_a_saved_checkpoint_reads_back_as_the_same_state(tmp_path: Path) -> None:
+    """재시작이 복구하는 것은 저장한 그 상태여야 한다."""
+
+    repository = FileExecutionRepository(tmp_path / "checkpoint.json")
+
+    assert await repository.load_checkpoint() is None
+    await repository.save_checkpoint(_checkpoint())
+
+    restored = await FileExecutionRepository(tmp_path / "checkpoint.json").load_checkpoint()
+    assert restored == _checkpoint()
+
+
+async def test_a_checkpoint_is_replaced_rather_than_rewritten_in_place(tmp_path: Path) -> None:
+    """중간에 죽어도 반쯤 쓰인 checkpoint가 남으면 안 된다.
+
+    파일을 열어 덮어쓰면 그 순간의 crash가 잘린 문서를 남긴다. 임시 파일에
+    다 쓰고 원자적으로 바꿔 넣으면 남는 것은 이전 상태 아니면 새 상태다.
+    """
+
+    path = tmp_path / "checkpoint.json"
+    repository = FileExecutionRepository(path)
+    await repository.save_checkpoint(_checkpoint())
+    first = path.read_text(encoding="utf-8")
+
+    opened: list[str] = []
+    original_replace = FileExecutionRepository._replace
+
+    def refusing_replace(self, temporary: Path) -> None:
+        opened.append(temporary.name)
+        raise OSError("power cut")
+
+    FileExecutionRepository._replace = refusing_replace  # type: ignore[method-assign]
+    try:
+        with pytest.raises(OSError):
+            await repository.save_checkpoint(_checkpoint())
+    finally:
+        FileExecutionRepository._replace = original_replace  # type: ignore[method-assign]
+
+    assert opened, "the repository wrote straight to the checkpoint path"
+    assert path.read_text(encoding="utf-8") == first
+    assert not list(tmp_path.glob("*.tmp*")), "a failed save left its temporary file behind"
+
+
+async def test_the_event_log_records_one_line_for_each_delivered_event(tmp_path: Path) -> None:
+    """이벤트 로그는 배달된 사실의 append-only 기록이다."""
+
+    sink = JsonlEventSink(tmp_path / "events.jsonl")
+    await sink.emit(_event())
+    await sink.emit(_event())
+
+    lines = (tmp_path / "events.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 2
+    recorded = json.loads(lines[0])
+    assert recorded["event_id"] == "demo-1:2"
+    assert recorded["kind"] == "fill_applied"
+    assert recorded["fill_quantity"] == 0.25
+
+
+def test_two_processes_cannot_own_one_runtime_directory(tmp_path: Path) -> None:
+    """같은 runtime 디렉터리를 두 프로세스가 쓰면 주문 소유권이 깨진다."""
+
+    with RuntimeDirectory(tmp_path / "runtime").acquired():
+        with pytest.raises(LiveRuntimeLockError):
+            with RuntimeDirectory(tmp_path / "runtime").acquired():
+                pass
+
+    # 정상 종료 뒤에는 다시 잡을 수 있다.
+    with RuntimeDirectory(tmp_path / "runtime").acquired():
+        pass

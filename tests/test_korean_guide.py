@@ -30,6 +30,7 @@ _CHAPTERS = (
     "data",
     "reading-results",
     "parameter-schedule",
+    "live-trading",
     "troubleshooting",
     "advanced",
 )
@@ -560,20 +561,31 @@ def test_every_command_the_guide_shows_is_one_the_cli_accepts() -> None:
 
     from ohlryn.cli import build_parser
 
-    subcommands = next(
-        action.choices
-        for action in build_parser()._actions
-        if getattr(action, "choices", None) and "backtest" in action.choices
-    )
-    accepted = {
-        name: {
+    def surface(parser, prefix: tuple[str, ...] = ()) -> dict[tuple[str, ...], set[str]]:
+        """Every command path this parser accepts, and the flags it takes there.
+
+        Walked rather than listed, because `ohlryn live doctor` is a command one
+        level deeper than `ohlryn backtest` and a check that only knew the first
+        level would read `--config` as a flag of `live`.
+        """
+
+        options = {
             option
             for action in parser._actions
             for option in action.option_strings
             if option.startswith("--")
         }
-        for name, parser in subcommands.items()
-    }
+        accepted = {prefix: options} if prefix else {}
+        for action in parser._actions:
+            choices = getattr(action, "choices", None)
+            if not isinstance(choices, dict):
+                continue
+            for name, child in choices.items():
+                accepted.update(surface(child, (*prefix, name)))
+        return accepted
+
+    accepted = surface(build_parser())
+    assert ("live", "doctor") in accepted, "the parser walk missed a nested command"
 
     fence = re.compile(r"```(?:bash|console|shell)?\n(.*?)```", re.S)
     checked = 0
@@ -589,12 +601,14 @@ def test_every_command_the_guide_shows_is_one_the_cli_accepts() -> None:
                     continue
                 if len(tokens) < 2 or tokens[1].startswith("-"):
                     continue
-                name = tokens[1]
-                assert name in accepted, f"{page.name}: `ohlryn {name}`은 없는 서브커맨드다"
+                path = tuple(token for token in tokens[1:] if not token.startswith("-"))
+                while path and path not in accepted:
+                    path = path[:-1]
+                assert path, f"{page.name}: `{line}`은 없는 서브커맨드다"
                 used = {token for token in tokens if token.startswith("--")}
-                unknown = used - accepted[name] - {"--help"}
+                unknown = used - accepted[path] - {"--help"}
                 assert not unknown, (
-                    f"{page.name}: `ohlryn {name}`이 받지 않는 플래그 {sorted(unknown)}"
+                    f"{page.name}: `ohlryn {' '.join(path)}`이 받지 않는 플래그 {sorted(unknown)}"
                 )
                 checked += 1
 

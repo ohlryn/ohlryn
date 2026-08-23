@@ -134,6 +134,71 @@ def build_parser() -> argparse.ArgumentParser:
         help="List the registered metric sets and exit.",
     )
     report.set_defaults(func=run_report_command)
+    live = subcommands.add_parser(
+        "live",
+        help="Check and run one live trading process from a live config.",
+        description=(
+            "A live process is stated by one config: which external strategies "
+            "it drives, which account profile it binds, where its durable state "
+            "lives, and whether order writes are opened at all. They are closed "
+            "unless the config, this command and a release lock all say "
+            "otherwise, so the default run cannot reach an order endpoint."
+        ),
+    )
+    live_commands = live.add_subparsers(dest="live_command")
+    live.set_defaults(func=lambda args: _print_help(live))
+
+    live_doctor = live_commands.add_parser(
+        "doctor",
+        help="Assemble a live config and stop, without a network or an order.",
+        description=(
+            "Answers the questions a live process asks in its first second -- "
+            "does this config resolve, do its plugins import, does the account "
+            "profile's environment binding exist, is the release lock this "
+            "engine's, and is the order gate open -- and stops before opening "
+            "anything. Credential values are never printed."
+        ),
+    )
+    live_run = live_commands.add_parser(
+        "run",
+        help="Run the live process one config states.",
+        description=(
+            "Assembles the run, acquires the runtime directory, recovers the "
+            "last checkpoint, and drives every strategy on the config's tick "
+            "interval until it is asked to stop. Order writes stay structurally "
+            "unreachable without --enable-orders, orders.mode 'enabled' in the "
+            "config, and an accepted release lock."
+        ),
+    )
+    for command in (live_doctor, live_run):
+        command.add_argument("--config", type=Path, required=True)
+        command.add_argument(
+            "--runtime-dir",
+            type=Path,
+            help="Override the runtime directory the config declares.",
+        )
+        command.add_argument(
+            "--workspace",
+            type=Path,
+            help="Override the plugin workspace the config declares.",
+        )
+        command.add_argument(
+            "--enable-orders",
+            action="store_true",
+            help=(
+                "This invocation's half of the order opt-in. Without it the run "
+                "holds a venue capability that has no order-writing method, "
+                "whatever the config says."
+            ),
+        )
+    live_doctor.set_defaults(func=run_live_doctor_command)
+    live_run.add_argument(
+        "--max-ticks",
+        type=int,
+        help="Stop after this many scheduler ticks. Runs until stopped when unstated.",
+    )
+    live_run.set_defaults(func=run_live_run_command)
+
     download = subcommands.add_parser(
         "download",
         help="Acquire public exchange candles into the directory a run reads.",
@@ -213,6 +278,64 @@ def build_parser() -> argparse.ArgumentParser:
     download.set_defaults(func=run_download_command)
 
     return parser
+
+
+def _print_help(parser: argparse.ArgumentParser) -> int:
+    parser.print_help()
+    return 0
+
+
+def _live_boundary_errors() -> tuple[type[BaseException], ...]:
+    """Every refusal a caller can cause while assembling or running live."""
+
+    from ohlryn.application.live.errors import LiveApplicationError
+    from ohlryn.backtest._validation import SpecValidationError
+
+    return (LiveApplicationError, SpecValidationError)
+
+
+def run_live_doctor_command(args: argparse.Namespace) -> int:
+    """Assemble the live run this config states, report it, and stop."""
+
+    from ohlryn.application.live.doctor import check_live_config
+
+    _route_diagnostics_to_stderr()
+    print(f"Ohlryn {__version__}")
+    healthy, lines = check_live_config(
+        args.config,
+        runtime_directory=args.runtime_dir,
+        workspace=args.workspace,
+        command_requested_orders=args.enable_orders,
+    )
+    for line in lines:
+        print(line)
+    print("status: ok" if healthy else "status: error")
+    return 0 if healthy else 1
+
+
+def run_live_run_command(args: argparse.Namespace) -> int:
+    """Run the live process this config states until it is asked to stop."""
+
+    import asyncio
+
+    from ohlryn.application.live.runner import run_live_application
+
+    _route_diagnostics_to_stderr()
+    try:
+        return asyncio.run(
+            run_live_application(
+                args.config,
+                runtime_directory=args.runtime_dir,
+                workspace=args.workspace,
+                command_requested_orders=args.enable_orders,
+                max_ticks=args.max_ticks,
+            )
+        )
+    except _live_boundary_errors() as exc:
+        print(f"live error: {exc}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:  # pragma: no cover - delivered by the terminal
+        return 0
 
 
 def _import_module(name: str) -> ModuleType:
