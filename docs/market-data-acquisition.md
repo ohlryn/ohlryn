@@ -95,6 +95,17 @@ contract as well: the boundary prevents pre-listing fetches, but the `8h`
 filename still does not invent a fixed settlement cadence or gaps between
 observed events.
 
+Binance USDⓈ-M has one source-specific refinement when its archive starts after
+the boundary. Once a later successfully decoded archive frame anchors the
+series, Ohlryn asks the documented
+[`/fapi/v1/klines`](https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Kline-Candlestick-Data)
+endpoint for the whole leading range. Returned candles are merged; only the
+prefix that remains absent inside that successful response is accepted as a
+source-confirmed empty prefix. The first stored candle alone never closes it.
+Without the archive anchor, a valid availability boundary, or a successful
+REST response, the leading shortfall remains incomplete. Interior gaps and
+failed archive segments are unaffected.
+
 ## Derivative series are first-class files
 
 The acquisition library also closes the read/write asymmetry for funding, open

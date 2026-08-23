@@ -112,6 +112,20 @@ def archive_payload(archive: CapturedArchive) -> bytes:
     return buffer.getvalue()
 
 
+def archive_payload_from_open_times(name: str, *open_times: datetime) -> bytes:
+    """Build a deterministic archive fixture around selected candle opens."""
+
+    header = "open_time,open,high,low,close,volume\n"
+    rows = "".join(
+        f"{int(moment.timestamp() * 1000)},100.00,101.00,99.00,100.50,10.000\n"
+        for moment in open_times
+    )
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as published:
+        published.writestr(name.removesuffix(".zip") + ".csv", (header + rows).encode())
+    return buffer.getvalue()
+
+
 def checksum_body(payload: bytes, name: str, *, trailing_newline: bool = True) -> bytes:
     """The digest line the archive publishes beside a zip.
 
@@ -143,8 +157,10 @@ class FakeBinance:
     klines_first: datetime | None = None
     klines_last: datetime | None = None
     klines_step: timedelta = timedelta(days=1)
+    klines_status: int = 200
     page_ceiling: int | None = None
     onboard_date: datetime | None = None
+    symbol: str = "BTCUSDT"
     responses: list[httpx.Response] | None = None
     requests: list[httpx.Request] | None = None
 
@@ -173,7 +189,7 @@ class FakeBinance:
             json={
                 "symbols": [
                     {
-                        "symbol": "BTCUSDT",
+                        "symbol": self.symbol,
                         "onboardDate": int(self.onboard_date.timestamp() * 1000),
                     }
                 ]
@@ -191,6 +207,8 @@ class FakeBinance:
         return httpx.Response(200, content=body)
 
     def _serve_klines(self, request: httpx.Request) -> httpx.Response:
+        if self.klines_status != 200:
+            return httpx.Response(self.klines_status)
         if self.klines_first is None or self.klines_last is None:
             return httpx.Response(200, json=[])
         params = request.url.params

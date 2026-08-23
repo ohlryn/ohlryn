@@ -87,6 +87,17 @@ incomplete입니다. 증거가 없거나 malformed이거나 endpoint에 닿지 �
 상장 전 fetch를 막지만 `8h` 파일명이 고정 정산 cadence나 관측 이벤트 사이 gap을
 발명하지는 않습니다.
 
+Binance USDⓈ-M archive가 boundary보다 늦게 시작할 때는 source-specific 보정을 하나
+더 적용합니다. 뒤쪽에서 정상 decode된 archive frame이 시리즈를 anchor하면 Ohlryn은
+문서화된
+[`/fapi/v1/klines`](https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Kline-Candlestick-Data)
+endpoint에 leading range 전체를 다시 묻습니다. 돌아온 candle은 병합하고, 성공한
+응답 범위 안에서 끝까지 비어 있는 prefix만 source-confirmed empty prefix로
+인정합니다. 첫 stored candle만으로는 이 구간을 닫지 않습니다. archive anchor,
+유효한 availability boundary, 성공한 REST 응답 중 하나라도 없으면 leading
+shortfall은 incomplete로 남습니다. interior gap과 실패한 archive segment의 판정도
+바뀌지 않습니다.
+
 ## 파생 시리즈도 일급 파일이다
 
 수집 라이브러리는 funding·open interest·taker volume의 읽기/쓰기 비대칭도

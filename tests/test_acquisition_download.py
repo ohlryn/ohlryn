@@ -33,7 +33,13 @@ from ohlryn.acquisition import (
 from ohlryn.acquisition.transfer import require_httpx
 from ohlryn.backtest.engine.assembly import build_engine
 from ohlryn.config import load_backtest_spec
-from tests._binance_fixtures import CAPTURED_ARCHIVES, FakeBinance, archive_payload, checksum_body
+from tests._binance_fixtures import (
+    CAPTURED_ARCHIVES,
+    FakeBinance,
+    archive_payload,
+    archive_payload_from_open_times,
+    checksum_body,
+)
 
 _SPOT_2025 = next(
     a for a in CAPTURED_ARCHIVES if a.market_segment == "spot" and a.epoch_unit == "us"
@@ -168,6 +174,15 @@ def test_an_archive_whose_bytes_do_not_match_its_digest_is_refused(tmp_path: Pat
 
     assert "does not match its published checksum" in result.unavailable_segments[0].reason
     assert result.frame["date"].iloc[0] == pd.Timestamp("2025-03-04", tz="UTC")
+
+
+def test_a_rest_failure_is_not_reinterpreted_as_an_empty_market(tmp_path: Path) -> None:
+    fake = _fake(_FUTURES_2025)
+    fake.onboard_date = _START
+    fake.klines_status = 500
+
+    with pytest.raises(AcquisitionError, match="gave up on .*/fapi/v1/klines"):
+        _download(tmp_path, fake, pair="BTC/USDT:USDT")
 
 
 def test_checksum_verification_can_be_declined_but_only_on_purpose(tmp_path: Path) -> None:
@@ -635,3 +650,46 @@ def test_source_onboard_date_makes_only_the_pre_listing_prefix_complete(
         available_from=listed_at,
         evidence="Binance USD-M exchangeInfo onboardDate",
     )
+
+
+def test_archive_leading_gap_is_rest_backfilled_from_the_source_boundary(
+    tmp_path: Path,
+) -> None:
+    listed_at = datetime(2023, 5, 5, tzinfo=UTC)
+    first_kline = datetime(2023, 5, 5, 16, 30, tzinfo=UTC)
+    archive_name = "1000PEPEUSDT-30m-2023-05-06.zip"
+    archive = archive_payload_from_open_times(
+        archive_name,
+        datetime(2023, 5, 6, tzinfo=UTC),
+        datetime(2023, 5, 6, 0, 30, tzinfo=UTC),
+    )
+    fake = FakeBinance(
+        archives={archive_name: archive},
+        checksums={archive_name: checksum_body(archive, archive_name)},
+        klines_first=first_kline,
+        klines_last=datetime(2023, 5, 8, 23, 30, tzinfo=UTC),
+        klines_step=timedelta(minutes=30),
+        onboard_date=listed_at,
+        symbol="1000PEPEUSDT",
+    )
+
+    with fake.client() as client:
+        result = download_binance_candles(
+            "1000PEPE/USDT:USDT",
+            "30m",
+            start=listed_at,
+            end=datetime(2023, 5, 9, tzinfo=UTC),
+            data_dir=tmp_path / "data",
+            policy=_NO_WAIT,
+            as_of=datetime(2023, 5, 9, tzinfo=UTC),
+            client=client,
+        )
+
+    assert fake.requests is not None
+    kline_requests = [request for request in fake.requests if request.url.path == "/fapi/v1/klines"]
+    assert min(int(request.url.params["startTime"]) for request in kline_requests) == int(
+        listed_at.timestamp() * 1000
+    )
+    assert result.frame["date"].iloc[0] == pd.Timestamp(first_kline)
+    assert result.remaining_gaps == ()
+    assert result.complete

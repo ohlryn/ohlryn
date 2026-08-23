@@ -149,6 +149,27 @@ def acquire_candles(
     # it — so acquiring an early window would truncate the file back to it.
     fetched = drop_forming_candles(merge_candles([*outcome.frames, tail]), step, as_of=moment)
     acquired = merge_candles([stored, fetched])
+    confirmed_empty_prefix_through: datetime | None = None
+    bulk_leading = (
+        None
+        if availability is None or not outcome.frames or window_start > window_end
+        else _leading_shortfall(acquired, (window_start, window_end), step)
+    )
+    if bulk_leading is not None:
+        leading = _read_windows(
+            read_range,
+            start=bulk_leading[0],
+            end=bulk_leading[1],
+            timeframe=step,
+            max_candles_per_window=max_candles_per_window,
+        )
+        leading = drop_forming_candles(leading, step, as_of=moment)
+        acquired = merge_candles([acquired, leading])
+        # This is evidence from a successful source query over the whole
+        # prefix, not an inference from the first stored candle. Requiring a
+        # later bulk frame anchors the series and keeps an entirely absent
+        # archive plus a recent REST tail from disguising retention loss.
+        confirmed_empty_prefix_through = bulk_leading[1]
     interior_gaps: tuple[tuple[datetime, datetime], ...]
     if window_start > window_end:
         interior_gaps = ()
@@ -174,6 +195,12 @@ def acquire_candles(
         if window_start > window_end
         else _leading_shortfall(acquired, (window_start, window_end), step)
     )
+    if (
+        shortfall is not None
+        and confirmed_empty_prefix_through is not None
+        and shortfall[1] <= confirmed_empty_prefix_through
+    ):
+        shortfall = None
     remaining_gaps = interior_gaps if shortfall is None else (shortfall, *interior_gaps)
 
     written = False
