@@ -71,6 +71,7 @@ from ohlryn.acquisition.series import (
     publish_series,
     read_stored_series,
     resolve_series_destination,
+    series_resume_point,
 )
 from ohlryn.acquisition.transfer import TransferPolicy, fetch, open_client
 from ohlryn.data import parse_timeframe
@@ -475,6 +476,7 @@ def _series_resume_point(
     data_dir: Path,
     venue: str,
     requested_start: datetime,
+    incremental: bool = False,
 ) -> datetime:
     destination = resolve_series_destination(
         pair,
@@ -484,9 +486,11 @@ def _series_resume_point(
         venue=venue,
     )
     stored = read_stored_series(destination, kind=kind, timeframe=timeframe)
-    if stored.empty or requested_start < stored["date"].min().to_pydatetime():
-        return requested_start
-    return max(requested_start, stored["date"].max().to_pydatetime())
+    return series_resume_point(
+        stored,
+        requested_start,
+        incremental=incremental,
+    )
 
 
 def _download_series_segments(
@@ -556,26 +560,23 @@ def download_binance_funding_rate(
     end: datetime,
     data_dir: Path,
     venue: str = BINANCE_VENUE,
+    incremental: bool = False,
     policy: TransferPolicy | None = None,
     verify_checksums: bool = True,
     as_of: datetime | None = None,
     client: Any | None = None,
 ) -> SeriesAcquisitionResult:
-    """Acquire actual USD-M funding settlements from archive plus REST."""
+    """Acquire actual USD-M funding settlements from archive plus REST.
+
+    ``incremental=True`` treats an existing published prefix as covered and
+    resumes from its latest observation.  The default honours an older start as
+    an explicit backfill request.
+    """
 
     transfer = TransferPolicy() if policy is None else policy
     symbol = _require_derivative_pair(pair)
     moment = datetime.now(tz=UTC) if as_of is None else as_utc(as_of)
     window_start, window_end = as_utc(start), as_utc(end)
-    fetch_start = _series_resume_point(
-        pair,
-        "8h",
-        "funding_rate",
-        data_dir=data_dir,
-        venue=venue,
-        requested_start=window_start,
-    )
-
     session: Any = open_client(transfer) if client is None else client
     owns_client = client is None
     try:
@@ -585,8 +586,16 @@ def download_binance_funding_rate(
             symbol=symbol,
             policy=transfer,
         )
-        if availability is not None:
-            fetch_start = availability.clamp(fetch_start)
+        source_start = window_start if availability is None else availability.clamp(window_start)
+        fetch_start = _series_resume_point(
+            pair,
+            "8h",
+            "funding_rate",
+            data_dir=data_dir,
+            venue=venue,
+            requested_start=source_start,
+            incremental=incremental,
+        )
         archive_end = min(window_end, moment - _ARCHIVE_PUBLICATION_LAG)
         segments = plan_funding_archive_segments(
             symbol=symbol,

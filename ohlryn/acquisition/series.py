@@ -146,6 +146,32 @@ def read_stored_series(path: Path, *, kind: str, timeframe: str) -> pd.DataFrame
     return canonical_series_frame(frame, kind=kind, timeframe=timeframe)
 
 
+def series_resume_point(
+    stored: pd.DataFrame,
+    requested_start: datetime,
+    *,
+    incremental: bool,
+) -> datetime:
+    """Choose between an explicit backfill and a cheap periodic refresh.
+
+    A requested start before the first stored observation is ambiguous: it can
+    mean "backfill this older window", or it can be the stable lower bound a
+    scheduler supplies on every refresh.  The caller must state which operation
+    it is performing.  Incremental acquisition trusts the already-published
+    prefix and resumes at the latest observation; a backfill honours the older
+    start and merges the overlap away.
+    """
+
+    start = _as_utc(requested_start)
+    if stored.empty:
+        return start
+    first = stored["date"].min().to_pydatetime()
+    latest = stored["date"].max().to_pydatetime()
+    if not incremental and start < first:
+        return start
+    return max(start, latest)
+
+
 def merge_series(
     frames: Iterable[pd.DataFrame],
     *,

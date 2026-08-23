@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
+import pandas as pd
 
 from ohlryn.acquisition import (
     TransferPolicy,
@@ -14,6 +15,8 @@ from ohlryn.acquisition import (
     download_bybit_funding_rate,
     download_okx_candles,
     download_okx_funding_rate,
+    resolve_series_destination,
+    write_series,
 )
 
 _NO_WAIT = TransferPolicy(max_attempts=1, initial_backoff=0, max_backoff=0)
@@ -304,6 +307,183 @@ def test_binance_funding_uses_the_same_onboard_boundary_for_its_request(
     assert result.complete
     assert result.availability is not None
     assert result.availability.available_from == listed_at
+
+
+def test_binance_funding_resumes_after_stored_data_when_request_predates_listing(
+    tmp_path: Path,
+) -> None:
+    requested_start = datetime(2025, 3, 1, tzinfo=UTC)
+    listed_at = datetime(2025, 3, 20, tzinfo=UTC)
+    stored_at = datetime(2025, 3, 21, tzinfo=UTC)
+    end = datetime(2025, 3, 22, tzinfo=UTC)
+    destination = resolve_series_destination(
+        "BTC/USDT:USDT",
+        "8h",
+        "funding_rate",
+        data_dir=tmp_path,
+        venue="binance",
+    )
+    write_series(
+        pd.DataFrame({"date": [stored_at], "funding_rate": [0.0001]}),
+        destination,
+        kind="funding_rate",
+        timeframe="8h",
+    )
+    requests: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.path == "/fapi/v1/exchangeInfo":
+            return httpx.Response(
+                200,
+                json={
+                    "symbols": [
+                        {
+                            "symbol": "BTCUSDT",
+                            "onboardDate": int(listed_at.timestamp() * 1000),
+                        }
+                    ]
+                },
+            )
+        if request.url.host == "data.binance.vision":
+            return httpx.Response(404)
+        return httpx.Response(200, json=[])
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        download_binance_funding_rate(
+            "BTC/USDT:USDT",
+            start=requested_start,
+            end=end,
+            data_dir=tmp_path,
+            incremental=True,
+            policy=_NO_WAIT,
+            as_of=end,
+            client=client,
+        )
+
+    funding_requests = [
+        request for request in requests if request.url.path == "/fapi/v1/fundingRate"
+    ]
+    assert len(funding_requests) == 1
+    assert int(funding_requests[0].url.params["startTime"]) == int(stored_at.timestamp() * 1000)
+
+
+def test_bybit_funding_resumes_after_stored_data_when_request_predates_listing(
+    tmp_path: Path,
+) -> None:
+    requested_start = datetime(2025, 3, 1, tzinfo=UTC)
+    listed_at = datetime(2025, 3, 20, tzinfo=UTC)
+    stored_at = datetime(2025, 3, 21, tzinfo=UTC)
+    end = datetime(2025, 3, 22, tzinfo=UTC)
+    destination = resolve_series_destination(
+        "BTC/USDT:USDT",
+        "8h",
+        "funding_rate",
+        data_dir=tmp_path,
+        venue="bybit",
+    )
+    write_series(
+        pd.DataFrame({"date": [stored_at], "funding_rate": [0.0001]}),
+        destination,
+        kind="funding_rate",
+        timeframe="8h",
+    )
+    requests: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.path == "/v5/market/instruments-info":
+            return httpx.Response(
+                200,
+                json={
+                    "retCode": 0,
+                    "retMsg": "OK",
+                    "result": {
+                        "list": [
+                            {
+                                "symbol": "BTCUSDT",
+                                "launchTime": str(int(listed_at.timestamp() * 1000)),
+                            }
+                        ]
+                    },
+                },
+            )
+        return httpx.Response(
+            200,
+            json={"retCode": 0, "retMsg": "OK", "result": {"list": []}},
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        download_bybit_funding_rate(
+            "BTC/USDT:USDT",
+            start=requested_start,
+            end=end,
+            data_dir=tmp_path,
+            incremental=True,
+            policy=_NO_WAIT,
+            as_of=end,
+            client=client,
+        )
+
+    funding_requests = [
+        request for request in requests if request.url.path == "/v5/market/funding/history"
+    ]
+    assert len(funding_requests) == 1
+    assert int(funding_requests[0].url.params["startTime"]) == int(stored_at.timestamp() * 1000)
+
+
+def test_binance_incremental_funding_skips_a_window_already_covered_on_disk(
+    tmp_path: Path,
+) -> None:
+    requested_start = datetime(2025, 3, 1, tzinfo=UTC)
+    listed_at = datetime(2025, 3, 20, tzinfo=UTC)
+    stored_at = datetime(2025, 3, 23, tzinfo=UTC)
+    end = datetime(2025, 3, 22, tzinfo=UTC)
+    destination = resolve_series_destination(
+        "BTC/USDT:USDT",
+        "8h",
+        "funding_rate",
+        data_dir=tmp_path,
+        venue="binance",
+    )
+    write_series(
+        pd.DataFrame({"date": [stored_at], "funding_rate": [0.0001]}),
+        destination,
+        kind="funding_rate",
+        timeframe="8h",
+    )
+    requests: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.path == "/fapi/v1/exchangeInfo":
+            return httpx.Response(
+                200,
+                json={
+                    "symbols": [
+                        {
+                            "symbol": "BTCUSDT",
+                            "onboardDate": int(listed_at.timestamp() * 1000),
+                        }
+                    ]
+                },
+            )
+        raise AssertionError(f"unexpected request for covered window: {request.url}")
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        result = download_binance_funding_rate(
+            "BTC/USDT:USDT",
+            start=requested_start,
+            end=end,
+            data_dir=tmp_path,
+            incremental=True,
+            policy=_NO_WAIT,
+            as_of=end,
+            client=client,
+        )
+
+    assert [request.url.path for request in requests] == ["/fapi/v1/exchangeInfo"]
+    assert result.frame["date"].max() == pd.Timestamp(stored_at)
 
 
 def test_okx_pre_listing_time_is_not_misreported_as_retention_loss(

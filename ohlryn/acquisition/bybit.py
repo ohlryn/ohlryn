@@ -53,6 +53,7 @@ from ohlryn.acquisition.series import (
     publish_series,
     read_stored_series,
     resolve_series_destination,
+    series_resume_point,
 )
 from ohlryn.acquisition.store import CANDLE_COLUMNS, canonical_candle_frame, empty_candle_frame
 from ohlryn.acquisition.transfer import TransferPolicy, fetch, open_client
@@ -203,11 +204,17 @@ def download_bybit_funding_rate(
     end: datetime,
     data_dir: Path,
     venue: str = BYBIT_VENUE,
+    incremental: bool = False,
     policy: TransferPolicy | None = None,
     as_of: datetime | None = None,
     client: Any | None = None,
 ) -> SeriesAcquisitionResult:
-    """Acquire actual funding settlements for a linear perpetual."""
+    """Acquire actual funding settlements for a linear perpetual.
+
+    ``incremental=True`` treats an existing published prefix as covered and
+    resumes from its latest observation.  The default honours an older start as
+    an explicit backfill request.
+    """
 
     category = category_for_pair(pair)
     if category is not BybitCategory.LINEAR:
@@ -229,10 +236,6 @@ def download_bybit_funding_rate(
         venue=venue,
     )
     stored = read_stored_series(destination, kind="funding_rate", timeframe="8h")
-    fetch_start = window_start
-    if not stored.empty and window_start >= stored["date"].min().to_pydatetime():
-        fetch_start = max(window_start, stored["date"].max().to_pydatetime())
-
     session: Any = open_client(transfer) if client is None else client
     owns_client = client is None
     frames: list[pd.DataFrame] = []
@@ -244,8 +247,12 @@ def download_bybit_funding_rate(
             symbol=symbol,
             policy=transfer,
         )
-        if availability is not None:
-            fetch_start = availability.clamp(fetch_start)
+        source_start = window_start if availability is None else availability.clamp(window_start)
+        fetch_start = series_resume_point(
+            stored,
+            source_start,
+            incremental=incremental,
+        )
         if fetch_start <= min(window_end, moment):
             try:
                 frames.append(

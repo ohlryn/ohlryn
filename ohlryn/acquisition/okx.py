@@ -56,6 +56,7 @@ from ohlryn.acquisition.series import (
     publish_series,
     read_stored_series,
     resolve_series_destination,
+    series_resume_point,
 )
 from ohlryn.acquisition.store import CANDLE_COLUMNS, canonical_candle_frame, empty_candle_frame
 from ohlryn.acquisition.transfer import TransferPolicy, fetch, open_client
@@ -202,11 +203,17 @@ def download_okx_funding_rate(
     end: datetime,
     data_dir: Path,
     venue: str = OKX_VENUE,
+    incremental: bool = False,
     policy: TransferPolicy | None = None,
     as_of: datetime | None = None,
     client: Any | None = None,
 ) -> SeriesAcquisitionResult:
-    """Acquire realized funding events within OKX's documented retention."""
+    """Acquire realized funding events within OKX's documented retention.
+
+    ``incremental=True`` treats an existing published prefix as covered and
+    resumes from its latest observation.  The default honours an older start as
+    an explicit backfill request within the source retention window.
+    """
 
     if ":" not in pair:
         raise AcquisitionError(f"{pair} is spot; funding requires a perpetual swap pair")
@@ -251,9 +258,11 @@ def download_okx_funding_rate(
                     "the public funding history endpoint retains up to three months",
                 )
             )
-        fetch_start = max(source_start, retention_floor)
-        if not stored.empty and fetch_start >= stored["date"].min().to_pydatetime():
-            fetch_start = max(fetch_start, stored["date"].max().to_pydatetime())
+        fetch_start = series_resume_point(
+            stored,
+            max(source_start, retention_floor),
+            incremental=incremental,
+        )
         if fetch_start <= min(window_end, moment):
             try:
                 frames.append(

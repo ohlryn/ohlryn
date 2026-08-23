@@ -15,6 +15,7 @@ from ohlryn.acquisition import (
     read_stored_series,
     resolve_series_destination,
 )
+from ohlryn.acquisition.series import series_resume_point
 
 
 def _utc(value: str) -> datetime:
@@ -296,3 +297,30 @@ def test_new_companion_values_do_not_invent_values_for_legacy_rows(
 
     assert pd.isna(result.frame["open_interest_value"].iloc[0])
     assert result.frame["open_interest_value"].iloc[1] == 110.0
+
+
+def test_incremental_series_refresh_resumes_at_latest_observation() -> None:
+    stored = pd.DataFrame(
+        {
+            "date": pd.to_datetime(["2025-03-20T08:00:00Z", "2025-03-21T00:00:00Z"]),
+            "funding_rate": [0.0001, 0.0002],
+        }
+    )
+
+    assert series_resume_point(
+        stored,
+        datetime(2025, 3, 1, tzinfo=UTC),
+        incremental=True,
+    ) == datetime(2025, 3, 21, tzinfo=UTC)
+
+
+def test_explicit_series_backfill_honours_an_older_start() -> None:
+    stored = pd.DataFrame(
+        {
+            "date": pd.to_datetime(["2025-03-20T08:00:00Z", "2025-03-21T00:00:00Z"]),
+            "funding_rate": [0.0001, 0.0002],
+        }
+    )
+    requested = datetime(2025, 3, 1, tzinfo=UTC)
+
+    assert series_resume_point(stored, requested, incremental=False) == requested
