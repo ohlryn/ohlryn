@@ -63,6 +63,38 @@ A repeated download resumes from the last stored candle. A request that reaches
 further back than anything stored is honoured from its own start instead, so a
 backfill actually backfills; the overlap is fetched again and merged away.
 
+## Source-evidenced availability
+
+An instrument can be younger than the requested window. Ohlryn excludes that
+pre-listing prefix only when the venue's public instrument endpoint states a
+launch boundary. The venue adapter converts its field into the venue-neutral
+`AvailabilityBoundary`; the common pipeline never sees the venue payload.
+`CandleAcquisitionResult.availability` and `SeriesAcquisitionResult.availability`
+carry that evidence back to the caller.
+
+| venue / market | public evidence | missing-evidence behaviour |
+| --- | --- | --- |
+| Binance USDⓈ-M | [`exchangeInfo.onboardDate`](https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Exchange-Information) | fail-closed |
+| Binance spot | no listing timestamp in `exchangeInfo` | fail-closed |
+| Bybit linear | [`instruments-info.launchTime`](https://bybit-exchange.github.io/docs/v5/market/instrument) | fail-closed |
+| Bybit spot | no `launchTime` in the published spot response | fail-closed |
+| OKX spot / swap | [`public/instruments.listTime`](https://www.okx.com/docs-v5/en/#public-data-rest-api-get-instruments) | fail-closed |
+| Hyperliquid | no listing timestamp in the public `meta` contract | fail-closed |
+
+With evidence, candle and funding request/resume start at
+`max(requested_start, available_from)`, and candle completeness is evaluated
+over that same source-available window. Only the prefix before the boundary is
+excused. A retention floor, HTTP or metadata failure, unavailable source
+segment, or gap after the boundary remains incomplete. Missing, malformed or
+unreachable evidence supplies no boundary and preserves the original leading
+shortfall; it never becomes an empty-market success.
+
+The first received candle is never listing evidence. It can equally be the
+first row left by retention or API truncation. Funding keeps its existing event
+contract as well: the boundary prevents pre-listing fetches, but the `8h`
+filename still does not invent a fixed settlement cadence or gaps between
+observed events.
+
 ## Derivative series are first-class files
 
 The acquisition library also closes the read/write asymmetry for funding, open
@@ -136,9 +168,10 @@ rows were therefore captured on 2026-08-10, alongside the three REST response
 shapes. They are fixtures rather than assumptions, and every archive still goes
 through its published checksum before a row is used.
 
-## Instrument metadata is an observation, not a rule with a start date
+## Execution metadata snapshots are observations, not rules with start dates
 
-An exchange publishes the price and quantity increments an order has to respect.
+This section is separate from the source-published launch fields above. An
+exchange publishes the price and quantity increments an order has to respect.
 Those are facts about the venue rather than choices a user should copy into a
 config, so `ohlryn download` records them beside the candles it already writes:
 one file per pair, because an increment belongs to the instrument and not to a

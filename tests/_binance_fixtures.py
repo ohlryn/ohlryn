@@ -144,6 +144,7 @@ class FakeBinance:
     klines_last: datetime | None = None
     klines_step: timedelta = timedelta(days=1)
     page_ceiling: int | None = None
+    onboard_date: datetime | None = None
     responses: list[httpx.Response] | None = None
     requests: list[httpx.Request] | None = None
 
@@ -160,7 +161,24 @@ class FakeBinance:
             return self.responses.pop(0)
         if request.url.host == "data.binance.vision":
             return self._serve_archive(request)
+        if request.url.path == "/fapi/v1/exchangeInfo":
+            return self._serve_exchange_info()
         return self._serve_klines(request)
+
+    def _serve_exchange_info(self) -> httpx.Response:
+        if self.onboard_date is None:
+            return httpx.Response(200, json={"symbols": []})
+        return httpx.Response(
+            200,
+            json={
+                "symbols": [
+                    {
+                        "symbol": "BTCUSDT",
+                        "onboardDate": int(self.onboard_date.timestamp() * 1000),
+                    }
+                ]
+            },
+        )
 
     def _serve_archive(self, request: httpx.Request) -> httpx.Response:
         name = request.url.path.rsplit("/", 1)[-1]

@@ -11,6 +11,7 @@ The layout itself is not restated here. ``resolve_data_file`` and
 writes to those answers.
 """
 
+from ohlryn.acquisition.availability import AvailabilityBoundary
 from ohlryn.acquisition.binance import (
     BINANCE_VENUE,
     BinanceMarket,
@@ -82,6 +83,7 @@ __all__ = [
     "INSTRUMENT_VALUE_FIELDS",
     "AcquisitionDependencyError",
     "AcquisitionError",
+    "AvailabilityBoundary",
     "BinanceMarket",
     "BybitCategory",
     "CandleAcquisitionResult",

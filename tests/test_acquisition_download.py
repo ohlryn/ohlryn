@@ -20,6 +20,7 @@ import pytest
 from ohlryn.acquisition import (
     AcquisitionDependencyError,
     AcquisitionError,
+    AvailabilityBoundary,
     BinanceMarket,
     TransferPolicy,
     binance_interval,
@@ -542,6 +543,32 @@ def test_a_start_that_falls_mid_candle_is_not_reported_as_a_shortfall(tmp_path: 
     assert result.complete
 
 
+def test_retention_after_onboarding_remains_incomplete(tmp_path: Path) -> None:
+    listed_at = datetime(2025, 3, 1, tzinfo=UTC)
+    fake = FakeBinance(
+        archives={},
+        checksums={},
+        klines_first=datetime(2025, 3, 20, tzinfo=UTC),
+        klines_last=datetime(2025, 3, 31, tzinfo=UTC),
+        onboard_date=listed_at,
+    )
+
+    with fake.client() as client:
+        result = download_binance_candles(
+            "BTC/USDT:USDT",
+            "1d",
+            start=listed_at,
+            end=datetime(2025, 3, 31, tzinfo=UTC),
+            data_dir=tmp_path / "data",
+            policy=_NO_WAIT,
+            as_of=datetime(2025, 4, 1, tzinfo=UTC),
+            client=client,
+        )
+
+    assert result.remaining_gaps == ((listed_at, datetime(2025, 3, 19, tzinfo=UTC)),)
+    assert not result.complete
+
+
 def test_a_window_that_begins_before_the_data_does_is_reported(tmp_path: Path) -> None:
     # A venue that keeps only recent history answers the early windows with
     # nothing, and the frame it leaves is contiguous — so no interior gap says
@@ -567,3 +594,44 @@ def test_a_window_that_begins_before_the_data_does_is_reported(tmp_path: Path) -
 
     assert not result.complete
     assert result.remaining_gaps == ((_START, datetime(2025, 3, 19, tzinfo=UTC)),)
+
+
+def test_source_onboard_date_makes_only_the_pre_listing_prefix_complete(
+    tmp_path: Path,
+) -> None:
+    listed_at = datetime(2025, 3, 20, tzinfo=UTC)
+    fake = FakeBinance(
+        archives={},
+        checksums={},
+        klines_first=listed_at,
+        klines_last=datetime(2025, 3, 31, tzinfo=UTC),
+        onboard_date=listed_at,
+    )
+
+    with fake.client() as client:
+        result = download_binance_candles(
+            "BTC/USDT:USDT",
+            "1d",
+            start=_START,
+            end=datetime(2025, 3, 31, tzinfo=UTC),
+            data_dir=tmp_path / "data",
+            policy=_NO_WAIT,
+            as_of=datetime(2025, 4, 1, tzinfo=UTC),
+            client=client,
+        )
+
+    assert fake.requests is not None
+    exchange_info = [
+        request for request in fake.requests if request.url.path == "/fapi/v1/exchangeInfo"
+    ]
+    kline_requests = [request for request in fake.requests if request.url.path == "/fapi/v1/klines"]
+    assert len(exchange_info) == 1
+    assert min(int(request.url.params["startTime"]) for request in kline_requests) == int(
+        listed_at.timestamp() * 1000
+    )
+    assert result.remaining_gaps == ()
+    assert result.complete
+    assert result.availability == AvailabilityBoundary(
+        available_from=listed_at,
+        evidence="Binance USD-M exchangeInfo onboardDate",
+    )

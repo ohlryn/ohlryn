@@ -22,6 +22,7 @@ the only thing that decides whether a candle is finished.
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -31,6 +32,7 @@ from typing import Any, Final
 
 import pandas as pd
 
+from ohlryn.acquisition.availability import AvailabilityBoundary
 from ohlryn.acquisition.errors import AcquisitionError
 from ohlryn.acquisition.instruments import (
     InstrumentAcquisitionResult,
@@ -92,6 +94,8 @@ _ROW_FIELDS: Final = 7
 # the codes the transfer policy has to be told about; anything else in the
 # envelope is a refusal that retrying cannot fix.
 _RETRYABLE_CODES: Final = frozenset({10006, 10016, 10018, 10429})
+
+logger = logging.getLogger(__name__)
 
 
 class BybitCategory(StrEnum):
@@ -157,6 +161,12 @@ def download_bybit_candles(
     session: Any = open_client(transfer) if client is None else client
     owns_client = client is None
     try:
+        availability = _read_bybit_availability(
+            session,
+            category=category,
+            symbol=symbol,
+            policy=transfer,
+        )
 
         def read_range(window_start: datetime, window_end: datetime) -> pd.DataFrame:
             return read_klines(
@@ -178,6 +188,7 @@ def download_bybit_candles(
             venue=venue,
             read_range=read_range,
             max_candles_per_window=MAX_CANDLES_PER_REQUEST,
+            availability=availability,
             as_of=as_of,
         )
     finally:
@@ -227,24 +238,33 @@ def download_bybit_funding_rate(
     frames: list[pd.DataFrame] = []
     unavailable: tuple[UnavailableSegment, ...] = ()
     try:
-        try:
-            frames.append(
-                read_funding_rates(
-                    session,
-                    symbol=symbol,
-                    category=category.value,
-                    start=fetch_start,
-                    end=min(window_end, moment),
-                    policy=transfer,
+        availability = _read_bybit_availability(
+            session,
+            category=category,
+            symbol=symbol,
+            policy=transfer,
+        )
+        if availability is not None:
+            fetch_start = availability.clamp(fetch_start)
+        if fetch_start <= min(window_end, moment):
+            try:
+                frames.append(
+                    read_funding_rates(
+                        session,
+                        symbol=symbol,
+                        category=category.value,
+                        start=fetch_start,
+                        end=min(window_end, moment),
+                        policy=transfer,
+                    )
                 )
-            )
-        except AcquisitionError as exc:
-            unavailable = (
-                UnavailableSegment(
-                    f"Bybit funding REST {fetch_start.isoformat()}..{window_end.isoformat()}",
-                    str(exc),
-                ),
-            )
+            except AcquisitionError as exc:
+                unavailable = (
+                    UnavailableSegment(
+                        f"Bybit funding REST {fetch_start.isoformat()}..{window_end.isoformat()}",
+                        str(exc),
+                    ),
+                )
         return publish_series(
             pair=pair,
             timeframe="8h",
@@ -255,6 +275,7 @@ def download_bybit_funding_rate(
             venue=venue,
             frames=frames,
             unavailable_segments=unavailable,
+            availability=availability,
             as_of=moment,
         )
     finally:
@@ -368,6 +389,33 @@ def read_instrument_entry(
         if isinstance(entry, dict) and entry.get("symbol") == symbol:
             return entry
     raise AcquisitionError(f"Bybit lists no trading {symbol} in {category.value}")
+
+
+def _read_bybit_availability(
+    client: Any,
+    *,
+    category: BybitCategory,
+    symbol: str,
+    policy: TransferPolicy,
+) -> AvailabilityBoundary | None:
+    """Read linear ``launchTime``; Bybit spot publishes no such field."""
+
+    if category is BybitCategory.SPOT:
+        return None
+    try:
+        entry = read_instrument_entry(
+            client,
+            symbol=symbol,
+            category=category,
+            policy=policy,
+        )
+        return AvailabilityBoundary.from_milliseconds(
+            entry.get("launchTime"),
+            evidence="Bybit linear instruments-info launchTime",
+        )
+    except AcquisitionError as exc:
+        logger.warning("Bybit availability evidence unavailable for %s: %s", symbol, exc)
+        return None
 
 
 def normalize_instrument(

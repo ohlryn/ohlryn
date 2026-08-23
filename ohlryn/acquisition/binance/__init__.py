@@ -28,6 +28,7 @@ from typing import Any, Final
 
 import pandas as pd
 
+from ohlryn.acquisition.availability import AvailabilityBoundary
 from ohlryn.acquisition.binance._archive import (
     ArchiveSegment,
     plan_archive_segments,
@@ -190,6 +191,12 @@ def download_binance_candles(
     session: Any = open_client(transfer) if client is None else client
     owns_client = client is None
     try:
+        availability = _read_binance_availability(
+            session,
+            market=market,
+            symbol=symbol,
+            policy=transfer,
+        )
 
         def bulk(bulk_start: datetime, bulk_end: datetime) -> BulkOutcome:
             return _download_archive(
@@ -229,6 +236,7 @@ def download_binance_candles(
             # the start, so it needs no bounding here.
             max_candles_per_window=None,
             bulk=bulk,
+            availability=availability,
             as_of=as_of,
         )
     finally:
@@ -350,6 +358,29 @@ def _exchange_info(
 ) -> Mapping[str, Any]:
     url = SPOT_EXCHANGE_INFO_URL if market is BinanceMarket.SPOT else FUTURES_EXCHANGE_INFO_URL
     return read_exchange_info(client, url=url, symbol=symbol, policy=policy)
+
+
+def _read_binance_availability(
+    client: Any,
+    *,
+    market: BinanceMarket,
+    symbol: str,
+    policy: TransferPolicy,
+) -> AvailabilityBoundary | None:
+    """Read the futures onboard date; spot publishes no equivalent field."""
+
+    if market is BinanceMarket.SPOT:
+        return None
+    try:
+        payload = _exchange_info(client, market=market, symbol=None, policy=policy)
+        entry = select_entry(payload, symbol=symbol, market=market.value)
+        return AvailabilityBoundary.from_milliseconds(
+            entry.get("onboardDate"),
+            evidence="Binance USD-M exchangeInfo onboardDate",
+        )
+    except AcquisitionError as exc:
+        logger.warning("Binance availability evidence unavailable for %s: %s", symbol, exc)
+        return None
 
 
 def _download_archive(
@@ -548,6 +579,14 @@ def download_binance_funding_rate(
     session: Any = open_client(transfer) if client is None else client
     owns_client = client is None
     try:
+        availability = _read_binance_availability(
+            session,
+            market=BinanceMarket.USD_M_FUTURES,
+            symbol=symbol,
+            policy=transfer,
+        )
+        if availability is not None:
+            fetch_start = availability.clamp(fetch_start)
         archive_end = min(window_end, moment - _ARCHIVE_PUBLICATION_LAG)
         segments = plan_funding_archive_segments(
             symbol=symbol,
@@ -590,6 +629,7 @@ def download_binance_funding_rate(
             venue=venue,
             frames=frames,
             unavailable_segments=(*unavailable, *rest_unavailable),
+            availability=availability,
             as_of=moment,
         )
     finally:

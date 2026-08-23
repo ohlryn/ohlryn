@@ -11,6 +11,7 @@ from uuid import uuid4
 import numpy as np
 import pandas as pd
 
+from ohlryn.acquisition.availability import AvailabilityBoundary
 from ohlryn.acquisition.errors import AcquisitionError
 from ohlryn.acquisition.result import SeriesAcquisitionResult, UnavailableSegment
 from ohlryn.backtest.engine.data import resolve_series_file
@@ -285,6 +286,7 @@ def publish_series(
     venue: str,
     frames: Iterable[pd.DataFrame],
     unavailable_segments: tuple[UnavailableSegment, ...] = (),
+    availability: AvailabilityBoundary | None = None,
     as_of: datetime | None = None,
 ) -> SeriesAcquisitionResult:
     """Merge fetched observations with disk and publish the truthful result."""
@@ -295,6 +297,7 @@ def publish_series(
     moment = _as_utc(datetime.now(tz=UTC) if as_of is None else as_of)
     if window_end < window_start:
         raise AcquisitionError("acquisition window ends before it starts")
+    coverage_start = window_start if availability is None else availability.clamp(window_start)
 
     destination = resolve_series_destination(
         pair,
@@ -310,7 +313,7 @@ def publish_series(
         fetched,
         kind=kind,
         timeframe=step,
-        start=window_start,
+        start=coverage_start,
         end=window_end,
         as_of=moment,
     )
@@ -324,20 +327,20 @@ def publish_series(
         interior_gaps = _gaps_within(
             acquired,
             timeframe=step,
-            start=window_start,
+            start=coverage_start,
             end=closed_cutoff,
         )
         shortfall = _leading_shortfall(
             acquired,
             timeframe=step,
-            start=window_start,
+            start=coverage_start,
             end=window_end,
             as_of=moment,
         )
         trailing = _trailing_shortfall(
             acquired,
             timeframe=step,
-            start=window_start,
+            start=coverage_start,
             end=window_end,
             as_of=moment,
         )
@@ -358,6 +361,7 @@ def publish_series(
         written=written,
         unavailable_segments=unavailable_segments,
         remaining_gaps=remaining_gaps,
+        availability=availability,
     )
 
 

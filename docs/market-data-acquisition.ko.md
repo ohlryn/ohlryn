@@ -58,6 +58,35 @@ open time**에서 재개하므로, 벌크 파일이 이미 담은 것을 다시 
 더 과거로 닿는 요청은 자기 시작점에서 이행되므로, 백필이 실제로 백필합니다.
 겹치는 부분은 다시 받아 병합으로 지워집니다.
 
+## 소스 증거에 근거한 availability
+
+종목은 요청 구간보다 늦게 생겼을 수 있습니다. Ohlryn은 venue의 공개 instrument
+endpoint가 launch boundary를 직접 진술할 때만 그 상장 전 prefix를 제외합니다.
+venue adapter는 자기 필드를 venue-neutral `AvailabilityBoundary`로 바꾸며, 공용
+pipeline은 venue payload를 보지 않습니다. `CandleAcquisitionResult.availability`와
+`SeriesAcquisitionResult.availability`가 그 증거를 호출자에게 돌려줍니다.
+
+| venue / 시장 | 공개 증거 | 증거 부재 시 동작 |
+| --- | --- | --- |
+| Binance USDⓈ-M | [`exchangeInfo.onboardDate`](https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Exchange-Information) | fail-closed |
+| Binance spot | `exchangeInfo`에 listing timestamp 없음 | fail-closed |
+| Bybit linear | [`instruments-info.launchTime`](https://bybit-exchange.github.io/docs/v5/market/instrument) | fail-closed |
+| Bybit spot | 공개 spot 응답에 `launchTime` 없음 | fail-closed |
+| OKX spot / swap | [`public/instruments.listTime`](https://www.okx.com/docs-v5/en/#public-data-rest-api-get-instruments) | fail-closed |
+| Hyperliquid | 공개 `meta` 계약에 listing timestamp 없음 | fail-closed |
+
+증거가 있으면 candle과 funding의 요청·resume은
+`max(requested_start, available_from)`에서 시작하고 candle completeness도 같은
+source-available window에서 판단합니다. boundary 전 prefix만 면제됩니다. retention
+floor, HTTP 또는 metadata failure, unavailable source segment, boundary 뒤 gap은 계속
+incomplete입니다. 증거가 없거나 malformed이거나 endpoint에 닿지 못하면 boundary를
+제공하지 않고 원래 leading shortfall을 보존합니다. 빈 시장 성공으로 바꾸지 않습니다.
+
+첫 수신 candle은 listing evidence로 쓰지 않습니다. retention이나 API truncation 뒤에
+남은 첫 행일 수도 있기 때문입니다. Funding의 기존 event 계약도 유지합니다. boundary는
+상장 전 fetch를 막지만 `8h` 파일명이 고정 정산 cadence나 관측 이벤트 사이 gap을
+발명하지는 않습니다.
+
 ## 파생 시리즈도 일급 파일이다
 
 수집 라이브러리는 funding·open interest·taker volume의 읽기/쓰기 비대칭도
@@ -122,9 +151,10 @@ Binance public-data README는 kline 컬럼과 checksum을 문서화하지만 `fu
 REST 응답 세 형태를 포착했습니다. 가정 대신 fixture로 고정했고, 모든 아카이브는
 여전히 행을 쓰기 전에 발행 checksum을 통과합니다.
 
-## 종목 metadata는 관측이지, 시작일 있는 규칙이 아니다
+## execution metadata snapshot은 관측이지, 시작일 있는 규칙이 아니다
 
-거래소는 주문이 지켜야 할 가격·수량 increment를 공개합니다. 그것은 사용자가
+이 절은 위의 source-published launch field와 별개입니다. 거래소는 주문이 지켜야 할
+가격·수량 increment를 공개합니다. 그것은 사용자가
 config에 옮겨 적을 선택지가 아니라 venue에 관한 사실이므로, `ohlryn download`가
 이미 쓰고 있는 캔들 옆에 함께 기록합니다. 페어당 파일 하나입니다 — increment는
 timeframe이 아니라 종목에 속하기 때문입니다.

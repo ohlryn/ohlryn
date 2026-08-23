@@ -8,6 +8,8 @@ from pathlib import Path
 
 import pandas as pd
 
+from ohlryn.acquisition.availability import AvailabilityBoundary
+
 
 @dataclass(frozen=True, slots=True)
 class UnavailableSegment:
@@ -26,6 +28,9 @@ class CandleAcquisitionResult:
     different facts, and a downloader that returns only a frame forces the
     caller to confuse them. A quiet market and an exhausted retry budget
     produce the same rows; only this record tells them apart.
+
+    ``availability`` is present only when a public source field stated the
+    instrument's lower bound. It is never inferred from ``frame``.
     """
 
     path: Path
@@ -33,6 +38,7 @@ class CandleAcquisitionResult:
     written: bool
     unavailable_segments: tuple[UnavailableSegment, ...] = ()
     remaining_gaps: tuple[tuple[datetime, datetime], ...] = ()
+    availability: AvailabilityBoundary | None = None
 
     @property
     def candle_count(self) -> int:
@@ -53,6 +59,9 @@ class SeriesAcquisitionResult:
     answered and published no settlements or interval observations. The
     corresponding empty file is deliberately written so a reader can tell
     that answer from a series nobody acquired at all.
+
+    ``availability`` carries the same source boundary used to clamp requests;
+    funding remains an event series and gains no inferred cadence from it.
     """
 
     path: Path
@@ -60,6 +69,7 @@ class SeriesAcquisitionResult:
     written: bool
     unavailable_segments: tuple[UnavailableSegment, ...] = ()
     remaining_gaps: tuple[tuple[datetime, datetime], ...] = ()
+    availability: AvailabilityBoundary | None = None
 
     @property
     def row_count(self) -> int:

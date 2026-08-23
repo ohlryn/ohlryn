@@ -34,6 +34,7 @@ quietly (measured 2026-08-09):
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -41,6 +42,7 @@ from typing import Any, Final
 
 import pandas as pd
 
+from ohlryn.acquisition.availability import AvailabilityBoundary
 from ohlryn.acquisition.errors import AcquisitionError
 from ohlryn.acquisition.pipeline import acquire_candles
 from ohlryn.acquisition.result import (
@@ -62,6 +64,7 @@ from ohlryn.data import parse_timeframe
 OKX_VENUE: Final = "okx"
 HISTORY_CANDLES_URL: Final = "https://www.okx.com/api/v5/market/history-candles"
 FUNDING_HISTORY_URL: Final = "https://www.okx.com/api/v5/public/funding-rate-history"
+INSTRUMENTS_URL: Final = "https://www.okx.com/api/v5/public/instruments"
 
 # The endpoint clamps a larger request to this without saying so.
 MAX_CANDLES_PER_REQUEST: Final = 300
@@ -102,6 +105,8 @@ _SWAP_SUFFIX: Final = "-SWAP"
 # codes the transfer policy has to be told about; anything else in the envelope
 # is a refusal that retrying cannot fix.
 _RETRYABLE_CODES: Final = frozenset({"50011", "50013", "50026"})
+
+logger = logging.getLogger(__name__)
 
 
 def inst_id_for_pair(pair: str) -> str:
@@ -156,6 +161,11 @@ def download_okx_candles(
     session: Any = open_client(transfer) if client is None else client
     owns_client = client is None
     try:
+        availability = _read_okx_availability(
+            session,
+            inst_id=inst_id,
+            policy=transfer,
+        )
 
         def read_range(window_start: datetime, window_end: datetime) -> pd.DataFrame:
             return read_candles(
@@ -177,6 +187,7 @@ def download_okx_candles(
             venue=venue,
             read_range=read_range,
             max_candles_per_window=MAX_CANDLES_PER_REQUEST,
+            availability=availability,
             as_of=as_of,
         )
     finally:
@@ -212,14 +223,6 @@ def download_okx_funding_rate(
     # is source unavailability, not an empty settlement interval or an inferred
     # gap, so the unreachable prefix is named explicitly.
     retention_floor = (pd.Timestamp(moment) - pd.DateOffset(months=3)).to_pydatetime()
-    unavailable: list[UnavailableSegment] = []
-    if window_start < retention_floor:
-        unavailable.append(
-            UnavailableSegment(
-                f"OKX funding history before {retention_floor.isoformat()}",
-                "the public funding history endpoint retains up to three months",
-            )
-        )
 
     destination = resolve_series_destination(
         pair,
@@ -229,14 +232,28 @@ def download_okx_funding_rate(
         venue=venue,
     )
     stored = read_stored_series(destination, kind="funding_rate", timeframe="8h")
-    fetch_start = max(window_start, retention_floor)
-    if not stored.empty and fetch_start >= stored["date"].min().to_pydatetime():
-        fetch_start = max(fetch_start, stored["date"].max().to_pydatetime())
 
     session: Any = open_client(transfer) if client is None else client
     owns_client = client is None
     frames: list[pd.DataFrame] = []
     try:
+        availability = _read_okx_availability(
+            session,
+            inst_id=inst_id,
+            policy=transfer,
+        )
+        source_start = window_start if availability is None else availability.clamp(window_start)
+        unavailable: list[UnavailableSegment] = []
+        if source_start < retention_floor:
+            unavailable.append(
+                UnavailableSegment(
+                    f"OKX funding history before {retention_floor.isoformat()}",
+                    "the public funding history endpoint retains up to three months",
+                )
+            )
+        fetch_start = max(source_start, retention_floor)
+        if not stored.empty and fetch_start >= stored["date"].min().to_pydatetime():
+            fetch_start = max(fetch_start, stored["date"].max().to_pydatetime())
         if fetch_start <= min(window_end, moment):
             try:
                 frames.append(
@@ -265,6 +282,7 @@ def download_okx_funding_rate(
             venue=venue,
             frames=frames,
             unavailable_segments=tuple(unavailable),
+            availability=availability,
             as_of=moment,
         )
     finally:
@@ -385,6 +403,49 @@ def _decode_envelope(body: bytes, *, inst_id: str) -> Mapping[str, Any]:
     return payload
 
 
+def _read_okx_availability(
+    client: Any,
+    *,
+    inst_id: str,
+    policy: TransferPolicy,
+) -> AvailabilityBoundary | None:
+    """Read the public instrument ``listTime`` for spot and perpetual swaps."""
+
+    inst_type = "SWAP" if inst_id.endswith(_SWAP_SUFFIX) else "SPOT"
+    try:
+        body = fetch(
+            client,
+            INSTRUMENTS_URL,
+            policy=policy,
+            params={"instType": inst_type, "instId": inst_id},
+            absent_statuses=frozenset(),
+            retryable_body=_is_rate_limited,
+        )
+        if body is None:  # pragma: no cover - no absent status is accepted
+            raise AcquisitionError(f"OKX returned no instrument information for {inst_id}")
+        payload = _decode_envelope(body, inst_id=inst_id)
+        entries = payload.get("data")
+        if not isinstance(entries, list):
+            raise AcquisitionError(f"OKX instrument response for {inst_id} carries no list")
+        entry = next(
+            (
+                item
+                for item in entries
+                if isinstance(item, Mapping) and item.get("instId") == inst_id
+            ),
+            None,
+        )
+        if entry is None:
+            raise AcquisitionError(f"OKX lists no {inst_id} instrument")
+        return AvailabilityBoundary.from_milliseconds(
+            entry.get("listTime"),
+            evidence="OKX public instruments listTime",
+        )
+    except AcquisitionError as exc:
+        logger.warning("OKX availability evidence unavailable for %s: %s", inst_id, exc)
+        return None
+
+
 def _to_millis(value: datetime) -> int:
     moment = value if value.tzinfo is not None else value.replace(tzinfo=UTC)
     return int(moment.timestamp() * 1000)
@@ -468,6 +529,7 @@ def read_funding_rates(
 
 __all__ = [
     "HISTORY_CANDLES_URL",
+    "INSTRUMENTS_URL",
     "base_volume_column",
     "MAX_CANDLES_PER_REQUEST",
     "OKX_VENUE",

@@ -34,6 +34,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from ohlryn.acquisition.availability import AvailabilityBoundary
 from ohlryn.acquisition.errors import AcquisitionError
 from ohlryn.acquisition.result import CandleAcquisitionResult, UnavailableSegment
 from ohlryn.acquisition.store import (
@@ -101,6 +102,7 @@ def acquire_candles(
     read_range: RangeReader,
     max_candles_per_window: int | None,
     bulk: BulkPhase | None = None,
+    availability: AvailabilityBoundary | None = None,
     as_of: datetime | None = None,
 ) -> CandleAcquisitionResult:
     """Acquire one series into the file the backtest loader will open.
@@ -111,28 +113,35 @@ def acquire_candles(
 
     ``max_candles_per_window`` is the largest window the reader answers
     completely; ``None`` says the endpoint honours any window from its start.
+    ``availability`` may move that start only when a public source states the
+    instrument's boundary; without it, leading absence remains incomplete.
     """
 
     step = parse_timeframe(timeframe)
     moment = as_utc(datetime.now(tz=UTC) if as_of is None else as_of)
-    window_start = as_utc(start)
+    requested_start = as_utc(start)
     window_end = as_utc(end)
-    if window_end < window_start:
+    if window_end < requested_start:
         raise AcquisitionError("acquisition window ends before it starts")
+    window_start = requested_start if availability is None else availability.clamp(requested_start)
 
     destination = resolve_candle_destination(pair, timeframe, data_dir=data_dir, venue=venue)
     stored = read_stored_candles(destination)
     fetch_from = resume_point(stored, window_start)
 
-    outcome = BulkOutcome() if bulk is None else bulk(fetch_from, min(window_end, moment))
-    tail_from = _tail_start(outcome, fallback=fetch_from, timeframe=step)
-    tail = _read_windows(
-        read_range,
-        start=tail_from,
-        end=window_end,
-        timeframe=step,
-        max_candles_per_window=max_candles_per_window,
-    )
+    if window_start > window_end:
+        outcome = BulkOutcome()
+        tail = empty_candle_frame()
+    else:
+        outcome = BulkOutcome() if bulk is None else bulk(fetch_from, min(window_end, moment))
+        tail_from = _tail_start(outcome, fallback=fetch_from, timeframe=step)
+        tail = _read_windows(
+            read_range,
+            start=tail_from,
+            end=window_end,
+            timeframe=step,
+            max_candles_per_window=max_candles_per_window,
+        )
 
     # The visibility cut belongs to what was just fetched, not to what is
     # already stored. Applied to the merged frame it would read a stored candle
@@ -140,23 +149,31 @@ def acquire_candles(
     # it — so acquiring an early window would truncate the file back to it.
     fetched = drop_forming_candles(merge_candles([*outcome.frames, tail]), step, as_of=moment)
     acquired = merge_candles([stored, fetched])
-    acquired, interior_gaps = fill_gaps(
-        acquired,
-        read_range=read_range,
-        timeframe=step,
-        max_candles_per_window=max_candles_per_window,
-        # The requested window, not the resume point: resuming late is an
-        # optimisation for the bulk phase, while a hole inside what the caller
-        # asked for is still this run's to close.
-        window=(window_start, window_end),
-        as_of=moment,
-    )
+    interior_gaps: tuple[tuple[datetime, datetime], ...]
+    if window_start > window_end:
+        interior_gaps = ()
+    else:
+        acquired, interior_gaps = fill_gaps(
+            acquired,
+            read_range=read_range,
+            timeframe=step,
+            max_candles_per_window=max_candles_per_window,
+            # The source-available window, not the resume point: resuming late
+            # is an optimisation, while a hole after source availability is
+            # still this run's to close.
+            window=(window_start, window_end),
+            as_of=moment,
+        )
     # A hole before the first candle is not a gap between two of them, so
     # ``find_gaps`` cannot see it. It is still the difference between "the
     # window arrived" and "the window began later than you asked" — which is
     # exactly what a retention floor produces, and reporting it complete would
     # hand back three days of a two-year request with a success code.
-    shortfall = _leading_shortfall(acquired, (window_start, window_end), step)
+    shortfall = (
+        None
+        if window_start > window_end
+        else _leading_shortfall(acquired, (window_start, window_end), step)
+    )
     remaining_gaps = interior_gaps if shortfall is None else (shortfall, *interior_gaps)
 
     written = False
@@ -169,6 +186,7 @@ def acquire_candles(
         written=written,
         unavailable_segments=outcome.unavailable,
         remaining_gaps=remaining_gaps,
+        availability=availability,
     )
 
 
