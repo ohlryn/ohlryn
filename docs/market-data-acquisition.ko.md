@@ -77,15 +77,23 @@ pipeline은 venue payload를 보지 않습니다. `CandleAcquisitionResult.avail
 
 증거가 있으면 candle과 funding의 요청·resume은
 `max(requested_start, available_from)`에서 시작하고 candle completeness도 같은
-source-available window에서 판단합니다. boundary 전 prefix만 면제됩니다. retention
-floor, HTTP 또는 metadata failure, unavailable source segment, boundary 뒤 gap은 계속
-incomplete입니다. 증거가 없거나 malformed이거나 endpoint에 닿지 못하면 boundary를
-제공하지 않고 원래 leading shortfall을 보존합니다. 빈 시장 성공으로 바꾸지 않습니다.
+source-available window에서 판단합니다. boundary 전 prefix는 면제됩니다. 소스가 그
+window에 정상 응답하고 boundary보다 늦은 마감 candle을 하나 이상 제공하면, 관측된 빈
+prefix는 `CandleAcquisitionResult.leading_shortfall`로 보존합니다. 이는 경고 evidence이며
+그 밖에 완전한 candle acquisition을 incomplete로 만들지 않습니다. 첫 제공 candle이 관측된
+데이터 시작 경계가 되므로 caller가 `remaining_gaps` tuple 위치로 이 판정을 추론하지 않습니다.
 
-첫 수신 candle은 listing evidence로 쓰지 않습니다. retention이나 API truncation 뒤에
-남은 첫 행일 수도 있기 때문입니다. Funding의 기존 event 계약도 유지합니다. boundary는
-상장 전 fetch를 막지만 `8h` 파일명이 고정 정산 cadence나 관측 이벤트 사이 gap을
-발명하지는 않습니다.
+이 관측도 fail-closed입니다. REST-only 소스는 요청 window에 정상 응답해야 합니다.
+bulk-backed 소스는 뒤쪽 archive anchor와 leading range 재질의 성공도 필요합니다. 빈 candle
+응답에는 첫 제공 candle이 없으므로 계속 incomplete입니다. 이 증거가 없는 retention floor,
+HTTP 또는 metadata failure, unavailable source segment, 첫 candle 뒤 gap도 계속
+incomplete입니다. availability 증거가 없거나 malformed이거나 endpoint에 닿지 못하면
+boundary를 제공하지 않고 원래 leading gap을 `remaining_gaps`에 보존합니다. 빈 시장 성공으로
+바꾸지 않습니다.
+
+첫 수신 candle은 listing evidence로 쓰지 않습니다. `availability`가 source-published launch
+boundary를 별도로 계속 보존합니다. Funding의 기존 event 계약도 유지합니다. boundary는 상장
+전 fetch를 막지만 `8h` 파일명이 고정 정산 cadence나 관측 이벤트 사이 gap을 발명하지는 않습니다.
 
 Binance USDⓈ-M archive가 boundary보다 늦게 시작할 때는 source-specific 보정을 하나
 더 적용합니다. 뒤쪽에서 정상 decode된 archive frame이 시리즈를 anchor하면 Ohlryn은
@@ -93,7 +101,7 @@ Binance USDⓈ-M archive가 boundary보다 늦게 시작할 때는 source-specif
 [`/fapi/v1/klines`](https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Kline-Candlestick-Data)
 endpoint에 leading range 전체를 다시 묻습니다. 돌아온 candle은 병합하고, 성공한
 응답 범위 안에서 끝까지 비어 있는 prefix만 source-confirmed empty prefix로
-인정합니다. 첫 stored candle만으로는 이 구간을 닫지 않습니다. archive anchor,
+`leading_shortfall`에 보존합니다. 첫 stored candle만으로는 이 구간을 닫지 않습니다. archive anchor,
 유효한 availability boundary, 성공한 REST 응답 중 하나라도 없으면 leading
 shortfall은 incomplete로 남습니다. interior gap과 실패한 archive segment의 판정도
 바뀌지 않습니다.
@@ -414,11 +422,15 @@ discovered issues"라고 진술합니다. 런의 `data_fingerprints`는 어떤 �
 다른 세 번째입니다.
 
 `CandleAcquisitionResult`와 `SeriesAcquisitionResult`가 셋 다 담습니다. 읽을 수 없는 구간 하나가 긴 다운로드
-전체를 무효로 만들지 않으므로 도착한 캔들은 그대로 쓰이고,
-`unavailable_segments`와 `remaining_gaps`가 무엇이 빠졌는지 말합니다.
-`complete`는 모든 소스가 답했고 요청 구간 안에 구멍이 남지 않았을 때만
-참입니다. `download` 명령은 그것을 종료 코드로 바꿉니다 — 0은 완전, 1은 썼지만
-불완전, 2는 쓸 만한 것 없음.
+전체를 무효로 만들지 않으므로 도착한 캔들은 그대로 쓰입니다.
+`unavailable_segments`는 실패한 source range를, `remaining_gaps`는 result를 incomplete로
+남기는 gap을 말합니다. candle result는 비치명 관측 prefix를 `leading_shortfall`로 추가
+노출하며 이를 `remaining_gaps`에 섞지 않습니다. candle result는 frame이 비어 있지 않고,
+모든 source가 답했고, interior gap이 없을 때만 `complete`입니다.
+`SeriesAcquisitionResult`의 기존 empty-observation·event-series 의미는 바뀌지 않습니다.
+
+`download` 명령은 `leading_shortfall`을 경고로 출력하고 completeness를 종료 코드로
+바꿉니다 — 0은 완전, 1은 썼지만 불완전, 2는 쓸 만한 것 없음.
 
 구멍은 결코 지어내지 않습니다. 빠진 캔들은 캔들 계약이 요구하는 그대로 보간되지도
 이월되지도 않고 보고됩니다.

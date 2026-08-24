@@ -670,6 +670,13 @@ def run_download_command(args: argparse.Namespace) -> int:
             print(f"{pair} {timeframe}: {result.candle_count} candles -> {result.path}")
             for segment in result.unavailable_segments:
                 print(f"  unavailable: {segment.name}: {segment.reason}", file=sys.stderr)
+            if result.leading_shortfall is not None:
+                first_missing, last_missing = result.leading_shortfall
+                print(
+                    "  leading shortfall: "
+                    f"{first_missing.isoformat()} .. {last_missing.isoformat()}",
+                    file=sys.stderr,
+                )
             for first_missing, last_missing in result.remaining_gaps:
                 print(
                     f"  gap: {first_missing.isoformat()} .. {last_missing.isoformat()}",

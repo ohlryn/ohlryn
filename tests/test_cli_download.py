@@ -207,6 +207,24 @@ def test_a_gap_that_could_not_be_filled_is_named_on_the_error_stream(calls, caps
     assert "gap: 2025-03-02T00:00:00+00:00 .. 2025-03-07T00:00:00+00:00" in capsys.readouterr().err
 
 
+def test_a_leading_shortfall_is_warned_without_failing_the_download(calls, capsys) -> None:
+    _, outcomes = calls
+    outcomes[0] = _result(
+        leading_shortfall=(
+            datetime(2025, 3, 1, tzinfo=UTC),
+            datetime(2025, 3, 7, tzinfo=UTC),
+        )
+    )
+
+    code = main(["download", "--pair", "BTC/USDT", "--timeframe", "1d", "--start", "2025-03-01"])
+
+    assert code == 0
+    assert (
+        "leading shortfall: 2025-03-01T00:00:00+00:00 .. 2025-03-07T00:00:00+00:00"
+        in capsys.readouterr().err
+    )
+
+
 def test_declining_checksum_verification_is_passed_through_explicitly(calls) -> None:
     recorded, _ = calls
 

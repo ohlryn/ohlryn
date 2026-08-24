@@ -165,10 +165,10 @@ def acquire_candles(
         )
         leading = drop_forming_candles(leading, step, as_of=moment)
         acquired = merge_candles([acquired, leading])
-        # This is evidence from a successful source query over the whole
-        # prefix, not an inference from the first stored candle. Requiring a
-        # later bulk frame anchors the series and keeps an entirely absent
-        # archive plus a recent REST tail from disguising retention loss.
+        # A later bulk frame anchors the series, and the range reader has now
+        # answered the whole prefix. Without both facts, a bulk source that
+        # retained only a recent tail would look exactly like a genuine data
+        # start and must remain incomplete.
         confirmed_empty_prefix_through = bulk_leading[1]
     interior_gaps: tuple[tuple[datetime, datetime], ...]
     if window_start > window_end:
@@ -195,13 +195,23 @@ def acquire_candles(
         if window_start > window_end
         else _leading_shortfall(acquired, (window_start, window_end), step)
     )
-    if (
-        shortfall is not None
-        and confirmed_empty_prefix_through is not None
+    interior_gaps = _gaps_after_leading_shortfall(interior_gaps, shortfall, step)
+    observed_leading = bulk is None or (
+        confirmed_empty_prefix_through is not None
+        and shortfall is not None
         and shortfall[1] <= confirmed_empty_prefix_through
-    ):
-        shortfall = None
-    remaining_gaps = interior_gaps if shortfall is None else (shortfall, *interior_gaps)
+    )
+    has_candle_in_window = shortfall is None or shortfall[1] < window_end
+    leading_shortfall = (
+        shortfall
+        if availability is not None and has_candle_in_window and observed_leading
+        else None
+    )
+    remaining_gaps = (
+        interior_gaps
+        if shortfall is None or leading_shortfall is not None
+        else (shortfall, *interior_gaps)
+    )
 
     written = False
     if not acquired.empty and not acquired.equals(stored):
@@ -213,6 +223,7 @@ def acquire_candles(
         written=written,
         unavailable_segments=outcome.unavailable,
         remaining_gaps=remaining_gaps,
+        leading_shortfall=leading_shortfall,
         availability=availability,
     )
 
@@ -231,13 +242,34 @@ def _leading_shortfall(
     """
 
     start, end = window
-    if frame.empty:
+    dates = frame.loc[
+        (frame["date"] >= pd.Timestamp(start)) & (frame["date"] <= pd.Timestamp(end)),
+        "date",
+    ]
+    if dates.empty:
         return (start, end)
-    earliest = frame["date"].min().to_pydatetime()
+    earliest = dates.min().to_pydatetime()
     last_missing = min(earliest - timeframe, end)
     if last_missing < start:
         return None
     return (start, last_missing)
+
+
+def _gaps_after_leading_shortfall(
+    gaps: tuple[tuple[datetime, datetime], ...],
+    leading_shortfall: tuple[datetime, datetime] | None,
+    timeframe: timedelta,
+) -> tuple[tuple[datetime, datetime], ...]:
+    """Keep only gaps after the first candle in the requested window."""
+
+    if leading_shortfall is None:
+        return gaps
+    first_candle = leading_shortfall[1] + timeframe
+    return tuple(
+        (max(first_missing, first_candle), last_missing)
+        for first_missing, last_missing in gaps
+        if last_missing >= first_candle
+    )
 
 
 def resume_point(stored: pd.DataFrame, requested_start: datetime) -> datetime:

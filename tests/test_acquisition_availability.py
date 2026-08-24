@@ -7,6 +7,7 @@ from pathlib import Path
 
 import httpx
 import pandas as pd
+import pytest
 
 from ohlryn.acquisition import (
     TransferPolicy,
@@ -15,6 +16,7 @@ from ohlryn.acquisition import (
     download_bybit_funding_rate,
     download_okx_candles,
     download_okx_funding_rate,
+    resolve_candle_destination,
     resolve_series_destination,
     write_series,
 )
@@ -111,8 +113,23 @@ def test_bybit_linear_launch_time_clamps_the_public_candle_download(
 def test_an_interior_gap_after_launch_remains_incomplete(tmp_path: Path) -> None:
     requested_start = datetime(2025, 3, 1, tzinfo=UTC)
     listed_at = datetime(2025, 3, 20, tzinfo=UTC)
-    missing = datetime(2025, 3, 21, tzinfo=UTC)
-    end = datetime(2025, 3, 22, tzinfo=UTC)
+    first_candle = datetime(2025, 3, 21, tzinfo=UTC)
+    missing = datetime(2025, 3, 22, tzinfo=UTC)
+    end = datetime(2025, 3, 23, tzinfo=UTC)
+    destination = resolve_candle_destination(
+        "BTC/USDT:USDT", "1d", data_dir=tmp_path, venue="bybit"
+    )
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(
+        {
+            "date": [pd.Timestamp("2024-01-01", tz="UTC")],
+            "open": [100.0],
+            "high": [101.0],
+            "low": [99.0],
+            "close": [100.5],
+            "volume": [10.0],
+        }
+    ).to_feather(destination)
 
     def handle(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/v5/market/instruments-info":
@@ -134,7 +151,7 @@ def test_an_interior_gap_after_launch_remains_incomplete(tmp_path: Path) -> None
         start = datetime.fromtimestamp(int(request.url.params["start"]) / 1000, tz=UTC)
         last = datetime.fromtimestamp(int(request.url.params["end"]) / 1000, tz=UTC)
         rows = []
-        cursor = max(start, listed_at)
+        cursor = max(start, first_candle)
         while cursor <= last:
             if cursor != missing:
                 rows.append(_bybit_kline(cursor))
@@ -156,7 +173,75 @@ def test_an_interior_gap_after_launch_remains_incomplete(tmp_path: Path) -> None
             client=client,
         )
 
+    assert result.leading_shortfall == ((listed_at, first_candle - timedelta(days=1)))
     assert result.remaining_gaps == ((missing, missing),)
+    assert not result.complete
+
+
+@pytest.mark.parametrize("with_unrelated_stored", [False, True])
+def test_an_empty_candle_response_remains_incomplete_after_launch(
+    tmp_path: Path,
+    with_unrelated_stored: bool,
+) -> None:
+    requested_start = datetime(2025, 3, 1, tzinfo=UTC)
+    listed_at = datetime(2025, 3, 20, tzinfo=UTC)
+    end = datetime(2025, 3, 22, tzinfo=UTC)
+    if with_unrelated_stored:
+        destination = resolve_candle_destination(
+            "BTC/USDT:USDT", "1d", data_dir=tmp_path, venue="bybit"
+        )
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        pd.DataFrame(
+            {
+                "date": [pd.Timestamp("2024-01-01", tz="UTC")],
+                "open": [100.0],
+                "high": [101.0],
+                "low": [99.0],
+                "close": [100.5],
+                "volume": [10.0],
+            }
+        ).to_feather(destination)
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v5/market/instruments-info":
+            return httpx.Response(
+                200,
+                json={
+                    "retCode": 0,
+                    "retMsg": "OK",
+                    "result": {
+                        "list": [
+                            {
+                                "symbol": "BTCUSDT",
+                                "launchTime": str(int(listed_at.timestamp() * 1000)),
+                            }
+                        ]
+                    },
+                },
+            )
+        return httpx.Response(
+            200,
+            json={"retCode": 0, "retMsg": "OK", "result": {"list": []}},
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        result = download_bybit_candles(
+            "BTC/USDT:USDT",
+            "1d",
+            start=requested_start,
+            end=end,
+            data_dir=tmp_path,
+            policy=_NO_WAIT,
+            as_of=end + timedelta(days=1),
+            client=client,
+        )
+
+    if with_unrelated_stored:
+        assert result.frame["date"].max() < pd.Timestamp(listed_at)
+    else:
+        assert result.frame.empty
+    assert result.leading_shortfall is None
+    assert result.remaining_gaps == ((listed_at, end),)
     assert not result.complete
 
 

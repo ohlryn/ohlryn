@@ -227,10 +227,12 @@ def test_public_docs_include_the_market_data_acquisition_contract():
         "latest-one-month",
         "AvailabilityBoundary",
         "CandleAcquisitionResult.availability",
+        "CandleAcquisitionResult.leading_shortfall",
         "exchangeInfo.onboardDate",
         "instruments-info.launchTime",
         "public/instruments.listTime",
         "The first received candle is never listing evidence",
+        "warning evidence",
         "Missing, malformed or unreachable evidence supplies no boundary",
     ):
         assert statement in acquisition_doc

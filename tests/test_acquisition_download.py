@@ -580,6 +580,7 @@ def test_retention_after_onboarding_remains_incomplete(tmp_path: Path) -> None:
             client=client,
         )
 
+    assert result.leading_shortfall is None
     assert result.remaining_gaps == ((listed_at, datetime(2025, 3, 19, tzinfo=UTC)),)
     assert not result.complete
 
@@ -691,5 +692,9 @@ def test_archive_leading_gap_is_rest_backfilled_from_the_source_boundary(
         listed_at.timestamp() * 1000
     )
     assert result.frame["date"].iloc[0] == pd.Timestamp(first_kline)
+    assert result.leading_shortfall == (
+        listed_at,
+        first_kline - timedelta(minutes=30),
+    )
     assert result.remaining_gaps == ()
     assert result.complete

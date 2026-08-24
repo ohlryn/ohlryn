@@ -83,17 +83,28 @@ carry that evidence back to the caller.
 
 With evidence, candle and funding request/resume start at
 `max(requested_start, available_from)`, and candle completeness is evaluated
-over that same source-available window. Only the prefix before the boundary is
-excused. A retention floor, HTTP or metadata failure, unavailable source
-segment, or gap after the boundary remains incomplete. Missing, malformed or
-unreachable evidence supplies no boundary and preserves the original leading
-shortfall; it never becomes an empty-market success.
+over that same source-available window. The prefix before the boundary is
+excused. If the source answers that window and provides at least one closed
+candle later than the boundary, the observed empty prefix is preserved as
+`CandleAcquisitionResult.leading_shortfall`. It is warning evidence and does
+not make an otherwise complete candle acquisition incomplete. The first
+provided candle becomes the observed data start; callers do not infer that
+decision from the position of a tuple in `remaining_gaps`.
 
-The first received candle is never listing evidence. It can equally be the
-first row left by retention or API truncation. Funding keeps its existing event
-contract as well: the boundary prevents pre-listing fetches, but the `8h`
-filename still does not invent a fixed settlement cadence or gaps between
-observed events.
+That observation still fails closed. A REST-only source must successfully
+answer the requested window. A bulk-backed source also needs a later archive
+anchor and a successful leading-range requery. An empty candle response has no
+first provided candle and remains incomplete. A retention floor without that
+evidence, HTTP or metadata failure, unavailable source segment, or gap after
+the first candle also remains incomplete. Missing, malformed or unreachable
+evidence supplies no boundary and preserves the original leading
+gap in `remaining_gaps`; it never becomes an empty-market success.
+
+The first received candle is never listing evidence: `availability` continues
+to carry the source-published launch boundary separately. Funding keeps its
+existing event contract as well: the boundary prevents pre-listing fetches,
+but the `8h` filename still does not invent a fixed settlement cadence or gaps
+between observed events.
 
 Binance USDⓈ-M has one source-specific refinement when its archive starts after
 the boundary. Once a later successfully decoded archive frame anchors the
@@ -101,7 +112,8 @@ series, Ohlryn asks the documented
 [`/fapi/v1/klines`](https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Kline-Candlestick-Data)
 endpoint for the whole leading range. Returned candles are merged; only the
 prefix that remains absent inside that successful response is accepted as a
-source-confirmed empty prefix. The first stored candle alone never closes it.
+source-confirmed `leading_shortfall`. The first stored candle alone never
+closes it.
 Without the archive anchor, a valid availability boundary, or a successful
 REST response, the leading shortfall remains incomplete. Interior gaps and
 failed archive segments are unaffected.
@@ -457,11 +469,17 @@ not — it means we do not know what is there. A gap between two stored candles
 is a third thing again.
 
 `CandleAcquisitionResult` and `SeriesAcquisitionResult` carry all three. One unreadable segment does not
-invalidate a long download, so the candles that did arrive are still written,
-and `unavailable_segments` and `remaining_gaps` say what is missing.
-`complete` is true only when every source answered and no gap is left inside
-the asked-for window. The `download` command turns that into an exit code: 0
-complete, 1 written but incomplete, 2 nothing usable.
+invalidate a long download, so the candles that did arrive are still written.
+`unavailable_segments` names failed source ranges and `remaining_gaps` names
+gaps that still make the result incomplete. Candle results additionally expose
+the non-fatal observed prefix as `leading_shortfall`; it is never mixed into
+`remaining_gaps`. A candle result is `complete` only when its frame is non-empty,
+every source answered, and no interior gap remains. `SeriesAcquisitionResult`
+keeps its existing empty-observation and event-series meaning unchanged.
+
+The `download` command reports `leading_shortfall` as a warning and turns
+completeness into an exit code: 0 complete, 1 written but incomplete, 2 nothing
+usable.
 
 Gaps are never invented. A missing candle is reported, never interpolated or
 carried forward, exactly as the candle contract requires.

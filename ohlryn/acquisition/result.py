@@ -29,8 +29,11 @@ class CandleAcquisitionResult:
     caller to confuse them. A quiet market and an exhausted retry budget
     produce the same rows; only this record tells them apart.
 
-    ``availability`` is present only when a public source field stated the
-    instrument's lower bound. It is never inferred from ``frame``.
+    ``leading_shortfall`` preserves the source-available prefix before the
+    first candle the source actually provided. It is warning evidence rather
+    than an interior gap, so callers can report it without reclassifying tuple
+    positions. ``availability`` is present only when a public source field
+    stated the instrument's lower bound. It is never inferred from ``frame``.
     """
 
     path: Path
@@ -39,6 +42,7 @@ class CandleAcquisitionResult:
     unavailable_segments: tuple[UnavailableSegment, ...] = ()
     remaining_gaps: tuple[tuple[datetime, datetime], ...] = ()
     availability: AvailabilityBoundary | None = None
+    leading_shortfall: tuple[datetime, datetime] | None = None
 
     @property
     def candle_count(self) -> int:
@@ -48,7 +52,7 @@ class CandleAcquisitionResult:
     def complete(self) -> bool:
         """Whether every requested source answered and no interior gap is left."""
 
-        return not self.unavailable_segments and not self.remaining_gaps
+        return not self.frame.empty and not self.unavailable_segments and not self.remaining_gaps
 
 
 @dataclass(frozen=True, slots=True)
