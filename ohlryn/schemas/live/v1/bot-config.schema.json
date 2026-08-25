@@ -1,0 +1,88 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ohlryn.github.io/ohlryn/schemas/live/v1/bot-config.schema.json",
+  "title": "Ohlryn bot config v1",
+  "description": "One document describing one bot: the market a backtest simulates, the venue a live run reaches, and the strategies both drive. Grouped by subject rather than by mode, so a field both modes read cannot be filed under one of them and go missing from the other.",
+  "allOf": [
+    {"$ref": "../../backtest/v1/common.schema.json#/$defs/profileFields"},
+    {
+      "type": "object",
+      "required": ["strategies", "venue", "runtime"],
+      "properties": {
+        "venue": {"$ref": "#/$defs/venue"},
+        "runtime": {"$ref": "#/$defs/runtime"},
+        "strategies": {
+          "type": "array",
+          "minItems": 1,
+          "items": {"$ref": "#/$defs/strategy"}
+        }
+      }
+    }
+  ],
+  "unevaluatedProperties": false,
+  "$defs": {
+    "venue": {
+      "type": "object",
+      "required": ["exchange", "market", "position_mode", "credentials"],
+      "properties": {
+        "exchange": {"$ref": "../../shared/v1/shared-contracts.schema.json#/$defs/nonBlankString"},
+        "market": {"$ref": "../../shared/v1/shared-contracts.schema.json#/$defs/nonBlankString"},
+        "position_mode": {"$ref": "../../shared/v1/shared-contracts.schema.json#/$defs/nonBlankString"},
+        "connector": {"$ref": "../../shared/v1/shared-contracts.schema.json#/$defs/nonBlankString"},
+        "testnet": {"type": "boolean"},
+        "credentials": {"$ref": "../../shared/v1/shared-contracts.schema.json#/$defs/credentialEnvRefs"}
+      },
+      "additionalProperties": false
+    },
+    "runtime": {
+      "type": "object",
+      "required": ["directory"],
+      "properties": {
+        "directory": {"$ref": "../../shared/v1/shared-contracts.schema.json#/$defs/nonBlankString"},
+        "tick_interval_seconds": {"type": "number", "exclusiveMinimum": 0},
+        "orders": {"enum": ["disabled", "enabled"]},
+        "plugins": {
+          "type": "object",
+          "properties": {
+            "repository": {"$ref": "../../shared/v1/shared-contracts.schema.json#/$defs/nonBlankString"},
+            "event_sink": {"$ref": "../../shared/v1/shared-contracts.schema.json#/$defs/nonBlankString"},
+            "notifier": {"$ref": "../../shared/v1/shared-contracts.schema.json#/$defs/nonBlankString"}
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "strategy": {
+      "type": "object",
+      "required": ["id", "class_name", "instrument_ids"],
+      "properties": {
+        "id": {"$ref": "../../shared/v1/shared-contracts.schema.json#/$defs/stableId"},
+        "class_name": {"$ref": "../../shared/v1/shared-contracts.schema.json#/$defs/nonBlankString"},
+        "instrument_ids": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {"$ref": "../../shared/v1/shared-contracts.schema.json#/$defs/nonBlankString"}
+        },
+        "timeframe": {"$ref": "../../shared/v1/shared-contracts.schema.json#/$defs/timeframe"},
+        "data_requirements": {"$ref": "../../shared/v1/shared-contracts.schema.json#/$defs/strategyDataRequirements"},
+        "strategy_params": {"type": "object"},
+        "pair_params": {"type": "object"},
+        "parameter_schedule": {"type": "object"},
+        "capital_weight": {"type": "number", "exclusiveMinimum": 0},
+        "calendar": {"$ref": "../../backtest/v1/common.schema.json#/$defs/calendar"},
+        "safety_limits": {"$ref": "../../shared/v1/shared-contracts.schema.json#/$defs/safetyLimits"},
+        "verified_run": {"$ref": "../../shared/v1/shared-contracts.schema.json#/$defs/nonBlankString"},
+        "stop_loss": {"$ref": "../../shared/v1/shared-contracts.schema.json#/$defs/protectivePlacement"},
+        "take_profit": {"$ref": "../../shared/v1/shared-contracts.schema.json#/$defs/protectivePlacement"},
+        "entry_lead_seconds": {"type": "number", "minimum": 0}
+      },
+      "anyOf": [
+        {"required": ["timeframe"]},
+        {"required": ["data_requirements"]}
+      ],
+      "additionalProperties": false
+    }
+  }
+}

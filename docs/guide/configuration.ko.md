@@ -32,7 +32,6 @@ execution policy는 없습니다.
     "funding": {"enabled": true}
   },
 
-  "calendar": "always_open",
   "execution_policy": {"event_order": "candle_event_order_v1"},
   "mark_policy": {"policy": "position_worst"},
   "liquidation_policy": {"maintenance_margin_rate": 0.005},
@@ -42,7 +41,8 @@ execution policy는 없습니다.
 
   "strategies": [
     {"id": "crossover-spot", "class_name": "CrossoverStrategy",
-     "instrument_ids": ["DEMO/USDT"], "timeframe": "1d"}
+     "instrument_ids": ["DEMO/USDT"], "timeframe": "1d",
+     "calendar": "always_open"}
   ]
 }
 ```
@@ -65,7 +65,6 @@ runtime 지원 범위는
 | `account` | 초기 자본·정산 통화·마진 정책. 정산 통화가 곧 리포트 통화입니다 |
 | `instruments` | 거래 대상 등록부. 여기 없는 id는 전략이 쓸 수 없습니다 |
 | `cost_model` | 수수료·슬리피지·funding |
-| `calendar` | 개장 구간. 로드 시점에 캔들을 거릅니다 |
 | `execution_policy` | 한 캔들 안에서 단계가 풀리는 순서 |
 | `mark_policy` | 열린 포지션을 **어느 가격으로 평가**하는가 |
 | `liquidation_policy` | 유지증거금률 |
@@ -86,6 +85,7 @@ runtime 지원 범위는
 | `account.margin.max_leverage` | cross·isolated에는 계좌 수준 상한 없음 |
 | `account.margin.short_enabled` | cross·isolated에서는 `true` |
 | `instruments[].multiplier` | 선언된 contract convention 없음. 산술에서는 수량 하나를 base 단위 하나로 셈 |
+| `strategies[].calendar` | `always_open` — 24시간 개장 |
 | `strategies[].capital_weight` | `1.0` |
 | `strategies[].strategy_params` | 전략 클래스의 기본값 |
 | `strategies[].pair_params` | 없음 |
@@ -107,8 +107,13 @@ runtime 지원 범위는
 
 **비율은 소수이지 베이시스 포인트가 아닙니다.** `0.0006`은 6bp입니다.
 
-**`calendar`에는 registry ID 하나만 씁니다.** registry가 kind·version·timezone을
+**`calendar`는 전략마다 씁니다.** 무엇을 거래할지 고르는 것이 전략의 일이므로 개장
+구간도 전략이 진술합니다. run 최상위에 적으면 거부됩니다 — 한 값을 두 곳에 적을 수
+있으면 결국 어긋납니다. 값은 registry ID 하나이고, registry가 kind·version·timezone을
 해석하며 manifest에는 해석된 전체 정체성이 계속 기록됩니다.
+
+한 instrument를 두 전략이 서로 다른 calendar로 거래하면 거부됩니다. 시장에 캔들이
+있는 시각은 시장의 답이지 전략의 선택이 아닙니다.
 
 **세 비용 성분을 모두 진술합니다.** 수수료와 슬리피지는 `enabled: false`,
 `model: "none"`, `rate: 0`을 쓰고 funding은 `enabled: false`를 씁니다. 그래서

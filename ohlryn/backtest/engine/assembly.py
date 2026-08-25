@@ -62,9 +62,34 @@ _EXTERNAL_WORKSPACE = "external"
 # The strategy payload fields the engine actually reads. Everything else in the
 # open payload vocabulary belongs to a different runtime and is refused, so a
 # run cannot silently drop a field its author expected to matter.
-_REQUIRED_STRATEGY_FIELDS = frozenset({"id", "class_name", "instrument_ids", "timeframe"})
+_REQUIRED_STRATEGY_FIELDS = frozenset({"id", "class_name", "instrument_ids"})
 _OPTIONAL_STRATEGY_FIELDS = frozenset(
-    {"strategy_params", "pair_params", "capital_weight", "parameter_schedule"}
+    {
+        "timeframe",
+        "strategy_params",
+        "pair_params",
+        "capital_weight",
+        "parameter_schedule",
+        # Which sessions this strategy's instruments have candles in. Stated on
+        # the strategy because choosing what to trade is the strategy's job, and
+        # read here to build the per-pair session map the loop walks.
+        "calendar",
+        # Stated in the same document and read by a live run rather than here.
+        # Accepted rather than refused because one document describes one bot:
+        # a simulation that rejected the fields its own deployment needs would
+        # send the author back to keeping two of them.
+        "data_requirements",
+        "margin",
+        "safety_limits",
+        "verified_run",
+        # Timing and venue-side order behaviour, which a simulation has no
+        # answer for: it fills at the candle it holds, and it places nothing on
+        # a venue. Named here so the one document a bot is authored in still
+        # loads for the mode that cannot act on them.
+        "entry_lead_seconds",
+        "stop_loss",
+        "take_profit",
+    }
 )
 # What one window of an inline schedule is. Nothing upstream declares this
 # field -- no schema, no specification type -- so it is held here or nowhere.
@@ -153,19 +178,25 @@ def build_engine(
     _require_permitted_strategies(margin, payloads, strategy_types)
 
     start, end = _run_window(data, strategy_runs, resolved_data_dir, exchange, market_type)
-    # Every instrument takes the run's single declared calendar. The engine asks
-    # per pair because a run may span venues; a specification states one, so
-    # every pair answers with it rather than with a default nobody wrote down.
+    # Every instrument takes the calendar of the strategy that trades it. The
+    # engine asks per pair, so reading each declaration here is what makes the
+    # field the document states the field the loop walks -- resolving one
+    # run-wide value instead would silently ignore what a strategy declared.
     #
     # Resolved from the whole declaration rather than from its name, because
     # only the whole declaration can disagree with itself: a document naming
     # `always_open` while describing a custom weekly calendar in Seoul would
     # otherwise run around the clock and attest the calendar it described.
-    try:
-        calendar_id = get_calendar(spec.calendar).id.value
-    except (ValueError, LookupError) as exc:
-        raise EngineAssemblyError(f"the run's calendar cannot be resolved: {exc}") from exc
-    pair_session_map = {pair: calendar_id for run in strategy_runs for pair in run.pairs}
+    pair_session_map: dict[str, str] = {}
+    for declaration, run in zip(payloads, strategy_runs, strict=True):
+        try:
+            calendar_id = get_calendar(declaration.get("calendar", spec.calendar)).id.value
+        except (ValueError, LookupError) as exc:
+            raise EngineAssemblyError(
+                f"strategy {run.strategy_id!r} declares a calendar that cannot be resolved: {exc}"
+            ) from exc
+        for pair in run.pairs:
+            pair_session_map[pair] = calendar_id
 
     cost_model = spec.cost_model
     try:
@@ -242,12 +273,45 @@ def _located(config_root: Path, declared: object, label: str) -> Path:
     return path if path.is_absolute() else (config_root / path).resolve()
 
 
+def _declared_timeframe(declared: Mapping[str, Any]) -> Any:
+    """The candle this strategy runs on, in whichever of the two spellings it used.
+
+    ``timeframe`` is the short spelling and the only one a simulation ever
+    needed: it holds the whole series, so a history depth is a number it can
+    always satisfy. A strategy that will also be deployed states
+    ``data_requirements``, because a live run cannot -- it waits for bars, and
+    has to be told how many. Both name the same candle, and reading either here
+    is what lets one document describe one bot.
+
+    Stating both is refused rather than resolved. They are one fact, and the
+    two modes read them in opposite order -- a simulation would run the short
+    spelling while the deployment ran the other -- so a document that says both
+    is a document whose two modes disagree.
+    """
+
+    stated = declared.get("timeframe")
+    requirements = declared.get("data_requirements")
+    if stated is not None and isinstance(requirements, Mapping):
+        primary = requirements.get("primary_timeframe")
+        if primary is not None and primary != stated:
+            raise EngineAssemblyError(
+                f"strategy states timeframe {stated!r} and data_requirements."
+                f"primary_timeframe {primary!r}; they name one candle, so state it once"
+            )
+    if stated is not None:
+        return stated
+    if isinstance(requirements, Mapping):
+        return requirements.get("primary_timeframe")
+    return None
+
+
 def _rate(component: Any) -> float:
     return float(component.rate) if component.enabled else 0.0
 
 
 def _strategy_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
     declared = dict(payload)
+    declared.setdefault("timeframe", _declared_timeframe(declared))
     missing = sorted(_REQUIRED_STRATEGY_FIELDS - set(declared))
     if missing:
         raise EngineAssemblyError(f"strategy config requires field: {missing[0]}")

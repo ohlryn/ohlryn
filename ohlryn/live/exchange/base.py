@@ -27,12 +27,14 @@ rather than reporting a venue as having charged nothing.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Sequence
 from datetime import datetime
 from typing import Any, ClassVar
 
 import pandas as pd
 
 from ohlryn.live.errors import LiveError
+from ohlryn.live.exchange.stream import MarketStreamBinding, OrderStreamBinding
 from ohlryn.live.models import (
     AccountBalance,
     ExchangeExecution,
@@ -217,6 +219,47 @@ class IExchange(ABC):
         client_order_id: str | None = None,
     ) -> dict[str, Any]:
         """Cancel one order, identified either way."""
+
+    async def cancel_algo_order(self, symbol: str, algo_id: str) -> dict[str, Any]:
+        """Cancel a conditional order that does not live with the ordinary ones.
+
+        Some venues keep stops and take profits on their own endpoint, with
+        their own identifiers, and cancelling one through the ordinary path
+        finds nothing. A venue whose conditional orders are ordinary orders
+        does not implement this, and the caller falls back.
+        """
+
+        raise UnsupportedOperation(f"{self.name} keeps no separate conditional order book")
+
+    def market_stream(self, symbols: Sequence[str]) -> MarketStreamBinding:
+        """The public feed this venue publishes these instruments' prices on.
+
+        The same bargain as :meth:`order_stream`, for the other half of what a
+        tick costs: a strategy asks what an instrument is worth several times a
+        tick, and every one of those is a request against a budget the venue
+        counts. A pushed price answers them all for free, and a stale one is
+        fetched rather than used.
+
+        Takes the instruments because a public stream is per-instrument and the
+        venue is the only thing that knows how it spells one.
+        """
+
+        raise UnsupportedOperation(f"{self.name} publishes no price stream")
+
+    def order_stream(self) -> OrderStreamBinding:
+        """The push feed this venue delivers its own order updates on.
+
+        An accelerator, never a source of truth. What a fill *is* stays what
+        the coordinator polled and reconciled; a stream only makes one visible
+        in the second it happened rather than on the next poll. That is why a
+        venue without one costs nothing but latency, and why nothing downstream
+        may stop polling because a socket is open.
+
+        A venue that pushes nothing does not implement this, and the caller
+        falls back to polling alone.
+        """
+
+        raise UnsupportedOperation(f"{self.name} publishes no order stream")
 
     @abstractmethod
     async def cancel_all_open_orders(self, symbol: str) -> dict[str, Any]:

@@ -31,7 +31,6 @@
     },
     "funding": {"enabled": true}
   },
-  "calendar": "always_open",
   "execution_policy": {
     "event_order": "candle_event_order_v1"
   },

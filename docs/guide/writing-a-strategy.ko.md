@@ -85,11 +85,11 @@ config가 넣을 수 있는 값은 **클래스가 선언한 속성뿐**이고, �
 capability 매니페스트와 대조합니다. `required_capabilities`로 직접 추가할 수도
 있지만 주 경로는 추론입니다.
 
-예를 들어 `get_entry_order`를 오버라이드하면 `strategy.callback.orders`가
-필요해지는데, 이건 현재 `unsupported`입니다:
+예를 들어 계약에서 이미 빠진 이름인 `apply_filters`를 정의하면
+`strategy.filters`가 필요해지는데, 이건 현재 `unsupported`입니다:
 
 ```
-backtest error: Capability 'strategy.callback.orders' is unsupported; execution cannot continue
+backtest error: Capability 'strategy.filters' is unsupported; execution cannot continue
 ```
 
 **콜백을 정의만 하고 안 써도 거부됩니다.** 정의 자체가 선언이기 때문입니다.

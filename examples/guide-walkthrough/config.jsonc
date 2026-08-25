@@ -44,7 +44,6 @@
     "funding": {"enabled": true}
   },
 
-  "calendar": "always_open",
   "execution_policy": {"event_order": "candle_event_order_v1"},
   "mark_policy": {"policy": "position_worst"},
   "liquidation_policy": {"maintenance_margin_rate": 0.005},
@@ -60,6 +59,10 @@
       "class_name": "CrossoverStrategy",
       "instrument_ids": ["DEMO/USDT"],
       "timeframe": "1d",
+      // Which sessions these instruments have candles in. Stated here rather
+      // than once for the run, because choosing what to trade is the strategy's
+      // job -- and both the backtest and the live driver read this field.
+      "calendar": "always_open",
       "strategy_params": {"fast": 10, "slow": 40, "stake_amount": 4000.0},
       // A walk-forward schedule states its windows here. Each is half-open,
       // ordered and non-overlapping, and may only move parameters the class
@@ -84,6 +87,7 @@
       "class_name": "OpenInterestCrossoverStrategy",
       "instrument_ids": ["DEMOPERP/USDT:USDT"],
       "timeframe": "1d",
+      "calendar": "always_open",
       // Half the shared account is this strategy's to spend.
       "capital_weight": 0.5,
       "strategy_params": {"fast": 8, "slow": 30, "stake_amount": 3000.0}

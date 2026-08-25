@@ -1,0 +1,397 @@
+"""What each strategy holds, on an account that reports one position per symbol.
+
+A venue nets. It answers "this account is long 3 BTC" and will not say which
+strategy asked for which part, because it was never told. A backtest has no
+such problem -- ``EnsemblePositionManager`` keeps an independent position per
+strategy on the same pair -- so an engine that runs an ensemble in research and
+cannot live is an engine whose two modes disagree about what a position *is*.
+
+This is the live half of that. Each strategy's position is a ``Trade`` keyed by
+``(pair, strategy_id)``, built from the fills of the orders it asked for, and
+the sum of those virtual positions is what the venue should be reporting. That
+invariant -- **Σ virtual == venue net** -- is the whole correctness argument:
+sizes are linear, so the virtual PnLs sum to the account's.
+
+Two things follow from keeping ``Trade`` rather than a lighter record:
+
+- The strategy callbacks that take a position take a ``Trade``. A lighter
+  representation would have to be converted at every callback, and the two
+  shapes would drift.
+- Scaling in and scaling out are already ``Trade.add_order``'s job, and it is
+  the same code the backtest runs. A partial entry and a partial exit are
+  therefore accounted for identically in both modes rather than twice.
+
+A single fill never flips a virtual position's sign. A strategy reversing from
+long to short is two decisions -- close to flat, then open -- and the driver
+issues them as two orders on two candles. A fill larger than what the strategy
+holds is reported rather than absorbed, because absorbing it would invent the
+accounting for the excess.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Iterable, Mapping
+from datetime import datetime, timedelta
+
+from ohlryn.application.live.trade_store import SqliteTradeStore
+from ohlryn.live import (
+    EventSink,
+    ExchangePosition,
+    ExchangePositionDirection,
+    ExecutionEvent,
+    ExecutionEventKind,
+    OrderSide,
+)
+from ohlryn.models.trade import Order, OrderType, PositionEffect, PositionSide, Trade
+
+logger = logging.getLogger("ohlryn.live")
+
+#: How far a virtual sum may sit from the venue's net before it is a
+#: disagreement rather than floating-point noise. Quantities are venue step
+#: sizes, so anything real is far larger than this.
+NET_TOLERANCE = 1e-9
+
+#: How long after a fill a gap between the ledger and the venue is read as the
+#: venue catching up rather than as an account nobody understands. The same
+#: window the execution coordinator gives a position it expects and cannot see,
+#: because it is the same lag being waited out.
+RECENT_FILL_GRACE = timedelta(seconds=30)
+
+
+class LivePositionLedger:
+    """Every strategy's virtual position, and the sum they have to make."""
+
+    def __init__(self, store: SqliteTradeStore) -> None:
+        self._store = store
+        self._open: dict[tuple[str, str], Trade] = {}
+        # Round trips that ended since somebody last asked. Held rather than
+        # announced, because the ledger is shared by every strategy in a run
+        # and each one is entitled to hear only about its own.
+        self._closed: dict[tuple[str, str], list[Trade]] = {}
+        # When this ledger last saw a fill on each instrument. A venue's
+        # position endpoint is a separate read from the fill stream and lags it,
+        # so this is what tells a disagreement that has just been caused apart
+        # from one that has been standing.
+        self._last_fill: dict[str, datetime] = {}
+
+    async def restore(self) -> None:
+        """Take back the open positions a previous process left behind.
+
+        The store is the source of truth rather than a cache of it: a run that
+        rebuilt its positions from the venue could not tell whose they were.
+        """
+
+        self._open = {}
+        self._closed = {}
+        for trade in await self._store.get_trades(is_open=True):
+            if trade.strategy_id is None:
+                logger.warning(
+                    "an open trade on %s has no strategy_id and cannot be attributed; "
+                    "it is left out of the ledger",
+                    trade.pair,
+                )
+                continue
+            self._open[(trade.pair, trade.strategy_id)] = trade
+
+    def position(self, pair: str, strategy_id: str) -> Trade | None:
+        """What this strategy holds of this instrument, or nothing."""
+
+        return self._open.get((pair, strategy_id))
+
+    def positions(self, pair: str | None = None) -> tuple[Trade, ...]:
+        return tuple(
+            trade
+            for (held_pair, _sid), trade in sorted(self._open.items())
+            if pair is None or held_pair == pair
+        )
+
+    def take_closed(self, pair: str, strategy_id: str) -> tuple[Trade, ...]:
+        """The round trips of one strategy that ended since this was last asked.
+
+        Taken rather than read: a close is announced once, and the caller that
+        takes it is the one that tells the strategy about it.
+        """
+
+        return tuple(self._closed.pop((pair, strategy_id), ()))
+
+    def positions_of(self, strategy_id: str) -> tuple[Trade, ...]:
+        """Everything one strategy holds, across every instrument it trades.
+
+        What an open-position cap counts, and the one question a venue cannot
+        answer at all: it knows the account's positions and not whose they are.
+        """
+
+        return tuple(
+            trade for (_pair, sid), trade in sorted(self._open.items()) if sid == strategy_id
+        )
+
+    def net(self, pair: str) -> float:
+        """The signed quantity every strategy together holds of one instrument."""
+
+        return sum(trade.current_amount * trade.side.value for trade in self.positions(pair))
+
+    async def apply_fill(
+        self,
+        *,
+        pair: str,
+        strategy_id: str,
+        side: OrderSide,
+        quantity: float,
+        price: float,
+        at: datetime,
+        order_id: str,
+        client_order_id: str,
+        order_type: OrderType = OrderType.MARKET,
+        leverage: int = 1,
+        multiplier: float = 1.0,
+        fees: float = 0.0,
+        tag: str | None = None,
+    ) -> Trade | None:
+        """Apply one venue fill to the strategy that asked for it.
+
+        Which of the four effects it is follows from what the strategy already
+        holds, not from what the order said: an order is a request and a fill
+        is what happened, and the position is the only thing that knows whether
+        this quantity opened, grew, trimmed or ended it.
+        """
+
+        if quantity <= 0:
+            return None
+        self._last_fill[pair] = max(at, self._last_fill.get(pair, at))
+        held = self._open.get((pair, strategy_id))
+        direction = PositionSide.LONG if side is OrderSide.BUY else PositionSide.SHORT
+        stake = quantity * price * multiplier / max(leverage, 1)
+
+        if held is None:
+            trade = Trade(
+                pair=pair,
+                entry_date=at,
+                entry_price=price,
+                side=direction,
+                stake_amount=stake,
+                amount=quantity,
+                leverage=leverage,
+                multiplier=multiplier,
+                fees=fees,
+                strategy_id=strategy_id,
+            )
+            trade.add_order(
+                _order(
+                    PositionEffect.OPEN,
+                    direction,
+                    pair=pair,
+                    quantity=quantity,
+                    price=price,
+                    stake=stake,
+                    at=at,
+                    order_id=order_id,
+                    client_order_id=client_order_id,
+                    order_type=order_type,
+                    fees=fees,
+                    tag=tag,
+                )
+            )
+            self._open[(pair, strategy_id)] = trade
+            await self._store.save_trade(trade)
+            return trade
+
+        if direction is held.side:
+            effect, applied = PositionEffect.ADD, quantity
+        elif quantity + NET_TOLERANCE < held.current_amount:
+            effect, applied = PositionEffect.REDUCE, quantity
+        else:
+            effect, applied = PositionEffect.CLOSE, held.current_amount
+            if quantity > held.current_amount + NET_TOLERANCE:
+                # Reported rather than absorbed: the excess belongs to
+                # something this ledger does not own, and folding it into this
+                # position would invent the accounting for it.
+                logger.warning(
+                    "%s on %s filled %g against a virtual position of %g; the excess %g "
+                    "is not this strategy's and is not recorded",
+                    strategy_id,
+                    pair,
+                    quantity,
+                    held.current_amount,
+                    quantity - held.current_amount,
+                )
+
+        held.add_order(
+            _order(
+                effect,
+                direction,
+                pair=pair,
+                quantity=applied,
+                price=price,
+                stake=applied * price * held.multiplier / max(held.leverage, 1),
+                at=at,
+                order_id=order_id,
+                client_order_id=client_order_id,
+                order_type=order_type,
+                fees=fees,
+                tag=tag,
+            )
+        )
+        if effect is PositionEffect.CLOSE:
+            self._open.pop((pair, strategy_id), None)
+            self._closed.setdefault((pair, strategy_id), []).append(held)
+        await self._store.save_trade(held)
+        return held
+
+    def disagreement(self, pair: str, observed: ExchangePosition | None) -> float:
+        """How far this ledger's sum sits from what the venue reports.
+
+        Positive means the venue holds more than every strategy together
+        believes it does. Zero is the invariant holding.
+        """
+
+        return _signed(observed) - self.net(pair)
+
+    def report_disagreements(
+        self,
+        observed: Iterable[ExchangePosition],
+        *,
+        now: datetime | None = None,
+        grace: timedelta = RECENT_FILL_GRACE,
+    ) -> None:
+        """Say so when the sum and the venue have parted company.
+
+        Reported and not corrected. A ledger that silently adopted the venue's
+        number would attribute someone's position to whichever strategy it
+        adjusted, and a ledger that overrode the venue would trade against a
+        book that does not exist. Which of the two is wrong is an operator's
+        call, and this is what puts it in front of them.
+
+        A fill this ledger has just applied is the one case where the two are
+        expected to differ. A venue's position endpoint is a separate read from
+        the fill stream and catches up afterwards, so a gap seconds after a fill
+        is very likely the endpoint lagging rather than an account nobody
+        understands. That is said differently rather than not said: an operator
+        told to check the account every time a position opens stops reading the
+        line that matters.
+        """
+
+        by_pair: Mapping[str, ExchangePosition] = {
+            position.symbol: position for position in observed
+        }
+        for pair in sorted({*by_pair, *(trade.pair for trade in self.positions())}):
+            gap = self.disagreement(pair, by_pair.get(pair))
+            if abs(gap) <= NET_TOLERANCE:
+                continue
+            last_fill = self._last_fill.get(pair)
+            if now is not None and last_fill is not None and now - last_fill <= grace:
+                logger.info(
+                    "%s: this run's strategies together hold %g and the venue reports %g. "
+                    "A fill landed %.1fs ago, so this is most likely the venue's position "
+                    "endpoint catching up; it is reported again as a warning if it lasts",
+                    pair,
+                    self.net(pair),
+                    _signed(by_pair.get(pair)),
+                    (now - last_fill).total_seconds(),
+                )
+                continue
+            logger.warning(
+                "%s: this run's strategies together hold %g and the venue reports %g, a "
+                "difference of %g. One of the two is wrong and this run does not guess "
+                "which; check the account before enabling orders",
+                pair,
+                self.net(pair),
+                _signed(by_pair.get(pair)),
+                gap,
+            )
+
+
+def _signed(position: ExchangePosition | None) -> float:
+    if position is None:
+        return 0.0
+    sign = 1.0 if position.direction is ExchangePositionDirection.LONG else -1.0
+    return position.position_amount * sign
+
+
+def _order(
+    effect: PositionEffect,
+    side: PositionSide,
+    *,
+    pair: str,
+    quantity: float,
+    price: float,
+    stake: float,
+    at: datetime,
+    order_id: str,
+    client_order_id: str,
+    order_type: OrderType,
+    fees: float,
+    tag: str | None,
+) -> Order:
+    return Order(
+        order_id=order_id,
+        client_order_id=client_order_id,
+        timestamp=at,
+        order_type=order_type,
+        position_effect=effect,
+        symbol=pair,
+        side=side,
+        price=price,
+        avg_price=price,
+        amount=quantity,
+        stake_amount=stake,
+        fees=fees,
+        tag=tag,
+    )
+
+
+class LedgerFedSink:
+    """Every execution event, applied to the ledger and then passed on.
+
+    The ledger is fed from the same events the log records, so a fill cannot
+    reach one and miss the other. It is applied *before* the sink so a run
+    whose sink is slow still has an accurate ledger, and a ledger that raises
+    is logged rather than propagated -- an event that failed to be accounted
+    for must not also stop being delivered, because delivery is what an
+    operator reads to find out that it happened.
+    """
+
+    def __init__(
+        self,
+        ledger: LivePositionLedger,
+        delegate: EventSink,
+        leverage: Mapping[str, int],
+    ) -> None:
+        self._ledger = ledger
+        self._delegate = delegate
+        self._leverage = leverage
+
+    async def emit(self, event: ExecutionEvent) -> None:
+        if event.kind is ExecutionEventKind.FILL_APPLIED:
+            try:
+                await self._apply(event)
+            except Exception:
+                logger.exception(
+                    "a fill on %s could not be recorded in the position ledger; the "
+                    "ledger and the venue will disagree until this is reconciled",
+                    event.symbol,
+                )
+        await self._delegate.emit(event)
+
+    async def _apply(self, event: ExecutionEvent) -> None:
+        if event.strategy_id is None or event.side is None:
+            logger.warning(
+                "a fill on %s names no strategy and cannot be attributed to one",
+                event.symbol,
+            )
+            return
+        await self._ledger.apply_fill(
+            pair=event.symbol,
+            strategy_id=event.strategy_id,
+            side=event.side,
+            quantity=event.fill_quantity,
+            price=event.fill_price,
+            at=event.occurred_at,
+            order_id=event.order_id or "",
+            client_order_id=event.client_order_id or "",
+            order_type=event.order_type or OrderType.MARKET,
+            leverage=self._leverage.get(event.strategy_id, 1),
+        )
+
+
+__all__ = ["NET_TOLERANCE", "LedgerFedSink", "LivePositionLedger"]

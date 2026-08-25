@@ -47,11 +47,10 @@ def _complete_payload() -> dict[str, object]:
             "slippage": disabled,
             "funding": {"enabled": False},
         },
-        "calendar": "always_open",
         "execution_policy": {"event_order": "candle_event_order_v1"},
         "mark_policy": {"policy": "position_worst"},
         "liquidation_policy": {"maintenance_margin_rate": 0},
-        "strategies": [{"id": "demo", "instrument_ids": ["BTC-USDT"]}],
+        "strategies": [{"id": "demo", "instrument_ids": ["BTC-USDT"], "calendar": "always_open"}],
     }
 
 
@@ -112,20 +111,28 @@ def test_execution_policy_public_reexports_preserve_identity() -> None:
     assert backtest.ExecutionPolicySpec is spec.ExecutionPolicySpec
 
 
-def test_complete_and_composed_configs_require_execution_policy() -> None:
-    from ohlryn.config import SpecValidationError, compose_backtest_spec, load_backtest_spec
+def test_an_unstated_execution_policy_resolves_to_the_only_order_there_is() -> None:
+    """합법값이 하나뿐인 필드를 적게 만들지 않는다.
+
+    적지 않아도 resolved spec에는 그 값이 남으므로, manifest를 읽는 사람은
+    어느 쪽이든 런이 쓴 순서를 본다.
+    """
+
+    from ohlryn.backtest import EventOrderPolicy
+    from ohlryn.config import compose_backtest_spec, load_backtest_spec
 
     payload = _complete_payload()
     del payload["execution_policy"]
     strategies = payload.pop("strategies")
 
-    with pytest.raises(SpecValidationError, match="execution_policy"):
-        load_backtest_spec(json.dumps({**payload, "strategies": strategies}))
-    with pytest.raises(SpecValidationError, match="execution_policy"):
-        compose_backtest_spec(
-            json.dumps(payload),
-            [json.dumps({"schema_version": 1, "strategy": strategies[0]})],
-        )
+    direct = load_backtest_spec(json.dumps({**payload, "strategies": strategies}))
+    composed = compose_backtest_spec(
+        json.dumps(payload),
+        [json.dumps({"schema_version": 1, "strategy": strategies[0]})],
+    )
+
+    for spec in (direct, composed):
+        assert spec.execution_policy.event_order is EventOrderPolicy.CANDLE_EVENT_ORDER_V1
 
 
 @pytest.mark.parametrize(
@@ -134,7 +141,6 @@ def test_complete_and_composed_configs_require_execution_policy() -> None:
         None,
         [],
         "candle_event_order_v1",
-        {},
         {"event_order": "ohlc_priority_v1"},
         {"event_order": "ohlc_priority_v2"},
         {"event_order": "candle_event_order_v1", "intrabar_path": "open-high-low-close"},

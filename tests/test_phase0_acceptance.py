@@ -29,14 +29,45 @@ _MOVED_ROUTES = {
     "docs/phase0-handoff.md": "audit/phase0/phase0-handoff.md",
     "docs/phase0-squash-merge-receipt.json": "audit/phase0/phase0-squash-merge-receipt.json",
     "docs/strategy-dependency-ownership.json": "audit/strategy-dependency-ownership.json",
-    "docs/shared-backtest-live-config.md": "spec/shared-backtest-live-config.md",
-    "docs/deployment-target-contract.md": "spec/deployment-target-contract.md",
     "docs/legacy-config-translation-contract.md": "spec/legacy-config-translation-contract.md",
+    "docs/shared-backtest-live-config.md": "audit/phase0/phase0-0.8-supersession.md",
+    "ohlryn/schemas/shared/v1/shared-strategy-config.schema.json": (
+        "ohlryn/schemas/live/v1/bot-config.schema.json"
+    ),
+    "ohlryn/schemas/shared/v1/live-account-profile.schema.json": (
+        "ohlryn/schemas/live/v1/bot-config.schema.json"
+    ),
+    "ohlryn/schemas/shared/v1/release-lock.schema.json": "ohlryn/application/live/verified.py",
+    "tests/fixtures/shared_config/valid-resolved_fingerprint_inputs.json": (
+        "tests/test_release_fingerprints.py"
+    ),
+    "tests/test_shared_config_contract.py": "tests/test_live_config_contract.py",
+    "docs/deployment-target-contract.md": "audit/phase0/phase0-0.8-supersession.md",
+    "ohlryn/schemas/shared/v1/deployment-target.schema.json": (
+        "audit/phase0/phase0-0.8-supersession.md"
+    ),
+    "ohlryn/schemas/shared/v1/deployment-plan.schema.json": (
+        "audit/phase0/phase0-0.8-supersession.md"
+    ),
+    "ohlryn/schemas/shared/v1/deployment-receipt.schema.json": (
+        "audit/phase0/phase0-0.8-supersession.md"
+    ),
+    "tests/fixtures/shared_config/valid-deployment_target.json": (
+        "audit/phase0/phase0-0.8-supersession.md"
+    ),
+    "tests/test_deployment_target_contract.py": "audit/phase0/phase0-0.8-supersession.md",
 }
 
 
 def _current_route(route: str) -> str:
-    """Where an evidence route recorded in the packet lives today."""
+    """Where an evidence route recorded in the packet lives today.
+
+    The packet itself is sealed: ``phase0-squash-merge-receipt.json`` binds its
+    blob to the squash that was audited, so evidence that moves is recorded
+    here rather than by rewriting what the receipts said. A route whose surface
+    was withdrawn rather than relocated resolves to the record of what happened
+    to it.
+    """
 
     return _MOVED_ROUTES.get(route, route)
 
@@ -1836,6 +1867,8 @@ def test_phase0_capability_ownership_is_preserved_as_a_runtime_upgrade_baseline(
         "strategy.callback.position_adjustment",
         "strategy.callback.grid",
         "strategy.callback.ranking",
+        # Upgraded once both modes learned to honour a limit order.
+        "strategy.callback.orders",
         # Upgraded once the walk-forward producer landed: the engine no longer
         # only consumes a parameter schedule, it can produce one.
         "wfa.orchestration",
@@ -1851,7 +1884,7 @@ def test_phase0_capability_ownership_is_preserved_as_a_runtime_upgrade_baseline(
     # not exist at phase 0. A receipt cannot be asked about something that
     # landed after it was signed, so they leave the comparison rather than being
     # back-dated into it.
-    introduced_after_phase0 = {"wfa.windows"}
+    introduced_after_phase0 = {"wfa.windows", "live.strategy_driver"}
     for capability in introduced_after_phase0:
         del phase0_runtime[capability]
     assert declared == phase0_runtime

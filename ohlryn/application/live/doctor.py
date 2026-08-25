@@ -18,64 +18,196 @@ from pathlib import Path
 
 from ohlryn.application.live.composition import LiveComposition, compose_live_run
 from ohlryn.application.live.config import LiveRunConfig
-from ohlryn.application.live.errors import LiveConfigError
-from ohlryn.application.live.release_lock import DEFERRED_CHECKS, PERFORMED_CHECKS
+from ohlryn.application.live.driven_capabilities import (
+    DRIVEN_CALLBACKS,
+    UNDRIVEN_DECLARATIONS,
+)
+from ohlryn.application.live.shared_config import SharedStrategyConfig
+from ohlryn.application.live.streams import (
+    PRICE_STALE_AFTER,
+    market_stream_binding,
+    order_stream_binding,
+)
+from ohlryn.application.live.tick import TickHandler
+from ohlryn.application.live.verified import DEFERRED_CHECKS, PERFORMED_CHECKS
 
 
 def describe(composition: LiveComposition) -> Iterator[str]:
     """Every line the report prints, in the order a reader needs them."""
 
     config = composition.config
-    profile = composition.profile
+    venue = config.venue
 
     yield f"config: {_display(config.config_path)}"
-    yield (
-        f"account: {profile.account_id}  "
-        f"{profile.exchange} {profile.market} {profile.position_mode}"
-    )
-    for field in sorted(profile.credentials):
-        yield f"  credential {field}: ${profile.credentials[field]} resolved"
-    yield f"venue: {composition.venue_reference} -> {composition.venue.name}"
+    yield f"venue: {venue.exchange} {venue.market} {venue.position_mode}"
+    for field in sorted(venue.credential_envs):
+        yield f"  credential {field}: ${venue.credential_envs[field]} resolved"
+    yield f"  connector {composition.venue_reference} -> {composition.venue.name}"
     yield f"  {_endpoint(composition)}"
+    yield f"  {_order_stream(composition)}"
+    yield f"  {_price_stream(composition)}"
+    yield f"account: {config.account.margin_policy} margin{_account_ceiling(config)}"
     yield f"runtime: {_display(config.runtime.directory)}"
     yield f"  tick every {config.runtime.tick_interval_seconds:g}s"
     yield f"  checkpoint {_repository_label(config)}"
     yield f"  events {_event_sink_label(config)}"
+    yield f"  news {_notifier_label(config)}"
 
-    for declaration in config.strategies:
-        yield f"strategy {declaration.strategy_id!r} -> {declaration.loader}"
-        yield f"  instruments {', '.join(declaration.instrument_ids)}"
+    for shared, handler in zip(config.strategies, composition.strategies, strict=True):
+        yield from _strategy(shared, handler)
 
-    yield from _release(composition)
+    yield from _verified(composition)
     yield f"orders: {composition.gate.summary}"
     for reason in composition.gate.reasons:
         yield f"  closed because {reason}"
 
 
-def _release(composition: LiveComposition) -> Iterator[str]:
-    lock = composition.release_lock
-    if lock is None:
-        yield "release lock: none declared"
-        return
-    # A lock exists only where the config declared its path, so this is
-    # narrowing rather than a second case -- but not an assert, which `python -O`
-    # would drop, on the one path an operator reads before enabling orders.
-    declared = composition.config.orders.release_lock
-    if declared is None:  # pragma: no cover - the loader binds the two together
-        raise LiveConfigError("a release lock was read but the config declares no path to it")
-    yield f"release lock: {_display(declared)}"
-    yield f"  verified run {lock.source_run_id} on Ohlryn {lock.engine_package_version}"
-    # Printed because nothing in a lock names an account, a config or a
-    # strategy, so this check cannot bind the release to this run. An operator
-    # comparing these against the release they meant to run is the only binding
-    # available until the resolved-bundle preflight exists.
-    yield f"  semantic fingerprint {lock.semantic_fingerprint}"
-    yield f"  strategy source fingerprint {lock.strategy_source_fingerprint}"
-    yield f"  strategy config fingerprint {lock.strategy_config_fingerprint}"
-    for check in PERFORMED_CHECKS:
-        yield f"  checked: {check}"
-    for check in DEFERRED_CHECKS:
-        yield f"  not checked: {check}"
+def _account_ceiling(config: LiveRunConfig) -> str:
+    ceiling = config.account.max_leverage
+    return "" if ceiling is None else f", at most {ceiling:g}x"
+
+
+def _strategy(shared: SharedStrategyConfig, handler: TickHandler) -> Iterator[str]:
+    """One strategy, and what the document it was read from states.
+
+    What an operator has to check before enabling orders is that document, and
+    the way to check it is to see what this run resolved out of it.
+    """
+
+    yield f"strategy {shared.strategy_id!r} -> {shared.class_name}"
+    requirements = shared.requirements
+    yield f"  driven from {_display(shared.path)}"
+    yield f"  instruments {', '.join(shared.instrument_ids)}"
+    informative = (
+        ""
+        if not requirements.informative_timeframes
+        else f", informative {' '.join(requirements.informative_timeframes)}"
+    )
+    yield (
+        f"  candles {requirements.primary_timeframe}{informative}, "
+        f"{requirements.required_history_bars} bars of history, "
+        f"{requirements.event_timing}"
+    )
+    # Said out loud because it is the difference between what the document
+    # declares and what this run does: nothing here touches the account's own
+    # margin settings, and an operator who assumed otherwise would be levered
+    # differently than the strategy was verified at.
+    yield (
+        f"  sizes at {handler.sizing_leverage:g}x, which the strategy declares as "
+        "custom_leverage and the venue is set to when orders are enabled"
+    )
+    yield f"  capital weight {shared.capital_weight:g}x of the account"
+    yield f"  calendar {shared.calendar.id.value}"
+    yield f"  {_entry_lead(shared)}"
+    if shared.safety_limits:
+        stated = ", ".join(
+            f"{name} {shared.safety_limits[name]:g}" for name in sorted(shared.safety_limits)
+        )
+        yield f"  safety limits enforced on orders that add exposure: {stated}"
+    # The matrix, where the person deciding whether to enable orders is already
+    # reading. A strategy declaring anything on the second line never gets this
+    # far -- it is refused while the run is assembled -- so printing both is
+    # what tells an operator that the absence of a refusal means something.
+    yield f"  driver runs {', '.join(DRIVEN_CALLBACKS)}"
+    # Said in words when there is nothing to list. A trailing "refuses" with an
+    # empty line after it reads as a report that ran out rather than as a
+    # driver that refuses nothing, and this line exists to be read.
+    refused = ", ".join(sorted(UNDRIVEN_DECLARATIONS))
+    yield f"  driver refuses {refused}" if refused else "  driver refuses nothing it is asked"
+
+
+def _verified(composition: LiveComposition) -> Iterator[str]:
+    """What each strategy was verified on, and whether it still matches.
+
+    The third gate, said in the terms it is actually decided in. There is no
+    document to present any more: a strategy names the backtest run that
+    verified it, and this run recomputes what it is about to trade and compares.
+    A strategy edited since that run resolves differently and does not match.
+    """
+
+    for shared in composition.config.strategies:
+        if shared.verified_run is None:
+            yield f"strategy {shared.strategy_id!r}: no verified run named; cannot open orders"
+            continue
+        yield f"strategy {shared.strategy_id!r} verified on {_display(shared.verified_run)}"
+        for check in PERFORMED_CHECKS:
+            yield f"  checked: {check}"
+        for check in DEFERRED_CHECKS:
+            yield f"  not checked: {check}"
+
+
+def _entry_lead(shared: SharedStrategyConfig) -> str:
+    """Whether this strategy decides a candle before it closes, and by how much.
+
+    Said out loud because it is the one place a live run departs from what a
+    backtest could have shown: the decision is the same decision, taken on a
+    candle whose last seconds have not happened yet. An operator comparing a
+    live run against a report needs to know that is on.
+    """
+
+    if not shared.entry_lead_seconds:
+        return "decides on closed candles only"
+    return (
+        f"decides {shared.entry_lead_seconds:g}s before a candle closes, to be filled "
+        "ahead of the boundary; the last seconds of that candle could still move the signal"
+    )
+
+
+def _price_stream(composition: LiveComposition) -> str:
+    """Whether prices are pushed or asked for, which is what a tick costs.
+
+    A strategy asks what an instrument is worth several times a tick, and each
+    ask is a request against a budget the venue counts. Worth a line because a
+    run that is being rate limited is one whose operator wants to know which of
+    these two it is on.
+    """
+
+    instruments = sorted(
+        {
+            instrument
+            for shared in composition.config.strategies
+            for instrument in shared.instrument_ids
+        }
+    )
+    binding = market_stream_binding(composition.venue, instruments)
+    if binding is None:
+        return "no price stream: every price a strategy asks for is fetched"
+    return (
+        f"price stream over {len(binding.mark_price_streams)} instrument(s): "
+        f"a price older than {PRICE_STALE_AFTER.total_seconds():g}s is fetched instead"
+    )
+
+
+def _notifier_label(config: LiveRunConfig) -> str:
+    """Where this run's news reaches a person, if anywhere.
+
+    Worth a line because a run nobody is told about is one whose failures are
+    found by noticing that nothing happened, which takes as long as it takes.
+    """
+
+    if config.runtime.notifier is None:
+        return "the log only; this config names no notifier"
+    return config.runtime.notifier
+
+
+def _order_stream(composition: LiveComposition) -> str:
+    """Whether fills arrive pushed as well as polled for.
+
+    Worth a line because it is the difference between acting on a fill in the
+    second it happened and acting on it a tick later, and because its absence
+    is not a fault: polling is what a fill *is* either way, so a venue without
+    a stream trades correctly and answers later.
+
+    Asked without opening anything. The binding names a socket; nothing here
+    connects it.
+    """
+
+    binding = order_stream_binding(composition.venue)
+    if binding is None:
+        return "no order stream: fills are polled for, one read per open order per tick"
+    return (
+        f"order stream {', '.join(binding.order_events)}: fills arrive pushed as well as polled for"
+    )
 
 
 def _endpoint(composition: LiveComposition) -> str:
@@ -86,7 +218,7 @@ def _endpoint(composition: LiveComposition) -> str:
     be confirmed says so rather than being reported as a fact.
     """
 
-    if not composition.config.testnet:
+    if not composition.config.venue.testnet:
         return "no testnet requested: this run reaches the venue's own default endpoint"
     if composition.testnet_confirmed:
         return "testnet endpoint requested, and the connector confirms it is on one"
@@ -113,11 +245,13 @@ def _display(path: Path) -> str:
 
 
 def _repository_label(config: LiveRunConfig) -> str:
-    return config.repository if config.repository is not None else "portable file repository"
+    stated = config.runtime.repository
+    return stated if stated is not None else "portable file repository"
 
 
 def _event_sink_label(config: LiveRunConfig) -> str:
-    return config.event_sink if config.event_sink is not None else "portable JSONL event log"
+    stated = config.runtime.event_sink
+    return stated if stated is not None else "portable JSONL event log"
 
 
 def check_live_config(
@@ -125,7 +259,6 @@ def check_live_config(
     *,
     runtime_directory: Path | None = None,
     workspace: Path | None = None,
-    command_requested_orders: bool = False,
 ) -> tuple[bool, list[str]]:
     """Assemble the run this config states and report it, without running it.
 
@@ -142,7 +275,7 @@ def check_live_config(
         config = load_live_run_config(
             path, runtime_directory=runtime_directory, workspace=workspace
         )
-        composition = compose_live_run(config, command_requested_orders=command_requested_orders)
+        composition = compose_live_run(config)
         # Drained inside the try as well: ``describe`` is a generator, so a
         # refusal raised while rendering would otherwise escape as a traceback
         # from the one function that promises to answer with a report.

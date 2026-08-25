@@ -28,6 +28,7 @@ KNOWN_CAPABILITY_IDS = frozenset(
         "config.backtest_spec",
         "cost.model",
         "data.candle_frame",
+        "live.strategy_driver",
         "loader.workspace",
         "margin.cash",
         "margin.cross",

@@ -333,13 +333,17 @@ class OrdersStrategy(IStrategy):
         rows["exit_long"] = 0
         return rows
 
-    async def get_entry_order(self, *args, **kwargs):
+    async def apply_filters(self, *args, **kwargs):
         return None
 """
 
 
-def _drop_calendar(document: dict) -> None:
-    document.pop("calendar")
+def _drop_cost_model(document: dict) -> None:
+    document.pop("cost_model")
+
+
+def _state_a_run_wide_calendar(document: dict) -> None:
+    document["calendar"] = "always_open"
 
 
 def _cash_margin(document: dict) -> None:
@@ -387,7 +391,11 @@ def _use_an_unsupported_callback(document: dict) -> None:
 @pytest.mark.parametrize(
     "mutate, quoted",
     [
-        (_drop_calendar, "profile requires calendar"),
+        (_drop_cost_model, "profile requires cost_model"),
+        (
+            _state_a_run_wide_calendar,
+            "calendar is stated by each strategy, not by the run",
+        ),
         (
             _cash_margin,
             "cash margin rejects max_leverage greater than 1",
@@ -437,7 +445,7 @@ def test_the_refusals_the_guide_quotes_are_the_ones_a_run_produces(
 def test_the_capability_refusal_the_guide_quotes_is_the_real_one(
     guide: str, tmp_path: Path
 ) -> None:
-    quoted = "Capability 'strategy.callback.orders' is unsupported; execution cannot continue"
+    quoted = "Capability 'strategy.filters' is unsupported; execution cannot continue"
 
     assert quoted in guide
 

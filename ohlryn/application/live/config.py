@@ -1,87 +1,34 @@
-"""What one live process is, stated in one document.
+"""What one live process is, read out of the one document that describes the bot.
 
-A live run config is deliberately narrower than the shared backtest/live target
-contract in ``spec/shared-backtest-live-config.md``. That contract owns strategy
-*meaning* across two modes -- fingerprints, schedules, deployment targets -- and
-has no runtime behind it. This one owns only what a running process needs and
-no other contract states: which strategies to drive, where durable state lives,
-how often a tick fires, which account profile to bind, and whether order writes
-are opened at all.
+A bot is one thing, so it is one file. This reads the half a running process
+needs -- where its durable state lives, how often it wakes, which venue it
+reaches, whether order writes are open at all, and which strategies it drives --
+out of the same document a backtest reads for the market it simulates.
 
-Where a field already has a published spelling it keeps it: the account profile
-is a ``LiveAccountProfile`` document, and the release lock is the generated
-``release.lock`` projection. Nothing here restates their content.
+Nothing here restates a strategy. A strategy written in two places is a strategy
+that can be written differently, and the difference arrives as a live run that
+does not do what was verified.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from types import MappingProxyType
 from typing import Any
 
-from ohlryn.application.live.documents import require_exact_schema_version
-from ohlryn.application.live.errors import LiveConfigError
-from ohlryn.config import parse_jsonc
-
-SCHEMA_VERSION = 1
-
-#: The two order modes. ``disabled`` is not a default a caller may drift out of
-#: by editing one field: opening writes needs this *and* the CLI's own opt-in
-#: *and* a verified release lock.
-ORDER_MODES = ("disabled", "enabled")
-
-_TOP_LEVEL_FIELDS = frozenset(
-    {
-        "schema_version",
-        "workspace",
-        "runtime",
-        "account",
-        "connector",
-        "venue",
-        "strategies",
-        "orders",
-        "plugins",
-    }
+from ohlryn.application.live.bot_config import (
+    ORDER_MODES,
+    SCHEMA_VERSION,
+    AccountSettings,
+    RuntimeSettings,
+    VenueSettings,
+    load_bot_document,
+    read_account,
+    read_runtime,
+    read_venue,
 )
-_RUNTIME_FIELDS = frozenset({"directory", "tick_interval_seconds"})
-_ACCOUNT_FIELDS = frozenset({"profile"})
-_ORDER_FIELDS = frozenset({"mode", "release_lock"})
-_VENUE_FIELDS = frozenset({"testnet"})
-_PLUGIN_FIELDS = frozenset({"repository", "event_sink"})
-_STRATEGY_FIELDS = frozenset({"strategy_id", "strategy", "instrument_ids"})
-_STRATEGY_SOURCE_FIELDS = frozenset({"loader", "params"})
-
-
-@dataclass(frozen=True, slots=True)
-class LiveStrategyDeclaration:
-    """One strategy this process drives, and the plugin reference that supplies it."""
-
-    strategy_id: str
-    loader: str
-    params: Mapping[str, Any]
-    instrument_ids: tuple[str, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class LiveRuntimeSettings:
-    """Where durable state lives and how often the scheduler fires."""
-
-    directory: Path
-    tick_interval_seconds: float
-
-
-@dataclass(frozen=True, slots=True)
-class LiveOrderSettings:
-    """The config half of the order gate."""
-
-    mode: str
-    release_lock: Path | None
-
-    @property
-    def requested(self) -> bool:
-        return self.mode == "enabled"
+from ohlryn.application.live.errors import LiveConfigError
+from ohlryn.application.live.shared_config import SharedStrategyConfig, strategy_settings
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,14 +38,24 @@ class LiveRunConfig:
     schema_version: int
     config_path: Path
     workspace: Path | None
-    runtime: LiveRuntimeSettings
-    account_profile: Path
-    connector: str | None
-    testnet: bool
-    strategies: tuple[LiveStrategyDeclaration, ...]
-    orders: LiveOrderSettings
-    repository: str | None
-    event_sink: str | None
+    account: AccountSettings
+    runtime: RuntimeSettings
+    venue: VenueSettings
+    strategies: tuple[SharedStrategyConfig, ...]
+
+    @property
+    def orders_requested(self) -> bool:
+        """Whether this document asks for order writes at all.
+
+        The config is the switch. There is no second one to type on the command
+        line: a deployed process is started by a unit file that was written
+        once, so a flag that had to be typed every time was a flag that lived in
+        that file anyway -- ceremony rather than a gate. What still has to agree
+        is the verified run, which is a fact about the strategy rather than a
+        second copy of the operator's intent.
+        """
+
+        return self.runtime.orders_enabled
 
 
 def load_live_run_config(
@@ -107,219 +64,66 @@ def load_live_run_config(
     runtime_directory: Path | None = None,
     workspace: Path | None = None,
 ) -> LiveRunConfig:
-    """Read one live run config, resolving its paths against its own location.
+    """Read the live half of one bot document, resolving paths against itself.
 
-    A config that names its inputs relatively is the same run wherever it is
-    checked out, so relative references resolve against the config file rather
-    than against the working directory the command happened to start in.
+    A document that names its inputs relatively is the same bot wherever it is
+    checked out, so relative references resolve against the file rather than
+    against the working directory the command happened to start in.
     """
 
-    try:
-        text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeError) as exc:
-        raise LiveConfigError(f"cannot read live config {path}: {exc}") from exc
-
-    document = _require_object(parse_jsonc(text), "live config")
-    unknown = sorted(set(document) - _TOP_LEVEL_FIELDS)
-    if unknown:
-        raise LiveConfigError(f"unknown live config field: {unknown[0]}")
-    require_exact_schema_version(
-        document.get("schema_version"),
-        expected=SCHEMA_VERSION,
-        label="live config",
-        error=LiveConfigError,
-    )
-
+    document = load_bot_document(path)
     root = path.parent.resolve()
-    repository, event_sink = _plugins(document.get("plugins"))
-
     return LiveRunConfig(
         schema_version=SCHEMA_VERSION,
         config_path=path.resolve(),
         workspace=_workspace(workspace, document.get("workspace"), root),
-        runtime=_runtime(document.get("runtime"), root, runtime_directory),
-        account_profile=_account_profile(document.get("account"), root),
-        connector=(
-            None
-            if document.get("connector") is None
-            else _require_plugin_reference(document["connector"], "live config connector")
-        ),
-        testnet=_testnet(document.get("venue")),
-        strategies=_strategies(document.get("strategies")),
-        orders=_orders(document.get("orders"), root),
-        repository=repository,
-        event_sink=event_sink,
+        account=read_account(document),
+        runtime=read_runtime(document, root, runtime_directory),
+        venue=read_venue(document),
+        strategies=_strategies(document, root=root, config_path=path.resolve()),
     )
 
 
 def _workspace(override: Path | None, declared: object, root: Path) -> Path | None:
+    """Where strategy source is read from, which both modes resolve the same way."""
+
     if override is not None:
         return override.resolve()
     if declared is None:
         return None
-    return _resolve(root, _require_text(declared, "live config workspace"))
-
-
-def _runtime(value: object, root: Path, override: Path | None) -> LiveRuntimeSettings:
-    if value is None:
-        raise LiveConfigError("live config requires runtime")
-    settings = _require_object(value, "live config runtime")
-    _reject_unknown(settings, _RUNTIME_FIELDS, "live config runtime")
-    if "directory" not in settings:
-        raise LiveConfigError("live config runtime requires directory")
-    directory = (
-        override.resolve()
-        if override is not None
-        else _resolve(root, _require_text(settings["directory"], "live config runtime directory"))
-    )
-    interval = settings.get("tick_interval_seconds", 5)
-    if type(interval) is bool or not isinstance(interval, (int, float)) or interval <= 0:
-        raise LiveConfigError("live config runtime tick_interval_seconds must be a positive number")
-    return LiveRuntimeSettings(directory=directory, tick_interval_seconds=float(interval))
-
-
-def _account_profile(value: object, root: Path) -> Path:
-    if value is None:
-        raise LiveConfigError("live config requires account")
-    account = _require_object(value, "live config account")
-    _reject_unknown(account, _ACCOUNT_FIELDS, "live config account")
-    if "profile" not in account:
-        raise LiveConfigError("live config account requires profile")
-    return _resolve(root, _require_text(account["profile"], "live config account profile"))
-
-
-def _testnet(value: object) -> bool:
-    """Whether this run asks its venue for a rehearsal endpoint.
-
-    Stated by the run rather than by the account profile: ``LiveAccountProfile``
-    is a published closed contract that has no such field, and inventing one
-    would fork a schema this package only consumes.
-    """
-
-    if value is None:
-        return False
-    venue = _require_object(value, "live config venue")
-    _reject_unknown(venue, _VENUE_FIELDS, "live config venue")
-    requested = venue.get("testnet", False)
-    if type(requested) is not bool:
-        raise LiveConfigError("live config venue testnet must be true or false")
-    return requested
-
-
-def _strategies(value: object) -> tuple[LiveStrategyDeclaration, ...]:
-    if not isinstance(value, list) or not value:
-        raise LiveConfigError("live config requires a non-empty strategies array")
-    declarations = []
-    seen: set[str] = set()
-    for index, item in enumerate(value):
-        entry = _require_object(item, f"live config strategies[{index}]")
-        _reject_unknown(entry, _STRATEGY_FIELDS, f"live config strategies[{index}]")
-        strategy_id = _require_text(entry.get("strategy_id"), "strategy_id")
-        if strategy_id in seen:
-            raise LiveConfigError(f"live config repeats strategy_id {strategy_id!r}")
-        seen.add(strategy_id)
-        instruments = entry.get("instrument_ids")
-        if not isinstance(instruments, list) or not instruments:
-            raise LiveConfigError(f"strategy {strategy_id!r} requires a non-empty instrument_ids")
-        if len(set(instruments)) != len(instruments):
-            raise LiveConfigError(f"strategy {strategy_id!r} repeats an instrument")
-        source = _require_object(entry.get("strategy"), f"strategy {strategy_id!r} strategy")
-        _reject_unknown(source, _STRATEGY_SOURCE_FIELDS, f"strategy {strategy_id!r} strategy")
-        declarations.append(
-            LiveStrategyDeclaration(
-                strategy_id=strategy_id,
-                loader=_require_plugin_reference(
-                    source.get("loader"), f"strategy {strategy_id!r} loader"
-                ),
-                params=MappingProxyType(
-                    dict(
-                        _require_object(
-                            source.get("params", {}), f"strategy {strategy_id!r} params"
-                        )
-                    )
-                ),
-                instrument_ids=tuple(
-                    _require_text(instrument, f"strategy {strategy_id!r} instrument")
-                    for instrument in instruments
-                ),
-            )
-        )
-    return tuple(declarations)
-
-
-def _orders(value: object, root: Path) -> LiveOrderSettings:
-    if value is None:
-        return LiveOrderSettings(mode="disabled", release_lock=None)
-    orders = _require_object(value, "live config orders")
-    _reject_unknown(orders, _ORDER_FIELDS, "live config orders")
-    mode = orders.get("mode", "disabled")
-    if mode not in ORDER_MODES:
-        raise LiveConfigError(f"live config orders mode must be one of {list(ORDER_MODES)}")
-    declared_lock = orders.get("release_lock")
-    lock = (
-        None
-        if declared_lock is None
-        else _resolve(root, _require_text(declared_lock, "live config orders release_lock"))
-    )
-    if mode == "enabled" and lock is None:
-        raise LiveConfigError("live config orders mode 'enabled' requires release_lock")
-    return LiveOrderSettings(mode=mode, release_lock=lock)
-
-
-def _plugins(value: object) -> tuple[str | None, str | None]:
-    """The optional adapter references, validated as one block rather than twice."""
-
-    if value is None:
-        return None, None
-    plugins = _require_object(value, "live config plugins")
-    _reject_unknown(plugins, _PLUGIN_FIELDS, "live config plugins")
-    if not plugins:
-        raise LiveConfigError("live config plugins must name at least one adapter")
-    return tuple(  # type: ignore[return-value]
-        None
-        if plugins.get(name) is None
-        else _require_plugin_reference(plugins[name], f"live config plugins {name}")
-        for name in ("repository", "event_sink")
-    )
-
-
-def _resolve(root: Path, declared: str) -> Path:
-    candidate = Path(declared)
+    if not isinstance(declared, dict):
+        raise LiveConfigError("bot config workspace must be an object")
+    stated = declared.get("path")
+    if stated is None:
+        return None
+    if type(stated) is not str or not stated.strip():
+        raise LiveConfigError("bot config workspace path must be a non-empty string")
+    candidate = Path(stated)
     return candidate.resolve() if candidate.is_absolute() else (root / candidate).resolve()
 
 
-def _reject_unknown(document: Mapping[str, object], allowed: frozenset[str], label: str) -> None:
-    unknown = sorted(set(document) - allowed)
-    if unknown:
-        raise LiveConfigError(f"unknown {label} field: {unknown[0]}")
-
-
-def _require_object(value: object, label: str) -> dict[str, Any]:
-    if not isinstance(value, dict):
-        raise LiveConfigError(f"{label} must be an object")
-    return value
-
-
-def _require_text(value: object, label: str) -> str:
-    if type(value) is not str or not value.strip():
-        raise LiveConfigError(f"{label} must be a non-empty string")
-    return value
-
-
-def _require_plugin_reference(value: object, label: str) -> str:
-    reference = _require_text(value, label)
-    module, separator, attribute = reference.partition(":")
-    if not separator or not module.strip() or not attribute.strip():
-        raise LiveConfigError(f"{label} must be spelled 'module.path:attribute', not {reference!r}")
-    return reference
+def _strategies(
+    document: dict[str, Any], *, root: Path, config_path: Path
+) -> tuple[SharedStrategyConfig, ...]:
+    declared = document.get("strategies")
+    if not isinstance(declared, list) or not declared:
+        raise LiveConfigError("bot config requires a non-empty strategies array")
+    resolved = []
+    seen: set[str] = set()
+    for index, entry in enumerate(declared):
+        if not isinstance(entry, dict):
+            raise LiveConfigError(f"bot config strategies[{index}] must be an object")
+        settings = strategy_settings(document, entry, root=root, config_path=config_path)
+        if settings.strategy_id in seen:
+            raise LiveConfigError(f"bot config repeats strategy id {settings.strategy_id!r}")
+        seen.add(settings.strategy_id)
+        resolved.append(settings)
+    return tuple(resolved)
 
 
 __all__ = [
     "ORDER_MODES",
     "SCHEMA_VERSION",
-    "LiveOrderSettings",
     "LiveRunConfig",
-    "LiveRuntimeSettings",
-    "LiveStrategyDeclaration",
     "load_live_run_config",
 ]

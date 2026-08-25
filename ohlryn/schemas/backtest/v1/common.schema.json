@@ -14,6 +14,9 @@
     "strategyPayload": {
       "type": "object",
       "properties": {
+        "calendar": {
+          "$ref": "#/$defs/calendar"
+        },
         "instrument_ids": {
           "type": "array",
           "items": {
@@ -356,8 +359,6 @@
         "account",
         "instruments",
         "cost_model",
-        "calendar",
-        "execution_policy",
         "mark_policy",
         "liquidation_policy"
       ],
@@ -378,9 +379,6 @@
         },
         "cost_model": {
           "$ref": "#/$defs/costModel"
-        },
-        "calendar": {
-          "$ref": "#/$defs/calendar"
         },
         "execution_policy": {
           "$ref": "#/$defs/executionPolicy"

@@ -11,12 +11,13 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import subprocess
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from _bot_configs import with_strategy, write_bot
 
 from ohlryn import __version__
 from ohlryn.application.live.errors import LiveConfigError
@@ -64,7 +65,7 @@ def _example(tmp_path: Path, **orders: object) -> list[str]:
 
     argv = [
         "--config",
-        str(_EXAMPLE / "config.jsonc"),
+        str(_EXAMPLE / "bot.jsonc"),
         "--runtime-dir",
         str(tmp_path / "runtime"),
         "--max-ticks",
@@ -87,15 +88,16 @@ def _events(tmp_path: Path) -> list[dict]:
 def test_the_default_run_never_reaches_the_venues_order_endpoint(tmp_path: Path, capsys) -> None:
     """기본 실행은 주문을 보내지 않는다 -- 보내지 않기로 한 것이 아니라 못 한다.
 
-    이 전략은 매 tick마다 주문을 요청한다. 그런데도 거래소에 아무것도 닿지
+    예제 전략은 닫힌 캔들마다 진입을 원한다. 그런데도 거래소에 아무것도 닿지
     않아야 한다. 실행이 쥐고 있는 것이 주문 메서드가 없는 능력이기 때문이다.
+    두 tick이 같은 캔들 안에서 돌므로 결정은 한 번이고, 억제도 한 번이다.
     """
 
     assert main(["live", "run", *_example(tmp_path)]) == 0
 
     out = capsys.readouterr().out
     assert "orders: disabled" in out
-    assert "stopped after 2 ticks: 0 submitted, 0 cancelled, 2 suppressed, 0 refused" in out
+    assert "0 submitted, 0 cancelled, 1 suppressed, 0 refused" in out
     # 등록된 주문이 없으므로 저장할 상태도 없다. 체크포인트는 쓰이지 않는다.
     assert not (tmp_path / "runtime" / "checkpoint.json").exists()
     assert _events(tmp_path) == []
@@ -131,35 +133,12 @@ def test_a_read_only_venue_refuses_an_order_write_rather_than_ignoring_it(
     assert asyncio.run(venue.get_current_price("BTC/USDT:USDT")) == 100.0
 
 
-def test_the_command_flag_alone_does_not_open_orders(tmp_path: Path, capsys) -> None:
-    """CLI만으로 열리면 오조작 한 번이 실주문이 된다."""
-
-    status = main(["live", "run", *_example(tmp_path), "--enable-orders"])
-
-    assert status == 2
-    assert "orders.mode 'disabled'" in capsys.readouterr().err
-
-
-def test_a_config_that_allows_orders_still_runs_read_only_without_the_flag(
-    tmp_path: Path, capsys
-) -> None:
-    """설정만으로도 열리지 않는다. 안전한 쪽으로 떨어지되 이유를 말한다."""
-
-    config = _enabled_config(tmp_path)
-
-    assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
-
-    out = capsys.readouterr().out
-    assert "orders: disabled" in out
-    assert "closed because the command was run without --enable-orders" in out
-
-
 def test_every_gate_together_opens_the_order_path(tmp_path: Path, capsys) -> None:
     """세 관문이 모두 동의했을 때에만 주문이 나가고, 그 사실이 남는다."""
 
     config = _enabled_config(tmp_path)
 
-    status = main(["live", "run", "--config", str(config), "--max-ticks", "1", "--enable-orders"])
+    status = main(["live", "run", "--config", str(config), "--max-ticks", "1"])
 
     assert status == 0
     out = capsys.readouterr().out
@@ -167,7 +146,10 @@ def test_every_gate_together_opens_the_order_path(tmp_path: Path, capsys) -> Non
     assert "1 submitted" in out
 
     orders = _checkpoint(tmp_path)["orders"]
-    assert [order["client_order_id"] for order in orders] == ["demo:BTC_USDT_USDT:1"]
+    # The id names the strategy, the instrument, the decision and the candle it
+    # was made on, which is what a restarted process recomputes.
+    (client_order_id,) = [order["client_order_id"] for order in orders]
+    assert client_order_id.startswith("demo:BTC_USDT_USDT:el:")
     assert orders[0]["status"] == "filled"
 
     kinds = [event["kind"] for event in _events(tmp_path)]
@@ -180,7 +162,7 @@ def test_a_restart_recovers_the_order_it_already_placed(tmp_path: Path, capsys) 
     """재시작이 같은 주문을 두 번 내면 포지션이 두 배가 된다."""
 
     config = _enabled_config(tmp_path)
-    argv = ["live", "run", "--config", str(config), "--max-ticks", "1", "--enable-orders"]
+    argv = ["live", "run", "--config", str(config), "--max-ticks", "1"]
 
     assert main(argv) == 0
     capsys.readouterr()
@@ -200,7 +182,7 @@ def test_a_release_lock_from_another_engine_keeps_orders_closed(tmp_path: Path, 
 
     config = _enabled_config(tmp_path, package_version="0.0.0-not-this-engine")
 
-    status = main(["live", "run", "--config", str(config), "--max-ticks", "1", "--enable-orders"])
+    status = main(["live", "run", "--config", str(config), "--max-ticks", "1"])
 
     assert status == 2
     assert "0.0.0-not-this-engine" in capsys.readouterr().err
@@ -228,6 +210,36 @@ def test_a_strategy_that_fails_to_start_leaves_nothing_open(
     assert main(["live", "run", "--config", str(healthy), "--max-ticks", "1"]) == 0
 
 
+def test_a_venue_that_refuses_at_startup_is_reported_as_an_error_not_a_traceback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    """거래소가 시작을 거부하면 traceback이 아니라 오류 한 줄로 답한다.
+
+    -1021은 시계가 어긋났다는 거래소의 거부이고, 운영자가 고칠 것이 있다.
+    감싸지 않으면 경계에서 traceback으로 나와 이 패키지의 버그처럼 읽히고,
+    무엇을 고쳐야 하는지 말하는 줄이 스택 프레임 아래 묻힌다.
+    """
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(exist_ok=True)
+    config = _fixture_config(tmp_path, monkeypatch, strategy=_QUIET_STRATEGY)
+    (workspace / "rejecting_venue.py").write_text(_REJECTING_CLOCK_VENUE, encoding="utf-8")
+    document = json.loads(config.read_text(encoding="utf-8"))
+    document["venue"] = {**document["venue"], "connector": "rejecting_venue:make_connector"}
+    config.write_text(json.dumps(document), encoding="utf-8")
+
+    assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 2
+
+    error = capsys.readouterr().err
+    # 알림 계층이 같은 실패를 먼저 내보내므로 첫 줄은 아니지만, 경계가 답한
+    # 한 줄은 반드시 있어야 한다.
+    assert "live error: " in error
+    # 어느 단계에서 났는지와 거래소가 뭐라고 했는지가 둘 다 남는다.
+    assert "opening the venue session" in error
+    assert "-1021" in error
+    assert "Traceback" not in error
+
+
 def test_a_tick_that_raises_does_not_end_the_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
 ) -> None:
@@ -252,40 +264,136 @@ def test_two_runs_cannot_share_one_runtime_directory(tmp_path: Path) -> None:
 
 # ---- fixtures ------------------------------------------------------------
 
-_QUIET_STRATEGY = """
-class Strategy:
-    def __init__(self, *, strategy_id, params, instrument_ids):
-        self.strategy_id = strategy_id
+_STRATEGY_BASE = """
+from ohlryn.strategy import IStrategy
 
-    async def start(self, context): return None
-    async def on_tick(self, context): return ()
-    async def stop(self): return None
+
+class Base(IStrategy):
+    can_short = False
+
+    async def calculate_indicators(self, pair, dataframe):
+        return dataframe
+
+    async def calculate_entry_trend(self, pair, dataframe):
+        return dataframe
+
+    async def calculate_exit_trend(self, pair, dataframe):
+        return dataframe
 """
 
-_REFUSING_START = """
-class Strategy:
-    def __init__(self, *, strategy_id, params, instrument_ids):
-        self.strategy_id = strategy_id
+#: Never signals, so the run ticks and wants nothing.
+_QUIET_STRATEGY = (
+    _STRATEGY_BASE
+    + """
 
-    async def start(self, context):
+class Strategy(Base):
+    pass
+"""
+)
+
+#: Refuses in bot_start, which is a strategy saying the run must not begin.
+_REFUSING_START = (
+    _STRATEGY_BASE
+    + """
+
+class Strategy(Base):
+    async def bot_start(self):
         raise RuntimeError("refusing to start")
-
-    async def on_tick(self, context): return ()
-    async def stop(self): return None
 """
+)
 
-_FAILING_TICK = """
-class Strategy:
-    def __init__(self, *, strategy_id, params, instrument_ids):
-        self.strategy_id = strategy_id
+#: Raises while being asked, which costs that tick and nothing else.
+_FAILING_TICK = (
+    _STRATEGY_BASE
+    + """
 
-    async def start(self, context): return None
-
-    async def on_tick(self, context):
+class Strategy(Base):
+    async def calculate_indicators(self, pair, dataframe):
         raise RuntimeError("this tick went wrong")
-
-    async def stop(self): return None
 """
+)
+
+#: Signals an entry on every closed candle, for the order-gate cases.
+_BUYING_STRATEGY = (
+    _STRATEGY_BASE
+    + """
+
+class Strategy(Base):
+    stake_amount = 1.0
+
+    async def calculate_entry_trend(self, pair, dataframe):
+        dataframe["enter_long"] = 1
+        return dataframe
+
+    async def custom_stake_amount(self, current_time, pair, current_rate, side):
+        return self.stake_amount
+"""
+)
+
+
+def _strategy_document(
+    loader: str, account_id: str = "demo-account", safety_limits: dict | None = None
+) -> dict:
+    """One Shared Strategy config, which is how a live run names a strategy."""
+
+    return {
+        "schema_version": 1,
+        "strategy_id": "demo",
+        "strategy": {"loader": loader, "params": {}},
+        "instrument_ids": ["BTC/USDT:USDT"],
+        "data_requirements": {
+            "primary_timeframe": "1h",
+            "informative_timeframes": [],
+            "required_history_bars": 8,
+            "event_timing": "closed-candle-only",
+        },
+        "margin": {"mode": "cross", "leverage": 1},
+        "execution": {"event_order": "candle_event_order_v1"},
+        "live": {
+            "account_profile": account_id,
+            "deployment_target": "targets/demo.jsonc",
+            "capital_allocation": 1000,
+            **({} if safety_limits is None else {"safety_limits": safety_limits}),
+        },
+    }
+
+
+_RECORDING_VENUE = '''
+"""The example venue, writing down the account calls it was asked to make."""
+
+import json
+import os
+
+from demo_venue import DemoVenue
+
+
+class RecordingVenue(DemoVenue):
+    async def set_margin_mode(self, symbol, margin_mode):
+        self._note("margin_mode", symbol, str(margin_mode))
+
+    async def set_leverage(self, symbol, leverage):
+        self._note("leverage", symbol, leverage)
+
+    async def get_current_price(self, symbol):
+        if os.environ.get("OHLRYN_TEST_PRICE_FAILS"):
+            raise TimeoutError("the price endpoint did not answer")
+        return await super().get_current_price(symbol)
+
+    def _note(self, field, symbol, value):
+        path = os.environ["OHLRYN_TEST_ACCOUNT_CALLS"]
+        applied = {}
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as handle:
+                applied = json.load(handle)
+        applied.setdefault(symbol, {})[field] = value
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(applied, handle)
+
+
+def make_connector(**credentials):
+    return RecordingVenue(**credentials)
+'''
+
 
 _PROBING_VENUE = '''
 """The example venue, plus a file that records whether it was closed."""
@@ -304,6 +412,7 @@ class ProbingVenue(DemoVenue):
         self._probe = probe
         self._write(False)
 
+
     def _write(self, closed):
         with open(self._probe, "w", encoding="utf-8") as handle:
             json.dump({"closed": closed}, handle)
@@ -318,48 +427,97 @@ def make_connector(**credentials):
 '''
 
 
+_REJECTING_CLOCK_VENUE = '''
+"""A venue that rejects the run's clock the way Binance does, on the first call."""
+
+import json
+import os
+import sys
+
+sys.path.insert(0, os.environ["OHLRYN_TEST_EXAMPLE_WORKSPACE"])
+from demo_venue import DemoVenue
+
+
+class RejectingClockVenue(DemoVenue):
+    async def initialize(self):
+        await super().initialize()
+        raise RuntimeError(
+            "APIError(code=-1021): Timestamp for this request is outside of the recvWindow."
+        )
+
+
+def make_connector(**credentials):
+    return RejectingClockVenue(**credentials)
+'''
+
+
 def _enabled_config(
     tmp_path: Path,
     *,
     package_version: str = __version__,
-    strategy_source: str | None = None,
+    strategy_source: str = _BUYING_STRATEGY,
+    connector: str = "demo_venue:make_connector",
+    safety_limits: dict | None = None,
+    orders: bool = True,
 ) -> Path:
-    """The committed example with orders declared and a release lock beside it."""
+    """One bot document whose order path is open, and the run that verified it.
 
-    workspace = _EXAMPLE / "workspace"
-    loader = "demo_strategy:DemoStrategy"
-    if strategy_source is not None:
-        workspace = tmp_path / "enabled-workspace"
-        workspace.mkdir(exist_ok=True)
-        (workspace / "demo_venue.py").write_text(
-            (_EXAMPLE / "workspace" / "demo_venue.py").read_text(encoding="utf-8"),
-            encoding="utf-8",
-        )
-        module = "enabled_strategy_" + re.sub(r"\W", "_", tmp_path.name)
-        (workspace / f"{module}.py").write_text(strategy_source, encoding="utf-8")
-        loader = f"{module}:Strategy"
+    Open means both gates agreed: the document asks for orders and the strategy
+    still matches the backtest run named as verifying it. So the manifest that
+    run would have written is written here too, attesting the very class this
+    workspace holds.
+    """
 
-    config = {
-        "schema_version": 1,
-        "workspace": str(workspace),
-        "runtime": {"directory": str(tmp_path / "runtime"), "tick_interval_seconds": 1},
-        "account": {"profile": str(_EXAMPLE / "account.jsonc")},
-        "connector": "demo_venue:make_connector",
-        "strategies": [
-            {
-                "strategy_id": "demo",
-                "strategy": {"loader": loader, "params": {"amount": 0.01}},
-                "instrument_ids": ["BTC/USDT:USDT"],
-            }
-        ],
-        "orders": {
-            "mode": "enabled",
-            "release_lock": str(_release_lock(tmp_path, package_version=package_version)),
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.fingerprints import resolve_fingerprints
+
+    workspace = tmp_path / "enabled-workspace"
+    (workspace / "strategies").mkdir(parents=True, exist_ok=True)
+    (workspace / "demo_venue.py").write_text(
+        (_EXAMPLE / "workspace" / "demo_venue.py").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    (workspace / "strategies" / "buying.py").write_text(strategy_source, encoding="utf-8")
+    (workspace / "refusing_venue.py").write_text(_REFUSING_VENUE, encoding="utf-8")
+    (workspace / "recording_venue.py").write_text(_RECORDING_VENUE, encoding="utf-8")
+
+    run = tmp_path / "runs" / "verified"
+    document = with_strategy(
+        id="demo",
+        class_name="Strategy",
+        data_requirements={
+            "primary_timeframe": "1h",
+            "informative_timeframes": [],
+            "required_history_bars": 8,
+            "event_timing": "closed-candle-only",
         },
+        strategy_params={},
+        verified_run=str(run),
+        **({} if safety_limits is None else {"safety_limits": safety_limits}),
+    )
+    document["workspace"] = {"source": "external", "path": str(workspace)}
+    document["venue"] = {**document["venue"], "connector": connector}
+    document["runtime"] = {
+        "directory": str(tmp_path / "runtime"),
+        "tick_interval_seconds": 1,
+        "orders": "enabled" if orders else "disabled",
     }
-    path = tmp_path / "enabled.jsonc"
-    path.write_text(json.dumps(config), encoding="utf-8")
-    return path
+    config = write_bot(tmp_path, document, name="enabled.jsonc")
+
+    resolved = load_live_run_config(config)
+    attested = resolve_fingerprints(resolved.strategies[0], resolved.workspace)
+    run.mkdir(parents=True, exist_ok=True)
+    (run / "manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "run_id": "verified",
+                "engine_version": package_version,
+                "strategy_fingerprints": {"demo": attested.source_only},
+            }
+        ),
+        encoding="utf-8",
+    )
+    return config
 
 
 def _fixture_config(
@@ -373,37 +531,37 @@ def _fixture_config(
     """A run whose strategy and venue are written for one behaviour."""
 
     workspace = tmp_path / "workspace"
-    workspace.mkdir(exist_ok=True)
-    # A distinct module name per fixture: an import is cached process-wide, so
-    # two fixtures sharing a name would hand the second run the first's class.
-    slug = re.sub(r"\W", "_", f"{tmp_path.name}_{name.removesuffix('.jsonc')}")
-    module = f"fixture_strategy_{slug}"
-    (workspace / f"{module}.py").write_text(strategy, encoding="utf-8")
+    (workspace / "strategies").mkdir(parents=True, exist_ok=True)
+    (workspace / "strategies" / "fixture.py").write_text(strategy, encoding="utf-8")
     (workspace / "probing_venue.py").write_text(_PROBING_VENUE, encoding="utf-8")
 
     monkeypatch.setenv("OHLRYN_TEST_EXAMPLE_WORKSPACE", str(_EXAMPLE / "workspace"))
     monkeypatch.setenv("OHLRYN_TEST_VENUE_PROBE", str(tmp_path / "runtime" / "venue.json"))
     (tmp_path / "runtime").mkdir(exist_ok=True)
 
-    config = {
-        "schema_version": 1,
-        "workspace": str(workspace),
-        "runtime": {"directory": str(tmp_path / "runtime"), "tick_interval_seconds": 1},
-        "account": {"profile": str(_EXAMPLE / "account.jsonc")},
+    document = with_strategy(
+        id="demo",
+        class_name="Strategy",
+        data_requirements={
+            "primary_timeframe": "1h",
+            "informative_timeframes": [],
+            "required_history_bars": 8,
+            "event_timing": "closed-candle-only",
+        },
+        strategy_params={},
+    )
+    document["workspace"] = {"source": "external", "path": str(workspace)}
+    document["venue"] = {
+        **document["venue"],
         "connector": "probing_venue:make_connector",
-        "strategies": [
-            {
-                "strategy_id": "fixture",
-                "strategy": {"loader": f"{module}:Strategy"},
-                "instrument_ids": ["BTC/USDT:USDT"],
-            }
-        ],
+        **(venue or {}),
     }
-    if venue is not None:
-        config["venue"] = venue
-    path = tmp_path / name
-    path.write_text(json.dumps(config), encoding="utf-8")
-    return path
+    document["runtime"] = {
+        "directory": str(tmp_path / "runtime"),
+        "tick_interval_seconds": 1,
+        "orders": "disabled",
+    }
+    return write_bot(tmp_path, document, name=name)
 
 
 def test_a_venue_without_a_testnet_refuses_rather_than_using_the_live_one(
@@ -505,44 +663,39 @@ def make_connector(api_key, secret_key, testnet=False):
 
 
 def _testnet_config(tmp_path: Path, connector: str, source: str | None = None) -> Path:
-    """The committed example, asking for a rehearsal endpoint from one connector."""
+    """One bot document asking one connector for a rehearsal endpoint."""
 
     import os
 
     os.environ["OHLRYN_TEST_EXAMPLE_WORKSPACE"] = str(_EXAMPLE / "workspace")
     workspace = tmp_path / "testnet-workspace"
-    workspace.mkdir(exist_ok=True)
+    (workspace / "strategies").mkdir(parents=True, exist_ok=True)
     (workspace / "demo_venue.py").write_text(
         (_EXAMPLE / "workspace" / "demo_venue.py").read_text(encoding="utf-8"), encoding="utf-8"
     )
-    (workspace / "demo_strategy.py").write_text(
-        (_EXAMPLE / "workspace" / "demo_strategy.py").read_text(encoding="utf-8"), encoding="utf-8"
-    )
+    (workspace / "strategies" / "quiet.py").write_text(_QUIET_STRATEGY, encoding="utf-8")
     if source is not None:
         (workspace / f"{connector.split(':')[0]}.py").write_text(source, encoding="utf-8")
 
-    path = tmp_path / f"testnet-{connector.split(':')[0]}.jsonc"
-    path.write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "workspace": str(workspace),
-                "runtime": {"directory": str(tmp_path / "runtime"), "tick_interval_seconds": 1},
-                "account": {"profile": str(_EXAMPLE / "account.jsonc")},
-                "connector": connector,
-                "venue": {"testnet": True},
-                "strategies": [
-                    {
-                        "strategy_id": "demo",
-                        "strategy": {"loader": "demo_strategy:DemoStrategy"},
-                        "instrument_ids": ["BTC/USDT:USDT"],
-                    }
-                ],
-            }
-        ),
-        encoding="utf-8",
+    document = with_strategy(
+        id="demo",
+        class_name="Strategy",
+        data_requirements={
+            "primary_timeframe": "1h",
+            "informative_timeframes": [],
+            "required_history_bars": 8,
+            "event_timing": "closed-candle-only",
+        },
+        strategy_params={},
     )
-    return path
+    document["workspace"] = {"source": "external", "path": str(workspace)}
+    document["venue"] = {**document["venue"], "connector": connector, "testnet": True}
+    document["runtime"] = {
+        "directory": str(tmp_path / "runtime"),
+        "tick_interval_seconds": 1,
+        "orders": "disabled",
+    }
+    return write_bot(tmp_path, document, name=f"testnet-{connector.split(':')[0]}.jsonc")
 
 
 def test_the_report_says_when_no_testnet_was_asked_for(
@@ -558,7 +711,7 @@ def test_the_report_says_when_no_testnet_was_asked_for(
 
 
 def test_a_run_whose_commands_are_all_refused_does_not_report_success(
-    tmp_path: Path, capsys
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
 ) -> None:
     """전부 거부된 실행이 조용한 실행과 똑같이 보이면 안 된다.
 
@@ -566,12 +719,14 @@ def test_a_run_whose_commands_are_all_refused_does_not_report_success(
     거부된다. 그때 종료 코드가 0이면 서비스 매니저는 건강한 프로세스를 본다.
     """
 
-    config = _enabled_config(tmp_path, strategy_source=_REFUSED_COMMAND)
+    monkeypatch.setenv("OHLRYN_TEST_EXAMPLE_WORKSPACE", str(_EXAMPLE / "workspace"))
+    config = _enabled_config(tmp_path, connector="refusing_venue:make_connector")
 
-    status = main(["live", "run", "--config", str(config), "--max-ticks", "2", "--enable-orders"])
+    status = main(["live", "run", "--config", str(config), "--max-ticks", "2"])
 
     assert status == 1
-    assert "2 refused" in capsys.readouterr().out
+    # One decision, because two ticks fall inside one candle, and it was refused.
+    assert "1 refused" in capsys.readouterr().out
 
 
 def test_a_read_only_run_still_observes_a_fill_it_recovered(tmp_path: Path) -> None:
@@ -588,9 +743,15 @@ def test_a_read_only_run_still_observes_a_fill_it_recovered(tmp_path: Path) -> N
     from ohlryn.application.live.runner import LiveApplication
     from ohlryn.live import SystemClock
 
+    # First an order-enabled run, so there is a filled order to come back to.
     enabled = _enabled_config(tmp_path)
-    argv = ["live", "run", "--config", str(enabled), "--max-ticks", "1", "--enable-orders"]
-    assert main(argv) == 0
+    assert main(["live", "run", "--config", str(enabled), "--max-ticks", "1"]) == 0
+
+    # Then the same bot with orders closed, which is what somebody restarts as
+    # after an incident.
+    document = json.loads(enabled.read_text(encoding="utf-8"))
+    document["runtime"] = {**document["runtime"], "orders": "disabled"}
+    enabled.write_text(json.dumps(document), encoding="utf-8")
 
     read_only = load_live_run_config(enabled)
     composition = compose_live_run(read_only)
@@ -603,27 +764,28 @@ def test_a_read_only_run_still_observes_a_fill_it_recovered(tmp_path: Path) -> N
     # 돌았다는 사실은 tick이 예외 없이 끝났다는 것으로 확인한다.
     assert summary.ticks == 1
     assert summary.refused == 0
-    assert [order["client_order_id"] for order in _checkpoint(tmp_path)["orders"]] == [
-        "demo:BTC_USDT_USDT:1"
-    ]
+    (client_order_id,) = [order["client_order_id"] for order in _checkpoint(tmp_path)["orders"]]
+    assert client_order_id.startswith("demo:BTC_USDT_USDT:el:")
 
 
-_REFUSED_COMMAND = """
-from ohlryn.application.live.strategy import CancelOrder
+_REFUSING_VENUE = '''
+"""The example venue, refusing every order it is asked to place."""
+
+import os
+import sys
+
+sys.path.insert(0, os.environ["OHLRYN_TEST_EXAMPLE_WORKSPACE"])
+from demo_venue import DemoVenue
 
 
-class Strategy:
-    def __init__(self, *, strategy_id, params, instrument_ids):
-        self.strategy_id = strategy_id
+class RefusingVenue(DemoVenue):
+    async def create_order(self, *arguments, **keywords):
+        raise RuntimeError("the venue refused this order")
 
-    async def start(self, context): return None
 
-    async def on_tick(self, context):
-        # 관리 대상이 아닌 주문의 취소는 coordinator가 거부한다.
-        return (CancelOrder("no-such-order"),)
-
-    async def stop(self): return None
-"""
+def make_connector(**credentials):
+    return RefusingVenue(**credentials)
+'''
 
 
 def _in_a_separate_process(config: Path, *arguments: str) -> subprocess.CompletedProcess[str]:
@@ -659,12 +821,15 @@ def test_a_separate_process_checkpoints_delivers_and_recovers(tmp_path: Path) ->
 
     config = _enabled_config(tmp_path)
 
-    first = _in_a_separate_process(config, "--max-ticks", "1", "--enable-orders")
+    first = _in_a_separate_process(config, "--max-ticks", "1")
     assert first.returncode == 0, first.stderr
     assert "1 submitted" in first.stdout
 
     orders = _checkpoint(tmp_path)["orders"]
-    assert [order["client_order_id"] for order in orders] == ["demo:BTC_USDT_USDT:1"]
+    # The id names the strategy, the instrument, the decision and the candle it
+    # was made on, which is what a restarted process recomputes.
+    (client_order_id,) = [order["client_order_id"] for order in orders]
+    assert client_order_id.startswith("demo:BTC_USDT_USDT:el:")
     assert orders[0]["status"] == "filled"
     assert {event["kind"] for event in _events(tmp_path)} >= {
         "submission_registered",
@@ -673,7 +838,7 @@ def test_a_separate_process_checkpoints_delivers_and_recovers(tmp_path: Path) ->
     }
     delivered = len(_events(tmp_path))
 
-    second = _in_a_separate_process(config, "--max-ticks", "1", "--enable-orders")
+    second = _in_a_separate_process(config, "--max-ticks", "1")
     assert second.returncode == 0, second.stderr
     assert "0 submitted, 0 cancelled, 0 suppressed, 0 refused" in second.stdout
     assert len(_checkpoint(tmp_path)["orders"]) == 1
@@ -717,7 +882,7 @@ def test_a_connector_that_leaks_its_credential_while_building_is_not_printed(
     workspace = tmp_path / "workspace"
     (workspace / "leaky_venue.py").write_text(_LEAKY_VENUE, encoding="utf-8")
     document = json.loads(config.read_text(encoding="utf-8"))
-    document["connector"] = "leaky_venue:make_connector"
+    document["venue"] = {**document["venue"], "connector": "leaky_venue:make_connector"}
     config.write_text(json.dumps(document), encoding="utf-8")
 
     assert main(["live", "doctor", "--config", str(config)]) == 1
@@ -732,3 +897,397 @@ _LEAKY_VENUE = """
 def make_connector(api_key, secret_key, **rest):
     raise RuntimeError(f"cannot reach the venue with key {api_key.reveal()}")
 """
+
+
+def test_a_venue_that_will_not_close_does_not_hold_the_lock_or_the_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    """정리는 역순이라, 네트워크 단계가 매달리면 그 뒤가 영영 실행되지 않는다.
+
+    마지막에 풀리는 둘이 건너뛰면 안 되는 둘이다. 열린 채 남은 store는 프로세스를
+    살려 두는 워커 스레드를 붙들고, 잡힌 채 남은 락은 다음 실행을 거부한다.
+    거래소 세션 종료는 네트워크 I/O라 실패가 아니라 매달릴 수 있다.
+    """
+
+    import ohlryn.application.live.runner as runner_module
+
+    monkeypatch.setattr(runner_module, "TEARDOWN_TIMEOUT", timedelta(seconds=0.05))
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(exist_ok=True)
+    (workspace / "hanging_venue.py").write_text(_HANGING_VENUE, encoding="utf-8")
+    monkeypatch.setenv("OHLRYN_TEST_EXAMPLE_WORKSPACE", str(_EXAMPLE / "workspace"))
+    config = _fixture_config(tmp_path, monkeypatch, strategy=_QUIET_STRATEGY, name="hanging.jsonc")
+    document = json.loads(config.read_text(encoding="utf-8"))
+    (Path(document["workspace"]["path"]) / "hanging_venue.py").write_text(
+        _HANGING_VENUE, encoding="utf-8"
+    )
+    document["venue"] = {**document["venue"], "connector": "hanging_venue:make_connector"}
+    config.write_text(json.dumps(document), encoding="utf-8")
+
+    assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
+
+    # The lock is free -- a second run takes the same directory.
+    assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
+    assert not (tmp_path / "runtime" / "live.lock.held").exists()
+
+
+_HANGING_VENUE = '''
+"""The example venue, whose session never finishes closing."""
+
+import asyncio
+import os
+import sys
+
+sys.path.insert(0, os.environ["OHLRYN_TEST_EXAMPLE_WORKSPACE"])
+from demo_venue import DemoVenue
+
+
+class HangingVenue(DemoVenue):
+    async def close(self):
+        await asyncio.Event().wait()
+
+
+def make_connector(**credentials):
+    return HangingVenue(**credentials)
+'''
+
+
+def test_a_notional_over_the_stated_limit_is_not_sent(tmp_path: Path, capsys) -> None:
+    """설정이 말한 상한은 기록이 아니라 강제여야 한다.
+
+    운영자가 `max_notional`을 적는 이유는 전략이 틀렸을 때 계좌가 감당할 수
+    있는 크기를 넘지 않게 하려는 것이다. 읽고 출력만 하면 있지도 않은
+    안전망을 읽게 된다.
+    """
+
+    config = _enabled_config(tmp_path, safety_limits={"max_notional": 0.5})
+
+    status = main(["live", "run", "--config", str(config), "--max-ticks", "1"])
+
+    assert status == 0
+    out = capsys.readouterr().out
+    assert "0 submitted" in out
+    assert "1 over a stated limit" in out
+
+
+def test_a_notional_under_the_stated_limit_is_sent(tmp_path: Path, capsys) -> None:
+    # 상한이 막는 것은 넘는 주문뿐이다. 같은 실행이 넉넉한 상한에서는 그대로
+    # 주문을 낸다.
+    config = _enabled_config(tmp_path, safety_limits={"max_notional": 1_000_000})
+
+    assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
+
+    out = capsys.readouterr().out
+    assert "1 submitted" in out
+    assert "0 over a stated limit" in out
+
+
+async def test_an_open_position_cap_the_config_states_is_enforced(tmp_path: Path) -> None:
+    """전략의 `max_open_trades`와 다른 숫자다.
+
+    전략이 선언하는 것은 자기가 무엇인지이고, 설정이 말하는 것은 이 배포가
+    무엇이 되어도 되는지다. 후자가 존재하는 이유는 전자가 틀렸을 때를 위해서라,
+    같은 것으로 취급하면 상한이 상한을 두려던 대상에게 맡겨진다.
+    """
+
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.position_ledger import LivePositionLedger
+    from ohlryn.application.live.runner import LiveApplication
+    from ohlryn.application.live.tick import LiveContext, SubmitOrder
+    from ohlryn.application.live.trade_store import SqliteTradeStore
+    from ohlryn.live import OrderIntent, OrderSide, SystemClock
+    from ohlryn.models.trade import OrderType
+
+    config = _enabled_config(tmp_path, safety_limits={"max_open_positions": 1})
+    composition = compose_live_run(load_live_run_config(config))
+    application = LiveApplication(composition, clock=SystemClock())
+
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    ledger = LivePositionLedger(store)
+    await ledger.apply_fill(
+        pair="ETH/USDT:USDT",
+        strategy_id="demo",
+        side=OrderSide.BUY,
+        quantity=1.0,
+        price=100.0,
+        at=datetime(2026, 3, 1, tzinfo=UTC),
+        order_id="held",
+        client_order_id="held",
+    )
+    context = LiveContext(
+        now=datetime(2026, 3, 1, tzinfo=UTC),
+        market=composition.venue,
+        order_book=None,  # type: ignore[arg-type]
+        orders_enabled=True,
+        store=store,
+        ledger=ledger,
+    )
+    opening = SubmitOrder(
+        OrderIntent(
+            client_order_id="second",
+            symbol="BTC/USDT:USDT",
+            side=OrderSide.BUY,
+            order_type=OrderType.MARKET,
+            amount=1.0,
+            strategy_id="demo",
+        )
+    )
+
+    breach = await application._breaches_limits(composition.strategies[0], opening, context)
+    store.close()
+
+    assert breach is not None
+    assert "max_open_positions 1" in breach
+
+
+async def test_getting_out_of_a_position_is_never_over_a_limit(tmp_path: Path) -> None:
+    """상한이 막는 것은 노출을 늘리는 주문뿐이다.
+
+    이미 상한을 넘은 상태에서 reduce-only 주문을 거부하면, 빠져나오라고 걸어둔
+    주문이 갇힌다. 안전 상한이 하려던 것의 정반대다.
+    """
+
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.position_ledger import LivePositionLedger
+    from ohlryn.application.live.runner import LiveApplication
+    from ohlryn.application.live.tick import LiveContext, SubmitOrder
+    from ohlryn.application.live.trade_store import SqliteTradeStore
+    from ohlryn.live import OrderIntent, OrderSide, SystemClock
+    from ohlryn.models.trade import OrderType
+
+    config = _enabled_config(
+        tmp_path, safety_limits={"max_open_positions": 1, "max_notional": 0.001}
+    )
+    composition = compose_live_run(load_live_run_config(config))
+    application = LiveApplication(composition, clock=SystemClock())
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    context = LiveContext(
+        now=datetime(2026, 3, 1, tzinfo=UTC),
+        market=composition.venue,
+        order_book=None,  # type: ignore[arg-type]
+        orders_enabled=True,
+        store=store,
+        ledger=LivePositionLedger(store),
+    )
+    leaving = SubmitOrder(
+        OrderIntent(
+            client_order_id="out",
+            symbol="BTC/USDT:USDT",
+            side=OrderSide.SELL,
+            order_type=OrderType.MARKET,
+            amount=1_000_000.0,
+            reduce_only=True,
+            strategy_id="demo",
+        )
+    )
+
+    breach = await application._breaches_limits(composition.strategies[0], leaving, context)
+    store.close()
+
+    assert breach is None
+
+
+def test_an_order_enabled_run_puts_the_account_on_the_declared_margin(
+    tmp_path: Path, capsys
+) -> None:
+    """선언한 레버리지가 계산에만 닿고 계좌에는 닿지 않으면 숫자가 갈린다.
+
+    주문 크기는 선언된 레버리지로 계산된다. 계좌가 다른 값에 있으면 전략이
+    올린다고 생각한 증거금과 실제가 다르고, 청산 여부를 정하는 것은 계좌 쪽
+    숫자다.
+    """
+
+    config = _enabled_config(tmp_path)
+
+    assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
+
+    assert "BTC/USDT:USDT set to cross margin at 1x" in capsys.readouterr().err
+
+
+def test_a_read_only_run_does_not_touch_the_account(tmp_path: Path, capsys) -> None:
+    # 읽기 전용 실행은 계좌를 바꿀 권한이 없고, 거래하지 않는 실행이 옳기 위해
+    # 계좌가 바뀔 필요도 없다. 권한이 없는데 시도했다면 실행이 거기서 섰을 것이다.
+    config = _enabled_config(tmp_path, orders=False)
+
+    assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
+
+    assert "set to cross margin" not in capsys.readouterr().err
+
+
+_RECORDING_NOTIFIER = '''
+"""A notifier that writes what it was told to a file, and when."""
+
+import json
+import os
+
+
+class Recording:
+    def __init__(self, path):
+        self._path = path
+        self._sent = []
+        self._started = False
+        self._drained = False
+
+    async def start(self):
+        self._started = True
+        self._write()
+
+    async def notify(self, level, message):
+        # Recorded with whether start() had run, which is the whole question:
+        # a notifier opened after the things that fail cannot report them.
+        self._sent.append({"level": level, "message": message, "after_start": self._started})
+        self._write()
+
+    async def drain(self, timeout):
+        self._drained = True
+        self._write()
+
+    def _write(self):
+        with open(self._path, "w", encoding="utf-8") as handle:
+            json.dump({"sent": self._sent, "drained": self._drained}, handle)
+
+
+def make_notifier(runtime_directory=None):
+    return Recording(os.environ["OHLRYN_TEST_NOTIFIER"])
+'''
+
+
+def _notified(tmp_path: Path) -> dict:
+    return json.loads((tmp_path / "notifier.json").read_text(encoding="utf-8"))
+
+
+def test_a_startup_failure_reaches_the_notifier_before_the_process_dies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """vector가 2026-07-31 -1021 장애에서 배운 것.
+
+    그쪽에서는 알림 큐를 비우는 워커가 setup 끝에서야 떠서 startup 실패 알림이
+    통째로 버려졌고 18분간 무알림이었다. 그래서 여기서는 알림 채널이 실패할 수
+    있는 것들보다 **먼저** 열리고, 실패는 스택이 풀리기 전에 보내지고 비워진다.
+    """
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(exist_ok=True)
+    config = _fixture_config(tmp_path, monkeypatch, strategy=_QUIET_STRATEGY)
+    (workspace / "rejecting_venue.py").write_text(_REJECTING_CLOCK_VENUE, encoding="utf-8")
+    (workspace / "recording_notifier.py").write_text(_RECORDING_NOTIFIER, encoding="utf-8")
+    monkeypatch.setenv("OHLRYN_TEST_NOTIFIER", str(tmp_path / "notifier.json"))
+    document = json.loads(config.read_text(encoding="utf-8"))
+    document["venue"] = {**document["venue"], "connector": "rejecting_venue:make_connector"}
+    document["runtime"] = {
+        **document["runtime"],
+        "plugins": {"notifier": "recording_notifier:make_notifier"},
+    }
+    config.write_text(json.dumps(document), encoding="utf-8")
+
+    assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 2
+
+    recorded = _notified(tmp_path)
+    (failure,) = [entry for entry in recorded["sent"] if entry["level"] == "error"]
+    assert "-1021" in failure["message"]
+    # 채널이 먼저 열려 있었고, 프로세스가 죽기 전에 비워졌다.
+    assert failure["after_start"] is True
+    assert recorded["drained"] is True
+
+
+def test_a_run_that_starts_says_so_where_a_person_is_looking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 실패만 보내면 조용한 실행과 죽은 실행이 같게 읽힌다.
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(exist_ok=True)
+    config = _fixture_config(tmp_path, monkeypatch, strategy=_QUIET_STRATEGY)
+    (workspace / "recording_notifier.py").write_text(_RECORDING_NOTIFIER, encoding="utf-8")
+    monkeypatch.setenv("OHLRYN_TEST_NOTIFIER", str(tmp_path / "notifier.json"))
+    document = json.loads(config.read_text(encoding="utf-8"))
+    document["runtime"] = {
+        **document["runtime"],
+        "plugins": {"notifier": "recording_notifier:make_notifier"},
+    }
+    config.write_text(json.dumps(document), encoding="utf-8")
+
+    assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
+
+    recorded = _notified(tmp_path)
+    assert any("live run started" in entry["message"] for entry in recorded["sent"])
+    assert recorded["drained"] is True
+
+
+def test_the_account_is_told_both_the_margin_and_the_leverage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """둘 다 보내야 한다. 하나만 보내면 나머지는 계좌에 남아 있던 값이다."""
+
+    calls = tmp_path / "account.json"
+    monkeypatch.setenv("OHLRYN_TEST_ACCOUNT_CALLS", str(calls))
+    config = _enabled_config(tmp_path, connector="recording_venue:make_connector")
+
+    assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
+
+    assert json.loads(calls.read_text(encoding="utf-8")) == {
+        "BTC/USDT:USDT": {"margin_mode": "cross", "leverage": 1}
+    }
+
+
+async def test_a_limit_that_cannot_be_evaluated_is_not_a_limit_that_passed(
+    tmp_path: Path,
+) -> None:
+    """가격을 못 읽어 평가할 수 없는 상한은 통과한 상한이 아니다.
+
+    통과시키면 상한이 가장 필요한 순간 — 거래소가 답하지 않는 순간 — 에 정확히
+    사라진다. 그 주문은 거래소가 답하는 틱을 기다린다.
+    """
+
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.position_ledger import LivePositionLedger
+    from ohlryn.application.live.runner import LiveApplication
+    from ohlryn.application.live.tick import LiveContext, SubmitOrder
+    from ohlryn.application.live.trade_store import SqliteTradeStore
+    from ohlryn.live import OrderIntent, OrderSide, SystemClock
+    from ohlryn.models.trade import OrderType
+
+    class _MuteVenue:
+        """A venue whose price endpoint does not answer."""
+
+        def __init__(self, delegate) -> None:
+            self._delegate = delegate
+            self.name = delegate.name
+
+        def clean_symbol(self, symbol: str) -> str:
+            return self._delegate.clean_symbol(symbol)
+
+        async def get_current_price(self, symbol: str) -> float:
+            raise TimeoutError("the price endpoint did not answer")
+
+    config = _enabled_config(tmp_path, safety_limits={"max_notional": 1_000_000})
+    composition = compose_live_run(load_live_run_config(config))
+    application = LiveApplication(composition, clock=SystemClock())
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    context = LiveContext(
+        now=datetime(2026, 3, 1, tzinfo=UTC),
+        market=_MuteVenue(composition.venue),  # type: ignore[arg-type]
+        order_book=None,  # type: ignore[arg-type]
+        orders_enabled=True,
+        store=store,
+        ledger=LivePositionLedger(store),
+    )
+    # No price of its own, so the limit has to go and ask for one.
+    opening = SubmitOrder(
+        OrderIntent(
+            client_order_id="blind",
+            symbol="BTC/USDT:USDT",
+            side=OrderSide.BUY,
+            order_type=OrderType.MARKET,
+            amount=1.0,
+            strategy_id="demo",
+        )
+    )
+
+    breach = await application._breaches_limits(composition.strategies[0], opening, context)
+    store.close()
+
+    assert breach is not None
+    assert "could not read a price" in breach

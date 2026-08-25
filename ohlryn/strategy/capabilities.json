@@ -34,8 +34,8 @@
       "notes": "The event-driven engine asks confirm_trade_entry, custom_stake_amount, and the long and short entry targets on every entry it considers. Entry scale from an injected risk service reaches signal and ranking entries only; a grid level filling on the ladder and an increase to an open position are not scaled."
     },
     "strategy.callback.orders": {
-      "state": "unsupported",
-      "notes": "get_entry_order, get_exit_order, and get_adjust_order are declared but nothing calls them: order placement is decided by the canonical execution resolvers, not by the strategy. A strategy implementing them changes nothing."
+      "state": "supported",
+      "notes": "get_entry_order, get_exit_order, and get_adjust_order choose between a market order and a limit order at a price, and both execution modes ask on the same condition: an entry where no level has been chosen, an exit the strategy decided on, and an adjustment it asked for. A grid level, an entry target the price had to reach, a ranking candidate, and every forced exit -- stop, take profit, liquidation, delisting, end of data -- carry their own price and are not asked. The level is shared: a backtest asks whether the candle reached it and a live run rests an order there. time_in_force_seconds and max_retries are read by the live driver alone, which withdraws an unfilled limit at its deadline and places the next attempt; a candle-resolution backtest has no clock inside a candle and does not model one. fallback_to_market is read by both, because an order that takes the market when it does not fill is one that always fills -- so at candle resolution it is a market order rather than a level to ask about."
     },
     "strategy.callback.risk_exit": {
       "state": "supported",
@@ -63,7 +63,7 @@
     },
     "config.backtest_spec": {
       "state": "supported",
-      "notes": "A complete BacktestSpec states one backtest run and where its inputs live, over one or more strategies and instruments. Shared live and deployment resolution remains unsupported."
+      "notes": "A complete BacktestSpec states one backtest run and where its inputs live, over one or more strategies and instruments. One bot document resolves both a backtest and a live run; deployment resolution is unsupported and withdrawn rather than planned."
     },
     "account.instrument": {
       "state": "supported",
@@ -99,7 +99,7 @@
     },
     "report.run_artifact": {
       "state": "supported",
-      "notes": "A finished run publishes deterministic RunArtifact trade, equity, cost and liquidation datasets with their manifest, atomically, through the local store. Release workflows remain later work."
+      "notes": "A finished run publishes deterministic RunArtifact trade, equity, cost and liquidation datasets with their manifest, atomically, through the local store. A live run is held against the run that verified it; generated release locks and deployment workflows are withdrawn."
     },
     "randomness.seeded": {
       "state": "supported",
@@ -136,6 +136,10 @@
     "rust.strategy_backend": {
       "state": "private-extension",
       "notes": "Rust strategy acceleration remains in vector-backtester."
+    },
+    "live.strategy_driver": {
+      "state": "supported",
+      "notes": "The runtime `ohlryn live run` drives a canonical IStrategy named by a Shared Strategy config, and drives nothing else -- a live config names where a strategy is declared and there is no second contract it could point at: it refreshes that strategy's declared timeframes off the run's venue, runs the canonical signal pass over the candles that have closed, and turns the last closed candle's signal into one market order through this run's own coordinator and order gate. What it asks: calculate_indicators, calculate_entry_trend and calculate_exit_trend on the closed-candle prefix; bot_start and bot_end; long_entry_target and short_entry_target on an entry it considers, resting the order at a breakout the market has not reached and giving it the timeframe as its patience; confirm_trade_entry and custom_stake_amount on the same entry; custom_exit while a position is open; adjust_trade_position on a position it holds, adding on a positive stake and trimming on a negative one, under the same cap the loop counts; after_close_position once a round trip has ended; grid_entries as a standing declaration, with the venue's book kept equal to the ladder by placing what is missing and withdrawing what has left it; rank_candidates once a tick over every candidate it produced, entering in the order returned until max_open_trades counts enough positions across the strategy's instruments; custom_stop_loss and custom_take_profit every tick a position is open, each enforced where its own placement in the strategy config says -- by watching the price and closing at market, by a reduce-only conditional order resting at the venue, or by both -- with a target able to take the position in part and leave the rest; and can_short, exit_profit_only and the declared leverage, which sizes the order and is not set on the venue. What it refuses, by name, before the run rather than dropping during it: a parameter schedule, because this driver recomputes no schedule variants. Every other callback the contract declares is driven, except the order-selection group the manifest refuses in both execution modes alike. One decision per closed candle per instrument, recognised after a restart by an order id derived from that candle, which the run keeps registered for longer than the candle it belongs to. Strategies may share an instrument: each holds its own position, keyed by pair and strategy and built from its own fills in a SQLite ledger, and the sum of those virtual positions is reconciled against the venue's net rather than either being adopted. Scaling into and out of a position is accounted for by the same Trade.add_order the backtest runs. Two differences from the event-driven backtest are stated rather than left to be found: a simulated fill is instant and a real one is not, so a decision that would open and close inside one backtest candle opens here and closes on a later tick; the strategy repository is a SQLite store in the run's own runtime directory, so trades and whatever a strategy chose to remember outlive a restart; and the declared trading calendar is applied through the same candle filter a backtest uses, plus an order-time eligibility check a backtest has no need of, but the declaration is not reconciled against the backtest profile's own calendar."
     }
   }
 }

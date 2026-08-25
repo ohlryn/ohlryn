@@ -10,7 +10,7 @@ one.
 
 Three independent things have to agree before that happens:
 
-* the config states ``orders.mode: "enabled"`` -- the standing declaration;
+* the config states ``orders: "enabled"`` -- the standing declaration;
 * the command states ``--enable-orders`` -- this invocation's own decision;
 * a ``release.lock`` is accepted -- see below for exactly what that proves.
 
@@ -31,12 +31,13 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Final
 
 import pandas as pd
 
-from ohlryn.application.live.errors import LiveConfigError, OrdersNotEnabledError
+from ohlryn.application.live.errors import OrdersNotEnabledError
+from ohlryn.application.live.streams import MarkPriceCache
 from ohlryn.live import (
     AccountBalance,
     ExchangeExecution,
@@ -45,6 +46,7 @@ from ohlryn.live import (
     IExchange,
     MarginMode,
     ObservedCostEvent,
+    OrderStreamBinding,
     Secret,
 )
 
@@ -65,7 +67,6 @@ class OrderAuthorization:
     """
 
     account_id: str
-    release_semantic_fingerprint: str
     grant: object = None
 
     def __post_init__(self) -> None:
@@ -93,43 +94,31 @@ def decide_order_gate(
     *,
     account_id: str,
     config_requested: bool,
-    command_requested: bool,
-    release_semantic_fingerprint: str | None,
+    verified: bool,
 ) -> OrderGateDecision:
-    """Open order writes only when every gate agrees, and say what closed it.
+    """Open order writes only when both gates agree, and say what closed one.
 
-    A command that asks for orders against a config that forbids them is a
-    disagreement rather than a safe default: the two say different things about
-    the same run, so it is refused rather than quietly downgraded. The reverse
-    -- a config that allows orders started without the flag -- is the intended
-    everyday shape, and runs read-only with the reason reported.
+    Two gates rather than three. The config is where the operator says this
+    process may trade -- a deployed bot is started by a unit file written once,
+    so a flag that had to be typed every time lived in that file anyway, and a
+    gate that is always satisfied is ceremony. What remains are the two that
+    are facts rather than restatements of intent: the config asks, and the
+    strategy still matches the run that verified it.
     """
-
-    if command_requested and not config_requested:
-        raise LiveConfigError(
-            "--enable-orders was given but the config states orders.mode 'disabled'; "
-            "change the config or drop the flag rather than running something neither states"
-        )
 
     reasons: list[str] = []
     if not config_requested:
-        reasons.append("config states orders.mode 'disabled'")
-    if not command_requested:
-        reasons.append("the command was run without --enable-orders")
-    if release_semantic_fingerprint is None:
-        # Returned here rather than after the others so the absent lock is the
-        # one thing that both closes the gate and makes an authorization
+        reasons.append("config states runtime.orders 'disabled'")
+    if not verified:
+        # Returned here rather than after the other so an unverified strategy
+        # is the one thing that both closes the gate and makes an authorization
         # unconstructible: there is no branch below that could still open it.
-        reasons.append("no verified release lock was accepted")
+        reasons.append("no strategy was held against the run that verified it")
         return OrderGateDecision(authorization=None, reasons=tuple(reasons))
     if reasons:
         return OrderGateDecision(authorization=None, reasons=tuple(reasons))
     return OrderGateDecision(
-        authorization=OrderAuthorization(
-            account_id=account_id,
-            release_semantic_fingerprint=release_semantic_fingerprint,
-            grant=_GRANT,
-        ),
+        authorization=OrderAuthorization(account_id=account_id, grant=_GRANT),
         reasons=(),
     )
 
@@ -154,7 +143,7 @@ class ReadOnlyExchange(IExchange):
     edit, refactor or duck-typed caller reaches the writing half by accident.
     """
 
-    def __init__(self, delegate: IExchange) -> None:
+    def __init__(self, delegate: IExchange, prices: MarkPriceCache | None = None) -> None:
         if not isinstance(delegate, IExchange):
             raise TypeError("a read-only venue wraps an IExchange")
         # Name-mangled: reachable from this class's own methods and from
@@ -162,6 +151,21 @@ class ReadOnlyExchange(IExchange):
         self.__delegate = delegate
         self.name = delegate.name
         self.balance_currency = delegate.balance_currency
+        # Where a pushed price lands, when this run has a stream to push one.
+        # Held here rather than beside the venue because this is what a
+        # strategy asks, and asking twice for one number is the cost being cut.
+        self.__prices = prices
+
+    def with_prices(self, prices: MarkPriceCache) -> ReadOnlyExchange:
+        """The same view again, reading a price cache this run has since opened.
+
+        Built here rather than by the caller because the delegate never leaves
+        this class -- that is the whole of what the mangling buys, and a caller
+        reaching in for it to rebuild the wrapper would be the first edit that
+        hands the writing half back.
+        """
+
+        return ReadOnlyExchange(self.__delegate, prices)
 
     # ---- lifecycle -------------------------------------------------------
 
@@ -208,6 +212,17 @@ class ReadOnlyExchange(IExchange):
     async def get_positions(self) -> list[ExchangePosition]:
         return await self.__delegate.get_positions()
 
+    def order_stream(self) -> OrderStreamBinding:
+        """Forwarded, because watching fills arrive is a read.
+
+        A run without the order opt-in still owns the orders a previous one
+        left behind, and seeing one fill is the whole reason somebody restarts
+        read-only. Withholding the stream here would make the safe run the
+        blind one.
+        """
+
+        return self.__delegate.order_stream()
+
     async def get_position(self, symbol: str) -> ExchangePosition | None:
         return await self.__delegate.get_position(symbol)
 
@@ -223,6 +238,23 @@ class ReadOnlyExchange(IExchange):
         return await self.__delegate.fetch_ohlcv(symbol, timeframe, limit=limit, since=since)
 
     async def get_current_price(self, symbol: str) -> float:
+        """The last price pushed for this instrument, or one fetched now.
+
+        A strategy asks this several times a tick -- for its stop, to decide,
+        for its target -- and each ask was a request against a budget the venue
+        counts. A price the venue pushed a moment ago answers all of them and
+        costs nothing.
+
+        A price too old to trust is not a cheap price, it is a wrong one, so
+        the age is checked and a stale one is fetched. That is why this reads
+        the cache and never writes it: what is in there is what the venue said,
+        and a value this method put there would be a price vouching for itself.
+        """
+
+        if self.__prices is not None:
+            pushed = self.__prices.fresh(self.clean_symbol(symbol), datetime.now(tz=UTC))
+            if pushed is not None:
+                return pushed
         return await self.__delegate.get_current_price(symbol)
 
     def get_all_futures_pairs(self) -> list[str]:
@@ -250,6 +282,9 @@ class ReadOnlyExchange(IExchange):
         client_order_id: str | None = None,
     ) -> dict[str, Any]:
         raise OrdersNotEnabledError(_refusal("cancel an order on"))
+
+    async def cancel_algo_order(self, symbol: str, algo_id: str) -> dict[str, Any]:
+        raise OrdersNotEnabledError(_refusal("cancel a conditional order of"))
 
     async def cancel_all_open_orders(self, symbol: str) -> dict[str, Any]:
         raise OrdersNotEnabledError(_refusal("cancel orders on"))
@@ -318,7 +353,7 @@ def build_venue(delegate: IExchange, authorization: OrderAuthorization | None) -
 def _refusal(action: str) -> str:
     return (
         f"this run cannot {action} a venue: it holds a read-only venue capability. "
-        "Orders open only with orders.mode 'enabled' in the config, --enable-orders "
+        "Orders open only with orders 'enabled' in the config, --enable-orders "
         "on the command, and an accepted release lock."
     )
 

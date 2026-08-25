@@ -13,10 +13,10 @@ import math
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
-from typing import Protocol
+from typing import Final, Protocol
 
 from ohlryn._validation import require_utc_datetime
-from ohlryn.live.exchange.base import IExchange
+from ohlryn.live.exchange.base import IExchange, UnsupportedOperation
 from ohlryn.live.models import (
     ExchangeOrder,
     ExchangePosition,
@@ -82,6 +82,20 @@ class PositionReconciliationKind(StrEnum):
     SIDE_CHANGED = "side_changed"
 
 
+#: Order types a venue may keep apart from its ordinary book. Held here rather
+#: than in a connector because the caller has to decide which path to try
+#: before it knows which venue answers.
+CONDITIONAL_ORDER_TYPES: Final = frozenset(
+    {
+        OrderType.STOP,
+        OrderType.STOP_MARKET,
+        OrderType.TAKE_PROFIT,
+        OrderType.TAKE_PROFIT_MARKET,
+        OrderType.TRAILING_STOP_MARKET,
+    }
+)
+
+
 class LiveExecutionError(Exception):
     """Base error for canonical live execution."""
 
@@ -138,6 +152,13 @@ class OrderIntent:
     reduce_only: bool = False
     timeout: timedelta | None = None
     role: ExecutionOrderRole = ExecutionOrderRole.PRIMARY
+    #: Whether this order is meant to sit on the book until it triggers or is
+    #: withdrawn. An ordinary order that outlives its deadline is cancelled,
+    #: because waiting forever for a fill is not a plan; a resting one is the
+    #: opposite, and its deadline is a polling cadence rather than a patience
+    #: limit. Said by the order rather than read off its role, because a stop
+    #: and a grid level rest for the same reason and are for different things.
+    rests: bool = False
     strategy_id: str | None = None
 
     def __post_init__(self) -> None:
@@ -189,6 +210,10 @@ class ExecutionOrderSnapshot:
     cancel_requested_at: datetime | None
     last_fill_at: datetime | None
     event_sequence: int
+    #: Whether this order was placed to sit on the book. Defaulted so a
+    #: checkpoint written before the field existed reads back as what it was:
+    #: every order in one was an ordinary order.
+    rests: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -313,6 +338,7 @@ class _ManagedOrder:
             price=self.intent.price,
             reduce_only=self.intent.reduce_only,
             role=self.intent.role,
+            rests=self.intent.rests,
             strategy_id=self.intent.strategy_id,
             status=self.status,
             cumulative_filled_quantity=self.cumulative_filled_quantity,
@@ -596,6 +622,17 @@ class LiveExecutionCoordinator:
                 if order.status.is_terminal:
                     changed.append(order.snapshot())
                     continue
+                if order.intent.rests:
+                    # This one was placed to sit there. Expiring it would
+                    # withdraw the thing it was placed to do, on a schedule
+                    # measured in seconds while what it waits for is measured
+                    # in hours. It is still polled -- that is how its fill is
+                    # seen -- so the deadline moves rather than being ignored.
+                    order.deadline = current + (order.intent.timeout or self._policy.order_timeout)
+                    order.updated_at = max(order.updated_at, current)
+                    await self._save_and_flush()
+                    changed.append(order.snapshot())
+                    continue
                 await self._request_cancel_unlocked(order, current)
                 changed.append(order.snapshot())
         return tuple(changed)
@@ -634,6 +671,7 @@ class LiveExecutionCoordinator:
                 price=snapshot.price,
                 reduce_only=snapshot.reduce_only,
                 role=snapshot.role,
+                rests=snapshot.rests,
                 strategy_id=snapshot.strategy_id,
                 timeout=timeout if timeout > timedelta(0) else self._policy.order_timeout,
             )
@@ -747,6 +785,26 @@ class LiveExecutionCoordinator:
         order.updated_at = max(order.updated_at, now)
         order.deadline = now + self._policy.cancel_confirmation_interval
         await self._save_and_flush()
+        await self._cancel_at_venue(order)
+
+    async def _cancel_at_venue(self, order: _ManagedOrder) -> None:
+        """Cancel where this kind of order lives, which is not one place.
+
+        A venue that keeps conditional orders on their own endpoint gives them
+        their own identifiers, and cancelling one through the ordinary path
+        finds nothing and reports success -- leaving a stop resting behind a
+        position that is gone. A venue whose conditional orders are ordinary
+        ones says so, and the ordinary path is taken.
+        """
+
+        if order.intent.order_type in CONDITIONAL_ORDER_TYPES and order.order_id:
+            try:
+                await self._exchange.cancel_algo_order(
+                    symbol=order.intent.symbol, algo_id=order.order_id
+                )
+                return
+            except UnsupportedOperation:
+                pass
         await self._exchange.cancel_order(
             symbol=order.intent.symbol,
             order_id=order.order_id,

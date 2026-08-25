@@ -40,11 +40,16 @@ def _complete_config(
                 "slippage": {"enabled": False, "model": "none", "rate": 0},
                 "funding": {"enabled": False},
             },
-            "calendar": "always_open",
             "execution_policy": {"event_order": "candle_event_order_v1"},
             "mark_policy": {"policy": "position_worst"},
             "liquidation_policy": {"maintenance_margin_rate": 0},
-            "strategies": [{"id": "demo", "instrument_ids": ["BTC-USDT"]}],
+            "strategies": [
+                {
+                    "id": "demo",
+                    "instrument_ids": ["BTC-USDT"],
+                    "calendar": "always_open",
+                }
+            ],
         }
     )
 
@@ -351,7 +356,7 @@ def test_complete_config_resolves_calendar_id_to_manifest_metadata(calendar_id, 
     from ohlryn.config import load_backtest_spec, parse_jsonc
 
     payload = parse_jsonc(_complete_config())
-    payload["calendar"] = calendar_id
+    payload["strategies"][0]["calendar"] = calendar_id
 
     calendar = load_backtest_spec(json.dumps(payload)).calendar
 
@@ -365,14 +370,14 @@ def test_complete_config_rejects_calendar_object_with_id_string_guidance():
     from ohlryn.config import SpecValidationError, load_backtest_spec, parse_jsonc
 
     payload = parse_jsonc(_complete_config())
-    payload["calendar"] = {
+    payload["strategies"][0]["calendar"] = {
         "id": "always_open",
         "kind": "always_open",
         "version": "1",
         "timezone": "UTC",
     }
 
-    with pytest.raises(SpecValidationError, match="calendar.*id string"):
+    with pytest.raises(SpecValidationError, match="calendar must be a non-empty string"):
         load_backtest_spec(json.dumps(payload))
 
 
@@ -393,8 +398,6 @@ def test_complete_config_rejects_removed_instrument_precision_fields(field, valu
         "account",
         "instruments",
         "cost_model",
-        "calendar",
-        "execution_policy",
         "mark_policy",
         "liquidation_policy",
     ],
@@ -565,7 +568,7 @@ def test_backtest_spec_constructor_detaches_typed_inputs_from_mutable_mappings()
     account = payload["account"]
     instruments = payload["instruments"]
     cost_model = payload["cost_model"]
-    calendar = payload["calendar"]
+    calendar = payload["strategies"][0]["calendar"]
     execution_policy = payload["execution_policy"]
     mark_policy = payload["mark_policy"]
     liquidation_policy = payload["liquidation_policy"]

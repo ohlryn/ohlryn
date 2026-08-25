@@ -494,7 +494,6 @@ def _spec_document() -> dict:
             "slippage": {"enabled": False, "model": "none", "rate": 0},
             "funding": {"enabled": False},
         },
-        "calendar": "always_open",
         "execution_policy": {"event_order": "candle_event_order_v1"},
         "mark_policy": {"policy": "position_worst"},
         "liquidation_policy": {"maintenance_margin_rate": 0.004},
@@ -505,6 +504,7 @@ def _spec_document() -> dict:
                 "id": "redacted_0b5fba314f889c17",
                 "class_name": "redacted_0394df5c8b59ca05",
                 "instrument_ids": ["BTC/USDT"],
+                "calendar": "always_open",
                 "timeframe": "1d",
             }
         ],

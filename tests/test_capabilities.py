@@ -52,7 +52,7 @@ def test_bundled_manifest_distinguishes_current_and_private_capabilities():
     run_artifact = manifest.capabilities["report.run_artifact"]
     assert run_artifact.state is CapabilityState.SUPPORTED
     assert "RunArtifact" in run_artifact.notes
-    assert "Release workflows remain later work" in run_artifact.notes
+    assert "deployment workflows are withdrawn" in run_artifact.notes
     seeded = manifest.capabilities["randomness.seeded"]
     assert seeded.state is CapabilityState.SUPPORTED
     assert "explicit seed" in seeded.notes
@@ -225,9 +225,9 @@ def test_instance_preflight_includes_constructor_required_capabilities():
             return dataframe
 
     strategy = Strategy("1h", object(), object(), object())
-    strategy.required_capabilities = frozenset({"strategy.callback.orders"})
+    strategy.required_capabilities = frozenset({"strategy.filters"})
 
-    with pytest.raises(UnavailableCapabilityError, match="strategy.callback.orders"):
+    with pytest.raises(UnavailableCapabilityError, match="strategy.filters"):
         preflight_strategy(strategy)
 
 

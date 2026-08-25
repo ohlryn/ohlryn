@@ -32,7 +32,6 @@ def _required_profile_payload():
             "slippage": disabled,
             "funding": {"enabled": False},
         },
-        "calendar": "always_open",
         "execution_policy": {"event_order": "candle_event_order_v1"},
         "mark_policy": {"policy": "position_worst"},
         "liquidation_policy": {"maintenance_margin_rate": 0},
@@ -306,7 +305,6 @@ def test_fingerprint_is_stable_under_key_ordering_differences():
         json.dumps(
             {
                 "strategies": [{"source": {"class": "Y", "module": "x"}, "id": "a"}],
-                "calendar": profile["calendar"],
                 "cost_model": dict(reversed(list(profile["cost_model"].items()))),
                 "execution_policy": dict(reversed(list(profile["execution_policy"].items()))),
                 "mark_policy": dict(reversed(list(profile["mark_policy"].items()))),

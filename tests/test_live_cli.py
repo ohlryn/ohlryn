@@ -9,6 +9,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from _bot_configs import with_strategy, write_bot
+
 from ohlryn.cli import main
 
 _DEMO_PLUGIN = '''
@@ -68,63 +70,58 @@ class DemoVenue(IExchange):
 
 def make_connector(**credentials):
     return DemoVenue(**credentials)
+'''
 
 
-class DemoStrategy:
-    def __init__(self, strategy_id, params, instrument_ids):
-        self.strategy_id = strategy_id
-        self.params = params
-        self.instrument_ids = instrument_ids
+_DEMO_STRATEGY = '''
+"""The strategy that run drives, in the workspace a class is found by name in."""
 
-    async def start(self, context): return None
-    async def on_tick(self, context): return ()
-    async def stop(self): return None
+from ohlryn.strategy import IStrategy
+
+
+class DemoStrategy(IStrategy):
+    can_short = False
+
+    async def calculate_indicators(self, pair, dataframe):
+        return dataframe
+
+    async def calculate_entry_trend(self, pair, dataframe):
+        return dataframe
+
+    async def calculate_exit_trend(self, pair, dataframe):
+        return dataframe
 '''
 
 
 def _offline_run(tmp_path: Path, *, config: dict | None = None) -> Path:
-    """Write a complete offline live run: workspace plugin, account, config."""
+    """One bot document, and the in-process venue and strategy it names.
+
+    One file where there used to be three. The plugin goes into a workspace
+    because that is where a class is found by name, which is how both modes
+    find one.
+    """
 
     workspace = tmp_path / "workspace"
-    workspace.mkdir()
+    (workspace / "strategies").mkdir(parents=True, exist_ok=True)
     (workspace / "demo.py").write_text(_DEMO_PLUGIN, encoding="utf-8")
+    (workspace / "strategies" / "demo_strategy.py").write_text(_DEMO_STRATEGY, encoding="utf-8")
 
-    (tmp_path / "account.jsonc").write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "account_id": "demo-account",
-                "exchange": "demo",
-                "market": "futures",
-                "position_mode": "one-way",
-                "credentials": {
-                    "api_key_env": "OHLRYN_DEMO_API_KEY",
-                    "secret_key_env": "OHLRYN_DEMO_SECRET_KEY",
-                },
-            }
-        ),
-        encoding="utf-8",
+    document = with_strategy(
+        id="demo",
+        class_name="DemoStrategy",
+        data_requirements={
+            "primary_timeframe": "1h",
+            "informative_timeframes": [],
+            "required_history_bars": 8,
+            "event_timing": "closed-candle-only",
+        },
+        strategy_params={},
     )
-
-    document = {
-        "schema_version": 1,
-        "workspace": "workspace",
-        "runtime": {"directory": "runtime", "tick_interval_seconds": 1},
-        "account": {"profile": "account.jsonc"},
-        "connector": "demo:make_connector",
-        "strategies": [
-            {
-                "strategy_id": "demo",
-                "strategy": {"loader": "demo:DemoStrategy"},
-                "instrument_ids": ["BTC/USDT:USDT"],
-            }
-        ],
-    }
+    document["workspace"] = {"source": "external", "path": str(workspace)}
+    document["venue"] = {**document["venue"], "connector": "demo:make_connector"}
     if config is not None:
         document.update(config)
-    path = tmp_path / "live.jsonc"
-    path.write_text(json.dumps(document), encoding="utf-8")
-    return path
+    return write_bot(tmp_path, document, name="bot.jsonc")
 
 
 def test_live_doctor_answers_for_a_config_without_reaching_a_venue(
@@ -145,82 +142,58 @@ def test_live_doctor_answers_for_a_config_without_reaching_a_venue(
     out = capsys.readouterr().out
     assert "orders: disabled" in out
     assert "strategy 'demo'" in out
-    assert "account: demo-account" in out
+    assert "venue: demo futures one-way" in out
     assert "status: ok" in out
     # 해석된 credential은 어디에도 나타나지 않는다.
     assert "demo-key" not in out
     assert "demo-secret" not in out
 
 
-def test_live_doctor_says_what_the_release_lock_check_did_not_prove(
+def test_live_doctor_says_what_verifying_a_run_did_not_prove(
     tmp_path: Path, monkeypatch, capsys
 ) -> None:
     """검증 한계를 말하지 않는 preflight는 하지 않은 검사를 한 것처럼 읽힌다.
 
-    이 릴리스는 lock의 모양·판정·엔진 동일성까지만 확인하고, 검증된
-    RunArtifact로부터 fingerprint를 다시 계산하지는 않는다.
+    이 릴리스는 전략이 가리킨 백테스트 실행의 manifest를 읽어 소스 지문을
+    대조하고 component를 다시 계산한다. 하지 않는 것은 build receipt와
+    verification receipt를 읽는 일이다 — Ohlryn은 둘 다 발행하지 않으므로
+    'verified'는 운영자가 검증한 실행을 가리켰다는 뜻이다.
     """
-
-    from ohlryn import __version__
 
     monkeypatch.setenv("OHLRYN_DEMO_API_KEY", "demo-key")
     monkeypatch.setenv("OHLRYN_DEMO_SECRET_KEY", "demo-secret")
-    digest = "a" * 64
-    lock = tmp_path / "release.lock"
-    lock.write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "semantic_fingerprint": digest,
-                "verified_run_fingerprint": digest,
-                "strategy_source_fingerprint": digest,
-                "strategy_config_fingerprint": digest,
-                "parameter_schedule_fingerprint": None,
-                "data_fingerprint": digest,
-                "execution_fingerprint": digest,
-                "engine": {
-                    "package_version": __version__,
-                    "build_version": "demo",
-                    "build_fingerprint": digest,
-                },
-                "generated_from": {"run_id": "demo-run", "manifest_fingerprint": digest},
-                "verification": {"artifact_fingerprint": digest, "verdict": "verified"},
-            }
-        ),
-        encoding="utf-8",
-    )
-    config = _offline_run(
-        tmp_path, config={"orders": {"mode": "enabled", "release_lock": "release.lock"}}
-    )
+    run = tmp_path / "runs" / "verified"
+    run.mkdir(parents=True)
+    config = _offline_run(tmp_path)
+    document = json.loads(config.read_text(encoding="utf-8"))
+    document["strategies"][0]["verified_run"] = str(run)
+    document["runtime"]["orders"] = "enabled"
+    config.write_text(json.dumps(document), encoding="utf-8")
 
-    assert main(["live", "doctor", "--config", str(config), "--enable-orders"]) == 0
+    # The run it names has no manifest, so assembling the bot refuses rather
+    # than opening the gate on the strength of a path being written down.
+    assert main(["live", "doctor", "--config", str(config)]) == 1
 
     out = capsys.readouterr().out
-    assert "orders: enabled" in out
-    assert "not checked: component fingerprints are not recomputed" in out
+    assert "cannot read the verified run's manifest" in out
+    assert "status: error" in out
 
 
-def test_live_doctor_refuses_a_strategy_that_does_not_answer_the_contract(
+def test_live_doctor_refuses_a_loader_that_does_not_name_a_strategy(
     tmp_path: Path, monkeypatch, capsys
 ) -> None:
-    """tick 루프가 부를 메서드가 없으면 첫 tick이 아니라 여기서 알아야 한다."""
+    """workspace에 없는 클래스를 가리키면 첫 tick이 아니라 여기서 알아야 한다."""
 
     monkeypatch.setenv("OHLRYN_DEMO_API_KEY", "demo-key")
     monkeypatch.setenv("OHLRYN_DEMO_SECRET_KEY", "demo-secret")
     config = _offline_run(tmp_path)
-    workspace = tmp_path / "workspace"
-    (workspace / "broken.py").write_text(
-        "class NotAStrategy:\n"
-        "    def __init__(self, **keywords):\n"
-        "        self.strategy_id = keywords['strategy_id']\n",
-        encoding="utf-8",
-    )
     document = json.loads(config.read_text(encoding="utf-8"))
-    document["strategies"][0]["strategy"]["loader"] = "broken:NotAStrategy"
+    document["strategies"][0]["class_name"] = "NotAStrategy"
     config.write_text(json.dumps(document), encoding="utf-8")
 
     assert main(["live", "doctor", "--config", str(config)]) == 1
 
     out = capsys.readouterr().out
-    assert "does not answer the live strategy contract" in out
+    # Named, with what the workspace does hold, rather than found at a tick.
+    assert "could not be loaded" in out
     assert "status: error" in out

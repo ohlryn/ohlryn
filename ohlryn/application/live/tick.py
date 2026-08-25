@@ -1,33 +1,35 @@
-"""The contract an external strategy implements to be driven live.
+"""What one tick is: what it hands over, and what it may ask for back.
 
-This is deliberately not the backtest :class:`~ohlryn.strategy.IStrategy`.
-That contract is a vectorized signal contract: it receives an instrument's whole
-executed timeline as a frame and answers with signal columns, and driving it
-live means owning candle assembly, indicator state, position bookkeeping and
-entry/exit resolution -- a live signal engine, which this package does not have
-and this runner does not pretend to be.
+The runner owns the process -- the lock, the venue, the coordinator, the order
+gate, the checkpoint, the cadence -- and knows nothing about strategies. Once
+per tick it hands a :class:`LiveContext` to a :class:`TickHandler` and routes
+whatever commands come back through the coordinator.
 
-What the runner owns is the process: a tick fires, something decides what it
-wants done, and the coordinator turns that into orders. So the live contract is
-that decision and nothing else. One method receives the clock, a read-only view
-of the venue and a read-only view of the order book, and answers with the
-commands it wants applied. Whoever owns a signal engine -- a consumer with its
-own, or a later slice of this package -- implements this in terms of theirs.
+That seam is internal. There is exactly one handler in this package, the live
+strategy driver, and exactly one contract a strategy author writes against,
+``ohlryn.strategy.IStrategy``. This is not a second one: nothing loads a
+handler from a config, and a run cannot be pointed at one.
+
+Keeping it a named port rather than folding it into the runner is what keeps
+``runner.py`` free of candles, indicators and positions -- and is what lets the
+process lifecycle be tested without a strategy at all.
 """
 
 from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Protocol
 
+from ohlryn.application.live.position_ledger import LivePositionLedger
 from ohlryn.live import (
     ExecutionOrderSnapshot,
     IExchange,
     LiveExecutionCoordinator,
     OrderIntent,
 )
+from ohlryn.strategy import Repository
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,9 +56,9 @@ OrderCommand = SubmitOrder | CancelOrder
 
 
 class LiveOrderBook:
-    """What a strategy may ask about the orders this process manages.
+    """What a handler may ask about the orders this process manages.
 
-    A read model rather than the coordinator itself: a strategy that held the
+    A read model rather than the coordinator itself: a handler that held the
     coordinator could submit around the runner, and the order gate would then
     be a convention rather than a boundary.
     """
@@ -104,7 +106,7 @@ class LiveContext:
 
     ``market`` is always the read-only venue view, even on a run that has been
     authorized to trade: order writes belong to the coordinator, which owns
-    order identity and the fill watermark, and a strategy that could write
+    order identity and the fill watermark, and a handler that could write
     directly would be keeping a second, unreconciled book.
     """
 
@@ -112,18 +114,49 @@ class LiveContext:
     market: IExchange
     order_book: LiveOrderBook
     orders_enabled: bool
+    #: Where this run keeps what it holds and what a strategy chose to
+    #: remember. Provided by the runner once the runtime directory is its own,
+    #: which is why a handler is handed it rather than opening a file itself.
+    store: Repository
+    #: What each strategy holds, on an account that reports one position per
+    #: symbol. A handler asks this rather than the venue, because the venue
+    #: nets and cannot say whose a position is.
+    ledger: LivePositionLedger
 
 
-class LiveStrategy(Protocol):
-    """One externally supplied decision maker, driven once per tick.
-
-    Deliberately not ``@runtime_checkable``: that check only asks whether the
-    attributes exist, so an object whose ``strategy_id`` is a number would pass
-    it and then produce order ids the coordinator cannot key on. Ask
-    :func:`is_live_strategy` instead of ``isinstance``.
-    """
+class TickHandler(Protocol):
+    """Whatever the runner asks once per tick, and how it is bracketed."""
 
     strategy_id: str
+
+    @property
+    def decision_retention(self) -> timedelta:
+        """How long one of this handler's orders has to stay recognisable.
+
+        The runner cannot know it: a handler recognises its own orders by ids
+        it recomputes, and only the handler knows how long a decision of its
+        own can still be remade. The coordinator forgets a terminal order after
+        its policy's TTL, so the run raises that TTL to the longest any handler
+        asks for. Asked here rather than guessed there.
+        """
+        ...
+
+    @property
+    def sizing_leverage(self) -> float:
+        """The multiple this handler sizes its stakes at.
+
+        Asked of the handler rather than read from the document, because it is
+        the strategy that declares it and the same declaration is what a
+        backtest sizes with. The runner needs it twice: to set the account up
+        before trading, and to turn a fill back into the stake it was opened
+        for.
+        """
+        ...
+
+    @property
+    def instrument_ids(self) -> tuple[str, ...]:
+        """The instruments this handler trades, which the account is set up for."""
+        ...
 
     async def start(self, context: LiveContext) -> None:
         """Prepare for the first tick. Raising here refuses the whole run."""
@@ -138,26 +171,11 @@ class LiveStrategy(Protocol):
         ...
 
 
-def is_live_strategy(candidate: object) -> bool:
-    """Whether an object answers every call the tick loop will make of it.
-
-    Hand-written rather than ``isinstance`` against a ``runtime_checkable``
-    protocol, which only checks that the attributes exist: an object whose
-    ``strategy_id`` is a number would pass that and then produce order ids the
-    coordinator cannot key on.
-    """
-
-    return all(
-        callable(getattr(candidate, name, None)) for name in ("start", "on_tick", "stop")
-    ) and isinstance(getattr(candidate, "strategy_id", None), str)
-
-
 __all__ = [
     "CancelOrder",
     "LiveContext",
     "LiveOrderBook",
-    "LiveStrategy",
+    "TickHandler",
     "OrderCommand",
     "SubmitOrder",
-    "is_live_strategy",
 ]

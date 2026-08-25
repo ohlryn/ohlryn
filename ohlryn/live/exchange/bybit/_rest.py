@@ -16,7 +16,7 @@ import hashlib
 import hmac
 import logging
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Final
@@ -28,7 +28,7 @@ from ohlryn.live.credentials import Secret
 from ohlryn.live.errors import BybitAPIError, LiveDependencyError
 from ohlryn.live.exchange.base import IExchange, UnsupportedOperation
 from ohlryn.live.exchange.rate_limit import AsyncRateLimiter
-from ohlryn.live.exchange.stream import _dumps, _loads
+from ohlryn.live.exchange.stream import MarketStreamBinding, OrderStreamBinding, _dumps, _loads
 from ohlryn.live.models import (
     AccountBalance,
     ExchangeExecution,
@@ -40,6 +40,7 @@ from ohlryn.live.models import (
     ObservedCostEvent,
     OrderSide,
     OrderStatus,
+    StreamType,
     TimeInForce,
 )
 from ohlryn.models.trade import OrderType
@@ -814,6 +815,33 @@ class BybitFuturesClient(IExchange):
             "id": str(response["result"].get("orderId") or order_id or ""),
             "status": "CANCELED",
         }
+
+    def market_stream(self, symbols: Sequence[str]) -> MarketStreamBinding:
+        """The public linear ticker topic, one per instrument."""
+
+        from ohlryn.live.exchange.bybit._stream import BybitStreamManager
+
+        return MarketStreamBinding(
+            manager=BybitStreamManager(stream_type=StreamType.FUTURES),
+            mark_price_streams={
+                symbol: f"tickers.{self.clean_symbol(symbol).upper()}" for symbol in symbols
+            },
+        )
+
+    def order_stream(self) -> OrderStreamBinding:
+        """The V5 private stream, which sends a topic only once it is asked for."""
+
+        from ohlryn.live.exchange.bybit._stream import BybitStreamManager
+
+        return OrderStreamBinding(
+            manager=BybitStreamManager(
+                stream_type=StreamType.PRIVATE,
+                api_key=self.api_key,
+                secret_key=self.secret_key,
+            ),
+            order_events=("order",),
+            subscriptions=("order",),
+        )
 
     async def cancel_all_open_orders(self, symbol: str) -> dict[str, Any]:
         await self.rate_limiter.acquire()

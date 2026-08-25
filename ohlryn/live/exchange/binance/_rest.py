@@ -33,7 +33,7 @@ import hashlib
 import hmac
 import logging
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Final
@@ -43,9 +43,9 @@ import pandas as pd
 
 from ohlryn.live.credentials import Secret
 from ohlryn.live.errors import BinanceAPIError, LiveDependencyError
-from ohlryn.live.exchange.base import IExchange
+from ohlryn.live.exchange.base import IExchange, UnsupportedOperation
 from ohlryn.live.exchange.rate_limit import AsyncRateLimiter
-from ohlryn.live.exchange.stream import _loads
+from ohlryn.live.exchange.stream import MarketStreamBinding, OrderStreamBinding, _loads
 from ohlryn.live.models import (
     AccountBalance,
     ExchangeExecution,
@@ -58,6 +58,7 @@ from ohlryn.live.models import (
     OrderFill,
     OrderSide,
     OrderStatus,
+    StreamType,
     TimeInForce,
 )
 from ohlryn.models.trade import OrderType
@@ -1051,6 +1052,48 @@ class BinanceFuturesClient(IExchange):
             signed=True,
         )
         return {"id": str(response.get("algoId", algo_id)), "status": "CANCELED"}
+
+    def market_stream(self, symbols: Sequence[str]) -> MarketStreamBinding:
+        """Mark price at one-second cadence, one stream per instrument."""
+
+        from ohlryn.live.exchange.binance._stream import BinanceStreamManager
+
+        return MarketStreamBinding(
+            manager=BinanceStreamManager(stream_type=StreamType.FUTURES),
+            mark_price_streams={
+                symbol: f"{self.clean_symbol(symbol).lower()}@markPrice@1s" for symbol in symbols
+            },
+        )
+
+    def order_stream(self) -> OrderStreamBinding:
+        """A listen-key user data stream, which pushes without being asked.
+
+        Refused on a rehearsal endpoint. This manager knows one websocket host
+        and it is the production one, so a testnet run that opened a stream
+        would be reading the live account's fills into a run trading a
+        different one. Refusing costs that run its push feed and nothing else,
+        because polling is what a fill is either way.
+        """
+
+        # Imported here: the stream manager needs this client to renew its
+        # listen key, so a module-level import would close a circle.
+        from ohlryn.live.exchange.binance._stream import BinanceStreamManager
+
+        if self.testnet:
+            raise UnsupportedOperation(
+                "the Binance stream manager publishes only a production websocket host, "
+                "so a testnet run reads its fills by polling"
+            )
+        return OrderStreamBinding(
+            manager=BinanceStreamManager(
+                stream_type=StreamType.PRIVATE,
+                api_key=self.api_key,
+                secret_key=self.secret_key,
+            ),
+            # An ordinary order and a conditional one live apart here, and
+            # publish apart. A stop is the order whose lateness costs most.
+            order_events=("ORDER_TRADE_UPDATE", "ALGO_UPDATE"),
+        )
 
     async def cancel_all_open_orders(self, symbol: str) -> dict[str, Any]:
         """Cancel every open order on a symbol."""

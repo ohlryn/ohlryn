@@ -85,6 +85,71 @@ def _parse_order_stream_payload(order_data: Mapping[str, Any]) -> ExchangeOrder:
     )
 
 
+#: What an ``ALGO_UPDATE`` status means for an order's life. A conditional
+#: order that triggered has become the market order that closes the position,
+#: so the account has moved and this run has to know before its next poll.
+#: Checked against a live account's frames on 2026-08-24.
+_ALGO_STATUS: Mapping[str, OrderStatus] = {
+    "TRIGGERED": OrderStatus.FILLED,
+    "FINISHED": OrderStatus.FILLED,
+    "CANCELED": OrderStatus.CANCELED,
+    "CANCELLED": OrderStatus.CANCELED,
+    "EXPIRED": OrderStatus.EXPIRED,
+    "NEW": OrderStatus.PENDING,
+    "WORKING": OrderStatus.PENDING,
+}
+
+
+def _parse_algo_stream_payload(algo_data: Mapping[str, Any]) -> ExchangeOrder | None:
+    """Read one ``ALGO_UPDATE`` ``o`` object into an order, or ``None``.
+
+    A conditional order on Binance lives on its own endpoint, under its own
+    identifier, and publishes its own event -- so a stop this run placed is
+    invisible on ``ORDER_TRADE_UPDATE`` and would only be seen by polling. That
+    is the one order whose lateness costs the most, which is why this is read
+    rather than left to the poll.
+
+    The payload is not the ordinary one. It names the algo id (``aid``) where
+    an order names ``i``, carries the trigger as ``tp`` and the filled quantity
+    as ``aq``, and states no client order id at all -- the coordinator matches
+    it by the id it stored when the venue acknowledged the placement.
+
+    ``None`` for a status this does not recognise, rather than a guess: an
+    invented status would be applied to a real order, and polling still answers
+    for it.
+    """
+
+    status = _ALGO_STATUS.get(str(algo_data.get("X", "")))
+    if status is None:
+        logger.debug("algo update with an unrecognised status: %r", algo_data.get("X"))
+        return None
+    filled = _float_field(algo_data, "aq")
+    average = _float_field(algo_data, "ap")
+    updated = algo_data.get("T") or algo_data.get("E")
+    return ExchangeOrder(
+        order_id=str(algo_data.get("aid", "")),
+        # Binance publishes none on an algo event. The coordinator owns the
+        # mapping from its own id to the venue's, and matches on that.
+        client_order_id="",
+        symbol=str(algo_data.get("s", "")),
+        status=status,
+        type=OrderType.STOP_MARKET,
+        side=OrderSide(str(algo_data.get("S", "SELL"))),
+        position_side=ExchangePositionSide(algo_data.get("ps") or "BOTH"),
+        price=_float_field(algo_data, "tp"),
+        avg_price=average,
+        orig_qty=_float_field(algo_data, "q"),
+        exec_qty=filled,
+        exec_quote=average * filled,
+        time_in_force=_parse_time_in_force(algo_data.get("f")),
+        updated_at=(
+            datetime.now(tz=UTC)
+            if updated is None
+            else datetime.fromtimestamp(int(updated) / 1000, tz=UTC)
+        ),
+    )
+
+
 class BinanceStreamManager(BaseStreamManager):
     """Binance USDⓈ-M futures market and user-data streams.
 
@@ -250,15 +315,24 @@ class BinanceStreamManager(BaseStreamManager):
         return request_id
 
     def parse_order_streams(self, stream_data: StreamData) -> list[ExchangeOrder]:
-        """Read an ``ORDER_TRADE_UPDATE``, or an empty list if it is not one."""
+        """Read an order event, ordinary or conditional, into orders.
 
-        if stream_data.stream != "ORDER_TRADE_UPDATE":
-            logger.warning("not an order stream: %s", stream_data.stream)
-            return []
+        Two events rather than one, because Binance keeps conditional orders on
+        their own endpoint and publishes their life under their own name. A run
+        that read only the ordinary one would hear every entry and exit in the
+        second it happened, and hear its stops a poll later.
+        """
+
         if not isinstance(stream_data.data, dict) or "o" not in stream_data.data:
-            logger.warning("order event without an order payload")
+            logger.warning("order event without an order payload: %s", stream_data.stream)
             return []
-        return [_parse_order_stream_payload(stream_data.data["o"])]
+        if stream_data.stream == "ORDER_TRADE_UPDATE":
+            return [_parse_order_stream_payload(stream_data.data["o"])]
+        if stream_data.stream == "ALGO_UPDATE":
+            parsed = _parse_algo_stream_payload(stream_data.data["o"])
+            return [] if parsed is None else [parsed]
+        logger.warning("not an order stream: %s", stream_data.stream)
+        return []
 
     def parse_mark_price_stream(self, stream_data: StreamData) -> MarkPrice | None:
         """Read a mark price update, or ``None`` if it is not one."""

@@ -48,11 +48,19 @@ status: error
 ## config가 무언가를 빠뜨렸을 때
 
 ```
-backtest error: invalid backtest config: profile requires calendar
+backtest error: invalid backtest config: profile requires cost_model
 ```
 
-`account`·`instruments`·`cost_model`·`calendar`·`execution_policy`·
-`mark_policy`·`liquidation_policy`는 필수입니다.
+`account`·`instruments`·`cost_model`·`execution_policy`·`mark_policy`·
+`liquidation_policy`는 필수입니다.
+
+## calendar를 run에 적었을 때
+
+```
+backtest error: invalid backtest config: calendar is stated by each strategy, not by the run
+```
+
+`calendar`는 `strategies[]` 항목에 씁니다. 생략하면 `always_open`입니다.
 
 ## 이 런타임이 못 하는 것을 요구했을 때
 
@@ -74,7 +82,7 @@ backtest error: this runtime does not read data field 'format'; remove it rather
 ## capability preflight 거부
 
 ```
-backtest error: Capability 'strategy.callback.orders' is unsupported; execution cannot continue
+backtest error: Capability 'strategy.filters' is unsupported; execution cannot continue
 ```
 
 전략이 오버라이드한 콜백에서 필요한 capability가 추론되고, 매니페스트가

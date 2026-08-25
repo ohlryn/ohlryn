@@ -175,9 +175,9 @@ Copy-on-Write 격리 계약을 약화시키지 않습니다.
 | entry | `custom_stake_amount(current_time, pair, current_rate, side)` | 45 | 주입된 자본 |
 | entry | `long_entry_target(context, tag)` | 2 | `EntryTargetContext` 롱 고가 돌파 트리거. gap이면 시가, 캔들 내면 목표가. 랭킹은 `EntryCandidate`를 돌려줄 수 있음 |
 | entry | `short_entry_target(context, tag)` | 2 | `EntryTargetContext` 숏 저가 돌파 트리거. gap이면 시가, 캔들 내면 목표가. 랭킹은 `EntryCandidate`를 돌려줄 수 있음 |
-| order | `get_entry_order(...)` | 1 | 주어진 가격의 시장가 주문 |
-| order | `get_exit_order(...)` | 0 | 주어진 가격의 시장가 주문 |
-| order | `get_adjust_order(...)` | 0 | 주어진 가격의 시장가 주문 |
+| order | `get_entry_order(...)` | 1 | 주어진 가격의 시장가 주문. 지정가 레벨은 두 모드가 함께 존중하고, 유효기간·재시도는 라이브 driver만 읽으며, 시장가 fallback은 캔들 해상도에서 시장가 주문이 된다 |
+| order | `get_exit_order(...)` | 0 | 위와 같으며, 전략이 선택한 청산에서만 묻는다 |
+| order | `get_adjust_order(...)` | 0 | 위와 같으며, 전략이 선택한 증감에서만 묻는다 |
 | exit/risk | `custom_exit(current_time, pair, trade, current_rate)` | 20 | `False` |
 | exit/risk | `custom_stop_loss(current_time, trade, current_rate, side, context)` | 41 | `None` |
 | exit/risk | `custom_take_profit(current_time, trade, current_rate, side, context)` | 16 | `None` |
@@ -293,8 +293,18 @@ preflight를 돌려야 합니다 — 비어 있지 않은 legacy `filters`는 �
 하므로, manifest가 supported로 표시하지 않은 capability를 필요로 하는 전략은 그
 동작 일부가 빠진 채 실행되는 대신 **런이 캔들 하나를 걷기도 전에** 거부됩니다.
 그 엔진은 필수 시그널 그룹, `bot_start`, 그리고 선택적 entry-control·risk-exit·
-adjustment·grid·ranking 콜백을 실행합니다. order와 filter 그룹은 미지원으로
+adjustment·grid·ranking·order 콜백을 실행합니다. filter 그룹은 미지원으로
 남습니다.
+
+라이브 전략 driver(`live.strategy_driver`)는 닫힌 캔들 위에서 같은 계약을
+실행합니다. 위 표의 모든 콜백과 함께 `can_short`·`exit_profit_only`·
+`max_open_trades`·`position_adjustment_enable`·선언된 레버리지를 읽습니다. 같은
+인스턴스 preflight를 적용한 뒤, 비어 있지 않은 `param_schedule`만 **이름을 들어**
+거부합니다. 그것은 경계에서 지표 상태를 바꾸는데 이 driver는 그 변형을 다시
+계산하지 않기 때문입니다. 같은 목록을 manifest 항목이 진술하므로 이 페이지 없이도
+패키지만으로 읽을 수 있습니다. 두 런타임은 무엇을 실행하는지에서 다르고, 콜백이 무엇을 *뜻하는지*
+에서는 다르지 않습니다. 둘 다 같은 `ohlryn.strategy.analyze_signals` pass로 세
+시그널 콜백을 합성합니다.
 
 현재 공개 지원 범위는 전략 소스 계약, 콜백 도메인 값, 주입 서비스 프로토콜,
 정체성을 보존하는 import, capability preflight, 신뢰 외부 workspace 로더, 그리고

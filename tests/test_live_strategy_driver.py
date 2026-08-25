@@ -1,0 +1,1931 @@
+"""One IStrategy, two modes, and the same closed-candle decisions.
+
+The claim this file exists to hold is the whole point of the live driver: a
+strategy written once for research decides the same things when a live process
+drives it. So the backtest's decisions are pinned first, on their own, and the
+live run is then held to that pinned sequence rather than to a second
+hand-written expectation -- an expectation written twice can be wrong twice in
+the same direction.
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from typing import NamedTuple
+
+import pytest
+from _live_driver_fixtures import (
+    EPOCH,
+    PAIR,
+    TIMEFRAME,
+    VENUE,
+    CrossoverStrategy,
+    FixedClock,
+    MemoryEventSink,
+    MemoryRepository,
+    MemoryTradeStore,
+    ReplayVenue,
+    candles,
+)
+
+from ohlryn.application.live import LiveContext, LiveOrderBook
+from ohlryn.application.live.driver import _STOP_LOSS, _VENUE_STOP
+from ohlryn.application.live.position_ledger import LivePositionLedger
+from ohlryn.backtest.engine import Backtester, StrategyRun
+from ohlryn.backtest.engine.data import HistoricalDataSource
+from ohlryn.backtest.engine.market import MarketType
+from ohlryn.live import (
+    ExchangeOrder,
+    ExchangePositionSide,
+    ExecutionOrderRole,
+    ExecutionPolicy,
+    OrderIntent,
+    OrderSide,
+    OrderStatus,
+    TimeInForce,
+)
+from ohlryn.models.trade import OrderSpec, OrderType, PositionSide
+
+STRATEGY_ID = "crossover"
+STEP = timedelta(hours=1)
+#: The candle whose tick submits the first entry, so a restart can land on it.
+_ENTRY_CANDLE = 4
+
+
+class _FrameSource(HistoricalDataSource):
+    """Serve one in-memory frame, windowed the way a file-backed source is."""
+
+    def __init__(self, frame, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self._frame = frame
+
+    def load_ohlcv_data(self, pair: str, timeframe: str):
+        key = (pair, timeframe)
+        if key not in self.dataframes:
+            self.dataframes[key] = self._frame[self._frame.index >= self.start_date].copy()
+        return super().load_ohlcv_data(pair, timeframe)
+
+
+def _backtester(frame=None) -> Backtester:
+    frame = candles() if frame is None else frame
+    start, end = EPOCH, EPOCH + STEP * len(frame)
+    session_map = {PAIR: "always_open"}
+    return Backtester(
+        start,
+        end,
+        [
+            StrategyRun(
+                timeframe=TIMEFRAME,
+                pairs=[PAIR],
+                strategy_cls=CrossoverStrategy,
+                strategy_id=STRATEGY_ID,
+            )
+        ],
+        data_dir="/nonexistent",
+        market_type="crypto",
+        exchange=VENUE,
+        initial_capital=1_000.0,
+        commission_rate=0.0,
+        slippage_rate=0.0,
+        margin_mode="cross",
+        maintenance_margin_rate=0.01,
+        apply_funding_fee=False,
+        pair_session_map=session_map,
+        data_provider=_FrameSource(
+            frame,
+            start_date=start,
+            end_date=end,
+            data_dir="/nonexistent",
+            market_type=MarketType.CRYPTO,
+            exchange=VENUE,
+            pair_session_map=session_map,
+        ),
+    )
+
+
+async def backtest_decisions(frame=None) -> tuple[tuple[str, str], ...]:
+    """What the backtest decided, for a caller already inside a loop."""
+
+    trades, _equity = await _backtester(frame).run_async()
+    return _decisions_of(trades)
+
+
+def backtest_decisions_sync(frame=None) -> tuple[tuple[str, str], ...]:
+    """The same answer for a caller that is not, such as one driving the CLI."""
+
+    trades, _equity = _backtester(frame).run()
+    return _decisions_of(trades)
+
+
+def _decisions_of(trades) -> tuple[tuple[str, str], ...]:
+    """Key each execution by the closed candle that decided it.
+
+    A trade transacts at the open of the candle it is recorded on, and the
+    signal that produced it belongs to the candle before -- so subtracting one
+    timeframe is what turns an execution back into the decision a live driver
+    has to reproduce.
+    """
+
+    decisions: list[tuple[str, str]] = []
+    for trade in trades:
+        decisions.append(("enter_long", (trade.entry_date - STEP).isoformat()))
+        if trade.exit_date is not None:
+            decisions.append(("exit", (trade.exit_date - STEP).isoformat()))
+    return tuple(sorted(decisions, key=lambda decision: (decision[1], decision[0])))
+
+
+async def test_backtest_decides_on_the_candle_that_closed_before_the_fill() -> None:
+    """Pin the sequence the live driver is later held to.
+
+    Written out rather than derived so that a change in the engine's causality
+    fails here, on the contract, instead of quietly moving both sides of the
+    parity check together.
+    """
+
+    assert await backtest_decisions() == (
+        ("enter_long", "2026-03-01T03:00:00+00:00"),
+        ("exit", "2026-03-01T06:00:00+00:00"),
+        ("enter_long", "2026-03-01T11:00:00+00:00"),
+        ("exit", "2026-03-01T15:00:00+00:00"),
+    )
+
+
+async def _drive(
+    frame=None,
+    *,
+    strategy_type=CrossoverStrategy,
+    params=None,
+    ticks_per_candle: int = 1,
+    restart_within: int | None = None,
+    defer_fills: bool = False,
+    reports_positions: bool = True,
+    informative: tuple[str, ...] = (),
+    publishes: tuple[str, ...] | None = None,
+    venue: ReplayVenue | None = None,
+    history_bars: int | None = None,
+    calendar=None,
+    expires_orders: bool = False,
+    entry_lead_seconds: float = 0.0,
+    tick_offsets: tuple[float, ...] | None = None,
+) -> tuple[tuple[tuple[str, str], ...], _Run]:
+    """Drive one IStrategy through the live driver over the same candles.
+
+    Every tick lands one second into a candle, which is where a scheduler
+    firing on a period puts it: the candle before has just closed and is the
+    only one a decision may read. ``ticks_per_candle`` fires the same candle
+    more than once, which is what a five-second tick over an hourly strategy
+    actually does. ``restart_within`` replaces both the coordinator and the
+    driver between two ticks of one candle, which is the restart that matters:
+    a process that comes back inside the same candle faces the closed candle it
+    has already answered, with nothing in memory to say so.
+    """
+
+    from ohlryn.application.live import LiveStrategyDriver, StrategyDataRequirements
+    from ohlryn.application.live.position_ledger import LedgerFedSink, LivePositionLedger
+    from ohlryn.live import LiveExecutionCoordinator
+
+    frame = candles() if frame is None else frame
+    venue = venue or ReplayVenue(
+        frame,
+        defer_fills=defer_fills,
+        reports_positions=reports_positions,
+        series=publishes if publishes is not None else informative,
+    )
+    clock = FixedClock(venue.now)
+    repository, sink = MemoryRepository(), MemoryEventSink()
+    # The same wiring a run assembles: fills reach the ledger through the very
+    # events the log records, so a check cannot pass on a path a run does not
+    # take.
+    store = MemoryTradeStore()
+    ledger = LivePositionLedger(store)
+    fed = LedgerFedSink(ledger, sink, {STRATEGY_ID: 1})
+
+    def coordinate() -> LiveExecutionCoordinator:
+        # A run's coordinator is polled every tick, which is where an order
+        # reaches its deadline and is withdrawn. Off by default here: most
+        # checks are about what a strategy decides, and a decision does not
+        # wait on a withdrawal. A check that *is* about one turns it on, and
+        # gets timings short enough to watch inside a candle.
+        policy = ExecutionPolicy(
+            order_timeout=timedelta(seconds=2),
+            cancel_confirmation_interval=timedelta(seconds=1),
+        )
+        return LiveExecutionCoordinator(
+            venue,
+            repository,
+            fed,
+            clock=clock,
+            policy=policy if expires_orders else None,
+        )
+
+    def build() -> LiveStrategyDriver:
+        return LiveStrategyDriver(
+            strategy_id=STRATEGY_ID,
+            strategy_type=strategy_type,
+            params=params or {},
+            instrument_ids=(PAIR,),
+            requirements=StrategyDataRequirements(
+                primary_timeframe=TIMEFRAME,
+                informative_timeframes=informative,
+                required_history_bars=(len(frame) if history_bars is None else history_bars),
+                event_timing="closed-candle-only",
+            ),
+            capital_weight=1_000.0,
+            calendar=calendar,
+            entry_lead_seconds=entry_lead_seconds,
+        )
+
+    coordinator = coordinate()
+    driver, started = build(), False
+    decisions: list[tuple[str, str]] = []
+    placed: list = []
+    for index, opened in enumerate(frame.index):
+        offsets = tick_offsets or tuple(1 + repeat for repeat in range(ticks_per_candle))
+        for repeat, offset in enumerate(offsets):
+            now = opened.to_pydatetime() + timedelta(seconds=offset)
+            venue.now = now
+            clock.set(now)
+            context = LiveContext(
+                now=now,
+                market=venue,
+                order_book=LiveOrderBook(coordinator),
+                orders_enabled=True,
+                store=store,
+                ledger=ledger,
+            )
+            if expires_orders:
+                # The order a runner drives them in: the coordinator polls what
+                # is due, and the handler is asked afterwards.
+                await coordinator.tick(now)
+            if not started:
+                await driver.start(context)
+                started = True
+            for command in await driver.on_tick(context):
+                decisions.append((_kind(command), (opened.to_pydatetime() - STEP).isoformat()))
+                placed.append(command.intent)
+                await coordinator.submit(command.intent)
+            if restart_within == index and repeat == 0:
+                await driver.stop()
+                coordinator = coordinate()
+                await coordinator.recover(list(await venue.get_open_orders()))
+                # A restart takes the ledger back from the store, which is what
+                # a process that kept nothing in memory would do.
+                await ledger.restore()
+                driver, started = build(), False
+    await driver.stop()
+    return tuple(decisions), _Run(
+        venue=venue,
+        coordinator=coordinator,
+        events=sink.events,
+        ledger=ledger,
+        placed=tuple(placed),
+    )
+
+
+def _kind(command) -> str:
+    intent = command.intent
+    if intent.reduce_only:
+        return "exit"
+    return "enter_long" if intent.side is OrderSide.BUY else "enter_short"
+
+
+class _Run(NamedTuple):
+    venue: object
+    coordinator: object
+    events: list
+    ledger: object
+    #: Every intent the driver asked for, in order. What a check about *how* an
+    #: order reaches the venue reads, as against what the venue did with it.
+    placed: tuple
+
+
+async def test_the_driver_decides_what_the_backtest_decided() -> None:
+    """The whole claim: one strategy, two modes, the same closed-candle decisions."""
+
+    decisions, _run = await _drive()
+
+    assert decisions == await backtest_decisions()
+
+
+async def test_the_same_closed_candle_seen_again_decides_once() -> None:
+    """A five-second tick over an hourly strategy is not five decisions."""
+
+    decisions, _run = await _drive(ticks_per_candle=4)
+
+    assert decisions == await backtest_decisions()
+
+
+async def test_a_closed_candle_is_analyzed_once_however_often_it_is_ticked() -> None:
+    """The indicators of a candle that has closed cannot answer differently.
+
+    Recomputing them per tick would be right and wasteful: an hourly strategy
+    on a five-second tick would walk its whole history seven hundred times an
+    hour for one decision. What is pinned here is the work, not the outcome --
+    the outcome is pinned by the parity checks above.
+    """
+
+    frame = candles()
+    _CountingStrategy.passes = 0
+    once, _ = await _drive(frame, strategy_type=_CountingStrategy)
+    passes_once = _CountingStrategy.passes
+
+    _CountingStrategy.passes = 0
+    repeatedly, _ = await _drive(frame, strategy_type=_CountingStrategy, ticks_per_candle=4)
+
+    assert repeatedly == once
+    assert passes_once == len(frame) - 1
+    assert _CountingStrategy.passes == passes_once
+
+
+class _CountingStrategy(CrossoverStrategy):
+    """The crossover, counting how often it was asked to analyze anything."""
+
+    passes = 0
+
+    async def calculate_indicators(self, pair, dataframe):
+        type(self).passes += 1
+        return await super().calculate_indicators(pair, dataframe)
+
+
+async def test_a_restart_does_not_repeat_the_entry_its_position_already_shows() -> None:
+    """Restarting on the candle it entered on must not ask for a second position.
+
+    The restart lands immediately after the entry, so the rebuilt driver reads
+    the same closed candle again and the signal on it is still an entry. What
+    stops the second order is the position the first one opened.
+    """
+
+    decisions, run = await _drive(restart_within=_ENTRY_CANDLE, ticks_per_candle=2)
+
+    assert decisions == await backtest_decisions()
+    assert len(run.venue.orders) == len(decisions)
+
+
+async def test_a_restart_waits_out_the_order_it_placed_and_has_not_had_filled() -> None:
+    """An order still working is not an invitation to ask for a second position.
+
+    The venue acknowledges and does not fill, so the restarted driver recovers
+    a pending order on the instrument and declines to decide about it again.
+    """
+
+    decisions, run = await _drive(
+        restart_within=_ENTRY_CANDLE, ticks_per_candle=2, defer_fills=True
+    )
+
+    assert decisions == (("enter_long", "2026-03-01T03:00:00+00:00"),)
+    assert len(run.venue.orders) == 1
+
+
+async def test_a_restart_recognises_its_own_decision_when_nothing_else_shows_it() -> None:
+    """The last guard, on its own: the id a restarted process recomputes.
+
+    The entry filled, so no order is pending -- and this venue's position
+    endpoint has not caught up, so the account looks flat. Neither the cursor
+    (a restart drops it), nor the pending-order check, nor the position can
+    stop a second entry here. What does is that the same closed candle yields
+    the same client order id, and the coordinator already holds it.
+    """
+
+    decisions, run = await _drive(
+        restart_within=_ENTRY_CANDLE, ticks_per_candle=2, reports_positions=False
+    )
+
+    assert decisions.count(("enter_long", "2026-03-01T03:00:00+00:00")) == 1
+
+
+async def test_an_informative_timeframe_is_kept_refreshed_beside_the_primary() -> None:
+    """A declaration a backtest loads is a declaration a live run subscribes to."""
+
+    decisions, run = await _drive(informative=("4h",))
+
+    assert decisions == await backtest_decisions()
+    assert "4h" in run.venue.requested_timeframes
+
+
+async def test_a_declared_timeframe_the_venue_does_not_publish_refuses_the_run() -> None:
+    """Absent is not empty. A strategy must not decide with an input missing."""
+
+    from ohlryn.application.live.errors import LiveConfigError
+
+    with pytest.raises(LiveConfigError, match="published none"):
+        await _drive(informative=("4h",), publishes=(TIMEFRAME,))
+
+
+async def test_the_driver_brackets_the_strategy_with_both_lifecycle_callbacks() -> None:
+    """A live process has a shutdown path, so bot_end is a call it can make."""
+
+    _LifecycleStrategy.calls = []
+    _decisions, _run = await _drive(strategy_type=_LifecycleStrategy)
+
+    assert _LifecycleStrategy.calls == ["bot_start", "bot_end"]
+
+
+class _LifecycleStrategy(CrossoverStrategy):
+    """The crossover, recording the brackets it was run inside."""
+
+    calls: list[str] = []
+
+    async def bot_start(self) -> None:
+        type(self).calls = [*type(self).calls, "bot_start"]
+
+    async def bot_end(self) -> None:
+        type(self).calls = [*type(self).calls, "bot_end"]
+
+
+async def test_a_strategy_that_declares_only_its_warm_up_still_decides() -> None:
+    """A venue publishes the candle in progress, and it is never readable.
+
+    A history budget of exactly what was declared would leave one fewer closed
+    candle than that forever, so a strategy whose window is its own warm-up
+    would hold an indicator that is empty on every row -- and the run would
+    report success having signalled nothing.
+    """
+
+    decisions, _run = await _drive(history_bars=0)
+
+    assert decisions == await backtest_decisions()
+
+
+async def test_a_decision_skipped_for_a_working_order_is_taken_when_it_settles() -> None:
+    """A transient reason to skip is not a reason to skip until the next candle.
+
+    An order from the previous candle still working means "not now", not
+    "never": the signal is still standing when it settles, and an exit told to
+    wait a whole candle is a whole candle of unwanted exposure.
+    """
+
+    frame = candles()
+    venue = ReplayVenue(frame)
+    book = _PendingOnce()
+    driver = await _started(venue, frame, book)
+    opened = frame.index[_ENTRY_CANDLE].to_pydatetime()
+
+    working = await driver.on_tick(_context(venue, book, opened + timedelta(seconds=1)))
+    settled = await driver.on_tick(_context(venue, book, opened + timedelta(seconds=2)))
+
+    assert working == ()
+    assert [_kind(command) for command in settled] == ["enter_long"]
+
+
+async def test_one_instruments_bad_tick_keeps_neither_the_other_nor_its_own_candle() -> None:
+    """A price read that timed out must not discard what was already decided.
+
+    Nor may it mark its own candle answered: the instrument that failed is
+    asked again while the candle is still current.
+    """
+
+    frame = candles()
+    venue = ReplayVenue(frame, prices_fail_for=(_SECOND_PAIR,))
+    book = _AlwaysEmpty()
+    driver = await _started(venue, frame, book, instruments=(PAIR, _SECOND_PAIR))
+    opened = frame.index[_ENTRY_CANDLE].to_pydatetime()
+
+    first = await driver.on_tick(_context(venue, book, opened + timedelta(seconds=1)))
+
+    assert [command.intent.symbol for command in first] == [PAIR]
+
+    venue._prices_fail_for = frozenset()
+    second = await driver.on_tick(_context(venue, book, opened + timedelta(seconds=2)))
+
+    assert [command.intent.symbol for command in second] == [_SECOND_PAIR]
+
+
+#: A second instrument the replay venue serves from the same series.
+_SECOND_PAIR = "OTHER/USDT:USDT"
+
+
+class _AlwaysEmpty:
+    """An order book holding nothing, so the guards under test are the driver's."""
+
+    def get(self, client_order_id: str) -> None:
+        return None
+
+    def all(self, symbol: str | None = None) -> tuple:
+        return ()
+
+    def has_pending(self, symbol: str, **_keywords: object) -> bool:
+        return False
+
+
+class _PendingOnce(_AlwaysEmpty):
+    """One order working, then none: the settling this driver has to notice."""
+
+    def __init__(self) -> None:
+        self.asked = 0
+
+    def has_pending(self, symbol: str, **_keywords: object) -> bool:
+        self.asked += 1
+        return self.asked == 1
+
+
+def _context(venue, book, now, ledger=None):
+    from ohlryn.application.live.position_ledger import LivePositionLedger
+
+    store = MemoryTradeStore()
+    return LiveContext(
+        now=now,
+        market=venue,
+        order_book=book,
+        orders_enabled=True,
+        store=store,
+        ledger=ledger or LivePositionLedger(store),
+    )
+
+
+async def _started(
+    venue,
+    frame,
+    book,
+    instruments=(PAIR,),
+    strategy_type=CrossoverStrategy,
+    calendar=None,
+    stop_loss_placement="local",
+    take_profit_placement="local",
+):
+    """A driver bound to one venue and walked up to the entry candle."""
+
+    from ohlryn.application.live import LiveStrategyDriver, StrategyDataRequirements
+
+    driver = LiveStrategyDriver(
+        strategy_id=STRATEGY_ID,
+        strategy_type=strategy_type,
+        params={},
+        instrument_ids=instruments,
+        requirements=StrategyDataRequirements(
+            primary_timeframe=TIMEFRAME,
+            required_history_bars=len(frame),
+        ),
+        capital_weight=1_000.0,
+        calendar=calendar,
+        stop_loss_placement=stop_loss_placement,
+        take_profit_placement=take_profit_placement,
+    )
+    venue.now = frame.index[-1].to_pydatetime()
+    await driver.start(_context(venue, book, venue.now))
+    return driver
+
+
+async def test_the_driver_enters_short_when_the_row_asks_and_the_strategy_allows_it() -> None:
+    """The live side reads the entry rule, not only the backtest side."""
+
+    frame = candles()
+    venue = ReplayVenue(frame)
+    driver = await _started(venue, frame, _AlwaysEmpty(), strategy_type=_ShortStrategy)
+    opened = frame.index[_ENTRY_CANDLE].to_pydatetime()
+
+    commands = await driver.on_tick(_context(venue, _AlwaysEmpty(), opened + timedelta(seconds=1)))
+
+    assert [_kind(command) for command in commands] == ["enter_short"]
+
+
+async def test_a_signalled_exit_is_withheld_from_a_losing_position_when_told_to() -> None:
+    """The live side reads the exit rule too, including what withholds it."""
+
+    frame = candles()
+    opened = frame.index[_EXIT_CANDLE].to_pydatetime()
+
+    withheld = await _tick_holding(frame, opened, _HoldsLosersStrategy)
+    taken = await _tick_holding(frame, opened, _ExitsAnywayStrategy)
+
+    assert withheld == ()
+    assert [_kind(command) for command in taken] == ["exit"]
+
+
+async def _tick_holding(frame, opened, strategy_type):
+    """One tick of a strategy already holding a position bought far too high."""
+
+    from ohlryn.application.live.position_ledger import LivePositionLedger
+
+    venue = ReplayVenue(frame)
+    book = _AlwaysEmpty()
+    ledger = LivePositionLedger(MemoryTradeStore())
+    await ledger.apply_fill(
+        pair=PAIR,
+        strategy_id=STRATEGY_ID,
+        side=OrderSide.BUY,
+        quantity=2.0,
+        price=10_000.0,
+        at=opened,
+        order_id="seed",
+        client_order_id="seed",
+    )
+    driver = await _started(venue, frame, book, strategy_type=strategy_type)
+    return await driver.on_tick(_context(venue, book, opened + timedelta(seconds=1), ledger=ledger))
+
+
+#: The candle whose closed row says to exit, so a position can be offered one.
+_EXIT_CANDLE = 7
+
+
+class _ShortStrategy(CrossoverStrategy):
+    """The crossover, taken the other way round."""
+
+    can_short = True
+
+    async def calculate_entry_trend(self, pair, dataframe):
+        frame = dataframe.copy()
+        frame["enter_long"] = 0
+        frame["enter_short"] = (frame["fast_ma"] > frame["slow_ma"]).astype(int)
+        return frame
+
+
+class _ExitsAnywayStrategy(CrossoverStrategy):
+    """Closes on the signal whatever the position is worth."""
+
+    exit_profit_only = False
+
+
+class _HoldsLosersStrategy(_ExitsAnywayStrategy):
+    """The same, told to wait for the position to be worth something."""
+
+    exit_profit_only = True
+
+
+async def test_a_run_whose_candles_all_fall_outside_its_sessions_refuses_to_start() -> None:
+    """The calendar filters the timeline, with the function the backtest uses.
+
+    These candles are a Sunday. Under a session calendar none of them survives,
+    and a strategy handed nothing is refused rather than left ticking over an
+    empty frame.
+    """
+
+    from ohlryn.application.live.errors import LiveConfigError
+    from ohlryn.calendar import get_calendar
+
+    with pytest.raises(LiveConfigError, match="published none"):
+        await _drive(calendar=get_calendar("nyse_rth"))
+
+
+async def test_the_driver_does_not_send_while_the_market_it_named_is_closed() -> None:
+    """A backtest has no candle outside its calendar and so cannot act there.
+
+    A live process has a clock that keeps running. What stops it acting on a
+    standing signal at 06:00 is asking the calendar, and the deferral leaves the
+    candle undecided so the signal is taken when the session opens.
+    """
+
+    from ohlryn.calendar import get_calendar
+
+    # A Monday, so enough of the frame overlaps a real session to survive the
+    # filter and warm the strategy's averages.
+    frame = candles(start=datetime(2026, 3, 2, 14, tzinfo=UTC))
+    closed, opened = await _drive_at(frame, get_calendar("nyse_rth"), _AlwaysEntering)
+
+    assert closed == ()
+    assert [_kind(command) for command in opened] == ["enter_long"]
+
+
+class _AlwaysEntering(CrossoverStrategy):
+    """Wants in on every closed candle, so what varies is only the calendar."""
+
+    async def calculate_entry_trend(self, pair, dataframe):
+        frame = dataframe.copy()
+        frame["enter_long"] = 1
+        return frame
+
+    async def calculate_exit_trend(self, pair, dataframe):
+        frame = dataframe.copy()
+        frame["exit_long"] = 0
+        return frame
+
+
+async def _drive_at(frame, calendar, strategy_type):
+    """One tick while this calendar is shut, and one after it opens again.
+
+    Both read the same last closed candle: the deferral leaves it undecided,
+    which is the whole point -- a signal is not walked past because the clock
+    happened to move while the market was closed.
+    """
+
+    venue = ReplayVenue(frame)
+    book = _AlwaysEmpty()
+    driver = await _started(venue, frame, book, strategy_type=strategy_type, calendar=calendar)
+    # 22:00 UTC is past the 21:00 close; 15:00 the next day is inside the
+    # session that follows, with the same candle still the last one closed.
+    opened_at = frame.index[0].to_pydatetime()
+    before = opened_at.replace(hour=22) + timedelta(seconds=1)
+    inside = opened_at.replace(hour=15) + timedelta(days=1, seconds=1)
+    venue.now = before
+    closed = await driver.on_tick(_context(venue, book, before))
+    venue.now = inside
+    return closed, await driver.on_tick(_context(venue, book, inside))
+
+
+class _StoppedStrategy(CrossoverStrategy):
+    """Holds a stop a fixed distance under the entry."""
+
+    stop_at = 90.0
+
+    async def custom_stop_loss(self, current_time, trade, current_rate, side, context):
+        return self.stop_at
+
+
+async def test_a_local_stop_closes_at_market_when_the_price_breaches_it() -> None:
+    """What a backtest does, and what protects nothing while the process is down."""
+
+    submitted = await _tick_with_stop(placement="local", price=80.0)
+
+    assert [command.intent.order_type for command in submitted] == [OrderType.MARKET]
+    assert submitted[0].intent.reduce_only
+    assert submitted[0].intent.side is OrderSide.SELL
+
+
+async def test_a_local_stop_that_is_not_breached_asks_for_no_stop() -> None:
+    """The tick goes on to the ordinary decision, and no stop is sent.
+
+    Asserted on the decision the id carries rather than on the tick being
+    silent: this candle's signal is an exit, and an exit that a *signal* asked
+    for is not the stop firing.
+    """
+
+    submitted = await _tick_with_stop(placement="local", price=120.0)
+
+    assert not [
+        command
+        for command in submitted
+        if f":{_STOP_LOSS}:" in getattr(command, "intent", command).client_order_id
+    ]
+
+
+async def test_a_venue_stop_rests_at_the_exchange_before_it_is_breached() -> None:
+    """The half that outlives the process: an order is there while nothing happens."""
+
+    (resting,) = await _tick_with_stop(placement="venue", price=120.0)
+
+    assert resting.intent.order_type is OrderType.STOP_MARKET
+    assert resting.intent.price == 90.0
+    assert resting.intent.reduce_only
+    assert resting.intent.role is ExecutionOrderRole.PROTECTIVE
+
+
+async def test_a_moved_stop_is_placed_before_the_one_it_replaces_is_withdrawn() -> None:
+    """There is no tick on which the position has no stop at all.
+
+    Cancelling first would open that window every time the stop moves, which
+    for a trailing stop is every tick. So the new level goes on first, and the
+    old one is withdrawn only once the new one is resting.
+    """
+
+    frame = candles()
+    venue = ReplayVenue(frame)
+    book = _RestingBook()
+    ledger = await _holding(frame)
+    driver = await _started(
+        venue, frame, book, strategy_type=_StoppedStrategy, stop_loss_placement="venue"
+    )
+    now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
+
+    placed = await driver.on_tick(_context(venue, book, now, ledger=ledger))
+    book.rest(placed)
+    driver._strategy.stop_at = 95.0
+    moved = await driver.on_tick(_context(venue, book, now + timedelta(seconds=1), ledger=ledger))
+    book.rest(moved)
+    settled = await driver.on_tick(_context(venue, book, now + timedelta(seconds=2), ledger=ledger))
+
+    assert [type(command).__name__ for command in moved] == ["SubmitOrder"]
+    assert moved[0].intent.price == 95.0
+    # Only now, with the new level resting, is the old one withdrawn.
+    assert [type(command).__name__ for command in settled] == ["CancelOrder"]
+    assert settled[0].client_order_id.endswith(":90")
+
+
+async def test_a_stop_left_by_a_position_that_ended_is_withdrawn() -> None:
+    """A stop outlives the position it was placed for, and must not.
+
+    Nothing above this reaches an instrument once the position is gone -- the
+    stop and the target are both asked only of a position -- so a stop placed
+    to close a long would sit on the book with nothing to close, and the next
+    time price reached it, it would open a short.
+    """
+
+    frame = candles()
+    venue = ReplayVenue(frame)
+    book = _RestingBook()
+    ledger = await _holding(frame)
+    driver = await _started(
+        venue, frame, book, strategy_type=_StoppedStrategy, stop_loss_placement="venue"
+    )
+    now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
+    book.rest(await driver.on_tick(_context(venue, book, now, ledger=ledger)))
+
+    # The position ends -- by an exit, a manual close, anything. The order that
+    # was guarding it is still on the venue.
+    flat = LivePositionLedger(MemoryTradeStore())
+    withdrawn = await driver.on_tick(_context(venue, book, now + timedelta(seconds=1), ledger=flat))
+
+    assert [type(command).__name__ for command in withdrawn] == ["CancelOrder"]
+    assert _VENUE_STOP in withdrawn[0].client_order_id
+
+
+async def test_a_conditional_order_this_run_did_not_place_is_left_alone() -> None:
+    """The line the cleanup does not cross.
+
+    Withdrawing what this run placed is tidying up after itself. Cancelling a
+    conditional order somebody else left is destroying an instruction this
+    process did not give, and which of the two opinions about the position is
+    right is not something it can work out.
+    """
+
+    frame = candles()
+    venue = ReplayVenue(frame)
+    book = _RestingBook()
+    driver = await _started(
+        venue, frame, book, strategy_type=_StoppedStrategy, stop_loss_placement="venue"
+    )
+    now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
+    # A stop resting at the venue that this run's order book knows nothing of.
+    venue.orders["someone-elses-stop"] = ExchangeOrder(
+        order_id="9001",
+        client_order_id="someone-elses-stop",
+        symbol=PAIR,
+        status=OrderStatus.PENDING,
+        type=OrderType.STOP_MARKET,
+        side=OrderSide.SELL,
+        position_side=ExchangePositionSide.BOTH,
+        price=90.0,
+        avg_price=0.0,
+        orig_qty=1.0,
+        exec_qty=0.0,
+        exec_quote=0.0,
+        time_in_force=TimeInForce.GTC,
+        updated_at=now,
+    )
+    flat = LivePositionLedger(MemoryTradeStore())
+
+    commands = await driver.on_tick(_context(venue, book, now, ledger=flat))
+
+    assert commands == ()
+
+
+async def test_a_resting_stop_is_not_expired_by_the_order_timeout() -> None:
+    """A protective order exists to rest until it triggers.
+
+    The coordinator cancels an order that outlives its deadline, and the
+    default deadline is measured in seconds while the position it guards is
+    measured in hours. Expiring it would cancel the protection it was placed
+    to give.
+    """
+
+    from datetime import UTC, datetime
+
+    from ohlryn.live import ExecutionStatus, LiveExecutionCoordinator
+
+    venue = ReplayVenue(candles(), defer_fills=True)
+    clock = FixedClock(datetime(2026, 3, 1, tzinfo=UTC))
+    coordinator = LiveExecutionCoordinator(
+        venue, MemoryRepository(), MemoryEventSink(), clock=clock
+    )
+    await coordinator.submit(
+        OrderIntent(
+            client_order_id="stop-1",
+            symbol=PAIR,
+            side=OrderSide.SELL,
+            order_type=OrderType.STOP_MARKET,
+            amount=1.0,
+            price=90.0,
+            reduce_only=True,
+            role=ExecutionOrderRole.PROTECTIVE,
+            rests=True,
+        )
+    )
+
+    clock.set(clock.now() + timedelta(hours=2))
+    await coordinator.tick(clock.now())
+
+    resting = coordinator.get_order("stop-1")
+    assert resting is not None
+    assert resting.status is not ExecutionStatus.CANCEL_PENDING
+    assert not resting.status.is_terminal
+
+
+async def test_both_leaves_a_venue_stop_and_still_closes_locally() -> None:
+    """The arrangement a deployment wants: a net that outlives the bot, and the rule.
+
+    On a breach the resting order is cancelled first: a stop left behind a
+    closed position is the one that opens the next one.
+    """
+
+    frame = candles()
+    venue = ReplayVenue(frame)
+    book = _RestingBook()
+    ledger = await _holding(frame)
+    driver = await _started(
+        venue, frame, book, strategy_type=_StoppedStrategy, stop_loss_placement="both"
+    )
+    now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
+
+    quiet = await driver.on_tick(_context(venue, book, now, ledger=ledger))
+    book.rest(quiet)
+    venue.price_override = 80.0
+    breached = await driver.on_tick(
+        _context(venue, book, now + timedelta(seconds=1), ledger=ledger)
+    )
+
+    assert [command.intent.order_type for command in quiet] == [OrderType.STOP_MARKET]
+    assert [type(command).__name__ for command in breached] == ["CancelOrder", "SubmitOrder"]
+    assert breached[1].intent.order_type is OrderType.MARKET
+
+
+async def _holding(frame):
+    """A ledger holding one long, entered at a hundred."""
+
+    from ohlryn.application.live.position_ledger import LivePositionLedger
+
+    ledger = LivePositionLedger(MemoryTradeStore())
+    await ledger.apply_fill(
+        pair=PAIR,
+        strategy_id=STRATEGY_ID,
+        side=OrderSide.BUY,
+        quantity=1.0,
+        price=100.0,
+        at=frame.index[0].to_pydatetime(),
+        order_id="seed",
+        client_order_id="seed",
+    )
+    return ledger
+
+
+async def _tick_with_stop(*, placement: str, price: float):
+    frame = candles()
+    venue = ReplayVenue(frame)
+    venue.price_override = price
+    book = _RestingBook()
+    ledger = await _holding(frame)
+    driver = await _started(
+        venue, frame, book, strategy_type=_StoppedStrategy, stop_loss_placement=placement
+    )
+    now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
+    return await driver.on_tick(_context(venue, book, now, ledger=ledger))
+
+
+class _RestingBook(_AlwaysEmpty):
+    """An order book that remembers what was submitted into it."""
+
+    def __init__(self) -> None:
+        self._orders: dict = {}
+
+    def rest(self, commands) -> None:
+        for command in commands:
+            intent = getattr(command, "intent", None)
+            if intent is not None:
+                self._orders[intent.client_order_id] = intent
+
+    def get(self, client_order_id: str):
+        return self._orders.get(client_order_id)
+
+    def all(self, symbol: str | None = None) -> tuple:
+        return tuple(_Snapshot(intent) for intent in self._orders.values())
+
+    def pending(self, symbol=None, *, strategy_id=None, include_protective=False):
+        from ohlryn.live import ExecutionOrderRole
+
+        return tuple(
+            _Snapshot(intent)
+            for intent in self._orders.values()
+            if include_protective or intent.role is not ExecutionOrderRole.PROTECTIVE
+        )
+
+
+class _Snapshot:
+    """Just enough of an order snapshot for the driver to read it back."""
+
+    def __init__(self, intent) -> None:
+        self.client_order_id = intent.client_order_id
+        self.role = intent.role
+        self.symbol = intent.symbol
+
+
+class _TargetedStrategy(_StoppedStrategy):
+    """Takes profit at a fixed level, whole or in part.
+
+    Silent on entry and exit signals, so what a check sees is the target and
+    not the crossover this fixture happens to inherit -- the signal stage runs
+    before the target one and would answer first.
+    """
+
+    target = 120.0
+    part: float | None = None
+
+    async def calculate_entry_trend(self, pair, dataframe):
+        frame = dataframe.copy()
+        frame["enter_long"] = 0
+        return frame
+
+    async def calculate_exit_trend(self, pair, dataframe):
+        frame = dataframe.copy()
+        frame["exit_long"] = 0
+        return frame
+
+    async def custom_take_profit(self, current_time, trade, current_rate, side, context):
+        from ohlryn.models.trade import TakeProfitRequest
+
+        return TakeProfitRequest(price=self.target, percent=self.part)
+
+
+async def test_a_target_reached_takes_the_whole_position_at_market() -> None:
+    submitted = await _tick_with_target(price=130.0)
+
+    assert [command.intent.order_type for command in submitted] == [OrderType.MARKET]
+    assert submitted[0].intent.reduce_only
+    assert submitted[0].intent.amount == pytest.approx(1.0)
+
+
+async def test_a_partial_target_leaves_the_position_open_and_smaller() -> None:
+    """분할 청산: a percent below one takes part, and the rest survives.
+
+    The next tick sees the smaller position and asks about the level after this
+    one -- where a backtest walks the whole ladder inside one candle, because
+    its fill is instant and this one is an order that has not filled yet.
+    """
+
+    submitted = await _tick_with_target(price=130.0, part=0.4)
+
+    assert submitted[0].intent.amount == pytest.approx(0.4)
+    assert submitted[0].intent.reduce_only
+
+
+async def test_a_target_not_reached_asks_for_nothing() -> None:
+    assert await _tick_with_target(price=110.0) == ()
+
+
+async def test_a_venue_target_rests_at_the_exchange() -> None:
+    (resting,) = await _tick_with_target(price=110.0, placement="venue")
+
+    assert resting.intent.order_type is OrderType.TAKE_PROFIT_MARKET
+    assert resting.intent.price == 120.0
+    assert resting.intent.role is ExecutionOrderRole.PROTECTIVE
+
+
+async def test_a_stop_and_a_target_rest_side_by_side_without_withdrawing_each_other() -> None:
+    """A position covered on both ends stays covered on both ends.
+
+    Keeping one set of protective orders would make a moved stop withdraw the
+    target that had not moved, and leave the position half covered.
+    """
+
+    frame = candles()
+    venue = ReplayVenue(frame)
+    venue.price_override = 110.0
+    book = _RestingBook()
+    ledger = await _holding(frame)
+    driver = await _started(
+        venue,
+        frame,
+        book,
+        strategy_type=_TargetedStrategy,
+        stop_loss_placement="venue",
+        take_profit_placement="venue",
+    )
+    now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
+
+    first = await driver.on_tick(_context(venue, book, now, ledger=ledger))
+    book.rest(first)
+    second = await driver.on_tick(_context(venue, book, now + timedelta(seconds=1), ledger=ledger))
+    book.rest(second)
+    driver._strategy.stop_at = 95.0
+    moved = await driver.on_tick(_context(venue, book, now + timedelta(seconds=2), ledger=ledger))
+    book.rest(moved)
+    settled = await driver.on_tick(_context(venue, book, now + timedelta(seconds=3), ledger=ledger))
+
+    kinds = {intent.order_type for command in (*first, *second) for intent in [command.intent]}
+    assert kinds == {OrderType.STOP_MARKET, OrderType.TAKE_PROFIT_MARKET}
+    # Only the stop was withdrawn, and only after its replacement was resting.
+    assert [type(command).__name__ for command in settled] == ["CancelOrder"]
+    assert f":{_VENUE_STOP}:" in settled[0].client_order_id
+
+
+async def _tick_with_target(*, price: float, part: float | None = None, placement: str = "local"):
+    frame = candles()
+    venue = ReplayVenue(frame)
+    venue.price_override = price
+    book = _RestingBook()
+    ledger = await _holding(frame)
+    _TargetedStrategy.part = part
+    driver = await _started(
+        venue,
+        frame,
+        book,
+        strategy_type=_TargetedStrategy,
+        stop_loss_placement="local",
+        take_profit_placement=placement,
+    )
+    now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
+    return await driver.on_tick(_context(venue, book, now, ledger=ledger))
+
+
+class _ScalingStrategy(_TargetedStrategy):
+    """Adds to its position once, then stops asking."""
+
+    position_adjustment_enable = True
+    max_position_adjustments: int | None = None
+    target = 10_000.0
+    add_stake: float | None = 100.0
+
+    async def adjust_trade_position(
+        self,
+        current_time,
+        trade,
+        current_rate,
+        current_profit,
+        min_stake=None,
+        max_stake=None,
+        **kwargs,
+    ):
+        return self.add_stake
+
+
+async def test_a_strategy_may_scale_into_the_position_it_holds() -> None:
+    """분할 진입: the add is an order on the same side, not reduce-only."""
+
+    (added,) = await _tick_scaling(add_stake=100.0)
+
+    assert added.intent.side is OrderSide.BUY
+    assert not added.intent.reduce_only
+    assert added.intent.amount == pytest.approx(1.0)
+
+
+async def test_a_negative_adjustment_trims_the_position() -> None:
+    """분할 청산 by the same callback: a negative stake reduces, reduce-only."""
+
+    (trimmed,) = await _tick_scaling(add_stake=-40.0)
+
+    assert trimmed.intent.side is OrderSide.SELL
+    assert trimmed.intent.reduce_only
+    assert trimmed.intent.amount == pytest.approx(0.4)
+
+
+async def test_a_strategy_that_did_not_ask_to_scale_is_not_scaled() -> None:
+    assert await _tick_scaling(add_stake=None) == ()
+
+
+async def test_the_adjustment_cap_counts_what_the_position_has_been_through() -> None:
+    """The same arithmetic the loop counts: entries plus exits, less the open."""
+
+    assert await _tick_scaling(add_stake=100.0, cap=0) == ()
+    assert len(await _tick_scaling(add_stake=100.0, cap=1)) == 1
+
+
+async def test_a_round_trip_that_ended_is_announced_before_the_next_is_decided() -> None:
+    """`after_close_position` is what a strategy hears when a trade finished.
+
+    The ledger is shared by every strategy in a run, so a close is handed to
+    the one whose position it was and taken off the queue -- announced once.
+    """
+
+    from ohlryn.application.live.position_ledger import LivePositionLedger
+
+    frame = candles()
+    venue = ReplayVenue(frame)
+    ledger = await _holding(frame)
+    await ledger.apply_fill(
+        pair=PAIR,
+        strategy_id=STRATEGY_ID,
+        side=OrderSide.SELL,
+        quantity=1.0,
+        price=120.0,
+        at=frame.index[1].to_pydatetime(),
+        order_id="close",
+        client_order_id="close",
+    )
+    _RecordingStrategy.closed = []
+    driver = await _started(venue, frame, _AlwaysEmpty(), strategy_type=_RecordingStrategy)
+    now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
+
+    await driver.on_tick(_context(venue, _AlwaysEmpty(), now, ledger=ledger))
+    await driver.on_tick(_context(venue, _AlwaysEmpty(), now + timedelta(seconds=1), ledger=ledger))
+
+    assert isinstance(ledger, LivePositionLedger)
+    assert [trade.pnl for trade in _RecordingStrategy.closed] == [pytest.approx(20.0)]
+
+
+class _RecordingStrategy(_TargetedStrategy):
+    """Remembers the round trips it was told about."""
+
+    closed: list = []
+
+    async def after_close_position(self, current_time, pair, trade):
+        type(self).closed = [*type(self).closed, trade]
+
+
+async def _tick_scaling(*, add_stake: float | None, cap: int | None = None):
+    frame = candles()
+    venue = ReplayVenue(frame)
+    venue.price_override = 100.0
+    book = _AlwaysEmpty()
+    ledger = await _holding(frame)
+    _ScalingStrategy.add_stake = add_stake
+    _ScalingStrategy.max_position_adjustments = cap
+    driver = await _started(venue, frame, book, strategy_type=_ScalingStrategy)
+    now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
+    return await driver.on_tick(_context(venue, book, now, ledger=ledger))
+
+
+class _redacted_e2a4c090aa823a01(CrossoverStrategy):
+    """Wants in only above a level, which is what an entry target says."""
+
+    trigger = 200.0
+
+    async def calculate_entry_trend(self, pair, dataframe):
+        frame = dataframe.copy()
+        frame["enter_long"] = 1
+        return frame
+
+    async def calculate_exit_trend(self, pair, dataframe):
+        frame = dataframe.copy()
+        frame["exit_long"] = 0
+        return frame
+
+    async def long_entry_target(self, context, tag):
+        return self.trigger
+
+
+async def test_an_entry_target_the_market_has_not_reached_rests_at_it() -> None:
+    """A long wants in when the price rises to the level, so the order waits there."""
+
+    (resting,) = await _tick_breakout(price=100.0, trigger=200.0)
+
+    assert resting.intent.order_type is OrderType.STOP_MARKET
+    assert resting.intent.price == 200.0
+    assert resting.intent.side is OrderSide.BUY
+    assert not resting.intent.reduce_only
+
+
+async def test_an_entry_target_the_market_is_already_past_enters_now() -> None:
+    """A backtest calls that a gap through and fills at the open; here, at market."""
+
+    (immediate,) = await _tick_breakout(price=250.0, trigger=200.0)
+
+    assert immediate.intent.order_type is OrderType.MARKET
+    assert immediate.intent.price is None
+
+
+async def test_a_declined_entry_target_does_not_enter() -> None:
+    """`None` is the callback saying it does not want this one."""
+
+    assert await _tick_breakout(price=100.0, trigger=None) == ()
+
+
+async def test_a_resting_entry_is_given_the_candle_that_asked_for_it() -> None:
+    """A target belongs to one candle, and a candle ends.
+
+    The coordinator withdraws an order that outlives its patience, so handing
+    it the timeframe makes it withdraw an untriggered target exactly when the
+    candle that asked for it is over -- which is all a backtest gives it.
+    """
+
+    (resting,) = await _tick_breakout(price=100.0, trigger=200.0)
+
+    assert resting.intent.timeout == timedelta(hours=1)
+
+
+async def _tick_breakout(*, price: float, trigger: float | None):
+    frame = candles()
+    venue = ReplayVenue(frame)
+    venue.price_override = price
+    book = _AlwaysEmpty()
+    ledger = LivePositionLedger(MemoryTradeStore())
+    _redacted_e2a4c090aa823a01.trigger = trigger
+    driver = await _started(venue, frame, book, strategy_type=_redacted_e2a4c090aa823a01)
+    now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
+    return await driver.on_tick(_context(venue, book, now, ledger=ledger))
+
+
+class _LadderStrategy(_TargetedStrategy):
+    """Rests a two-level ladder and does not signal otherwise."""
+
+    levels: list = []
+
+    async def grid_entries(self, current_time, pair):
+        return list(type(self).levels)
+
+
+def _level(level: int, price: float, stake: float = 100.0):
+    from ohlryn.models.trade import GridEntry
+
+    return GridEntry(level=level, price=price, position_side=PositionSide.LONG, stake_amount=stake)
+
+
+async def test_a_ladder_becomes_resting_limit_orders_at_its_levels() -> None:
+    """A venue fills a level by itself, given an order sitting there."""
+
+    submitted, _book = await _tick_ladder([_level(1, 90.0), _level(2, 80.0)])
+
+    assert [command.intent.order_type for command in submitted] == [
+        OrderType.LIMIT,
+        OrderType.LIMIT,
+    ]
+    assert sorted(command.intent.price for command in submitted) == [80.0, 90.0]
+    assert all(command.intent.rests for command in submitted)
+    assert all(not command.intent.reduce_only for command in submitted)
+
+
+async def test_a_level_already_resting_is_not_placed_again() -> None:
+    """The ladder is asked for every tick, and a level was placed once."""
+
+    ladder = [_level(1, 90.0), _level(2, 80.0)]
+    first, book = await _tick_ladder(ladder)
+    book.rest(first)
+    again = await _tick_ladder(ladder, book=book)
+
+    assert again[0] == ()
+
+
+async def test_a_level_that_left_the_ladder_is_withdrawn() -> None:
+    """The book is kept equal to what the strategy is asking for, both ways."""
+
+    first, book = await _tick_ladder([_level(1, 90.0), _level(2, 80.0)])
+    book.rest(first)
+    withdrawn, _book = await _tick_ladder([_level(1, 90.0)], book=book)
+
+    assert [type(command).__name__ for command in withdrawn] == ["CancelOrder"]
+    assert withdrawn[0].client_order_id.endswith(":2:L:80")
+
+
+async def test_a_moved_level_is_a_different_order() -> None:
+    """A level is named by which one it is and where it sits, so moving it shows."""
+
+    first, book = await _tick_ladder([_level(1, 90.0)])
+    book.rest(first)
+    moved, _book = await _tick_ladder([_level(1, 85.0)], book=book)
+
+    kinds = [type(command).__name__ for command in moved]
+    assert sorted(kinds) == ["CancelOrder", "SubmitOrder"]
+
+
+async def _tick_ladder(levels: list, book=None):
+    frame = candles()
+    venue = ReplayVenue(frame)
+    venue.price_override = 100.0
+    book = book if book is not None else _RestingBook()
+    ledger = LivePositionLedger(MemoryTradeStore())
+    _LadderStrategy.levels = levels
+    driver = await _started(venue, frame, book, strategy_type=_LadderStrategy)
+    now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
+    return await driver.on_tick(_context(venue, book, now, ledger=ledger)), book
+
+
+class _RankingStrategy(_TargetedStrategy):
+    """Signals on every instrument and prefers the last one it is given."""
+
+    max_open_trades: int | None = 1
+
+    async def calculate_entry_trend(self, pair, dataframe):
+        frame = dataframe.copy()
+        frame["enter_long"] = 1
+        return frame
+
+    async def rank_candidates(self, current_time, candidates):
+        return sorted(candidates, key=lambda candidate: candidate.pair, reverse=True)
+
+
+async def test_ranking_chooses_between_the_instruments_that_signalled_together() -> None:
+    """A choice cannot be made while the instruments are still being walked.
+
+    Every instrument signals here, and the strategy prefers the last by name.
+    What it gets is one entry -- its own cap -- and that entry is its choice
+    rather than whichever instrument happened to be visited first.
+    """
+
+    submitted = await _tick_ranking(instruments=("AAA/USDT:USDT", "ZZZ/USDT:USDT"))
+
+    assert [command.intent.symbol for command in submitted] == ["ZZZ/USDT:USDT"]
+
+
+async def test_the_open_position_cap_counts_what_the_strategy_already_holds() -> None:
+    """A cap is across instruments, which is the one thing a venue cannot answer."""
+
+    ledger = LivePositionLedger(MemoryTradeStore())
+    await ledger.apply_fill(
+        pair="AAA/USDT:USDT",
+        strategy_id=STRATEGY_ID,
+        side=OrderSide.BUY,
+        quantity=1.0,
+        price=100.0,
+        at=candles().index[0].to_pydatetime(),
+        order_id="seed",
+        client_order_id="seed",
+    )
+
+    submitted = await _tick_ranking(instruments=("AAA/USDT:USDT", "ZZZ/USDT:USDT"), ledger=ledger)
+
+    assert submitted == ()
+
+
+async def test_without_a_cap_every_ranked_candidate_is_taken_in_order() -> None:
+    submitted = await _tick_ranking(instruments=("AAA/USDT:USDT", "ZZZ/USDT:USDT"), cap=None)
+
+    assert [command.intent.symbol for command in submitted] == [
+        "ZZZ/USDT:USDT",
+        "AAA/USDT:USDT",
+    ]
+
+
+async def _tick_ranking(*, instruments: tuple, cap: int | None = 1, ledger=None):
+    frame = candles()
+    venue = ReplayVenue(frame)
+    venue.price_override = 100.0
+    book = _AlwaysEmpty()
+    ledger = ledger if ledger is not None else LivePositionLedger(MemoryTradeStore())
+    _RankingStrategy.max_open_trades = cap
+    driver = await _started(
+        venue, frame, book, instruments=instruments, strategy_type=_RankingStrategy
+    )
+    now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
+    return await driver.on_tick(_context(venue, book, now, ledger=ledger))
+
+
+class _LimitOrderStrategy(CrossoverStrategy):
+    """Bid under the market on the way in and offer over it on the way out."""
+
+    #: What each callback was offered, so a check can hold the order that was
+    #: placed against the price the strategy was answering about.
+    offered: list[float] = []
+
+    async def get_entry_order(self, current_time, pair, price, side, retry_count, tag):
+        type(self).offered.append(price)
+        return OrderSpec(order_type=OrderType.LIMIT, price=price * 0.99, time_in_force_seconds=3600)
+
+    async def get_exit_order(self, current_time, trade, price, side, retry_count, tag):
+        type(self).offered.append(price)
+        return OrderSpec(order_type=OrderType.LIMIT, price=price * 1.01, time_in_force_seconds=3600)
+
+
+async def test_a_limit_a_strategy_asked_for_reaches_the_venue_as_one() -> None:
+    """The order the strategy chose, not the market order the driver would take.
+
+    The backtest answers the same choice by asking whether the candle reached
+    the level. Live has no candle to ask, so the level becomes an order resting
+    on the book -- and it is given the candle that asked for it as its patience,
+    which is the same window the backtest allows one.
+    """
+
+    strategy_type = type("_Limits", (_LimitOrderStrategy,), {"offered": []})
+
+    market, _ = await _drive()
+    limit, run = await _drive(strategy_type=strategy_type)
+
+    # Same decisions, differently placed. The choice is about how an order
+    # reaches the venue, not about what the strategy decided.
+    assert limit == market
+    assert [intent.order_type for intent in run.placed] == [OrderType.LIMIT] * len(run.placed)
+    assert all(intent.timeout == timedelta(hours=1) for intent in run.placed)
+    # An entry bids under what it was offered and an exit offers over it, which
+    # is the whole of what the strategy asked for and none of what the driver
+    # would have done on its own.
+    factors = [1.01 if intent.reduce_only else 0.99 for intent in run.placed]
+    assert [intent.price for intent in run.placed] == pytest.approx(
+        [price * factor for price, factor in zip(strategy_type.offered, factors, strict=True)]
+    )
+
+
+async def test_the_default_order_choice_is_still_a_market_order() -> None:
+    # The default answer is a market order, and a strategy that does not
+    # override the callback must not be moved by its existence.
+    _, run = await _drive()
+
+    assert [intent.order_type for intent in run.placed] == [OrderType.MARKET] * len(run.placed)
+    assert all(intent.price is None for intent in run.placed)
+    assert all(intent.timeout is None for intent in run.placed)
+
+
+async def test_a_limits_time_in_force_is_the_patience_the_order_is_given() -> None:
+    """Ten seconds means ten seconds here, where there is a clock to mean it in.
+
+    The backtest reads none of this -- it has no clock inside a candle and does
+    not pretend to one. What it must not do is disagree about the *level*, and
+    it does not: the same spec names the same price in both.
+    """
+
+    class _Impatient(CrossoverStrategy):
+        async def get_entry_order(self, current_time, pair, price, side, retry_count, tag):
+            return OrderSpec(
+                order_type=OrderType.LIMIT, price=price * 0.99, time_in_force_seconds=10
+            )
+
+    _, run = await _drive(strategy_type=_Impatient)
+
+    entries = [intent for intent in run.placed if not intent.reduce_only]
+    assert entries
+    assert all(intent.timeout == timedelta(seconds=10) for intent in entries)
+
+
+async def test_a_limit_that_does_not_fill_is_placed_again_and_then_taken_to_market() -> None:
+    """Retries and the fallback, over a venue that acknowledges and does not fill.
+
+    Each placement is its own order rather than a reused id: the coordinator
+    treats a repeated id as the same order and never as permission to replace
+    one, so an attempt that is genuinely a second order has to say so by name.
+    """
+
+    class _Persistent(CrossoverStrategy):
+        async def get_entry_order(self, current_time, pair, price, side, retry_count, tag):
+            return OrderSpec(
+                order_type=OrderType.LIMIT,
+                price=price * 0.50,
+                # Short enough that several ticks of this candle land after it,
+                # which is what a five-second tick over an hourly strategy does
+                # to a ten-second order.
+                time_in_force_seconds=2,
+                max_retries=1,
+                fallback_to_market=True,
+            )
+
+    _, run = await _drive(
+        strategy_type=_Persistent,
+        defer_fills=True,
+        ticks_per_candle=12,
+        expires_orders=True,
+    )
+
+    entries = [intent for intent in run.placed if not intent.reduce_only]
+    assert entries
+    # Every candle that signalled works its own decision the same way, so this
+    # is asked of one chain rather than of the total.
+    chains: dict[str, list] = {}
+    for intent in entries:
+        chains.setdefault(intent.client_order_id.split(":try")[0].split(":market")[0], []).append(
+            intent
+        )
+    for base, chain in chains.items():
+        # One decision, worked three times: the limit, the retry, then market.
+        assert [intent.client_order_id for intent in chain] == [
+            base,
+            f"{base}:try1",
+            f"{base}:market",
+        ]
+        assert [intent.order_type for intent in chain] == [
+            OrderType.LIMIT,
+            OrderType.LIMIT,
+            OrderType.MARKET,
+        ]
+        assert chain[-1].price is None and chain[-1].timeout is None
+        assert all(intent.timeout == timedelta(seconds=2) for intent in chain[:2])
+
+
+async def test_a_limit_that_fills_is_not_retried() -> None:
+    # The whole point of counting attempts off the order book: one that filled
+    # is not terminal-and-empty, so the decision is answered and the candle
+    # moves on rather than asking for a second position.
+    class _Persistent(CrossoverStrategy):
+        async def get_entry_order(self, current_time, pair, price, side, retry_count, tag):
+            return OrderSpec(
+                order_type=OrderType.LIMIT,
+                price=price * 0.99,
+                time_in_force_seconds=10,
+                max_retries=3,
+                fallback_to_market=True,
+            )
+
+    decisions, run = await _drive(strategy_type=_Persistent)
+    market, _ = await _drive()
+
+    assert decisions == market
+    assert all(":try" not in intent.client_order_id for intent in run.placed)
+    assert all(":market" not in intent.client_order_id for intent in run.placed)
+
+
+#: Where the run's candles are, so a schedule interval can be placed to change
+#: parameters part-way through one. The series starts at EPOCH and steps hourly.
+_SCHEDULE_BOUNDARY = EPOCH + STEP * 8
+
+
+class _ScheduledStrategy(CrossoverStrategy):
+    """Widen the fast mean part-way through the run, on a declared schedule."""
+
+    indicator_param_keys = ["fast"]
+    param_schedule = [
+        {
+            "start": _SCHEDULE_BOUNDARY.isoformat().replace("+00:00", "Z"),
+            "end": (EPOCH + STEP * 400).isoformat().replace("+00:00", "Z"),
+            "params": {"fast": 3},
+        }
+    ]
+
+
+async def test_a_parameter_schedule_puts_its_interval_in_effect() -> None:
+    """The values change when the interval says, and not before.
+
+    A live run has no later candles to precompute a variant from and needs
+    none: it drops what was analyzed under the old values, and the next closed
+    candle is analyzed again through the same pass a backtest analyzes with.
+    """
+
+    seen: list[tuple[datetime, int]] = []
+
+    class _Recording(_ScheduledStrategy):
+        async def calculate_indicators(self, pair, dataframe):
+            seen.append((dataframe["date"].iloc[-1].to_pydatetime(), self.fast))
+            return await super().calculate_indicators(pair, dataframe)
+
+    await _drive(strategy_type=_Recording)
+
+    assert seen
+    values = [fast for _, fast in seen]
+    # Both values were in effect, and the change happened once and forwards.
+    assert set(values) == {2, 3}
+    assert values == sorted(values), "an interval that started does not un-start"
+    # The switch lands on the boundary. Read against the frame each analysis was
+    # given rather than against the schedule's own clock, which is the tick's:
+    # a tick one second into a candle analyzes through the candle before it, so
+    # the first frame analyzed under the interval ends one candle short of it.
+    first_after = next(moment for moment, fast in seen if fast == 3)
+    assert first_after == _SCHEDULE_BOUNDARY - STEP
+
+
+async def test_a_schedule_that_changes_nothing_analyzes_nothing_again() -> None:
+    """A boundary is not a reason to redo work on its own.
+
+    Only a parameter that indicators are a function of invalidates what was
+    analyzed. One whose interval restates the value already in effect changes
+    nothing, and a run that reanalyzed anyway would be paying a schedule's
+    price for none of its meaning.
+    """
+
+    class _Restating(CrossoverStrategy):
+        indicator_param_keys = ["fast"]
+        param_schedule = [
+            {
+                "start": _SCHEDULE_BOUNDARY.isoformat().replace("+00:00", "Z"),
+                "end": (EPOCH + STEP * 400).isoformat().replace("+00:00", "Z"),
+                # The value the strategy already carries.
+                "params": {"fast": 2},
+            }
+        ]
+
+    restating, _ = await _drive(strategy_type=_Restating)
+    plain, _ = await _drive()
+
+    assert restating == plain
+
+
+def _interval(start_step: int, end_step: int, **parameters) -> dict:
+    return {
+        "start": (EPOCH + STEP * start_step).isoformat().replace("+00:00", "Z"),
+        "end": (EPOCH + STEP * end_step).isoformat().replace("+00:00", "Z"),
+        "params": parameters,
+    }
+
+
+async def _fast_values(schedule: list[dict]) -> list[int]:
+    """What the fast mean was on each analysis, in the order they happened."""
+
+    seen: list[int] = []
+
+    class _Recording(CrossoverStrategy):
+        indicator_param_keys = ["fast"]
+        param_schedule = schedule
+
+        async def calculate_indicators(self, pair, dataframe):
+            seen.append(self.fast)
+            return await super().calculate_indicators(pair, dataframe)
+
+    await _drive(strategy_type=_Recording)
+    return seen
+
+
+async def test_a_day_no_interval_covers_holds_the_one_that_ran_up_to_it() -> None:
+    """Running past the end of a schedule keeps the last values it chose.
+
+    This is the ordinary live case rather than an edge: a schedule is searched
+    up to some date and the bot keeps running afterwards. Reverting there to
+    the values the strategy was configured with would put an unsearched
+    strategy on a live account without anything having decided to -- so the
+    values in effect up to that point are held, whatever the document says a
+    backtest should do with the same span.
+    """
+
+    ended = await _fast_values(
+        [_interval(2, 6, fast=3) | {"end": (EPOCH + STEP * 6).isoformat().replace("+00:00", "Z")}]
+    )
+
+    # Nothing goes back to 2 once the interval that set 3 has ended.
+    assert 3 in ended
+    assert ended[ended.index(3) :] == [3] * len(ended[ended.index(3) :])
+
+
+async def test_a_gap_between_intervals_holds_the_interval_before_it() -> None:
+    # The same rule, in the middle rather than at the end: a schedule whose
+    # intervals do not abut leaves days no interval owns, and a live run is
+    # dropped into one of them like any other.
+    values = await _fast_values([_interval(2, 5, fast=3), _interval(12, 400, fast=4)])
+
+    assert values.index(3) < values.index(4)
+    # Between the two intervals nothing falls back to the configured 2.
+    assert 2 not in values[values.index(3) :]
+
+
+async def test_before_the_first_interval_the_strategy_keeps_its_own_values() -> None:
+    # There is no earlier interval to hold, and the values the strategy was
+    # configured with are all there is. Holding something that never started
+    # would be inventing a decision rather than keeping one.
+    values = await _fast_values([_interval(10, 400, fast=3)])
+
+    assert values[0] == 2
+    assert values.index(3) > 0
+
+
+def _scheduled_driver(strategy_type, at: datetime):
+    """One driver with its schedule bound and its clock set, and nothing started."""
+
+    from ohlryn.application.live import LiveStrategyDriver, StrategyDataRequirements
+
+    driver = LiveStrategyDriver(
+        strategy_id=STRATEGY_ID,
+        strategy_type=strategy_type,
+        params={},
+        instrument_ids=(PAIR,),
+        requirements=StrategyDataRequirements(
+            primary_timeframe=TIMEFRAME,
+            informative_timeframes=(),
+            required_history_bars=8,
+            event_timing="closed-candle-only",
+        ),
+        capital_weight=1_000.0,
+    )
+    driver._now = at
+    driver._bind_schedule()
+    return driver
+
+
+def test_a_boundary_drops_what_was_analyzed_under_the_old_parameters() -> None:
+    """The narrow window this exists for, pinned directly.
+
+    A decision is normally taken on the first tick of a candle and the next
+    analysis is of the next candle, so new values reach it whether or not
+    anything was dropped. The exception is a candle whose decision was put off
+    -- an order was still working, and by the time it settled the schedule had
+    moved. Analysis happens before that deferral, so what is on hand at that
+    point was computed under the old values and has to go.
+    """
+
+    boundary = EPOCH + STEP * 8
+    scheduled = type(
+        "_Scheduled",
+        (CrossoverStrategy,),
+        {
+            "indicator_param_keys": ["fast"],
+            "param_schedule": [
+                {
+                    "start": boundary.isoformat().replace("+00:00", "Z"),
+                    "end": (EPOCH + STEP * 400).isoformat().replace("+00:00", "Z"),
+                    "params": {"fast": 3},
+                }
+            ],
+        },
+    )
+    driver = _scheduled_driver(scheduled, boundary)
+    driver._analyzed_through[PAIR] = EPOCH + STEP * 7
+
+    driver._apply_schedule()
+
+    assert driver._strategy.fast == 3
+    assert driver._analyzed_through == {}
+
+
+def test_a_scheduled_key_affects_analysis_unless_the_strategy_says_otherwise() -> None:
+    """The default direction, which is the backtest's and not the schedule's.
+
+    A schedule document carries "runtime-only" for every key nothing declared
+    an effect for, so reading the effects would invert this: a strategy that
+    declared no indicator keys would change its parameters live and go on
+    deciding from indicators computed under the old ones, while the same
+    strategy backtested recomputes.
+    """
+
+    boundary = EPOCH + STEP * 8
+    entry = {
+        "start": boundary.isoformat().replace("+00:00", "Z"),
+        "end": (EPOCH + STEP * 400).isoformat().replace("+00:00", "Z"),
+        "params": {"fast": 3},
+    }
+    undeclared = type("_Undeclared", (CrossoverStrategy,), {"param_schedule": [entry]})
+    runtime_only = type(
+        "_RuntimeOnly",
+        (CrossoverStrategy,),
+        {"param_schedule": [entry], "runtime_only_param_keys": ["fast"]},
+    )
+
+    for strategy_type, dropped in ((undeclared, True), (runtime_only, False)):
+        driver = _scheduled_driver(strategy_type, boundary)
+        driver._analyzed_through[PAIR] = EPOCH + STEP * 7
+        driver._apply_schedule()
+        assert driver._strategy.fast == 3
+        assert (driver._analyzed_through == {}) is dropped, strategy_type.__name__
+
+
+async def test_a_closed_candle_is_fetched_once_however_often_it_is_ticked() -> None:
+    """The cost a five-second tick over an hourly strategy used to pay.
+
+    A closed candle never changes. Once this candle has been asked about and
+    the answer held the one that closed before it, every later tick of the same
+    candle was paying for the same bytes -- 719 requests an hour, per
+    instrument, per timeframe, against a budget the venue counts.
+
+    Measured as what an *extra* tick costs, because that is the claim: after a
+    strategy has the history it declared, extra ticks are free. Before it does,
+    they are not, and must not be -- a run still catching up has to keep
+    asking.
+    """
+
+    # A history the venue satisfies part-way through, so the run has both a
+    # catching-up stretch and a caught-up one to tell apart.
+    six, sparse = await _drive(history_bars=4, ticks_per_candle=6)
+    twelve, dense = await _drive(history_bars=4, ticks_per_candle=12)
+
+    assert twelve == six
+    # Six more ticks a candle cost six more requests per *warm-up* candle and
+    # nothing at all after it. Fetching every tick would have cost six more per
+    # candle in the whole run, which is this number times the series length.
+    warmup = CrossoverStrategy.warmup_bars
+    assert dense.venue.ohlcv_calls - sparse.venue.ohlcv_calls == warmup * 6
+
+
+async def test_a_run_still_short_of_its_history_keeps_asking() -> None:
+    """The skip must never be the reason a run stops catching up.
+
+    A venue that has not published the bars a strategy declared is one this run
+    has to keep asking, and a check that only looked at *the newest* candle
+    would read a short history as up to date and wait for ever.
+    """
+
+    frame = candles()
+    venue = ReplayVenue(frame, reveals=True)
+    _, run = await _drive(venue=venue, ticks_per_candle=3, history_bars=len(frame))
+
+    # It kept fetching while the venue was revealing its series one candle at a
+    # time, rather than settling on the first frame it was handed.
+    assert run.venue.ohlcv_calls > len(frame)
+
+
+#: A tick a second into a candle, one in the middle, and one ten seconds before
+#: it closes. The last is inside a ten-second lead window and the others are not.
+_SPANNING_TICKS = (1.0, 1800.0, 3590.0)
+
+
+async def test_without_a_lead_a_candle_is_decided_only_once_it_has_closed() -> None:
+    # The default, restated as the thing the lead departs from.
+    spanning, _ = await _drive(tick_offsets=_SPANNING_TICKS)
+    plain, _ = await _drive()
+
+    assert spanning == plain
+
+
+async def test_a_lead_decides_the_candle_that_is_about_to_close() -> None:
+    """Ten seconds early, on the candle rather than after it.
+
+    The rule is the backtest's and does not move: a signal on a candle is
+    filled at the next candle's open. What moves is when the order is placed --
+    just before the boundary instead of just after it, which is the spread this
+    exists to avoid paying. Each decision is therefore made one candle sooner
+    than the same run without a lead.
+    """
+
+    late_kinds, late = await _drive(tick_offsets=_SPANNING_TICKS)
+    early_kinds, early = await _drive(tick_offsets=_SPANNING_TICKS, entry_lead_seconds=10.0)
+
+    assert [kind for kind, _ in early_kinds] == [kind for kind, _ in late_kinds]
+
+    def decided(run) -> list[int]:
+        # The candle a decision was read from is what its order is named after.
+        return [int(intent.client_order_id.rsplit(":", 1)[-1]) for intent in run.placed]
+
+    # Each decision is read from the candle one later: the one closing now,
+    # rather than the one that closed before it.
+    assert decided(early) == [when + int(STEP.total_seconds()) for when in decided(late)]
+
+
+async def test_inside_the_lead_window_every_tick_fetches() -> None:
+    """The candle being decided is the candle still being written.
+
+    Its high, its low and its close all move until it closes, so the saving
+    that holds everywhere else -- ask once a candle, because a closed candle
+    never changes -- is exactly wrong here.
+    """
+
+    inside = (3595.0, 3596.0, 3597.0, 3598.0)
+
+    _, without = await _drive(history_bars=4, tick_offsets=inside)
+    _, with_lead = await _drive(history_bars=4, tick_offsets=inside, entry_lead_seconds=10.0)
+
+    # Without a lead those four ticks are one candle's worth of asking.
+    # With one they are four, because each has something new to read.
+    assert with_lead.venue.ohlcv_calls > without.venue.ohlcv_calls
+
+
+async def test_a_tick_outside_the_lead_window_still_waits_for_the_close() -> None:
+    """The lead is a window, not a mode.
+
+    A run that decided early on every tick would decide at the *start* of a
+    candle on that same candle -- one bar barely written -- which is what the
+    config refuses to let anyone ask for. So the window has to be checked at
+    the moment of the read, not once at startup.
+    """
+
+    def decided(run) -> list[int]:
+        return [int(intent.client_order_id.rsplit(":", 1)[-1]) for intent in run.placed]
+
+    # Every tick a second into its candle: nowhere near a ten-second lead.
+    _, plain = await _drive(tick_offsets=(1.0,))
+    _, leading = await _drive(tick_offsets=(1.0,), entry_lead_seconds=10.0)
+
+    assert decided(leading) == decided(plain)

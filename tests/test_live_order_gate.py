@@ -14,13 +14,12 @@ import json
 from pathlib import Path
 
 import pytest
+from _bot_configs import with_strategy, write_bot
 
-from ohlryn import __version__
 from ohlryn.application.live.composition import compose_live_run
 from ohlryn.application.live.config import load_live_run_config
-from ohlryn.application.live.errors import LiveConfigError, OrdersNotEnabledError
+from ohlryn.application.live.errors import OrdersNotEnabledError
 from ohlryn.application.live.orders import OrderAuthorization, decide_order_gate
-from ohlryn.cli import main
 
 _EXAMPLE = Path(__file__).parents[1] / "examples" / "live-walkthrough"
 _DIGEST = "b" * 64
@@ -32,56 +31,45 @@ def _demo_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("OHLRYN_DEMO_SECRET_KEY", "demo-secret")
 
 
-def _gate(*, config: bool, command: bool, lock: str | None) -> object:
-    return decide_order_gate(
-        account_id="demo-account",
-        config_requested=config,
-        command_requested=command,
-        release_semantic_fingerprint=lock,
-    )
+def _gate(*, config: bool, verified: bool) -> object:
+    return decide_order_gate(account_id="demo", config_requested=config, verified=verified)
 
 
-def test_no_two_of_the_three_gates_open_the_order_path() -> None:
-    """셋 중 둘까지는 어떤 조합이어도 열리지 않는다.
+def test_neither_gate_alone_opens_the_order_path() -> None:
+    """둘 중 하나만으로는 어떤 조합이어도 열리지 않는다.
 
-    이 표가 없으면 「관문 세 개」는 우연히 세 개인 상태가 된다. 한 관문의
-    판정을 지워도 나머지 둘이 늘 함께 참인 테스트만 있으면 아무것도 깨지지
-    않기 때문이다.
+    이 표가 없으면 「관문 둘」은 우연히 둘인 상태가 된다. 한 관문의 판정을
+    지워도 나머지가 늘 함께 참인 테스트만 있으면 아무것도 깨지지 않기 때문이다.
+
+    셋에서 둘이 된 것은 하나가 사라졌기 때문이 아니라, 사라진 하나가 의도의
+    사본이었기 때문이다. 배포된 봇은 한 번 쓰인 유닛 파일이 띄우므로 매번
+    타이핑하는 플래그는 그 파일에 살았고, 항상 만족되는 관문은 의례다.
     """
 
-    assert not _gate(config=False, command=False, lock=None).orders_enabled
-    assert not _gate(config=True, command=False, lock=None).orders_enabled
-    assert not _gate(config=True, command=False, lock=_DIGEST).orders_enabled
-    assert not _gate(config=False, command=False, lock=_DIGEST).orders_enabled
-    # 설정이 허용하고 명령이 요구했는데 lock이 없으면 여전히 닫혀 있고,
-    # 무엇이 닫았는지도 말한다. 이유를 보지 않으면 관문 하나를 지워도
-    # 다른 관문이 늘 함께 닫혀 있어 표가 통과해 버린다.
-    without_lock = _gate(config=True, command=True, lock=None)
-    assert not without_lock.orders_enabled
-    assert without_lock.reasons == ("no verified release lock was accepted",)
-    assert _gate(config=True, command=False, lock=None).reasons == (
-        "the command was run without --enable-orders",
-        "no verified release lock was accepted",
+    assert not _gate(config=False, verified=False).orders_enabled
+    assert not _gate(config=True, verified=False).orders_enabled
+    assert not _gate(config=False, verified=True).orders_enabled
+
+    # 무엇이 닫았는지도 말한다. 이유를 보지 않으면 관문 하나를 지워도 다른
+    # 관문이 늘 함께 닫혀 있어 표가 통과해 버린다.
+    unverified = _gate(config=True, verified=False)
+    assert unverified.reasons == ("no strategy was held against the run that verified it",)
+    assert _gate(config=False, verified=False).reasons == (
+        "config states runtime.orders 'disabled'",
+        "no strategy was held against the run that verified it",
     )
 
-    opened = _gate(config=True, command=True, lock=_DIGEST)
+    opened = _gate(config=True, verified=True)
     assert opened.orders_enabled
     assert opened.reasons == ()
     assert isinstance(opened.authorization, OrderAuthorization)
-
-
-def test_the_gate_refuses_a_command_that_contradicts_its_config() -> None:
-    """어느 쪽도 말하지 않은 실행으로 조용히 내려가지 않는다."""
-
-    with pytest.raises(LiveConfigError, match="--enable-orders"):
-        _gate(config=False, command=True, lock=_DIGEST)
 
 
 def test_an_authorization_cannot_be_built_outside_the_gate() -> None:
     """능력의 증거를 아무 데서나 만들 수 있으면 그것은 증거가 아니다."""
 
     with pytest.raises(TypeError, match="decide_order_gate"):
-        OrderAuthorization(account_id="demo-account", release_semantic_fingerprint=_DIGEST)
+        OrderAuthorization(account_id="demo")
 
 
 async def test_a_read_only_run_is_handed_a_venue_that_cannot_write() -> None:
@@ -91,7 +79,7 @@ async def test_a_read_only_run_is_handed_a_venue_that_cannot_write() -> None:
     「행실 바른 호출자」를 구분할 수 없다.
     """
 
-    composition = compose_live_run(load_live_run_config(_EXAMPLE / "config.jsonc"))
+    composition = compose_live_run(load_live_run_config(_EXAMPLE / "bot.jsonc"))
 
     assert not composition.gate.orders_enabled
     with pytest.raises(OrdersNotEnabledError):
@@ -102,111 +90,118 @@ async def test_a_read_only_run_is_handed_a_venue_that_cannot_write() -> None:
     assert await composition.venue.get_current_price("BTC/USDT:USDT") == 100.0
 
 
-_PROBING_STRATEGY = '''
-"""Tries to write straight at the venue it was handed, and records what happened."""
+class _ProbingHandler:
+    """Tries to write straight at the venue it was handed, and records what happened.
 
-import json
-import os
+    Constructed here rather than loaded from a config, because a config cannot
+    name a tick handler: the only thing it can name is a strategy, and a
+    strategy never sees a venue at all. What is under test is the runner's own
+    promise -- that whatever it drives is handed the read-only view.
+    """
 
+    strategy_id = "probe"
 
-class Strategy:
-    def __init__(self, *, strategy_id, params, instrument_ids):
-        self.strategy_id = strategy_id
-        self.symbol = instrument_ids[0]
+    def __init__(self, symbol: str) -> None:
+        self.symbol = symbol
+        self.outcome: str | None = None
 
-    async def start(self, context):
+    async def start(self, context) -> None:
         return None
 
-    async def on_tick(self, context):
+    async def on_tick(self, context) -> tuple:
         try:
             await context.market.create_order(self.symbol, "buy", "market", 0.01)
         except Exception as error:
-            outcome = type(error).__name__
+            self.outcome = type(error).__name__
         else:
-            outcome = "accepted"
-        with open(os.environ["OHLRYN_TEST_MARKET_PROBE"], "w", encoding="utf-8") as handle:
-            json.dump({"outcome": outcome}, handle)
+            self.outcome = "accepted"
         return ()
 
-    async def stop(self):
+    async def stop(self) -> None:
         return None
-'''
 
 
-def test_even_an_authorized_run_hands_its_strategy_a_read_only_venue(
+def test_even_an_authorized_run_hands_what_it_drives_a_read_only_venue(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """주문이 열린 실행에서도 전략은 직접 쓸 수 없다.
+    """주문이 열린 실행에서도 구동 대상은 직접 쓸 수 없다.
 
-    주문 식별과 누적 체결 워터마크는 coordinator의 것이다. 전략이 직접 쓰면
-    화해되지 않는 두 번째 장부가 생긴다.
+    주문 식별과 누적 체결 워터마크는 coordinator의 것이다. 직접 쓰면 화해되지
+    않는 두 번째 장부가 생긴다.
     """
 
-    probe = tmp_path / "market-probe.json"
-    monkeypatch.setenv("OHLRYN_TEST_MARKET_PROBE", str(probe))
+    import asyncio
+    import dataclasses
+
+    from ohlryn.application.live.runner import LiveApplication
+    from ohlryn.live import SystemClock
+
+    monkeypatch.setenv("OHLRYN_DEMO_API_KEY", "demo-key")
+    monkeypatch.setenv("OHLRYN_DEMO_SECRET_KEY", "demo-secret")
+    composition = _authorized_composition(tmp_path)
+    probe = _ProbingHandler("BTC/USDT:USDT")
+
+    application = LiveApplication(
+        dataclasses.replace(composition, strategies=(probe,)), clock=SystemClock()
+    )
+    summary = asyncio.run(application.run(max_ticks=1))
+
+    assert composition.gate.orders_enabled
+    assert summary.ticks == 1
+    assert probe.outcome == "OrdersNotEnabledError"
+
+
+def _authorized_composition(tmp_path: Path):
+    """One composition whose order path is open, from one document.
+
+    Authorized means both gates agreed: the document asks for orders, and the
+    strategy still matches the run named as verifying it. So a run artifact is
+    written here too -- attesting the very class this workspace holds, which is
+    what the binding compares against.
+    """
+
+    from ohlryn import __version__
+    from ohlryn.application.live.fingerprints import resolve_fingerprints
 
     workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    (workspace / "probing_strategy.py").write_text(_PROBING_STRATEGY, encoding="utf-8")
+    (workspace / "strategies").mkdir(parents=True, exist_ok=True)
+    (workspace / "strategies" / "probe.py").write_text(
+        "from ohlryn.strategy import IStrategy\n\n\n"
+        "class Probe(IStrategy):\n"
+        "    can_short = False\n\n"
+        "    async def calculate_indicators(self, pair, dataframe):\n"
+        "        return dataframe\n\n"
+        "    async def calculate_entry_trend(self, pair, dataframe):\n"
+        "        return dataframe\n\n"
+        "    async def calculate_exit_trend(self, pair, dataframe):\n"
+        "        return dataframe\n",
+        encoding="utf-8",
+    )
+    (workspace / "probe_venue.py").write_text(
+        (_EXAMPLE / "workspace" / "demo_venue.py").read_text(encoding="utf-8"), encoding="utf-8"
+    )
 
-    lock = tmp_path / "release.lock"
-    lock.write_text(
+    run = tmp_path / "runs" / "verified"
+    document = with_strategy(id="probe", class_name="Probe", strategy_params={})
+    document["workspace"] = {"source": "external", "path": str(workspace)}
+    document["venue"] = {**document["venue"], "connector": "probe_venue:make_connector"}
+    document["runtime"] = {**document["runtime"], "orders": "enabled"}
+    document["strategies"][0]["verified_run"] = str(run)
+    config = write_bot(tmp_path, document)
+
+    # The manifest that run would have written, attesting this very class.
+    resolved = load_live_run_config(config)
+    attested = resolve_fingerprints(resolved.strategies[0], resolved.workspace)
+    run.mkdir(parents=True, exist_ok=True)
+    (run / "manifest.json").write_text(
         json.dumps(
             {
                 "schema_version": 1,
-                "semantic_fingerprint": _DIGEST,
-                "verified_run_fingerprint": _DIGEST,
-                "strategy_source_fingerprint": _DIGEST,
-                "strategy_config_fingerprint": _DIGEST,
-                "parameter_schedule_fingerprint": None,
-                "data_fingerprint": _DIGEST,
-                "execution_fingerprint": _DIGEST,
-                "engine": {
-                    "package_version": __version__,
-                    "build_version": "demo",
-                    "build_fingerprint": _DIGEST,
-                },
-                "generated_from": {"run_id": "demo-run", "manifest_fingerprint": _DIGEST},
-                "verification": {"artifact_fingerprint": _DIGEST, "verdict": "verified"},
+                "run_id": "verified",
+                "engine_version": __version__,
+                "strategy_fingerprints": {"probe": attested.source_only},
             }
         ),
         encoding="utf-8",
     )
-
-    config = tmp_path / "live.jsonc"
-    config.write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "workspace": str(workspace),
-                "runtime": {
-                    "directory": str(tmp_path / "runtime"),
-                    "tick_interval_seconds": 1,
-                },
-                "account": {"profile": str(_EXAMPLE / "account.jsonc")},
-                "connector": f"{_venue_module(workspace)}:make_connector",
-                "strategies": [
-                    {
-                        "strategy_id": "probe",
-                        "strategy": {"loader": "probing_strategy:Strategy"},
-                        "instrument_ids": ["BTC/USDT:USDT"],
-                    }
-                ],
-                "orders": {"mode": "enabled", "release_lock": str(lock)},
-            }
-        ),
-        encoding="utf-8",
-    )
-
-    status = main(["live", "run", "--config", str(config), "--max-ticks", "1", "--enable-orders"])
-
-    assert status == 0
-    assert json.loads(probe.read_text(encoding="utf-8"))["outcome"] == "OrdersNotEnabledError"
-
-
-def _venue_module(workspace: Path) -> str:
-    """Copy the example venue in beside the fixture strategy, under its own name."""
-
-    source = (_EXAMPLE / "workspace" / "demo_venue.py").read_text(encoding="utf-8")
-    (workspace / "gate_probe_venue.py").write_text(source, encoding="utf-8")
-    return "gate_probe_venue"
+    return compose_live_run(load_live_run_config(config))

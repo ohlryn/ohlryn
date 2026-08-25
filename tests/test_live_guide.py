@@ -48,7 +48,7 @@ def test_the_doctor_output_the_chapter_shows_is_the_one_it_prints(
 
     from ohlryn.cli import main
 
-    assert main(["live", "doctor", "--config", "examples/live-walkthrough/config.jsonc"]) == 0
+    assert main(["live", "doctor", "--config", "examples/live-walkthrough/bot.jsonc"]) == 0
     printed = capsys.readouterr().out.strip()
 
     for page in _PAGES:
@@ -95,35 +95,40 @@ def test_the_run_the_chapter_shows_runs_and_stops_where_it_says(
     assert suppressed in finished.stderr
 
 
-def test_no_order_enabled_example_names_a_config_this_repository_ships() -> None:
-    """실주문 예시는 붙여넣으면 도는 설정을 가리켜서는 안 된다."""
+def test_no_pasteable_example_points_at_a_document_that_would_trade() -> None:
+    """붙여넣으면 도는 예시가 주문을 켠 문서를 가리켜서는 안 된다.
 
-    committed = {path.name for path in (_REPOSITORY / "examples").rglob("*.jsonc")}
+    주문은 이제 문서가 켠다. 그래서 위험한 것은 플래그가 붙은 명령이 아니라
+    `runtime.orders: "enabled"`를 말하는 커밋된 설정이고, 문서 안의 `live
+    run` 예시가 그런 파일을 이름으로 부르면 독자가 복사해 실행할 수 있다.
+    """
+
+    from ohlryn.config import parse_jsonc
+
     for page in sorted((_REPOSITORY / "docs").rglob("*.md")):
         for block in _blocks(page):
             for line in block.splitlines():
-                if "--enable-orders" not in line:
+                if "live run" not in line or "--config" not in line:
                     continue
                 tokens = shlex.split(line)
-                for index, token in enumerate(tokens):
-                    if token != "--config":
-                        continue
-                    named = Path(tokens[index + 1])
-                    assert not (_REPOSITORY / named).exists(), (
-                        f"{page.name}: order-enabled 예시가 커밋된 설정 {named}를 가리킨다"
-                    )
-                    assert named.name not in committed or named.parent == Path("."), (
-                        f"{page.name}: order-enabled 예시가 커밋된 예제를 가리킨다"
-                    )
+                named = Path(tokens[tokens.index("--config") + 1])
+                committed = _REPOSITORY / named
+                if not committed.exists():
+                    continue
+                document = parse_jsonc(committed.read_text(encoding="utf-8"))
+                mode = document.get("runtime", {}).get("orders", "disabled")
+                assert mode != "enabled", (
+                    f"{page.name}: 붙여넣으면 거래하는 설정 {named}를 가리킨다"
+                )
 
 
-def test_the_chapter_states_what_the_release_lock_check_does_not_do() -> None:
+def test_the_chapter_states_what_verifying_a_run_does_not_prove() -> None:
     """검증 한계가 문서에 없으면 독자는 하지 않은 검사를 한 것으로 읽는다."""
 
-    from ohlryn.application.live.release_lock import DEFERRED_CHECKS
+    from ohlryn.application.live.verified import DEFERRED_CHECKS
 
     for page in _PAGES:
         body = " ".join(page.read_text(encoding="utf-8").split())
-        assert "component fingerprint" in body, page.name
-        assert "release-lock.schema.json" in body, page.name
-    assert any("fingerprints are not recomputed" in check for check in DEFERRED_CHECKS)
+        assert "verified_run" in body, page.name
+        assert "build receipt" in body, page.name
+    assert any("build receipt" in check for check in DEFERRED_CHECKS)

@@ -33,7 +33,6 @@ cost model, calendar, or execution policy, so those remain explicit.
     "funding": {"enabled": true}
   },
 
-  "calendar": "always_open",
   "execution_policy": {"event_order": "candle_event_order_v1"},
   "mark_policy": {"policy": "position_worst"},
   "liquidation_policy": {"maintenance_margin_rate": 0.005},
@@ -43,7 +42,8 @@ cost model, calendar, or execution policy, so those remain explicit.
 
   "strategies": [
     {"id": "crossover-spot", "class_name": "CrossoverStrategy",
-     "instrument_ids": ["DEMO/USDT"], "timeframe": "1d"}
+     "instrument_ids": ["DEMO/USDT"], "timeframe": "1d",
+     "calendar": "always_open"}
   ]
 }
 ```
@@ -67,7 +67,6 @@ Leave any of these out and the run is **refused**. Nothing stands in for them.
 | `account` | Starting capital, settlement currency, margin policy. The settlement currency is also the reporting currency |
 | `instruments` | The registry of what can be traded. A strategy cannot name an id that is not here |
 | `cost_model` | Commission, slippage, funding |
-| `calendar` | The session. Candles are filtered into it at load time |
 | `execution_policy` | The order stages resolve in within one candle |
 | `mark_policy` | **What price an open position is valued at** |
 | `liquidation_policy` | The maintenance margin rate |
@@ -89,6 +88,7 @@ refused when there is none.
 | `account.margin.max_leverage` | No account-level ceiling for cross/isolated |
 | `account.margin.short_enabled` | `true` for cross/isolated |
 | `instruments[].multiplier` | No declared contract convention; arithmetic counts one quantity as one base unit |
+| `strategies[].calendar` | `always_open` -- open around the clock |
 | `strategies[].capital_weight` | `1.0` |
 | `strategies[].strategy_params` | The strategy class's own defaults |
 | `strategies[].pair_params` | None |
@@ -112,8 +112,14 @@ the **reporting currency**.
 
 **Rates are decimal fractions, not basis points.** `0.0006` is 6 bp.
 
-**`calendar` is one registry ID.** The registry resolves its kind, version, and
-timezone; the manifest still records that complete resolved identity.
+**`calendar` is stated per strategy.** Choosing what to trade is the strategy's
+job, so the sessions it trades in are the strategy's statement too. Stating it for
+the run is refused -- one value with two homes eventually disagrees with itself.
+The value is one registry ID; the registry resolves its kind, version, and
+timezone, and the manifest still records that complete resolved identity.
+
+Two strategies may not claim different calendars for one instrument. When a
+market has a candle is the market's answer, not a strategy's.
 
 **All three cost components are stated even when one is off.** Commission and
 slippage use `enabled: false`, `model: "none"`, `rate: 0`; funding uses

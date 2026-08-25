@@ -1,0 +1,191 @@
+"""What a release fingerprint is a function of, and what it is deliberately not.
+
+These digests become a contract the moment a lock carries one: a rule changed
+later invalidates every lock ever generated. So each rule the spec states is
+pinned here rather than left to the code that happens to implement it.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+from _bot_configs import with_strategy, write_bot
+
+from ohlryn.application.live.config import load_live_run_config
+from ohlryn.application.live.fingerprints import resolve_fingerprints
+
+_SOURCE = """
+from ohlryn.strategy import IStrategy
+
+
+class Pinned(IStrategy):
+    warmup_bars = 2
+    {extra}
+
+    async def calculate_indicators(self, pair, dataframe):
+        return dataframe.copy()
+
+    async def calculate_entry_trend(self, pair, dataframe):
+        return dataframe.copy()
+
+    async def calculate_exit_trend(self, pair, dataframe):
+        return dataframe.copy()
+"""
+
+
+def _resolve(tmp_path: Path, *, extra: str = "", **changes: Any):
+    """Resolve one bot document's only strategy, from its own workspace."""
+
+    workspace = tmp_path / f"ws{abs(hash((extra, json.dumps(changes, sort_keys=True))))}"
+    (workspace / "strategies").mkdir(parents=True, exist_ok=True)
+    (workspace / "strategies" / "pinned.py").write_text(
+        _SOURCE.format(extra=extra), encoding="utf-8"
+    )
+    stated: dict[str, Any] = {
+        "class_name": "Pinned",
+        "instrument_ids": ["BTC/USDT:USDT"],
+        "strategy_params": {"lookback": 20},
+    }
+    stated.update(changes)
+    document = with_strategy(**stated)
+    document["workspace"] = {"source": "external", "path": str(workspace)}
+    config = write_bot(workspace, document)
+    resolved = load_live_run_config(config)
+    return resolve_fingerprints(resolved.strategies[0], resolved.workspace)
+
+
+def test_the_same_release_resolves_to_the_same_numbers(tmp_path: Path) -> None:
+    assert _resolve(tmp_path).semantic == _resolve(tmp_path).semantic
+
+
+def test_an_integral_parameter_hashes_the_same_however_it_was_written(
+    tmp_path: Path,
+) -> None:
+    """``20.0`` is ``20``, and a tool that reformats a config is not a new release.
+
+    A config written back by something that emits every number as a float would
+    otherwise resolve to a different release than the one that was verified,
+    and the lock would be refused for a change nobody made.
+    """
+
+    integer = _resolve(tmp_path, strategy_params={"lookback": 20})
+    same = _resolve(tmp_path, strategy_params={"lookback": 20.0})
+
+    assert integer.strategy_config == same.strategy_config
+    assert integer.semantic == same.semantic
+
+
+def test_a_parameter_that_is_not_a_whole_number_stays_its_own_value(
+    tmp_path: Path,
+) -> None:
+    # The other half of the rule: canonicalizing must not collapse values that
+    # genuinely differ.
+    twenty = _resolve(tmp_path, strategy_params={"lookback": 20})
+    half = _resolve(tmp_path, strategy_params={"lookback": 20.5})
+
+    assert twenty.strategy_config != half.strategy_config
+
+
+def test_parameter_contracts_are_part_of_what_the_source_attests(tmp_path: Path) -> None:
+    """A contract change is a behaviour change with no line of logic touched.
+
+    What a scheduled parameter *does* -- whether moving it rebuilds indicator
+    state or only changes a runtime read -- is declared, not written. Leaving it
+    out of the source component would let that declaration move under a lock
+    that still matched.
+    """
+
+    plain = _resolve(tmp_path)
+    declared = _resolve(
+        tmp_path,
+        extra='parameter_contracts = {"lookback": {"kind": "number", '
+        '"schedulable": True, "effect": "recompute-indicators"}}',
+    )
+
+    assert plain.strategy_source != declared.strategy_source
+    assert plain.semantic != declared.semantic
+
+
+@pytest.mark.parametrize(
+    "overrides, component",
+    [
+        pytest.param({"instrument_ids": ["ETH/USDT:USDT"]}, "strategy_config", id="instruments"),
+        pytest.param(
+            {"strategy_params": {"lookback": 20, "stake_amount": 100.0, "custom_leverage": 5}},
+            "strategy_config",
+            id="leverage",
+        ),
+        pytest.param(
+            {
+                "data_requirements": {
+                    "primary_timeframe": "4h",
+                    "informative_timeframes": [],
+                    "required_history_bars": 64,
+                    "event_timing": "closed-candle-only",
+                }
+            },
+            "data",
+            id="timeframe",
+        ),
+        pytest.param({"calendar": "us_rth"}, "execution", id="calendar"),
+    ],
+)
+def test_every_resolved_component_moves_the_aggregate(
+    tmp_path: Path, overrides: dict, component: str
+) -> None:
+    """Comparing only the aggregate is enough because everything reaches it.
+
+    Each of these is a change a reader might think is "just config". None of
+    them is: they all change what the strategy does, so they all have to make
+    the lock stop matching.
+    """
+
+    base = _resolve(tmp_path)
+    moved = _resolve(tmp_path, **overrides)
+
+    assert getattr(base, component) != getattr(moved, component)
+    assert base.semantic != moved.semantic
+
+
+def test_a_strategy_with_no_schedule_stores_null_rather_than_a_placeholder(
+    tmp_path: Path,
+) -> None:
+    # The spec is explicit: absent means JSON null, and no path-derived
+    # placeholder is invented for it.
+    assert _resolve(tmp_path).parameter_schedule is None
+
+
+#: What the strategy and config above resolve to, written down. Not a summary
+#: of the implementation: a change to any hashing rule -- the domain string, a
+#: key name, what a component covers, the serialization -- changes these, and
+#: every lock ever generated stops matching the release it was generated for.
+#: So this is the test that says such a change is a breaking one.
+_GOLDEN = {
+    "semantic_fingerprint": "ad1434a9ef94b4e5018274d28218dc2c665a10e013cf24d9902b0e1ed2fbe617",
+    "strategy_source_fingerprint": (
+        "e5eadbc86a063571d3b0621591085f5c045351350dc3fa6631969654f4f0d202"
+    ),
+    "strategy_config_fingerprint": (
+        "f9ada28c9792822c0d2066338deff0f4dfa8ec7f5d9e107e5a6242a2e6eed5ff"
+    ),
+    "parameter_schedule_fingerprint": None,
+    "data_fingerprint": "9fee6d7381695b60cdf08e504a9c274e60fc70253e9365d21d0f5638c5725b85",
+    "execution_fingerprint": "a99764dc7b8710acf0de7a4cd2688effdce69c9bff2ea0279775bbc64a72ed54",
+}
+
+
+def test_the_hashing_rules_are_pinned_rather_than_merely_implemented(
+    tmp_path: Path,
+) -> None:
+    """A release fingerprint is a contract, and this is where it is kept.
+
+    Every check above is a comparison between two runs of the same code, which
+    holds just as well if the rule underneath both of them changed. This one
+    does not: it says what the rule *is*. Updating these numbers is announcing
+    that every lock in existence has to be regenerated.
+    """
+
+    assert _resolve(tmp_path).as_lock_fields() == _GOLDEN

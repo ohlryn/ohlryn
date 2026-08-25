@@ -31,7 +31,8 @@ import asyncio
 import logging
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from typing import Any
 
 from ohlryn.live.credentials import Secret
@@ -438,6 +439,43 @@ class SubscriptionManager:
             logger.info("cleared active and pending subscriptions for reconnection")
 
 
+@dataclass(frozen=True, slots=True)
+class OrderStreamBinding:
+    """A venue's push feed for its own order updates, and how to read it.
+
+    Three things a consumer cannot know for itself. The manager is the socket.
+    ``order_events`` are what this venue calls an order update -- Binance pushes
+    ``ORDER_TRADE_UPDATE`` on a listen-key stream and Bybit publishes a topic
+    named ``order`` -- and ``subscriptions`` are the topics it will not send
+    until they are asked for, which for a listen-key stream is none.
+
+    Returned by the venue rather than looked up from a table here, so a
+    connector Ohlryn has never seen can offer a stream on its own terms.
+    """
+
+    manager: BaseStreamManager
+    #: Every user-data event this venue publishes order life under. More than
+    #: one where a venue keeps conditional orders apart from ordinary ones, as
+    #: Binance does -- reading only the ordinary event would hear every entry
+    #: in the second it happened and every stop a poll later.
+    order_events: tuple[str, ...]
+    subscriptions: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class MarketStreamBinding:
+    """A venue's public feed for prices, and which stream carries which one.
+
+    The names are the venue's: Binance publishes ``btcusdt@markPrice@1s`` and
+    Bybit publishes ``tickers.BTCUSDT``, from the same instrument. So the venue
+    builds the mapping and a consumer only subscribes to what it is handed.
+    """
+
+    manager: BaseStreamManager
+    #: The instrument as the caller spells it, to the stream that carries it.
+    mark_price_streams: Mapping[str, str]
+
+
 class BaseStreamManager(ABC):
     """The loop that keeps a connection and its subscriptions agreeing."""
 
@@ -693,6 +731,8 @@ __all__ = [
     "RECONNECT_MAX_DELAY",
     "BaseStreamManager",
     "ConnectionManager",
+    "MarketStreamBinding",
+    "OrderStreamBinding",
     "SubscriptionManager",
     "require_orjson",
     "require_websockets",

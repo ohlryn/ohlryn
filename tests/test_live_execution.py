@@ -19,6 +19,7 @@ from ohlryn.live import (
     PositionExpectation,
     PositionReconciliationKind,
     TimeInForce,
+    UnsupportedOperation,
 )
 from ohlryn.models.trade import OrderType
 
@@ -1079,3 +1080,94 @@ async def test_position_event_keeps_its_id_across_sink_failure_and_recovery() ->
 
     assert recovered_sink.events[0].event_id == pending_event.event_id
     assert repository.checkpoint.pending_events == ()
+
+
+class ConditionalOrderExchange(RecordingExchange):
+    """A venue that keeps conditional orders on their own endpoint.
+
+    ``keeps_conditional_apart=False`` is the other kind: one book, one
+    identifier space, and no separate cancel to try.
+    """
+
+    def __init__(self, *, keeps_conditional_apart: bool = True) -> None:
+        super().__init__()
+        self._apart = keeps_conditional_apart
+        self.algo_cancelled: list[str] = []
+        self.ordinary_cancelled: list[str] = []
+
+    async def create_order(self, **kwargs: object) -> ExchangeOrder:
+        self.created += 1
+        return exchange_order(
+            status=OrderStatus.PENDING,
+            executed_quantity=0.0,
+            order_type=OrderType.STOP_MARKET,
+        )
+
+    async def cancel_algo_order(self, symbol: str, algo_id: str) -> dict[str, str]:
+        if not self._apart:
+            raise UnsupportedOperation("this venue keeps one order book")
+        self.algo_cancelled.append(algo_id)
+        return {"id": algo_id, "status": "CANCELED"}
+
+    async def cancel_order(self, **kwargs: object) -> dict[str, str]:
+        self.ordinary_cancelled.append(str(kwargs.get("client_order_id")))
+        return await super().cancel_order(**kwargs)
+
+
+async def test_a_conditional_order_is_cancelled_where_that_venue_keeps_it() -> None:
+    """Some venues keep stops on their own endpoint, with their own identifiers.
+
+    Cancelling one through the ordinary path finds nothing and reports success,
+    which leaves a stop resting behind a position that is gone -- and that stop
+    is what opens the next one.
+    """
+
+    venue = ConditionalOrderExchange()
+    coordinator = LiveExecutionCoordinator(
+        exchange=venue,  # type: ignore[arg-type]
+        repository=InMemoryExecutionRepository(),
+        event_sink=RecordingEventSink(),
+    )
+    await coordinator.submit(
+        OrderIntent(
+            client_order_id="stop-1",
+            symbol="BTC/USDT:USDT",
+            side=OrderSide.SELL,
+            order_type=OrderType.STOP_MARKET,
+            amount=1.0,
+            price=90.0,
+            reduce_only=True,
+        )
+    )
+
+    await coordinator.cancel("stop-1")
+
+    assert venue.algo_cancelled == ["venue-1"]
+    assert venue.ordinary_cancelled == []
+
+
+async def test_a_venue_with_one_order_book_cancels_a_stop_the_ordinary_way() -> None:
+    """A venue whose conditional orders are ordinary ones says so, and is believed."""
+
+    venue = ConditionalOrderExchange(keeps_conditional_apart=False)
+    coordinator = LiveExecutionCoordinator(
+        exchange=venue,  # type: ignore[arg-type]
+        repository=InMemoryExecutionRepository(),
+        event_sink=RecordingEventSink(),
+    )
+    await coordinator.submit(
+        OrderIntent(
+            client_order_id="stop-1",
+            symbol="BTC/USDT:USDT",
+            side=OrderSide.SELL,
+            order_type=OrderType.STOP_MARKET,
+            amount=1.0,
+            price=90.0,
+            reduce_only=True,
+        )
+    )
+
+    await coordinator.cancel("stop-1")
+
+    assert venue.algo_cancelled == []
+    assert venue.ordinary_cancelled == ["stop-1"]

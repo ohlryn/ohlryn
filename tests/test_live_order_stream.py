@@ -1,0 +1,545 @@
+"""The push feed beside the poll: what it adds, and what it must not become.
+
+A venue that publishes its own order updates lets a fill be acted on in the
+second it happened. What is pinned here is that the stream is an accelerator
+and nothing more -- a run whose socket never opens, or opens and then throws,
+reaches the same conclusions by polling, because polling is what a fill is.
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from _live_driver_fixtures import ReplayVenue, candles
+
+from ohlryn.application.live.streams import (
+    PRICE_STALE_AFTER,
+    MarkPriceCache,
+    StreamedFills,
+    StreamedPrices,
+    order_stream_binding,
+)
+from ohlryn.live import (
+    ExchangeOrder,
+    ExchangePositionSide,
+    MarketStreamBinding,
+    MarkPrice,
+    OrderSide,
+    OrderStatus,
+    OrderStreamBinding,
+    StreamData,
+    TimeInForce,
+)
+from ohlryn.live.exchange.base import UnsupportedOperation
+from ohlryn.models.trade import OrderType
+
+_SYMBOL = "EXAMPLE/USDT:USDT"
+_NOW = datetime(2026, 3, 1, tzinfo=UTC)
+
+
+def _order(client_order_id: str = "abc") -> ExchangeOrder:
+    return ExchangeOrder(
+        order_id="1",
+        client_order_id=client_order_id,
+        symbol=_SYMBOL,
+        status=OrderStatus.FILLED,
+        type=OrderType.MARKET,
+        side=OrderSide.BUY,
+        position_side=ExchangePositionSide.BOTH,
+        price=100.0,
+        avg_price=100.0,
+        orig_qty=1.0,
+        exec_qty=1.0,
+        exec_quote=100.0,
+        time_in_force=TimeInForce.GTC,
+        updated_at=_NOW,
+    )
+
+
+class _Manager:
+    """A stream manager that records what was asked of it and pushes nothing."""
+
+    def __init__(self, *, parsed=None, parse_raises: bool = False) -> None:
+        self.started = False
+        self.stopped = False
+        self.subscribed: list[str] = []
+        self.handlers: dict[str, object] = {}
+        self._parsed = [] if parsed is None else parsed
+        self._parse_raises = parse_raises
+
+    def add_user_stream_event_handler(self, event_type: str, callback) -> None:
+        self.handlers[event_type] = callback
+
+    async def start(self) -> None:
+        self.started = True
+
+    async def stop(self) -> None:
+        self.stopped = True
+
+    async def subscribe(self, stream: str) -> int:
+        self.subscribed.append(stream)
+        return 1
+
+    def parse_order_streams(self, stream_data: StreamData):
+        if self._parse_raises:
+            raise ValueError("a frame this run cannot read")
+        return self._parsed
+
+
+class _Coordinator:
+    def __init__(self, *, raises: bool = False) -> None:
+        self.applied: list[ExchangeOrder] = []
+        self._raises = raises
+
+    async def on_exchange_update(self, update: ExchangeOrder):
+        if self._raises:
+            raise RuntimeError("the coordinator refused it")
+        self.applied.append(update)
+        return None
+
+
+def _event() -> StreamData:
+    return StreamData(stream="ORDER_TRADE_UPDATE", timestamp=0, data={"o": {}})
+
+
+async def test_a_pushed_order_update_reaches_the_coordinator() -> None:
+    manager = _Manager(parsed=[_order()])
+    coordinator = _Coordinator()
+    fills = StreamedFills(
+        OrderStreamBinding(manager=manager, order_events=("ORDER_TRADE_UPDATE",)), coordinator
+    )
+
+    await fills.open()
+    await manager.handlers["ORDER_TRADE_UPDATE"](_event())
+
+    assert manager.started
+    assert [order.client_order_id for order in coordinator.applied] == ["abc"]
+
+
+async def test_a_topic_the_venue_will_not_send_unasked_is_asked_for() -> None:
+    # Binance pushes on a listen key without being asked; Bybit sends a topic
+    # only once it is subscribed. The venue says which it is, not this layer.
+    manager = _Manager()
+    fills = StreamedFills(
+        OrderStreamBinding(manager=manager, order_events=("order",), subscriptions=("order",)),
+        _Coordinator(),
+    )
+
+    await fills.open()
+
+    assert manager.subscribed == ["order"]
+
+
+async def test_a_frame_that_cannot_be_read_does_not_end_the_stream() -> None:
+    """One bad payload is a payload, not an outage.
+
+    Raising out of the handler would take the socket down for every instrument
+    over one frame -- and take down the accelerator, leaving the run correct
+    and slow with nothing saying why.
+    """
+
+    manager = _Manager(parse_raises=True)
+    fills = StreamedFills(
+        OrderStreamBinding(manager=manager, order_events=("ORDER_TRADE_UPDATE",)), _Coordinator()
+    )
+    await fills.open()
+
+    await manager.handlers["ORDER_TRADE_UPDATE"](_event())
+
+    assert not manager.stopped
+
+
+async def test_an_update_the_coordinator_refuses_does_not_end_the_stream() -> None:
+    manager = _Manager(parsed=[_order()])
+    coordinator = _Coordinator(raises=True)
+    fills = StreamedFills(
+        OrderStreamBinding(manager=manager, order_events=("ORDER_TRADE_UPDATE",)), coordinator
+    )
+    await fills.open()
+
+    await manager.handlers["ORDER_TRADE_UPDATE"](_event())
+
+    assert coordinator.applied == []
+    assert not manager.stopped
+
+
+async def test_closing_stops_the_socket() -> None:
+    manager = _Manager()
+    fills = StreamedFills(
+        OrderStreamBinding(manager=manager, order_events=("ORDER_TRADE_UPDATE",)), _Coordinator()
+    )
+    await fills.open()
+
+    await fills.close()
+
+    assert manager.stopped
+
+
+class _NoStreamVenue:
+    name = "quiet"
+
+    def order_stream(self):
+        raise UnsupportedOperation("quiet publishes no order stream")
+
+
+class _NoSuchMethodVenue:
+    name = "older"
+
+
+class _WrongAnswerVenue:
+    name = "confused"
+
+    def order_stream(self):
+        return "a socket, honest"
+
+
+class _ThrowingVenue:
+    name = "broken"
+
+    def order_stream(self):
+        raise RuntimeError("the credentials were not what the stream wanted")
+
+
+@pytest.mark.parametrize(
+    "venue",
+    [_NoStreamVenue(), _NoSuchMethodVenue(), _WrongAnswerVenue(), _ThrowingVenue()],
+    ids=["refuses", "never heard of it", "answers with the wrong thing", "throws"],
+)
+def test_a_venue_without_a_usable_stream_costs_the_run_nothing(venue) -> None:
+    """Four ways not to have one, and none of them is a refusal to trade.
+
+    A venue is a plugin and most of them are somebody else's. Asking for a
+    capability it never claimed is how a run finds out it has none, and finding
+    that out must leave the run running.
+    """
+
+    assert order_stream_binding(venue) is None
+
+
+def test_a_binance_client_offers_its_listen_key_stream() -> None:
+    from ohlryn.live import BinanceFuturesClient, Secret
+
+    binding = order_stream_binding(
+        BinanceFuturesClient(api_key=Secret("k"), secret_key=Secret("s"))
+    )
+
+    assert binding is not None
+    assert binding.order_events == ("ORDER_TRADE_UPDATE", "ALGO_UPDATE")
+    # A listen-key stream pushes without being asked.
+    assert binding.subscriptions == ()
+
+
+def test_a_testnet_binance_run_is_not_given_a_production_socket() -> None:
+    """The refusal that matters most here.
+
+    The stream manager knows one websocket host and it is the production one.
+    A testnet run that opened it would be reading the live account's fills into
+    a run trading a different one -- so it is refused, and that run polls.
+    """
+
+    from ohlryn.live import BinanceFuturesClient, Secret
+
+    client = BinanceFuturesClient(api_key=Secret("k"), secret_key=Secret("s"), testnet=True)
+
+    assert order_stream_binding(client) is None
+
+
+def test_a_bybit_client_subscribes_to_the_topic_it_needs() -> None:
+    from ohlryn.live import BybitFuturesClient, Secret
+
+    binding = order_stream_binding(BybitFuturesClient(api_key=Secret("k"), secret_key=Secret("s")))
+
+    assert binding is not None
+    assert binding.order_events == ("order",)
+    assert binding.subscriptions == ("order",)
+
+
+def _algo_frame(status: str, **overrides) -> StreamData:
+    """One Binance ``ALGO_UPDATE``, shaped as the venue publishes it.
+
+    Not the ordinary order payload: the algo id is ``aid``, the trigger is
+    ``tp``, the filled quantity is ``aq``, and there is no client order id at
+    all.
+    """
+
+    payload = {
+        "aid": 5501,
+        "s": "BTCUSDT",
+        "X": status,
+        "S": "SELL",
+        "tp": "61000",
+        "ap": "60950.5",
+        "q": "0.5",
+        "aq": "0.5",
+        "T": 1772334000000,
+    }
+    payload.update(overrides)
+    return StreamData(stream="ALGO_UPDATE", timestamp=0, data={"o": payload})
+
+
+def _binance_manager():
+    from ohlryn.live import BinanceStreamManager, Secret, StreamType
+
+    return BinanceStreamManager(
+        stream_type=StreamType.PRIVATE, api_key=Secret("k"), secret_key=Secret("s")
+    )
+
+
+def test_a_triggered_stop_is_read_off_the_conditional_event() -> None:
+    """The order whose lateness costs the most, heard when it happens.
+
+    Binance keeps conditional orders on their own endpoint under their own
+    identifier, and publishes their life under their own event. A run reading
+    only ``ORDER_TRADE_UPDATE`` hears every entry in the second it happened and
+    hears its stops a poll later -- which is the poll during which the position
+    it thought was protected is not.
+    """
+
+    (order,) = _binance_manager().parse_order_streams(_algo_frame("TRIGGERED"))
+
+    assert order.order_id == "5501"
+    assert order.status is OrderStatus.FILLED
+    assert order.type is OrderType.STOP_MARKET
+    assert order.side is OrderSide.SELL
+    # The trigger is the price, and the filled quantity is its own field.
+    assert order.price == pytest.approx(61000.0)
+    assert order.exec_qty == pytest.approx(0.5)
+    assert order.avg_price == pytest.approx(60950.5)
+    # Derived, because the venue publishes no cumulative quote on this event.
+    assert order.exec_quote == pytest.approx(60950.5 * 0.5)
+    # No client order id is published; the coordinator matches on the venue id
+    # it stored when the placement was acknowledged.
+    assert order.client_order_id == ""
+
+
+@pytest.mark.parametrize(
+    "status, expected",
+    [
+        ("TRIGGERED", OrderStatus.FILLED),
+        ("FINISHED", OrderStatus.FILLED),
+        ("CANCELED", OrderStatus.CANCELED),
+        ("EXPIRED", OrderStatus.EXPIRED),
+        ("NEW", OrderStatus.PENDING),
+    ],
+)
+def test_each_conditional_status_means_what_the_venue_means_by_it(status, expected) -> None:
+    (order,) = _binance_manager().parse_order_streams(_algo_frame(status))
+
+    assert order.status is expected
+
+
+def test_a_conditional_status_this_run_does_not_know_is_not_guessed_at() -> None:
+    # An invented status would be applied to a real order. Polling still
+    # answers for it, so dropping the frame costs latency and nothing else.
+    assert _binance_manager().parse_order_streams(_algo_frame("SOMETHING_NEW")) == []
+
+
+def test_an_ordinary_order_event_is_still_read_as_one() -> None:
+    # The conditional path must not have taken the ordinary one with it.
+    frame = StreamData(
+        stream="ORDER_TRADE_UPDATE",
+        timestamp=0,
+        data={
+            "o": {
+                "i": 77,
+                "c": "ohlryn:1",
+                "s": "BTCUSDT",
+                "X": "FILLED",
+                "o": "MARKET",
+                "S": "BUY",
+                "p": "0",
+                "ap": "60000",
+                "q": "1",
+                "z": "1",
+                "l": "1",
+                "L": "60000",
+                "T": 1772334000000,
+            }
+        },
+    )
+
+    (order,) = _binance_manager().parse_order_streams(frame)
+
+    assert order.client_order_id == "ohlryn:1"
+    assert order.status is OrderStatus.FILLED
+
+
+# --- prices ----------------------------------------------------------------
+
+
+def _mark(price: float, at: datetime, symbol: str = "BTCUSDT") -> MarkPrice:
+    return MarkPrice(
+        symbol=symbol,
+        price=price,
+        index_price=price,
+        funding_rate=0.0,
+        next_funding_time=0,
+        timestamp=int(at.timestamp() * 1000),
+    )
+
+
+def test_a_price_the_venue_just_pushed_is_the_answer() -> None:
+    cache = MarkPriceCache()
+    cache.record(_mark(60000.0, _NOW))
+
+    assert cache.fresh("BTCUSDT", _NOW + timedelta(seconds=5)) == pytest.approx(60000.0)
+
+
+def test_a_price_older_than_the_stream_talks_is_not_an_answer() -> None:
+    """A stale price is not a cheap price, it is a wrong one.
+
+    A mark price stream publishes about once a second, so a minute of silence
+    is the stream having stopped rather than the market having stopped. Acting
+    on what it last said would be acting on a market that has moved.
+    """
+
+    cache = MarkPriceCache()
+    cache.record(_mark(60000.0, _NOW))
+
+    assert cache.fresh("BTCUSDT", _NOW + PRICE_STALE_AFTER + timedelta(seconds=1)) is None
+
+
+def test_a_price_stamped_in_the_future_is_not_an_answer_either() -> None:
+    # A venue clock this run does not share, or a frame replayed out of order.
+    # Neither is a price to act on, and "very fresh" would be the reading a
+    # plain elapsed check gives it.
+    cache = MarkPriceCache()
+    cache.record(_mark(60000.0, _NOW + timedelta(hours=1)))
+
+    assert cache.fresh("BTCUSDT", _NOW) is None
+
+
+def test_an_instrument_the_stream_never_carried_is_not_answered_for() -> None:
+    assert MarkPriceCache().fresh("BTCUSDT", _NOW) is None
+
+
+async def test_a_pushed_price_reaches_the_cache() -> None:
+    class _PriceManager(_Manager):
+        def __init__(self, mark) -> None:
+            super().__init__()
+            self.stream_handlers: dict[str, object] = {}
+            self._mark = mark
+
+        def add_stream_data_handler(self, stream: str, callback) -> None:
+            self.stream_handlers[stream] = callback
+
+        def parse_mark_price_stream(self, stream_data):
+            return self._mark
+
+    manager = _PriceManager(_mark(60000.0, _NOW))
+    cache = MarkPriceCache()
+    prices = StreamedPrices(
+        MarketStreamBinding(
+            manager=manager, mark_price_streams={"BTC/USDT:USDT": "btcusdt@markPrice@1s"}
+        ),
+        cache,
+    )
+
+    await prices.open()
+    await manager.stream_handlers["btcusdt@markPrice@1s"](
+        StreamData(stream="btcusdt@markPrice@1s", timestamp=0, data={})
+    )
+
+    assert manager.subscribed == ["btcusdt@markPrice@1s"]
+    assert cache.fresh("BTCUSDT", _NOW) == pytest.approx(60000.0)
+
+
+class _CountingVenue(ReplayVenue):
+    """A real venue that counts how often it was asked what something is worth."""
+
+    def __init__(self) -> None:
+        super().__init__(candles())
+        self.asked = 0
+        self.price_override = 59000.0
+
+    async def get_current_price(self, symbol: str) -> float:
+        self.asked += 1
+        return await super().get_current_price(symbol)
+
+
+def _priced_view(cache: MarkPriceCache) -> tuple[object, _CountingVenue]:
+    """The view a strategy reads, built the way a run builds it."""
+
+    from ohlryn.application.live.orders import ReadOnlyExchange
+
+    venue = _CountingVenue()
+    return ReadOnlyExchange(venue, cache), venue
+
+
+async def test_a_strategy_asking_three_times_a_tick_costs_the_venue_nothing() -> None:
+    """The whole point of the cache, measured rather than asserted about.
+
+    A strategy asks what an instrument is worth for its stop, to decide, and
+    for its target. Each of those was a request against a budget the venue
+    counts, and a price it pushed a moment ago answers all three.
+    """
+
+    cache = MarkPriceCache()
+    view, venue = _priced_view(cache)
+    cache.record(_mark(60000.0, datetime.now(tz=UTC), symbol=venue.clean_symbol(_SYMBOL)))
+
+    prices = [await view.get_current_price(_SYMBOL) for _ in range(3)]
+
+    assert prices == [pytest.approx(60000.0)] * 3
+    assert venue.asked == 0
+
+
+async def test_a_stale_cache_is_paid_for_rather_than_believed() -> None:
+    cache = MarkPriceCache()
+    view, venue = _priced_view(cache)
+    cache.record(
+        _mark(
+            60000.0,
+            datetime.now(tz=UTC) - PRICE_STALE_AFTER * 2,
+            symbol=venue.clean_symbol(_SYMBOL),
+        )
+    )
+
+    price = await view.get_current_price(_SYMBOL)
+
+    assert price == pytest.approx(59000.0)
+    assert venue.asked == 1
+
+
+async def test_a_view_without_a_cache_asks_the_venue_as_it_always_did() -> None:
+    # The default path, unchanged: a venue that pushes no prices leaves every
+    # read exactly where it was before there was a cache to miss.
+    from ohlryn.application.live.orders import ReadOnlyExchange
+
+    venue = _CountingVenue()
+    view = ReadOnlyExchange(venue)
+
+    assert await view.get_current_price(_SYMBOL) == pytest.approx(59000.0)
+    assert venue.asked == 1
+
+
+def test_each_venue_spells_its_price_stream_the_way_that_venue_spells_it() -> None:
+    """Casing is not cosmetic here, and getting it wrong fails silently.
+
+    Binance names market streams in lower case and Bybit names topics in upper.
+    A subscription with the wrong case is accepted and then delivers nothing,
+    so the run keeps fetching every price and nothing says why. Pinned against
+    the spellings a production bot has been running on.
+    """
+
+    from ohlryn.live import BinanceFuturesClient, BybitFuturesClient, Secret
+
+    credentials = {"api_key": Secret("k"), "secret_key": Secret("s")}
+    pair = "BTC/USDT:USDT"
+
+    binance = BinanceFuturesClient(**credentials).market_stream([pair])
+    bybit = BybitFuturesClient(**credentials).market_stream([pair])
+
+    assert binance.mark_price_streams == {pair: "btcusdt@markPrice@1s"}
+    assert bybit.mark_price_streams == {pair: "tickers.BTCUSDT"}
+
+
+def test_a_price_stream_is_asked_for_every_instrument_the_run_names() -> None:
+    from ohlryn.live import BinanceFuturesClient, Secret
+
+    pairs = ["BTC/USDT:USDT", "ETH/USDT:USDT"]
+
+    binding = BinanceFuturesClient(api_key=Secret("k"), secret_key=Secret("s")).market_stream(pairs)
+
+    assert sorted(binding.mark_price_streams) == sorted(pairs)

@@ -1,0 +1,117 @@
+"""Getting a live process's bad news to a person, and the order that decides it.
+
+Ohlryn carries no transport. Which chat, which pager, which mailbox an operator
+watches is theirs, and a public engine that shipped one would be shipping a
+dependency and an opinion. What it does carry is the part that is easy to get
+wrong and expensive to get wrong: *when* the channel is opened, and what happens
+to a message when the process is dying.
+
+The order is the whole lesson. A notifier opened after the things that can fail
+cannot report them failing -- the messages go somewhere nothing is draining, and
+an outage is silent for as long as it takes somebody to notice by other means.
+So this is started before the venue, before recovery, before any strategy, and
+a startup failure is sent and *flushed* before the stack unwinds. Flushed rather
+than closed: closing here would leave the errors raised by the teardown that
+follows with no consumer, which is the same failure one layer down.
+
+A run that names no notifier gets one that does nothing, so every caller can
+say what happened without asking whether anyone is listening.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any, Protocol, runtime_checkable
+
+logger = logging.getLogger("ohlryn.live")
+
+#: How long a dying process waits for its last message to leave. Long enough for
+#: a network round trip, short enough that a hung transport does not hold a
+#: process that is already going down.
+STARTUP_DRAIN_TIMEOUT = 10.0
+
+
+@runtime_checkable
+class Notifier(Protocol):
+    """Somewhere a live process's news reaches a person.
+
+    Three calls, because a transport that has to be started and stopped is the
+    ordinary case and one that does not can ignore both.
+    """
+
+    async def start(self) -> None: ...
+
+    async def notify(self, level: str, message: str) -> None: ...
+
+    async def drain(self, timeout: float) -> None: ...
+
+
+class SilentNotifier:
+    """The notifier a run gets when it names none.
+
+    Not a no-op: it logs. A run with nowhere to send news still has news, and
+    the log is where it goes when nobody has said where else.
+    """
+
+    async def start(self) -> None:
+        return None
+
+    async def notify(self, level: str, message: str) -> None:
+        logger.log(
+            logging.ERROR if level == "error" else logging.INFO,
+            "%s",
+            message,
+        )
+
+    async def drain(self, timeout: float) -> None:
+        return None
+
+
+async def announce(notifier: Notifier, level: str, message: str) -> None:
+    """Send one message without letting the transport take the run with it.
+
+    A notifier is somebody else's code talking to somebody else's server. The
+    thing it is being told about is already the thing that matters, and losing
+    it because the telling failed would be the worst of both.
+    """
+
+    try:
+        await notifier.notify(level, message)
+    except Exception:
+        logger.exception("could not send a notification: %s", message)
+
+
+async def drain(notifier: Notifier, timeout: float = STARTUP_DRAIN_TIMEOUT) -> None:
+    """Wait for what has been sent to actually leave, and give up on time."""
+
+    try:
+        await notifier.drain(timeout)
+    except Exception:
+        logger.exception("could not flush the notifier before shutting down")
+
+
+def as_notifier(adapter: Any) -> Notifier:
+    """Read a plugin as a notifier, filling in the calls it does not need."""
+
+    for name in ("start", "drain"):
+        if not callable(getattr(adapter, name, None)):
+            setattr(adapter, name, _ignored(name))
+    return adapter
+
+
+def _ignored(name: str):
+    async def _call(*arguments: Any, **keywords: Any) -> None:
+        return None
+
+    _call.__name__ = name
+    return _call
+
+
+__all__ = [
+    "STARTUP_DRAIN_TIMEOUT",
+    "Notifier",
+    "SilentNotifier",
+    "announce",
+    "as_notifier",
+    "drain",
+]

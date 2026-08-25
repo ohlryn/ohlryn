@@ -27,11 +27,11 @@ from ohlryn.application.live.errors import LiveApplicationError
 
 _REPOSITORY = Path(__file__).parents[1]
 _EXAMPLE = _REPOSITORY / "examples" / "live-walkthrough"
-_SHARED_SCHEMAS = (
-    "shared-contracts.schema.json",
-    "live-account-profile.schema.json",
-    "release-lock.schema.json",
-)
+_SHARED_SCHEMAS = ("shared-contracts.schema.json",)
+
+#: One document, so the live schema composes the backtest's own profile fields
+#: rather than restating them. Registered here for the same reason.
+_BACKTEST_SCHEMAS = ("common.schema.json",)
 
 
 def _schema(*parts: str) -> dict[str, Any]:
@@ -44,11 +44,25 @@ def _registry() -> Registry:
     resources = [
         (schema["$id"], DRAFT202012.create_resource(schema))
         for schema in (
-            _schema("live", "v1", "live-run-config.schema.json"),
+            _schema("live", "v1", "bot-config.schema.json"),
             *[_schema("shared", "v1", name) for name in _SHARED_SCHEMAS],
+            *[_schema("backtest", "v1", name) for name in _BACKTEST_SCHEMAS],
         )
     ]
-    return Registry().with_resources(resources)
+    # Relative references resolve against the schema that makes them, and these
+    # cross directories, so each is registered under the path it is written as
+    # well as under its own id.
+    relative = [
+        (
+            "../../backtest/v1/common.schema.json",
+            DRAFT202012.create_resource(_schema("backtest", "v1", "common.schema.json")),
+        ),
+        (
+            "../../shared/v1/shared-contracts.schema.json",
+            DRAFT202012.create_resource(_schema("shared", "v1", "shared-contracts.schema.json")),
+        ),
+    ]
+    return Registry().with_resources(resources + relative)
 
 
 def _validator(*parts: str) -> Draft202012Validator:
@@ -58,7 +72,7 @@ def _validator(*parts: str) -> Draft202012Validator:
 def _example_document() -> dict[str, Any]:
     from ohlryn.config import parse_jsonc
 
-    document = parse_jsonc((_EXAMPLE / "config.jsonc").read_text(encoding="utf-8"))
+    document = parse_jsonc((_EXAMPLE / "bot.jsonc").read_text(encoding="utf-8"))
     assert isinstance(document, dict)
     return document
 
@@ -66,14 +80,14 @@ def _example_document() -> dict[str, Any]:
 def test_the_published_live_schema_is_a_valid_one() -> None:
     """스키마 자체가 유효하지 않으면 그것을 따른 설정도 보증되지 않는다."""
 
-    schema = _schema("live", "v1", "live-run-config.schema.json")
+    schema = _schema("live", "v1", "bot-config.schema.json")
     Draft202012Validator.check_schema(schema)
 
 
 def test_every_reference_the_live_schema_makes_resolves_offline() -> None:
     """스키마 ID는 네트워크 주소가 아니다. 참조는 패키징된 리소스로 풀려야 한다."""
 
-    validator = _validator("live", "v1", "live-run-config.schema.json")
+    validator = _validator("live", "v1", "bot-config.schema.json")
     # 참조가 풀리지 않으면 여기서 RefResolutionError로 터진다.
     assert validator.is_valid(_example_document())
 
@@ -81,25 +95,37 @@ def test_every_reference_the_live_schema_makes_resolves_offline() -> None:
 def test_the_committed_example_satisfies_both_the_schema_and_the_parser() -> None:
     """가이드가 실행하라고 하는 설정이 두 계약을 모두 통과해야 한다."""
 
-    _validator("live", "v1", "live-run-config.schema.json").validate(_example_document())
-    config = load_live_run_config(_EXAMPLE / "config.jsonc")
+    _validator("live", "v1", "bot-config.schema.json").validate(_example_document())
+    config = load_live_run_config(_EXAMPLE / "bot.jsonc")
 
-    assert [declaration.strategy_id for declaration in config.strategies] == ["demo"]
-    assert config.orders.mode == "disabled"
+    # The run states where the strategy is declared; what comes back is that
+    # document, which is where the id is stated.
+    assert [shared.strategy_id for shared in config.strategies] == ["demo-momentum"]
+    assert [shared.requirements.primary_timeframe for shared in config.strategies] == ["1h"]
+    assert not config.orders_requested
 
 
-def test_the_committed_account_profile_satisfies_the_published_profile_schema() -> None:
-    """계좌 프로필은 이미 발행된 LiveAccountProfile 계약을 쓴다. 어휘를 새로 만들지 않는다."""
+def test_every_strategy_field_the_bot_schema_publishes_loads_in_both_modes() -> None:
+    """봇 문서 하나로 두 모드를 돌린다면, 두 모드가 그 문서를 모두 읽을 수 있어야 한다.
 
-    from ohlryn.application.live.account import load_live_account_profile
-    from ohlryn.config import parse_jsonc
+    라이브 전용 필드를 시뮬레이션이 거부하면 저자는 문서를 두 개로 되돌리게 된다.
+    필드를 하나 더 열 때 이 목록 갱신을 잊는 것이 그 방식의 실패 지점이므로,
+    스키마가 발행하는 것과 엔진이 읽는 것을 직접 대조한다.
+    """
 
-    document = parse_jsonc((_EXAMPLE / "account.jsonc").read_text(encoding="utf-8"))
-    _validator("shared", "v1", "live-account-profile.schema.json").validate(document)
+    from ohlryn.backtest.engine.assembly import (
+        _OPTIONAL_STRATEGY_FIELDS,
+        _REQUIRED_STRATEGY_FIELDS,
+    )
 
-    profile = load_live_account_profile(_EXAMPLE / "account.jsonc")
-    assert profile.account_id == "demo-account"
-    assert profile.credentials["api_key_env"] == "OHLRYN_DEMO_API_KEY"
+    published = set(
+        _schema("live", "v1", "bot-config.schema.json")["$defs"]["strategy"]["properties"]
+    )
+    accepted = _REQUIRED_STRATEGY_FIELDS | _OPTIONAL_STRATEGY_FIELDS
+
+    assert not published - accepted, (
+        f"the backtest refuses bot-document strategy fields: {sorted(published - accepted)}"
+    )
 
 
 def _mutations() -> list[tuple[str, dict[str, Any]]]:
@@ -130,19 +156,36 @@ def _mutations() -> list[tuple[str, dict[str, Any]]]:
             "a tick interval of zero",
             mutate(runtime={"directory": "runtime", "tick_interval_seconds": 0}),
         ),
-        ("no account", without("account")),
-        ("an account field nothing reads", mutate(account={"profile": "a.jsonc", "id": "x"})),
+        ("no venue", without("venue")),
+        (
+            "a venue field nothing reads",
+            mutate(venue={**_example_document()["venue"], "region": "eu"}),
+        ),
+        (
+            "a venue that names no credential variables",
+            mutate(
+                venue={k: v for k, v in _example_document()["venue"].items() if k != "credentials"}
+            ),
+        ),
         ("no strategies at all", mutate(strategies=[])),
-        ("a strategy with no source", strategy(strategy=None)),
+        ("a strategy with no class", strategy(class_name=None)),
         ("a strategy with no instruments", strategy(instrument_ids=[])),
         (
             "the same instrument twice",
             strategy(instrument_ids=["BTC/USDT:USDT", "BTC/USDT:USDT"]),
         ),
-        ("an order mode that is neither", mutate(orders={"mode": "maybe"})),
-        ("orders enabled with no release lock", mutate(orders={"mode": "enabled"})),
-        ("a plugin object that names nothing", mutate(plugins={})),
-        ("a plugin reference with no attribute", mutate(connector="demo_venue")),
+        (
+            "an order mode that is neither",
+            mutate(runtime={**_example_document()["runtime"], "orders": "maybe"}),
+        ),
+        (
+            "a strategy field nothing reads",
+            strategy(unread_field="value"),
+        ),
+        (
+            "a capital weight of zero",
+            strategy(capital_weight=0),
+        ),
     ]
 
 
@@ -156,7 +199,7 @@ def test_the_schema_and_the_parser_refuse_the_same_documents(
 ) -> None:
     """한쪽만 거부하면 에디터가 통과시킨 설정을 명령이 거부한다."""
 
-    validator = _validator("live", "v1", "live-run-config.schema.json")
+    validator = _validator("live", "v1", "bot-config.schema.json")
     assert not validator.is_valid(document), f"the schema accepted {description}"
 
     path = tmp_path / "live.jsonc"
@@ -170,22 +213,24 @@ def test_a_resolved_credential_never_appears_in_a_report_or_a_refusal(
 ) -> None:
     """preflight는 무엇을 찾았는지 말하는 명령이라, 값이 새기 가장 쉬운 자리다."""
 
-    from ohlryn.application.live.account import load_live_account_profile, resolve_credentials
+    from ohlryn.application.live.account import resolve_credentials
+    from ohlryn.application.live.config import load_live_run_config
     from ohlryn.cli import main
 
     monkeypatch.setenv("OHLRYN_DEMO_API_KEY", "leak-me-key")
     monkeypatch.setenv("OHLRYN_DEMO_SECRET_KEY", "leak-me-secret")
 
-    profile = load_live_account_profile(_EXAMPLE / "account.jsonc")
-    credentials = resolve_credentials(profile)
+    venue = load_live_run_config(_EXAMPLE / "bot.jsonc").venue
+    credentials = resolve_credentials(venue.credential_envs)
 
     for secret in credentials.values():
         assert "leak-me" not in repr(secret)
         assert "leak-me" not in str(secret)
-    assert "leak-me" not in repr(profile)
+    # The document holds names, so printing what it holds cannot print a value.
+    assert "leak-me" not in repr(venue)
     assert "leak-me" not in repr(credentials)
 
-    assert main(["live", "doctor", "--config", str(_EXAMPLE / "config.jsonc")]) == 0
+    assert main(["live", "doctor", "--config", str(_EXAMPLE / "bot.jsonc")]) == 0
     captured = capsys.readouterr()
     assert "leak-me" not in captured.out
     assert "leak-me" not in captured.err
@@ -203,7 +248,7 @@ def test_a_missing_credential_is_refused_by_name_before_anything_opens(
 
     from ohlryn.cli import main
 
-    assert main(["live", "doctor", "--config", str(_EXAMPLE / "config.jsonc")]) == 1
+    assert main(["live", "doctor", "--config", str(_EXAMPLE / "bot.jsonc")]) == 1
 
     out = capsys.readouterr().out
     assert "OHLRYN_DEMO_API_KEY" in out

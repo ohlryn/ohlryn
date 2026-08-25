@@ -88,11 +88,11 @@ capabilities a strategy needs **by looking at which callbacks it overrides**,
 then holds that against the package's capability manifest. You can add to it
 with `required_capabilities`, but inference is the main path.
 
-Overriding `get_entry_order`, for instance, requires
-`strategy.callback.orders`, which is currently `unsupported`:
+Defining `apply_filters` — a name the contract has since dropped — for
+instance requires `strategy.filters`, which is currently `unsupported`:
 
 ```
-backtest error: Capability 'strategy.callback.orders' is unsupported; execution cannot continue
+backtest error: Capability 'strategy.filters' is unsupported; execution cannot continue
 ```
 
 **Defining the callback is enough, even if nothing calls it.** The definition is

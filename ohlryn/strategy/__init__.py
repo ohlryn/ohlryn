@@ -23,6 +23,7 @@ from .services import (
     TakerVolumeProvider,
     TradeExecutor,
 )
+from .signals import SIGNAL_COLUMNS, analyze_signals, entry_signals, wants_signal_exit
 
 __all__ = [
     "DataProvider",
@@ -35,6 +36,7 @@ __all__ = [
     "ParameterContract",
     "Repository",
     "RiskManager",
+    "SIGNAL_COLUMNS",
     "StrategyCatalog",
     "StrategyDiagnostic",
     "StrategyDataView",
@@ -45,4 +47,7 @@ __all__ = [
     "TakerVolumeProvider",
     "TradeExecutor",
     "WorkspaceStrategySource",
+    "analyze_signals",
+    "entry_signals",
+    "wants_signal_exit",
 ]

@@ -18,22 +18,27 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 
 from ohlryn.application.live.account import (
-    LiveAccountProfile,
-    load_live_account_profile,
     resolve_credentials,
 )
-from ohlryn.application.live.config import LiveRunConfig, LiveStrategyDeclaration
-from ohlryn.application.live.errors import LiveConfigError, LivePluginError
+from ohlryn.application.live.config import LiveRunConfig
+from ohlryn.application.live.driver import LiveStrategyDriver
+from ohlryn.application.live.errors import (
+    LiveConfigError,
+    LivePluginError,
+)
 from ohlryn.application.live.orders import (
     OrderGateDecision,
     build_venue,
     decide_order_gate,
     missing_credentials,
 )
-from ohlryn.application.live.plugins import call_plugin, load_plugin, plugin_path
-from ohlryn.application.live.release_lock import ReleaseLock, load_release_lock
-from ohlryn.application.live.strategy import LiveStrategy, is_live_strategy
+from ohlryn.application.live.plugins import load_plugin, plugin_path
+from ohlryn.application.live.shared_config import SharedStrategyConfig
+from ohlryn.application.live.tick import TickHandler
+from ohlryn.application.live.verified import require_verified
 from ohlryn.live import IExchange, Secret
+from ohlryn.strategy import IStrategy
+from ohlryn.strategy.loader import StrategyLoader, WorkspaceStrategySource
 
 # Venues this package ships a connector for. A profile that names one of these
 # needs no plugin; anything else states its own ``connector`` reference, which
@@ -49,12 +54,10 @@ class LiveComposition:
     """One assembled live run, before any resource has been acquired."""
 
     config: LiveRunConfig
-    profile: LiveAccountProfile
     venue: IExchange
     venue_reference: str
-    strategies: tuple[LiveStrategy, ...]
+    strategies: tuple[TickHandler, ...]
     gate: OrderGateDecision
-    release_lock: ReleaseLock | None
     #: What the connector said about the endpoint it opened: ``True`` on a
     #: rehearsal one, ``False`` explicitly not, ``None`` where it does not say.
     #: Read from the connector itself, before it is wrapped -- a read-only view
@@ -63,60 +66,63 @@ class LiveComposition:
     testnet_confirmed: bool | None
 
 
-def compose_live_run(
-    config: LiveRunConfig, *, command_requested_orders: bool = False
-) -> LiveComposition:
+def compose_live_run(config: LiveRunConfig) -> LiveComposition:
     """Put one live run together without starting it."""
 
-    profile = load_live_account_profile(config.account_profile)
-    release_lock = _release_lock(config)
-    gate = decide_order_gate(
-        account_id=profile.account_id,
-        config_requested=config.orders.requested,
-        command_requested=command_requested_orders,
-        release_semantic_fingerprint=(
-            None if release_lock is None else release_lock.semantic_fingerprint
-        ),
-    )
-
-    credentials = resolve_credentials(profile)
-    reference = _venue_reference(config, profile)
+    venue_settings = config.venue
+    credentials = resolve_credentials(venue_settings.credential_envs)
+    reference = _venue_reference(config)
     with plugin_path(config.workspace):
-        delegate = _venue(reference, credentials, testnet=config.testnet)
-        strategies = tuple(_strategy(declaration) for declaration in config.strategies)
+        delegate = _venue(reference, credentials, testnet=venue_settings.testnet)
+        strategies = tuple(_strategy(declaration, config) for declaration in config.strategies)
+        # Held against the run that verified it while the strategies are still
+        # importable from the same workspace they were resolved in.
+        verified = _verified(config)
+    gate = decide_order_gate(
+        account_id=venue_settings.exchange,
+        config_requested=config.orders_requested,
+        verified=verified,
+    )
 
     return LiveComposition(
         config=config,
-        profile=profile,
         venue=build_venue(delegate, gate.authorization),
         venue_reference=reference,
         strategies=strategies,
         gate=gate,
-        release_lock=release_lock,
         testnet_confirmed=_testnet_confirmation(delegate),
     )
 
 
-def _release_lock(config: LiveRunConfig) -> ReleaseLock | None:
-    """Read the lock whenever one is declared, whether or not writes are asked for.
+def _verified(config: LiveRunConfig) -> bool:
+    """Whether every strategy still matches the run that verified it.
 
-    Reading it on a read-only run is the point: an operator finds out that the
-    lock is stale on the safe run rather than on the one that would have traded.
+    Only asked of a run that wants to trade. A read-only run is not held to it
+    because it is not trading: the gate is already closed, and refusing here
+    would stop the safe run somebody uses to look at what a strategy would do.
     """
 
-    if config.orders.release_lock is None:
-        return None
-    return load_release_lock(config.orders.release_lock)
+    if not config.orders_requested:
+        return False
+    require_verified(config.strategies, config.workspace)
+    return True
 
 
-def _venue_reference(config: LiveRunConfig, profile: LiveAccountProfile) -> str:
-    if config.connector is not None:
-        return config.connector
-    builtin = _BUILTIN_VENUES.get(profile.exchange)
+def _venue_reference(config: LiveRunConfig) -> str:
+    """Which connector this bot reaches its venue through.
+
+    A named exchange this package ships a connector for needs nothing stated. A
+    venue Ohlryn has never heard of states its own ``connector``, which is what
+    lets a consumer bring one.
+    """
+
+    if config.venue.connector is not None:
+        return config.venue.connector
+    builtin = _BUILTIN_VENUES.get(config.venue.exchange)
     if builtin is None:
         raise LiveConfigError(
-            f"no connector ships for exchange {profile.exchange!r}; "
-            f"state one as the live config's connector, or use one of "
+            f"no connector ships for exchange {config.venue.exchange!r}; "
+            f"state one as the bot config's venue.connector, or use one of "
             f"{sorted(_BUILTIN_VENUES)}"
         )
     return builtin
@@ -224,26 +230,40 @@ def _without_credentials(message: str, credentials: Mapping[str, Secret]) -> str
     return message
 
 
-def _strategy(declaration: LiveStrategyDeclaration) -> LiveStrategy:
-    label = f"strategy {declaration.strategy_id!r}"
-    strategy = call_plugin(
-        declaration.loader,
-        label=label,
-        strategy_id=declaration.strategy_id,
-        params=declaration.params,
-        instrument_ids=declaration.instrument_ids,
+def _strategy(shared: SharedStrategyConfig, config: LiveRunConfig) -> TickHandler:
+    """Wrap one canonical ``IStrategy`` in the driver that runs it live.
+
+    The class is found the way a backtest finds it: by name, in the workspace
+    the document names. One mechanism rather than two -- a live run that
+    resolved strategies differently could load a different class than the run
+    that verified this one, and no fingerprint would notice because the
+    fingerprint attests whatever was loaded.
+    """
+
+    label = f"strategy {shared.strategy_id!r}"
+    if config.workspace is None:
+        raise LiveConfigError(
+            f"{label} names the class {shared.class_name!r} and this document states no "
+            "workspace to find it in"
+        )
+    try:
+        loader = StrategyLoader(IStrategy)  # type: ignore[type-abstract]
+        catalog = loader.load(WorkspaceStrategySource(config.workspace), attested_sources=True)
+        strategy_type = catalog.select(shared.class_name)
+    except (ValueError, LookupError, TypeError, OSError) as exc:
+        raise LivePluginError(f"{label} could not be loaded: {exc}") from None
+    return LiveStrategyDriver(
+        strategy_id=shared.strategy_id,
+        strategy_type=strategy_type,
+        params=shared.params,
+        instrument_ids=shared.instrument_ids,
+        requirements=shared.requirements,
+        capital_weight=shared.capital_weight,
+        calendar=shared.calendar,
+        stop_loss_placement=shared.stop_loss_placement,
+        take_profit_placement=shared.take_profit_placement,
+        entry_lead_seconds=shared.entry_lead_seconds,
     )
-    if not is_live_strategy(strategy):
-        raise LivePluginError(
-            f"{label} built {type(strategy).__name__}, which does not answer the live "
-            "strategy contract: it needs a strategy_id and start, on_tick and stop"
-        )
-    if strategy.strategy_id != declaration.strategy_id:
-        raise LivePluginError(
-            f"{label} reports strategy_id {strategy.strategy_id!r}, "
-            "which is not the id the config declared"
-        )
-    return strategy
 
 
 __all__ = ["LiveComposition", "compose_live_run"]

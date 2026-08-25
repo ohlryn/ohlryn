@@ -23,7 +23,6 @@
     "slippage": {"enabled": false, "model": "none", "rate": 0},
     "funding": {"enabled": false}
   },
-  "calendar": "always_open",
   "execution_policy": {"event_order": "candle_event_order_v1"},
   "mark_policy": {"policy": "position_worst"},
   "liquidation_policy": {"maintenance_margin_rate": 0.005},
@@ -35,6 +34,9 @@
     "id": "example",
     "class_name": "ExampleStrategy",
     "instrument_ids": ["EXAMPLE/USDT"],
-    "timeframe": "1h"
+    "timeframe": "1h",
+    // Which sessions these instruments have candles in. Stated here because it
+    // is the strategy that chooses what to trade, and both modes read it.
+    "calendar": "always_open"
   }]
 }

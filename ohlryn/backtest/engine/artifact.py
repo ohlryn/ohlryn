@@ -368,19 +368,7 @@ def _strategy_classes(engine: Backtester, strategy_id: str) -> set[type]:
 
 
 def _strategy_fingerprints(engine: Backtester) -> dict[str, str]:
-    """Attest each strategy by the source of every class it was assembled from.
-
-    The whole inheritance chain is covered, not only the class the run named:
-    signal logic put on a base class would otherwise be free to change while the
-    fingerprint stood still. What is still not covered, and cannot be from here,
-    is anything the class merely calls -- module-level helpers, indicator
-    libraries, imported utilities. The digest attests the strategy's own
-    definition, not the closure of everything it can reach.
-
-    A class whose defining file cannot be located -- one built at runtime rather
-    than written down -- is refused instead of being attested by name, because a
-    name attests nothing.
-    """
+    """Attest every strategy this run assembled, by the one shared definition."""
 
     fingerprints: dict[str, str] = {}
     for strategy_id in _engine_strategy_ids(engine):
@@ -390,24 +378,45 @@ def _strategy_fingerprints(engine: Backtester) -> dict[str, str]:
             # artifact would name a source that decided only some of the trades.
             named = sorted(strategy_class.__name__ for strategy_class in classes)
             raise EngineArtifactError(f"strategy {strategy_id} ran as more than one class: {named}")
-        digest = hashlib.sha256()
-        digest.update(_STRATEGY_FINGERPRINT_DOMAIN)
-        for ancestor in reversed(_attested_ancestors(classes.pop())):
-            source = _defining_source(ancestor)
-            if source is None:
-                raise EngineArtifactError(
-                    f"cannot attest strategy {strategy_id}: {ancestor.__name__} has no "
-                    "source file that defines it"
-                )
-            # Named by qualname and not by module: a class loaded from a
-            # caller's workspace takes a synthetic module name derived from the
-            # directory it was read from, so including it would make the same
-            # strategy attest differently after being moved or copied. The file
-            # itself already separates two classes that share a name.
-            digest.update(f"{ancestor.__qualname__}\0".encode())
-            digest.update(source)
-        fingerprints[strategy_id] = digest.hexdigest()
+        try:
+            fingerprints[strategy_id] = strategy_source_fingerprint(classes.pop())
+        except ValueError as exc:
+            raise EngineArtifactError(f"cannot attest strategy {strategy_id}: {exc}") from exc
     return fingerprints
+
+
+def strategy_source_fingerprint(strategy_class: type) -> str:
+    """Attest one strategy by the source of every class it was assembled from.
+
+    The whole inheritance chain is covered, not only the class that was named:
+    signal logic put on a base class would otherwise be free to change while the
+    fingerprint stood still. What is still not covered, and cannot be from here,
+    is anything the class merely calls -- module-level helpers, indicator
+    libraries, imported utilities. The digest attests the strategy's own
+    definition, not the closure of everything it can reach.
+
+    Public because a release lock attests the same strategy the run did, and two
+    definitions of "the same" would let a lock bind a source the backtest never
+    read. There is one definition and both modes call it.
+    """
+
+    digest = hashlib.sha256()
+    digest.update(_STRATEGY_FINGERPRINT_DOMAIN)
+    for ancestor in reversed(_attested_ancestors(strategy_class)):
+        source = _defining_source(ancestor)
+        if source is None:
+            raise ValueError(
+                f"{ancestor.__name__} has no source file that defines it, and a name "
+                "attests nothing"
+            )
+        # Named by qualname and not by module: a class loaded from a caller's
+        # workspace takes a synthetic module name derived from the directory it
+        # was read from, so including it would make the same strategy attest
+        # differently after being moved or copied. The file itself already
+        # separates two classes that share a name.
+        digest.update(f"{ancestor.__qualname__}\0".encode())
+        digest.update(source)
+    return digest.hexdigest()
 
 
 def _attested_ancestors(cls: type) -> list[type]:
@@ -1022,4 +1031,5 @@ __all__ = [
     "EngineArtifactError",
     "EngineRunPublication",
     "publish_engine_run",
+    "strategy_source_fingerprint",
 ]

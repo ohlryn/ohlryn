@@ -12,7 +12,7 @@ the plugin seam is for.
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pandas as pd
@@ -30,6 +30,10 @@ from ohlryn.live import (
 from ohlryn.models.trade import OrderType
 
 PRICE = 100.0
+
+#: The timeframes this fixture answers about. A real connector spells a venue's
+#: own vocabulary; this one only has to serve the example.
+_STEP = {"1h": timedelta(hours=1), "1d": timedelta(days=1), "1m": timedelta(minutes=1)}
 
 
 class DemoVenue(IExchange):
@@ -85,7 +89,28 @@ class DemoVenue(IExchange):
     async def fetch_ohlcv(
         self, symbol: str, timeframe: str, limit: int = 1000, since: datetime | None = None
     ) -> pd.DataFrame:
-        return pd.DataFrame(columns=["date", "open", "high", "low", "close", "volume"])
+        """A deterministic series ending at the candle now in progress.
+
+        Anchored to the clock rather than to a fixed date so the candles a
+        reader gets are always ones a live run can have closed. The prices are
+        a formula, not a market: they rise, so the strategy this example ships
+        always wants to be long and the chapter has an order to talk about.
+        """
+
+        step = _STEP[timeframe]
+        opened = datetime.now(tz=UTC).replace(minute=0, second=0, microsecond=0)
+        opens = [opened - step * offset for offset in reversed(range(limit))]
+        closes = [PRICE + index for index in range(limit)]
+        return pd.DataFrame(
+            {
+                "date": pd.DatetimeIndex(opens),
+                "open": [value - 0.5 for value in closes],
+                "high": [value + 0.5 for value in closes],
+                "low": [value - 1.0 for value in closes],
+                "close": closes,
+                "volume": [1_000.0] * limit,
+            }
+        )
 
     async def get_current_price(self, symbol: str) -> float:
         return PRICE

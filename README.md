@@ -152,11 +152,19 @@ ohlryn live doctor --config live.jsonc
 ohlryn live run --config live.jsonc
 ```
 
+What it runs is the strategy you backtested. There is one authoring contract,
+`ohlryn.strategy.IStrategy` — a live config names where a strategy is declared
+and there is nothing else it could name — and an Ohlryn-owned live driver absorbs what
+differs between the modes: refreshing the candles the strategy declared, cutting
+at the ones that have closed, running the same signal pass a backtest runs, and
+turning the last closed candle's signal into an order under an id a restart can
+reproduce. A callback this release cannot drive live is refused by name before
+the run, never dropped during it.
+
 The default run **cannot** place an order: without an order-enabling config, an
 order-enabling command and an accepted release lock, the venue capability it
-holds has no order-writing method at all. What a strategy decides is still
-yours — the live decision is a plugin, and the live contract is not the
-vectorized backtest one. Start at [Trading live](docs/guide/live-trading.md).
+holds has no order-writing method at all. Start at
+[Trading live](docs/guide/live-trading.md).
 
 ## Trading calendar runtime
 

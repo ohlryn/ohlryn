@@ -33,7 +33,9 @@
           "model": "none",
           "rate": 0
         },
-        "funding": {"enabled": false}
+        "funding": {
+          "enabled": false
+        }
       },
       "calendar": "always_open",
       "execution_policy": {
@@ -118,9 +120,10 @@
           "model": "none",
           "rate": 0
         },
-        "funding": {"enabled": false}
+        "funding": {
+          "enabled": false
+        }
       },
-      "calendar": "always_open",
       "execution_policy": {
         "event_order": "candle_event_order_v1"
       },
@@ -141,7 +144,8 @@
             "SYNTH-A"
           ],
           "implementation": "synthetic-handler",
-          "tag": "one"
+          "tag": "one",
+          "calendar": "always_open"
         }
       ]
     },
@@ -177,9 +181,10 @@
           "model": "none",
           "rate": 0
         },
-        "funding": {"enabled": false}
+        "funding": {
+          "enabled": false
+        }
       },
-      "calendar": "always_open",
       "execution_policy": {
         "event_order": "candle_event_order_v1"
       },
@@ -200,7 +205,8 @@
             "SYNTH-A"
           ],
           "implementation": "synthetic-handler",
-          "tag": "two"
+          "tag": "two",
+          "calendar": "always_open"
         },
         {
           "id": "source-one",
@@ -208,7 +214,8 @@
             "SYNTH-A"
           ],
           "implementation": "synthetic-handler",
-          "tag": "one"
+          "tag": "one",
+          "calendar": "always_open"
         }
       ]
     },
@@ -244,9 +251,10 @@
           "model": "none",
           "rate": 0
         },
-        "funding": {"enabled": false}
+        "funding": {
+          "enabled": false
+        }
       },
-      "calendar": "always_open",
       "execution_policy": {
         "event_order": "candle_event_order_v1"
       },
@@ -269,15 +277,16 @@
             "SYNTH-A"
           ],
           "implementation": "synthetic-handler",
-          "tag": "one"
+          "tag": "one",
+          "calendar": "always_open"
         }
       ]
     }
   },
   "expected_fingerprints": {
-    "single": "51429228273f6c0fb703393845f6b4b91af2722f09c275362f9d1dac493fccc2",
-    "ordered-multi": "cd237a14252fda28e48cdd6d36a5bf1109a19b81435dd34842195ee7a9895e23",
-    "explicit-profile": "0e4b4b9a4dbc2a309af6a78e5e99aa3a3c2afba236e94df740993c8a5049f672"
+    "single": "6b670e19faf03fda7c04368396d8db2e2bc8c65febbea7704f7c0bba6f3879f3",
+    "ordered-multi": "d1386b01bd7221f736d9af766af50b51345dca625d78c95b4f1c21521a0d3fc1",
+    "explicit-profile": "ee26f11e215d940a7084a0299aae224733ce682bff0d229b6cedb31153f7bca5"
   },
   "source_id_cases": [
     {

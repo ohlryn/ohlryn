@@ -372,10 +372,14 @@ class BacktestSpec:
     account: AccountSpec | Mapping[str, Any]
     instruments: Sequence[InstrumentSpec | Mapping[str, Any]]
     cost_model: CostModelSpec | Mapping[str, Any]
-    calendar: TradingCalendarSpec | Mapping[str, Any]
     execution_policy: ExecutionPolicySpec | Mapping[str, Any]
     mark_policy: MarkPolicySpec | Mapping[str, Any]
     liquidation_policy: LiquidationPolicySpec | Mapping[str, Any]
+    #: Which sessions this run walks, resolved from the calendar each strategy
+    #: declares. Derived rather than stated: a document states it per strategy,
+    #: and a spec built without one trades around the clock -- the same answer
+    #: the document default gives.
+    calendar: TradingCalendarSpec | Mapping[str, Any] | str = "always_open"
     data: Mapping[str, Any] = field(default_factory=_empty_mapping)
     workspace: Mapping[str, Any] = field(default_factory=_empty_mapping)
 
@@ -655,11 +659,20 @@ def _coerce_calendar(value: object, label: str) -> TradingCalendarSpec:
 
 
 def _coerce_execution_policy(value: object, label: str) -> ExecutionPolicySpec:
+    """The event order this run resolves under, which has one legal value.
+
+    Left unstated it is that value. Demanding it made an author type a word
+    they could not choose, and the resolved spec still records it -- so a reader
+    of the manifest sees the order the run used either way.
+    """
+
     if isinstance(value, ExecutionPolicySpec):
         return value
     mapping = _require_mapping(value, label)
-    _validate_mapping_fields(mapping, label, required={"event_order"})
-    return ExecutionPolicySpec(event_order=mapping["event_order"])
+    _validate_mapping_fields(mapping, label, required=set(), optional={"event_order"})
+    return ExecutionPolicySpec(
+        event_order=mapping.get("event_order", EventOrderPolicy.CANDLE_EVENT_ORDER_V1)
+    )
 
 
 def _coerce_mark_policy(value: object, label: str) -> MarkPolicySpec:

@@ -13,10 +13,9 @@
     "slippage": {"enabled": false, "model": "none", "rate": 0},
     "funding": {"enabled": false}
   },
-  "calendar": "always_open",
   "execution_policy": {"event_order": "candle_event_order_v1"},
   "mark_policy": {"policy": "position_worst"},
   "liquidation_policy": {"maintenance_margin_rate": 0},
-  "strategies": [{"id": "demo"}],
+  "strategies": [{"calendar": "always_open","id": "demo"}],
   "surprise": true
 }

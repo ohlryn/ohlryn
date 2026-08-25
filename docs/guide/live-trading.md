@@ -13,22 +13,31 @@ there is nothing to call.
 ## What Ohlryn owns, and what you bring
 
 Ohlryn owns the process: it reads one config, binds an account profile's
-environment references to secret values, loads your plugins, decides the order
+environment references to secret values, loads your strategy, decides the order
 gate, opens the venue, restores the last checkpoint, drives a tick, and unwinds
 everything in reverse when it stops or is stopped.
 
-You bring the decision. A live strategy is asked once per tick what it wants
-done and answers with order commands. Where its opinion comes from — indicators
-over candles, a model, a service — is its own business.
+You bring the strategy — the same `IStrategy` you backtested. Ohlryn's live
+driver owns everything that differs between the two modes: refreshing the
+candles your strategy declared it needs, deciding which of them have closed,
+running your indicator and signal callbacks over that prefix, reading the
+position the venue reports, and turning the last closed candle's signal into an
+order under an id a restart can reproduce.
 
-!!! note "This is not the backtest strategy contract"
+!!! note "There is one strategy contract, not two"
 
-    `IStrategy` is the vectorized backtest contract: it receives an
-    instrument's whole executed timeline as a frame and answers with signal
-    columns. Running it live means owning live candle assembly, indicator state
-    and entry/exit resolution, which this release does not do. A backtested
-    strategy is not automatically a live one; you write the live decision
-    yourself, in terms of whatever produced the backtest signal.
+    A strategy you backtested is a strategy you can run live. You do not write
+    a live version of it, and nothing in it mentions ticks, connectors,
+    credentials, checkpoints or order ids — those are the driver's, and a
+    strategy that could see them would be a strategy that could be written
+    against the wrong one.
+
+    There is no second contract to reach for, and nothing a config can point
+    at but a strategy. What the driver does *not* do, it refuses to start
+    rather than dropping: a strategy whose stop loss, take profit, grid ladder,
+    position sizing adjustments, breakout entry targets or ranking this release
+    cannot run live is named at preflight, callback by callback. See
+    [what the driver runs](#what-the-driver-runs-and-what-it-refuses).
 
 ## Install
 
@@ -49,8 +58,9 @@ python -m pip install -e '.[live]'
 ## Run the offline example
 
 The repository ships a live run that reaches no network at all. Its venue is a
-plugin that lives in the same process, and its strategy places one order and
-then recognises it. Nothing here can touch an exchange.
+plugin that lives in the same process, and its strategy is an ordinary
+`IStrategy` — the same kind of file you would backtest. Nothing here can touch
+an exchange.
 
 Its account profile names two environment variables, so export something for
 them — the demo venue never signs anything with them:
@@ -59,28 +69,39 @@ them — the demo venue never signs anything with them:
 export OHLRYN_DEMO_API_KEY=demo-key
 export OHLRYN_DEMO_SECRET_KEY=demo-secret
 
-ohlryn live doctor --config examples/live-walkthrough/config.jsonc
+ohlryn live doctor --config examples/live-walkthrough/bot.jsonc
 ```
 
 ```
 Ohlryn 0.0.1a0
-config: examples/live-walkthrough/config.jsonc
-account: demo-account  demo futures one-way
+config: examples/live-walkthrough/bot.jsonc
+venue: demo futures one-way
   credential api_key_env: $OHLRYN_DEMO_API_KEY resolved
   credential secret_key_env: $OHLRYN_DEMO_SECRET_KEY resolved
-venue: demo_venue:make_connector -> demo
+  connector demo_venue:make_connector -> demo
   no testnet requested: this run reaches the venue's own default endpoint
+  no order stream: fills are polled for, one read per open order per tick
+  no price stream: every price a strategy asks for is fetched
+account: cross margin, at most 1x
 runtime: examples/live-walkthrough/runtime
   tick every 1s
   checkpoint portable file repository
   events portable JSONL event log
-strategy 'demo' -> demo_strategy:DemoStrategy
+  news the log only; this config names no notifier
+strategy 'demo-momentum' -> MomentumStrategy
+  driven from examples/live-walkthrough/bot.jsonc
   instruments BTC/USDT:USDT
-release lock: none declared
+  candles 1h, 200 bars of history, closed-candle-only
+  sizes at 1x, which the strategy declares as custom_leverage and the venue is set to when orders are enabled
+  capital weight 1x of the account
+  calendar always_open
+  decides on closed candles only
+  driver runs calculate_indicators, calculate_entry_trend, calculate_exit_trend, bot_start, bot_end, confirm_trade_entry, custom_stake_amount, custom_exit, custom_stop_loss, custom_take_profit, after_close_position, adjust_trade_position, long_entry_target, short_entry_target, grid_entries, rank_candidates, get_entry_order, get_exit_order, get_adjust_order
+  driver refuses nothing it is asked
+strategy 'demo-momentum': no verified run named; cannot open orders
 orders: disabled
-  closed because config states orders.mode 'disabled'
-  closed because the command was run without --enable-orders
-  closed because no verified release lock was accepted
+  closed because config states runtime.orders 'disabled'
+  closed because no strategy was held against the run that verified it
 status: ok
 ```
 
@@ -93,23 +114,34 @@ environment variable the deployment forgot, a release lock from another engine
 Then run it. `--max-ticks` bounds the run so it stops on its own:
 
 ```bash
-ohlryn live run --config examples/live-walkthrough/config.jsonc --max-ticks 2
+ohlryn live run --config examples/live-walkthrough/bot.jsonc --max-ticks 2
 ```
 
 The report is the same, and the last line says what the ticks did:
 
 ```
-stopped after 2 ticks: 0 submitted, 0 cancelled, 2 suppressed, 0 refused
+stopped after 2 ticks: 0 submitted, 0 cancelled, 1 suppressed, 0 refused
 ```
 
-Two orders were wanted and neither was sent. What each would have been is on
-the diagnostic stream, so a shadow run is readable by redirecting it:
+One order was wanted and it was not sent. Two ticks, one decision: both ticks
+fall inside the same hourly candle, and the candle that closed before them is
+the same candle, so there is nothing new to decide on the second. What the
+order would have been is on the diagnostic stream, so a shadow run is readable
+by redirecting it:
 
 ```
-orders are disabled: not sending primary BUY BTC/USDT:USDT 0.01 @ market (client id demo:BTC_USDT_USDT:1)
+orders are disabled: not sending primary BUY BTC/USDT:USDT 1 @ market (client id demo-momentum:BTC_USDT_USDT:el:
 ```
+
+The line is cut here because its last field is the closed candle's own
+timestamp, and it moves with the clock. That field is the point of the id: a
+process that restarts and reads the same closed candle computes the same id,
+finds the order it already placed, and does not place a second one.
 
 ## What a live config states
+
+A live run config states what a *process* is. What a *strategy* is lives in its
+own document, and the run names it:
 
 ```jsonc
 {
@@ -120,30 +152,21 @@ orders are disabled: not sending primary BUY BTC/USDT:USDT 0.01 @ market (client
     "tick_interval_seconds": 5
   },
   "account": {"profile": "account.jsonc"},
-  "strategies": [
-    {
-      "strategy_id": "momentum-btc",
-      "strategy": {
-        "loader": "my_strategies.momentum:MomentumLive",
-        "params": {"lookback": 20}
-      },
-      "instrument_ids": ["BTC/USDT:USDT"]
-    }
-  ],
-  "orders": {"mode": "disabled"}
+  "strategies": [{"config": "strategies/momentum.jsonc"}],
+  "orders": "disabled"
 }
 ```
 
 | Field | What it states |
 |---|---|
-| `workspace` | Directory put on the import path while plugins resolve, so a run keeps its code beside its config |
+| `workspace` | Directory put on the import path while your strategy and plugins resolve, so a run keeps its code beside its config |
 | `runtime.directory` | Where the checkpoint, the event log and the process lock live |
 | `runtime.tick_interval_seconds` | How often every strategy is asked. Defaults to 5 |
-| `account.profile` | A `LiveAccountProfile` document, by path |
+| `account.margin.policy` | `cross`, `isolated` or `cash`. The venue is set to it before the first tick, and the backtest resolves the same field |
 | `connector` | Only when the account's exchange is not one Ohlryn ships. `binance` and `bybit` need no line |
 | `venue.testnet` | Ask the connector for its rehearsal endpoint. A connector that cannot be asked for one refuses rather than quietly using the live one |
-| `strategies[]` | One live decision maker each: a stable id, a plugin reference, its parameters, its instruments |
-| `orders.mode` | `disabled` (the default) or `enabled`. `enabled` requires `orders.release_lock` |
+| `strategies[]` | One strategy each, stated inline in this same document |
+| `runtime.orders` | `disabled` (the default) or `enabled`. `enabled` also needs every strategy to name a `verified_run` that still matches |
 | `plugins.repository` | Your own `ExecutionRepository`, instead of the portable file one |
 | `plugins.event_sink` | Your own `EventSink`, instead of the portable JSONL log |
 
@@ -185,79 +208,223 @@ An unset or empty variable is refused by name before anything opens:
 status: error
 ```
 
-## Writing a live strategy
+## The strategy config: one document, both modes
 
-A live strategy needs a `strategy_id`, and three methods. It is constructed with
-keyword arguments taken from its config entry.
+A strategy config states a strategy's meaning once. It is the document a
+backtest of that strategy and a live run of it both read, which is what makes
+the live run a deployment of the research rather than a second implementation
+of it.
 
-```python
-from ohlryn.application.live import LiveContext, SubmitOrder
-from ohlryn.live import OrderIntent, OrderSide
-from ohlryn.models.trade import OrderType
-
-
-class MomentumLive:
-    def __init__(self, *, strategy_id, params, instrument_ids):
-        self.strategy_id = strategy_id
-        self.instrument_ids = tuple(instrument_ids)
-        self.stake = float(params["stake"])
-
-    async def start(self, context: LiveContext) -> None:
-        """Open whatever the run needs. Raising here refuses the whole run."""
-
-    async def on_tick(self, context: LiveContext):
-        symbol = self.instrument_ids[0]
-        client_order_id = f"{self.strategy_id}:{symbol}:{context.now:%Y%m%d%H}"
-        if context.order_book.get(client_order_id) is not None:
-            return ()
-        price = await context.market.get_current_price(symbol)
-        if not self.wants_to_buy(price):
-            return ()
-        return (
-            SubmitOrder(
-                OrderIntent(
-                    client_order_id=client_order_id,
-                    symbol=symbol,
-                    side=OrderSide.BUY,
-                    order_type=OrderType.LIMIT,
-                    amount=self.stake / price,
-                    price=price,
-                    strategy_id=self.strategy_id,
-                )
-            )
-        )
-
-    async def stop(self) -> None:
-        """Called on every shutdown path, including one where `start` refused."""
+```jsonc
+{
+  "schema_version": 1,
+  "strategy_id": "momentum-btc",
+  "strategy": {
+    "loader": "strategies.momentum:MomentumStrategy",
+    "params": {"lookback": 20, "stake_amount": 100.0}
+  },
+  "instrument_ids": ["BTC/USDT:USDT"],
+  "calendar": "always_open",
+  "data_requirements": {
+    "primary_timeframe": "1h",
+    "informative_timeframes": [],
+    "required_history_bars": 200,
+    "event_timing": "closed-candle-only"
+  },
+  "margin": {"policy": "cross", "leverage": 1},
+  "execution": {"event_order": "candle_event_order_v1"},
+  "live": {
+    "account_profile": "redacted_1f8eecd84180eb13",
+    "deployment_target": "targets/production-local.jsonc",
+    "capital_allocation": 10000,
+    "stop_loss": "both"
+  }
+}
 ```
 
-Three things about that shape are the contract rather than style:
+| Field | What it states |
+|---|---|
+| `strategy_id` | The stable identity of this strategy, used in order ids and reports |
+| `strategy.loader` | The `IStrategy` **class**, as `module:attribute`, resolved against `workspace` |
+| `strategy.params` | Values assigned onto the class attributes it declares. A name it does not declare is refused |
+| `instrument_ids` | What it trades |
+| `calendar` | Which sessions it may trade in. Defaults to `always_open` |
+| `data_requirements.primary_timeframe` | The candles it decides on |
+| `data_requirements.informative_timeframes` | Coarser frames it also reads. Kept refreshed at the same bound |
+| `data_requirements.required_history_bars` | How much history to keep, so indicators have what they need |
+| `data_requirements.event_timing` | `closed-candle-only`. A candle in progress is never a decision input |
+| `margin` | The leverage the order size is computed at. See the caveat below |
+| `execution.event_order` | `candle_event_order_v1` |
+| `live.account_profile` | The `account_id` this strategy is for. A run binding a different account is refused |
+| `live.capital_allocation` | What `get_capital()` answers |
+| `live.stop_loss.placement` | Where this strategy's stop is enforced: `local`, `venue` or `both`. Defaults to `local` |
+| `live.take_profit.placement` | The same, for its target |
 
-**The client order id is yours, and it must be reproducible.** The coordinator
-registers it durably *before* the connector is called, so an id a restarted
-process can compute again is what stops a retry from becoming a second
-position. Deriving it from something stable — the strategy, the instrument, the
-bar it belongs to — is the whole technique.
+!!! warning "Margin is applied to the order size, not to the account"
 
-**`context.market` is read-only, always.** Even on a run authorized to trade,
-the venue a strategy holds cannot write. Order identity and the cumulative fill
-watermark belong to the coordinator, and a strategy that wrote directly would
-be keeping a second, unreconciled book.
+    The driver sizes an order at the leverage this document declares. It does
+    **not** set the venue's leverage or margin mode: those are account state,
+    and changing them is a write. Set them on the account before enabling
+    orders, and check `live doctor` — it prints what the document declared on
+    its own line, next to the reminder that it was not applied.
 
-**A tick that raises loses that tick and nothing else.** One strategy's bad
-afternoon does not stop another's orders from being managed. Refusing in
-`start` is the way to say a run must not begin at all.
+## The strategy: the one you already wrote
 
-Ask for a cancellation with `CancelOrder(client_order_id)`. On a read-only run
-both commands are reported and dropped, which is what makes such a run a
-readable dry run rather than a silent one.
+There is nothing live in it. It is the `IStrategy` from
+[Writing a strategy](writing-a-strategy.md), unchanged:
 
-The venue seam is the same idea: `connector` names a callable that receives the
-account profile's resolved credentials as keywords and returns anything
-implementing `IExchange`. `plugins.repository` and `plugins.event_sink` receive
-`runtime_directory` and return an `ExecutionRepository` and an `EventSink`. See
-the [live exchange contract](../live-exchange.md) and the
-[live execution lifecycle](../live-execution.md) for what those must promise.
+```python
+from ohlryn.strategy import IStrategy
+
+
+class MomentumStrategy(IStrategy):
+    can_short = False
+    lookback: int = 20
+    stake_amount: float = 100.0
+    warmup_bars = 20
+
+    async def calculate_indicators(self, pair, dataframe):
+        dataframe["average"] = dataframe["close"].rolling(self.lookback).mean()
+        dataframe["above"] = dataframe["close"] > dataframe["average"]
+        return dataframe
+
+    async def calculate_entry_trend(self, pair, dataframe):
+        dataframe["enter_long"] = dataframe["above"].astype(int)
+        return dataframe
+
+    async def calculate_exit_trend(self, pair, dataframe):
+        dataframe["exit_long"] = (~dataframe["above"]).astype(int)
+        return dataframe
+
+    async def custom_stake_amount(self, current_time, pair, current_rate, side):
+        return self.stake_amount
+```
+
+What the driver does with it, once per tick, per instrument:
+
+1. **Refresh** the declared timeframes off the venue this run already opened.
+2. **Cut** at the candles that have closed. The one in progress is never a
+   decision input, in either mode.
+3. **Analyze**, if that prefix ends on a candle it has not analyzed yet — the
+   same single pass a backtest makes: `calculate_indicators`, then the four
+   signal columns seeded to zero, then `calculate_entry_trend` and
+   `calculate_exit_trend`.
+4. **Read the last closed row.** That row is the decision, exactly as a
+   backtest reads the previous candle's signals to act on this one.
+5. **Read the position** the venue reports for the instrument.
+6. **Decide**, in the order a backtest resolves a candle in. Flat and the row
+   says enter: ask where it wants in. A `long_entry_target` above the market is
+   a breakout, and the order waits at that level rather than entering now — the
+   same trigger a backtest asks a candle about. One the market has already
+   passed enters at market. Then ask `confirm_trade_entry` and size with
+   `custom_stake_amount`. Holding: offer `adjust_trade_position` the chance
+   to scale first — a positive stake adds, a negative one trims — and then ask
+   whether the row, or `custom_exit`, wants out.
+7. **Take profit**, last, for a position that survived all of it. A round trip
+   that ended is announced to `after_close_position` before the next tick
+   decides anything.
+
+The order carries a client order id derived from the strategy, the instrument,
+which decision it is and the candle that produced it. Nothing about it is
+counted or clock-read, so a restarted process computes the same id and finds
+its own order rather than placing a second one.
+
+### Where a stop loss and a take profit are enforced
+
+`custom_stop_loss` and `custom_take_profit` are asked every tick a position is
+open, with the update context, exactly as a backtest asks them. What differs is
+where the answer is *enforced*, and a backtest cannot vary that because it has
+no venue to leave an order at. Each has its own `placement`, because a stop
+that must outlive the process and a target that need not are different
+decisions.
+
+| `placement` | What it does | What it costs |
+|---|---|---|
+| `local` (default) | The driver watches the price and closes at market when the stop is breached, resolved by the same function that resolves a backtest's stop | Protects nothing while the process is down |
+| `venue` | A reduce-only stop order rests at the exchange, replaced when the stop moves | Triggers on the venue's own rule rather than on the price this driver read, so it can fire where a backtest would not |
+| `both` | The venue order as the net that outlives the process, and the local watch for the precise rule. On a local breach the resting order is cancelled first | Two orders' worth of venue traffic, and the two rules can disagree at the edge |
+
+A strategy that ranks is asked once per tick, with every candidate that tick
+produced, and the order it returns is the order they are taken in — until the
+open-position cap it declared is reached. The cap counts what the strategy
+holds across every instrument, which is the one question a venue cannot answer:
+it knows the account's positions and not whose they are. An unreached breakout
+is not offered as a candidate at all, because a candidate is an entry that
+would happen now, which is what makes them comparable.
+
+A grid ladder is different again: it is not one decision but a standing
+declaration, so the driver keeps the venue's book equal to it — placing the
+levels that are missing and withdrawing the ones that have left. A backtest
+fills a level when a candle reaches it; a venue does that itself, given a limit
+order resting there. A level is named by which one it is and where it sits, so
+moving one is withdrawing an order and placing another.
+
+A resting entry belongs to the candle that asked for it, and a candle ends: the
+order is given the timeframe as its patience, so one that never triggers is
+withdrawn exactly when that candle is over. That is all a backtest gives it —
+the target is resolved against one candle's high and low and then forgotten.
+
+A target may take the position whole or in part: a `TakeProfitRequest` whose
+`percent` is below one, or whose `amount` is below what is held, reduces and
+leaves the rest. The next tick sees the smaller position and asks about the
+level after this one — where a backtest walks the whole ladder inside one
+candle, because its fill is instant and this one is an order that has not
+filled yet.
+
+A stop and a target rest side by side, and moving one does not withdraw the
+other. A stop left resting behind a closed position is the one that opens the
+next one, so a local breach cancels before it closes, and an exit cancels what it
+finds. The orders are reduce-only, which is the second guard on the same thing.
+
+Two details are there because a stop that is briefly absent is a stop that was
+not there:
+
+- **A moved stop is placed before the one it replaces is withdrawn.** Cancelling
+  first would leave the position unprotected for a moment, every time the stop
+  moves — which for a trailing stop is every tick. The two halves land on
+  different ticks.
+- **A resting stop is not expired.** An ordinary order that outlives its
+  deadline is cancelled, because waiting forever for a fill is not a plan. A
+  protective order is the opposite: resting is the plan, and its deadline is a
+  polling cadence rather than a patience limit.
+
+What the run will *not* do is cancel a conditional order it did not place. One
+left by a process whose checkpoint was lost, or placed by hand, is reported at
+startup and left alone — the same stance the ledger takes on a position it
+cannot account for.
+
+### What the driver runs, and what it refuses
+
+Every callback this driver does not run is refused **before the run starts**,
+by name. A live run that reported success while a strategy's stop loss never
+executed would be reporting it about a different strategy.
+
+| Runs | Refused at preflight |
+|---|---|
+| `calculate_indicators`, `calculate_entry_trend`, `calculate_exit_trend` | |
+| `bot_start`, `bot_end`, `grid_entries` | |
+| `custom_stop_loss`, `custom_take_profit` | |
+| `adjust_trade_position`, `position_adjustment_enable` | |
+| `confirm_trade_entry`, `long_entry_target`, `short_entry_target` | |
+| `rank_candidates`, `max_open_trades` | |
+| `custom_stake_amount`, `param_schedule` | |
+| `get_entry_order`, `get_exit_order`, `get_adjust_order` | |
+| `custom_exit`, `after_close_position` | |
+| `can_short`, `exit_profit_only`, the declared leverage | |
+
+**The right-hand column is empty today.** That is worth stating rather than
+deleting the column for: what makes the left-hand one trustworthy is that a
+declaration this driver could not honour would appear on the right and stop the
+run, so an operator reading an empty column is reading a guarantee rather than
+an omission. `live doctor` prints both, and prints "refuses nothing it is
+asked" where there is nothing to list.
+
+**The backtest runs every one of them.** The engine resolves stop losses, take
+profits, grid ladders, entry targets, position adjustments and ranking against
+each candle, and holds an independent position per strategy on a shared pair.
+So this table is a gap between the two modes rather than a limit on what a
+strategy may be, and every row of the right column is work this driver has yet
+to do.
 
 ## State, shutdown and restart
 
@@ -267,6 +434,7 @@ the [live exchange contract](../live-exchange.md) and the
 |---|---|---|
 | `live.lock` | Exclusive ownership. A second process on the same directory is refused, because two coordinators would each believe they own the order book | Every run |
 | `checkpoint.json` | One aggregate, replaced atomically on every change. After any crash it holds the previous state or the new one, never half of either | Once there is order state to save |
+| `trades.db` | The run's trades and whatever a strategy stored through its `Repository`. SQLite, written one row per change | Every run |
 | `events.jsonl` | One line per delivered execution event | Once an order produces one |
 
 A default read-only run has no order state, so it leaves the lock and nothing
@@ -278,7 +446,12 @@ its sink call succeeds, so a crash between the two redelivers the same
 `event_id` rather than counting lines.
 
 `SIGINT` and `SIGTERM` are a normal shutdown: the tick in progress finishes and
-every resource is released in the reverse of the order it was acquired. The
+every resource is released in the reverse of the order it was acquired — and
+each step that talks to a network is given a bounded time to finish. What is
+released last is the store and then the directory lock, and those are the two
+that must not be skipped: a store left open holds a worker thread that keeps
+the process alive, and a lock left held refuses the next run. A venue session
+that hangs rather than fails would otherwise take both of them with it. The
 same unwinding happens when startup itself fails halfway — a venue session that
 was opened is closed, and the lock is released — so a refused start never
 leaves the next run blocked.
@@ -290,28 +463,50 @@ status, so a restart cannot quietly turn uncertainty into a cancellation.
 
 ## Opening orders
 
-Three independent things must agree. Each is a different act, so no single
-edit, flag or file opens the write path.
+Two independent things must agree, and neither is a restatement of the other.
+One is what you asked for; the other is a fact about the strategy.
 
-**1. The config states it, and names a release lock.**
+**1. The document asks for it.**
 
 ```jsonc
 {
-  "orders": {
-    "mode": "enabled",
-    "release_lock": "release.lock"
+  "runtime": {
+    "orders": "enabled"
   }
 }
 ```
 
-**2. The release lock is accepted.** A lock is a generated strict-JSON
-projection from a verified run artifact. It is parsed strictly — duplicate keys
-and non-finite numbers are refused before its shape is examined — held to the
-published `release-lock.schema.json`, required to carry the `verified` verdict,
-and required to name the engine that is about to run. It is **not** compared
-with this run's account or strategies — no field in a lock names one — so
-`live doctor` prints the lock's fingerprints for you to compare against the
-release you meant to run.
+There is no second opt-in to type on the command line. A deployed process is
+started by a unit file written once, so a flag that had to be typed every time
+lived in that file anyway — ceremony rather than a gate.
+
+**2. Every strategy still matches the run that verified it.**
+
+```jsonc
+{
+  "strategies": [
+    {"id": "momentum", "verified_run": "runs/run-1b982bb3"}
+  ]
+}
+```
+
+That is a backtest run directory you already produced. Assembling the bot reads
+its manifest, recomputes the strategy's resolved components from the document
+about to run, and compares them. A strategy whose source, parameters,
+instruments, margin, requirements or calendar have moved since resolves
+differently and is refused — so editing a strategy and restarting cannot trade
+what was never verified.
+
+Every strategy, not any: a process that traded three strategies on the strength
+of one being verified would be trading two that were not.
+
+What this still does not prove is who says the run was good.
+`spec/shared-backtest-live-config.md` describes a preflight over three inputs —
+the run artifact, an engine build receipt and a verification receipt. Ohlryn
+publishes the first and has no artifact for the other two, so `verified_run`
+means "an operator pointed at a run they verified" rather than a receipt chain
+saying so. Nothing binds the run to the account either. `live doctor` prints
+both lists so you read what was checked rather than assuming it.
 
 !!! warning "Rehearse on a testnet where the venue has one"
 
@@ -337,11 +532,11 @@ release you meant to run.
 **3. The command asks for it, this time.**
 
 ```bash
-ohlryn live doctor --config live.jsonc --enable-orders
-ohlryn live run --config live.jsonc --enable-orders
+ohlryn live doctor --config bot.jsonc
+ohlryn live run --config bot.jsonc
 ```
 
-Run `live doctor --enable-orders` first. It performs the whole gate and reports
+Run `live doctor` first. It performs the whole gate and reports
 what it proved, without opening anything.
 
 A config that allows orders, started without the flag, runs read-only and says
@@ -359,7 +554,7 @@ statements about the same run that disagree.
     With all three gates passed, `ohlryn live run` places and cancels orders on
     the account the profile names. Before the first such run: check the
     account is the one you meant, check the instruments and sizes the config
-    states, run `live doctor --enable-orders` and read every line of it, and
+    states, run `live doctor` and read every line of it, and
     start with a runtime directory that has no checkpoint from another
     strategy.
 
@@ -369,10 +564,13 @@ statements about the same run that disagree.
 |---|---|
 | `another process already owns this runtime directory` | A live process is already running on it, or one was killed in a way that kept the file open. Point the new run elsewhere with `--runtime-dir`, or stop the old one |
 | `these environment variables are unset or empty` | The deployment did not export what the account profile names. The message names the variable, never its value |
-| `does not answer the live strategy contract` | The plugin built something without `strategy_id`, `start`, `on_tick` and `stop` |
+| `declares behaviour the live driver does not run` | Your strategy uses a callback this release cannot drive live. The message names each one and why |
+| `names ... not an IStrategy subclass` | A strategy config's `loader` must name the class itself, not a factory |
+| `requires config, naming this strategy's own document` | A `strategies[]` entry states where a strategy is declared, and nothing else |
+| `states live.account_profile ...` | The strategy config is for a different account than the run binds |
 | `must be spelled 'module.path:attribute'` | A plugin reference is missing its attribute half |
 | `was generated by Ohlryn <version>, but this process is Ohlryn <version>` | The release lock was verified against a different engine. Regenerate it, or run the engine it names |
-| `--enable-orders was given but the config states orders.mode 'disabled'` | The command and the config disagree. Change one of them rather than running something neither states |
+| `--enable-orders was given but the config states orders 'disabled'` | The command and the config disagree. Change one of them rather than running something neither states |
 | `orders a read-only run cannot manage` | The checkpoint has live orders and this run cannot cancel them. Their timeouts are not driven until a run with orders enabled takes the directory over |
 | `strategy <id> failed this tick` | Your strategy raised. The tick was lost, the run continued, and the traceback is on the diagnostic stream |
 | `<command> was refused` | The coordinator or the venue rejected an order command — an expired key, an IP ban, too little margin, a duplicate id. The run continues and **exits non-zero**, because a run whose every command was refused otherwise looks exactly like a quiet one |
@@ -386,16 +584,21 @@ two separately.
 
 Being honest about the edge of the evidence is part of the contract:
 
-- **The release-lock check is not full projection preflight.** It reads the
-  lock, holds it to the published shape, requires the `verified` verdict and
-  requires the engine to match. It does **not** recompute the five component
-  fingerprints from a verified run artifact and rebind them, and it does not
-  read the originating build and verification receipts. `live doctor` prints
-  both lists so you read what was proved rather than assume it.
-- **No field in a lock names an account, a config or a strategy**, so gate 3
-  cannot prove that *this* run is the verified one. It proves a verified
-  release of this engine exists and was deliberately pointed at. Read it as
-  two operator-authored declarations plus a well-formedness check.
+- **The release-lock check is not full projection preflight.** Reading the lock
+  holds it to the published shape, requires the `verified` verdict and requires
+  the engine to match. Assembling the run then recomputes the five component
+  fingerprints from the strategy config about to run and compares the semantic
+  fingerprint with the lock's, so a strategy whose source, parameters,
+  instruments, margin, requirements or calendar moved since the run that
+  verified it is refused. What is still **not** done is reading the originating
+  build and verification receipts, which Ohlryn does not publish — so the
+  `verified` verdict is asserted by whoever generated the lock. `live doctor`
+  prints both lists so you read what was proved rather than assume it.
+- **No field in a lock names an account**, so gate 3 cannot prove this run is
+  bound to the account the release was meant for. It does prove the strategy is
+  the verified one. Generate a lock with `ohlryn live lock --config <strategy>
+  --artifact <run> --output release.lock`; a hand-written one no longer opens
+  the gate, because its component fingerprint will not match.
 - **A read-only run observes fills but drives nothing.** It applies what the
   venue reports about orders it recovered, so its checkpoint and event log
   stay honest — but no timeout expires and no cancellation is requested until
@@ -417,7 +620,45 @@ Being honest about the edge of the evidence is part of the contract:
   long websocket staleness, or a live fill-versus-cancel race.** Those are the
   failures a first real run finds.
 - **A no-order run does not prove sizing.** It proves what would have been
-  asked for, not that the venue would have accepted it.
+  asked for, not that the venue would have accepted it. The driver sizes at
+  contract multiplier one, which is right for a USDⓈ-margined perpetual and is
+  not read from an instrument registry.
+- **The driver does not set the venue's leverage or margin mode.** It sizes at
+  the leverage the strategy config declares and leaves the account as it found
+  it, because changing either is a write. A run whose account is set
+  differently is levered differently than the strategy was verified at.
+- **A simulated fill is instant and a real one is not.** A decision that would
+  open and close inside one backtest candle opens here and closes on a later
+  tick, once the position it would close exists.
+- **Nothing enforces `live.safety_limits`.** They are read, held to their shape
+  and printed by `live doctor`; no code compares an order against them.
+- **A submission the venue refuses is not retried on that candle.** The
+  coordinator registers an order before it calls the venue, so a rejection —
+  too little margin, a lot-size error, a rate limit — leaves the id registered
+  and the driver recognises it and moves on. The run counts the refusal and
+  exits non-zero; it does not decide again until the next candle closes.
+- **A position the run did not open is not adopted, and not corrected.** Each
+  strategy's position is what its own fills built, so something the venue holds
+  that no strategy accounts for shows up as a disagreement between the sum and
+  the venue. The run reports it at startup and acts on neither number: adopting
+  the venue's would attribute someone's position to whichever strategy touched
+  it next, and overriding it would trade against a book that does not exist.
+- **A fill's fee is not recorded on the trade.** The execution events a fill
+  arrives on do not carry the commission the venue charged, so `fees` stays at
+  what the trade opened with. What was actually charged is the venue's ledger,
+  and collecting it is a separate pass.
+- **`required_history_bars` is load-bearing live and is not in research.** The
+  driver keeps exactly that many candles, or the strategy's `warmup_bars` if
+  that is larger. A backtest walks its whole run window regardless, so a depth
+  declared smaller than a strategy's real lookback produces indicators that are
+  never anything but empty — live, and only live. `live doctor` prints the
+  number it resolved; check it against the longest window the strategy reads.
+- **A calendar is applied, and it is the strategy config's own.** The driver
+  filters candles into the declared sessions with the same function a backtest
+  filters with, and refuses to send an order while that calendar is shut. What
+  it does *not* do is reconcile the declaration against the backtest profile's
+  calendar — two documents can still name different sessions for one strategy,
+  and nothing compares them.
 
 Deployment targets, plans and rollback receipts are specified but not
 executable, and this runner does not implement them.

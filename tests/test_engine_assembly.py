@@ -112,7 +112,6 @@ def _spec_document(**overrides) -> dict:
             "slippage": {"enabled": True, "model": "proportional", "rate": 0.0003},
             "funding": {"enabled": False},
         },
-        "calendar": "always_open",
         "execution_policy": {"event_order": "candle_event_order_v1"},
         "mark_policy": {"policy": "position_worst"},
         "liquidation_policy": {"maintenance_margin_rate": 0.004},
@@ -124,6 +123,7 @@ def _spec_document(**overrides) -> dict:
                 "class_name": "ExampleStrategy",
                 "instrument_ids": [_PAIR],
                 "timeframe": "1h",
+                "calendar": "always_open",
             }
         ],
     }
@@ -477,22 +477,45 @@ def test_the_mark_policy_decides_whether_an_underlying_nets(
 
 def test_a_calendar_object_is_refused_at_the_config_boundary(workspace: Path) -> None:
     document = _spec_document()
-    document["calendar"] = {
+    document["strategies"][0]["calendar"] = {
         "id": "always_open",
         "kind": "custom_weekly",
         "version": "99",
         "timezone": "Asia/Seoul",
     }
 
-    with pytest.raises(SpecValidationError, match="calendar.*id string"):
+    with pytest.raises(SpecValidationError, match="calendar must be a non-empty string"):
         _build(workspace, document)
 
 
 def test_an_unknown_calendar_is_refused(workspace: Path) -> None:
     document = _spec_document()
-    document["calendar"] = "mars_open"
+    document["strategies"][0]["calendar"] = "mars_open"
 
     with pytest.raises(SpecValidationError, match="unknown trading calendar"):
+        _build(workspace, document)
+
+
+def test_a_run_wide_calendar_is_refused_so_one_field_has_one_home(workspace: Path) -> None:
+    # The field moved onto the strategy. A document still stating it for the run
+    # is told where it went rather than having one of the two quietly win.
+    document = _spec_document()
+    document["calendar"] = "always_open"
+
+    with pytest.raises(SpecValidationError, match="stated by each strategy"):
+        _build(workspace, document)
+
+
+def test_two_strategies_may_not_disagree_about_one_instrument_s_sessions(
+    workspace: Path,
+) -> None:
+    document = _spec_document()
+    second = dict(document["strategies"][0])
+    second["id"] = "second"
+    second["calendar"] = "us_rth"
+    document["strategies"] = [document["strategies"][0], second]
+
+    with pytest.raises(SpecValidationError, match="is traded on both"):
         _build(workspace, document)
 
 

@@ -1,0 +1,74 @@
+{
+  // One bot, one document. A backtest reads this for the market it simulates
+  // and a live run reads it for the venue it reaches, so the strategy is
+  // written once -- a strategy written twice is one that can be written
+  // differently, and the difference arrives as a live run that does not do
+  // what was verified.
+  "schema_version": 1,
+  "workspace": { "source": "external", "path": "workspace" },
+
+  // What this trades with. A simulation reads the cash; a live run reads the
+  // real balance and applies each strategy's capital_weight to it.
+  "account": {
+    "settlement_currency": "USDT",
+    "initial_cash": 10000,
+    "margin": { "policy": "cross", "max_leverage": 1, "short_enabled": false }
+  },
+
+  // Which venue, and which environment variables hold its keys. Never the keys
+  // themselves: a document carrying a secret is one nobody can check in.
+  "venue": {
+    "exchange": "demo",
+    "market": "futures",
+    "position_mode": "one-way",
+    "connector": "demo_venue:make_connector",
+    "credentials": {
+      "api_key_env": "OHLRYN_DEMO_API_KEY",
+      "secret_key_env": "OHLRYN_DEMO_SECRET_KEY"
+    }
+  },
+
+  "instruments": [
+    { "id": "BTC/USDT:USDT", "currency": "BTC", "settlement_currency": "USDT",
+      "type": "perpetual", "multiplier": 1 }
+  ],
+
+  // Read by both modes: how a candle resolves. When this may trade is stated by
+  // each strategy, because that is where the choice is made.
+  "execution_policy": { "event_order": "candle_event_order_v1" },
+
+  // The simulation's own: what it charges, how it marks, when it liquidates.
+  "cost_model": {
+    "commission": { "enabled": true, "model": "proportional", "rate": 0.0005 },
+    "slippage": { "enabled": false, "model": "none", "rate": 0 },
+    "funding": { "enabled": false }
+  },
+  "mark_policy": { "policy": "position_worst" },
+  "liquidation_policy": { "maintenance_margin_rate": 0.005 },
+  "data": { "dir": "data", "exchange": "demo", "market_type": "crypto" },
+
+  // The process. A simulation has none of this.
+  "runtime": {
+    "directory": "runtime",
+    "tick_interval_seconds": 1,
+    "orders": "disabled"
+  },
+
+  "strategies": [
+    {
+      "id": "demo-momentum",
+      "class_name": "MomentumStrategy",
+      "instrument_ids": [ "BTC/USDT:USDT" ],
+      "data_requirements": {
+        "primary_timeframe": "1h",
+        "informative_timeframes": [],
+        "required_history_bars": 200,
+        "event_timing": "closed-candle-only"
+      },
+      "calendar": "always_open",
+      "strategy_params": { "lookback": 20, "stake_amount": 100.0 },
+      "capital_weight": 1.0
+      // "verified_run": "runs/run-..."  ← naming one is what opens orders
+    }
+  ]
+}

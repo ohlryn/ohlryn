@@ -76,6 +76,28 @@ def test_a_translation_keeps_every_code_block_byte_identical(english: Path, kore
 @pytest.mark.parametrize(
     "english, korean", _translated_pairs(), ids=lambda p: p.name if isinstance(p, Path) else p
 )
+def test_a_translation_states_the_same_number_of_stated_points(english: Path, korean: Path) -> None:
+    """한쪽 언어의 독자가 더 적은 한계를 듣게 되어서는 안 된다.
+
+    산문은 검사하지 않지만 **개수**는 검사한다. 굵게 시작하는 최상위 항목은
+    이 트리에서 「진술 하나」의 모양이고, 특히 라이브 장의 「이것이 말해 주지
+    못하는 것」에서는 항목 하나가 곧 밝혀 둔 한계 하나다. 실제로 그 절이 영문
+    17개·한글 8개로 갈렸고, 코드 블록과 링크만 보는 다른 검사는 전부 통과했다.
+
+    항목을 합치거나 나누는 번역은 이 검사에 걸린다. 그건 의도적이다 — 한계를
+    세는 자리에서 개수가 달라지면 그건 표현 선택이 아니라 누락일 가능성이 크다.
+    """
+
+    def stated(path: Path) -> int:
+        text = re.sub(r"```.*?```", "", path.read_text(encoding="utf-8"), flags=re.S)
+        return len(re.findall(r"^- \*\*", text, re.M))
+
+    assert stated(english) == stated(korean), english.name
+
+
+@pytest.mark.parametrize(
+    "english, korean", _translated_pairs(), ids=lambda p: p.name if isinstance(p, Path) else p
+)
 def test_a_translation_points_at_the_same_documents(english: Path, korean: Path) -> None:
     """번역본이 다른 곳을 가리키면 두 트리의 구조가 갈라진다.
 

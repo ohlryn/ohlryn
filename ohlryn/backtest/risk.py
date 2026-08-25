@@ -550,9 +550,7 @@ def resolve_isolated_liquidation_price(
     direction = -1 if side is PositionSide.LONG else 1
     rate_direction = 1 if side is PositionSide.LONG else -1
     return _evaluate_finite_arithmetic(
-        lambda: (
-            entry_price * (1 + direction / leverage + rate_direction * maintenance_margin_rate)
-        ),
+        lambda: entry_price * (1 + direction / leverage + rate_direction * maintenance_margin_rate),
         "isolated liquidation price",
     )
 

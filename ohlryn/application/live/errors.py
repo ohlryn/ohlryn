@@ -2,9 +2,15 @@
 
 One base type, because a caller who mis-stated a live run has the same thing to
 fix whichever layer caught it: the config parser, the plugin import, the
-credential resolver, the release lock reader or the runtime lock. Anything
-outside this hierarchy is a defect in Ohlryn, and a traceback is the honest
-report for that.
+credential resolver, the release lock reader or the runtime lock.
+
+The venue is here too, and it is not a caller mistake: an exchange that
+rejects a drifted clock, an endpoint that is down, a key that was revoked are
+the outside world failing, and the operator still has something to fix. What
+they must not get is a traceback, which reads as a bug in this package.
+
+Anything outside this hierarchy is a defect in Ohlryn, and a traceback is the
+honest report for that.
 """
 
 from __future__ import annotations
@@ -31,8 +37,14 @@ class LiveCredentialError(LiveApplicationError):
     """
 
 
-class LiveReleaseLockError(LiveApplicationError):
-    """The release lock a run wants to enable orders against is not usable."""
+class LiveVerificationError(LiveApplicationError):
+    """What is about to trade is not what the named backtest run verified.
+
+    Its own type because the operator's move is specific: nothing here is
+    misconfigured, and nothing failed. A strategy moved since it was verified,
+    and the answer is to back-test what is about to trade rather than to edit a
+    setting.
+    """
 
 
 class OrdersNotEnabledError(LiveApplicationError):
@@ -48,12 +60,28 @@ class LiveRuntimeLockError(LiveApplicationError):
     """Another process already owns this runtime directory."""
 
 
+class LiveVenueError(LiveApplicationError):
+    """The venue would not open, or would not answer while the run was opening.
+
+    A connector raising is not a defect in Ohlryn -- an exchange rejecting a
+    clock that drifted, an endpoint that is down, a key that was revoked are
+    all the outside world, and the operator has something to fix. Left
+    unwrapped they leave the boundary as a traceback, which reads as a bug in
+    this package and buries the one line that says what to do.
+
+    Named after the phase rather than after the exchange's own code, because
+    every venue spells its refusals differently and the phase is what tells an
+    operator whether to look at the clock, the key or the network.
+    """
+
+
 __all__ = [
     "LiveApplicationError",
     "LiveConfigError",
     "LiveCredentialError",
     "LivePluginError",
-    "LiveReleaseLockError",
+    "LiveVerificationError",
     "LiveRuntimeLockError",
+    "LiveVenueError",
     "OrdersNotEnabledError",
 ]

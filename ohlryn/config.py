@@ -68,7 +68,6 @@ _PROFILE_FIELDS = frozenset(
         "account",
         "instruments",
         "cost_model",
-        "calendar",
         "execution_policy",
         "mark_policy",
         "liquidation_policy",
@@ -76,20 +75,31 @@ _PROFILE_FIELDS = frozenset(
         "workspace",
     }
 )
+#: What a run cannot be resolved without. ``execution_policy`` is not among
+#: them: it has one legal event order, so demanding it made an author type a
+#: word they could not choose. Stated or not, the resolved spec records it.
 _REQUIRED_PROFILE_FIELDS = frozenset(
     {
         "account",
         "instruments",
         "cost_model",
-        "calendar",
-        "execution_policy",
         "mark_policy",
         "liquidation_policy",
     }
 )
 _OPAQUE_PROFILE_FIELDS = _PROFILE_FIELDS - _REQUIRED_PROFILE_FIELDS
-_COMPLETE_FIELDS = frozenset({"schema_version", "strategies", *_PROFILE_FIELDS})
-_PROFILE_TOP_LEVEL_FIELDS = frozenset({"schema_version", *_PROFILE_FIELDS})
+#: What one bot document may state beside the fields a backtest reads. A live
+#: process needs a venue to reach and a runtime to live in, and neither means
+#: anything to a simulation -- but both belong in the same document, because a
+#: strategy stated twice is a strategy that can be stated differently.
+_LIVE_ONLY_FIELDS = frozenset({"venue", "runtime"})
+#: ``calendar`` is recognised here and refused in :func:`_agreed_calendar`, so a
+#: document written against the older contract is told where the field moved
+#: instead of being handed an anonymous unknown-field refusal.
+_COMPLETE_FIELDS = frozenset(
+    {"schema_version", "strategies", "calendar", *_PROFILE_FIELDS, *_LIVE_ONLY_FIELDS}
+)
+_PROFILE_TOP_LEVEL_FIELDS = frozenset({"schema_version", "calendar", *_PROFILE_FIELDS})
 _STRATEGY_TOP_LEVEL_FIELDS = frozenset({"schema_version", "strategy"})
 
 
@@ -127,13 +137,62 @@ def load_backtest_spec(text: str) -> BacktestSpec:
     if not isinstance(strategies, list):
         raise SpecValidationError("strategies must be an array")
 
+    payload = _profile_payload(config)
+    payload["calendar"] = _agreed_calendar(strategies, config)
     return BacktestSpec(
         schema_version=SCHEMA_VERSION,
         strategies=tuple(
             _load_strategy_payload(strategy, "strategies item") for strategy in strategies
         ),
-        **cast(Any, _profile_payload(config)),
+        **cast(Any, payload),
     )
+
+
+def _agreed_calendar(strategies: Sequence[Any], config: Mapping[str, Any]) -> str:
+    """Which sessions this run trades in, taken from the strategies that trade.
+
+    Stated once, on the strategy, because that is where the choice is made -- a
+    document that also carried a run-wide calendar would be two places to write
+    one thing, and the two would eventually differ.
+
+    Two strategies may hold different calendars only while they hold different
+    instruments. Session validity is a property of the market: whether BTC has a
+    candle at 03:00 is not something two strategies can disagree about, and a
+    document that says both is refused rather than resolved in favour of
+    whichever was read last.
+    """
+
+    if "calendar" in config:
+        raise SpecValidationError(
+            "calendar is stated by each strategy, not by the run; a run-wide calendar and a "
+            "strategy's own would be two places to write one thing"
+        )
+    by_pair: dict[str, str] = {}
+    declared: set[str] = set()
+    for index, entry in enumerate(strategies):
+        if not isinstance(entry, Mapping):
+            continue
+        calendar = entry.get("calendar", "always_open")
+        if not isinstance(calendar, str) or not calendar.strip():
+            raise SpecValidationError(f"strategies[{index}] calendar must be a non-empty string")
+        declared.add(calendar)
+        for pair in entry.get("instrument_ids", ()) or ():
+            held = by_pair.setdefault(str(pair), calendar)
+            if held != calendar:
+                raise SpecValidationError(
+                    f"instrument {pair} is traded on both the {held!r} and {calendar!r} "
+                    "calendars; when a market has a candle is the market's answer, not a "
+                    "strategy's, so two strategies sharing an instrument share its sessions"
+                )
+    if len(declared) > 1:
+        # One run, one session timeline. Splitting it per pair is a real feature
+        # and a bigger one than this: the engine walks one timeline, and two
+        # calendars over it would need the loop to hold two.
+        raise SpecValidationError(
+            f"this run states the calendars {sorted(declared)}; one run walks one session "
+            "timeline, so its strategies trade the same one"
+        )
+    return declared.pop() if declared else "always_open"
 
 
 def compose_backtest_spec(profile_text: str, strategy_texts: Sequence[str]) -> BacktestSpec:
@@ -161,10 +220,12 @@ def compose_backtest_spec(profile_text: str, strategy_texts: Sequence[str]) -> B
             _load_strategy_payload(strategy_config["strategy"], f"strategy config {index}")
         )
 
+    payload = _profile_payload(profile)
+    payload["calendar"] = _agreed_calendar([strategy.payload for strategy in strategies], profile)
     return BacktestSpec(
         schema_version=SCHEMA_VERSION,
         strategies=tuple(strategies),
-        **cast(Any, _profile_payload(profile)),
+        **cast(Any, payload),
     )
 
 
@@ -297,7 +358,6 @@ def _profile_payload(config: Mapping[str, object]) -> dict[str, object]:
         if name not in config:
             raise SpecValidationError(f"profile requires {name}")
     payload = {name: config[name] for name in _REQUIRED_PROFILE_FIELDS}
-    payload["calendar"] = _resolve_calendar_declaration(payload["calendar"])
     payload.update(
         {
             name: _require_mapping(config.get(name, {}), name)
@@ -305,12 +365,6 @@ def _profile_payload(config: Mapping[str, object]) -> dict[str, object]:
         }
     )
     return payload
-
-
-def _resolve_calendar_declaration(value: object) -> str:
-    if type(value) is not str:
-        raise SpecValidationError("calendar must be declared as an id string")
-    return value
 
 
 def _load_strategy_payload(value: object, label: str) -> StrategyConfig:

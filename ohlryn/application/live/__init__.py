@@ -2,38 +2,64 @@
 
 ``ohlryn.live`` is the venue-facing library: connectors, the order lifecycle
 coordinator, and the durable seams a consumer supplies. This package is the
-process around it -- the composition root that reads a config, binds an
-account's environment references to secret values, loads external strategies
-and adapters, decides whether order writes are opened at all, and owns startup,
-the tick loop, shutdown and restart recovery.
+process around it, in four layers that only ever depend downward:
+
+**Documents** state what a run is. A live run config says what a *process* is --
+which strategies, where durable state lives, how often a tick fires, which
+account, whether order writes are opened at all. What a *strategy* is lives in
+its own Shared Strategy config, which both execution modes read, so nothing
+about a strategy is stated in two places.
+
+**Assembly** turns those documents into a run without opening anything. Every
+refusal a live process could reach in its first second is reachable here, which
+is what makes ``live doctor`` answerable offline.
+
+**The order gate** decides once, at assembly, whether this run can write at all
+-- and expresses the answer as the *type* of the venue it hands downward rather
+than as a flag anything could consult.
+
+**Execution** is the process: the runner owns the lock, the venue, the
+coordinator, the checkpoint and the cadence, and knows nothing about strategies.
+Once per tick it asks a :class:`TickHandler`. The one handler in this package is
+:class:`LiveStrategyDriver`, which drives a canonical ``ohlryn.strategy``
+strategy -- the only contract a strategy author writes against.
 
 The split is what keeps the library reusable: ``ohlryn.live`` never reads an
-environment variable or learns a deployment, and everything that does lives
-here.
+environment variable or learns a deployment, and everything that does lives here.
 """
 
+# ---- documents -----------------------------------------------------------
 from ohlryn.application.live.account import (
-    LiveAccountProfile,
-    load_live_account_profile,
     resolve_credentials,
 )
 from ohlryn.application.live.composition import LiveComposition, compose_live_run
 from ohlryn.application.live.config import (
-    LiveOrderSettings,
     LiveRunConfig,
-    LiveRuntimeSettings,
-    LiveStrategyDeclaration,
     load_live_run_config,
 )
+
+# ---- execution -----------------------------------------------------------
+from ohlryn.application.live.driven_capabilities import (
+    DRIVEN_CALLBACKS,
+    DRIVER_CAPABILITY,
+    UNDRIVEN_CALLBACKS,
+    UNDRIVEN_DECLARATIONS,
+    UndrivenCapabilityError,
+    preflight_driven_strategy,
+    undriven_callbacks,
+)
+from ohlryn.application.live.driver import LiveStrategyDriver, decision_id
 from ohlryn.application.live.errors import (
     LiveApplicationError,
     LiveConfigError,
     LiveCredentialError,
     LivePluginError,
-    LiveReleaseLockError,
     LiveRuntimeLockError,
+    LiveVerificationError,
     OrdersNotEnabledError,
 )
+
+# ---- the order gate ------------------------------------------------------
 from ohlryn.application.live.orders import (
     OrderAuthorization,
     OrderGateDecision,
@@ -41,45 +67,58 @@ from ohlryn.application.live.orders import (
     build_venue,
     decide_order_gate,
 )
-from ohlryn.application.live.release_lock import ReleaseLock, load_release_lock
-from ohlryn.application.live.strategy import (
+from ohlryn.application.live.shared_config import (
+    CLOSED_CANDLE_ONLY,
+    SharedStrategyConfig,
+    StrategyDataRequirements,
+    strategy_settings,
+)
+
+# ---- the tick port -------------------------------------------------------
+from ohlryn.application.live.tick import (
     CancelOrder,
     LiveContext,
     LiveOrderBook,
-    LiveStrategy,
     OrderCommand,
     SubmitOrder,
+    TickHandler,
 )
 
 __all__ = [
+    "CLOSED_CANDLE_ONLY",
+    "DRIVEN_CALLBACKS",
+    "DRIVER_CAPABILITY",
+    "UNDRIVEN_CALLBACKS",
+    "UNDRIVEN_DECLARATIONS",
     "CancelOrder",
-    "LiveAccountProfile",
     "LiveApplicationError",
     "LiveComposition",
     "LiveConfigError",
     "LiveContext",
     "LiveCredentialError",
     "LiveOrderBook",
-    "LiveOrderSettings",
     "LivePluginError",
-    "LiveReleaseLockError",
+    "LiveVerificationError",
     "LiveRunConfig",
     "LiveRuntimeLockError",
-    "LiveRuntimeSettings",
-    "LiveStrategy",
-    "LiveStrategyDeclaration",
+    "LiveStrategyDriver",
     "OrderAuthorization",
     "OrderCommand",
     "OrderGateDecision",
     "OrdersNotEnabledError",
     "ReadOnlyExchange",
-    "ReleaseLock",
+    "SharedStrategyConfig",
+    "StrategyDataRequirements",
     "SubmitOrder",
+    "TickHandler",
+    "UndrivenCapabilityError",
     "build_venue",
     "compose_live_run",
     "decide_order_gate",
-    "load_live_account_profile",
+    "decision_id",
     "load_live_run_config",
-    "load_release_lock",
+    "strategy_settings",
+    "preflight_driven_strategy",
     "resolve_credentials",
+    "undriven_callbacks",
 ]

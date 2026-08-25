@@ -185,9 +185,9 @@ a group it does not execute is refused rather than silently ignored.
 | entry | `custom_stake_amount(current_time, pair, current_rate, side)` | 45 | injected capital |
 | entry | `long_entry_target(context, tag)` | 2 | `EntryTargetContext` long high-breakout trigger; gap=open, intrabar=target; ranking may return `EntryCandidate` |
 | entry | `short_entry_target(context, tag)` | 2 | `EntryTargetContext` short low-breakout trigger; gap=open, intrabar=target; ranking may return `EntryCandidate` |
-| order | `get_entry_order(...)` | 1 | market order at supplied price |
-| order | `get_exit_order(...)` | 0 | market order at supplied price |
-| order | `get_adjust_order(...)` | 0 | market order at supplied price |
+| order | `get_entry_order(...)` | 1 | market order at supplied price; a limit level is honoured by both modes, its time in force and retries by the live driver alone, and a market fallback makes it a market order at candle resolution |
+| order | `get_exit_order(...)` | 0 | as above, asked on a strategy-chosen exit only |
+| order | `get_adjust_order(...)` | 0 | as above, asked on a strategy-chosen adjustment only |
 | exit/risk | `custom_exit(current_time, pair, trade, current_rate)` | 20 | `False` |
 | exit/risk | `custom_stop_loss(current_time, trade, current_rate, side, context)` | 41 | `None` |
 | exit/risk | `custom_take_profit(current_time, trade, current_rate, side, context)` | 16 | `None` |
@@ -310,8 +310,19 @@ it builds, so a strategy needing a capability the manifest does not mark
 supported is refused before the run walks a candle rather than executed with
 that part of its behaviour dropped. That engine executes the mandatory signal
 group, `bot_start`, and the
-optional entry-control, risk-exit, adjustment, grid and ranking callbacks. The
-order and filter groups remain unsupported.
+optional entry-control, risk-exit, adjustment, grid, ranking and order
+callbacks. The filter group remains unsupported.
+
+The live strategy driver (`live.strategy_driver`) runs the same contract on the
+candles that have closed: every callback in the table above, together with
+`can_short`, `exit_profit_only`, `max_open_trades`, `position_adjustment_enable`
+and the declared leverage. It applies the same instance preflight, and then
+refuses **by name** a non-empty `param_schedule`, which switches indicator state
+at a boundary this driver recomputes no variants for. The manifest entry states
+the same inventory, so a reader who has the package has it without this page.
+The two runtimes therefore differ in what they execute, and neither differs in
+what a callback *means*: both compose the three signal callbacks through the
+same `ohlryn.strategy.analyze_signals` pass.
 
 Current public support includes the strategy source contract, callback domain
 values, injected service protocols, identity-preserving imports, capability

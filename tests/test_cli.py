@@ -201,7 +201,7 @@ def test_a_refused_capability_is_reported_as_an_error_not_a_traceback(
     """
     config, _ = _example_with_strategy(
         tmp_path,
-        class_name="OrdersStrategy",
+        class_name="FilteringStrategy",
         source=_STRATEGY_USING_AN_UNSUPPORTED_CALLBACK,
     )
 
@@ -210,7 +210,7 @@ def test_a_refused_capability_is_reported_as_an_error_not_a_traceback(
     assert exit_code == 2
     captured = capsys.readouterr()
     assert captured.err.startswith("backtest error: ")
-    assert "strategy.callback.orders" in captured.err
+    assert "strategy.filters" in captured.err
     assert "unsupported" in captured.err
     assert "Traceback" not in captured.err
 
@@ -484,7 +484,7 @@ from __future__ import annotations
 from ohlryn.strategy import IStrategy
 
 
-class OrdersStrategy(IStrategy):
+class FilteringStrategy(IStrategy):
     can_short = False
 
     async def calculate_indicators(self, pair, dataframe):
@@ -500,7 +500,7 @@ class OrdersStrategy(IStrategy):
         rows["exit_long"] = 0
         return rows
 
-    async def get_entry_order(self, *args, **kwargs):
+    async def apply_filters(self, *args, **kwargs):
         return None
 """
 

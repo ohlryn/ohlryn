@@ -188,10 +188,6 @@ def test_strategy_contract_documents_parameter_metadata_ownership_and_extraction
     strategy_contract = " ".join(
         (repository / "docs" / "strategy-contract.md").read_text(encoding="utf-8").split()
     )
-    shared_contract = " ".join(
-        (repository / "spec" / "shared-backtest-live-config.md").read_text(encoding="utf-8").split()
-    )
-
     for statement in (
         "IStrategy.parameter_contracts",
         "reads the selected strategy class-level declaration",
@@ -203,8 +199,6 @@ def test_strategy_contract_documents_parameter_metadata_ownership_and_extraction
         "parameter_contracts: ClassVar[dict[str, ParameterContract]] = {",
     ):
         assert statement in strategy_contract
-    assert "IStrategy.parameter_contracts" in shared_contract
-    assert "reads the selected strategy class-level declaration" in shared_contract
 
 
 def test_parameter_contract_declaration_is_supported_without_claiming_consumers():
@@ -216,7 +210,7 @@ def test_parameter_contract_declaration_is_supported_without_claiming_consumers(
     assert "parameter_contracts" in manifest.capabilities["strategy.contract"].notes
     assert manifest.capabilities["config.backtest_spec"].state is CapabilityState.SUPPORTED
     assert (
-        "shared live and deployment resolution remains unsupported"
+        "deployment resolution is unsupported and withdrawn"
         in manifest.capabilities["config.backtest_spec"].notes.lower()
     )
     # A search now consumes these declarations rather than only the engine, and

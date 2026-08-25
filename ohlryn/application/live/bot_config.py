@@ -1,0 +1,272 @@
+"""One document, read for the live half of what it says.
+
+A bot is one thing, so it is one file. The backtest reads this document for the
+market it simulates; a live run reads the same document for the venue it reaches
+and the process it becomes. Neither restates the strategy, which is the whole
+point: a strategy written twice is a strategy that can be written differently,
+and the difference shows up as a live run that does not do what was verified.
+
+**Subjects, not modes.** Fields are grouped by what they are -- the account, the
+venue, the instruments, the calendar, how execution resolves -- rather than by
+which mode reads them. A mode-shaped document invites the one mistake that
+matters here: a field that both modes need, filed under one of them, silently
+absent from the other. The calendar was exactly that before this existed.
+
+What is genuinely one mode's own still lives under its own subject. A runtime
+directory and a tick interval are the process, and a simulation has neither, so
+they sit in ``runtime`` -- named for what they are rather than for who reads
+them.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from ohlryn.application.live.documents import require_exact_schema_version
+from ohlryn.application.live.errors import LiveConfigError
+from ohlryn.config import parse_jsonc
+
+SCHEMA_VERSION = 1
+
+#: The two order modes. ``disabled`` is not a default a caller may drift out of
+#: by editing one field: opening writes needs this *and* a verified run whose
+#: fingerprints still match what is about to trade.
+ORDER_MODES = ("disabled", "enabled")
+
+_TOP_LEVEL_FIELDS = frozenset(
+    {
+        "schema_version",
+        "workspace",
+        "account",
+        "venue",
+        "instruments",
+        "cost_model",
+        "execution_policy",
+        "mark_policy",
+        "liquidation_policy",
+        "data",
+        "runtime",
+        "strategies",
+    }
+)
+_VENUE_FIELDS = frozenset(
+    {"exchange", "market", "position_mode", "connector", "testnet", "credentials"}
+)
+_CREDENTIAL_FIELDS = frozenset({"api_key_env", "secret_key_env", "passphrase_env"})
+_RUNTIME_FIELDS = frozenset({"directory", "tick_interval_seconds", "orders", "plugins"})
+_PLUGIN_FIELDS = frozenset({"repository", "event_sink", "notifier"})
+
+
+@dataclass(frozen=True, slots=True)
+class VenueSettings:
+    """Which venue this bot reaches, and which environment holds its keys.
+
+    Never the keys themselves. A document that carried a secret would be a
+    document nobody can check into anything, and the one field it saved would
+    cost the file its whole reason for existing.
+    """
+
+    exchange: str
+    market: str
+    position_mode: str
+    connector: str | None
+    testnet: bool
+    credential_envs: Mapping[str, str]
+
+
+@dataclass(frozen=True, slots=True)
+class RuntimeSettings:
+    """The process: where its durable state lives and how often it wakes."""
+
+    directory: Path
+    tick_interval_seconds: float
+    orders_enabled: bool
+    repository: str | None
+    event_sink: str | None
+    notifier: str | None
+
+
+def load_bot_document(path: Path) -> dict[str, Any]:
+    """Read one bot document and hold it to the shape both modes read."""
+
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise LiveConfigError(f"cannot read bot config {path}: {exc}") from exc
+    document = _object(parse_jsonc(text), "bot config")
+    unknown = sorted(set(document) - _TOP_LEVEL_FIELDS)
+    if unknown:
+        raise LiveConfigError(f"unknown bot config field: {unknown[0]}")
+    require_exact_schema_version(
+        document.get("schema_version"),
+        expected=SCHEMA_VERSION,
+        label="bot config",
+        error=LiveConfigError,
+    )
+    return document
+
+
+#: What the account permits, which is not a strategy's to choose. Cross margin
+#: pools one account's collateral, so which policy is in force is a property of
+#: the account and is stated once, in the block named after it.
+_MARGIN_POLICIES = ("cash", "cross", "isolated")
+
+
+@dataclass(frozen=True, slots=True)
+class AccountSettings:
+    """What the venue must be set to before this bot may trade."""
+
+    margin_policy: str
+    max_leverage: float | None
+
+
+def read_account(document: Mapping[str, Any]) -> AccountSettings:
+    """The account's own margin policy, read where the backtest reads it.
+
+    Both modes take it from the same field, so a simulation cannot resolve one
+    policy while the deployment sets the venue to another. What each strategy
+    runs *at* is its own ``custom_leverage``; what the account permits is here.
+    """
+
+    account = document.get("account")
+    if not isinstance(account, Mapping):
+        raise LiveConfigError("bot config requires an account")
+    margin = account.get("margin")
+    if not isinstance(margin, Mapping):
+        raise LiveConfigError("bot config requires account.margin")
+    policy = margin.get("policy")
+    if policy not in _MARGIN_POLICIES:
+        raise LiveConfigError(f"account.margin.policy must be one of {list(_MARGIN_POLICIES)}")
+    stated = margin.get("max_leverage")
+    if stated is None:
+        return AccountSettings(margin_policy=policy, max_leverage=None)
+    if type(stated) is bool or not isinstance(stated, (int, float)) or not stated > 0:
+        raise LiveConfigError("account.margin.max_leverage must be a number above zero")
+    return AccountSettings(margin_policy=policy, max_leverage=float(stated))
+
+
+def read_venue(document: Mapping[str, Any]) -> VenueSettings:
+    """What this bot trades on. Required, because a live run has to reach one."""
+
+    venue = _object(document.get("venue"), "bot config venue")
+    _closed(venue, _VENUE_FIELDS, "bot config venue")
+    credentials = _object(venue.get("credentials"), "bot config venue credentials")
+    _closed(credentials, _CREDENTIAL_FIELDS, "bot config venue credentials")
+    for name in ("api_key_env", "secret_key_env"):
+        if name not in credentials:
+            raise LiveConfigError(f"bot config venue credentials requires {name}")
+    testnet = venue.get("testnet", False)
+    if type(testnet) is not bool:
+        raise LiveConfigError("bot config venue testnet must be true or false")
+    return VenueSettings(
+        exchange=_text(venue.get("exchange"), "bot config venue exchange"),
+        market=_text(venue.get("market"), "bot config venue market"),
+        position_mode=_text(venue.get("position_mode"), "bot config venue position_mode"),
+        connector=(
+            None
+            if venue.get("connector") is None
+            else _plugin_reference(venue["connector"], "bot config venue connector")
+        ),
+        testnet=testnet,
+        credential_envs={
+            name: _env_name(credentials[name], f"bot config venue credentials {name}")
+            for name in sorted(credentials)
+        },
+    )
+
+
+def read_runtime(
+    document: Mapping[str, Any],
+    root: Path,
+    override: Path | None = None,
+) -> RuntimeSettings:
+    """Where this process keeps what it must not lose, and how often it wakes."""
+
+    runtime = _object(document.get("runtime"), "bot config runtime")
+    _closed(runtime, _RUNTIME_FIELDS, "bot config runtime")
+    if "directory" not in runtime:
+        raise LiveConfigError("bot config runtime requires directory")
+    directory = (
+        override.resolve()
+        if override is not None
+        else _resolve(root, _text(runtime["directory"], "bot config runtime directory"))
+    )
+    interval = runtime.get("tick_interval_seconds", 5)
+    if type(interval) is bool or not isinstance(interval, (int, float)) or interval <= 0:
+        raise LiveConfigError("bot config runtime tick_interval_seconds must be a positive number")
+    # Stated as the value itself. An object holding one field said the same
+    # thing in more characters, and every reader had to learn the wrapper
+    # before they could read the switch.
+    mode = runtime.get("orders", "disabled")
+    if mode not in ORDER_MODES:
+        raise LiveConfigError(f"bot config runtime orders must be one of {list(ORDER_MODES)}")
+    plugins = _object(runtime.get("plugins", {}), "bot config runtime plugins")
+    _closed(plugins, _PLUGIN_FIELDS, "bot config runtime plugins")
+    return RuntimeSettings(
+        directory=directory,
+        tick_interval_seconds=float(interval),
+        orders_enabled=mode == "enabled",
+        repository=_optional_reference(plugins, "repository"),
+        event_sink=_optional_reference(plugins, "event_sink"),
+        notifier=_optional_reference(plugins, "notifier"),
+    )
+
+
+def _optional_reference(plugins: Mapping[str, Any], name: str) -> str | None:
+    if plugins.get(name) is None:
+        return None
+    return _plugin_reference(plugins[name], f"bot config runtime plugins {name}")
+
+
+def _resolve(root: Path, declared: str) -> Path:
+    candidate = Path(declared)
+    return candidate.resolve() if candidate.is_absolute() else (root / candidate).resolve()
+
+
+def _object(value: object, label: str) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise LiveConfigError(f"{label} must be an object")
+    return value
+
+
+def _closed(document: Mapping[str, object], allowed: frozenset[str], label: str) -> None:
+    unknown = sorted(set(document) - allowed)
+    if unknown:
+        raise LiveConfigError(f"unknown {label} field: {unknown[0]}")
+
+
+def _text(value: object, label: str) -> str:
+    if type(value) is not str or not value.strip():
+        raise LiveConfigError(f"{label} must be a non-empty string")
+    return value
+
+
+def _env_name(value: object, label: str) -> str:
+    name = _text(value, label)
+    if not name.replace("_", "").isalnum() or name[0].isdigit():
+        raise LiveConfigError(f"{label} must name an environment variable")
+    return name
+
+
+def _plugin_reference(value: object, label: str) -> str:
+    reference = _text(value, label)
+    module, separator, attribute = reference.partition(":")
+    if not separator or not module.strip() or not attribute.strip():
+        raise LiveConfigError(f"{label} must be spelled 'module.path:attribute', not {reference!r}")
+    return reference
+
+
+__all__ = [
+    "ORDER_MODES",
+    "SCHEMA_VERSION",
+    "AccountSettings",
+    "RuntimeSettings",
+    "VenueSettings",
+    "load_bot_document",
+    "read_account",
+    "read_runtime",
+    "read_venue",
+]

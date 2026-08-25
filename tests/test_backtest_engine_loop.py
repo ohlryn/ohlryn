@@ -7,9 +7,9 @@ from datetime import timedelta
 import pytest
 from _engine_backtest import (
     _EPOCH,
-    _LONG_LEG,
     _PAIR,
     _TIMEFRAME,
+    _AdjustingStrategy,
     _build,
     _EnterThenExitStrategy,
     _redacted_22519de132dfa21e,
@@ -17,7 +17,7 @@ from _engine_backtest import (
     _SellingStrategy,
 )
 
-from ohlryn.backtest.engine.loop import StrategyRun, _declares_own
+from ohlryn.backtest.engine.loop import _declares_own
 from ohlryn.models.trade import OrderSpec, OrderType
 from ohlryn.strategy import IStrategy
 from ohlryn.strategy.capabilities import UnavailableCapabilityError
@@ -105,52 +105,219 @@ def test_a_strategy_is_started_before_the_run_has_any_market_time_to_offer():
     assert bar is None or bar.empty
 
 
-class _OrderPlacingStrategy(_EnterThenExitStrategy):
-    """Place its entries as resting limits instead of taking the next open."""
+class _LimitEntryStrategy(_EnterThenExitStrategy):
+    """Bid under the open instead of taking it, and sell over it on the way out."""
+
+    #: How far under the open the entry bids, as a fraction. Set per subclass so
+    #: one that the candle reaches and one it does not are the same strategy
+    #: differing in one number.
+    discount = 0.005
 
     async def get_entry_order(self, current_time, pair, price, side, retry_count, tag):
-        return OrderSpec(order_type=OrderType.LIMIT, price=price)
+        return OrderSpec(
+            order_type=OrderType.LIMIT,
+            price=price * (1 - self.discount),
+            time_in_force_seconds=3600,
+        )
+
+    async def get_exit_order(self, current_time, trade, price, side, retry_count, tag):
+        return OrderSpec(
+            order_type=OrderType.LIMIT,
+            price=price * (1 + self.discount),
+            time_in_force_seconds=3600,
+        )
+
+
+def test_a_limit_the_candle_reaches_fills_at_the_level_not_at_the_open():
+    trades, _ = _build(_LimitEntryStrategy, [100.0, 100.0, 110.0, 120.0, 120.0]).run()
+
+    assert len(trades) == 1
+    trade = trades[0]
+    # The entry candle opens at 110 and dips to 108.9, so a bid at 109.45 trades
+    # -- and it trades there rather than at the open the strategy was offered.
+    assert trade.entry_price == pytest.approx(109.45)
+    # The same on the way out: the exit candle opens at 120 and reaches 121.2,
+    # so an offer at 120.6 is taken above the price the exit was asked at.
+    assert trade.exit_price == pytest.approx(120.6)
+
+
+def test_a_limit_the_candle_never_reaches_does_not_trade():
+    # The one number that differs from the case above. A bid 10% under the open
+    # is outside a 1% candle, so this is not an entry that filled worse -- it is
+    # an entry that did not happen.
+    strategy_cls = type("_DeepLimitEntry", (_LimitEntryStrategy,), {"discount": 0.10})
+
+    trades, _ = _build(strategy_cls, [100.0, 100.0, 110.0, 120.0, 120.0]).run()
+
+    assert trades == []
+
+
+def test_how_long_a_limit_rests_is_not_a_question_a_candle_can_answer():
+    """A short time in force changes nothing here, and that is the honest answer.
+
+    Ten seconds inside an hour is a resolution this engine does not have. It
+    does not model queue position, partial fills or latency either, so reading
+    the field would be inventing precision rather than keeping it. The live
+    driver reads it; a backtest asks the only question it can, which is whether
+    the candle reached the level.
+    """
+
+    class _Impatient(_LimitEntryStrategy):
+        async def get_entry_order(self, current_time, pair, price, side, retry_count, tag):
+            return OrderSpec(order_type=OrderType.LIMIT, price=price * 0.995)
+
+    patient, _ = _build(_LimitEntryStrategy, [100.0, 100.0, 110.0, 120.0, 120.0]).run()
+    impatient, _ = _build(_Impatient, [100.0, 100.0, 110.0, 120.0, 120.0]).run()
+
+    assert [trade.entry_price for trade in impatient] == pytest.approx(
+        [trade.entry_price for trade in patient]
+    )
+
+
+def test_a_limit_that_falls_back_to_market_is_a_market_order_at_this_resolution():
+    """ "Take the market if this does not fill" describes an order that always fills.
+
+    So the candle is not asked whether it reached the level. Asking would
+    answer a question the strategy did not put: it said it wanted in, and
+    preferred a better price. A backtest that reported no entry would be
+    reporting a plan nobody made.
+    """
+
+    class _Falling(_LimitEntryStrategy):
+        async def get_entry_order(self, current_time, pair, price, side, retry_count, tag):
+            # A bid far outside the candle. Left to the level, this entry never
+            # happens; with the fallback, it happens at the market.
+            return OrderSpec(
+                order_type=OrderType.LIMIT,
+                price=price * 0.10,
+                time_in_force_seconds=10,
+                max_retries=3,
+                fallback_to_market=True,
+            )
+
+    trades, _ = _build(_Falling, [100.0, 100.0, 110.0, 120.0, 120.0]).run()
+
+    assert len(trades) == 1
+    # At the candle's working price, which is what a market order gets here --
+    # not at the tenth of it the limit named.
+    assert trades[0].entry_price == pytest.approx(110.0)
+
+
+def test_a_forced_exit_is_not_offered_an_order_choice():
+    """A stop closes the position at the stop, whatever the exit callback says.
+
+    The exit callback is asked where the strategy decided to leave. A stop is
+    the run establishing that the position cannot be held, and a limit that
+    never traded would keep it open past the level that was supposed to end it.
+    """
+
+    class _Stopping(_EnterThenExitStrategy):
+        async def custom_stop_loss(self, current_time, trade, current_rate, side, context):
+            return current_rate * 0.999
+
+        async def get_exit_order(self, current_time, trade, price, side, retry_count, tag):
+            # Ten percent above a one percent candle: a limit no candle here
+            # reaches. Were the stop asked, the position would never close.
+            return OrderSpec(
+                order_type=OrderType.LIMIT, price=price * 1.10, time_in_force_seconds=3600
+            )
+
+    trades, _ = _build(_Stopping, [100.0, 100.0, 110.0, 120.0, 120.0]).run()
+
+    assert [trade.orders[-1].tag for trade in trades] == ["stop_loss"]
+
+
+class _LimitAdjustingStrategy(_AdjustingStrategy):
+    """Add to the position at a bid under the market rather than at the market."""
+
+    discount = 0.005
+
+    async def get_adjust_order(self, current_time, trade, price, side, retry_count, tag):
+        return OrderSpec(
+            order_type=OrderType.LIMIT,
+            price=price * (1 - self.discount),
+            time_in_force_seconds=3600,
+        )
+
+
+def test_an_addition_placed_as_a_limit_is_added_at_the_level():
+    trades, _ = _build(_LimitAdjustingStrategy, [100.0, 100.0, 110.0, 120.0, 120.0]).run()
+
+    assert len(trades) == 1
+    trade = trades[0]
+    assert trade.nr_of_successful_entries == 2
+    # The addition is asked at 110, the price its candle is working at, and
+    # that candle dips to 108.9 -- so a bid at 109.45 is taken, below the price
+    # the strategy was offered, which is the whole reason for asking.
+    added = next(order for order in trade.orders if order.position_effect == "add")
+    assert added.price == pytest.approx(109.45)
+
+
+def test_an_addition_whose_limit_the_candle_never_reaches_does_not_happen():
+    strategy_cls = type("_DeepLimitAdding", (_LimitAdjustingStrategy,), {"discount": 0.10})
+
+    trades, _ = _build(strategy_cls, [100.0, 100.0, 110.0, 120.0, 120.0]).run()
+
+    assert len(trades) == 1
+    # The position opened and was never added to. Not a worse fill: no fill.
+    assert trades[0].nr_of_successful_entries == 1
+
+
+class _LimitTrimmingStrategy(_AdjustingStrategy):
+    """Take part of the position off at an offer above the market."""
+
+    #: How far over the market the offer sits. At 0.5% it is inside the candle
+    #: and at 2% it is outside one -- which is what tells a sell limit apart
+    #: from a buy limit read at the same number, since a buy at either level
+    #: would be reached by this candle's low.
+    premium = 0.005
+
+    async def adjust_trade_position(
+        self, current_time, trade, current_rate, current_profit, min_stake=None, max_stake=None
+    ):
+        return -30.0 if trade.nr_of_successful_exits == 0 else None
+
+    async def get_adjust_order(self, current_time, trade, price, side, retry_count, tag):
+        return OrderSpec(
+            order_type=OrderType.LIMIT,
+            price=price * (1 + self.premium),
+            time_in_force_seconds=3600,
+        )
+
+
+def test_a_trim_rests_above_the_market_rather_than_below_it():
+    trades, _ = _build(_LimitTrimmingStrategy, [100.0, 100.0, 110.0, 120.0, 120.0]).run()
+
+    reduced = next(order for order in trades[0].orders if order.position_effect == "reduce")
+    assert reduced.price == pytest.approx(110.55)
+
+
+def test_a_trim_whose_offer_the_candle_never_reaches_does_not_happen():
+    # 112.2 is over this candle's high of 111.1 and well over its low of 108.9.
+    # Read as the sell it is, nothing trades; read as a buy, the candle would
+    # have reached it -- so this is the case that pins which way round it goes.
+    strategy_cls = type("_HighTrim", (_LimitTrimmingStrategy,), {"premium": 0.02})
+
+    trades, _ = _build(strategy_cls, [100.0, 100.0, 110.0, 120.0, 120.0]).run()
+
+    assert [order.position_effect for order in trades[0].orders] == ["open", "close"]
+
+
+class _FilteringStrategy(_EnterThenExitStrategy):
+    """Define a name the contract has dropped, which nothing can provide."""
+
+    async def apply_filters(self, *arguments, **keywords):
+        return None
 
 
 def test_a_run_refuses_a_strategy_needing_a_capability_it_does_not_provide():
-    # A strategy that decides its own order placement is not half-run with that
-    # decision dropped: nothing would report that the run ignored it.
-    with pytest.raises(UnavailableCapabilityError, match="strategy.callback.orders"):
-        _build(_OrderPlacingStrategy, [100.0, 100.0, 110.0])
-
-
-def test_a_run_refuses_a_capability_only_the_built_strategy_reveals():
-    # Named filters are handed to the instance, so a check on the class alone
-    # sees nothing: what the run has to preflight is what it built.
-    run = StrategyRun(
-        timeframe=_TIMEFRAME,
-        pairs=[_PAIR],
-        strategy_cls=_EnterThenExitStrategy,
-        strategy_id="example",
-        filters=[("legacy", "long_enter")],
-    )
-
+    # A strategy carrying a declaration the package cannot honour is not
+    # half-run with it dropped: nothing would report that the run ignored it.
     with pytest.raises(UnavailableCapabilityError, match="strategy.filters"):
-        _build(_EnterThenExitStrategy, [100.0, 100.0, 110.0], strategy_runs=[run])
+        _build(_FilteringStrategy, [100.0, 100.0, 110.0])
 
 
-def test_a_run_refuses_a_capability_only_one_instruments_instance_carries():
-    # An instrument with its own parameters gets its own strategy instance, and
-    # a capability can reach that one alone. Checking the instance the rest of
-    # the run shares would clear it on the strength of a clean sibling.
-    run = StrategyRun(
-        timeframe=_TIMEFRAME,
-        pairs=[_PAIR, _LONG_LEG],
-        strategy_cls=_EnterThenExitStrategy,
-        strategy_id="example",
-        pair_params={_LONG_LEG: {"required_capabilities": frozenset({"strategy.filters"})}},
-    )
-
-    with pytest.raises(UnavailableCapabilityError, match="strategy.filters"):
-        _build(_EnterThenExitStrategy, [100.0, 100.0, 110.0], strategy_runs=[run])
-
-
-class _StartedOrderPlacingStrategy(_OrderPlacingStrategy):
+class _StartedFilteringStrategy(_FilteringStrategy):
     """Record having been started, while needing what the run cannot provide."""
 
     started: list[bool] = []
@@ -162,7 +329,7 @@ class _StartedOrderPlacingStrategy(_OrderPlacingStrategy):
 def test_a_refusal_lands_before_the_strategy_is_started():
     # Building the run is where the refusal belongs. Checking any later would
     # have started -- and so let set itself up -- a strategy the run refuses.
-    strategy_cls = type("_StartedOrderPlacing", (_StartedOrderPlacingStrategy,), {"started": []})
+    strategy_cls = type("_StartedFiltering", (_StartedFilteringStrategy,), {"started": []})
 
     with pytest.raises(UnavailableCapabilityError):
         _build(strategy_cls, [100.0, 100.0, 110.0]).run()
@@ -189,6 +356,35 @@ class _LongBreakoutEntryStrategy(_EnterThenExitStrategy):
 
     async def long_entry_target(self, context, tag):
         return 110.0
+
+
+def test_an_entry_target_is_not_asked_a_second_time_how_it_reaches_the_market():
+    """A level already chosen is the strategy's order; the callback is not asked.
+
+    This is the condition the live driver asks on too -- it offers the order
+    choice only where its entry target came back without a trigger. Were either
+    mode to ask on top of a chosen level, a strategy would get one answer in
+    research and another in production from the same source.
+    """
+
+    class _TargetedAndLimited(_LongBreakoutEntryStrategy):
+        async def long_entry_target(self, context, tag):
+            # Over the candle's open of 110 and under its high of 111.1: a
+            # level the price has to reach rather than one it already passed,
+            # which is the case where the strategy has chosen its own order.
+            return 110.5
+
+        async def get_entry_order(self, current_time, pair, price, side, retry_count, tag):
+            # A bid no candle here reaches. If this were asked, there would be
+            # no entry at all rather than an entry at the breakout.
+            return OrderSpec(
+                order_type=OrderType.LIMIT, price=price * 0.10, time_in_force_seconds=3600
+            )
+
+    trades, _ = _build(_TargetedAndLimited, [100.0, 100.0, 110.0, 120.0, 120.0]).run()
+
+    # The entry happened, and it happened at the target the strategy set.
+    assert [trade.entry_price for trade in trades] == pytest.approx([110.5])
 
 
 class _CurrentCandleOpenTargetStrategy(_EnterThenExitStrategy):

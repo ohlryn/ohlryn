@@ -166,8 +166,8 @@ def build_parser() -> argparse.ArgumentParser:
             "Assembles the run, acquires the runtime directory, recovers the "
             "last checkpoint, and drives every strategy on the config's tick "
             "interval until it is asked to stop. Order writes stay structurally "
-            "unreachable without --enable-orders, orders.mode 'enabled' in the "
-            "config, and an accepted release lock."
+            "unreachable unless the config states runtime.orders 'enabled' "
+            "and every strategy still matches the backtest run that verified it."
         ),
     )
     for command in (live_doctor, live_run):
@@ -181,15 +181,6 @@ def build_parser() -> argparse.ArgumentParser:
             "--workspace",
             type=Path,
             help="Override the plugin workspace the config declares.",
-        )
-        command.add_argument(
-            "--enable-orders",
-            action="store_true",
-            help=(
-                "This invocation's half of the order opt-in. Without it the run "
-                "holds a venue capability that has no order-writing method, "
-                "whatever the config says."
-            ),
         )
     live_doctor.set_defaults(func=run_live_doctor_command)
     live_run.add_argument(
@@ -305,7 +296,6 @@ def run_live_doctor_command(args: argparse.Namespace) -> int:
         args.config,
         runtime_directory=args.runtime_dir,
         workspace=args.workspace,
-        command_requested_orders=args.enable_orders,
     )
     for line in lines:
         print(line)
@@ -327,7 +317,6 @@ def run_live_run_command(args: argparse.Namespace) -> int:
                 args.config,
                 runtime_directory=args.runtime_dir,
                 workspace=args.workspace,
-                command_requested_orders=args.enable_orders,
                 max_ticks=args.max_ticks,
             )
         )

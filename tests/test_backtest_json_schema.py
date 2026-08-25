@@ -96,7 +96,6 @@ def test_schema_roots_match_the_exact_config_authoring_surfaces() -> None:
         "account",
         "instruments",
         "cost_model",
-        "calendar",
         "execution_policy",
         "mark_policy",
         "liquidation_policy",
@@ -104,7 +103,13 @@ def test_schema_roots_match_the_exact_config_authoring_surfaces() -> None:
         "workspace",
     }
     assert set(profile_fields["properties"]) == profile_names
-    assert set(profile_fields["required"]) == profile_names - {"data", "workspace"}
+    # ``execution_policy`` is not required: it has one legal event order, so
+    # demanding it made an author type a word they could not choose.
+    assert set(profile_fields["required"]) == profile_names - {
+        "data",
+        "workspace",
+        "execution_policy",
+    }
 
     complete = _load_schema("complete-config.schema.json")
     assert complete["unevaluatedProperties"] is False

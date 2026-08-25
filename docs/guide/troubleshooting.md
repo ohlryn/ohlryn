@@ -51,11 +51,19 @@ callback runs. See "A series file is missing" below.
 ## The config left something out
 
 ```
-backtest error: invalid backtest config: profile requires calendar
+backtest error: invalid backtest config: profile requires cost_model
 ```
 
-`account`, `instruments`, `cost_model`, `calendar`, `execution_policy`,
-`mark_policy` and `liquidation_policy` are all required.
+`account`, `instruments`, `cost_model`, `execution_policy`, `mark_policy` and
+`liquidation_policy` are all required.
+
+## The calendar was stated for the run
+
+```
+backtest error: invalid backtest config: calendar is stated by each strategy, not by the run
+```
+
+`calendar` belongs on a `strategies[]` entry. Left out, it is `always_open`.
 
 ## Asking for something this runtime cannot do
 
@@ -78,7 +86,7 @@ exists to prevent.
 ## The capability preflight refused
 
 ```
-backtest error: Capability 'strategy.callback.orders' is unsupported; execution cannot continue
+backtest error: Capability 'strategy.filters' is unsupported; execution cannot continue
 ```
 
 The capabilities a strategy needs are inferred from the callbacks it overrides,

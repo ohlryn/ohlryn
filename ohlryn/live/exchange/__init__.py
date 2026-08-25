@@ -9,12 +9,16 @@ from ohlryn.live.exchange.rate_limit import AsyncRateLimiter
 from ohlryn.live.exchange.stream import (
     BaseStreamManager,
     ConnectionManager,
+    MarketStreamBinding,
+    OrderStreamBinding,
     SubscriptionManager,
 )
 
 __all__ = [
     "AsyncRateLimiter",
     "BaseStreamManager",
+    "MarketStreamBinding",
+    "OrderStreamBinding",
     "BinanceFuturesClient",
     "BinanceStreamManager",
     "BybitFuturesClient",

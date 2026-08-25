@@ -18,6 +18,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from ohlryn.backtest._validation import SpecValidationError
 from ohlryn.backtest.engine.candle_cache import build_candle_cache
 from ohlryn.backtest.engine.data import HistoricalDataSource, StrategyDataProxy
 from ohlryn.backtest.engine.market import MarketType
@@ -30,7 +31,9 @@ from ohlryn.backtest.engine.schedule_params import build_parameter_schedule
 from ohlryn.backtest.engine.sessions import normalize_session_name
 from ohlryn.backtest.execution import (
     resolve_grid_entry_fill_price,
+    resolve_limit_order_fill_price,
     resolve_long_entry_target_fill_price,
+    resolve_order_spec,
     resolve_short_entry_target_fill_price,
     resolve_stop_loss_fill_price,
     resolve_take_profit_fill_price,
@@ -42,12 +45,13 @@ from ohlryn.data import parse_timeframe
 from ohlryn.models.trade import (
     EntryCandidate,
     EntryTargetContext,
+    OrderSpec,
     PositionSide,
     StopLossTakeProfitContext,
     TakeProfitRequest,
     Trade,
 )
-from ohlryn.strategy import IStrategy
+from ohlryn.strategy import IStrategy, analyze_signals, entry_signals, wants_signal_exit
 from ohlryn.strategy.capabilities import preflight_strategy
 from ohlryn.strategy.services import RiskManager
 
@@ -477,6 +481,135 @@ class Backtester:
     def _get_strategy(self, pair: str, strategy_id: str) -> IStrategy:
         return self.strategy_map[(pair, strategy_id)]
 
+    async def _spec_fill_price(
+        self,
+        strategy: IStrategy,
+        spec: OrderSpec,
+        *,
+        buying: bool,
+        open_price: float,
+        bounds: tuple[float, float] | None,
+        label: str,
+    ) -> float | None:
+        """Where the order a strategy asked for filled this candle, or ``None``.
+
+        The default answer is a market order, and a market order fills where
+        this candle already said it would -- so a strategy that does not
+        override the callback moves nothing. A limit is a level, and whether
+        the candle reached it is the only question a candle can answer about
+        one; ``None`` means it did not, and the trade does not happen.
+
+        How long that limit rests, how often it is re-placed and whether it
+        gives up and takes the market are read by the live driver and not
+        here: they are measured in seconds inside a candle, which is a
+        resolution this engine does not have and does not pretend to. The one
+        it must not ignore is the fallback, and
+        :attr:`~ohlryn.backtest.execution.ResolvedOrder.candle_level` is where
+        that is decided rather than here.
+        """
+
+        limit_price = resolve_order_spec(spec, label=label).candle_level
+        if limit_price is None:
+            return open_price
+        if bounds is None:
+            raise SpecValidationError(
+                f"{label} asked for a limit order, but this entry resolves no candle range "
+                "to answer whether the level traded"
+            )
+        low, high = bounds
+        return resolve_limit_order_fill_price(
+            buying=buying,
+            limit_price=exact_number(limit_price),
+            open_price=exact_number(open_price),
+            low_price=exact_number(low),
+            high_price=exact_number(high),
+        )
+
+    async def _entry_order_price(
+        self,
+        *,
+        current_time: datetime,
+        pair: str,
+        strategy_id: str,
+        side: PositionSide,
+        price: float,
+        tag: str | None,
+        bounds: tuple[float, float] | None,
+    ) -> float | None:
+        """The price this entry reaches the market at, or ``None`` if it does not.
+
+        Resolved here rather than inside ``open_position`` so that the caller
+        holds the answer: every entry site carries the filled price forward as
+        the candle's working price for later stages, and a limit that filled
+        away from the open has to be that number rather than the one the
+        strategy was offered.
+        """
+
+        strategy = self._get_strategy(pair, strategy_id)
+        return await self._spec_fill_price(
+            strategy,
+            await strategy.get_entry_order(
+                current_time=current_time,
+                pair=pair,
+                price=price,
+                side=side,
+                retry_count=0,
+                tag=tag,
+            ),
+            buying=side is PositionSide.LONG,
+            open_price=price,
+            bounds=bounds,
+            label=f"{pair} entry order",
+        )
+
+    async def _close_chosen_position(
+        self,
+        *,
+        pair: str,
+        price: float,
+        current_time: datetime,
+        strategy_id: str,
+        tag: str | None,
+        bounds: tuple[float, float] | None,
+    ) -> Trade | None:
+        """Close a position because the strategy decided to, letting it choose how.
+
+        Only an exit the strategy chose asks. A stop, a take profit, a
+        liquidation, a delisting and the end of the data all close a position
+        without the strategy deciding to, and offering an order choice there
+        would let a limit that never traded keep a position the run has already
+        established it cannot hold.
+        """
+
+        position = self.executor.get_position(pair, strategy_id=strategy_id)
+        if position is None:
+            return None
+        strategy = self._get_strategy(pair, strategy_id)
+        fill_price = await self._spec_fill_price(
+            strategy,
+            await strategy.get_exit_order(
+                current_time=current_time,
+                trade=position,
+                price=price,
+                side=position.side,
+                retry_count=0,
+                tag=tag,
+            ),
+            buying=position.side is PositionSide.SHORT,
+            open_price=price,
+            bounds=bounds,
+            label=f"{pair} exit order",
+        )
+        if fill_price is None:
+            return None
+        return await self.close_position(
+            pair=pair,
+            price=fill_price,
+            current_time=current_time,
+            strategy_id=strategy_id,
+            tag=tag,
+        )
+
     async def open_position(
         self,
         current_time: datetime,
@@ -755,6 +888,7 @@ class Backtester:
         current_position: Trade,
         target_price: float,
         strategy_id: str | None = None,
+        bounds: tuple[float, float] | None = None,
     ) -> bool:
         """Answer whether the strategy adjusted the position."""
         strategy_id = self._resolve_strategy_id(current_position.pair, strategy_id)
@@ -788,10 +922,30 @@ class Backtester:
         if stake_amount is None or stake_amount == 0:
             return False
 
+        adjust_price = await self._spec_fill_price(
+            strategy,
+            await strategy.get_adjust_order(
+                current_time=current_time,
+                trade=current_position,
+                price=target_price,
+                side=current_position.side,
+                retry_count=0,
+                tag=tag,
+            ),
+            # An adjustment that adds to a position trades the position's own
+            # side; one that reduces it trades against.
+            buying=(current_position.side is PositionSide.LONG) == (stake_amount > 0),
+            open_price=target_price,
+            bounds=bounds,
+            label=f"{current_position.pair} adjust order",
+        )
+        if adjust_price is None:
+            return False
+
         order = await self.executor.adjust_position(
             pair=current_position.pair,
             stake_amount=stake_amount,
-            price=target_price,
+            price=adjust_price,
             timestamp=current_time,
             tag=tag,
             strategy_id=strategy_id,
@@ -980,19 +1134,6 @@ class Backtester:
         _schedule_set_keys: dict[tuple[str, str], list[tuple]] = {}
         _schedule_original_set_keys: dict[tuple[str, str], tuple] = {}
 
-        async def _analyze(strategy: IStrategy, pair: str, df: pd.DataFrame) -> pd.DataFrame:
-            """Run one analysis pass over an engine-owned Copy-on-Write frame."""
-            working = df.copy(deep=False)
-            working = await strategy.calculate_indicators(pair, working)
-            working["enter_long"] = 0
-            working["enter_short"] = 0
-            working["exit_long"] = 0
-            working["exit_short"] = 0
-            working = await strategy.calculate_entry_trend(pair, working)
-            working = await strategy.calculate_exit_trend(pair, working)
-            working.index = pd.to_datetime(working["date"])
-            return working
-
         keys = list(self.strategy_map.keys())  # [(pair, strategy_id), ...]
         if progress_callback:
             progress_callback(0, len(keys), "Loading data and calculating indicators...")
@@ -1032,7 +1173,7 @@ class Backtester:
                         continue
                     for key, value in values.items():
                         setattr(strategy, key, value)
-                    _indicator_dfs[(strategy_id, pair, set_key)] = await _analyze(
+                    _indicator_dfs[(strategy_id, pair, set_key)] = await analyze_signals(
                         strategy, pair, raw_dataframe
                     )
                 for key, value in original_values.items():
@@ -1040,7 +1181,7 @@ class Backtester:
 
                 dataframe = _indicator_dfs[(strategy_id, pair, original_set_key)]
             else:
-                dataframe = await _analyze(strategy, pair, raw_dataframe)
+                dataframe = await analyze_signals(strategy, pair, raw_dataframe)
 
             strategy.dp.dataframes[(pair, strategy.timeframe)] = dataframe
             dataframes[(pair, strategy_id)] = dataframe
@@ -1336,7 +1477,16 @@ class Backtester:
                         if candidate is not None:
                             ranking_candidates.setdefault(strategy_id, []).append(candidate)
                     else:
-                        if current_position is None and prev_enter_long == 1:
+                        # Which sides this row offers, and in which order, is a
+                        # rule the live driver has to read the same way. The
+                        # position re-read between the two branches stays here:
+                        # that is this loop's own sequencing, not the rule.
+                        offered = entry_signals(
+                            enter_long=prev_enter_long == 1,
+                            enter_short=prev_enter_short == 1,
+                            can_short=strategy.can_short,
+                        )
+                        if current_position is None and PositionSide.LONG in offered:
                             enter_tag = prev_enter_tag
                             long_signal_result = await strategy.long_entry_target(
                                 self._entry_target_context(
@@ -1369,14 +1519,37 @@ class Backtester:
                                         side=PositionSide.LONG,
                                     )
                                 ):
-                                    trade = await self.open_position(
-                                        current_time=current_time,
-                                        pair=pair,
-                                        side=PositionSide.LONG,
-                                        price=signal_price,
-                                        strategy_id=strategy_id,
-                                        tag=long_signal.tag if long_signal.tag else enter_tag,
-                                        risk_scale=_risk_scale,
+                                    entry_tag = long_signal.tag if long_signal.tag else enter_tag
+                                    if signal_price == target_price:
+                                        # No level was chosen: this entry happens
+                                        # at the price the candle is offering, so
+                                        # how it reaches the market is still open.
+                                        # A target the candle had to reach is
+                                        # already the strategy's order, and asking
+                                        # again would be a second answer to one
+                                        # question -- which is why the live driver
+                                        # asks on exactly the same condition.
+                                        signal_price = await self._entry_order_price(
+                                            current_time=current_time,
+                                            pair=pair,
+                                            strategy_id=strategy_id,
+                                            side=PositionSide.LONG,
+                                            price=signal_price,
+                                            tag=entry_tag,
+                                            bounds=(low_price, high_price),
+                                        )
+                                    trade = (
+                                        None
+                                        if signal_price is None
+                                        else await self.open_position(
+                                            current_time=current_time,
+                                            pair=pair,
+                                            side=PositionSide.LONG,
+                                            price=signal_price,
+                                            strategy_id=strategy_id,
+                                            tag=entry_tag,
+                                            risk_scale=_risk_scale,
+                                        )
                                     )
                                     if trade:
                                         target_price = signal_price
@@ -1386,11 +1559,7 @@ class Backtester:
                         # Re-read: the long branch above may have opened one.
                         current_position = self.executor.get_position(pair, strategy_id=strategy_id)
 
-                        if (
-                            current_position is None
-                            and prev_enter_short == 1
-                            and strategy.can_short
-                        ):
+                        if current_position is None and PositionSide.SHORT in offered:
                             enter_tag = prev_enter_tag
                             short_signal_result = await strategy.short_entry_target(
                                 self._entry_target_context(
@@ -1423,14 +1592,37 @@ class Backtester:
                                         side=PositionSide.SHORT,
                                     )
                                 ):
-                                    trade = await self.open_position(
-                                        current_time=current_time,
-                                        pair=pair,
-                                        side=PositionSide.SHORT,
-                                        price=signal_price,
-                                        strategy_id=strategy_id,
-                                        tag=short_signal.tag if short_signal.tag else enter_tag,
-                                        risk_scale=_risk_scale,
+                                    entry_tag = short_signal.tag if short_signal.tag else enter_tag
+                                    if signal_price == target_price:
+                                        # No level was chosen: this entry happens
+                                        # at the price the candle is offering, so
+                                        # how it reaches the market is still open.
+                                        # A target the candle had to reach is
+                                        # already the strategy's order, and asking
+                                        # again would be a second answer to one
+                                        # question -- which is why the live driver
+                                        # asks on exactly the same condition.
+                                        signal_price = await self._entry_order_price(
+                                            current_time=current_time,
+                                            pair=pair,
+                                            strategy_id=strategy_id,
+                                            side=PositionSide.SHORT,
+                                            price=signal_price,
+                                            tag=entry_tag,
+                                            bounds=(low_price, high_price),
+                                        )
+                                    trade = (
+                                        None
+                                        if signal_price is None
+                                        else await self.open_position(
+                                            current_time=current_time,
+                                            pair=pair,
+                                            side=PositionSide.SHORT,
+                                            price=signal_price,
+                                            strategy_id=strategy_id,
+                                            tag=entry_tag,
+                                            risk_scale=_risk_scale,
+                                        )
                                     )
                                     if trade:
                                         target_price = signal_price
@@ -1467,6 +1659,7 @@ class Backtester:
                             current_position=current_position,
                             target_price=target_price,
                             strategy_id=strategy_id,
+                            bounds=(low_price, high_price),
                         )
                         if adjusted_position:
                             liquidated_this_candle.update(
@@ -1495,33 +1688,25 @@ class Backtester:
 
                     # Exit signals from the previous candle.
                     current_position = self.executor.get_position(pair, strategy_id=strategy_id)
-                    if current_position is not None:
-                        can_exit = True
-                        total_pnl = current_position.calculate_total_pnl(target_price)
-                        if total_pnl < 0 and strategy.exit_profit_only:
-                            can_exit = False
-                        if (
-                            prev_exit_long == 1
-                            and current_position.side == PositionSide.LONG
-                            and can_exit
-                        ):
-                            await self.close_position(
-                                pair=pair,
-                                price=target_price,
-                                current_time=current_time,
-                                strategy_id=strategy_id,
-                            )
-                        if (
-                            prev_exit_short == 1
-                            and current_position.side == PositionSide.SHORT
-                            and can_exit
-                        ):
-                            await self.close_position(
-                                pair=pair,
-                                price=target_price,
-                                current_time=current_time,
-                                strategy_id=strategy_id,
-                            )
+                    # One position has one side, so the two branches this
+                    # replaces could never both fire. The rule -- which flag
+                    # applies, and that exit_profit_only withholds a signalled
+                    # exit from a losing position -- is the live driver's too.
+                    if current_position is not None and wants_signal_exit(
+                        exit_long=prev_exit_long == 1,
+                        exit_short=prev_exit_short == 1,
+                        side=current_position.side,
+                        exit_profit_only=strategy.exit_profit_only,
+                        unrealized_pnl=current_position.calculate_total_pnl(target_price),
+                    ):
+                        await self._close_chosen_position(
+                            pair=pair,
+                            price=target_price,
+                            current_time=current_time,
+                            strategy_id=strategy_id,
+                            tag=None,
+                            bounds=(low_price, high_price),
+                        )
 
                     current_position = self.executor.get_position(pair, strategy_id=strategy_id)
                     if current_position is not None:
@@ -1540,12 +1725,13 @@ class Backtester:
                             exit_signal = custom_exit_res
 
                         if exit_signal:
-                            await self.close_position(
+                            await self._close_chosen_position(
                                 pair=pair,
                                 price=target_price,
                                 current_time=current_time,
                                 strategy_id=strategy_id,
                                 tag=exit_tag,
+                                bounds=(low_price, high_price),
                             )
 
                     # Grid levels.

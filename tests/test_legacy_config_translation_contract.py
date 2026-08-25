@@ -856,9 +856,23 @@ def _translate_test_only(
                     f"$.adapter_context.strategy_markets.{source_id}.{dimension}",
                     source_id,
                 )
-        strategies.append({"id": source_id, "instrument_ids": instrument_ids, **payload})
+        # The canonical document states the calendar on the strategy, so the
+        # per-strategy market binding the legacy input already carried is what
+        # the output writes -- rather than the profile-level field it agreed with.
+        strategies.append(
+            {
+                "id": source_id,
+                "instrument_ids": instrument_ids,
+                **payload,
+                "calendar": market["calendar_id"],
+            }
+        )
 
-    output = {"schema_version": 1, **profile, "strategies": strategies}
+    output = {
+        "schema_version": 1,
+        **{name: value for name, value in profile.items() if name != "calendar"},
+        "strategies": strategies,
+    }
     try:
         load_backtest_spec(json.dumps(output, allow_nan=False))
     except (SpecValidationError, OverflowError, ValueError):
@@ -1313,6 +1327,9 @@ def test_representable_raw_semantics_have_accurate_executable_targets() -> None:
             "id": "source-one",
             "instrument_ids": ["SYNTH-A"],
             **case["expected_strategy_payload"],
+            # Written onto the strategy, which is where the canonical document
+            # states it.
+            "calendar": "always_open",
         }, case["name"]
         assert translated["account"]["initial_cash"] == 1200
         assert translated["cost_model"]["commission"]["rate"] == 0
@@ -1388,7 +1405,7 @@ def test_open_profile_objects_and_strategy_payload_preserve_neutral_extensions()
     assert json.loads(loaded.canonical_json_bytes()) == _resolved_expected_output(translated)
     assert loaded.fingerprint() == reordered_loaded.fingerprint()
     assert loaded.fingerprint() == (
-        "db3544259a05724bac1fc285a3ab2a791b7e9a77ff5228ca0d74ce6aeaa7a2c0"
+        "6a19831e0e6977f1c6c7acc0cb1546ea10b3cce01174cf56fb21766e3e796259"
     )
     assert translated["data"]["neutral_extension"]["nested"] == [1, True, None]
     assert translated["workspace"]["neutral_extension"]["value"] == "workspace"
