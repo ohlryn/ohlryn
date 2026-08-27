@@ -38,6 +38,8 @@ to: what is true, stated normatively, for when you need the exact rule.
   slippage, funding, and the cost ledger.
 - [Trade runtime contract](trade-runtime-contract.md) — canonical runtime
   model parity, legacy codec fallbacks, and excluded vector-only behavior.
+- [Read-only allocation kernel](allocation-kernel.md) — arbitrary Python target
+  strategies, completed-period context, and deterministic integer dry-run intents.
 
 ## Data in, artifacts out
 

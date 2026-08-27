@@ -1,0 +1,75 @@
+# Read-only allocation kernel
+
+`ohlryn.allocation` separates portfolio allocation from the candle-oriented
+`ohlryn.strategy.IStrategy` contract. It accepts target weights from arbitrary
+strategy code, validates them, and turns a read-only account snapshot into
+integer order intents. The kernel cannot submit an order.
+
+## Strategy and completed-period context
+
+The complete strategy contract is
+`IAllocationStrategy.compute_weights(context)`. It is structural: an ordinary
+Python class can implement the method without inheriting a framework base class
+or declaring a scorer, recipe, or DSL.
+
+```python
+from decimal import Decimal
+
+from ohlryn.allocation import AllocationContext, compute_allocation_signal
+
+
+class BalancedRotation:
+    def compute_weights(self, context: AllocationContext):
+        return {"ALPHA": Decimal("0.6"), "BETA": Decimal("0.4")}
+
+
+signal = compute_allocation_signal(
+    strategy=BalancedRotation(),
+    price_data=price_frames,
+    as_of=request_time,
+)
+```
+
+The signal boundary converts `as_of` to UTC and requires every price frame to
+contain the latest completed business month-end. A partial current month may be
+present and is reported as `data_cutoff`, but the context given to the strategy
+never exposes later rows than the completed `signal_date`. Missing, incomplete,
+or stale completed-period data raises `AllocationValidationError`; it does not
+fall back to an older decision.
+
+Target symbols must have a stable non-whitespace form. Target weights are
+converted to `Decimal`, must be finite and non-negative, and must sum to one
+within `0.000001`. Validation happens before account planning.
+
+## Pure planning policy
+
+`build_dry_run_plan` consumes only values: validated target weights, an
+`AccountSnapshot`, current prices, an allowed universe, and two percentages.
+
+- `capital_utilization_pct` is the percentage of account NAV used to compute
+  target notionals. `99` means 99% of NAV, with each quantity rounded down to a
+  whole share.
+- `rebalance_tolerance_pct` is an absolute percentage-point band around each
+  target's utilized weight. `2` means 2%p, not a 2% relative error. The no-trade
+  result applies only when the current and target symbol sets are also equal.
+- A rebalance emits all sell intents before buy intents, then sorts symbols, so
+  the same inputs always return the same target quantities, order tuple, and
+  residual USD estimate.
+
+The planner returns `BLOCKED` with ordered reasons and no intents for a bad NAV,
+an invalid policy or target, a missing price, an unmanaged holding, an existing
+open order, or a short/fractional holding quantity. It supports long-only,
+unlevered, whole-share planning.
+
+## Deterministic evidence, not execution
+
+Every result carries a SHA-256 `intent_hash` over a versioned canonical payload:
+the account fingerprint and snapshot, policy, universe, targets, prices, and
+target quantities. Mapping and set insertion order do not affect it. The hash is
+review evidence for identical inputs; it is not an execution idempotency key and
+does not authorize a write.
+
+KIS transport, credentials, account reads, live runner wiring, order submission,
+order state machines, reconciliation, and partial fills are outside this kernel.
+An application may adapt those concerns later, but they do not belong in the
+public allocation strategy or planner contract.

@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "behavior_oracles": {
+    "vector_pr_188_commit": "67556682",
+    "vector_pr_190_commit": "e0323b72"
+  },
+  "expected": {
+    "signal_date": "2026-06-30T00:00:00+00:00",
+    "data_cutoff": "2026-07-20T00:00:00+00:00",
+    "target_weights": {
+      "ALPHA": "0.6",
+      "BETA": "0.4"
+    },
+    "target_quantities": {
+      "ALPHA": 1,
+      "BETA": 3
+    },
+    "orders": [
+      ["SELL", "ALPHA", 1],
+      ["BUY", "BETA", 3]
+    ],
+    "estimated_residual_cash_usd": "400",
+    "intent_hash": "4d47c792caf14244c782e7b99a0997c4614fe1c5e5703d31c4da2aacb28b2b7c"
+  }
+}

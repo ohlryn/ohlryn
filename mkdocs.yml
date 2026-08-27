@@ -96,6 +96,7 @@ nav:
           - risk-kernel.md
           - cost-kernel.md
           - trade-runtime-contract.md
+          - allocation-kernel.md
       - Data in, artifacts out:
           - candles.md
           - market-data.md

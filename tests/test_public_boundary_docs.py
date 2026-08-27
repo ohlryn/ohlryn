@@ -36,6 +36,29 @@ def test_public_entry_docs_keep_rust_strategy_acceleration_private():
     assert "private `vector-backtester` extension" in crates_words
 
 
+def test_public_docs_define_the_read_only_allocation_kernel_boundary():
+    repository = Path(__file__).parents[1]
+    index = " ".join((repository / "docs" / "index.md").read_text(encoding="utf-8").split())
+    contract = " ".join(
+        (repository / "docs" / "allocation-kernel.md").read_text(encoding="utf-8").split()
+    )
+
+    assert "allocation-kernel.md" in index
+    for statement in (
+        "IAllocationStrategy.compute_weights(context)",
+        "ordinary Python class",
+        "latest completed business month-end",
+        "never exposes later rows",
+        "capital_utilization_pct",
+        "absolute percentage-point band",
+        "sell intents before buy intents",
+        "cannot submit an order",
+        "not an execution idempotency key",
+        "KIS transport",
+    ):
+        assert statement in contract
+
+
 def test_public_docs_describe_the_supported_loader_without_overclaiming_engine_support():
     repository = Path(__file__).parents[1]
     readme = " ".join((repository / "README.md").read_text(encoding="utf-8").split())

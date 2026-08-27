@@ -1,0 +1,73 @@
+# 읽기 전용 자산배분 커널
+
+`ohlryn.allocation`은 포트폴리오 자산배분을 캔들 중심의
+`ohlryn.strategy.IStrategy` 계약과 분리합니다. 임의 전략 코드가 반환한 목표
+비중을 검증하고, 읽기 전용 계좌 snapshot을 정수 주문 intent로 바꿉니다. 이
+package에는 주문을 제출할 수 있는 기능이 없습니다.
+
+## 전략과 완료 기간 context
+
+전체 전략 계약은 `IAllocationStrategy.compute_weights(context)`입니다. 구조적
+계약이므로 ordinary Python class가 framework base class를 상속하거나 scorer,
+recipe, DSL을 선언하지 않고도 이 메서드를 구현할 수 있습니다.
+
+```python
+from decimal import Decimal
+
+from ohlryn.allocation import AllocationContext, compute_allocation_signal
+
+
+class BalancedRotation:
+    def compute_weights(self, context: AllocationContext):
+        return {"ALPHA": Decimal("0.6"), "BETA": Decimal("0.4")}
+
+
+signal = compute_allocation_signal(
+    strategy=BalancedRotation(),
+    price_data=price_frames,
+    as_of=request_time,
+)
+```
+
+signal 경계는 `as_of`를 UTC로 변환하고 모든 가격 frame에 latest completed
+business month-end가 존재할 것을 요구합니다. 현재의 partial month는 존재할 수
+있고 `data_cutoff`으로 보고되지만, 전략에 전달되는 context는 완료된
+`signal_date`보다 never exposes later rows. 완료 기간 데이터가 missing,
+incomplete, stale이면 이전 판단으로 fallback하지 않고
+`AllocationValidationError`를 발생시킵니다.
+
+목표 symbol은 공백 없이 안정적으로 직렬화할 수 있어야 합니다. 목표 비중은
+`Decimal`로 변환하며 finite, non-negative이고 `0.000001` 이내에서 합이 1이어야
+합니다. 계좌 planning 전에 검증합니다.
+
+## 순수 planning policy
+
+`build_dry_run_plan`은 값만 소비합니다. 검증된 목표 비중, `AccountSnapshot`,
+현재 가격, 허용 universe, 두 percentage가 입력입니다.
+
+- `capital_utilization_pct`는 목표 notional 계산에 쓰는 계좌 NAV 비율입니다.
+  `99`는 NAV의 99%를 뜻하고 각 수량은 whole share로 내림합니다.
+- `rebalance_tolerance_pct`는 각 목표의 운용 비중을 기준으로 한 absolute
+  percentage-point band입니다. `2`는 상대 오차 2%가 아니라 2%p입니다. 현재와
+  목표 symbol 집합도 같을 때만 no-trade 결과가 됩니다.
+- rebalance는 sell intents before buy intents 순서로 내보낸 다음 symbol을
+  정렬합니다. 따라서 같은 입력은 언제나 같은 목표 수량, 주문 tuple, 잔여 USD
+  추정치를 반환합니다.
+
+planner는 bad NAV, 잘못된 policy 또는 target, missing price, unmanaged holding,
+existing open order, short/fractional holding quantity에 대해 ordered reason과 주문
+intent가 없는 `BLOCKED`를 반환합니다. long-only, unlevered, whole-share planning만
+지원합니다.
+
+## 결정론적 증거이며 execution은 아님
+
+모든 결과는 versioned canonical payload의 SHA-256 `intent_hash`를 가집니다.
+payload에는 계좌 fingerprint와 snapshot, policy, universe, target, price, target
+quantity가 포함됩니다. mapping과 set의 삽입 순서는 hash에 영향을 주지 않습니다.
+이 hash는 동일 입력을 확인하는 review evidence이며 not an execution idempotency
+key이고 write를 승인하지 않습니다.
+
+KIS transport, credential, account read, live runner wiring, order submission,
+order state machine, reconciliation, partial fill은 이 커널 밖입니다. application이
+나중에 이 관심사를 adapt할 수 있지만 public allocation strategy 또는 planner
+계약에는 속하지 않습니다.

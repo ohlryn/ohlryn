@@ -1958,6 +1958,12 @@ def test_every_ohlryn_python_source_has_one_public_owner_and_no_forbidden_import
             "owner": "ohlryn-public",
         },
         {
+            "id": "allocation-read-only-kernel",
+            "match": "python-prefix",
+            "pattern": "ohlryn/allocation/",
+            "owner": "ohlryn-public",
+        },
+        {
             "id": "market-data-contracts",
             "match": "python-prefix",
             "pattern": "ohlryn/data/",

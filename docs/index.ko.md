@@ -34,6 +34,8 @@ Ohlryn(올린)은 외부 전략을 위한 research-to-live 트레이딩 프레�
 - [비용 회계 커널](cost-kernel.md) — 비례 수수료와 슬리피지, funding, 비용 원장.
 - [거래 런타임 계약](trade-runtime-contract.md) — canonical 런타임 모델 패리티,
   legacy 코덱 fallback, 제외된 vector 전용 동작.
+- [읽기 전용 자산배분 커널](allocation-kernel.md) — 임의 Python 목표 전략,
+  완료 기간 context, 결정론적 정수 dry-run intent.
 
 ## 데이터와 아티팩트
 

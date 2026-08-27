@@ -49,6 +49,7 @@ when the first one finishes.
 
 - Python core package and CLI
 - External strategy interface
+- Read-only allocation strategy and integer dry-run planning contracts
 - Backtesting, validation, dry-run/live execution
 - Personal monitoring client
 - English canonical docs with Korean translations
