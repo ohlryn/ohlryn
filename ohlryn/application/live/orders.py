@@ -8,23 +8,20 @@ name-mangled attribute. Turning writes on is therefore not editing a boolean --
 it is being given a different object, and only :func:`build_venue` can produce
 one.
 
-Three independent things have to agree before that happens:
+Two independent things have to agree before that happens:
 
 * the config states ``orders: "enabled"`` -- the standing declaration;
-* the command states ``--enable-orders`` -- this invocation's own decision;
-* a ``release.lock`` is accepted -- see below for exactly what that proves.
+* every strategy still matches the verified run it names.
 
-Each is authored by a different act, so no single edit, no single flag and no
-single file opens the write path.
+The declaration and verification evidence are authored by different acts, so
+neither a config edit nor a stale run artifact opens the write path alone.
 
-What the third gate is *not*: the lock is held to its published shape, its
-``verified`` verdict and the engine about to run, and nothing more. No field in
-it names an account, a config or a strategy, so it cannot bind the release to
-*this* run -- doing that needs the resolved-bundle preflight in
-``spec/shared-backtest-live-config.md``, which has no runtime yet. Treat this
-gate as "a verified release of this engine exists and was deliberately pointed
-at", not as "this exact run was verified". ``live doctor`` prints the same
-distinction rather than leaving a reader to assume the stronger one.
+The verified-run gate is deliberately narrower than an account authorization.
+It holds the referenced run to its published shape and ``verified`` verdict,
+requires the engine about to run, and compares the resolved strategy component
+fingerprints. No field in that evidence names an account, so it proves which
+strategy was verified, not which account it was intended for. ``live doctor``
+prints that boundary rather than leaving a reader to assume the stronger one.
 """
 
 from __future__ import annotations
@@ -353,8 +350,8 @@ def build_venue(delegate: IExchange, authorization: OrderAuthorization | None) -
 def _refusal(action: str) -> str:
     return (
         f"this run cannot {action} a venue: it holds a read-only venue capability. "
-        "Orders open only with orders 'enabled' in the config, --enable-orders "
-        "on the command, and an accepted release lock."
+        "Orders open only with runtime.orders 'enabled' in the config and every "
+        "strategy still matching the run that verified it."
     )
 
 

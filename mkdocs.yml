@@ -63,6 +63,7 @@ plugins:
             What the engine decides: 엔진이 정하는 것
             Data in, artifacts out: 데이터와 아티팩트
             Trading live: 라이브 거래
+            Observing a mainnet canary: 메인넷 canary 관측
             Choosing parameters: 파라미터 선택
             Validation: 검증
 
@@ -77,6 +78,7 @@ nav:
       - guide/reading-results.md
       - guide/parameter-schedule.md
       - guide/live-trading.md
+      - guide/mainnet-canary.md
       - guide/troubleshooting.md
       - guide/advanced.md
   - Contracts:

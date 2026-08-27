@@ -2,7 +2,7 @@
 
 One base type, because a caller who mis-stated a live run has the same thing to
 fix whichever layer caught it: the config parser, the plugin import, the
-credential resolver, the release lock reader or the runtime lock.
+credential resolver, the verified-run reader or the runtime lock.
 
 The venue is here too, and it is not a caller mistake: an exchange that
 rejects a drifted clock, an endpoint that is down, a key that was revoked are

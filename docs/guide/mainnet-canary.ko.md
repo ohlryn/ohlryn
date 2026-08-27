@@ -1,0 +1,130 @@
+# 메인넷 canary 관측
+
+이 runbook은 라이브 canary를 검토할 evidence surface를 세운다. production 접근이나
+주문을 **승인하지 않는다**. 계좌 준비, credential, 거래소 endpoint, 주문 활성화,
+kill switch, circuit breaker, rollback control은 각각 별도의 운영 결정이다.
+
+먼저 [라이브 거래](live-trading.md)를 읽는다. 아래 읽기 전용 단계에서는
+`runtime.orders`를 계속 `disabled`로 둔다.
+
+## 설치하고 알려진 runtime 하나만 등록하기
+
+live와 server extra를 설치한다.
+
+```bash
+uv sync --extra live --extra server
+```
+
+한 terminal에서 승인된 설정으로 live process를 시작한다. 일반적인 offline 형태는
+다음과 같다.
+
+```bash
+ohlryn live run --config bot.jsonc
+```
+
+다른 terminal에서 public runtime id를 그 runtime directory에 묶는다. 경로는 server
+시작 시에만 받으며 HTTP·WebSocket request로는 경로를 넘길 수 없다.
+
+```bash
+python -m ohlryn.server \
+  --runtime canary=/absolute/path/to/runtime \
+  --host 127.0.0.1 \
+  --port 8000
+```
+
+server는 버려도 되는 reader다. directory를 수선하거나 runtime artifact를 쓰거나
+trading import path에 들어가지 않는다. server를 멈춰도 bot은 멈추지 않는다.
+이 server에는 인증과 TLS가 없으므로 기본 bind가 loopback이다. public bind를 하지
+않는다. 인증된 private proxy는 이 runbook 바깥의 배포 작업이다.
+
+## v1 contract 읽기
+
+전체 snapshot을 가져온다.
+
+```bash
+curl --fail --silent \
+  http://127.0.0.1:8000/api/v1/runtimes/canary/snapshot
+```
+
+`ws://127.0.0.1:8000/api/v1/runtimes/canary/ws`를 구독한다. 첫 message는
+`type: "snapshot"`이고, 이후 message는 `type: "delta"`다. delta는 이전 revision과
+새 revision을 함께 이름 붙이고 바뀐 최상위 section만 담는다. revision이 그대로면
+message를 보내지 않는다.
+
+API는 시작 시 등록한 runtime id, process lifecycle, coordinator가 소유한 주문,
+전략별 trade·position, 요약 evidence만 노출한다. filesystem path, credential,
+account id, raw venue payload, private strategy/config field는 노출하지 않는다.
+검증된 [v1 snapshot 예제](../examples/live-observation-v1.json)를 참고한다.
+
+각 section에는 `availability`, `reason`, `value`가 있다.
+
+| 상태 | 운영자 의미 |
+|---|---|
+| `available` | 해당 artifact가 이 값을 뒷받침한다. 빈 list는 비어 있음이 확인된 것이다. |
+| `unknown` | 비어 있거나 healthy하다고 추론하지 않는다. runtime이 갱신 중·stale이거나 artifact를 한 번도 기록하지 않았을 수 있다. |
+| `unavailable` | runtime이나 artifact를 안전하게 읽을 수 없거나, 깨졌거나, 지원하지 않는 version이다. |
+
+reason은 안정된 v1 문자열이다. `runtime-missing`, `observation-not-recorded`,
+`artifact-not-recorded`, `artifact-corrupt`, `artifact-unsupported`,
+`runtime-updating`, `runtime-stale`, `actual-fee-not-recorded`가 있다. 실행 중인
+process가 명시한 tick interval 세 번 동안 완료 tick을 남기지 않으면
+`runtime-stale`이 된다. 진단용 process value는 반환하지만 availability는 여전히
+`unknown`이다.
+
+`actual_fee`는 뒤 change에서 거래소 fee evidence를 추가하기 전까지 의도적으로
+`unknown`이다. 0이나 설정된 simulation fee로 바꾸지 않는다.
+
+## Canary 단계
+
+각 단계는 앞 단계 evidence를 깨끗하게 검토해야 들어갈 수 있다. 판단 시점의
+unavailable·unknown·stale·updating은 통과가 아니라 정지다.
+
+1. **P0 — offline rehearsal.** `live doctor`, offline example, disposable runtime을
+   대상으로 한 server를 실행한다. absent·missing·empty가 서로 구분되고 server를
+   멈춰도 run에 영향이 없음을 확인한다.
+2. **P1 — 인증된 읽기 전용 shadow.** 계좌와 endpoint 접근을 별도로 승인받은 뒤에만
+   격리 계좌와 승인된 최소 instrument set을 사용한다. `runtime.orders`는
+   `disabled`로 둔다. process·order·position·reconciliation evidence를 거래소의
+   읽기 전용 화면과 대조한다.
+3. **P2 — 관측 window당 production 주문 한 건. BLOCKED.** 별도 review를 통과한
+   safety-control change가 kill switch와 circuit breaker를 제공하고 운영자가
+   production 주문 접근을 명시적으로 승인하기 전에는 진입하지 않는다. instrument
+   하나, review window 안 주문 하나로 시작하며 열린 evidence가 있는 동안 size나
+   frequency를 늘리지 않는다.
+4. **P3 — frequency 증가. BLOCKED.** stop condition 없는 완결된 review window가
+   여러 번 쌓이고 거래소 fee ledger를 별도로 확보한 뒤에만 frequency를 올린다.
+   각 증가는 새로운 운영자 결정이지 이 API가 healthy 값을 냈기 때문에 자동으로
+   따라오는 결과가 아니다.
+
+이 repository의 `live.safety_limits`는 설정된 notional·open-position 상한을 넘는
+노출 증가 주문을 거부한다. circuit breaker가 아니며 P2·P3을 승인하지 않는다.
+
+## Stop condition
+
+다음 중 하나라도 참이면 canary review를 멈추고 주문을 열거나 늘리지 않는다.
+
+- 판단에 필요한 section이 `unknown` 또는 `unavailable`이다. `runtime-stale`,
+  `runtime-updating`, corrupt·unsupported artifact를 포함한다.
+- revision이 역행하거나, delta의 `from_revision`이 마지막 수락 revision과 다르거나,
+  WebSocket이 끊긴 뒤 새 REST snapshot으로 연속성을 회복하지 못했다.
+- refusal·limit-breach·unmanaged-order count가 늘었다.
+- reconciliation evidence가 비어 있지 않다.
+- API와 거래소의 order·position이 서로 다르다.
+- 실제 fee를 거래소 ledger에서 독립적으로 확보하지 못했다.
+- account·instrument·size·endpoint·config fingerprint가 승인된 review record와 다르다.
+
+API는 관측 전용이다. 주문을 취소하거나 bot을 멈추거나 position을 평탄화할 수 없다.
+stop condition에는 이 server가 아니라 별도로 승인된 운영 control로 대응한다.
+
+## 남길 evidence
+
+각 review window마다 다음을 남긴다.
+
+- 첫 전체 snapshot과 수락한 모든 revision/delta;
+- process log와 관련 `observation.json`, checkpoint, trade store, event-log revision;
+- 승인된 config와 strategy component fingerprint;
+- 거래소 read-only order·position·actual-fee ledger 대조;
+- 시작·종료 시각, reviewer, stop-condition 결과, 다음 명시적 gate.
+
+공유하기 전 credential, account id, absolute path, raw venue payload를 제거한다. 0인
+counter도 그 section이 `available`일 때만 evidence다. 빠진 evidence는 0이 아니다.

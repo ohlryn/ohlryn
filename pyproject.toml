@@ -45,6 +45,7 @@ live = [
 test = [
   "aiohttp>=3.12,<4",
   "httpx>=0.28,<1",
+  "httpx2>=2,<3",
   "jsonschema>=4.22,<5",
   "orjson>=3.11,<4",
   "pip>=25,<26",
@@ -70,6 +71,12 @@ docs = [
   "pymdown-extensions>=10,<11",
   # Same nav in both languages, with untranslated pages falling back.
   "mkdocs-static-i18n>=1.2,<2",
+]
+# The observation application seam stays in the base package; only its HTTP
+# and WebSocket transport needs a server stack.
+server = [
+  "fastapi>=0.116,<1",
+  "uvicorn>=0.35,<1",
 ]
 
 [project.urls]

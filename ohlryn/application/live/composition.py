@@ -3,7 +3,7 @@
 Assembling is the whole preflight. Everything a run refuses before its first
 tick -- a config field it does not read, a plugin that will not import, a
 strategy that does not answer the calls the loop makes, an environment variable
-the deployment forgot, a release lock that is not this engine's -- is decided by
+the deployment forgot, a verified run that is not this engine's -- is decided by
 putting the run together. So ``live doctor`` is this function followed by a
 report, and ``live run`` is this function followed by opening what it named.
 

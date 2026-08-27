@@ -15,7 +15,8 @@ and a single run carries through — the run started in
 | [Preparing data](data.md) | How a file path is assembled, columns, the run window, calendars, non-price series |
 | [Reading results](reading-results.md) | Artifact datasets, manifest fingerprints, reports, what `unavailable` means |
 | [Parameter schedules](parameter-schedule.md) | Declaring and running walk-forward intervals |
-| [Trading live](live-trading.md) | The live process, the plugin seam, and the three gates in front of an order |
+| [Trading live](live-trading.md) | The live process, the plugin seam, and the two gates in front of an order |
+| [Observing a mainnet canary](mainnet-canary.md) | The read-only API, evidence checklist and production stop gates |
 | [When a run is refused](troubleshooting.md) | Asking without running, and what each refusal means |
 
 When the defaults stop being enough:
@@ -32,11 +33,11 @@ guide covers.
 
 ## Not covered yet
 
-[Trading live](live-trading.md) covers the live process end to end, but the
-live decision is a contract of its own: a backtest `IStrategy` is not driven
-live, so a strategy that has a backtest still needs its live half written. This
-guide also does not cover monitoring, or the deployment targets, plans and
-rollback receipts that are specified but not yet executable.
+[Trading live](live-trading.md) drives the same `IStrategy` used by a backtest,
+and [Observing a mainnet canary](mainnet-canary.md) exposes its read-only
+runtime evidence. The guide does not provide an operator UI, authentication or
+public deployment for that API, nor the control plane, rollback receipts or
+circuit breaker required before enabling production orders.
 
 ## When you need the exact rule
 

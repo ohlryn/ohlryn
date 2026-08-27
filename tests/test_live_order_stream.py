@@ -117,6 +117,51 @@ async def test_a_pushed_order_update_reaches_the_coordinator() -> None:
     assert [order.client_order_id for order in coordinator.applied] == ["abc"]
 
 
+async def test_a_pushed_update_brackets_its_durable_artifact_changes() -> None:
+    manager = _Manager(parsed=[_order()])
+    coordinator = _Coordinator()
+    transitions: list[str] = []
+
+    async def before_update() -> None:
+        transitions.append("updating")
+
+    async def after_update() -> None:
+        transitions.append("completed")
+
+    fills = StreamedFills(
+        OrderStreamBinding(manager=manager, order_events=("ORDER_TRADE_UPDATE",)),
+        coordinator,
+        before_update=before_update,
+        after_update=after_update,
+    )
+
+    await fills.open()
+    await manager.handlers["ORDER_TRADE_UPDATE"](_event())
+
+    assert transitions == ["updating", "completed"]
+    assert [order.client_order_id for order in coordinator.applied] == ["abc"]
+
+
+async def test_observation_boundary_failure_does_not_drop_a_pushed_fill() -> None:
+    manager = _Manager(parsed=[_order()])
+    coordinator = _Coordinator()
+
+    async def unavailable_observation() -> None:
+        raise OSError("observation storage unavailable")
+
+    fills = StreamedFills(
+        OrderStreamBinding(manager=manager, order_events=("ORDER_TRADE_UPDATE",)),
+        coordinator,
+        before_update=unavailable_observation,
+        after_update=unavailable_observation,
+    )
+
+    await fills.open()
+    await manager.handlers["ORDER_TRADE_UPDATE"](_event())
+
+    assert [order.client_order_id for order in coordinator.applied] == ["abc"]
+
+
 async def test_a_topic_the_venue_will_not_send_unasked_is_asked_for() -> None:
     # Binance pushes on a listen key without being asked; Bybit sends a topic
     # only once it is subscribed. The venue says which it is, not this layer.

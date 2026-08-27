@@ -4,11 +4,10 @@ Live trading is the one place in this framework where being wrong costs money,
 so the whole shape of this chapter is: prove it without an account, then prove
 it against an account without orders, and only then open orders deliberately.
 
-The default is not a setting you remember to leave alone. A run that has not
-been given all three of an order-enabling config, an order-enabling command,
-and an accepted release lock holds a venue capability that **has no
-order-writing method at all**. It cannot place an order by mistake, because
-there is nothing to call.
+The default is not a setting you remember to leave alone. A run whose config
+does not enable orders, or whose strategies no longer match their verified
+runs, holds a venue capability that **has no order-writing method at all**. It
+cannot place an order by mistake, because there is nothing to call.
 
 ## What Ohlryn owns, and what you bring
 
@@ -108,7 +107,7 @@ status: ok
 `live doctor` assembles the whole run and stops. Every refusal a live process
 would reach in its first second — an unread config field, a plugin that will
 not import, a strategy that does not answer the calls the loop makes, an
-environment variable the deployment forgot, a release lock from another engine
+environment variable the deployment forgot, a verified run from another engine
 — is reachable here, without a socket and without a production window.
 
 Then run it. `--max-ticks` bounds the run so it stops on its own:
@@ -120,7 +119,7 @@ ohlryn live run --config examples/live-walkthrough/bot.jsonc --max-ticks 2
 The report is the same, and the last line says what the ticks did:
 
 ```
-stopped after 2 ticks: 0 submitted, 0 cancelled, 1 suppressed, 0 refused
+stopped after 2 ticks: 0 submitted, 0 cancelled, 1 suppressed, 0 refused, 0 over a stated limit
 ```
 
 One order was wanted and it was not sent. Two ticks, one decision: both ticks
@@ -149,20 +148,20 @@ own document, and the run names it:
   "workspace": "workspace",
   "runtime": {
     "directory": "runtime",
-    "tick_interval_seconds": 5
+    "tick_interval_seconds": 5,
+    "orders": "disabled"
   },
   "account": {"profile": "account.jsonc"},
-  "strategies": [{"config": "strategies/momentum.jsonc"}],
-  "orders": "disabled"
+  "strategies": [{"config": "strategies/momentum.jsonc"}]
 }
 ```
 
 | Field | What it states |
 |---|---|
 | `workspace` | Directory put on the import path while your strategy and plugins resolve, so a run keeps its code beside its config |
-| `runtime.directory` | Where the checkpoint, the event log and the process lock live |
+| `runtime.directory` | Where process observation, the checkpoint, trade store, event log and process lock live |
 | `runtime.tick_interval_seconds` | How often every strategy is asked. Defaults to 5 |
-| `account.margin.policy` | `cross`, `isolated` or `cash`. The venue is set to it before the first tick, and the backtest resolves the same field |
+| `account.margin.policy` | `cross`, `isolated` or `cash`. An order-enabled run sets the venue before the first tick, and the backtest resolves the same field |
 | `connector` | Only when the account's exchange is not one Ohlryn ships. `binance` and `bybit` need no line |
 | `venue.testnet` | Ask the connector for its rehearsal endpoint. A connector that cannot be asked for one refuses rather than quietly using the live one |
 | `strategies[]` | One strategy each, stated inline in this same document |
@@ -178,7 +177,7 @@ than ignored.
 
 An account profile names the **environment variables** its credentials live in.
 No key, secret, passphrase or `.env` content is ever a field of it, of a run
-artifact, or of a release lock.
+artifact, or of a verified run.
 
 ```jsonc
 {
@@ -253,20 +252,26 @@ of it.
 | `data_requirements.informative_timeframes` | Coarser frames it also reads. Kept refreshed at the same bound |
 | `data_requirements.required_history_bars` | How much history to keep, so indicators have what they need |
 | `data_requirements.event_timing` | `closed-candle-only`. A candle in progress is never a decision input |
-| `margin` | The leverage the order size is computed at. See the caveat below |
+| `margin` | The leverage used for sizing. An order-enabled run also applies the margin mode and leverage to each instrument before recovery and the first tick |
 | `execution.event_order` | `candle_event_order_v1` |
 | `live.account_profile` | The `account_id` this strategy is for. A run binding a different account is refused |
 | `live.capital_allocation` | What `get_capital()` answers |
+| `live.safety_limits.max_notional` | Refuse an exposure-increasing order whose notional is over this deployment ceiling |
+| `live.safety_limits.max_open_positions` | Refuse an order that would open another strategy position beyond this deployment ceiling |
 | `live.stop_loss.placement` | Where this strategy's stop is enforced: `local`, `venue` or `both`. Defaults to `local` |
 | `live.take_profit.placement` | The same, for its target |
 
-!!! warning "Margin is applied to the order size, not to the account"
+!!! warning "Account writes happen only after the order gate opens"
 
-    The driver sizes an order at the leverage this document declares. It does
-    **not** set the venue's leverage or margin mode: those are account state,
-    and changing them is a write. Set them on the account before enabling
-    orders, and check `live doctor` — it prints what the document declared on
-    its own line, next to the reminder that it was not applied.
+    A read-only run sizes diagnostics from the declaration but does not change
+    the account. Once both order gates pass, the runner sets every instrument's
+    margin mode and leverage before recovery and before the first tick. A venue
+    refusal stops startup rather than trading at account state nobody chose.
+
+    Safety limits are also runner-owned rather than strategy-owned. They apply
+    only to orders that add exposure; a reduce-only exit is never trapped by a
+    ceiling already exceeded. If a market order cannot be priced for
+    `max_notional`, it is held for a later tick rather than treated as passing.
 
 ## The strategy: the one you already wrote
 
@@ -426,19 +431,30 @@ So this table is a gap between the two modes rather than a limit on what a
 strategy may be, and every row of the right column is work this driver has yet
 to do.
 
+A parameter schedule is resolved by the same schedule builder as a backtest.
+At each tick the live driver applies the interval covering that instant; after
+the declared range ends it holds the last interval that started instead of
+falling back to base parameters. Scheduled keys re-run analysis unless the
+strategy declares them runtime-only. `custom_leverage` cannot be scheduled:
+an order-enabled live run applies account leverage once before its first tick,
+so changing the sizing leverage later would make account state and strategy
+arithmetic disagree.
+
 ## State, shutdown and restart
 
-`runtime.directory` holds up to three things:
+`runtime.directory` holds five public runtime artifacts:
 
 | File | What it is | When it appears |
 |---|---|---|
 | `live.lock` | Exclusive ownership. A second process on the same directory is refused, because two coordinators would each believe they own the order book | Every run |
-| `checkpoint.json` | One aggregate, replaced atomically on every change. After any crash it holds the previous state or the new one, never half of either | Once there is order state to save |
+| `observation.json` | Atomic process generation, lifecycle, last completed tick and refusal/limit counters. It guards consistent read snapshots and never contains credentials, account ids or strategy config | Every run, unless observation storage itself failed; that failure is logged and does not stop trading |
+| `checkpoint.json` | One aggregate, replaced atomically on every change. After any crash it holds the previous state or the new one, never half of either | Once there is order state or position-reconciliation evidence to save |
 | `trades.db` | The run's trades and whatever a strategy stored through its `Repository`. SQLite, written one row per change | Every run |
-| `events.jsonl` | One line per delivered execution event | Once an order produces one |
+| `events.jsonl` | One line per delivered execution or reconciliation event | Once either produces one |
 
-A default read-only run has no order state, so it leaves the lock and nothing
-else. That is the run working, not a run that failed to write.
+A default read-only run has no order state, so it normally leaves the lock,
+`observation.json` and `trades.db`, but no checkpoint or event log. Missing
+order artifacts mean “not recorded”, not an empty healthy order book.
 
 Delivery is **at-least-once** by design: an event stays in the checkpoint until
 its sink call succeeds, so a crash between the two redelivers the same
@@ -529,29 +545,15 @@ both lists so you read what was checked rather than assuming it.
     one that takes it and then reports it is *not* on a testnet, are both
     refused outright.
 
-**3. The command asks for it, this time.**
-
-```bash
-ohlryn live doctor --config bot.jsonc
-ohlryn live run --config bot.jsonc
-```
-
-Run `live doctor` first. It performs the whole gate and reports
-what it proved, without opening anything.
-
-A config that allows orders, started without the flag, runs read-only and says
-so — that is the intended everyday shape, and it is how you watch a real
-account before trading it. The reverse is refused rather than downgraded: a
-command that asks for orders against a config that forbids them is two
-statements about the same run that disagree.
-
-```
-  closed because the command was run without --enable-orders
-```
+Run `ohlryn live doctor --config bot.jsonc` first. It performs both gates and
+reports what it proved without opening anything. `ohlryn live run` has no
+second order-enabling flag: `runtime.orders` is the standing deployment intent,
+and the verified-run comparison is the independent evidence that keeps it from
+trading edited strategy semantics.
 
 !!! danger "Beyond this point orders reach a real account"
 
-    With all three gates passed, `ohlryn live run` places and cancels orders on
+    With both gates passed, `ohlryn live run` places and cancels orders on
     the account the profile names. Before the first such run: check the
     account is the one you meant, check the instruments and sizes the config
     states, run `live doctor` and read every line of it, and
@@ -569,8 +571,7 @@ statements about the same run that disagree.
 | `requires config, naming this strategy's own document` | A `strategies[]` entry states where a strategy is declared, and nothing else |
 | `states live.account_profile ...` | The strategy config is for a different account than the run binds |
 | `must be spelled 'module.path:attribute'` | A plugin reference is missing its attribute half |
-| `was generated by Ohlryn <version>, but this process is Ohlryn <version>` | The release lock was verified against a different engine. Regenerate it, or run the engine it names |
-| `--enable-orders was given but the config states orders 'disabled'` | The command and the config disagree. Change one of them rather than running something neither states |
+| `was verified by Ohlryn <version> and this is Ohlryn <version>` | The named run came from a different engine. Verify with this engine, or run the engine it names |
 | `orders a read-only run cannot manage` | The checkpoint has live orders and this run cannot cancel them. Their timeouts are not driven until a run with orders enabled takes the directory over |
 | `strategy <id> failed this tick` | Your strategy raised. The tick was lost, the run continued, and the traceback is on the diagnostic stream |
 | `<command> was refused` | The coordinator or the venue rejected an order command — an expired key, an IP ban, too little margin, a duplicate id. The run continues and **exits non-zero**, because a run whose every command was refused otherwise looks exactly like a quiet one |
@@ -584,21 +585,18 @@ two separately.
 
 Being honest about the edge of the evidence is part of the contract:
 
-- **The release-lock check is not full projection preflight.** Reading the lock
-  holds it to the published shape, requires the `verified` verdict and requires
-  the engine to match. Assembling the run then recomputes the five component
-  fingerprints from the strategy config about to run and compares the semantic
-  fingerprint with the lock's, so a strategy whose source, parameters,
-  instruments, margin, requirements or calendar moved since the run that
-  verified it is refused. What is still **not** done is reading the originating
-  build and verification receipts, which Ohlryn does not publish — so the
-  `verified` verdict is asserted by whoever generated the lock. `live doctor`
+- **The `verified_run` comparison is not full projection preflight.** It reads
+  the run manifest, requires the engine to match, then recomputes the resolved
+  strategy components and compares them with what that run attested. A strategy
+  whose source, parameters, instruments, margin, requirements or calendar moved
+  since that run is refused. What is still **not** done is reading originating
+  build and verification receipts, which Ohlryn does not publish. `live doctor`
   prints both lists so you read what was proved rather than assume it.
-- **No field in a lock names an account**, so gate 3 cannot prove this run is
-  bound to the account the release was meant for. It does prove the strategy is
-  the verified one. Generate a lock with `ohlryn live lock --config <strategy>
-  --artifact <run> --output release.lock`; a hand-written one no longer opens
-  the gate, because its component fingerprint will not match.
+- **No field in a verified run names an account**, so the second gate cannot
+  prove this run is bound to the account the run was meant for. It does prove
+  the strategy is the verified one. Point `verified_run` at the backtest run
+  directory already produced; there is no separate lock document to generate
+  or keep in sync.
 - **A read-only run observes fills but drives nothing.** It applies what the
   venue reports about orders it recovered, so its checkpoint and event log
   stay honest — but no timeout expires and no cancellation is requested until
@@ -623,15 +621,16 @@ Being honest about the edge of the evidence is part of the contract:
   asked for, not that the venue would have accepted it. The driver sizes at
   contract multiplier one, which is right for a USDⓈ-margined perpetual and is
   not read from an instrument registry.
-- **The driver does not set the venue's leverage or margin mode.** It sizes at
-  the leverage the strategy config declares and leaves the account as it found
-  it, because changing either is a write. A run whose account is set
-  differently is levered differently than the strategy was verified at.
+- **A read-only run does not set venue leverage or margin mode.** An
+  order-enabled run does set both before recovery and the first tick, and
+  refuses startup if the venue will not apply them.
 - **A simulated fill is instant and a real one is not.** A decision that would
   open and close inside one backtest candle opens here and closes on a later
   tick, once the position it would close exists.
-- **Nothing enforces `live.safety_limits`.** They are read, held to their shape
-  and printed by `live doctor`; no code compares an order against them.
+- **`live.safety_limits` are order ceilings, not a circuit breaker.**
+  `max_notional` and `max_open_positions` refuse exposure-increasing orders and
+  increment durable limit evidence. They do not stop the process, define a
+  refusal threshold, or replace a separate safety-control mechanism.
 - **A submission the venue refuses is not retried on that candle.** The
   coordinator registers an order before it calls the venue, so a rejection —
   too little margin, a lot-size error, a rate limit — leaves the id registered

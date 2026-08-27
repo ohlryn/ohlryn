@@ -9,6 +9,7 @@ opt-in cannot reach.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import subprocess
@@ -21,7 +22,10 @@ from _bot_configs import with_strategy, write_bot
 
 from ohlryn import __version__
 from ohlryn.application.live.errors import LiveConfigError
+from ohlryn.application.live.observation import Availability, LiveObservationReader, ProcessStatus
+from ohlryn.application.live.trade_store import SqliteTradeStore
 from ohlryn.cli import main
+from ohlryn.models.trade import PositionSide, Trade
 
 _EXAMPLE = Path(__file__).parents[1] / "examples" / "live-walkthrough"
 _DIGEST = "f" * 64
@@ -103,6 +107,23 @@ def test_the_default_run_never_reaches_the_venues_order_endpoint(tmp_path: Path,
     assert _events(tmp_path) == []
 
 
+def test_a_finished_no_order_run_leaves_process_and_counter_evidence(tmp_path: Path) -> None:
+    assert main(["live", "run", *_example(tmp_path)]) == 0
+
+    snapshot = asyncio.run(LiveObservationReader(tmp_path / "runtime").snapshot())
+
+    assert snapshot.process.availability is Availability.AVAILABLE
+    process = snapshot.process.value
+    assert process is not None
+    assert process.status is ProcessStatus.STOPPED
+    assert process.ticks == 2
+    evidence = snapshot.evidence.value
+    assert evidence is not None
+    assert evidence.suppressed == 1
+    assert evidence.refused == 0
+    assert evidence.limit_breaches == 0
+
+
 def test_a_read_only_venue_refuses_an_order_write_rather_than_ignoring_it(
     tmp_path: Path,
 ) -> None:
@@ -134,7 +155,7 @@ def test_a_read_only_venue_refuses_an_order_write_rather_than_ignoring_it(
 
 
 def test_every_gate_together_opens_the_order_path(tmp_path: Path, capsys) -> None:
-    """세 관문이 모두 동의했을 때에만 주문이 나가고, 그 사실이 남는다."""
+    """두 관문이 모두 동의했을 때에만 주문이 나가고, 그 사실이 남는다."""
 
     config = _enabled_config(tmp_path)
 
@@ -202,12 +223,66 @@ def test_a_strategy_that_fails_to_start_leaves_nothing_open(
     with pytest.raises(RuntimeError, match="refusing to start"):
         main(["live", "run", "--config", str(config), "--max-ticks", "1"])
 
+    failed = asyncio.run(LiveObservationReader(tmp_path / "runtime").snapshot())
+    assert failed.process.value is not None
+    assert failed.process.value.status is ProcessStatus.FAILED
+
     probe = json.loads((tmp_path / "runtime" / "venue.json").read_text(encoding="utf-8"))
     assert probe["closed"] is True, "the venue session was left open"
 
     # lock이 풀렸으므로 다음 실행이 같은 디렉터리를 다시 소유할 수 있다.
     healthy = _fixture_config(tmp_path, monkeypatch, strategy=_QUIET_STRATEGY, name="healthy.jsonc")
     assert main(["live", "run", "--config", str(healthy), "--max-ticks", "1"]) == 0
+
+
+def test_observation_storage_failure_never_becomes_a_trading_dependency(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ohlryn.application.live.observation import RuntimeObservationRecorder
+
+    def refuse_observation(self, payload: str) -> None:
+        raise OSError("observation disk unavailable")
+
+    monkeypatch.setattr(RuntimeObservationRecorder, "_write", refuse_observation)
+
+    assert main(["live", "run", *_example(tmp_path)]) == 0
+    assert not (tmp_path / "runtime" / "observation.json").exists()
+
+
+def test_startup_position_reconciliation_becomes_durable_observation_evidence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _fixture_config(tmp_path, monkeypatch, strategy=_QUIET_STRATEGY)
+    store = SqliteTradeStore(tmp_path / "runtime" / "trades.db")
+    asyncio.run(
+        store.save_trade(
+            Trade(
+                pair="BTC/USDT:USDT",
+                entry_date=datetime(2026, 8, 27, 5, 30, tzinfo=UTC),
+                entry_price=100,
+                side=PositionSide.LONG,
+                stake_amount=100,
+                amount=1,
+                leverage=1,
+                strategy_id="demo",
+            )
+        )
+    )
+    store.close()
+    monkeypatch.setenv("OHLRYN_TEST_POSITION", "1.5")
+
+    assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
+
+    snapshot = asyncio.run(LiveObservationReader(tmp_path / "runtime").snapshot())
+    evidence = snapshot.evidence.value
+    assert evidence is not None
+    reconciliations = evidence.reconciliations.value
+    assert reconciliations is not None
+    assert reconciliations[-1].kind == "quantity_changed"
+    assert reconciliations[-1].expected_quantity == 1.0
+    assert reconciliations[-1].observed_quantity == 1.5
 
 
 def test_a_venue_that_refuses_at_startup_is_reported_as_an_error_not_a_traceback(
@@ -404,6 +479,7 @@ import sys
 
 sys.path.insert(0, os.environ["OHLRYN_TEST_EXAMPLE_WORKSPACE"])
 from demo_venue import DemoVenue
+from ohlryn.live import ExchangePosition, ExchangePositionDirection, ExchangePositionSide
 
 
 class ProbingVenue(DemoVenue):
@@ -420,6 +496,23 @@ class ProbingVenue(DemoVenue):
     async def close(self):
         await super().close()
         self._write(True)
+
+    async def get_positions(self):
+        quantity = os.environ.get("OHLRYN_TEST_POSITION")
+        if quantity is None:
+            return []
+        return [ExchangePosition(
+            symbol="BTC/USDT:USDT",
+            leverage=1,
+            mark_price=100,
+            avg_price=100,
+            position_side=ExchangePositionSide.BOTH,
+            direction=ExchangePositionDirection.LONG,
+            position_amount=float(quantity),
+            initial_margin=100,
+            maintenance_margin=1,
+            unrealized_pnl=0,
+        )]
 
 
 def make_connector(**credentials):
@@ -842,9 +935,17 @@ def test_a_separate_process_checkpoints_delivers_and_recovers(tmp_path: Path) ->
     assert second.returncode == 0, second.stderr
     assert "0 submitted, 0 cancelled, 0 suppressed, 0 refused" in second.stdout
     assert len(_checkpoint(tmp_path)["orders"]) == 1
-    # 재시작이 이미 배달한 이벤트를 다시 배달하지 않는다. 재배달은 계약상
-    # 허용되지만, 아무 일도 없었던 재시작이 그것을 만들어 내지는 않는다.
-    assert len(_events(tmp_path)) == delivered
+    # 재시작이 이미 배달한 주문 이벤트를 다시 배달하지 않는다. 새 connector는
+    # 이전 프로세스의 in-memory venue position을 갖지 않으므로 그 불일치는 별도
+    # reconciliation evidence로 남고, 조용히 flat으로 축약되지 않는다.
+    after_restart = _events(tmp_path)
+    order_events = [
+        event for event in after_restart if event["kind"] != "position_reconciliation_required"
+    ]
+    assert len(order_events) == delivered
+    reconciliation = after_restart[-1]
+    assert reconciliation["kind"] == "position_reconciliation_required"
+    assert reconciliation["position_reconciliation"] == "deferred_recent_fill"
 
 
 def test_a_process_that_refuses_to_start_releases_the_directory_it_took(
@@ -968,6 +1069,9 @@ def test_a_notional_over_the_stated_limit_is_not_sent(tmp_path: Path, capsys) ->
     out = capsys.readouterr().out
     assert "0 submitted" in out
     assert "1 over a stated limit" in out
+    snapshot = asyncio.run(LiveObservationReader(tmp_path / "runtime").snapshot())
+    assert snapshot.evidence.value is not None
+    assert snapshot.evidence.value.limit_breaches == 1
 
 
 def test_a_notional_under_the_stated_limit_is_sent(tmp_path: Path, capsys) -> None:

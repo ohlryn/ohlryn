@@ -332,6 +332,36 @@ class SqliteTradeStore:
         return int(cursor.lastrowid or 0)
 
 
+async def read_trades_snapshot(path: Path) -> tuple[Trade, ...]:
+    """Read every trade in one SQLite snapshot without creating or changing it."""
+
+    return await asyncio.to_thread(_read_trades_snapshot, Path(path))
+
+
+def _read_trades_snapshot(path: Path) -> tuple[Trade, ...]:
+    connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+    connection.row_factory = sqlite3.Row
+    try:
+        connection.execute("BEGIN")
+        version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+        if version != SCHEMA_VERSION:
+            raise UnsupportedTradeStoreError(
+                f"trade store schema {version} is not supported; expected {SCHEMA_VERSION}"
+            )
+        rows = connection.execute("SELECT * FROM trades ORDER BY entry_date, id").fetchall()
+        trades = [_trade_of(row) for row in rows]
+        for trade in trades:
+            trade.orders = [
+                _order_of(row)
+                for row in connection.execute(
+                    "SELECT * FROM orders WHERE trade_id = ? ORDER BY id", (trade.id,)
+                ).fetchall()
+            ]
+        return tuple(trades)
+    finally:
+        connection.close()
+
+
 def _row_of(trade: Trade) -> Mapping[str, Any]:
     """One trade as the columns above, with every value a SQLite type."""
 

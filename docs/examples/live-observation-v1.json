@@ -1,0 +1,81 @@
+{
+  "api_version": "v1",
+  "runtime_id": "canary",
+  "revision": "example-run:7",
+  "captured_at": "2026-08-27T05:30:00Z",
+  "process": {
+    "availability": "available",
+    "reason": null,
+    "value": {
+      "status": "running",
+      "started_at": "2026-08-27T05:29:00Z",
+      "last_tick_at": "2026-08-27T05:29:55Z",
+      "stopped_at": null,
+      "orders_enabled": false,
+      "tick_interval_seconds": 5.0,
+      "ticks": 12
+    }
+  },
+  "orders": {
+    "availability": "available",
+    "reason": null,
+    "value": []
+  },
+  "strategies": {
+    "availability": "available",
+    "reason": null,
+    "value": [
+      {
+        "strategy_id": "canary-momentum",
+        "trades": [
+          {
+            "trade_id": 1,
+            "instrument_id": "BTC/USDT:USDT",
+            "side": "long",
+            "opened_at": "2026-08-27T05:20:00Z",
+            "closed_at": null,
+            "entry_price": 100000.0,
+            "exit_price": null,
+            "amount": 0.001,
+            "pnl": 0.0,
+            "pnl_percent": 0.0,
+            "actual_fee": {
+              "availability": "unknown",
+              "reason": "actual-fee-not-recorded",
+              "value": null
+            }
+          }
+        ],
+        "positions": [
+          {
+            "trade_id": 1,
+            "instrument_id": "BTC/USDT:USDT",
+            "side": "long",
+            "opened_at": "2026-08-27T05:20:00Z",
+            "amount": 0.001,
+            "average_price": 100000.0,
+            "stake_amount": 100.0,
+            "leverage": 1
+          }
+        ]
+      }
+    ]
+  },
+  "evidence": {
+    "availability": "available",
+    "reason": null,
+    "value": {
+      "refused": 0,
+      "limit_breaches": 0,
+      "submitted": 0,
+      "cancelled": 0,
+      "suppressed": 1,
+      "unmanaged_orders": 0,
+      "reconciliations": {
+        "availability": "available",
+        "reason": null,
+        "value": []
+      }
+    }
+  }
+}

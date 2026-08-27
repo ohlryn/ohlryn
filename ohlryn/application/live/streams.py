@@ -17,7 +17,7 @@ ever only known here.
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime, timedelta
 
 from ohlryn.live import (
@@ -116,9 +116,18 @@ class StreamedPrices:
 class StreamedFills:
     """One venue's order stream, feeding what it hears to the coordinator."""
 
-    def __init__(self, binding: OrderStreamBinding, coordinator: LiveExecutionCoordinator) -> None:
+    def __init__(
+        self,
+        binding: OrderStreamBinding,
+        coordinator: LiveExecutionCoordinator,
+        *,
+        before_update: Callable[[], Awaitable[None]] | None = None,
+        after_update: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
         self._binding = binding
         self._coordinator = coordinator
+        self._before_update = before_update
+        self._after_update = after_update
 
     async def open(self) -> None:
         """Connect, ask for what must be asked for, and start listening."""
@@ -152,6 +161,7 @@ class StreamedFills:
             logger.exception("could not read an order update pushed by the venue")
             return
         for observation in observations:
+            await self._transition(self._before_update)
             try:
                 await self._coordinator.on_exchange_update(observation)
             except Exception:
@@ -159,6 +169,16 @@ class StreamedFills:
                     "could not apply the pushed update for order %s; polling will still see it",
                     observation.client_order_id or observation.order_id,
                 )
+            finally:
+                await self._transition(self._after_update)
+
+    async def _transition(self, callback: Callable[[], Awaitable[None]] | None) -> None:
+        if callback is None:
+            return
+        try:
+            await callback()
+        except Exception:
+            logger.exception("could not publish the observation boundary for an order update")
 
 
 def market_stream_binding(venue: object, symbols: Sequence[str]) -> MarketStreamBinding | None:

@@ -2,7 +2,7 @@
 
 The value of this command is entirely in what it refuses to do. It assembles
 the run -- config, account profile, credential binding, venue, strategies,
-release lock, order gate -- and then stops, so every refusal a live process
+verified-run evidence, order gate -- and then stops, so every refusal a live process
 would reach in its first second is reachable without a socket, an order, or a
 production window.
 
@@ -119,7 +119,7 @@ def _strategy(shared: SharedStrategyConfig, handler: TickHandler) -> Iterator[st
 def _verified(composition: LiveComposition) -> Iterator[str]:
     """What each strategy was verified on, and whether it still matches.
 
-    The third gate, said in the terms it is actually decided in. There is no
+    The verified-run gate, said in the terms it is actually decided in. There is no
     document to present any more: a strategy names the backtest run that
     verified it, and this run recomputes what it is about to trade and compares.
     A strategy edited since that run resolves differently and does not match.

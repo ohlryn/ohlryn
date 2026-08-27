@@ -94,6 +94,20 @@ async def test_one_strategy_long_and_one_short_net_the_way_the_venue_does(store)
     assert ledger.disagreement(_PAIR, _venue(2.0)) == 0.0
 
 
+async def test_the_ledger_describes_the_net_position_the_venue_should_report(store) -> None:
+    ledger = LivePositionLedger(store)
+    await _fill(ledger, "momentum", quantity=3.0, client_order_id="momentum:1")
+    await _fill(
+        ledger, "reversion", side=OrderSide.SELL, quantity=1.0, client_order_id="reversion:1"
+    )
+
+    expected = ledger.expectation(_PAIR)
+
+    assert expected is not None
+    assert expected.direction is ExchangePositionDirection.LONG
+    assert expected.quantity == 2.0
+
+
 async def test_scaling_in_is_the_same_arithmetic_the_backtest_runs(store) -> None:
     """분할 진입: one trade, more than one fill, one average."""
 

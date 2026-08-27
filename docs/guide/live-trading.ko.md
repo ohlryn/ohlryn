@@ -4,10 +4,10 @@
 장의 순서 자체가 방어다. 계좌 없이 먼저 증명하고, 계좌를 붙이되 주문 없이
 증명하고, 그다음에야 의도적으로 주문을 연다.
 
-기본값은 「건드리지 않기로 기억해 두는 설정」이 아니다. 주문을 여는 설정,
-주문을 여는 명령, 그리고 승인된 릴리스 lock **셋을 모두** 받지 못한 실행이
-쥐고 있는 것은 **주문 쓰기 메서드가 아예 없는** 거래소 능력이다. 실수로
-주문을 낼 수 없다. 부를 것이 없기 때문이다.
+기본값은 「건드리지 않기로 기억해 두는 설정」이 아니다. 설정이 주문을 열지
+않거나 전략이 자기를 검증한 실행과 더 이상 맞지 않으면, 그 실행이 쥐는 것은
+**주문 쓰기 메서드가 아예 없는** 거래소 능력이다. 실수로 주문을 낼 수 없다.
+부를 것이 없기 때문이다.
 
 ## Ohlryn이 소유하는 것과 당신이 가져오는 것
 
@@ -104,7 +104,7 @@ status: ok
 
 `live doctor`는 실행 전체를 조립한 뒤 멈춘다. 라이브 프로세스가 처음 1초 안에
 마주칠 모든 거부 — 읽지 않는 설정 필드, import되지 않는 plugin, 루프가 부를
-메서드가 없는 전략, 배포가 빠뜨린 환경변수, 다른 엔진의 릴리스 lock — 을
+메서드가 없는 전략, 배포가 빠뜨린 환경변수, 다른 엔진의 verified run — 을
 소켓 없이, 운영 시간대 없이 여기서 만날 수 있다.
 
 그다음 실행한다. `--max-ticks`가 실행을 한정해 스스로 멈추게 한다.
@@ -116,7 +116,7 @@ ohlryn live run --config examples/live-walkthrough/bot.jsonc --max-ticks 2
 보고는 동일하고, 마지막 줄이 tick이 무엇을 했는지 말한다.
 
 ```
-stopped after 2 ticks: 0 submitted, 0 cancelled, 1 suppressed, 0 refused
+stopped after 2 ticks: 0 submitted, 0 cancelled, 1 suppressed, 0 refused, 0 over a stated limit
 ```
 
 주문 한 건이 요청됐고 나가지 않았다. tick은 둘인데 결정은 하나다. 두 tick이
@@ -144,20 +144,20 @@ orders are disabled: not sending primary BUY BTC/USDT:USDT 1 @ market (client id
   "workspace": "workspace",
   "runtime": {
     "directory": "runtime",
-    "tick_interval_seconds": 5
+    "tick_interval_seconds": 5,
+    "orders": "disabled"
   },
   "account": {"profile": "account.jsonc"},
-  "strategies": [{"config": "strategies/momentum.jsonc"}],
-  "orders": "disabled"
+  "strategies": [{"config": "strategies/momentum.jsonc"}]
 }
 ```
 
 | 필드 | 무엇을 서술하는가 |
 |---|---|
 | `workspace` | 전략과 plugin을 푸는 동안 import 경로에 얹히는 디렉터리. 실행이 코드를 설정 옆에 둘 수 있게 한다 |
-| `runtime.directory` | checkpoint, 이벤트 로그, 프로세스 lock이 사는 곳 |
+| `runtime.directory` | 프로세스 관측, checkpoint, trade store, 이벤트 로그, 프로세스 lock이 사는 곳 |
 | `runtime.tick_interval_seconds` | 모든 전략에게 묻는 주기. 기본값 5 |
-| `account.margin.policy` | `cross`·`isolated`·`cash`. 첫 틱 전에 거래소를 이 값으로 설정하고, 백테스트도 같은 필드를 읽는다 |
+| `account.margin.policy` | `cross`·`isolated`·`cash`. 주문 활성 실행은 첫 틱 전에 거래소를 이 값으로 설정하고, 백테스트도 같은 필드를 읽는다 |
 | `connector` | 계좌의 거래소가 Ohlryn이 제공하지 않는 곳일 때만. `binance`·`bybit`는 이 줄이 필요 없다 |
 | `venue.testnet` | 커넥터에 리허설 endpoint를 요청한다. 그 요청을 받을 수 없는 커넥터는 조용히 실계좌 쪽을 쓰지 않고 거부한다 |
 | `strategies[]` | 전략 하나씩. 같은 문서 안에 직접 적는다 |
@@ -171,7 +171,7 @@ orders are disabled: not sending primary BUY BTC/USDT:USDT 1 @ market (client id
 ## 계좌 프로필과 credential
 
 계좌 프로필은 credential이 들어 있는 **환경변수 이름**을 가리킨다. 키, secret,
-passphrase, `.env` 내용은 프로필의 필드도, run artifact의 필드도, 릴리스 lock의
+passphrase, `.env` 내용은 프로필의 필드도, run artifact의 필드도, verified run의
 필드도 아니다.
 
 ```jsonc
@@ -245,20 +245,26 @@ status: error
 | `data_requirements.informative_timeframes` | 함께 읽는 더 굵은 프레임. 같은 기준으로 갱신된다 |
 | `data_requirements.required_history_bars` | 지표가 필요로 하는 만큼의 히스토리 보유량 |
 | `data_requirements.event_timing` | `closed-candle-only`. 진행 중인 캔들은 결코 결정의 입력이 아니다 |
-| `margin` | 주문 수량을 계산할 레버리지. 아래 주의를 보라 |
+| `margin` | 수량 계산에 쓰는 레버리지. 주문 활성 실행은 복구와 첫 tick 전에 종목별 margin mode·leverage도 적용한다 |
 | `execution.event_order` | `candle_event_order_v1` |
 | `live.account_profile` | 이 전략이 향하는 `account_id`. 다른 계좌를 묶은 실행은 거부된다 |
 | `live.capital_allocation` | `get_capital()`이 답하는 값 |
+| `live.safety_limits.max_notional` | 이 배포 상한을 넘는 노출 증가 주문을 거부한다 |
+| `live.safety_limits.max_open_positions` | 이 배포 상한을 넘어 전략 포지션을 하나 더 열 주문을 거부한다 |
 | `live.stop_loss.placement` | 이 전략의 stop을 어디서 강제하는가: `local`·`venue`·`both`. 기본값 `local` |
 | `live.take_profit.placement` | target에 대해 같은 것 |
 
-!!! warning "margin은 주문 수량에 적용되지 계좌에 적용되지 않는다"
+!!! warning "계좌 쓰기는 주문 게이트가 열린 뒤에만 일어난다"
 
-    driver는 이 문서가 선언한 레버리지로 주문 수량을 계산한다. 거래소의
-    레버리지나 margin mode를 설정하지는 **않는다**. 그것은 계좌 상태이고 바꾸는
-    것은 쓰기이기 때문이다. 주문을 열기 전에 계좌에서 직접 설정하고,
-    `live doctor`를 확인하라 — 문서가 선언한 값과 그것이 적용되지 않았다는
-    사실을 한 줄에 함께 찍는다.
+    읽기 전용 실행은 선언으로 진단 수량을 계산하지만 계좌를 바꾸지 않는다. 두
+    주문 게이트가 모두 열리면 runner가 복구와 첫 tick 전에 모든 종목의 margin
+    mode와 leverage를 설정한다. 거래소가 거부하면 아무도 선택하지 않은 계좌
+    상태로 거래하지 않고 startup을 멈춘다.
+
+    safety limit도 전략이 아니라 runner가 소유한다. 노출을 늘리는 주문에만
+    적용되므로 이미 넘은 상한 때문에 reduce-only exit가 갇히지 않는다. 시장가
+    주문을 `max_notional`과 대조할 가격을 읽지 못하면 통과로 보지 않고 다음
+    tick까지 보류한다.
 
 ## 전략: 이미 써 둔 그것
 
@@ -402,18 +408,28 @@ checkpoint를 잃은 프로세스가 남겼거나 손으로 건 것은 시작 �
 들고 있다. 그러므로 이 표는 전략이 무엇일 수 있는가에 대한 한계가 아니라 **두 모드
 사이의 격차**이며, 오른쪽 열의 모든 행은 이 driver가 아직 하지 않은 일이다.
 
+parameter schedule은 백테스트와 같은 builder로 해석한다. 매 tick 그 시점을
+덮는 구간을 적용하며, 선언 구간이 끝난 뒤에는 base 값으로 돌아가지 않고 마지막으로
+시작한 구간 값을 유지한다. scheduled key는 전략이 runtime-only라고 선언하지
+않으면 분석을 다시 수행한다. `custom_leverage`는 schedule할 수 없다. 주문 활성
+실행은 첫 tick 전에 계좌 leverage를 한 번 적용하므로 이후 sizing leverage가
+움직이면 계좌 상태와 전략 산술이 갈리기 때문이다.
+
 ## 상태, 종료, 재시작
 
-`runtime.directory`에는 최대 세 가지가 있다.
+`runtime.directory`에는 공개 runtime artifact 다섯 가지가 있다.
 
 | 파일 | 무엇인가 | 언제 생기는가 |
 |---|---|---|
 | `live.lock` | 배타적 소유권. 같은 디렉터리를 쓰는 두 번째 프로세스는 거부된다. coordinator 둘이 각자 주문 장부를 소유한다고 믿게 되기 때문이다 | 모든 실행 |
-| `checkpoint.json` | aggregate 하나. 변경마다 원자적으로 교체된다. 어떤 crash 뒤에도 이전 상태 아니면 새 상태이며 그 중간은 없다 | 저장할 주문 상태가 생긴 뒤 |
-| `events.jsonl` | 배달된 실행 이벤트 한 줄씩 | 주문이 이벤트를 만든 뒤 |
+| `observation.json` | 원자적인 process generation·lifecycle·마지막 완료 tick·거부/상한 counter. 일관된 read snapshot의 guard이며 credential·account id·전략 config를 담지 않는다 | 모든 실행. 관측 저장 자체가 실패하면 빠질 수 있지만 그 실패는 로그에 남고 거래를 멈추지 않는다 |
+| `checkpoint.json` | aggregate 하나. 변경마다 원자적으로 교체된다. 어떤 crash 뒤에도 이전 상태 아니면 새 상태이며 그 중간은 없다 | 저장할 주문 상태나 position-reconciliation evidence가 생긴 뒤 |
+| `trades.db` | 실행의 trade와 전략이 `Repository`로 저장한 상태. 변경마다 한 행씩 쓰는 SQLite | 모든 실행 |
+| `events.jsonl` | 배달된 실행·reconciliation 이벤트 한 줄씩 | 둘 중 하나가 이벤트를 만든 뒤 |
 
-기본 읽기 전용 실행에는 주문 상태가 없으므로 lock 하나만 남는다. 그것은
-실행이 제대로 돌아간 모습이지 쓰기에 실패한 모습이 아니다.
+기본 읽기 전용 실행에는 주문 상태가 없으므로 보통 lock·`observation.json`·
+`trades.db`만 남고 checkpoint와 이벤트 로그는 없다. 주문 artifact 부재는
+「기록되지 않음」이지 빈 healthy 주문 장부가 아니다.
 
 배달은 설계상 **at-least-once**다. 이벤트는 sink 호출이 성공할 때까지 checkpoint에
 남으므로, 그 사이의 crash는 같은 `event_id`를 잃는 대신 다시 배달한다. 이벤트당
@@ -494,28 +510,14 @@ run artifact, 엔진 build receipt, verification receipt. Ohlryn은 첫 번째�
     무시할 수 있다. 인자 자체를 받을 수 없는 커넥터와, 받고서 testnet이
     아니라고 보고하는 커넥터는 둘 다 그 자리에서 거부된다.
 
-**3. 명령이, 이번 실행에 대해, 요청한다.**
-
-```bash
-ohlryn live doctor --config bot.jsonc
-ohlryn live run --config bot.jsonc
-```
-
-`live doctor`를 먼저 돌려라. 아무것도 열지 않고 게이트 전체를
-수행한 뒤 무엇을 증명했는지 보고한다.
-
-주문을 허용하는 설정을 플래그 없이 시작하면 읽기 전용으로 돌면서 그 사실을
-말한다. 그것이 의도된 일상의 모양이고, 실제 계좌를 거래하기 전에 지켜보는
-방법이다. 반대는 안전한 쪽으로 내려가지 않고 거부된다. 설정이 금지하는데
-명령이 주문을 요구하는 것은 같은 실행에 대한 두 진술이 어긋난 상태다.
-
-```
-  closed because the command was run without --enable-orders
-```
+먼저 `ohlryn live doctor --config bot.jsonc`를 실행하라. 아무것도 열지 않고 두
+게이트를 모두 수행한 뒤 무엇을 증명했는지 보고한다. `ohlryn live run`에는
+두 번째 주문 활성 flag가 없다. `runtime.orders`가 배포의 지속 의도이고,
+verified-run 대조가 수정된 전략 의미를 거래하지 못하게 하는 독립 증거다.
 
 !!! danger "이 지점을 넘으면 주문이 실계좌에 닿는다"
 
-    세 관문을 모두 통과하면 `ohlryn live run`은 프로필이 가리키는 계좌에
+    두 관문을 모두 통과하면 `ohlryn live run`은 프로필이 가리키는 계좌에
     주문을 내고 취소한다. 첫 실행 전에 확인하라. 계좌가 의도한 그 계좌인지,
     설정이 서술하는 종목과 수량이 맞는지, `live doctor`를 돌려
     모든 줄을 읽었는지, 그리고 다른 전략의 checkpoint가 남지 않은 runtime
@@ -532,8 +534,7 @@ ohlryn live run --config bot.jsonc
 | `requires config, naming this strategy's own document` | `strategies[]` 항목은 전략이 어디에 선언됐는지만 서술한다 |
 | `states live.account_profile ...` | 전략 설정이 향하는 계좌와 실행이 묶은 계좌가 다르다 |
 | `must be spelled 'module.path:attribute'` | plugin 참조에 attribute 쪽이 없다 |
-| `was generated by Ohlryn <version>, but this process is Ohlryn <version>` | 릴리스 lock이 다른 엔진에 대해 검증됐다. 다시 생성하거나 그것이 가리키는 엔진으로 돌려라 |
-| `--enable-orders was given but the config states orders 'disabled'` | 명령과 설정이 어긋난다. 둘 중 하나를 고쳐라. 어느 쪽도 말하지 않은 것을 실행하지 않는다 |
+| `was verified by Ohlryn <version> and this is Ohlryn <version>` | 가리킨 run이 다른 엔진에서 나왔다. 이 엔진으로 다시 검증하거나 그 run의 엔진을 사용하라 |
 | `orders a read-only run cannot manage` | checkpoint에 살아 있는 주문이 있는데 이 실행은 취소할 수 없다. 주문이 활성화된 실행이 그 디렉터리를 넘겨받기 전까지 타임아웃이 구동되지 않는다 |
 | `strategy <id> failed this tick` | 당신의 전략이 예외를 냈다. 그 tick은 잃었고 실행은 계속됐으며 traceback은 진단 스트림에 있다 |
 | `<command> was refused` | coordinator나 거래소가 주문 명령을 거절했다 — 만료된 키, IP 차단, 부족한 증거금, 중복 id. 실행은 계속되고 **종료 코드는 0이 아니다.** 모든 명령이 거부된 실행이 조용한 실행과 똑같이 보이면 안 되기 때문이다 |
@@ -580,15 +581,16 @@ ohlryn live run --config bot.jsonc
   뿐, 거래소가 그것을 받아들였을지는 증명하지 않는다. driver는 계약 승수 1로
   수량을 계산한다. USDⓈ 마진 무기한 계약에는 맞는 값이지만 종목 registry에서
   읽어 온 값은 아니다.
-- **driver는 거래소의 레버리지나 margin mode를 설정하지 않는다.** 전략 설정이
-  선언한 레버리지로 수량만 계산하고 계좌는 발견한 상태 그대로 둔다. 둘 중
-  하나를 바꾸는 것은 쓰기이기 때문이다. 계좌가 다르게 설정돼 있으면 전략이
-  검증된 것과 다른 레버리지로 도는 것이다.
+- **읽기 전용 실행은 거래소 leverage나 margin mode를 설정하지 않는다.** 주문
+  활성 실행은 복구와 첫 tick 전에 둘 다 설정하며, 거래소가 적용하지 않으면
+  startup을 거부한다.
 - **시뮬레이션 체결은 즉시이고 실제 체결은 그렇지 않다.** 백테스트 캔들 하나
   안에서 열고 닫혔을 결정은 여기서는 열리고, 닫을 포지션이 생긴 뒤의 다음
   tick에서 닫힌다.
-- **`live.safety_limits`는 아무것도 강제하지 않는다.** 읽고, 모양을 검사하고,
-  `live doctor`가 찍을 뿐이다. 주문을 그 값과 대조하는 코드는 없다.
+- **`live.safety_limits`는 주문 상한이지 circuit breaker가 아니다.**
+  `max_notional`·`max_open_positions`는 노출 증가 주문을 거부하고 durable limit
+  evidence를 올린다. 프로세스를 멈추거나 거부 임계값을 정하거나 별도
+  safety-control mechanism을 대신하지는 않는다.
 - **거래소가 거부한 주문은 그 캔들에서 다시 시도되지 않는다.** coordinator는
   거래소를 부르기 전에 주문을 등록하므로, 증거금 부족·수량 단위 오류·rate
   limit 같은 거부는 등록된 id를 남기고 driver는 그것을 알아보고 넘어간다.

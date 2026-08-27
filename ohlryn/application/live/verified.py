@@ -1,6 +1,6 @@
 """Holding what is about to trade against the backtest that verified it.
 
-The third gate. It used to be a generated document an operator produced with a
+The verified-run gate used to be a generated document an operator produced with a
 separate command and pointed the config at -- which made it a step to forget on
 the way to a deployment, and a safety control that depends on somebody
 remembering is a bad safety control.

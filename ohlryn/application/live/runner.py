@@ -40,6 +40,7 @@ from ohlryn.application.live.notify import (
     as_notifier,
     drain,
 )
+from ohlryn.application.live.observation import RunCounters, RuntimeObservationRecorder
 from ohlryn.application.live.persistence import (
     FileExecutionRepository,
     JsonlEventSink,
@@ -168,6 +169,7 @@ class LiveApplication:
         self._suppressed = 0
         self._refused = 0
         self._breached = 0
+        self._unmanaged_orders = 0
         # The operator's own limits, per strategy, read once. Empty for a
         # config that states none, which is every config that has not asked to
         # be bounded.
@@ -184,29 +186,57 @@ class LiveApplication:
 
     async def run(self, *, max_ticks: int | None = None) -> LiveRunSummary:
         config = self._composition.config
-        async with AsyncExitStack() as stack:
-            runtime = stack.enter_context(RuntimeDirectory(config.runtime.directory).acquired())
-            # First, and before anything that can fail. A notifier opened after
-            # them cannot report them failing: the messages go somewhere nothing
-            # is draining, and the outage is silent until somebody notices by
-            # other means.
-            notifier = self._notifier(runtime)
-            await notifier.start()
-            try:
-                return await self._opened(stack, runtime, notifier, max_ticks=max_ticks)
-            except Exception as exc:
-                await announce(notifier, "error", f"live run failed to start: {exc}")
-                # Flushed rather than closed: closing here would leave the
-                # errors raised by the teardown that follows with no consumer,
-                # which is the same failure one layer down.
-                await drain(notifier)
-                raise
+        recorder: RuntimeObservationRecorder | None = None
+        try:
+            async with AsyncExitStack() as stack:
+                runtime = stack.enter_context(RuntimeDirectory(config.runtime.directory).acquired())
+                recorder = RuntimeObservationRecorder(runtime.directory)
+                await self._record(
+                    lambda: recorder.started(
+                        at=self._clock.now(),
+                        orders_enabled=self._composition.gate.orders_enabled,
+                        tick_interval_seconds=config.runtime.tick_interval_seconds,
+                    )
+                )
+                # First, and before anything that can fail. A notifier opened after
+                # them cannot report them failing: the messages go somewhere nothing
+                # is draining, and the outage is silent until somebody notices by
+                # other means.
+                notifier = self._notifier(runtime)
+                await notifier.start()
+                try:
+                    summary = await self._opened(
+                        stack,
+                        runtime,
+                        notifier,
+                        recorder,
+                        max_ticks=max_ticks,
+                    )
+                except Exception as exc:
+                    await announce(notifier, "error", f"live run failed to start: {exc}")
+                    # Flushed rather than closed: closing here would leave the
+                    # errors raised by the teardown that follows with no consumer,
+                    # which is the same failure one layer down.
+                    await drain(notifier)
+                    raise
+        except Exception:
+            if recorder is not None:
+                await self._record(
+                    lambda: recorder.failed(at=self._clock.now(), counters=self._counters())
+                )
+            raise
+        if recorder is not None:
+            await self._record(
+                lambda: recorder.stopped(at=self._clock.now(), counters=self._counters())
+            )
+        return summary
 
     async def _opened(
         self,
         stack: AsyncExitStack,
         runtime: RuntimeDirectory,
         notifier: Notifier,
+        recorder: RuntimeObservationRecorder,
         *,
         max_ticks: int | None,
     ) -> LiveRunSummary:
@@ -267,7 +297,18 @@ class LiveApplication:
 
             binding = order_stream_binding(venue)
             if binding is not None:
-                fills = StreamedFills(binding, coordinator)
+                fills = StreamedFills(
+                    binding,
+                    coordinator,
+                    before_update=lambda: self._record(
+                        lambda: recorder.update_started(at=self._clock.now())
+                    ),
+                    after_update=lambda: self._record(
+                        lambda: recorder.update_completed(
+                            at=self._clock.now(), counters=self._counters()
+                        )
+                    ),
+                )
                 stack.push_async_callback(_bounded, fills.close, "the venue order stream")
                 try:
                     await fills.open()
@@ -284,11 +325,13 @@ class LiveApplication:
 
             async with _venue_phase("reading the orders already resting"):
                 unmanaged = await self._recover(coordinator, venue)
+            self._unmanaged_orders = unmanaged
             # Said before the first decision: the ledger has just been taken
             # back from disk and the venue has just been read, and this is the
             # one moment where the two can be compared before anything acts.
             async with _venue_phase("reading the positions already open"):
                 observed = await venue.get_positions()
+            await self._reconcile_positions(coordinator, ledger, observed)
             ledger.report_disagreements(observed, now=self._clock.now())
 
             context = LiveContext(
@@ -313,7 +356,14 @@ class LiveApplication:
                 f"{'enabled' if self._composition.gate.orders_enabled else 'disabled'}",
             )
             stack.push_async_callback(_bounded, lambda: drain(notifier), "the notifier")
-            ticks = await self._drive(coordinator, context, max_ticks=max_ticks)
+            await self._record(lambda: recorder.running(at=self._clock.now()))
+            ticks = await self._drive(
+                coordinator,
+                context,
+                recorder,
+                max_ticks=max_ticks,
+            )
+            await self._record(lambda: recorder.stopping(at=self._clock.now()))
 
         return LiveRunSummary(
             ticks=ticks,
@@ -324,6 +374,24 @@ class LiveApplication:
             breached=self._breached,
             unmanaged_orders=unmanaged,
         )
+
+    def _counters(self) -> RunCounters:
+        return RunCounters(
+            submitted=self._submitted,
+            cancelled=self._cancelled,
+            suppressed=self._suppressed,
+            refused=self._refused,
+            limit_breaches=self._breached,
+            unmanaged_orders=self._unmanaged_orders,
+        )
+
+    async def _record(self, operation: Callable[[], Awaitable[None]]) -> None:
+        """Observation failure is visible in logs but never becomes a trading failure."""
+
+        try:
+            await operation()
+        except Exception:
+            logger.exception("could not publish this run's observation state")
 
     def _leverage_by_strategy(self) -> Mapping[str, int]:
         """What each strategy declared, which a fill needs and does not carry.
@@ -446,6 +514,23 @@ class LiveApplication:
             )
         return len(pending)
 
+    async def _reconcile_positions(
+        self,
+        coordinator: LiveExecutionCoordinator,
+        ledger: LivePositionLedger,
+        observed,
+    ) -> None:
+        """Durably classify every gap between strategy ownership and venue state."""
+
+        by_symbol = {position.symbol: position for position in observed}
+        symbols = sorted({*by_symbol, *(trade.pair for trade in ledger.positions())})
+        for symbol in symbols:
+            await coordinator.reconcile_position(
+                ledger.expectation(symbol),
+                by_symbol.get(symbol),
+                now=self._clock.now(),
+            )
+
     async def _observe(self, coordinator: LiveExecutionCoordinator) -> None:
         """Apply what the venue currently reports about every order still open.
 
@@ -478,6 +563,7 @@ class LiveApplication:
         self,
         coordinator: LiveExecutionCoordinator,
         context: LiveContext,
+        recorder: RuntimeObservationRecorder,
         *,
         max_ticks: int | None,
     ) -> int:
@@ -487,8 +573,15 @@ class LiveApplication:
         overran = False
         while not self._stopping.is_set() and (max_ticks is None or ticks < max_ticks):
             started = loop.time()
+            await self._record(lambda: recorder.tick_started(at=self._clock.now()))
             await self._tick(coordinator, context, self._clock.now())
             ticks += 1
+            await self._record(
+                lambda: recorder.tick_completed(
+                    at=self._clock.now(),
+                    counters=self._counters(),
+                )
+            )
             if max_ticks is not None and ticks >= max_ticks:
                 # Breaking rather than looping: the guard above would stop just
                 # as well, but only after sleeping out an interval nothing is

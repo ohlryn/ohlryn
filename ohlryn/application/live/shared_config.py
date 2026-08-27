@@ -144,7 +144,7 @@ class SharedStrategyConfig:
     capital_weight: float
     #: The backtest run this strategy was verified on. Orders open only when
     #: what is about to trade still resolves to what that run attested, so this
-    #: is the whole of the third gate -- and it is a path to something the
+    #: is the whole of the verified-run gate -- and it is a path to something the
     #: operator already produced rather than a document they have to remember
     #: to generate.
     verified_run: Path | None

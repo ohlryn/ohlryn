@@ -1,0 +1,144 @@
+# Observing a mainnet canary
+
+This runbook establishes the evidence surface needed to review a live canary.
+It does **not** authorize production access or orders. Account provisioning,
+credentials, venue endpoints, order enablement, a kill switch, a circuit
+breaker and rollback control are separate operational decisions.
+
+Read [Trading live](live-trading.md) first. Keep `runtime.orders` disabled
+through the read-only stages below.
+
+## Install and bind one known runtime
+
+Install the live and server extras:
+
+```bash
+uv sync --extra live --extra server
+```
+
+Start the live process with the approved config in one terminal. The normal
+offline form is:
+
+```bash
+ohlryn live run --config bot.jsonc
+```
+
+In another terminal, bind a public runtime id to that runtime directory. The
+path is accepted only at server startup; HTTP and WebSocket requests cannot
+supply a path.
+
+```bash
+python -m ohlryn.server \
+  --runtime canary=/absolute/path/to/runtime \
+  --host 127.0.0.1 \
+  --port 8000
+```
+
+The server is a disposable reader. It never repairs the directory, writes a
+runtime artifact or enters the trading import path. Stopping it does not stop
+the bot. The default bind is loopback because this server has no authentication
+or TLS; do not bind it publicly. A private authenticated proxy is deployment
+work outside this runbook.
+
+## Read the v1 contract
+
+Fetch a complete snapshot:
+
+```bash
+curl --fail --silent \
+  http://127.0.0.1:8000/api/v1/runtimes/canary/snapshot
+```
+
+Subscribe at `ws://127.0.0.1:8000/api/v1/runtimes/canary/ws`. The first message
+has `type: "snapshot"`. Later messages have `type: "delta"`, name both the
+previous and new revision, and contain only changed top-level sections. No
+message is sent while a revision is unchanged.
+
+The API exposes only startup-registered runtime ids, process lifecycle,
+coordinator-owned orders, strategy trades and positions, and summarized
+evidence. It does not expose filesystem paths, credentials, account ids, raw
+venue payloads or private strategy/config fields. See the validated
+[example v1 snapshot](../examples/live-observation-v1.json).
+
+Every section carries `availability`, `reason` and `value`:
+
+| State | Operator meaning |
+|---|---|
+| `available` | The named artifact supports this value. An empty list is known empty. |
+| `unknown` | Do not infer empty or healthy. The runtime may be updating, stale, or may never have recorded that artifact. |
+| `unavailable` | The runtime or artifact cannot be read safely, is corrupt, or uses an unsupported version. |
+
+Reasons are stable v1 strings: `runtime-missing`,
+`observation-not-recorded`, `artifact-not-recorded`, `artifact-corrupt`,
+`artifact-unsupported`, `runtime-updating`, `runtime-stale` and
+`actual-fee-not-recorded`. A running process becomes `runtime-stale` after
+three stated tick intervals without a completed tick. A stale process value is
+returned for diagnosis, but its availability is still `unknown`.
+
+`actual_fee` is deliberately `unknown` unless venue fee evidence is added in a
+later change. Never replace it with zero or the configured simulation fee.
+
+## Canary stages
+
+Each stage requires a clean review of the previous stage's evidence. An
+unavailable, unknown, stale or updating value at the decision point is a stop,
+not a pass.
+
+1. **P0 — offline rehearsal.** Run `live doctor`, the offline example and the
+   server against a disposable runtime. Confirm absent, missing and empty
+   states remain distinguishable and that stopping the server does not affect
+   the run.
+2. **P1 — authenticated read-only shadow.** Only after separate authorization
+   for the account and endpoint, use an isolated account and the smallest
+   approved instrument set. Keep `runtime.orders` disabled. Compare process,
+   order, position and reconciliation evidence with the venue's own read-only
+   view.
+3. **P2 — one production order per observation window. BLOCKED.** Do not enter
+   this stage until a separately reviewed safety-control change supplies a
+   kill switch and circuit breaker, and an operator explicitly approves
+   production order access. Begin with one instrument and one order in a
+   review window; increase neither size nor frequency while evidence is open.
+4. **P3 — frequency increase. BLOCKED.** Raise frequency only after multiple
+   complete review windows have no stop condition and the venue fee ledger is
+   captured separately. Each increase is a new operator decision, not a
+   consequence of this API reporting healthy values.
+
+This repository's `live.safety_limits` refuses exposure-increasing orders over
+configured notional or open-position ceilings. It is not a circuit breaker and
+does not authorize P2 or P3.
+
+## Stop conditions
+
+Stop the canary review and do not enable or increase orders when any of these
+is true:
+
+- any decision-relevant section is `unknown` or `unavailable`, including
+  `runtime-stale`, `runtime-updating`, corrupt or unsupported artifacts;
+- a revision regresses, a delta's `from_revision` does not match the last
+  accepted revision, or the WebSocket disconnects without a fresh REST
+  snapshot restoring continuity;
+- refusal, limit-breach or unmanaged-order counts increase;
+- reconciliation evidence is non-empty;
+- the API and venue disagree about an order or position;
+- actual fees are not independently available from the venue ledger;
+- the account, instrument, size, endpoint or config fingerprint differs from
+  the approved review record.
+
+The API is observational. It cannot cancel an order, stop the bot or flatten a
+position. Use the separately approved operational control, not this server, to
+act on a stop condition.
+
+## Evidence to retain
+
+For every review window, retain:
+
+- the first full snapshot and every accepted revision/delta;
+- process logs and the relevant `observation.json`, checkpoint, trade store and
+  event-log revisions;
+- the approved config and strategy component fingerprints;
+- the venue's read-only order, position and actual-fee ledger comparison;
+- start/end times, reviewer, stop-condition result and the next explicit gate.
+
+Redact credentials, account ids, absolute paths and raw venue payloads before
+sharing evidence. A zero counter is evidence only when its containing section
+is `available`; missing evidence is never zero.

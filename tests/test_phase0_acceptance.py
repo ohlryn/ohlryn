@@ -1988,6 +1988,12 @@ def test_every_ohlryn_python_source_has_one_public_owner_and_no_forbidden_import
             "owner": "ohlryn-public",
         },
         {
+            "id": "observation-server",
+            "match": "python-prefix",
+            "pattern": "ohlryn/server/",
+            "owner": "ohlryn-public",
+        },
+        {
             "id": "walk-forward-contracts",
             "match": "python-prefix",
             "pattern": "ohlryn/wfa/",

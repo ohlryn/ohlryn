@@ -13,7 +13,8 @@
 | [데이터 준비](data.md) | 파일 경로 조립 규칙, 컬럼, 런 구간, 캘린더, 가격이 아닌 시리즈 |
 | [결과 읽기](reading-results.md) | 아티팩트 데이터셋, manifest 지문, 리포트, `unavailable`의 의미 |
 | [파라미터 스케줄](parameter-schedule.md) | 워크포워드 구간 선언과 실행 |
-| [라이브 거래](live-trading.md) | 라이브 프로세스, plugin seam, 주문 앞의 세 관문 |
+| [라이브 거래](live-trading.md) | 라이브 프로세스, plugin seam, 주문 앞의 두 관문 |
+| [메인넷 canary 관측](mainnet-canary.md) | 읽기 전용 API, 증거 checklist, production stop gate |
 | [막히는 지점 진단](troubleshooting.md) | 돌리지 않고 물어보기, 거부 문구별 원인 |
 
 기본값으로 충분하지 않을 때:
@@ -29,11 +30,11 @@
 
 ## 아직 다루지 않는 것
 
-[라이브 거래](live-trading.md)가 라이브 프로세스를 처음부터 끝까지 다루지만,
-라이브 판단은 그 자체로 별도 계약입니다. 백테스트 `IStrategy`는 라이브로
-구동되지 않으므로, 백테스트가 있는 전략도 라이브 쪽은 따로 써야 합니다. 이
-가이드는 monitoring, 그리고 명세는 있지만 아직 실행 가능하지 않은 배포
-대상·계획·롤백 receipt도 다루지 않습니다.
+[라이브 거래](live-trading.md)는 백테스트와 같은 `IStrategy`를 구동하고,
+[메인넷 canary 관측](mainnet-canary.md)은 그 runtime evidence를 읽기 전용으로
+노출합니다. 이 가이드는 그 API의 operator UI·인증·공개 배포를 제공하지 않으며,
+production 주문을 열기 전에 필요한 control plane·rollback receipt·circuit
+breaker도 제공하지 않습니다.
 
 ## 더 정확한 규칙이 필요할 때
 

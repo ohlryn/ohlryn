@@ -25,6 +25,7 @@ _REPOSITORY = Path(__file__).parents[1]
 _GUIDE = _REPOSITORY / "docs" / "guide"
 _EXAMPLE = _REPOSITORY / "examples" / "live-walkthrough"
 _PAGES = (_GUIDE / "live-trading.md", _GUIDE / "live-trading.ko.md")
+_CANARY_PAGES = (_GUIDE / "mainnet-canary.md", _GUIDE / "mainnet-canary.ko.md")
 
 
 def _blocks(page: Path) -> list[str]:
@@ -132,3 +133,21 @@ def test_the_chapter_states_what_verifying_a_run_does_not_prove() -> None:
         assert "verified_run" in body, page.name
         assert "build receipt" in body, page.name
     assert any("build receipt" in check for check in DEFERRED_CHECKS)
+
+
+def test_canary_runbook_keeps_production_and_control_outside_the_api_gate() -> None:
+    """관측 API의 healthy 값이 production 주문 승인으로 읽혀서는 안 된다."""
+
+    required = (
+        "/api/v1/runtimes/canary/snapshot",
+        "/api/v1/runtimes/canary/ws",
+        "runtime-stale",
+        "actual-fee-not-recorded",
+        "circuit breaker",
+        "BLOCKED",
+    )
+    for page in _CANARY_PAGES:
+        body = page.read_text(encoding="utf-8")
+        for phrase in required:
+            assert phrase in body, f"{page.name}: {phrase!r}가 빠졌다"
+        assert "127.0.0.1" in body

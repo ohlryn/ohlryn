@@ -42,6 +42,7 @@ from ohlryn.live import (
     ExecutionEvent,
     ExecutionEventKind,
     OrderSide,
+    PositionExpectation,
 )
 from ohlryn.models.trade import Order, OrderType, PositionEffect, PositionSide, Trade
 
@@ -130,6 +131,20 @@ class LivePositionLedger:
         """The signed quantity every strategy together holds of one instrument."""
 
         return sum(trade.current_amount * trade.side.value for trade in self.positions(pair))
+
+    def expectation(self, pair: str) -> PositionExpectation | None:
+        """The account position implied by every strategy's durable ledger."""
+
+        quantity = self.net(pair)
+        if abs(quantity) <= NET_TOLERANCE:
+            return None
+        return PositionExpectation(
+            symbol=pair,
+            direction=(
+                ExchangePositionDirection.LONG if quantity > 0 else ExchangePositionDirection.SHORT
+            ),
+            quantity=abs(quantity),
+        )
 
     async def apply_fill(
         self,
