@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import re
 from datetime import UTC, datetime
+from itertools import pairwise
 from pathlib import Path
 
 import pytest
@@ -363,6 +364,157 @@ def test_a_venue_position_no_strategy_accounts_for_is_reported_at_startup(
     assert any("the venue reports 3" in record.getMessage() for record in caplog.records), [
         record.getMessage() for record in caplog.records
     ]
+
+
+def test_a_shared_account_stays_tradeable_while_external_activity_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """External account activity is evidence, never strategy ownership or a gate."""
+
+    import asyncio
+    import sqlite3
+    from dataclasses import replace
+
+    import _live_driver_fixtures
+
+    from ohlryn.application.live.observation import LiveObservationReader, ProcessStatus
+    from ohlryn.live import (
+        ExchangeOrder,
+        ExchangePositionSide,
+        OrderStatus,
+        TimeInForce,
+    )
+    from ohlryn.models.trade import OrderType
+
+    other_pair = "MANUAL/USDT:USDT"
+    venues = []
+
+    class SharedAccountVenue(_live_driver_fixtures.ReplayVenue):
+        def __init__(self) -> None:
+            super().__init__(_live_driver_fixtures.candles(), reveals=True)
+            self._account_snapshots = 0
+            self._position_snapshots = 0
+            self.cancelled_client_ids: list[str | None] = []
+            self._apply_fill(other_pair, OrderSide.BUY, 2.0, 50.0)
+            self._apply_fill(PAIR, OrderSide.BUY, 0.125, 100.0)
+            self.orders["manual-startup"] = self._manual_order(
+                "manual-startup", OrderType.STOP_MARKET
+            )
+
+        async def get_positions(self):
+            self._position_snapshots += 1
+            return await super().get_positions()
+
+        def _manual_order(self, client_order_id: str, order_type: OrderType) -> ExchangeOrder:
+            return ExchangeOrder(
+                order_id=client_order_id,
+                client_order_id=client_order_id,
+                symbol=PAIR,
+                status=OrderStatus.PENDING,
+                type=order_type,
+                side=OrderSide.BUY,
+                position_side=ExchangePositionSide.BOTH,
+                price=100.0,
+                avg_price=0.0,
+                orig_qty=0.25,
+                exec_qty=0.0,
+                exec_quote=0.0,
+                time_in_force=TimeInForce.GTC,
+                updated_at=self.now,
+            )
+
+        async def get_open_orders(self, symbol: str | None = None) -> list[ExchangeOrder]:
+            self._account_snapshots += 1
+            if self._account_snapshots == 2:
+                self.orders["manual-startup"] = replace(
+                    self.orders["manual-startup"], status=OrderStatus.CANCELED
+                )
+                manual_fill = self._manual_order("manual-fill", OrderType.LIMIT)
+                self.orders[manual_fill.client_order_id] = manual_fill
+            elif self._account_snapshots == 3:
+                manual_cancel = self._manual_order("manual-cancel", OrderType.STOP_MARKET)
+                self.orders[manual_cancel.client_order_id] = manual_cancel
+
+            snapshot = await super().get_open_orders(symbol)
+            if self._account_snapshots == 2:
+                manual_fill = self.orders["manual-fill"]
+                self._apply_fill(PAIR, manual_fill.side, manual_fill.orig_qty, 100.0)
+                self.orders["manual-fill"] = replace(
+                    manual_fill,
+                    status=OrderStatus.FILLED,
+                    avg_price=100.0,
+                    exec_qty=manual_fill.orig_qty,
+                    exec_quote=manual_fill.orig_qty * 100.0,
+                )
+            elif self._account_snapshots == 3:
+                self.orders["manual-cancel"] = replace(
+                    self.orders["manual-cancel"], status=OrderStatus.CANCELED
+                )
+            return snapshot
+
+        async def cancel_order(
+            self,
+            symbol: str,
+            order_id: str | None = None,
+            client_order_id: str | None = None,
+        ) -> dict:
+            self.cancelled_client_ids.append(client_order_id)
+            return await super().cancel_order(symbol, order_id, client_order_id)
+
+    def shared_account(**credentials: object) -> SharedAccountVenue:
+        venue = SharedAccountVenue()
+        venues.append(venue)
+        return venue
+
+    monkeypatch.setattr(_live_driver_fixtures, "make_replay_connector", shared_account)
+    config = _run_config(tmp_path, orders=True)
+
+    assert main(["live", "run", "--config", str(config), "--max-ticks", str(_TICKS)]) == 0
+
+    (venue,) = venues
+    assert venue._account_snapshots == _TICKS + 1
+    assert venue._position_snapshots == _TICKS + 1
+    assert venue.orders["manual-startup"].status is OrderStatus.CANCELED
+    assert venue.orders["manual-fill"].status is OrderStatus.FILLED
+    assert venue.orders["manual-cancel"].status is OrderStatus.CANCELED
+    assert not {"manual-startup", "manual-fill", "manual-cancel"} & set(venue.cancelled_client_ids)
+    assert _submitted(tmp_path)
+
+    snapshot = asyncio.run(LiveObservationReader(tmp_path / "runtime").snapshot())
+    assert snapshot.process.value is not None
+    assert snapshot.process.value.status is ProcessStatus.STOPPED
+    assert snapshot.process.value.ticks == _TICKS
+    assert snapshot.evidence.value is not None
+    assert snapshot.evidence.value.unmanaged_orders == 3
+    reconciliations = snapshot.evidence.value.reconciliations.value
+    assert reconciliations is not None
+    assert any(event.instrument_id == other_pair for event in reconciliations)
+    assert any(event.instrument_id == PAIR for event in reconciliations)
+
+    by_instrument: dict[str, list[tuple[object, ...]]] = {}
+    for event in reconciliations:
+        by_instrument.setdefault(event.instrument_id, []).append(
+            (
+                event.kind,
+                event.expected_direction,
+                event.expected_quantity,
+                event.observed_direction,
+                event.observed_quantity,
+            )
+        )
+    assert all(
+        previous != current
+        for evidence in by_instrument.values()
+        for previous, current in pairwise(evidence)
+    )
+    assert len(by_instrument[PAIR]) >= 2
+
+    with sqlite3.connect(tmp_path / "runtime" / "trades.db") as connection:
+        owned_client_ids = {
+            row[0] for row in connection.execute("SELECT client_order_id FROM orders")
+        }
+    assert owned_client_ids
+    assert not {"manual-startup", "manual-fill", "manual-cancel"} & owned_client_ids
 
 
 def test_a_fill_reaches_the_ledger_and_the_event_log_together(tmp_path: Path) -> None:

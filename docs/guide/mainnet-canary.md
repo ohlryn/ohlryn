@@ -89,10 +89,10 @@ not a pass.
    states remain distinguishable and that stopping the server does not affect
    the run.
 2. **P1 — authenticated read-only shadow.** Only after separate authorization
-   for the account and endpoint, use an isolated account and the smallest
-   approved instrument set. Keep `runtime.orders` disabled. Compare process,
-   order, position and reconciliation evidence with the venue's own read-only
-   view.
+   for the account and endpoint, use the approved account and the smallest
+   approved instrument set. The account need not be exclusive to Ohlryn. Keep
+   `runtime.orders` disabled. Compare process, order, position and
+   reconciliation evidence with the venue's own read-only view.
 3. **P2 — one production order per observation window. BLOCKED.** Do not enter
    this stage until a separately reviewed safety-control change supplies a
    kill switch and circuit breaker, and an operator explicitly approves
@@ -107,6 +107,21 @@ This repository's `live.safety_limits` refuses exposure-increasing orders over
 configured notional or open-position ceilings. It is not a circuit breaker and
 does not authorize P2 or P3.
 
+## Advisory collision evidence
+
+Non-empty reconciliation evidence and an increased unmanaged-order count mean
+that the shared account changed outside Ohlryn. Review and retain them, but do
+not stop the process, close the order gate, or block a strategy tick for that
+reason alone. The venue is authoritative for actual account state; the
+strategy ledger remains authoritative only for attribution of Ohlryn-owned
+fills. Do not adopt an external quantity into a strategy, overwrite the venue
+with the ledger, or cancel, replace or flatten an external order.
+
+This allowance is not permission to enable or increase orders. Verified-run,
+explicit order enablement, credentials and account binding, margin/leverage,
+`max_notional`, `max_open_positions`, connector failures and every stage gate
+below remain independent.
+
 ## Stop conditions
 
 Stop the canary review and do not enable or increase orders when any of these
@@ -117,16 +132,14 @@ is true:
 - a revision regresses, a delta's `from_revision` does not match the last
   accepted revision, or the WebSocket disconnects without a fresh REST
   snapshot restoring continuity;
-- refusal, limit-breach or unmanaged-order counts increase;
-- reconciliation evidence is non-empty;
-- the API and venue disagree about an order or position;
+- refusal or limit-breach counts increase;
 - actual fees are not independently available from the venue ledger;
 - the account, instrument, size, endpoint or config fingerprint differs from
   the approved review record.
 
 The API is observational. It cannot cancel an order, stop the bot or flatten a
 position. Use the separately approved operational control, not this server, to
-act on a stop condition.
+act on a stop condition. A collision advisory is not itself such a condition.
 
 ## Evidence to retain
 

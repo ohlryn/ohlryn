@@ -67,12 +67,15 @@ from ohlryn.application.live.trade_store import SqliteTradeStore
 from ohlryn.live import (
     Clock,
     EventSink,
+    ExchangeOrder,
+    ExchangePosition,
     ExecutionPolicy,
     ExecutionRepository,
     IExchange,
     LiveExecutionCoordinator,
     MarginMode,
     OrderIntent,
+    PositionReconciliationKind,
     SystemClock,
 )
 
@@ -122,7 +125,7 @@ async def run_live_application(
     application = LiveApplication(composition, clock=clock or SystemClock())
     summary = await application.run(max_ticks=max_ticks)
     if summary.unmanaged_orders:
-        print(f"unmanaged orders left in the runtime directory: {summary.unmanaged_orders}")
+        print(f"unmanaged orders observed and left untouched: {summary.unmanaged_orders}")
     print(
         f"stopped after {summary.ticks} tick{'' if summary.ticks == 1 else 's'}: "
         f"{summary.submitted} submitted, {summary.cancelled} cancelled, "
@@ -170,6 +173,9 @@ class LiveApplication:
         self._refused = 0
         self._breached = 0
         self._unmanaged_orders = 0
+        self._passive_recovered_orders = 0
+        self._external_order_ids: set[tuple[str, str, str]] = set()
+        self._logged_position_evidence: dict[str, tuple[object, ...]] = {}
         # The operator's own limits, per strategy, read once. Empty for a
         # config that states none, which is every config that has not asked to
         # be bounded.
@@ -248,7 +254,6 @@ class LiveApplication:
         # swallowed an exception would otherwise turn a failed run into an
         # UnboundLocalError here, which reports nothing about what went wrong.
         ticks = 0
-        unmanaged = 0
         if True:
             repository = self._repository(runtime)
             event_sink = self._event_sink(runtime)
@@ -324,15 +329,13 @@ class LiveApplication:
                 await self._bind_margin(venue)
 
             async with _venue_phase("reading the orders already resting"):
-                unmanaged = await self._recover(coordinator, venue)
-            self._unmanaged_orders = unmanaged
+                await self._recover(coordinator, venue)
             # Said before the first decision: the ledger has just been taken
             # back from disk and the venue has just been read, and this is the
             # one moment where the two can be compared before anything acts.
             async with _venue_phase("reading the positions already open"):
                 observed = await venue.get_positions()
             await self._reconcile_positions(coordinator, ledger, observed)
-            ledger.report_disagreements(observed, now=self._clock.now())
 
             context = LiveContext(
                 now=self._clock.now(),
@@ -372,7 +375,7 @@ class LiveApplication:
             suppressed=self._suppressed,
             refused=self._refused,
             breached=self._breached,
-            unmanaged_orders=unmanaged,
+            unmanaged_orders=self._unmanaged_orders,
         )
 
     def _counters(self) -> RunCounters:
@@ -499,10 +502,11 @@ class LiveApplication:
             )
         return adapter
 
-    async def _recover(self, coordinator: LiveExecutionCoordinator, venue) -> int:
+    async def _recover(self, coordinator: LiveExecutionCoordinator, venue: IExchange) -> None:
         """Restore the last checkpoint and reconcile it against what the venue shows."""
 
-        restored = await coordinator.recover(list(await venue.get_open_orders()))
+        exchange_snapshot = list(await venue.get_open_orders())
+        restored = await coordinator.recover(exchange_snapshot)
         pending = [order for order in restored if not order.status.is_terminal]
         if pending and not self._composition.gate.orders_enabled:
             logger.warning(
@@ -512,24 +516,76 @@ class LiveApplication:
                 "the directory over",
                 len(pending),
             )
-        return len(pending)
+        self._passive_recovered_orders = (
+            0 if self._composition.gate.orders_enabled else len(pending)
+        )
+        self._unmanaged_orders = self._passive_recovered_orders
+        self._remember_external_orders(coordinator, exchange_snapshot)
+
+    def _remember_external_orders(
+        self,
+        coordinator: LiveExecutionCoordinator,
+        observed: Sequence[ExchangeOrder],
+    ) -> None:
+        """Count venue orders this coordinator does not own, without acting on them."""
+
+        managed = coordinator.orders()
+        managed_client_ids = {order.client_order_id for order in managed}
+        managed_order_ids = {order.order_id for order in managed if order.order_id is not None}
+        external_ids = {
+            (order.symbol, order.client_order_id, order.order_id)
+            for order in observed
+            if order.client_order_id not in managed_client_ids
+            and order.order_id not in managed_order_ids
+        }
+        new_ids = external_ids - self._external_order_ids
+        if new_ids:
+            logger.warning(
+                "the venue reports %d open order(s) this run does not own; "
+                "they are observed and left untouched",
+                len(new_ids),
+            )
+            self._unmanaged_orders += len(new_ids)
+        self._external_order_ids = external_ids
 
     async def _reconcile_positions(
         self,
         coordinator: LiveExecutionCoordinator,
         ledger: LivePositionLedger,
-        observed,
+        observed: Sequence[ExchangePosition],
     ) -> None:
-        """Durably classify every gap between strategy ownership and venue state."""
+        """Durably classify each changed gap between ledger and venue state."""
 
         by_symbol = {position.symbol: position for position in observed}
-        symbols = sorted({*by_symbol, *(trade.pair for trade in ledger.positions())})
+        symbols = sorted(
+            {
+                *by_symbol,
+                *(trade.pair for trade in ledger.positions()),
+                *self._logged_position_evidence,
+            }
+        )
         for symbol in symbols:
-            await coordinator.reconcile_position(
-                ledger.expectation(symbol),
-                by_symbol.get(symbol),
+            expected = ledger.expectation(symbol)
+            venue_position = by_symbol.get(symbol)
+            reconciliation = await coordinator.reconcile_position(
+                expected,
+                venue_position,
                 now=self._clock.now(),
             )
+            if reconciliation.kind is PositionReconciliationKind.MATCHED:
+                self._logged_position_evidence.pop(symbol, None)
+                continue
+            evidence = (
+                reconciliation.kind,
+                None if expected is None else expected.direction,
+                None if expected is None else expected.quantity,
+                None if venue_position is None else venue_position.direction,
+                None if venue_position is None else venue_position.position_amount,
+            )
+            if self._logged_position_evidence.get(symbol) == evidence:
+                continue
+            self._logged_position_evidence[symbol] = evidence
+            ledger.report_disagreement(symbol, venue_position, now=self._clock.now())
 
     async def _observe(self, coordinator: LiveExecutionCoordinator) -> None:
         """Apply what the venue currently reports about every order still open.
@@ -556,6 +612,18 @@ class LiveApplication:
             )
             if observation is not None:
                 await coordinator.on_exchange_update(observation)
+
+    async def _observe_account(
+        self,
+        coordinator: LiveExecutionCoordinator,
+        ledger: LivePositionLedger,
+    ) -> None:
+        """Refresh advisory account evidence once per strategy tick."""
+
+        observed_positions = await self._composition.venue.get_positions()
+        await self._reconcile_positions(coordinator, ledger, observed_positions)
+        observed_orders = list(await self._composition.venue.get_open_orders())
+        self._remember_external_orders(coordinator, observed_orders)
 
     # ---- the loop --------------------------------------------------------
 
@@ -617,6 +685,11 @@ class LiveApplication:
         context: LiveContext,
         now: datetime,
     ) -> None:
+        try:
+            await self._observe_account(coordinator, context.ledger)
+        except Exception:
+            logger.exception("live account observation failed for this tick")
+
         try:
             if self._composition.gate.orders_enabled:
                 await coordinator.tick(now)

@@ -290,30 +290,42 @@ class LivePositionLedger:
             position.symbol: position for position in observed
         }
         for pair in sorted({*by_pair, *(trade.pair for trade in self.positions())}):
-            gap = self.disagreement(pair, by_pair.get(pair))
-            if abs(gap) <= NET_TOLERANCE:
-                continue
-            last_fill = self._last_fill.get(pair)
-            if now is not None and last_fill is not None and now - last_fill <= grace:
-                logger.info(
-                    "%s: this run's strategies together hold %g and the venue reports %g. "
-                    "A fill landed %.1fs ago, so this is most likely the venue's position "
-                    "endpoint catching up; it is reported again as a warning if it lasts",
-                    pair,
-                    self.net(pair),
-                    _signed(by_pair.get(pair)),
-                    (now - last_fill).total_seconds(),
-                )
-                continue
-            logger.warning(
-                "%s: this run's strategies together hold %g and the venue reports %g, a "
-                "difference of %g. One of the two is wrong and this run does not guess "
-                "which; check the account before enabling orders",
+            self.report_disagreement(pair, by_pair.get(pair), now=now, grace=grace)
+
+    def report_disagreement(
+        self,
+        pair: str,
+        observed: ExchangePosition | None,
+        *,
+        now: datetime | None = None,
+        grace: timedelta = RECENT_FILL_GRACE,
+    ) -> None:
+        """Say so once for one account snapshot the caller found changed."""
+
+        gap = self.disagreement(pair, observed)
+        if abs(gap) <= NET_TOLERANCE:
+            return
+        last_fill = self._last_fill.get(pair)
+        if now is not None and last_fill is not None and now - last_fill <= grace:
+            logger.info(
+                "%s: this run's strategies together hold %g and the venue reports %g. "
+                "A fill landed %.1fs ago, so endpoint lag is one possible cause; the "
+                "difference remains advisory while the venue stays authoritative",
                 pair,
                 self.net(pair),
-                _signed(by_pair.get(pair)),
-                gap,
+                _signed(observed),
+                (now - last_fill).total_seconds(),
             )
+            return
+        logger.warning(
+            "%s: this run's strategies together hold %g and the venue reports %g, a "
+            "difference of %g. The venue remains authoritative for actual account state "
+            "and the ledger remains strategy attribution; this advisory does not stop orders",
+            pair,
+            self.net(pair),
+            _signed(observed),
+            gap,
+        )
 
 
 def _signed(position: ExchangePosition | None) -> float:

@@ -83,9 +83,9 @@ unavailable·unknown·stale·updating은 통과가 아니라 정지다.
    대상으로 한 server를 실행한다. absent·missing·empty가 서로 구분되고 server를
    멈춰도 run에 영향이 없음을 확인한다.
 2. **P1 — 인증된 읽기 전용 shadow.** 계좌와 endpoint 접근을 별도로 승인받은 뒤에만
-   격리 계좌와 승인된 최소 instrument set을 사용한다. `runtime.orders`는
-   `disabled`로 둔다. process·order·position·reconciliation evidence를 거래소의
-   읽기 전용 화면과 대조한다.
+   승인된 계좌와 최소 instrument set을 사용한다. 계좌는 Ohlryn 전용일 필요가 없다.
+   `runtime.orders`는 `disabled`로 둔다. process·order·position·reconciliation
+   evidence를 거래소의 읽기 전용 화면과 대조한다.
 3. **P2 — 관측 window당 production 주문 한 건. BLOCKED.** 별도 review를 통과한
    safety-control change가 kill switch와 circuit breaker를 제공하고 운영자가
    production 주문 접근을 명시적으로 승인하기 전에는 진입하지 않는다. instrument
@@ -99,6 +99,19 @@ unavailable·unknown·stale·updating은 통과가 아니라 정지다.
 이 repository의 `live.safety_limits`는 설정된 notional·open-position 상한을 넘는
 노출 증가 주문을 거부한다. circuit breaker가 아니며 P2·P3을 승인하지 않는다.
 
+## Advisory collision evidence
+
+비어 있지 않은 reconciliation evidence와 증가한 unmanaged-order count는 공유 계좌가
+Ohlryn 밖에서 바뀌었다는 뜻이다. 검토하고 보존하되 그것만으로 process를 멈추거나
+order gate를 닫거나 strategy tick을 막지 않는다. 실제 계좌 state는 거래소가
+authoritative source이고, strategy ledger는 Ohlryn-owned fill의 귀속에 대해서만
+정본이다. 외부 수량을 전략에 채택하거나 ledger로 거래소 상태를 덮어쓰거나 외부
+주문을 cancel·replace·flatten하지 않는다.
+
+이 허용은 주문을 enable하거나 늘릴 권한이 아니다. verified-run, explicit order
+enable, credential·account binding, margin/leverage, `max_notional`,
+`max_open_positions`, connector failure와 아래 stage gate는 서로 독립적으로 유지된다.
+
 ## Stop condition
 
 다음 중 하나라도 참이면 canary review를 멈추고 주문을 열거나 늘리지 않는다.
@@ -107,14 +120,13 @@ unavailable·unknown·stale·updating은 통과가 아니라 정지다.
   `runtime-updating`, corrupt·unsupported artifact를 포함한다.
 - revision이 역행하거나, delta의 `from_revision`이 마지막 수락 revision과 다르거나,
   WebSocket이 끊긴 뒤 새 REST snapshot으로 연속성을 회복하지 못했다.
-- refusal·limit-breach·unmanaged-order count가 늘었다.
-- reconciliation evidence가 비어 있지 않다.
-- API와 거래소의 order·position이 서로 다르다.
+- refusal·limit-breach count가 늘었다.
 - 실제 fee를 거래소 ledger에서 독립적으로 확보하지 못했다.
 - account·instrument·size·endpoint·config fingerprint가 승인된 review record와 다르다.
 
 API는 관측 전용이다. 주문을 취소하거나 bot을 멈추거나 position을 평탄화할 수 없다.
 stop condition에는 이 server가 아니라 별도로 승인된 운영 control로 대응한다.
+collision advisory 자체는 stop condition이 아니다.
 
 ## 남길 evidence
 

@@ -408,6 +408,7 @@ class LiveExecutionCoordinator:
         self._pending_events: list[ExecutionEvent] = []
         self._revision = 0
         self._position_event_sequence = 0
+        self._emitted_position_evidence: dict[str, tuple[object, ...]] = {}
 
     def get_order(self, client_order_id: str) -> ExecutionOrderSnapshot | None:
         """Return an immutable read model without exposing lifecycle storage."""
@@ -772,7 +773,19 @@ class LiveExecutionCoordinator:
                 kind = PositionReconciliationKind.MATCHED
 
             result = PositionReconciliation(kind, expected, observed)
-            if kind is not PositionReconciliationKind.MATCHED:
+            evidence = (
+                kind,
+                None if expected is None else expected.direction,
+                None if expected is None else expected.quantity,
+                None if observed is None else observed.direction,
+                None if observed is None else observed.position_amount,
+            )
+            key = _pair_key(symbol)
+            changed = self._emitted_position_evidence.get(key) != evidence
+            if kind is PositionReconciliationKind.MATCHED:
+                self._emitted_position_evidence.pop(key, None)
+            elif changed:
+                self._emitted_position_evidence[key] = evidence
                 self._append_position_event(result, symbol, current)
                 await self._save_and_flush()
             return result

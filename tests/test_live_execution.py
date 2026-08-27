@@ -585,9 +585,16 @@ async def test_missing_position_is_deferred_during_the_recent_fill_grace() -> No
         sink.events[-1].position_reconciliation is PositionReconciliationKind.DEFERRED_RECENT_FILL
     )
 
-    clock.current += timedelta(seconds=30)
+    delivered = len(sink.events)
+    clock.current += timedelta(seconds=1)
+    repeated = await coordinator.reconcile_position(expected, None, now=clock.current)
+    assert repeated.kind is PositionReconciliationKind.DEFERRED_RECENT_FILL
+    assert len(sink.events) == delivered
+
+    clock.current += timedelta(seconds=29)
     stale = await coordinator.reconcile_position(expected, None, now=clock.current)
     assert stale.kind is PositionReconciliationKind.MISSING
+    assert len(sink.events) == delivered + 1
 
 
 @pytest.mark.asyncio

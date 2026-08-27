@@ -221,7 +221,7 @@ async def test_the_ledger_comes_back_from_its_store(store, tmp_path: Path) -> No
 
 
 async def test_a_sum_that_has_parted_from_the_venue_is_reported(store, caplog) -> None:
-    """Neither side is adopted. Which one is wrong is an operator's call."""
+    """Neither authority overwrites the other; their difference stays visible."""
 
     ledger = LivePositionLedger(store)
     await _fill(ledger, "momentum", quantity=2.0, client_order_id="momentum:1")
@@ -233,15 +233,14 @@ async def test_a_sum_that_has_parted_from_the_venue_is_reported(store, caplog) -
     assert any("difference of 3" in record.getMessage() for record in caplog.records)
 
 
-async def test_a_gap_seconds_after_a_fill_is_not_reported_as_an_account_problem(
+async def test_a_gap_seconds_after_a_fill_names_endpoint_lag_as_one_possible_cause(
     store, caplog
 ) -> None:
     """The one case where the two are expected to differ.
 
     A venue's position endpoint is a separate read from the fill stream and
-    catches up afterwards. Telling an operator to check the account every time
-    a position opens teaches them to stop reading the line, so the same gap is
-    said differently while it is still explained by a fill that has just landed.
+    catches up afterwards. External activity is also possible, so the message
+    names lag without turning that explanation into an ownership assumption.
     """
 
     ledger = LivePositionLedger(store)
@@ -252,7 +251,9 @@ async def test_a_gap_seconds_after_a_fill_is_not_reported_as_an_account_problem(
         ledger.report_disagreements([_venue(0.0)], now=_AT + timedelta(seconds=5))
 
     assert not [record for record in caplog.records if record.levelname == "WARNING"]
-    assert any("catching up" in record.getMessage() for record in caplog.records)
+    assert any(
+        "endpoint lag is one possible cause" in record.getMessage() for record in caplog.records
+    )
 
 
 async def test_a_gap_that_outlasts_the_grace_is_reported_as_one(store, caplog) -> None:
@@ -265,7 +266,7 @@ async def test_a_gap_that_outlasts_the_grace_is_reported_as_one(store, caplog) -
         ledger.report_disagreements([_venue(0.0)], now=_AT + timedelta(minutes=5))
 
     assert any(
-        record.levelname == "WARNING" and "check the account" in record.getMessage()
+        record.levelname == "WARNING" and "does not stop orders" in record.getMessage()
         for record in caplog.records
     )
 
@@ -279,7 +280,7 @@ async def test_without_a_clock_every_gap_is_reported(store, caplog) -> None:
     with caplog.at_level("WARNING", logger="ohlryn.live"):
         ledger.report_disagreements([_venue(0.0)])
 
-    assert any("check the account" in record.getMessage() for record in caplog.records)
+    assert any("does not stop orders" in record.getMessage() for record in caplog.records)
 
 
 async def test_an_agreeing_sum_says_nothing(store, caplog) -> None:

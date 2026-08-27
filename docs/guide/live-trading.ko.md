@@ -308,7 +308,8 @@ driver가 tick마다, 종목마다 그것으로 하는 일:
    신호 컬럼을 0으로 놓고, `calculate_entry_trend`와 `calculate_exit_trend`.
 4. 마지막으로 닫힌 행을 **읽는다**. 그 행이 결정이다. 백테스트가 직전 캔들의
    신호를 읽어 이번 캔들에 행동하는 것과 정확히 같다.
-5. 거래소가 그 종목에 대해 보고하는 **포지션을 읽는다**.
+5. Ohlryn이 소유한 주문의 체결만으로 만든 귀속 원장에서 **이 전략의 포지션을
+   읽는다**.
 6. 백테스트가 캔들을 푸는 순서로 **결정한다.** 포지션이 없고 행이 진입이라
    말하면 어디서 들어가고 싶은지 묻는다. 시장가보다 위의 `long_entry_target`은
    돌파이며, 지금 들어가는 대신 그 레벨에서 기다린다 — 백테스트가 캔들에게 묻는
@@ -322,6 +323,29 @@ driver가 tick마다, 종목마다 그것으로 하는 일:
 주문에는 전략, 종목, 어떤 결정인지, 그리고 그 결정을 만든 캔들에서 파생된
 client order id가 붙는다. 세는 것도 시계를 읽는 것도 없으므로 재시작한
 프로세스는 같은 id를 계산하고, 두 번째 주문 대신 자기 주문을 찾아낸다.
+
+### 공유 계좌와 authoritative 거래소 상태
+
+라이브 계좌가 Ohlryn 전용이라고 가정하지 않는다. startup 전에도, 어느 tick
+중에도 사람이나 다른 시스템이 주문·체결·취소·포지션 변경을 만들 수 있다. 계좌가
+실제로 무엇을 보유하고 어떤 주문이 열려 있는지는 거래소 snapshot이 정본이다.
+전략 원장은 다른 질문에 답한다. Ohlryn-owned fill을 전략별로 귀속해 그 전략이
+판단할 포지션과 PnL을 정한다.
+
+runner는 startup과 매 tick에 포지션과 미체결 주문을 읽는다. 포지션 차이는
+advisory reconciliation event가 된다. expected/observed direction과 quantity가
+같으면 다시 발행하지 않고, 수량이나 방향이 바뀌면 새 evidence를 남긴다.
+coordinator가 소유하지 않은 미체결 주문은 identity가 새로 관측될 때마다 누적
+`unmanaged_orders` evidence를 올린다. 뒤이은 외부 체결·취소로 open snapshot에서
+사라져도 그 관측 이력은 남는다. 읽기 전용 실행이 수동적으로 남겨야 하는 복구된
+Ohlryn 주문도 이 counter에 포함된다. Ohlryn은 외부 주문을 가져오거나 취소·교체·
+flatten하지 않는다.
+
+같은 symbol 충돌은 order gate를 닫거나 strategy tick을 멈추지 않는다. Ohlryn은
+verified-run, 명시적 order enable, account binding, margin/leverage, safety limit을
+그대로 거쳐 전략 주문을 제출한다. 이후 one-way netting, reduce-only 강제, rejection의
+실제 결과는 거래소가 판정하고 Ohlryn은 그 결과를 관측한다. 실제 계좌 상태를
+감추려고 전략 원장을 바꾸거나 외부 수량을 임의 전략 trade로 채택하지 않는다.
 
 ### stop loss와 take profit을 어디서 강제하는가
 
@@ -375,8 +399,8 @@ stop과 target은 나란히 상주하며, 하나가 움직여도 다른 하나�
   상주가 계획이고, 그 마감은 인내의 한계가 아니라 폴링 주기다.
 
 실행이 하지 **않는** 것: 자기가 걸지 않은 조건부 주문은 취소하지 않는다.
-checkpoint를 잃은 프로세스가 남겼거나 손으로 건 것은 시작 시점에 보고하고
-그대로 둔다 — 원장이 설명 못 하는 포지션에 취하는 것과 같은 태도다.
+checkpoint를 잃은 프로세스가 남겼거나 손으로 건 것은 startup과 이후 tick에서
+관측하고 그대로 둔다 — 원장이 설명 못 하는 포지션에 취하는 것과 같은 태도다.
 
 ### driver가 구동하는 것과 거부하는 것
 
@@ -422,7 +446,7 @@ parameter schedule은 백테스트와 같은 builder로 해석한다. 매 tick �
 | 파일 | 무엇인가 | 언제 생기는가 |
 |---|---|---|
 | `live.lock` | 배타적 소유권. 같은 디렉터리를 쓰는 두 번째 프로세스는 거부된다. coordinator 둘이 각자 주문 장부를 소유한다고 믿게 되기 때문이다 | 모든 실행 |
-| `observation.json` | 원자적인 process generation·lifecycle·마지막 완료 tick·거부/상한 counter. 일관된 read snapshot의 guard이며 credential·account id·전략 config를 담지 않는다 | 모든 실행. 관측 저장 자체가 실패하면 빠질 수 있지만 그 실패는 로그에 남고 거래를 멈추지 않는다 |
+| `observation.json` | 원자적인 process generation·lifecycle·마지막 완료 tick·거부/상한/unmanaged-order counter. 일관된 read snapshot의 guard이며 credential·account id·전략 config를 담지 않는다 | 모든 실행. 관측 저장 자체가 실패하면 빠질 수 있지만 그 실패는 로그에 남고 거래를 멈추지 않는다 |
 | `checkpoint.json` | aggregate 하나. 변경마다 원자적으로 교체된다. 어떤 crash 뒤에도 이전 상태 아니면 새 상태이며 그 중간은 없다 | 저장할 주문 상태나 position-reconciliation evidence가 생긴 뒤 |
 | `trades.db` | 실행의 trade와 전략이 `Repository`로 저장한 상태. 변경마다 한 행씩 쓰는 SQLite | 모든 실행 |
 | `events.jsonl` | 배달된 실행·reconciliation 이벤트 한 줄씩 | 둘 중 하나가 이벤트를 만든 뒤 |
@@ -566,6 +590,12 @@ verified-run 대조가 수정된 전략 의미를 거래하지 못하게 하는 
   정직함의 대가는 tick마다 열린 주문 하나당 거래소 읽기 한 번이고 backoff는
   없다. 짧은 간격으로 주문 장부 위에 오래 띄워 두면 실제 요청 예산을 쓴다.
   오래 지켜볼 때는 `tick_interval_seconds`를 늘려라.
+- **계좌 evidence는 tick마다 고정된 요청 예산을 쓴다.** runtime 외부 활동을 정적인
+  계좌로 오해하지 않도록 모든 실행은 startup과 매 tick에 connector의
+  `get_positions`와 `get_open_orders`를 각각 한 번 부른다. connector는
+  `get_open_orders`를 일반·조건부 주문 endpoint로 나눠 호출할 수 있다. 이는 위의
+  Ohlryn-owned 미체결 주문별 read에 추가되는 비용이다. 거래소 rate limit에 맞춰
+  `tick_interval_seconds`를 정하라.
 - **요구한 testnet이 언제나 받은 testnet은 아니다.** 임의 키워드를 받는
   커넥터는 그 요구를 삼킬 수 있다. `live doctor`가 확인된 것과 확인되지 않은
   것을 구분하니, 확인되지 않은 것은 모르는 것으로 다뤄라.
@@ -598,9 +628,10 @@ verified-run 대조가 수정된 전략 의미를 거래하지 못하게 하는 
   결정하지 않는다.
 - **실행이 열지 않은 포지션은 채택하지도, 교정하지도 않는다.** 각 전략의 포지션은
   자기 체결이 만든 것이므로, 어느 전략도 설명하지 못하는 거래소 보유분은 합과
-  거래소 사이의 불일치로 드러난다. 실행은 시작 시점에 그것을 보고하고 어느
-  숫자로도 행동하지 않는다 — 거래소 숫자를 채택하면 남의 포지션을 다음에 건드린
-  전략에 귀속시키게 되고, 무시하면 존재하지 않는 장부로 거래하게 된다.
+  거래소 사이의 불일치로 드러난다. 실행은 startup과 runtime 변경 때 그것을
+  보고한다. 충돌 자체는 주문이나 tick을 막지 않는다 — 거래소 숫자를 채택하면
+  남의 포지션을 다음에 건드린 전략에 귀속시키게 되고, 덮어쓰면 존재하지 않는
+  장부로 거래하게 된다.
 - **체결 수수료는 trade에 기록되지 않는다.** 체결이 실려 오는 execution event가
   거래소가 부과한 커미션을 싣지 않아서 `fees`는 진입 시점 값에 머문다. 실제
   부과분은 거래소 원장이고, 그것을 수집하는 것은 별도 pass다.

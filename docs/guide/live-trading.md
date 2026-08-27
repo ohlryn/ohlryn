@@ -316,7 +316,8 @@ What the driver does with it, once per tick, per instrument:
    `calculate_exit_trend`.
 4. **Read the last closed row.** That row is the decision, exactly as a
    backtest reads the previous candle's signals to act on this one.
-5. **Read the position** the venue reports for the instrument.
+5. **Read this strategy's position** from the attribution ledger built only
+   from fills of orders Ohlryn owns.
 6. **Decide**, in the order a backtest resolves a candle in. Flat and the row
    says enter: ask where it wants in. A `long_entry_target` above the market is
    a breakout, and the order waits at that level rather than entering now — the
@@ -333,6 +334,33 @@ The order carries a client order id derived from the strategy, the instrument,
 which decision it is and the candle that produced it. Nothing about it is
 counted or clock-read, so a restarted process computes the same id and finds
 its own order rather than placing a second one.
+
+### Shared accounts and authoritative venue state
+
+A live account is not assumed to belong to Ohlryn. Orders, fills,
+cancellations and position changes may come from a person or another system
+before startup or during any tick. The venue snapshot is authoritative for
+what the account actually holds and what is open. The strategy ledger answers
+a different question: which Ohlryn-owned fills belong to each strategy, and
+therefore which position and PnL that strategy may act on.
+
+The runner reads positions and open orders at startup and once per tick.
+Position differences become advisory reconciliation events. An unchanged
+expected/observed direction and quantity is not emitted again; a changed
+quantity or side produces new evidence. Open orders the coordinator does not
+own increment the cumulative `unmanaged_orders` evidence when each identity is
+newly observed, even if an external fill or cancellation later removes it from
+the open snapshot. A recovered Ohlryn order that a read-only run must leave
+passive also contributes to this counter. Ohlryn neither imports external
+orders nor cancels, replaces or flattens them.
+
+A same-symbol collision does not close the order gate or stop strategy ticks.
+Ohlryn submits the strategy's request through the normal verified-run,
+explicit-enable, account binding, margin/leverage and safety-limit checks. The
+venue then owns the actual result: one-way netting, reduce-only enforcement and
+any rejection are observed as the venue reports them. Ohlryn never changes its
+strategy ledger to make that actual account state disappear, and never adopts
+the external quantity as an arbitrary strategy trade.
 
 ### Where a stop loss and a take profit are enforced
 
@@ -394,9 +422,9 @@ not there:
   polling cadence rather than a patience limit.
 
 What the run will *not* do is cancel a conditional order it did not place. One
-left by a process whose checkpoint was lost, or placed by hand, is reported at
-startup and left alone — the same stance the ledger takes on a position it
-cannot account for.
+left by a process whose checkpoint was lost, or placed by hand, is observed at
+startup and on later ticks and left alone — the same stance the ledger takes
+on a position it cannot account for.
 
 ### What the driver runs, and what it refuses
 
@@ -447,7 +475,7 @@ arithmetic disagree.
 | File | What it is | When it appears |
 |---|---|---|
 | `live.lock` | Exclusive ownership. A second process on the same directory is refused, because two coordinators would each believe they own the order book | Every run |
-| `observation.json` | Atomic process generation, lifecycle, last completed tick and refusal/limit counters. It guards consistent read snapshots and never contains credentials, account ids or strategy config | Every run, unless observation storage itself failed; that failure is logged and does not stop trading |
+| `observation.json` | Atomic process generation, lifecycle, last completed tick and refusal/limit/unmanaged-order counters. It guards consistent read snapshots and never contains credentials, account ids or strategy config | Every run, unless observation storage itself failed; that failure is logged and does not stop trading |
 | `checkpoint.json` | One aggregate, replaced atomically on every change. After any crash it holds the previous state or the new one, never half of either | Once there is order state or position-reconciliation evidence to save |
 | `trades.db` | The run's trades and whatever a strategy stored through its `Repository`. SQLite, written one row per change | Every run |
 | `events.jsonl` | One line per delivered execution or reconciliation event | Once either produces one |
@@ -604,6 +632,13 @@ Being honest about the edge of the evidence is part of the contract:
   costs one venue read per open order per tick, with no backoff, so a
   read-only run left over an order book on a short interval spends a real
   request budget. Lengthen `tick_interval_seconds` for a long watch.
+- **Account evidence spends a fixed request budget each tick.** Every run calls
+  the connector's `get_positions` and `get_open_orders` once at startup and
+  once per tick so runtime external activity cannot be mistaken for a static
+  account. A connector may fan `get_open_orders` out to ordinary and
+  conditional-order endpoints. This is in addition to the per-owned-open-order
+  reads above; choose `tick_interval_seconds` with the venue's rate limits in
+  mind.
 - **A testnet that is asked for is not always a testnet that was given.** A
   connector that accepts arbitrary keyword arguments can swallow the request.
   `live doctor` distinguishes confirmed from unconfirmed; treat unconfirmed as
@@ -639,9 +674,10 @@ Being honest about the edge of the evidence is part of the contract:
 - **A position the run did not open is not adopted, and not corrected.** Each
   strategy's position is what its own fills built, so something the venue holds
   that no strategy accounts for shows up as a disagreement between the sum and
-  the venue. The run reports it at startup and acts on neither number: adopting
-  the venue's would attribute someone's position to whichever strategy touched
-  it next, and overriding it would trade against a book that does not exist.
+  the venue. The run reports it at startup and whenever it changes at runtime.
+  The collision itself does not block an order or tick: adopting the venue's
+  number would attribute someone's position to whichever strategy touched it
+  next, while overriding it would trade against a book that does not exist.
 - **A fill's fee is not recorded on the trade.** The execution events a fill
   arrives on do not carry the commission the venue charged, so `fees` stays at
   what the trade opened with. What was actually charged is the venue's ledger,
