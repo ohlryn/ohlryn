@@ -1,8 +1,20 @@
 {
   "api_version": "v1",
   "runtime_id": "canary",
-  "revision": "example-run:7",
+  "revision": "example-run:7|safety:available:4",
   "captured_at": "2026-08-27T05:30:00Z",
+  "safety": {
+    "artifact_status": "available",
+    "schema_version": 1,
+    "revision": 4,
+    "state": "entry-halted",
+    "incident_id": "8d3b8e4e0d0342a1ae4cf1c2105075a1",
+    "occurred_at": "2026-08-27T05:28:30Z",
+    "trigger": "account-observation-failures",
+    "source": "live-runner",
+    "reason": "account observation failed 3 consecutive times",
+    "exposure_allowed": false
+  },
   "process": {
     "availability": "available",
     "reason": null,

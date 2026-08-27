@@ -162,6 +162,8 @@ orders are disabled: not sending primary BUY BTC/USDT:USDT 1 @ market (client id
 | `venue.testnet` | 커넥터에 리허설 endpoint를 요청한다. 그 요청을 받을 수 없는 커넥터는 조용히 실계좌 쪽을 쓰지 않고 거부한다 |
 | `strategies[]` | 전략 하나씩. 같은 문서 안에 직접 적는다 |
 | `runtime.orders` | `disabled`(기본) 또는 `enabled`. `enabled`는 각 전략이 지금도 일치하는 `verified_run`을 가리킬 것을 함께 요구한다 |
+| `runtime.safety.account_observation_failure_threshold` | 자동 진입 halt까지 허용할 연속 account-observation 실패 횟수. 생략하면 이 trigger는 꺼진다 |
+| `runtime.safety.order_command_refusal_threshold` | 자동 진입 halt까지 허용할 연속 routed order-command 거부 횟수. 생략하면 이 trigger는 꺼진다 |
 | `plugins.repository` | 휴대용 파일 저장소 대신 쓸 당신의 `ExecutionRepository` |
 | `plugins.event_sink` | 휴대용 JSONL 로그 대신 쓸 당신의 `EventSink` |
 
@@ -545,7 +547,86 @@ verified-run 대조가 수정된 전략 의미를 거래하지 못하게 하는 
     주문을 내고 취소한다. 첫 실행 전에 확인하라. 계좌가 의도한 그 계좌인지,
     설정이 서술하는 종목과 수량이 맞는지, `live doctor`를 돌려
     모든 줄을 읽었는지, 그리고 다른 전략의 checkpoint가 남지 않은 runtime
-    디렉터리에서 시작하는지.
+    디렉터리에서 시작하는지. 아래 절차로 그 runtime의 safety state도 명시적으로
+    초기화하라. `runtime.orders: "enabled"`가 대신 초기화해 주지 않는다.
+
+## Runtime safety-control
+
+Safety-control은 노출을 늘릴 수 있는 운영 권한이다. 전략 `RiskManager`와는
+별개다. `RiskManager`는 정상 시장에서 entry scale이나 position close 같은 경제적
+질문에 답한다. Safety-control은 운영 incident에 반응하며 `runtime.orders`와
+verified-run이 만든 구조적 capability를 좁힐 수만 있다. 닫힌 capability를 열지는
+못한다.
+
+runtime 디렉터리마다 원자적으로 교체되는 `safety.json`과 별도의 process-safe
+read/modify/write lock이 있다. 유효한 문서는 schema version, 단조 증가 revision,
+`running` 또는 `entry-halted`, current incident id, 발생 시각, trigger, source,
+public-safe reason을 담는다. `entry-halted`는 restart 뒤에도 남고 첫 strategy
+decision 전에 적용된다. missing·unreadable·corrupt·unsupported 상태는 모두
+효과상 `entry-halted`이며, 어느 것도 조용히 `running`으로 복구하지 않는다.
+
+그래서 새 디렉터리는 synthetic incident id `uninitialized`로 시작한다. 상태를
+확인한 뒤 첫 `running` revision을 의도적으로 만든다.
+
+```bash
+ohlryn live safety status --config bot.jsonc
+ohlryn live safety re-arm --config bot.jsonc --incident-id uninitialized
+```
+
+관측 화면에 공개해도 되는 reason으로 로컬 halt를 건다.
+
+```bash
+ohlryn live safety halt --config bot.jsonc --reason "account observation degraded"
+ohlryn live safety status --config bot.jsonc
+ohlryn live safety re-arm --config bot.jsonc --incident-id <current-incident-id>
+```
+
+`re-arm`은 `status`가 지금 보여 주는 정확한 incident를 지정해야 한다. 새 halt마다
+새 incident와 revision이 생기므로 오래된 복구 명령은 더 최근 incident를 지우지
+못한다. corrupt·unreadable·unsupported 문서는 이 CLI가 re-arm하거나 덮어쓰지
+않는다. 손상 artifact를 보존·진단한 뒤 의도적으로 격리하면 `status`가 다시
+`uninitialized`를 보고하고 위 초기화 명령을 쓸 수 있다.
+
+entry-halted 중에도 process, strategy tick, account/order/fill reconciliation과
+observation은 계속된다. `CancelOrder`와 reduce-only exit·protective submit도
+계속된다. 노출 증가 `SubmitOrder`(현재는 non-reduce-only submit)는 억제된다.
+runner는 매 tick Ohlryn coordinator가 소유한 non-terminal·non-reduce-only 주문만
+취소하는 방향으로 수렴한다. external/manual 주문이나 position은 adopt·cancel·
+flatten하지 않는다. 노출 admission과 halt/re-arm은 같은 process-safe lock으로
+직렬화한다. halt가 lock을 먼저 얻으면 뒤의 venue submit은 시작하지 않는다. submit이
+먼저 얻으면 해당 venue call이 반환될 때까지 halt는 성공을 보고하지 않는다. 이 주문은
+이미 in-flight였으므로 막았다고 주장할 수 없다. ACK 뒤 Ohlryn-owned로 관측되면 다음
+safety refresh에서 취소하며, 그 전에 venue가 체결할 수 있는 race는 남는다.
+
+자동 trip은 양의 threshold를 명시했을 때만 존재한다.
+
+```jsonc
+{
+  "runtime": {
+    "safety": {
+      "account_observation_failure_threshold": 3,
+      "order_command_refusal_threshold": 2
+    }
+  }
+}
+```
+
+account-observation 성공은 account streak만 reset한다. 성공적으로 route된 order
+command는 command-refusal streak만 reset한다. threshold trip은 latch되고 자동
+re-arm되지 않는다. threshold를 생략하면 그 trigger는 꺼지며 숨은 기본값은 없다.
+external/unmanaged 주문, external/manual position, ledger와 venue의 reconciliation
+mismatch는 advisory evidence일 뿐이다. safety-control을 trip하거나 tick을 멈추거나
+거래를 막거나 shared-account state 변경 권한을 만들지 않는다.
+
+읽기 전용 observation v1 snapshot은 public safety state, artifact status, revision,
+incident와 reason을 `/api/v1/runtimes/{runtime_id}/snapshot`에 노출한다. WebSocket
+delta의 combined revision에도 safety 변경이 반영된다. server에는 halt·re-arm
+route가 없다. config와 runtime 디렉터리에 접근하는 로컬 CLI만 mutation authority다.
+
+이 pre-release contract는 required top-level `safety` projection과 `revision`의 safety
+component를 추가하면서 의도적으로 `api_version: "v1"`을 유지한다. strict v1
+consumer는 이 release와 함께 갱신해야 하며 검증된 example이 compatibility fixture다.
+이후 incompatible shape는 새 API version을 요구한다.
 
 ## 뭔가 잘못됐을 때
 
@@ -560,6 +641,8 @@ verified-run 대조가 수정된 전략 의미를 거래하지 못하게 하는 
 | `must be spelled 'module.path:attribute'` | plugin 참조에 attribute 쪽이 없다 |
 | `was verified by Ohlryn <version> and this is Ohlryn <version>` | 가리킨 run이 다른 엔진에서 나왔다. 이 엔진으로 다시 검증하거나 그 run의 엔진을 사용하라 |
 | `orders a read-only run cannot manage` | checkpoint에 살아 있는 주문이 있는데 이 실행은 취소할 수 없다. 주문이 활성화된 실행이 그 디렉터리를 넘겨받기 전까지 타임아웃이 구동되지 않는다 |
+| `state: entry-halted` | 신규 노출이 차단됐다. artifact status, reason, current incident id를 읽고 원인을 해결한 뒤 그 incident를 정확히 지정해 re-arm하라 |
+| `artifact: corrupt`, `unreadable`, `unsupported` | 신규 노출은 fail-closed이고 CLI는 문서를 `running`으로 고치지 않는다. 보존·진단 뒤 의도적으로 격리하라 |
 | `strategy <id> failed this tick` | 당신의 전략이 예외를 냈다. 그 tick은 잃었고 실행은 계속됐으며 traceback은 진단 스트림에 있다 |
 | `<command> was refused` | coordinator나 거래소가 주문 명령을 거절했다 — 만료된 키, IP 차단, 부족한 증거금, 중복 id. 실행은 계속되고 **종료 코드는 0이 아니다.** 모든 명령이 거부된 실행이 조용한 실행과 똑같이 보이면 안 되기 때문이다 |
 | `publishes no testnet endpoint to ask for` | 그 인자를 받을 수 없는 커넥터에 `venue.testnet`을 요구했다. 리허설 endpoint가 있는 커넥터를 가져와라 — 그 줄을 빼면 실행이 실계좌 endpoint로 간다 |
@@ -599,8 +682,9 @@ verified-run 대조가 수정된 전략 의미를 거래하지 못하게 하는 
 - **요구한 testnet이 언제나 받은 testnet은 아니다.** 임의 키워드를 받는
   커넥터는 그 요구를 삼킬 수 있다. `live doctor`가 확인된 것과 확인되지 않은
   것을 구분하니, 확인되지 않은 것은 모르는 것으로 다뤄라.
-- **circuit breaker는 없다.** 거부는 세어지고 기록되고 종료 코드에 반영된다.
-  몇 건부터 과한지는 당신의 정책이고, 이 패키지는 그 임계값을 발명하지 않는다.
+- **암묵적인 circuit-breaker 정책은 없다.** 위 두 연속 실패 threshold를 명시한
+  경우에만 safety-control이 trip한다. threshold 설정 여부와 무관하게 거부는
+  계속 세어지고 기록되고 종료 코드에 반영된다.
 - **오프라인 예제는 교육용 fixture이지 paper 거래소가 아니다.** 시장도, 지연도,
   거부도 없다. 그것을 상대로 한 실행은 이 패키지에 대한 증거이지 전략에 대한
   증거가 아니다.

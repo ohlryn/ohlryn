@@ -190,6 +190,34 @@ def build_parser() -> argparse.ArgumentParser:
     )
     live_run.set_defaults(func=run_live_run_command)
 
+    live_safety = live_commands.add_parser(
+        "safety",
+        help="Inspect or change the local runtime entry-permission latch.",
+        description=(
+            "Safety-control is a local durable latch, separate from economic risk policy. "
+            "It can halt new exposure without stopping reconciliation, exits, or observation."
+        ),
+    )
+    safety_commands = live_safety.add_subparsers(dest="safety_command")
+    live_safety.set_defaults(func=lambda args: _print_help(live_safety))
+
+    safety_status = safety_commands.add_parser("status", help="Show the effective safety state.")
+    safety_halt = safety_commands.add_parser(
+        "halt", help="Latch an entry halt with a public reason."
+    )
+    safety_rearm = safety_commands.add_parser(
+        "re-arm", help="Arm entries only for the exact current incident id."
+    )
+    for command in (safety_status, safety_halt, safety_rearm):
+        command.add_argument("--config", type=Path, required=True)
+        command.set_defaults(func=run_live_safety_command)
+    safety_halt.add_argument(
+        "--reason",
+        required=True,
+        help="Public-safe operator reason; observation and status expose it verbatim.",
+    )
+    safety_rearm.add_argument("--incident-id", required=True)
+
     download = subcommands.add_parser(
         "download",
         help="Acquire public exchange candles into the directory a run reads.",
@@ -325,6 +353,55 @@ def run_live_run_command(args: argparse.Namespace) -> int:
         return 2
     except KeyboardInterrupt:  # pragma: no cover - delivered by the terminal
         return 0
+
+
+def run_live_safety_command(args: argparse.Namespace) -> int:
+    """Read or change only the runtime directory resolved by one bot config."""
+
+    import asyncio
+
+    from ohlryn.application.live.bot_config import load_bot_document, read_runtime
+    from ohlryn.application.live.safety import FileSafetyRepository, SafetyStatus
+
+    async def operate() -> SafetyStatus:
+        document = load_bot_document(args.config)
+        runtime = read_runtime(document, args.config.parent.resolve(), None)
+        repository = FileSafetyRepository(runtime.directory)
+        if args.safety_command == "status":
+            return await repository.status()
+        if args.safety_command == "halt":
+            return await repository.halt(
+                trigger="manual",
+                source="operator-cli",
+                reason=args.reason,
+            )
+        if args.safety_command == "re-arm":
+            return await repository.rearm(args.incident_id)
+        raise AssertionError(f"unknown safety command: {args.safety_command}")
+
+    try:
+        status = asyncio.run(operate())
+    except _live_boundary_errors() + (ValueError,) as exc:
+        print(f"live safety error: {exc}", file=sys.stderr)
+        return 2
+    _print_safety_status(status)
+    return 0
+
+
+def _print_safety_status(status: object) -> None:
+    from ohlryn.application.live.safety import SafetyStatus
+
+    if not isinstance(status, SafetyStatus):
+        raise TypeError("live safety status must be SafetyStatus")
+    print(f"state: {status.state.value}")
+    print(f"artifact: {status.artifact_status.value}")
+    print(f"revision: {status.revision if status.revision is not None else 'unknown'}")
+    print(f"incident-id: {status.incident_id or 'none'}")
+    print(f"occurred-at: {status.occurred_at.isoformat() if status.occurred_at else 'none'}")
+    print(f"trigger: {status.trigger or 'none'}")
+    print(f"source: {status.source or 'none'}")
+    print(f"reason: {status.reason or 'none'}")
+    print(f"exposure: {'allowed' if status.exposure_allowed else 'blocked'}")
 
 
 def _import_module(name: str) -> ModuleType:

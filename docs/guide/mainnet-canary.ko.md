@@ -2,7 +2,8 @@
 
 이 runbook은 라이브 canary를 검토할 evidence surface를 세운다. production 접근이나
 주문을 **승인하지 않는다**. 계좌 준비, credential, 거래소 endpoint, 주문 활성화,
-kill switch, circuit breaker, rollback control은 각각 별도의 운영 결정이다.
+safety-control 초기화, 실제 circuit breaker threshold, rollback control은 각각
+별도의 운영 결정이다.
 
 먼저 [라이브 거래](live-trading.md)를 읽는다. 아래 읽기 전용 단계에서는
 `runtime.orders`를 계속 `disabled`로 둔다.
@@ -51,12 +52,14 @@ curl --fail --silent \
 새 revision을 함께 이름 붙이고 바뀐 최상위 section만 담는다. revision이 그대로면
 message를 보내지 않는다.
 
-API는 시작 시 등록한 runtime id, process lifecycle, coordinator가 소유한 주문,
-전략별 trade·position, 요약 evidence만 노출한다. filesystem path, credential,
+API는 시작 시 등록한 runtime id, public safety state·incident, process lifecycle,
+coordinator가 소유한 주문, 전략별 trade·position, 요약 evidence만 노출한다.
+filesystem path, credential,
 account id, raw venue payload, private strategy/config field는 노출하지 않는다.
-검증된 [v1 snapshot 예제](../examples/live-observation-v1.json)를 참고한다.
-
-각 section에는 `availability`, `reason`, `value`가 있다.
+검증된 [v1 snapshot 예제](../examples/live-observation-v1.json)를 참고한다. `safety`는
+자체 `artifact_status`를 가진 직접적인 effective projection이라 safety artifact가
+missing·invalid여도 `entry-halted`로 남는다. process, orders, strategies, evidence
+section에는 `availability`, `reason`, `value`가 있다.
 
 | 상태 | 운영자 의미 |
 |---|---|
@@ -86,18 +89,19 @@ unavailable·unknown·stale·updating은 통과가 아니라 정지다.
    승인된 계좌와 최소 instrument set을 사용한다. 계좌는 Ohlryn 전용일 필요가 없다.
    `runtime.orders`는 `disabled`로 둔다. process·order·position·reconciliation
    evidence를 거래소의 읽기 전용 화면과 대조한다.
-3. **P2 — 관측 window당 production 주문 한 건. BLOCKED.** 별도 review를 통과한
-   safety-control change가 kill switch와 circuit breaker를 제공하고 운영자가
-   production 주문 접근을 명시적으로 승인하기 전에는 진입하지 않는다. instrument
-   하나, review window 안 주문 하나로 시작하며 열린 evidence가 있는 동안 size나
-   frequency를 늘리지 않는다.
+3. **P2 — 관측 window당 production 주문 한 건. BLOCKED.** safety-control이
+   배포되고 runtime을 의도적으로 초기화했으며 실제 automatic circuit breaker
+   threshold를 선택했거나 명시적으로 비활성화했고, 운영자가 production 주문
+   접근을 승인하기 전에는 진입하지 않는다. instrument 하나, review window 안 주문
+   하나로 시작하며 열린 evidence가 있는 동안 size나 frequency를 늘리지 않는다.
 4. **P3 — frequency 증가. BLOCKED.** stop condition 없는 완결된 review window가
    여러 번 쌓이고 거래소 fee ledger를 별도로 확보한 뒤에만 frequency를 올린다.
    각 증가는 새로운 운영자 결정이지 이 API가 healthy 값을 냈기 때문에 자동으로
    따라오는 결과가 아니다.
 
-이 repository의 `live.safety_limits`는 설정된 notional·open-position 상한을 넘는
-노출 증가 주문을 거부한다. circuit breaker가 아니며 P2·P3을 승인하지 않는다.
+이 repository의 `live.safety_limits`는 경제적 notional·open-position 상한이며
+runtime circuit breaker가 아니다. 별도의 persisted safety-control도 그 자체로
+P2·P3을 승인하지 않는다.
 
 ## Advisory collision evidence
 
@@ -118,6 +122,8 @@ enable, credential·account binding, margin/leverage, `max_notional`,
 
 - 판단에 필요한 section이 `unknown` 또는 `unavailable`이다. `runtime-stale`,
   `runtime-updating`, corrupt·unsupported artifact를 포함한다.
+- safety가 `running`·exposure-allowed가 아니거나 아직 review하지 않은 incident를
+  이름 붙인다.
 - revision이 역행하거나, delta의 `from_revision`이 마지막 수락 revision과 다르거나,
   WebSocket이 끊긴 뒤 새 REST snapshot으로 연속성을 회복하지 못했다.
 - refusal·limit-breach count가 늘었다.
@@ -133,7 +139,8 @@ collision advisory 자체는 stop condition이 아니다.
 각 review window마다 다음을 남긴다.
 
 - 첫 전체 snapshot과 수락한 모든 revision/delta;
-- process log와 관련 `observation.json`, checkpoint, trade store, event-log revision;
+- process log와 관련 `safety.json`, `observation.json`, checkpoint, trade store,
+  event-log revision;
 - 승인된 config와 strategy component fingerprint;
 - 거래소 read-only order·position·actual-fee ledger 대조;
 - 시작·종료 시각, reviewer, stop-condition 결과, 다음 명시적 gate.

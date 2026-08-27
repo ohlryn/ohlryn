@@ -105,6 +105,31 @@ def test_the_committed_example_satisfies_both_the_schema_and_the_parser() -> Non
     assert not config.orders_requested
 
 
+def test_runtime_safety_triggers_are_disabled_until_positive_thresholds_are_stated(
+    tmp_path: Path,
+) -> None:
+    """숨은 기본 threshold는 운영 정책을 엔진 안에 몰래 만든다."""
+
+    document = _example_document()
+    document["runtime"] = {
+        **document["runtime"],
+        "safety": {
+            "account_observation_failure_threshold": 3,
+            "order_command_refusal_threshold": 2,
+        },
+    }
+    path = tmp_path / "bot.jsonc"
+    path.write_text(json.dumps(document), encoding="utf-8")
+
+    configured = load_live_run_config(path)
+    defaults = load_live_run_config(_EXAMPLE / "bot.jsonc")
+
+    assert configured.runtime.account_observation_failure_threshold == 3
+    assert configured.runtime.order_command_refusal_threshold == 2
+    assert defaults.runtime.account_observation_failure_threshold is None
+    assert defaults.runtime.order_command_refusal_threshold is None
+
+
 def test_every_strategy_field_the_bot_schema_publishes_loads_in_both_modes() -> None:
     """봇 문서 하나로 두 모드를 돌린다면, 두 모드가 그 문서를 모두 읽을 수 있어야 한다.
 
@@ -177,6 +202,15 @@ def _mutations() -> list[tuple[str, dict[str, Any]]]:
         (
             "an order mode that is neither",
             mutate(runtime={**_example_document()["runtime"], "orders": "maybe"}),
+        ),
+        (
+            "a non-positive automatic safety threshold",
+            mutate(
+                runtime={
+                    **_example_document()["runtime"],
+                    "safety": {"account_observation_failure_threshold": 0},
+                }
+            ),
         ),
         (
             "a strategy field nothing reads",

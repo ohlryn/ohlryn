@@ -41,6 +41,14 @@
         "directory": {"$ref": "../../shared/v1/shared-contracts.schema.json#/$defs/nonBlankString"},
         "tick_interval_seconds": {"type": "number", "exclusiveMinimum": 0},
         "orders": {"enum": ["disabled", "enabled"]},
+        "safety": {
+          "type": "object",
+          "properties": {
+            "account_observation_failure_threshold": {"type": "integer", "minimum": 1},
+            "order_command_refusal_threshold": {"type": "integer", "minimum": 1}
+          },
+          "additionalProperties": false
+        },
         "plugins": {
           "type": "object",
           "properties": {

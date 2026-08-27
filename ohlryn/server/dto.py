@@ -34,6 +34,19 @@ class ProcessDTO(_DTO):
     ticks: int
 
 
+class SafetyDTO(_DTO):
+    artifact_status: str
+    schema_version: int | None
+    revision: int | None
+    state: str
+    incident_id: str | None
+    occurred_at: datetime | None
+    trigger: str | None
+    source: str | None
+    reason: str | None
+    exposure_allowed: bool
+
+
 class ManagedOrderDTO(_DTO):
     client_order_id: str
     venue_order_id: str | None
@@ -111,6 +124,7 @@ class SnapshotDTO(_DTO):
     runtime_id: str
     revision: str
     captured_at: datetime
+    safety: SafetyDTO
     process: ObservationValueDTO[ProcessDTO]
     orders: ObservationValueDTO[tuple[ManagedOrderDTO, ...]]
     strategies: ObservationValueDTO[tuple[StrategyDTO, ...]]
@@ -123,6 +137,7 @@ class SnapshotDTO(_DTO):
                 "runtime_id": runtime_id,
                 "revision": snapshot.revision,
                 "captured_at": snapshot.captured_at,
+                "safety": snapshot.safety,
                 "process": snapshot.process,
                 "orders": snapshot.orders,
                 "strategies": snapshot.strategies,
@@ -137,6 +152,7 @@ class SnapshotMessageDTO(_DTO):
 
 
 class DeltaChangesDTO(_DTO):
+    safety: SafetyDTO | None = None
     process: ObservationValueDTO[ProcessDTO] | None = None
     orders: ObservationValueDTO[tuple[ManagedOrderDTO, ...]] | None = None
     strategies: ObservationValueDTO[tuple[StrategyDTO, ...]] | None = None
@@ -158,7 +174,7 @@ def delta_between(previous: SnapshotDTO, current: SnapshotDTO) -> DeltaMessageDT
 
     changed = {
         name: getattr(current, name) if getattr(previous, name) != getattr(current, name) else None
-        for name in ("process", "orders", "strategies", "evidence")
+        for name in ("safety", "process", "orders", "strategies", "evidence")
     }
     return DeltaMessageDTO(
         runtime_id=current.runtime_id,
@@ -178,6 +194,7 @@ __all__ = [
     "PositionDTO",
     "ProcessDTO",
     "ReconciliationDTO",
+    "SafetyDTO",
     "SnapshotDTO",
     "SnapshotMessageDTO",
     "StrategyDTO",

@@ -32,6 +32,7 @@ from ohlryn.application.live.errors import (
     LiveApplicationError,
     LivePluginError,
     LiveVenueError,
+    SafetyControlError,
 )
 from ohlryn.application.live.notify import (
     Notifier,
@@ -48,6 +49,7 @@ from ohlryn.application.live.persistence import (
 )
 from ohlryn.application.live.plugins import call_plugin, plugin_path
 from ohlryn.application.live.position_ledger import LedgerFedSink, LivePositionLedger
+from ohlryn.application.live.safety import FileSafetyRepository
 from ohlryn.application.live.streams import (
     MarkPriceCache,
     StreamedFills,
@@ -174,6 +176,8 @@ class LiveApplication:
         self._breached = 0
         self._unmanaged_orders = 0
         self._passive_recovered_orders = 0
+        self._account_observation_failure_streak = 0
+        self._order_command_refusal_streak = 0
         self._external_order_ids: set[tuple[str, str, str]] = set()
         self._logged_position_evidence: dict[str, tuple[object, ...]] = {}
         # The operator's own limits, per strategy, read once. Empty for a
@@ -256,6 +260,7 @@ class LiveApplication:
         ticks = 0
         if True:
             repository = self._repository(runtime)
+            safety = FileSafetyRepository(runtime.directory)
             event_sink = self._event_sink(runtime)
             # Opened after the directory is this process's own, so two runs
             # cannot both hold the ledger, and closed by the same stack that
@@ -362,6 +367,7 @@ class LiveApplication:
             await self._record(lambda: recorder.running(at=self._clock.now()))
             ticks = await self._drive(
                 coordinator,
+                safety,
                 context,
                 recorder,
                 max_ticks=max_ticks,
@@ -630,6 +636,7 @@ class LiveApplication:
     async def _drive(
         self,
         coordinator: LiveExecutionCoordinator,
+        safety: FileSafetyRepository,
         context: LiveContext,
         recorder: RuntimeObservationRecorder,
         *,
@@ -642,7 +649,7 @@ class LiveApplication:
         while not self._stopping.is_set() and (max_ticks is None or ticks < max_ticks):
             started = loop.time()
             await self._record(lambda: recorder.tick_started(at=self._clock.now()))
-            await self._tick(coordinator, context, self._clock.now())
+            await self._tick(coordinator, safety, context, self._clock.now())
             ticks += 1
             await self._record(
                 lambda: recorder.tick_completed(
@@ -682,13 +689,27 @@ class LiveApplication:
     async def _tick(
         self,
         coordinator: LiveExecutionCoordinator,
+        safety: FileSafetyRepository,
         context: LiveContext,
         now: datetime,
     ) -> None:
         try:
             await self._observe_account(coordinator, context.ledger)
         except Exception:
+            self._account_observation_failure_streak += 1
             logger.exception("live account observation failed for this tick")
+            threshold = self._composition.config.runtime.account_observation_failure_threshold
+            if threshold == self._account_observation_failure_streak:
+                await self._trip_safety(
+                    safety,
+                    trigger="account-observation-failures",
+                    reason=(
+                        f"account observation failed {threshold} consecutive "
+                        f"time{'s' if threshold != 1 else ''}"
+                    ),
+                )
+        else:
+            self._account_observation_failure_streak = 0
 
         try:
             if self._composition.gate.orders_enabled:
@@ -702,6 +723,8 @@ class LiveApplication:
                 await self._observe(coordinator)
         except Exception:
             logger.exception("live order reconciliation failed for this tick")
+
+        await self._converge_safety(coordinator, safety)
 
         tick_context = LiveContext(
             now=now,
@@ -719,11 +742,45 @@ class LiveApplication:
                 # another's orders, or to drop the tick that reconciles them.
                 logger.exception("strategy %s failed this tick", strategy.strategy_id)
                 continue
-            await self._apply(coordinator, strategy, commands, now, tick_context)
+            await self._apply(coordinator, safety, strategy, commands, now, tick_context)
+
+    async def _converge_safety(
+        self,
+        coordinator: LiveExecutionCoordinator,
+        safety: FileSafetyRepository,
+    ) -> None:
+        """Cancel only this coordinator's pending entry orders while halted.
+
+        The coordinator aggregate is the authority boundary: venue orders that
+        do not appear in it are external/manual and are never candidates.
+        """
+
+        if not self._composition.gate.orders_enabled:
+            return
+        status = await safety.status()
+        if status.exposure_allowed:
+            return
+        for order in coordinator.orders():
+            if (
+                order.status.is_terminal
+                or order.reduce_only
+                or order.cancel_requested_at is not None
+            ):
+                continue
+            try:
+                await coordinator.cancel(order.client_order_id)
+            except Exception:
+                logger.exception(
+                    "safety-control could not cancel owned entry order %s",
+                    order.client_order_id,
+                )
+            else:
+                self._cancelled += 1
 
     async def _apply(
         self,
         coordinator: LiveExecutionCoordinator,
+        safety: FileSafetyRepository,
         strategy: TickHandler,
         commands: Sequence[OrderCommand],
         now: datetime,
@@ -740,15 +797,54 @@ class LiveApplication:
                 )
                 continue
             try:
-                await self._route(coordinator, command, now)
+                routed = await self._route(coordinator, safety, command, now)
             except Exception:
                 # Counted as well as logged: otherwise a run whose commands are
                 # all being refused reads exactly like a quiet one, and
                 # "nothing was submitted" looks like "nothing was wanted".
                 self._refused += 1
+                self._order_command_refusal_streak += 1
                 logger.exception(
                     "strategy %s: %s was refused", strategy.strategy_id, type(command).__name__
                 )
+                threshold = self._composition.config.runtime.order_command_refusal_threshold
+                if threshold == self._order_command_refusal_streak:
+                    await self._trip_safety(
+                        safety,
+                        trigger="order-command-refusals",
+                        reason=(
+                            f"routed order commands were refused {threshold} consecutive "
+                            f"time{'s' if threshold != 1 else ''}"
+                        ),
+                    )
+            else:
+                if routed:
+                    self._order_command_refusal_streak = 0
+
+    async def _trip_safety(
+        self,
+        safety: FileSafetyRepository,
+        *,
+        trigger: str,
+        reason: str,
+    ) -> None:
+        """Latch an automatic incident without making an artifact fault fail open."""
+
+        try:
+            status = await safety.halt(
+                occurred_at=self._clock.now(),
+                trigger=trigger,
+                source="live-runner",
+                reason=reason,
+            )
+        except SafetyControlError:
+            logger.exception("could not persist automatic safety-control incident")
+            return
+        logger.error(
+            "safety-control entry halt latched: incident %s (%s)",
+            status.incident_id,
+            reason,
+        )
 
     async def _bind_margin(self, venue: IExchange) -> None:
         """Put the account on the margin and leverage the config states.
@@ -852,26 +948,40 @@ class LiveApplication:
     async def _route(
         self,
         coordinator: LiveExecutionCoordinator,
+        safety: FileSafetyRepository,
         command: OrderCommand,
         now: datetime,
-    ) -> None:
+    ) -> bool:
         enabled = self._composition.gate.orders_enabled
         if isinstance(command, SubmitOrder):
             if not enabled:
                 self._suppressed += 1
                 _report_suppressed(command.intent, now)
-                return
-            await coordinator.submit(command.intent)
+                return False
+            if not command.intent.reduce_only:
+                async with safety.exposure_admission() as status:
+                    if not status.exposure_allowed:
+                        self._suppressed += 1
+                        logger.warning(
+                            "safety-control %s (%s): not submitting exposure-increasing order %s",
+                            status.state.value,
+                            status.reason or status.artifact_status.value,
+                            command.intent.client_order_id,
+                        )
+                        return False
+                    await coordinator.submit(command.intent)
+            else:
+                await coordinator.submit(command.intent)
             self._submitted += 1
-            return
+            return True
         if isinstance(command, CancelOrder):
             if not enabled:
                 self._suppressed += 1
                 logger.info("orders are disabled: not cancelling %s", command.client_order_id)
-                return
+                return False
             await coordinator.cancel(command.client_order_id)
             self._cancelled += 1
-            return
+            return True
         raise TypeError(f"a live strategy returned {type(command).__name__}, not an order command")
 
     # ---- stopping --------------------------------------------------------

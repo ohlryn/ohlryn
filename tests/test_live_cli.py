@@ -7,6 +7,8 @@ credential is real, and nothing in this file can open a socket.
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 from _bot_configs import with_strategy, write_bot
@@ -122,6 +124,145 @@ def _offline_run(tmp_path: Path, *, config: dict | None = None) -> Path:
     if config is not None:
         document.update(config)
     return write_bot(tmp_path, document, name="bot.jsonc")
+
+
+def test_live_safety_status_is_fail_closed_for_a_pristine_runtime(tmp_path: Path, capsys) -> None:
+    """status는 config가 가리킨 runtime만 읽고 초기화 전 차단 incident를 보여 준다."""
+
+    config = _offline_run(tmp_path)
+
+    assert main(["live", "safety", "status", "--config", str(config)]) == 0
+
+    out = capsys.readouterr().out
+    assert "state: entry-halted" in out
+    assert "artifact: missing" in out
+    assert "incident-id: uninitialized" in out
+    assert "exposure: blocked" in out
+    assert not (tmp_path / "runtime" / "safety.json").exists()
+
+
+def test_live_safety_cli_initializes_halts_and_rejects_a_stale_rearm(
+    tmp_path: Path, capsys
+) -> None:
+    """CLI 복구는 status가 보여 준 exact incident에 묶이고 자동으로 arm하지 않는다."""
+
+    config = _offline_run(tmp_path)
+    assert (
+        main(
+            [
+                "live",
+                "safety",
+                "re-arm",
+                "--config",
+                str(config),
+                "--incident-id",
+                "uninitialized",
+            ]
+        )
+        == 0
+    )
+    assert "state: running" in capsys.readouterr().out
+
+    assert (
+        main(
+            [
+                "live",
+                "safety",
+                "halt",
+                "--config",
+                str(config),
+                "--reason",
+                "operator drill",
+            ]
+        )
+        == 0
+    )
+    halted = capsys.readouterr().out
+    assert "state: entry-halted" in halted
+    assert "reason: operator drill" in halted
+
+    assert (
+        main(
+            [
+                "live",
+                "safety",
+                "re-arm",
+                "--config",
+                str(config),
+                "--incident-id",
+                "uninitialized",
+            ]
+        )
+        == 2
+    )
+    assert "stale safety incident" in capsys.readouterr().err
+
+
+def test_live_safety_halt_rejects_control_characters_in_public_reason(
+    tmp_path: Path, capsys
+) -> None:
+    config = _offline_run(tmp_path)
+
+    result = main(
+        [
+            "live",
+            "safety",
+            "halt",
+            "--config",
+            str(config),
+            "--reason",
+            "operator note\nstate: running",
+        ]
+    )
+
+    assert result == 2
+    assert "control characters" in capsys.readouterr().err
+    assert not (tmp_path / "runtime" / "safety.json").exists()
+
+
+def test_concurrent_operator_processes_do_not_lose_a_newer_halt(tmp_path: Path) -> None:
+    config = _offline_run(tmp_path)
+    assert (
+        main(
+            [
+                "live",
+                "safety",
+                "re-arm",
+                "--config",
+                str(config),
+                "--incident-id",
+                "uninitialized",
+            ]
+        )
+        == 0
+    )
+
+    processes = [
+        subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "ohlryn.cli",
+                "live",
+                "safety",
+                "halt",
+                "--config",
+                str(config),
+                "--reason",
+                f"concurrent halt {index}",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for index in range(4)
+    ]
+    completed = [process.communicate(timeout=30) + (process.returncode,) for process in processes]
+
+    assert all(returncode == 0 for _stdout, _stderr, returncode in completed), completed
+    state = json.loads((tmp_path / "runtime" / "safety.json").read_text(encoding="utf-8"))
+    assert state["revision"] == 5
+    assert state["state"] == "entry-halted"
 
 
 def test_live_doctor_answers_for_a_config_without_reaching_a_venue(

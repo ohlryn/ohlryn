@@ -135,6 +135,25 @@ def test_the_chapter_states_what_verifying_a_run_does_not_prove() -> None:
     assert any("build receipt" in check for check in DEFERRED_CHECKS)
 
 
+def test_both_live_guides_publish_the_safety_control_and_recovery_contract() -> None:
+    required = (
+        "ohlryn live safety status --config",
+        "ohlryn live safety halt --config",
+        "ohlryn live safety re-arm --config",
+        "account_observation_failure_threshold",
+        "order_command_refusal_threshold",
+        "RiskManager",
+        "uninitialized",
+        "reduce-only",
+        "external",
+        "/api/v1/runtimes/{runtime_id}/snapshot",
+    )
+    for page in _PAGES:
+        body = page.read_text(encoding="utf-8")
+        for phrase in required:
+            assert phrase in body, f"{page.name}: {phrase!r}가 빠졌다"
+
+
 def test_canary_runbook_keeps_production_and_control_outside_the_api_gate() -> None:
     """관측 API의 healthy 값이 production 주문 승인으로 읽혀서는 안 된다."""
 

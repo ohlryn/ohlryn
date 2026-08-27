@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from ohlryn.application.live.observation import RunCounters, RuntimeObservationRecorder
+from ohlryn.application.live.safety import UNINITIALIZED_INCIDENT_ID, FileSafetyRepository
 from ohlryn.server import create_app
 from ohlryn.server.dto import SnapshotDTO
 
@@ -35,6 +36,18 @@ def test_rest_snapshot_preserves_application_availability_and_hides_the_path(tmp
             "reason": "runtime-missing",
             "value": None,
         }
+    assert payload["safety"] == {
+        "artifact_status": "missing",
+        "schema_version": None,
+        "revision": 0,
+        "state": "entry-halted",
+        "incident_id": "uninitialized",
+        "occurred_at": None,
+        "trigger": "initialization-required",
+        "source": "safety-control",
+        "reason": "safety state is not initialized",
+        "exposure_allowed": False,
+    }
     assert str(tmp_path) not in response.text
     assert "private-account-name" not in response.text
 
@@ -111,6 +124,35 @@ def test_websocket_starts_with_the_rest_revision_then_sends_a_revision_delta(tmp
     assert {"process", "evidence"} <= set(delta["changes"])
     assert delta["changes"]["evidence"]["value"]["refused"] == 1
     assert delta["changes"]["evidence"]["value"]["limit_breaches"] == 2
+
+
+def test_safety_incident_changes_the_v1_revision_without_adding_a_write_route(tmp_path) -> None:
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    recorder = RuntimeObservationRecorder(runtime, run_id="safety-run")
+    at = datetime(2026, 8, 27, 5, 30, tzinfo=UTC)
+    asyncio.run(recorder.started(at=at, orders_enabled=True, tick_interval_seconds=5))
+    asyncio.run(recorder.running(at=at))
+    safety = FileSafetyRepository(runtime)
+    asyncio.run(safety.rearm(UNINITIALIZED_INCIDENT_ID))
+    client = TestClient(create_app({"canary": runtime}))
+
+    running = client.get("/api/v1/runtimes/canary/snapshot").json()
+    asyncio.run(
+        safety.halt(
+            trigger="manual",
+            source="operator-cli",
+            reason="operator drill",
+            occurred_at=at,
+        )
+    )
+    halted = client.get("/api/v1/runtimes/canary/snapshot").json()
+
+    assert running["safety"]["state"] == "running"
+    assert halted["safety"]["state"] == "entry-halted"
+    assert halted["safety"]["reason"] == "operator drill"
+    assert running["revision"] != halted["revision"]
+    assert client.post("/api/v1/runtimes/canary/safety/halt").status_code == 404
 
 
 def test_rest_ignores_secret_like_fields_that_are_not_in_the_public_read_model(tmp_path) -> None:

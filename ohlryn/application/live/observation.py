@@ -19,6 +19,7 @@ from ohlryn.application.live.persistence import (
     EVENT_LOG_FILE,
     FileExecutionRepository,
 )
+from ohlryn.application.live.safety import FileSafetyRepository, SafetyStatus
 from ohlryn.application.live.trade_store import (
     UnsupportedTradeStoreError,
     read_trades_snapshot,
@@ -177,6 +178,22 @@ class StrategyObservation:
 
 
 @dataclass(frozen=True, slots=True)
+class SafetyObservation:
+    """Public-safe operational entry permission and its current incident."""
+
+    artifact_status: str
+    schema_version: int | None
+    revision: int | None
+    state: str
+    incident_id: str | None
+    occurred_at: datetime | None
+    trigger: str | None
+    source: str | None
+    reason: str | None
+    exposure_allowed: bool
+
+
+@dataclass(frozen=True, slots=True)
 class ObservationValue[T]:
     """One value together with the trust decision a reader made about it."""
 
@@ -191,6 +208,7 @@ class LiveObservationSnapshot:
 
     revision: str
     captured_at: datetime
+    safety: SafetyObservation
     process: ObservationValue[ProcessObservation]
     orders: ObservationValue[tuple[ManagedOrderObservation, ...]]
     strategies: ObservationValue[tuple[StrategyObservation, ...]]
@@ -211,11 +229,13 @@ class LiveObservationReader:
 
     async def _snapshot(self, *, captured_at: datetime, attempts: int) -> LiveObservationSnapshot:
         now = captured_at
+        safety = _safety_of(await FileSafetyRepository(self._runtime).status())
         if not self._runtime.is_dir():
             return _unavailable_snapshot(
                 captured_at=now,
                 availability=Availability.UNAVAILABLE,
                 reason=AvailabilityReason.RUNTIME_MISSING,
+                safety=safety,
             )
         observation_path = self._runtime / OBSERVATION_FILE
         if not observation_path.is_file():
@@ -223,6 +243,7 @@ class LiveObservationReader:
                 captured_at=now,
                 availability=Availability.UNKNOWN,
                 reason=AvailabilityReason.OBSERVATION_NOT_RECORDED,
+                safety=safety,
             )
         try:
             observation_text = await asyncio.to_thread(observation_path.read_text, encoding="utf-8")
@@ -238,6 +259,7 @@ class LiveObservationReader:
                     captured_at=now,
                     availability=Availability.UNAVAILABLE,
                     reason=AvailabilityReason.ARTIFACT_UNSUPPORTED,
+                    safety=safety,
                 )
             process = _process_of(document)
             counters = _counters_of(document)
@@ -247,6 +269,7 @@ class LiveObservationReader:
                 captured_at=now,
                 availability=Availability.UNAVAILABLE,
                 reason=AvailabilityReason.ARTIFACT_CORRUPT,
+                safety=safety,
             )
         if process.status in {
             ProcessStatus.STARTING,
@@ -254,8 +277,9 @@ class LiveObservationReader:
             ProcessStatus.STOPPING,
         }:
             return LiveObservationSnapshot(
-                revision=revision,
+                revision=_safety_revision(revision, safety),
                 captured_at=now,
+                safety=safety,
                 process=ObservationValue(Availability.AVAILABLE, process),
                 orders=ObservationValue(
                     Availability.UNKNOWN, None, AvailabilityReason.RUNTIME_UPDATING
@@ -283,10 +307,12 @@ class LiveObservationReader:
                 captured_at=now,
                 availability=Availability.UNKNOWN,
                 reason=AvailabilityReason.RUNTIME_UPDATING,
+                safety=safety,
             )
         return LiveObservationSnapshot(
-            revision=revision,
+            revision=_safety_revision(revision, safety),
             captured_at=now,
+            safety=safety,
             process=_process_value(process, captured_at=now),
             orders=orders,
             strategies=strategies,
@@ -776,15 +802,38 @@ def _unavailable_snapshot(
     captured_at: datetime,
     availability: Availability,
     reason: AvailabilityReason,
+    safety: SafetyObservation,
 ) -> LiveObservationSnapshot:
     return LiveObservationSnapshot(
-        revision=f"unavailable:{reason.value}",
+        revision=_safety_revision(f"unavailable:{reason.value}", safety),
         captured_at=captured_at,
+        safety=safety,
         process=ObservationValue(availability, None, reason),
         orders=ObservationValue(availability, None, reason),
         strategies=ObservationValue(availability, None, reason),
         evidence=ObservationValue(availability, None, reason),
     )
+
+
+def _safety_of(status: SafetyStatus) -> SafetyObservation:
+    return SafetyObservation(
+        artifact_status=status.artifact_status.value,
+        schema_version=status.schema_version,
+        revision=status.revision,
+        state=status.state.value,
+        incident_id=status.incident_id,
+        occurred_at=status.occurred_at,
+        trigger=status.trigger,
+        source=status.source,
+        reason=status.reason,
+        exposure_allowed=status.exposure_allowed,
+    )
+
+
+def _safety_revision(revision: str, safety: SafetyObservation) -> str:
+    if safety.artifact_status == "missing":
+        return revision
+    return f"{revision}|safety:{safety.artifact_status}:{safety.revision or 'unknown'}"
 
 
 __all__ = [
@@ -801,6 +850,7 @@ __all__ = [
     "ReconciliationObservation",
     "RunCounters",
     "RuntimeObservationRecorder",
+    "SafetyObservation",
     "StrategyObservation",
     "TradeObservation",
 ]

@@ -166,6 +166,8 @@ own document, and the run names it:
 | `venue.testnet` | Ask the connector for its rehearsal endpoint. A connector that cannot be asked for one refuses rather than quietly using the live one |
 | `strategies[]` | One strategy each, stated inline in this same document |
 | `runtime.orders` | `disabled` (the default) or `enabled`. `enabled` also needs every strategy to name a `verified_run` that still matches |
+| `runtime.safety.account_observation_failure_threshold` | Optional consecutive account-observation failures before an automatic entry halt. Omit it to disable this trigger |
+| `runtime.safety.order_command_refusal_threshold` | Optional consecutive routed order-command refusals before an automatic entry halt. Omit it to disable this trigger |
 | `plugins.repository` | Your own `ExecutionRepository`, instead of the portable file one |
 | `plugins.event_sink` | Your own `EventSink`, instead of the portable JSONL log |
 
@@ -586,7 +588,95 @@ trading edited strategy semantics.
     account is the one you meant, check the instruments and sizes the config
     states, run `live doctor` and read every line of it, and
     start with a runtime directory that has no checkpoint from another
-    strategy.
+    strategy. Initialize that runtime's safety state explicitly as described
+    below; `runtime.orders: "enabled"` does not do it for you.
+
+## Runtime safety-control
+
+Safety-control is the operational permission to increase exposure. It is
+separate from the strategy `RiskManager`: `RiskManager` answers economic
+questions such as entry scale and whether positions should close in a normally
+functioning market. Safety-control responds to operational incidents and can
+only narrow the structural `runtime.orders` plus verified-run capability. It
+never opens a capability those gates closed.
+
+Each runtime directory has an atomically replaced `safety.json` and a separate
+process-safe read/modify/write lock. A valid document has a schema version, a
+monotonic revision, `running` or `entry-halted`, and the current incident id,
+occurrence time, trigger, source and public-safe reason. `entry-halted` survives
+restart and is applied before the first strategy decision. Missing, unreadable,
+corrupt or unsupported state is effectively `entry-halted`; none is silently
+repaired to `running`.
+
+A new directory therefore starts with the synthetic incident id
+`uninitialized`. Inspect it, then deliberately create the first `running`
+revision:
+
+```bash
+ohlryn live safety status --config bot.jsonc
+ohlryn live safety re-arm --config bot.jsonc --incident-id uninitialized
+```
+
+Halt locally with a reason suitable for the public observation surface:
+
+```bash
+ohlryn live safety halt --config bot.jsonc --reason "account observation degraded"
+ohlryn live safety status --config bot.jsonc
+ohlryn live safety re-arm --config bot.jsonc --incident-id <current-incident-id>
+```
+
+`re-arm` must name the exact incident currently printed by `status`. Every new
+halt creates a new incident and revision, so a stale recovery command cannot
+clear a newer incident. Corrupt, unreadable and unsupported documents cannot be
+re-armed or overwritten by this CLI. Preserve and diagnose the bad artifact,
+then deliberately quarantine it; `status` will report `uninitialized` and the
+explicit initialization command above becomes available again.
+
+While entry-halted, the process, strategy ticks, account/order/fill
+reconciliation and observation continue. `CancelOrder` and reduce-only exit or
+protective submits continue. Exposure-increasing `SubmitOrder` commands
+(currently the non-reduce-only submits) are suppressed. On every tick the
+runner converges by cancelling only its coordinator-owned, non-terminal,
+non-reduce-only orders. It never adopts, cancels or flattens external/manual
+orders or positions. Exposure admission and halt/re-arm use the same
+cross-process lock. If halt acquires it first, the later venue submit does not
+start. If a submit acquires it first, halt does not report success until that
+venue call returns; the order was already in flight and cannot be claimed as
+prevented. After its acknowledgement makes it observable as Ohlryn-owned, the
+next safety refresh cancels it. A venue can still fill it before that
+cancellation.
+
+Automatic trips exist only when their positive thresholds are stated:
+
+```jsonc
+{
+  "runtime": {
+    "safety": {
+      "account_observation_failure_threshold": 3,
+      "order_command_refusal_threshold": 2
+    }
+  }
+}
+```
+
+An account-observation success resets only the account-observation streak. A
+successfully routed order command resets only the command-refusal streak. A
+threshold trip latches and never auto-rearms. Omitting a threshold disables
+that trigger; Ohlryn supplies no hidden default. External/unmanaged orders,
+external/manual positions and ledger-versus-venue reconciliation mismatches are
+advisory evidence only: they do not trip safety-control, stop ticks, block
+trading or authorize mutation of shared-account state.
+
+The read-only observation v1 snapshot exposes the public safety state,
+artifact status, revision, incident and reason at
+`/api/v1/runtimes/{runtime_id}/snapshot`; WebSocket deltas include safety
+changes in the combined revision. The server has no halt or re-arm route. Local
+CLI access to the config and runtime directory remains the mutation authority.
+
+This pre-release contract intentionally keeps `api_version: "v1"` while adding
+the required top-level `safety` projection and safety component of `revision`.
+Strict v1 consumers must update with this release; the validated example is the
+compatibility fixture. Later incompatible shapes require a new API version.
 
 ## When something is wrong
 
@@ -601,6 +691,8 @@ trading edited strategy semantics.
 | `must be spelled 'module.path:attribute'` | A plugin reference is missing its attribute half |
 | `was verified by Ohlryn <version> and this is Ohlryn <version>` | The named run came from a different engine. Verify with this engine, or run the engine it names |
 | `orders a read-only run cannot manage` | The checkpoint has live orders and this run cannot cancel them. Their timeouts are not driven until a run with orders enabled takes the directory over |
+| `state: entry-halted` | New exposure is blocked. Read the artifact status, reason and current incident id; fix the cause and re-arm that exact incident deliberately |
+| `artifact: corrupt`, `unreadable` or `unsupported` | Exposure remains fail-closed and the CLI will not repair the document to `running`. Preserve and diagnose it before deliberately quarantining it |
 | `strategy <id> failed this tick` | Your strategy raised. The tick was lost, the run continued, and the traceback is on the diagnostic stream |
 | `<command> was refused` | The coordinator or the venue rejected an order command — an expired key, an IP ban, too little margin, a duplicate id. The run continues and **exits non-zero**, because a run whose every command was refused otherwise looks exactly like a quiet one |
 | `publishes no testnet endpoint to ask for` | `venue.testnet` was asked of a connector whose signature cannot take it. Bring a connector that has a rehearsal endpoint — dropping the line instead points the run at the live endpoint |
@@ -643,9 +735,10 @@ Being honest about the edge of the evidence is part of the contract:
   connector that accepts arbitrary keyword arguments can swallow the request.
   `live doctor` distinguishes confirmed from unconfirmed; treat unconfirmed as
   unknown.
-- **There is no circuit breaker.** Refusals are counted, logged and reflected
-  in the exit status; how many are too many is your policy, and this package
-  does not invent a threshold for it.
+- **There is no implicit circuit-breaker policy.** Only the two explicitly
+  configured consecutive-failure thresholds above can trip safety-control.
+  Refusals remain counted, logged and reflected in the exit status whether or
+  not a threshold is configured.
 - **The offline example is a teaching fixture, not a paper venue.** It has no
   market, no latency and no rejections. A run against it is evidence about this
   package, never about a strategy.

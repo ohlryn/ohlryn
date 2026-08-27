@@ -56,8 +56,11 @@ _VENUE_FIELDS = frozenset(
     {"exchange", "market", "position_mode", "connector", "testnet", "credentials"}
 )
 _CREDENTIAL_FIELDS = frozenset({"api_key_env", "secret_key_env", "passphrase_env"})
-_RUNTIME_FIELDS = frozenset({"directory", "tick_interval_seconds", "orders", "plugins"})
+_RUNTIME_FIELDS = frozenset({"directory", "tick_interval_seconds", "orders", "plugins", "safety"})
 _PLUGIN_FIELDS = frozenset({"repository", "event_sink", "notifier"})
+_SAFETY_FIELDS = frozenset(
+    {"account_observation_failure_threshold", "order_command_refusal_threshold"}
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,6 +90,8 @@ class RuntimeSettings:
     repository: str | None
     event_sink: str | None
     notifier: str | None
+    account_observation_failure_threshold: int | None
+    order_command_refusal_threshold: int | None
 
 
 def load_bot_document(path: Path) -> dict[str, Any]:
@@ -205,6 +210,8 @@ def read_runtime(
         raise LiveConfigError(f"bot config runtime orders must be one of {list(ORDER_MODES)}")
     plugins = _object(runtime.get("plugins", {}), "bot config runtime plugins")
     _closed(plugins, _PLUGIN_FIELDS, "bot config runtime plugins")
+    safety = _object(runtime.get("safety", {}), "bot config runtime safety")
+    _closed(safety, _SAFETY_FIELDS, "bot config runtime safety")
     return RuntimeSettings(
         directory=directory,
         tick_interval_seconds=float(interval),
@@ -212,6 +219,14 @@ def read_runtime(
         repository=_optional_reference(plugins, "repository"),
         event_sink=_optional_reference(plugins, "event_sink"),
         notifier=_optional_reference(plugins, "notifier"),
+        account_observation_failure_threshold=_optional_positive_integer(
+            safety,
+            "account_observation_failure_threshold",
+        ),
+        order_command_refusal_threshold=_optional_positive_integer(
+            safety,
+            "order_command_refusal_threshold",
+        ),
     )
 
 
@@ -219,6 +234,15 @@ def _optional_reference(plugins: Mapping[str, Any], name: str) -> str | None:
     if plugins.get(name) is None:
         return None
     return _plugin_reference(plugins[name], f"bot config runtime plugins {name}")
+
+
+def _optional_positive_integer(values: Mapping[str, Any], name: str) -> int | None:
+    value = values.get(name)
+    if value is None:
+        return None
+    if type(value) is not int or value < 1:
+        raise LiveConfigError(f"bot config runtime safety {name} must be a positive integer")
+    return value
 
 
 def _resolve(root: Path, declared: str) -> Path:

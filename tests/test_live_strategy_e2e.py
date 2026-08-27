@@ -85,6 +85,23 @@ def _write(path: Path, document: dict) -> Path:
     return path
 
 
+def _write_running_safety(runtime: Path) -> None:
+    runtime.mkdir(parents=True, exist_ok=True)
+    _write(
+        runtime / "safety.json",
+        {
+            "schema_version": 1,
+            "revision": 1,
+            "state": "running",
+            "incident_id": None,
+            "occurred_at": None,
+            "trigger": None,
+            "source": None,
+            "reason": None,
+        },
+    )
+
+
 def _workspace(tmp_path: Path) -> Path:
     """Where the class this run drives is found, plus the replay connector."""
 
@@ -151,6 +168,7 @@ def _run_config(tmp_path: Path, *, orders: bool, **strategy: object) -> Path:
                 "strategy_fingerprints": {"crossover": attested.source_only},
             },
         )
+        _write_running_safety(tmp_path / "runtime")
         return config
     return write_bot(tmp_path, document)
 
@@ -486,6 +504,8 @@ def test_a_shared_account_stays_tradeable_while_external_activity_changes(
     assert snapshot.process.value.ticks == _TICKS
     assert snapshot.evidence.value is not None
     assert snapshot.evidence.value.unmanaged_orders == 3
+    assert snapshot.safety.state == "running"
+    assert snapshot.safety.exposure_allowed
     reconciliations = snapshot.evidence.value.reconciliations.value
     assert reconciliations is not None
     assert any(event.instrument_id == other_pair for event in reconciliations)

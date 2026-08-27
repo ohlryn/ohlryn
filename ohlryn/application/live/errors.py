@@ -60,6 +60,14 @@ class LiveRuntimeLockError(LiveApplicationError):
     """Another process already owns this runtime directory."""
 
 
+class SafetyControlError(LiveApplicationError):
+    """The durable runtime safety-control could not be read or changed safely."""
+
+
+class SafetyTransitionError(SafetyControlError):
+    """An operator requested a state transition that is no longer current."""
+
+
 class LiveVenueError(LiveApplicationError):
     """The venue would not open, or would not answer while the run was opening.
 
@@ -82,6 +90,8 @@ __all__ = [
     "LivePluginError",
     "LiveVerificationError",
     "LiveRuntimeLockError",
+    "SafetyControlError",
+    "SafetyTransitionError",
     "LiveVenueError",
     "OrdersNotEnabledError",
 ]

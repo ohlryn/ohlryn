@@ -89,6 +89,25 @@ def _events(tmp_path: Path) -> list[dict]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
 
 
+def _write_running_safety(runtime: Path) -> None:
+    runtime.mkdir(parents=True, exist_ok=True)
+    (runtime / "safety.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "revision": 1,
+                "state": "running",
+                "incident_id": None,
+                "occurred_at": None,
+                "trigger": None,
+                "source": None,
+                "reason": None,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
 def test_the_default_run_never_reaches_the_venues_order_endpoint(tmp_path: Path, capsys) -> None:
     """기본 실행은 주문을 보내지 않는다 -- 보내지 않기로 한 것이 아니라 못 한다.
 
@@ -177,6 +196,69 @@ def test_every_gate_together_opens_the_order_path(tmp_path: Path, capsys) -> Non
     assert "submission_registered" in kinds
     assert "fill_applied" in kinds
     assert "terminal_confirmed" in kinds
+
+
+def test_an_order_enabled_pristine_runtime_still_blocks_new_exposure(
+    tmp_path: Path, capsys
+) -> None:
+    """startup capability가 열려도 safety 원장이 없으면 첫 decision부터 fail-closed다."""
+
+    config = _enabled_config(tmp_path, armed=False)
+
+    assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
+
+    out = capsys.readouterr().out
+    assert "0 submitted" in out
+    assert "1 suppressed" in out
+    assert not (tmp_path / "runtime" / "checkpoint.json").exists()
+    assert not (tmp_path / "runtime" / "safety.json").exists()
+
+
+def test_persisted_manual_halt_blocks_the_first_decision_after_each_restart(
+    tmp_path: Path, capsys
+) -> None:
+    config = _enabled_config(tmp_path)
+    assert (
+        main(
+            [
+                "live",
+                "safety",
+                "halt",
+                "--config",
+                str(config),
+                "--reason",
+                "restart drill",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    argv = ["live", "run", "--config", str(config), "--max-ticks", "1"]
+    assert main(argv) == 0
+    first = capsys.readouterr().out
+    assert main(argv) == 0
+    second = capsys.readouterr().out
+
+    assert "0 submitted" in first and "1 suppressed" in first
+    assert "0 submitted" in second and "1 suppressed" in second
+    state = json.loads((tmp_path / "runtime" / "safety.json").read_text(encoding="utf-8"))
+    assert state["state"] == "entry-halted"
+    assert state["revision"] == 2
+
+
+def test_corrupt_safety_artifact_blocks_exposure_without_repairing_it(
+    tmp_path: Path, capsys
+) -> None:
+    config = _enabled_config(tmp_path)
+    path = tmp_path / "runtime" / "safety.json"
+    path.write_text("not-json", encoding="utf-8")
+
+    assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
+
+    out = capsys.readouterr().out
+    assert "0 submitted" in out and "1 suppressed" in out
+    assert path.read_text(encoding="utf-8") == "not-json"
 
 
 def test_a_restart_recovers_the_order_it_already_placed(tmp_path: Path, capsys) -> None:
@@ -470,6 +552,34 @@ def make_connector(**credentials):
 '''
 
 
+_ACCOUNT_OBSERVATION_VENUE = '''
+"""The example venue with a deterministic account-observation pattern."""
+
+import os
+
+from demo_venue import DemoVenue
+
+
+class AccountObservationVenue(DemoVenue):
+    def __init__(self, **credentials):
+        super().__init__(**credentials)
+        self._position_reads = 0
+
+    async def get_positions(self):
+        self._position_reads += 1
+        if self._position_reads > 1:
+            pattern = os.environ.get("OHLRYN_TEST_ACCOUNT_PATTERN", "")
+            index = self._position_reads - 2
+            if index < len(pattern) and pattern[index] == "F":
+                raise RuntimeError("account observation refused")
+        return []
+
+
+def make_connector(**credentials):
+    return AccountObservationVenue(**credentials)
+'''
+
+
 _PROBING_VENUE = '''
 """The example venue, plus a file that records whether it was closed."""
 
@@ -552,6 +662,8 @@ def _enabled_config(
     connector: str = "demo_venue:make_connector",
     safety_limits: dict | None = None,
     orders: bool = True,
+    armed: bool = True,
+    automatic_safety: dict | None = None,
 ) -> Path:
     """One bot document whose order path is open, and the run that verified it.
 
@@ -572,6 +684,7 @@ def _enabled_config(
     (workspace / "strategies" / "buying.py").write_text(strategy_source, encoding="utf-8")
     (workspace / "refusing_venue.py").write_text(_REFUSING_VENUE, encoding="utf-8")
     (workspace / "recording_venue.py").write_text(_RECORDING_VENUE, encoding="utf-8")
+    (workspace / "account_venue.py").write_text(_ACCOUNT_OBSERVATION_VENUE, encoding="utf-8")
 
     run = tmp_path / "runs" / "verified"
     document = with_strategy(
@@ -593,6 +706,7 @@ def _enabled_config(
         "directory": str(tmp_path / "runtime"),
         "tick_interval_seconds": 1,
         "orders": "enabled" if orders else "disabled",
+        **({} if automatic_safety is None else {"safety": automatic_safety}),
     }
     config = write_bot(tmp_path, document, name="enabled.jsonc")
 
@@ -610,6 +724,8 @@ def _enabled_config(
         ),
         encoding="utf-8",
     )
+    if armed:
+        _write_running_safety(tmp_path / "runtime")
     return config
 
 
@@ -820,6 +936,367 @@ def test_a_run_whose_commands_are_all_refused_does_not_report_success(
     assert status == 1
     # One decision, because two ticks fall inside one candle, and it was refused.
     assert "1 refused" in capsys.readouterr().out
+
+
+async def test_order_refusal_trip_blocks_a_later_entry_in_the_same_batch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """첫 route가 threshold를 넘기면 같은 strategy batch의 뒤 주문도 새 노출을 못 낸다."""
+
+    from dataclasses import replace
+
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.runner import LiveApplication
+    from ohlryn.application.live.tick import SubmitOrder
+    from ohlryn.live import OrderIntent, OrderSide, SystemClock
+    from ohlryn.models.trade import OrderType
+
+    class Batch:
+        strategy_id = "demo"
+        instrument_ids = ("BTC/USDT:USDT",)
+        sizing_leverage = 1.0
+
+        async def start(self, context) -> None:
+            return None
+
+        async def on_tick(self, context):
+            return tuple(
+                SubmitOrder(
+                    OrderIntent(
+                        client_order_id=f"batch-{index}",
+                        symbol="BTC/USDT:USDT",
+                        side=OrderSide.BUY,
+                        order_type=OrderType.MARKET,
+                        amount=1.0,
+                        strategy_id="demo",
+                    )
+                )
+                for index in (1, 2)
+            )
+
+        async def stop(self) -> None:
+            return None
+
+    monkeypatch.setenv("OHLRYN_TEST_EXAMPLE_WORKSPACE", str(_EXAMPLE / "workspace"))
+    config = _enabled_config(
+        tmp_path,
+        connector="refusing_venue:make_connector",
+        automatic_safety={"order_command_refusal_threshold": 1},
+    )
+    composition = compose_live_run(load_live_run_config(config))
+    application = LiveApplication(replace(composition, strategies=(Batch(),)), clock=SystemClock())
+
+    summary = await application.run(max_ticks=1)
+
+    assert summary.refused == 1
+    assert summary.suppressed == 1
+    safety = json.loads((tmp_path / "runtime" / "safety.json").read_text(encoding="utf-8"))
+    assert safety["state"] == "entry-halted"
+    assert safety["trigger"] == "order-command-refusals"
+
+
+async def test_successful_routed_command_resets_only_the_order_refusal_streak(
+    tmp_path: Path,
+) -> None:
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.runner import LiveApplication
+    from ohlryn.application.live.safety import FileSafetyRepository
+    from ohlryn.application.live.tick import SubmitOrder
+    from ohlryn.live import OrderIntent, OrderSide, SystemClock
+    from ohlryn.models.trade import OrderType
+
+    class Coordinator:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def submit(self, intent) -> None:
+            self.calls += 1
+            if self.calls in {1, 3}:
+                raise RuntimeError("refused")
+
+    config = _enabled_config(
+        tmp_path,
+        automatic_safety={"order_command_refusal_threshold": 2},
+    )
+    composition = compose_live_run(load_live_run_config(config))
+    application = LiveApplication(composition, clock=SystemClock())
+    safety = FileSafetyRepository(tmp_path / "runtime")
+    commands = tuple(
+        SubmitOrder(
+            OrderIntent(
+                client_order_id=f"reset-{index}",
+                symbol="BTC/USDT:USDT",
+                side=OrderSide.BUY,
+                order_type=OrderType.MARKET,
+                amount=1.0,
+                strategy_id="demo",
+            )
+        )
+        for index in range(3)
+    )
+
+    await application._apply(  # type: ignore[arg-type]
+        Coordinator(), safety, composition.strategies[0], commands, datetime.now(UTC), None
+    )
+
+    assert application._refused == 2
+    assert (await safety.status()).state.value == "running"
+
+
+async def test_halt_convergence_cancels_only_owned_exposure_increasing_orders(
+    tmp_path: Path,
+) -> None:
+    """coordinator 밖의 external 주문과 reduce-only 탈출 주문은 cancel authority 밖이다."""
+
+    from types import SimpleNamespace
+
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.runner import LiveApplication
+    from ohlryn.application.live.safety import FileSafetyRepository
+    from ohlryn.live import SystemClock
+
+    class Status:
+        is_terminal = False
+
+    class Coordinator:
+        def __init__(self) -> None:
+            self.cancelled: list[str] = []
+
+        def orders(self):
+            # External/manual orders are deliberately absent: only this
+            # coordinator's durable aggregate can appear here.
+            return (
+                SimpleNamespace(
+                    client_order_id="owned-entry",
+                    status=Status(),
+                    reduce_only=False,
+                    cancel_requested_at=None,
+                ),
+                SimpleNamespace(
+                    client_order_id="owned-exit",
+                    status=Status(),
+                    reduce_only=True,
+                    cancel_requested_at=None,
+                ),
+            )
+
+        async def cancel(self, client_order_id: str):
+            self.cancelled.append(client_order_id)
+
+    config = _enabled_config(tmp_path)
+    application = LiveApplication(
+        compose_live_run(load_live_run_config(config)), clock=SystemClock()
+    )
+    safety = FileSafetyRepository(tmp_path / "runtime")
+    await safety.halt(
+        trigger="manual",
+        source="operator-cli",
+        reason="operator requested an entry halt",
+    )
+    coordinator = Coordinator()
+
+    await application._converge_safety(coordinator, safety)  # type: ignore[arg-type]
+
+    assert coordinator.cancelled == ["owned-entry"]
+    assert application._cancelled == 1
+
+
+async def test_a_submit_already_in_flight_is_cancelled_after_it_becomes_owned(
+    tmp_path: Path,
+) -> None:
+    """halt는 먼저 입장한 venue submit이 끝날 때까지 반환하지 않고 이후 수렴한다."""
+
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.persistence import FileExecutionRepository, JsonlEventSink
+    from ohlryn.application.live.runner import LiveApplication
+    from ohlryn.application.live.safety import FileSafetyRepository
+    from ohlryn.application.live.tick import SubmitOrder
+    from ohlryn.live import (
+        ExchangeOrder,
+        ExchangePositionSide,
+        LiveExecutionCoordinator,
+        OrderIntent,
+        OrderSide,
+        OrderStatus,
+        SystemClock,
+        TimeInForce,
+    )
+    from ohlryn.models.trade import OrderType
+
+    config = _enabled_config(tmp_path)
+    composition = compose_live_run(load_live_run_config(config))
+    application = LiveApplication(composition, clock=SystemClock())
+    safety = FileSafetyRepository(tmp_path / "runtime")
+    cancelled: list[str | None] = []
+    venue_started = asyncio.Event()
+    venue_may_acknowledge = asyncio.Event()
+
+    async def submit_at_boundary(**order) -> ExchangeOrder:
+        venue_started.set()
+        await venue_may_acknowledge.wait()
+        return ExchangeOrder(
+            order_id="venue-in-flight",
+            client_order_id=order["client_order_id"],
+            symbol=order["symbol"],
+            status=OrderStatus.PENDING,
+            type=OrderType.MARKET,
+            side=OrderSide.BUY,
+            position_side=ExchangePositionSide.BOTH,
+            price=0.0,
+            avg_price=0.0,
+            orig_qty=1.0,
+            exec_qty=0.0,
+            exec_quote=0.0,
+            time_in_force=TimeInForce.GTC,
+            updated_at=datetime.now(UTC),
+        )
+
+    async def cancel_at_boundary(
+        symbol: str,
+        order_id: str | None = None,
+        client_order_id: str | None = None,
+    ) -> dict:
+        cancelled.append(client_order_id)
+        return {}
+
+    composition.venue.create_order = submit_at_boundary  # type: ignore[method-assign]
+    composition.venue.cancel_order = cancel_at_boundary  # type: ignore[method-assign]
+    coordinator = LiveExecutionCoordinator(
+        composition.venue,
+        FileExecutionRepository(tmp_path / "runtime" / "checkpoint.json"),
+        JsonlEventSink(tmp_path / "runtime" / "events.jsonl"),
+    )
+    command = SubmitOrder(
+        OrderIntent(
+            client_order_id="in-flight",
+            symbol="BTC/USDT:USDT",
+            side=OrderSide.BUY,
+            order_type=OrderType.MARKET,
+            amount=1.0,
+            strategy_id="demo",
+        )
+    )
+
+    route = asyncio.create_task(application._route(coordinator, safety, command, datetime.now(UTC)))
+    await venue_started.wait()
+    halt = asyncio.create_task(
+        safety.halt(
+            trigger="manual",
+            source="operator-cli",
+            reason="operator halted during submit",
+        )
+    )
+    done, _ = await asyncio.wait({halt}, timeout=0.1)
+
+    assert not done, "halt must linearize after an admitted venue submit"
+
+    venue_may_acknowledge.set()
+    assert await route
+    halted = await halt
+    assert halted.state.value == "entry-halted"
+    assert application._submitted == 1
+    await application._converge_safety(coordinator, safety)
+
+    assert cancelled == ["in-flight"]
+    assert application._cancelled == 1
+
+
+async def test_entry_halt_still_routes_reduce_only_exits(tmp_path: Path) -> None:
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.persistence import FileExecutionRepository, JsonlEventSink
+    from ohlryn.application.live.runner import LiveApplication
+    from ohlryn.application.live.safety import FileSafetyRepository
+    from ohlryn.application.live.tick import SubmitOrder
+    from ohlryn.live import LiveExecutionCoordinator, OrderIntent, OrderSide, SystemClock
+    from ohlryn.models.trade import OrderType
+
+    config = _enabled_config(tmp_path)
+    composition = compose_live_run(load_live_run_config(config))
+    application = LiveApplication(composition, clock=SystemClock())
+    safety = FileSafetyRepository(tmp_path / "runtime")
+    await safety.halt(trigger="manual", source="operator-cli", reason="operator halt")
+    coordinator = LiveExecutionCoordinator(
+        composition.venue,
+        FileExecutionRepository(tmp_path / "runtime" / "checkpoint.json"),
+        JsonlEventSink(tmp_path / "runtime" / "events.jsonl"),
+    )
+    exit_order = SubmitOrder(
+        OrderIntent(
+            client_order_id="reduce-only-exit",
+            symbol="BTC/USDT:USDT",
+            side=OrderSide.SELL,
+            order_type=OrderType.MARKET,
+            amount=1.0,
+            reduce_only=True,
+            strategy_id="demo",
+        )
+    )
+
+    assert await application._route(coordinator, safety, exit_order, datetime.now(UTC))
+    assert application._submitted == 1
+
+
+def test_consecutive_account_observation_failures_trip_without_stopping_the_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """명시된 연속 실패만 latch하고, trip 뒤에도 strategy tick/process는 계속 돈다."""
+
+    monkeypatch.setenv("OHLRYN_TEST_ACCOUNT_PATTERN", "FF")
+    config = _enabled_config(
+        tmp_path,
+        strategy_source=_QUIET_STRATEGY,
+        connector="account_venue:make_connector",
+        automatic_safety={"account_observation_failure_threshold": 2},
+    )
+
+    assert main(["live", "run", "--config", str(config), "--max-ticks", "3"]) == 0
+
+    safety = json.loads((tmp_path / "runtime" / "safety.json").read_text(encoding="utf-8"))
+    assert safety["state"] == "entry-halted"
+    assert safety["trigger"] == "account-observation-failures"
+    snapshot = asyncio.run(LiveObservationReader(tmp_path / "runtime").snapshot())
+    assert snapshot.process.value is not None
+    assert snapshot.process.value.ticks == 3
+
+
+def test_account_observation_success_resets_its_streak(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OHLRYN_TEST_ACCOUNT_PATTERN", "FSF")
+    config = _enabled_config(
+        tmp_path,
+        strategy_source=_QUIET_STRATEGY,
+        connector="account_venue:make_connector",
+        automatic_safety={"account_observation_failure_threshold": 2},
+    )
+
+    assert main(["live", "run", "--config", str(config), "--max-ticks", "3"]) == 0
+
+    safety = json.loads((tmp_path / "runtime" / "safety.json").read_text(encoding="utf-8"))
+    assert safety["state"] == "running"
+    assert safety["revision"] == 1
+
+
+def test_unstated_account_failure_threshold_never_trips(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OHLRYN_TEST_ACCOUNT_PATTERN", "FFF")
+    config = _enabled_config(
+        tmp_path,
+        strategy_source=_QUIET_STRATEGY,
+        connector="account_venue:make_connector",
+    )
+
+    assert main(["live", "run", "--config", str(config), "--max-ticks", "3"]) == 0
+
+    safety = json.loads((tmp_path / "runtime" / "safety.json").read_text(encoding="utf-8"))
+    assert safety["state"] == "running"
 
 
 def test_a_read_only_run_still_observes_a_fill_it_recovered(tmp_path: Path) -> None:

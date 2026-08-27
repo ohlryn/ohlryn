@@ -2,8 +2,9 @@
 
 This runbook establishes the evidence surface needed to review a live canary.
 It does **not** authorize production access or orders. Account provisioning,
-credentials, venue endpoints, order enablement, a kill switch, a circuit
-breaker and rollback control are separate operational decisions.
+credentials, venue endpoints, order enablement, safety-control initialization,
+actual circuit breaker thresholds and rollback control are separate operational
+decisions.
 
 Read [Trading live](live-trading.md) first. Keep `runtime.orders` disabled
 through the read-only stages below.
@@ -54,13 +55,16 @@ has `type: "snapshot"`. Later messages have `type: "delta"`, name both the
 previous and new revision, and contain only changed top-level sections. No
 message is sent while a revision is unchanged.
 
-The API exposes only startup-registered runtime ids, process lifecycle,
-coordinator-owned orders, strategy trades and positions, and summarized
-evidence. It does not expose filesystem paths, credentials, account ids, raw
+The API exposes only startup-registered runtime ids, public safety state and
+incident, process lifecycle, coordinator-owned orders, strategy trades and
+positions, and summarized evidence. It does not expose filesystem paths,
+credentials, account ids, raw
 venue payloads or private strategy/config fields. See the validated
-[example v1 snapshot](../examples/live-observation-v1.json).
-
-Every section carries `availability`, `reason` and `value`:
+[example v1 snapshot](../examples/live-observation-v1.json). `safety` is a
+direct effective projection with its own `artifact_status`; it remains
+`entry-halted` when the safety artifact is missing or invalid. The process,
+orders, strategies and evidence sections carry `availability`, `reason` and
+`value`:
 
 | State | Operator meaning |
 |---|---|
@@ -94,18 +98,19 @@ not a pass.
    `runtime.orders` disabled. Compare process, order, position and
    reconciliation evidence with the venue's own read-only view.
 3. **P2 — one production order per observation window. BLOCKED.** Do not enter
-   this stage until a separately reviewed safety-control change supplies a
-   kill switch and circuit breaker, and an operator explicitly approves
-   production order access. Begin with one instrument and one order in a
-   review window; increase neither size nor frequency while evidence is open.
+   this stage until safety-control is deployed, its runtime is deliberately
+   initialized, actual automatic circuit breaker thresholds are selected (or
+   explicitly left disabled), and an operator approves production order access.
+   Begin with one instrument and one order in a review window; increase neither
+   size nor frequency while evidence is open.
 4. **P3 — frequency increase. BLOCKED.** Raise frequency only after multiple
    complete review windows have no stop condition and the venue fee ledger is
    captured separately. Each increase is a new operator decision, not a
    consequence of this API reporting healthy values.
 
-This repository's `live.safety_limits` refuses exposure-increasing orders over
-configured notional or open-position ceilings. It is not a circuit breaker and
-does not authorize P2 or P3.
+This repository's `live.safety_limits` remains an economic notional/open-position
+cap, not the runtime circuit breaker. The separate persisted safety-control
+still does not authorize P2 or P3 by itself.
 
 ## Advisory collision evidence
 
@@ -129,6 +134,8 @@ is true:
 
 - any decision-relevant section is `unknown` or `unavailable`, including
   `runtime-stale`, `runtime-updating`, corrupt or unsupported artifacts;
+- safety is not `running`, is not exposure-allowed, or names an incident that
+  has not been reviewed;
 - a revision regresses, a delta's `from_revision` does not match the last
   accepted revision, or the WebSocket disconnects without a fresh REST
   snapshot restoring continuity;
@@ -146,8 +153,8 @@ act on a stop condition. A collision advisory is not itself such a condition.
 For every review window, retain:
 
 - the first full snapshot and every accepted revision/delta;
-- process logs and the relevant `observation.json`, checkpoint, trade store and
-  event-log revisions;
+- process logs and the relevant `safety.json`, `observation.json`, checkpoint,
+  trade store and event-log revisions;
 - the approved config and strategy component fingerprints;
 - the venue's read-only order, position and actual-fee ledger comparison;
 - start/end times, reviewer, stop-condition result and the next explicit gate.
