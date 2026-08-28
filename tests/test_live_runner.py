@@ -150,6 +150,98 @@ def test_a_finished_no_order_run_leaves_process_and_counter_evidence(tmp_path: P
     assert evidence.limit_breaches == 0
 
 
+@pytest.mark.asyncio
+async def test_read_only_run_isolates_one_legacy_order_identity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """한 legacy identity가 같은 tick의 다른 managed order 관찰을 막지 않는다."""
+
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.persistence import FileExecutionRepository, JsonlEventSink
+    from ohlryn.application.live.runner import LiveApplication
+    from ohlryn.live import (
+        ExchangeOrder,
+        ExchangePositionSide,
+        InvalidClientOrderIdentity,
+        LiveExecutionCoordinator,
+        OrderIntent,
+        OrderSide,
+        OrderStatus,
+        Secret,
+        SystemClock,
+        TimeInForce,
+    )
+    from ohlryn.models.trade import OrderType
+
+    sys.path.insert(0, str(_EXAMPLE / "workspace"))
+    try:
+        from demo_venue import make_connector
+    finally:
+        sys.path.remove(str(_EXAMPLE / "workspace"))
+
+    config = _fixture_config(tmp_path, monkeypatch, strategy=_QUIET_STRATEGY)
+    composition = compose_live_run(load_live_run_config(config))
+    seed_venue = make_connector(api_key=Secret("seed-key"), secret_key=Secret("seed-secret"))
+
+    async def accept_pending(**kwargs):
+        return ExchangeOrder(
+            order_id=f"seed-{kwargs['client_order_id']}",
+            client_order_id=kwargs["client_order_id"],
+            symbol=kwargs["symbol"],
+            status=OrderStatus.PENDING,
+            type=OrderType(kwargs["order_type"]),
+            side=OrderSide(kwargs["side"]),
+            position_side=ExchangePositionSide.BOTH,
+            price=kwargs["price"],
+            avg_price=0.0,
+            orig_qty=kwargs["amount"],
+            exec_qty=0.0,
+            exec_quote=0.0,
+            time_in_force=TimeInForce.GTC,
+            updated_at=datetime.now(UTC),
+        )
+
+    seed_venue.create_order = accept_pending  # type: ignore[method-assign]
+    coordinator = LiveExecutionCoordinator(
+        seed_venue,
+        FileExecutionRepository(tmp_path / "runtime" / "checkpoint.json"),
+        JsonlEventSink(tmp_path / "runtime" / "events.jsonl"),
+    )
+    legacy_client_id = "binance-doge-plumbing-canary:DOGE_USDT_USDT:el:1787868480"
+    healthy_client_id = "healthy-order"
+    for client_order_id in (legacy_client_id, healthy_client_id):
+        await coordinator.submit(
+            OrderIntent(
+                client_order_id=client_order_id,
+                symbol="BTC/USDT:USDT",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                amount=1.0,
+                price=100.0,
+            )
+        )
+
+    observed: list[str] = []
+    original_get_order = composition.venue.get_order
+
+    async def observe_order(**kwargs):
+        client_order_id = kwargs["client_order_id"]
+        observed.append(client_order_id)
+        if client_order_id == legacy_client_id:
+            raise InvalidClientOrderIdentity("restored Binance client id is too long")
+        return await original_get_order(**kwargs)
+
+    composition.venue.get_order = observe_order  # type: ignore[method-assign]
+    application = LiveApplication(composition, clock=SystemClock())
+
+    summary = await application.run(max_ticks=1)
+
+    assert summary.ticks == 1
+    assert observed == [legacy_client_id, healthy_client_id]
+
+
 def test_a_read_only_venue_refuses_an_order_write_rather_than_ignoring_it(
     tmp_path: Path,
 ) -> None:

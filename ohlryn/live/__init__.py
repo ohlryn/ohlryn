@@ -17,11 +17,15 @@ from __future__ import annotations
 
 from ohlryn.live.credentials import Secret
 from ohlryn.live.errors import (
+    AmbiguousOrderSubmission,
     BinanceAPIError,
     BybitAPIError,
+    DefinitiveOrderRejection,
     ExchangeAPIError,
+    InvalidClientOrderIdentity,
     LiveDependencyError,
     LiveError,
+    OrderSubmissionError,
 )
 from ohlryn.live.exchange.base import IExchange, UnsupportedOperation
 from ohlryn.live.exchange.binance import BinanceFuturesClient, BinanceStreamManager
@@ -79,6 +83,7 @@ from ohlryn.live.models import (
 )
 
 __all__ = [
+    "AmbiguousOrderSubmission",
     "CONDITIONAL_ORDER_TYPES",
     "AccountBalance",
     "AsyncRateLimiter",
@@ -91,6 +96,7 @@ __all__ = [
     "BybitAPIError",
     "BybitFuturesClient",
     "BybitStreamManager",
+    "DefinitiveOrderRejection",
     "BufferedExchangeUpdate",
     "ConnectionManager",
     "ConnectionState",
@@ -113,8 +119,10 @@ __all__ = [
     "ExecutionRepository",
     "ExecutionStatus",
     "IExchange",
+    "InvalidClientOrderIdentity",
     "LiveDependencyError",
     "LiveError",
+    "OrderSubmissionError",
     "LiveExecutionCoordinator",
     "LiveExecutionError",
     "MarginMode",

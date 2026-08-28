@@ -1,9 +1,12 @@
 import asyncio
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
 
 from ohlryn.live import (
+    AmbiguousOrderSubmission,
+    DefinitiveOrderRejection,
     ExchangeOrder,
     ExchangePosition,
     ExchangePositionDirection,
@@ -12,6 +15,7 @@ from ohlryn.live import (
     ExecutionEventSeverity,
     ExecutionOrderRole,
     ExecutionStatus,
+    InvalidClientOrderIdentity,
     LiveExecutionCoordinator,
     OrderIntent,
     OrderSide,
@@ -73,6 +77,36 @@ class RecordingExchange:
     async def get_order(self, **kwargs: object) -> ExchangeOrder | None:
         self.order_reads.append(kwargs)
         return self.observations.pop(0) if self.observations else None
+
+
+class RejectingCreateExchange(RecordingExchange):
+    async def create_order(self, **_kwargs: object) -> ExchangeOrder:
+        self.created += 1
+        raise DefinitiveOrderRejection("binance", -1022, "Signature is not valid")
+
+
+class AmbiguousCreateExchange(RecordingExchange):
+    async def create_order(self, **_kwargs: object) -> ExchangeOrder:
+        self.created += 1
+        raise AmbiguousOrderSubmission("binance", -1007, "execution status unknown")
+
+
+class LegacyIdentityQueryExchange(RecordingExchange):
+    async def get_order(self, **kwargs: object) -> ExchangeOrder | None:
+        self.order_reads.append(kwargs)
+        if kwargs["client_order_id"] == "client-1":
+            raise InvalidClientOrderIdentity("legacy client order id")
+        return replace(
+            exchange_order(status=OrderStatus.CANCELED, executed_quantity=0.0),
+            order_id="venue-2",
+            client_order_id="client-2",
+        )
+
+
+class InvalidIdentityCreateExchange(RecordingExchange):
+    async def create_order(self, **_kwargs: object) -> ExchangeOrder:
+        self.created += 1
+        raise InvalidClientOrderIdentity("local client order id is invalid")
 
 
 class MutableClock:
@@ -184,6 +218,221 @@ class FixedRiskManager:
 
     def get_entry_scale(self, strategy_id, current_time) -> float:
         return 0.5 if strategy_id == "scaled" else 1.0
+
+
+@pytest.mark.asyncio
+async def test_definitive_submit_rejection_is_durable_terminal_before_refusal_returns() -> None:
+    exchange = RejectingCreateExchange()
+    repository = InMemoryExecutionRepository()
+    sink = RecordingEventSink()
+    coordinator = LiveExecutionCoordinator(
+        exchange=exchange,  # type: ignore[arg-type]
+        repository=repository,
+        event_sink=sink,
+    )
+    intent = OrderIntent(
+        client_order_id="client-1",
+        symbol="BTC/USDT:USDT",
+        side=OrderSide.BUY,
+        order_type=OrderType.LIMIT,
+        amount=10.0,
+        price=100.0,
+    )
+
+    with pytest.raises(DefinitiveOrderRejection):
+        await coordinator.submit(intent)
+
+    order = coordinator.get_order("client-1")
+    assert order is not None
+    assert order.status is ExecutionStatus.REJECTED
+    assert repository.checkpoint.orders == (order,)
+    assert [event.kind for event in sink.events] == [
+        ExecutionEventKind.SUBMISSION_REGISTERED,
+        ExecutionEventKind.SUBMISSION_REJECTED,
+    ]
+    assert coordinator.pending_orders() == ()
+
+    await coordinator.tick(NOW + timedelta(minutes=1))
+    assert exchange.order_reads == []
+    assert exchange.cancelled == []
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_submit_stays_recoverable_and_restart_queries_the_same_identity() -> None:
+    repository = InMemoryExecutionRepository()
+    sink = RecordingEventSink()
+    clock = MutableClock()
+    first_exchange = AmbiguousCreateExchange()
+    first = LiveExecutionCoordinator(
+        exchange=first_exchange,  # type: ignore[arg-type]
+        repository=repository,
+        event_sink=sink,
+        clock=clock,
+    )
+    intent = OrderIntent(
+        client_order_id="client-1",
+        symbol="BTC/USDT:USDT",
+        side=OrderSide.BUY,
+        order_type=OrderType.LIMIT,
+        amount=10.0,
+        price=100.0,
+    )
+
+    with pytest.raises(AmbiguousOrderSubmission):
+        await first.submit(intent)
+
+    waiting = first.get_order("client-1")
+    assert waiting is not None
+    assert waiting.status is ExecutionStatus.SUBMITTING
+    assert repository.checkpoint.orders == (waiting,)
+    assert sink.events[-1].kind is ExecutionEventKind.RECOVERY_REQUIRED
+
+    restart_exchange = RecordingExchange()
+    restarted = LiveExecutionCoordinator(
+        exchange=restart_exchange,  # type: ignore[arg-type]
+        repository=repository,
+        event_sink=RecordingEventSink(),
+        clock=clock,
+    )
+    await restarted.recover([])
+    await restarted.tick(NOW + timedelta(minutes=1))
+
+    assert restart_exchange.created == 0
+    assert restart_exchange.order_reads == [
+        {
+            "symbol": "BTC/USDT:USDT",
+            "order_id": None,
+            "client_order_id": "client-1",
+        }
+    ]
+    assert restarted.get_order("client-1").status is ExecutionStatus.SUBMITTING
+
+
+@pytest.mark.asyncio
+async def test_local_identity_refusal_is_terminal_without_venue_recovery() -> None:
+    exchange = InvalidIdentityCreateExchange()
+    sink = RecordingEventSink()
+    coordinator = LiveExecutionCoordinator(
+        exchange=exchange,  # type: ignore[arg-type]
+        repository=InMemoryExecutionRepository(),
+        event_sink=sink,
+    )
+
+    with pytest.raises(InvalidClientOrderIdentity):
+        await coordinator.submit(
+            OrderIntent(
+                client_order_id="invalid-local-id",
+                symbol="BTC/USDT:USDT",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                amount=10.0,
+                price=100.0,
+            )
+        )
+
+    assert coordinator.get_order("invalid-local-id").status is ExecutionStatus.REJECTED
+    assert [event.kind for event in sink.events] == [
+        ExecutionEventKind.SUBMISSION_REGISTERED,
+        ExecutionEventKind.SUBMISSION_REJECTED,
+    ]
+    await coordinator.tick(NOW + timedelta(minutes=1))
+    assert exchange.order_reads == []
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_submission_emits_acceptance_when_recovery_finds_the_order() -> None:
+    sink = RecordingEventSink()
+    coordinator = LiveExecutionCoordinator(
+        exchange=AmbiguousCreateExchange(),  # type: ignore[arg-type]
+        repository=InMemoryExecutionRepository(),
+        event_sink=sink,
+    )
+    intent = OrderIntent(
+        client_order_id="client-1",
+        symbol="BTC/USDT:USDT",
+        side=OrderSide.BUY,
+        order_type=OrderType.LIMIT,
+        amount=10.0,
+        price=100.0,
+    )
+    with pytest.raises(AmbiguousOrderSubmission):
+        await coordinator.submit(intent)
+
+    await coordinator.on_exchange_update(
+        exchange_order(status=OrderStatus.PENDING, executed_quantity=0.0)
+    )
+
+    assert [event.kind for event in sink.events] == [
+        ExecutionEventKind.SUBMISSION_REGISTERED,
+        ExecutionEventKind.RECOVERY_REQUIRED,
+        ExecutionEventKind.ORDER_ACCEPTED,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_market_partial_recovery_still_emits_acceptance() -> None:
+    sink = RecordingEventSink()
+    coordinator = LiveExecutionCoordinator(
+        exchange=AmbiguousCreateExchange(),  # type: ignore[arg-type]
+        repository=InMemoryExecutionRepository(),
+        event_sink=sink,
+    )
+    with pytest.raises(AmbiguousOrderSubmission):
+        await coordinator.submit(
+            OrderIntent(
+                client_order_id="client-1",
+                symbol="BTC/USDT:USDT",
+                side=OrderSide.BUY,
+                order_type=OrderType.MARKET,
+                amount=10.0,
+            )
+        )
+
+    await coordinator.on_exchange_update(
+        exchange_order(
+            status=OrderStatus.PARTIALLY_FILLED,
+            executed_quantity=1.0,
+            order_type=OrderType.MARKET,
+        )
+    )
+
+    assert [event.kind for event in sink.events] == [
+        ExecutionEventKind.SUBMISSION_REGISTERED,
+        ExecutionEventKind.RECOVERY_REQUIRED,
+        ExecutionEventKind.ORDER_ACCEPTED,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_one_legacy_identity_does_not_stop_other_order_reconciliation() -> None:
+    exchange = LegacyIdentityQueryExchange()
+    clock = MutableClock()
+    sink = RecordingEventSink()
+    coordinator = LiveExecutionCoordinator(
+        exchange=exchange,  # type: ignore[arg-type]
+        repository=InMemoryExecutionRepository(),
+        event_sink=sink,
+        clock=clock,
+    )
+    for client_order_id in ("client-1", "client-2"):
+        await coordinator.submit(
+            OrderIntent(
+                client_order_id=client_order_id,
+                symbol="BTC/USDT:USDT",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                amount=10.0,
+                price=100.0,
+            )
+        )
+    clock.current += timedelta(minutes=1)
+
+    changed = await coordinator.tick(clock.current)
+
+    assert [order.client_order_id for order in changed] == ["client-1", "client-2"]
+    assert coordinator.get_order("client-1").status is ExecutionStatus.PENDING
+    assert coordinator.get_order("client-2").status is ExecutionStatus.CANCELED
+    assert [event.kind for event in sink.events].count(ExecutionEventKind.RECOVERY_REQUIRED) == 1
 
 
 @pytest.mark.asyncio

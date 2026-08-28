@@ -16,6 +16,11 @@ from enum import StrEnum
 from typing import Final, Protocol
 
 from ohlryn._validation import require_utc_datetime
+from ohlryn.live.errors import (
+    AmbiguousOrderSubmission,
+    DefinitiveOrderRejection,
+    InvalidClientOrderIdentity,
+)
 from ohlryn.live.exchange.base import IExchange, UnsupportedOperation
 from ohlryn.live.models import (
     ExchangeOrder,
@@ -59,6 +64,7 @@ class ExecutionEventKind(StrEnum):
     """Facts emitted by the lifecycle, independent of an operations transport."""
 
     SUBMISSION_REGISTERED = "submission_registered"
+    SUBMISSION_REJECTED = "submission_rejected"
     ORDER_ACCEPTED = "order_accepted"
     FILL_APPLIED = "fill_applied"
     CANCEL_REQUESTED = "cancel_requested"
@@ -510,15 +516,33 @@ class LiveExecutionCoordinator:
             self._append_event(order, ExecutionEventKind.SUBMISSION_REGISTERED)
             await self._save_and_flush()
 
-            acknowledgement = await self._exchange.create_order(
-                symbol=intent.symbol,
-                side=intent.side.value,
-                order_type=intent.order_type.value,
-                amount=intent.amount,
-                client_order_id=intent.client_order_id,
-                price=intent.price,
-                reduce_only=intent.reduce_only,
-            )
+            try:
+                acknowledgement = await self._exchange.create_order(
+                    symbol=intent.symbol,
+                    side=intent.side.value,
+                    order_type=intent.order_type.value,
+                    amount=intent.amount,
+                    client_order_id=intent.client_order_id,
+                    price=intent.price,
+                    reduce_only=intent.reduce_only,
+                )
+            except (DefinitiveOrderRejection, InvalidClientOrderIdentity):
+                rejected_at = require_utc_datetime(self._clock.now(), "execution clock now")
+                order.status = ExecutionStatus.REJECTED
+                order.updated_at = max(order.updated_at, rejected_at)
+                self._append_event(order, ExecutionEventKind.SUBMISSION_REJECTED)
+                await self._save_and_flush()
+                raise
+            except AmbiguousOrderSubmission:
+                ambiguous_at = require_utc_datetime(self._clock.now(), "execution clock now")
+                order.updated_at = max(order.updated_at, ambiguous_at)
+                self._append_event(
+                    order,
+                    ExecutionEventKind.RECOVERY_REQUIRED,
+                    severity=ExecutionEventSeverity.WARNING,
+                )
+                await self._save_and_flush()
+                raise
             self._apply_exchange_update(order, acknowledgement)
             self._replay_unmatched_updates(order)
             await self._save_and_flush()
@@ -600,11 +624,27 @@ class LiveExecutionCoordinator:
                 order = self._orders.get(client_order_id)
                 if order is None or order.status.is_terminal or order.deadline > current:
                     continue
-                observation = await self._exchange.get_order(
-                    symbol=order.intent.symbol,
-                    order_id=order.order_id,
-                    client_order_id=order.intent.client_order_id,
-                )
+                try:
+                    observation = await self._exchange.get_order(
+                        symbol=order.intent.symbol,
+                        order_id=order.order_id,
+                        client_order_id=order.intent.client_order_id,
+                    )
+                except InvalidClientOrderIdentity:
+                    # A restored local identity can be invalid even while
+                    # unrelated managed orders remain safe to observe. Keep
+                    # this order recoverable and continue this tick; transport
+                    # failures deliberately remain visible to the caller.
+                    order.deadline = current + self._policy.cancel_confirmation_interval
+                    order.updated_at = max(order.updated_at, current)
+                    self._append_event(
+                        order,
+                        ExecutionEventKind.RECOVERY_REQUIRED,
+                        severity=ExecutionEventSeverity.WARNING,
+                    )
+                    await self._save_and_flush()
+                    changed.append(order.snapshot())
+                    continue
                 if observation is None:
                     order.deadline = current + self._policy.cancel_confirmation_interval
                     order.updated_at = max(order.updated_at, current)
@@ -844,6 +884,7 @@ class LiveExecutionCoordinator:
 
     def _apply_exchange_update(self, order: _ManagedOrder, update: ExchangeOrder) -> None:
         update_time = require_utc_datetime(update.updated_at, "exchange order updated_at")
+        had_order_id = order.order_id is not None
         if update.order_id:
             order.order_id = str(update.order_id)
             self._client_id_by_order_id[order.order_id] = order.intent.client_order_id
@@ -852,6 +893,8 @@ class LiveExecutionCoordinator:
             and update.type is OrderType.MARKET
             and update.status is OrderStatus.PARTIALLY_FILLED
         ):
+            if not had_order_id and order.order_id is not None:
+                self._append_event(order, ExecutionEventKind.ORDER_ACCEPTED)
             return
 
         previous_quantity = order.cumulative_filled_quantity
@@ -900,7 +943,7 @@ class LiveExecutionCoordinator:
             ExecutionStatus.PENDING,
             ExecutionStatus.PARTIALLY_FILLED,
         }:
-            if order.event_sequence == 1:
+            if not had_order_id:
                 self._append_event(order, ExecutionEventKind.ORDER_ACCEPTED)
         if not was_terminal and order.status.is_terminal:
             self._append_event(order, ExecutionEventKind.TERMINAL_CONFIRMED)

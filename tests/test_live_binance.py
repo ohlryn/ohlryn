@@ -12,17 +12,22 @@ import asyncio
 import hashlib
 import hmac
 import itertools
+import json
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 from aiohttp import ClientConnectionError, web
 
 from ohlryn.live import (
+    AmbiguousOrderSubmission,
     AsyncRateLimiter,
     BinanceAPIError,
     BinanceFuturesClient,
+    DefinitiveOrderRejection,
     ExchangePositionDirection,
     ExchangePositionSide,
+    InvalidClientOrderIdentity,
     MarginMode,
     ObservedCostEvent,
     OrderStatus,
@@ -46,6 +51,9 @@ from tests._live_fixtures import (
 )
 
 _A_DAY = (datetime(2025, 1, 1, tzinfo=UTC), datetime(2025, 1, 2, tzinfo=UTC))
+_SUBMISSION_FIXTURES = json.loads(
+    (Path(__file__).parent / "fixtures" / "live_order_submission_outcomes.json").read_text()
+)
 
 
 @pytest.fixture(autouse=True)
@@ -172,6 +180,115 @@ async def test_a_placed_order_survives_a_failed_follow_up_read() -> None:
 
     assert order.order_id == "1"
     assert order.status is OrderStatus.FILLED
+
+
+@pytest.mark.parametrize("fixture", _SUBMISSION_FIXTURES["binance"]["definitive"])
+async def test_create_order_maps_documented_definitive_refusals(fixture: dict) -> None:
+    client, session = with_instruments_client(
+        FakeResponse(fixture["body"], status=fixture["status"])
+    )
+
+    with pytest.raises(DefinitiveOrderRejection) as caught:
+        await client.create_order(
+            "BTC/USDT:USDT",
+            "buy",
+            "limit",
+            1.0,
+            client_order_id="client-1",
+            price=20_000,
+        )
+
+    assert caught.value.code == fixture["body"]["code"]
+    assert len(session.requests) == 1
+
+
+@pytest.mark.parametrize("fixture", _SUBMISSION_FIXTURES["binance"]["ambiguous"])
+async def test_create_order_maps_documented_unknown_outcomes_as_ambiguous(
+    fixture: dict,
+) -> None:
+    client, session = with_instruments_client(
+        FakeResponse(fixture["body"], status=fixture["status"])
+    )
+
+    with pytest.raises(AmbiguousOrderSubmission) as caught:
+        await client.create_order(
+            "BTC/USDT:USDT",
+            "buy",
+            "limit",
+            1.0,
+            client_order_id="client-1",
+            price=20_000,
+        )
+
+    assert caught.value.code == fixture["body"]["code"]
+    assert len(session.requests) == 1
+
+
+async def test_create_order_maps_connection_loss_as_ambiguous() -> None:
+    class ConnectionLoss(FakeResponse):
+        async def __aenter__(self) -> FakeResponse:
+            raise ClientConnectionError("connection lost after write")
+
+    client, session = with_instruments_client(ConnectionLoss({}))
+
+    with pytest.raises(AmbiguousOrderSubmission) as caught:
+        await client.create_order(
+            "BTC/USDT:USDT",
+            "buy",
+            "limit",
+            1.0,
+            client_order_id="client-1",
+            price=20_000,
+        )
+
+    assert isinstance(caught.value.__cause__, ClientConnectionError)
+    assert len(session.requests) == 1
+
+
+@pytest.mark.parametrize(
+    "acknowledgement",
+    [
+        {},
+        order_row(status="NEW", executed_qty="0", clientOrderId="different-client"),
+    ],
+)
+async def test_create_order_maps_unusable_success_ack_as_ambiguous(
+    acknowledgement: dict,
+) -> None:
+    client, session = with_instruments_client(FakeResponse(acknowledgement))
+
+    with pytest.raises(AmbiguousOrderSubmission) as caught:
+        await client.create_order(
+            "BTC/USDT:USDT",
+            "buy",
+            "limit",
+            1.0,
+            client_order_id="client-1",
+            price=20_000,
+        )
+
+    assert caught.value.code == "INVALID_ACK"
+    assert len(session.requests) == 1
+
+
+async def test_create_order_maps_unparseable_success_ack_as_ambiguous() -> None:
+    class InvalidJSON(FakeResponse):
+        async def read(self) -> bytes:
+            return b"not-json"
+
+    client, session = with_instruments_client(InvalidJSON({}))
+
+    with pytest.raises(AmbiguousOrderSubmission):
+        await client.create_order(
+            "BTC/USDT:USDT",
+            "buy",
+            "limit",
+            1.0,
+            client_order_id="client-1",
+            price=20_000,
+        )
+
+    assert len(session.requests) == 1
 
 
 async def test_asking_for_an_order_without_either_id_is_refused() -> None:
@@ -358,7 +475,7 @@ async def test_timestamp_rejection_does_not_retry_an_order_write() -> None:
         error(-1021, "Timestamp for this request is outside of the recvWindow.")
     )
 
-    with pytest.raises(BinanceAPIError) as caught:
+    with pytest.raises(DefinitiveOrderRejection) as caught:
         await client.create_order(
             "BTC/USDT:USDT",
             "buy",
@@ -372,12 +489,12 @@ async def test_timestamp_rejection_does_not_retry_an_order_write() -> None:
     assert session.requests[0]["url"].endswith("/fapi/v1/order")
 
 
-async def test_ambiguous_server_failure_does_not_trigger_order_recovery() -> None:
+async def test_unknown_server_failure_is_an_ambiguous_submission() -> None:
     client, session = with_instruments_client(
         error(-1000, "An unknown error occurred.", status=500)
     )
 
-    with pytest.raises(BinanceAPIError) as caught:
+    with pytest.raises(AmbiguousOrderSubmission) as caught:
         await client.create_order(
             "BTC/USDT:USDT",
             "buy",
@@ -931,7 +1048,7 @@ async def test_create_order_translates_neutral_post_only_to_binance_gtx() -> Non
 async def test_create_order_rejects_an_invalid_client_id_before_transport() -> None:
     client, session = with_instruments_client()
 
-    with pytest.raises(ValueError, match="newClientOrderId"):
+    with pytest.raises(InvalidClientOrderIdentity, match="newClientOrderId"):
         await client.create_order(
             "BTC/USDT:USDT",
             "buy",
@@ -1014,7 +1131,7 @@ async def test_conditional_order_rejects_an_ack_that_does_not_prove_ownership(
     client_id = "oh1_" + "a" * 32
     client, session = with_instruments_client(acknowledgement)
 
-    with pytest.raises(BinanceAPIError, match="acknowledgement"):
+    with pytest.raises(AmbiguousOrderSubmission, match="acknowledgement"):
         await client.create_order(
             "BTC/USDT:USDT",
             "sell",

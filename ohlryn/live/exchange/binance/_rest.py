@@ -50,7 +50,13 @@ from urllib.parse import urlencode
 import pandas as pd
 
 from ohlryn.live.credentials import Secret
-from ohlryn.live.errors import BinanceAPIError, LiveDependencyError
+from ohlryn.live.errors import (
+    AmbiguousOrderSubmission,
+    BinanceAPIError,
+    DefinitiveOrderRejection,
+    InvalidClientOrderIdentity,
+    LiveDependencyError,
+)
 from ohlryn.live.exchange.base import IExchange, UnsupportedOperation
 from ohlryn.live.exchange.rate_limit import AsyncRateLimiter
 from ohlryn.live.exchange.stream import MarketStreamBinding, OrderStreamBinding, _loads
@@ -88,6 +94,15 @@ _SERVER_TIME_ENDPOINT: Final = "/fapi/v1/time"
 
 _ORDER_NOT_FOUND: Final = -2013
 _UNKNOWN_ERROR: Final = -1000
+_DEFINITIVE_SUBMISSION_REJECTIONS: Final = frozenset(
+    {-1008, -1021, -1022, -2010, -2019, -2021, -2022}
+)
+_DEFINITIVE_SUBMISSION_FAILURE_MESSAGES: Final = frozenset(
+    {
+        "Service Unavailable.",
+        "Internal error; unable to process your request. Please try again.",
+    }
+)
 _LEVERAGE_HAS_OPEN_ORDERS: Final = -4067
 _MARGIN_TYPE_UNCHANGED: Final = -4046
 
@@ -106,7 +121,7 @@ _KNOWN_ALGO_STATUSES: Final = frozenset(
 
 def _validate_client_order_id(value: object, field: str) -> None:
     if type(value) is not str or _CLIENT_ORDER_ID_PATTERN.fullmatch(value) is None:
-        raise ValueError(
+        raise InvalidClientOrderIdentity(
             f"Binance {field} must be 1-36 characters using only letters, numbers, "
             "'.', ':', '/', '_', and '-'"
         )
@@ -373,6 +388,10 @@ class BinanceFuturesClient(IExchange):
         retry_delay_too_many_orders = 1.0
         timestamp_retry_used = False
         max_retries = 0 if endpoint == _SERVER_TIME_ENDPOINT and not signed else _MAX_RETRIES
+        is_order_submission = method.upper() == "POST" and endpoint in {
+            "/fapi/v1/order",
+            "/fapi/v1/algoOrder",
+        }
 
         for attempt in range(max_retries + 1):
             # Capture the generation atomically with signing: an earlier attempt
@@ -399,7 +418,15 @@ class BinanceFuturesClient(IExchange):
                     content = await response.read()
                     self._record_rate_limit_headers(response.headers)
                     if response.ok:
-                        return _loads(content)
+                        try:
+                            return _loads(content)
+                        except Exception as exc:
+                            raise BinanceAPIError(
+                                "INVALID_RESPONSE",
+                                "successful response was not valid JSON",
+                                status=response.status,
+                                endpoint=endpoint,
+                            ) from exc
 
                     try:
                         data = _loads(content)
@@ -432,7 +459,11 @@ class BinanceFuturesClient(IExchange):
                     ):
                         timestamp_error = error
 
-                    if timestamp_error is None and attempt < max_retries:
+                    if (
+                        timestamp_error is None
+                        and not is_order_submission
+                        and attempt < max_retries
+                    ):
                         delay = None
                         if error_code == _RATE_LIMITED and retry_rate_limit:
                             delay = retry_delay_rate_limited
@@ -483,7 +514,7 @@ class BinanceFuturesClient(IExchange):
                 timestamp_retry_used = True
                 continue
             except (TimeoutError, aiohttp.ClientError) as exc:
-                if timestamp_retry_used:
+                if timestamp_retry_used or is_order_submission:
                     raise
                 if attempt < max_retries:
                     retry_delay = 1.0 * (2**attempt)
@@ -1086,42 +1117,73 @@ class BinanceFuturesClient(IExchange):
             payload["timeInForce"] = _time_in_force_wire(payload["timeInForce"])
 
         await self._order_acquire()
-        response = await self._request_async("POST", endpoint, params=payload, signed=True)
-
-        if is_algo_order:
-            # An algo acknowledgement has its own shape: an algoId rather than
-            # an orderId, and no execution figures at all.
-            algo_id = str(response.get("algoId", response.get("orderId", "")))
-            acknowledged_client_id = str(response.get("clientAlgoId", ""))
-            if (
-                not algo_id
-                or not acknowledged_client_id
-                or (client_order_id is not None and acknowledged_client_id != client_order_id)
-            ):
-                raise BinanceAPIError(
-                    "INVALID_ACK",
-                    "conditional order acknowledgement did not echo the submitted clientAlgoId "
-                    "and a non-empty algoId",
-                    endpoint=endpoint,
-                )
-            return ExchangeOrder(
-                order_id=algo_id,
-                client_order_id=acknowledged_client_id,
-                symbol=self.clean_symbol(symbol),
-                status=OrderStatus.PENDING,
-                type=OrderType(order_type.upper()),
-                side=OrderSide(side.upper()),
-                position_side=ExchangePositionSide.BOTH,
-                price=price or 0.0,
-                avg_price=0.0,
-                orig_qty=float(prec_amount),
-                exec_qty=0.0,
-                exec_quote=0.0,
-                time_in_force=TimeInForce.GTC,
-                updated_at=datetime.now(tz=UTC),
+        try:
+            response = await self._request_async("POST", endpoint, params=payload, signed=True)
+        except BinanceAPIError as exc:
+            error_type = (
+                DefinitiveOrderRejection
+                if exc.code in _DEFINITIVE_SUBMISSION_REJECTIONS
+                or exc.message in _DEFINITIVE_SUBMISSION_FAILURE_MESSAGES
+                else AmbiguousOrderSubmission
             )
+            raise error_type(exc.venue, exc.code, exc.message) from exc
+        except Exception as exc:
+            if not isinstance(exc, (TimeoutError, require_aiohttp().ClientError)):
+                raise
+            raise AmbiguousOrderSubmission(
+                self.name,
+                type(exc).__name__,
+                str(exc) or "connection lost while submitting order",
+            ) from exc
 
-        order = self._parse_rest_order(response)
+        try:
+            if is_algo_order:
+                # An algo acknowledgement has its own shape: an algoId rather than
+                # an orderId, and no execution figures at all.
+                algo_id = str(response.get("algoId", response.get("orderId", "")))
+                acknowledged_client_id = str(response.get("clientAlgoId", ""))
+                if (
+                    not algo_id
+                    or not acknowledged_client_id
+                    or (client_order_id is not None and acknowledged_client_id != client_order_id)
+                ):
+                    raise ValueError(
+                        "conditional order acknowledgement did not echo the submitted "
+                        "clientAlgoId and a non-empty algoId"
+                    )
+                return ExchangeOrder(
+                    order_id=algo_id,
+                    client_order_id=acknowledged_client_id,
+                    symbol=self.clean_symbol(symbol),
+                    status=OrderStatus.PENDING,
+                    type=OrderType(order_type.upper()),
+                    side=OrderSide(side.upper()),
+                    position_side=ExchangePositionSide.BOTH,
+                    price=price or 0.0,
+                    avg_price=0.0,
+                    orig_qty=float(prec_amount),
+                    exec_qty=0.0,
+                    exec_quote=0.0,
+                    time_in_force=TimeInForce.GTC,
+                    updated_at=datetime.now(tz=UTC),
+                )
+
+            order = self._parse_rest_order(response)
+            if (
+                not order.order_id
+                or order.symbol != self.clean_symbol(symbol)
+                or (client_order_id is not None and order.client_order_id != client_order_id)
+            ):
+                raise ValueError(
+                    "order acknowledgement did not correlate the submitted symbol, "
+                    "client order id, and a non-empty order id"
+                )
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
+            raise AmbiguousOrderSubmission(
+                self.name,
+                "INVALID_ACK",
+                f"unusable order acknowledgement: {exc}",
+            ) from exc
         # A placement that succeeded is not failed by a follow-up read that
         # did not: the order exists either way.
         return await self._enrich_from_user_trades(symbol, order, raise_on_failure=False)

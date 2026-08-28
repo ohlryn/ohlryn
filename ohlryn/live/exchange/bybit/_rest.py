@@ -26,7 +26,13 @@ from urllib.parse import urlencode
 import pandas as pd
 
 from ohlryn.live.credentials import Secret
-from ohlryn.live.errors import BybitAPIError, LiveDependencyError
+from ohlryn.live.errors import (
+    AmbiguousOrderSubmission,
+    BybitAPIError,
+    DefinitiveOrderRejection,
+    InvalidClientOrderIdentity,
+    LiveDependencyError,
+)
 from ohlryn.live.exchange.base import IExchange, UnsupportedOperation
 from ohlryn.live.exchange.rate_limit import AsyncRateLimiter
 from ohlryn.live.exchange.stream import MarketStreamBinding, OrderStreamBinding, _dumps, _loads
@@ -50,17 +56,20 @@ logger = logging.getLogger(__name__)
 
 _MAX_RETRIES: Final = 5
 _RATE_LIMITED: Final = 10006
-_SERVER_ERRORS: Final = frozenset({10001, 10016})
+_SERVER_ERRORS: Final = frozenset({10016})
 _TIMESTAMP_OUTSIDE_WINDOW: Final = 10002
 _SERVER_TIME_ENDPOINT: Final = "/v5/market/time"
 _ORDER_NOT_FOUND: Final = 110001
 _LEVERAGE_UNCHANGED: Final = 110043
+_DEFINITIVE_SUBMISSION_REJECTIONS: Final = frozenset(
+    {10001, 10002, 10004, 110003, 110007, 110017, 110020}
+)
 _CLIENT_ORDER_ID_PATTERN: Final = re.compile(r"^[A-Za-z0-9_-]{1,36}$")
 
 
 def _validate_client_order_id(value: object) -> None:
     if type(value) is not str or _CLIENT_ORDER_ID_PATTERN.fullmatch(value) is None:
-        raise ValueError(
+        raise InvalidClientOrderIdentity(
             "Bybit orderLinkId must be 1-36 characters using only letters, numbers, '_', and '-'"
         )
 
@@ -315,6 +324,7 @@ class BybitFuturesClient(IExchange):
         rate_delay = 1.0
         timestamp_retry_used = False
         max_retries = 0 if endpoint == _SERVER_TIME_ENDPOINT and not signed else _MAX_RETRIES
+        is_order_submission = method.upper() == "POST" and endpoint == "/v5/order/create"
         for attempt in range(max_retries + 1):
             attempt_time_sync_generation = self._time_sync_generation
             query_params = dict(sorted(request_params.items())) if signed else request_params
@@ -363,7 +373,12 @@ class BybitFuturesClient(IExchange):
                     retryable = code == _RATE_LIMITED or code in _SERVER_ERRORS
                     if code == _RATE_LIMITED and not retry_rate_limit:
                         raise error
-                    if timestamp_error is None and retryable and attempt < max_retries:
+                    if (
+                        timestamp_error is None
+                        and retryable
+                        and not is_order_submission
+                        and attempt < max_retries
+                    ):
                         delay = rate_delay if code == _RATE_LIMITED else float(2**attempt)
                         logger.warning(
                             "Bybit API error %s on %s; retrying in %.1fs (%d/%d)",
@@ -409,7 +424,7 @@ class BybitFuturesClient(IExchange):
                 timestamp_retry_used = True
                 continue
             except (aiohttp.ClientError, TimeoutError):
-                if timestamp_retry_used or attempt >= max_retries:
+                if timestamp_retry_used or is_order_submission or attempt >= max_retries:
                     raise
                 await asyncio.sleep(float(2**attempt))
         raise AssertionError("unreachable")
@@ -786,26 +801,58 @@ class BybitFuturesClient(IExchange):
         else:
             tif = TimeInForce.IOC
         await self.rate_limiter.acquire()
-        response = await self._request_async(
-            "POST", "/v5/order/create", params=payload, signed=True
-        )
-        result = response["result"]
-        return ExchangeOrder(
-            order_id=str(result["orderId"]),
-            client_order_id=str(result.get("orderLinkId") or ""),
-            symbol=self.clean_symbol(symbol),
-            status=OrderStatus.PENDING,
-            type=OrderType(order_type.upper()),
-            side=OrderSide(side.upper()),
-            position_side=_position_side(payload.get("positionIdx")),
-            price=price or 0.0,
-            avg_price=0.0,
-            orig_qty=float(quantity),
-            exec_qty=0.0,
-            exec_quote=0.0,
-            time_in_force=tif,
-            updated_at=datetime.fromtimestamp(int(response["time"]) / 1000, tz=UTC),
-        )
+        try:
+            response = await self._request_async(
+                "POST", "/v5/order/create", params=payload, signed=True
+            )
+        except BybitAPIError as exc:
+            error_type = (
+                DefinitiveOrderRejection
+                if exc.code in _DEFINITIVE_SUBMISSION_REJECTIONS
+                else AmbiguousOrderSubmission
+            )
+            raise error_type(exc.venue, exc.code, exc.message) from exc
+        except Exception as exc:
+            if not isinstance(exc, (TimeoutError, require_aiohttp().ClientError)):
+                raise
+            raise AmbiguousOrderSubmission(
+                self.name,
+                type(exc).__name__,
+                str(exc) or "connection lost while submitting order",
+            ) from exc
+        try:
+            result = response["result"]
+            order_id = result["orderId"]
+            acknowledged_client_id = str(result.get("orderLinkId") or "")
+            if order_id in {None, ""} or (
+                client_order_id is not None and acknowledged_client_id != client_order_id
+            ):
+                raise ValueError(
+                    "order acknowledgement did not echo the submitted orderLinkId and a "
+                    "non-empty orderId"
+                )
+            return ExchangeOrder(
+                order_id=str(order_id),
+                client_order_id=acknowledged_client_id,
+                symbol=self.clean_symbol(symbol),
+                status=OrderStatus.PENDING,
+                type=OrderType(order_type.upper()),
+                side=OrderSide(side.upper()),
+                position_side=_position_side(payload.get("positionIdx")),
+                price=price or 0.0,
+                avg_price=0.0,
+                orig_qty=float(quantity),
+                exec_qty=0.0,
+                exec_quote=0.0,
+                time_in_force=tif,
+                updated_at=datetime.fromtimestamp(int(response["time"]) / 1000, tz=UTC),
+            )
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
+            raise AmbiguousOrderSubmission(
+                self.name,
+                "INVALID_ACK",
+                f"unusable order acknowledgement: {exc}",
+            ) from exc
 
     async def cancel_order(
         self,

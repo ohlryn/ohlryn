@@ -30,6 +30,10 @@ class LiveDependencyError(LiveError):
     """
 
 
+class InvalidClientOrderIdentity(ValueError, LiveError):
+    """A local or restored client order id cannot cross a venue boundary."""
+
+
 class ExchangeAPIError(LiveError):
     """An exchange answered, and the answer was a refusal.
 
@@ -72,10 +76,32 @@ class BybitAPIError(ExchangeAPIError):
     venue = "bybit"
 
 
+class OrderSubmissionError(LiveError):
+    """A create-order attempt whose outcome is safe to act on explicitly."""
+
+    def __init__(self, venue: str, code: Any, message: str) -> None:
+        super().__init__(f"{venue} order submission {code}: {message}")
+        self.venue = venue
+        self.code = code
+        self.message = message
+
+
+class DefinitiveOrderRejection(OrderSubmissionError):
+    """The venue definitively refused the order before accepting it."""
+
+
+class AmbiguousOrderSubmission(OrderSubmissionError):
+    """The request left the process without a trustworthy acceptance outcome."""
+
+
 __all__ = [
+    "AmbiguousOrderSubmission",
     "BinanceAPIError",
     "BybitAPIError",
+    "DefinitiveOrderRejection",
     "ExchangeAPIError",
+    "InvalidClientOrderIdentity",
     "LiveDependencyError",
     "LiveError",
+    "OrderSubmissionError",
 ]

@@ -6,7 +6,9 @@ import asyncio
 import hashlib
 import hmac
 import itertools
+import json
 from datetime import UTC, datetime
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
@@ -14,10 +16,13 @@ from aiohttp import ClientConnectionError, ClientRequest, web
 from yarl import URL
 
 from ohlryn.live import (
+    AmbiguousOrderSubmission,
     BybitAPIError,
     BybitFuturesClient,
+    DefinitiveOrderRejection,
     ExchangePositionDirection,
     ExchangePositionSide,
+    InvalidClientOrderIdentity,
     MarginMode,
     TimeInForce,
     UnsupportedOperation,
@@ -28,6 +33,10 @@ from tests._bybit_fixtures import (
     FakeSyncResponse,
     FakeSyncSession,
     secret_pair,
+)
+
+_SUBMISSION_FIXTURES = json.loads(
+    (Path(__file__).parent / "fixtures" / "live_order_submission_outcomes.json").read_text()
 )
 
 
@@ -539,10 +548,121 @@ async def test_create_order_reports_the_venues_acknowledgement_time() -> None:
     assert order.updated_at == datetime.fromtimestamp(1_700_000_000.123, tz=UTC)
 
 
+@pytest.mark.parametrize("fixture", _SUBMISSION_FIXTURES["bybit"]["definitive"])
+async def test_create_order_maps_documented_definitive_refusals(fixture: dict) -> None:
+    refusal = FakeResponse(fixture["body"], status=fixture["status"])
+    responses = (
+        (refusal, server_time(), FakeResponse(fixture["body"], status=fixture["status"]))
+        if fixture["body"]["retCode"] == 10002
+        else (refusal,)
+    )
+    client, session = order_client_with(*responses)
+
+    with pytest.raises(DefinitiveOrderRejection) as caught:
+        await client.create_order(
+            "BTC/USDT:USDT",
+            "buy",
+            "limit",
+            0.1,
+            client_order_id="client-1",
+            price=100,
+        )
+
+    assert caught.value.code == fixture["body"]["retCode"]
+    assert len(session.requests) == (3 if fixture["body"]["retCode"] == 10002 else 1)
+
+
+@pytest.mark.parametrize("fixture", _SUBMISSION_FIXTURES["bybit"]["ambiguous"])
+async def test_create_order_maps_documented_unknown_outcomes_without_replaying(
+    fixture: dict,
+) -> None:
+    client, session = order_client_with(FakeResponse(fixture["body"], status=fixture["status"]))
+
+    with pytest.raises(AmbiguousOrderSubmission) as caught:
+        await client.create_order(
+            "BTC/USDT:USDT",
+            "buy",
+            "limit",
+            0.1,
+            client_order_id="client-1",
+            price=100,
+        )
+
+    assert caught.value.code == fixture["body"]["retCode"]
+    assert len(session.requests) == 1
+
+
+async def test_create_order_maps_connection_loss_as_ambiguous() -> None:
+    class ConnectionLoss(FakeResponse):
+        async def __aenter__(self) -> FakeResponse:
+            raise ClientConnectionError("connection lost after write")
+
+    client, session = order_client_with(ConnectionLoss({}))
+
+    with pytest.raises(AmbiguousOrderSubmission) as caught:
+        await client.create_order(
+            "BTC/USDT:USDT",
+            "buy",
+            "limit",
+            0.1,
+            client_order_id="client-1",
+            price=100,
+        )
+
+    assert isinstance(caught.value.__cause__, ClientConnectionError)
+    assert len(session.requests) == 1
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        {},
+        {"orderId": "order-1", "orderLinkId": "different-client"},
+    ],
+)
+async def test_create_order_maps_unusable_success_ack_as_ambiguous(result: dict) -> None:
+    client, session = order_client_with(
+        FakeResponse({"retCode": 0, "retMsg": "OK", "result": result, "time": 1_000})
+    )
+
+    with pytest.raises(AmbiguousOrderSubmission) as caught:
+        await client.create_order(
+            "BTC/USDT:USDT",
+            "buy",
+            "limit",
+            0.1,
+            client_order_id="client-1",
+            price=100,
+        )
+
+    assert caught.value.code == "INVALID_ACK"
+    assert len(session.requests) == 1
+
+
+async def test_create_order_maps_unparseable_success_ack_as_ambiguous() -> None:
+    class InvalidJSON(FakeResponse):
+        async def read(self) -> bytes:
+            return b"not-json"
+
+    client, session = order_client_with(InvalidJSON({}))
+
+    with pytest.raises(AmbiguousOrderSubmission):
+        await client.create_order(
+            "BTC/USDT:USDT",
+            "buy",
+            "limit",
+            0.1,
+            client_order_id="client-1",
+            price=100,
+        )
+
+    assert len(session.requests) == 1
+
+
 async def test_create_order_rejects_an_invalid_client_id_before_transport() -> None:
     client, session = order_client_with()
 
-    with pytest.raises(ValueError, match="orderLinkId"):
+    with pytest.raises(InvalidClientOrderIdentity, match="orderLinkId"):
         await client.create_order(
             "BTC/USDT:USDT",
             "buy",
@@ -628,7 +748,7 @@ async def test_signed_order_recovers_timestamp_rejection_with_server_time(
             {
                 "retCode": 0,
                 "retMsg": "OK",
-                "result": {"orderId": "order-1"},
+                "result": {"orderId": "order-1", "orderLinkId": "client-1"},
                 "time": 1_006_400,
             }
         ),
@@ -688,7 +808,7 @@ async def test_second_timestamp_rejection_is_not_retried(
     local_times = itertools.count(1_000_000, 100)
     monkeypatch.setattr(client, "_local_time_ms", lambda: next(local_times))
 
-    with pytest.raises(BybitAPIError) as caught:
+    with pytest.raises(DefinitiveOrderRejection) as caught:
         await client.create_order(
             "BTC/USDT:USDT",
             "buy",
@@ -806,7 +926,7 @@ async def test_timestamp_replay_is_final_after_an_application_error(
     local_times = iter((1_000_000, 1_000_100, 1_000_200, 1_000_300))
     monkeypatch.setattr(client, "_local_time_ms", lambda: next(local_times))
 
-    with pytest.raises(BybitAPIError) as caught:
+    with pytest.raises(AmbiguousOrderSubmission) as caught:
         await client.create_order(
             "BTC/USDT:USDT",
             "buy",
@@ -836,7 +956,7 @@ async def test_timestamp_replay_is_final_after_a_connection_error(
     local_times = iter((1_000_000, 1_000_100, 1_000_200, 1_000_300))
     monkeypatch.setattr(client, "_local_time_ms", lambda: next(local_times))
 
-    with pytest.raises(ClientConnectionError):
+    with pytest.raises(AmbiguousOrderSubmission) as caught:
         await client.create_order(
             "BTC/USDT:USDT",
             "buy",
@@ -847,6 +967,7 @@ async def test_timestamp_replay_is_final_after_a_connection_error(
         )
 
     assert len(session.requests) == 3
+    assert isinstance(caught.value.__cause__, ClientConnectionError)
 
 
 def test_server_time_parser_accepts_the_documented_result_fallback() -> None:
@@ -858,7 +979,7 @@ def test_server_time_parser_accepts_the_documented_result_fallback() -> None:
     )
 
 
-async def test_ambiguous_server_failure_does_not_trigger_order_recovery() -> None:
+async def test_server_timeout_is_an_ambiguous_submission() -> None:
     client, session = order_client_with(
         FakeResponse(
             {"retCode": 10000, "retMsg": "Server timeout"},
@@ -866,7 +987,7 @@ async def test_ambiguous_server_failure_does_not_trigger_order_recovery() -> Non
         )
     )
 
-    with pytest.raises(BybitAPIError) as caught:
+    with pytest.raises(AmbiguousOrderSubmission) as caught:
         await client.create_order(
             "BTC/USDT:USDT",
             "buy",

@@ -74,6 +74,7 @@ from ohlryn.live import (
     ExecutionPolicy,
     ExecutionRepository,
     IExchange,
+    InvalidClientOrderIdentity,
     LiveExecutionCoordinator,
     MarginMode,
     OrderIntent,
@@ -611,11 +612,19 @@ class LiveApplication:
         for snapshot in coordinator.orders():
             if snapshot.status.is_terminal:
                 continue
-            observation = await self._composition.venue.get_order(
-                symbol=snapshot.symbol,
-                order_id=snapshot.order_id,
-                client_order_id=snapshot.client_order_id,
-            )
+            try:
+                observation = await self._composition.venue.get_order(
+                    symbol=snapshot.symbol,
+                    order_id=snapshot.order_id,
+                    client_order_id=snapshot.client_order_id,
+                )
+            except InvalidClientOrderIdentity:
+                logger.exception(
+                    "managed order %s has an invalid restored venue identity; "
+                    "it remains recoverable while other orders are observed",
+                    snapshot.client_order_id,
+                )
+                continue
             if observation is not None:
                 await coordinator.on_exchange_update(observation)
 

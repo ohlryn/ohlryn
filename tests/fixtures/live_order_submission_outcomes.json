@@ -1,0 +1,47 @@
+{
+  "checked_at": "2026-08-28",
+  "sources": {
+    "binance_new_order": "https://developers.binance.com/docs/derivatives/usds-margined-futures/trade/rest-api/New-Order",
+    "binance_errors": "https://developers.binance.com/docs/derivatives/usds-margined-futures/error-code",
+    "binance_general_info": "https://developers.binance.com/docs/derivatives/usds-margined-futures/general-info",
+    "bybit_place_order": "https://bybit-exchange.github.io/docs/v5/order/create-order",
+    "bybit_guide": "https://bybit-exchange.github.io/docs/v5/guide",
+    "bybit_errors": "https://bybit-exchange.github.io/docs/v5/error"
+  },
+  "binance": {
+    "definitive": [
+      {"status": 400, "body": {"code": -1021, "msg": "Timestamp for this request is outside of the recvWindow."}},
+      {"status": 400, "body": {"code": -1022, "msg": "Signature for this request is not valid."}},
+      {"status": 400, "body": {"code": -2010, "msg": "NEW_ORDER_REJECTED"}},
+      {"status": 503, "body": {"code": -1008, "msg": "Request throttled by system-level protection. Reduce-only/close-position orders are exempt. Please try again."}},
+      {"status": 503, "body": {"code": -1000, "msg": "Service Unavailable."}},
+      {"status": 503, "body": {"code": -1000, "msg": "Internal error; unable to process your request. Please try again."}},
+      {"status": 400, "body": {"code": -2019, "msg": "Margin is insufficient."}},
+      {"status": 400, "body": {"code": -2021, "msg": "Order would immediately trigger."}},
+      {"status": 400, "body": {"code": -2022, "msg": "ReduceOnly Order is rejected."}}
+    ],
+    "ambiguous": [
+      {"status": 503, "body": {"code": -1006, "msg": "Execution status unknown."}},
+      {"status": 504, "body": {"code": -1007, "msg": "Send status unknown; execution status unknown."}},
+      {"status": 503, "body": {"code": -1000, "msg": "Unknown error, please check your request or try again later."}},
+      {"status": 400, "body": {"code": -4116, "msg": "clientOrderId is duplicated"}}
+    ]
+  },
+  "bybit": {
+    "definitive": [
+      {"status": 200, "body": {"retCode": 10002, "retMsg": "The request time exceeds the time window range."}},
+      {"status": 200, "body": {"retCode": 10004, "retMsg": "Error sign, please check your signature generation algorithm."}},
+      {"status": 200, "body": {"retCode": 10001, "retMsg": "Request parameter error"}},
+      {"status": 200, "body": {"retCode": 110007, "retMsg": "Available balance is insufficient"}},
+      {"status": 200, "body": {"retCode": 110003, "retMsg": "Order price exceeds the allowable range"}},
+      {"status": 200, "body": {"retCode": 110017, "retMsg": "Reduce-only rule not satisfied"}},
+      {"status": 200, "body": {"retCode": 110020, "retMsg": "Not allowed to have more than 500 active orders"}}
+    ],
+    "ambiguous": [
+      {"status": 504, "body": {"retCode": 10000, "retMsg": "Server Timeout"}},
+      {"status": 500, "body": {"retCode": 10016, "retMsg": "Server error"}},
+      {"status": 200, "body": {"retCode": 10014, "retMsg": "Invalid duplicate request"}},
+      {"status": 200, "body": {"retCode": 110072, "retMsg": "OrderLinkedID is duplicate"}}
+    ]
+  }
+}

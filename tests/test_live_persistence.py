@@ -8,6 +8,8 @@ checkpoint that names orders it has no fills for.
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -19,6 +21,10 @@ from ohlryn.application.live.persistence import (
     FileExecutionRepository,
     JsonlEventSink,
     RuntimeDirectory,
+)
+from ohlryn.application.live.repair import (
+    KNOWN_BINANCE_SIGNATURE_REJECTION_CLIENT_ID,
+    repair_known_binance_signature_rejection,
 )
 from ohlryn.live import (
     BufferedExchangeUpdate,
@@ -188,3 +194,66 @@ def test_two_processes_cannot_own_one_runtime_directory(tmp_path: Path) -> None:
     # 정상 종료 뒤에는 다시 잡을 수 있다.
     with RuntimeDirectory(tmp_path / "runtime").acquired():
         pass
+
+
+def test_known_signature_rejection_repair_preserves_backup_and_audit(tmp_path: Path) -> None:
+    fixture = Path(__file__).parent / "fixtures/legacy_binance_signature_rejection_checkpoint.json"
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    checkpoint = runtime / "checkpoint.json"
+    original = fixture.read_bytes()
+    checkpoint.write_bytes(original)
+    backup = tmp_path / "evidence/checkpoint.before.json"
+    audit = tmp_path / "evidence/repair.json"
+
+    receipt = repair_known_binance_signature_rejection(
+        runtime,
+        backup_path=backup,
+        audit_path=audit,
+        expected_checkpoint_sha256=hashlib.sha256(original).hexdigest(),
+        reason="Binance -1022 definitive rejection captured before any venue order id existed",
+    )
+
+    repaired = json.loads(checkpoint.read_text(encoding="utf-8"))
+    assert repaired["orders"][0]["client_order_id"] == (KNOWN_BINANCE_SIGNATURE_REJECTION_CLIENT_ID)
+    assert repaired["orders"][0]["status"] == "rejected"
+    assert repaired["orders"][0]["order_id"] is None
+    assert repaired["revision"] == 4
+    assert backup.read_bytes() == original
+    evidence = json.loads(audit.read_text(encoding="utf-8"))
+    assert evidence["status"] == "completed"
+    assert evidence["evidence"] == {"code": -1022, "venue": "binance"}
+    assert evidence["before_sha256"] == receipt.before_sha256
+    assert evidence["after_sha256"] == receipt.after_sha256
+    assert receipt.client_order_id == KNOWN_BINANCE_SIGNATURE_REJECTION_CLIENT_ID
+    restored = asyncio.run(FileExecutionRepository(checkpoint).load_checkpoint())
+    assert restored is not None
+    assert restored.orders[0].status is ExecutionStatus.REJECTED
+
+
+def test_known_repair_refuses_unreviewed_checkpoint_drift_without_artifacts(
+    tmp_path: Path,
+) -> None:
+    fixture = Path(__file__).parent / "fixtures/legacy_binance_signature_rejection_checkpoint.json"
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    checkpoint = runtime / "checkpoint.json"
+    document = json.loads(fixture.read_text(encoding="utf-8"))
+    document["orders"][0]["cumulative_filled_quantity"] = 0.1
+    checkpoint.write_text(json.dumps(document), encoding="utf-8")
+    before = checkpoint.read_bytes()
+    backup = tmp_path / "evidence/checkpoint.before.json"
+    audit = tmp_path / "evidence/repair.json"
+
+    with pytest.raises(ValueError, match="hash does not match"):
+        repair_known_binance_signature_rejection(
+            runtime,
+            backup_path=backup,
+            audit_path=audit,
+            expected_checkpoint_sha256=hashlib.sha256(fixture.read_bytes()).hexdigest(),
+            reason="captured Binance -1022 evidence",
+        )
+
+    assert checkpoint.read_bytes() == before
+    assert not backup.exists()
+    assert not audit.exists()
