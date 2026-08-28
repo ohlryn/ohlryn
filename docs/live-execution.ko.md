@@ -124,7 +124,10 @@ strategy state에 durable하게 기록하고, 같은 strategy·instrument의 man
 cancel은 최신 remainder, zero-fill cancel은 최신 full ownership이다.
 coordinator delivery outbox에 남은 managed decrease fill도 deferred dependency로
 취급하므로 projection 실패 뒤 terminal status만으로 stale ledger ownership을 해제하지
-않는다.
+않는다. 이후 coordinator tick은 terminal order를 polling하지 않고 그 local durable
+outbox만 재시도한다. 해당 order의 pending fill projection이 모두 ACK되면 기존 changed-order
+결과로 order를 전달해 같은 tick에서 admission이 최신 owned remainder를 재개한다. pending
+outbox가 없는 tick에는 network round trip이나 checkpoint write를 추가하지 않는다.
 
 private order WebSocket이 즉시 재개 경로다. duplicate·out-of-order update는 admission을
 다시 보기 전에 coordinator cumulative watermark와 ledger의 durable projection

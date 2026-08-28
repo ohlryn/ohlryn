@@ -275,7 +275,7 @@ async def test_duplicate_and_out_of_order_terminal_fill_releases_once(tmp_path) 
     store.close()
 
 
-async def test_terminal_status_cannot_release_before_its_fill_projection(
+async def test_tick_retries_terminal_fill_projection_and_resumes_deferred_decrease(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     store, ledger, venue, _repository, coordinator, admission = await _race(tmp_path)
@@ -299,10 +299,58 @@ async def test_terminal_status_cannot_release_before_its_fill_projection(
     assert position is not None and position.current_amount == pytest.approx(1.0)
     assert venue.created[1:] == []
 
-    await coordinator.on_exchange_update(terminal)
-    await admission.on_projection(PAIR)
+    changed = await coordinator.tick(NOW + timedelta(seconds=1))
+    for symbol in {order.symbol for order in changed}:
+        await admission.on_projection(symbol)
 
     assert position.current_amount == pytest.approx(0.6)
+    assert venue.queries == []
+    assert [order["amount"] for order in venue.created[1:]] == pytest.approx([0.6])
+    store.close()
+
+
+async def test_tick_preserves_projection_retry_when_outbox_ack_save_fails(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, ledger, venue, repository, coordinator, admission = await _race(tmp_path)
+    save_projected_fill = store.save_projected_fill
+    projection_failed = False
+
+    async def fail_projection_once(*args, **kwargs):
+        nonlocal projection_failed
+        if not projection_failed:
+            projection_failed = True
+            raise OSError("projection unavailable")
+        return await save_projected_fill(*args, **kwargs)
+
+    monkeypatch.setattr(store, "save_projected_fill", fail_projection_once)
+    await coordinator.on_exchange_update(_order(status=OrderStatus.CANCELED, executed=0.4))
+
+    save_checkpoint = repository.save_checkpoint
+    checkpoint_saves = 0
+
+    async def fail_fill_ack_once(checkpoint):
+        nonlocal checkpoint_saves
+        checkpoint_saves += 1
+        if checkpoint_saves == 2:
+            raise OSError("outbox ACK unavailable")
+        await save_checkpoint(checkpoint)
+
+    monkeypatch.setattr(repository, "save_checkpoint", fail_fill_ack_once)
+
+    with pytest.raises(OSError, match="outbox ACK unavailable"):
+        await coordinator.tick(NOW + timedelta(seconds=1))
+
+    assert coordinator.has_pending_fill_projection("protector")
+    assert venue.created[1:] == []
+
+    changed = await coordinator.tick(NOW + timedelta(seconds=2))
+    for symbol in {order.symbol for order in changed}:
+        await admission.on_projection(symbol)
+
+    position = ledger.position(PAIR, "strategy-a")
+    assert position is not None and position.current_amount == pytest.approx(0.6)
+    assert venue.queries == []
     assert [order["amount"] for order in venue.created[1:]] == pytest.approx([0.6])
     store.close()
 
@@ -310,7 +358,7 @@ async def test_terminal_status_cannot_release_before_its_fill_projection(
 async def test_an_unprojected_terminal_dependency_is_not_retired(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    store, _ledger, _venue, _repository, coordinator, _admission = await _race(tmp_path)
+    store, ledger, venue, _repository, coordinator, _admission = await _race(tmp_path)
 
     async def fail_projection(*args, **kwargs):
         raise OSError("projection unavailable")
@@ -318,10 +366,73 @@ async def test_an_unprojected_terminal_dependency_is_not_retired(
     monkeypatch.setattr(store, "save_projected_fill", fail_projection)
     await coordinator.on_exchange_update(_order(status=OrderStatus.FILLED, executed=1.0))
 
-    await coordinator.tick(NOW + timedelta(days=1))
+    first = await coordinator.tick(NOW + timedelta(days=1))
+    second = await coordinator.tick(NOW + timedelta(days=2))
 
+    assert first == second == ()
     assert coordinator.get_order("protector") is not None
+    assert coordinator.has_pending_fill_projection("protector")
+    position = ledger.position(PAIR, "strategy-a")
+    assert position is not None and position.current_amount == pytest.approx(1.0)
+    assert venue.queries == []
+    assert venue.created[1:] == []
     store.close()
+
+
+async def test_restart_pending_terminal_fill_converges_on_coordinator_tick(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, _ledger, _venue, repository, coordinator, _admission = await _race(tmp_path)
+
+    async def fail_projection(*args, **kwargs):
+        raise OSError("projection unavailable")
+
+    monkeypatch.setattr(store, "save_projected_fill", fail_projection)
+    await coordinator.on_exchange_update(_order(status=OrderStatus.CANCELED, executed=0.4))
+    store.close()
+
+    reopened = SqliteTradeStore(tmp_path / "trades.db")
+    ledger = LivePositionLedger(reopened)
+    await ledger.restore()
+    venue = _Venue()
+    symbols = InstrumentSymbols.bind((PAIR,), lambda _symbol: RAW_PAIR)
+    restored_coordinator = LiveExecutionCoordinator(
+        venue,  # type: ignore[arg-type]
+        repository,
+        LedgerFedSink(ledger, _Sink(), {"strategy-a": 1}),
+        instrument_symbols=symbols,
+    )
+    save_projected_fill = reopened.save_projected_fill
+    failed = False
+
+    async def fail_once(*args, **kwargs):
+        nonlocal failed
+        if not failed:
+            failed = True
+            raise OSError("projection still unavailable")
+        return await save_projected_fill(*args, **kwargs)
+
+    monkeypatch.setattr(reopened, "save_projected_fill", fail_once)
+    await restored_coordinator.recover([])
+    restored_admission = StrategyDecreaseAdmission(
+        restored_coordinator,
+        ledger,
+        symbols,
+        state_store=reopened,
+    )
+    await restored_admission.restore()
+
+    changed = await restored_coordinator.tick(NOW + timedelta(seconds=1))
+    for symbol in {order.symbol for order in changed}:
+        await restored_admission.on_projection(symbol)
+
+    position = ledger.position(PAIR, "strategy-a")
+    assert position is not None and position.current_amount == pytest.approx(0.6)
+    assert venue.queries == []
+    assert [order["amount"] for order in venue.created] == pytest.approx([0.6])
+    assert not restored_coordinator.has_pending_fill_projection("protector")
+    assert await reopened.get_kv("live.strategy-decrease-admission.v1") is None
+    reopened.close()
 
 
 async def test_a_terminal_protector_with_an_unprojected_fill_blocks_new_decrease(
@@ -517,6 +628,18 @@ async def test_websocket_gap_uses_the_existing_due_order_poll_as_fallback(tmp_pa
     assert position is not None and position.current_amount == pytest.approx(0.6)
     assert venue.queries == ["venue-1"]
     assert [order["amount"] for order in venue.created[1:]] == pytest.approx([0.6])
+    store.close()
+
+
+async def test_tick_without_pending_outbox_has_no_network_or_checkpoint_write(tmp_path) -> None:
+    store, _ledger, venue, repository, coordinator, _admission, _close = await _setup(tmp_path)
+    checkpoint = repository.checkpoint
+
+    changed = await coordinator.tick(NOW)
+
+    assert changed == ()
+    assert venue.queries == []
+    assert repository.checkpoint is checkpoint
     store.close()
 
 

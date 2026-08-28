@@ -195,7 +195,12 @@ full protector fill submits zero, partial-fill-then-cancel submits the latest
 remainder, and zero-fill cancel submits the latest full ownership.
 Any managed decrease fill still present in the coordinator delivery outbox is
 also a deferred dependency, so a terminal status cannot release stale ledger
-ownership after a projection failure.
+ownership after a projection failure. A later coordinator tick retries that
+local durable outbox without polling the terminal order. When every pending
+fill projection for the order is acknowledged, the tick reports the order
+through its existing changed-order result so admission resumes the latest
+owned remainder in the same tick. A tick with no pending outbox adds neither a
+network round trip nor a checkpoint write.
 
 The private order WebSocket is the immediate path. Duplicate and out-of-order
 updates reuse the coordinator's cumulative watermark and the ledger's durable

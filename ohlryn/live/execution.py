@@ -657,20 +657,43 @@ class LiveExecutionCoordinator:
             return order.snapshot()
 
     async def tick(self, now: datetime) -> tuple[ExecutionOrderSnapshot, ...]:
-        """Poll due orders and request cancellation without semantic replacement."""
+        """Retry pending fill delivery, then reconcile due orders.
+
+        The returned snapshots name orders whose local fill projection completed
+        or whose venue reconciliation changed during this tick. Application
+        admission can therefore resume symbol-scoped deferred work without a
+        second exchange observation.
+        """
 
         current = require_utc_datetime(now, "live execution tick now")
+        pending_fill_client_ids = tuple(
+            dict.fromkeys(
+                event.client_order_id
+                for event in self._pending_events
+                if event.kind is ExecutionEventKind.FILL_APPLIED
+                and event.client_order_id is not None
+            )
+        )
         unmatched_count = len(self._unmatched_updates)
         self._expire_unmatched_updates(current)
         retired_count = self._expire_retired_orders(current)
-        if len(self._unmatched_updates) != unmatched_count or retired_count:
+        if (
+            len(self._unmatched_updates) != unmatched_count
+            or retired_count
+            or pending_fill_client_ids
+        ):
             await self._save_and_flush()
+        changed: dict[str, ExecutionOrderSnapshot] = {
+            client_order_id: order.snapshot()
+            for client_order_id in pending_fill_client_ids
+            if not self.has_pending_fill_projection(client_order_id)
+            and (order := self._orders.get(client_order_id)) is not None
+        }
         due_client_ids = [
             order.intent.client_order_id
             for order in self._orders.values()
             if not order.status.is_terminal and order.deadline <= current
         ]
-        changed: list[ExecutionOrderSnapshot] = []
         for client_order_id in due_client_ids:
             order = self._orders.get(client_order_id)
             if order is None:
@@ -701,7 +724,7 @@ class LiveExecutionCoordinator:
                         severity=ExecutionEventSeverity.WARNING,
                     )
                     await self._save_and_flush()
-                    changed.append(order.snapshot())
+                    changed[client_order_id] = order.snapshot()
                     continue
                 if observation is None:
                     order.deadline = current + self._policy.cancel_confirmation_interval
@@ -712,14 +735,14 @@ class LiveExecutionCoordinator:
                         severity=ExecutionEventSeverity.WARNING,
                     )
                     await self._save_and_flush()
-                    changed.append(order.snapshot())
+                    changed[client_order_id] = order.snapshot()
                     continue
 
                 self._apply_exchange_update(order, self._canonical_order(observation))
                 self._replay_unmatched_updates(order)
                 await self._save_and_flush()
                 if order.status.is_terminal:
-                    changed.append(order.snapshot())
+                    changed[client_order_id] = order.snapshot()
                     continue
                 if order.intent.rests:
                     # This one was placed to sit there. Expiring it would
@@ -730,11 +753,11 @@ class LiveExecutionCoordinator:
                     order.deadline = current + (order.intent.timeout or self._policy.order_timeout)
                     order.updated_at = max(order.updated_at, current)
                     await self._save_and_flush()
-                    changed.append(order.snapshot())
+                    changed[client_order_id] = order.snapshot()
                     continue
                 await self._request_cancel_unlocked(order, current)
-                changed.append(order.snapshot())
-        return tuple(changed)
+                changed[client_order_id] = order.snapshot()
+        return tuple(changed.values())
 
     async def recover(
         self,
@@ -1164,7 +1187,14 @@ class LiveExecutionCoordinator:
                     return
                 del self._pending_events[0]
                 self._revision += 1
-                await self._repository.save_checkpoint(self.checkpoint())
+                try:
+                    await self._repository.save_checkpoint(self.checkpoint())
+                except BaseException:
+                    # Delivery is not acknowledged until its removal is
+                    # durable. Redelivery is safe for idempotent projections
+                    # and required for at-least-once operations evidence.
+                    self._pending_events.insert(0, event)
+                    raise
 
 
 __all__ = [

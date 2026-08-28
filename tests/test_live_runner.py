@@ -1572,6 +1572,62 @@ async def test_both_protector_cancel_pending_defers_the_signed_decrease(
     store.close()
 
 
+async def test_tick_result_resumes_decreases_on_the_runner_seam(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.runner import LiveApplication
+    from ohlryn.live import SystemClock
+
+    class Coordinator:
+        async def tick(self, now: datetime):
+            return (SimpleNamespace(symbol="BTC/USDT:USDT"),)
+
+    class Admission:
+        def __init__(self) -> None:
+            self.symbols: list[str] = []
+
+        async def on_projection(self, symbol: str) -> int:
+            self.symbols.append(symbol)
+            return 1
+
+    async def no_op(*args, **kwargs) -> None:
+        return None
+
+    config = _enabled_config(tmp_path)
+    composition = replace(
+        compose_live_run(load_live_run_config(config)),
+        strategies=(),
+    )
+    application = LiveApplication(composition, clock=SystemClock())
+    admission = Admission()
+    application._decrease_admission = admission  # type: ignore[assignment]
+    application._decrease_admission_ready = True
+    monkeypatch.setattr(application, "_observe_account", no_op)
+    monkeypatch.setattr(application, "_converge_safety", no_op)
+    context = SimpleNamespace(
+        market=object(),
+        order_book=object(),
+        orders_enabled=True,
+        store=object(),
+        ledger=object(),
+    )
+
+    await application._tick(  # type: ignore[arg-type]
+        Coordinator(),
+        object(),
+        context,
+        datetime.now(UTC),
+    )
+
+    assert admission.symbols == ["BTC/USDT:USDT"]
+    assert application._submitted == 1
+
+
 async def test_a_read_only_startup_never_resumes_a_durable_decrease(tmp_path: Path) -> None:
     from ohlryn.application.live.composition import compose_live_run
     from ohlryn.application.live.config import load_live_run_config
