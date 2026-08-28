@@ -10,6 +10,7 @@ from ohlryn.live import (
     BybitStreamManager,
     ConnectionState,
     ExchangePositionSide,
+    OrderStatus,
     Secret,
     StreamData,
     StreamType,
@@ -188,6 +189,50 @@ def test_order_stream_returns_every_order_in_a_batched_push() -> None:
     assert orders[0].time_in_force is TimeInForce.POST_ONLY
     assert orders[0].commission == pytest.approx(0.03)
     assert orders[1].time_in_force is TimeInForce.RPI
+
+
+def test_cancel_fill_race_keeps_both_filled_updates_and_their_cumulative_quantity() -> None:
+    """Bybit documents duplicate Filled pushes when cancel races a fill."""
+
+    manager = private_manager()
+    base = {
+        "orderId": "order-1",
+        "orderLinkId": "client-1",
+        "symbol": "BTCUSDT",
+        "orderStatus": "Filled",
+        "orderType": "Market",
+        "side": "Sell",
+        "positionIdx": 0,
+        "price": "0",
+        "avgPrice": "100",
+        "qty": "1",
+        "cumExecQty": "1",
+        "cumExecValue": "100",
+        "timeInForce": "IOC",
+        "updatedTime": "1700000000000",
+        "rpiTakerAccess": False,
+        "somethingAddedLater": "ignored",
+    }
+
+    orders = manager.parse_order_streams(
+        StreamData(
+            stream="order",
+            timestamp=1,
+            data={
+                "data": [
+                    {**base, "rejectReason": "EC_NoError"},
+                    {
+                        **base,
+                        "cancelType": "CancelByUser",
+                        "rejectReason": "EC_OrigClOrdIDDoesNotExist",
+                    },
+                ]
+            },
+        )
+    )
+
+    assert [order.status for order in orders] == [OrderStatus.FILLED, OrderStatus.FILLED]
+    assert [order.exec_qty for order in orders] == pytest.approx([1.0, 1.0])
 
 
 async def test_subscription_response_confirms_the_named_request() -> None:

@@ -37,6 +37,7 @@ from ohlryn.application.live.config import (
     LiveRunConfig,
     load_live_run_config,
 )
+from ohlryn.application.live.decrease_admission import StrategyDecreaseAdmission
 
 # ---- execution -----------------------------------------------------------
 from ohlryn.application.live.driven_capabilities import (
@@ -151,6 +152,7 @@ __all__ = [
     "SafetyTransitionError",
     "SharedStrategyConfig",
     "StrategyDataRequirements",
+    "StrategyDecreaseAdmission",
     "SubmitOrder",
     "StrategyObservation",
     "TickHandler",

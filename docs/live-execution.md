@@ -89,7 +89,8 @@ venue quantity, status, fills, and fees remain authoritative.
 | [Binance USD-M User Data Streams](https://developers.binance.info/en/docs/products/derivatives-trading-usds-futures/user-data-streams) and [schemas](https://developers.binance.info/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/ws-streams/~schemas) | `ORDER_TRADE_UPDATE` and `ALGO_UPDATE` carry an order object whose `s` is the venue symbol; new optional fields are ignored safely |
 | [Binance USD-M changelog](https://developers.binance.info/en/docs/products/derivatives-trading-usds-futures/change-log) | 2026-08 changes add optional account/algo fields without changing symbol ownership |
 | [Bybit Get Position Info](https://bybit-exchange.github.io/docs/v5/position) | each position row carries `symbol`, documented with `BTCUSDT`-style venue spelling |
-| [Bybit private Order stream](https://bybit-exchange.github.io/docs/v5/websocket/private/order) | `data` is an array and every order row carries `symbol`, `orderId`, and `orderLinkId` |
+| [Bybit private Order stream](https://bybit-exchange.github.io/docs/v5/websocket/private/order) | `data` is an array; every order row carries `symbol`, identity, status, and `cumExecQty`; duplicate `Filled` rows during a cancel/fill race are documented and safe |
+| [Bybit private Execution stream](https://bybit-exchange.github.io/docs/v5/websocket/private/execution) | one message may contain multiple executions; `execId`, `execQty`, and `seq` remain optional connector evidence rather than application ledger keys |
 | [Bybit private Position stream](https://bybit-exchange.github.io/docs/v5/websocket/private/position) and [V5 changelog](https://bybit-exchange.github.io/docs/changelog/v5) | position pushes use an array of symbol-bearing rows; newly added optional fields remain safe to ignore |
 
 ## Order identity and state
@@ -171,6 +172,38 @@ cancellation if it is still open. That action never becomes a second semantic
 order attempt. If the query returns no observation, the coordinator retains
 ownership, emits `RECOVERY_REQUIRED`, and checks again; it neither cancels in
 memory nor creates a replacement. Connector-level transport retry is separate.
+
+### Strategy decrease admission
+
+Every primary logical `DECREASE` crosses one in-memory admission boundary keyed
+by `(canonical_symbol, strategy_id)`. It reads only the latest strategy-owned
+`Trade.current_amount` and subtracts the unfilled remainder of already pending
+managed decreases. It never reads or adopts the venue account net, external
+residual, manual activity, or another strategy's ownership. A normal decrease
+with no managed protector conflict performs no order/position REST lookup and
+goes directly to the existing submit transport. Primary decreases remain
+`reduce_only=false`; account-level protectors remain `reduce_only=true`.
+
+When a signed close conflicts with managed SL/TP protection, admission durably
+records the deferred intent in the existing trade-store strategy state, asks
+the coordinator to cancel every managed protector for that strategy and
+instrument, and submits no primary close on the cancel ACK. After the
+coordinator has applied a cumulative fill and terminal status, the ledger
+projection completes first. The same canonical-symbol admission lock then
+recomputes current ownership and submits at most one remainder immediately:
+full protector fill submits zero, partial-fill-then-cancel submits the latest
+remainder, and zero-fill cancel submits the latest full ownership.
+Any managed decrease fill still present in the coordinator delivery outbox is
+also a deferred dependency, so a terminal status cannot release stale ledger
+ownership after a projection failure.
+
+The private order WebSocket is the immediate path. Duplicate and out-of-order
+updates reuse the coordinator's cumulative watermark and the ledger's durable
+projection idempotency before admission is revisited. On restart, or when the
+stream has a gap, only managed decrease dependencies named by durable deferred
+state receive a bounded `get_order` query; the ordinary no-conflict path gains
+no network round trip. An already checkpointed primary client ID wins over
+stale deferred state, so recovery never creates a semantic replacement.
 
 ## Checkpoint, outbox, and recovery
 

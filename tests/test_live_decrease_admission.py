@@ -1,0 +1,720 @@
+"""Strategy-owned decrease admission at the runner/coordinator boundary."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+
+import pytest
+
+from ohlryn.application.live.decrease_admission import StrategyDecreaseAdmission
+from ohlryn.application.live.position_ledger import LedgerFedSink, LivePositionLedger
+from ohlryn.application.live.trade_store import SqliteTradeStore
+from ohlryn.live import (
+    ExchangeOrder,
+    ExchangePositionSide,
+    ExecutionOrderRole,
+    InstrumentSymbols,
+    LiveExecutionCoordinator,
+    OrderIntent,
+    OrderSide,
+    OrderStatus,
+    StrategyRisk,
+    TimeInForce,
+)
+from ohlryn.models.trade import OrderType
+
+PAIR = "BTC/USDT:USDT"
+RAW_PAIR = "BTCUSDT"
+NOW = datetime(2026, 8, 28, tzinfo=UTC)
+
+
+class _Repository:
+    def __init__(self) -> None:
+        self.checkpoint = None
+
+    async def load_checkpoint(self):
+        return self.checkpoint
+
+    async def save_checkpoint(self, checkpoint) -> None:
+        self.checkpoint = checkpoint
+
+
+class _Sink:
+    async def emit(self, event) -> None:
+        return None
+
+
+class _Venue:
+    def __init__(self) -> None:
+        self.created: list[dict] = []
+        self.cancelled: list[str] = []
+        self.queries: list[str] = []
+        self.recovered: ExchangeOrder | None = None
+
+    async def create_order(self, **order) -> ExchangeOrder:
+        self.created.append(order)
+        return _order(
+            client_order_id=order["client_order_id"],
+            order_id=f"venue-{len(self.created)}",
+            order_type=OrderType(order["order_type"]),
+            side=OrderSide(order["side"]),
+            status=OrderStatus.PENDING,
+            executed=0.0,
+            original=order["amount"],
+        )
+
+    async def cancel_algo_order(self, symbol: str, algo_id: str) -> dict:
+        self.cancelled.append(algo_id)
+        return {}
+
+    async def cancel_order(self, **order) -> dict:
+        self.cancelled.append(str(order.get("order_id") or order["client_order_id"]))
+        return {}
+
+    async def get_order(self, **order) -> ExchangeOrder | None:
+        self.queries.append(str(order.get("order_id") or order["client_order_id"]))
+        return self.recovered
+
+
+def _order(
+    *,
+    client_order_id: str = "protector",
+    order_id: str = "venue-1",
+    order_type: OrderType = OrderType.STOP_MARKET,
+    side: OrderSide = OrderSide.SELL,
+    status: OrderStatus,
+    executed: float,
+    original: float = 1.0,
+    updated_at: datetime = NOW,
+) -> ExchangeOrder:
+    return ExchangeOrder(
+        order_id=order_id,
+        client_order_id=client_order_id,
+        symbol=RAW_PAIR,
+        status=status,
+        type=order_type,
+        side=side,
+        position_side=ExchangePositionSide.BOTH,
+        price=90.0 if order_type is not OrderType.MARKET else 0.0,
+        avg_price=90.0 if executed else 0.0,
+        orig_qty=original,
+        exec_qty=executed,
+        exec_quote=executed * 90.0,
+        time_in_force=TimeInForce.GTC,
+        updated_at=updated_at,
+    )
+
+
+async def _setup(tmp_path, *, side: OrderSide = OrderSide.SELL):
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    ledger = LivePositionLedger(store)
+    await ledger.apply_fill(
+        pair=PAIR,
+        strategy_id="strategy-a",
+        side=OrderSide.BUY if side is OrderSide.SELL else OrderSide.SELL,
+        quantity=1.0,
+        price=100.0,
+        at=NOW - timedelta(hours=1),
+        order_id="entry",
+        client_order_id="entry",
+    )
+    venue = _Venue()
+    symbols = InstrumentSymbols.bind((PAIR,), lambda _symbol: RAW_PAIR)
+    repository = _Repository()
+    coordinator = LiveExecutionCoordinator(
+        venue,  # type: ignore[arg-type]
+        repository,
+        LedgerFedSink(ledger, _Sink(), {"strategy-a": 1}),
+        instrument_symbols=symbols,
+    )
+    protector = OrderIntent(
+        client_order_id="protector",
+        symbol=PAIR,
+        side=side,
+        order_type=OrderType.STOP_MARKET,
+        amount=1.0,
+        price=90.0,
+        reduce_only=True,
+        role=ExecutionOrderRole.PROTECTIVE,
+        rests=True,
+        strategy_id="strategy-a",
+        logical_risk=StrategyRisk.DECREASE,
+    )
+    await coordinator.submit(protector)
+    admission = StrategyDecreaseAdmission(
+        coordinator,
+        ledger,
+        symbols,
+        state_store=store,
+    )
+    close = OrderIntent(
+        client_order_id="signed-close",
+        symbol=PAIR,
+        side=side,
+        order_type=OrderType.MARKET,
+        amount=1.0,
+        reduce_only=False,
+        strategy_id="strategy-a",
+        logical_risk=StrategyRisk.DECREASE,
+    )
+    return store, ledger, venue, repository, coordinator, admission, close
+
+
+async def _race(tmp_path, *, side: OrderSide = OrderSide.SELL):
+    setup = await _setup(tmp_path, side=side)
+    _store, _ledger, _venue, _repository, _coordinator, admission, close = setup
+    assert await admission.submit(close) is False
+    return setup[:-1]
+
+
+@pytest.mark.parametrize(
+    ("executed", "expected_primary"),
+    [(1.0, []), (0.4, [0.6]), (0.0, [1.0])],
+    ids=["full-fill", "partial-fill", "zero-fill"],
+)
+@pytest.mark.parametrize("side", [OrderSide.SELL, OrderSide.BUY], ids=["long", "short"])
+async def test_terminal_protector_resumes_only_the_current_strategy_remainder(
+    tmp_path,
+    executed: float,
+    expected_primary: list[float],
+    side: OrderSide,
+) -> None:
+    store, ledger, venue, _repository, coordinator, admission = await _race(tmp_path, side=side)
+
+    snapshot = await coordinator.on_exchange_update(
+        _order(
+            status=OrderStatus.FILLED if executed == 1.0 else OrderStatus.CANCELED,
+            executed=executed,
+            side=side,
+        )
+    )
+    await admission.on_projection(PAIR)
+
+    position = ledger.position(PAIR, "strategy-a")
+    assert (0.0 if position is None else position.current_amount) == pytest.approx(1.0 - executed)
+    assert [order["amount"] for order in venue.created[1:]] == pytest.approx(expected_primary)
+    assert venue.created[0]["reduce_only"] is True
+    assert all(order["reduce_only"] is False for order in venue.created[1:])
+    assert snapshot is not None and snapshot.status.is_terminal
+    store.close()
+
+
+async def test_cancel_pending_never_submits_a_signed_decrease(tmp_path) -> None:
+    store, _ledger, venue, _repository, coordinator, admission = await _race(tmp_path)
+
+    await admission.on_projection(PAIR)
+
+    protector = coordinator.get_order("protector")
+    assert protector is not None and protector.status.value == "cancel_pending"
+    assert venue.created[1:] == []
+    store.close()
+
+
+async def test_both_stop_and_take_profit_must_be_terminal_before_resume(tmp_path) -> None:
+    store, _ledger, venue, _repository, coordinator, admission, close = await _setup(tmp_path)
+    take_profit = OrderIntent(
+        client_order_id="take-profit",
+        symbol=PAIR,
+        side=OrderSide.SELL,
+        order_type=OrderType.TAKE_PROFIT_MARKET,
+        amount=1.0,
+        price=110.0,
+        reduce_only=True,
+        role=ExecutionOrderRole.PROTECTIVE,
+        rests=True,
+        strategy_id="strategy-a",
+        logical_risk=StrategyRisk.DECREASE,
+    )
+    await coordinator.submit(take_profit)
+
+    assert await admission.submit(close) is False
+    assert venue.cancelled == ["venue-1", "venue-2"]
+
+    await coordinator.on_exchange_update(_order(status=OrderStatus.CANCELED, executed=0.0))
+    await admission.on_projection(PAIR)
+    assert venue.created[2:] == []
+
+    await coordinator.on_exchange_update(
+        _order(
+            client_order_id="take-profit",
+            order_id="venue-2",
+            order_type=OrderType.TAKE_PROFIT_MARKET,
+            status=OrderStatus.CANCELED,
+            executed=0.0,
+        )
+    )
+    await admission.on_projection(PAIR)
+
+    assert [order["amount"] for order in venue.created[2:]] == pytest.approx([1.0])
+    store.close()
+
+
+async def test_duplicate_and_out_of_order_terminal_fill_releases_once(tmp_path) -> None:
+    store, ledger, venue, _repository, coordinator, admission = await _race(tmp_path)
+    terminal = _order(status=OrderStatus.CANCELED, executed=0.4)
+
+    for update in (
+        terminal,
+        terminal,
+        replace(
+            terminal,
+            status=OrderStatus.PARTIALLY_FILLED,
+            exec_qty=0.2,
+            exec_quote=18.0,
+            updated_at=NOW - timedelta(seconds=1),
+        ),
+    ):
+        await coordinator.on_exchange_update(update)
+        await admission.on_projection(RAW_PAIR)
+
+    position = ledger.position(PAIR, "strategy-a")
+    assert position is not None and position.current_amount == pytest.approx(0.6)
+    assert [order["amount"] for order in venue.created[1:]] == pytest.approx([0.6])
+    store.close()
+
+
+async def test_terminal_status_cannot_release_before_its_fill_projection(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, ledger, venue, _repository, coordinator, admission = await _race(tmp_path)
+    save_projected_fill = store.save_projected_fill
+    failed = False
+
+    async def fail_once(*args, **kwargs):
+        nonlocal failed
+        if not failed:
+            failed = True
+            raise OSError("projection unavailable")
+        return await save_projected_fill(*args, **kwargs)
+
+    monkeypatch.setattr(store, "save_projected_fill", fail_once)
+    terminal = _order(status=OrderStatus.CANCELED, executed=0.4)
+
+    await coordinator.on_exchange_update(terminal)
+    await admission.on_projection(PAIR)
+
+    position = ledger.position(PAIR, "strategy-a")
+    assert position is not None and position.current_amount == pytest.approx(1.0)
+    assert venue.created[1:] == []
+
+    await coordinator.on_exchange_update(terminal)
+    await admission.on_projection(PAIR)
+
+    assert position.current_amount == pytest.approx(0.6)
+    assert [order["amount"] for order in venue.created[1:]] == pytest.approx([0.6])
+    store.close()
+
+
+async def test_an_unprojected_terminal_dependency_is_not_retired(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, _ledger, _venue, _repository, coordinator, _admission = await _race(tmp_path)
+
+    async def fail_projection(*args, **kwargs):
+        raise OSError("projection unavailable")
+
+    monkeypatch.setattr(store, "save_projected_fill", fail_projection)
+    await coordinator.on_exchange_update(_order(status=OrderStatus.FILLED, executed=1.0))
+
+    await coordinator.tick(NOW + timedelta(days=1))
+
+    assert coordinator.get_order("protector") is not None
+    store.close()
+
+
+async def test_a_terminal_protector_with_an_unprojected_fill_blocks_new_decrease(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, _ledger, venue, _repository, coordinator, admission, close = await _setup(tmp_path)
+
+    async def fail_projection(*args, **kwargs):
+        raise OSError("projection unavailable")
+
+    monkeypatch.setattr(store, "save_projected_fill", fail_projection)
+    await coordinator.on_exchange_update(_order(status=OrderStatus.FILLED, executed=1.0))
+
+    assert await admission.submit(close) is False
+    assert venue.created[1:] == []
+    store.close()
+
+
+async def test_an_unprojected_primary_fill_cannot_release_its_reservation(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, ledger, venue, _repository, coordinator, admission, close = await _setup(tmp_path)
+    await coordinator.on_exchange_update(_order(status=OrderStatus.CANCELED, executed=0.0))
+    prior = OrderIntent(
+        client_order_id="prior-close",
+        symbol=PAIR,
+        side=OrderSide.SELL,
+        order_type=OrderType.MARKET,
+        amount=0.4,
+        reduce_only=False,
+        strategy_id="strategy-a",
+        logical_risk=StrategyRisk.DECREASE,
+    )
+    await coordinator.submit(prior)
+    save_projected_fill = store.save_projected_fill
+    failed = False
+
+    async def fail_once(*args, **kwargs):
+        nonlocal failed
+        if not failed:
+            failed = True
+            raise OSError("projection unavailable")
+        return await save_projected_fill(*args, **kwargs)
+
+    monkeypatch.setattr(store, "save_projected_fill", fail_once)
+    terminal = _order(
+        client_order_id="prior-close",
+        order_id="venue-2",
+        order_type=OrderType.MARKET,
+        status=OrderStatus.FILLED,
+        executed=0.4,
+        original=0.4,
+    )
+    await coordinator.on_exchange_update(terminal)
+
+    assert await admission.submit(close) is False
+    assert venue.created[2:] == []
+    assert venue.cancelled == []
+
+    await coordinator.on_exchange_update(terminal)
+    await admission.on_projection(PAIR)
+
+    position = ledger.position(PAIR, "strategy-a")
+    assert position is not None and position.current_amount == pytest.approx(0.6)
+    assert [order["amount"] for order in venue.created[2:]] == pytest.approx([0.6])
+    store.close()
+
+
+async def test_a_deferred_close_adopts_a_new_projection_dependency(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, ledger, venue, _repository, coordinator, admission = await _race(tmp_path)
+    prior = OrderIntent(
+        client_order_id="prior-close",
+        symbol=PAIR,
+        side=OrderSide.SELL,
+        order_type=OrderType.MARKET,
+        amount=0.4,
+        reduce_only=False,
+        strategy_id="strategy-a",
+        logical_risk=StrategyRisk.DECREASE,
+    )
+    await coordinator.submit(prior)
+    save_projected_fill = store.save_projected_fill
+
+    async def fail_prior(*args, **kwargs):
+        if kwargs.get("client_order_id") == "prior-close":
+            raise OSError("primary projection unavailable")
+        return await save_projected_fill(*args, **kwargs)
+
+    monkeypatch.setattr(store, "save_projected_fill", fail_prior)
+    primary_terminal = _order(
+        client_order_id="prior-close",
+        order_id="venue-2",
+        order_type=OrderType.MARKET,
+        status=OrderStatus.FILLED,
+        executed=0.4,
+        original=0.4,
+    )
+    await coordinator.on_exchange_update(primary_terminal)
+    await coordinator.on_exchange_update(_order(status=OrderStatus.CANCELED, executed=0.0))
+
+    await admission.on_projection(PAIR)
+
+    assert venue.created[2:] == []
+    document = await store.get_kv("live.strategy-decrease-admission.v1")
+    assert isinstance(document, dict)
+    assert document["deferred"][0]["dependency_ids"] == ["protector", "prior-close"]
+
+    monkeypatch.setattr(store, "save_projected_fill", save_projected_fill)
+    await coordinator.on_exchange_update(primary_terminal)
+    await admission.on_projection(PAIR)
+
+    position = ledger.position(PAIR, "strategy-a")
+    assert position is not None and position.current_amount == pytest.approx(0.6)
+    assert [order["amount"] for order in venue.created[2:]] == pytest.approx([0.6])
+    store.close()
+
+
+async def test_a_fully_filled_protector_before_admission_submits_no_primary(tmp_path) -> None:
+    store, ledger, venue, _repository, coordinator, admission, close = await _setup(tmp_path)
+    await coordinator.on_exchange_update(_order(status=OrderStatus.FILLED, executed=1.0))
+
+    assert await admission.submit(close) is False
+    assert ledger.position(PAIR, "strategy-a") is None
+    assert venue.created[1:] == []
+    assert venue.cancelled == []
+    store.close()
+
+
+async def test_a_projected_terminal_protector_keeps_new_decrease_in_memory(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, ledger, venue, _repository, coordinator, admission, close = await _setup(tmp_path)
+    await coordinator.on_exchange_update(_order(status=OrderStatus.CANCELED, executed=0.4))
+
+    async def unexpected_projection_lookup(*args, **kwargs):
+        raise AssertionError("the in-memory outbox already proves projection completion")
+
+    monkeypatch.setattr(store, "fill_projection_applied", unexpected_projection_lookup)
+
+    assert await admission.submit(close) is True
+    position = ledger.position(PAIR, "strategy-a")
+    assert position is not None and position.current_amount == pytest.approx(0.6)
+    assert [order["amount"] for order in venue.created[1:]] == pytest.approx([0.6])
+    store.close()
+
+
+async def test_restart_uses_one_bounded_order_query_to_finish_a_pending_cancel(
+    tmp_path,
+) -> None:
+    store, _ledger, _venue, repository, _coordinator, admission = await _race(tmp_path)
+    store.close()
+
+    reopened = SqliteTradeStore(tmp_path / "trades.db")
+    ledger = LivePositionLedger(reopened)
+    await ledger.restore()
+    venue = _Venue()
+    venue.recovered = _order(status=OrderStatus.CANCELED, executed=0.4)
+    symbols = InstrumentSymbols.bind((PAIR,), lambda _symbol: RAW_PAIR)
+    coordinator = LiveExecutionCoordinator(
+        venue,  # type: ignore[arg-type]
+        repository,
+        LedgerFedSink(ledger, _Sink(), {"strategy-a": 1}),
+        instrument_symbols=symbols,
+    )
+    await coordinator.recover([])
+    recovered = StrategyDecreaseAdmission(
+        coordinator,
+        ledger,
+        symbols,
+        state_store=reopened,
+    )
+
+    await recovered.restore()
+    await recovered.recover(venue)  # type: ignore[arg-type]
+
+    assert venue.queries == ["venue-1"]
+    assert [order["amount"] for order in venue.created] == pytest.approx([0.6])
+    assert await reopened.get_kv("live.strategy-decrease-admission.v1") is None
+    reopened.close()
+
+
+async def test_websocket_gap_uses_the_existing_due_order_poll_as_fallback(tmp_path) -> None:
+    store, ledger, venue, _repository, coordinator, admission = await _race(tmp_path)
+    venue.recovered = _order(status=OrderStatus.CANCELED, executed=0.4)
+
+    changed = await coordinator.tick(datetime.now(UTC) + timedelta(seconds=11))
+    for symbol in {order.symbol for order in changed}:
+        await admission.on_projection(symbol)
+
+    position = ledger.position(PAIR, "strategy-a")
+    assert position is not None and position.current_amount == pytest.approx(0.6)
+    assert venue.queries == ["venue-1"]
+    assert [order["amount"] for order in venue.created[1:]] == pytest.approx([0.6])
+    store.close()
+
+
+async def test_no_conflict_decrease_uses_only_the_submit_transport(tmp_path) -> None:
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    ledger = LivePositionLedger(store)
+    await ledger.apply_fill(
+        pair=PAIR,
+        strategy_id="strategy-a",
+        side=OrderSide.BUY,
+        quantity=1.0,
+        price=100.0,
+        at=NOW,
+        order_id="entry",
+        client_order_id="entry",
+    )
+    venue = _Venue()
+    symbols = InstrumentSymbols.bind((PAIR,), lambda _symbol: RAW_PAIR)
+    coordinator = LiveExecutionCoordinator(
+        venue,  # type: ignore[arg-type]
+        _Repository(),
+        LedgerFedSink(ledger, _Sink(), {"strategy-a": 1}),
+        instrument_symbols=symbols,
+    )
+    admission = StrategyDecreaseAdmission(coordinator, ledger, symbols)
+
+    submitted = await admission.submit(
+        OrderIntent(
+            client_order_id="close",
+            symbol=PAIR,
+            side=OrderSide.SELL,
+            order_type=OrderType.MARKET,
+            amount=1.0,
+            reduce_only=False,
+            strategy_id="strategy-a",
+            logical_risk=StrategyRisk.DECREASE,
+        )
+    )
+
+    assert submitted is True
+    assert len(venue.created) == 1
+    assert venue.queries == []
+    assert venue.cancelled == []
+    store.close()
+
+
+async def test_a_pre_admission_trade_store_restores_with_no_migration(tmp_path) -> None:
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    await store.set_kv("existing-strategy-state", {"kept": True})
+    ledger = LivePositionLedger(store)
+    symbols = InstrumentSymbols.bind((PAIR,), lambda _symbol: RAW_PAIR)
+    admission = StrategyDecreaseAdmission(
+        LiveExecutionCoordinator(
+            _Venue(),  # type: ignore[arg-type]
+            _Repository(),
+            LedgerFedSink(ledger, _Sink(), {}),
+            instrument_symbols=symbols,
+        ),
+        ledger,
+        symbols,
+        state_store=store,
+    )
+
+    await admission.restore()
+
+    assert await store.get_kv("existing-strategy-state") == {"kept": True}
+    assert await store.get_kv("live.strategy-decrease-admission.v1") is None
+    store.close()
+
+
+@pytest.mark.parametrize(
+    ("section", "field", "value"),
+    [("row", "dependency_ids", []), ("intent", "reduce_only", True)],
+)
+async def test_corrupt_deferred_state_fails_closed(
+    tmp_path, section: str, field: str, value: object
+) -> None:
+    store, ledger, _venue, _repository, coordinator, _admission = await _race(tmp_path)
+    document = await store.get_kv("live.strategy-decrease-admission.v1")
+    assert isinstance(document, dict)
+    row = document["deferred"][0]
+    target = row if section == "row" else row["intent"]
+    target[field] = value
+    await store.set_kv("live.strategy-decrease-admission.v1", document)
+    symbols = InstrumentSymbols.bind((PAIR,), lambda _symbol: RAW_PAIR)
+    restored = StrategyDecreaseAdmission(
+        coordinator,
+        ledger,
+        symbols,
+        state_store=store,
+    )
+
+    with pytest.raises(ValueError):
+        await restored.restore()
+
+    store.close()
+
+
+async def test_concurrent_decreases_reserve_one_strategy_position_once(tmp_path) -> None:
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    ledger = LivePositionLedger(store)
+    await ledger.apply_fill(
+        pair=PAIR,
+        strategy_id="grid",
+        side=OrderSide.BUY,
+        quantity=1.0,
+        price=100.0,
+        at=NOW,
+        order_id="entry",
+        client_order_id="entry",
+    )
+    venue = _Venue()
+    symbols = InstrumentSymbols.bind((PAIR,), lambda _symbol: RAW_PAIR)
+    coordinator = LiveExecutionCoordinator(
+        venue,  # type: ignore[arg-type]
+        _Repository(),
+        LedgerFedSink(ledger, _Sink(), {"grid": 1}),
+        instrument_symbols=symbols,
+    )
+    admission = StrategyDecreaseAdmission(coordinator, ledger, symbols)
+
+    intents = tuple(
+        OrderIntent(
+            client_order_id=f"grid-close-{index}",
+            symbol=PAIR,
+            side=OrderSide.SELL,
+            order_type=OrderType.MARKET,
+            amount=0.7,
+            reduce_only=False,
+            strategy_id="grid",
+            logical_risk=StrategyRisk.DECREASE,
+            tag="grid",
+        )
+        for index in range(2)
+    )
+
+    assert await asyncio.gather(*(admission.submit(intent) for intent in intents)) == [True, True]
+    assert [order["amount"] for order in venue.created] == pytest.approx([0.7, 0.3])
+    assert sum(order["amount"] for order in venue.created) == pytest.approx(1.0)
+    store.close()
+
+
+async def test_opposing_strategies_reserve_only_their_own_ownership(tmp_path) -> None:
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    ledger = LivePositionLedger(store)
+    await ledger.apply_fill(
+        pair=PAIR,
+        strategy_id="ensemble-long",
+        side=OrderSide.BUY,
+        quantity=1.0,
+        price=100.0,
+        at=NOW,
+        order_id="long-entry",
+        client_order_id="long-entry",
+    )
+    await ledger.apply_fill(
+        pair=PAIR,
+        strategy_id="ensemble-short",
+        side=OrderSide.SELL,
+        quantity=2.0,
+        price=100.0,
+        at=NOW,
+        order_id="short-entry",
+        client_order_id="short-entry",
+    )
+    venue = _Venue()
+    symbols = InstrumentSymbols.bind((PAIR,), lambda _symbol: RAW_PAIR)
+    coordinator = LiveExecutionCoordinator(
+        venue,  # type: ignore[arg-type]
+        _Repository(),
+        LedgerFedSink(
+            ledger,
+            _Sink(),
+            {"ensemble-long": 1, "ensemble-short": 1},
+        ),
+        instrument_symbols=symbols,
+    )
+    admission = StrategyDecreaseAdmission(coordinator, ledger, symbols)
+
+    for strategy_id, side, amount in (
+        ("ensemble-long", OrderSide.SELL, 0.8),
+        ("ensemble-short", OrderSide.BUY, 1.5),
+    ):
+        assert await admission.submit(
+            OrderIntent(
+                client_order_id=f"{strategy_id}-close",
+                symbol=PAIR,
+                side=side,
+                order_type=OrderType.MARKET,
+                amount=amount,
+                reduce_only=False,
+                strategy_id=strategy_id,
+                logical_risk=StrategyRisk.DECREASE,
+                tag="ensemble",
+            )
+        )
+
+    assert [order["amount"] for order in venue.created] == pytest.approx([0.8, 1.5])
+    assert all(order["reduce_only"] is False for order in venue.created)
+    assert venue.queries == []
+    store.close()

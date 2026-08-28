@@ -27,6 +27,7 @@ from typing import Any
 
 from ohlryn.application.live.composition import LiveComposition, compose_live_run
 from ohlryn.application.live.config import load_live_run_config
+from ohlryn.application.live.decrease_admission import StrategyDecreaseAdmission
 from ohlryn.application.live.doctor import describe
 from ohlryn.application.live.errors import (
     LiveApplicationError,
@@ -185,6 +186,8 @@ class LiveApplication:
         self._external_order_ids: set[tuple[str, str, str]] = set()
         self._logged_position_evidence: dict[str, tuple[object, ...]] = {}
         self._instrument_symbols = InstrumentSymbols.passthrough()
+        self._decrease_admission: StrategyDecreaseAdmission | None = None
+        self._decrease_admission_ready = False
         # The operator's own limits, per strategy, read once. Empty for a
         # config that states none, which is every config that has not asked to
         # be bounded.
@@ -276,6 +279,8 @@ class LiveApplication:
         """Everything a run acquires once there is somewhere to report it."""
 
         venue = self._composition.venue
+        self._decrease_admission = None
+        self._decrease_admission_ready = False
         # Bound before the body rather than inside it: a teardown callback that
         # swallowed an exception would otherwise turn a failed run into an
         # UnboundLocalError here, which reports nothing about what went wrong.
@@ -306,6 +311,14 @@ class LiveApplication:
                 policy=self._execution_policy(),
                 instrument_symbols=instrument_symbols,
             )
+            admission = StrategyDecreaseAdmission(
+                coordinator,
+                ledger,
+                instrument_symbols,
+                state_store=store,
+            )
+            await admission.restore()
+            self._decrease_admission = admission
             # Opened before recovery reads the venue, so an order that fills
             # while the run is still starting is heard rather than waited for.
             # The teardown is promised before the socket exists, for the reason
@@ -338,6 +351,7 @@ class LiveApplication:
                             at=self._clock.now(), counters=self._counters()
                         )
                     ),
+                    after_projection=lambda symbol: self._resume_decreases(admission, symbol),
                 )
                 stack.push_async_callback(_bounded, fills.close, "the venue order stream")
                 try:
@@ -355,6 +369,11 @@ class LiveApplication:
 
             async with _venue_phase("reading the orders already resting"):
                 await self._recover(coordinator, venue)
+                if self._composition.gate.orders_enabled:
+                    self._submitted += await admission.recover(venue)
+                    self._decrease_admission_ready = True
+                    for symbol in instruments:
+                        await self._resume_decreases(admission, symbol)
             # Said before the first decision: the ledger has just been taken
             # back from disk and the venue has just been read, and this is the
             # one moment where the two can be compared before anything acts.
@@ -745,7 +764,11 @@ class LiveApplication:
 
         try:
             if self._composition.gate.orders_enabled:
-                await coordinator.tick(now)
+                changed = await coordinator.tick(now)
+                admission = self._decrease_admission
+                if admission is not None:
+                    for symbol in {order.symbol for order in changed}:
+                        await self._resume_decreases(admission, symbol)
             else:
                 # ``tick`` ends by asking the venue to cancel a due order, which
                 # a read-only run has no capability to do. Skipping it entirely
@@ -775,6 +798,15 @@ class LiveApplication:
                 logger.exception("strategy %s failed this tick", strategy.strategy_id)
                 continue
             await self._apply(coordinator, safety, strategy, commands, now, tick_context)
+
+    async def _resume_decreases(
+        self,
+        admission: StrategyDecreaseAdmission,
+        symbol: str,
+    ) -> None:
+        if not self._decrease_admission_ready:
+            return
+        self._submitted += await admission.on_projection(symbol)
 
     async def _converge_safety(
         self,
@@ -1017,7 +1049,12 @@ class LiveApplication:
                         return False
                     await coordinator.submit(command.intent)
             else:
-                await coordinator.submit(command.intent)
+                admission = self._decrease_admission
+                if admission is not None and command.intent.logical_risk is StrategyRisk.DECREASE:
+                    if not await admission.submit(command.intent):
+                        return False
+                else:
+                    await coordinator.submit(command.intent)
             self._submitted += 1
             return True
         if isinstance(command, CancelOrder):

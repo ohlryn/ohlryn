@@ -450,6 +450,15 @@ class LiveExecutionCoordinator:
         order = self._orders.get(client_order_id)
         return order.snapshot() if order is not None else None
 
+    def has_pending_fill_projection(self, client_order_id: str) -> bool:
+        """Whether this order still has a fill in the durable delivery outbox."""
+
+        return any(
+            event.kind is ExecutionEventKind.FILL_APPLIED
+            and event.client_order_id == client_order_id
+            for event in self._pending_events
+        )
+
     def orders(self, symbol: str | None = None) -> tuple[ExecutionOrderSnapshot, ...]:
         return tuple(
             order.snapshot()
@@ -1045,7 +1054,9 @@ class LiveExecutionCoordinator:
         client_order_ids = [
             client_order_id
             for client_order_id, order in self._orders.items()
-            if order.status.is_terminal and order.updated_at <= cutoff
+            if order.status.is_terminal
+            and order.updated_at <= cutoff
+            and not self.has_pending_fill_projection(client_order_id)
         ]
         for client_order_id in client_order_ids:
             order = self._orders.pop(client_order_id)

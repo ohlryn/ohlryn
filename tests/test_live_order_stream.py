@@ -218,6 +218,46 @@ async def test_a_pushed_update_brackets_its_durable_artifact_changes() -> None:
     assert [order.client_order_id for order in coordinator.applied] == ["abc"]
 
 
+async def test_a_pushed_update_resumes_deferred_work_after_projection() -> None:
+    manager = _Manager(parsed=[_order()])
+    coordinator = _Coordinator()
+    transitions: list[str] = []
+
+    async def after_projection(symbol: str) -> None:
+        assert [order.client_order_id for order in coordinator.applied] == ["abc"]
+        transitions.append(symbol)
+
+    fills = StreamedFills(
+        OrderStreamBinding(manager=manager, order_events=("ORDER_TRADE_UPDATE",)),
+        coordinator,
+        after_projection=after_projection,
+    )
+
+    await fills.open()
+    await manager.handlers["ORDER_TRADE_UPDATE"](_event())
+
+    assert transitions == [_SYMBOL]
+
+
+async def test_a_deferred_resume_failure_does_not_take_down_the_order_stream() -> None:
+    manager = _Manager(parsed=[_order()])
+    coordinator = _Coordinator()
+
+    async def unavailable_resume(_symbol: str) -> None:
+        raise OSError("decrease state unavailable")
+
+    fills = StreamedFills(
+        OrderStreamBinding(manager=manager, order_events=("ORDER_TRADE_UPDATE",)),
+        coordinator,
+        after_projection=unavailable_resume,
+    )
+
+    await fills.open()
+    await manager.handlers["ORDER_TRADE_UPDATE"](_event())
+
+    assert [order.client_order_id for order in coordinator.applied] == ["abc"]
+
+
 async def test_observation_boundary_failure_does_not_drop_a_pushed_fill() -> None:
     manager = _Manager(parsed=[_order()])
     coordinator = _Coordinator()

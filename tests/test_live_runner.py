@@ -1493,6 +1493,111 @@ async def test_entry_halt_routes_strategy_decrease_without_wire_reduce_only(
     assert not snapshot.reduce_only
 
 
+async def test_both_protector_cancel_pending_defers_the_signed_decrease(
+    tmp_path: Path,
+) -> None:
+    """A cancel transport ACK cannot authorize a stale primary close."""
+
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.decrease_admission import StrategyDecreaseAdmission
+    from ohlryn.application.live.persistence import FileExecutionRepository, JsonlEventSink
+    from ohlryn.application.live.position_ledger import LivePositionLedger
+    from ohlryn.application.live.runner import LiveApplication
+    from ohlryn.application.live.safety import FileSafetyRepository
+    from ohlryn.application.live.tick import CancelOrder, SubmitOrder
+    from ohlryn.application.live.trade_store import SqliteTradeStore
+    from ohlryn.live import (
+        ExecutionOrderRole,
+        LiveExecutionCoordinator,
+        OrderIntent,
+        OrderSide,
+        StrategyRisk,
+        SystemClock,
+    )
+    from ohlryn.models.trade import OrderType
+
+    config = _enabled_config(tmp_path)
+    composition = compose_live_run(load_live_run_config(config))
+    application = LiveApplication(composition, clock=SystemClock())
+    safety = FileSafetyRepository(tmp_path / "runtime")
+    coordinator = LiveExecutionCoordinator(
+        composition.venue,
+        FileExecutionRepository(tmp_path / "runtime" / "checkpoint.json"),
+        JsonlEventSink(tmp_path / "runtime" / "events.jsonl"),
+    )
+    store = SqliteTradeStore(tmp_path / "runtime" / "trades.db")
+    application._decrease_admission = StrategyDecreaseAdmission(
+        coordinator,
+        LivePositionLedger(store),
+        application._instrument_symbols,
+    )
+    protector = OrderIntent(
+        client_order_id="strategy-a-stop",
+        symbol="BTC/USDT:USDT",
+        side=OrderSide.SELL,
+        order_type=OrderType.STOP_MARKET,
+        amount=1.0,
+        price=90.0,
+        reduce_only=True,
+        role=ExecutionOrderRole.PROTECTIVE,
+        rests=True,
+        strategy_id="strategy-a",
+        logical_risk=StrategyRisk.DECREASE,
+    )
+    await coordinator.submit(protector)
+    await application._route(
+        coordinator,
+        safety,
+        CancelOrder(protector.client_order_id),
+        datetime.now(UTC),
+    )
+    close = SubmitOrder(
+        OrderIntent(
+            client_order_id="strategy-a-signed-close",
+            symbol=protector.symbol,
+            side=OrderSide.SELL,
+            order_type=OrderType.MARKET,
+            amount=1.0,
+            reduce_only=False,
+            strategy_id="strategy-a",
+            logical_risk=StrategyRisk.DECREASE,
+        )
+    )
+
+    routed = await application._route(coordinator, safety, close, datetime.now(UTC))
+
+    assert routed is False
+    assert coordinator.get_order(close.intent.client_order_id) is None
+    store.close()
+
+
+async def test_a_read_only_startup_never_resumes_a_durable_decrease(tmp_path: Path) -> None:
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.runner import LiveApplication
+    from ohlryn.live import SystemClock
+
+    class Admission:
+        def __init__(self) -> None:
+            self.symbols: list[str] = []
+
+        async def on_projection(self, symbol: str) -> int:
+            self.symbols.append(symbol)
+            return 1
+
+    config = _enabled_config(tmp_path, orders=False)
+    application = LiveApplication(
+        compose_live_run(load_live_run_config(config)), clock=SystemClock()
+    )
+    admission = Admission()
+
+    await application._resume_decreases(admission, "BTC/USDT:USDT")  # type: ignore[arg-type]
+
+    assert admission.symbols == []
+    assert application._submitted == 0
+
+
 def test_consecutive_account_observation_failures_trip_without_stopping_the_loop(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

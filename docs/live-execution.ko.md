@@ -105,6 +105,35 @@ order deadline이 지나면 `tick()`은 같은 주문을 읽고 여전히 open�
 다시 확인합니다. 메모리에서 cancel 처리하거나 replacement를 만들지 않습니다.
 connector-level transport retry는 별개입니다.
 
+### Strategy decrease admission
+
+모든 primary logical `DECREASE`는 `(canonical_symbol, strategy_id)`로 keyed된 하나의
+in-memory admission 경계를 지난다. 이 경계는 최신 strategy-owned
+`Trade.current_amount`만 읽고, 이미 pending인 managed decrease의 미체결 잔량을 뺀다.
+venue account net, external residual, manual activity, 다른 strategy ownership은 읽어
+adopt하거나 차감하지 않는다. managed protector 충돌이 없는 정상 decrease는
+order/position REST 조회 없이 기존 submit transport로 곧바로 간다. primary decrease는
+계속 `reduce_only=false`, account-level protector는 계속 `reduce_only=true`다.
+
+signed close가 managed SL/TP와 충돌하면 admission은 deferred intent를 기존 trade-store
+strategy state에 durable하게 기록하고, 같은 strategy·instrument의 managed protector를
+모두 coordinator를 통해 cancel 요청하며, cancel ACK만으로 primary close를 제출하지
+않는다. coordinator가 cumulative fill과 terminal status를 적용하면 ledger projection이
+먼저 끝난다. 그 직후 같은 canonical-symbol admission lock에서 최신 ownership을 다시
+계산해 remainder를 최대 한 번 즉시 제출한다. protector full fill은 0, partial-fill 뒤
+cancel은 최신 remainder, zero-fill cancel은 최신 full ownership이다.
+coordinator delivery outbox에 남은 managed decrease fill도 deferred dependency로
+취급하므로 projection 실패 뒤 terminal status만으로 stale ledger ownership을 해제하지
+않는다.
+
+private order WebSocket이 즉시 재개 경로다. duplicate·out-of-order update는 admission을
+다시 보기 전에 coordinator cumulative watermark와 ledger의 durable projection
+idempotency를 그대로 거친다. restart 또는 stream gap에서는 durable deferred state가
+지목한 managed decrease dependency만 bounded `get_order` query를 받으며, 정상
+no-conflict 경로에는 새 network round trip이 없다. 이미 checkpoint된 primary client
+ID가 stale deferred state보다 우선하므로 recovery가 semantic replacement를 만들지
+않는다.
+
 ## Checkpoint, outbox, recovery
 
 `ExecutionRepository.save_checkpoint()`는 coordinator writer 하나에 대해 완전한

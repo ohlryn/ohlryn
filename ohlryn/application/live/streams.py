@@ -123,11 +123,13 @@ class StreamedFills:
         *,
         before_update: Callable[[], Awaitable[None]] | None = None,
         after_update: Callable[[], Awaitable[None]] | None = None,
+        after_projection: Callable[[str], Awaitable[object]] | None = None,
     ) -> None:
         self._binding = binding
         self._coordinator = coordinator
         self._before_update = before_update
         self._after_update = after_update
+        self._after_projection = after_projection
 
     async def open(self) -> None:
         """Connect, ask for what must be asked for, and start listening."""
@@ -169,8 +171,22 @@ class StreamedFills:
                     "could not apply the pushed update for order %s; polling will still see it",
                     observation.client_order_id or observation.order_id,
                 )
+            else:
+                try:
+                    await self._resume(observation.symbol)
+                except Exception:
+                    logger.exception(
+                        "could not resume a deferred decrease after the pushed update for %s; "
+                        "polling and restart recovery will retry it",
+                        observation.client_order_id or observation.order_id,
+                    )
             finally:
                 await self._transition(self._after_update)
+
+    async def _resume(self, symbol: str) -> None:
+        if self._after_projection is None:
+            return
+        await self._after_projection(symbol)
 
     async def _transition(self, callback: Callable[[], Awaitable[None]] | None) -> None:
         if callback is None:
