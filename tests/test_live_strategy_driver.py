@@ -696,6 +696,104 @@ async def test_a_signalled_exit_is_withheld_from_a_losing_position_when_told_to(
     assert [_kind(command) for command in taken] == ["exit"]
 
 
+@pytest.mark.parametrize(
+    ("entry_side", "partial_side", "exit_side"),
+    [
+        (OrderSide.BUY, OrderSide.SELL, OrderSide.SELL),
+        (OrderSide.SELL, OrderSide.BUY, OrderSide.BUY),
+    ],
+)
+async def test_a_signalled_exit_closes_only_the_amount_left_after_a_partial_reduce(
+    entry_side: OrderSide,
+    partial_side: OrderSide,
+    exit_side: OrderSide,
+) -> None:
+    """A later exit closes current ownership, not the position's first size."""
+
+    frame = candles()
+    opened = frame.index[_EXIT_CANDLE].to_pydatetime()
+    venue = ReplayVenue(frame)
+    book = _AlwaysEmpty()
+    ledger = LivePositionLedger(MemoryTradeStore())
+    await ledger.apply_fill(
+        pair=PAIR,
+        strategy_id=STRATEGY_ID,
+        side=entry_side,
+        quantity=2.0,
+        price=100.0,
+        at=frame.index[0].to_pydatetime(),
+        order_id="entry",
+        client_order_id="entry",
+    )
+    await ledger.apply_fill(
+        pair=PAIR,
+        strategy_id=STRATEGY_ID,
+        side=partial_side,
+        quantity=0.5,
+        price=110.0,
+        at=frame.index[1].to_pydatetime(),
+        order_id="partial-tp",
+        client_order_id="partial-tp",
+    )
+    driver = await _started(venue, frame, book, strategy_type=_ExitsEitherWayStrategy)
+
+    (closed,) = await driver.on_tick(
+        _context(venue, book, opened + timedelta(seconds=1), ledger=ledger)
+    )
+
+    assert closed.intent.logical_risk is StrategyRisk.DECREASE
+    assert closed.intent.side is exit_side
+    assert not closed.intent.reduce_only
+    assert closed.intent.amount == pytest.approx(1.5)
+
+
+async def test_a_restarted_driver_closes_the_restored_current_amount(tmp_path) -> None:
+    """Restart restores the partial reduce before the next exit is sized."""
+
+    from ohlryn.application.live.trade_store import SqliteTradeStore
+
+    frame = candles()
+    path = tmp_path / "trades.db"
+    first_store = SqliteTradeStore(path)
+    first = LivePositionLedger(first_store)
+    await first.apply_fill(
+        pair=PAIR,
+        strategy_id=STRATEGY_ID,
+        side=OrderSide.BUY,
+        quantity=2.0,
+        price=100.0,
+        at=frame.index[0].to_pydatetime(),
+        order_id="entry",
+        client_order_id="entry",
+    )
+    await first.apply_fill(
+        pair=PAIR,
+        strategy_id=STRATEGY_ID,
+        side=OrderSide.SELL,
+        quantity=0.5,
+        price=110.0,
+        at=frame.index[1].to_pydatetime(),
+        order_id="partial-tp",
+        client_order_id="partial-tp",
+    )
+    first_store.close()
+
+    restarted_store = SqliteTradeStore(path)
+    restarted = LivePositionLedger(restarted_store)
+    await restarted.restore()
+    venue = ReplayVenue(frame)
+    book = _AlwaysEmpty()
+    driver = await _started(venue, frame, book, strategy_type=_ExitsAnywayStrategy)
+    now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
+
+    (closed,) = await driver.on_tick(
+        _context(venue, book, now, ledger=restarted, store=restarted_store)
+    )
+
+    assert closed.intent.amount == pytest.approx(1.5)
+    restarted_store.close()
+
+
 async def _tick_holding(frame, opened, strategy_type):
     """One tick of a strategy already holding a position bought far too high."""
 
@@ -738,6 +836,18 @@ class _ExitsAnywayStrategy(CrossoverStrategy):
     """Closes on the signal whatever the position is worth."""
 
     exit_profit_only = False
+
+
+class _ExitsEitherWayStrategy(_ExitsAnywayStrategy):
+    """Signals the same exit for a long or a short holding."""
+
+    can_short = True
+
+    async def calculate_exit_trend(self, pair, dataframe):
+        frame = dataframe.copy()
+        frame["exit_long"] = 1
+        frame["exit_short"] = 1
+        return frame
 
 
 class _HoldsLosersStrategy(_ExitsAnywayStrategy):
@@ -1303,8 +1413,13 @@ async def test_both_leaves_a_venue_stop_and_still_closes_locally() -> None:
     assert breached[1].intent.order_type is OrderType.MARKET
 
 
-async def _holding(frame, *, strategy_id: str = STRATEGY_ID):
-    """A ledger holding one long, entered at a hundred."""
+async def _holding(
+    frame,
+    *,
+    strategy_id: str = STRATEGY_ID,
+    entry_side: OrderSide = OrderSide.BUY,
+):
+    """A ledger holding one position, entered at a hundred."""
 
     from ohlryn.application.live.position_ledger import LivePositionLedger
 
@@ -1312,7 +1427,7 @@ async def _holding(frame, *, strategy_id: str = STRATEGY_ID):
     await ledger.apply_fill(
         pair=PAIR,
         strategy_id=strategy_id,
-        side=OrderSide.BUY,
+        side=entry_side,
         quantity=1.0,
         price=100.0,
         at=frame.index[0].to_pydatetime(),
@@ -1550,6 +1665,9 @@ class _ScalingStrategy(_TargetedStrategy):
     target = 10_000.0
     add_stake: float | None = 100.0
 
+    async def custom_stop_loss(self, current_time, trade, current_rate, side, context):
+        return None
+
     async def adjust_trade_position(
         self,
         current_time,
@@ -1561,6 +1679,18 @@ class _ScalingStrategy(_TargetedStrategy):
         **kwargs,
     ):
         return self.add_stake
+
+
+class _RetryingReductionStrategy(_ScalingStrategy):
+    """Retries a trim so its quantity can be checked again at submission."""
+
+    async def get_adjust_order(self, current_time, trade, price, side, retry_count, tag):
+        return OrderSpec(
+            order_type=OrderType.LIMIT,
+            price=price,
+            time_in_force_seconds=10,
+            max_retries=1,
+        )
 
 
 async def test_a_strategy_may_scale_into_the_position_it_holds() -> None:
@@ -1582,6 +1712,63 @@ async def test_a_negative_adjustment_trims_the_position() -> None:
     assert trimmed.intent.logical_risk is StrategyRisk.DECREASE
     assert not trimmed.intent.reduce_only
     assert trimmed.intent.amount == pytest.approx(0.4)
+
+
+@pytest.mark.parametrize(
+    ("entry_side", "close_side"),
+    [
+        (OrderSide.BUY, OrderSide.SELL),
+        (OrderSide.SELL, OrderSide.BUY),
+    ],
+)
+async def test_an_oversized_negative_adjustment_promotes_to_a_full_close(
+    entry_side: OrderSide,
+    close_side: OrderSide,
+) -> None:
+    """A trim cannot sell more than the strategy currently owns."""
+
+    (closed,) = await _tick_scaling(add_stake=-1_000.0, entry_side=entry_side)
+
+    assert closed.intent.side is close_side
+    assert closed.intent.logical_risk is StrategyRisk.DECREASE
+    assert not closed.intent.reduce_only
+    assert closed.intent.amount == pytest.approx(1.0)
+
+
+async def test_a_retried_decrease_is_recapped_to_the_latest_owned_amount() -> None:
+    """Another managed reduce can shrink ownership between venue attempts."""
+
+    frame = candles()
+    venue = ReplayVenue(frame)
+    venue.price_override = 100.0
+    book = _RestingBook()
+    ledger = await _holding(frame)
+    _RetryingReductionStrategy.add_stake = -80.0
+    driver = await _started(venue, frame, book, strategy_type=_RetryingReductionStrategy)
+    now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
+
+    (first,) = await driver.on_tick(_context(venue, book, now, ledger=ledger))
+    book.rest((first,))
+    book.terminal(first.intent.client_order_id, ExecutionStatus.CANCELED)
+    await ledger.apply_fill(
+        pair=PAIR,
+        strategy_id=STRATEGY_ID,
+        side=OrderSide.SELL,
+        quantity=0.4,
+        price=100.0,
+        at=now,
+        order_id="other-managed-reduce",
+        client_order_id="other-managed-reduce",
+    )
+
+    (retry,) = await driver.on_tick(
+        _context(venue, book, now + timedelta(seconds=1), ledger=ledger)
+    )
+
+    assert first.intent.amount == pytest.approx(0.8)
+    assert retry.intent.logical_risk is StrategyRisk.DECREASE
+    assert not retry.intent.reduce_only
+    assert retry.intent.amount == pytest.approx(0.6)
 
 
 async def test_a_strategy_that_did_not_ask_to_scale_is_not_scaled() -> None:
@@ -1637,12 +1824,17 @@ class _RecordingStrategy(_TargetedStrategy):
         type(self).closed = [*type(self).closed, trade]
 
 
-async def _tick_scaling(*, add_stake: float | None, cap: int | None = None):
+async def _tick_scaling(
+    *,
+    add_stake: float | None,
+    cap: int | None = None,
+    entry_side: OrderSide = OrderSide.BUY,
+):
     frame = candles()
     venue = ReplayVenue(frame)
     venue.price_override = 100.0
     book = _AlwaysEmpty()
-    ledger = await _holding(frame)
+    ledger = await _holding(frame, entry_side=entry_side)
     _ScalingStrategy.add_stake = add_stake
     _ScalingStrategy.max_position_adjustments = cap
     driver = await _started(venue, frame, book, strategy_type=_ScalingStrategy)

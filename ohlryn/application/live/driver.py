@@ -1695,7 +1695,7 @@ class LiveStrategyDriver:
                 decision=_EXIT,
                 stop_key=None,
                 side=(OrderSide.SELL if position.side is PositionSide.LONG else OrderSide.BUY),
-                amount=position.amount,
+                amount=position.current_amount,
                 logical_risk=StrategyRisk.DECREASE,
                 tag=None,
                 order=resolved,
@@ -1892,6 +1892,11 @@ class LiveStrategyDriver:
         minutes and would leave most of an hourly candle unprotected, so the run
         raises that TTL to cover this strategy's own timeframe. See
         :attr:`decision_retention`, which is what the runner reads to do it.
+
+        A logical decrease is sized again here, at the venue submission seam.
+        An earlier attempt may have waited while another managed fill reduced
+        this strategy's position, so the quantity decided for that attempt is
+        not authority for what the strategy still owns now.
         """
 
         if identity is None:
@@ -1910,6 +1915,11 @@ class LiveStrategyDriver:
             and context.order_book.get(legacy_client_order_id) is not None
         ):
             return ()
+        if logical_risk is StrategyRisk.DECREASE:
+            position = context.ledger.position(symbol, self.strategy_id)
+            if position is None:
+                return ()
+            amount = min(amount, position.current_amount)
         if amount <= 0:
             return ()
         return (

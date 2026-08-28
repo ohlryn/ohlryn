@@ -158,6 +158,41 @@ async def test_scaling_out_realizes_what_it_took_and_keeps_the_rest(store) -> No
     assert ledger.net(_PAIR) == pytest.approx(6.0)
 
 
+async def test_closing_a_partially_reduced_strategy_preserves_the_external_residual(store) -> None:
+    """Its signed close moves venue and ownership equally, leaving manual state alone."""
+
+    ledger = LivePositionLedger(store)
+    await _fill(ledger, "momentum", quantity=2.0, client_order_id="momentum:entry")
+    await _fill(
+        ledger,
+        "momentum",
+        side=OrderSide.SELL,
+        quantity=0.5,
+        client_order_id="momentum:partial-tp",
+    )
+    await _fill(
+        ledger,
+        "reversion",
+        side=OrderSide.SELL,
+        quantity=1.0,
+        client_order_id="reversion:entry",
+    )
+
+    residual_before = ledger.external_residual(_PAIR, _venue(3.5))
+    await _fill(
+        ledger,
+        "momentum",
+        side=OrderSide.SELL,
+        quantity=1.5,
+        client_order_id="momentum:close",
+    )
+    residual_after = ledger.external_residual(_PAIR, _venue(2.0))
+
+    assert ledger.position(_PAIR, "momentum") is None
+    assert ledger.position(_PAIR, "reversion").current_amount == pytest.approx(1.0)
+    assert residual_before == residual_after == pytest.approx(3.0)
+
+
 async def test_a_fill_that_takes_the_rest_closes_the_position(store) -> None:
     ledger = LivePositionLedger(store)
     await _fill(ledger, "momentum", quantity=10.0, price=100.0, client_order_id="momentum:1")
