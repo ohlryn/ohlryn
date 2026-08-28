@@ -49,7 +49,7 @@ from ohlryn.models.trade import (
 #: Bumped when the stored shape changes in a way a reader has to know about.
 #: Held in SQLite's own ``user_version`` so it travels with the file rather
 #: than in a table a migration would have to create first.
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS trades (
@@ -68,6 +68,7 @@ CREATE TABLE IF NOT EXISTS trades (
     multiplier REAL NOT NULL,
     stop_loss REAL,
     initial_stop_loss REAL,
+    initial_take_profit_request TEXT,
     take_profit_request TEXT,
     duration_seconds REAL NOT NULL,
     pnl REAL NOT NULL,
@@ -110,6 +111,14 @@ CREATE TABLE IF NOT EXISTS strategy_state (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS managed_fill_projections (
+    event_id TEXT PRIMARY KEY,
+    client_order_id TEXT NOT NULL,
+    cumulative_quantity REAL NOT NULL,
+    applied_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS managed_fill_watermarks
+    ON managed_fill_projections (client_order_id, cumulative_quantity);
 """
 
 _ORDER_COLUMNS = (
@@ -147,6 +156,7 @@ _COLUMNS = (
     "multiplier",
     "stop_loss",
     "initial_stop_loss",
+    "initial_take_profit_request",
     "take_profit_request",
     "duration_seconds",
     "pnl",
@@ -198,13 +208,16 @@ class SqliteTradeStore:
         cursor.execute("PRAGMA foreign_keys = ON")
         cursor.execute("PRAGMA synchronous = FULL")
         version = int(cursor.execute("PRAGMA user_version").fetchone()[0])
-        if version not in (0, SCHEMA_VERSION):
+        if version not in (0, 1, SCHEMA_VERSION):
             raise UnsupportedTradeStoreError(
                 f"{self._path} was written with trade store schema {version}; "
                 f"this engine reads {SCHEMA_VERSION}"
             )
         self._connection.executescript(_SCHEMA)
-        if version == 0:
+        columns = {row[1] for row in cursor.execute("PRAGMA table_info(trades)").fetchall()}
+        if "initial_take_profit_request" not in columns:
+            cursor.execute("ALTER TABLE trades ADD COLUMN initial_take_profit_request TEXT")
+        if version < SCHEMA_VERSION:
             cursor.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     def close(self) -> None:
@@ -238,23 +251,96 @@ class SqliteTradeStore:
         rather than as a second one.
         """
 
+        async with self._lock:
+            await asyncio.to_thread(self._save_trade_transaction, trade)
+
+    async def fill_projection_applied(
+        self,
+        *,
+        event_id: str,
+        client_order_id: str,
+        cumulative_quantity: float,
+    ) -> bool:
+        """Whether this event, or a later watermark for its order, is durable."""
+
+        rows = await self._read(
+            "SELECT 1 FROM managed_fill_projections "
+            "WHERE event_id = ? OR (client_order_id = ? AND cumulative_quantity >= ?) LIMIT 1",
+            (event_id, client_order_id, cumulative_quantity),
+        )
+        return bool(rows)
+
+    async def save_projected_fill(
+        self,
+        trade: Trade,
+        *,
+        event_id: str,
+        client_order_id: str,
+        cumulative_quantity: float,
+        applied_at: datetime,
+    ) -> bool:
+        """Commit one strategy fill and its idempotency watermark atomically."""
+
+        async with self._lock:
+            return await asyncio.to_thread(
+                self._save_trade_transaction,
+                trade,
+                (event_id, client_order_id, cumulative_quantity, _instant(applied_at)),
+            )
+
+    def _save_trade_transaction(
+        self,
+        trade: Trade,
+        projection: tuple[str, str, float, str] | None = None,
+    ) -> bool:
+        original_trade_id = trade.id
+        self._connection.execute("BEGIN IMMEDIATE")
+        try:
+            if projection is not None:
+                event_id, client_order_id, cumulative_quantity, _applied_at = projection
+                duplicate = self._connection.execute(
+                    "SELECT 1 FROM managed_fill_projections "
+                    "WHERE event_id = ? OR "
+                    "(client_order_id = ? AND cumulative_quantity >= ?) LIMIT 1",
+                    (event_id, client_order_id, cumulative_quantity),
+                ).fetchone()
+                if duplicate is not None:
+                    self._connection.execute("ROLLBACK")
+                    return False
+            self._save_trade_row(trade)
+            self._save_orders(trade)
+            if projection is not None:
+                self._connection.execute(
+                    "INSERT INTO managed_fill_projections "
+                    "(event_id, client_order_id, cumulative_quantity, applied_at) "
+                    "VALUES (?, ?, ?, ?)",
+                    projection,
+                )
+            self._connection.execute("COMMIT")
+        except BaseException:
+            self._connection.execute("ROLLBACK")
+            trade.id = original_trade_id
+            raise
+        return True
+
+    def _save_trade_row(self, trade: Trade) -> None:
         values = _row_of(trade)
         if trade.id is None:
             columns = ", ".join(_COLUMNS)
             placeholders = ", ".join("?" for _ in _COLUMNS)
-            trade.id = await self._insert(
+            cursor = self._connection.execute(
                 f"INSERT INTO trades ({columns}) VALUES ({placeholders})",
                 tuple(values[column] for column in _COLUMNS),
             )
-        else:
-            assignments = ", ".join(f"{column} = ?" for column in _COLUMNS)
-            await self._write(
-                f"UPDATE trades SET {assignments} WHERE id = ?",
-                (*(values[column] for column in _COLUMNS), trade.id),
-            )
-        await self._save_orders(trade)
+            trade.id = int(cursor.lastrowid or 0)
+            return
+        assignments = ", ".join(f"{column} = ?" for column in _COLUMNS)
+        self._connection.execute(
+            f"UPDATE trades SET {assignments} WHERE id = ?",
+            (*(values[column] for column in _COLUMNS), trade.id),
+        )
 
-    async def _save_orders(self, trade: Trade) -> None:
+    def _save_orders(self, trade: Trade) -> None:
         """Write the orders this trade is made of, once each.
 
         Keyed on the client order id within the trade, so saving a trade twice
@@ -271,7 +357,7 @@ class SqliteTradeStore:
                 for column in _ORDER_COLUMNS
                 if column not in ("trade_id", "client_order_id")
             )
-            await self._write(
+            self._connection.execute(
                 f"INSERT INTO orders ({columns}) VALUES ({placeholders}) "
                 f"ON CONFLICT(trade_id, client_order_id) DO UPDATE SET {assignments}",
                 tuple(values[column] for column in _ORDER_COLUMNS),
@@ -320,16 +406,8 @@ class SqliteTradeStore:
         async with self._lock:
             await asyncio.to_thread(self._execute, statement, arguments)
 
-    async def _insert(self, statement: str, arguments: tuple[Any, ...]) -> int:
-        async with self._lock:
-            return await asyncio.to_thread(self._execute_returning_id, statement, arguments)
-
     def _execute(self, statement: str, arguments: tuple[Any, ...]) -> list[sqlite3.Row]:
         return self._connection.execute(statement, arguments).fetchall()
-
-    def _execute_returning_id(self, statement: str, arguments: tuple[Any, ...]) -> int:
-        cursor = self._connection.execute(statement, arguments)
-        return int(cursor.lastrowid or 0)
 
 
 async def read_trades_snapshot(path: Path) -> tuple[Trade, ...]:
@@ -344,7 +422,7 @@ def _read_trades_snapshot(path: Path) -> tuple[Trade, ...]:
     try:
         connection.execute("BEGIN")
         version = int(connection.execute("PRAGMA user_version").fetchone()[0])
-        if version != SCHEMA_VERSION:
+        if version not in (1, SCHEMA_VERSION):
             raise UnsupportedTradeStoreError(
                 f"trade store schema {version} is not supported; expected {SCHEMA_VERSION}"
             )
@@ -380,6 +458,11 @@ def _row_of(trade: Trade) -> Mapping[str, Any]:
         "multiplier": float(trade.multiplier),
         "stop_loss": trade.stop_loss,
         "initial_stop_loss": trade.initial_stop_loss,
+        "initial_take_profit_request": (
+            None
+            if trade.initial_take_profit_request is None
+            else json.dumps(trade.initial_take_profit_request.to_dict())
+        ),
         "take_profit_request": (
             None
             if trade.take_profit_request is None
@@ -454,6 +537,9 @@ def _trade_of(row: sqlite3.Row) -> Trade:
     """
 
     request = row["take_profit_request"]
+    initial_request = (
+        row["initial_take_profit_request"] if "initial_take_profit_request" in row.keys() else None
+    )
     return Trade(
         pair=row["pair"],
         entry_date=_moment(row["entry_date"]),
@@ -468,6 +554,9 @@ def _trade_of(row: sqlite3.Row) -> Trade:
         exit_price=row["exit_price"],
         stop_loss=row["stop_loss"],
         initial_stop_loss=row["initial_stop_loss"],
+        initial_take_profit_request=(
+            None if initial_request is None else TakeProfitRequest(**json.loads(initial_request))
+        ),
         take_profit_request=(None if request is None else TakeProfitRequest(**json.loads(request))),
         is_open=bool(row["is_open"]),
         duration=timedelta(seconds=row["duration_seconds"]),

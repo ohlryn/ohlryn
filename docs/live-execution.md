@@ -99,6 +99,17 @@ The coordinator checkpoints `SUBMITTING` before it calls `create_order()`, so
 restart can recover an uncertain submission without inventing another order.
 Reusing a managed client ID is an error.
 
+Every intent also carries two independent execution facts. `logical_risk` is
+`INCREASE` or `DECREASE` for the position owned by that strategy; `reduce_only`
+is only the venue's account-level wire flag. Safety admission, configured
+limits, and halt convergence use `logical_risk`. A primary one-way
+`OPEN`/`ADD`/`REDUCE`/`CLOSE` is therefore always an ordinary signed order with
+`reduce_only=false`, even when closing one strategy grows the venue's net after
+other strategies or manual activity have offset it. Only an explicit
+account-level protective order uses `reduce_only=true`. The optional strategy
+`tag` is preserved through snapshots, checkpoints, events, and projected
+trade orders; the public order observation exposes all three fields.
+
 Driver-generated IDs are versioned opaque identities with a 128-bit digest.
 Ordinary decisions use the `oh1_` namespace and grid orders use the private
 `ohg_` namespace, so grid reconciliation never has to parse variable identity
@@ -175,11 +186,30 @@ idempotency. It is not an exactly-once guarantee across the repository and an
 external database, notification, or other side effect. Multi-writer fencing is
 outside this contract.
 
+The strategy ownership projection is narrower and stronger than general event
+delivery. A managed `FILL_APPLIED` commits the changed `Trade` and its
+`event_id`/client-order cumulative watermark in one SQLite transaction. A
+duplicate, late update, process restart, or redelivered close event cannot
+apply it twice. A projection failure is still sent to the operations sink and
+then raised so the coordinator retains it in the durable outbox. Fills without
+a managed strategy identity remain external evidence and are never attributed.
+
+Grid orders use their durable level key as `tag`. A partially filled terminal
+level is attributed and retired; a zero-fill terminal level may be re-armed
+under one deterministic new wire ID. Pending re-arms and restored checkpoints
+prevent a second submission of the same attempt.
+
 Absence from an open-order snapshot is not terminal evidence. `recover()`
 applies only observations that explicitly identify an owned order; an absent
 order stays owned until a later terminal observation confirms its outcome.
 
 ## Position reconciliation
+
+The exchange remains authoritative for the account's actual state. The ledger
+is authoritative only for strategy attribution and reports the advisory
+residual `Q_external = Q_exchange - ΣQ_strategy`. A non-zero residual never
+adopts, cancels, replaces, or flattens an external/manual order or position and
+never halts ticks or routing by itself.
 
 `reconcile_position()` classifies without mutating a consumer's trade book. It
 returns `MATCHED`,
@@ -196,7 +226,9 @@ alert policy.
 ## Venue evidence
 
 The fail-closed cancel and watermark rules match current official venue
-contracts: [Bybit cancellation](https://bybit-exchange.github.io/docs/v5/order/cancel-order)
+contracts: [Binance USD-M New Order](https://developers.binance.com/docs/derivatives/usds-margined-futures/trade/rest-api/New-Order),
+[Bybit V5 Place Order](https://bybit-exchange.github.io/docs/v5/order/create-order),
+[Bybit cancellation](https://bybit-exchange.github.io/docs/v5/order/cancel-order)
 is asynchronous, the [Bybit private order stream](https://bybit-exchange.github.io/docs/v5/websocket/private/order)
 documents duplicate terminal messages and cumulative execution quantity, and
 the [Binance USD-M cancel response](https://developers.binance.com/docs/derivatives/usds-margined-futures/trade/rest-api/Cancel-Order)

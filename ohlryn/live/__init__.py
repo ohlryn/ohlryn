@@ -59,6 +59,7 @@ from ohlryn.live.execution import (
     PositionExpectation,
     PositionReconciliation,
     PositionReconciliationKind,
+    StrategyRisk,
     SystemClock,
     UnknownOrderError,
 )
@@ -142,6 +143,7 @@ __all__ = [
     "StreamType",
     "SubscriptionManager",
     "SubscriptionRequest",
+    "StrategyRisk",
     "SystemClock",
     "TimeInForce",
     "UnsupportedOperation",

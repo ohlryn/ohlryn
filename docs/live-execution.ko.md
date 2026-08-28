@@ -41,6 +41,16 @@ coordinator는 `create_order()`를 호출하기 전에 `SUBMITTING`을 checkpoin
 restart 후 불확실한 submission을 새 주문을 만들어 내지 않고 복구할 수 있습니다.
 관리 중인 client ID를 다시 쓰면 오류입니다.
 
+모든 intent는 서로 독립인 두 execution fact도 가집니다. `logical_risk`는 해당 전략이
+소유한 포지션에 대한 `INCREASE` 또는 `DECREASE`이고, `reduce_only`는 venue의
+account-level wire flag일 뿐입니다. safety admission, 설정 limit, halt convergence는
+`logical_risk`를 사용합니다. 따라서 one-way primary `OPEN`/`ADD`/`REDUCE`/`CLOSE`는
+다른 전략이나 수동 활동이 상쇄한 venue net을 전략 청산이 키우는 경우에도 항상
+`reduce_only=false`인 일반 signed order입니다. 명시적인 account-level protective
+order만 `reduce_only=true`를 씁니다. 선택적 strategy `tag`는 snapshot, checkpoint,
+event, projection된 trade order까지 보존되며 public order observation도 세 필드를
+모두 노출합니다.
+
 driver가 생성하는 ID는 128-bit digest를 가진 versioned opaque identity입니다. 일반
 decision은 `oh1_`, grid 주문은 private `ohg_` namespace를 사용하므로 grid reconciliation은
 가변 identity segment를 parse하거나 다른 resting limit를 grid로 취급하지 않습니다.
@@ -108,11 +118,27 @@ idempotency가 필요합니다. It is not an exactly-once guarantee across the r
 and an external database, notification, or other side effect. multi-writer fencing은
 이 계약 밖입니다.
 
+strategy ownership projection은 일반 event delivery보다 좁고 강합니다. managed
+`FILL_APPLIED`는 변경된 `Trade`와 `event_id`/client-order cumulative watermark를 한
+SQLite transaction으로 commit합니다. duplicate, late update, process restart,
+redelivered close event는 두 번 적용될 수 없습니다. projection 실패는 operations
+sink에 전달한 뒤 다시 raise해 coordinator durable outbox에 남깁니다. managed strategy
+identity가 없는 fill은 external evidence로 남고 임의 귀속하지 않습니다.
+
+Grid order는 durable level key를 `tag`로 사용합니다. 부분 체결된 terminal level은
+귀속 후 retire하고, zero-fill terminal level만 deterministic한 새 wire ID로 re-arm할 수
+있습니다. pending re-arm과 복원한 checkpoint가 같은 attempt의 두 번째 제출을 막습니다.
+
 Absence from an open-order snapshot is not terminal evidence. `recover()`는 소유한
 주문을 명시적으로 식별하는 관측만 적용합니다. snapshot에 없는 주문은 이후 terminal
 관측이 결과를 확인할 때까지 계속 소유합니다.
 
 ## Position reconciliation
+
+거래소는 계좌 actual state의 정본으로 남습니다. ledger는 strategy attribution에만
+정본이며 advisory residual `Q_external = Q_exchange - ΣQ_strategy`를 보고합니다. residual이
+0이 아니어도 external/manual 주문·포지션을 adopt·cancel·replace·flatten하지 않으며,
+그 사실만으로 tick이나 routing을 halt하지 않습니다.
 
 `reconcile_position()`은 소비자의 trade book을 바꾸지 않고 분류합니다. `MATCHED`,
 `DEFERRED_RECENT_FILL`, `MISSING`, `DISCOVERED`, `QUANTITY_CHANGED`, `SIDE_CHANGED`를
@@ -127,6 +153,8 @@ recent-fill deferral은 legacy `WARNING` 가시성을 유지합니다. routing�
 ## 거래소 근거
 
 fail-closed cancel과 watermark 규칙은 현재 공식 venue 계약과 일치합니다.
+[Binance USD-M New Order](https://developers.binance.com/docs/derivatives/usds-margined-futures/trade/rest-api/New-Order),
+[Bybit V5 Place Order](https://bybit-exchange.github.io/docs/v5/order/create-order),
 [Bybit cancellation](https://bybit-exchange.github.io/docs/v5/order/cancel-order)은
 비동기이며, [Bybit private order stream](https://bybit-exchange.github.io/docs/v5/websocket/private/order)은
 중복 terminal message와 cumulative execution quantity를 명시합니다.

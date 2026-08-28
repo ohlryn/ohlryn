@@ -25,6 +25,15 @@
 - `Trade.to_dict()` / `Trade.from_dict()`는 legacy 코덱 필드를 보존하고,
   `take_profit_request`가 없을 때 스칼라 `take_profit` 읽기 fallback을
   받아들입니다.
+- `initial_stop_loss`와 `stop_loss`, 그리고
+  `initial_take_profit_request`/`initial_take_profit`과
+  `take_profit_request`/`take_profit`은 서로 다른 공개 값입니다. initial 값은 첫
+  managed entry fill에서 한 번 잡히고, 이후 fill이나 update가 current 값을 바꿔도
+  움직이지 않습니다.
+- live stop-loss/take-profit callback은 새 managed entry fill에 `INITIAL_ENTRY`를 한
+  번, managed add 또는 reduction fill마다 `POSITION_ADJUSTMENT`를 한 번 받고,
+  나머지는 `UPDATE`를 받습니다. 처리한 fill marker가 durable하므로 restart가 initial
+  또는 adjustment context를 다시 재생하지 않습니다.
 - `Trade.from_dict()`는 공개 생성자 경로로 dataclass를 재구성한 뒤 직렬화된
   동적 포지션 필드를 복원합니다. 그래서 legacy 페이로드가 여전히 `id`를
   생략하더라도 라이브 포지션 상태가 승인된 코덱 필드 안에서 무손실
@@ -49,6 +58,9 @@
 
 - `Trade.from_dict()`는 스칼라 `take_profit` fallback을 받아들이고, 구조화된
   요청이 없을 때 그것을 `TakeProfitRequest(price=...)`로 변환합니다.
+- `initial_take_profit_request`가 없는 payload나 schema-one live trade는 이를
+  `None`으로 읽습니다. migration은 current target을 historical initial field로
+  복사하지 않습니다.
 - `Trade.to_dict()`는 여전히 `take_profit_request`와 스칼라 `take_profit` 호환
   필드를 **둘 다** 씁니다.
 - `Trade.from_dict()`는 생성자 초기화 이후 직렬화된 페이로드에서

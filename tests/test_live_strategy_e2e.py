@@ -295,6 +295,8 @@ def test_a_run_keeps_what_a_strategy_remembers_in_its_runtime_directory(
 
     import sqlite3
 
+    from ohlryn.application.live.trade_store import SCHEMA_VERSION
+
     config = _run_config(tmp_path, orders=False)
 
     assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
@@ -311,8 +313,8 @@ def test_a_run_keeps_what_a_strategy_remembers_in_its_runtime_directory(
     finally:
         connection.close()
 
-    assert {"trades", "strategy_state"} <= tables
-    assert version == 1
+    assert {"trades", "strategy_state", "managed_fill_projections"} <= tables
+    assert version == SCHEMA_VERSION
 
 
 def test_the_store_a_strategy_is_handed_is_the_one_the_run_opened(tmp_path: Path) -> None:

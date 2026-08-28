@@ -40,13 +40,21 @@ from ohlryn.live import (
     ExchangePositionSide,
     ExecutionOrderRole,
     ExecutionPolicy,
+    ExecutionStatus,
     OrderIntent,
     OrderSide,
     OrderStatus,
+    StrategyRisk,
     TimeInForce,
 )
 from ohlryn.live._order_identity import compact_client_order_id
-from ohlryn.models.trade import OrderSpec, OrderType, PositionSide
+from ohlryn.models.trade import (
+    OrderSpec,
+    OrderType,
+    PositionSide,
+    StopLossTakeProfitContext,
+    TakeProfitRequest,
+)
 
 STRATEGY_ID = "crossover"
 _PROTECTIVE_STRATEGY_ID = "protective-strategy-with-a-long-readable-identity"
@@ -303,7 +311,7 @@ async def _drive(
 
 def _kind(command) -> str:
     intent = command.intent
-    if intent.reduce_only:
+    if intent.logical_risk is StrategyRisk.DECREASE:
         return "exit"
     return "enter_long" if intent.side is OrderSide.BUY else "enter_short"
 
@@ -817,13 +825,189 @@ class _StoppedStrategy(CrossoverStrategy):
         return self.stop_at
 
 
+class _FillLifecycleStrategy(_StoppedStrategy):
+    contexts: list[tuple[str, StopLossTakeProfitContext]] = []
+
+    async def calculate_entry_trend(self, pair, dataframe):
+        frame = dataframe.copy()
+        frame["enter_long"] = 0
+        return frame
+
+    async def calculate_exit_trend(self, pair, dataframe):
+        frame = dataframe.copy()
+        frame["exit_long"] = 0
+        return frame
+
+    async def custom_stop_loss(self, current_time, trade, current_rate, side, context):
+        type(self).contexts.append(("sl", context))
+        return {
+            StopLossTakeProfitContext.INITIAL_ENTRY: 90.0,
+            StopLossTakeProfitContext.POSITION_ADJUSTMENT: 95.0,
+            StopLossTakeProfitContext.UPDATE: 97.0,
+        }[context]
+
+    async def custom_take_profit(self, current_time, trade, current_rate, side, context):
+        type(self).contexts.append(("tp", context))
+        return TakeProfitRequest(
+            price={
+                StopLossTakeProfitContext.INITIAL_ENTRY: 120.0,
+                StopLossTakeProfitContext.POSITION_ADJUSTMENT: 125.0,
+                StopLossTakeProfitContext.UPDATE: 130.0,
+            }[context]
+        )
+
+
+async def test_sl_and_tp_initial_values_follow_fill_lifecycle_contexts() -> None:
+    frame = candles()
+    venue = ReplayVenue(frame)
+    venue.price_override = 100.0
+    book = _RestingBook()
+    store = MemoryTradeStore()
+    ledger = LivePositionLedger(store)
+    await ledger.apply_fill(
+        pair=PAIR,
+        strategy_id=STRATEGY_ID,
+        side=OrderSide.BUY,
+        quantity=1.0,
+        price=100.0,
+        at=frame.index[0].to_pydatetime(),
+        order_id="entry",
+        client_order_id="entry",
+    )
+    driver = await _started(venue, frame, book, strategy_type=_FillLifecycleStrategy)
+    now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
+    _FillLifecycleStrategy.contexts = []
+
+    await driver.on_tick(_context(venue, book, now, ledger=ledger, store=store))
+    trade = ledger.position(PAIR, STRATEGY_ID)
+    assert trade is not None
+    assert _FillLifecycleStrategy.contexts[:2] == [
+        ("sl", StopLossTakeProfitContext.INITIAL_ENTRY),
+        ("tp", StopLossTakeProfitContext.INITIAL_ENTRY),
+    ]
+    assert trade.initial_stop_loss == 90.0
+    assert trade.stop_loss == 90.0
+    assert trade.initial_take_profit == 120.0
+    assert trade.take_profit == 120.0
+
+    await ledger.apply_fill(
+        pair=PAIR,
+        strategy_id=STRATEGY_ID,
+        side=OrderSide.BUY,
+        quantity=0.5,
+        price=110.0,
+        at=now,
+        order_id="add",
+        client_order_id="add",
+    )
+    await driver.on_tick(
+        _context(venue, book, now + timedelta(seconds=1), ledger=ledger, store=store)
+    )
+
+    assert _FillLifecycleStrategy.contexts[2:4] == [
+        ("sl", StopLossTakeProfitContext.POSITION_ADJUSTMENT),
+        ("tp", StopLossTakeProfitContext.POSITION_ADJUSTMENT),
+    ]
+    assert trade.initial_stop_loss == 90.0
+    assert trade.stop_loss == 95.0
+    assert trade.initial_take_profit == 120.0
+    assert trade.take_profit == 125.0
+
+    await ledger.apply_fill(
+        pair=PAIR,
+        strategy_id=STRATEGY_ID,
+        side=OrderSide.SELL,
+        quantity=0.25,
+        price=115.0,
+        at=now + timedelta(seconds=2),
+        order_id="reduce",
+        client_order_id="reduce",
+    )
+    await driver.on_tick(
+        _context(
+            venue,
+            book,
+            now + timedelta(seconds=2),
+            ledger=ledger,
+            store=store,
+        )
+    )
+
+    assert _FillLifecycleStrategy.contexts[4:6] == [
+        ("sl", StopLossTakeProfitContext.POSITION_ADJUSTMENT),
+        ("tp", StopLossTakeProfitContext.POSITION_ADJUSTMENT),
+    ]
+    assert trade.initial_stop_loss == 90.0
+    assert trade.initial_take_profit == 120.0
+
+
+async def test_sl_and_tp_fill_lifecycle_context_survives_restart(tmp_path) -> None:
+    from ohlryn.application.live.trade_store import SqliteTradeStore
+
+    frame = candles()
+    venue = ReplayVenue(frame)
+    venue.price_override = 100.0
+    path = tmp_path / "trades.db"
+    first_store = SqliteTradeStore(path)
+    first_ledger = LivePositionLedger(first_store)
+    await first_ledger.apply_fill(
+        pair=PAIR,
+        strategy_id=STRATEGY_ID,
+        side=OrderSide.BUY,
+        quantity=1.0,
+        price=100.0,
+        at=frame.index[0].to_pydatetime(),
+        order_id="entry",
+        client_order_id="entry",
+    )
+    now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
+    first_driver = await _started(
+        venue, frame, _RestingBook(), strategy_type=_FillLifecycleStrategy
+    )
+    _FillLifecycleStrategy.contexts = []
+    await first_driver.on_tick(
+        _context(venue, _RestingBook(), now, ledger=first_ledger, store=first_store)
+    )
+    first_store.close()
+
+    reopened_store = SqliteTradeStore(path)
+    restored = LivePositionLedger(reopened_store)
+    await restored.restore()
+    restarted_driver = await _started(
+        venue, frame, _RestingBook(), strategy_type=_FillLifecycleStrategy
+    )
+    _FillLifecycleStrategy.contexts = []
+    await restarted_driver.on_tick(
+        _context(
+            venue,
+            _RestingBook(),
+            now + timedelta(seconds=1),
+            ledger=restored,
+            store=reopened_store,
+        )
+    )
+
+    trade = restored.position(PAIR, STRATEGY_ID)
+    assert trade is not None
+    assert _FillLifecycleStrategy.contexts[:2] == [
+        ("sl", StopLossTakeProfitContext.UPDATE),
+        ("tp", StopLossTakeProfitContext.UPDATE),
+    ]
+    assert trade.initial_stop_loss == 90.0
+    assert trade.stop_loss == 97.0
+    assert trade.initial_take_profit == 120.0
+    assert trade.take_profit == 130.0
+    reopened_store.close()
+
+
 async def test_a_local_stop_closes_at_market_when_the_price_breaches_it() -> None:
     """What a backtest does, and what protects nothing while the process is down."""
 
     submitted = await _tick_with_stop(placement="local", price=80.0)
 
     assert [command.intent.order_type for command in submitted] == [OrderType.MARKET]
-    assert submitted[0].intent.reduce_only
+    assert submitted[0].intent.logical_risk is StrategyRisk.DECREASE
+    assert not submitted[0].intent.reduce_only
     assert submitted[0].intent.side is OrderSide.SELL
     assert submitted[0].intent.client_order_id.startswith("oh1_")
 
@@ -1162,33 +1346,63 @@ class _RestingBook(_AlwaysEmpty):
 
     def __init__(self) -> None:
         self._orders: dict = {}
+        self._states: dict = {}
 
     def rest(self, commands) -> None:
         for command in commands:
             intent = getattr(command, "intent", None)
             if intent is not None:
                 self._orders[intent.client_order_id] = intent
+                self._states[intent.client_order_id] = (ExecutionStatus.PENDING, 0.0)
+
+    def terminal(
+        self,
+        client_order_id: str,
+        status: ExecutionStatus,
+        *,
+        cumulative_filled_quantity: float = 0.0,
+    ) -> None:
+        assert status.is_terminal
+        self._states[client_order_id] = (status, cumulative_filled_quantity)
 
     def get(self, client_order_id: str):
-        return self._orders.get(client_order_id)
+        intent = self._orders.get(client_order_id)
+        return None if intent is None else self._snapshot(intent)
 
     def all(self, symbol: str | None = None) -> tuple:
-        return tuple(_Snapshot(intent) for intent in self._orders.values())
+        return tuple(
+            self._snapshot(intent)
+            for intent in self._orders.values()
+            if symbol is None or intent.symbol == symbol
+        )
 
     def pending(self, symbol=None, *, strategy_id=None, include_protective=False):
         from ohlryn.live import ExecutionOrderRole
 
         return tuple(
-            _Snapshot(intent)
+            self._snapshot(intent)
             for intent in self._orders.values()
-            if include_protective or intent.role is not ExecutionOrderRole.PROTECTIVE
+            if not self._states[intent.client_order_id][0].is_terminal
+            and (symbol is None or intent.symbol == symbol)
+            and (strategy_id is None or intent.strategy_id == strategy_id)
+            and (include_protective or intent.role is not ExecutionOrderRole.PROTECTIVE)
         )
+
+    def _snapshot(self, intent):
+        status, cumulative = self._states[intent.client_order_id]
+        return _Snapshot(intent, status=status, cumulative_filled_quantity=cumulative)
 
 
 class _Snapshot:
     """Just enough of an order snapshot for the driver to read it back."""
 
-    def __init__(self, intent) -> None:
+    def __init__(
+        self,
+        intent,
+        *,
+        status: ExecutionStatus = ExecutionStatus.PENDING,
+        cumulative_filled_quantity: float = 0.0,
+    ) -> None:
         self.client_order_id = intent.client_order_id
         self.role = intent.role
         self.symbol = intent.symbol
@@ -1197,6 +1411,10 @@ class _Snapshot:
         self.reduce_only = intent.reduce_only
         self.rests = intent.rests
         self.strategy_id = intent.strategy_id
+        self.logical_risk = intent.logical_risk
+        self.tag = intent.tag
+        self.status = status
+        self.cumulative_filled_quantity = cumulative_filled_quantity
 
 
 class _TargetedStrategy(_StoppedStrategy):
@@ -1230,7 +1448,8 @@ async def test_a_target_reached_takes_the_whole_position_at_market() -> None:
     submitted = await _tick_with_target(price=130.0)
 
     assert [command.intent.order_type for command in submitted] == [OrderType.MARKET]
-    assert submitted[0].intent.reduce_only
+    assert submitted[0].intent.logical_risk is StrategyRisk.DECREASE
+    assert not submitted[0].intent.reduce_only
     assert submitted[0].intent.amount == pytest.approx(1.0)
 
 
@@ -1245,7 +1464,8 @@ async def test_a_partial_target_leaves_the_position_open_and_smaller() -> None:
     submitted = await _tick_with_target(price=130.0, part=0.4)
 
     assert submitted[0].intent.amount == pytest.approx(0.4)
-    assert submitted[0].intent.reduce_only
+    assert submitted[0].intent.logical_risk is StrategyRisk.DECREASE
+    assert not submitted[0].intent.reduce_only
 
 
 async def test_a_target_not_reached_asks_for_nothing() -> None:
@@ -1354,12 +1574,13 @@ async def test_a_strategy_may_scale_into_the_position_it_holds() -> None:
 
 
 async def test_a_negative_adjustment_trims_the_position() -> None:
-    """분할 청산 by the same callback: a negative stake reduces, reduce-only."""
+    """A strategy trim is logical decrease, not an account reduce-only order."""
 
     (trimmed,) = await _tick_scaling(add_stake=-40.0)
 
     assert trimmed.intent.side is OrderSide.SELL
-    assert trimmed.intent.reduce_only
+    assert trimmed.intent.logical_risk is StrategyRisk.DECREASE
+    assert not trimmed.intent.reduce_only
     assert trimmed.intent.amount == pytest.approx(0.4)
 
 
@@ -1702,6 +1923,90 @@ async def test_retired_filled_grid_level_is_not_resubmitted_while_its_trade_is_o
     assert restarted == ()
 
 
+async def test_a_zero_fill_cancelled_grid_level_is_rearmed_once() -> None:
+    level = _level(1, 90.0)
+    first, book = await _tick_ladder([level])
+    book.rest(first)
+    original = first[0].intent
+    book.terminal(original.client_order_id, ExecutionStatus.CANCELED)
+
+    rearmed, _ = await _tick_ladder([level], book=book)
+    book.rest(rearmed)
+    unchanged, _ = await _tick_ladder([level], book=book)
+
+    assert len(rearmed) == 1
+    assert isinstance(rearmed[0], SubmitOrder)
+    assert rearmed[0].intent.client_order_id != original.client_order_id
+    assert rearmed[0].intent.tag == original.tag == "1:L:90"
+    assert rearmed[0].intent.logical_risk is StrategyRisk.INCREASE
+    assert unchanged == ()
+
+
+async def test_a_partially_filled_cancelled_grid_level_is_not_rearmed() -> None:
+    level = _level(1, 90.0)
+    first, book = await _tick_ladder([level])
+    book.rest(first)
+    book.terminal(
+        first[0].intent.client_order_id,
+        ExecutionStatus.CANCELED,
+        cumulative_filled_quantity=0.4,
+    )
+
+    again, _ = await _tick_ladder([level], book=book)
+
+    assert again == ()
+    assert level.filled
+
+
+async def test_opposite_grid_strategies_keep_distinct_ownership_on_one_symbol() -> None:
+    store = MemoryTradeStore()
+    long_level = _level(1, 90.0)
+    short_level = _level(1, 110.0)
+    short_level.position_side = PositionSide.SHORT
+    long_orders, book = await _tick_ladder([long_level], strategy_id="grid-long", store=store)
+    book.rest(long_orders)
+    short_orders, _ = await _tick_ladder(
+        [short_level], book=book, strategy_id="grid-short", store=store
+    )
+
+    assert len(long_orders) == len(short_orders) == 1
+    long_intent = long_orders[0].intent
+    short_intent = short_orders[0].intent
+    assert long_intent.client_order_id != short_intent.client_order_id
+    assert long_intent.side is OrderSide.BUY
+    assert short_intent.side is OrderSide.SELL
+    assert long_intent.tag == "1:L:90"
+    assert short_intent.tag == "1:S:110"
+
+    ledger = LivePositionLedger(store)
+    await ledger.apply_fill(
+        pair=PAIR,
+        strategy_id="grid-long",
+        side=long_intent.side,
+        quantity=1.0,
+        price=90.0,
+        at=EPOCH,
+        order_id="long-fill",
+        client_order_id=long_intent.client_order_id,
+        tag=long_intent.tag,
+    )
+    await ledger.apply_fill(
+        pair=PAIR,
+        strategy_id="grid-short",
+        side=short_intent.side,
+        quantity=1.0,
+        price=110.0,
+        at=EPOCH,
+        order_id="short-fill",
+        client_order_id=short_intent.client_order_id,
+        tag=short_intent.tag,
+    )
+
+    assert ledger.position(PAIR, "grid-long").side is PositionSide.LONG
+    assert ledger.position(PAIR, "grid-short").side is PositionSide.SHORT
+    assert ledger.net(PAIR) == pytest.approx(0.0)
+
+
 async def _tick_ladder(
     levels: list,
     book=None,
@@ -1836,7 +2141,9 @@ async def test_a_limit_a_strategy_asked_for_reaches_the_venue_as_one() -> None:
     # An entry bids under what it was offered and an exit offers over it, which
     # is the whole of what the strategy asked for and none of what the driver
     # would have done on its own.
-    factors = [1.01 if intent.reduce_only else 0.99 for intent in run.placed]
+    factors = [
+        1.01 if intent.logical_risk is StrategyRisk.DECREASE else 0.99 for intent in run.placed
+    ]
     assert [intent.price for intent in run.placed] == pytest.approx(
         [price * factor for price, factor in zip(strategy_type.offered, factors, strict=True)]
     )
@@ -1868,7 +2175,7 @@ async def test_a_limits_time_in_force_is_the_patience_the_order_is_given() -> No
 
     _, run = await _drive(strategy_type=_Impatient)
 
-    entries = [intent for intent in run.placed if not intent.reduce_only]
+    entries = [intent for intent in run.placed if intent.logical_risk is StrategyRisk.INCREASE]
     assert entries
     assert all(len(intent.client_order_id) <= 36 for intent in entries)
     assert all(
@@ -1905,7 +2212,7 @@ async def test_a_limit_that_does_not_fill_is_placed_again_and_then_taken_to_mark
         expires_orders=True,
     )
 
-    entries = [intent for intent in run.placed if not intent.reduce_only]
+    entries = [intent for intent in run.placed if intent.logical_risk is StrategyRisk.INCREASE]
     assert entries
     # Every candle that signalled works its own decision the same way, so this
     # is asked of one chain rather than of the total.

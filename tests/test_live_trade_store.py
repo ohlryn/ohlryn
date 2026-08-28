@@ -151,6 +151,103 @@ async def test_the_optional_shapes_a_trade_carries_survive(tmp_path: Path) -> No
     store.close()
 
 
+async def test_initial_and_current_take_profit_survive_as_distinct_values(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "trades.db"
+    store = SqliteTradeStore(path)
+    trade = _trade(
+        initial_take_profit_request=TakeProfitRequest(price=120.0, tag="initial"),
+        take_profit_request=TakeProfitRequest(price=125.0, percent=0.5, tag="trailing"),
+        initial_stop_loss=90.0,
+        stop_loss=95.0,
+    )
+    await store.save_trade(trade)
+
+    store = _reopened(path, store)
+    (restored,) = await store.get_trades()
+
+    assert restored.initial_stop_loss == 90.0
+    assert restored.stop_loss == 95.0
+    assert restored.initial_take_profit == 120.0
+    assert restored.take_profit == 125.0
+    assert restored.initial_take_profit_request.tag == "initial"
+    assert restored.take_profit_request.tag == "trailing"
+    store.close()
+
+
+async def test_schema_one_is_migrated_without_reinterpreting_the_trade(
+    tmp_path: Path,
+) -> None:
+    import sqlite3
+
+    path = tmp_path / "trades.db"
+    store = SqliteTradeStore(path)
+    await store.save_trade(
+        _trade(
+            initial_stop_loss=90.0,
+            stop_loss=95.0,
+            take_profit_request=TakeProfitRequest(price=125.0, tag="legacy-current"),
+        )
+    )
+    store.close()
+
+    legacy = sqlite3.connect(path)
+    legacy.execute("DROP TABLE managed_fill_projections")
+    legacy.execute("ALTER TABLE trades DROP COLUMN initial_take_profit_request")
+    legacy.execute("PRAGMA user_version = 1")
+    legacy.close()
+
+    migrated = SqliteTradeStore(path)
+    (restored,) = await migrated.get_trades()
+
+    assert restored.initial_stop_loss == 90.0
+    assert restored.stop_loss == 95.0
+    assert restored.initial_take_profit is None
+    assert restored.take_profit == 125.0
+    version = migrated._connection.execute("PRAGMA user_version").fetchone()[0]
+    assert version == SCHEMA_VERSION
+    projection_table = migrated._connection.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'managed_fill_projections'"
+    ).fetchone()
+    assert projection_table is not None
+    migrated.close()
+
+
+async def test_projected_trade_and_watermark_rollback_together_on_failure(
+    tmp_path: Path,
+) -> None:
+    import sqlite3
+
+    path = tmp_path / "trades.db"
+    store = SqliteTradeStore(path)
+    connection = sqlite3.connect(path)
+    connection.execute(
+        "CREATE TRIGGER reject_projection BEFORE INSERT ON managed_fill_projections "
+        "BEGIN SELECT RAISE(ABORT, 'projection rejected'); END"
+    )
+    connection.close()
+    trade = _trade()
+
+    with pytest.raises(sqlite3.IntegrityError, match="projection rejected"):
+        await store.save_projected_fill(
+            trade,
+            event_id="managed:2",
+            client_order_id="managed",
+            cumulative_quantity=1.0,
+            applied_at=_ENTRY,
+        )
+
+    assert trade.id is None
+    assert await store.get_trades() == []
+    assert not await store.fill_projection_applied(
+        event_id="managed:2",
+        client_order_id="managed",
+        cumulative_quantity=1.0,
+    )
+    store.close()
+
+
 async def test_trades_are_filtered_the_way_the_contract_says(tmp_path: Path) -> None:
     """`get_trades` is what a strategy asks; its filters have to mean something."""
 

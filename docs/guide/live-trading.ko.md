@@ -262,9 +262,12 @@ status: error
     주문 게이트가 모두 열리면 runner가 복구와 첫 tick 전에 모든 종목의 margin
     mode와 leverage를 설정한다. 거래소가 거부하면 아무도 선택하지 않은 계좌
     상태로 거래하지 않고 startup을 멈춘다.
+    같은 canonical symbol을 공유하는 전략은 같은 leverage를 선언해야 한다. 충돌은
+    venue write 전에 거부하고, 같으면 symbol당 한 번만 binding한다.
 
-    safety limit도 전략이 아니라 runner가 소유한다. 노출을 늘리는 주문에만
-    적용되므로 이미 넘은 상한 때문에 reduce-only exit가 갇히지 않는다. 시장가
+    safety limit도 전략이 아니라 runner가 소유한다. logical strategy-risk
+    `INCREASE`에만 적용되므로 account-level `reduceOnly` wire flag와 관계없이 전략
+    `DECREASE`는 이미 넘은 상한 때문에 갇히지 않는다. 시장가
     주문을 `max_notional`과 대조할 가격을 읽지 못하면 통과로 보지 않고 다음
     tick까지 보류한다.
 
@@ -588,10 +591,12 @@ ohlryn live safety re-arm --config bot.jsonc --incident-id <current-incident-id>
 `uninitialized`를 보고하고 위 초기화 명령을 쓸 수 있다.
 
 entry-halted 중에도 process, strategy tick, account/order/fill reconciliation과
-observation은 계속된다. `CancelOrder`와 reduce-only exit·protective submit도
-계속된다. 노출 증가 `SubmitOrder`(현재는 non-reduce-only submit)는 억제된다.
-runner는 매 tick Ohlryn coordinator가 소유한 non-terminal·non-reduce-only 주문만
-취소하는 방향으로 수렴한다. external/manual 주문이나 position은 adopt·cancel·
+observation은 계속된다. `CancelOrder`, 전략의 logical `DECREASE`, protective submit도
+계속된다. strategy-risk `INCREASE`인 `SubmitOrder`만 억제된다. runner는 매 tick
+Ohlryn coordinator가 소유한 non-terminal·logical-increase 주문만 취소하는 방향으로
+수렴한다. venue `reduceOnly`는 safety 분류가 아니다. primary strategy decrease는
+one-way 일반 signed order로 남고, 명시적인 account-level protector만 그 wire flag를
+설정한다. external/manual 주문이나 position은 adopt·cancel·
 flatten하지 않는다. 노출 admission과 halt/re-arm은 같은 process-safe lock으로
 직렬화한다. halt가 lock을 먼저 얻으면 뒤의 venue submit은 시작하지 않는다. submit이
 먼저 얻으면 해당 venue call이 반환될 때까지 halt는 성공을 보고하지 않는다. 이 주문은

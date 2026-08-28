@@ -109,6 +109,7 @@ def test_trade_runtime_codecs_and_helpers_preserve_public_contract():
         leverage=2,
         stop_loss=90.0,
         initial_stop_loss=95.0,
+        initial_take_profit_request=TakeProfitRequest(price=85.0, tag="initial-tp"),
         take_profit_request=TakeProfitRequest(price=80.0, percent=0.5, amount=0.75, tag="tp"),
         pnl=3.25,
         pnl_pct=4.5,
@@ -164,6 +165,8 @@ def test_trade_runtime_codecs_and_helpers_preserve_public_contract():
         "leverage",
         "stop_loss",
         "initial_stop_loss",
+        "initial_take_profit_request",
+        "initial_take_profit",
         "take_profit_request",
         "take_profit",
         "is_open",
@@ -190,6 +193,7 @@ def test_trade_runtime_codecs_and_helpers_preserve_public_contract():
         "tag": "tp",
     }
     assert payload["take_profit"] == 80.0
+    assert payload["initial_take_profit"] == 85.0
     assert payload["custom_data"] == {"note": "keep"}
     assert payload["duration"] == 9000.0
     assert payload["orders"][0]["position_effect"] == "open"
@@ -199,6 +203,8 @@ def test_trade_runtime_codecs_and_helpers_preserve_public_contract():
     restored = Trade.from_dict(payload)
 
     assert restored.take_profit_request == trade.take_profit_request
+    assert restored.initial_take_profit_request == trade.initial_take_profit_request
+    assert restored.initial_take_profit == 85.0
     assert restored.take_profit == 80.0
     assert restored.strategy_id == "strategy_a"
     assert restored.funding_fee == -0.2

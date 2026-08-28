@@ -182,6 +182,59 @@ async def test_a_placed_order_survives_a_failed_follow_up_read() -> None:
     assert order.status is OrderStatus.FILLED
 
 
+async def test_primary_decrease_and_account_protector_have_distinct_wire_flags() -> None:
+    client, session = with_instruments_client(
+        order_row(
+            order_id="1",
+            status="NEW",
+            executed_qty="0",
+            clientOrderId="primary-decrease",
+        ),
+        order_row(
+            order_id="2",
+            status="NEW",
+            executed_qty="0",
+            clientOrderId="account-protector",
+        ),
+    )
+
+    await client.create_order(
+        "BTC/USDT:USDT",
+        "sell",
+        "market",
+        1.0,
+        client_order_id="primary-decrease",
+        reduce_only=False,
+    )
+    await client.create_order(
+        "BTC/USDT:USDT",
+        "sell",
+        "market",
+        1.0,
+        client_order_id="account-protector",
+        reduce_only=True,
+    )
+
+    assert session.params_at(0)["symbol"] == "BTCUSDT"
+    assert "reduceOnly" not in session.params_at(0)
+    assert session.params_at(1)["reduceOnly"] == "true"
+
+
+async def test_reduce_only_cannot_be_smuggled_through_binance_params() -> None:
+    client, session = with_instruments_client()
+
+    with pytest.raises(ValueError, match="reduceOnly.*reduce_only"):
+        await client.create_order(
+            "BTC/USDT:USDT",
+            "sell",
+            "market",
+            1.0,
+            params={"reduceOnly": "true"},
+        )
+
+    assert session.requests == []
+
+
 @pytest.mark.parametrize("fixture", _SUBMISSION_FIXTURES["binance"]["definitive"])
 async def test_create_order_maps_documented_definitive_refusals(fixture: dict) -> None:
     client, session = with_instruments_client(

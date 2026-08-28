@@ -61,6 +61,19 @@ class ExecutionOrderRole(StrEnum):
     PROTECTIVE = "protective"
 
 
+class StrategyRisk(StrEnum):
+    """Whether an order grows or shrinks the position owned by its strategy.
+
+    This is deliberately independent of the venue's account-level
+    ``reduceOnly`` flag. In a one-way shared account, shrinking one strategy's
+    position can grow the exchange net after other strategies and external
+    activity have been netted against it.
+    """
+
+    INCREASE = "increase"
+    DECREASE = "decrease"
+
+
 class ExecutionEventKind(StrEnum):
     """Facts emitted by the lifecycle, independent of an operations transport."""
 
@@ -167,6 +180,8 @@ class OrderIntent:
     #: and a grid level rest for the same reason and are for different things.
     rests: bool = False
     strategy_id: str | None = None
+    logical_risk: StrategyRisk | None = None
+    tag: str | None = None
 
     def __post_init__(self) -> None:
         if type(self.client_order_id) is not str or not self.client_order_id.strip():
@@ -193,6 +208,16 @@ class OrderIntent:
             type(self.strategy_id) is not str or not self.strategy_id.strip()
         ):
             raise ValueError("order intent strategy_id must be a non-empty string when provided")
+        if self.logical_risk is None:
+            object.__setattr__(
+                self,
+                "logical_risk",
+                StrategyRisk.DECREASE if self.reduce_only else StrategyRisk.INCREASE,
+            )
+        elif not isinstance(self.logical_risk, StrategyRisk):
+            raise TypeError("order intent logical_risk must be StrategyRisk")
+        if self.tag is not None and (type(self.tag) is not str or not self.tag.strip()):
+            raise ValueError("order intent tag must be a non-empty string when provided")
 
 
 @dataclass(frozen=True, slots=True)
@@ -221,6 +246,9 @@ class ExecutionOrderSnapshot:
     #: checkpoint written before the field existed reads back as what it was:
     #: every order in one was an ordinary order.
     rests: bool = False
+    #: Missing on legacy checkpoints; recovery derives it from ``reduce_only``.
+    logical_risk: StrategyRisk | None = None
+    tag: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -237,6 +265,8 @@ class ExecutionEvent:
     side: OrderSide | None = None
     order_type: OrderType | None = None
     role: ExecutionOrderRole | None = None
+    logical_risk: StrategyRisk | None = None
+    tag: str | None = None
     fill_quantity: float = 0.0
     fill_quote: float = 0.0
     fill_price: float = 0.0
@@ -357,6 +387,8 @@ class _ManagedOrder:
             cancel_requested_at=self.cancel_requested_at,
             last_fill_at=self.last_fill_at,
             event_sequence=self.event_sequence,
+            logical_risk=self.intent.logical_risk,
+            tag=self.intent.tag,
         )
 
 
@@ -734,6 +766,8 @@ class LiveExecutionCoordinator:
                 role=snapshot.role,
                 rests=snapshot.rests,
                 strategy_id=snapshot.strategy_id,
+                logical_risk=snapshot.logical_risk,
+                tag=snapshot.tag,
                 timeout=timeout if timeout > timedelta(0) else self._policy.order_timeout,
             )
             recovered_order = _ManagedOrder(
@@ -1046,6 +1080,8 @@ class LiveExecutionCoordinator:
                 side=order.intent.side,
                 order_type=order.intent.order_type,
                 role=order.intent.role,
+                logical_risk=order.intent.logical_risk,
+                tag=order.intent.tag,
                 fill_quantity=fill_quantity,
                 fill_quote=fill_quote,
                 fill_price=fill_quote / fill_quantity if fill_quantity > 0 else 0.0,
@@ -1141,5 +1177,6 @@ __all__ = [
     "PositionReconciliation",
     "PositionReconciliationKind",
     "SystemClock",
+    "StrategyRisk",
     "UnknownOrderError",
 ]

@@ -21,9 +21,14 @@ from ohlryn.live import (
     ExecutionEvent,
     ExecutionEventKind,
     ExecutionEventSeverity,
+    ExecutionOrderRole,
+    ExecutionOrderSnapshot,
+    ExecutionStatus,
+    OrderSide,
     PositionReconciliationKind,
+    StrategyRisk,
 )
-from ohlryn.models.trade import PositionSide, Trade
+from ohlryn.models.trade import OrderType, PositionSide, Trade
 
 
 async def test_an_absent_runtime_is_one_public_unavailable_snapshot(tmp_path) -> None:
@@ -292,6 +297,62 @@ async def test_a_recorded_empty_order_book_is_available_empty_not_unknown(tmp_pa
     assert snapshot.orders.availability is Availability.AVAILABLE
     assert snapshot.orders.reason is None
     assert snapshot.orders.value == ()
+
+
+async def test_order_observation_keeps_logical_risk_separate_from_wire_reduce_only(
+    tmp_path,
+) -> None:
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    at = datetime(2026, 8, 27, 5, 30, tzinfo=UTC)
+    recorder = RuntimeObservationRecorder(runtime, run_id="order-risk")
+    await recorder.started(at=at, orders_enabled=False, tick_interval_seconds=5)
+    repository = FileExecutionRepository(runtime / "checkpoint.json")
+    await repository.save_checkpoint(
+        ExecutionCheckpoint(
+            version=1,
+            revision=7,
+            saved_at=at,
+            orders=(
+                ExecutionOrderSnapshot(
+                    client_order_id="strategy-a-close",
+                    order_id="venue-1",
+                    symbol="BTC/USDT:USDT",
+                    side=OrderSide.SELL,
+                    order_type=OrderType.MARKET,
+                    amount=1.0,
+                    price=None,
+                    reduce_only=False,
+                    role=ExecutionOrderRole.PRIMARY,
+                    strategy_id="strategy-a",
+                    status=ExecutionStatus.FILLED,
+                    cumulative_filled_quantity=1.0,
+                    cumulative_filled_quote=100.0,
+                    average_fill_price=100.0,
+                    created_at=at,
+                    updated_at=at,
+                    deadline=at,
+                    cancel_requested_at=None,
+                    last_fill_at=at,
+                    event_sequence=2,
+                    logical_risk=StrategyRisk.DECREASE,
+                    tag="grid:1",
+                ),
+            ),
+            unmatched_updates=(),
+            pending_events=(),
+            position_event_sequence=0,
+        )
+    )
+    await recorder.running(at=at)
+
+    snapshot = await LiveObservationReader(runtime).snapshot(captured_at=at)
+
+    assert snapshot.orders.value is not None
+    (order,) = snapshot.orders.value
+    assert order.logical_risk == "decrease"
+    assert not order.reduce_only
+    assert order.tag == "grid:1"
 
 
 async def test_strategy_trades_and_positions_are_read_without_inventing_actual_fees(

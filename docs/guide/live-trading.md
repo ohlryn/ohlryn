@@ -270,10 +270,14 @@ of it.
     the account. Once both order gates pass, the runner sets every instrument's
     margin mode and leverage before recovery and before the first tick. A venue
     refusal stops startup rather than trading at account state nobody chose.
+    Strategies sharing one canonical symbol must declare the same leverage;
+    the runner rejects a conflict before any venue write and otherwise binds
+    that symbol once.
 
     Safety limits are also runner-owned rather than strategy-owned. They apply
-    only to orders that add exposure; a reduce-only exit is never trapped by a
-    ceiling already exceeded. If a market order cannot be priced for
+    only to logical strategy-risk `INCREASE`; a strategy `DECREASE` is never
+    trapped by a ceiling already exceeded, regardless of the account-level
+    `reduceOnly` wire flag. If a market order cannot be priced for
     `max_notional`, it is held for a later tick rather than treated as passing.
 
 ## The strategy: the one you already wrote
@@ -634,11 +638,13 @@ then deliberately quarantine it; `status` will report `uninitialized` and the
 explicit initialization command above becomes available again.
 
 While entry-halted, the process, strategy ticks, account/order/fill
-reconciliation and observation continue. `CancelOrder` and reduce-only exit or
-protective submits continue. Exposure-increasing `SubmitOrder` commands
-(currently the non-reduce-only submits) are suppressed. On every tick the
-runner converges by cancelling only its coordinator-owned, non-terminal,
-non-reduce-only orders. It never adopts, cancels or flattens external/manual
+reconciliation and observation continue. `CancelOrder`, logical strategy
+`DECREASE`, and protective submits continue. Strategy-risk `INCREASE`
+`SubmitOrder` commands are suppressed. On every tick the runner converges by
+cancelling only its coordinator-owned, non-terminal, logical-increase orders.
+Venue `reduceOnly` is not the safety classification: primary strategy decreases
+remain normal signed one-way orders, while only explicit account-level
+protectors set that wire flag. The runner never adopts, cancels or flattens external/manual
 orders or positions. Exposure admission and halt/re-arm use the same
 cross-process lock. If halt acquires it first, the later venue submit does not
 start. If a submit acquires it first, halt does not report success until that

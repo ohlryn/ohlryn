@@ -39,6 +39,7 @@ from ohlryn.live import (
     ExecutionStatus,
     OrderSide,
     OrderStatus,
+    StrategyRisk,
     TimeInForce,
 )
 from ohlryn.models.trade import OrderType
@@ -68,6 +69,8 @@ def _snapshot() -> ExecutionOrderSnapshot:
         cancel_requested_at=None,
         last_fill_at=_NOW + timedelta(seconds=1),
         event_sequence=2,
+        logical_risk=StrategyRisk.DECREASE,
+        tag="grid:7",
     )
 
 
@@ -85,6 +88,8 @@ def _event() -> ExecutionEvent:
         side=OrderSide.BUY,
         order_type=OrderType.LIMIT,
         role=ExecutionOrderRole.PRIMARY,
+        logical_risk=StrategyRisk.DECREASE,
+        tag="grid:7",
         fill_quantity=0.25,
         fill_quote=15000.0,
         fill_price=60000.0,
@@ -135,6 +140,30 @@ async def test_a_saved_checkpoint_reads_back_as_the_same_state(tmp_path: Path) -
 
     restored = await FileExecutionRepository(tmp_path / "checkpoint.json").load_checkpoint()
     assert restored == _checkpoint()
+
+
+async def test_a_legacy_checkpoint_defaults_new_intent_metadata_without_rewriting_it(
+    tmp_path: Path,
+) -> None:
+    """Adding logical risk and tags must not strand a verified v1 checkpoint."""
+
+    path = tmp_path / "checkpoint.json"
+    repository = FileExecutionRepository(path)
+    await repository.save_checkpoint(_checkpoint())
+    document = json.loads(path.read_text(encoding="utf-8"))
+    document["orders"][0].pop("logical_risk")
+    document["orders"][0].pop("tag")
+    document["pending_events"][0].pop("logical_risk")
+    document["pending_events"][0].pop("tag")
+    path.write_text(json.dumps(document), encoding="utf-8")
+
+    restored = await repository.load_checkpoint()
+
+    assert restored is not None
+    assert restored.orders[0].logical_risk is None
+    assert restored.orders[0].tag is None
+    assert restored.pending_events[0].logical_risk is None
+    assert restored.pending_events[0].tag is None
 
 
 async def test_a_checkpoint_is_replaced_rather_than_rewritten_in_place(tmp_path: Path) -> None:

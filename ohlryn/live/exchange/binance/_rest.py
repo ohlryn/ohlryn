@@ -1077,6 +1077,8 @@ class BinanceFuturesClient(IExchange):
             raise ValueError(
                 f"Binance {client_id_field} must be passed through client_order_id, not params"
             )
+        if params and "reduceOnly" in params:
+            raise ValueError("Binance reduceOnly must be passed through reduce_only, not params")
         if client_order_id is not None:
             _validate_client_order_id(client_order_id, client_id_field)
 

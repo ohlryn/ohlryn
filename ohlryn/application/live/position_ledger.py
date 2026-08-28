@@ -7,10 +7,11 @@ strategy on the same pair -- so an engine that runs an ensemble in research and
 cannot live is an engine whose two modes disagree about what a position *is*.
 
 This is the live half of that. Each strategy's position is a ``Trade`` keyed by
-``(pair, strategy_id)``, built from the fills of the orders it asked for, and
-the sum of those virtual positions is what the venue should be reporting. That
-invariant -- **Σ virtual == venue net** -- is the whole correctness argument:
-sizes are linear, so the virtual PnLs sum to the account's.
+``(pair, strategy_id)``, built only from managed fills of the orders it asked
+for. The venue remains authoritative for the account, while the attribution
+ledger satisfies ``Q_exchange = ΣQ_strategy + Q_external``. The external
+residual is advisory evidence: it is never adopted, flattened, or used to stop
+the strategy loop.
 
 Two things follow from keeping ``Trade`` rather than a lighter record:
 
@@ -32,6 +33,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Iterable, Mapping
+from copy import deepcopy
 from datetime import datetime, timedelta
 
 from ohlryn.application.live.trade_store import SqliteTradeStore
@@ -162,6 +164,8 @@ class LivePositionLedger:
         multiplier: float = 1.0,
         fees: float = 0.0,
         tag: str | None = None,
+        event_id: str | None = None,
+        cumulative_filled_quantity: float | None = None,
     ) -> Trade | None:
         """Apply one venue fill to the strategy that asked for it.
 
@@ -173,8 +177,18 @@ class LivePositionLedger:
 
         if quantity <= 0:
             return None
-        self._last_fill[pair] = max(at, self._last_fill.get(pair, at))
-        held = self._open.get((pair, strategy_id))
+        if event_id is not None and cumulative_filled_quantity is not None:
+            applied = getattr(self._store, "fill_projection_applied", None)
+            if callable(applied) and await applied(
+                event_id=event_id,
+                client_order_id=client_order_id,
+                cumulative_quantity=cumulative_filled_quantity,
+            ):
+                return self._open.get((pair, strategy_id))
+        key = (pair, strategy_id)
+        previous_last_fill = self._last_fill.get(pair)
+        self._last_fill[pair] = max(at, previous_last_fill or at)
+        held = self._open.get(key)
         direction = PositionSide.LONG if side is OrderSide.BUY else PositionSide.SHORT
         stake = quantity * price * multiplier / max(leverage, 1)
 
@@ -207,10 +221,25 @@ class LivePositionLedger:
                     tag=tag,
                 )
             )
-            self._open[(pair, strategy_id)] = trade
-            await self._store.save_trade(trade)
+            self._open[key] = trade
+            try:
+                persisted = await self._persist_fill(
+                    trade,
+                    event_id=event_id,
+                    client_order_id=client_order_id,
+                    cumulative_filled_quantity=cumulative_filled_quantity,
+                    applied_at=at,
+                )
+            except BaseException:
+                self._open.pop(key, None)
+                self._restore_last_fill(pair, previous_last_fill)
+                raise
+            if not persisted:
+                self._open.pop(key, None)
+                self._restore_last_fill(pair, previous_last_fill)
             return trade
 
+        before = deepcopy(held)
         if direction is held.side:
             effect, applied = PositionEffect.ADD, quantity
         elif quantity + NET_TOLERANCE < held.current_amount:
@@ -248,19 +277,82 @@ class LivePositionLedger:
             )
         )
         if effect is PositionEffect.CLOSE:
-            self._open.pop((pair, strategy_id), None)
-            self._closed.setdefault((pair, strategy_id), []).append(held)
-        await self._store.save_trade(held)
+            self._open.pop(key, None)
+            self._closed.setdefault(key, []).append(held)
+        try:
+            persisted = await self._persist_fill(
+                held,
+                event_id=event_id,
+                client_order_id=client_order_id,
+                cumulative_filled_quantity=cumulative_filled_quantity,
+                applied_at=at,
+            )
+        except BaseException:
+            self._rollback_existing_fill(key, held, before, previous_last_fill)
+            raise
+        if not persisted:
+            self._rollback_existing_fill(key, held, before, previous_last_fill)
         return held
 
-    def disagreement(self, pair: str, observed: ExchangePosition | None) -> float:
-        """How far this ledger's sum sits from what the venue reports.
+    def _rollback_existing_fill(
+        self,
+        key: tuple[str, str],
+        changed: Trade,
+        before: Trade,
+        previous_last_fill: datetime | None,
+    ) -> None:
+        changed.__dict__.clear()
+        changed.__dict__.update(deepcopy(before.__dict__))
+        closed = self._closed.get(key)
+        if closed and closed[-1] is changed:
+            closed.pop()
+            if not closed:
+                self._closed.pop(key, None)
+        self._open[key] = changed
+        self._restore_last_fill(key[0], previous_last_fill)
 
-        Positive means the venue holds more than every strategy together
-        believes it does. Zero is the invariant holding.
+    def _restore_last_fill(self, pair: str, previous: datetime | None) -> None:
+        if previous is None:
+            self._last_fill.pop(pair, None)
+        else:
+            self._last_fill[pair] = previous
+
+    async def _persist_fill(
+        self,
+        trade: Trade,
+        *,
+        event_id: str | None,
+        client_order_id: str,
+        cumulative_filled_quantity: float | None,
+        applied_at: datetime,
+    ) -> bool:
+        projected = getattr(self._store, "save_projected_fill", None)
+        if event_id is not None and cumulative_filled_quantity is not None and callable(projected):
+            return bool(
+                await projected(
+                    trade,
+                    event_id=event_id,
+                    client_order_id=client_order_id,
+                    cumulative_quantity=cumulative_filled_quantity,
+                    applied_at=applied_at,
+                )
+            )
+        await self._store.save_trade(trade)
+        return True
+
+    def external_residual(self, pair: str, observed: ExchangePosition | None) -> float:
+        """The account quantity no managed strategy fill attributes.
+
+        ``Q_external = Q_exchange - ΣQ_strategy``. It is evidence only; this
+        ledger never converts it into a strategy position or order command.
         """
 
         return _signed(observed) - self.net(pair)
+
+    def disagreement(self, pair: str, observed: ExchangePosition | None) -> float:
+        """Backward-compatible name for :meth:`external_residual`."""
+
+        return self.external_residual(pair, observed)
 
     def report_disagreements(
         self,
@@ -372,10 +464,10 @@ class LedgerFedSink:
 
     The ledger is fed from the same events the log records, so a fill cannot
     reach one and miss the other. It is applied *before* the sink so a run
-    whose sink is slow still has an accurate ledger, and a ledger that raises
-    is logged rather than propagated -- an event that failed to be accounted
-    for must not also stop being delivered, because delivery is what an
-    operator reads to find out that it happened.
+    whose sink is slow still has an accurate ledger. A projection failure is
+    still delivered to the operator sink, then propagated so the coordinator's
+    durable outbox retains the event for retry. Operations evidence is therefore
+    at-least-once while strategy ownership remains exactly-once.
     """
 
     def __init__(
@@ -389,16 +481,20 @@ class LedgerFedSink:
         self._leverage = leverage
 
     async def emit(self, event: ExecutionEvent) -> None:
+        projection_error: Exception | None = None
         if event.kind is ExecutionEventKind.FILL_APPLIED:
             try:
                 await self._apply(event)
-            except Exception:
+            except Exception as exc:
+                projection_error = exc
                 logger.exception(
                     "a fill on %s could not be recorded in the position ledger; the "
                     "ledger and the venue will disagree until this is reconciled",
                     event.symbol,
                 )
         await self._delegate.emit(event)
+        if projection_error is not None:
+            raise projection_error
 
     async def _apply(self, event: ExecutionEvent) -> None:
         if event.strategy_id is None or event.side is None:
@@ -418,6 +514,9 @@ class LedgerFedSink:
             client_order_id=event.client_order_id or "",
             order_type=event.order_type or OrderType.MARKET,
             leverage=self._leverage.get(event.strategy_id, 1),
+            tag=event.tag,
+            event_id=event.event_id,
+            cumulative_filled_quantity=event.cumulative_filled_quantity,
         )
 
 

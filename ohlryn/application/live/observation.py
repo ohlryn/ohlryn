@@ -132,7 +132,9 @@ class ManagedOrderObservation:
     price: float | None
     filled_quantity: float
     average_fill_price: float
+    logical_risk: str | None
     reduce_only: bool
+    tag: str | None
     created_at: datetime
     updated_at: datetime
 
@@ -613,7 +615,9 @@ def _order_of(order: ExecutionOrderSnapshot) -> ManagedOrderObservation:
         price=_optional_positive_number(order.price),
         filled_quantity=_nonnegative_number(order.cumulative_filled_quantity),
         average_fill_price=_nonnegative_number(order.average_fill_price),
+        logical_risk=None if order.logical_risk is None else order.logical_risk.value,
         reduce_only=order.reduce_only,
+        tag=_optional_public_string(order.tag),
         created_at=_aware_datetime(order.created_at),
         updated_at=_aware_datetime(order.updated_at),
     )

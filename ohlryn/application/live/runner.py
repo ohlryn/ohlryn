@@ -81,6 +81,7 @@ from ohlryn.live import (
     MarginMode,
     OrderIntent,
     PositionReconciliationKind,
+    StrategyRisk,
     SystemClock,
 )
 
@@ -794,7 +795,7 @@ class LiveApplication:
         for order in coordinator.orders():
             if (
                 order.status.is_terminal
-                or order.reduce_only
+                or order.logical_risk is StrategyRisk.DECREASE
                 or order.cancel_requested_at is not None
             ):
                 continue
@@ -901,18 +902,33 @@ class LiveApplication:
         # collateral, so it is not a thing two strategies can hold differently.
         # What each strategy runs *at* is its own declaration.
         mode = MarginMode(self._composition.config.account.margin_policy)
+        bindings: dict[str, tuple[str, int, list[str]]] = {}
         for handler in self._composition.strategies:
             leverage = max(int(_sizing_leverage(handler)), 1)
             for symbol in getattr(handler, "instrument_ids", ()):
-                await venue.set_margin_mode(symbol, mode)
-                await venue.set_leverage(symbol, leverage)
-                logger.info(
-                    "strategy %s: %s set to %s margin at %dx",
-                    handler.strategy_id,
-                    symbol,
-                    mode.value,
-                    leverage,
-                )
+                canonical = self._instrument_symbols.canonical(symbol)
+                key = self._instrument_symbols.correlation_key(canonical)
+                existing = bindings.get(key)
+                if existing is not None and existing[1] != leverage:
+                    raise ValueError(
+                        f"shared symbol {canonical} declares conflicting leverage: "
+                        f"{existing[1]}x for {', '.join(existing[2])} and "
+                        f"{leverage}x for {handler.strategy_id}; no venue setting was changed"
+                    )
+                if existing is None:
+                    bindings[key] = (canonical, leverage, [handler.strategy_id])
+                else:
+                    existing[2].append(handler.strategy_id)
+        for symbol, leverage, strategy_ids in sorted(bindings.values()):
+            await venue.set_margin_mode(symbol, mode)
+            await venue.set_leverage(symbol, leverage)
+            logger.info(
+                "strategies %s: %s set to %s margin at %dx",
+                ", ".join(strategy_ids),
+                symbol,
+                mode.value,
+                leverage,
+            )
 
     async def _breaches_limits(
         self,
@@ -931,16 +947,15 @@ class LiveApplication:
         Checked here rather than inside the driver for the same reason: a
         strategy cannot be the thing that enforces a limit placed on it.
 
-        Only orders that *add* exposure are held to these. Refusing a
-        reduce-only order because a cap was already breached would trap the
-        position it was placed to get out of, which is the opposite of a safety
-        limit.
+        Only orders that increase strategy-owned risk are held to these.
+        Venue ``reduceOnly`` is account-level wire semantics and cannot answer
+        this question on a shared one-way symbol.
         """
 
         if not isinstance(command, SubmitOrder):
             return None
         intent = command.intent
-        if intent.reduce_only:
+        if intent.logical_risk is StrategyRisk.DECREASE:
             return None
         limits = self._safety_limits.get(strategy.strategy_id)
         if not limits:
@@ -989,7 +1004,7 @@ class LiveApplication:
                 self._suppressed += 1
                 _report_suppressed(command.intent, now)
                 return False
-            if not command.intent.reduce_only:
+            if command.intent.logical_risk is StrategyRisk.INCREASE:
                 async with safety.exposure_admission() as status:
                     if not status.exposure_allowed:
                         self._suppressed += 1

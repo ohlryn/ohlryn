@@ -6,8 +6,9 @@ that runs an ensemble in research and cannot live is one whose two modes
 disagree about what a position is.
 
 What is pinned here is the invariant that makes the live half honest --
-**Σ virtual == venue net** -- and the two things it exists to allow: a partial
-entry and a partial exit, accounted for by the same code the backtest runs.
+``Q_exchange = ΣQ_strategy + Q_external`` -- and the two things it exists to
+allow: a partial entry and a partial exit, accounted for by the same code the
+backtest runs. The external residual is advisory rather than a strategy.
 """
 
 from __future__ import annotations
@@ -17,10 +18,20 @@ from pathlib import Path
 
 import pytest
 
-from ohlryn.application.live.position_ledger import LivePositionLedger
+from ohlryn.application.live.position_ledger import LedgerFedSink, LivePositionLedger
 from ohlryn.application.live.trade_store import SqliteTradeStore
-from ohlryn.live import ExchangePosition, ExchangePositionDirection, ExchangePositionSide, OrderSide
-from ohlryn.models.trade import PositionEffect, PositionSide
+from ohlryn.live import (
+    ExchangePosition,
+    ExchangePositionDirection,
+    ExchangePositionSide,
+    ExecutionEvent,
+    ExecutionEventKind,
+    ExecutionEventSeverity,
+    ExecutionOrderRole,
+    ExecutionStatus,
+    OrderSide,
+)
+from ohlryn.models.trade import OrderType, PositionEffect, PositionSide
 
 _PAIR = "BTC/USDT:USDT"
 _AT = datetime(2026, 3, 1, 12, tzinfo=UTC)
@@ -220,6 +231,280 @@ async def test_the_ledger_comes_back_from_its_store(store, tmp_path: Path) -> No
     reopened.close()
 
 
+async def test_a_pending_fill_redelivered_after_restart_is_projected_once(
+    tmp_path: Path,
+) -> None:
+    """The coordinator outbox is at-least-once; strategy ownership is not."""
+
+    class Events:
+        async def emit(self, event: ExecutionEvent) -> None:
+            pass
+
+    event = ExecutionEvent(
+        event_id="managed-order:2",
+        kind=ExecutionEventKind.FILL_APPLIED,
+        severity=ExecutionEventSeverity.INFO,
+        client_order_id="managed-order",
+        order_id="venue-order",
+        symbol=_PAIR,
+        occurred_at=_AT,
+        status=ExecutionStatus.PARTIALLY_FILLED,
+        strategy_id="momentum",
+        side=OrderSide.BUY,
+        order_type=OrderType.LIMIT,
+        role=ExecutionOrderRole.PRIMARY,
+        fill_quantity=1.0,
+        fill_quote=100.0,
+        fill_price=100.0,
+        cumulative_filled_quantity=1.0,
+        cumulative_filled_quote=100.0,
+    )
+    path = tmp_path / "trades.db"
+    first_store = SqliteTradeStore(path)
+    first = LivePositionLedger(first_store)
+    await LedgerFedSink(first, Events(), {"momentum": 1}).emit(event)
+    first_store.close()
+
+    reopened_store = SqliteTradeStore(path)
+    restored = LivePositionLedger(reopened_store)
+    await restored.restore()
+    await LedgerFedSink(restored, Events(), {"momentum": 1}).emit(event)
+
+    position = restored.position(_PAIR, "momentum")
+    assert position is not None
+    assert position.current_amount == pytest.approx(1.0)
+    assert len(position.orders) == 1
+    reopened_store.close()
+
+
+async def test_late_partial_and_duplicate_fill_events_do_not_regress_the_watermark(
+    tmp_path: Path,
+) -> None:
+    class Events:
+        async def emit(self, event: ExecutionEvent) -> None:
+            pass
+
+    def event(event_id: str, delta: float, cumulative: float) -> ExecutionEvent:
+        return ExecutionEvent(
+            event_id=event_id,
+            kind=ExecutionEventKind.FILL_APPLIED,
+            severity=ExecutionEventSeverity.INFO,
+            client_order_id="managed-order",
+            order_id="venue-order",
+            symbol=_PAIR,
+            occurred_at=_AT,
+            status=ExecutionStatus.PARTIALLY_FILLED,
+            strategy_id="momentum",
+            side=OrderSide.BUY,
+            order_type=OrderType.LIMIT,
+            role=ExecutionOrderRole.PRIMARY,
+            tag="1:L:90",
+            fill_quantity=delta,
+            fill_quote=delta * 100.0,
+            fill_price=100.0,
+            cumulative_filled_quantity=cumulative,
+            cumulative_filled_quote=cumulative * 100.0,
+        )
+
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    ledger = LivePositionLedger(store)
+    sink = LedgerFedSink(ledger, Events(), {"momentum": 1})
+
+    await sink.emit(event("managed-order:2", 1.0, 1.0))
+    await sink.emit(event("managed-order:3", 2.0, 3.0))
+    await sink.emit(event("managed-order:late", 1.0, 1.0))
+    await sink.emit(event("managed-order:3", 2.0, 3.0))
+
+    position = ledger.position(_PAIR, "momentum")
+    assert position is not None
+    assert position.current_amount == pytest.approx(3.0)
+    assert [order.amount for order in position.orders] == [1.0, 2.0]
+    assert [order.tag for order in position.orders] == ["1:L:90", "1:L:90"]
+    store.close()
+
+
+async def test_a_redelivered_close_fill_does_not_open_the_opposite_position(
+    tmp_path: Path,
+) -> None:
+    class Events:
+        async def emit(self, event: ExecutionEvent) -> None:
+            pass
+
+    path = tmp_path / "trades.db"
+    first_store = SqliteTradeStore(path)
+    first = LivePositionLedger(first_store)
+    await first.apply_fill(
+        pair=_PAIR,
+        strategy_id="momentum",
+        side=OrderSide.BUY,
+        quantity=1.0,
+        price=100.0,
+        at=_AT,
+        order_id="open",
+        client_order_id="open",
+        event_id="open:2",
+        cumulative_filled_quantity=1.0,
+    )
+    close = ExecutionEvent(
+        event_id="close:2",
+        kind=ExecutionEventKind.FILL_APPLIED,
+        severity=ExecutionEventSeverity.INFO,
+        client_order_id="close",
+        order_id="venue-close",
+        symbol=_PAIR,
+        occurred_at=_AT + timedelta(minutes=1),
+        status=ExecutionStatus.FILLED,
+        strategy_id="momentum",
+        side=OrderSide.SELL,
+        order_type=OrderType.MARKET,
+        role=ExecutionOrderRole.PRIMARY,
+        fill_quantity=1.0,
+        fill_quote=110.0,
+        fill_price=110.0,
+        cumulative_filled_quantity=1.0,
+        cumulative_filled_quote=110.0,
+    )
+    await LedgerFedSink(first, Events(), {"momentum": 1}).emit(close)
+    first_store.close()
+
+    reopened_store = SqliteTradeStore(path)
+    restored = LivePositionLedger(reopened_store)
+    await restored.restore()
+    await LedgerFedSink(restored, Events(), {"momentum": 1}).emit(close)
+
+    assert restored.position(_PAIR, "momentum") is None
+    assert len(await reopened_store.get_trades()) == 1
+    reopened_store.close()
+
+
+async def test_unattributed_fill_is_reported_but_never_adopted(store, caplog) -> None:
+    class Events:
+        def __init__(self) -> None:
+            self.events: list[ExecutionEvent] = []
+
+        async def emit(self, event: ExecutionEvent) -> None:
+            self.events.append(event)
+
+    event = ExecutionEvent(
+        event_id="external:1",
+        kind=ExecutionEventKind.FILL_APPLIED,
+        severity=ExecutionEventSeverity.WARNING,
+        client_order_id=None,
+        order_id="manual-order",
+        symbol=_PAIR,
+        occurred_at=_AT,
+        status=ExecutionStatus.FILLED,
+        strategy_id=None,
+        side=OrderSide.BUY,
+        order_type=OrderType.MARKET,
+        role=ExecutionOrderRole.PRIMARY,
+        fill_quantity=2.0,
+        fill_quote=200.0,
+        fill_price=100.0,
+        cumulative_filled_quantity=2.0,
+        cumulative_filled_quote=200.0,
+    )
+    events = Events()
+
+    with caplog.at_level("WARNING", logger="ohlryn.live"):
+        await LedgerFedSink(LivePositionLedger(store), events, {}).emit(event)
+
+    assert events.events == [event]
+    assert await store.get_trades() == []
+    assert "cannot be attributed" in caplog.text
+
+
+async def test_projection_failure_is_delivered_and_left_pending_for_retry(store) -> None:
+    class FailingLedger(LivePositionLedger):
+        async def apply_fill(self, **_changes):
+            raise OSError("disk unavailable")
+
+    class Events:
+        def __init__(self) -> None:
+            self.events: list[ExecutionEvent] = []
+
+        async def emit(self, event: ExecutionEvent) -> None:
+            self.events.append(event)
+
+    event = ExecutionEvent(
+        event_id="managed:2",
+        kind=ExecutionEventKind.FILL_APPLIED,
+        severity=ExecutionEventSeverity.INFO,
+        client_order_id="managed",
+        order_id="venue",
+        symbol=_PAIR,
+        occurred_at=_AT,
+        status=ExecutionStatus.FILLED,
+        strategy_id="momentum",
+        side=OrderSide.BUY,
+        order_type=OrderType.MARKET,
+        role=ExecutionOrderRole.PRIMARY,
+        fill_quantity=1.0,
+        fill_quote=100.0,
+        fill_price=100.0,
+        cumulative_filled_quantity=1.0,
+        cumulative_filled_quote=100.0,
+    )
+    events = Events()
+
+    with pytest.raises(OSError, match="disk unavailable"):
+        await LedgerFedSink(FailingLedger(store), events, {"momentum": 1}).emit(event)
+
+    assert events.events == [event]
+
+
+async def test_projection_failure_rolls_back_memory_before_the_same_process_retries(
+    tmp_path: Path,
+) -> None:
+    class FailsOnceStore(SqliteTradeStore):
+        def __init__(self, path: Path) -> None:
+            super().__init__(path)
+            self.fail = True
+
+        async def save_projected_fill(self, trade, **projection):
+            if self.fail:
+                self.fail = False
+                raise OSError("fsync failed")
+            return await super().save_projected_fill(trade, **projection)
+
+    class Events:
+        async def emit(self, event: ExecutionEvent) -> None:
+            pass
+
+    event = ExecutionEvent(
+        event_id="managed:2",
+        kind=ExecutionEventKind.FILL_APPLIED,
+        severity=ExecutionEventSeverity.INFO,
+        client_order_id="managed",
+        order_id="venue",
+        symbol=_PAIR,
+        occurred_at=_AT,
+        status=ExecutionStatus.FILLED,
+        strategy_id="momentum",
+        side=OrderSide.BUY,
+        order_type=OrderType.MARKET,
+        role=ExecutionOrderRole.PRIMARY,
+        fill_quantity=1.0,
+        fill_quote=100.0,
+        fill_price=100.0,
+        cumulative_filled_quantity=1.0,
+        cumulative_filled_quote=100.0,
+    )
+    store = FailsOnceStore(tmp_path / "trades.db")
+    ledger = LivePositionLedger(store)
+    sink = LedgerFedSink(ledger, Events(), {"momentum": 1})
+
+    with pytest.raises(OSError, match="fsync failed"):
+        await sink.emit(event)
+    await sink.emit(event)
+
+    position = ledger.position(_PAIR, "momentum")
+    assert position is not None
+    assert position.current_amount == pytest.approx(1.0)
+    assert len(position.orders) == 1
+    store.close()
+
+
 async def test_a_sum_that_has_parted_from_the_venue_is_reported(store, caplog) -> None:
     """Neither authority overwrites the other; their difference stays visible."""
 
@@ -229,6 +514,7 @@ async def test_a_sum_that_has_parted_from_the_venue_is_reported(store, caplog) -
     with caplog.at_level("WARNING", logger="ohlryn.live"):
         ledger.report_disagreements([_venue(5.0)])
 
+    assert ledger.external_residual(_PAIR, _venue(5.0)) == pytest.approx(3.0)
     assert ledger.disagreement(_PAIR, _venue(5.0)) == pytest.approx(3.0)
     assert any("difference of 3" in record.getMessage() for record in caplog.records)
 

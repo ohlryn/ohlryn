@@ -27,7 +27,7 @@ import types
 import typing
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import fields, is_dataclass
+from dataclasses import MISSING, fields, is_dataclass
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
@@ -247,14 +247,21 @@ def _decode(target: Any, value: Any) -> Any:
         return tuple(_decode(item_type, item) for item in value)
     if isinstance(target, type) and is_dataclass(target):
         hints = typing.get_type_hints(target)
-        names = {field.name for field in fields(target)}
+        declared = {field.name: field for field in fields(target)}
+        names = set(declared)
         unknown = sorted(set(value) - names)
         if unknown:
             raise ValueError(f"stored {target.__name__} has an unknown field: {unknown[0]}")
-        missing = sorted(names - set(value))
+        missing = sorted(
+            name
+            for name in names - set(value)
+            if declared[name].default is MISSING and declared[name].default_factory is MISSING
+        )
         if missing:
             raise ValueError(f"stored {target.__name__} is missing {missing[0]}")
-        return target(**{name: _decode(hints[name], value[name]) for name in names})
+        return target(
+            **{name: _decode(hints[name], value[name]) for name in names if name in value}
+        )
     if isinstance(target, type) and issubclass(target, Enum):
         return target(value)
     if target is datetime:

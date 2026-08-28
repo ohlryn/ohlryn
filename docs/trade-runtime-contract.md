@@ -27,6 +27,15 @@ how they behave.
 - `Trade.to_dict()` / `Trade.from_dict()` preserve the legacy codec fields and
   accept the scalar `take_profit` read fallback when `take_profit_request` is
   absent.
+- `initial_stop_loss` and `stop_loss`, and
+  `initial_take_profit_request`/`initial_take_profit` and
+  `take_profit_request`/`take_profit`, are distinct public values. The initial
+  value is captured from the first managed entry fill and never moves when a
+  later fill or update changes the current value.
+- Live stop-loss and take-profit callbacks receive `INITIAL_ENTRY` once for a
+  new managed entry fill, `POSITION_ADJUSTMENT` once for each managed add or
+  reduction fill, and `UPDATE` otherwise. The handled fill marker is durable,
+  so restart does not replay an initial or adjustment context.
 - `Trade.from_dict()` reconstructs the dataclass through the public constructor
   path and then restores the serialized dynamic position fields so live
   position state round-trips losslessly within the approved codec fields even
@@ -51,6 +60,9 @@ The following legacy read/write behaviors are kept for migration parity:
 
 - `Trade.from_dict()` accepts a scalar `take_profit` fallback and converts it to
   `TakeProfitRequest(price=...)` when no structured request exists.
+- A payload or schema-one live trade without `initial_take_profit_request`
+  reads it as `None`; migration never copies the current target into the
+  historical initial field.
 - `Trade.to_dict()` still writes both `take_profit_request` and the scalar
   `take_profit` compatibility field.
 - `Trade.from_dict()` restores `current_amount`, `current_stake_amount`,

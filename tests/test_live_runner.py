@@ -1248,7 +1248,7 @@ async def test_successful_routed_command_resets_only_the_order_refusal_streak(
 async def test_halt_convergence_cancels_only_owned_exposure_increasing_orders(
     tmp_path: Path,
 ) -> None:
-    """coordinator 밖의 external 주문과 reduce-only 탈출 주문은 cancel authority 밖이다."""
+    """External orders and strategy decreases are outside halt cancellation authority."""
 
     from types import SimpleNamespace
 
@@ -1256,7 +1256,7 @@ async def test_halt_convergence_cancels_only_owned_exposure_increasing_orders(
     from ohlryn.application.live.config import load_live_run_config
     from ohlryn.application.live.runner import LiveApplication
     from ohlryn.application.live.safety import FileSafetyRepository
-    from ohlryn.live import SystemClock
+    from ohlryn.live import StrategyRisk, SystemClock
 
     class Status:
         is_terminal = False
@@ -1273,12 +1273,14 @@ async def test_halt_convergence_cancels_only_owned_exposure_increasing_orders(
                     client_order_id="owned-entry",
                     status=Status(),
                     reduce_only=False,
+                    logical_risk=StrategyRisk.INCREASE,
                     cancel_requested_at=None,
                 ),
                 SimpleNamespace(
                     client_order_id="owned-exit",
                     status=Status(),
-                    reduce_only=True,
+                    reduce_only=False,
+                    logical_risk=StrategyRisk.DECREASE,
                     cancel_requested_at=None,
                 ),
             )
@@ -1439,6 +1441,56 @@ async def test_entry_halt_still_routes_reduce_only_exits(tmp_path: Path) -> None
 
     assert await application._route(coordinator, safety, exit_order, datetime.now(UTC))
     assert application._submitted == 1
+
+
+async def test_entry_halt_routes_strategy_decrease_without_wire_reduce_only(
+    tmp_path: Path,
+) -> None:
+    """Strategy ownership may shrink while the one-way account net grows."""
+
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.persistence import FileExecutionRepository, JsonlEventSink
+    from ohlryn.application.live.runner import LiveApplication
+    from ohlryn.application.live.safety import FileSafetyRepository
+    from ohlryn.application.live.tick import SubmitOrder
+    from ohlryn.live import (
+        LiveExecutionCoordinator,
+        OrderIntent,
+        OrderSide,
+        StrategyRisk,
+        SystemClock,
+    )
+    from ohlryn.models.trade import OrderType
+
+    config = _enabled_config(tmp_path)
+    composition = compose_live_run(load_live_run_config(config))
+    application = LiveApplication(composition, clock=SystemClock())
+    safety = FileSafetyRepository(tmp_path / "runtime")
+    await safety.halt(trigger="manual", source="operator-cli", reason="operator halt")
+    coordinator = LiveExecutionCoordinator(
+        composition.venue,
+        FileExecutionRepository(tmp_path / "runtime" / "checkpoint.json"),
+        JsonlEventSink(tmp_path / "runtime" / "events.jsonl"),
+    )
+    decrease = SubmitOrder(
+        OrderIntent(
+            client_order_id="strategy-a-close",
+            symbol="BTC/USDT:USDT",
+            side=OrderSide.SELL,
+            order_type=OrderType.MARKET,
+            amount=1.0,
+            logical_risk=StrategyRisk.DECREASE,
+            reduce_only=False,
+            strategy_id="strategy-a",
+        )
+    )
+
+    assert await application._route(coordinator, safety, decrease, datetime.now(UTC))
+    snapshot = coordinator.get_order("strategy-a-close")
+    assert snapshot is not None
+    assert snapshot.logical_risk is StrategyRisk.DECREASE
+    assert not snapshot.reduce_only
 
 
 def test_consecutive_account_observation_failures_trip_without_stopping_the_loop(
@@ -1824,8 +1876,8 @@ async def test_an_open_position_cap_the_config_states_is_enforced(tmp_path: Path
 async def test_getting_out_of_a_position_is_never_over_a_limit(tmp_path: Path) -> None:
     """상한이 막는 것은 노출을 늘리는 주문뿐이다.
 
-    이미 상한을 넘은 상태에서 reduce-only 주문을 거부하면, 빠져나오라고 걸어둔
-    주문이 갇힌다. 안전 상한이 하려던 것의 정반대다.
+    이미 상한을 넘은 상태에서 logical decrease를 거부하면, one-way 계좌의
+    account net이 늘 수 있다는 이유로 전략 청산이 갇힌다.
     """
 
     from ohlryn.application.live.composition import compose_live_run
@@ -1834,7 +1886,7 @@ async def test_getting_out_of_a_position_is_never_over_a_limit(tmp_path: Path) -
     from ohlryn.application.live.runner import LiveApplication
     from ohlryn.application.live.tick import LiveContext, SubmitOrder
     from ohlryn.application.live.trade_store import SqliteTradeStore
-    from ohlryn.live import OrderIntent, OrderSide, SystemClock
+    from ohlryn.live import OrderIntent, OrderSide, StrategyRisk, SystemClock
     from ohlryn.models.trade import OrderType
 
     config = _enabled_config(
@@ -1858,7 +1910,8 @@ async def test_getting_out_of_a_position_is_never_over_a_limit(tmp_path: Path) -
             side=OrderSide.SELL,
             order_type=OrderType.MARKET,
             amount=1_000_000.0,
-            reduce_only=True,
+            logical_risk=StrategyRisk.DECREASE,
+            reduce_only=False,
             strategy_id="demo",
         )
     )
@@ -1867,6 +1920,7 @@ async def test_getting_out_of_a_position_is_never_over_a_limit(tmp_path: Path) -
     store.close()
 
     assert breach is None
+    assert not leaving.intent.reduce_only
 
 
 def test_an_order_enabled_run_puts_the_account_on_the_declared_margin(
@@ -2009,6 +2063,84 @@ def test_the_account_is_told_both_the_margin_and_the_leverage(
     assert json.loads(calls.read_text(encoding="utf-8")) == {
         "BTC/USDT:USDT": {"margin_mode": "cross", "leverage": 1}
     }
+
+
+async def test_shared_symbol_leverage_conflict_is_rejected_before_any_venue_write(
+    tmp_path: Path,
+) -> None:
+    from dataclasses import replace
+
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.runner import LiveApplication
+    from ohlryn.live import SystemClock
+
+    class Handler:
+        def __init__(self, strategy_id: str, leverage: float) -> None:
+            self.strategy_id = strategy_id
+            self.sizing_leverage = leverage
+            self.instrument_ids = ("BTC/USDT:USDT",)
+
+    config = _enabled_config(tmp_path)
+    composition = compose_live_run(load_live_run_config(config))
+    composition = replace(
+        composition,
+        strategies=(Handler("one", 1), Handler("two", 3)),  # type: ignore[arg-type]
+    )
+    writes: list[tuple[str, object]] = []
+
+    async def margin(symbol: str, mode: object) -> None:
+        writes.append((symbol, mode))
+
+    async def leverage(symbol: str, value: int) -> None:
+        writes.append((symbol, value))
+
+    composition.venue.set_margin_mode = margin  # type: ignore[method-assign]
+    composition.venue.set_leverage = leverage  # type: ignore[method-assign]
+
+    with pytest.raises(ValueError, match="BTC/USDT:USDT.*1x.*3x"):
+        await LiveApplication(composition, clock=SystemClock())._bind_margin(composition.venue)
+
+    assert writes == []
+
+
+async def test_shared_symbol_matching_leverage_is_bound_once(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.runner import LiveApplication
+    from ohlryn.live import SystemClock
+
+    class Handler:
+        def __init__(self, strategy_id: str) -> None:
+            self.strategy_id = strategy_id
+            self.sizing_leverage = 3.0
+            self.instrument_ids = ("BTC/USDT:USDT",)
+
+    config = _enabled_config(tmp_path)
+    composition = compose_live_run(load_live_run_config(config))
+    composition = replace(
+        composition,
+        strategies=(Handler("one"), Handler("two")),  # type: ignore[arg-type]
+    )
+    writes: list[tuple[str, object]] = []
+
+    async def margin(symbol: str, mode: object) -> None:
+        writes.append((f"margin:{symbol}", mode))
+
+    async def leverage(symbol: str, value: int) -> None:
+        writes.append((f"leverage:{symbol}", value))
+
+    composition.venue.set_margin_mode = margin  # type: ignore[method-assign]
+    composition.venue.set_leverage = leverage  # type: ignore[method-assign]
+
+    await LiveApplication(composition, clock=SystemClock())._bind_margin(composition.venue)
+
+    assert [name for name, _value in writes] == [
+        "margin:BTC/USDT:USDT",
+        "leverage:BTC/USDT:USDT",
+    ]
 
 
 async def test_a_limit_that_cannot_be_evaluated_is_not_a_limit_that_passed(

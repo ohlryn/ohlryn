@@ -80,6 +80,7 @@ from ohlryn.live import (
     ExecutionOrderSnapshot,
     OrderIntent,
     OrderSide,
+    StrategyRisk,
 )
 from ohlryn.live._order_identity import (
     compact_client_order_id,
@@ -143,7 +144,8 @@ class _Working:
     stop_key: str | None
     side: OrderSide
     amount: float
-    reduce_only: bool
+    logical_risk: StrategyRisk
+    tag: str | None
     order: ResolvedOrder
 
 
@@ -723,7 +725,8 @@ class LiveStrategyDriver:
                 closed_at=self._decided_through.get(candidate.pair, self._now),
                 side=(OrderSide.BUY if candidate.side is PositionSide.LONG else OrderSide.SELL),
                 amount=amount,
-                reduce_only=False,
+                logical_risk=StrategyRisk.INCREASE,
+                tag=candidate.tag,
             )
             if placed:
                 open_count += 1
@@ -959,6 +962,19 @@ class LiveStrategyDriver:
                 or order.client_order_id.startswith(legacy_prefix)
             )
         }
+        known_grid_orders = tuple(
+            order
+            for order in context.order_book.all(symbol)
+            if order.strategy_id == self.strategy_id
+            and order.rests
+            and order.role is ExecutionOrderRole.PRIMARY
+            and order.order_type is OrderType.LIMIT
+            and not order.reduce_only
+            and (
+                is_compact_grid_order_id(order.client_order_id)
+                or order.client_order_id.startswith(legacy_prefix)
+            )
+        )
         closed = await context.store.get_trades(
             pair=symbol, is_open=False, strategy_id=self.strategy_id
         )
@@ -980,26 +996,51 @@ class LiveStrategyDriver:
             if order.is_filled
         }
         for key, entry in wanted.items():
-            client_order_id = compact_grid_order_id(self.strategy_id, symbol, grid_cycle, key)
+            base_client_order_id = compact_grid_order_id(self.strategy_id, symbol, grid_cycle, key)
             legacy_client_order_id = f"{self.strategy_id}:{_symbol_key(symbol)}:{_GRID}:{key}"
-            wanted_client_ids.update((client_order_id, legacy_client_order_id))
-            if client_order_id in resting or legacy_client_order_id in resting:
-                continue
+            level_orders = tuple(
+                order
+                for order in known_grid_orders
+                if order.tag == key
+                or order.client_order_id in {base_client_order_id, legacy_client_order_id}
+            )
+            wanted_client_ids.update(
+                {
+                    base_client_order_id,
+                    legacy_client_order_id,
+                    *(order.client_order_id for order in level_orders),
+                }
+            )
             if (
-                client_order_id in durable_client_ids
+                base_client_order_id in durable_client_ids
                 or legacy_client_order_id in durable_client_ids
+                or any(
+                    order.client_order_id in durable_client_ids
+                    or order.cumulative_filled_quantity > 0
+                    for order in level_orders
+                )
             ):
                 entry.filled = True
                 continue
-            existing = context.order_book.get(client_order_id)
-            if existing is not None:
-                # This level already filled or was withdrawn. A ladder is
-                # asked for again every tick, so the record of what happened
-                # to it is what stops it being placed a second time.
-                entry.filled = entry.filled or (
-                    getattr(existing, "cumulative_filled_quantity", 0) > 0
-                )
+            if any(order.client_order_id in resting for order in level_orders):
                 continue
+            zero_fill_terminals = sum(
+                order.status.is_terminal and order.cumulative_filled_quantity <= 0
+                for order in level_orders
+            )
+            client_order_id = (
+                base_client_order_id
+                if zero_fill_terminals == 0
+                else compact_grid_order_id(
+                    self.strategy_id,
+                    symbol,
+                    grid_cycle,
+                    key,
+                    "rearm",
+                    zero_fill_terminals,
+                )
+            )
+            wanted_client_ids.add(client_order_id)
             amount = _entry_amount(entry.stake_amount, entry.price, self._sizing_leverage())
             if amount is None:
                 continue
@@ -1015,7 +1056,8 @@ class LiveStrategyDriver:
                         else OrderSide.SELL
                     ),
                     amount=amount,
-                    reduce_only=False,
+                    logical_risk=StrategyRisk.INCREASE,
+                    tag=key,
                     order_type=OrderType.LIMIT,
                     price=entry.price,
                     stop_key=key,
@@ -1107,20 +1149,29 @@ class LiveStrategyDriver:
         """
 
         price = float(await context.market.get_current_price(symbol))
+        callback_context, lifecycle_token = _sl_tp_context(position, "stop_loss")
         answered = await self._strategy.custom_stop_loss(
             current_time=self._now,
             trade=position,
             current_rate=price,
             side=position.side,
-            context=StopLossTakeProfitContext.UPDATE,
+            context=callback_context,
         )
+        changed = False
         if answered:
-            moved = position.stop_loss != answered
+            changed = position.stop_loss != answered
             position.stop_loss = answered
-            if position.initial_stop_loss is None:
+            if (
+                callback_context is StopLossTakeProfitContext.INITIAL_ENTRY
+                and position.initial_stop_loss is None
+            ):
                 position.initial_stop_loss = answered
-            if moved:
-                await context.store.save_trade(position)
+                changed = True
+        if lifecycle_token is not None:
+            position.set_custom_data("stop_loss_fill_lifecycle", lifecycle_token)
+            changed = True
+        if changed:
+            await context.store.save_trade(position)
 
         stop = position.stop_loss
         commands: list[OrderCommand] = []
@@ -1167,7 +1218,8 @@ class LiveStrategyDriver:
                 closed_at=position.entry_date,
                 side=(OrderSide.SELL if position.side is PositionSide.LONG else OrderSide.BUY),
                 amount=position.current_amount,
-                reduce_only=True,
+                logical_risk=StrategyRisk.DECREASE,
+                tag="stop_loss",
                 stop_key=f"{stop:.10g}",
                 compact_key=_position_protection_key(position, stop, position.current_amount),
             )
@@ -1218,6 +1270,7 @@ class LiveStrategyDriver:
                 closed_at=position.entry_date,
                 side=OrderSide.SELL if position.side is PositionSide.LONG else OrderSide.BUY,
                 amount=amount,
+                logical_risk=StrategyRisk.DECREASE,
                 reduce_only=True,
                 order_type=order_type,
                 price=level,
@@ -1225,6 +1278,7 @@ class LiveStrategyDriver:
                 stop_key=wanted,
                 compact_key=_position_protection_key(position, level, amount),
                 rests=True,
+                tag=decision,
             )
         # The level is covered. Anything else resting of this kind is the one
         # it replaced, or one for a position that has since ended.
@@ -1247,23 +1301,40 @@ class LiveStrategyDriver:
         next tick sees the smaller position and asks for the next level.
         """
 
+        callback_context, lifecycle_token = _sl_tp_context(position, "take_profit")
         answered = await self._strategy.custom_take_profit(
             current_time=self._now,
             trade=position,
             current_rate=float(await context.market.get_current_price(symbol)),
             side=position.side,
-            context=StopLossTakeProfitContext.UPDATE,
+            context=callback_context,
         )
         request = (
             position.take_profit_request
             if answered is None
             else TakeProfitRequest.from_result(answered)
         )
-        if request is not position.take_profit_request:
+        changed = request != position.take_profit_request
+        if changed:
             position.take_profit_request = request
+        if (
+            callback_context is StopLossTakeProfitContext.INITIAL_ENTRY
+            and position.initial_take_profit_request is None
+            and request is not None
+        ):
+            position.initial_take_profit_request = TakeProfitRequest.from_dict(request.to_dict())
+            changed = True
+        if lifecycle_token is not None:
+            position.set_custom_data("take_profit_fill_lifecycle", lifecycle_token)
+            changed = True
+        if changed:
             await context.store.save_trade(position)
         if request is None or request.price <= 0:
-            return self._withdraw(context, symbol, _VENUE_TAKE_PROFIT)
+            return (
+                self._withdraw(context, symbol, _VENUE_TAKE_PROFIT)
+                if self._take_profit_placement in ("venue", "both")
+                else ()
+            )
 
         price = float(await context.market.get_current_price(symbol))
         commands: list[OrderCommand] = []
@@ -1301,7 +1372,8 @@ class LiveStrategyDriver:
                 closed_at=position.entry_date,
                 side=OrderSide.SELL if position.side is PositionSide.LONG else OrderSide.BUY,
                 amount=amount,
-                reduce_only=True,
+                logical_risk=StrategyRisk.DECREASE,
+                tag=request.tag or "take_profit",
                 stop_key=f"{request.price:.10g}",
                 compact_key=_position_protection_key(position, request.price, amount),
             )
@@ -1435,7 +1507,8 @@ class LiveStrategyDriver:
                     else OrderSide.SELL
                 ),
                 amount=amount,
-                reduce_only=not adding,
+                logical_risk=(StrategyRisk.INCREASE if adding else StrategyRisk.DECREASE),
+                tag=tag,
                 order=resolved,
             ),
         )
@@ -1523,7 +1596,8 @@ class LiveStrategyDriver:
                         stop_key=None,
                         side=order_side,
                         amount=amount,
-                        reduce_only=False,
+                        logical_risk=StrategyRisk.INCREASE,
+                        tag=_tag(row),
                         order=resolved,
                     ),
                 )
@@ -1534,7 +1608,8 @@ class LiveStrategyDriver:
                 closed_at=closed_at,
                 side=order_side,
                 amount=amount,
-                reduce_only=False,
+                logical_risk=StrategyRisk.INCREASE,
+                tag=_tag(row),
                 order_type=target.order_type,
                 price=target.trigger,
                 # A target is the candle's, and a candle ends. Given the
@@ -1621,7 +1696,8 @@ class LiveStrategyDriver:
                 stop_key=None,
                 side=(OrderSide.SELL if position.side is PositionSide.LONG else OrderSide.BUY),
                 amount=position.amount,
-                reduce_only=True,
+                logical_risk=StrategyRisk.DECREASE,
+                tag=None,
                 order=resolved,
             ),
         )
@@ -1775,7 +1851,8 @@ class LiveStrategyDriver:
             closed_at=working.closed_at,
             side=working.side,
             amount=working.amount,
-            reduce_only=working.reduce_only,
+            logical_risk=working.logical_risk,
+            tag=working.tag,
             order_type=OrderType.MARKET if attempt.at_market else OrderType.LIMIT,
             price=None if attempt.at_market else working.order.limit_price,
             timeout=None if attempt.at_market else working.order.patience,
@@ -1791,7 +1868,9 @@ class LiveStrategyDriver:
         closed_at: datetime,
         side: OrderSide,
         amount: float,
-        reduce_only: bool,
+        logical_risk: StrategyRisk,
+        reduce_only: bool = False,
+        tag: str | None = None,
         order_type: OrderType = OrderType.MARKET,
         price: float | None = None,
         role: ExecutionOrderRole = ExecutionOrderRole.PRIMARY,
@@ -1842,11 +1921,13 @@ class LiveStrategyDriver:
                     order_type=order_type,
                     amount=amount,
                     price=price,
+                    logical_risk=logical_risk,
                     reduce_only=reduce_only,
                     role=role,
                     rests=rests,
                     timeout=timeout,
                     strategy_id=self.strategy_id,
+                    tag=tag,
                 )
             ),
         )
@@ -1970,6 +2051,38 @@ def _take_profit_amount(request: TakeProfitRequest, position: Trade) -> float:
     if request.amount is not None and request.amount < position.current_amount:
         return request.amount
     return position.current_amount
+
+
+def _sl_tp_context(
+    position: Trade,
+    callback: str,
+) -> tuple[StopLossTakeProfitContext, str | None]:
+    """Map the latest durable fill to the callback context it created.
+
+    The marker is stored on the trade, so a restart does not turn an already
+    handled fill back into an initial entry or adjustment. Quantity is part of
+    the token because one venue order may produce multiple cumulative fills
+    under the same client id and timestamp.
+    """
+
+    if not position.orders:
+        return StopLossTakeProfitContext.UPDATE, None
+    latest = position.orders[-1]
+    token = "|".join(
+        (
+            latest.client_order_id,
+            latest.timestamp.isoformat(),
+            latest.position_effect.value,
+            f"{position.current_amount:.17g}",
+        )
+    )
+    if position.get_custom_data(f"{callback}_fill_lifecycle") == token:
+        return StopLossTakeProfitContext.UPDATE, None
+    if latest.position_effect is PositionEffect.OPEN:
+        return StopLossTakeProfitContext.INITIAL_ENTRY, token
+    if latest.position_effect in {PositionEffect.ADD, PositionEffect.REDUCE}:
+        return StopLossTakeProfitContext.POSITION_ADJUSTMENT, token
+    return StopLossTakeProfitContext.UPDATE, token
 
 
 def _entry_amount(stake: object, price: float, leverage: float) -> float | None:

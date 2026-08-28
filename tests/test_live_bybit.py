@@ -548,6 +548,65 @@ async def test_create_order_reports_the_venues_acknowledgement_time() -> None:
     assert order.updated_at == datetime.fromtimestamp(1_700_000_000.123, tz=UTC)
 
 
+async def test_primary_decrease_and_account_protector_have_distinct_wire_flags() -> None:
+    client, session = order_client_with(
+        FakeResponse(
+            {
+                "retCode": 0,
+                "retMsg": "OK",
+                "result": {"orderId": "order-1", "orderLinkId": "primary-decrease"},
+                "time": 1_700_000_000_123,
+            }
+        ),
+        FakeResponse(
+            {
+                "retCode": 0,
+                "retMsg": "OK",
+                "result": {"orderId": "order-2", "orderLinkId": "account-protector"},
+                "time": 1_700_000_000_124,
+            }
+        ),
+    )
+
+    await client.create_order(
+        "BTC/USDT:USDT",
+        "sell",
+        "market",
+        0.1,
+        client_order_id="primary-decrease",
+        reduce_only=False,
+    )
+    await client.create_order(
+        "BTC/USDT:USDT",
+        "sell",
+        "market",
+        0.1,
+        client_order_id="account-protector",
+        reduce_only=True,
+    )
+
+    primary = json.loads(session.requests[0]["data"])
+    protector = json.loads(session.requests[1]["data"])
+    assert primary["symbol"] == "BTCUSDT"
+    assert "reduceOnly" not in primary
+    assert protector["reduceOnly"] is True
+
+
+async def test_reduce_only_cannot_be_smuggled_through_bybit_params() -> None:
+    client, session = order_client_with()
+
+    with pytest.raises(ValueError, match="reduceOnly.*reduce_only"):
+        await client.create_order(
+            "BTC/USDT:USDT",
+            "sell",
+            "market",
+            0.1,
+            params={"reduceOnly": True},
+        )
+
+    assert session.requests == []
+
+
 @pytest.mark.parametrize("fixture", _SUBMISSION_FIXTURES["bybit"]["definitive"])
 async def test_create_order_maps_documented_definitive_refusals(fixture: dict) -> None:
     refusal = FakeResponse(fixture["body"], status=fixture["status"])

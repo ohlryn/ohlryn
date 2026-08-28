@@ -210,6 +210,7 @@ class Trade:
     exit_price: float | None = None
     stop_loss: float | None = None
     initial_stop_loss: float | None = None
+    initial_take_profit_request: TakeProfitRequest | None = None
     take_profit_request: TakeProfitRequest | None = None
     is_open: bool = True
     duration: timedelta = field(default_factory=timedelta)
@@ -238,6 +239,11 @@ class Trade:
     @property
     def take_profit(self) -> float | None:
         return self.take_profit_request.price if self.take_profit_request else None
+
+    @property
+    def initial_take_profit(self) -> float | None:
+        request = self.initial_take_profit_request
+        return request.price if request else None
 
     def add_order(self, order: Order) -> None:
         self.orders.append(order)
@@ -386,6 +392,12 @@ class Trade:
             "leverage": self.leverage,
             "stop_loss": self.stop_loss,
             "initial_stop_loss": self.initial_stop_loss,
+            "initial_take_profit_request": (
+                self.initial_take_profit_request.to_dict()
+                if self.initial_take_profit_request
+                else None
+            ),
+            "initial_take_profit": self.initial_take_profit,
             "take_profit_request": (
                 self.take_profit_request.to_dict() if self.take_profit_request else None
             ),
@@ -415,6 +427,15 @@ class Trade:
             take_profit_request = TakeProfitRequest.from_dict(data["take_profit_request"])
         elif "take_profit" in data and data["take_profit"] is not None:
             take_profit_request = TakeProfitRequest(price=float(data["take_profit"]))
+        initial_take_profit_request = None
+        if data.get("initial_take_profit_request"):
+            initial_take_profit_request = TakeProfitRequest.from_dict(
+                data["initial_take_profit_request"]
+            )
+        elif data.get("initial_take_profit") is not None:
+            initial_take_profit_request = TakeProfitRequest(
+                price=float(data["initial_take_profit"])
+            )
 
         trade = cls(
             pair=data["pair"],
@@ -431,6 +452,7 @@ class Trade:
             leverage=data["leverage"],
             stop_loss=data["stop_loss"],
             initial_stop_loss=data.get("initial_stop_loss"),
+            initial_take_profit_request=initial_take_profit_request,
             take_profit_request=take_profit_request,
             is_open=data["is_open"],
             duration=timedelta(seconds=data["duration"]),
