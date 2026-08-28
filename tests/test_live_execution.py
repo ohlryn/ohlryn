@@ -15,6 +15,7 @@ from ohlryn.live import (
     ExecutionEventSeverity,
     ExecutionOrderRole,
     ExecutionStatus,
+    InstrumentSymbols,
     InvalidClientOrderIdentity,
     LiveExecutionCoordinator,
     OrderIntent,
@@ -77,6 +78,16 @@ class RecordingExchange:
     async def get_order(self, **kwargs: object) -> ExchangeOrder | None:
         self.order_reads.append(kwargs)
         return self.observations.pop(0) if self.observations else None
+
+
+class WireOrderExchange(RecordingExchange):
+    async def create_order(self, **kwargs: object) -> ExchangeOrder:
+        self.created += 1
+        return replace(
+            exchange_order(status=OrderStatus.PENDING, executed_quantity=0.0),
+            client_order_id=str(kwargs["client_order_id"]),
+            symbol="DOGEUSDT",
+        )
 
 
 class RejectingCreateExchange(RecordingExchange):
@@ -147,6 +158,13 @@ class RecordingEventSink:
 
     async def emit(self, event) -> None:
         self.events.append(event)
+
+
+def doge_symbols() -> InstrumentSymbols:
+    return InstrumentSymbols.bind(
+        ("DOGE/USDT:USDT",),
+        lambda symbol: symbol.split(":", maxsplit=1)[0].replace("/", ""),
+    )
 
 
 class FailingFillSink(RecordingEventSink):
@@ -367,6 +385,185 @@ async def test_ambiguous_submission_emits_acceptance_when_recovery_finds_the_ord
         ExecutionEventKind.RECOVERY_REQUIRED,
         ExecutionEventKind.ORDER_ACCEPTED,
     ]
+
+
+@pytest.mark.asyncio
+async def test_unmatched_wire_order_update_is_buffered_under_canonical_identity() -> None:
+    repository = InMemoryExecutionRepository()
+    coordinator = LiveExecutionCoordinator(
+        exchange=RecordingExchange(),  # type: ignore[arg-type]
+        repository=repository,
+        event_sink=RecordingEventSink(),
+        instrument_symbols=doge_symbols(),
+        clock=MutableClock(),
+    )
+    await coordinator.submit(
+        OrderIntent(
+            client_order_id="client-1",
+            symbol="DOGE/USDT:USDT",
+            side=OrderSide.BUY,
+            order_type=OrderType.LIMIT,
+            amount=10.0,
+            price=100.0,
+        )
+    )
+    update = replace(
+        exchange_order(status=OrderStatus.PARTIALLY_FILLED, executed_quantity=1.0),
+        order_id="venue-before-ack",
+        client_order_id="",
+        symbol="DOGEUSDT",
+    )
+
+    assert await coordinator.on_exchange_update(update) is None
+
+    (buffered,) = repository.checkpoint.unmatched_updates
+    assert buffered.update.symbol == "DOGE/USDT:USDT"
+
+
+@pytest.mark.asyncio
+async def test_restart_canonicalizes_a_legacy_wire_symbol_without_changing_order_ownership() -> (
+    None
+):
+    repository = InMemoryExecutionRepository()
+    first = LiveExecutionCoordinator(
+        exchange=RecordingExchange(),  # type: ignore[arg-type]
+        repository=repository,
+        event_sink=RecordingEventSink(),
+    )
+    legacy_client_id = "legacy:doge:entry:1787868480"
+    submitted = await first.submit(
+        OrderIntent(
+            client_order_id=legacy_client_id,
+            symbol="DOGEUSDT",
+            side=OrderSide.BUY,
+            order_type=OrderType.LIMIT,
+            amount=10.0,
+            price=100.0,
+        )
+    )
+
+    restarted = LiveExecutionCoordinator(
+        exchange=RecordingExchange(),  # type: ignore[arg-type]
+        repository=repository,
+        event_sink=RecordingEventSink(),
+        instrument_symbols=doge_symbols(),
+    )
+    (restored,) = await restarted.recover([])
+
+    assert restored.client_order_id == legacy_client_id
+    assert restored.order_id == submitted.order_id
+    assert restored.symbol == "DOGE/USDT:USDT"
+
+
+@pytest.mark.asyncio
+async def test_submit_ack_and_poll_keep_wire_order_observations_canonical() -> None:
+    exchange = WireOrderExchange()
+    repository = InMemoryExecutionRepository()
+    coordinator = LiveExecutionCoordinator(
+        exchange=exchange,  # type: ignore[arg-type]
+        repository=repository,
+        event_sink=RecordingEventSink(),
+        instrument_symbols=doge_symbols(),
+        clock=MutableClock(),
+    )
+    submitted = await coordinator.submit(
+        OrderIntent(
+            client_order_id="client-1",
+            symbol="DOGE/USDT:USDT",
+            side=OrderSide.BUY,
+            order_type=OrderType.LIMIT,
+            amount=10.0,
+            price=100.0,
+        )
+    )
+    exchange.observations.append(
+        replace(
+            exchange_order(status=OrderStatus.FILLED, executed_quantity=10.0),
+            symbol="DOGEUSDT",
+        )
+    )
+
+    (polled,) = await coordinator.tick(NOW + timedelta(minutes=1))
+
+    assert submitted.symbol == "DOGE/USDT:USDT"
+    assert polled.symbol == "DOGE/USDT:USDT"
+    assert repository.checkpoint.orders[0].symbol == "DOGE/USDT:USDT"
+
+
+@pytest.mark.asyncio
+async def test_startup_recovery_applies_a_wire_observation_by_venue_order_id() -> None:
+    repository = InMemoryExecutionRepository()
+    first = LiveExecutionCoordinator(
+        exchange=WireOrderExchange(),  # type: ignore[arg-type]
+        repository=repository,
+        event_sink=RecordingEventSink(),
+        instrument_symbols=doge_symbols(),
+    )
+    await first.submit(
+        OrderIntent(
+            client_order_id="client-1",
+            symbol="DOGE/USDT:USDT",
+            side=OrderSide.BUY,
+            order_type=OrderType.LIMIT,
+            amount=10.0,
+            price=100.0,
+        )
+    )
+    observation = replace(
+        exchange_order(status=OrderStatus.FILLED, executed_quantity=10.0),
+        client_order_id="",
+        symbol="DOGEUSDT",
+    )
+    restarted = LiveExecutionCoordinator(
+        exchange=RecordingExchange(),  # type: ignore[arg-type]
+        repository=repository,
+        event_sink=RecordingEventSink(),
+        instrument_symbols=doge_symbols(),
+    )
+
+    (restored,) = await restarted.recover([observation])
+
+    assert restored.symbol == "DOGE/USDT:USDT"
+    assert restored.status is ExecutionStatus.FILLED
+
+
+@pytest.mark.asyncio
+async def test_order_ids_remain_authoritative_and_external_orders_are_not_adopted() -> None:
+    coordinator = LiveExecutionCoordinator(
+        exchange=WireOrderExchange(),  # type: ignore[arg-type]
+        repository=InMemoryExecutionRepository(),
+        event_sink=RecordingEventSink(),
+        instrument_symbols=doge_symbols(),
+    )
+    await coordinator.submit(
+        OrderIntent(
+            client_order_id="client-1",
+            symbol="DOGE/USDT:USDT",
+            side=OrderSide.BUY,
+            order_type=OrderType.LIMIT,
+            amount=10.0,
+            price=100.0,
+        )
+    )
+    owned = replace(
+        exchange_order(status=OrderStatus.FILLED, executed_quantity=10.0),
+        symbol="MANUALUSDT",
+    )
+    external = replace(
+        exchange_order(status=OrderStatus.FILLED, executed_quantity=10.0),
+        client_order_id="manual-client",
+        order_id="manual-order",
+        symbol="DOGEUSDT",
+    )
+
+    applied = await coordinator.on_exchange_update(owned)
+    ignored = await coordinator.on_exchange_update(external)
+
+    assert applied is not None
+    assert applied.status is ExecutionStatus.FILLED
+    assert applied.symbol == "DOGE/USDT:USDT"
+    assert ignored is None
+    assert [order.client_order_id for order in coordinator.orders()] == ["client-1"]
 
 
 @pytest.mark.asyncio

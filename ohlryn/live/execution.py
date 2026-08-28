@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Final, Protocol
@@ -22,6 +22,7 @@ from ohlryn.live.errors import (
     InvalidClientOrderIdentity,
 )
 from ohlryn.live.exchange.base import IExchange, UnsupportedOperation
+from ohlryn.live.instruments import InstrumentSymbols
 from ohlryn.live.models import (
     ExchangeOrder,
     ExchangePosition,
@@ -368,13 +369,6 @@ def _positive_finite(value: object) -> bool:
     )
 
 
-def _pair_key(symbol: str) -> str:
-    """Collapse connector-accepted aliases onto one pair serialization key."""
-
-    base_symbol = symbol.split(":", maxsplit=1)[0]
-    return base_symbol.replace("/", "").upper()
-
-
 def _execution_status(status: OrderStatus) -> ExecutionStatus:
     return {
         OrderStatus.PENDING: ExecutionStatus.PENDING,
@@ -399,6 +393,7 @@ class LiveExecutionCoordinator:
         policy: ExecutionPolicy | None = None,
         clock: Clock | None = None,
         risk_manager: RiskManager | None = None,
+        instrument_symbols: InstrumentSymbols | None = None,
     ) -> None:
         self._exchange = exchange
         self._repository = repository
@@ -406,6 +401,7 @@ class LiveExecutionCoordinator:
         self._policy = policy or ExecutionPolicy()
         self._clock = clock or SystemClock()
         self._risk_manager = risk_manager
+        self._instrument_symbols = instrument_symbols or InstrumentSymbols.passthrough()
         self._orders: dict[str, _ManagedOrder] = {}
         self._client_id_by_order_id: dict[str, str] = {}
         self._pair_locks: dict[str, asyncio.Lock] = {}
@@ -426,7 +422,9 @@ class LiveExecutionCoordinator:
         return tuple(
             order.snapshot()
             for order in self._orders.values()
-            if symbol is None or _pair_key(order.intent.symbol) == _pair_key(symbol)
+            if symbol is None
+            or self._instrument_symbols.correlation_key(order.intent.symbol)
+            == self._instrument_symbols.correlation_key(symbol)
         )
 
     def pending_orders(
@@ -440,7 +438,11 @@ class LiveExecutionCoordinator:
             order.snapshot()
             for order in self._orders.values()
             if not order.status.is_terminal
-            and (symbol is None or _pair_key(order.intent.symbol) == _pair_key(symbol))
+            and (
+                symbol is None
+                or self._instrument_symbols.correlation_key(order.intent.symbol)
+                == self._instrument_symbols.correlation_key(symbol)
+            )
             and (strategy_id is None or order.intent.strategy_id == strategy_id)
             and (include_protective or order.intent.role is ExecutionOrderRole.PRIMARY)
         )
@@ -451,11 +453,16 @@ class LiveExecutionCoordinator:
         *,
         include_protective: bool = False,
     ) -> frozenset[str]:
-        symbol_keys = None if symbols is None else {_pair_key(symbol) for symbol in symbols}
+        symbol_keys = (
+            None
+            if symbols is None
+            else {self._instrument_symbols.correlation_key(symbol) for symbol in symbols}
+        )
         return frozenset(
             order.symbol
             for order in self.pending_orders(include_protective=include_protective)
-            if symbol_keys is None or _pair_key(order.symbol) in symbol_keys
+            if symbol_keys is None
+            or self._instrument_symbols.correlation_key(order.symbol) in symbol_keys
         )
 
     def has_pending_order(
@@ -494,7 +501,9 @@ class LiveExecutionCoordinator:
 
         if not isinstance(intent, OrderIntent):
             raise TypeError("live execution submit requires OrderIntent")
-        lock = self._pair_locks.setdefault(_pair_key(intent.symbol), asyncio.Lock())
+        lock = self._pair_locks.setdefault(
+            self._instrument_symbols.correlation_key(intent.symbol), asyncio.Lock()
+        )
         async with lock:
             if intent.client_order_id in self._orders:
                 raise DuplicateOrderError(
@@ -543,7 +552,7 @@ class LiveExecutionCoordinator:
                 )
                 await self._save_and_flush()
                 raise
-            self._apply_exchange_update(order, acknowledgement)
+            self._apply_exchange_update(order, self._canonical_order(acknowledgement))
             self._replay_unmatched_updates(order)
             await self._save_and_flush()
             return order.snapshot()
@@ -553,6 +562,7 @@ class LiveExecutionCoordinator:
 
         if not isinstance(update, ExchangeOrder):
             raise TypeError("live execution update requires ExchangeOrder")
+        update = self._canonical_order(update)
         order = self._find_order(update)
         if order is None:
             if (
@@ -564,7 +574,8 @@ class LiveExecutionCoordinator:
                 }
                 and any(
                     not pending.status.is_terminal
-                    and _pair_key(pending.intent.symbol) == _pair_key(update.symbol)
+                    and self._instrument_symbols.correlation_key(pending.intent.symbol)
+                    == self._instrument_symbols.correlation_key(update.symbol)
                     for pending in self._orders.values()
                 )
             ):
@@ -573,7 +584,9 @@ class LiveExecutionCoordinator:
                 self._unmatched_updates.append(BufferedExchangeUpdate(now, update))
                 await self._save_and_flush()
             return None
-        lock = self._pair_locks.setdefault(_pair_key(order.intent.symbol), asyncio.Lock())
+        lock = self._pair_locks.setdefault(
+            self._instrument_symbols.correlation_key(order.intent.symbol), asyncio.Lock()
+        )
         async with lock:
             order = self._find_order(update)
             if order is None:
@@ -589,7 +602,9 @@ class LiveExecutionCoordinator:
         order = self._orders.get(client_order_id)
         if order is None:
             raise UnknownOrderError(f"managed order not found: {client_order_id}")
-        lock = self._pair_locks.setdefault(_pair_key(order.intent.symbol), asyncio.Lock())
+        lock = self._pair_locks.setdefault(
+            self._instrument_symbols.correlation_key(order.intent.symbol), asyncio.Lock()
+        )
         async with lock:
             order = self._orders.get(client_order_id)
             if order is None:
@@ -619,7 +634,9 @@ class LiveExecutionCoordinator:
             order = self._orders.get(client_order_id)
             if order is None:
                 continue
-            lock = self._pair_locks.setdefault(_pair_key(order.intent.symbol), asyncio.Lock())
+            lock = self._pair_locks.setdefault(
+                self._instrument_symbols.correlation_key(order.intent.symbol), asyncio.Lock()
+            )
             async with lock:
                 order = self._orders.get(client_order_id)
                 if order is None or order.status.is_terminal or order.deadline > current:
@@ -657,7 +674,7 @@ class LiveExecutionCoordinator:
                     changed.append(order.snapshot())
                     continue
 
-                self._apply_exchange_update(order, observation)
+                self._apply_exchange_update(order, self._canonical_order(observation))
                 self._replay_unmatched_updates(order)
                 await self._save_and_flush()
                 if order.status.is_terminal:
@@ -700,12 +717,15 @@ class LiveExecutionCoordinator:
         self._revision = checkpoint.revision
         self._position_event_sequence = checkpoint.position_event_sequence
         self._pending_events = list(checkpoint.pending_events)
-        self._unmatched_updates = list(checkpoint.unmatched_updates)
+        self._unmatched_updates = [
+            replace(buffered, update=self._canonical_order(buffered.update))
+            for buffered in checkpoint.unmatched_updates
+        ]
         for snapshot in checkpoint.orders:
             timeout = snapshot.deadline - snapshot.created_at
             intent = OrderIntent(
                 client_order_id=snapshot.client_order_id,
-                symbol=snapshot.symbol,
+                symbol=self._instrument_symbols.canonical(snapshot.symbol),
                 side=snapshot.side,
                 order_type=snapshot.order_type,
                 amount=snapshot.amount,
@@ -731,7 +751,9 @@ class LiveExecutionCoordinator:
                 event_sequence=snapshot.event_sequence,
             )
             self._orders[intent.client_order_id] = recovered_order
-            self._pair_locks.setdefault(_pair_key(intent.symbol), asyncio.Lock())
+            self._pair_locks.setdefault(
+                self._instrument_symbols.correlation_key(intent.symbol), asyncio.Lock()
+            )
             if recovered_order.order_id:
                 self._client_id_by_order_id[recovered_order.order_id] = intent.client_order_id
 
@@ -739,10 +761,13 @@ class LiveExecutionCoordinator:
             await self._save_and_flush()
 
         for observation in exchange_snapshot:
+            observation = self._canonical_order(observation)
             matched_order = self._find_order(observation)
             if matched_order is None:
                 continue
-            lock = self._pair_locks[_pair_key(matched_order.intent.symbol)]
+            lock = self._pair_locks[
+                self._instrument_symbols.correlation_key(matched_order.intent.symbol)
+            ]
             async with lock:
                 matched_order = self._find_order(observation)
                 if matched_order is None:
@@ -770,7 +795,9 @@ class LiveExecutionCoordinator:
         if minimum_quantity is not None and not _positive_finite(minimum_quantity):
             raise ValueError("position reconciliation minimum_quantity must be positive and finite")
         symbol = expected.symbol if expected is not None else observed.symbol if observed else ""
-        lock = self._pair_locks.setdefault(_pair_key(symbol), asyncio.Lock())
+        lock = self._pair_locks.setdefault(
+            self._instrument_symbols.correlation_key(symbol), asyncio.Lock()
+        )
         async with lock:
             if (
                 observed is not None
@@ -789,7 +816,8 @@ class LiveExecutionCoordinator:
                     (
                         order.last_fill_at
                         for order in self._orders.values()
-                        if _pair_key(order.intent.symbol) == _pair_key(expected.symbol)
+                        if self._instrument_symbols.correlation_key(order.intent.symbol)
+                        == self._instrument_symbols.correlation_key(expected.symbol)
                         and order.last_fill_at is not None
                     ),
                     default=None,
@@ -820,7 +848,7 @@ class LiveExecutionCoordinator:
                 None if observed is None else observed.direction,
                 None if observed is None else observed.position_amount,
             )
-            key = _pair_key(symbol)
+            key = self._instrument_symbols.correlation_key(symbol)
             changed = self._emitted_position_evidence.get(key) != evidence
             if kind is PositionReconciliationKind.MATCHED:
                 self._emitted_position_evidence.pop(key, None)
@@ -881,6 +909,12 @@ class LiveExecutionCoordinator:
             return self._orders[update.client_order_id]
         client_order_id = self._client_id_by_order_id.get(str(update.order_id))
         return self._orders.get(client_order_id) if client_order_id is not None else None
+
+    def _canonical_order(self, update: ExchangeOrder) -> ExchangeOrder:
+        """Translate only the identity label; venue quantities and status stay authoritative."""
+
+        canonical = self._instrument_symbols.canonical(update.symbol)
+        return update if canonical == update.symbol else replace(update, symbol=canonical)
 
     def _apply_exchange_update(self, order: _ManagedOrder, update: ExchangeOrder) -> None:
         update_time = require_utc_datetime(update.updated_at, "exchange order updated_at")
@@ -1029,7 +1063,11 @@ class LiveExecutionCoordinator:
         self._position_event_sequence += 1
         self._pending_events.append(
             ExecutionEvent(
-                event_id=f"position:{_pair_key(symbol)}:{self._position_event_sequence}",
+                event_id=(
+                    "position:"
+                    f"{self._instrument_symbols.correlation_key(symbol)}:"
+                    f"{self._position_event_sequence}"
+                ),
                 kind=ExecutionEventKind.POSITION_RECONCILIATION_REQUIRED,
                 severity=(
                     ExecutionEventSeverity.WARNING

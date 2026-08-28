@@ -20,7 +20,7 @@ import logging
 import signal
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -30,6 +30,7 @@ from ohlryn.application.live.config import load_live_run_config
 from ohlryn.application.live.doctor import describe
 from ohlryn.application.live.errors import (
     LiveApplicationError,
+    LiveConfigError,
     LivePluginError,
     LiveVenueError,
     SafetyControlError,
@@ -74,6 +75,7 @@ from ohlryn.live import (
     ExecutionPolicy,
     ExecutionRepository,
     IExchange,
+    InstrumentSymbols,
     InvalidClientOrderIdentity,
     LiveExecutionCoordinator,
     MarginMode,
@@ -181,6 +183,7 @@ class LiveApplication:
         self._order_command_refusal_streak = 0
         self._external_order_ids: set[tuple[str, str, str]] = set()
         self._logged_position_evidence: dict[str, tuple[object, ...]] = {}
+        self._instrument_symbols = InstrumentSymbols.passthrough()
         # The operator's own limits, per strategy, read once. Empty for a
         # config that states none, which is every config that has not asked to
         # be bounded.
@@ -199,6 +202,20 @@ class LiveApplication:
         config = self._composition.config
         recorder: RuntimeObservationRecorder | None = None
         try:
+            instruments = sorted(
+                {instrument for shared in config.strategies for instrument in shared.instrument_ids}
+            )
+            # Pure config and symbol spelling checks happen before this process
+            # acquires a runtime directory or opens durable state.  The same
+            # immutable instance then crosses both application ingress seams.
+            try:
+                instrument_symbols = InstrumentSymbols.bind(
+                    instruments, self._composition.venue.clean_symbol
+                )
+            except ValueError as exc:
+                raise LiveConfigError(str(exc)) from exc
+            self._instrument_symbols = instrument_symbols
+
             async with AsyncExitStack() as stack:
                 runtime = stack.enter_context(RuntimeDirectory(config.runtime.directory).acquired())
                 recorder = RuntimeObservationRecorder(runtime.directory)
@@ -221,6 +238,8 @@ class LiveApplication:
                         runtime,
                         notifier,
                         recorder,
+                        instruments=instruments,
+                        instrument_symbols=instrument_symbols,
                         max_ticks=max_ticks,
                     )
                 except Exception as exc:
@@ -249,11 +268,12 @@ class LiveApplication:
         notifier: Notifier,
         recorder: RuntimeObservationRecorder,
         *,
+        instruments: Sequence[str],
+        instrument_symbols: InstrumentSymbols,
         max_ticks: int | None,
     ) -> LiveRunSummary:
         """Everything a run acquires once there is somewhere to report it."""
 
-        config = self._composition.config
         venue = self._composition.venue
         # Bound before the body rather than inside it: a teardown callback that
         # swallowed an exception would otherwise turn a failed run into an
@@ -283,6 +303,7 @@ class LiveApplication:
                 repository,
                 LedgerFedSink(ledger, event_sink, self._leverage_by_strategy()),
                 policy=self._execution_policy(),
+                instrument_symbols=instrument_symbols,
             )
             # Opened before recovery reads the venue, so an order that fills
             # while the run is still starting is heard rather than waited for.
@@ -292,9 +313,6 @@ class LiveApplication:
             # pushes none: every read finds nothing there and fetches, which is
             # what every read did before there was a cache.
             prices = MarkPriceCache()
-            instruments = sorted(
-                {instrument for shared in config.strategies for instrument in shared.instrument_ids}
-            )
             market = market_stream_binding(venue, instruments)
             if market is not None:
                 quotes = StreamedPrices(market, prices)
@@ -563,7 +581,11 @@ class LiveApplication:
     ) -> None:
         """Durably classify each changed gap between ledger and venue state."""
 
-        by_symbol = {position.symbol: position for position in observed}
+        canonical = (
+            replace(position, symbol=self._instrument_symbols.canonical(position.symbol))
+            for position in observed
+        )
+        by_symbol = {position.symbol: position for position in canonical}
         symbols = sorted(
             {
                 *by_symbol,

@@ -23,8 +23,12 @@ from ohlryn.application.live.streams import (
 from ohlryn.live import (
     ExchangeOrder,
     ExchangePositionSide,
+    ExecutionStatus,
+    InstrumentSymbols,
+    LiveExecutionCoordinator,
     MarketStreamBinding,
     MarkPrice,
+    OrderIntent,
     OrderSide,
     OrderStatus,
     OrderStreamBinding,
@@ -97,6 +101,78 @@ class _Coordinator:
             raise RuntimeError("the coordinator refused it")
         self.applied.append(update)
         return None
+
+
+class _Repository:
+    def __init__(self) -> None:
+        self.checkpoint = None
+
+    async def load_checkpoint(self):
+        return self.checkpoint
+
+    async def save_checkpoint(self, checkpoint) -> None:
+        self.checkpoint = checkpoint
+
+
+class _Sink:
+    async def emit(self, event) -> None:
+        return None
+
+
+class _PendingExchange:
+    async def create_order(self, **kwargs) -> ExchangeOrder:
+        return ExchangeOrder(
+            order_id="1",
+            client_order_id=kwargs["client_order_id"],
+            symbol="DOGEUSDT",
+            status=OrderStatus.PENDING,
+            type=OrderType(kwargs["order_type"]),
+            side=OrderSide(kwargs["side"]),
+            position_side=ExchangePositionSide.BOTH,
+            price=kwargs["price"] or 0.0,
+            avg_price=0.0,
+            orig_qty=kwargs["amount"],
+            exec_qty=0.0,
+            exec_quote=0.0,
+            time_in_force=TimeInForce.GTC,
+            updated_at=_NOW,
+        )
+
+
+class _ParsingManager(_Manager):
+    def __init__(self, parser) -> None:
+        super().__init__()
+        self._parser = parser
+
+    def parse_order_streams(self, stream_data: StreamData):
+        return self._parser.parse_order_streams(stream_data)
+
+
+def _doge_symbols() -> InstrumentSymbols:
+    return InstrumentSymbols.bind(
+        ("DOGE/USDT:USDT",),
+        lambda symbol: symbol.split(":", maxsplit=1)[0].replace("/", ""),
+    )
+
+
+async def _managed_doge(order_type: OrderType = OrderType.MARKET) -> LiveExecutionCoordinator:
+    coordinator = LiveExecutionCoordinator(
+        exchange=_PendingExchange(),  # type: ignore[arg-type]
+        repository=_Repository(),
+        event_sink=_Sink(),
+        instrument_symbols=_doge_symbols(),
+    )
+    await coordinator.submit(
+        OrderIntent(
+            client_order_id="client-doge",
+            symbol="DOGE/USDT:USDT",
+            side=OrderSide.BUY,
+            order_type=order_type,
+            amount=1.0,
+            price=None if order_type is OrderType.MARKET else 0.2,
+        )
+    )
+    return coordinator
 
 
 def _event() -> StreamData:
@@ -423,6 +499,116 @@ def test_an_ordinary_order_event_is_still_read_as_one() -> None:
 
     assert order.client_order_id == "ohlryn:1"
     assert order.status is OrderStatus.FILLED
+
+
+async def test_binance_ordinary_private_order_reaches_the_coordinator_canonically() -> None:
+    coordinator = await _managed_doge()
+    manager = _ParsingManager(_binance_manager())
+    fills = StreamedFills(
+        OrderStreamBinding(manager=manager, order_events=("ORDER_TRADE_UPDATE",)), coordinator
+    )
+    frame = StreamData(
+        stream="ORDER_TRADE_UPDATE",
+        timestamp=0,
+        data={
+            "o": {
+                "i": 77,
+                "c": "client-doge",
+                "s": "DOGEUSDT",
+                "X": "FILLED",
+                "o": "MARKET",
+                "S": "BUY",
+                "p": "0",
+                "ap": "0.2",
+                "q": "1",
+                "z": "1",
+                "l": "1",
+                "L": "0.2",
+                "T": int(_NOW.timestamp() * 1000),
+            }
+        },
+    )
+
+    await fills.open()
+    await manager.handlers["ORDER_TRADE_UPDATE"](frame)
+
+    snapshot = coordinator.get_order("client-doge")
+    assert snapshot is not None
+    assert snapshot.symbol == "DOGE/USDT:USDT"
+    assert snapshot.status is ExecutionStatus.FILLED
+
+
+async def test_binance_algo_private_order_reaches_the_coordinator_canonically() -> None:
+    coordinator = await _managed_doge(OrderType.STOP_MARKET)
+    manager = _ParsingManager(_binance_manager())
+    fills = StreamedFills(
+        OrderStreamBinding(manager=manager, order_events=("ALGO_UPDATE",)), coordinator
+    )
+    frame = _algo_frame(
+        "TRIGGERED",
+        caid="client-doge",
+        s="DOGEUSDT",
+        S="BUY",
+        tp="0.19",
+        ap="0.2",
+        q="1",
+        aq="1",
+        T=int(_NOW.timestamp() * 1000),
+    )
+
+    await fills.open()
+    await manager.handlers["ALGO_UPDATE"](frame)
+
+    snapshot = coordinator.get_order("client-doge")
+    assert snapshot is not None
+    assert snapshot.symbol == "DOGE/USDT:USDT"
+    assert snapshot.status is ExecutionStatus.FILLED
+
+
+async def test_bybit_private_order_batch_canonicalizes_owned_rows_without_adopting_external() -> (
+    None
+):
+    from ohlryn.live import BybitStreamManager, Secret, StreamType
+
+    coordinator = await _managed_doge(OrderType.LIMIT)
+    parser = BybitStreamManager(
+        stream_type=StreamType.PRIVATE,
+        api_key=Secret("k"),
+        secret_key=Secret("s"),
+    )
+    manager = _ParsingManager(parser)
+    fills = StreamedFills(
+        OrderStreamBinding(manager=manager, order_events=("order",), subscriptions=("order",)),
+        coordinator,
+    )
+    row = {
+        "orderId": "bybit-1",
+        "orderLinkId": "client-doge",
+        "symbol": "DOGEUSDT",
+        "orderStatus": "Filled",
+        "orderType": "Limit",
+        "side": "Buy",
+        "positionIdx": 0,
+        "price": "0.2",
+        "avgPrice": "0.2",
+        "qty": "1",
+        "cumExecQty": "1",
+        "cumExecValue": "0.2",
+        "cumFeeDetail": {},
+        "timeInForce": "GTC",
+        "updatedTime": str(int(_NOW.timestamp() * 1000)),
+    }
+    external = {**row, "orderId": "manual-1", "orderLinkId": "manual-client"}
+    frame = StreamData(stream="order", timestamp=0, data={"data": [row, external]})
+
+    await fills.open()
+    await manager.handlers["order"](frame)
+
+    snapshot = coordinator.get_order("client-doge")
+    assert snapshot is not None
+    assert snapshot.symbol == "DOGE/USDT:USDT"
+    assert snapshot.status is ExecutionStatus.FILLED
+    assert [order.client_order_id for order in coordinator.orders()] == ["client-doge"]
 
 
 # --- prices ----------------------------------------------------------------

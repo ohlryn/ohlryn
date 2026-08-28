@@ -466,6 +466,98 @@ def test_startup_position_reconciliation_becomes_durable_observation_evidence(
     assert reconciliations[-1].observed_quantity == 1.5
 
 
+def test_startup_reconciles_a_binance_wire_position_with_its_canonical_ledger_identity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _fixture_config(tmp_path, monkeypatch, strategy=_QUIET_STRATEGY)
+    document = json.loads(config.read_text(encoding="utf-8"))
+    document["strategies"][0]["instrument_ids"] = ["DOGE/USDT:USDT"]
+    config.write_text(json.dumps(document), encoding="utf-8")
+
+    store = SqliteTradeStore(tmp_path / "runtime" / "trades.db")
+    asyncio.run(
+        store.save_trade(
+            Trade(
+                pair="DOGE/USDT:USDT",
+                entry_date=datetime(2026, 8, 27, 5, 30, tzinfo=UTC),
+                entry_price=0.2,
+                side=PositionSide.LONG,
+                stake_amount=20,
+                amount=100,
+                leverage=1,
+                strategy_id="demo",
+            )
+        )
+    )
+    store.close()
+    monkeypatch.setenv("OHLRYN_TEST_POSITION", "100")
+    monkeypatch.setenv("OHLRYN_TEST_POSITION_SYMBOL", "DOGEUSDT")
+
+    assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
+
+    reconciliations = [
+        event for event in _events(tmp_path) if event["kind"] == "position_reconciliation_required"
+    ]
+    assert reconciliations == []
+
+
+def test_duplicate_venue_symbols_refuse_startup_before_the_first_private_read(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys,
+) -> None:
+    config = _fixture_config(tmp_path, monkeypatch, strategy=_QUIET_STRATEGY)
+    document = json.loads(config.read_text(encoding="utf-8"))
+    document["strategies"][0]["instrument_ids"] = [
+        "DOG/EUSDT:EUSDT",
+        "DOGE/USDT:USDT",
+    ]
+    config.write_text(json.dumps(document), encoding="utf-8")
+    monkeypatch.setenv("OHLRYN_TEST_PRIVATE_READ_REFUSES", "1")
+
+    assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 2
+
+    assert "collapse to the same venue symbol" in capsys.readouterr().err
+
+
+def test_noncanonical_configured_symbol_refuses_before_venue_initialization(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys,
+) -> None:
+    config = _fixture_config(tmp_path, monkeypatch, strategy=_QUIET_STRATEGY)
+    document = json.loads(config.read_text(encoding="utf-8"))
+    document["strategies"][0]["instrument_ids"] = ["DOGEUSDT"]
+    config.write_text(json.dumps(document), encoding="utf-8")
+    monkeypatch.setenv("OHLRYN_TEST_PRIVATE_READ_REFUSES", "1")
+
+    assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 2
+
+    assert "Ohlryn canonical naming" in capsys.readouterr().err
+    assert not (tmp_path / "runtime" / "trades.db").exists()
+
+
+def test_unknown_external_position_stays_unmanaged_and_does_not_stop_the_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _fixture_config(tmp_path, monkeypatch, strategy=_QUIET_STRATEGY)
+    document = json.loads(config.read_text(encoding="utf-8"))
+    document["strategies"][0]["instrument_ids"] = ["DOGE/USDT:USDT"]
+    config.write_text(json.dumps(document), encoding="utf-8")
+    monkeypatch.setenv("OHLRYN_TEST_POSITION", "5")
+    monkeypatch.setenv("OHLRYN_TEST_POSITION_SYMBOL", "MANUALUSDT")
+
+    assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
+
+    reconciliations = [
+        event for event in _events(tmp_path) if event["kind"] == "position_reconciliation_required"
+    ]
+    assert reconciliations
+    assert {event["symbol"] for event in reconciliations} == {"MANUALUSDT"}
+
+
 def test_a_venue_that_refuses_at_startup_is_reported_as_an_error_not_a_traceback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
 ) -> None:
@@ -698,6 +790,12 @@ class ProbingVenue(DemoVenue):
         self._write(False)
 
 
+    async def initialize(self):
+        if os.environ.get("OHLRYN_TEST_PRIVATE_READ_REFUSES"):
+            raise AssertionError("venue initialization must not happen")
+        await super().initialize()
+
+
     def _write(self, closed):
         with open(self._probe, "w", encoding="utf-8") as handle:
             json.dump({"closed": closed}, handle)
@@ -707,11 +805,13 @@ class ProbingVenue(DemoVenue):
         self._write(True)
 
     async def get_positions(self):
+        if os.environ.get("OHLRYN_TEST_PRIVATE_READ_REFUSES"):
+            raise AssertionError("private position read must not happen")
         quantity = os.environ.get("OHLRYN_TEST_POSITION")
         if quantity is None:
             return []
         return [ExchangePosition(
-            symbol="BTC/USDT:USDT",
+            symbol=os.environ.get("OHLRYN_TEST_POSITION_SYMBOL", "BTC/USDT:USDT"),
             leverage=1,
             mark_price=100,
             avg_price=100,

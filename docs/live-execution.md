@@ -35,6 +35,63 @@ boundary. The coordinator delegates the two engine questions; it does not
 define a second risk implementation or silently resize an accepted
 `OrderIntent`.
 
+## Instrument identity boundary
+
+The configured instrument id is the application, strategy, ledger, and
+coordinator identity. A connector still sends and parses the venue spelling.
+One immutable `InstrumentSymbols` registry translates only when an account or
+order observation enters the application.
+
+### Canonical instrument naming policy
+
+Ohlryn live configuration uses its own canonical pair policy based on the
+[CCXT unified contract naming convention](https://docs.ccxt.com/#/README?id=contract-naming-conventions).
+The pair itself states the market; there is no second market-type flag that can
+disagree with it. This is an Ohlryn contract and does not imply a runtime or
+configuration dependency on another trading framework. The shipped Binance
+USD-M and Bybit linear connectors trade linear perpetuals, so the live policy
+accepts only that market identity. Spot, inverse contracts, dated futures, and
+options require an explicit connector market-capability contract before this
+policy can expand.
+
+| Market identity | Configured canonical form | Example | Live validation |
+| --- | --- | --- | --- |
+| linear perpetual | `BASE/QUOTE:QUOTE` | `BTC/USDT:USDT` | uppercase alphanumeric currency codes; settlement must equal quote |
+| venue transport | exchange spelling | `BTCUSDT` | never valid as a configured canonical id; registered only as a wire alias |
+| unmanaged observation | any venue-reported symbol not registered above | `MANUALUSDT` | preserved byte-for-byte; naming validation does not adopt or reject external activity |
+
+Configured ids are validated before connector initialization. Symbol
+correlation may remove separators and uppercase legacy aliases, but that key is
+not an application identity and never relaxes the configured-id policy.
+
+| Boundary | Connector input | Application output | Unknown symbol |
+| --- | --- | --- | --- |
+| startup bind | configured ids + `IExchange.clean_symbol()` | canonical ↔ venue registry | not registered |
+| REST positions | `ExchangePosition.symbol` such as `DOGEUSDT` | runner reconciliation sees `DOGE/USDT:USDT` | preserved unchanged as unmanaged |
+| REST submit ACK / poll / recovery | `ExchangeOrder.symbol` in venue spelling | coordinator snapshot and checkpoint use the configured id | preserved; order ownership still comes from client/order id |
+| private order WebSocket | Binance ordinary/algo or every row in a Bybit batch | `StreamedFills` feeds the same coordinator ingress | preserved and never adopted by symbol alone |
+| market WebSocket and price cache | venue topic/key such as `dogeusdt@markPrice@1s` | unchanged transport key | unchanged |
+
+The registry is bound before `IExchange.initialize()`. Binance initialization
+may make a signed account-limit read, so this ordering is what guarantees that
+two configured ids which collapse to one venue symbol are rejected before the
+first private account read or write. The registry changes identity labels only:
+venue quantity, status, fills, and fees remain authoritative.
+
+### Initialization decision log
+
+| Date | Decision | Reason | Future connector rule |
+| --- | --- | --- | --- |
+| 2026-08-28 | treat synchronous `IExchange.clean_symbol()` as a pre-session contract and bind once before `initialize()` | enforces collision refusal before Binance can make signed initialization reads, without splitting `IExchange` lifecycle or adding a decorator | a venue whose spelling truly requires initialized metadata needs a separate minimal lifecycle-contract review; Binance and Bybit get no speculative phase abstraction |
+
+| Official contract checked 2026-08-28 | Symbol/batch evidence used by fixtures |
+| --- | --- |
+| [Binance USD-M User Data Streams](https://developers.binance.info/en/docs/products/derivatives-trading-usds-futures/user-data-streams) and [schemas](https://developers.binance.info/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/ws-streams/~schemas) | `ORDER_TRADE_UPDATE` and `ALGO_UPDATE` carry an order object whose `s` is the venue symbol; new optional fields are ignored safely |
+| [Binance USD-M changelog](https://developers.binance.info/en/docs/products/derivatives-trading-usds-futures/change-log) | 2026-08 changes add optional account/algo fields without changing symbol ownership |
+| [Bybit Get Position Info](https://bybit-exchange.github.io/docs/v5/position) | each position row carries `symbol`, documented with `BTCUSDT`-style venue spelling |
+| [Bybit private Order stream](https://bybit-exchange.github.io/docs/v5/websocket/private/order) | `data` is an array and every order row carries `symbol`, `orderId`, and `orderLinkId` |
+| [Bybit private Position stream](https://bybit-exchange.github.io/docs/v5/websocket/private/position) and [V5 changelog](https://bybit-exchange.github.io/docs/changelog/v5) | position pushes use an array of symbol-bearing rows; newly added optional fields remain safe to ignore |
+
 ## Order identity and state
 
 An `OrderIntent` is one semantic attempt with an explicit `client_order_id`.

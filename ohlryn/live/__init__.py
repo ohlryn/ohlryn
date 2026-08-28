@@ -62,6 +62,7 @@ from ohlryn.live.execution import (
     SystemClock,
     UnknownOrderError,
 )
+from ohlryn.live.instruments import InstrumentSymbols
 from ohlryn.live.models import (
     AccountBalance,
     ConnectionState,
@@ -120,6 +121,7 @@ __all__ = [
     "ExecutionStatus",
     "IExchange",
     "InvalidClientOrderIdentity",
+    "InstrumentSymbols",
     "LiveDependencyError",
     "LiveError",
     "OrderSubmissionError",

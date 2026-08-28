@@ -102,7 +102,9 @@ class IExchange(ABC):
 
         Ohlryn spells a perpetual with its settlement currency; exchanges want
         the bare symbol. Both spellings are accepted so a caller may pass
-        either.
+        either. This synchronous normalization is available before
+        :meth:`initialize` so configuration collisions can be rejected before
+        a connector makes private account requests.
         """
 
         base_symbol = symbol.split(":")[0] if ":" in symbol else symbol
