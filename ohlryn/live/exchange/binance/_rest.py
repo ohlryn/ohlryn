@@ -95,7 +95,7 @@ _SERVER_TIME_ENDPOINT: Final = "/fapi/v1/time"
 _ORDER_NOT_FOUND: Final = -2013
 _UNKNOWN_ERROR: Final = -1000
 _DEFINITIVE_SUBMISSION_REJECTIONS: Final = frozenset(
-    {-1008, -1021, -1022, -2010, -2019, -2021, -2022}
+    {-1008, -1021, -1022, -1102, -2010, -2019, -2021, -2022}
 )
 _DEFINITIVE_SUBMISSION_FAILURE_MESSAGES: Final = frozenset(
     {
@@ -112,7 +112,10 @@ _MAX_RETRIES: Final = 5
 # a fallback for a missing field, not a rule this package asserts.
 _DEFAULT_MIN_NOTIONAL: Final = "5.0"
 
-_ALGO_ORDER_TYPES: Final = frozenset({"stop_market", "take_profit_market", "trailing_stop_market"})
+_TRIGGER_PRICE_ALGO_ORDER_TYPES: Final = frozenset({"stop_market", "take_profit_market"})
+# Trailing stops share the algo endpoint but use callbackRate and optional
+# activatePrice from params rather than the triggerPrice contract above.
+_ALGO_ORDER_TYPES: Final = _TRIGGER_PRICE_ALGO_ORDER_TYPES | {"trailing_stop_market"}
 _CLIENT_ORDER_ID_PATTERN: Final = re.compile(r"^[.A-Za-z0-9_:/-]{1,36}$")
 _KNOWN_ALGO_STATUSES: Final = frozenset(
     {"NEW", "WORKING", "TRIGGERED", "FINISHED", "CANCELED", "CANCELLED", "EXPIRED", "REJECTED"}
@@ -1106,9 +1109,11 @@ class BinanceFuturesClient(IExchange):
                 raise ValueError("price is required for limit orders")
             payload["price"] = self.round_price(symbol, price)
             payload["timeInForce"] = "GTC"
-        elif order_type.lower() == "stop_market":
+        elif order_type.lower() in _TRIGGER_PRICE_ALGO_ORDER_TYPES:
             if price is None:
-                raise ValueError("price (trigger price) is required for stop_market orders")
+                raise ValueError(
+                    f"price (trigger price) is required for {order_type.lower()} orders"
+                )
             payload["triggerPrice"] = self.round_price(symbol, price)
 
         if params:

@@ -255,6 +255,29 @@ async def test_create_order_maps_documented_definitive_refusals(fixture: dict) -
     assert len(session.requests) == 1
 
 
+async def test_missing_conditional_parameter_is_a_definitive_rejection() -> None:
+    client, session = with_instruments_client(
+        error(
+            -1102,
+            "Mandatory parameter 'triggerprice' was not sent, was empty/null, or malformed.",
+        )
+    )
+
+    with pytest.raises(DefinitiveOrderRejection) as caught:
+        await client.create_order(
+            "BTC/USDT:USDT",
+            "sell",
+            "take_profit_market",
+            1.0,
+            client_order_id="oh1_" + "c" * 32,
+            price=21_000,
+            reduce_only=True,
+        )
+
+    assert caught.value.code == -1102
+    assert len(session.requests) == 1
+
+
 @pytest.mark.parametrize("fixture", _SUBMISSION_FIXTURES["binance"]["ambiguous"])
 async def test_create_order_maps_documented_unknown_outcomes_as_ambiguous(
     fixture: dict,
@@ -1167,6 +1190,40 @@ async def test_conditional_order_uses_and_echoes_the_owned_client_algo_id() -> N
     assert session.params_at(0)["clientAlgoId"] == client_id
     assert "newClientOrderId" not in session.params_at(0)
     assert order.client_order_id == client_id
+
+
+@pytest.mark.parametrize(
+    ("side", "order_type", "trigger_price"),
+    [
+        pytest.param("buy", "stop_market", 21_000, id="short-stop-loss"),
+        pytest.param("sell", "stop_market", 19_000, id="long-stop-loss"),
+        pytest.param("buy", "take_profit_market", 19_000, id="short-take-profit"),
+        pytest.param("sell", "take_profit_market", 21_000, id="long-take-profit"),
+    ],
+)
+async def test_conditional_market_order_sends_its_trigger_price_to_the_algo_endpoint(
+    side: str,
+    order_type: str,
+    trigger_price: int,
+) -> None:
+    client_id = f"oh1_{side}_{order_type}"
+    client, session = with_instruments_client(
+        {"algoId": 78, "clientAlgoId": client_id, "algoStatus": "NEW"}
+    )
+
+    await client.create_order(
+        "BTC/USDT:USDT",
+        side,
+        order_type,
+        1.0,
+        client_order_id=client_id,
+        price=trigger_price,
+        reduce_only=True,
+    )
+
+    assert session.requests[0]["url"].endswith("/fapi/v1/algoOrder")
+    assert session.params_at(0)["type"] == order_type.upper()
+    assert session.params_at(0)["triggerPrice"] == f"{trigger_price:.2f}"
 
 
 @pytest.mark.parametrize(

@@ -2,6 +2,7 @@
   "checked_at": "2026-08-28",
   "sources": {
     "binance_new_order": "https://developers.binance.com/docs/derivatives/usds-margined-futures/trade/rest-api/New-Order",
+    "binance_new_algo_order": "https://developers.binance.com/docs/derivatives/usds-margined-futures/trade/rest-api/New-Algo-Order",
     "binance_errors": "https://developers.binance.com/docs/derivatives/usds-margined-futures/error-code",
     "binance_general_info": "https://developers.binance.com/docs/derivatives/usds-margined-futures/general-info",
     "bybit_place_order": "https://bybit-exchange.github.io/docs/v5/order/create-order",
@@ -12,6 +13,7 @@
     "definitive": [
       {"status": 400, "body": {"code": -1021, "msg": "Timestamp for this request is outside of the recvWindow."}},
       {"status": 400, "body": {"code": -1022, "msg": "Signature for this request is not valid."}},
+      {"status": 400, "body": {"code": -1102, "msg": "A mandatory parameter was not sent, was empty/null, or malformed."}},
       {"status": 400, "body": {"code": -2010, "msg": "NEW_ORDER_REJECTED"}},
       {"status": 503, "body": {"code": -1008, "msg": "Request throttled by system-level protection. Reduce-only/close-position orders are exempt. Please try again."}},
       {"status": 503, "body": {"code": -1000, "msg": "Service Unavailable."}},

@@ -65,6 +65,15 @@ _DEFINITIVE_SUBMISSION_REJECTIONS: Final = frozenset(
     {10001, 10002, 10004, 110003, 110007, 110017, 110020}
 )
 _CLIENT_ORDER_ID_PATTERN: Final = re.compile(r"^[A-Za-z0-9_-]{1,36}$")
+_CONDITIONAL_MARKET_TRIGGER_DIRECTIONS: Final = {
+    ("stop_market", "buy"): 1,
+    ("stop_market", "sell"): 2,
+    ("take_profit_market", "buy"): 2,
+    ("take_profit_market", "sell"): 1,
+}
+_CONDITIONAL_MARKET_ORDER_TYPES: Final = frozenset(
+    order_type for order_type, _side in _CONDITIONAL_MARKET_TRIGGER_DIRECTIONS
+)
 
 
 def _validate_client_order_id(value: object) -> None:
@@ -762,6 +771,8 @@ class BybitFuturesClient(IExchange):
         params: dict | None = None,
         reduce_only: bool = False,
     ) -> ExchangeOrder:
+        order_type_key = order_type.lower()
+        side_key = side.lower()
         if params and "orderLinkId" in params:
             raise ValueError("Bybit orderLinkId must be passed through client_order_id, not params")
         if params and "reduceOnly" in params:
@@ -773,24 +784,28 @@ class BybitFuturesClient(IExchange):
         payload: dict[str, Any] = {
             "category": "linear",
             "symbol": self.clean_symbol(symbol),
-            "side": side.capitalize(),
-            "orderType": order_type.capitalize(),
+            "side": side_key.capitalize(),
+            "orderType": order_type_key.capitalize(),
             "qty": quantity,
         }
         if reduce_only:
             payload["reduceOnly"] = True
-        if order_type.lower() == "limit":
+        if order_type_key == "limit":
             if price is None:
                 raise ValueError("price is required for limit orders")
             payload.update({"price": self.round_price(symbol, price), "timeInForce": "GTC"})
-        elif order_type.lower() == "stop_market":
+        elif order_type_key in _CONDITIONAL_MARKET_ORDER_TYPES:
+            if side_key not in {"buy", "sell"}:
+                raise ValueError("Bybit conditional order side must be buy or sell")
             if price is None:
-                raise ValueError("price is required for stop_market orders")
+                raise ValueError(f"price is required for {order_type_key} orders")
             payload.update(
                 {
                     "orderType": "Market",
                     "triggerPrice": self.round_price(symbol, price),
-                    "triggerDirection": "1" if side.lower() == "buy" else "2",
+                    "triggerDirection": _CONDITIONAL_MARKET_TRIGGER_DIRECTIONS[
+                        (order_type_key, side_key)
+                    ],
                 }
             )
         if params:
@@ -838,8 +853,8 @@ class BybitFuturesClient(IExchange):
                 client_order_id=acknowledged_client_id,
                 symbol=self.clean_symbol(symbol),
                 status=OrderStatus.PENDING,
-                type=OrderType(order_type.upper()),
-                side=OrderSide(side.upper()),
+                type=OrderType(order_type_key.upper()),
+                side=OrderSide(side_key.upper()),
                 position_side=_position_side(payload.get("positionIdx")),
                 price=price or 0.0,
                 avg_price=0.0,

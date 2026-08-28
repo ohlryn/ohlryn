@@ -592,6 +592,65 @@ async def test_primary_decrease_and_account_protector_have_distinct_wire_flags()
     assert protector["reduceOnly"] is True
 
 
+@pytest.mark.parametrize(
+    ("side", "order_type", "trigger_price", "trigger_direction"),
+    [
+        pytest.param("buy", "stop_market", 21_000, 1, id="short-stop-loss-rises"),
+        pytest.param("sell", "stop_market", 19_000, 2, id="long-stop-loss-falls"),
+        pytest.param("buy", "take_profit_market", 19_000, 2, id="short-take-profit-falls"),
+        pytest.param("sell", "take_profit_market", 21_000, 1, id="long-take-profit-rises"),
+    ],
+)
+async def test_long_and_short_protectors_use_bybit_conditional_market_wire(
+    side: str,
+    order_type: str,
+    trigger_price: int,
+    trigger_direction: int,
+) -> None:
+    client_id = f"protector-{side}-{order_type}"
+    client, session = order_client_with(
+        FakeResponse(
+            {
+                "retCode": 0,
+                "retMsg": "OK",
+                "result": {"orderId": "order-1", "orderLinkId": client_id},
+                "time": 1_700_000_000_123,
+            }
+        )
+    )
+
+    await client.create_order(
+        "BTC/USDT:USDT",
+        side,
+        order_type,
+        0.1,
+        client_order_id=client_id,
+        price=trigger_price,
+        reduce_only=True,
+    )
+
+    payload = json.loads(session.requests[0]["data"])
+    assert payload["orderType"] == "Market"
+    assert payload["triggerPrice"] == f"{trigger_price:.2f}"
+    assert payload["triggerDirection"] == trigger_direction
+
+
+async def test_conditional_order_rejects_an_unknown_side_before_transport() -> None:
+    client, session = order_client_with()
+
+    with pytest.raises(ValueError, match="conditional order side"):
+        await client.create_order(
+            "BTC/USDT:USDT",
+            "hold",
+            "stop_market",
+            0.1,
+            price=21_000,
+            reduce_only=True,
+        )
+
+    assert session.requests == []
+
+
 async def test_reduce_only_cannot_be_smuggled_through_bybit_params() -> None:
     client, session = order_client_with()
 

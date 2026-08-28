@@ -8,10 +8,13 @@ from typing import Any
 import pytest
 
 from ohlryn.live import (
+    AsyncRateLimiter,
     BinanceStreamManager,
     BybitFuturesClient,
     BybitStreamManager,
+    DefinitiveOrderRejection,
     ExchangeOrder,
+    ExecutionOrderRole,
     ExecutionStatus,
     LiveExecutionCoordinator,
     OrderIntent,
@@ -25,9 +28,12 @@ from ohlryn.models.trade import OrderType
 from tests._bybit_fixtures import FakeResponse as BybitResponse
 from tests._bybit_fixtures import FakeSession as BybitSession
 from tests._live_fixtures import client_with as binance_with
+from tests._live_fixtures import error as binance_error
+from tests._live_fixtures import exchange_info as binance_exchange_info
 from tests._live_fixtures import order_row as binance_order
 from tests._live_fixtures import order_trade_update
 from tests._live_fixtures import user_trade as binance_trade
+from tests._live_fixtures import with_instruments as binance_with_instruments
 
 _CLIENT_ORDER_ID = "oh1_" + "a" * 32
 
@@ -236,6 +242,48 @@ async def test_pre_ack_algo_checkpoint_recovers_by_the_owned_client_id_without_r
     assert order.order_id == "77"
     assert order.status is ExecutionStatus.PENDING
     assert recovery_exchange.created == 0
+
+
+async def test_binance_missing_trigger_rejection_is_terminal_without_a_phantom_cancel() -> None:
+    client, session = binance_with(
+        binance_error(
+            -1102,
+            "Mandatory parameter 'triggerprice' was not sent, was empty/null, or malformed.",
+        )
+    )
+    binance_with_instruments(client, binance_exchange_info())
+    client.rate_limiter = AsyncRateLimiter(max_calls=300, period=10.0)
+    coordinator = LiveExecutionCoordinator(
+        exchange=client,
+        repository=MemoryRepository(),
+        event_sink=NullSink(),
+    )
+
+    with pytest.raises(DefinitiveOrderRejection):
+        await coordinator.submit(
+            OrderIntent(
+                client_order_id=_CLIENT_ORDER_ID,
+                symbol="BTC/USDT:USDT",
+                side=OrderSide.SELL,
+                order_type=OrderType.TAKE_PROFIT_MARKET,
+                amount=1.0,
+                price=21_000,
+                reduce_only=True,
+                role=ExecutionOrderRole.PROTECTIVE,
+                rests=True,
+            )
+        )
+
+    rejected = coordinator.get_order(_CLIENT_ORDER_ID)
+    assert rejected is not None
+    assert rejected.status is ExecutionStatus.REJECTED
+    assert coordinator.pending_orders(include_protective=True) == ()
+
+    cancelled = await coordinator.cancel(_CLIENT_ORDER_ID)
+    assert cancelled.status is ExecutionStatus.REJECTED
+
+    await coordinator.tick(datetime.now(tz=UTC) + timedelta(days=1))
+    assert len(session.requests) == 1
 
 
 @pytest.mark.asyncio
