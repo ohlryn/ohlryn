@@ -1,6 +1,6 @@
 """Binance USDⓈ-M futures over REST.
 
-Checked against the official documentation on 2026-08-23. The behaviours below
+Checked against the official documentation on 2026-08-28. The behaviours below
 are the ones a reader would otherwise assume wrongly:
 
 - **Fills are not in the order response.** An order acknowledgement can come
@@ -19,6 +19,12 @@ are the ones a reader would otherwise assume wrongly:
 - **Timestamp recovery is bounded to signed reads.** Server time is sampled at
   the request RTT midpoint. An explicit ``-1021`` refreshes that offset and
   signs a GET once more, but never turns an order write into another attempt.
+- **Signed query bytes are transport bytes.** The encoded query passed to HMAC
+  is installed on the aiohttp URL as-is, so yarl cannot normalize reserved
+  characters differently after signing.
+- **Conditional identity uses the algo contract.** Algo submissions send
+  ``clientAlgoId`` and owned client-ID lookup falls back to the separate algo
+  endpoint, preserving one identity across ACK, REST, stream, and recovery.
 
 The rate limits, retry delays and error classification below are chosen
 values, not defaults waiting to be tuned. They are transport behaviour a live
@@ -32,8 +38,10 @@ import asyncio
 import hashlib
 import hmac
 import logging
+import re
 import time
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Final
@@ -90,6 +98,76 @@ _MAX_RETRIES: Final = 5
 _DEFAULT_MIN_NOTIONAL: Final = "5.0"
 
 _ALGO_ORDER_TYPES: Final = frozenset({"stop_market", "take_profit_market", "trailing_stop_market"})
+_CLIENT_ORDER_ID_PATTERN: Final = re.compile(r"^[.A-Za-z0-9_:/-]{1,36}$")
+_KNOWN_ALGO_STATUSES: Final = frozenset(
+    {"NEW", "WORKING", "TRIGGERED", "FINISHED", "CANCELED", "CANCELLED", "EXPIRED", "REJECTED"}
+)
+
+
+def _validate_client_order_id(value: object, field: str) -> None:
+    if type(value) is not str or _CLIENT_ORDER_ID_PATTERN.fullmatch(value) is None:
+        raise ValueError(
+            f"Binance {field} must be 1-36 characters using only letters, numbers, "
+            "'.', ':', '/', '_', and '-'"
+        )
+
+
+def _algo_order_status(value: object, filled: float, original: float) -> OrderStatus | None:
+    """Map algo lifecycle only as far as its execution evidence permits."""
+
+    algo_status = str(value or "NEW")
+    if algo_status not in _KNOWN_ALGO_STATUSES:
+        return None
+    if algo_status in {"CANCELED", "CANCELLED"}:
+        return OrderStatus.CANCELED
+    if algo_status == "EXPIRED":
+        return OrderStatus.EXPIRED
+    if algo_status == "REJECTED":
+        return OrderStatus.REJECTED
+    if algo_status == "FINISHED" and filled > 0:
+        return (
+            OrderStatus.FILLED
+            if original > 0 and filled >= original - 1e-12
+            else OrderStatus.PARTIALLY_FILLED
+        )
+    if algo_status == "TRIGGERED" and filled > 0:
+        return (
+            OrderStatus.FILLED
+            if original > 0 and filled >= original - 1e-12
+            else OrderStatus.PARTIALLY_FILLED
+        )
+    # Triggering creates the actual child order; it is not fill evidence.
+    return OrderStatus.PENDING
+
+
+def _parse_algo_order(row: Mapping[str, Any]) -> ExchangeOrder:
+    """Read the conditional-order shape used by Binance's algo endpoints."""
+
+    original = _float_field(row, "quantity", _float_field(row, "origQty"))
+    filled = _float_field(row, "actualQty")
+    status = _algo_order_status(row.get("algoStatus"), filled, original) or OrderStatus.PENDING
+    updated = row.get("updateTime") or row.get("createTime")
+    average = _float_field(row, "actualPrice") if filled > 0 else 0.0
+    return ExchangeOrder(
+        order_id=str(row.get("algoId", row.get("orderId", ""))),
+        client_order_id=str(row.get("clientAlgoId", "")),
+        symbol=str(row.get("symbol", "")),
+        status=status,
+        type=OrderType(str(row.get("orderType", "STOP_MARKET"))),
+        side=OrderSide(str(row.get("side", "BUY"))),
+        position_side=ExchangePositionSide(row.get("positionSide") or "BOTH"),
+        price=_float_field(row, "triggerPrice", _float_field(row, "price")),
+        avg_price=average,
+        orig_qty=original,
+        exec_qty=filled,
+        exec_quote=average * filled,
+        time_in_force=_parse_time_in_force(row.get("timeInForce")),
+        updated_at=(
+            datetime.now(tz=UTC)
+            if updated is None
+            else datetime.fromtimestamp(int(updated) / 1000, tz=UTC)
+        ),
+    )
 
 
 def require_aiohttp() -> Any:
@@ -301,11 +379,22 @@ class BinanceFuturesClient(IExchange):
             # may have waited while another caller completed a clock refresh.
             attempt_time_sync_generation = self._time_sync_generation
             request_params = self._signed_params(params) if signed else dict(params)
+            request_url: Any = url
+            transport_params: dict[str, Any] | None = request_params
+            if signed:
+                # aiohttp/yarl deliberately leaves some reserved characters
+                # (including ``:``) unescaped when it serializes a params
+                # mapping. Binance verifies the serialized query bytes, so the
+                # query that was HMACed must be installed as an already-encoded
+                # URL rather than independently rebuilt by the transport.
+                signed_query = urlencode(request_params)
+                request_url = aiohttp.client_reqrep.URL(f"{url}?{signed_query}", encoded=True)
+                transport_params = None
             timestamp_error: BinanceAPIError | None = None
             request_started_at = time.monotonic()
             try:
                 async with self.async_session.request(
-                    method, url, params=request_params
+                    method, request_url, params=transport_params
                 ) as response:
                     content = await response.read()
                     self._record_rate_limit_headers(response.headers)
@@ -951,7 +1040,14 @@ class BinanceFuturesClient(IExchange):
     ) -> ExchangeOrder:
         """Place an order and report it with whatever it has already filled."""
 
-        await self._order_acquire()
+        is_algo_order = order_type.lower() in _ALGO_ORDER_TYPES
+        client_id_field = "clientAlgoId" if is_algo_order else "newClientOrderId"
+        if params and ({"newClientOrderId", "clientAlgoId"} & params.keys()):
+            raise ValueError(
+                f"Binance {client_id_field} must be passed through client_order_id, not params"
+            )
+        if client_order_id is not None:
+            _validate_client_order_id(client_order_id, client_id_field)
 
         prec_amount = self.round_amount(symbol, amount)
         if float(prec_amount) <= 0:
@@ -959,7 +1055,6 @@ class BinanceFuturesClient(IExchange):
                 f"order amount {amount} for {symbol} rounds to zero at the venue's step"
             )
 
-        is_algo_order = order_type.lower() in _ALGO_ORDER_TYPES
         endpoint = "/fapi/v1/algoOrder" if is_algo_order else "/fapi/v1/order"
 
         payload: dict[str, Any] = {
@@ -983,21 +1078,35 @@ class BinanceFuturesClient(IExchange):
                 raise ValueError("price (trigger price) is required for stop_market orders")
             payload["triggerPrice"] = self.round_price(symbol, price)
 
-        if client_order_id:
-            payload["newClientOrderId"] = client_order_id
         if params:
             payload.update(params)
+        if client_order_id:
+            payload[client_id_field] = client_order_id
         if "timeInForce" in payload:
             payload["timeInForce"] = _time_in_force_wire(payload["timeInForce"])
 
+        await self._order_acquire()
         response = await self._request_async("POST", endpoint, params=payload, signed=True)
 
         if is_algo_order:
             # An algo acknowledgement has its own shape: an algoId rather than
             # an orderId, and no execution figures at all.
+            algo_id = str(response.get("algoId", response.get("orderId", "")))
+            acknowledged_client_id = str(response.get("clientAlgoId", ""))
+            if (
+                not algo_id
+                or not acknowledged_client_id
+                or (client_order_id is not None and acknowledged_client_id != client_order_id)
+            ):
+                raise BinanceAPIError(
+                    "INVALID_ACK",
+                    "conditional order acknowledgement did not echo the submitted clientAlgoId "
+                    "and a non-empty algoId",
+                    endpoint=endpoint,
+                )
             return ExchangeOrder(
-                order_id=str(response.get("algoId", response.get("orderId", ""))),
-                client_order_id=response.get("clientAlgoId", client_order_id or ""),
+                order_id=algo_id,
+                client_order_id=acknowledged_client_id,
                 symbol=self.clean_symbol(symbol),
                 status=OrderStatus.PENDING,
                 type=OrderType(order_type.upper()),
@@ -1028,7 +1137,8 @@ class BinanceFuturesClient(IExchange):
         payload: dict[str, Any] = {"symbol": self.clean_symbol(symbol)}
         if order_id:
             payload["orderId"] = order_id
-        elif client_order_id:
+        elif client_order_id is not None:
+            _validate_client_order_id(client_order_id, "origClientOrderId")
             payload["origClientOrderId"] = client_order_id
         else:
             raise ValueError("either order_id or client_order_id must be provided")
@@ -1048,7 +1158,7 @@ class BinanceFuturesClient(IExchange):
         response = await self._request_async(
             "DELETE",
             "/fapi/v1/algoOrder",
-            params={"symbol": self.clean_symbol(symbol), "algoId": algo_id},
+            params={"algoId": algo_id},
             signed=True,
         )
         return {"id": str(response.get("algoId", algo_id)), "status": "CANCELED"}
@@ -1129,24 +1239,7 @@ class BinanceFuturesClient(IExchange):
             algo_data.get("orders", algo_data) if isinstance(algo_data, dict) else algo_data
         )
         for o in algo_orders:
-            orders.append(
-                ExchangeOrder(
-                    order_id=str(o.get("algoId", o.get("orderId", ""))),
-                    client_order_id=str(o.get("clientAlgoId", "")),
-                    symbol=o.get("symbol", ""),
-                    status=OrderStatus.PENDING,
-                    type=OrderType.STOP_MARKET,
-                    side=OrderSide(o.get("side", "BUY")),
-                    position_side=ExchangePositionSide.BOTH,
-                    price=_float_field(o, "triggerPrice", _float_field(o, "price")),
-                    avg_price=0.0,
-                    orig_qty=_float_field(o, "quantity", _float_field(o, "origQty")),
-                    exec_qty=0.0,
-                    exec_quote=0.0,
-                    time_in_force=TimeInForce.GTC,
-                    updated_at=datetime.now(tz=UTC),
-                )
-            )
+            orders.append(_parse_algo_order(o))
         return orders
 
     async def get_order(
@@ -1157,20 +1250,70 @@ class BinanceFuturesClient(IExchange):
     ) -> ExchangeOrder | None:
         """One order with its fills, or ``None`` if the venue has no record."""
 
-        params: dict[str, Any] = {"symbol": self.clean_symbol(symbol)}
-        if order_id:
-            params["orderId"] = order_id
-        elif client_order_id:
+        clean_symbol = self.clean_symbol(symbol)
+        params: dict[str, Any] = {"symbol": clean_symbol}
+        if client_order_id is not None and _CLIENT_ORDER_ID_PATTERN.fullmatch(client_order_id):
             params["origClientOrderId"] = client_order_id
+        elif order_id:
+            params["orderId"] = order_id
+        elif client_order_id is not None:
+            _validate_client_order_id(client_order_id, "origClientOrderId")
         else:
             raise ValueError("either order_id or client_order_id must be provided")
 
         try:
             order = await self._request_async("GET", "/fapi/v1/order", params=params, signed=True)
         except BinanceAPIError as exc:
-            if exc.code == _ORDER_NOT_FOUND:
+            if exc.code != _ORDER_NOT_FOUND:
+                raise
+            algo_params: dict[str, Any] = {}
+            if client_order_id is not None and _CLIENT_ORDER_ID_PATTERN.fullmatch(client_order_id):
+                algo_params["clientAlgoId"] = client_order_id
+            elif order_id:
+                algo_params["algoId"] = order_id
+            else:
                 return None
-            raise
+            try:
+                algo = await self._request_async(
+                    "GET", "/fapi/v1/algoOrder", params=algo_params, signed=True
+                )
+            except BinanceAPIError as algo_exc:
+                if algo_exc.code == _ORDER_NOT_FOUND:
+                    return None
+                raise
+            parsed_algo = _parse_algo_order(algo)
+            actual_order_id = algo.get("actualOrderId")
+            if actual_order_id:
+                try:
+                    actual = await self._request_async(
+                        "GET",
+                        "/fapi/v1/order",
+                        params={"symbol": clean_symbol, "orderId": actual_order_id},
+                        signed=True,
+                    )
+                except BinanceAPIError as actual_exc:
+                    if actual_exc.code == _ORDER_NOT_FOUND:
+                        return parsed_algo
+                    raise
+                parsed_actual = await self._enrich_from_user_trades(
+                    symbol,
+                    self._parse_rest_order(actual),
+                    require_fills=True,
+                )
+                # Keep the algo identity for ownership and conditional cancel,
+                # while taking lifecycle and cumulative fills from its child.
+                return replace(
+                    parsed_actual,
+                    order_id=parsed_algo.order_id,
+                    client_order_id=parsed_algo.client_order_id,
+                    symbol=parsed_algo.symbol or parsed_actual.symbol,
+                    type=parsed_algo.type,
+                    side=parsed_algo.side,
+                    position_side=parsed_algo.position_side,
+                    price=parsed_algo.price,
+                    orig_qty=parsed_algo.orig_qty,
+                )
+            return parsed_algo
 
         return await self._enrich_from_user_trades(
             symbol, self._parse_rest_order(order), require_fills=True

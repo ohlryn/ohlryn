@@ -81,12 +81,18 @@ from ohlryn.live import (
     OrderIntent,
     OrderSide,
 )
+from ohlryn.live._order_identity import (
+    compact_client_order_id,
+    compact_grid_order_id,
+    is_compact_grid_order_id,
+)
 from ohlryn.models.trade import (
     EntryCandidate,
     EntryTargetContext,
     GridEntry,
     OrderSpec,
     OrderType,
+    PositionEffect,
     PositionSide,
     StopLossTakeProfitContext,
     TakeProfitRequest,
@@ -187,11 +193,12 @@ class LiveStrategyDriver:
         if type(strategy_id) is not str or not strategy_id.strip():
             raise LiveConfigError("a driven strategy needs a non-empty strategy_id")
         if ":" in strategy_id:
-            # The client order id joins its four parts on a colon, so one inside
-            # a part makes two different decisions spell the same id.
+            # New venue IDs are opaque, but restart compatibility also checks
+            # the exact colon-delimited ID emitted by older releases. A colon
+            # here would make that legacy candidate ambiguous.
             raise LiveConfigError(
-                f"a driven strategy_id must not contain ':', which separates the parts of "
-                f"the order ids derived from it: {strategy_id!r}"
+                f"a driven strategy_id must not contain ':' while legacy order IDs are "
+                f"supported: {strategy_id!r}"
             )
         if not instrument_ids:
             raise LiveConfigError(f"strategy {strategy_id!r} drives no instruments")
@@ -939,22 +946,59 @@ class LiveStrategyDriver:
                 continue
             wanted[_grid_key(entry)] = entry
 
+        legacy_prefix = f"{self.strategy_id}:{_symbol_key(symbol)}:{_GRID}:"
         resting = {
             order.client_order_id: order
             for order in context.order_book.pending(symbol, strategy_id=self.strategy_id)
-            if f":{_GRID}:" in order.client_order_id
+            if order.rests
+            and order.role is ExecutionOrderRole.PRIMARY
+            and order.order_type is OrderType.LIMIT
+            and not order.reduce_only
+            and (
+                is_compact_grid_order_id(order.client_order_id)
+                or order.client_order_id.startswith(legacy_prefix)
+            )
         }
+        closed = await context.store.get_trades(
+            pair=symbol, is_open=False, strategy_id=self.strategy_id
+        )
+        grid_cycle = (
+            "initial"
+            if not closed
+            else (
+                closed[-1].entry_date.isoformat(),
+                None if closed[-1].exit_date is None else closed[-1].exit_date.isoformat(),
+                closed[-1].id,
+                tuple(order.client_order_id for order in closed[-1].orders),
+            )
+        )
         commands: list[OrderCommand] = []
+        wanted_client_ids: set[str] = set()
+        durable_client_ids = {
+            order.client_order_id
+            for order in (() if held is None else held.orders)
+            if order.is_filled
+        }
         for key, entry in wanted.items():
-            client_order_id = f"{self.strategy_id}:{_symbol_key(symbol)}:{_GRID}:{key}"
-            if client_order_id in resting:
+            client_order_id = compact_grid_order_id(self.strategy_id, symbol, grid_cycle, key)
+            legacy_client_order_id = f"{self.strategy_id}:{_symbol_key(symbol)}:{_GRID}:{key}"
+            wanted_client_ids.update((client_order_id, legacy_client_order_id))
+            if client_order_id in resting or legacy_client_order_id in resting:
+                continue
+            if (
+                client_order_id in durable_client_ids
+                or legacy_client_order_id in durable_client_ids
+            ):
+                entry.filled = True
                 continue
             existing = context.order_book.get(client_order_id)
             if existing is not None:
                 # This level already filled or was withdrawn. A ladder is
                 # asked for again every tick, so the record of what happened
                 # to it is what stops it being placed a second time.
-                entry.filled = entry.filled or existing.cumulative_filled_quantity > 0
+                entry.filled = entry.filled or (
+                    getattr(existing, "cumulative_filled_quantity", 0) > 0
+                )
                 continue
             amount = _entry_amount(entry.stake_amount, entry.price, self._sizing_leverage())
             if amount is None:
@@ -976,13 +1020,13 @@ class LiveStrategyDriver:
                     price=entry.price,
                     stop_key=key,
                     rests=True,
-                    identity=f"{self.strategy_id}:{_symbol_key(symbol)}:{_GRID}:{key}",
+                    identity=client_order_id,
                 )
             )
         commands.extend(
             CancelOrder(client_order_id)
             for client_order_id in resting
-            if client_order_id.rsplit(f":{_GRID}:", 1)[-1] not in wanted
+            if client_order_id not in wanted_client_ids
         )
         return tuple(commands)
 
@@ -1125,6 +1169,7 @@ class LiveStrategyDriver:
                 amount=position.current_amount,
                 reduce_only=True,
                 stop_key=f"{stop:.10g}",
+                compact_key=_position_protection_key(position, stop, position.current_amount),
             )
         )
         return tuple(commands)
@@ -1158,7 +1203,11 @@ class LiveStrategyDriver:
 
         wanted = f"{level:.10g}"
         resting = self._resting_protective(context, symbol, decision)
-        at_wanted = [order for order in resting if order.client_order_id.endswith(f":{wanted}")]
+        at_wanted = [
+            order
+            for order in resting
+            if order.price is not None and f"{order.price:.10g}" == wanted
+        ]
         if not at_wanted:
             # Nothing rests at the level yet. Place it, and leave what is there
             # until a later tick can see this one arrive.
@@ -1174,6 +1223,7 @@ class LiveStrategyDriver:
                 price=level,
                 role=ExecutionOrderRole.PROTECTIVE,
                 stop_key=wanted,
+                compact_key=_position_protection_key(position, level, amount),
                 rests=True,
             )
         # The level is covered. Anything else resting of this kind is the one
@@ -1253,6 +1303,7 @@ class LiveStrategyDriver:
                 amount=amount,
                 reduce_only=True,
                 stop_key=f"{request.price:.10g}",
+                compact_key=_position_protection_key(position, request.price, amount),
             )
         )
         return tuple(commands)
@@ -1277,13 +1328,16 @@ class LiveStrategyDriver:
         other moved would leave the position half covered.
         """
 
-        marker = f":{decision}:"
+        order_type = {
+            _VENUE_STOP: OrderType.STOP_MARKET,
+            _VENUE_TAKE_PROFIT: OrderType.TAKE_PROFIT_MARKET,
+        }[decision]
         return tuple(
             order
             for order in context.order_book.pending(
                 symbol, strategy_id=self.strategy_id, include_protective=True
             )
-            if order.role is ExecutionOrderRole.PROTECTIVE and marker in order.client_order_id
+            if order.role is ExecutionOrderRole.PROTECTIVE and order.order_type is order_type
         )
 
     async def _decide(
@@ -1603,6 +1657,18 @@ class LiveStrategyDriver:
         """What one decision's first order is called. Every attempt is named from it."""
 
         base = decision_id(self.strategy_id, symbol, decision, closed_at)
+        return (
+            base
+            if stop_key is None
+            else compact_client_order_id("decision-variant", base, stop_key)
+        )
+
+    def _legacy_identity(
+        self, symbol: str, decision: str, closed_at: datetime, stop_key: str | None = None
+    ) -> str:
+        """Reproduce the pre-compact id so a restored checkpoint stays owned."""
+
+        base = _legacy_decision_id(self.strategy_id, symbol, decision, closed_at)
         return base if stop_key is None else f"{base}:{stop_key}"
 
     def _resolved(self, spec: OrderSpec, *, label: str) -> ResolvedOrder:
@@ -1640,14 +1706,20 @@ class LiveStrategyDriver:
 
         order = working.order
         base = self._identity(symbol, working.decision, working.closed_at, working.stop_key)
+        legacy_base = self._legacy_identity(
+            symbol, working.decision, working.closed_at, working.stop_key
+        )
         if order.limit_price is None:
-            placed = context.order_book.get(base)
+            placed = context.order_book.get(base) or context.order_book.get(legacy_base)
             if placed is None:
                 return _Attempt(identity=base, at_market=True, final=True), False
             return None, placed.status.is_terminal
         for index in range(order.attempts):
-            identity = base if index == 0 else f"{base}:try{index}"
-            snapshot = context.order_book.get(identity)
+            identity = (
+                base if index == 0 else compact_client_order_id("attempt", base, "limit", index)
+            )
+            legacy_identity = legacy_base if index == 0 else f"{legacy_base}:try{index}"
+            snapshot = context.order_book.get(identity) or context.order_book.get(legacy_identity)
             if snapshot is None:
                 return (
                     _Attempt(
@@ -1663,8 +1735,10 @@ class LiveStrategyDriver:
                 return None, True
         if not order.then_market:
             return None, True
-        identity = f"{base}:market"
-        snapshot = context.order_book.get(identity)
+        identity = compact_client_order_id("attempt", base, "market")
+        snapshot = context.order_book.get(identity) or context.order_book.get(
+            f"{legacy_base}:market"
+        )
         if snapshot is None:
             return _Attempt(identity=identity, at_market=True, final=True), False
         return None, snapshot.status.is_terminal
@@ -1725,6 +1799,7 @@ class LiveStrategyDriver:
         timeout: timedelta | None = None,
         rests: bool = False,
         identity: str | None = None,
+        compact_key: str | None = None,
     ) -> tuple[OrderCommand, ...]:
         """One order, unless this exact decision has already been asked for.
 
@@ -1740,12 +1815,21 @@ class LiveStrategyDriver:
         :attr:`decision_retention`, which is what the runner reads to do it.
         """
 
-        client_order_id = (
-            identity
-            if identity is not None
-            else self._identity(symbol, decision, closed_at, stop_key)
-        )
-        if context.order_book.get(client_order_id) is not None:
+        if identity is None:
+            client_order_id = self._identity(
+                symbol,
+                decision,
+                closed_at,
+                stop_key if compact_key is None else compact_key,
+            )
+            legacy_client_order_id = self._legacy_identity(symbol, decision, closed_at, stop_key)
+        else:
+            client_order_id = identity
+            legacy_client_order_id = None
+        if context.order_book.get(client_order_id) is not None or (
+            legacy_client_order_id is not None
+            and context.order_book.get(legacy_client_order_id) is not None
+        ):
             return ()
         if amount <= 0:
             return ()
@@ -1794,6 +1878,35 @@ def decision_id(strategy_id: str, symbol: str, decision: str, closed_at: datetim
     the run that placed the order and in the one that comes back to find it.
     """
 
+    return compact_client_order_id(
+        "decision",
+        strategy_id,
+        symbol,
+        decision,
+        _as_utc(closed_at).isoformat(timespec="microseconds"),
+    )
+
+
+def _position_protection_key(position: Trade, level: float, amount: float) -> str:
+    """Name one protective level with the durable position that owns it."""
+
+    opening = next(
+        (order for order in position.orders if order.position_effect is PositionEffect.OPEN),
+        None,
+    )
+    return compact_client_order_id(
+        "position-protection",
+        position.id,
+        _as_utc(position.entry_date).isoformat(timespec="microseconds"),
+        position.side.name,
+        None if opening is None else opening.order_id,
+        None if opening is None else opening.client_order_id,
+        f"{level:.10g}",
+        f"{amount:.12g}",
+    )
+
+
+def _legacy_decision_id(strategy_id: str, symbol: str, decision: str, closed_at: datetime) -> str:
     return f"{strategy_id}:{_symbol_key(symbol)}:{decision}:{int(closed_at.timestamp())}"
 
 

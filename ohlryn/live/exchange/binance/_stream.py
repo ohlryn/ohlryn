@@ -23,6 +23,7 @@ from typing import Any
 from ohlryn.live.credentials import Secret
 from ohlryn.live.exchange.binance._rest import (
     BinanceFuturesClient,
+    _algo_order_status,
     _float_field,
     _parse_time_in_force,
 )
@@ -85,21 +86,6 @@ def _parse_order_stream_payload(order_data: Mapping[str, Any]) -> ExchangeOrder:
     )
 
 
-#: What an ``ALGO_UPDATE`` status means for an order's life. A conditional
-#: order that triggered has become the market order that closes the position,
-#: so the account has moved and this run has to know before its next poll.
-#: Checked against a live account's frames on 2026-08-24.
-_ALGO_STATUS: Mapping[str, OrderStatus] = {
-    "TRIGGERED": OrderStatus.FILLED,
-    "FINISHED": OrderStatus.FILLED,
-    "CANCELED": OrderStatus.CANCELED,
-    "CANCELLED": OrderStatus.CANCELED,
-    "EXPIRED": OrderStatus.EXPIRED,
-    "NEW": OrderStatus.PENDING,
-    "WORKING": OrderStatus.PENDING,
-}
-
-
 def _parse_algo_stream_payload(algo_data: Mapping[str, Any]) -> ExchangeOrder | None:
     """Read one ``ALGO_UPDATE`` ``o`` object into an order, or ``None``.
 
@@ -111,26 +97,25 @@ def _parse_algo_stream_payload(algo_data: Mapping[str, Any]) -> ExchangeOrder | 
 
     The payload is not the ordinary one. It names the algo id (``aid``) where
     an order names ``i``, carries the trigger as ``tp`` and the filled quantity
-    as ``aq``, and states no client order id at all -- the coordinator matches
-    it by the id it stored when the venue acknowledged the placement.
+    as ``aq``, and publishes the client algo identity as ``caid``. That client
+    identity is what lets a pre-ACK event match the durable submitting record.
 
     ``None`` for a status this does not recognise, rather than a guess: an
     invented status would be applied to a real order, and polling still answers
     for it.
     """
 
-    status = _ALGO_STATUS.get(str(algo_data.get("X", "")))
+    filled = _float_field(algo_data, "aq")
+    original = _float_field(algo_data, "q")
+    status = _algo_order_status(algo_data.get("X"), filled, original)
     if status is None:
         logger.debug("algo update with an unrecognised status: %r", algo_data.get("X"))
         return None
-    filled = _float_field(algo_data, "aq")
     average = _float_field(algo_data, "ap")
     updated = algo_data.get("T") or algo_data.get("E")
     return ExchangeOrder(
         order_id=str(algo_data.get("aid", "")),
-        # Binance publishes none on an algo event. The coordinator owns the
-        # mapping from its own id to the venue's, and matches on that.
-        client_order_id="",
+        client_order_id=str(algo_data.get("caid", "")),
         symbol=str(algo_data.get("s", "")),
         status=status,
         type=OrderType.STOP_MARKET,
@@ -138,7 +123,7 @@ def _parse_algo_stream_payload(algo_data: Mapping[str, Any]) -> ExchangeOrder | 
         position_side=ExchangePositionSide(algo_data.get("ps") or "BOTH"),
         price=_float_field(algo_data, "tp"),
         avg_price=average,
-        orig_qty=_float_field(algo_data, "q"),
+        orig_qty=original,
         exec_qty=filled,
         exec_quote=average * filled,
         time_in_force=_parse_time_in_force(algo_data.get("f")),

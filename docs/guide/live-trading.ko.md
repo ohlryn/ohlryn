@@ -125,13 +125,13 @@ tick에는 새로 결정할 것이 없다. 그 주문이 무엇이었을지는 �
 남으므로, 리다이렉트하면 shadow 실행을 그대로 읽을 수 있다.
 
 ```
-orders are disabled: not sending primary BUY BTC/USDT:USDT 1 @ market (client id demo-momentum:BTC_USDT_USDT:el:
+orders are disabled: not sending primary BUY BTC/USDT:USDT 1 @ market (client id oh1_
 ```
 
-여기서 줄을 자른 이유는 마지막 필드가 닫힌 캔들 자신의 타임스탬프라 시계와
-함께 움직이기 때문이다. 그 필드가 id의 존재 이유다. 재시작한 프로세스가 같은
-닫힌 캔들을 읽으면 같은 id를 계산하고, 이미 낸 주문을 찾아내며, 두 번째
-주문을 내지 않는다.
+stable version prefix 뒤에서 줄을 자른 이유는 나머지가 strategy·instrument·decision·
+닫힌 candle을 입력으로 한 opaque digest이기 때문이다. 이 사실들은 시계와 함께
+움직이지만, 재시작한 프로세스가 같은 닫힌 candle을 읽으면 같은 ID를 계산하고,
+이미 낸 주문을 찾아내며, 두 번째 주문을 내지 않는다.
 
 ## 라이브 설정이 서술하는 것
 

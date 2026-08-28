@@ -10,6 +10,7 @@ the same direction.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import NamedTuple
 
@@ -28,8 +29,8 @@ from _live_driver_fixtures import (
     candles,
 )
 
-from ohlryn.application.live import LiveContext, LiveOrderBook
-from ohlryn.application.live.driver import _STOP_LOSS, _VENUE_STOP
+from ohlryn.application.live import LiveContext, LiveOrderBook, SubmitOrder
+from ohlryn.application.live.driver import decision_id
 from ohlryn.application.live.position_ledger import LivePositionLedger
 from ohlryn.backtest.engine import Backtester, StrategyRun
 from ohlryn.backtest.engine.data import HistoricalDataSource
@@ -44,9 +45,11 @@ from ohlryn.live import (
     OrderStatus,
     TimeInForce,
 )
+from ohlryn.live._order_identity import compact_client_order_id
 from ohlryn.models.trade import OrderSpec, OrderType, PositionSide
 
 STRATEGY_ID = "crossover"
+_PROTECTIVE_STRATEGY_ID = "protective-strategy-with-a-long-readable-identity"
 STEP = timedelta(hours=1)
 #: The candle whose tick submits the first entry, so a restart can land on it.
 _ENTRY_CANDLE = 4
@@ -157,6 +160,7 @@ async def _drive(
     params=None,
     ticks_per_candle: int = 1,
     restart_within: int | None = None,
+    legacy_checkpoint_on_restart: bool = False,
     defer_fills: bool = False,
     reports_positions: bool = True,
     informative: tuple[str, ...] = (),
@@ -266,6 +270,21 @@ async def _drive(
                 await coordinator.submit(command.intent)
             if restart_within == index and repeat == 0:
                 await driver.stop()
+                if legacy_checkpoint_on_restart:
+                    checkpoint = repository.checkpoint
+                    assert checkpoint is not None and len(checkpoint.orders) == 1
+                    legacy_id = (
+                        f"{STRATEGY_ID}:EXAMPLE_USDT_USDT:el:"
+                        f"{int((opened.to_pydatetime() - STEP).timestamp())}"
+                    )
+                    repository.checkpoint = replace(
+                        checkpoint,
+                        orders=(replace(checkpoint.orders[0], client_order_id=legacy_id),),
+                    )
+                    venue_order = next(iter(venue.orders.values()))
+                    venue.orders = {
+                        legacy_id: replace(venue_order, client_order_id=legacy_id),
+                    }
                 coordinator = coordinate()
                 await coordinator.recover(list(await venue.get_open_orders()))
                 # A restart takes the ledger back from the store, which is what
@@ -393,6 +412,83 @@ async def test_a_restart_recognises_its_own_decision_when_nothing_else_shows_it(
     assert decisions.count(("enter_long", "2026-03-01T03:00:00+00:00")) == 1
 
 
+async def test_a_restart_recognises_a_legacy_colon_decision_without_resubmitting() -> None:
+    decisions, run = await _drive(
+        restart_within=_ENTRY_CANDLE,
+        ticks_per_candle=2,
+        reports_positions=False,
+        legacy_checkpoint_on_restart=True,
+    )
+
+    assert decisions.count(("enter_long", "2026-03-01T03:00:00+00:00")) == 1
+    assert run.coordinator.orders()[0].client_order_id.startswith(f"{STRATEGY_ID}:")
+
+
+async def test_retry_recovery_continues_from_a_legacy_base_with_compact_attempt_ids() -> None:
+    class _Persistent(CrossoverStrategy):
+        async def get_entry_order(self, current_time, pair, price, side, retry_count, tag):
+            return OrderSpec(
+                order_type=OrderType.LIMIT,
+                price=price * 0.5,
+                time_in_force_seconds=2,
+                max_retries=1,
+                fallback_to_market=True,
+            )
+
+    decisions, run = await _drive(
+        frame=candles().iloc[: _ENTRY_CANDLE + 1],
+        strategy_type=_Persistent,
+        restart_within=_ENTRY_CANDLE,
+        ticks_per_candle=12,
+        legacy_checkpoint_on_restart=True,
+        defer_fills=True,
+        expires_orders=True,
+    )
+
+    orders = run.coordinator.orders()
+    assert [kind for kind, _ in decisions] == ["enter_long"] * 3
+    assert len(orders) == 3
+    assert orders[0].client_order_id.startswith(f"{STRATEGY_ID}:")
+    assert all(order.client_order_id.startswith("oh1_") for order in orders[1:])
+    assert len({order.client_order_id for order in orders}) == 3
+
+
+def test_decision_ids_fit_the_common_venue_contract_without_losing_identity() -> None:
+    strategy_id = "binance-doge-plumbing-canary-with-a-long-readable-name"
+    variants = {
+        decision_id(case_strategy, symbol, decision, closed_at)
+        for case_strategy, symbol, decision, closed_at in (
+            (strategy_id, PAIR, "el", EPOCH),
+            (strategy_id, PAIR, "es", EPOCH),
+            (strategy_id, PAIR, "el", EPOCH + STEP),
+            ("another-strategy", PAIR, "el", EPOCH),
+            (strategy_id, "OTHER/USDT:USDT", "el", EPOCH),
+            (strategy_id, "OTHER_USDT_USDT", "el", EPOCH),
+        )
+    }
+
+    assert decision_id(strategy_id, PAIR, "el", EPOCH) in variants
+    assert len(variants) == 6
+    assert all(len(client_id) <= 36 for client_id in variants)
+    assert all(client_id.replace("-", "").replace("_", "").isalnum() for client_id in variants)
+
+
+def test_decision_ids_preserve_subsecond_logical_time() -> None:
+    first = EPOCH + timedelta(microseconds=100_000)
+    second = EPOCH + timedelta(microseconds=800_000)
+
+    assert decision_id(STRATEGY_ID, PAIR, "el", first) != decision_id(
+        STRATEGY_ID, PAIR, "el", second
+    )
+
+
+def test_compact_identity_is_deterministic_and_frames_component_boundaries() -> None:
+    identity = compact_client_order_id("decision", "ab", "c")
+
+    assert compact_client_order_id("decision", "ab", "c") == identity
+    assert compact_client_order_id("decision", "a", "bc") != identity
+
+
 async def test_an_informative_timeframe_is_kept_refreshed_beside_the_primary() -> None:
     """A declaration a backtest loads is a declaration a live run subscribes to."""
 
@@ -518,10 +614,10 @@ class _PendingOnce(_AlwaysEmpty):
         return self.asked == 1
 
 
-def _context(venue, book, now, ledger=None):
+def _context(venue, book, now, ledger=None, store=None):
     from ohlryn.application.live.position_ledger import LivePositionLedger
 
-    store = MemoryTradeStore()
+    store = MemoryTradeStore() if store is None else store
     return LiveContext(
         now=now,
         market=venue,
@@ -538,6 +634,7 @@ async def _started(
     book,
     instruments=(PAIR,),
     strategy_type=CrossoverStrategy,
+    strategy_id=STRATEGY_ID,
     calendar=None,
     stop_loss_placement="local",
     take_profit_placement="local",
@@ -547,7 +644,7 @@ async def _started(
     from ohlryn.application.live import LiveStrategyDriver, StrategyDataRequirements
 
     driver = LiveStrategyDriver(
-        strategy_id=STRATEGY_ID,
+        strategy_id=strategy_id,
         strategy_type=strategy_type,
         params={},
         instrument_ids=instruments,
@@ -728,6 +825,7 @@ async def test_a_local_stop_closes_at_market_when_the_price_breaches_it() -> Non
     assert [command.intent.order_type for command in submitted] == [OrderType.MARKET]
     assert submitted[0].intent.reduce_only
     assert submitted[0].intent.side is OrderSide.SELL
+    assert submitted[0].intent.client_order_id.startswith("oh1_")
 
 
 async def test_a_local_stop_that_is_not_breached_asks_for_no_stop() -> None:
@@ -740,10 +838,13 @@ async def test_a_local_stop_that_is_not_breached_asks_for_no_stop() -> None:
 
     submitted = await _tick_with_stop(placement="local", price=120.0)
 
-    assert not [
-        command
-        for command in submitted
-        if f":{_STOP_LOSS}:" in getattr(command, "intent", command).client_order_id
+    assert [command.intent.client_order_id for command in submitted] == [
+        decision_id(
+            _PROTECTIVE_STRATEGY_ID,
+            PAIR,
+            "x",
+            candles().index[_EXIT_CANDLE - 1].to_pydatetime(),
+        )
     ]
 
 
@@ -756,6 +857,94 @@ async def test_a_venue_stop_rests_at_the_exchange_before_it_is_breached() -> Non
     assert resting.intent.price == 90.0
     assert resting.intent.reduce_only
     assert resting.intent.role is ExecutionOrderRole.PROTECTIVE
+    assert len(resting.intent.client_order_id) <= 36
+
+
+async def test_equal_timestamp_positions_use_distinct_protective_ids() -> None:
+    async def protective_id(seed: str) -> str:
+        frame = candles()
+        venue = ReplayVenue(frame)
+        venue.price_override = 120.0
+        book = _RestingBook()
+        store = MemoryTradeStore()
+        ledger = LivePositionLedger(store)
+        await ledger.apply_fill(
+            pair=PAIR,
+            strategy_id=_PROTECTIVE_STRATEGY_ID,
+            side=OrderSide.BUY,
+            quantity=1.0,
+            price=100.0,
+            at=EPOCH,
+            order_id=seed,
+            client_order_id=seed,
+        )
+        driver = await _started(
+            venue,
+            frame,
+            book,
+            strategy_type=_StoppedStrategy,
+            strategy_id=_PROTECTIVE_STRATEGY_ID,
+            stop_loss_placement="venue",
+        )
+        now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
+        (command,) = await driver.on_tick(_context(venue, book, now, ledger=ledger, store=store))
+        return command.intent.client_order_id
+
+    assert await protective_id("position-a") != await protective_id("position-b")
+
+
+async def test_finished_partial_protection_is_replaced_for_the_remaining_position() -> None:
+    class _TerminalProtectionBook(_RestingBook):
+        def pending(self, symbol=None, *, strategy_id=None, include_protective=False):
+            return ()
+
+    frame = candles()
+    venue = ReplayVenue(frame)
+    venue.price_override = 120.0
+    store = MemoryTradeStore()
+    ledger = LivePositionLedger(store)
+    await ledger.apply_fill(
+        pair=PAIR,
+        strategy_id=_PROTECTIVE_STRATEGY_ID,
+        side=OrderSide.BUY,
+        quantity=1.0,
+        price=100.0,
+        at=EPOCH,
+        order_id="entry",
+        client_order_id="entry",
+    )
+    driver = await _started(
+        venue,
+        frame,
+        _RestingBook(),
+        strategy_type=_StoppedStrategy,
+        strategy_id=_PROTECTIVE_STRATEGY_ID,
+        stop_loss_placement="venue",
+    )
+    now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
+    (initial,) = await driver.on_tick(
+        _context(venue, _RestingBook(), now, ledger=ledger, store=store)
+    )
+    terminal = _TerminalProtectionBook()
+    terminal.rest((initial,))
+    await ledger.apply_fill(
+        pair=PAIR,
+        strategy_id=_PROTECTIVE_STRATEGY_ID,
+        side=OrderSide.SELL,
+        quantity=0.4,
+        price=90.0,
+        at=now,
+        order_id="partial-stop-child",
+        client_order_id=initial.intent.client_order_id,
+    )
+
+    (replacement,) = await driver.on_tick(
+        _context(venue, terminal, now + timedelta(seconds=1), ledger=ledger, store=store)
+    )
+
+    assert replacement.intent.role is ExecutionOrderRole.PROTECTIVE
+    assert replacement.intent.client_order_id != initial.intent.client_order_id
+    assert replacement.intent.amount == pytest.approx(0.6)
 
 
 async def test_a_moved_stop_is_placed_before_the_one_it_replaces_is_withdrawn() -> None:
@@ -776,6 +965,7 @@ async def test_a_moved_stop_is_placed_before_the_one_it_replaces_is_withdrawn() 
     now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
 
     placed = await driver.on_tick(_context(venue, book, now, ledger=ledger))
+    old_stop_id = placed[0].intent.client_order_id
     book.rest(placed)
     driver._strategy.stop_at = 95.0
     moved = await driver.on_tick(_context(venue, book, now + timedelta(seconds=1), ledger=ledger))
@@ -784,9 +974,10 @@ async def test_a_moved_stop_is_placed_before_the_one_it_replaces_is_withdrawn() 
 
     assert [type(command).__name__ for command in moved] == ["SubmitOrder"]
     assert moved[0].intent.price == 95.0
+    assert moved[0].intent.client_order_id != old_stop_id
     # Only now, with the new level resting, is the old one withdrawn.
     assert [type(command).__name__ for command in settled] == ["CancelOrder"]
-    assert settled[0].client_order_id.endswith(":90")
+    assert settled[0].client_order_id == old_stop_id
 
 
 async def test_a_stop_left_by_a_position_that_ended_is_withdrawn() -> None:
@@ -806,7 +997,8 @@ async def test_a_stop_left_by_a_position_that_ended_is_withdrawn() -> None:
         venue, frame, book, strategy_type=_StoppedStrategy, stop_loss_placement="venue"
     )
     now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
-    book.rest(await driver.on_tick(_context(venue, book, now, ledger=ledger)))
+    (placed,) = await driver.on_tick(_context(venue, book, now, ledger=ledger))
+    book.rest((placed,))
 
     # The position ends -- by an exit, a manual close, anything. The order that
     # was guarding it is still on the venue.
@@ -814,7 +1006,7 @@ async def test_a_stop_left_by_a_position_that_ended_is_withdrawn() -> None:
     withdrawn = await driver.on_tick(_context(venue, book, now + timedelta(seconds=1), ledger=flat))
 
     assert [type(command).__name__ for command in withdrawn] == ["CancelOrder"]
-    assert _VENUE_STOP in withdrawn[0].client_order_id
+    assert withdrawn[0].client_order_id == placed.intent.client_order_id
 
 
 async def test_a_conditional_order_this_run_did_not_place_is_left_alone() -> None:
@@ -923,10 +1115,11 @@ async def test_both_leaves_a_venue_stop_and_still_closes_locally() -> None:
 
     assert [command.intent.order_type for command in quiet] == [OrderType.STOP_MARKET]
     assert [type(command).__name__ for command in breached] == ["CancelOrder", "SubmitOrder"]
+    assert breached[0].client_order_id == quiet[0].intent.client_order_id
     assert breached[1].intent.order_type is OrderType.MARKET
 
 
-async def _holding(frame):
+async def _holding(frame, *, strategy_id: str = STRATEGY_ID):
     """A ledger holding one long, entered at a hundred."""
 
     from ohlryn.application.live.position_ledger import LivePositionLedger
@@ -934,7 +1127,7 @@ async def _holding(frame):
     ledger = LivePositionLedger(MemoryTradeStore())
     await ledger.apply_fill(
         pair=PAIR,
-        strategy_id=STRATEGY_ID,
+        strategy_id=strategy_id,
         side=OrderSide.BUY,
         quantity=1.0,
         price=100.0,
@@ -950,9 +1143,15 @@ async def _tick_with_stop(*, placement: str, price: float):
     venue = ReplayVenue(frame)
     venue.price_override = price
     book = _RestingBook()
-    ledger = await _holding(frame)
+    strategy_id = _PROTECTIVE_STRATEGY_ID
+    ledger = await _holding(frame, strategy_id=strategy_id)
     driver = await _started(
-        venue, frame, book, strategy_type=_StoppedStrategy, stop_loss_placement=placement
+        venue,
+        frame,
+        book,
+        strategy_type=_StoppedStrategy,
+        strategy_id=strategy_id,
+        stop_loss_placement=placement,
     )
     now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
     return await driver.on_tick(_context(venue, book, now, ledger=ledger))
@@ -993,6 +1192,11 @@ class _Snapshot:
         self.client_order_id = intent.client_order_id
         self.role = intent.role
         self.symbol = intent.symbol
+        self.order_type = intent.order_type
+        self.price = intent.price
+        self.reduce_only = intent.reduce_only
+        self.rests = intent.rests
+        self.strategy_id = intent.strategy_id
 
 
 class _TargetedStrategy(_StoppedStrategy):
@@ -1089,9 +1293,14 @@ async def test_a_stop_and_a_target_rest_side_by_side_without_withdrawing_each_ot
 
     kinds = {intent.order_type for command in (*first, *second) for intent in [command.intent]}
     assert kinds == {OrderType.STOP_MARKET, OrderType.TAKE_PROFIT_MARKET}
+    old_stop_id = next(
+        command.intent.client_order_id
+        for command in (*first, *second)
+        if command.intent.order_type is OrderType.STOP_MARKET
+    )
     # Only the stop was withdrawn, and only after its replacement was resting.
     assert [type(command).__name__ for command in settled] == ["CancelOrder"]
-    assert f":{_VENUE_STOP}:" in settled[0].client_order_id
+    assert settled[0].client_order_id == old_stop_id
 
 
 async def _tick_with_target(*, price: float, part: float | None = None, placement: str = "local"):
@@ -1317,6 +1526,8 @@ async def test_a_ladder_becomes_resting_limit_orders_at_its_levels() -> None:
     assert sorted(command.intent.price for command in submitted) == [80.0, 90.0]
     assert all(command.intent.rests for command in submitted)
     assert all(not command.intent.reduce_only for command in submitted)
+    assert all(len(command.intent.client_order_id) <= 36 for command in submitted)
+    assert len({command.intent.client_order_id for command in submitted}) == 2
 
 
 async def test_a_level_already_resting_is_not_placed_again() -> None:
@@ -1334,11 +1545,14 @@ async def test_a_level_that_left_the_ladder_is_withdrawn() -> None:
     """The book is kept equal to what the strategy is asking for, both ways."""
 
     first, book = await _tick_ladder([_level(1, 90.0), _level(2, 80.0)])
+    removed_id = next(
+        command.intent.client_order_id for command in first if command.intent.price == 80.0
+    )
     book.rest(first)
     withdrawn, _book = await _tick_ladder([_level(1, 90.0)], book=book)
 
     assert [type(command).__name__ for command in withdrawn] == ["CancelOrder"]
-    assert withdrawn[0].client_order_id.endswith(":2:L:80")
+    assert withdrawn[0].client_order_id == removed_id
 
 
 async def test_a_moved_level_is_a_different_order() -> None:
@@ -1352,16 +1566,166 @@ async def test_a_moved_level_is_a_different_order() -> None:
     assert sorted(kinds) == ["CancelOrder", "SubmitOrder"]
 
 
-async def _tick_ladder(levels: list, book=None):
+async def test_a_legacy_colon_grid_level_is_reused_and_withdrawn_without_parsing_new_ids() -> None:
+    level = _level(1, 90.0)
+    legacy_id = f"{STRATEGY_ID}:EXAMPLE_USDT_USDT:g:1:L:90"
+    book = _RestingBook()
+    book.rest(
+        (
+            SubmitOrder(
+                OrderIntent(
+                    client_order_id=legacy_id,
+                    symbol=PAIR,
+                    side=OrderSide.BUY,
+                    order_type=OrderType.LIMIT,
+                    amount=1.0,
+                    price=90.0,
+                    rests=True,
+                    strategy_id=STRATEGY_ID,
+                )
+            ),
+        )
+    )
+
+    unchanged, _ = await _tick_ladder([level], book=book, strategy_id=STRATEGY_ID)
+    withdrawn, _ = await _tick_ladder([], book=book, strategy_id=STRATEGY_ID)
+
+    assert unchanged == ()
+    assert [command.client_order_id for command in withdrawn] == [legacy_id]
+
+
+async def test_grid_cleanup_does_not_cancel_a_non_grid_resting_limit() -> None:
+    strategy_id = "grid-strategy-with-a-long-readable-identity"
+    book = _RestingBook()
+    book.rest(
+        (
+            SubmitOrder(
+                OrderIntent(
+                    client_order_id="oh1_non_grid_entry_limit",
+                    symbol=PAIR,
+                    side=OrderSide.BUY,
+                    order_type=OrderType.LIMIT,
+                    amount=1.0,
+                    price=90.0,
+                    rests=True,
+                    strategy_id=strategy_id,
+                )
+            ),
+        )
+    )
+
+    commands, _ = await _tick_ladder([], book=book, strategy_id=strategy_id)
+
+    assert commands == ()
+
+
+async def test_grid_ids_change_after_a_closed_cycle_and_stay_stable_on_restart() -> None:
+    strategy_id = "grid-strategy-with-a-long-readable-identity"
+    store = MemoryTradeStore()
+    levels = [_level(1, 90.0)]
+
+    first, _ = await _tick_ladder(levels, strategy_id=strategy_id, store=store)
+
+    ledger = LivePositionLedger(store)
+    await ledger.apply_fill(
+        pair=PAIR,
+        strategy_id=strategy_id,
+        side=OrderSide.BUY,
+        quantity=1.0,
+        price=90.0,
+        at=EPOCH,
+        order_id="entry",
+        client_order_id="entry-client",
+    )
+    await ledger.apply_fill(
+        pair=PAIR,
+        strategy_id=strategy_id,
+        side=OrderSide.SELL,
+        quantity=1.0,
+        price=100.0,
+        at=EPOCH + STEP,
+        order_id="exit",
+        client_order_id="exit-client",
+    )
+
+    next_cycle, _ = await _tick_ladder(levels, strategy_id=strategy_id, store=store)
+    restarted, _ = await _tick_ladder(levels, strategy_id=strategy_id, store=store)
+
+    assert first[0].intent.client_order_id != next_cycle[0].intent.client_order_id
+    assert restarted[0].intent.client_order_id == next_cycle[0].intent.client_order_id
+
+    await ledger.apply_fill(
+        pair=PAIR,
+        strategy_id=strategy_id,
+        side=OrderSide.BUY,
+        quantity=1.0,
+        price=90.0,
+        at=EPOCH,
+        order_id="entry-2",
+        client_order_id="entry-client-2",
+    )
+    await ledger.apply_fill(
+        pair=PAIR,
+        strategy_id=strategy_id,
+        side=OrderSide.SELL,
+        quantity=1.0,
+        price=100.0,
+        at=EPOCH + STEP,
+        order_id="exit-2",
+        client_order_id="exit-client-2",
+    )
+    same_timestamp_cycle, _ = await _tick_ladder(levels, strategy_id=strategy_id, store=store)
+
+    assert same_timestamp_cycle[0].intent.client_order_id != next_cycle[0].intent.client_order_id
+
+
+async def test_retired_filled_grid_level_is_not_resubmitted_while_its_trade_is_open() -> None:
+    strategy_id = "grid-strategy-with-a-long-readable-identity"
+    store = MemoryTradeStore()
+    level = _level(1, 90.0)
+    first, _ = await _tick_ladder([level], strategy_id=strategy_id, store=store)
+    client_order_id = first[0].intent.client_order_id
+    ledger = LivePositionLedger(store)
+    await ledger.apply_fill(
+        pair=PAIR,
+        strategy_id=strategy_id,
+        side=OrderSide.BUY,
+        quantity=1.0,
+        price=90.0,
+        at=EPOCH,
+        order_id="grid-fill",
+        client_order_id=client_order_id,
+    )
+
+    restarted, _ = await _tick_ladder([level], strategy_id=strategy_id, store=store)
+
+    assert restarted == ()
+
+
+async def _tick_ladder(
+    levels: list,
+    book=None,
+    *,
+    strategy_id: str = "grid-strategy-with-a-long-readable-identity",
+    store=None,
+):
     frame = candles()
     venue = ReplayVenue(frame)
     venue.price_override = 100.0
     book = book if book is not None else _RestingBook()
-    ledger = LivePositionLedger(MemoryTradeStore())
+    store = MemoryTradeStore() if store is None else store
+    ledger = LivePositionLedger(store)
+    await ledger.restore()
     _LadderStrategy.levels = levels
-    driver = await _started(venue, frame, book, strategy_type=_LadderStrategy)
+    driver = await _started(
+        venue,
+        frame,
+        book,
+        strategy_type=_LadderStrategy,
+        strategy_id=strategy_id,
+    )
     now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
-    return await driver.on_tick(_context(venue, book, now, ledger=ledger)), book
+    return await driver.on_tick(_context(venue, book, now, ledger=ledger, store=store)), book
 
 
 class _RankingStrategy(_TargetedStrategy):
@@ -1506,6 +1870,10 @@ async def test_a_limits_time_in_force_is_the_patience_the_order_is_given() -> No
 
     entries = [intent for intent in run.placed if not intent.reduce_only]
     assert entries
+    assert all(len(intent.client_order_id) <= 36 for intent in entries)
+    assert all(
+        intent.client_order_id.replace("-", "").replace("_", "").isalnum() for intent in entries
+    )
     assert all(intent.timeout == timedelta(seconds=10) for intent in entries)
 
 
@@ -1541,18 +1909,15 @@ async def test_a_limit_that_does_not_fill_is_placed_again_and_then_taken_to_mark
     assert entries
     # Every candle that signalled works its own decision the same way, so this
     # is asked of one chain rather than of the total.
-    chains: dict[str, list] = {}
-    for intent in entries:
-        chains.setdefault(intent.client_order_id.split(":try")[0].split(":market")[0], []).append(
-            intent
-        )
-    for base, chain in chains.items():
+    assert all(len(intent.client_order_id) <= 36 for intent in entries)
+    assert all(
+        intent.client_order_id.replace("-", "").replace("_", "").isalnum() for intent in entries
+    )
+    assert len(entries) % 3 == 0
+    for start in range(0, len(entries), 3):
+        chain = entries[start : start + 3]
         # One decision, worked three times: the limit, the retry, then market.
-        assert [intent.client_order_id for intent in chain] == [
-            base,
-            f"{base}:try1",
-            f"{base}:market",
-        ]
+        assert len({intent.client_order_id for intent in chain}) == 3
         assert [intent.order_type for intent in chain] == [
             OrderType.LIMIT,
             OrderType.LIMIT,
@@ -1577,11 +1942,12 @@ async def test_a_limit_that_fills_is_not_retried() -> None:
             )
 
     decisions, run = await _drive(strategy_type=_Persistent)
-    market, _ = await _drive()
+    market, market_run = await _drive()
 
     assert decisions == market
-    assert all(":try" not in intent.client_order_id for intent in run.placed)
-    assert all(":market" not in intent.client_order_id for intent in run.placed)
+    assert [intent.client_order_id for intent in run.placed] == [
+        intent.client_order_id for intent in market_run.placed
+    ]
 
 
 #: Where the run's candles are, so a schedule interval can be placed to change
@@ -1885,13 +2251,24 @@ async def test_a_lead_decides_the_candle_that_is_about_to_close() -> None:
 
     assert [kind for kind, _ in early_kinds] == [kind for kind, _ in late_kinds]
 
-    def decided(run) -> list[int]:
-        # The candle a decision was read from is what its order is named after.
-        return [int(intent.client_order_id.rsplit(":", 1)[-1]) for intent in run.placed]
-
     # Each decision is read from the candle one later: the one closing now,
     # rather than the one that closed before it.
-    assert decided(early) == [when + int(STEP.total_seconds()) for when in decided(late)]
+    decision_code = {"enter_long": "el", "enter_short": "es", "exit": "x"}
+    expected_late = [
+        decision_id(STRATEGY_ID, PAIR, decision_code[kind], datetime.fromisoformat(when))
+        for kind, when in late_kinds
+    ]
+    expected_early = [
+        decision_id(
+            STRATEGY_ID,
+            PAIR,
+            decision_code[kind],
+            datetime.fromisoformat(when) + STEP,
+        )
+        for kind, when in early_kinds
+    ]
+    assert [intent.client_order_id for intent in late.placed] == expected_late
+    assert [intent.client_order_id for intent in early.placed] == expected_early
 
 
 async def test_inside_the_lead_window_every_tick_fetches() -> None:
@@ -1921,11 +2298,10 @@ async def test_a_tick_outside_the_lead_window_still_waits_for_the_close() -> Non
     the moment of the read, not once at startup.
     """
 
-    def decided(run) -> list[int]:
-        return [int(intent.client_order_id.rsplit(":", 1)[-1]) for intent in run.placed]
-
     # Every tick a second into its candle: nowhere near a ten-second lead.
     _, plain = await _drive(tick_offsets=(1.0,))
     _, leading = await _drive(tick_offsets=(1.0,), entry_lead_seconds=10.0)
 
-    assert decided(leading) == decided(plain)
+    assert [intent.client_order_id for intent in leading.placed] == [
+        intent.client_order_id for intent in plain.placed
+    ]

@@ -1,6 +1,6 @@
 """Bybit V5 linear futures over REST.
 
-Checked against the official V5 documentation and client on 2026-08-23.
+Checked against the official V5 documentation and client on 2026-08-28.
 Bybit reports application errors in a successful HTTP response, signs GET
 query strings differently from POST JSON bodies, and paginates with opaque
 cursor tokens. An explicit ``10002`` is an authentication-window refusal, so
@@ -15,6 +15,7 @@ import asyncio
 import hashlib
 import hmac
 import logging
+import re
 import time
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
@@ -54,6 +55,14 @@ _TIMESTAMP_OUTSIDE_WINDOW: Final = 10002
 _SERVER_TIME_ENDPOINT: Final = "/v5/market/time"
 _ORDER_NOT_FOUND: Final = 110001
 _LEVERAGE_UNCHANGED: Final = 110043
+_CLIENT_ORDER_ID_PATTERN: Final = re.compile(r"^[A-Za-z0-9_-]{1,36}$")
+
+
+def _validate_client_order_id(value: object) -> None:
+    if type(value) is not str or _CLIENT_ORDER_ID_PATTERN.fullmatch(value) is None:
+        raise ValueError(
+            "Bybit orderLinkId must be 1-36 characters using only letters, numbers, '_', and '-'"
+        )
 
 
 def require_aiohttp() -> Any:
@@ -738,7 +747,10 @@ class BybitFuturesClient(IExchange):
         params: dict | None = None,
         reduce_only: bool = False,
     ) -> ExchangeOrder:
-        await self.rate_limiter.acquire()
+        if params and "orderLinkId" in params:
+            raise ValueError("Bybit orderLinkId must be passed through client_order_id, not params")
+        if client_order_id is not None:
+            _validate_client_order_id(client_order_id)
         quantity = self.round_amount(symbol, amount)
         self.validate_order(symbol, float(quantity), price)
         payload: dict[str, Any] = {
@@ -764,15 +776,16 @@ class BybitFuturesClient(IExchange):
                     "triggerDirection": "1" if side.lower() == "buy" else "2",
                 }
             )
-        if client_order_id:
-            payload["orderLinkId"] = client_order_id
         if params:
             payload.update(params)
+        if client_order_id:
+            payload["orderLinkId"] = client_order_id
         if "timeInForce" in payload:
             payload["timeInForce"] = _time_in_force_wire(payload["timeInForce"])
             tif = _time_in_force(payload["timeInForce"])
         else:
             tif = TimeInForce.IOC
+        await self.rate_limiter.acquire()
         response = await self._request_async(
             "POST", "/v5/order/create", params=payload, signed=True
         )
@@ -803,7 +816,8 @@ class BybitFuturesClient(IExchange):
         payload: dict[str, Any] = {"category": "linear", "symbol": self.clean_symbol(symbol)}
         if order_id:
             payload["orderId"] = order_id
-        elif client_order_id:
+        elif client_order_id is not None:
+            _validate_client_order_id(client_order_id)
             payload["orderLinkId"] = client_order_id
         else:
             raise ValueError("either order_id or client_order_id must be provided")
@@ -862,7 +876,8 @@ class BybitFuturesClient(IExchange):
         params: dict[str, Any] = {"category": "linear", "symbol": self.clean_symbol(symbol)}
         if order_id:
             params["orderId"] = order_id
-        elif client_order_id:
+        elif client_order_id is not None:
+            _validate_client_order_id(client_order_id)
             params["orderLinkId"] = client_order_id
         else:
             raise ValueError("either order_id or client_order_id must be provided")

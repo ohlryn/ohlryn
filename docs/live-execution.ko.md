@@ -41,6 +41,24 @@ coordinator는 `create_order()`를 호출하기 전에 `SUBMITTING`을 checkpoin
 restart 후 불확실한 submission을 새 주문을 만들어 내지 않고 복구할 수 있습니다.
 관리 중인 client ID를 다시 쓰면 오류입니다.
 
+driver가 생성하는 ID는 128-bit digest를 가진 versioned opaque identity입니다. 일반
+decision은 `oh1_`, grid 주문은 private `ohg_` namespace를 사용하므로 grid reconciliation은
+가변 identity segment를 parse하거나 다른 resting limit를 grid로 취급하지 않습니다.
+logical component를 length-framing한 뒤 hash하며, 모든 결과는 영문자·숫자·`_`만 쓰는
+36자로 Binance와 Bybit wire contract를 모두 만족합니다. 해당하는 경우 strategy, raw
+canonical symbol, decision candle과 kind, grid/protective level, placement attempt,
+마지막 durable closed round trip이 입력에 포함됩니다. 마지막 값은 연속 grid cycle을
+구분하며 restart 후에도 같습니다.
+
+driver는 legacy colon ID를 정확한 restart candidate로만 재계산하며, 새 ID를 parse해
+retry·protective ownership을 판정하지 않습니다. connector는 실제로 보낼 typed client
+ID를 request 전에 검증하고 generic `params`가 venue identity field를 덮어쓰지 못하게
+합니다. Binance conditional order는 `clientAlgoId`를 보내고, owned client ID로 ordinary
+lookup에서 algo lookup으로 fallback합니다. 복원한 legacy 주문은 venue order ID가
+있으면 그대로 query·cancel할 수 있습니다. venue가 거절하는 legacy client ID만 남은
+경우 connector는 이를 truncate·alias하거나 replacement order를 만들지 않고 local에서
+fail-closed합니다.
+
 비종료 상태는 `SUBMITTING`, `PENDING`, `PARTIALLY_FILLED`, `CANCEL_PENDING`이고,
 종료 상태는 `FILLED`, `CANCELED`, `EXPIRED`, `REJECTED`입니다. 종료 상태는 바뀌지
 않습니다. 다만 retired identity 보존 기간 안의 늦은 관측은 fill watermark를 더

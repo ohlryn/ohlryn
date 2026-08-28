@@ -15,15 +15,16 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import UTC, datetime
+from datetime import timedelta
 from itertools import pairwise
 from pathlib import Path
 
 import pytest
 from _bot_configs import with_strategy, write_bot
-from _live_driver_fixtures import PAIR, TIMEFRAME, CrossoverStrategy
+from _live_driver_fixtures import EPOCH, PAIR, TIMEFRAME, CrossoverStrategy
 from test_live_strategy_driver import backtest_decisions_sync
 
+from ohlryn.application.live.driver import decision_id
 from ohlryn.cli import main
 from ohlryn.live import OrderSide
 
@@ -181,11 +182,21 @@ def _decisions(client_order_ids: list[str]) -> tuple[tuple[str, str], ...]:
     that the contract held.
     """
 
+    known = {
+        decision_id("crossover", PAIR, code, EPOCH + timedelta(hours=index)): (
+            kind,
+            (EPOCH + timedelta(hours=index)).isoformat(),
+        )
+        for index in range(_TICKS)
+        for code, kind in (("el", "enter_long"), ("es", "enter_short"), ("x", "exit"))
+    }
     decisions = []
     for client_order_id in client_order_ids:
-        _strategy_id, _symbol, decision, epoch = client_order_id.rsplit(":", 3)
-        kind = {"el": "enter_long", "es": "enter_short", "x": "exit"}[decision]
-        decisions.append((kind, datetime.fromtimestamp(int(epoch), tz=UTC).isoformat()))
+        try:
+            decisions.append(known[client_order_id])
+        except KeyError as exc:
+            message = f"unknown deterministic client order id: {client_order_id}"
+            raise AssertionError(message) from exc
     return tuple(decisions)
 
 

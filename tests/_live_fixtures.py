@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 from typing import Any
+from urllib.parse import parse_qsl
 
 from ohlryn.live import Secret
 from ohlryn.live.exchange.binance import BinanceFuturesClient
@@ -61,7 +62,25 @@ class FakeSession:
         self.closed = False
 
     def request(self, method: str, url: str, params: Any = None, **kwargs: Any) -> FakeResponse:
-        self.requests.append({"method": method, "url": url, "params": dict(params or {})})
+        url_text = str(url)
+        if params is None and "?" in url_text:
+            base_url, raw_query = url_text.split("?", 1)
+            parsed_params = {
+                key: int(value) if value.isdecimal() else value
+                for key, value in parse_qsl(raw_query, keep_blank_values=True)
+            }
+        else:
+            base_url = url_text
+            raw_query = ""
+            parsed_params = dict(params or {})
+        self.requests.append(
+            {
+                "method": method,
+                "url": base_url,
+                "raw_query": raw_query,
+                "params": parsed_params,
+            }
+        )
         if not self._responses:
             raise AssertionError(f"unexpected extra request: {method} {url}")
         return self._responses.pop(0)

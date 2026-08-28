@@ -129,13 +129,14 @@ order would have been is on the diagnostic stream, so a shadow run is readable
 by redirecting it:
 
 ```
-orders are disabled: not sending primary BUY BTC/USDT:USDT 1 @ market (client id demo-momentum:BTC_USDT_USDT:el:
+orders are disabled: not sending primary BUY BTC/USDT:USDT 1 @ market (client id oh1_
 ```
 
-The line is cut here because its last field is the closed candle's own
-timestamp, and it moves with the clock. That field is the point of the id: a
-process that restarts and reads the same closed candle computes the same id,
-finds the order it already placed, and does not place a second one.
+The line is cut after the stable version prefix because the rest is an opaque
+digest of the strategy, instrument, decision, and closed candle. Those facts
+move with the clock, but a process that restarts and reads the same closed
+candle computes the same ID, finds the order it already placed, and does not
+place a second one.
 
 ## What a live config states
 

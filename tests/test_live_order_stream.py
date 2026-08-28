@@ -303,13 +303,14 @@ def test_a_bybit_client_subscribes_to_the_topic_it_needs() -> None:
 def _algo_frame(status: str, **overrides) -> StreamData:
     """One Binance ``ALGO_UPDATE``, shaped as the venue publishes it.
 
-    Not the ordinary order payload: the algo id is ``aid``, the trigger is
-    ``tp``, the filled quantity is ``aq``, and there is no client order id at
-    all.
+    Not the ordinary order payload: the algo id is ``aid``, the owned client
+    identity is ``caid``, the trigger is ``tp``, and the filled quantity is
+    ``aq``.
     """
 
     payload = {
         "aid": 5501,
+        "caid": "oh1_" + "a" * 32,
         "s": "BTCUSDT",
         "X": status,
         "S": "SELL",
@@ -353,9 +354,23 @@ def test_a_triggered_stop_is_read_off_the_conditional_event() -> None:
     assert order.avg_price == pytest.approx(60950.5)
     # Derived, because the venue publishes no cumulative quote on this event.
     assert order.exec_quote == pytest.approx(60950.5 * 0.5)
-    # No client order id is published; the coordinator matches on the venue id
-    # it stored when the placement was acknowledged.
-    assert order.client_order_id == ""
+    assert order.client_order_id == "oh1_" + "a" * 32
+
+
+def test_a_trigger_without_fill_quantity_stays_non_terminal_on_the_stream() -> None:
+    (order,) = _binance_manager().parse_order_streams(_algo_frame("TRIGGERED", aq="0", ap="0"))
+
+    assert order.status is OrderStatus.PENDING
+    assert order.exec_qty == 0.0
+
+
+def test_a_finished_algo_with_partial_quantity_is_not_reported_as_fully_filled() -> None:
+    (order,) = _binance_manager().parse_order_streams(
+        _algo_frame("FINISHED", q="1", aq="0.4", ap="60950.5")
+    )
+
+    assert order.status is OrderStatus.PARTIALLY_FILLED
+    assert order.exec_qty == pytest.approx(0.4)
 
 
 @pytest.mark.parametrize(

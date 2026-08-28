@@ -42,6 +42,27 @@ The coordinator checkpoints `SUBMITTING` before it calls `create_order()`, so
 restart can recover an uncertain submission without inventing another order.
 Reusing a managed client ID is an error.
 
+Driver-generated IDs are versioned opaque identities with a 128-bit digest.
+Ordinary decisions use the `oh1_` namespace and grid orders use the private
+`ohg_` namespace, so grid reconciliation never has to parse variable identity
+segments or treat another resting limit as a grid order. Logical components are
+length-framed before hashing, and all resulting IDs are 36 characters using
+only letters, numbers, and `_`, which is inside both Binance and Bybit's wire
+contracts. Strategy, raw canonical symbol, decision candle, decision kind,
+grid/protective level, placement attempt, and the last durable closed round trip
+contribute where applicable. That last value separates successive grid cycles
+and remains the same after restart.
+
+The driver recomputes legacy colon IDs only as exact restart candidates; it does
+not parse new IDs to decide retry or protective ownership. Connectors validate
+the typed client ID they actually send before opening the request and reserve
+venue identity fields from generic `params`. Binance sends `clientAlgoId` for
+conditional orders and falls back from ordinary lookup to algo lookup by the
+owned client ID. A restored legacy order can still be queried or cancelled by
+its venue order ID. If only a legacy client ID that the venue no longer accepts
+is available, the connector fails locally instead of truncating, aliasing, or
+creating a replacement order.
+
 The non-terminal states are `SUBMITTING`, `PENDING`, `PARTIALLY_FILLED`, and
 `CANCEL_PENDING`. The terminal states are `FILLED`, `CANCELED`, `EXPIRED`, and
 `REJECTED`. A terminal state never changes. A later observation may still

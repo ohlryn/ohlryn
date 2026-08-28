@@ -9,11 +9,13 @@ below is one of those.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import itertools
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from aiohttp import ClientConnectionError
+from aiohttp import ClientConnectionError, web
 
 from ohlryn.live import (
     AsyncRateLimiter,
@@ -142,9 +144,16 @@ async def test_a_filled_order_missing_its_average_price_is_asked_about() -> None
 async def test_an_order_the_venue_has_no_record_of_is_absent_not_an_error() -> None:
     """``-2013`` is an answer: there is no such order."""
 
-    client, _ = client_with(error(-2013, "Order does not exist."))
+    client, session = client_with(
+        error(-2013, "Ordinary order does not exist."),
+        error(-2013, "Algo order does not exist."),
+    )
 
     assert await client.get_order("BTC/USDT:USDT", order_id="404") is None
+    assert [request["url"].rsplit("/", 1)[-1] for request in session.requests] == [
+        "order",
+        "algoOrder",
+    ]
 
 
 async def test_a_placed_order_survives_a_failed_follow_up_read() -> None:
@@ -175,6 +184,46 @@ async def test_asking_for_an_order_without_either_id_is_refused() -> None:
 # ---------------------------------------------------------------------------
 # Retry: which refusals are worth asking again about
 # ---------------------------------------------------------------------------
+
+
+async def test_signed_query_matches_the_raw_query_sent_by_aiohttp() -> None:
+    """The bytes Binance verifies are the bytes the connector signed."""
+
+    async def verify(request: web.Request) -> web.Response:
+        raw_query = request.rel_url.raw_query_string
+        unsigned_query, signature = raw_query.rsplit("&signature=", 1)
+        expected = hmac.new(b"test-secret", unsigned_query.encode(), hashlib.sha256).hexdigest()
+        return web.json_response(
+            {
+                "signature_matches": hmac.compare_digest(signature, expected),
+                "raw_query": raw_query,
+            }
+        )
+
+    app = web.Application()
+    app.router.add_post("/signed", verify)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    assert site._server is not None
+    port = site._server.sockets[0].getsockname()[1]
+
+    client = BinanceFuturesClient(Secret("test-key"), Secret("test-secret"))
+    client.base_url = f"http://127.0.0.1:{port}"
+    try:
+        result = await client._request_async(
+            "POST",
+            "/signed",
+            params={"newClientOrderId": "strategy:symbol:el:1700000000"},
+            signed=True,
+        )
+    finally:
+        await client.close()
+        await runner.cleanup()
+
+    assert "newClientOrderId=strategy%3Asymbol%3Ael%3A1700000000" in result["raw_query"]
+    assert result["signature_matches"] is True
 
 
 @pytest.mark.parametrize("code", [-1003, -1015, -1008])
@@ -879,6 +928,264 @@ async def test_create_order_translates_neutral_post_only_to_binance_gtx() -> Non
     assert order.time_in_force is TimeInForce.POST_ONLY
 
 
+async def test_create_order_rejects_an_invalid_client_id_before_transport() -> None:
+    client, session = with_instruments_client()
+
+    with pytest.raises(ValueError, match="newClientOrderId"):
+        await client.create_order(
+            "BTC/USDT:USDT",
+            "buy",
+            "limit",
+            1.0,
+            client_order_id="x" * 37,
+            price=20_000,
+        )
+
+    assert session.requests == []
+
+
+async def test_create_order_validates_a_client_id_supplied_through_params() -> None:
+    client, session = with_instruments_client()
+
+    with pytest.raises(ValueError, match="newClientOrderId"):
+        await client.create_order(
+            "BTC/USDT:USDT",
+            "buy",
+            "limit",
+            1.0,
+            price=20_000,
+            params={"newClientOrderId": "x" * 37},
+        )
+
+    assert session.requests == []
+
+
+async def test_params_cannot_replace_the_owned_client_id_with_another_valid_id() -> None:
+    client, session = with_instruments_client()
+
+    with pytest.raises(ValueError, match="newClientOrderId"):
+        await client.create_order(
+            "BTC/USDT:USDT",
+            "buy",
+            "limit",
+            1.0,
+            client_order_id="owned-id",
+            price=20_000,
+            params={"newClientOrderId": "different-valid-id"},
+        )
+
+    assert session.requests == []
+
+
+async def test_conditional_order_uses_and_echoes_the_owned_client_algo_id() -> None:
+    client_id = "oh1_" + "a" * 32
+    client, session = with_instruments_client(
+        {"algoId": 77, "clientAlgoId": client_id, "algoStatus": "NEW"}
+    )
+
+    order = await client.create_order(
+        "BTC/USDT:USDT",
+        "sell",
+        "stop_market",
+        1.0,
+        client_order_id=client_id,
+        price=19_000,
+        reduce_only=True,
+    )
+
+    assert session.requests[0]["url"].endswith("/fapi/v1/algoOrder")
+    assert session.params_at(0)["clientAlgoId"] == client_id
+    assert "newClientOrderId" not in session.params_at(0)
+    assert order.client_order_id == client_id
+
+
+@pytest.mark.parametrize(
+    "acknowledgement",
+    [
+        {"algoId": 77},
+        {"algoId": 77, "clientAlgoId": "different-valid-id"},
+        {"clientAlgoId": "oh1_" + "a" * 32},
+    ],
+    ids=["missing-client-id", "different-client-id", "missing-algo-id"],
+)
+async def test_conditional_order_rejects_an_ack_that_does_not_prove_ownership(
+    acknowledgement: dict,
+) -> None:
+    client_id = "oh1_" + "a" * 32
+    client, session = with_instruments_client(acknowledgement)
+
+    with pytest.raises(BinanceAPIError, match="acknowledgement"):
+        await client.create_order(
+            "BTC/USDT:USDT",
+            "sell",
+            "stop_market",
+            1.0,
+            client_order_id=client_id,
+            price=19_000,
+            reduce_only=True,
+        )
+
+    assert len(session.requests) == 1
+
+
+async def test_conditional_cancel_sends_only_the_algo_identity_as_a_business_parameter() -> None:
+    client, session = client_with({"algoId": 77})
+
+    await client.cancel_algo_order("BTC/USDT:USDT", "77")
+
+    assert session.requests[0]["url"].endswith("/fapi/v1/algoOrder")
+    assert set(session.params_at(0)) - {"timestamp", "recvWindow", "signature"} == {"algoId"}
+    assert str(session.params_at(0)["algoId"]) == "77"
+
+
+@pytest.mark.parametrize("operation", ["query", "cancel"])
+async def test_order_lookup_rejects_an_invalid_client_id_before_transport(
+    operation: str,
+) -> None:
+    client, session = client_with()
+
+    with pytest.raises(ValueError, match="origClientOrderId"):
+        if operation == "query":
+            await client.get_order("BTC/USDT:USDT", client_order_id="x" * 37)
+        else:
+            await client.cancel_order("BTC/USDT:USDT", client_order_id="x" * 37)
+
+    assert session.requests == []
+
+
+async def test_cancel_by_venue_id_does_not_revalidate_an_unused_legacy_client_id() -> None:
+    client, session = client_with({"orderId": 1})
+
+    await client.cancel_order("BTC/USDT:USDT", order_id="1", client_order_id="x" * 37)
+
+    assert session.params_at(0)["orderId"] == 1
+    assert "origClientOrderId" not in session.params_at(0)
+
+
+async def test_order_lookup_falls_back_to_the_algo_endpoint_by_owned_client_id() -> None:
+    client_id = "oh1_" + "b" * 32
+    client, session = client_with(
+        error(-2013, "ordinary order not found"),
+        {
+            "algoId": 77,
+            "clientAlgoId": client_id,
+            "symbol": "BTCUSDT",
+            "algoStatus": "NEW",
+            "orderType": "STOP_MARKET",
+            "side": "SELL",
+            "positionSide": "BOTH",
+            "triggerPrice": "19000",
+            "quantity": "1",
+            "updateTime": 1_700_000_000_000,
+        },
+    )
+
+    order = await client.get_order("BTC/USDT:USDT", order_id="77", client_order_id=client_id)
+
+    assert order is not None
+    assert order.order_id == "77"
+    assert order.client_order_id == client_id
+    assert order.type is OrderType.STOP_MARKET
+    assert order.status is OrderStatus.PENDING
+    assert [request["url"].rsplit("/", 1)[-1] for request in session.requests] == [
+        "order",
+        "algoOrder",
+    ]
+    assert session.params_at(0)["origClientOrderId"] == client_id
+    assert session.params_at(1)["clientAlgoId"] == client_id
+    assert set(session.params_at(1)) - {"timestamp", "recvWindow", "signature"} == {"clientAlgoId"}
+
+
+@pytest.mark.parametrize(
+    ("algo_status", "actual_qty", "expected"),
+    [
+        ("TRIGGERED", None, OrderStatus.PENDING),
+        ("TRIGGERED", "0.4", OrderStatus.PARTIALLY_FILLED),
+        ("TRIGGERED", "1", OrderStatus.FILLED),
+        ("FINISHED", "0.4", OrderStatus.PARTIALLY_FILLED),
+        ("FINISHED", "1", OrderStatus.FILLED),
+        ("CANCELED", "0.4", OrderStatus.CANCELED),
+        ("EXPIRED", None, OrderStatus.EXPIRED),
+    ],
+)
+async def test_algo_polling_requires_fill_quantity_before_reporting_a_trigger_as_terminal(
+    algo_status: str,
+    actual_qty: str | None,
+    expected: OrderStatus,
+) -> None:
+    client_id = "oh1_" + "d" * 32
+    response = {
+        "algoId": 77,
+        "clientAlgoId": client_id,
+        "symbol": "BTCUSDT",
+        "algoStatus": algo_status,
+        "orderType": "STOP_MARKET",
+        "side": "SELL",
+        "positionSide": "BOTH",
+        "triggerPrice": "19000",
+        "quantity": "1",
+        "actualPrice": "19000" if actual_qty else "0",
+        "updateTime": 1_700_000_000_000,
+    }
+    if actual_qty is not None:
+        response["actualQty"] = actual_qty
+    client, _ = client_with(error(-2013), response)
+
+    order = await client.get_order("BTC/USDT:USDT", client_order_id=client_id)
+
+    assert order is not None
+    assert order.status is expected
+    assert order.exec_qty == pytest.approx(float(actual_qty or 0))
+
+
+async def test_finished_partial_algo_reconciles_the_actual_child_lifecycle() -> None:
+    client_id = "oh1_" + "e" * 32
+    client, session = client_with(
+        error(-2013),
+        {
+            "algoId": 77,
+            "clientAlgoId": client_id,
+            "actualOrderId": 9001,
+            "symbol": "BTCUSDT",
+            "algoStatus": "FINISHED",
+            "orderType": "STOP_MARKET",
+            "side": "SELL",
+            "positionSide": "BOTH",
+            "triggerPrice": "19000",
+            "quantity": "1",
+            "actualQty": "0.4",
+            "actualPrice": "19000",
+            "updateTime": 1_700_000_000_000,
+        },
+        order_row(
+            order_id="9001",
+            clientOrderId="venue-child",
+            status="CANCELED",
+            type="MARKET",
+            side="SELL",
+            origQty="1",
+            executed_qty="0.4",
+            avg_price="19000",
+            cum_quote="7600",
+        ),
+    )
+
+    order = await client.get_order("BTC/USDT:USDT", client_order_id=client_id)
+
+    assert order is not None
+    assert order.order_id == "77"
+    assert order.client_order_id == client_id
+    assert order.status is OrderStatus.CANCELED
+    assert order.exec_qty == pytest.approx(0.4)
+    assert [request["url"].rsplit("/", 1)[-1] for request in session.requests] == [
+        "order",
+        "algoOrder",
+        "order",
+    ]
+    assert session.params_at(2)["symbol"] == "BTCUSDT"
+    assert session.params_at(2)["orderId"] == 9001
+
+
 async def test_reading_one_order_always_asks_for_its_fills() -> None:
     """Legacy average fields are not a substitute for the fee-bearing fills.
 
@@ -968,8 +1275,10 @@ async def test_open_orders_include_the_conditional_ones() -> None:
             "orders": [
                 {
                     "algoId": "77",
+                    "clientAlgoId": "oh1_" + "c" * 32,
                     "symbol": "BTCUSDT",
                     "side": "SELL",
+                    "orderType": "STOP_MARKET",
                     "triggerPrice": "18000",
                     "quantity": "1.0",
                 }
@@ -980,6 +1289,8 @@ async def test_open_orders_include_the_conditional_ones() -> None:
     orders = await client.get_open_orders("BTC/USDT:USDT")
 
     assert {order.order_id for order in orders} == {"1", "77"}
+    conditional = next(order for order in orders if order.order_id == "77")
+    assert conditional.client_order_id == "oh1_" + "c" * 32
 
 
 async def test_ordinary_open_orders_survive_a_failed_conditional_read() -> None:

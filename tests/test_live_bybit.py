@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 from unittest.mock import AsyncMock
 
 import pytest
-from aiohttp import ClientConnectionError, ClientRequest
+from aiohttp import ClientConnectionError, ClientRequest, web
 from yarl import URL
 
 from ohlryn.live import (
@@ -161,6 +161,57 @@ async def test_post_signs_the_exact_json_body(monkeypatch: pytest.MonkeyPatch) -
     assert request["data"] == body
     assert request["params"] is None
     assert request["headers"]["X-BAPI-SIGN"] == expected
+
+
+async def test_post_signature_matches_the_json_body_received_by_aiohttp() -> None:
+    async def verify(request: web.Request) -> web.Response:
+        body = await request.read()
+        origin = (
+            request.headers["X-BAPI-TIMESTAMP"]
+            + request.headers["X-BAPI-API-KEY"]
+            + request.headers["X-BAPI-RECV-WINDOW"]
+        ).encode() + body
+        expected = hmac.new(b"test-secret", origin, hashlib.sha256).hexdigest()
+        return web.json_response(
+            {
+                "retCode": 0,
+                "retMsg": "OK",
+                "result": {
+                    "signatureMatches": hmac.compare_digest(
+                        request.headers["X-BAPI-SIGN"], expected
+                    ),
+                    "body": body.decode(),
+                },
+            }
+        )
+
+    app = web.Application()
+    app.router.add_post("/v5/order/create", verify)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    assert site._server is not None
+    port = site._server.sockets[0].getsockname()[1]
+
+    client, _ = client_with()
+    client.BASE_URL = f"http://127.0.0.1:{port}"
+    client.async_session = None
+    try:
+        response = await client._request_async(
+            "POST",
+            "/v5/order/create",
+            params={"category": "linear", "orderLinkId": "client_1-with-dash"},
+            signed=True,
+        )
+    finally:
+        await client.close()
+        await runner.cleanup()
+
+    assert response["result"] == {
+        "signatureMatches": True,
+        "body": '{"category":"linear","orderLinkId":"client_1-with-dash"}',
+    }
 
 
 async def test_rate_limit_error_retries_with_fresh_requests(
@@ -486,6 +537,83 @@ async def test_create_order_reports_the_venues_acknowledgement_time() -> None:
         '"timeInForce":"GTC","orderLinkId":"client-1"}'
     )
     assert order.updated_at == datetime.fromtimestamp(1_700_000_000.123, tz=UTC)
+
+
+async def test_create_order_rejects_an_invalid_client_id_before_transport() -> None:
+    client, session = order_client_with()
+
+    with pytest.raises(ValueError, match="orderLinkId"):
+        await client.create_order(
+            "BTC/USDT:USDT",
+            "buy",
+            "limit",
+            0.1,
+            client_order_id="legacy:colon:id",
+            price=100,
+        )
+
+    assert session.requests == []
+
+
+async def test_create_order_validates_a_client_id_supplied_through_params() -> None:
+    client, session = order_client_with()
+
+    with pytest.raises(ValueError, match="orderLinkId"):
+        await client.create_order(
+            "BTC/USDT:USDT",
+            "buy",
+            "limit",
+            0.1,
+            price=100,
+            params={"orderLinkId": "legacy:colon:id"},
+        )
+
+    assert session.requests == []
+
+
+async def test_params_cannot_replace_the_owned_client_id_with_another_valid_id() -> None:
+    client, session = order_client_with()
+
+    with pytest.raises(ValueError, match="orderLinkId"):
+        await client.create_order(
+            "BTC/USDT:USDT",
+            "buy",
+            "limit",
+            0.1,
+            client_order_id="owned-id",
+            price=100,
+            params={"orderLinkId": "different-valid-id"},
+        )
+
+    assert session.requests == []
+
+
+@pytest.mark.parametrize("operation", ["query", "cancel"])
+async def test_order_lookup_rejects_an_invalid_client_id_before_transport(
+    operation: str,
+) -> None:
+    client, session = client_with()
+
+    with pytest.raises(ValueError, match="orderLinkId"):
+        if operation == "query":
+            await client.get_order("BTC/USDT:USDT", client_order_id="legacy:colon:id")
+        else:
+            await client.cancel_order("BTC/USDT:USDT", client_order_id="legacy:colon:id")
+
+    assert session.requests == []
+
+
+async def test_cancel_by_venue_id_does_not_revalidate_an_unused_legacy_client_id() -> None:
+    client, session = client_with(ok({"orderId": "order-1"}))
+
+    await client.cancel_order(
+        "BTC/USDT:USDT",
+        order_id="order-1",
+        client_order_id="legacy:colon:id",
+    )
+
+    assert '"orderId":"order-1"' in session.requests[0]["data"]
+    assert "orderLinkId" not in session.requests[0]["data"]
 
 
 async def test_signed_order_recovers_timestamp_rejection_with_server_time(

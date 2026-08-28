@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -27,6 +29,8 @@ from tests._live_fixtures import order_row as binance_order
 from tests._live_fixtures import order_trade_update
 from tests._live_fixtures import user_trade as binance_trade
 
+_CLIENT_ORDER_ID = "oh1_" + "a" * 32
+
 
 class MemoryRepository:
     def __init__(self) -> None:
@@ -45,10 +49,17 @@ class NullSink:
 
 
 class SubmissionExchange:
-    def __init__(self, acknowledgement: ExchangeOrder) -> None:
+    def __init__(
+        self,
+        acknowledgement: ExchangeOrder,
+        poll_observation: ExchangeOrder | None = None,
+    ) -> None:
         self.acknowledgement = acknowledgement
+        self.poll_observation = poll_observation
+        self.created = 0
 
     async def create_order(self, **_kwargs: Any) -> ExchangeOrder:
+        self.created += 1
         return replace(
             self.acknowledgement,
             status=OrderStatus.PENDING,
@@ -56,6 +67,21 @@ class SubmissionExchange:
             exec_quote=0.0,
             avg_price=0.0,
         )
+
+    async def get_order(self, **_kwargs: Any) -> ExchangeOrder | None:
+        return self.poll_observation
+
+
+class BlockingSubmissionExchange(SubmissionExchange):
+    def __init__(self, acknowledgement: ExchangeOrder) -> None:
+        super().__init__(acknowledgement)
+        self.started = asyncio.Event()
+
+    async def create_order(self, **_kwargs: Any) -> ExchangeOrder:
+        self.created += 1
+        self.started.set()
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
 
 
 async def _binance_partial() -> ExchangeOrder:
@@ -66,7 +92,7 @@ async def _binance_partial() -> ExchangeOrder:
             executed_qty="4",
             avg_price="100",
             cum_quote="400",
-            clientOrderId="client-1",
+            clientOrderId=_CLIENT_ORDER_ID,
             origQty="10",
             price="100",
         ),
@@ -93,7 +119,7 @@ async def _bybit_partial() -> ExchangeOrder:
                 "list": [
                     {
                         "orderId": "venue-1",
-                        "orderLinkId": "client-1",
+                        "orderLinkId": _CLIENT_ORDER_ID,
                         "symbol": "BTCUSDT",
                         "orderStatus": "PartiallyFilled",
                         "orderType": "Limit",
@@ -129,7 +155,7 @@ async def test_binance_and_bybit_observations_share_one_cumulative_lifecycle_con
             event_sink=NullSink(),
         )
         intent = OrderIntent(
-            client_order_id="client-1",
+            client_order_id=_CLIENT_ORDER_ID,
             symbol="BTC/USDT:USDT",
             side=OrderSide.BUY,
             order_type=OrderType.LIMIT,
@@ -145,17 +171,204 @@ async def test_binance_and_bybit_observations_share_one_cumulative_lifecycle_con
         )
         await coordinator.recover([observation])
 
-        order = coordinator.get_order("client-1")
+        order = coordinator.get_order(_CLIENT_ORDER_ID)
         assert order is not None
         assert order.status is ExecutionStatus.PARTIALLY_FILLED
         assert order.cumulative_filled_quantity == pytest.approx(4.0)
         assert order.cumulative_filled_quote == pytest.approx(400.0)
 
 
+@pytest.mark.asyncio
+async def test_pre_ack_algo_checkpoint_recovers_by_the_owned_client_id_without_resubmission() -> (
+    None
+):
+    client, _ = binance_with(
+        [],
+        {
+            "orders": [
+                {
+                    "algoId": "77",
+                    "clientAlgoId": _CLIENT_ORDER_ID,
+                    "symbol": "BTCUSDT",
+                    "side": "SELL",
+                    "orderType": "STOP_MARKET",
+                    "triggerPrice": "19000",
+                    "quantity": "1",
+                }
+            ]
+        },
+    )
+    (open_algo,) = await client.get_open_orders("BTC/USDT:USDT")
+    repository = MemoryRepository()
+    blocked_exchange = BlockingSubmissionExchange(open_algo)
+    first = LiveExecutionCoordinator(
+        exchange=blocked_exchange,  # type: ignore[arg-type]
+        repository=repository,
+        event_sink=NullSink(),
+    )
+    submission = asyncio.create_task(
+        first.submit(
+            OrderIntent(
+                client_order_id=_CLIENT_ORDER_ID,
+                symbol="BTC/USDT:USDT",
+                side=OrderSide.SELL,
+                order_type=OrderType.STOP_MARKET,
+                amount=1.0,
+                price=19_000,
+            )
+        )
+    )
+    await blocked_exchange.started.wait()
+    submission.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await submission
+
+    recovery_exchange = SubmissionExchange(open_algo)
+    recovered = LiveExecutionCoordinator(
+        exchange=recovery_exchange,  # type: ignore[arg-type]
+        repository=repository,
+        event_sink=NullSink(),
+    )
+    await recovered.recover([open_algo])
+
+    order = recovered.get_order(_CLIENT_ORDER_ID)
+    assert order is not None
+    assert order.order_id == "77"
+    assert order.status is ExecutionStatus.PENDING
+    assert recovery_exchange.created == 0
+
+
+@pytest.mark.asyncio
+async def test_pre_ack_algo_stream_update_correlates_by_client_algo_id_without_resubmission() -> (
+    None
+):
+    manager = BinanceStreamManager(stream_type=StreamType.FUTURES)
+    (stream_update,) = manager.parse_order_streams(
+        StreamData(
+            stream="ALGO_UPDATE",
+            timestamp=1,
+            data={
+                "o": {
+                    "aid": "77",
+                    "caid": _CLIENT_ORDER_ID,
+                    "s": "BTCUSDT",
+                    "X": "TRIGGERED",
+                    "S": "SELL",
+                    "tp": "19000",
+                    "ap": "19000",
+                    "q": "1",
+                    "aq": "1",
+                }
+            },
+        )
+    )
+    acknowledgement = replace(
+        stream_update,
+        client_order_id=_CLIENT_ORDER_ID,
+        status=OrderStatus.PENDING,
+        exec_qty=0.0,
+        exec_quote=0.0,
+        avg_price=0.0,
+    )
+    repository = MemoryRepository()
+    blocked_exchange = BlockingSubmissionExchange(acknowledgement)
+    first = LiveExecutionCoordinator(
+        exchange=blocked_exchange,  # type: ignore[arg-type]
+        repository=repository,
+        event_sink=NullSink(),
+    )
+    submission = asyncio.create_task(
+        first.submit(
+            OrderIntent(
+                client_order_id=_CLIENT_ORDER_ID,
+                symbol="BTC/USDT:USDT",
+                side=OrderSide.SELL,
+                order_type=OrderType.STOP_MARKET,
+                amount=1.0,
+                price=19_000,
+            )
+        )
+    )
+    await blocked_exchange.started.wait()
+    submission.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await submission
+
+    recovery_exchange = SubmissionExchange(acknowledgement)
+    recovered = LiveExecutionCoordinator(
+        exchange=recovery_exchange,  # type: ignore[arg-type]
+        repository=repository,
+        event_sink=NullSink(),
+    )
+    await recovered.recover([])
+
+    observed = await recovered.on_exchange_update(stream_update)
+
+    assert observed is not None
+    assert observed.order_id == "77"
+    assert observed.status is ExecutionStatus.FILLED
+    assert recovery_exchange.created == 0
+
+
+@pytest.mark.asyncio
+async def test_finished_algo_partial_child_becomes_terminal_on_the_next_poll() -> None:
+    manager = BinanceStreamManager(stream_type=StreamType.FUTURES)
+    (partial,) = manager.parse_order_streams(
+        StreamData(
+            stream="ALGO_UPDATE",
+            timestamp=1,
+            data={
+                "o": {
+                    "aid": "77",
+                    "caid": _CLIENT_ORDER_ID,
+                    "s": "BTCUSDT",
+                    "X": "FINISHED",
+                    "S": "SELL",
+                    "tp": "19000",
+                    "ap": "19000",
+                    "q": "1",
+                    "aq": "0.4",
+                }
+            },
+        )
+    )
+    terminal_child = replace(partial, status=OrderStatus.CANCELED)
+    exchange = SubmissionExchange(partial, terminal_child)
+    coordinator = LiveExecutionCoordinator(
+        exchange=exchange,  # type: ignore[arg-type]
+        repository=MemoryRepository(),
+        event_sink=NullSink(),
+    )
+    await coordinator.submit(
+        OrderIntent(
+            client_order_id=_CLIENT_ORDER_ID,
+            symbol="BTC/USDT:USDT",
+            side=OrderSide.SELL,
+            order_type=OrderType.STOP_MARKET,
+            amount=1.0,
+            price=19_000,
+        )
+    )
+
+    observed = await coordinator.on_exchange_update(partial)
+
+    assert observed is not None
+    assert observed.status is ExecutionStatus.PARTIALLY_FILLED
+    assert observed.cumulative_filled_quantity == pytest.approx(0.4)
+
+    await coordinator.tick(datetime.now(tz=UTC) + timedelta(days=1))
+
+    resolved = coordinator.get_order(_CLIENT_ORDER_ID)
+    assert resolved is not None
+    assert resolved.status is ExecutionStatus.CANCELED
+    assert resolved.cumulative_filled_quantity == pytest.approx(0.4)
+    assert coordinator.pending_orders(include_protective=True) == ()
+
+
 def _binance_stream_fill(quantity: str, status: str) -> ExchangeOrder:
     manager = BinanceStreamManager(stream_type=StreamType.FUTURES)
     payload = order_trade_update(
-        c="client-1",
+        c=_CLIENT_ORDER_ID,
         i="venue-1",
         X=status,
         x="TRADE",
@@ -181,7 +394,7 @@ def _bybit_stream_fill(quantity: str, status: str) -> ExchangeOrder:
                 "data": [
                     {
                         "orderId": "venue-1",
-                        "orderLinkId": "client-1",
+                        "orderLinkId": _CLIENT_ORDER_ID,
                         "symbol": "BTCUSDT",
                         "orderStatus": status,
                         "orderType": "Limit",
@@ -226,7 +439,7 @@ async def test_binance_and_bybit_stream_duplicates_and_reordering_cannot_reapply
         )
         await coordinator.submit(
             OrderIntent(
-                client_order_id="client-1",
+                client_order_id=_CLIENT_ORDER_ID,
                 symbol="BTC/USDT:USDT",
                 side=OrderSide.BUY,
                 order_type=OrderType.LIMIT,
@@ -238,7 +451,7 @@ async def test_binance_and_bybit_stream_duplicates_and_reordering_cannot_reapply
         for update in updates:
             await coordinator.on_exchange_update(update)
 
-        order = coordinator.get_order("client-1")
+        order = coordinator.get_order(_CLIENT_ORDER_ID)
         assert order is not None
         assert order.status is ExecutionStatus.PARTIALLY_FILLED
         assert order.cumulative_filled_quantity == pytest.approx(4.0)

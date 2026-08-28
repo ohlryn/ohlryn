@@ -21,6 +21,7 @@ import pytest
 from _bot_configs import with_strategy, write_bot
 
 from ohlryn import __version__
+from ohlryn.application.live.driver import decision_id
 from ohlryn.application.live.errors import LiveConfigError
 from ohlryn.application.live.observation import Availability, LiveObservationReader, ProcessStatus
 from ohlryn.application.live.trade_store import SqliteTradeStore
@@ -87,6 +88,12 @@ def _events(tmp_path: Path) -> list[dict]:
     if not path.exists():
         return []
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def _expected_demo_entry_id(order: dict) -> str:
+    created_at = datetime.fromisoformat(order["created_at"])
+    closed_at = created_at.replace(minute=0, second=0, microsecond=0) - timedelta(hours=1)
+    return decision_id("demo", "BTC/USDT:USDT", "el", closed_at)
 
 
 def _write_running_safety(runtime: Path) -> None:
@@ -189,7 +196,7 @@ def test_every_gate_together_opens_the_order_path(tmp_path: Path, capsys) -> Non
     # The id names the strategy, the instrument, the decision and the candle it
     # was made on, which is what a restarted process recomputes.
     (client_order_id,) = [order["client_order_id"] for order in orders]
-    assert client_order_id.startswith("demo:BTC_USDT_USDT:el:")
+    assert client_order_id == _expected_demo_entry_id(orders[0])
     assert orders[0]["status"] == "filled"
 
     kinds = [event["kind"] for event in _events(tmp_path)]
@@ -1335,7 +1342,7 @@ def test_a_read_only_run_still_observes_a_fill_it_recovered(tmp_path: Path) -> N
     assert summary.ticks == 1
     assert summary.refused == 0
     (client_order_id,) = [order["client_order_id"] for order in _checkpoint(tmp_path)["orders"]]
-    assert client_order_id.startswith("demo:BTC_USDT_USDT:el:")
+    assert client_order_id == _expected_demo_entry_id(_checkpoint(tmp_path)["orders"][0])
 
 
 _REFUSING_VENUE = '''
@@ -1399,7 +1406,7 @@ def test_a_separate_process_checkpoints_delivers_and_recovers(tmp_path: Path) ->
     # The id names the strategy, the instrument, the decision and the candle it
     # was made on, which is what a restarted process recomputes.
     (client_order_id,) = [order["client_order_id"] for order in orders]
-    assert client_order_id.startswith("demo:BTC_USDT_USDT:el:")
+    assert client_order_id == _expected_demo_entry_id(orders[0])
     assert orders[0]["status"] == "filled"
     assert {event["kind"] for event in _events(tmp_path)} >= {
         "submission_registered",
