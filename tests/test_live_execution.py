@@ -4,6 +4,8 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from ohlryn.application.live.position_ledger import LedgerFedSink, LivePositionLedger
+from ohlryn.application.live.trade_store import SqliteTradeStore
 from ohlryn.live import (
     AmbiguousOrderSubmission,
     DefinitiveOrderRejection,
@@ -904,6 +906,71 @@ async def test_recovery_resumes_from_the_durable_watermark_and_applies_only_the_
         for event in recovered_sink.events
         if event.kind is ExecutionEventKind.FILL_APPLIED
     ] == [pytest.approx(2.0)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal_status", [OrderStatus.CANCELED, OrderStatus.EXPIRED])
+async def test_zero_delta_terminal_after_partial_fill_schedules_one_durable_cost_reconcile(
+    tmp_path,
+    terminal_status: OrderStatus,
+) -> None:
+    path = tmp_path / "trades.db"
+    store = SqliteTradeStore(path)
+    ledger = LivePositionLedger(store)
+    coordinator = LiveExecutionCoordinator(
+        exchange=RecordingExchange(),  # type: ignore[arg-type]
+        repository=InMemoryExecutionRepository(),
+        event_sink=LedgerFedSink(ledger, RecordingEventSink(), {"momentum": 1}),
+        clock=MutableClock(),
+    )
+    await coordinator.submit(
+        OrderIntent(
+            client_order_id="client-1",
+            symbol="BTC/USDT:USDT",
+            side=OrderSide.BUY,
+            order_type=OrderType.LIMIT,
+            amount=10.0,
+            price=100.0,
+            strategy_id="momentum",
+        )
+    )
+
+    await coordinator.on_exchange_update(
+        exchange_order(status=OrderStatus.PARTIALLY_FILLED, executed_quantity=4.0)
+    )
+    await coordinator.on_exchange_update(
+        exchange_order(
+            status=terminal_status,
+            executed_quantity=4.0,
+            updated_at=NOW + timedelta(seconds=1),
+        )
+    )
+    await coordinator.on_exchange_update(
+        exchange_order(
+            status=terminal_status,
+            executed_quantity=4.0,
+            updated_at=NOW + timedelta(seconds=2),
+        )
+    )
+
+    position = ledger.position("BTC/USDT:USDT", "momentum")
+    assert position is not None
+    assert position.current_amount == pytest.approx(4.0)
+    assert [order.amount for order in position.orders] == [pytest.approx(4.0)]
+    store.close()
+
+    reopened = SqliteTradeStore(path)
+    (restored,) = await reopened.get_trades()
+    assert restored.current_amount == pytest.approx(4.0)
+    assert [order.amount for order in restored.orders] == [pytest.approx(4.0)]
+    jobs = await reopened.claim_due_commission_jobs(
+        now=NOW + timedelta(minutes=1),
+        scheduled_before=NOW + timedelta(minutes=1),
+        limit=10,
+        lease=timedelta(minutes=1),
+    )
+    assert [(job.symbol, job.venue_order_id) for job in jobs] == [("BTC/USDT:USDT", "venue-1")]
+    reopened.close()
 
 
 @pytest.mark.asyncio

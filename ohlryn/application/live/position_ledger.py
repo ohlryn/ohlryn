@@ -174,10 +174,40 @@ class LivePositionLedger:
         holds, not from what the order said: an order is a request and a fill
         is what happened, and the position is the only thing that knows whether
         this quantity opened, grew, trimmed or ended it.
+
+        A zero-delta terminal confirmation records only the cost reconcile
+        intent for a fill that is already durable; it never changes ownership.
         """
 
-        if quantity <= 0:
+        if quantity <= 0 and (
+            not terminal
+            or event_id is None
+            or cumulative_filled_quantity is None
+            or cumulative_filled_quantity <= 0
+        ):
             return None
+        if quantity <= 0:
+            trade = next(
+                (
+                    candidate
+                    for candidate in reversed(
+                        await self._store.get_trades(pair=pair, strategy_id=strategy_id)
+                    )
+                    if any(order.client_order_id == client_order_id for order in candidate.orders)
+                ),
+                None,
+            )
+            if trade is None:
+                return None
+            await self._persist_fill(
+                trade,
+                event_id=event_id,
+                client_order_id=client_order_id,
+                cumulative_filled_quantity=cumulative_filled_quantity,
+                applied_at=at,
+                terminal=True,
+            )
+            return trade
         if event_id is not None and cumulative_filled_quantity is not None:
             applied = getattr(self._store, "fill_projection_applied", None)
             if callable(applied) and await applied(
@@ -502,7 +532,10 @@ class LedgerFedSink:
 
     async def emit(self, event: ExecutionEvent) -> None:
         projection_error: Exception | None = None
-        if event.kind is ExecutionEventKind.FILL_APPLIED:
+        if event.kind is ExecutionEventKind.FILL_APPLIED or (
+            event.kind is ExecutionEventKind.TERMINAL_CONFIRMED
+            and event.cumulative_filled_quantity > 0
+        ):
             try:
                 await self._apply(event)
             except Exception as exc:
