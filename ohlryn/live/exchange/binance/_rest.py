@@ -58,7 +58,7 @@ from ohlryn.live.errors import (
     LiveDependencyError,
 )
 from ohlryn.live.exchange.base import IExchange, UnsupportedOperation
-from ohlryn.live.exchange.rate_limit import AsyncRateLimiter
+from ohlryn.live.exchange.rate_limit import AsyncRateLimiter, AsyncRequestAdmission
 from ohlryn.live.exchange.stream import MarketStreamBinding, OrderStreamBinding, _loads
 from ohlryn.live.models import (
     AccountBalance,
@@ -270,6 +270,7 @@ class BinanceFuturesClient(IExchange):
         # fetched"; a failed fetch is not cached, so it is retried.
         self._max_leverage_cache: dict[str, int] | None = None
         self.rate_limiter: AsyncRateLimiter | None = None
+        self._request_admission = AsyncRequestAdmission()
         self._all_orders_fallback_alerted_symbols: set[str] = set()
         self.last_rate_limit_headers: dict[str, str] = {}
         self._time_offset_ms = 0
@@ -368,11 +369,13 @@ class BinanceFuturesClient(IExchange):
         params: dict[str, Any] | None = None,
         signed: bool = False,
         retry_rate_limit: bool = True,
+        low_priority: bool = False,
     ) -> Any:
         """Send one request, retrying the refusals that are worth retrying.
 
-        ``retry_rate_limit=False`` lets a low-priority caller fail fast instead
-        of holding a slot while a rate limit clears.
+        ``retry_rate_limit=False`` lets a caller fail fast instead of sleeping
+        inside this transport. Background ledger reads additionally opt into
+        the connector's explicit ``low_priority`` admission.
         """
 
         aiohttp = require_aiohttp()
@@ -415,9 +418,12 @@ class BinanceFuturesClient(IExchange):
             timestamp_error: BinanceAPIError | None = None
             request_started_at = time.monotonic()
             try:
-                async with self.async_session.request(
-                    method, request_url, params=transport_params
-                ) as response:
+                async with (
+                    self._request_admission.slot(low_priority=low_priority),
+                    self.async_session.request(
+                        method, request_url, params=transport_params
+                    ) as response,
+                ):
                     content = await response.read()
                     self._record_rate_limit_headers(response.headers)
                     if response.ok:
@@ -1557,7 +1563,10 @@ class BinanceFuturesClient(IExchange):
         return ExchangeExecution(
             symbol=t["symbol"],
             order_id=str(t["orderId"]),
-            execution_id=str(t["id"]),
+            # Binance documents order/trade identifiers in a symbol-scoped
+            # query contract. Prefixing the symbol makes the ledger event id
+            # safe for its account-runtime-wide primary key.
+            execution_id=f"{t['symbol']}:{t['id']}",
             price=float(t["price"]),
             amount=float(t["qty"]),
             quote_amount=float(t["quoteQty"]),
@@ -1576,6 +1585,8 @@ class BinanceFuturesClient(IExchange):
             "/fapi/v1/userTrades",
             params={"symbol": self.clean_symbol(symbol), "orderId": order_id},
             signed=True,
+            retry_rate_limit=False,
+            low_priority=True,
         )
         return [self._parse_user_trade(t) for t in trades]
 
@@ -1609,7 +1620,12 @@ class BinanceFuturesClient(IExchange):
                 page_params = {"symbol": clean_symbol, "fromId": from_id, "limit": limit}
 
             rows = await self._request_async(
-                "GET", "/fapi/v1/userTrades", params=page_params, signed=True
+                "GET",
+                "/fapi/v1/userTrades",
+                params=page_params,
+                signed=True,
+                retry_rate_limit=False,
+                low_priority=True,
             )
             # ``fromId`` is inclusive, so a page after the first repeats the
             # trade the cursor names.
@@ -1667,39 +1683,19 @@ class BinanceFuturesClient(IExchange):
         end_date: datetime,
         symbol: str | None,
     ) -> list[ObservedCostEvent]:
-        """Page the income ledger forward in time until it runs out.
-
-        The endpoint has no page parameter, so the cursor is a timestamp. It
-        resumes *at* the last row's time rather than one millisecond after it,
-        because funding settles every symbol in the same instant: an account
-        with many positions gets a run of rows sharing one millisecond, and a
-        page boundary can land inside that run. Skipping to the next
-        millisecond would drop the rest of it permanently, understating cost —
-        the one thing this ledger exists to measure. Resuming at the same
-        millisecond re-reads rows already collected, so those are matched on the
-        venue's own row id and dropped.
-
-        That matching is deliberately scoped to the one millisecond the cursor
-        names. A row from any later millisecond cannot be a re-read, so it is
-        kept whatever its id — because the id is only as unique as the venue
-        makes it, and a collision anywhere else would silently delete a real
-        charge. Dropping a charge understates cost, which is the failure this
-        whole path exists to avoid; keeping a suspected duplicate does not.
-        """
+        """Page the income ledger using the venue's current explicit page contract."""
 
         limit = 1000
-        end_ms = int(end_date.timestamp() * 1000)
-        cursor_ms = int(start_date.timestamp() * 1000)
         events: list[ObservedCostEvent] = []
-        # Ids of the rows already collected *at* ``cursor_ms`` — the only rows
-        # a re-read can repeat. Bounded by one page, not by the window.
-        boundary_ids: set[str] = set()
+        seen_ids: set[str] = set()
+        page_number = 1
 
         while True:
             params: dict[str, Any] = {
                 "incomeType": "FUNDING_FEE",
-                "startTime": cursor_ms,
-                "endTime": end_ms,
+                "startTime": int(start_date.timestamp() * 1000),
+                "endTime": int(end_date.timestamp() * 1000),
+                "page": page_number,
                 "limit": limit,
             }
             if symbol is not None:
@@ -1710,38 +1706,16 @@ class BinanceFuturesClient(IExchange):
                 params=params,
                 signed=True,
                 retry_rate_limit=False,
+                low_priority=True,
             )
-            page = [(int(row["time"]), self._parse_funding_income(row, symbol)) for row in rows]
-            fresh = [
-                event
-                for row_ms, event in page
-                if not (row_ms == cursor_ms and event.event_id in boundary_ids)
-            ]
+            page = [self._parse_funding_income(row, symbol) for row in rows]
+            fresh = [event for event in page if event.event_id not in seen_ids]
             events.extend(fresh)
+            seen_ids.update(event.event_id for event in fresh)
 
-            if len(rows) < limit:
+            if len(rows) < limit or not fresh:
                 break
-
-            last_time = page[-1][0]
-            if last_time < cursor_ms:
-                break
-            # Two ways to learn the same thing: a full page that carried nothing
-            # new, or a full page that did not reach past the cursor's own
-            # millisecond. Either means one instant holds more rows than a page
-            # can carry, and this endpoint has no way to reach past it — asking
-            # again would send the identical query. Stopping here is what makes
-            # the loop terminate without depending on the venue returning the
-            # same rows for the same question.
-            if not fresh or last_time == cursor_ms:
-                logger.warning(
-                    "binance funding ledger stalled at %d: a full page did not get "
-                    "past that millisecond, so some funding in it is unread",
-                    cursor_ms,
-                )
-                break
-
-            cursor_ms = last_time
-            boundary_ids = {event.event_id for row_ms, event in page if row_ms == last_time}
+            page_number += 1
         return events
 
     async def get_funding_fee_events(

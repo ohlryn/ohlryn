@@ -898,7 +898,7 @@ async def test_an_observed_cost_carries_no_account_and_no_raw_payload() -> None:
 
 
 async def test_the_funding_ledger_pages_forward_until_it_is_exhausted() -> None:
-    """The endpoint has no page parameter, so the cursor is the last row's time."""
+    """The current income contract advances with its explicit page number."""
 
     first_row_ms = int(datetime(2025, 1, 2, tzinfo=UTC).timestamp() * 1000)
     full_page = [funding_income(time_ms=first_row_ms + i) for i in range(1000)]
@@ -912,9 +912,9 @@ async def test_the_funding_ledger_pages_forward_until_it_is_exhausted() -> None:
     )
 
     assert len(events) == 1001
-    # Resumes *at* the last row's instant, not after it, so a settlement run
-    # straddling the page boundary is not skipped.
-    assert session.params_at(1)["startTime"] == first_row_ms + 999
+    assert session.params_at(0)["page"] == 1
+    assert session.params_at(1)["page"] == 2
+    assert session.params_at(1)["startTime"] == session.params_at(0)["startTime"]
 
 
 async def test_the_account_wide_ledger_asks_without_a_symbol() -> None:
@@ -1578,6 +1578,16 @@ async def test_a_refusal_that_never_clears_eventually_gives_up() -> None:
     assert len(session.requests) == 6
 
 
+async def test_commission_ledger_rate_limit_refuses_once_for_low_priority_defer() -> None:
+    client, session = client_with(error(-1003), [])
+
+    with pytest.raises(BinanceAPIError) as caught:
+        await client.get_executions("BTC/USDT:USDT", "order-1")
+
+    assert caught.value.code == -1003
+    assert len(session.requests) == 1
+
+
 async def test_a_transport_failure_is_retried_and_then_surfaced() -> None:
     """A connection that never comes back is not silently reported as empty."""
 
@@ -1649,7 +1659,7 @@ async def test_windowed_fills_stop_at_the_window_even_while_paging_by_id() -> No
     assert "endTime" not in session.params_at(1)
 
 
-async def test_the_funding_cursor_does_not_step_over_a_settlement_instant() -> None:
+async def test_the_funding_page_does_not_step_over_a_settlement_instant() -> None:
     """Funding settles every symbol at the same millisecond.
 
     A page boundary can land inside that run. Resuming one millisecond later
@@ -1673,7 +1683,7 @@ async def test_the_funding_cursor_does_not_step_over_a_settlement_instant() -> N
         datetime(2025, 1, 1, tzinfo=UTC), datetime(2025, 1, 3, tzinfo=UTC)
     )
 
-    assert session.params_at(1)["startTime"] == settled_at
+    assert session.params_at(1)["page"] == 2
     # The two rows the pages share are the same rows, not four charges.
     assert len(events) == 1001
     assert len({event.event_id for event in events}) == 1001
@@ -1719,15 +1729,8 @@ async def test_a_page_that_cannot_advance_the_cursor_stops_instead_of_spinning()
     assert len(session.requests) == 2
 
 
-async def test_two_charges_that_share_an_id_outside_the_boundary_are_both_kept() -> None:
-    """Only the re-read instant is deduplicated, and for a reason.
-
-    A row from a later millisecond cannot be a repeat of one already collected,
-    so its id is not consulted. Consulting it would make the venue's id
-    uniqueness load-bearing for the total: one collision would silently delete
-    a real charge, understating cost — the failure this path exists to avoid.
-    Keeping a suspected duplicate does not have that consequence.
-    """
+async def test_income_pages_deduplicate_the_venue_unique_transaction_id() -> None:
+    """The official contract makes tranId unique within one income type."""
 
     settled_at = int(datetime(2025, 1, 2, 8, tzinfo=UTC).timestamp() * 1000)
     later = settled_at + 60_000
@@ -1744,18 +1747,12 @@ async def test_two_charges_that_share_an_id_outside_the_boundary_are_both_kept()
         datetime(2025, 1, 1, tzinfo=UTC), datetime(2025, 1, 3, tzinfo=UTC)
     )
 
-    # The boundary repeat is dropped; the later row sharing its id is not.
-    assert len(events) == 1001
-    assert sum(1 for event in events if event.event_id == "same-id-from-the-venue") == 2
+    assert len(events) == 1000
+    assert sum(1 for event in events if event.event_id == "same-id-from-the-venue") == 1
 
 
-async def test_a_millisecond_larger_than_a_page_stops_instead_of_asking_forever() -> None:
-    """When one instant overflows a page, the next query is the same query.
-
-    Continuing would depend on the venue returning identical rows for an
-    identical question. It does not promise that, and a reconcile that hangs
-    is worse than one that reports what it could read and says so.
-    """
+async def test_an_income_page_that_cannot_add_new_ids_stops_without_retrying_forever() -> None:
+    """A broken venue page sequence cannot turn into a tight pagination loop."""
 
     settled_at = int(datetime(2025, 1, 2, 8, tzinfo=UTC).timestamp() * 1000)
     overflowing = [funding_income(time_ms=settled_at, symbol=f"S{i}") for i in range(1000)]
@@ -1769,6 +1766,5 @@ async def test_a_millisecond_larger_than_a_page_stops_instead_of_asking_forever(
     )
 
     assert len(events) == 1000
-    # Two reads, not more: the first cannot yet know the instant overflows, the
-    # second shows the cursor cannot get past it.
+    # Two reads, not more: page two proves that advancing adds no new rows.
     assert len(session.requests) == 2

@@ -11,8 +11,14 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 
 logger = logging.getLogger(__name__)
+
+
+class LowPriorityRequestDeferred(RuntimeError):
+    """A background request yielded before reaching the network."""
 
 
 class AsyncRateLimiter:
@@ -47,4 +53,44 @@ class AsyncRateLimiter:
             self.calls.append(time.time())
 
 
-__all__ = ["AsyncRateLimiter"]
+class AsyncRequestAdmission:
+    """Serialize connector requests while giving account recovery first claim.
+
+    A request already on the wire is never interrupted.  At the next boundary,
+    however, a queued normal-priority request is admitted before background
+    ledger reads.  The policy is connector-local so every caller shares the
+    same view of contention without introducing a separate retry loop.
+    """
+
+    def __init__(self) -> None:
+        self._condition = asyncio.Condition()
+        self._low_active = False
+        self._normal_active = 0
+
+    @asynccontextmanager
+    async def slot(self, *, low_priority: bool = False) -> AsyncIterator[None]:
+        if low_priority:
+            async with self._condition:
+                await self._condition.wait_for(lambda: not self._low_active)
+                if self._normal_active:
+                    raise LowPriorityRequestDeferred
+                self._low_active = True
+        else:
+            async with self._condition:
+                # Order and account recovery never wait for a background
+                # request that is already on the wire.
+                self._normal_active += 1
+                self._condition.notify_all()
+
+        try:
+            yield
+        finally:
+            async with self._condition:
+                if low_priority:
+                    self._low_active = False
+                else:
+                    self._normal_active -= 1
+                self._condition.notify_all()
+
+
+__all__ = ["AsyncRateLimiter", "AsyncRequestAdmission", "LowPriorityRequestDeferred"]

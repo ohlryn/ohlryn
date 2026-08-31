@@ -1,0 +1,498 @@
+"""Authoritative live costs survive the asynchronous exchange-ledger boundary."""
+
+from datetime import UTC, datetime, timedelta
+
+from ohlryn.application.live.cost_backfill import backup_sqlite, run_cost_backfill
+from ohlryn.application.live.cost_ledger import LiveCostLedger
+from ohlryn.application.live.observation import (
+    Availability,
+    AvailabilityReason,
+    LiveObservationReader,
+    RuntimeObservationRecorder,
+)
+from ohlryn.application.live.position_ledger import LivePositionLedger
+from ohlryn.application.live.trade_store import SqliteTradeStore
+from ohlryn.live import ExchangeExecution, ObservedCostEvent, OrderSide
+from ohlryn.live.errors import BinanceAPIError
+
+
+class ExecutionLedger:
+    name = "binance"
+
+    def __init__(self) -> None:
+        self.requests: list[tuple[str, str]] = []
+
+    async def get_executions(self, symbol: str, order_id: str) -> list[ExchangeExecution]:
+        self.requests.append((symbol, order_id))
+        return [
+            ExchangeExecution(
+                symbol=symbol,
+                order_id=order_id,
+                execution_id="fill-1",
+                price=100.0,
+                amount=0.4,
+                quote_amount=40.0,
+                commission=0.2,
+                commission_asset="USDT",
+                realized_pnl=0.0,
+                side=OrderSide.BUY,
+                is_maker=False,
+            ),
+            ExchangeExecution(
+                symbol=symbol,
+                order_id=order_id,
+                execution_id="fill-2",
+                price=100.0,
+                amount=0.6,
+                quote_amount=60.0,
+                commission=0.3,
+                commission_asset="USDT",
+                realized_pnl=0.0,
+                side=OrderSide.BUY,
+                is_maker=False,
+            ),
+        ]
+
+
+class RefusingExecutionLedger(ExecutionLedger):
+    async def get_executions(self, symbol: str, order_id: str) -> list[ExchangeExecution]:
+        self.requests.append((symbol, order_id))
+        raise BinanceAPIError(-1003, "private venue message", status=429)
+
+
+class ZeroExecutionLedger(ExecutionLedger):
+    async def get_executions(self, symbol: str, order_id: str) -> list[ExchangeExecution]:
+        self.requests.append((symbol, order_id))
+        return []
+
+
+class FundingLedger(ExecutionLedger):
+    def __init__(self, event_time: datetime) -> None:
+        super().__init__()
+        self.funding_requests: list[tuple[datetime, datetime]] = []
+        self.pair_requests: list[str] = []
+        self.event_time = event_time
+
+    @staticmethod
+    def clean_symbol(symbol: str) -> str:
+        return symbol.split(":", 1)[0].replace("/", "")
+
+    async def get_account_funding_fee_events(
+        self, start_date: datetime, end_date: datetime
+    ) -> list[ObservedCostEvent]:
+        self.funding_requests.append((start_date, end_date))
+        await __import__("asyncio").sleep(0)
+        return [
+            ObservedCostEvent(
+                exchange=self.name,
+                symbol="BTCUSDT",
+                event_type="funding_fee",
+                event_id="funding-1",
+                amount=0.8,
+                asset="USDT",
+                event_time=self.event_time,
+            )
+        ]
+
+    async def get_funding_fee_events(
+        self, symbol: str, start_date: datetime, end_date: datetime
+    ) -> list[ObservedCostEvent]:
+        self.pair_requests.append(symbol)
+        return []
+
+
+class BackfillLedger(FundingLedger):
+    async def get_executions_window(
+        self, symbol: str, start_date: datetime, end_date: datetime
+    ) -> list[ExchangeExecution]:
+        self.requests.append((symbol, f"{start_date.isoformat()}:{end_date.isoformat()}"))
+        return await ExecutionLedger.get_executions(self, symbol, "venue-order-1")
+
+
+class FallbackFundingLedger(FundingLedger):
+    async def get_account_funding_fee_events(
+        self, start_date: datetime, end_date: datetime
+    ) -> list[ObservedCostEvent]:
+        self.funding_requests.append((start_date, end_date))
+        raise NotImplementedError
+
+
+class RefusingFundingLedger(FundingLedger):
+    async def get_account_funding_fee_events(
+        self, start_date: datetime, end_date: datetime
+    ) -> list[ObservedCostEvent]:
+        self.funding_requests.append((start_date, end_date))
+        raise BinanceAPIError(-1003, "private venue message", status=429)
+
+
+class UnsupportedFundingLedger(FallbackFundingLedger):
+    async def get_funding_fee_events(
+        self, symbol: str, start_date: datetime, end_date: datetime
+    ) -> list[ObservedCostEvent]:
+        self.pair_requests.append(symbol)
+        raise NotImplementedError
+
+
+async def _one_terminal_fill(store: SqliteTradeStore, *, at: datetime) -> None:
+    ledger = LivePositionLedger(store)
+    await ledger.apply_fill(
+        pair="BTC/USDT:USDT",
+        strategy_id="momentum",
+        side=OrderSide.BUY,
+        quantity=1.0,
+        price=100.0,
+        at=at,
+        order_id="venue-order-1",
+        client_order_id="managed-order-1",
+        event_id="managed-order-1:fill",
+        cumulative_filled_quantity=1.0,
+        terminal=True,
+    )
+
+
+async def test_terminal_fill_reconcile_intent_survives_restart_and_publishes_actual_fee(
+    tmp_path,
+) -> None:
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    filled_at = datetime(2026, 8, 29, 3, 0, tzinfo=UTC)
+    recorder = RuntimeObservationRecorder(runtime, run_id="cost-tracer")
+    await recorder.started(at=filled_at, orders_enabled=False, tick_interval_seconds=5)
+
+    path = runtime / "trades.db"
+    first_store = SqliteTradeStore(path)
+    position_ledger = LivePositionLedger(first_store)
+    trade = await position_ledger.apply_fill(
+        pair="BTC/USDT:USDT",
+        strategy_id="momentum",
+        side=OrderSide.BUY,
+        quantity=1.0,
+        price=100.0,
+        at=filled_at,
+        order_id="venue-order-1",
+        client_order_id="managed-order-1",
+        fees=7.0,
+        event_id="managed-order-1:fill",
+        cumulative_filled_quantity=1.0,
+        terminal=True,
+    )
+    assert trade is not None
+    first_store.close()
+    await recorder.running(at=filled_at)
+
+    pending = await LiveObservationReader(runtime).snapshot(captured_at=filled_at)
+    pending_fee = pending.strategies.value[0].trades[0].actual_fee  # type: ignore[index,union-attr]
+    assert pending_fee.availability is Availability.UNKNOWN
+    assert pending_fee.reason is AvailabilityReason.COST_RECONCILE_PENDING
+    assert pending.evidence.value is not None
+    assert pending.evidence.value.costs.value is not None
+    assert pending.evidence.value.costs.value.pending == 1
+
+    exchange = ExecutionLedger()
+    reopened = SqliteTradeStore(path)
+    costs = LiveCostLedger(reopened, exchange, commission_delay=timedelta(seconds=5))
+
+    assert await costs.reconcile_due_commissions(now=filled_at + timedelta(seconds=4)) == 0
+    assert exchange.requests == []
+    assert await costs.reconcile_due_commissions(now=filled_at + timedelta(seconds=5)) == 1
+    assert exchange.requests == [("BTC/USDT:USDT", "venue-order-1")]
+
+    # Replaying the worker and saving the stale stream projection neither double-counts
+    # execution ids nor overwrites the authoritative ledger projection.
+    assert await costs.reconcile_due_commissions(now=filled_at + timedelta(minutes=1)) == 0
+    await reopened.save_trade(trade)
+    reopened.close()
+
+    reconciled = await LiveObservationReader(runtime).snapshot(
+        captured_at=filled_at + timedelta(minutes=1)
+    )
+    actual_fee = reconciled.strategies.value[0].trades[0].actual_fee  # type: ignore[index,union-attr]
+    assert actual_fee.availability is Availability.AVAILABLE
+    assert actual_fee.reason is None
+    assert actual_fee.value == 0.5
+    assert reconciled.evidence.value is not None
+    assert reconciled.evidence.value.costs.value is not None
+    assert reconciled.evidence.value.costs.value.pending == 0
+    assert reconciled.evidence.value.costs.value.last_success_at == filled_at + timedelta(seconds=5)
+
+
+async def test_rate_limit_refusal_defers_low_priority_commission_without_a_tight_retry(
+    tmp_path,
+) -> None:
+    at = datetime(2026, 8, 29, 3, 0, tzinfo=UTC)
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    await _one_terminal_fill(store, at=at)
+    exchange = RefusingExecutionLedger()
+    costs = LiveCostLedger(store, exchange, commission_delay=timedelta(seconds=5))
+
+    assert await costs.reconcile_due_commissions(now=at + timedelta(seconds=5)) == 1
+    assert await costs.reconcile_due_commissions(now=at + timedelta(minutes=14)) == 0
+    assert exchange.requests == [("BTC/USDT:USDT", "venue-order-1")]
+    assert await costs.reconcile_due_commissions(now=at + timedelta(minutes=15, seconds=5)) == 1
+    assert len(exchange.requests) == 2
+    stored_error = store._connection.execute(
+        "SELECT last_error FROM commission_reconcile_jobs"
+    ).fetchone()[0]
+    assert stored_error == "BinanceAPIError(code=-1003,status=429)"
+    assert "private venue message" not in stored_error
+    store.close()
+
+
+async def test_exchange_confirmed_zero_commission_is_available_not_unknown(tmp_path) -> None:
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    at = datetime(2026, 8, 29, 3, 0, tzinfo=UTC)
+    recorder = RuntimeObservationRecorder(runtime, run_id="known-zero")
+    await recorder.started(at=at, orders_enabled=False, tick_interval_seconds=5)
+    store = SqliteTradeStore(runtime / "trades.db")
+    await _one_terminal_fill(store, at=at)
+    costs = LiveCostLedger(store, ZeroExecutionLedger(), commission_delay=timedelta())
+
+    assert await costs.reconcile_due_commissions(now=at) == 1
+    await recorder.running(at=at)
+    snapshot = await LiveObservationReader(runtime).snapshot(captured_at=at)
+    fee = snapshot.strategies.value[0].trades[0].actual_fee  # type: ignore[index,union-attr]
+    assert fee.availability is Availability.AVAILABLE
+    assert fee.value == 0.0
+    store.close()
+
+
+async def test_repeated_terminal_fills_for_one_order_coalesce_to_one_job(tmp_path) -> None:
+    at = datetime(2026, 8, 29, 3, 0, tzinfo=UTC)
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    ledger = LivePositionLedger(store)
+    for sequence, cumulative in ((1, 0.4), (2, 1.0)):
+        await ledger.apply_fill(
+            pair="BTC/USDT:USDT",
+            strategy_id="momentum",
+            side=OrderSide.BUY,
+            quantity=0.4 if sequence == 1 else 0.6,
+            price=100.0,
+            at=at,
+            order_id="venue-order-1",
+            client_order_id="managed-order-1",
+            event_id=f"managed-order-1:{sequence}",
+            cumulative_filled_quantity=cumulative,
+            terminal=True,
+        )
+
+    assert (
+        store._connection.execute("SELECT COUNT(*) FROM commission_reconcile_jobs").fetchone()[0]
+        == 1
+    )
+    exchange = ExecutionLedger()
+    costs = LiveCostLedger(store, exchange, commission_delay=timedelta())
+    assert await costs.reconcile_due_commissions(now=at) == 1
+    assert exchange.requests == [("BTC/USDT:USDT", "venue-order-1")]
+    store.close()
+
+
+async def test_funding_is_one_account_single_flight_and_needs_durable_zero_residual(
+    tmp_path,
+) -> None:
+    import asyncio
+
+    at = datetime(2026, 8, 29, 8, 0, tzinfo=UTC)
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    await _one_terminal_fill(store, at=at)
+    await store.record_position_residual(symbol="BTC/USDT:USDT", observed_at=at, residual=0.0)
+    exchange = FundingLedger(at)
+    costs = LiveCostLedger(
+        store,
+        exchange,
+        symbols=("BTC/USDT:USDT", "ETH/USDT:USDT"),
+    )
+
+    assert await asyncio.gather(
+        costs.reconcile_funding(now=at),
+        costs.reconcile_funding(now=at),
+    ) == [1, 0]
+    assert len(exchange.funding_requests) == 1
+    assert exchange.pair_requests == []
+    (trade,) = await store.get_trades()
+    assert trade.funding_fee == 0.8
+    status = await store.cost_reconcile_snapshot()
+    assert status.orphan == 0
+    assert status.last_success_at == at
+    store.close()
+
+
+async def test_funding_without_residual_evidence_stays_an_account_orphan(tmp_path) -> None:
+    at = datetime(2026, 8, 29, 8, 0, tzinfo=UTC)
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    await _one_terminal_fill(store, at=at)
+    exchange = FundingLedger(at)
+    costs = LiveCostLedger(store, exchange, symbols=("BTC/USDT:USDT",))
+
+    assert await costs.reconcile_funding(now=at) == 1
+    (trade,) = await store.get_trades()
+    assert trade.funding_fee == 0.0
+    status = await store.cost_reconcile_snapshot()
+    assert status.orphan == 1
+    row = store._connection.execute(
+        "SELECT trade_id, attribution_status FROM cost_ledger WHERE event_id = 'funding-1'"
+    ).fetchone()
+    assert row["trade_id"] is None
+    assert row["attribution_status"] == "orphan"
+    store.close()
+
+
+async def test_funding_uses_per_pair_fanout_only_when_account_query_is_unsupported(
+    tmp_path,
+) -> None:
+    at = datetime(2026, 8, 29, 8, 0, tzinfo=UTC)
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    exchange = FallbackFundingLedger(at)
+    costs = LiveCostLedger(
+        store,
+        exchange,
+        symbols=("BTC/USDT:USDT", "ETH/USDT:USDT"),
+    )
+
+    assert await costs.reconcile_funding(now=at) == 3
+    assert len(exchange.funding_requests) == 1
+    assert exchange.pair_requests == ["BTC/USDT:USDT", "ETH/USDT:USDT"]
+    store.close()
+
+
+async def test_funding_rate_limit_defers_the_single_account_query_for_fifteen_minutes(
+    tmp_path,
+) -> None:
+    at = datetime(2026, 8, 29, 8, 0, tzinfo=UTC)
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    exchange = RefusingFundingLedger(at)
+    costs = LiveCostLedger(store, exchange, symbols=("BTC/USDT:USDT",))
+
+    assert await costs.reconcile_funding(now=at) == 1
+    assert await costs.reconcile_funding(now=at + timedelta(minutes=14)) == 0
+    assert len(exchange.funding_requests) == 1
+    assert await costs.reconcile_funding(now=at + timedelta(minutes=15)) == 1
+    assert len(exchange.funding_requests) == 2
+    store.close()
+
+
+async def test_connector_without_any_funding_history_is_durably_unavailable(tmp_path) -> None:
+    at = datetime(2026, 8, 29, 8, 0, tzinfo=UTC)
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    exchange = UnsupportedFundingLedger(at)
+    costs = LiveCostLedger(store, exchange, symbols=("BTC/USDT:USDT",))
+
+    assert await costs.reconcile_funding(now=at) == 2
+    assert await costs.reconcile_funding(now=at + timedelta(days=1)) == 0
+    status = await store.cost_reconcile_snapshot()
+    assert status.unavailable == 1
+    store.close()
+
+
+async def test_backfill_is_paced_dry_run_by_default_and_apply_uses_a_backup(tmp_path) -> None:
+    at = datetime(2026, 8, 20, 8, 0, tzinfo=UTC)
+    end = at + timedelta(days=10)
+    database = tmp_path / "trades.db"
+    store = SqliteTradeStore(database)
+    await _one_terminal_fill(store, at=at)
+    await store.record_position_residual(symbol="BTC/USDT:USDT", observed_at=at, residual=0.0)
+    exchange = BackfillLedger(at)
+    sleeps: list[float] = []
+
+    async def record_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    dry_run = await run_cost_backfill(
+        exchange,
+        store,
+        database=database,
+        start=at,
+        end=end,
+        request_delay=0.25,
+        sleep=record_sleep,
+    )
+
+    assert not dry_run.applied
+    assert dry_run.requests == 4  # two commission windows + two account funding windows
+    assert sleeps == [0.25] * 4
+    assert store._connection.execute("SELECT COUNT(*) FROM cost_ledger").fetchone()[0] == 0
+
+    backup = backup_sqlite(database, at=end)
+    applied = await run_cost_backfill(
+        exchange,
+        store,
+        database=database,
+        start=at,
+        end=end,
+        apply=True,
+        request_delay=0,
+        backup=backup,
+    )
+
+    assert applied.applied
+    assert applied.backup == backup
+    assert backup.is_file()
+    (trade,) = await store.get_trades()
+    assert trade.fees == 0.5
+    assert trade.funding_fee == 0.8
+    store.close()
+
+
+async def test_binance_backfill_uses_the_official_three_calendar_month_floor(tmp_path) -> None:
+    start = datetime(2026, 5, 1, 8, 0, tzinfo=UTC)
+    end = datetime(2026, 8, 31, 8, 0, tzinfo=UTC)
+    database = tmp_path / "trades.db"
+    store = SqliteTradeStore(database)
+    await _one_terminal_fill(store, at=start)
+    exchange = BackfillLedger(start)
+
+    summary = await run_cost_backfill(
+        exchange,
+        store,
+        database=database,
+        start=start,
+        end=end,
+        request_delay=0,
+    )
+
+    expected_floor = datetime(2026, 5, 31, 8, 0, tzinfo=UTC)
+    assert summary.unavailable_commission_ranges == (("BTC/USDT:USDT", start, expected_floor),)
+    assert summary.unavailable_funding_range == (start, expected_floor)
+    assert expected_floor.isoformat() in exchange.requests[0][1]
+    assert exchange.funding_requests[0][0] == expected_floor
+    store.close()
+
+
+async def test_backfill_does_not_complete_a_pending_order_after_the_requested_end(tmp_path) -> None:
+    start = datetime(2026, 8, 1, 8, 0, tzinfo=UTC)
+    end = start + timedelta(days=7)
+    database = tmp_path / "trades.db"
+    store = SqliteTradeStore(database)
+    await _one_terminal_fill(store, at=start)
+    ledger = LivePositionLedger(store)
+    await ledger.apply_fill(
+        pair="BTC/USDT:USDT",
+        strategy_id="later",
+        side=OrderSide.BUY,
+        quantity=1.0,
+        price=100.0,
+        at=end + timedelta(days=1),
+        order_id="venue-order-later",
+        client_order_id="managed-order-later",
+        event_id="managed-order-later:fill",
+        cumulative_filled_quantity=1.0,
+        terminal=True,
+    )
+    backup = backup_sqlite(database, at=end)
+
+    await run_cost_backfill(
+        BackfillLedger(start),
+        store,
+        database=database,
+        start=start,
+        end=end,
+        apply=True,
+        request_delay=0,
+        backup=backup,
+    )
+
+    status = store._connection.execute(
+        "SELECT status FROM commission_reconcile_jobs WHERE venue_order_id = 'venue-order-later'"
+    ).fetchone()[0]
+    assert status == "pending"
+    store.close()

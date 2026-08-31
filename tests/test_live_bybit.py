@@ -254,6 +254,19 @@ async def test_low_priority_rate_limit_refusal_does_not_retry() -> None:
     assert len(session.requests) == 1
 
 
+async def test_commission_ledger_rate_limit_refuses_once_for_low_priority_defer() -> None:
+    client, session = client_with(
+        FakeResponse({"retCode": 10006, "retMsg": "Too many visits"}),
+        ok({"list": [], "nextPageCursor": ""}),
+    )
+
+    with pytest.raises(BybitAPIError) as caught:
+        await client.get_executions("BTC/USDT", "order-1")
+
+    assert caught.value.code == 10006
+    assert len(session.requests) == 1
+
+
 async def test_rate_limit_headers_are_recorded() -> None:
     client, _ = client_with(
         FakeResponse(

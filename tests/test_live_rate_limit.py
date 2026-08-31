@@ -9,7 +9,10 @@ from __future__ import annotations
 
 import asyncio
 
+import pytest
+
 from ohlryn.live import AsyncRateLimiter
+from ohlryn.live.exchange.rate_limit import AsyncRequestAdmission, LowPriorityRequestDeferred
 
 
 async def test_calls_within_the_limit_are_not_delayed() -> None:
@@ -61,3 +64,75 @@ async def test_concurrent_callers_are_counted_together() -> None:
 
     # Four calls through a two-per-window limit cannot all be immediate.
     assert elapsed >= 0.1
+
+
+async def test_high_priority_request_overtakes_queued_cost_request() -> None:
+    """A queued ledger read yields the next connector slot to order recovery."""
+
+    admission = AsyncRequestAdmission()
+    first_entered = asyncio.Event()
+    release_first = asyncio.Event()
+    order: list[str] = []
+
+    async def occupy() -> None:
+        async with admission.slot(low_priority=True):
+            first_entered.set()
+            await release_first.wait()
+
+    async def enter(name: str, *, low_priority: bool) -> None:
+        async with admission.slot(low_priority=low_priority):
+            order.append(name)
+
+    occupying = asyncio.create_task(occupy())
+    await first_entered.wait()
+    cost = asyncio.create_task(enter("cost", low_priority=True))
+    await asyncio.sleep(0)
+    recovery = asyncio.create_task(enter("recovery", low_priority=False))
+    await asyncio.sleep(0)
+
+    release_first.set()
+    await asyncio.gather(occupying, cost, recovery)
+
+    assert order == ["recovery", "cost"]
+
+
+async def test_normal_request_is_never_blocked_by_an_in_flight_cost_request() -> None:
+    admission = AsyncRequestAdmission()
+    cost_entered = asyncio.Event()
+    release_cost = asyncio.Event()
+    recovery_entered = asyncio.Event()
+
+    async def cost() -> None:
+        async with admission.slot(low_priority=True):
+            cost_entered.set()
+            await release_cost.wait()
+
+    async def recovery() -> None:
+        async with admission.slot():
+            recovery_entered.set()
+
+    cost_task = asyncio.create_task(cost())
+    await cost_entered.wait()
+    recovery_task = asyncio.create_task(recovery())
+    await asyncio.wait_for(recovery_entered.wait(), timeout=0.1)
+    release_cost.set()
+    await asyncio.gather(cost_task, recovery_task)
+
+
+async def test_cost_request_defers_before_network_when_recovery_is_already_active() -> None:
+    admission = AsyncRequestAdmission()
+    recovery_entered = asyncio.Event()
+    release_recovery = asyncio.Event()
+
+    async def recovery() -> None:
+        async with admission.slot():
+            recovery_entered.set()
+            await release_recovery.wait()
+
+    recovery_task = asyncio.create_task(recovery())
+    await recovery_entered.wait()
+    with pytest.raises(LowPriorityRequestDeferred):
+        async with admission.slot(low_priority=True):
+            raise AssertionError("a deferred cost request must not reach the network")
+    release_recovery.set()
+    await recovery_task

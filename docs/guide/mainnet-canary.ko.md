@@ -69,13 +69,16 @@ section에는 `availability`, `reason`, `value`가 있다.
 
 reason은 안정된 v1 문자열이다. `runtime-missing`, `observation-not-recorded`,
 `artifact-not-recorded`, `artifact-corrupt`, `artifact-unsupported`,
-`runtime-updating`, `runtime-stale`, `actual-fee-not-recorded`가 있다. 실행 중인
+`runtime-updating`, `runtime-stale`, `actual-fee-not-recorded`,
+`cost-reconcile-pending`, `cost-reconcile-failed`, `cost-history-unavailable`가 있다. 실행 중인
 process가 명시한 tick interval 세 번 동안 완료 tick을 남기지 않으면
 `runtime-stale`이 된다. 진단용 process value는 반환하지만 availability는 여전히
 `unknown`이다.
 
-`actual_fee`는 뒤 change에서 거래소 fee evidence를 추가하기 전까지 의도적으로
-`unknown`이다. 0이나 설정된 simulation fee로 바꾸지 않는다.
+`actual_fee`는 모든 known owned order의 거래소 원장 reconcile이 끝난 뒤에만
+available이다. `evidence.costs`에서 pending·failed·unavailable·unmatched·orphan·
+last-success를 확인한다. 거래소가 확정한 0은 available zero이고, 없거나 실패한
+evidence를 설정된 simulation fee로 바꾸지 않는다.
 
 ## Canary 단계
 
@@ -128,6 +131,8 @@ enable, credential·account binding, margin/leverage, `max_notional`,
   WebSocket이 끊긴 뒤 새 REST snapshot으로 연속성을 회복하지 못했다.
 - refusal·limit-breach count가 늘었다.
 - 실제 fee를 거래소 ledger에서 독립적으로 확보하지 못했다.
+- review window에 관련된 cost reconcile pending·failed·unavailable·unmatched·orphan
+  evidence가 있다.
 - account·instrument·size·endpoint·config fingerprint가 승인된 review record와 다르다.
 
 API는 관측 전용이다. 주문을 취소하거나 bot을 멈추거나 position을 평탄화할 수 없다.

@@ -21,8 +21,10 @@ from ohlryn.application.live.persistence import (
 )
 from ohlryn.application.live.safety import FileSafetyRepository, SafetyStatus
 from ohlryn.application.live.trade_store import (
+    TradeCostSnapshot,
     UnsupportedTradeStoreError,
-    read_trades_snapshot,
+    read_cost_reconcile_snapshot,
+    read_live_trade_snapshot,
 )
 from ohlryn.live import ExecutionOrderSnapshot
 from ohlryn.models.trade import Trade
@@ -50,6 +52,9 @@ class AvailabilityReason(StrEnum):
     ARTIFACT_UNSUPPORTED = "artifact-unsupported"
     RUNTIME_UPDATING = "runtime-updating"
     ACTUAL_FEE_NOT_RECORDED = "actual-fee-not-recorded"
+    COST_RECONCILE_PENDING = "cost-reconcile-pending"
+    COST_RECONCILE_FAILED = "cost-reconcile-failed"
+    COST_HISTORY_UNAVAILABLE = "cost-history-unavailable"
     RUNTIME_STALE = "runtime-stale"
 
 
@@ -100,6 +105,19 @@ class EvidenceObservation:
     suppressed: int
     unmanaged_orders: int
     reconciliations: ObservationValue[tuple[ReconciliationObservation, ...]]
+    costs: ObservationValue[CostReconcileObservation]
+
+
+@dataclass(frozen=True, slots=True)
+class CostReconcileObservation:
+    """Public-safe backlog and attribution health for authoritative costs."""
+
+    pending: int
+    failed: int
+    unavailable: int
+    unmatched: int
+    orphan: int
+    last_success_at: datetime | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -296,6 +314,7 @@ class LiveObservationReader:
         orders = await self._orders()
         strategies = await self._strategies()
         reconciliations = await self._reconciliations()
+        costs = await self._costs()
         try:
             current_observation = await asyncio.to_thread(
                 observation_path.read_text, encoding="utf-8"
@@ -328,6 +347,7 @@ class LiveObservationReader:
                     suppressed=counters.suppressed,
                     unmanaged_orders=counters.unmanaged_orders,
                     reconciliations=reconciliations,
+                    costs=costs,
                 ),
             ),
         )
@@ -367,15 +387,20 @@ class LiveObservationReader:
                 Availability.UNKNOWN, None, AvailabilityReason.ARTIFACT_NOT_RECORDED
             )
         try:
-            trades = await read_trades_snapshot(path)
+            trade_snapshots = await read_live_trade_snapshot(path)
             by_strategy: dict[str, list[Trade]] = {}
-            for trade in trades:
+            costs: dict[int, TradeCostSnapshot] = {}
+            for trade, cost in trade_snapshots:
                 if trade.strategy_id is not None:
                     by_strategy.setdefault(_public_string(trade.strategy_id), []).append(trade)
+                    if trade.id is not None:
+                        costs[trade.id] = cost
             strategies = tuple(
                 StrategyObservation(
                     strategy_id=strategy_id,
-                    trades=tuple(_trade_of(trade) for trade in owned),
+                    trades=tuple(
+                        _trade_of(trade, costs.get(int(trade.id or 0))) for trade in owned
+                    ),
                     positions=tuple(_position_of(trade) for trade in owned if trade.is_open),
                 )
                 for strategy_id, owned in sorted(by_strategy.items())
@@ -416,6 +441,30 @@ class LiveObservationReader:
         return ObservationValue(
             Availability.AVAILABLE,
             tuple(sorted(events.values(), key=lambda event: (event.occurred_at, event.event_id))),
+        )
+
+    async def _costs(self) -> ObservationValue[CostReconcileObservation]:
+        path = self._runtime / "trades.db"
+        if not path.is_file():
+            return ObservationValue(
+                Availability.UNKNOWN, None, AvailabilityReason.ARTIFACT_NOT_RECORDED
+            )
+        try:
+            snapshot = await read_cost_reconcile_snapshot(path)
+        except (OSError, sqlite3.DatabaseError, ValueError):
+            return ObservationValue(
+                Availability.UNAVAILABLE, None, AvailabilityReason.ARTIFACT_CORRUPT
+            )
+        return ObservationValue(
+            Availability.AVAILABLE,
+            CostReconcileObservation(
+                pending=snapshot.pending,
+                failed=snapshot.failed,
+                unavailable=snapshot.unavailable,
+                unmatched=snapshot.unmatched,
+                orphan=snapshot.orphan,
+                last_success_at=snapshot.last_success_at,
+            ),
         )
 
 
@@ -623,7 +672,32 @@ def _order_of(order: ExecutionOrderSnapshot) -> ManagedOrderObservation:
     )
 
 
-def _trade_of(trade: Trade) -> TradeObservation:
+def _trade_of(trade: Trade, cost: TradeCostSnapshot | None = None) -> TradeObservation:
+    actual_fee: ObservationValue[float] = ObservationValue(
+        Availability.UNKNOWN,
+        None,
+        AvailabilityReason.ACTUAL_FEE_NOT_RECORDED,
+    )
+    if cost is not None and cost.commission_status == "succeeded":
+        actual_fee = ObservationValue(Availability.AVAILABLE, cost.commission)
+    elif cost is not None and cost.commission_status == "pending":
+        actual_fee = ObservationValue(
+            Availability.UNKNOWN,
+            None,
+            AvailabilityReason.COST_RECONCILE_PENDING,
+        )
+    elif cost is not None and cost.commission_status == "failed":
+        actual_fee = ObservationValue(
+            Availability.UNKNOWN,
+            None,
+            AvailabilityReason.COST_RECONCILE_FAILED,
+        )
+    elif cost is not None and cost.commission_status == "unavailable":
+        actual_fee = ObservationValue(
+            Availability.UNKNOWN,
+            None,
+            AvailabilityReason.COST_HISTORY_UNAVAILABLE,
+        )
     return TradeObservation(
         trade_id=_optional_nonnegative_integer(trade.id),
         instrument_id=_public_string(trade.pair),
@@ -635,11 +709,7 @@ def _trade_of(trade: Trade) -> TradeObservation:
         amount=_positive_number(trade.amount),
         pnl=_number(trade.pnl),
         pnl_percent=_number(trade.pnl_pct),
-        actual_fee=ObservationValue(
-            Availability.UNKNOWN,
-            None,
-            AvailabilityReason.ACTUAL_FEE_NOT_RECORDED,
-        ),
+        actual_fee=actual_fee,
     )
 
 
@@ -843,6 +913,7 @@ def _safety_revision(revision: str, safety: SafetyObservation) -> str:
 __all__ = [
     "Availability",
     "AvailabilityReason",
+    "CostReconcileObservation",
     "EvidenceObservation",
     "LiveObservationReader",
     "LiveObservationSnapshot",

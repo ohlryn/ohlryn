@@ -655,6 +655,50 @@ consumer는 이 release와 함께 갱신해야 하며 검증된 example이 compa
 
 진단은 stderr로, 결과는 stdout으로 나간다. 서비스가 둘을 따로 담을 수 있다.
 
+## 거래소 원장 기준 라이브 비용
+
+runtime SQLite는 이제 idempotent `cost_ledger`, durable commission job,
+funding cursor/status를 보관한다. terminal managed fill과 commission intent는 같은
+transaction에 commit되며 주문·전략 경로는 뒤따르는 REST 조회를 기다리지 않는다.
+stream fee는 비교용 provisional evidence다. 확정 0 commission을 포함해
+`Trade.fees`, `funding_fee`, order별 fee를 다시 만드는 정본은 거래소
+execution/income ledger뿐이다.
+정산 자산이 아닌 asset으로 부과된 commission은 durable evidence로 보존하지만 다른
+단위의 scalar에 더하지 않고 unavailable로 표시한다.
+
+Commission은 이 runtime의 Ohlryn order가 소유한 venue order id와 일치할 때만
+귀속한다. Funding은 window마다 account-wide로 한 번 수집하고, settlement를 포함하는
+Ohlryn trade가 정확히 하나이며 settlement 전후 durable account snapshot의 external
+residual이 모두 0이고 각각 settlement에서 5분 이내일 때만 투영한다. 나머지는
+`unmatched` 또는 `orphan`으로 남기며
+비례·모델 배분하지 않는다. runtime directory는 배포 정책상 한 계좌에 묶이므로 다른
+계좌에 그 DB를 재사용하지 않는다.
+
+비용 수집은 low priority다. 이미 wire에 올라간 비용 요청도 주문·계좌 복구의
+admission을 막지 않는다. Commission은 bounded concurrency·timeout·exponential
+backoff·jitter를 쓴다. Funding은 account-wide 요청 하나를 우선하고 interval당 한
+번만 실행하며 rate-limit 거부 뒤 최소 15분 defer한다. per-pair fan-out은
+account-wide method가 없는 connector에서만 쓴다. observation의 `evidence.costs`는
+`pending`, `failed`, `unavailable`, `unmatched`, `orphan`, `last_success_at`을
+보여 준다. trade의 `actual_fee`는 모든 known owned order가 성공한 뒤에만
+available이고 pending·failed·history-unavailable은 reason이 있는 unknown이다.
+
+과거 보정은 offline이며 기본이 dry-run이다.
+
+```bash
+.venv/bin/python scripts/backfill_live_costs.py \
+  --config bot.jsonc --start 2026-08-01T00:00:00Z --end 2026-08-29T00:00:00Z
+
+.venv/bin/python scripts/backfill_live_costs.py \
+  --config bot.jsonc --start 2026-08-01T00:00:00Z --end 2026-08-29T00:00:00Z --apply
+```
+
+script는 같은 `live.lock`을 잡으므로 live runtime과 경쟁하면 거부된다. 기본 1.5초
+request pacing으로 window pagination한다. `--apply`는 writable store를 열기 전에
+timestamp SQLite backup을 만들고 같은 ledger/projection 경로를 쓴다. 현재 공식
+retention은 Binance USD-M income/user trade 최근 3개월, Bybit V5 execution/transaction
+log 2년으로 다루며, 그보다 오래된 range는 추정하지 않고 unavailable로 보고한다.
+
 ## 이것이 말해 주지 못하는 것
 
 증거의 가장자리를 솔직하게 말하는 것도 계약의 일부다.
@@ -721,9 +765,9 @@ consumer는 이 release와 함께 갱신해야 하며 검증된 example이 compa
   보고한다. 충돌 자체는 주문이나 tick을 막지 않는다 — 거래소 숫자를 채택하면
   남의 포지션을 다음에 건드린 전략에 귀속시키게 되고, 덮어쓰면 존재하지 않는
   장부로 거래하게 된다.
-- **체결 수수료는 trade에 기록되지 않는다.** 체결이 실려 오는 execution event가
-  거래소가 부과한 커미션을 싣지 않아서 `fees`는 진입 시점 값에 머문다. 실제
-  부과분은 거래소 원장이고, 그것을 수집하는 것은 별도 pass다.
+- **거래소 비용 history에는 단단한 경계가 있다.** worker나 backfill은 거래소가 더
+  이상 제공하지 않는 row를 복원할 수 없다. 그 범위는 simulation rate로 채우지 않고
+  unavailable로 남긴다.
 - **`required_history_bars`는 라이브에서만 하중을 받는다.** driver는 딱 그만큼의
   캔들을 유지한다(전략의 `warmup_bars`가 더 크면 그쪽). 백테스트는 그와 무관하게
   실행 창 전체를 걷는다. 그래서 전략의 실제 lookback보다 작게 선언된 깊이는

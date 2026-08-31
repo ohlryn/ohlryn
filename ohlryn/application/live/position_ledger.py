@@ -166,6 +166,7 @@ class LivePositionLedger:
         tag: str | None = None,
         event_id: str | None = None,
         cumulative_filled_quantity: float | None = None,
+        terminal: bool = False,
     ) -> Trade | None:
         """Apply one venue fill to the strategy that asked for it.
 
@@ -229,6 +230,7 @@ class LivePositionLedger:
                     client_order_id=client_order_id,
                     cumulative_filled_quantity=cumulative_filled_quantity,
                     applied_at=at,
+                    terminal=terminal,
                 )
             except BaseException:
                 self._open.pop(key, None)
@@ -286,6 +288,7 @@ class LivePositionLedger:
                 client_order_id=client_order_id,
                 cumulative_filled_quantity=cumulative_filled_quantity,
                 applied_at=at,
+                terminal=terminal,
             )
         except BaseException:
             self._rollback_existing_fill(key, held, before, previous_last_fill)
@@ -325,6 +328,7 @@ class LivePositionLedger:
         client_order_id: str,
         cumulative_filled_quantity: float | None,
         applied_at: datetime,
+        terminal: bool,
     ) -> bool:
         projected = getattr(self._store, "save_projected_fill", None)
         if event_id is not None and cumulative_filled_quantity is not None and callable(projected):
@@ -335,6 +339,7 @@ class LivePositionLedger:
                     client_order_id=client_order_id,
                     cumulative_quantity=cumulative_filled_quantity,
                     applied_at=applied_at,
+                    terminal=terminal,
                 )
             )
         await self._store.save_trade(trade)
@@ -353,6 +358,21 @@ class LivePositionLedger:
         """Backward-compatible name for :meth:`external_residual`."""
 
         return self.external_residual(pair, observed)
+
+    async def record_residual_evidence(
+        self,
+        pair: str,
+        observed: ExchangePosition | None,
+        *,
+        at: datetime,
+    ) -> None:
+        """Persist attribution evidence without changing any strategy position."""
+
+        await self._store.record_position_residual(
+            symbol=pair,
+            observed_at=at,
+            residual=self.external_residual(pair, observed),
+        )
 
     def report_disagreements(
         self,
@@ -517,6 +537,7 @@ class LedgerFedSink:
             tag=event.tag,
             event_id=event.event_id,
             cumulative_filled_quantity=event.cumulative_filled_quantity,
+            terminal=event.status is not None and event.status.is_terminal,
         )
 
 

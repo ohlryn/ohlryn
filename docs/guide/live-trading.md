@@ -708,6 +708,55 @@ compatibility fixture. Later incompatible shapes require a new API version.
 Diagnostics go to stderr and results go to stdout, so a service can capture the
 two separately.
 
+## Venue-authoritative live costs
+
+The runtime SQLite file now keeps an idempotent `cost_ledger`, durable
+commission jobs and funding cursor/status. A terminal managed fill and its
+commission intent commit together; the order and strategy paths never wait for
+the later REST lookup. Stream fees are provisional comparison evidence. Only
+the exchange execution/income ledger rebuilds `Trade.fees`, `funding_fee` and
+per-order fees, including a confirmed zero commission.
+Commission in a non-settlement asset remains durable evidence but is reported
+unavailable instead of being added to a scalar in another unit.
+
+Commission is attributed only when the venue order id belongs to an Ohlryn
+order in this runtime. Funding is collected account-wide once per window and
+is projected only when exactly one Ohlryn trade contains the settlement and
+durable account snapshots bracket it with zero external residual. Everything
+else, including snapshots more than five minutes from settlement, remains
+`unmatched` or `orphan`; no proportional or modeled allocation is
+made. A runtime directory remains bound to one account by deployment policy,
+so do not reuse its database for another account.
+
+Cost collection is low priority. A cost request already on the wire never
+holds the admission path for order or account recovery. Commission uses bounded concurrency,
+timeout, exponential backoff and jitter. Funding prefers one account-wide
+request, runs at most once per interval, and defers at least 15 minutes after a
+rate-limit refusal; per-pair fan-out exists only for connectors without the
+account-wide method. The observation `evidence.costs` surface reports
+`pending`, `failed`, `unavailable`, `unmatched`, `orphan` and
+`last_success_at`. A trade's `actual_fee` is available only after every known
+owned order succeeds; pending, failed and history-unavailable remain reasoned
+unknowns.
+
+Historical repair is offline and dry-run by default:
+
+```bash
+.venv/bin/python scripts/backfill_live_costs.py \
+  --config bot.jsonc --start 2026-08-01T00:00:00Z --end 2026-08-29T00:00:00Z
+
+.venv/bin/python scripts/backfill_live_costs.py \
+  --config bot.jsonc --start 2026-08-01T00:00:00Z --end 2026-08-29T00:00:00Z --apply
+```
+
+The script takes the same `live.lock`, so it refuses to compete with a live
+runtime. It pages windows with 1.5-second request pacing by default. `--apply`
+creates a timestamped SQLite backup before opening the writable store and then
+uses the same ledger/projection path. Current official retention is treated as
+three calendar months for Binance USD-M income and user trades and two years
+for the Bybit V5 execution and transaction logs; older ranges are reported unavailable and
+never estimated.
+
 ## What this cannot tell you
 
 Being honest about the edge of the evidence is part of the contract:
@@ -778,10 +827,9 @@ Being honest about the edge of the evidence is part of the contract:
   The collision itself does not block an order or tick: adopting the venue's
   number would attribute someone's position to whichever strategy touched it
   next, while overriding it would trade against a book that does not exist.
-- **A fill's fee is not recorded on the trade.** The execution events a fill
-  arrives on do not carry the commission the venue charged, so `fees` stays at
-  what the trade opened with. What was actually charged is the venue's ledger,
-  and collecting it is a separate pass.
+- **Venue cost history has a hard edge.** A worker or backfill cannot reconstruct
+  rows the exchange no longer serves. Those ranges remain unavailable rather
+  than being filled from a configured simulation rate.
 - **`required_history_bars` is load-bearing live and is not in research.** The
   driver keeps exactly that many candles, or the strategy's `warmup_bars` if
   that is larger. A backtest walks its whole run window regardless, so a depth

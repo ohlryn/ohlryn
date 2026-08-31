@@ -33,10 +33,12 @@ import asyncio
 import json
 import sqlite3
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from ohlryn.live import ExchangeExecution, ObservedCostEvent
 from ohlryn.models.trade import (
     Order,
     OrderType,
@@ -49,7 +51,9 @@ from ohlryn.models.trade import (
 #: Bumped when the stored shape changes in a way a reader has to know about.
 #: Held in SQLite's own ``user_version`` so it travels with the file rather
 #: than in a table a migration would have to create first.
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+_MAX_FUNDING_EVIDENCE_DISTANCE = timedelta(minutes=5)
+_RESIDUAL_EVIDENCE_INTERVAL = timedelta(minutes=1)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS trades (
@@ -119,6 +123,54 @@ CREATE TABLE IF NOT EXISTS managed_fill_projections (
 );
 CREATE INDEX IF NOT EXISTS managed_fill_watermarks
     ON managed_fill_projections (client_order_id, cumulative_quantity);
+CREATE TABLE IF NOT EXISTS commission_reconcile_jobs (
+    venue_order_id TEXT NOT NULL,
+    trade_id INTEGER NOT NULL REFERENCES trades (id) ON DELETE CASCADE,
+    symbol TEXT NOT NULL,
+    status TEXT NOT NULL,
+    scheduled_at TEXT NOT NULL,
+    next_attempt_at TEXT NOT NULL,
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    last_attempt_at TEXT,
+    last_success_at TEXT,
+    last_error TEXT,
+    PRIMARY KEY (symbol, venue_order_id)
+);
+CREATE INDEX IF NOT EXISTS commission_reconcile_due
+    ON commission_reconcile_jobs (status, next_attempt_at, scheduled_at);
+CREATE TABLE IF NOT EXISTS cost_ledger (
+    exchange TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    amount REAL NOT NULL,
+    asset TEXT NOT NULL,
+    event_time TEXT NOT NULL,
+    venue_order_id TEXT,
+    trade_id INTEGER REFERENCES trades (id) ON DELETE SET NULL,
+    attribution_status TEXT NOT NULL,
+    observed_at TEXT NOT NULL,
+    PRIMARY KEY (exchange, event_type, event_id)
+);
+CREATE INDEX IF NOT EXISTS cost_ledger_trade
+    ON cost_ledger (trade_id, event_type, venue_order_id);
+CREATE TABLE IF NOT EXISTS cost_reconcile_state (
+    key TEXT PRIMARY KEY,
+    status TEXT NOT NULL,
+    cursor_at TEXT,
+    next_attempt_at TEXT,
+    last_success_at TEXT,
+    last_error TEXT,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS position_residual_evidence (
+    symbol TEXT NOT NULL,
+    observed_at TEXT NOT NULL,
+    residual REAL NOT NULL,
+    PRIMARY KEY (symbol, observed_at)
+);
+CREATE INDEX IF NOT EXISTS position_residual_time
+    ON position_residual_evidence (symbol, observed_at);
 """
 
 _ORDER_COLUMNS = (
@@ -178,6 +230,48 @@ class UnsupportedTradeStoreError(RuntimeError):
     """The file on disk was written by a shape this reader does not know."""
 
 
+@dataclass(frozen=True, slots=True)
+class CommissionReconcileJob:
+    """One durable request to replace a stream fee with venue-ledger facts."""
+
+    venue_order_id: str
+    trade_id: int
+    symbol: str
+    status: str
+    scheduled_at: datetime
+    next_attempt_at: datetime
+    attempt_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class TradeCostSnapshot:
+    """Public-safe projection trust for one persisted trade."""
+
+    trade_id: int
+    commission: float | None
+    commission_status: str
+    funding: float
+
+
+@dataclass(frozen=True, slots=True)
+class ReconcileState:
+    key: str
+    status: str
+    cursor_at: datetime | None
+    next_attempt_at: datetime | None
+    last_success_at: datetime | None
+
+
+@dataclass(frozen=True, slots=True)
+class CostReconcileSnapshot:
+    pending: int
+    failed: int
+    unavailable: int
+    unmatched: int
+    orphan: int
+    last_success_at: datetime | None
+
+
 class SqliteTradeStore:
     """One runtime directory's trades and strategy key/value state.
 
@@ -185,17 +279,31 @@ class SqliteTradeStore:
     where a backtest hands it an in-memory one.
     """
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, read_only: bool = False) -> None:
         self._path = path
         self._lock = asyncio.Lock()
         # Every statement runs on a worker thread and every one of them is
         # serialized behind the lock above, so exactly one thread touches this
         # connection at a time -- which is the condition the same-thread check
         # exists to enforce, met by the lock instead of by the thread identity.
-        self._connection = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+        target: str | Path = f"{path.resolve().as_uri()}?mode=ro" if read_only else path
+        self._connection = sqlite3.connect(
+            target,
+            uri=read_only,
+            isolation_level=None,
+            check_same_thread=False,
+        )
         self._connection.row_factory = sqlite3.Row
         try:
-            self._prepare()
+            if read_only:
+                version = int(self._connection.execute("PRAGMA user_version").fetchone()[0])
+                if version not in (1, 2, SCHEMA_VERSION):
+                    raise UnsupportedTradeStoreError(
+                        f"{path} has trade store schema {version}; "
+                        f"dry-run supports 1, 2, or {SCHEMA_VERSION}"
+                    )
+            else:
+                self._prepare()
         except Exception:
             self._connection.close()
             raise
@@ -208,7 +316,7 @@ class SqliteTradeStore:
         cursor.execute("PRAGMA foreign_keys = ON")
         cursor.execute("PRAGMA synchronous = FULL")
         version = int(cursor.execute("PRAGMA user_version").fetchone()[0])
-        if version not in (0, 1, SCHEMA_VERSION):
+        if version not in (0, 1, 2, SCHEMA_VERSION):
             raise UnsupportedTradeStoreError(
                 f"{self._path} was written with trade store schema {version}; "
                 f"this engine reads {SCHEMA_VERSION}"
@@ -278,6 +386,7 @@ class SqliteTradeStore:
         client_order_id: str,
         cumulative_quantity: float,
         applied_at: datetime,
+        terminal: bool = False,
     ) -> bool:
         """Commit one strategy fill and its idempotency watermark atomically."""
 
@@ -285,19 +394,25 @@ class SqliteTradeStore:
             return await asyncio.to_thread(
                 self._save_trade_transaction,
                 trade,
-                (event_id, client_order_id, cumulative_quantity, _instant(applied_at)),
+                (
+                    event_id,
+                    client_order_id,
+                    cumulative_quantity,
+                    _instant(applied_at),
+                    terminal,
+                ),
             )
 
     def _save_trade_transaction(
         self,
         trade: Trade,
-        projection: tuple[str, str, float, str] | None = None,
+        projection: tuple[str, str, float, str, bool] | None = None,
     ) -> bool:
         original_trade_id = trade.id
         self._connection.execute("BEGIN IMMEDIATE")
         try:
             if projection is not None:
-                event_id, client_order_id, cumulative_quantity, _applied_at = projection
+                event_id, client_order_id, cumulative_quantity, _applied_at, _terminal = projection
                 duplicate = self._connection.execute(
                     "SELECT 1 FROM managed_fill_projections "
                     "WHERE event_id = ? OR "
@@ -305,7 +420,19 @@ class SqliteTradeStore:
                     (event_id, client_order_id, cumulative_quantity),
                 ).fetchone()
                 if duplicate is not None:
-                    self._connection.execute("ROLLBACK")
+                    if projection[4]:
+                        # The caller has already applied this fill in memory
+                        # and will roll it back when we return False. Persist
+                        # only the newly learned terminal intent; rewriting the
+                        # mutated trade here would make SQLite double-apply it.
+                        self._schedule_commission_reconcile(
+                            trade,
+                            client_order_id=projection[1],
+                            scheduled_at=projection[3],
+                        )
+                        self._connection.execute("COMMIT")
+                    else:
+                        self._connection.execute("ROLLBACK")
                     return False
             self._save_trade_row(trade)
             self._save_orders(trade)
@@ -314,8 +441,14 @@ class SqliteTradeStore:
                     "INSERT INTO managed_fill_projections "
                     "(event_id, client_order_id, cumulative_quantity, applied_at) "
                     "VALUES (?, ?, ?, ?)",
-                    projection,
+                    projection[:4],
                 )
+                if projection[4]:
+                    self._schedule_commission_reconcile(
+                        trade,
+                        client_order_id=projection[1],
+                        scheduled_at=projection[3],
+                    )
             self._connection.execute("COMMIT")
         except BaseException:
             self._connection.execute("ROLLBACK")
@@ -334,6 +467,9 @@ class SqliteTradeStore:
             )
             trade.id = int(cursor.lastrowid or 0)
             return
+        authoritative = self._authoritative_trade_costs(trade.id)
+        if authoritative is not None:
+            values["fees"], values["funding_fee"] = authoritative
         assignments = ", ".join(f"{column} = ?" for column in _COLUMNS)
         self._connection.execute(
             f"UPDATE trades SET {assignments} WHERE id = ?",
@@ -350,6 +486,11 @@ class SqliteTradeStore:
 
         for order in trade.orders:
             values = _order_row_of(order, trade_id=trade.id)
+            authoritative_fee = self._authoritative_order_fee(
+                trade.id, order.symbol, order.order_id
+            )
+            if authoritative_fee is not None:
+                values["fees"] = authoritative_fee
             columns = ", ".join(_ORDER_COLUMNS)
             placeholders = ", ".join("?" for _ in _ORDER_COLUMNS)
             assignments = ", ".join(
@@ -362,6 +503,93 @@ class SqliteTradeStore:
                 f"ON CONFLICT(trade_id, client_order_id) DO UPDATE SET {assignments}",
                 tuple(values[column] for column in _ORDER_COLUMNS),
             )
+
+    def _schedule_commission_reconcile(
+        self,
+        trade: Trade,
+        *,
+        client_order_id: str,
+        scheduled_at: str,
+    ) -> None:
+        order = next(
+            (
+                candidate
+                for candidate in reversed(trade.orders)
+                if candidate.client_order_id == client_order_id
+            ),
+            None,
+        )
+        if order is None or not order.order_id or trade.id is None:
+            return
+        self._connection.execute(
+            "INSERT INTO commission_reconcile_jobs "
+            "(venue_order_id, trade_id, symbol, status, scheduled_at, next_attempt_at) "
+            "VALUES (?, ?, ?, 'pending', ?, ?) "
+            "ON CONFLICT(symbol, venue_order_id) DO UPDATE SET "
+            "trade_id = excluded.trade_id, symbol = excluded.symbol",
+            (order.order_id, trade.id, trade.pair, scheduled_at, scheduled_at),
+        )
+
+    def _authoritative_trade_costs(self, trade_id: int | None) -> tuple[float, float] | None:
+        if trade_id is None:
+            return None
+        commission_complete = self._commission_projection_complete(trade_id)
+        row = self._connection.execute(
+            "SELECT "
+            "COALESCE((SELECT SUM(amount) FROM cost_ledger "
+            "          WHERE event_type = 'commission' AND trade_id = ?), 0), "
+            "COALESCE((SELECT SUM(amount) FROM cost_ledger "
+            "          WHERE event_type = 'funding_fee' AND trade_id = ?), 0), "
+            "EXISTS(SELECT 1 FROM cost_ledger WHERE trade_id = ? AND event_type = 'funding_fee')",
+            (trade_id, trade_id, trade_id),
+        ).fetchone()
+        if row is None or (not commission_complete and not bool(row[2])):
+            return None
+        current = self._connection.execute(
+            "SELECT fees, funding_fee FROM trades WHERE id = ?", (trade_id,)
+        ).fetchone()
+        commission = float(row[0]) if commission_complete else float(current["fees"])
+        funding = float(row[1]) if bool(row[2]) else float(current["funding_fee"])
+        return commission, funding
+
+    def _commission_projection_complete(self, trade_id: int) -> bool:
+        order_count = int(
+            self._connection.execute(
+                "SELECT COUNT(*) FROM (SELECT symbol, order_id FROM orders "
+                "WHERE trade_id = ? AND order_id <> '' GROUP BY symbol, order_id)",
+                (trade_id,),
+            ).fetchone()[0]
+        )
+        job = self._connection.execute(
+            "SELECT COUNT(*) AS total, "
+            "SUM(CASE WHEN status = 'succeeded' THEN 1 ELSE 0 END) AS succeeded "
+            "FROM commission_reconcile_jobs WHERE trade_id = ?",
+            (trade_id,),
+        ).fetchone()
+        return (
+            order_count > 0
+            and int(job["total"]) == order_count
+            and int(job["succeeded"] or 0) == order_count
+        )
+
+    def _authoritative_order_fee(
+        self, trade_id: int | None, symbol: str, order_id: str
+    ) -> float | None:
+        if trade_id is None or not order_id:
+            return None
+        job = self._connection.execute(
+            "SELECT status FROM commission_reconcile_jobs "
+            "WHERE trade_id = ? AND symbol = ? AND venue_order_id = ?",
+            (trade_id, symbol, order_id),
+        ).fetchone()
+        if job is None or job["status"] != "succeeded":
+            return None
+        row = self._connection.execute(
+            "SELECT COALESCE(SUM(amount), 0) AS total FROM cost_ledger "
+            "WHERE trade_id = ? AND event_type = 'commission' AND venue_order_id = ?",
+            (trade_id, order_id),
+        ).fetchone()
+        return float(row["total"])
 
     async def get_trades(
         self,
@@ -396,6 +624,550 @@ class SqliteTradeStore:
             ]
         return trades
 
+    # ---- authoritative live costs ---------------------------------------
+
+    async def claim_due_commission_jobs(
+        self,
+        *,
+        now: datetime,
+        scheduled_before: datetime,
+        limit: int,
+        lease: timedelta,
+    ) -> tuple[CommissionReconcileJob, ...]:
+        """Lease due jobs so a restart can recover work without duplicate loops."""
+
+        async with self._lock:
+            return await asyncio.to_thread(
+                self._claim_due_commission_jobs,
+                now,
+                scheduled_before,
+                limit,
+                lease,
+            )
+
+    def _claim_due_commission_jobs(
+        self,
+        now: datetime,
+        scheduled_before: datetime,
+        limit: int,
+        lease: timedelta,
+    ) -> tuple[CommissionReconcileJob, ...]:
+        now_text = _instant(now)
+        due = self._connection.execute(
+            "SELECT 1 FROM commission_reconcile_jobs "
+            "WHERE status IN ('pending', 'retrying', 'running') "
+            "AND scheduled_at <= ? AND next_attempt_at <= ? LIMIT 1",
+            (_instant(scheduled_before), now_text),
+        ).fetchone()
+        if due is None:
+            return ()
+        self._connection.execute("BEGIN IMMEDIATE")
+        try:
+            rows = self._connection.execute(
+                "SELECT * FROM commission_reconcile_jobs "
+                "WHERE status IN ('pending', 'retrying', 'running') "
+                "AND scheduled_at <= ? AND next_attempt_at <= ? "
+                "ORDER BY next_attempt_at, venue_order_id LIMIT ?",
+                (_instant(scheduled_before), now_text, limit),
+            ).fetchall()
+            leased_until = _instant(now + lease)
+            for row in rows:
+                self._connection.execute(
+                    "UPDATE commission_reconcile_jobs SET status = 'running', "
+                    "attempt_count = attempt_count + 1, last_attempt_at = ?, "
+                    "next_attempt_at = ? WHERE symbol = ? AND venue_order_id = ?",
+                    (now_text, leased_until, row["symbol"], row["venue_order_id"]),
+                )
+            self._connection.execute("COMMIT")
+        except BaseException:
+            self._connection.execute("ROLLBACK")
+            raise
+        return tuple(
+            CommissionReconcileJob(
+                venue_order_id=str(row["venue_order_id"]),
+                trade_id=int(row["trade_id"]),
+                symbol=str(row["symbol"]),
+                status="running",
+                scheduled_at=_moment(row["scheduled_at"]),
+                next_attempt_at=_moment(row["next_attempt_at"]),
+                attempt_count=int(row["attempt_count"]) + 1,
+            )
+            for row in rows
+        )
+
+    async def complete_commission_reconcile(
+        self,
+        job: CommissionReconcileJob,
+        *,
+        exchange: str,
+        events: list[ObservedCostEvent],
+        observed_at: datetime,
+    ) -> tuple[int, int]:
+        """Store one order lookup and rebuild its trade projection atomically."""
+
+        async with self._lock:
+            return await asyncio.to_thread(
+                self._complete_commission_reconcile,
+                job,
+                exchange,
+                events,
+                observed_at,
+            )
+
+    def _complete_commission_reconcile(
+        self,
+        job: CommissionReconcileJob,
+        exchange: str,
+        events: list[ObservedCostEvent],
+        observed_at: datetime,
+    ) -> tuple[int, int]:
+        inserted = 0
+        unmatched = 0
+        expected_asset = _settlement_asset(job.symbol)
+        projectable = all(
+            event.order_id != job.venue_order_id or event.asset.upper() == expected_asset
+            for event in events
+        )
+        self._connection.execute("BEGIN IMMEDIATE")
+        try:
+            for event in events:
+                owned = event.order_id == job.venue_order_id
+                unmatched += int(not owned)
+                before = self._connection.total_changes
+                self._connection.execute(
+                    "INSERT INTO cost_ledger "
+                    "(exchange, event_type, event_id, symbol, amount, asset, event_time, "
+                    " venue_order_id, trade_id, attribution_status, observed_at) "
+                    "VALUES (?, 'commission', ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(exchange, event_type, event_id) DO UPDATE SET "
+                    "symbol = excluded.symbol, amount = excluded.amount, asset = excluded.asset, "
+                    "event_time = excluded.event_time, venue_order_id = excluded.venue_order_id, "
+                    "trade_id = excluded.trade_id, "
+                    "attribution_status = excluded.attribution_status, "
+                    "observed_at = excluded.observed_at",
+                    (
+                        exchange,
+                        event.event_id,
+                        event.symbol,
+                        float(event.amount),
+                        event.asset,
+                        _instant(event.event_time),
+                        event.order_id,
+                        job.trade_id if owned and projectable else None,
+                        (
+                            "owned"
+                            if owned and projectable
+                            else "unavailable-asset"
+                            if owned
+                            else "unmatched"
+                        ),
+                        _instant(observed_at),
+                    ),
+                )
+                inserted += int(self._connection.total_changes > before)
+            status = "succeeded" if projectable else "unavailable"
+            self._connection.execute(
+                "UPDATE commission_reconcile_jobs SET status = ?, "
+                "next_attempt_at = ?, last_success_at = ?, last_error = ? "
+                "WHERE symbol = ? AND venue_order_id = ?",
+                (
+                    status,
+                    _instant(observed_at),
+                    _instant(observed_at) if projectable else None,
+                    None if projectable else "unsupported-commission-asset",
+                    job.symbol,
+                    job.venue_order_id,
+                ),
+            )
+            self._recalculate_trade_costs(job.trade_id)
+            self._connection.execute("COMMIT")
+        except BaseException:
+            self._connection.execute("ROLLBACK")
+            raise
+        return inserted, unmatched
+
+    async def defer_commission_reconcile(
+        self,
+        job: CommissionReconcileJob,
+        *,
+        next_attempt_at: datetime,
+        error: str,
+        terminal: bool = False,
+    ) -> None:
+        status = "failed" if terminal else "retrying"
+        await self._write(
+            "UPDATE commission_reconcile_jobs SET status = ?, next_attempt_at = ?, "
+            "last_error = ? WHERE symbol = ? AND venue_order_id = ?",
+            (status, _instant(next_attempt_at), error[:500], job.symbol, job.venue_order_id),
+        )
+
+    async def record_position_residual(
+        self,
+        *,
+        symbol: str,
+        observed_at: datetime,
+        residual: float,
+    ) -> None:
+        """Persist account-vs-owned quantity evidence without adopting the residual."""
+
+        async with self._lock:
+            await asyncio.to_thread(
+                self._record_position_residual,
+                symbol,
+                observed_at,
+                float(residual),
+            )
+
+    def _record_position_residual(
+        self, symbol: str, observed_at: datetime, residual: float
+    ) -> None:
+        latest = self._connection.execute(
+            "SELECT observed_at, residual FROM position_residual_evidence "
+            "WHERE symbol = ? ORDER BY observed_at DESC LIMIT 1",
+            (symbol,),
+        ).fetchone()
+        if (
+            latest is not None
+            and abs(float(latest["residual"]) - residual) <= 1e-9
+            and observed_at - _moment(latest["observed_at"]) < _RESIDUAL_EVIDENCE_INTERVAL
+        ):
+            return
+        self._connection.execute(
+            "INSERT INTO position_residual_evidence (symbol, observed_at, residual) "
+            "VALUES (?, ?, ?) ON CONFLICT(symbol, observed_at) DO UPDATE SET "
+            "residual = excluded.residual",
+            (symbol, _instant(observed_at), residual),
+        )
+
+    async def get_reconcile_state(self, key: str) -> ReconcileState | None:
+        rows = await self._read("SELECT * FROM cost_reconcile_state WHERE key = ?", (key,))
+        if not rows:
+            return None
+        row = rows[0]
+        return ReconcileState(
+            key=str(row["key"]),
+            status=str(row["status"]),
+            cursor_at=_optional_moment(row["cursor_at"]),
+            next_attempt_at=_optional_moment(row["next_attempt_at"]),
+            last_success_at=_optional_moment(row["last_success_at"]),
+        )
+
+    async def set_reconcile_state(
+        self,
+        key: str,
+        *,
+        status: str,
+        updated_at: datetime,
+        cursor_at: datetime | None = None,
+        next_attempt_at: datetime | None = None,
+        last_success_at: datetime | None = None,
+        last_error: str | None = None,
+    ) -> None:
+        await self._write(
+            "INSERT INTO cost_reconcile_state "
+            "(key, status, cursor_at, next_attempt_at, last_success_at, last_error, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(key) DO UPDATE SET "
+            "status = excluded.status, cursor_at = excluded.cursor_at, "
+            "next_attempt_at = excluded.next_attempt_at, "
+            "last_success_at = excluded.last_success_at, last_error = excluded.last_error, "
+            "updated_at = excluded.updated_at",
+            (
+                key,
+                status,
+                None if cursor_at is None else _instant(cursor_at),
+                None if next_attempt_at is None else _instant(next_attempt_at),
+                None if last_success_at is None else _instant(last_success_at),
+                last_error,
+                _instant(updated_at),
+            ),
+        )
+
+    async def ingest_funding_events(
+        self,
+        *,
+        exchange: str,
+        events: list[ObservedCostEvent],
+        symbols: Mapping[str, str],
+        observed_at: datetime,
+    ) -> tuple[int, int]:
+        """Store account facts and project only uniquely-owned, zero-residual events."""
+
+        async with self._lock:
+            return await asyncio.to_thread(
+                self._ingest_funding_events,
+                exchange,
+                events,
+                symbols,
+                observed_at,
+            )
+
+    def _ingest_funding_events(
+        self,
+        exchange: str,
+        events: list[ObservedCostEvent],
+        symbols: Mapping[str, str],
+        observed_at: datetime,
+    ) -> tuple[int, int]:
+        matched = 0
+        orphan = 0
+        affected: set[int] = set()
+        self._connection.execute("BEGIN IMMEDIATE")
+        try:
+            for event in events:
+                previous = self._connection.execute(
+                    "SELECT trade_id FROM cost_ledger "
+                    "WHERE exchange = ? AND event_type = 'funding_fee' AND event_id = ?",
+                    (exchange, event.event_id),
+                ).fetchone()
+                if previous is not None and previous["trade_id"] is not None:
+                    affected.add(int(previous["trade_id"]))
+                canonical = symbols.get(event.symbol)
+                trade_id = self._funding_owner(canonical, event.event_time) if canonical else None
+                if trade_id is None:
+                    orphan += 1
+                else:
+                    matched += 1
+                    affected.add(trade_id)
+                self._connection.execute(
+                    "INSERT INTO cost_ledger "
+                    "(exchange, event_type, event_id, symbol, amount, asset, event_time, "
+                    " venue_order_id, trade_id, attribution_status, observed_at) "
+                    "VALUES (?, 'funding_fee', ?, ?, ?, ?, ?, NULL, ?, ?, ?) "
+                    "ON CONFLICT(exchange, event_type, event_id) DO UPDATE SET "
+                    "symbol = excluded.symbol, amount = excluded.amount, asset = excluded.asset, "
+                    "event_time = excluded.event_time, trade_id = excluded.trade_id, "
+                    "attribution_status = excluded.attribution_status, "
+                    "observed_at = excluded.observed_at",
+                    (
+                        exchange,
+                        event.event_id,
+                        event.symbol,
+                        float(event.amount),
+                        event.asset,
+                        _instant(event.event_time),
+                        trade_id,
+                        "owned" if trade_id is not None else "orphan",
+                        _instant(observed_at),
+                    ),
+                )
+            for trade_id in affected:
+                self._recalculate_trade_costs(trade_id)
+            self._connection.execute("COMMIT")
+        except BaseException:
+            self._connection.execute("ROLLBACK")
+            raise
+        return matched, orphan
+
+    async def ingest_backfill_commissions(
+        self,
+        *,
+        exchange: str,
+        executions: list[ExchangeExecution],
+        symbols: Mapping[str, str],
+        available_order_keys: set[tuple[str, str]],
+        unavailable_order_keys: set[tuple[str, str]],
+        observed_at: datetime,
+    ) -> tuple[int, int]:
+        """Apply window results through the same ledger/projection tables as live."""
+
+        async with self._lock:
+            return await asyncio.to_thread(
+                self._ingest_backfill_commissions,
+                exchange,
+                executions,
+                symbols,
+                available_order_keys,
+                unavailable_order_keys,
+                observed_at,
+            )
+
+    def _ingest_backfill_commissions(
+        self,
+        exchange: str,
+        executions: list[ExchangeExecution],
+        symbols: Mapping[str, str],
+        available_order_keys: set[tuple[str, str]],
+        unavailable_order_keys: set[tuple[str, str]],
+        observed_at: datetime,
+    ) -> tuple[int, int]:
+        owned = 0
+        unmatched = 0
+        affected: set[int] = set()
+        unprojectable_keys: set[tuple[str, str]] = set()
+        now_text = _instant(observed_at)
+        self._connection.execute("BEGIN IMMEDIATE")
+        try:
+            for execution in executions:
+                canonical = symbols.get(execution.symbol)
+                owners = self._connection.execute(
+                    "SELECT trade_id, timestamp FROM orders WHERE symbol = ? AND order_id = ?",
+                    (canonical, execution.order_id),
+                ).fetchall()
+                owner_trade_id = int(owners[0]["trade_id"]) if len(owners) == 1 else None
+                projectable = (
+                    owner_trade_id is not None
+                    and canonical is not None
+                    and execution.commission_asset.upper() == _settlement_asset(canonical)
+                )
+                trade_id = owner_trade_id if projectable else None
+                owned += int(owner_trade_id is not None)
+                unmatched += int(owner_trade_id is None)
+                if owner_trade_id is not None:
+                    affected.add(owner_trade_id)
+                if owner_trade_id is not None and not projectable and canonical is not None:
+                    unprojectable_keys.add((canonical, execution.order_id))
+                self._connection.execute(
+                    "INSERT INTO cost_ledger "
+                    "(exchange, event_type, event_id, symbol, amount, asset, event_time, "
+                    "venue_order_id, trade_id, attribution_status, observed_at) "
+                    "VALUES (?, 'commission', ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(exchange, event_type, event_id) DO UPDATE SET "
+                    "amount = excluded.amount, asset = excluded.asset, "
+                    "trade_id = excluded.trade_id, "
+                    "attribution_status = excluded.attribution_status, "
+                    "observed_at = excluded.observed_at",
+                    (
+                        exchange,
+                        execution.execution_id,
+                        execution.symbol,
+                        float(execution.commission),
+                        execution.commission_asset,
+                        str(owners[0]["timestamp"]) if owners else now_text,
+                        execution.order_id,
+                        trade_id,
+                        (
+                            "owned"
+                            if trade_id is not None
+                            else "unavailable-asset"
+                            if owner_trade_id is not None
+                            else "unmatched"
+                        ),
+                        now_text,
+                    ),
+                )
+            for (symbol, order_id), status in (
+                *((key, "succeeded") for key in available_order_keys),
+                *((key, "unavailable") for key in unavailable_order_keys),
+            ):
+                row = self._connection.execute(
+                    "SELECT orders.trade_id, trades.pair, orders.timestamp FROM orders "
+                    "JOIN trades ON trades.id = orders.trade_id "
+                    "WHERE orders.symbol = ? AND orders.order_id = ?",
+                    (symbol, order_id),
+                ).fetchone()
+                if row is None:
+                    continue
+                if (symbol, order_id) in unprojectable_keys:
+                    status = "unavailable"
+                affected.add(int(row["trade_id"]))
+                existing = self._connection.execute(
+                    "SELECT status FROM commission_reconcile_jobs "
+                    "WHERE symbol = ? AND venue_order_id = ?",
+                    (symbol, order_id),
+                ).fetchone()
+                if (
+                    status == "unavailable"
+                    and (symbol, order_id) not in unprojectable_keys
+                    and existing is not None
+                    and existing["status"] == "succeeded"
+                ):
+                    continue
+                self._connection.execute(
+                    "INSERT INTO commission_reconcile_jobs "
+                    "(venue_order_id, trade_id, symbol, status, scheduled_at, next_attempt_at, "
+                    "last_success_at) VALUES (?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(symbol, venue_order_id) DO UPDATE SET "
+                    "status = excluded.status, "
+                    "last_success_at = excluded.last_success_at",
+                    (
+                        order_id,
+                        int(row["trade_id"]),
+                        str(row["pair"]),
+                        status,
+                        str(row["timestamp"]),
+                        now_text,
+                        now_text if status == "succeeded" else None,
+                    ),
+                )
+            for trade_id in affected:
+                self._recalculate_trade_costs(trade_id)
+            self._connection.execute("COMMIT")
+        except BaseException:
+            self._connection.execute("ROLLBACK")
+            raise
+        return owned, unmatched
+
+    def _funding_owner(self, symbol: str, event_time: datetime) -> int | None:
+        event_text = _instant(event_time)
+        candidates = self._connection.execute(
+            "SELECT id FROM trades WHERE pair = ? AND entry_date <= ? "
+            "AND (exit_date IS NULL OR exit_date >= ?)",
+            (symbol, event_text, event_text),
+        ).fetchall()
+        if len(candidates) != 1:
+            return None
+        before = self._connection.execute(
+            "SELECT observed_at, residual FROM position_residual_evidence "
+            "WHERE symbol = ? AND observed_at <= ? ORDER BY observed_at DESC LIMIT 1",
+            (symbol, event_text),
+        ).fetchone()
+        after = self._connection.execute(
+            "SELECT observed_at, residual FROM position_residual_evidence "
+            "WHERE symbol = ? AND observed_at >= ? ORDER BY observed_at LIMIT 1",
+            (symbol, event_text),
+        ).fetchone()
+        if before is None or after is None:
+            return None
+        if (
+            event_time - _moment(before["observed_at"]) > _MAX_FUNDING_EVIDENCE_DISTANCE
+            or _moment(after["observed_at"]) - event_time > _MAX_FUNDING_EVIDENCE_DISTANCE
+        ):
+            return None
+        if abs(float(before["residual"])) > 1e-9 or abs(float(after["residual"])) > 1e-9:
+            return None
+        return int(candidates[0]["id"])
+
+    async def cost_reconcile_snapshot(self) -> CostReconcileSnapshot:
+        async with self._lock:
+            return await asyncio.to_thread(self._cost_reconcile_snapshot)
+
+    def _cost_reconcile_snapshot(self) -> CostReconcileSnapshot:
+        return _cost_reconcile_snapshot_of(self._connection)
+
+    def _recalculate_trade_costs(self, trade_id: int) -> None:
+        commission = self._connection.execute(
+            "SELECT COALESCE(SUM(amount), 0) AS total FROM cost_ledger "
+            "WHERE trade_id = ? AND event_type = 'commission'",
+            (trade_id,),
+        ).fetchone()
+        funding = self._connection.execute(
+            "SELECT COALESCE(SUM(amount), 0) AS total FROM cost_ledger "
+            "WHERE trade_id = ? AND event_type = 'funding_fee'",
+            (trade_id,),
+        ).fetchone()
+        if self._commission_projection_complete(trade_id):
+            self._connection.execute(
+                "UPDATE trades SET fees = ?, funding_fee = ? WHERE id = ?",
+                (float(commission["total"]), float(funding["total"]), trade_id),
+            )
+        else:
+            self._connection.execute(
+                "UPDATE trades SET funding_fee = ? WHERE id = ?",
+                (float(funding["total"]), trade_id),
+            )
+        self._connection.execute(
+            "UPDATE orders SET fees = COALESCE(("
+            "SELECT SUM(cost_ledger.amount) FROM cost_ledger "
+            "WHERE cost_ledger.trade_id = orders.trade_id "
+            "AND cost_ledger.event_type = 'commission' "
+            "AND cost_ledger.venue_order_id = orders.order_id), 0) "
+            "WHERE trade_id = ? AND order_id IN ("
+            "SELECT venue_order_id FROM commission_reconcile_jobs "
+            "WHERE trade_id = ? AND status = 'succeeded' "
+            "AND symbol = orders.symbol)",
+            (trade_id, trade_id),
+        )
+
     # ---- the one place that touches the connection ------------------------
 
     async def _read(self, statement: str, arguments: tuple[Any, ...]) -> list[sqlite3.Row]:
@@ -410,19 +1182,93 @@ class SqliteTradeStore:
         return self._connection.execute(statement, arguments).fetchall()
 
 
+async def read_cost_reconcile_snapshot(path: Path) -> CostReconcileSnapshot:
+    """Read public-safe cost health without migrating or writing the runtime DB."""
+
+    return await asyncio.to_thread(_read_cost_reconcile_snapshot, Path(path))
+
+
+def _read_cost_reconcile_snapshot(path: Path) -> CostReconcileSnapshot:
+    connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+    connection.row_factory = sqlite3.Row
+    try:
+        version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+        if version < 3:
+            return CostReconcileSnapshot(0, 0, 0, 0, 0, None)
+        return _cost_reconcile_snapshot_of(connection)
+    finally:
+        connection.close()
+
+
+def _cost_reconcile_snapshot_of(connection: sqlite3.Connection) -> CostReconcileSnapshot:
+    counts = {
+        str(row["status"]): int(row["count"])
+        for row in connection.execute(
+            "SELECT status, COUNT(*) AS count FROM commission_reconcile_jobs GROUP BY status"
+        ).fetchall()
+    }
+    event_counts = {
+        str(row["attribution_status"]): int(row["count"])
+        for row in connection.execute(
+            "SELECT attribution_status, COUNT(*) AS count FROM cost_ledger "
+            "GROUP BY attribution_status"
+        ).fetchall()
+    }
+    state_counts = {
+        str(row["status"]): int(row["count"])
+        for row in connection.execute(
+            "SELECT status, COUNT(*) AS count FROM cost_reconcile_state GROUP BY status"
+        ).fetchall()
+    }
+    successes = [
+        row[0]
+        for row in connection.execute(
+            "SELECT last_success_at FROM commission_reconcile_jobs "
+            "WHERE last_success_at IS NOT NULL UNION ALL "
+            "SELECT last_success_at FROM cost_reconcile_state "
+            "WHERE last_success_at IS NOT NULL"
+        ).fetchall()
+    ]
+    last_success = max((_moment(value) for value in successes), default=None)
+    return CostReconcileSnapshot(
+        pending=sum(
+            counts.get(status, 0) + state_counts.get(status, 0)
+            for status in ("pending", "retrying", "running")
+        ),
+        failed=counts.get("failed", 0) + state_counts.get("failed", 0),
+        unavailable=counts.get("unavailable", 0) + state_counts.get("unavailable", 0),
+        unmatched=event_counts.get("unmatched", 0),
+        orphan=event_counts.get("orphan", 0),
+        last_success_at=last_success,
+    )
+
+
 async def read_trades_snapshot(path: Path) -> tuple[Trade, ...]:
     """Read every trade in one SQLite snapshot without creating or changing it."""
 
-    return await asyncio.to_thread(_read_trades_snapshot, Path(path))
+    rows = await read_live_trade_snapshot(path)
+    return tuple(trade for trade, _cost in rows)
+
+
+async def read_live_trade_snapshot(
+    path: Path,
+) -> tuple[tuple[Trade, TradeCostSnapshot], ...]:
+    """Read trades and cost trust from the same immutable SQLite snapshot."""
+
+    return await asyncio.to_thread(_read_live_trade_snapshot, Path(path))
 
 
 def _read_trades_snapshot(path: Path) -> tuple[Trade, ...]:
+    return tuple(trade for trade, _cost in _read_live_trade_snapshot(path))
+
+
+def _read_live_trade_snapshot(path: Path) -> tuple[tuple[Trade, TradeCostSnapshot], ...]:
     connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
     connection.row_factory = sqlite3.Row
     try:
         connection.execute("BEGIN")
         version = int(connection.execute("PRAGMA user_version").fetchone()[0])
-        if version not in (1, SCHEMA_VERSION):
+        if version not in (1, 2, SCHEMA_VERSION):
             raise UnsupportedTradeStoreError(
                 f"trade store schema {version} is not supported; expected {SCHEMA_VERSION}"
             )
@@ -435,12 +1281,56 @@ def _read_trades_snapshot(path: Path) -> tuple[Trade, ...]:
                     "SELECT * FROM orders WHERE trade_id = ? ORDER BY id", (trade.id,)
                 ).fetchall()
             ]
-        return tuple(trades)
+        snapshots: list[tuple[Trade, TradeCostSnapshot]] = []
+        for trade in trades:
+            if trade.id is None or version < 3:
+                cost = TradeCostSnapshot(
+                    trade_id=int(trade.id or 0),
+                    commission=None,
+                    commission_status="not-recorded",
+                    funding=float(trade.funding_fee),
+                )
+            else:
+                jobs = connection.execute(
+                    "SELECT status FROM commission_reconcile_jobs WHERE trade_id = ?",
+                    (trade.id,),
+                ).fetchall()
+                order_count = int(
+                    connection.execute(
+                        "SELECT COUNT(DISTINCT order_id) FROM orders "
+                        "WHERE trade_id = ? AND order_id <> ''",
+                        (trade.id,),
+                    ).fetchone()[0]
+                )
+                statuses = {str(row["status"]) for row in jobs}
+                if not jobs or len(jobs) < order_count:
+                    commission_status = "not-recorded"
+                    commission = None
+                elif statuses <= {"succeeded"}:
+                    commission_status = "succeeded"
+                    commission = float(trade.fees)
+                elif "unavailable" in statuses:
+                    commission_status = "unavailable"
+                    commission = None
+                elif "failed" in statuses:
+                    commission_status = "failed"
+                    commission = None
+                else:
+                    commission_status = "pending"
+                    commission = None
+                cost = TradeCostSnapshot(
+                    trade_id=trade.id,
+                    commission=commission,
+                    commission_status=commission_status,
+                    funding=float(trade.funding_fee),
+                )
+            snapshots.append((trade, cost))
+        return tuple(snapshots)
     finally:
         connection.close()
 
 
-def _row_of(trade: Trade) -> Mapping[str, Any]:
+def _row_of(trade: Trade) -> dict[str, Any]:
     """One trade as the columns above, with every value a SQLite type."""
 
     return {
@@ -484,7 +1374,7 @@ def _row_of(trade: Trade) -> Mapping[str, Any]:
     }
 
 
-def _order_row_of(order: Order, *, trade_id: int | None) -> Mapping[str, Any]:
+def _order_row_of(order: Order, *, trade_id: int | None) -> dict[str, Any]:
     return {
         "trade_id": trade_id,
         "order_id": order.order_id,
@@ -576,6 +1466,14 @@ def _trade_of(row: sqlite3.Row) -> Trade:
     )
 
 
+def _settlement_asset(symbol: str) -> str:
+    if ":" in symbol:
+        return symbol.rsplit(":", 1)[1].upper()
+    if "/" in symbol:
+        return symbol.split("/", 1)[1].upper()
+    return ""
+
+
 def _instant(value: datetime) -> str:
     """A moment as text that sorts, which is what the index orders on."""
 
@@ -587,4 +1485,19 @@ def _moment(value: str) -> datetime:
     return datetime.fromisoformat(value)
 
 
-__all__ = ["SCHEMA_VERSION", "SqliteTradeStore", "UnsupportedTradeStoreError"]
+def _optional_moment(value: str | None) -> datetime | None:
+    return None if value is None else _moment(value)
+
+
+__all__ = [
+    "CommissionReconcileJob",
+    "CostReconcileSnapshot",
+    "ReconcileState",
+    "SCHEMA_VERSION",
+    "SqliteTradeStore",
+    "TradeCostSnapshot",
+    "UnsupportedTradeStoreError",
+    "read_live_trade_snapshot",
+    "read_cost_reconcile_snapshot",
+    "read_trades_snapshot",
+]

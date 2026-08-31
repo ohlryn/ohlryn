@@ -37,6 +37,7 @@ from ohlryn.application.live.config import (
     LiveRunConfig,
     load_live_run_config,
 )
+from ohlryn.application.live.cost_ledger import LiveCostLedger
 from ohlryn.application.live.decrease_admission import StrategyDecreaseAdmission
 
 # ---- execution -----------------------------------------------------------
@@ -64,6 +65,7 @@ from ohlryn.application.live.errors import (
 from ohlryn.application.live.observation import (
     Availability,
     AvailabilityReason,
+    CostReconcileObservation,
     EvidenceObservation,
     LiveObservationReader,
     LiveObservationSnapshot,
@@ -114,6 +116,7 @@ __all__ = [
     "Availability",
     "AvailabilityReason",
     "CLOSED_CANDLE_ONLY",
+    "CostReconcileObservation",
     "DRIVEN_CALLBACKS",
     "DRIVER_CAPABILITY",
     "UNDRIVEN_CALLBACKS",
@@ -123,6 +126,7 @@ __all__ = [
     "LiveApplicationError",
     "LiveComposition",
     "LiveConfigError",
+    "LiveCostLedger",
     "LiveContext",
     "LiveCredentialError",
     "LiveOrderBook",

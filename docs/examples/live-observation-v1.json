@@ -87,6 +87,18 @@
         "availability": "available",
         "reason": null,
         "value": []
+      },
+      "costs": {
+        "availability": "available",
+        "reason": null,
+        "value": {
+          "pending": 1,
+          "failed": 0,
+          "unavailable": 0,
+          "unmatched": 0,
+          "orphan": 0,
+          "last_success_at": null
+        }
       }
     }
   }

@@ -27,6 +27,7 @@ from typing import Any
 
 from ohlryn.application.live.composition import LiveComposition, compose_live_run
 from ohlryn.application.live.config import load_live_run_config
+from ohlryn.application.live.cost_ledger import LiveCostLedger
 from ohlryn.application.live.decrease_admission import StrategyDecreaseAdmission
 from ohlryn.application.live.doctor import describe
 from ohlryn.application.live.errors import (
@@ -380,6 +381,9 @@ class LiveApplication:
             async with _venue_phase("reading the positions already open"):
                 observed = await venue.get_positions()
             await self._reconcile_positions(coordinator, ledger, observed)
+            costs = LiveCostLedger(store, venue, symbols=instruments)
+            stack.push_async_callback(_bounded, costs.close, "the live cost ledger")
+            await costs.start()
 
             context = LiveContext(
                 now=self._clock.now(),
@@ -606,6 +610,7 @@ class LiveApplication:
             for position in observed
         )
         by_symbol = {position.symbol: position for position in canonical}
+        observed_at = self._clock.now()
         symbols = sorted(
             {
                 *by_symbol,
@@ -616,10 +621,11 @@ class LiveApplication:
         for symbol in symbols:
             expected = ledger.expectation(symbol)
             venue_position = by_symbol.get(symbol)
+            await ledger.record_residual_evidence(symbol, venue_position, at=observed_at)
             reconciliation = await coordinator.reconcile_position(
                 expected,
                 venue_position,
-                now=self._clock.now(),
+                now=observed_at,
             )
             if reconciliation.kind is PositionReconciliationKind.MATCHED:
                 self._logged_position_evidence.pop(symbol, None)
@@ -634,7 +640,7 @@ class LiveApplication:
             if self._logged_position_evidence.get(symbol) == evidence:
                 continue
             self._logged_position_evidence[symbol] = evidence
-            ledger.report_disagreement(symbol, venue_position, now=self._clock.now())
+            ledger.report_disagreement(symbol, venue_position, now=observed_at)
 
     async def _observe(self, coordinator: LiveExecutionCoordinator) -> None:
         """Apply what the venue currently reports about every order still open.

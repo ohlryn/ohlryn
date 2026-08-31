@@ -75,12 +75,16 @@ orders, strategies and evidence sections carry `availability`, `reason` and
 Reasons are stable v1 strings: `runtime-missing`,
 `observation-not-recorded`, `artifact-not-recorded`, `artifact-corrupt`,
 `artifact-unsupported`, `runtime-updating`, `runtime-stale` and
-`actual-fee-not-recorded`. A running process becomes `runtime-stale` after
+`actual-fee-not-recorded`, `cost-reconcile-pending`, `cost-reconcile-failed`
+and `cost-history-unavailable`. A running process becomes `runtime-stale` after
 three stated tick intervals without a completed tick. A stale process value is
 returned for diagnosis, but its availability is still `unknown`.
 
-`actual_fee` is deliberately `unknown` unless venue fee evidence is added in a
-later change. Never replace it with zero or the configured simulation fee.
+`actual_fee` is available only when every known owned order has completed its
+venue-ledger reconcile. Inspect `evidence.costs` for pending, failed,
+unavailable, unmatched, orphan and last-success state. A venue-confirmed zero
+is available zero; missing or failed evidence is never replaced by a configured
+simulation fee.
 
 ## Canary stages
 
@@ -141,6 +145,8 @@ is true:
   snapshot restoring continuity;
 - refusal or limit-breach counts increase;
 - actual fees are not independently available from the venue ledger;
+- cost reconciliation has pending, failed, unavailable, unmatched or orphan
+  evidence that is relevant to the review window;
 - the account, instrument, size, endpoint or config fingerprint differs from
   the approved review record.
 

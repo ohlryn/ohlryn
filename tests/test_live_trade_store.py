@@ -20,6 +20,7 @@ from ohlryn.application.live.trade_store import (
     SqliteTradeStore,
     UnsupportedTradeStoreError,
 )
+from ohlryn.live import ObservedCostEvent
 from ohlryn.models.trade import (
     Order,
     OrderType,
@@ -211,6 +212,15 @@ async def test_schema_one_is_migrated_without_reinterpreting_the_trade(
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'managed_fill_projections'"
     ).fetchone()
     assert projection_table is not None
+    for table in (
+        "cost_ledger",
+        "commission_reconcile_jobs",
+        "cost_reconcile_state",
+        "position_residual_evidence",
+    ):
+        assert migrated._connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
+        ).fetchone()
     migrated.close()
 
 
@@ -244,6 +254,41 @@ async def test_projected_trade_and_watermark_rollback_together_on_failure(
         event_id="managed:2",
         client_order_id="managed",
         cumulative_quantity=1.0,
+    )
+    store.close()
+
+
+async def test_terminal_fill_trade_watermark_and_cost_intent_rollback_together(
+    tmp_path: Path,
+) -> None:
+    import sqlite3
+
+    path = tmp_path / "trades.db"
+    store = SqliteTradeStore(path)
+    connection = sqlite3.connect(path)
+    connection.execute(
+        "CREATE TRIGGER reject_cost_intent BEFORE INSERT ON commission_reconcile_jobs "
+        "BEGIN SELECT RAISE(ABORT, 'cost intent rejected'); END"
+    )
+    connection.close()
+    trade = _trade()
+    trade.add_order(_order())
+
+    with pytest.raises(sqlite3.IntegrityError, match="cost intent rejected"):
+        await store.save_projected_fill(
+            trade,
+            event_id="managed:terminal",
+            client_order_id="momentum:BTC:el:1",
+            cumulative_quantity=10.0,
+            applied_at=_ENTRY,
+            terminal=True,
+        )
+
+    assert trade.id is None
+    assert await store.get_trades() == []
+    assert (
+        store._connection.execute("SELECT COUNT(*) FROM managed_fill_projections").fetchone()[0]
+        == 0
     )
     store.close()
 
@@ -426,4 +471,286 @@ async def test_saving_a_trade_again_does_not_grow_its_orders(tmp_path: Path) -> 
     (restored,) = await store.get_trades()
 
     assert len(restored.orders) == 1
+    store.close()
+
+
+async def test_partial_commission_reconcile_keeps_trade_fee_until_every_order_is_known(
+    tmp_path: Path,
+) -> None:
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    trade = _trade()
+    trade.add_order(_order(fees=7.0))
+    trade.add_order(
+        _order(
+            order_id="2",
+            client_order_id="momentum:BTC:el:2",
+            position_effect=PositionEffect.ADD,
+            fees=9.0,
+        )
+    )
+    provisional_fee = trade.fees
+    await store.save_projected_fill(
+        trade,
+        event_id="fill-1",
+        client_order_id="momentum:BTC:el:1",
+        cumulative_quantity=10.0,
+        applied_at=_ENTRY,
+        terminal=True,
+    )
+    await store.save_projected_fill(
+        trade,
+        event_id="fill-2",
+        client_order_id="momentum:BTC:el:2",
+        cumulative_quantity=10.0,
+        applied_at=_ENTRY,
+        terminal=True,
+    )
+    jobs = await store.claim_due_commission_jobs(
+        now=_ENTRY + timedelta(minutes=1),
+        scheduled_before=_ENTRY + timedelta(minutes=1),
+        limit=10,
+        lease=timedelta(minutes=1),
+    )
+    first = next(job for job in jobs if job.venue_order_id == "1")
+    await store.complete_commission_reconcile(
+        first,
+        exchange="binance",
+        events=[
+            ObservedCostEvent(
+                exchange="binance",
+                symbol="BTCUSDT",
+                event_type="commission",
+                event_id="execution-1",
+                amount=0.5,
+                asset="USDT",
+                event_time=_ENTRY,
+                order_id="1",
+            )
+        ],
+        observed_at=_ENTRY + timedelta(minutes=1),
+    )
+
+    (restored,) = await store.get_trades()
+    assert restored.fees == pytest.approx(provisional_fee)
+    assert [order.fees for order in restored.orders] == pytest.approx([0.5, 9.0])
+    store.close()
+
+
+async def test_terminal_transition_schedules_cost_job_even_without_new_fill_quantity(
+    tmp_path: Path,
+) -> None:
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    trade = _trade()
+    trade.add_order(_order())
+    await store.save_projected_fill(
+        trade,
+        event_id="same-fill",
+        client_order_id="momentum:BTC:el:1",
+        cumulative_quantity=10.0,
+        applied_at=_ENTRY,
+        terminal=False,
+    )
+    trade.current_amount = 99.0
+    trade.fees = 99.0
+
+    assert not await store.save_projected_fill(
+        trade,
+        event_id="same-fill",
+        client_order_id="momentum:BTC:el:1",
+        cumulative_quantity=10.0,
+        applied_at=_ENTRY + timedelta(seconds=1),
+        terminal=True,
+    )
+    jobs = await store.claim_due_commission_jobs(
+        now=_ENTRY + timedelta(minutes=1),
+        scheduled_before=_ENTRY + timedelta(minutes=1),
+        limit=10,
+        lease=timedelta(minutes=1),
+    )
+    assert [(job.symbol, job.venue_order_id) for job in jobs] == [("BTC/USDT:USDT", "1")]
+    (restored,) = await store.get_trades()
+    assert restored.current_amount == 10.0
+    assert restored.fees != 99.0
+    store.close()
+
+
+async def test_funding_replay_that_becomes_orphan_removes_the_old_projection(
+    tmp_path: Path,
+) -> None:
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    trade = _trade()
+    await store.save_trade(trade)
+    event_time = _ENTRY + timedelta(hours=1)
+    before = event_time - timedelta(minutes=1)
+    after = event_time + timedelta(minutes=1)
+    for observed_at in (before, after):
+        await store.record_position_residual(
+            symbol=trade.pair, observed_at=observed_at, residual=0.0
+        )
+    event = ObservedCostEvent(
+        exchange="binance",
+        symbol="BTCUSDT",
+        event_type="funding_fee",
+        event_id="funding-replayed",
+        amount=1.25,
+        asset="USDT",
+        event_time=event_time,
+    )
+    await store.ingest_funding_events(
+        exchange="binance",
+        events=[event],
+        symbols={"BTCUSDT": trade.pair},
+        observed_at=after,
+    )
+    await store.record_position_residual(symbol=trade.pair, observed_at=before, residual=1.0)
+    await store.ingest_funding_events(
+        exchange="binance",
+        events=[event],
+        symbols={"BTCUSDT": trade.pair},
+        observed_at=after + timedelta(minutes=1),
+    )
+
+    (restored,) = await store.get_trades()
+    assert restored.funding_fee == 0.0
+    store.close()
+
+
+async def test_stale_zero_residual_snapshots_do_not_prove_funding_ownership(
+    tmp_path: Path,
+) -> None:
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    trade = _trade()
+    await store.save_trade(trade)
+    event_time = _ENTRY + timedelta(days=2)
+    await store.record_position_residual(symbol=trade.pair, observed_at=_ENTRY, residual=0.0)
+    await store.record_position_residual(
+        symbol=trade.pair,
+        observed_at=_ENTRY + timedelta(days=4),
+        residual=0.0,
+    )
+    await store.ingest_funding_events(
+        exchange="binance",
+        events=[
+            ObservedCostEvent(
+                exchange="binance",
+                symbol="BTCUSDT",
+                event_type="funding_fee",
+                event_id="funding-stale-evidence",
+                amount=1.25,
+                asset="USDT",
+                event_time=event_time,
+            )
+        ],
+        symbols={"BTCUSDT": trade.pair},
+        observed_at=_ENTRY + timedelta(days=4),
+    )
+
+    row = store._connection.execute(
+        "SELECT trade_id, attribution_status FROM cost_ledger "
+        "WHERE event_id = 'funding-stale-evidence'"
+    ).fetchone()
+    assert row["trade_id"] is None
+    assert row["attribution_status"] == "orphan"
+    store.close()
+
+
+async def test_unchanged_residual_evidence_is_checkpointed_at_most_once_per_minute(
+    tmp_path: Path,
+) -> None:
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    for offset in (0, 5, 59, 60):
+        await store.record_position_residual(
+            symbol="BTC/USDT:USDT",
+            observed_at=_ENTRY + timedelta(seconds=offset),
+            residual=0.0,
+        )
+
+    count = store._connection.execute("SELECT COUNT(*) FROM position_residual_evidence").fetchone()[
+        0
+    ]
+    assert count == 2
+    store.close()
+
+
+async def test_same_venue_order_id_on_two_symbols_keeps_two_reconcile_jobs(tmp_path: Path) -> None:
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    for pair, client_id in (
+        ("BTC/USDT:USDT", "momentum:BTC:el:1"),
+        ("ETH/USDT:USDT", "momentum:ETH:el:1"),
+    ):
+        trade = _trade(pair=pair)
+        trade.add_order(_order(order_id="1", client_order_id=client_id, symbol=pair))
+        await store.save_projected_fill(
+            trade,
+            event_id=f"fill:{pair}",
+            client_order_id=client_id,
+            cumulative_quantity=10.0,
+            applied_at=_ENTRY,
+            terminal=True,
+        )
+
+    jobs = await store.claim_due_commission_jobs(
+        now=_ENTRY + timedelta(minutes=1),
+        scheduled_before=_ENTRY + timedelta(minutes=1),
+        limit=10,
+        lease=timedelta(minutes=1),
+    )
+    assert {(job.symbol, job.venue_order_id) for job in jobs} == {
+        ("BTC/USDT:USDT", "1"),
+        ("ETH/USDT:USDT", "1"),
+    }
+    store.close()
+
+
+async def test_non_settlement_commission_asset_is_durable_but_not_scalar_projected(
+    tmp_path: Path,
+) -> None:
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    trade = _trade()
+    trade.add_order(_order(fees=7.0))
+    provisional_fee = trade.fees
+    await store.save_projected_fill(
+        trade,
+        event_id="fill-bnb",
+        client_order_id="momentum:BTC:el:1",
+        cumulative_quantity=10.0,
+        applied_at=_ENTRY,
+        terminal=True,
+    )
+    (job,) = await store.claim_due_commission_jobs(
+        now=_ENTRY + timedelta(minutes=1),
+        scheduled_before=_ENTRY + timedelta(minutes=1),
+        limit=10,
+        lease=timedelta(minutes=1),
+    )
+    await store.complete_commission_reconcile(
+        job,
+        exchange="binance",
+        events=[
+            ObservedCostEvent(
+                exchange="binance",
+                symbol="BTCUSDT",
+                event_type="commission",
+                event_id="execution-bnb",
+                amount=0.00042,
+                asset="BNB",
+                event_time=_ENTRY,
+                order_id="1",
+            )
+        ],
+        observed_at=_ENTRY + timedelta(minutes=1),
+    )
+
+    (restored,) = await store.get_trades()
+    status = store._connection.execute(
+        "SELECT status FROM commission_reconcile_jobs WHERE symbol = ? AND venue_order_id = ?",
+        (trade.pair, "1"),
+    ).fetchone()[0]
+    ledger = store._connection.execute(
+        "SELECT trade_id, attribution_status FROM cost_ledger WHERE event_id = 'execution-bnb'"
+    ).fetchone()
+    assert restored.fees == provisional_fee
+    assert status == "unavailable"
+    assert ledger["trade_id"] is None
+    assert ledger["attribution_status"] == "unavailable-asset"
     store.close()

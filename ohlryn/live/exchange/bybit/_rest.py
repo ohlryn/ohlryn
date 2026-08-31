@@ -34,7 +34,7 @@ from ohlryn.live.errors import (
     LiveDependencyError,
 )
 from ohlryn.live.exchange.base import IExchange, UnsupportedOperation
-from ohlryn.live.exchange.rate_limit import AsyncRateLimiter
+from ohlryn.live.exchange.rate_limit import AsyncRateLimiter, AsyncRequestAdmission
 from ohlryn.live.exchange.stream import MarketStreamBinding, OrderStreamBinding, _dumps, _loads
 from ohlryn.live.models import (
     AccountBalance,
@@ -201,6 +201,7 @@ class BybitFuturesClient(IExchange):
         self.lot_size_filters: dict[str, dict[str, str]] = {}
         self.last_rate_limit_headers: dict[str, str] = {}
         self.rate_limiter = AsyncRateLimiter(max_calls=10, period=1.0)
+        self._request_admission = AsyncRequestAdmission()
         self._time_offset_ms = 0
         self._time_sync_generation = 0
         self._last_time_sync_succeeded = False
@@ -325,6 +326,7 @@ class BybitFuturesClient(IExchange):
         params: dict[str, Any] | None = None,
         signed: bool = False,
         retry_rate_limit: bool = True,
+        low_priority: bool = False,
     ) -> Any:
         aiohttp = require_aiohttp()
         if self.async_session is None:
@@ -353,13 +355,16 @@ class BybitFuturesClient(IExchange):
             timestamp_error: BybitAPIError | None = None
             request_started_at = time.monotonic()
             try:
-                async with self.async_session.request(
-                    method,
-                    f"{self.BASE_URL}{endpoint}",
-                    params=query,
-                    data=body,
-                    headers=headers,
-                ) as response:
+                async with (
+                    self._request_admission.slot(low_priority=low_priority),
+                    self.async_session.request(
+                        method,
+                        f"{self.BASE_URL}{endpoint}",
+                        params=query,
+                        data=body,
+                        headers=headers,
+                    ) as response,
+                ):
                     content = await response.read()
                     self._record_rate_limit_headers(response.headers)
                     try:
@@ -1036,7 +1041,12 @@ class BybitFuturesClient(IExchange):
             if cursor:
                 params["cursor"] = cursor
             response = await self._request_async(
-                "GET", "/v5/execution/list", params=params, signed=True
+                "GET",
+                "/v5/execution/list",
+                params=params,
+                signed=True,
+                retry_rate_limit=False,
+                low_priority=True,
             )
             result = response.get("result", {})
             executions.extend(self._parse_execution(row) for row in result.get("list", []))
@@ -1094,6 +1104,7 @@ class BybitFuturesClient(IExchange):
                     params=params,
                     signed=True,
                     retry_rate_limit=False,
+                    low_priority=True,
                 )
                 result = response.get("result", {})
                 for row in result.get("list", []):

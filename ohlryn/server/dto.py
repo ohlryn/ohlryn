@@ -107,6 +107,15 @@ class ReconciliationDTO(_DTO):
     observed_quantity: float | None
 
 
+class CostReconcileDTO(_DTO):
+    pending: int
+    failed: int
+    unavailable: int
+    unmatched: int
+    orphan: int
+    last_success_at: datetime | None
+
+
 class EvidenceDTO(_DTO):
     refused: int
     limit_breaches: int
@@ -115,6 +124,7 @@ class EvidenceDTO(_DTO):
     suppressed: int
     unmanaged_orders: int
     reconciliations: ObservationValueDTO[tuple[ReconciliationDTO, ...]]
+    costs: ObservationValueDTO[CostReconcileDTO]
 
 
 class SnapshotDTO(_DTO):
