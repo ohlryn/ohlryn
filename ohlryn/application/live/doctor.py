@@ -22,7 +22,7 @@ from ohlryn.application.live.driven_capabilities import (
     DRIVEN_CALLBACKS,
     UNDRIVEN_DECLARATIONS,
 )
-from ohlryn.application.live.shared_config import SharedStrategyConfig
+from ohlryn.application.live.shared_config import SharedStrategyConfig, StrategyDataRequirements
 from ohlryn.application.live.streams import (
     PRICE_STALE_AFTER,
     market_stream_binding,
@@ -100,7 +100,7 @@ def _strategy(shared: SharedStrategyConfig, handler: TickHandler) -> Iterator[st
     )
     yield (
         f"  candles {requirements.primary_timeframe}{informative}, "
-        f"{requirements.required_history_bars} bars of history, "
+        f"{_history(requirements)}, "
         f"{requirements.event_timing}"
     )
     # Said out loud because it is the difference between what the document
@@ -129,6 +129,21 @@ def _strategy(shared: SharedStrategyConfig, handler: TickHandler) -> Iterator[st
     # driver that refuses nothing, and this line exists to be read.
     refused = ", ".join(sorted(UNDRIVEN_DECLARATIONS))
     yield f"  driver refuses {refused}" if refused else "  driver refuses nothing it is asked"
+
+
+def _history(requirements: StrategyDataRequirements) -> str:
+    """Spell a scalar-compatible budget briefly and a varied map completely."""
+
+    budgets = tuple(
+        requirements.history_bars_for(timeframe) for timeframe in requirements.timeframes
+    )
+    if len(set(budgets)) == 1:
+        return f"{budgets[0]} bars of history"
+    stated = ", ".join(
+        f"{timeframe}={requirements.history_bars_for(timeframe)} bars"
+        for timeframe in requirements.timeframes
+    )
+    return f"history {stated}"
 
 
 def _verified(composition: LiveComposition) -> Iterator[str]:

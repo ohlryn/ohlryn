@@ -11,7 +11,7 @@ and each says plainly where it is narrower.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -19,10 +19,12 @@ import pandas as pd
 
 from ohlryn.application.live.errors import LiveConfigError
 from ohlryn.backtest.candle_adapter import filter_calendar_overlaps
-from ohlryn.calendar import TradingCalendar
+from ohlryn.calendar import CalendarId, TradingCalendar, intervals_overlap_open
 from ohlryn.data import CandleFrame
 from ohlryn.live import IExchange
 from ohlryn.models.trade import Trade
+
+_OHLCV_PAGE_SIZE = 1000
 
 
 class VenueCandleSource:
@@ -39,14 +41,17 @@ class VenueCandleSource:
         self,
         venue: IExchange,
         *,
-        limit: int,
+        limits: Mapping[timedelta, int],
         labels: Mapping[timedelta, str],
         calendar: TradingCalendar,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self._venue = venue
-        self._limit = limit
+        self._limits = limits
         self._labels = labels
         self._calendar = calendar
+        self._clock = clock
+        self._loaded_through: dict[tuple[str, timedelta], datetime] = {}
 
     async def fetch_candles(
         self,
@@ -56,13 +61,23 @@ class VenueCandleSource:
         label = self._labels.get(timeframe)
         if label is None:  # pragma: no cover - only declared timeframes are asked for
             raise LiveConfigError(f"no declared timeframe spells {timeframe}")
-        frame = await self._venue.fetch_ohlcv(
-            instrument_id,
-            label,
-            limit=self._limit,
+        limit = self._limits.get(timeframe)
+        if limit is None:  # pragma: no cover - assembled from the same declared map
+            raise LiveConfigError(f"no history budget was declared for {label}")
+        key = (instrument_id, timeframe)
+        current_open = _interval_start(self._clock(), timeframe)
+        loaded_through = self._loaded_through.get(key)
+        incremental = loaded_through is not None and (
+            current_open - loaded_through <= timeframe * _OHLCV_PAGE_SIZE
         )
+        request_limit = min(limit, _OHLCV_PAGE_SIZE) if incremental else limit
+        frame = await self._fetch_window(instrument_id, label, timeframe, request_limit)
         if frame is None or frame.empty:
             return None
+        frame = frame.drop_duplicates(subset=["date"], keep="last").sort_values("date")
+        newest = _as_utc(frame["date"].max())
+        if incremental or len(frame) >= limit:
+            self._loaded_through[key] = newest
         # The same filter the backtest applies at load, through the same
         # function: a bar is kept when its interval overlaps an open instant at
         # all. Doing it here rather than at the decision means retention and the
@@ -72,6 +87,13 @@ class VenueCandleSource:
         frame = filter_calendar_overlaps(frame, self._calendar, timeframe, open_time_column="date")
         if frame.empty:
             return None
+        _assert_contiguous_history(
+            frame,
+            instrument_id=instrument_id,
+            label=label,
+            timeframe=timeframe,
+            calendar=self._calendar,
+        )
         return CandleFrame(
             instrument_id,
             timeframe,
@@ -87,6 +109,92 @@ class VenueCandleSource:
                 for row in frame.itertuples()
             ),
         )
+
+    async def _fetch_window(
+        self,
+        instrument_id: str,
+        label: str,
+        timeframe: timedelta,
+        limit: int,
+    ) -> pd.DataFrame:
+        """Assemble one recent window without exceeding a venue-safe page."""
+
+        if limit <= _OHLCV_PAGE_SIZE:
+            return await self._venue.fetch_ohlcv(instrument_id, label, limit=limit)
+
+        current_open = _interval_start(self._clock(), timeframe)
+        cursor = current_open - timeframe * (limit - 1)
+        frames: list[pd.DataFrame] = []
+        seen: set[datetime] = set()
+        while len(seen) < limit and cursor <= current_open:
+            page_limit = min(_OHLCV_PAGE_SIZE, limit - len(seen))
+            page = await self._venue.fetch_ohlcv(
+                instrument_id,
+                label,
+                limit=page_limit,
+                since=cursor,
+            )
+            if page is None or page.empty:
+                cursor += timeframe * page_limit
+                continue
+            frames.append(page)
+            seen.update(_as_utc(value) for value in page["date"])
+            next_cursor = _as_utc(page["date"].max()) + timeframe
+            if next_cursor <= cursor:
+                break
+            cursor = next_cursor
+
+        if not frames:
+            return pd.DataFrame()
+        combined = pd.concat(frames, ignore_index=True)
+        combined = combined.drop_duplicates(subset=["date"], keep="last").sort_values("date")
+        return combined.iloc[-limit:].reset_index(drop=True)
+
+
+def _assert_contiguous_history(
+    frame: pd.DataFrame,
+    *,
+    instrument_id: str,
+    label: str,
+    timeframe: timedelta,
+    calendar: TradingCalendar,
+) -> None:
+    """Reject missing candle intervals that overlap the declared calendar."""
+
+    opened = tuple(_as_utc(value) for value in frame["date"])
+    for previous, current in zip(opened, opened[1:], strict=False):
+        if current - previous == timeframe:
+            continue
+        if (
+            current <= previous
+            or calendar.id is CalendarId.ALWAYS_OPEN
+            or _gap_overlaps_open(
+                previous,
+                current,
+                timeframe,
+                calendar,
+            )
+        ):
+            raise LiveConfigError(
+                f"{instrument_id} {label} history is not contiguous at its declared timeframe"
+            )
+
+
+def _gap_overlaps_open(
+    previous: datetime,
+    current: datetime,
+    timeframe: timedelta,
+    calendar: TradingCalendar,
+) -> bool:
+    cursor = previous + timeframe
+    while cursor < current:
+        remaining = (current - cursor) // timeframe
+        chunk_size = min(remaining, _OHLCV_PAGE_SIZE)
+        starts = pd.date_range(start=cursor, periods=chunk_size, freq=timeframe)
+        if intervals_overlap_open(calendar, starts, timeframe).any():
+            return True
+        cursor += timeframe * chunk_size
+    return False
 
 
 class DriverTradeExecutor:
@@ -192,6 +300,15 @@ def _as_utc(value: Any) -> datetime:
     stamp = pd.Timestamp(value)
     stamp = stamp.tz_localize(UTC) if stamp.tz is None else stamp.tz_convert(UTC)
     return stamp.to_pydatetime()
+
+
+def _interval_start(value: Any, timeframe: timedelta) -> datetime:
+    now = _as_utc(value)
+    step_seconds = int(timeframe.total_seconds())
+    return datetime.fromtimestamp(
+        int(now.timestamp()) // step_seconds * step_seconds,
+        tz=UTC,
+    )
 
 
 __all__ = [

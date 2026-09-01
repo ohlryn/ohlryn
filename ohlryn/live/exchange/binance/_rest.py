@@ -49,6 +49,7 @@ from urllib.parse import urlencode
 
 import pandas as pd
 
+from ohlryn.data.timeframes import parse_timeframe
 from ohlryn.live.catalog import InstrumentCatalogEntry, InstrumentCatalogSnapshot
 from ohlryn.live.credentials import Secret
 from ohlryn.live.errors import (
@@ -926,6 +927,8 @@ class BinanceFuturesClient(IExchange):
         }
         if since:
             params["startTime"] = int(since.timestamp() * 1000)
+            page_end = since + parse_timeframe(timeframe) * (limit - 1)
+            params["endTime"] = int(page_end.timestamp() * 1000)
 
         data = await self._request_async("GET", "/fapi/v1/klines", params=params)
         df = pd.DataFrame(

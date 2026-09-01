@@ -38,7 +38,11 @@ from typing import Any
 
 from ohlryn.application.live.bot_config import LiveOrderPolicy
 from ohlryn.application.live.errors import LiveConfigError
-from ohlryn.application.live.shared_config import EVENT_ORDER, SharedStrategyConfig
+from ohlryn.application.live.shared_config import (
+    EVENT_ORDER,
+    SharedStrategyConfig,
+    StrategyDataRequirements,
+)
 from ohlryn.backtest.engine.artifact import strategy_source_fingerprint
 from ohlryn.strategy import IStrategy
 from ohlryn.strategy.loader import StrategyLoader, WorkspaceStrategySource
@@ -138,7 +142,7 @@ def resolve_fingerprints(
         {
             "primary_timeframe": requirements.primary_timeframe,
             "informative_timeframes": list(requirements.informative_timeframes),
-            "required_history_bars": requirements.required_history_bars,
+            "required_history_bars": _history_budget(requirements),
             "event_timing": requirements.event_timing,
         },
     )
@@ -177,6 +181,17 @@ def resolve_fingerprints(
         execution=execution,
         semantic=semantic,
     )
+
+
+def _history_budget(requirements: StrategyDataRequirements) -> int | dict[str, int]:
+    """Keep scalar release identities stable; attest a varied map without loss."""
+
+    budgets = {
+        timeframe: requirements.history_bars_for(timeframe) for timeframe in requirements.timeframes
+    }
+    if len(set(budgets.values())) == 1:
+        return next(iter(budgets.values()))
+    return budgets
 
 
 def _strategy_class(shared: SharedStrategyConfig, workspace: Path | None) -> type[IStrategy]:

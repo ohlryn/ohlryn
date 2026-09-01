@@ -168,6 +168,49 @@ def test_every_resolved_component_moves_the_aggregate(
     assert base.semantic != moved.semantic
 
 
+def test_each_timeframe_history_budget_participates_in_data_identity(tmp_path: Path) -> None:
+    first = _resolve(
+        tmp_path,
+        data_requirements={
+            "primary_timeframe": "1h",
+            "informative_timeframes": ["4h"],
+            "required_history_bars": {"1h": 200, "4h": 100},
+            "event_timing": "closed-candle-only",
+        },
+    )
+    moved = _resolve(
+        tmp_path,
+        data_requirements={
+            "primary_timeframe": "1h",
+            "informative_timeframes": ["4h"],
+            "required_history_bars": {"1h": 200, "4h": 80},
+            "event_timing": "closed-candle-only",
+        },
+    )
+
+    assert first.data != moved.data
+    assert first.semantic != moved.semantic
+
+
+def test_scalar_and_equal_timeframe_map_have_the_same_release_identity(tmp_path: Path) -> None:
+    requirements = {
+        "primary_timeframe": "1h",
+        "informative_timeframes": ["4h"],
+        "event_timing": "closed-candle-only",
+    }
+    scalar = _resolve(tmp_path, data_requirements={**requirements, "required_history_bars": 64})
+    mapped = _resolve(
+        tmp_path,
+        data_requirements={
+            **requirements,
+            "required_history_bars": {"1h": 64, "4h": 64},
+        },
+    )
+
+    assert scalar.data == mapped.data
+    assert scalar.semantic == mapped.semantic
+
+
 def test_a_strategy_with_no_schedule_stores_null_rather_than_a_placeholder(
     tmp_path: Path,
 ) -> None:

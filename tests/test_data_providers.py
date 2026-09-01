@@ -97,6 +97,50 @@ def test_live_provider_merges_by_open_time_and_applies_retention() -> None:
     asyncio.run(exercise())
 
 
+def test_live_provider_applies_retention_per_timeframe() -> None:
+    """A live strategy's distinct history budgets remain distinct in memory."""
+
+    def frame(timeframe: timedelta) -> CandleFrame:
+        return CandleFrame(
+            "BTC-USDT",
+            timeframe,
+            [
+                {
+                    "open_time": datetime(2026, 1, 1, tzinfo=UTC) + timeframe * index,
+                    "open": 100 + index,
+                    "high": 110 + index,
+                    "low": 90 + index,
+                    "close": 105 + index,
+                    "volume": 10 + index,
+                }
+                for index in range(4)
+            ],
+        )
+
+    class Source:
+        async def fetch_candles(self, instrument_id, timeframe):
+            return frame(timeframe)
+
+    async def exercise() -> None:
+        one_hour = timedelta(hours=1)
+        four_hours = timedelta(hours=4)
+        provider = LiveCandleProvider(
+            Source(),
+            max_candles={one_hour: 3, four_hours: 2},
+            clock=lambda: datetime(2026, 1, 2, tzinfo=UTC),
+        )
+
+        await provider.refresh("BTC-USDT", one_hour)
+        await provider.refresh("BTC-USDT", four_hours)
+
+        hourly = provider.read_current_candles("BTC-USDT", one_hour)
+        informative = provider.read_current_candles("BTC-USDT", four_hours)
+        assert hourly is not None and len(hourly.candles) == 3
+        assert informative is not None and len(informative.candles) == 2
+
+    asyncio.run(exercise())
+
+
 def test_historical_and_live_providers_share_point_in_time_contract() -> None:
     class Source:
         async def fetch_candles(self, instrument_id, timeframe):

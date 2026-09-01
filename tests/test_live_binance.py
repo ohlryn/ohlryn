@@ -56,6 +56,33 @@ _SUBMISSION_FIXTURES = json.loads(
 )
 
 
+async def test_ohlcv_since_bounds_the_requested_page_forward() -> None:
+    """History pagination gets the page after its cursor, not the latest page."""
+
+    row = [
+        1_700_000_000_000,
+        "100",
+        "101",
+        "99",
+        "100",
+        "1",
+        1_700_000_899_999,
+        "100",
+        1,
+        "0.5",
+        "50",
+        "0",
+    ]
+    client, session = client_with([row])
+    since = datetime(2026, 1, 1, tzinfo=UTC)
+
+    await client.fetch_ohlcv("BTC/USDT:USDT", "15m", limit=1000, since=since)
+
+    params = session.params_at(0)
+    assert params["startTime"] == int(since.timestamp() * 1000)
+    assert params["endTime"] == int((since + timedelta(minutes=15) * 999).timestamp() * 1000)
+
+
 @pytest.fixture(autouse=True)
 def _no_real_waiting(monkeypatch: pytest.MonkeyPatch) -> None:
     """Retry back-off is behaviour under test; waiting it out is not."""

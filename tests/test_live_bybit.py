@@ -7,7 +7,7 @@ import hashlib
 import hmac
 import itertools
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -59,6 +59,20 @@ def timestamp_error() -> FakeResponse:
             "retMsg": "The request time exceeds the time window range.",
         }
     )
+
+
+async def test_ohlcv_since_bounds_the_requested_page_forward() -> None:
+    """History pagination gets the page after its cursor, not the latest page."""
+
+    row = ["1700000000000", "100", "101", "99", "100", "1", "100"]
+    client, session = client_with(ok({"list": [row]}))
+    since = datetime(2026, 1, 1, tzinfo=UTC)
+
+    await client.fetch_ohlcv("BTC/USDT:USDT", "15m", limit=1000, since=since)
+
+    params = session.requests[0]["params"]
+    assert params["start"] == int(since.timestamp() * 1000)
+    assert params["end"] == int((since + timedelta(minutes=15) * 999).timestamp() * 1000)
 
 
 def server_time() -> FakeResponse:

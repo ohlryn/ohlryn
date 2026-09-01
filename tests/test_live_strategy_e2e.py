@@ -133,19 +133,20 @@ def _run_config(tmp_path: Path, *, orders: bool, **strategy: object) -> Path:
     from ohlryn.application.live.fingerprints import resolve_fingerprints
 
     workspace = _workspace(tmp_path)
-    document = with_strategy(
-        id="crossover",
-        class_name="Crossover",
-        instrument_ids=[PAIR],
-        data_requirements={
+    strategy_document: dict[str, object] = {
+        "id": "crossover",
+        "class_name": "Crossover",
+        "instrument_ids": [PAIR],
+        "data_requirements": {
             "primary_timeframe": TIMEFRAME,
             "informative_timeframes": [],
             "required_history_bars": 64,
             "event_timing": "closed-candle-only",
         },
-        strategy_params={"fast": 2, "slow": 4},
-        **strategy,
-    )
+        "strategy_params": {"fast": 2, "slow": 4},
+    }
+    strategy_document.update(strategy)
+    document = with_strategy(**strategy_document)
     document["workspace"] = {"source": "external", "path": str(workspace)}
     document["venue"] = {**document["venue"], "connector": "replay:make_replay_connector"}
     document["runtime"] = {
@@ -263,6 +264,27 @@ def test_the_doctor_answers_for_the_whole_run_without_opening_anything(
     assert f"strategy 'crossover' -> {_STRATEGY}" in out
     assert f"candles {TIMEFRAME}, 64 bars of history, closed-candle-only" in out
     assert "orders: disabled" in out
+
+
+def test_the_doctor_reports_each_timeframe_history_budget(tmp_path: Path, capsys) -> None:
+    """The offline report says the same per-series requirements runtime will load."""
+
+    config = _run_config(
+        tmp_path,
+        orders=False,
+        data_requirements={
+            "primary_timeframe": TIMEFRAME,
+            "informative_timeframes": ["4h"],
+            "required_history_bars": {TIMEFRAME: 64, "4h": 16},
+            "event_timing": "closed-candle-only",
+        },
+    )
+
+    assert main(["live", "doctor", "--config", str(config)]) == 0
+
+    assert (
+        "candles 1h, informative 4h, history 1h=64 bars, 4h=16 bars, closed-candle-only"
+    ) in capsys.readouterr().out
 
 
 def test_the_backtest_and_the_live_run_read_the_same_declaration(tmp_path: Path) -> None:

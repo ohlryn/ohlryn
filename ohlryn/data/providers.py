@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Protocol, cast
 
@@ -61,11 +61,20 @@ class LiveCandleProvider:
         self,
         source: AsyncCandleSource,
         *,
-        max_candles: int | None = None,
+        max_candles: int | Mapping[timedelta, int] | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
-        if max_candles is not None and (type(max_candles) is not int or max_candles <= 0):
-            raise ValueError("live candle retention must be a positive integer")
+        if isinstance(max_candles, Mapping):
+            if any(
+                not isinstance(timeframe, timedelta) or type(limit) is not int or limit <= 0
+                for timeframe, limit in max_candles.items()
+            ):
+                raise ValueError(
+                    "live candle retention map must have timeframe keys and positive integer values"
+                )
+            max_candles = dict(max_candles)
+        elif max_candles is not None and (type(max_candles) is not int or max_candles <= 0):
+            raise ValueError("live candle retention must be a positive integer or timeframe map")
         self._source = source
         self._max_candles = max_candles
         self._clock = clock
@@ -122,11 +131,20 @@ class LiveCandleProvider:
             {candle.open_time: candle for candle in cast(tuple[Candle, ...], incoming.candles)}
         )
         candles = tuple(merged[open_time] for open_time in sorted(merged))
-        if self._max_candles is not None:
-            candles = candles[-self._max_candles :]
+        retention = self._retention_for(timeframe)
+        if retention is not None:
+            candles = candles[-retention:]
         result = CandleFrame(instrument_id, timeframe, candles)
         self._frames[key] = result
         return result
+
+    def _retention_for(self, timeframe: timedelta) -> int | None:
+        if isinstance(self._max_candles, Mapping):
+            try:
+                return self._max_candles[timeframe]
+            except KeyError as exc:
+                raise ValueError(f"live candle retention has no budget for {timeframe}") from exc
+        return self._max_candles
 
     def read_candles(
         self,

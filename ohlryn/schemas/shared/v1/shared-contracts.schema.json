@@ -43,8 +43,24 @@
           "uniqueItems": true
         },
         "required_history_bars": {
-          "type": "integer",
-          "minimum": 0
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "object",
+              "minProperties": 1,
+              "$comment": "The live loader enforces that these keys exactly equal the declared primary and informative timeframes; standard JSON Schema cannot reference sibling property values to express that relation.",
+              "propertyNames": {
+                "$ref": "#/$defs/timeframe"
+              },
+              "additionalProperties": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          ]
         },
         "event_timing": {
           "const": "closed-candle-only"

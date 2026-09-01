@@ -26,7 +26,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -129,7 +129,7 @@ class StrategyDataRequirements:
 
     primary_timeframe: str
     informative_timeframes: tuple[str, ...] = ()
-    required_history_bars: int = 0
+    required_history_bars: Mapping[str, int] | int = 0
     event_timing: str = CLOSED_CANDLE_ONLY
 
     def __post_init__(self) -> None:
@@ -143,8 +143,24 @@ class StrategyDataRequirements:
             )
         if len(set(self.informative_timeframes)) != len(self.informative_timeframes):
             raise LiveConfigError("informative timeframes must not repeat")
-        if type(self.required_history_bars) is not int or self.required_history_bars < 0:
-            raise LiveConfigError("required_history_bars must be a non-negative integer")
+        spellings_by_duration: dict[timedelta, str] = {}
+        for timeframe in self.timeframes:
+            duration = parse_timeframe(timeframe)
+            previous = spellings_by_duration.get(duration)
+            if previous is not None:
+                raise LiveConfigError(
+                    f"timeframes {previous!r} and {timeframe!r} have the same duration"
+                )
+            spellings_by_duration[duration] = timeframe
+        object.__setattr__(
+            self,
+            "required_history_bars",
+            _history_bars(
+                self.required_history_bars,
+                self.timeframes,
+                "required_history_bars",
+            ),
+        )
         if self.event_timing != CLOSED_CANDLE_ONLY:
             raise LiveConfigError(
                 f"this driver runs {CLOSED_CANDLE_ONLY!r} strategies; "
@@ -157,6 +173,11 @@ class StrategyDataRequirements:
         """Every timeframe a run of this strategy has to keep refreshed."""
 
         return (self.primary_timeframe, *self.informative_timeframes)
+
+    def history_bars_for(self, timeframe: str) -> int:
+        """The declared history depth for one of this strategy's timeframes."""
+
+        return self.required_history_bars[timeframe]  # type: ignore[index]
 
 
 @dataclass(frozen=True, slots=True)
@@ -445,26 +466,56 @@ def _requirements(value: object, label: str) -> StrategyDataRequirements:
     informative = requirements.get("informative_timeframes", [])
     if not isinstance(informative, list):
         raise LiveConfigError(f"{label} data_requirements informative_timeframes must be an array")
-    bars = requirements["required_history_bars"]
-    if type(bars) is not int or bars < 0:
-        raise LiveConfigError(
-            f"{label} data_requirements required_history_bars must be a non-negative integer"
-        )
+    primary = _timeframe(
+        requirements["primary_timeframe"], f"{label} data_requirements primary_timeframe"
+    )
+    informative_timeframes = tuple(
+        _timeframe(entry, f"{label} data_requirements informative_timeframes")
+        for entry in informative
+    )
+    bars = _history_bars(
+        requirements["required_history_bars"],
+        (primary, *informative_timeframes),
+        f"{label} data_requirements required_history_bars",
+    )
     if requirements.get("event_timing", CLOSED_CANDLE_ONLY) != CLOSED_CANDLE_ONLY:
         raise LiveConfigError(
             f"{label} data_requirements event_timing must be {CLOSED_CANDLE_ONLY!r}"
         )
     return StrategyDataRequirements(
-        primary_timeframe=_timeframe(
-            requirements["primary_timeframe"], f"{label} data_requirements primary_timeframe"
-        ),
-        informative_timeframes=tuple(
-            _timeframe(entry, f"{label} data_requirements informative_timeframes")
-            for entry in informative
-        ),
+        primary_timeframe=primary,
+        informative_timeframes=informative_timeframes,
         required_history_bars=bars,
         event_timing=CLOSED_CANDLE_ONLY,
     )
+
+
+def _history_bars(
+    value: object,
+    timeframes: tuple[str, ...],
+    label: str,
+) -> Mapping[str, int]:
+    """Normalize scalar compatibility and hold a map to its declared series."""
+
+    if type(value) is int:
+        if value < 0:
+            raise LiveConfigError(f"{label} must be a non-negative integer or timeframe map")
+        return MappingProxyType(dict.fromkeys(timeframes, value))
+    if not isinstance(value, Mapping):
+        raise LiveConfigError(f"{label} must be a non-negative integer or timeframe map")
+    unknown = sorted(set(value) - set(timeframes))
+    if unknown:
+        raise LiveConfigError(f"{label} has undeclared timeframe {unknown[0]!r}")
+    missing = sorted(set(timeframes) - set(value))
+    if missing:
+        raise LiveConfigError(f"{label} requires timeframe {missing[0]!r}")
+    normalized: dict[str, int] = {}
+    for timeframe in timeframes:
+        bars = value[timeframe]
+        if type(bars) is not int or bars < 0:
+            raise LiveConfigError(f"{label} for {timeframe!r} must be a non-negative integer")
+        normalized[timeframe] = bars
+    return MappingProxyType(normalized)
 
 
 def _verified_run(value: object, label: str, config_path: Path) -> Path | None:

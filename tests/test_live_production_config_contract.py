@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+import json
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pandas as pd
@@ -10,12 +11,15 @@ import pytest
 from _live_driver_fixtures import MemoryEventSink, MemoryRepository, MemoryTradeStore, ReplayVenue
 
 from ohlryn.application.live import (
+    LiveConfigError,
     LiveContext,
     LiveOrderBook,
     LiveStrategyDriver,
     load_live_run_config,
 )
+from ohlryn.application.live.driven_services import VenueCandleSource
 from ohlryn.application.live.position_ledger import LivePositionLedger
+from ohlryn.calendar import get_calendar
 from ohlryn.live import (
     InstrumentCatalogEntry,
     InstrumentCatalogSnapshot,
@@ -26,6 +30,29 @@ from ohlryn.models.trade import OrderType
 from ohlryn.strategy import IStrategy
 
 _FIXTURE = Path(__file__).parent / "fixtures" / "live" / "production-config-contract.json"
+
+
+def test_timeframe_history_budgets_survive_the_public_bot_loader(tmp_path: Path) -> None:
+    """Primary and informative series keep their own availability requirement."""
+
+    document = json.loads(_FIXTURE.read_text(encoding="utf-8"))
+    document["strategies"][0]["data_requirements"] = {
+        "primary_timeframe": "15m",
+        "informative_timeframes": ["1h", "4h", "1d"],
+        "required_history_bars": {"15m": 6000, "1h": 200, "4h": 150, "1d": 80},
+        "event_timing": "closed-candle-only",
+    }
+    config_path = tmp_path / "bot.json"
+    config_path.write_text(json.dumps(document), encoding="utf-8")
+
+    requirements = load_live_run_config(config_path).strategies[0].requirements
+
+    assert dict(requirements.required_history_bars) == {
+        "15m": 6000,
+        "1h": 200,
+        "4h": 150,
+        "1d": 80,
+    }
 
 
 def test_a_production_document_preserves_every_live_execution_input() -> None:
@@ -48,6 +75,54 @@ def test_a_production_document_preserves_every_live_execution_input() -> None:
     assert config.execution_policy.order_type is OrderType.LIMIT
     assert config.execution_policy.time_in_force is TimeInForce.GTC
     assert config.execution_policy.timeout_seconds == 60
+    assert dict(strategy.requirements.required_history_bars) == {"1h": 20}
+
+
+@pytest.mark.parametrize(
+    ("budgets", "message"),
+    [
+        ({"1h": 8}, "requires timeframe '4h'"),
+        ({"1h": 8, "4h": 2, "1d": 1}, "undeclared timeframe '1d'"),
+    ],
+)
+def test_history_budget_maps_are_closed_over_the_declared_timeframes(
+    tmp_path: Path,
+    budgets: dict[str, int],
+    message: str,
+) -> None:
+    """Missing and unrelated series fail while the document is loaded."""
+
+    document = json.loads(_FIXTURE.read_text(encoding="utf-8"))
+    document["strategies"][0]["data_requirements"] = {
+        "primary_timeframe": "1h",
+        "informative_timeframes": ["4h"],
+        "required_history_bars": budgets,
+        "event_timing": "closed-candle-only",
+    }
+    config_path = tmp_path / "bot.json"
+    config_path.write_text(json.dumps(document), encoding="utf-8")
+
+    with pytest.raises(LiveConfigError, match=message):
+        load_live_run_config(config_path)
+
+
+def test_equivalent_timeframe_spellings_are_rejected_before_runtime(
+    tmp_path: Path,
+) -> None:
+    """Duration-keyed live loading cannot preserve two names for one series."""
+
+    document = json.loads(_FIXTURE.read_text(encoding="utf-8"))
+    document["strategies"][0]["data_requirements"] = {
+        "primary_timeframe": "60m",
+        "informative_timeframes": ["1h"],
+        "required_history_bars": {"60m": 8, "1h": 2},
+        "event_timing": "closed-candle-only",
+    }
+    config_path = tmp_path / "bot.json"
+    config_path.write_text(json.dumps(document), encoding="utf-8")
+
+    with pytest.raises(LiveConfigError, match="same duration"):
+        load_live_run_config(config_path)
 
 
 def test_dynamic_universe_resolution_is_fixture_only_and_content_identified() -> None:
@@ -175,3 +250,204 @@ async def test_the_production_fixture_reaches_runtime_and_wire_without_semantic_
         submission["params"] == {"timeInForce": TimeInForce.GTC} for submission in venue.submissions
     )
     assert driver.universe_snapshot_identity == catalog.identity
+
+
+@pytest.mark.asyncio
+async def test_runtime_loads_each_timeframe_at_its_declared_history_budget(
+    tmp_path: Path,
+) -> None:
+    """The public map reaches venue loading without collapsing to one scalar."""
+
+    document = json.loads(_FIXTURE.read_text(encoding="utf-8"))
+    strategy = document["strategies"][0]
+    strategy.pop("instrument_universe")
+    strategy["instrument_ids"] = ["BTC/USDT:USDT"]
+    strategy["data_requirements"] = {
+        "primary_timeframe": "1h",
+        "informative_timeframes": ["4h"],
+        "required_history_bars": {"1h": 2, "4h": 8},
+        "event_timing": "closed-candle-only",
+    }
+    config_path = tmp_path / "bot.json"
+    config_path.write_text(json.dumps(document), encoding="utf-8")
+    config = load_live_run_config(config_path)
+    shared = config.strategies[0]
+
+    class HistoryStrategy(IStrategy):
+        lookback = 10
+        threshold = 1.0
+
+        async def calculate_indicators(self, pair, dataframe):
+            return dataframe
+
+        async def calculate_entry_trend(self, pair, dataframe):
+            return dataframe
+
+        async def calculate_exit_trend(self, pair, dataframe):
+            return dataframe
+
+    class RecordingVenue(ReplayVenue):
+        def __init__(self, frame: pd.DataFrame) -> None:
+            super().__init__(frame, series=("4h",))
+            self.requests: list[tuple[str, str, int]] = []
+
+        async def fetch_ohlcv(self, symbol, timeframe, limit=1000, since=None):
+            self.requests.append((symbol, timeframe, limit))
+            return await super().fetch_ohlcv(symbol, timeframe, limit=limit, since=since)
+
+    opened = pd.date_range("2026-09-01", periods=9, freq="1h", tz="UTC")
+    frame = pd.DataFrame(
+        {
+            "date": opened,
+            "open": [100.0] * len(opened),
+            "high": [101.0] * len(opened),
+            "low": [99.0] * len(opened),
+            "close": [100.0] * len(opened),
+            "volume": [1.0] * len(opened),
+        },
+        index=opened,
+    )
+    venue = RecordingVenue(frame)
+    now = opened[-1].to_pydatetime()
+    venue.now = now
+    repository, sink, store = MemoryRepository(), MemoryEventSink(), MemoryTradeStore()
+    coordinator = LiveExecutionCoordinator(venue, repository, sink)
+    context = LiveContext(
+        now=now,
+        market=venue,
+        order_book=LiveOrderBook(coordinator),
+        orders_enabled=False,
+        store=store,
+        ledger=LivePositionLedger(store),
+    )
+    driver = LiveStrategyDriver(
+        strategy_id=shared.strategy_id,
+        strategy_type=HistoryStrategy,
+        params=shared.params,
+        instrument_ids=shared.instrument_ids,
+        requirements=shared.requirements,
+        capital_weight=shared.capital_weight,
+        calendar=shared.calendar,
+    )
+
+    await driver.start(context)
+    await driver.on_tick(context)
+    await driver.on_tick(context)
+
+    assert venue.requests == [
+        ("BTC/USDT:USDT", "1h", 3),
+        ("BTC/USDT:USDT", "4h", 9),
+        ("BTC/USDT:USDT", "1h", 3),
+        ("BTC/USDT:USDT", "4h", 9),
+        ("BTC/USDT:USDT", "4h", 9),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_runtime_pages_a_history_budget_larger_than_a_venue_request() -> None:
+    """Production-sized history is assembled without exceeding a safe page."""
+
+    step = timedelta(minutes=15)
+    opened = pd.date_range("2026-01-01", periods=2001, freq=step, tz="UTC")
+    frame = pd.DataFrame(
+        {
+            "date": opened,
+            "open": [100.0] * len(opened),
+            "high": [101.0] * len(opened),
+            "low": [99.0] * len(opened),
+            "close": [100.0] * len(opened),
+            "volume": [1.0] * len(opened),
+        },
+        index=opened,
+    )
+    requests: list[tuple[int, datetime | None]] = []
+
+    class PagedVenue(ReplayVenue):
+        async def fetch_ohlcv(self, symbol, timeframe, limit=1000, since=None):
+            requests.append((limit, since))
+            assert limit <= 1000
+            visible = frame
+            if since is not None:
+                visible = visible[visible.index >= pd.Timestamp(since)]
+                return visible.head(limit).copy()
+            return visible.tail(limit).copy()
+
+    clock = {"now": opened[-1].to_pydatetime() + timedelta(minutes=7)}
+    source = VenueCandleSource(
+        PagedVenue(frame, step=step),
+        limits={step: 2001},
+        labels={step: "15m"},
+        calendar=get_calendar("always_open"),
+        clock=lambda: clock["now"],
+    )
+
+    loaded = await source.fetch_candles("PAXG/USDT:USDT", step)
+    refreshed = await source.fetch_candles("PAXG/USDT:USDT", step)
+
+    assert loaded is not None and len(loaded.candles) == 2001
+    assert refreshed is not None and len(refreshed.candles) == 1000
+    assert [limit for limit, _since in requests] == [1000, 1000, 1, 1000]
+    assert [since for _limit, since in requests[:3]] == [
+        opened[0].to_pydatetime(),
+        opened[1000].to_pydatetime(),
+        opened[2000].to_pydatetime(),
+    ]
+    assert requests[3][1] is None
+
+    future = pd.date_range(opened[-1] + step, periods=1001, freq=step, tz="UTC")
+    extension = frame.iloc[: len(future)].copy()
+    extension.index = future
+    extension["date"] = future
+    frame = pd.concat([frame, extension])
+    clock["now"] = future[-1].to_pydatetime() + timedelta(minutes=7)
+
+    caught_up = await source.fetch_candles("PAXG/USDT:USDT", step)
+
+    assert caught_up is not None and len(caught_up.candles) == 2001
+    assert [limit for limit, _since in requests[-3:]] == [1000, 1000, 1]
+    assert requests[-3][1] == opened[1001].to_pydatetime()
+
+    frame = frame.drop(index=frame.index[-100])
+    requests.clear()
+    incomplete_source = VenueCandleSource(
+        PagedVenue(frame, step=step),
+        limits={step: 2001},
+        labels={step: "15m"},
+        calendar=get_calendar("always_open"),
+        clock=lambda: clock["now"],
+    )
+
+    with pytest.raises(LiveConfigError, match="history is not contiguous"):
+        await incomplete_source.fetch_candles("PAXG/USDT:USDT", step)
+    assert requests and all(since is not None for _limit, since in requests)
+
+
+@pytest.mark.asyncio
+async def test_runtime_rejects_an_internal_gap_in_a_single_history_page() -> None:
+    """A same-length response cannot hide a missing declared-timeframe candle."""
+
+    step = timedelta(minutes=15)
+    opened = pd.date_range("2026-01-01", periods=11, freq=step, tz="UTC")
+    frame = pd.DataFrame(
+        {
+            "date": opened,
+            "open": [100.0] * len(opened),
+            "high": [101.0] * len(opened),
+            "low": [99.0] * len(opened),
+            "close": [100.0] * len(opened),
+            "volume": [1.0] * len(opened),
+        },
+        index=opened,
+    ).drop(index=opened[5])
+    venue = ReplayVenue(frame, step=step)
+    venue.now = opened[-1].to_pydatetime()
+    source = VenueCandleSource(
+        venue,
+        limits={step: 10},
+        labels={step: "15m"},
+        calendar=get_calendar("always_open"),
+        clock=lambda: opened[-1].to_pydatetime() + timedelta(minutes=7),
+    )
+
+    with pytest.raises(LiveConfigError, match="history is not contiguous"):
+        await source.fetch_candles("PAXG/USDT:USDT", step)

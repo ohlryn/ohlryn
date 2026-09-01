@@ -244,8 +244,8 @@ status: error
 | `instrument_ids` | 무엇을 거래하는가 |
 | `calendar` | 어떤 세션에서 거래할 수 있는가. 기본값 `always_open` |
 | `data_requirements.primary_timeframe` | 결정의 근거가 되는 캔들 |
-| `data_requirements.informative_timeframes` | 함께 읽는 더 굵은 프레임. 같은 기준으로 갱신된다 |
-| `data_requirements.required_history_bars` | 지표가 필요로 하는 만큼의 히스토리 보유량 |
+| `data_requirements.informative_timeframes` | 함께 읽는 더 굵은 프레임. 각 frame의 선언된 history budget으로 갱신된다 |
+| `data_requirements.required_history_bars` | 보유할 closed-candle history. scalar는 모든 선언 timeframe에 적용되고 map은 primary/informative 각각을 정확히 한 번 서술한다 |
 | `data_requirements.event_timing` | `closed-candle-only`. 진행 중인 캔들은 결코 결정의 입력이 아니다 |
 | `margin` | 수량 계산에 쓰는 레버리지. 주문 활성 실행은 복구와 첫 tick 전에 종목별 margin mode·leverage도 적용한다 |
 | `execution.event_order` | `candle_event_order_v1` |
@@ -305,7 +305,8 @@ Canonical bot document는 production 실행이 adapter에서 재구성하면 안
     }],
     "data_requirements": {
       "primary_timeframe": "1h",
-      "required_history_bars": 200
+      "informative_timeframes": ["4h", "1d"],
+      "required_history_bars": {"1h": 200, "4h": 100, "1d": 80}
     }
   }]
 }
@@ -829,11 +830,17 @@ log 2년으로 다루며, 그보다 오래된 range는 추정하지 않고 unava
 - **거래소 비용 history에는 단단한 경계가 있다.** worker나 backfill은 거래소가 더
   이상 제공하지 않는 row를 복원할 수 없다. 그 범위는 simulation rate로 채우지 않고
   unavailable로 남긴다.
-- **`required_history_bars`는 라이브에서만 하중을 받는다.** driver는 딱 그만큼의
-  캔들을 유지한다(전략의 `warmup_bars`가 더 크면 그쪽). 백테스트는 그와 무관하게
-  실행 창 전체를 걷는다. 그래서 전략의 실제 lookback보다 작게 선언된 깊이는
-  지표를 영원히 비어 있게 만들고, 그것이 라이브에서만 드러난다. `live doctor`가
-  해석된 값을 찍으므로 전략이 읽는 가장 긴 창과 대조하라.
+- **`required_history_bars`는 라이브에서만 하중을 받는다.** scalar는 선언된 모든
+  timeframe의 같은 budget map으로 normalize된다. map은 primary와 모든 informative
+  timeframe을 정확히 한 번씩 가져야 하며, 빠진 key와 무관한 key는 connector를 열기
+  전에 loader가 거부한다. JSON Schema는 map의 key/value shape를 검증하고, 표준 JSON
+  Schema가 sibling value를 참조할 수 없어 이 cross-field equality는 loader가 소유한다.
+  driver는 각 series를 독립적으로 fetch·retain하고 한 요청보다 큰 budget은 venue-safe
+  page로 나눠 읽어 선언된 closed candle
+  수를 유지하고(전략의 `warmup_bars`가 더 크면 그쪽), 거래소 경계의 진행 중 candle
+  하나만 추가로 허용한다. 백테스트는 그와 무관하게 실행 창 전체를 걷는다. 그래서
+  전략의 실제 lookback보다 작게 선언된 깊이는 라이브에서만 지표를 비워 둘 수 있다.
+  `live doctor`가 해석된 모든 budget을 찍으므로 series별 가장 긴 창과 대조하라.
 - **calendar를 적용하며, 전략 설정 자신의 것이다.** 백테스트가 쓰는 것과 같은
   함수로 선언된 세션 안으로 캔들을 거르고, 그 calendar가 닫혀 있는 동안에는
   주문을 보내지 않는다. 하지 **않는** 것은 백테스트 프로필의 calendar와 대조하는

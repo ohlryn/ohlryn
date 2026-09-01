@@ -252,8 +252,8 @@ of it.
 | `instrument_ids` | What it trades |
 | `calendar` | Which sessions it may trade in. Defaults to `always_open` |
 | `data_requirements.primary_timeframe` | The candles it decides on |
-| `data_requirements.informative_timeframes` | Coarser frames it also reads. Kept refreshed at the same bound |
-| `data_requirements.required_history_bars` | How much history to keep, so indicators have what they need |
+| `data_requirements.informative_timeframes` | Coarser frames it also reads. Each is refreshed at its declared history budget |
+| `data_requirements.required_history_bars` | Closed-candle history to keep. A scalar applies to every declared timeframe; a map states each primary/informative timeframe exactly once |
 | `data_requirements.event_timing` | `closed-candle-only`. A candle in progress is never a decision input |
 | `margin` | The leverage used for sizing. An order-enabled run also applies the margin mode and leverage to each instrument before recovery and the first tick |
 | `execution.event_order` | `candle_event_order_v1` |
@@ -314,7 +314,8 @@ not reconstruct in an adapter:
     }],
     "data_requirements": {
       "primary_timeframe": "1h",
-      "required_history_bars": 200
+      "informative_timeframes": ["4h", "1d"],
+      "required_history_bars": {"1h": 200, "4h": 100, "1d": 80}
     }
   }]
 }
@@ -894,12 +895,19 @@ Being honest about the edge of the evidence is part of the contract:
 - **Venue cost history has a hard edge.** A worker or backfill cannot reconstruct
   rows the exchange no longer serves. Those ranges remain unavailable rather
   than being filled from a configured simulation rate.
-- **`required_history_bars` is load-bearing live and is not in research.** The
-  driver keeps exactly that many candles, or the strategy's `warmup_bars` if
-  that is larger. A backtest walks its whole run window regardless, so a depth
-  declared smaller than a strategy's real lookback produces indicators that are
-  never anything but empty — live, and only live. `live doctor` prints the
-  number it resolved; check it against the longest window the strategy reads.
+- **`required_history_bars` is load-bearing live and is not in research.** A
+  scalar is normalized to the same budget for every declared timeframe. A map
+  must name the primary and every informative timeframe exactly once; missing
+  and unrelated keys are refused by the loader before a connector opens. JSON
+  Schema validates the map's key/value shape; the loader owns this cross-field
+  equality because standard JSON Schema cannot reference sibling values. The driver fetches
+  and retains each series independently, paging history in venue-safe batches when a budget
+  exceeds one request, and keeps the declared number of closed
+  candles (or `warmup_bars` when larger) while allowing one extra in-progress
+  candle at the venue boundary. A backtest walks its whole run window
+  regardless, so a depth declared smaller than a strategy's real lookback can
+  leave an indicator empty only in live. `live doctor` prints every resolved
+  budget; check each against the longest window that series serves.
 - **A calendar is applied, and it is the strategy config's own.** The driver
   filters candles into the declared sessions with the same function a backtest
   filters with, and refuses to send an order while that calendar is shut. What

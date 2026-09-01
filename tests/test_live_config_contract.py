@@ -116,6 +116,51 @@ def test_the_production_contract_fixture_satisfies_schema_and_runtime_parser() -
     assert resolved.execution_policy is not None
 
 
+def test_the_schema_and_parser_accept_the_same_timeframe_history_map(tmp_path: Path) -> None:
+    document = _example_document()
+    document["strategies"][0]["data_requirements"] = {
+        "primary_timeframe": "1h",
+        "informative_timeframes": ["4h"],
+        "required_history_bars": {"1h": 200, "4h": 80},
+        "event_timing": "closed-candle-only",
+    }
+    _validator("live", "v1", "bot-config.schema.json").validate(document)
+    path = tmp_path / "bot.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+
+    requirements = load_live_run_config(path).strategies[0].requirements
+
+    assert dict(requirements.required_history_bars) == {"1h": 200, "4h": 80}
+
+
+@pytest.mark.parametrize(
+    "budgets",
+    [
+        {"1h": 200},
+        {"1h": 200, "4h": 80, "1d": 40},
+    ],
+)
+def test_runtime_closes_the_history_key_relation_json_schema_cannot_express(
+    tmp_path: Path,
+    budgets: dict[str, int],
+) -> None:
+    """Structural schema success never bypasses the pre-connector semantic check."""
+
+    document = _example_document()
+    document["strategies"][0]["data_requirements"] = {
+        "primary_timeframe": "1h",
+        "informative_timeframes": ["4h"],
+        "required_history_bars": budgets,
+        "event_timing": "closed-candle-only",
+    }
+    assert _validator("live", "v1", "bot-config.schema.json").is_valid(document)
+    path = tmp_path / "bot.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+
+    with pytest.raises(LiveApplicationError):
+        load_live_run_config(path)
+
+
 def test_runtime_safety_triggers_are_disabled_until_positive_thresholds_are_stated(
     tmp_path: Path,
 ) -> None:
@@ -184,6 +229,12 @@ def _mutations() -> list[tuple[str, dict[str, Any]]]:
         entry.update(changes)
         return mutate(strategies=[entry])
 
+    def dynamic_strategy(**changes: Any) -> dict[str, Any]:
+        entry = dict(strategies[0])
+        entry.pop("instrument_ids")
+        entry.update(changes)
+        return mutate(strategies=[entry])
+
     return [
         ("a version this runtime never agreed to", mutate(schema_version=2)),
         ("a field nothing reads", mutate(unknown_field="value")),
@@ -228,8 +279,43 @@ def _mutations() -> list[tuple[str, dict[str, Any]]]:
             strategy(unread_field="value"),
         ),
         (
+            "an instrument universe field nothing reads",
+            dynamic_strategy(
+                instrument_universe={
+                    "source": "exchange",
+                    "quote": "USDT",
+                    "contract": "perpetual",
+                    "status": "trading",
+                    "refresh_interval_seconds": 300,
+                    "pair_universe": "legacy",
+                },
+            ),
+        ),
+        (
             "a capital weight of zero",
             strategy(capital_weight=0),
+        ),
+        (
+            "a history map key that is not a timeframe",
+            strategy(
+                data_requirements={
+                    "primary_timeframe": "1h",
+                    "informative_timeframes": [],
+                    "required_history_bars": {"hourly": 200},
+                    "event_timing": "closed-candle-only",
+                }
+            ),
+        ),
+        (
+            "an empty history map",
+            strategy(
+                data_requirements={
+                    "primary_timeframe": "1h",
+                    "informative_timeframes": [],
+                    "required_history_bars": {},
+                    "event_timing": "closed-candle-only",
+                }
+            ),
         ),
     ]
 

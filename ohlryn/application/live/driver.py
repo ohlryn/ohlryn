@@ -224,6 +224,9 @@ class LiveStrategyDriver:
 
         self.strategy_id = strategy_id
         self._requirements = requirements
+        self._timeframe_labels = MappingProxyType(
+            {parse_timeframe(timeframe): timeframe for timeframe in self._requirements.timeframes}
+        )
         self._calendar = calendar or get_calendar("always_open")
         # Sorted, as the backtest sorts its pairs. A strategy whose callbacks
         # carry state from one instrument to the next would otherwise be walked
@@ -384,18 +387,17 @@ class LiveStrategyDriver:
         """Bind this run's venue to the data the strategy reads, then open it."""
 
         self._now = context.now
-        history = self._history_budget()
+        history = {
+            duration: self._history_budget(timeframe)
+            for duration, timeframe in self._timeframe_labels.items()
+        }
         self._provider = LiveCandleProvider(
             VenueCandleSource(
                 context.market,
-                limit=history,
+                limits=history,
                 calendar=self._calendar,
-                labels=MappingProxyType(
-                    {
-                        parse_timeframe(timeframe): timeframe
-                        for timeframe in self._requirements.timeframes
-                    }
-                ),
+                labels=self._timeframe_labels,
+                clock=lambda: self._now,
             ),
             max_candles=history,
             clock=lambda: self._now,
@@ -648,7 +650,7 @@ class LiveStrategyDriver:
 
         readable = provider.read_candles(symbol, duration, as_of=self._now)
         closed = 0 if readable is None else len(readable.candles)
-        declared = self._history_budget() - 1
+        declared = self._history_budget(timeframe) - 1
         if closed >= declared:
             return
         logger.warning(
@@ -684,7 +686,7 @@ class LiveStrategyDriver:
                 position.current_average_price or position.entry_price,
             )
 
-    def _history_budget(self) -> int:
+    def _history_budget(self, timeframe: str) -> int:
         """How many candles to fetch and retain to have the declared history.
 
         One more than is declared, because a venue publishes the candle in
@@ -696,7 +698,7 @@ class LiveStrategyDriver:
         """
 
         declared = max(
-            self._requirements.required_history_bars,
+            self._requirements.history_bars_for(timeframe),
             *(strategy.warmup_bars for strategy in self._strategies),
             1,
         )
@@ -992,7 +994,8 @@ class LiveStrategyDriver:
         held = provider.read_candles(symbol, step, as_of=self._now)
         if held is None or not held.candles:
             return False
-        if len(held.candles) < self._history_budget() - 1:
+        timeframe = self._timeframe_labels[step]
+        if len(held.candles) < self._history_budget(timeframe) - 1:
             # Still catching up on the history the strategy declared. A run
             # that has not got its bars has to keep asking, and this must never
             # be the reason it stops.

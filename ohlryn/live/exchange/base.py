@@ -185,6 +185,10 @@ class IExchange(ABC):
         Historical acquisition belongs to :mod:`ohlryn.acquisition`, which owns
         the canonical candle contract and each venue's quirks. This is the
         live read a running connector makes against the session it already has.
+        When ``since`` is stated, the result is the earliest page at or after
+        that cursor rather than the latest page before now, so a live loader
+        can advance through a bounded history window without venue-specific
+        pagination logic.
         """
 
     @abstractmethod
