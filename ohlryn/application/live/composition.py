@@ -74,6 +74,8 @@ def compose_live_run(config: LiveRunConfig) -> LiveComposition:
     reference = _venue_reference(config)
     with plugin_path(config.workspace):
         delegate = _venue(reference, credentials, testnet=venue_settings.testnet)
+        _validate_execution_policy(delegate, config)
+        _validate_dynamic_universe(delegate, config)
         strategies = tuple(_strategy(declaration, config) for declaration in config.strategies)
         # Held against the run that verified it while the strategies are still
         # importable from the same workspace they were resolved in.
@@ -104,8 +106,32 @@ def _verified(config: LiveRunConfig) -> bool:
 
     if not config.orders_requested:
         return False
-    require_verified(config.strategies, config.workspace)
+    require_verified(config.strategies, config.workspace, config.execution_policy)
     return True
+
+
+def _validate_execution_policy(venue: IExchange, config: LiveRunConfig) -> None:
+    policy = config.execution_policy
+    if policy is None or policy.time_in_force is None:
+        return
+    supported = venue.supported_time_in_force(policy.order_type)
+    if policy.time_in_force not in supported:
+        stated = ", ".join(sorted(value.value for value in supported)) or "none"
+        raise LiveConfigError(
+            f"venue {venue.name!r} does not support {policy.order_type.value}/"
+            f"{policy.time_in_force.value}; supported time_in_force values: {stated}"
+        )
+
+
+def _validate_dynamic_universe(venue: IExchange, config: LiveRunConfig) -> None:
+    declared = [
+        shared.strategy_id for shared in config.strategies if shared.instrument_universe is not None
+    ]
+    if declared and not venue.INSTRUMENT_CATALOG_SUPPORTED:
+        raise LiveConfigError(
+            f"venue {venue.name!r} does not publish the authoritative instrument catalog "
+            f"required by dynamic universe strategy {declared[0]!r}"
+        )
 
 
 def _venue_reference(config: LiveRunConfig) -> str:
@@ -256,13 +282,17 @@ def _strategy(shared: SharedStrategyConfig, config: LiveRunConfig) -> TickHandle
         strategy_id=shared.strategy_id,
         strategy_type=strategy_type,
         params=shared.params,
+        pair_params=shared.pair_params,
         instrument_ids=shared.instrument_ids,
+        instrument_universe=shared.instrument_universe,
         requirements=shared.requirements,
         capital_weight=shared.capital_weight,
         calendar=shared.calendar,
         stop_loss_placement=shared.stop_loss_placement,
         take_profit_placement=shared.take_profit_placement,
         entry_lead_seconds=shared.entry_lead_seconds,
+        parameter_schedule=shared.parameter_schedule,
+        order_policy=config.execution_policy,
     )
 
 

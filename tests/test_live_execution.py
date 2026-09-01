@@ -68,9 +68,11 @@ class RecordingExchange:
         self.cancelled = []
         self.observations = []
         self.order_reads = []
+        self.submissions = []
 
-    async def create_order(self, **_kwargs: object) -> ExchangeOrder:
+    async def create_order(self, **kwargs: object) -> ExchangeOrder:
         self.created += 1
+        self.submissions.append(kwargs)
         return exchange_order(status=OrderStatus.PENDING, executed_quantity=0.0)
 
     async def cancel_order(self, **kwargs: object) -> dict[str, str]:
@@ -85,6 +87,7 @@ class RecordingExchange:
 class WireOrderExchange(RecordingExchange):
     async def create_order(self, **kwargs: object) -> ExchangeOrder:
         self.created += 1
+        self.submissions.append(kwargs)
         return replace(
             exchange_order(status=OrderStatus.PENDING, executed_quantity=0.0),
             client_order_id=str(kwargs["client_order_id"]),
@@ -813,6 +816,33 @@ async def test_timeout_cancels_once_and_never_creates_a_semantic_retry() -> None
     assert terminal.status is ExecutionStatus.CANCELED
     assert len(exchange.cancelled) == 1
     assert exchange.created == 1
+
+
+@pytest.mark.asyncio
+async def test_limit_time_in_force_is_preserved_on_the_wire_and_checkpoint() -> None:
+    exchange = RecordingExchange()
+    repository = InMemoryExecutionRepository()
+    coordinator = LiveExecutionCoordinator(
+        exchange=exchange,  # type: ignore[arg-type]
+        repository=repository,
+        event_sink=RecordingEventSink(),
+    )
+
+    snapshot = await coordinator.submit(
+        OrderIntent(
+            client_order_id="tif-client",
+            symbol="BTC/USDT:USDT",
+            side=OrderSide.BUY,
+            order_type=OrderType.LIMIT,
+            amount=1.0,
+            price=100.0,
+            time_in_force=TimeInForce.FOK,
+        )
+    )
+
+    assert exchange.submissions[0]["params"] == {"timeInForce": TimeInForce.FOK}
+    assert snapshot.time_in_force is TimeInForce.FOK
+    assert repository.checkpoint.orders[0].time_in_force is TimeInForce.FOK
 
 
 @pytest.mark.asyncio

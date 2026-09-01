@@ -20,10 +20,12 @@ from ohlryn.application.live.bot_config import (
     ORDER_MODES,
     SCHEMA_VERSION,
     AccountSettings,
+    LiveOrderPolicy,
     RuntimeSettings,
     VenueSettings,
     load_bot_document,
     read_account,
+    read_execution_policy,
     read_runtime,
     read_venue,
 )
@@ -41,6 +43,7 @@ class LiveRunConfig:
     account: AccountSettings
     runtime: RuntimeSettings
     venue: VenueSettings
+    execution_policy: LiveOrderPolicy | None
     strategies: tuple[SharedStrategyConfig, ...]
 
     @property
@@ -80,6 +83,7 @@ def load_live_run_config(
         account=read_account(document),
         runtime=read_runtime(document, root, runtime_directory),
         venue=read_venue(document),
+        execution_policy=read_execution_policy(document),
         strategies=_strategies(document, root=root, config_path=path.resolve()),
     )
 

@@ -49,6 +49,7 @@ from urllib.parse import urlencode
 
 import pandas as pd
 
+from ohlryn.live.catalog import InstrumentCatalogEntry, InstrumentCatalogSnapshot
 from ohlryn.live.credentials import Secret
 from ohlryn.live.errors import (
     AmbiguousOrderSubmission,
@@ -252,6 +253,7 @@ class BinanceFuturesClient(IExchange):
     BASE_URL = "https://fapi.binance.com"
     TESTNET_URL = "https://testnet.binancefuture.com"
     REQUIRED_CREDENTIALS = ("api_key", "secret_key")
+    INSTRUMENT_CATALOG_SUPPORTED = True
 
     def __init__(self, api_key: Secret, secret_key: Secret, testnet: bool = False) -> None:
         if not isinstance(api_key, Secret) or not isinstance(secret_key, Secret):
@@ -721,6 +723,52 @@ class BinanceFuturesClient(IExchange):
                 continue
             pairs.append(f"{raw[: -len('USDT')]}/USDT:USDT")
         return pairs
+
+    def get_instrument_catalog(self) -> InstrumentCatalogSnapshot:
+        """Return the exchange-info snapshot loaded during initialization."""
+
+        entries: list[InstrumentCatalogEntry] = []
+        for row in self.exchange_info.get("symbols", []):
+            symbol = str(row["symbol"])
+            quote = str(row.get("quoteAsset") or "USDT")
+            base = str(row.get("baseAsset") or symbol.removesuffix(quote))
+            entries.append(
+                InstrumentCatalogEntry(
+                    instrument_id=f"{base}/{quote}:{quote}",
+                    venue_symbol=symbol,
+                    quote=quote,
+                    contract=(
+                        "perpetual"
+                        if str(row.get("contractType", "")).upper() == "PERPETUAL"
+                        else str(row.get("contractType", "")).lower()
+                    ),
+                    status=str(row.get("status", "unknown")).lower(),
+                    order_types=frozenset(
+                        OrderType(value)
+                        for value in row.get("orderTypes", [])
+                        if value in OrderType._value2member_map_
+                    ),
+                    time_in_force=frozenset(
+                        TimeInForce(value)
+                        for value in row.get("timeInForce", [])
+                        if value in TimeInForce._value2member_map_
+                    ),
+                )
+            )
+        return InstrumentCatalogSnapshot.from_entries(entries)
+
+    def supported_time_in_force(self, order_type: OrderType) -> frozenset[TimeInForce]:
+        if order_type is not OrderType.LIMIT:
+            return frozenset()
+        return frozenset(
+            {
+                TimeInForce.GTC,
+                TimeInForce.IOC,
+                TimeInForce.FOK,
+                TimeInForce.POST_ONLY,
+                TimeInForce.RPI,
+            }
+        )
 
     # ---- account ---------------------------------------------------------
 

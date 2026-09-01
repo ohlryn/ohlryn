@@ -173,6 +173,37 @@ def test_the_engine_is_configured_from_the_document_it_was_given(workspace: Path
     assert list(engine.strategy_map) == [(_PAIR, "example")]
 
 
+def test_dynamic_universe_uses_the_declared_registry_as_backtest_snapshot(
+    workspace: Path,
+) -> None:
+    pair = "EXAMPLE/USDT:USDT"
+    source = workspace / "data" / "example-venue" / "EXAMPLE_USDT-1h.feather"
+    futures = source.parent / "futures"
+    futures.mkdir()
+    (futures / "EXAMPLE_USDT_USDT-1h-futures.feather").write_bytes(source.read_bytes())
+    document = _spec_document()
+    document["instruments"][0] = {
+        **document["instruments"][0],
+        "id": pair,
+        "type": "perpetual",
+    }
+    strategy = document["strategies"][0]
+    strategy.pop("instrument_ids")
+    strategy["instrument_universe"] = {
+        "source": "exchange",
+        "quote": "USDT",
+        "contract": "perpetual",
+        "status": "trading",
+        "refresh_interval_seconds": 300,
+    }
+
+    spec = load_backtest_spec(json.dumps(document))
+    engine = build_engine(spec, config_root=workspace)
+
+    assert list(engine.strategy_map) == [(pair, "example")]
+    assert spec.snapshot()["strategies"][0]["instrument_universe"]["source"] == "exchange"
+
+
 def test_duplicate_strategy_ids_fail_before_strategy_or_candle_io(tmp_path: Path) -> None:
     document = _spec_document()
     document["strategies"] = [document["strategies"][0], dict(document["strategies"][0])]

@@ -291,6 +291,7 @@ class ExecutionPolicySpec:
     """Required event-order declaration for one backtest run."""
 
     event_order: EventOrderPolicy
+    orders: Mapping[str, Any] | None = None
 
     def __post_init__(self) -> None:
         try:
@@ -300,6 +301,41 @@ class ExecutionPolicySpec:
                 "execution_policy event_order must be candle_event_order_v1"
             ) from exc
         object.__setattr__(self, "event_order", event_order)
+        if self.orders is not None:
+            orders = _require_mapping(self.orders, "execution_policy orders")
+            _validate_mapping_fields(
+                orders,
+                "execution_policy orders",
+                required={"order_type", "timeout_seconds"},
+                optional={"time_in_force"},
+            )
+            order_type = orders.get("order_type")
+            if order_type not in {"MARKET", "LIMIT"}:
+                raise SpecValidationError(
+                    "execution_policy orders order_type must be MARKET or LIMIT"
+                )
+            if order_type == "LIMIT" and orders.get("time_in_force") is None:
+                raise SpecValidationError("execution_policy LIMIT orders require time_in_force")
+            if order_type == "MARKET" and "time_in_force" in orders:
+                raise SpecValidationError(
+                    "execution_policy MARKET orders must not state time_in_force"
+                )
+            if orders.get("time_in_force") not in {
+                None,
+                "GTC",
+                "IOC",
+                "FOK",
+                "GTD",
+                "POST_ONLY",
+                "RPI",
+            }:
+                raise SpecValidationError("execution_policy orders has unknown time_in_force")
+            timeout = orders.get("timeout_seconds")
+            if type(timeout) is not int or timeout < 1:
+                raise SpecValidationError(
+                    "execution_policy orders timeout_seconds must be a positive integer"
+                )
+            object.__setattr__(self, "orders", _freeze_mapping(orders))
 
 
 class MarkPolicy(StrEnum):
@@ -669,9 +705,10 @@ def _coerce_execution_policy(value: object, label: str) -> ExecutionPolicySpec:
     if isinstance(value, ExecutionPolicySpec):
         return value
     mapping = _require_mapping(value, label)
-    _validate_mapping_fields(mapping, label, required=set(), optional={"event_order"})
+    _validate_mapping_fields(mapping, label, required=set(), optional={"event_order", "orders"})
     return ExecutionPolicySpec(
-        event_order=mapping.get("event_order", EventOrderPolicy.CANDLE_EVENT_ORDER_V1)
+        event_order=mapping.get("event_order", EventOrderPolicy.CANDLE_EVENT_ORDER_V1),
+        orders=mapping.get("orders"),
     )
 
 
@@ -898,7 +935,10 @@ def _to_plain(value: object) -> object:
             "timezone": value.timezone,
         }
     if isinstance(value, ExecutionPolicySpec):
-        return {"event_order": value.event_order.value}
+        return {
+            "event_order": value.event_order.value,
+            **({"orders": _to_plain(value.orders)} if value.orders is not None else {}),
+        }
     if isinstance(value, MarkPolicySpec):
         return {"policy": value.policy.value}
     if isinstance(value, LiquidationPolicySpec):

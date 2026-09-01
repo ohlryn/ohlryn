@@ -36,7 +36,13 @@ class Pinned(IStrategy):
 """
 
 
-def _resolve(tmp_path: Path, *, extra: str = "", **changes: Any):
+def _resolve(
+    tmp_path: Path,
+    *,
+    extra: str = "",
+    execution_orders: dict[str, Any] | None = None,
+    **changes: Any,
+):
     """Resolve one bot document's only strategy, from its own workspace."""
 
     workspace = tmp_path / f"ws{abs(hash((extra, json.dumps(changes, sort_keys=True))))}"
@@ -51,10 +57,17 @@ def _resolve(tmp_path: Path, *, extra: str = "", **changes: Any):
     }
     stated.update(changes)
     document = with_strategy(**stated)
+    if execution_orders is not None:
+        document["execution_policy"] = {
+            "event_order": "candle_event_order_v1",
+            "orders": execution_orders,
+        }
     document["workspace"] = {"source": "external", "path": str(workspace)}
     config = write_bot(workspace, document)
     resolved = load_live_run_config(config)
-    return resolve_fingerprints(resolved.strategies[0], resolved.workspace)
+    return resolve_fingerprints(
+        resolved.strategies[0], resolved.workspace, resolved.execution_policy
+    )
 
 
 def test_the_same_release_resolves_to_the_same_numbers(tmp_path: Path) -> None:
@@ -114,6 +127,11 @@ def test_parameter_contracts_are_part_of_what_the_source_attests(tmp_path: Path)
     [
         pytest.param({"instrument_ids": ["ETH/USDT:USDT"]}, "strategy_config", id="instruments"),
         pytest.param(
+            {"pair_params": {"BTC/USDT:USDT": {"lookback": 30}}},
+            "strategy_config",
+            id="instrument-parameters",
+        ),
+        pytest.param(
             {"strategy_params": {"lookback": 20, "stake_amount": 100.0, "custom_leverage": 5}},
             "strategy_config",
             id="leverage",
@@ -156,6 +174,36 @@ def test_a_strategy_with_no_schedule_stores_null_rather_than_a_placeholder(
     # The spec is explicit: absent means JSON null, and no path-derived
     # placeholder is invented for it.
     assert _resolve(tmp_path).parameter_schedule is None
+
+
+def test_the_declarative_order_policy_is_part_of_execution_identity(tmp_path: Path) -> None:
+    limit = _resolve(
+        tmp_path,
+        execution_orders={
+            "order_type": "LIMIT",
+            "time_in_force": "GTC",
+            "timeout_seconds": 60,
+        },
+    )
+
+    assert limit.execution != _resolve(tmp_path).execution
+    assert limit.semantic != _resolve(tmp_path).semantic
+
+
+def test_the_documents_schedule_is_attested_instead_of_a_class_default(tmp_path: Path) -> None:
+    scheduled = _resolve(
+        tmp_path,
+        parameter_schedule=[
+            {
+                "start": "2026-09-01T00:00:00Z",
+                "end": "2026-09-02T00:00:00Z",
+                "params": {"lookback": 30},
+            }
+        ],
+    )
+
+    assert scheduled.parameter_schedule is not None
+    assert scheduled.semantic != _resolve(tmp_path).semantic
 
 
 #: What the strategy and config above resolve to, written down. Not a summary

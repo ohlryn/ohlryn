@@ -105,6 +105,17 @@ def test_the_committed_example_satisfies_both_the_schema_and_the_parser() -> Non
     assert not config.orders_requested
 
 
+def test_the_production_contract_fixture_satisfies_schema_and_runtime_parser() -> None:
+    path = _REPOSITORY / "tests" / "fixtures" / "live" / "production-config-contract.json"
+    document = json.loads(path.read_text(encoding="utf-8"))
+
+    _validator("live", "v1", "bot-config.schema.json").validate(document)
+    resolved = load_live_run_config(path)
+
+    assert resolved.strategies[0].instrument_universe is not None
+    assert resolved.execution_policy is not None
+
+
 def test_runtime_safety_triggers_are_disabled_until_positive_thresholds_are_stated(
     tmp_path: Path,
 ) -> None:

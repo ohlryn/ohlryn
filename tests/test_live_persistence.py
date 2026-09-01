@@ -71,6 +71,7 @@ def _snapshot() -> ExecutionOrderSnapshot:
         event_sequence=2,
         logical_risk=StrategyRisk.DECREASE,
         tag="grid:7",
+        time_in_force=TimeInForce.GTC,
     )
 
 
@@ -153,6 +154,7 @@ async def test_a_legacy_checkpoint_defaults_new_intent_metadata_without_rewritin
     document = json.loads(path.read_text(encoding="utf-8"))
     document["orders"][0].pop("logical_risk")
     document["orders"][0].pop("tag")
+    document["orders"][0].pop("time_in_force")
     document["pending_events"][0].pop("logical_risk")
     document["pending_events"][0].pop("tag")
     path.write_text(json.dumps(document), encoding="utf-8")
@@ -162,6 +164,7 @@ async def test_a_legacy_checkpoint_defaults_new_intent_metadata_without_rewritin
     assert restored is not None
     assert restored.orders[0].logical_risk is None
     assert restored.orders[0].tag is None
+    assert restored.orders[0].time_in_force is None
     assert restored.pending_events[0].logical_risk is None
     assert restored.pending_events[0].tag is None
 

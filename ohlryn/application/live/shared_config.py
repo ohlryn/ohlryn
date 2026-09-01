@@ -26,6 +26,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -33,6 +34,7 @@ from typing import Any
 from ohlryn.application.live.errors import LiveConfigError
 from ohlryn.calendar import TradingCalendar, get_calendar
 from ohlryn.data import parse_timeframe
+from ohlryn.live import InstrumentCatalogSnapshot
 
 #: Where a stop loss or a take profit is enforced, which is a live-only
 #: question because a backtest has no venue to leave an order resting at.
@@ -69,6 +71,51 @@ _DATA_FIELDS = frozenset(
 #: ``event_timing`` is held to the one value there is -- but not demanded.
 _REQUIRED_DATA_FIELDS = frozenset({"primary_timeframe", "required_history_bars"})
 _SAFETY_FIELDS = frozenset({"max_notional", "max_open_positions"})
+_UNIVERSE_FIELDS = frozenset({"source", "quote", "contract", "status", "refresh_interval_seconds"})
+_UNIVERSE_SOURCES = ("exchange",)
+_UNIVERSE_CONTRACTS = ("perpetual",)
+_UNIVERSE_STATUSES = ("trading",)
+
+
+@dataclass(frozen=True, slots=True)
+class InstrumentUniverse:
+    """A strategy-agnostic selector over an exchange-owned catalog."""
+
+    source: str
+    quote: str
+    contract: str
+    status: str
+    refresh_interval_seconds: int
+
+    def resolve(self, snapshot: InstrumentCatalogSnapshot) -> ResolvedInstrumentUniverse:
+        """Select a stable, sorted set from one authoritative catalog snapshot."""
+
+        instrument_ids = tuple(
+            entry.instrument_id
+            for entry in snapshot.entries
+            if entry.quote == self.quote
+            and entry.contract == self.contract
+            and entry.status == self.status
+        )
+        if not instrument_ids:
+            raise LiveConfigError(
+                "instrument_universe matched no instruments in exchange catalog "
+                f"{snapshot.identity}"
+            )
+        return ResolvedInstrumentUniverse(
+            instrument_ids=instrument_ids,
+            snapshot_identity=snapshot.identity,
+            observed_at=snapshot.observed_at,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedInstrumentUniverse:
+    """A selector result carrying the exact catalog identity it came from."""
+
+    instrument_ids: tuple[str, ...]
+    snapshot_identity: str
+    observed_at: datetime
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,7 +170,10 @@ class SharedStrategyConfig:
     #: differently would be a live run that can load a different class.
     class_name: str
     params: Mapping[str, Any]
+    pair_params: Mapping[str, Mapping[str, Any]]
+    parameter_schedule: tuple[Mapping[str, Any], ...] | None
     instrument_ids: tuple[str, ...]
+    instrument_universe: InstrumentUniverse | None
     #: Which sessions this strategy may trade in. Resolved from the same public
     #: registry a backtest resolves its profile's calendar from, so the two
     #: modes cannot be looking at different definitions of the same name.
@@ -150,6 +200,11 @@ class SharedStrategyConfig:
     verified_run: Path | None
     safety_limits: Mapping[str, Any]
 
+    def params_for(self, instrument_id: str) -> dict[str, Any]:
+        """Base parameters overlaid by this instrument's declared overrides."""
+
+        return {**self.params, **self.pair_params.get(instrument_id, {})}
+
 
 #: What one strategy entry in a bot document may state. Everything a backtest
 #: reads of a strategy plus everything a live run reads, because they are the
@@ -159,6 +214,7 @@ _ENTRY_FIELDS = frozenset(
         "id",
         "class_name",
         "instrument_ids",
+        "instrument_universe",
         "timeframe",
         "data_requirements",
         "strategy_params",
@@ -205,24 +261,18 @@ def strategy_settings(
             return execution[name]
         return document.get(name, fallback)
 
-    # A backtest builds one strategy instance per instrument that overrides
-    # anything, because indicator state is per instrument and sharing it would
-    # not be the same run. This driver holds one instance, so it cannot honour
-    # them -- and accepting the field while trading the base parameters is how
-    # a deployment quietly stops being the run that was verified.
-    if entry.get("pair_params"):
-        raise LiveConfigError(
-            f"{label} states pair_params, which this driver does not apply: a backtest gives "
-            "each overridden instrument its own strategy instance and a live run holds one, "
-            "so trading this document would use the base parameters the backtest did not"
-        )
-
     # Stated by the strategy and nowhere else. Which sessions a strategy trades
     # in is the strategy's answer, and a document that also carried a run-wide
     # one would be two places to write it.
     calendar = _calendar(entry.get("calendar"), label)
 
     requirements = _entry_requirements(entry, label)
+    instrument_ids = _instruments(entry.get("instrument_ids"), label, required=False)
+    instrument_universe = _instrument_universe(entry.get("instrument_universe"), label)
+    if bool(instrument_ids) == (instrument_universe is not None):
+        raise LiveConfigError(
+            f"{label} must state exactly one of instrument_ids or instrument_universe"
+        )
     return SharedStrategyConfig(
         path=config_path,
         strategy_id=strategy_id,
@@ -230,7 +280,10 @@ def strategy_settings(
         params=MappingProxyType(
             dict(_object(entry.get("strategy_params", {}), f"{label} strategy_params"))
         ),
-        instrument_ids=_instruments(entry.get("instrument_ids"), label),
+        pair_params=_pair_params(entry.get("pair_params"), label),
+        parameter_schedule=_parameter_schedule(entry.get("parameter_schedule"), label),
+        instrument_ids=instrument_ids,
+        instrument_universe=instrument_universe,
         calendar=calendar,
         requirements=requirements,
         stop_loss_placement=_placement(stated("stop_loss"), label, "stop_loss"),
@@ -241,6 +294,82 @@ def strategy_settings(
         capital_weight=_capital_weight(entry.get("capital_weight"), label),
         safety_limits=_safety_limits(entry.get("safety_limits"), label),
         verified_run=_verified_run(entry.get("verified_run"), label, root),
+    )
+
+
+def _pair_params(value: object, label: str) -> Mapping[str, Mapping[str, Any]]:
+    if value is None:
+        return MappingProxyType({})
+    declared = _object(value, f"{label} pair_params")
+    resolved: dict[str, Mapping[str, Any]] = {}
+    for instrument_id, overrides in declared.items():
+        _text(instrument_id, f"{label} pair_params instrument")
+        resolved[instrument_id] = MappingProxyType(
+            dict(_object(overrides, f"{label} pair_params for {instrument_id}"))
+        )
+    return MappingProxyType(resolved)
+
+
+def _parameter_schedule(value: object, label: str) -> tuple[Mapping[str, Any], ...] | None:
+    if value is None:
+        return None
+    if not isinstance(value, list):
+        raise LiveConfigError(f"{label} parameter_schedule must be an array of windows")
+    windows: list[Mapping[str, Any]] = []
+    for index, window in enumerate(value):
+        stated = _object(window, f"{label} parameter_schedule window {index}")
+        _closed(
+            stated,
+            frozenset({"start", "end", "params"}),
+            f"{label} parameter_schedule window {index}",
+        )
+        missing = [name for name in ("start", "end", "params") if name not in stated]
+        if missing:
+            raise LiveConfigError(
+                f"{label} parameter_schedule window {index} requires {missing[0]}"
+            )
+        _text(stated["start"], f"{label} parameter_schedule window {index} start")
+        _text(stated["end"], f"{label} parameter_schedule window {index} end")
+        params = _object(stated["params"], f"{label} parameter_schedule window {index} params")
+        windows.append(
+            MappingProxyType(
+                {"start": stated["start"], "end": stated["end"], "params": dict(params)}
+            )
+        )
+    return tuple(windows)
+
+
+def _instrument_universe(value: object, label: str) -> InstrumentUniverse | None:
+    if value is None:
+        return None
+    universe = _object(value, f"{label} instrument_universe")
+    _closed(universe, _UNIVERSE_FIELDS, f"{label} instrument_universe")
+    source = universe.get("source")
+    if source not in _UNIVERSE_SOURCES:
+        raise LiveConfigError(
+            f"{label} instrument_universe source must be one of {list(_UNIVERSE_SOURCES)}"
+        )
+    contract = universe.get("contract")
+    if contract not in _UNIVERSE_CONTRACTS:
+        raise LiveConfigError(
+            f"{label} instrument_universe contract must be one of {list(_UNIVERSE_CONTRACTS)}"
+        )
+    status = universe.get("status")
+    if status not in _UNIVERSE_STATUSES:
+        raise LiveConfigError(
+            f"{label} instrument_universe status must be one of {list(_UNIVERSE_STATUSES)}"
+        )
+    refresh = universe.get("refresh_interval_seconds")
+    if type(refresh) is not int or refresh < 1:
+        raise LiveConfigError(
+            f"{label} instrument_universe refresh_interval_seconds must be a positive integer"
+        )
+    return InstrumentUniverse(
+        source=source,
+        quote=_text(universe.get("quote"), f"{label} instrument_universe quote"),
+        contract=contract,
+        status=status,
+        refresh_interval_seconds=refresh,
     )
 
 
@@ -419,7 +548,9 @@ def _safety_limits(value: object, label: str) -> Mapping[str, Any]:
     return MappingProxyType(dict(limits))
 
 
-def _instruments(value: object, label: str) -> tuple[str, ...]:
+def _instruments(value: object, label: str, *, required: bool = True) -> tuple[str, ...]:
+    if value is None and not required:
+        return ()
     if not isinstance(value, list) or not value:
         raise LiveConfigError(f"{label} requires a non-empty instrument_ids")
     instruments = tuple(_text(entry, f"{label} instrument") for entry in value)
@@ -458,6 +589,8 @@ __all__ = [
     "SCHEMA_VERSION",
     "CLOSED_CANDLE_ONLY",
     "PROTECTIVE_PLACEMENTS",
+    "InstrumentUniverse",
+    "ResolvedInstrumentUniverse",
     "SharedStrategyConfig",
     "strategy_settings",
     "StrategyDataRequirements",

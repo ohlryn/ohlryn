@@ -28,6 +28,8 @@ from typing import Any
 from ohlryn.application.live.documents import require_exact_schema_version
 from ohlryn.application.live.errors import LiveConfigError
 from ohlryn.config import parse_jsonc
+from ohlryn.live import TimeInForce
+from ohlryn.models.trade import OrderType
 
 SCHEMA_VERSION = 1
 
@@ -61,6 +63,8 @@ _PLUGIN_FIELDS = frozenset({"repository", "event_sink", "notifier"})
 _SAFETY_FIELDS = frozenset(
     {"account_observation_failure_threshold", "order_command_refusal_threshold"}
 )
+_EXECUTION_FIELDS = frozenset({"event_order", "orders"})
+_ORDER_POLICY_FIELDS = frozenset({"order_type", "time_in_force", "timeout_seconds"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,6 +96,15 @@ class RuntimeSettings:
     notifier: str | None
     account_observation_failure_threshold: int | None
     order_command_refusal_threshold: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class LiveOrderPolicy:
+    """Uniform primary-order execution chosen by the deployment."""
+
+    order_type: OrderType
+    time_in_force: TimeInForce | None
+    timeout_seconds: int
 
 
 def load_bot_document(path: Path) -> dict[str, Any]:
@@ -220,13 +233,64 @@ def read_runtime(
         event_sink=_optional_reference(plugins, "event_sink"),
         notifier=_optional_reference(plugins, "notifier"),
         account_observation_failure_threshold=_optional_positive_integer(
-            safety,
-            "account_observation_failure_threshold",
+            safety, "account_observation_failure_threshold"
         ),
         order_command_refusal_threshold=_optional_positive_integer(
-            safety,
-            "order_command_refusal_threshold",
+            safety, "order_command_refusal_threshold"
         ),
+    )
+
+
+def read_execution_policy(document: Mapping[str, Any]) -> LiveOrderPolicy | None:
+    """Read the optional primary-order policy without inventing a fallback."""
+
+    execution = _object(document.get("execution_policy", {}), "bot config execution_policy")
+    _closed(execution, _EXECUTION_FIELDS, "bot config execution_policy")
+    stated = execution.get("orders")
+    if stated is None:
+        return None
+    policy = _object(stated, "bot config execution_policy orders")
+    _closed(policy, _ORDER_POLICY_FIELDS, "bot config execution_policy orders")
+    raw_type = policy.get("order_type")
+    if type(raw_type) is not str:
+        raise LiveConfigError(
+            "bot config execution_policy orders order_type must be MARKET or LIMIT"
+        )
+    try:
+        order_type = OrderType(raw_type.upper())
+    except ValueError as exc:
+        raise LiveConfigError(
+            "bot config execution_policy orders order_type must be MARKET or LIMIT"
+        ) from exc
+    if order_type not in {OrderType.MARKET, OrderType.LIMIT}:
+        raise LiveConfigError(
+            "bot config execution_policy orders order_type must be MARKET or LIMIT"
+        )
+    raw_tif = policy.get("time_in_force")
+    if order_type is OrderType.LIMIT:
+        if type(raw_tif) is not str:
+            raise LiveConfigError("bot config execution_policy LIMIT orders require time_in_force")
+        try:
+            time_in_force = TimeInForce(raw_tif.upper())
+        except ValueError as exc:
+            raise LiveConfigError(
+                f"bot config execution_policy orders has unknown time_in_force {raw_tif!r}"
+            ) from exc
+    else:
+        if raw_tif is not None:
+            raise LiveConfigError(
+                "bot config execution_policy MARKET orders must not state time_in_force"
+            )
+        time_in_force = None
+    timeout = policy.get("timeout_seconds")
+    if type(timeout) is not int or timeout < 1:
+        raise LiveConfigError(
+            "bot config execution_policy orders timeout_seconds must be a positive integer"
+        )
+    return LiveOrderPolicy(
+        order_type=order_type,
+        time_in_force=time_in_force,
+        timeout_seconds=timeout,
     )
 
 
@@ -288,9 +352,11 @@ __all__ = [
     "SCHEMA_VERSION",
     "AccountSettings",
     "RuntimeSettings",
+    "LiveOrderPolicy",
     "VenueSettings",
     "load_bot_document",
     "read_account",
     "read_runtime",
+    "read_execution_policy",
     "read_venue",
 ]

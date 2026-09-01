@@ -29,6 +29,7 @@ from ohlryn.live.models import (
     ExchangePositionDirection,
     OrderSide,
     OrderStatus,
+    TimeInForce,
 )
 from ohlryn.models.trade import OrderType
 from ohlryn.strategy.services import RiskManager
@@ -182,6 +183,7 @@ class OrderIntent:
     strategy_id: str | None = None
     logical_risk: StrategyRisk | None = None
     tag: str | None = None
+    time_in_force: TimeInForce | None = None
 
     def __post_init__(self) -> None:
         if type(self.client_order_id) is not str or not self.client_order_id.strip():
@@ -218,6 +220,10 @@ class OrderIntent:
             raise TypeError("order intent logical_risk must be StrategyRisk")
         if self.tag is not None and (type(self.tag) is not str or not self.tag.strip()):
             raise ValueError("order intent tag must be a non-empty string when provided")
+        if self.time_in_force is not None and not isinstance(self.time_in_force, TimeInForce):
+            raise TypeError("order intent time_in_force must be TimeInForce when provided")
+        if self.time_in_force is not None and self.order_type is not OrderType.LIMIT:
+            raise ValueError("order intent time_in_force is supported only for LIMIT orders")
 
 
 @dataclass(frozen=True, slots=True)
@@ -249,6 +255,7 @@ class ExecutionOrderSnapshot:
     #: Missing on legacy checkpoints; recovery derives it from ``reduce_only``.
     logical_risk: StrategyRisk | None = None
     tag: str | None = None
+    time_in_force: TimeInForce | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -389,6 +396,7 @@ class _ManagedOrder:
             event_sequence=self.event_sequence,
             logical_risk=self.intent.logical_risk,
             tag=self.intent.tag,
+            time_in_force=self.intent.time_in_force,
         )
 
 
@@ -574,6 +582,11 @@ class LiveExecutionCoordinator:
                     amount=intent.amount,
                     client_order_id=intent.client_order_id,
                     price=intent.price,
+                    params=(
+                        None
+                        if intent.time_in_force is None
+                        else {"timeInForce": intent.time_in_force}
+                    ),
                     reduce_only=intent.reduce_only,
                 )
             except (DefinitiveOrderRejection, InvalidClientOrderIdentity):
@@ -800,6 +813,7 @@ class LiveExecutionCoordinator:
                 strategy_id=snapshot.strategy_id,
                 logical_risk=snapshot.logical_risk,
                 tag=snapshot.tag,
+                time_in_force=snapshot.time_in_force,
                 timeout=timeout if timeout > timedelta(0) else self._policy.order_timeout,
             )
             recovered_order = _ManagedOrder(

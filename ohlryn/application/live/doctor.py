@@ -46,6 +46,13 @@ def describe(composition: LiveComposition) -> Iterator[str]:
     yield f"  {_endpoint(composition)}"
     yield f"  {_order_stream(composition)}"
     yield f"  {_price_stream(composition)}"
+    if config.execution_policy is not None:
+        policy = config.execution_policy
+        tif = "" if policy.time_in_force is None else f"/{policy.time_in_force.value}"
+        yield (
+            f"  primary orders {policy.order_type.value}{tif}, "
+            f"timeout {policy.timeout_seconds}s; no retry or MARKET fallback"
+        )
     yield f"account: {config.account.margin_policy} margin{_account_ceiling(config)}"
     yield f"runtime: {_display(config.runtime.directory)}"
     yield f"  tick every {config.runtime.tick_interval_seconds:g}s"
@@ -77,7 +84,15 @@ def _strategy(shared: SharedStrategyConfig, handler: TickHandler) -> Iterator[st
     yield f"strategy {shared.strategy_id!r} -> {shared.class_name}"
     requirements = shared.requirements
     yield f"  driven from {_display(shared.path)}"
-    yield f"  instruments {', '.join(shared.instrument_ids)}"
+    if shared.instrument_universe is None:
+        yield f"  instruments {', '.join(shared.instrument_ids)}"
+    else:
+        universe = shared.instrument_universe
+        yield (
+            f"  instruments exchange catalog where quote={universe.quote}, "
+            f"contract={universe.contract}, status={universe.status}; "
+            f"refresh every {universe.refresh_interval_seconds}s"
+        )
     informative = (
         ""
         if not requirements.informative_timeframes
@@ -162,6 +177,8 @@ def _price_stream(composition: LiveComposition) -> str:
     these two it is on.
     """
 
+    if any(shared.instrument_universe is not None for shared in composition.config.strategies):
+        return "dynamic price streams are bound after the exchange catalog is resolved"
     instruments = sorted(
         {
             instrument

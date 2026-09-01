@@ -31,10 +31,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ohlryn.application.live.bot_config import LiveOrderPolicy
 from ohlryn.application.live.errors import LiveConfigError
 from ohlryn.application.live.shared_config import EVENT_ORDER, SharedStrategyConfig
 from ohlryn.backtest.engine.artifact import strategy_source_fingerprint
@@ -77,7 +79,9 @@ class ReleaseFingerprints:
 
 
 def resolve_fingerprints(
-    shared: SharedStrategyConfig, workspace: Path | None
+    shared: SharedStrategyConfig,
+    workspace: Path | None,
+    execution_policy: LiveOrderPolicy | None = None,
 ) -> ReleaseFingerprints:
     """Compute what this strategy config *means*, from content rather than names."""
 
@@ -102,15 +106,29 @@ def resolve_fingerprints(
             ),
         },
     )
-    strategy_config = _digest(
-        "strategy_config",
-        {
-            "strategy_id": shared.strategy_id,
-            "params": _plain(dict(shared.params)),
-            "instrument_ids": list(shared.instrument_ids),
-        },
+    strategy_payload: dict[str, Any] = {
+        "strategy_id": shared.strategy_id,
+        "params": _plain(dict(shared.params)),
+        "instrument_ids": list(shared.instrument_ids),
+    }
+    if shared.pair_params:
+        strategy_payload["pair_params"] = _plain(
+            {instrument: dict(params) for instrument, params in shared.pair_params.items()}
+        )
+    if shared.instrument_universe is not None:
+        strategy_payload["instrument_universe"] = {
+            "source": shared.instrument_universe.source,
+            "quote": shared.instrument_universe.quote,
+            "contract": shared.instrument_universe.contract,
+            "status": shared.instrument_universe.status,
+            "refresh_interval_seconds": shared.instrument_universe.refresh_interval_seconds,
+        }
+    strategy_config = _digest("strategy_config", strategy_payload)
+    declared = list(
+        shared.parameter_schedule
+        if shared.parameter_schedule is not None
+        else (getattr(strategy_class, "param_schedule", ()) or ())
     )
-    declared = list(getattr(strategy_class, "param_schedule", ()) or ())
     parameter_schedule = (
         None if not declared else _digest("parameter_schedule", {"entries": _plain(declared)})
     )
@@ -124,10 +142,21 @@ def resolve_fingerprints(
             "event_timing": requirements.event_timing,
         },
     )
-    execution = _digest(
-        "execution",
-        {"event_order": EVENT_ORDER, "calendar": shared.calendar.id.value},
-    )
+    execution_payload: dict[str, Any] = {
+        "event_order": EVENT_ORDER,
+        "calendar": shared.calendar.id.value,
+    }
+    if execution_policy is not None:
+        execution_payload["orders"] = {
+            "order_type": execution_policy.order_type.value,
+            "timeout_seconds": execution_policy.timeout_seconds,
+            **(
+                {}
+                if execution_policy.time_in_force is None
+                else {"time_in_force": execution_policy.time_in_force.value}
+            ),
+        }
+    execution = _digest("execution", execution_payload)
     semantic = _digest(
         "semantic",
         {
@@ -204,7 +233,7 @@ def _plain(value: object) -> Any:
         return value
     if isinstance(value, float) and value.is_integer():
         return int(value)
-    if isinstance(value, dict):
+    if isinstance(value, Mapping):
         return {str(key): _plain(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
         return [_plain(item) for item in value]

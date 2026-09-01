@@ -41,11 +41,14 @@ from ohlryn.live import (
     ExchangeOrder,
     ExchangePosition,
     IExchange,
+    InstrumentCatalogSnapshot,
     MarginMode,
     ObservedCostEvent,
     OrderStreamBinding,
     Secret,
+    TimeInForce,
 )
+from ohlryn.models.trade import OrderType
 
 # Held by an authorization rather than accepted as an argument, so an
 # authorization cannot be constructed by a caller that did not go through
@@ -185,6 +188,12 @@ class ReadOnlyExchange(IExchange):
 
     def get_price_precision(self, symbol: str) -> int | None:
         return self.__delegate.get_price_precision(symbol)
+
+    def get_instrument_catalog(self) -> InstrumentCatalogSnapshot:
+        return self.__delegate.get_instrument_catalog()
+
+    def supported_time_in_force(self, order_type: OrderType) -> frozenset[TimeInForce]:
+        return self.__delegate.supported_time_in_force(order_type)
 
     def round_price(self, symbol: str, price: float) -> str:
         return self.__delegate.round_price(symbol, price)

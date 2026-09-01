@@ -7,6 +7,13 @@
 `ExecutionPolicySpec`으로 해석됩니다. 빠진 필드, 남는 필드, 알 수 없는 정책
 식별자는 실행 전에 실패합니다.
 
+Live bot은 `execution_policy.orders`에 `order_type`(`MARKET` 또는 `LIMIT`)과 양수
+`timeout_seconds`를 추가로 선언할 수 있습니다. `LIMIT`에는 connector가 지원하는
+`time_in_force`도 필수이고 `MARKET`에는 TIF를 쓸 수 없습니다. Backtest는 이 객체를
+resolved spec과 fingerprint에 보존하지만 queue 시간을 모사하지 않습니다. Live는
+TIF를 그대로 전송하고 timeout에 cancel하며, 해당 LIMIT를 MARKET으로 바꾸거나
+semantic retry를 만들지 않습니다.
+
 `ohlryn.backtest.resolve_execution_stage_order`가 이후 엔진이 쓸 결정적 단계
 우선순위를 노출합니다. 전체 순서는 다음과 같습니다.
 

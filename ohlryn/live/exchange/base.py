@@ -33,6 +33,7 @@ from typing import Any, ClassVar
 
 import pandas as pd
 
+from ohlryn.live.catalog import InstrumentCatalogSnapshot
 from ohlryn.live.errors import LiveError
 from ohlryn.live.exchange.stream import MarketStreamBinding, OrderStreamBinding
 from ohlryn.live.models import (
@@ -42,7 +43,9 @@ from ohlryn.live.models import (
     ExchangePosition,
     MarginMode,
     ObservedCostEvent,
+    TimeInForce,
 )
+from ohlryn.models.trade import OrderType
 
 
 class UnsupportedOperation(LiveError):
@@ -83,6 +86,7 @@ class IExchange(ABC):
     #: connector. Each venue declares its own tuple without teaching the
     #: resolver venue-specific branches.
     REQUIRED_CREDENTIALS: ClassVar[tuple[str, ...]] = ()
+    INSTRUMENT_CATALOG_SUPPORTED: ClassVar[bool] = False
 
     #: The settlement currency a consumer usually selects from ``get_balance``.
     balance_currency: str = "USDT"
@@ -196,6 +200,16 @@ class IExchange(ABC):
         """
 
         return []
+
+    def get_instrument_catalog(self) -> InstrumentCatalogSnapshot:
+        """The catalog loaded by :meth:`initialize`, or a loud refusal."""
+
+        raise UnsupportedOperation(f"{self.name} does not publish an instrument catalog")
+
+    def supported_time_in_force(self, order_type: OrderType) -> frozenset[TimeInForce]:
+        """Declarative TIF values this connector can encode for an order type."""
+
+        return frozenset()
 
     # ---- orders ----------------------------------------------------------
 

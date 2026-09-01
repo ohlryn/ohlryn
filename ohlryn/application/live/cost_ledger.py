@@ -86,6 +86,13 @@ class LiveCostLedger:
             self._stopping.clear()
             self._worker = asyncio.create_task(self._run(), name="live-cost-ledger")
 
+    def add_symbols(self, symbols: Sequence[str]) -> None:
+        """Extend funding reconciliation after a dynamic-universe refresh."""
+
+        self._symbols = tuple(dict.fromkeys((*self._symbols, *symbols)))
+        clean = getattr(self._exchange, "clean_symbol", lambda symbol: symbol)
+        self._symbol_by_venue.update({str(clean(symbol)): symbol for symbol in symbols})
+
     async def close(self) -> None:
         """Stop without abandoning durable jobs; a restart leases them again."""
 

@@ -524,7 +524,7 @@ class LedgerFedSink:
         self,
         ledger: LivePositionLedger,
         delegate: EventSink,
-        leverage: Mapping[str, int],
+        leverage: Mapping[str | tuple[str, str], int],
     ) -> None:
         self._ledger = ledger
         self._delegate = delegate
@@ -566,7 +566,10 @@ class LedgerFedSink:
             order_id=event.order_id or "",
             client_order_id=event.client_order_id or "",
             order_type=event.order_type or OrderType.MARKET,
-            leverage=self._leverage.get(event.strategy_id, 1),
+            leverage=self._leverage.get(
+                (event.strategy_id, event.symbol),
+                self._leverage.get(event.strategy_id, 1),
+            ),
             tag=event.tag,
             event_id=event.event_id,
             cumulative_filled_quantity=event.cumulative_filled_quantity,

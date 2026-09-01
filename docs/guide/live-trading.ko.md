@@ -271,6 +271,67 @@ status: error
     주문을 `max_notional`과 대조할 가격을 읽지 못하면 통과로 보지 않고 다음
     tick까지 보류한다.
 
+### Production parameter·universe·order 계약
+
+Canonical bot document는 production 실행이 adapter에서 재구성하면 안 되는 입력을
+직접 담을 수 있다.
+
+```jsonc
+{
+  "execution_policy": {
+    "event_order": "candle_event_order_v1",
+    "orders": {
+      "order_type": "LIMIT",
+      "time_in_force": "GTC",
+      "timeout_seconds": 60
+    }
+  },
+  "strategies": [{
+    "id": "momentum",
+    "class_name": "MomentumStrategy",
+    "instrument_universe": {
+      "source": "exchange",
+      "quote": "USDT",
+      "contract": "perpetual",
+      "status": "trading",
+      "refresh_interval_seconds": 300
+    },
+    "strategy_params": {"lookback": 20, "threshold": 1.5},
+    "pair_params": {"ETH/USDT:USDT": {"threshold": 2.5}},
+    "parameter_schedule": [{
+      "start": "2026-09-01T00:00:00Z",
+      "end": "2026-09-02T00:00:00Z",
+      "params": {"lookback": 30}
+    }],
+    "data_requirements": {
+      "primary_timeframe": "1h",
+      "required_history_bars": 200
+    }
+  }]
+}
+```
+
+먼저 `strategy_params`를 적용하고 종목의 `pair_params`가 그 위를 덮는다. 이어서
+문서의 `parameter_schedule`을 backtest와 같은 interval 의미로 모든 해석된 종목
+instance에 적용한다. 종목별 override와 order policy를 포함한 이 값들은 resolved·
+verified identity에 포함된다.
+
+전략은 고정 `instrument_ids`와 `instrument_universe` 중 정확히 하나만 진술한다.
+Dynamic universe는 초기화된 exchange connector가 발행한 catalog에서 해석되고 선언된
+주기로 갱신되며, 결정론적인 `sha256:` snapshot identity를 남긴다. Selector에서 빠진
+종목은 이 전략이 소유한 포지션이나 pending order가 있을 때만 유지한다. 외부·수동
+포지션과 주문은 관찰만 하며 adopt·cancel·flatten하거나 전역 거래 중단 근거로 쓰지
+않는다.
+
+Backtest는 같은 selector를 문서에 선언된 instrument registry 위에서 해석하고, 이
+registry를 재현 가능한 historical catalog snapshot으로 취급한다. 원본 selector도
+resolved run manifest에 그대로 보존한다.
+
+선언형 `LIMIT`에는 `time_in_force`가 필수이고 intent·checkpoint·connector request까지
+보존된다. `live doctor`는 venue가 요청된 조합을 선언하지 않으면 초기화나 주문 전에
+거부한다. Timeout된 LIMIT는 cancel할 뿐 semantic retry나 MARKET fallback을 만들지
+않는다. `MARKET`은 TIF를 진술하면 안 된다.
+
 ## 전략: 이미 써 둔 그것
 
 라이브다운 것이 하나도 없다. [전략 작성](writing-a-strategy.md)의 `IStrategy`

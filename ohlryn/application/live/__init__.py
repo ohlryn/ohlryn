@@ -32,6 +32,7 @@ environment variable or learns a deployment, and everything that does lives here
 from ohlryn.application.live.account import (
     resolve_credentials,
 )
+from ohlryn.application.live.bot_config import LiveOrderPolicy
 from ohlryn.application.live.composition import LiveComposition, compose_live_run
 from ohlryn.application.live.config import (
     LiveRunConfig,
@@ -97,6 +98,8 @@ from ohlryn.application.live.safety import (
 )
 from ohlryn.application.live.shared_config import (
     CLOSED_CANDLE_ONLY,
+    InstrumentUniverse,
+    ResolvedInstrumentUniverse,
     SharedStrategyConfig,
     StrategyDataRequirements,
     strategy_settings,
@@ -132,11 +135,13 @@ __all__ = [
     "LiveOrderBook",
     "LiveObservationReader",
     "LiveObservationSnapshot",
+    "LiveOrderPolicy",
     "LivePluginError",
     "LiveVerificationError",
     "LiveRunConfig",
     "LiveRuntimeLockError",
     "LiveStrategyDriver",
+    "InstrumentUniverse",
     "OrderAuthorization",
     "OrderCommand",
     "OrderGateDecision",
@@ -148,6 +153,7 @@ __all__ = [
     "ProcessStatus",
     "ReadOnlyExchange",
     "ReconciliationObservation",
+    "ResolvedInstrumentUniverse",
     "SafetyArtifactStatus",
     "SafetyControlError",
     "SafetyObservation",

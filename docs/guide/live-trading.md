@@ -280,6 +280,70 @@ of it.
     `reduceOnly` wire flag. If a market order cannot be priced for
     `max_notional`, it is held for a later tick rather than treated as passing.
 
+### Production parameter, universe, and order contract
+
+The canonical bot document may carry the inputs that production execution must
+not reconstruct in an adapter:
+
+```jsonc
+{
+  "execution_policy": {
+    "event_order": "candle_event_order_v1",
+    "orders": {
+      "order_type": "LIMIT",
+      "time_in_force": "GTC",
+      "timeout_seconds": 60
+    }
+  },
+  "strategies": [{
+    "id": "momentum",
+    "class_name": "MomentumStrategy",
+    "instrument_universe": {
+      "source": "exchange",
+      "quote": "USDT",
+      "contract": "perpetual",
+      "status": "trading",
+      "refresh_interval_seconds": 300
+    },
+    "strategy_params": {"lookback": 20, "threshold": 1.5},
+    "pair_params": {"ETH/USDT:USDT": {"threshold": 2.5}},
+    "parameter_schedule": [{
+      "start": "2026-09-01T00:00:00Z",
+      "end": "2026-09-02T00:00:00Z",
+      "params": {"lookback": 30}
+    }],
+    "data_requirements": {
+      "primary_timeframe": "1h",
+      "required_history_bars": 200
+    }
+  }]
+}
+```
+
+`strategy_params` is applied first and an instrument's `pair_params` overlays
+it. The document's `parameter_schedule` is then applied to every resolved
+instrument instance with the same interval semantics as backtest. These values,
+including per-instrument overrides and the order policy, participate in resolved
+and verified identity.
+
+A strategy states exactly one of fixed `instrument_ids` and
+`instrument_universe`. A dynamic universe is resolved from the catalog the
+initialized exchange connector publishes, refreshed at the declared cadence,
+and logged with a deterministic `sha256:` snapshot identity. Instruments that
+leave the selector are retained only while this strategy still owns a position
+or pending order. External/manual positions and orders are observed but never
+adopted, cancelled, flattened, or used to halt all trading.
+
+Backtest resolves the same selector over the document's declared instrument
+registry, treating that registry as the reproducible historical catalog
+snapshot while preserving the selector itself in the resolved run manifest.
+
+For declarative `LIMIT`, `time_in_force` is required and is preserved through
+the intent, checkpoint, and connector request. `live doctor` rejects a venue
+that does not declare the requested combination before initialization or order
+submission. A timed-out LIMIT is cancelled; this policy creates neither a
+semantic retry nor a MARKET fallback. `MARKET` must not state a TIF.
+
 ## The strategy: the one you already wrote
 
 There is nothing live in it. It is the `IStrategy` from

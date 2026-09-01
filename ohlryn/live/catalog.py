@@ -1,0 +1,77 @@
+"""Exchange-authoritative instrument catalogs with deterministic identity."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import dataclass
+from datetime import UTC, datetime
+
+from ohlryn.live.models import TimeInForce
+from ohlryn.models.trade import OrderType
+
+
+@dataclass(frozen=True, slots=True)
+class InstrumentCatalogEntry:
+    """One venue instrument in canonical and wire spelling."""
+
+    instrument_id: str
+    venue_symbol: str
+    quote: str
+    contract: str
+    status: str
+    order_types: frozenset[OrderType] = frozenset()
+    time_in_force: frozenset[TimeInForce] = frozenset()
+
+
+@dataclass(frozen=True, slots=True)
+class InstrumentCatalogSnapshot:
+    """One immutable catalog observation; identity covers content, not time."""
+
+    entries: tuple[InstrumentCatalogEntry, ...]
+    observed_at: datetime
+
+    def __post_init__(self) -> None:
+        if self.observed_at.tzinfo is None or self.observed_at.utcoffset() != UTC.utcoffset(None):
+            raise ValueError("instrument catalog observed_at must be UTC")
+        object.__setattr__(
+            self,
+            "entries",
+            tuple(sorted(self.entries, key=lambda entry: entry.instrument_id)),
+        )
+        if len({entry.instrument_id for entry in self.entries}) != len(self.entries):
+            raise ValueError("instrument catalog repeats an instrument_id")
+
+    @classmethod
+    def from_entries(
+        cls,
+        entries: tuple[InstrumentCatalogEntry, ...] | list[InstrumentCatalogEntry],
+        *,
+        observed_at: datetime | None = None,
+    ) -> InstrumentCatalogSnapshot:
+        return cls(
+            entries=tuple(sorted(entries, key=lambda entry: entry.instrument_id)),
+            observed_at=observed_at or datetime.now(UTC),
+        )
+
+    @property
+    def identity(self) -> str:
+        payload = [
+            {
+                "instrument_id": entry.instrument_id,
+                "venue_symbol": entry.venue_symbol,
+                "quote": entry.quote,
+                "contract": entry.contract,
+                "status": entry.status,
+                "order_types": sorted(value.value for value in entry.order_types),
+                "time_in_force": sorted(value.value for value in entry.time_in_force),
+            }
+            for entry in self.entries
+        ]
+        encoded = json.dumps(
+            payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")
+        return f"sha256:{hashlib.sha256(encoded).hexdigest()}"
+
+
+__all__ = ["InstrumentCatalogEntry", "InstrumentCatalogSnapshot"]

@@ -305,6 +305,26 @@ class LiveApplication:
             async with _venue_phase("opening the venue session"):
                 await venue.initialize()
 
+            if any(not shared.instrument_ids for shared in self._composition.config.strategies):
+                async with _venue_phase("reading the authoritative instrument catalog"):
+                    catalog = venue.get_instrument_catalog()
+                for handler in self._composition.strategies:
+                    resolve = getattr(handler, "resolve_instrument_universe", None)
+                    if callable(resolve):
+                        resolve(catalog, now=self._clock.now())
+                instruments = sorted(
+                    {
+                        instrument
+                        for handler in self._composition.strategies
+                        for instrument in getattr(handler, "instrument_ids", ())
+                    }
+                )
+                try:
+                    instrument_symbols = InstrumentSymbols.bind(instruments, venue.clean_symbol)
+                except ValueError as exc:
+                    raise LiveConfigError(str(exc)) from exc
+                self._instrument_symbols = instrument_symbols
+
             coordinator = LiveExecutionCoordinator(
                 venue,
                 repository,
@@ -413,6 +433,8 @@ class LiveApplication:
                 safety,
                 context,
                 recorder,
+                venue=venue,
+                costs=costs,
                 max_ticks=max_ticks,
             )
             await self._record(lambda: recorder.stopping(at=self._clock.now()))
@@ -445,7 +467,7 @@ class LiveApplication:
         except Exception:
             logger.exception("could not publish this run's observation state")
 
-    def _leverage_by_strategy(self) -> Mapping[str, int]:
+    def _leverage_by_strategy(self) -> Mapping[str | tuple[str, str], int]:
         """What each strategy declared, which a fill needs and does not carry.
 
         A fill says a quantity and a price. Turning that into the stake a
@@ -453,10 +475,18 @@ class LiveApplication:
         the only place that is stated is its own config.
         """
 
-        return {
-            handler.strategy_id: max(int(_sizing_leverage(handler)), 1)
-            for handler in self._composition.strategies
-        }
+        resolved: dict[str | tuple[str, str], int] = {}
+        for handler in self._composition.strategies:
+            resolved[handler.strategy_id] = max(int(_sizing_leverage(handler)), 1)
+            per_instrument = getattr(handler, "sizing_leverage_for", None)
+            if callable(per_instrument):
+                symbols = {
+                    *getattr(handler, "instrument_ids", ()),
+                    *getattr(handler, "configured_instrument_parameter_ids", ()),
+                }
+                for symbol in symbols:
+                    resolved[(handler.strategy_id, symbol)] = max(int(per_instrument(symbol)), 1)
+        return resolved
 
     def _execution_policy(self) -> ExecutionPolicy:
         """Keep an order recognisable for as long as its decision can be remade.
@@ -697,6 +727,8 @@ class LiveApplication:
         context: LiveContext,
         recorder: RuntimeObservationRecorder,
         *,
+        venue: IExchange,
+        costs: LiveCostLedger,
         max_ticks: int | None,
     ) -> int:
         interval = self._composition.config.runtime.tick_interval_seconds
@@ -706,6 +738,7 @@ class LiveApplication:
         while not self._stopping.is_set() and (max_ticks is None or ticks < max_ticks):
             started = loop.time()
             await self._record(lambda: recorder.tick_started(at=self._clock.now()))
+            await self._refresh_dynamic_universes(venue, costs, context, self._clock.now())
             await self._tick(coordinator, safety, context, self._clock.now())
             ticks += 1
             await self._record(
@@ -742,6 +775,44 @@ class LiveApplication:
                     self._stopping.wait(), timeout=interval - (elapsed % interval)
                 )
         return ticks
+
+    async def _refresh_dynamic_universes(
+        self,
+        venue: IExchange,
+        costs: LiveCostLedger,
+        context: LiveContext,
+        now: datetime,
+    ) -> None:
+        due: list[Any] = []
+        for handler in self._composition.strategies:
+            refresh_due = getattr(handler, "universe_refresh_due", None)
+            if callable(refresh_due) and refresh_due(now):
+                due.append(handler)
+        if not due:
+            return
+        async with _venue_phase("refreshing the authoritative instrument catalog"):
+            snapshot = venue.get_instrument_catalog()
+        before = {
+            instrument
+            for handler in self._composition.strategies
+            for instrument in getattr(handler, "instrument_ids", ())
+        }
+        for handler in due:
+            handler.resolve_instrument_universe(snapshot, now=now, context=context)
+        after = {
+            instrument
+            for handler in self._composition.strategies
+            for instrument in getattr(handler, "instrument_ids", ())
+        }
+        added = sorted(after - before)
+        if added:
+            try:
+                self._instrument_symbols.add(added, venue.clean_symbol)
+            except ValueError as exc:
+                raise LiveConfigError(str(exc)) from exc
+            costs.add_symbols(added)
+            async with _venue_phase("setting newly selected instruments' margin and leverage"):
+                await self._bind_margin(venue)
 
     async def _tick(
         self,
@@ -942,8 +1013,16 @@ class LiveApplication:
         mode = MarginMode(self._composition.config.account.margin_policy)
         bindings: dict[str, tuple[str, int, list[str]]] = {}
         for handler in self._composition.strategies:
-            leverage = max(int(_sizing_leverage(handler)), 1)
             for symbol in getattr(handler, "instrument_ids", ()):
+                per_instrument = getattr(handler, "sizing_leverage_for", None)
+                leverage = max(
+                    int(
+                        per_instrument(symbol)
+                        if callable(per_instrument)
+                        else _sizing_leverage(handler)
+                    ),
+                    1,
+                )
                 canonical = self._instrument_symbols.canonical(symbol)
                 key = self._instrument_symbols.correlation_key(canonical)
                 existing = bindings.get(key)

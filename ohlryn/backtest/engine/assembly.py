@@ -41,7 +41,17 @@ from typing import Any
 from ohlryn.backtest.engine.data import get_data_end_date, get_data_start_date
 from ohlryn.backtest.engine.loop import Backtester, StrategyRun
 from ohlryn.backtest.engine.market import MarketType
-from ohlryn.backtest.spec import BacktestSpec, MarginPolicy, MarginSpec, MarkPolicy
+from ohlryn.backtest.engine.parameters import (
+    StrategyParameterError,
+    validate_strategy_parameters,
+)
+from ohlryn.backtest.spec import (
+    BacktestSpec,
+    InstrumentSpec,
+    MarginPolicy,
+    MarginSpec,
+    MarkPolicy,
+)
 from ohlryn.calendar import get_calendar
 from ohlryn.strategy import (
     DiagnosticStatus,
@@ -62,14 +72,16 @@ _EXTERNAL_WORKSPACE = "external"
 # The strategy payload fields the engine actually reads. Everything else in the
 # open payload vocabulary belongs to a different runtime and is refused, so a
 # run cannot silently drop a field its author expected to matter.
-_REQUIRED_STRATEGY_FIELDS = frozenset({"id", "class_name", "instrument_ids"})
+_REQUIRED_STRATEGY_FIELDS = frozenset({"id", "class_name"})
 _OPTIONAL_STRATEGY_FIELDS = frozenset(
     {
+        "instrument_ids",
         "timeframe",
         "strategy_params",
         "pair_params",
         "capital_weight",
         "parameter_schedule",
+        "instrument_universe",
         # Which sessions this strategy's instruments have candles in. Stated on
         # the strategy because choosing what to trade is the strategy's job, and
         # read here to build the per-pair session map the loop walks.
@@ -170,7 +182,10 @@ def build_engine(
             "this runtime resolves no cash-account liquidation; state cross or isolated margin"
         )
 
-    payloads = [_strategy_payload(strategy.payload) for strategy in spec.strategies]
+    payloads = [
+        _strategy_payload(strategy.payload, instruments=spec.instruments)
+        for strategy in spec.strategies
+    ]
     strategy_types = _load_strategy_types(
         resolved_workspace, {payload["class_name"] for payload in payloads}
     )
@@ -309,7 +324,9 @@ def _rate(component: Any) -> float:
     return float(component.rate) if component.enabled else 0.0
 
 
-def _strategy_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
+def _strategy_payload(
+    payload: Mapping[str, Any], *, instruments: tuple[InstrumentSpec, ...]
+) -> dict[str, Any]:
     declared = dict(payload)
     declared.setdefault("timeframe", _declared_timeframe(declared))
     missing = sorted(_REQUIRED_STRATEGY_FIELDS - set(declared))
@@ -321,8 +338,15 @@ def _strategy_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
             f"this runtime does not read strategy field {unread[0]!r}; a declared "
             f"field it never applies would change nothing and say otherwise"
         )
-    instruments = declared["instrument_ids"]
-    if not isinstance(instruments, (list, tuple)) or not instruments:
+    fixed = declared.get("instrument_ids")
+    universe = declared.get("instrument_universe")
+    if (fixed is None) == (universe is None):
+        raise EngineAssemblyError(
+            "strategy must state exactly one of instrument_ids or instrument_universe"
+        )
+    if universe is not None:
+        declared["instrument_ids"] = _resolve_historical_universe(universe, instruments)
+    elif not isinstance(fixed, (list, tuple)) or not fixed:
         raise EngineAssemblyError("strategy instrument_ids must be a non-empty list")
     for field in ("id", "class_name", "timeframe"):
         _required_text(declared, field, "strategy")
@@ -342,6 +366,53 @@ def _strategy_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
     if weight is not None and not _is_positive_number(weight):
         raise EngineAssemblyError("strategy capital_weight must be a number above zero")
     return declared
+
+
+def _resolve_historical_universe(
+    value: object, instruments: tuple[InstrumentSpec, ...]
+) -> list[str]:
+    """Resolve a live selector over the backtest's declared historical snapshot."""
+
+    if not isinstance(value, Mapping):
+        raise EngineAssemblyError("strategy instrument_universe must be an object")
+    allowed = {"source", "quote", "contract", "status", "refresh_interval_seconds"}
+    unknown = sorted(set(value) - allowed)
+    if unknown:
+        raise EngineAssemblyError(f"unknown strategy instrument_universe field: {unknown[0]}")
+    expected = {
+        "source": "exchange",
+        "contract": "perpetual",
+        "status": "trading",
+    }
+    for field, required in expected.items():
+        if value.get(field) != required:
+            raise EngineAssemblyError(f"strategy instrument_universe {field} must be {required!r}")
+    quote = value.get("quote")
+    if type(quote) is not str or not quote.strip():
+        raise EngineAssemblyError("strategy instrument_universe quote must be non-empty")
+    refresh = value.get("refresh_interval_seconds")
+    if type(refresh) is not int or refresh < 1:
+        raise EngineAssemblyError(
+            "strategy instrument_universe refresh_interval_seconds must be positive"
+        )
+    selected = sorted(
+        instrument.id
+        for instrument in instruments
+        if instrument.instrument_type.value == "perpetual"
+        and instrument.settlement_currency == quote
+        and _quote_of(instrument.id) == quote
+    )
+    if not selected:
+        raise EngineAssemblyError(
+            "strategy instrument_universe matched no instruments in the backtest registry"
+        )
+    return selected
+
+
+def _quote_of(instrument_id: str) -> str | None:
+    _base, separator, remainder = instrument_id.partition("/")
+    quote, colon, settlement = remainder.partition(":")
+    return quote if separator and colon and quote == settlement else None
 
 
 def _require_schedule_shape(schedule: object) -> None:
@@ -465,73 +536,13 @@ def _plain(value: Any) -> Any:
     return value
 
 
-def _declared_parameter_type(default: Any, value: Any) -> str | None:
-    """Name the type a parameter must arrive as, or None when the value fits.
-
-    The class default carries the type as well as the value. A default of
-    ``None`` carries no type, so it constrains nothing.
-    """
-
-    if default is None:
-        return None
-    if isinstance(default, bool):
-        return None if isinstance(value, bool) else "a boolean"
-    # bool is an int in Python, so every numeric case excludes it explicitly.
-    if isinstance(default, int):
-        fits = isinstance(value, int) and not isinstance(value, bool)
-        return None if fits else "an integer"
-    if isinstance(default, float):
-        fits = isinstance(value, (int, float)) and not isinstance(value, bool)
-        return None if fits else "a number"
-    if isinstance(default, str):
-        return None if isinstance(value, str) else "a string"
-    if isinstance(default, Mapping):
-        return None if isinstance(value, Mapping) else "an object"
-    if isinstance(default, (list, tuple)):
-        return None if isinstance(value, (list, tuple)) else "an array"
-    return None
-
-
 def _require_declared_parameters(
     strategy_cls: type[IStrategy], params: Mapping[str, Any], label: str
 ) -> None:
-    """Refuse parameters the strategy class does not declare, or declares otherwise.
-
-    A parameter is configurable only where the class declares it, and the
-    declaration is also the type it must arrive as. That makes the class the one
-    source of a parameter's existence and shape. Without it the assignment still
-    succeeds -- a typo attaches an attribute nothing reads, and a value of the
-    wrong type reaches a comparison it can never satisfy -- and the run reports
-    the class defaults as though they had been configured.
-
-    Values reach a strategy three ways: the payload's own parameters, an
-    instrument's overrides, and each window of a schedule. All three are held
-    here, because a key is no more configurable for arriving later.
-    """
-
-    for key in sorted(params):
-        if key.startswith("_"):
-            raise EngineAssemblyError(f"{label} cannot set the private attribute {key}")
-        if key == "param_schedule":
-            # The contract declares it as an ordinary attribute, so it satisfies
-            # every check below and lands on the instance like any other value:
-            # past the window checks, and over whatever `parameter_schedule` had
-            # already put there. A document stating a schedule twice then runs to
-            # completion with one of them silently winning on assignment order.
-            raise EngineAssemblyError(
-                f"{label} sets param_schedule; state a schedule as parameter_schedule, "
-                f"which is the field this runtime reads"
-            )
-        if not hasattr(strategy_cls, key):
-            raise EngineAssemblyError(
-                f"{label} sets {key}, which {strategy_cls.__name__} does not declare"
-            )
-        default = getattr(strategy_cls, key)
-        if callable(default):
-            raise EngineAssemblyError(f"{label} cannot replace the callable {key}")
-        expected = _declared_parameter_type(default, params[key])
-        if expected is not None:
-            raise EngineAssemblyError(f"{label} sets {key} to a value that is not {expected}")
+    try:
+        validate_strategy_parameters(strategy_cls, params, label=label)
+    except StrategyParameterError as exc:
+        raise EngineAssemblyError(str(exc)) from exc
 
 
 def _require_configurable_parameters(
@@ -544,8 +555,9 @@ def _require_configurable_parameters(
     _require_declared_parameters(strategy_cls, payload.get("strategy_params") or {}, label)
 
     traded = set(payload["instrument_ids"])
+    dynamic = payload.get("instrument_universe") is not None
     for instrument_id, overrides in (payload.get("pair_params") or {}).items():
-        if instrument_id not in traded:
+        if not dynamic and instrument_id not in traded:
             raise EngineAssemblyError(f"{label} overrides {instrument_id}, which it does not trade")
         _require_declared_parameters(strategy_cls, overrides, f"{label} overriding {instrument_id}")
 
@@ -560,53 +572,10 @@ def _require_configurable_parameters(
 def _require_schedulable_parameters(
     strategy_cls: type[IStrategy], params: Mapping[str, Any], label: str
 ) -> None:
-    """Hold a schedule to the scheduling contract the strategy class declares.
-
-    ``parameter_contracts`` is the strategy's own statement of which parameters
-    a schedule may move, and of what a move costs -- whether it only changes a
-    runtime read or invalidates indicator state. A strategy that states
-    ``schedulable: False`` and is scheduled anyway is being run outside the
-    contract it published, and the run would report the swapped values as
-    though the author had allowed them.
-
-    Once a class declares contracts, the declaration is the whole statement:
-    a parameter it does not name is not schedulable either, because a class
-    that listed what a schedule may move did not leave the rest open. A class
-    declaring no contracts constrains nothing here, and the legacy
-    ``indicator_param_keys`` list still names the recompute effect for it.
-    """
-
-    contracts = strategy_cls.parameter_contracts
-    if not contracts:
-        return
-    for key in sorted(params):
-        contract = contracts.get(key)
-        if contract is None:
-            raise EngineAssemblyError(
-                f"{label} schedules {key}, which {strategy_cls.__name__} does not "
-                f"declare a scheduling contract for"
-            )
-        if not contract["schedulable"]:
-            raise EngineAssemblyError(
-                f"{label} schedules {key}, which {strategy_cls.__name__} declares "
-                f"is not schedulable"
-            )
-        expected = "a boolean" if contract["kind"] == "boolean" else "a number"
-        if _contract_kind_of(params[key]) != contract["kind"]:
-            raise EngineAssemblyError(
-                f"{label} sets {key} to a value that is not {expected}, "
-                f"which is the kind {strategy_cls.__name__} declares for it"
-            )
-
-
-def _contract_kind_of(value: Any) -> str | None:
-    """Name a value's scheduling kind, or None when it is neither."""
-
-    if isinstance(value, bool):
-        return "boolean"
-    if isinstance(value, (int, float)):
-        return "number"
-    return None
+    try:
+        validate_strategy_parameters(strategy_cls, params, label=label, scheduled=True)
+    except StrategyParameterError as exc:
+        raise EngineAssemblyError(str(exc)) from exc
 
 
 def _strategy_run(

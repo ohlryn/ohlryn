@@ -1,0 +1,81 @@
+{
+  "schema_version": 1,
+  "workspace": {"source": "external", "path": "workspace"},
+  "account": {
+    "settlement_currency": "USDT",
+    "initial_cash": 10000,
+    "margin": {"policy": "cross", "max_leverage": 3, "short_enabled": true}
+  },
+  "venue": {
+    "exchange": "fixture",
+    "market": "futures",
+    "position_mode": "one-way",
+    "connector": "fixture_venue:make_connector",
+    "credentials": {
+      "api_key_env": "OHLRYN_FIXTURE_API_KEY",
+      "secret_key_env": "OHLRYN_FIXTURE_SECRET_KEY"
+    }
+  },
+  "instruments": [
+    {
+      "id": "BTC/USDT:USDT",
+      "currency": "BTC",
+      "settlement_currency": "USDT",
+      "type": "perpetual",
+      "multiplier": 1
+    },
+    {
+      "id": "ETH/USDT:USDT",
+      "currency": "ETH",
+      "settlement_currency": "USDT",
+      "type": "perpetual",
+      "multiplier": 1
+    }
+  ],
+  "execution_policy": {
+    "event_order": "candle_event_order_v1",
+    "orders": {
+      "order_type": "LIMIT",
+      "time_in_force": "GTC",
+      "timeout_seconds": 60
+    }
+  },
+  "cost_model": {
+    "commission": {"enabled": true, "model": "proportional", "rate": 0.0005},
+    "slippage": {"enabled": false, "model": "none", "rate": 0},
+    "funding": {"enabled": false}
+  },
+  "mark_policy": {"policy": "position_worst"},
+  "liquidation_policy": {"maintenance_margin_rate": 0.005},
+  "data": {"dir": "data", "exchange": "fixture", "market_type": "crypto"},
+  "runtime": {"directory": "runtime", "orders": "disabled"},
+  "strategies": [
+    {
+      "id": "production",
+      "class_name": "ProductionStrategy",
+      "instrument_universe": {
+        "source": "exchange",
+        "quote": "USDT",
+        "contract": "perpetual",
+        "status": "trading",
+        "refresh_interval_seconds": 300
+      },
+      "data_requirements": {
+        "primary_timeframe": "1h",
+        "informative_timeframes": [],
+        "required_history_bars": 20,
+        "event_timing": "closed-candle-only"
+      },
+      "strategy_params": {"lookback": 20, "threshold": 1.5},
+      "pair_params": {"ETH/USDT:USDT": {"threshold": 2.5}},
+      "parameter_schedule": [
+        {
+          "start": "2026-09-01T00:00:00+00:00",
+          "end": "2026-09-02T00:00:00+00:00",
+          "params": {"lookback": 30}
+        }
+      ],
+      "calendar": "always_open"
+    }
+  ]
+}

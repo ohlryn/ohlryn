@@ -1035,6 +1035,27 @@ def with_instruments_client(*responses):
     return client, session
 
 
+def test_exchange_info_is_exposed_as_a_canonical_catalog_snapshot() -> None:
+    client, _ = client_with()
+    payload = exchange_info()
+    payload["symbols"][0].update(
+        {
+            "baseAsset": "BTC",
+            "quoteAsset": "USDT",
+            "orderTypes": ["LIMIT", "MARKET", "A_FUTURE_TYPE"],
+            "timeInForce": ["GTC", "IOC", "A_FUTURE_TIF"],
+        }
+    )
+    with_instruments(client, payload)
+
+    snapshot = client.get_instrument_catalog()
+
+    assert [entry.instrument_id for entry in snapshot.entries] == ["BTC/USDT:USDT"]
+    assert snapshot.entries[0].status == "trading"
+    assert snapshot.entries[0].order_types == frozenset({OrderType.LIMIT, OrderType.MARKET})
+    assert snapshot.entries[0].time_in_force == frozenset({TimeInForce.GTC, TimeInForce.IOC})
+
+
 async def test_orders_missing_their_fill_figures_are_completed_in_one_extra_call() -> None:
     """``allOrders`` can report filled orders with no average price.
 

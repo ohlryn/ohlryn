@@ -7,6 +7,13 @@ default. The only public identifier is currently `candle_event_order_v1`, resolv
 as an immutable `ExecutionPolicySpec`. Missing fields, extra fields, and unknown
 policy identifiers fail before execution.
 
+A live bot may additionally declare `execution_policy.orders` with
+`order_type` (`MARKET` or `LIMIT`) and a positive `timeout_seconds`. `LIMIT`
+also requires a connector-supported `time_in_force`; `MARKET` forbids one.
+Backtest preserves this object in the resolved spec and fingerprint but does
+not simulate queue time. Live sends the TIF exactly, cancels at the timeout,
+and never converts that LIMIT to MARKET or creates a semantic retry.
+
 `ohlryn.backtest.resolve_execution_stage_order` exposes the deterministic stage
 precedence for later engine use. Its complete order is:
 

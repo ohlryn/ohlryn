@@ -10,9 +10,9 @@ from types import MappingProxyType
 _CANONICAL_ID = re.compile(r"[A-Z0-9]+/(?P<quote>[A-Z0-9]+):(?P=quote)")
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class InstrumentSymbols:
-    """One immutable bidirectional map for a configured live run.
+    """One bidirectional map for a configured live run.
 
     Connectors keep parsing the venue's raw ``symbol`` field.  Account and
     order observations cross this registry at the application boundary, where
@@ -55,6 +55,24 @@ class InstrumentSymbols:
         """An empty registry for direct coordinator consumers without config."""
 
         return cls(MappingProxyType({}), MappingProxyType({}))
+
+    def add(self, canonical_ids: Sequence[str], venue_symbol: Callable[[str], str]) -> None:
+        """Extend the registry after an exchange-authoritative catalog refresh."""
+
+        extension = self.bind(canonical_ids, venue_symbol)
+        aliases = dict(self._canonical_by_alias)
+        venues = dict(self._venue_by_canonical)
+        for alias, canonical in extension._canonical_by_alias.items():
+            held = aliases.get(alias)
+            if held is not None and held != canonical:
+                raise ValueError(
+                    "configured instrument ids collapse to the same venue symbol: "
+                    f"{held!r} and {canonical!r} -> {alias!r}"
+                )
+            aliases[alias] = canonical
+        venues.update(extension._venue_by_canonical)
+        self._canonical_by_alias = MappingProxyType(aliases)
+        self._venue_by_canonical = MappingProxyType(venues)
 
     def canonical(self, symbol: str) -> str:
         """Return the configured id for a known alias, otherwise ``symbol``."""

@@ -200,8 +200,24 @@ def _authorized_composition(tmp_path: Path):
                 "run_id": "verified",
                 "engine_version": __version__,
                 "strategy_fingerprints": {"probe": attested.source_only},
+                "spec": {"strategies": [document["strategies"][0]]},
             }
         ),
         encoding="utf-8",
     )
     return compose_live_run(load_live_run_config(config))
+
+
+def test_verified_identity_includes_resolved_strategy_and_pair_parameters(tmp_path: Path) -> None:
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.errors import LiveVerificationError
+
+    composition = _authorized_composition(tmp_path)
+    path = composition.config.config_path
+    document = json.loads(path.read_text(encoding="utf-8"))
+    document["strategies"][0]["pair_params"] = {"BTC/USDT:USDT": {"custom_leverage": 2}}
+    path.write_text(json.dumps(document), encoding="utf-8")
+
+    with pytest.raises(LiveVerificationError, match="resolved parameters"):
+        compose_live_run(load_live_run_config(path))

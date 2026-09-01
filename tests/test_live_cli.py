@@ -18,12 +18,23 @@ from ohlryn.cli import main
 _DEMO_PLUGIN = '''
 """An in-process venue and strategy, for a run that must not reach a network."""
 
-from ohlryn.live import ExchangeOrder, IExchange, OrderStatus
+from datetime import UTC, datetime, timedelta
+
+from ohlryn.live import (
+    ExchangeOrder,
+    IExchange,
+    InstrumentCatalogEntry,
+    InstrumentCatalogSnapshot,
+    OrderStatus,
+    TimeInForce,
+)
+from ohlryn.models.trade import OrderType
 
 
 class DemoVenue(IExchange):
     name = "demo"
     REQUIRED_CREDENTIALS = ("api_key", "secret_key")
+    INSTRUMENT_CATALOG_SUPPORTED = True
 
     def __init__(self, **credentials):
         self.credentials = credentials
@@ -38,6 +49,13 @@ class DemoVenue(IExchange):
     def get_min_order_quantity(self, symbol): return 0.001
     def get_min_notional_value(self, symbol): return 5.0
     def get_price_precision(self, symbol): return 2
+    def get_instrument_catalog(self):
+        return InstrumentCatalogSnapshot.from_entries([
+            InstrumentCatalogEntry("BTC/USDT:USDT", "BTCUSDT", "USDT", "perpetual", "trading"),
+            InstrumentCatalogEntry("ETH/USDT:USDT", "ETHUSDT", "USDT", "perpetual", "trading"),
+        ], observed_at=datetime(2026, 9, 1, tzinfo=UTC))
+    def supported_time_in_force(self, order_type):
+        return frozenset({TimeInForce.GTC}) if order_type is OrderType.LIMIT else frozenset()
 
     async def set_leverage(self, symbol, leverage): return None
     async def set_margin_mode(self, symbol, margin_mode): return None
@@ -47,7 +65,16 @@ class DemoVenue(IExchange):
 
     async def fetch_ohlcv(self, symbol, timeframe, limit=1000, since=None):
         import pandas as pd
-        return pd.DataFrame(columns=["date", "open", "high", "low", "close", "volume"])
+        opened = datetime.now(tz=UTC).replace(minute=0, second=0, microsecond=0)
+        dates = [opened - timedelta(hours=offset) for offset in reversed(range(limit))]
+        return pd.DataFrame({
+            "date": pd.DatetimeIndex(dates),
+            "open": [100.0] * limit,
+            "high": [101.0] * limit,
+            "low": [99.0] * limit,
+            "close": [100.0] * limit,
+            "volume": [1.0] * limit,
+        })
 
     async def get_current_price(self, symbol): return 100.0
 
@@ -288,6 +315,99 @@ def test_live_doctor_answers_for_a_config_without_reaching_a_venue(
     # 해석된 credential은 어디에도 나타나지 않는다.
     assert "demo-key" not in out
     assert "demo-secret" not in out
+
+
+def test_live_doctor_reports_a_supported_limit_policy_without_opening_the_venue(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    monkeypatch.setenv("OHLRYN_DEMO_API_KEY", "demo-key")
+    monkeypatch.setenv("OHLRYN_DEMO_SECRET_KEY", "demo-secret")
+    config = _offline_run(
+        tmp_path,
+        config={
+            "execution_policy": {
+                "event_order": "candle_event_order_v1",
+                "orders": {
+                    "order_type": "LIMIT",
+                    "time_in_force": "GTC",
+                    "timeout_seconds": 60,
+                },
+            }
+        },
+    )
+
+    assert main(["live", "doctor", "--config", str(config)]) == 0
+    out = capsys.readouterr().out
+    assert "primary orders LIMIT/GTC, timeout 60s; no retry or MARKET fallback" in out
+
+
+def test_live_doctor_refuses_an_unsupported_limit_tif_before_any_order(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    monkeypatch.setenv("OHLRYN_DEMO_API_KEY", "demo-key")
+    monkeypatch.setenv("OHLRYN_DEMO_SECRET_KEY", "demo-secret")
+    config = _offline_run(
+        tmp_path,
+        config={
+            "execution_policy": {
+                "event_order": "candle_event_order_v1",
+                "orders": {
+                    "order_type": "LIMIT",
+                    "time_in_force": "FOK",
+                    "timeout_seconds": 60,
+                },
+            }
+        },
+    )
+
+    assert main(["live", "doctor", "--config", str(config)]) == 1
+    assert "does not support LIMIT/FOK" in capsys.readouterr().out
+
+
+def test_live_doctor_accepts_a_dynamic_universe_without_querying_the_exchange(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    monkeypatch.setenv("OHLRYN_DEMO_API_KEY", "demo-key")
+    monkeypatch.setenv("OHLRYN_DEMO_SECRET_KEY", "demo-secret")
+    config = _offline_run(tmp_path)
+    document = json.loads(config.read_text(encoding="utf-8"))
+    strategy = document["strategies"][0]
+    strategy.pop("instrument_ids")
+    strategy["instrument_universe"] = {
+        "source": "exchange",
+        "quote": "USDT",
+        "contract": "perpetual",
+        "status": "trading",
+        "refresh_interval_seconds": 300,
+    }
+    config.write_text(json.dumps(document), encoding="utf-8")
+
+    assert main(["live", "doctor", "--config", str(config)]) == 0
+    out = capsys.readouterr().out
+    assert "instruments exchange catalog where quote=USDT" in out
+    assert "dynamic price streams are bound after the exchange catalog is resolved" in out
+
+    assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
+
+
+def test_live_doctor_refuses_an_invalid_parameter_schedule_before_runtime(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    monkeypatch.setenv("OHLRYN_DEMO_API_KEY", "demo-key")
+    monkeypatch.setenv("OHLRYN_DEMO_SECRET_KEY", "demo-secret")
+    config = _offline_run(tmp_path)
+    document = json.loads(config.read_text(encoding="utf-8"))
+    document["strategies"][0]["parameter_schedule"] = [
+        {
+            "start": "2026-09-02T00:00:00Z",
+            "end": "2026-09-01T00:00:00Z",
+            "params": {"can_short": False},
+        }
+    ]
+    config.write_text(json.dumps(document), encoding="utf-8")
+
+    assert main(["live", "doctor", "--config", str(config)]) == 1
+    assert "must start before it ends" in capsys.readouterr().out
 
 
 def test_live_doctor_says_what_verifying_a_run_did_not_prove(

@@ -43,6 +43,7 @@ from typing import Any
 
 import pandas as pd
 
+from ohlryn.application.live.bot_config import LiveOrderPolicy
 from ohlryn.application.live.driven_capabilities import (
     DRIVER_CAPABILITY,
     preflight_driven_strategy,
@@ -56,13 +57,22 @@ from ohlryn.application.live.driven_services import (
 from ohlryn.application.live.errors import LiveConfigError, LivePluginError
 from ohlryn.application.live.shared_config import (
     PROTECTIVE_PLACEMENTS,
+    InstrumentUniverse,
     StrategyDataRequirements,
 )
 from ohlryn.application.live.tick import CancelOrder, LiveContext, OrderCommand, SubmitOrder
 from ohlryn.backtest._validation import SpecValidationError
 from ohlryn.backtest.engine.numbers import exact_number
 from ohlryn.backtest.engine.orders import EntryTarget
-from ohlryn.backtest.engine.schedule_params import build_parameter_schedule
+from ohlryn.backtest.engine.parameters import (
+    StrategyParameterError,
+    auto_convert_strategy_params,
+    validate_strategy_parameters,
+)
+from ohlryn.backtest.engine.schedule_params import (
+    ScheduleContractError,
+    build_parameter_schedule,
+)
 from ohlryn.backtest.execution import (
     ResolvedOrder,
     resolve_long_entry_target_fill_price,
@@ -78,6 +88,7 @@ from ohlryn.live import (
     CONDITIONAL_ORDER_TYPES,
     ExecutionOrderRole,
     ExecutionOrderSnapshot,
+    InstrumentCatalogSnapshot,
     OrderIntent,
     OrderSide,
     StrategyRisk,
@@ -180,13 +191,17 @@ class LiveStrategyDriver:
         strategy_id: str,
         strategy_type: type[IStrategy],
         params: Mapping[str, Any],
+        pair_params: Mapping[str, Mapping[str, Any]] | None = None,
         instrument_ids: Sequence[str],
+        instrument_universe: InstrumentUniverse | None = None,
         requirements: StrategyDataRequirements,
         capital_weight: float,
         calendar: TradingCalendar | None = None,
         stop_loss_placement: str = "local",
         take_profit_placement: str = "local",
         entry_lead_seconds: float = 0.0,
+        parameter_schedule: Sequence[Mapping[str, Any]] | None = None,
+        order_policy: LiveOrderPolicy | None = None,
     ) -> None:
         if not isinstance(strategy_type, type) or not issubclass(strategy_type, IStrategy):
             raise LivePluginError(
@@ -202,7 +217,7 @@ class LiveStrategyDriver:
                 f"a driven strategy_id must not contain ':' while legacy order IDs are "
                 f"supported: {strategy_id!r}"
             )
-        if not instrument_ids:
+        if not instrument_ids and instrument_universe is None:
             raise LiveConfigError(f"strategy {strategy_id!r} drives no instruments")
         require_capabilities([DRIVER_CAPABILITY])
         preflight_driven_strategy(strategy_type)
@@ -216,6 +231,9 @@ class LiveStrategyDriver:
         # two would stop predicting each other for a reason no reader would
         # find in the strategy.
         self._instrument_ids = tuple(sorted(instrument_ids))
+        self._instrument_universe = instrument_universe
+        self._universe_snapshot_identity: str | None = None
+        self._universe_refresh_at: datetime | None = None
         if stop_loss_placement not in PROTECTIVE_PLACEMENTS:
             raise LiveConfigError(
                 f"stop loss placement must be one of {list(PROTECTIVE_PLACEMENTS)}"
@@ -272,19 +290,69 @@ class LiveStrategyDriver:
         # cursor can give -- including its negative ones.
         self._schedule_index = _NO_INTERVAL_YET
         self._base_parameters: dict[str, Any] = {}
-        self._strategy = strategy_type(
-            timeframe=requirements.primary_timeframe,
-            trade_executor=self._executor,
-            data_provider=UnboundDataProvider(),  # type: ignore[arg-type]
-            repository=self._repository,
+        self._base_parameters_by_strategy: dict[int, dict[str, Any]] = {}
+        self._declared_parameter_schedule = (
+            None
+            if parameter_schedule is None
+            else tuple(dict(entry) for entry in parameter_schedule)
         )
-        for key, value in dict(params).items():
-            if not hasattr(self._strategy, key):
-                raise LiveConfigError(
-                    f"strategy {strategy_id!r} was given a parameter it does not declare: {key!r}"
+        self._order_policy = order_policy
+        overrides = pair_params or {}
+        try:
+            validate_strategy_parameters(strategy_type, params, label=f"strategy {strategy_id!r}")
+            for instrument_id, parameters in overrides.items():
+                validate_strategy_parameters(
+                    strategy_type,
+                    parameters,
+                    label=f"strategy {strategy_id!r} overriding {instrument_id}",
                 )
-            setattr(self._strategy, key, value)
-        self._strategy.strategy_id = strategy_id
+        except StrategyParameterError as exc:
+            raise LiveConfigError(str(exc)) from exc
+
+        def build(parameters: Mapping[str, Any]) -> IStrategy:
+            strategy = strategy_type(
+                timeframe=requirements.primary_timeframe,
+                trade_executor=self._executor,
+                data_provider=UnboundDataProvider(),  # type: ignore[arg-type]
+                repository=self._repository,
+            )
+            converted = auto_convert_strategy_params(strategy, dict(parameters))
+            for key, value in converted.items():
+                if not hasattr(strategy, key):
+                    raise LiveConfigError(
+                        f"strategy {strategy_id!r} was given a parameter it does not "
+                        f"declare: {key!r}"
+                    )
+                setattr(strategy, key, value)
+            strategy.strategy_id = strategy_id
+            preflight_strategy(strategy)
+            preflight_driven_strategy(strategy)
+            return strategy
+
+        self._default_strategy = build(params)
+        self._strategy = self._default_strategy
+        unknown_overrides = sorted(set(overrides) - set(self._instrument_ids))
+        if self._instrument_universe is None and unknown_overrides:
+            raise LiveConfigError(
+                f"strategy {strategy_id!r} has pair_params for unselected instrument "
+                f"{unknown_overrides[0]!r}"
+            )
+        override_strategies = {
+            instrument_id: build({**dict(params), **dict(parameters)})
+            for instrument_id, parameters in overrides.items()
+        }
+        self._strategy_by_instrument: dict[str, IStrategy] = {}
+        for instrument_id in self._instrument_ids:
+            self._strategy_by_instrument[instrument_id] = override_strategies.get(
+                instrument_id, self._strategy
+            )
+        self._strategies = tuple(
+            {
+                id(strategy): strategy
+                for strategy in (self._default_strategy, *override_strategies.values())
+            }.values()
+        )
+        self._override_strategies = override_strategies
         # Chosen once, from the built instance, the way the loop decides it:
         # a strategy ranks if it wrote a ranking callback or declared a cap on
         # how many positions it may hold at a time.
@@ -292,12 +360,9 @@ class LiveStrategyDriver:
             type(self._strategy).rank_candidates is not IStrategy.rank_candidates
             or self._strategy.max_open_trades is not None
         )
-        # Both checks run again on the built instance, because only the
-        # instance carries what its constructor assigned: a callback bound onto
-        # ``self`` is a declaration the class does not show. The manifest check
-        # is the same one the backtest applies, for the same reason.
-        preflight_strategy(self._strategy)
-        preflight_driven_strategy(self._strategy)
+        # Every built instance was held to both preflights above, because only
+        # the instance carries callbacks bound by its constructor.
+        self._bind_schedule()
 
     @property
     def decision_retention(self) -> timedelta:
@@ -336,17 +401,19 @@ class LiveStrategyDriver:
             clock=lambda: self._now,
         )
         self._view = StrategyDataView(self._provider, clock=self._data_as_of)
-        self._strategy.dp = self._view  # type: ignore[assignment]
+        for strategy in self._strategies:
+            strategy.dp = self._view  # type: ignore[assignment]
         # Swapped in the same place and for the same reason as the data view:
         # a strategy is built while the run is still being assembled, and what
         # it will read from does not exist until the run owns its directory.
-        self._strategy.repository = context.store
-        self._bind_schedule()
+        for strategy in self._strategies:
+            strategy.repository = context.store
         await self._bind_capital(context)
         await self._prefetch()
         await self._report_stray_conditionals(context)
         await self._report_open_positions(context)
-        await self._strategy.bot_start()
+        for strategy in self._strategies:
+            await strategy.bot_start()
 
     async def _bind_capital(self, context: LiveContext) -> None:
         """Give this strategy its share of what the account actually holds.
@@ -384,15 +451,31 @@ class LiveStrategyDriver:
         intervals are read the same way.
         """
 
-        declared = self._strategy.param_schedule
+        declared = (
+            self._strategy.param_schedule
+            if self._declared_parameter_schedule is None
+            else self._declared_parameter_schedule
+        )
         if not declared:
             return
-        self._schedule = build_parameter_schedule(
-            declared,
-            strategy_id=self.strategy_id,
-            indicator_param_keys=self._strategy.indicator_param_keys,
-            parameter_contracts=type(self._strategy).parameter_contracts,
-        )
+        try:
+            for index, entry in enumerate(declared):
+                validate_strategy_parameters(
+                    type(self._default_strategy),
+                    entry["params"],
+                    label=f"strategy {self.strategy_id!r} in schedule window {index}",
+                    scheduled=True,
+                )
+            self._schedule = build_parameter_schedule(
+                declared,
+                strategy_id=self.strategy_id,
+                indicator_param_keys=self._strategy.indicator_param_keys,
+                parameter_contracts=type(self._strategy).parameter_contracts,
+            )
+        except (KeyError, ScheduleContractError, StrategyParameterError) as exc:
+            raise LiveConfigError(
+                f"strategy {self.strategy_id!r} has invalid schedule: {exc}"
+            ) from exc
         if "custom_leverage" in self._schedule.scheduled_keys:
             # The venue is set to one leverage before the first tick and the
             # account holds it for the whole run. A schedule that moved it
@@ -408,9 +491,11 @@ class LiveStrategyDriver:
         self._schedule_cursor = ParameterScheduleCursor(self._schedule)
         # What applies before any interval has started, captured before
         # anything is put in effect.
-        self._base_parameters = {
-            key: getattr(self._strategy, key) for key in self._schedule.scheduled_keys
+        self._base_parameters_by_strategy = {
+            id(strategy): {key: getattr(strategy, key) for key in self._schedule.scheduled_keys}
+            for strategy in self._strategies
         }
+        self._base_parameters = self._base_parameters_by_strategy[id(self._strategy)]
 
     def _last_started_interval(self, schedule: ParameterSchedule) -> int | None:
         """The latest interval that has already begun, or ``None`` before the first.
@@ -473,16 +558,16 @@ class LiveStrategyDriver:
                     self._now.isoformat(),
                     schedule.entries[held].start.isoformat(),
                 )
-        parameters = (
-            {**self._base_parameters, **schedule.entries[held].parameters}
-            if held is not None
-            else self._base_parameters
-        )
-        changed = {
-            key for key, value in parameters.items() if getattr(self._strategy, key) != value
-        }
-        for key, value in parameters.items():
-            setattr(self._strategy, key, value)
+        changed: set[str] = set()
+        parameters: Mapping[str, Any] = {}
+        for strategy in self._strategies:
+            base = self._base_parameters_by_strategy[id(strategy)]
+            parameters = {**base, **schedule.entries[held].parameters} if held is not None else base
+            changed.update(
+                key for key, value in parameters.items() if getattr(strategy, key) != value
+            )
+            for key, value in parameters.items():
+                setattr(strategy, key, value)
         if not changed:
             return
         logger.info(
@@ -543,7 +628,6 @@ class LiveStrategyDriver:
                     symbol,
                     order.order_id,
                 )
-        await self._strategy.bot_start()
 
     def _report_shortfall(
         self,
@@ -613,7 +697,7 @@ class LiveStrategyDriver:
 
         declared = max(
             self._requirements.required_history_bars,
-            self._strategy.warmup_bars,
+            *(strategy.warmup_bars for strategy in self._strategies),
             1,
         )
         return declared + 1
@@ -664,6 +748,7 @@ class LiveStrategyDriver:
         self._apply_schedule()
         commands: list[OrderCommand] = []
         for symbol in self._instrument_ids:
+            self._strategy = self._strategy_by_instrument[symbol]
             try:
                 commands.extend(await self._instrument_tick(context, symbol))
             except SpecValidationError:
@@ -694,6 +779,7 @@ class LiveStrategyDriver:
         only be applied here, after the walk rather than during it.
         """
 
+        self._strategy = self._strategy_by_instrument[self._candidates[0].pair]
         ranked = await self._strategy.rank_candidates(
             current_time=self._now, candidates=list(self._candidates)
         )
@@ -705,6 +791,7 @@ class LiveStrategyDriver:
                 break
             if context.ledger.position(candidate.pair, self.strategy_id) is not None:
                 continue
+            self._strategy = self._strategy_by_instrument[candidate.pair]
             if not await self._strategy.confirm_trade_entry(
                 current_time=self._now, pair=candidate.pair, side=candidate.side
             ):
@@ -736,7 +823,8 @@ class LiveStrategyDriver:
     async def stop(self) -> None:
         """Release whatever ``bot_start`` acquired, on every shutdown path."""
 
-        await self._strategy.bot_end()
+        for strategy in self._strategies:
+            await strategy.bot_end()
 
     # ---- one instrument, one tick ----------------------------------------
 
@@ -747,10 +835,79 @@ class LiveStrategyDriver:
         return self._instrument_ids
 
     @property
+    def universe_snapshot_identity(self) -> str | None:
+        """The exact exchange catalog used by the latest universe resolution."""
+
+        return self._universe_snapshot_identity
+
+    @property
+    def configured_instrument_parameter_ids(self) -> tuple[str, ...]:
+        """Dynamic instruments whose overrides must remain identity-stable."""
+
+        return tuple(sorted(self._override_strategies))
+
+    def universe_refresh_due(self, now: datetime) -> bool:
+        return self._instrument_universe is not None and (
+            self._universe_refresh_at is None or now >= self._universe_refresh_at
+        )
+
+    def resolve_instrument_universe(
+        self,
+        snapshot: InstrumentCatalogSnapshot,
+        *,
+        now: datetime,
+        context: LiveContext | None = None,
+    ) -> tuple[str, ...]:
+        """Refresh selection, retaining only Ohlryn-owned live exposure."""
+
+        universe = self._instrument_universe
+        if universe is None:
+            return self._instrument_ids
+        resolved = universe.resolve(snapshot)
+        selected = set(resolved.instrument_ids)
+        if context is not None:
+            for instrument_id in self._instrument_ids:
+                if context.ledger.position(
+                    instrument_id, self.strategy_id
+                ) is not None or context.order_book.has_pending(
+                    instrument_id, strategy_id=self.strategy_id, include_protective=True
+                ):
+                    selected.add(instrument_id)
+        self._instrument_ids = tuple(sorted(selected))
+        self._strategy_by_instrument = {
+            instrument_id: self._override_strategies.get(instrument_id, self._default_strategy)
+            for instrument_id in self._instrument_ids
+        }
+        self._universe_snapshot_identity = resolved.snapshot_identity
+        self._universe_refresh_at = now + timedelta(seconds=universe.refresh_interval_seconds)
+        logger.info(
+            "strategy %s resolved %d instruments from catalog %s; refresh at %s",
+            self.strategy_id,
+            len(self._instrument_ids),
+            resolved.snapshot_identity,
+            self._universe_refresh_at.isoformat(),
+        )
+        return self._instrument_ids
+
+    @property
     def sizing_leverage(self) -> float:
         """What this strategy sizes at, for a runner setting the account up."""
 
-        return self._sizing_leverage()
+        current, self._strategy = self._strategy, self._default_strategy
+        try:
+            return self._sizing_leverage()
+        finally:
+            self._strategy = current
+
+    def sizing_leverage_for(self, instrument_id: str) -> float:
+        """The leverage resolved for one instrument's strategy instance."""
+
+        strategy = self._strategy_by_instrument[instrument_id]
+        current, self._strategy = self._strategy, strategy
+        try:
+            return self._sizing_leverage()
+        finally:
+            self._strategy = current
 
     def _sizing_leverage(self) -> float:
         """The multiple this strategy's stake is sized at, read where the loop reads it.
@@ -1758,7 +1915,26 @@ class LiveStrategyDriver:
         else, which is the honest reading at its resolution.
         """
 
-        return resolve_order_spec(spec, label=label)
+        policy = self._order_policy
+        if policy is None:
+            return resolve_order_spec(spec, label=label)
+        if policy.order_type is OrderType.MARKET:
+            return ResolvedOrder(
+                limit_price=None,
+                patience=timedelta(0),
+                attempts=1,
+                then_market=True,
+            )
+        if not math.isfinite(float(spec.price)) or spec.price <= 0:
+            raise SpecValidationError(
+                f"{label} cannot apply the configured LIMIT policy without a positive price"
+            )
+        return ResolvedOrder(
+            limit_price=float(spec.price),
+            patience=timedelta(seconds=policy.timeout_seconds),
+            attempts=1,
+            then_market=False,
+        )
 
     def _next_attempt(
         self,
@@ -1922,6 +2098,13 @@ class LiveStrategyDriver:
             amount = min(amount, position.current_amount)
         if amount <= 0:
             return ()
+        time_in_force = (
+            self._order_policy.time_in_force
+            if self._order_policy is not None
+            and role is ExecutionOrderRole.PRIMARY
+            and order_type is OrderType.LIMIT
+            else None
+        )
         return (
             SubmitOrder(
                 OrderIntent(
@@ -1938,6 +2121,7 @@ class LiveStrategyDriver:
                     timeout=timeout,
                     strategy_id=self.strategy_id,
                     tag=tag,
+                    time_in_force=time_in_force,
                 )
             ),
         )

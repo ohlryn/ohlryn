@@ -349,6 +349,10 @@ def test_instrument_info_pages_by_opaque_cursor_and_preserves_rounding() -> None
                         "list": [
                             {
                                 "symbol": "BTCUSDT",
+                                "baseCoin": "BTC",
+                                "quoteCoin": "USDT",
+                                "contractType": "LinearPerpetual",
+                                "status": "Trading",
                                 "priceFilter": {"tickSize": "0.10"},
                                 "lotSizeFilter": {
                                     "qtyStep": "0.001",
@@ -368,6 +372,10 @@ def test_instrument_info_pages_by_opaque_cursor_and_preserves_rounding() -> None
                         "list": [
                             {
                                 "symbol": "ETHUSDT",
+                                "baseCoin": "ETH",
+                                "quoteCoin": "USDT",
+                                "contractType": "LinearPerpetual",
+                                "status": "Trading",
                                 "priceFilter": {"tickSize": "0.01"},
                                 "lotSizeFilter": {
                                     "qtyStep": "0.01",
@@ -389,6 +397,10 @@ def test_instrument_info_pages_by_opaque_cursor_and_preserves_rounding() -> None
     assert client.round_price("BTC/USDT:USDT", 100.06) == "100.10"
     assert client.round_amount("BTC/USDT:USDT", 0.0014) == "0.001"
     assert client.get_price_precision("UNKNOWN") is None
+    assert [entry.instrument_id for entry in client.get_instrument_catalog().entries] == [
+        "BTC/USDT:USDT",
+        "ETH/USDT:USDT",
+    ]
 
 
 async def test_symbol_scoped_margin_mode_is_loudly_unsupported() -> None:

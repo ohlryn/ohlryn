@@ -15,6 +15,7 @@ serve more than one deployment.
 
 from __future__ import annotations
 
+from ohlryn.live.catalog import InstrumentCatalogEntry, InstrumentCatalogSnapshot
 from ohlryn.live.credentials import Secret
 from ohlryn.live.errors import (
     AmbiguousOrderSubmission,
@@ -123,6 +124,8 @@ __all__ = [
     "IExchange",
     "InvalidClientOrderIdentity",
     "InstrumentSymbols",
+    "InstrumentCatalogEntry",
+    "InstrumentCatalogSnapshot",
     "LiveDependencyError",
     "LiveError",
     "OrderSubmissionError",

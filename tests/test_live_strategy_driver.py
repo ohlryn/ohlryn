@@ -179,6 +179,7 @@ async def _drive(
     expires_orders: bool = False,
     entry_lead_seconds: float = 0.0,
     tick_offsets: tuple[float, ...] | None = None,
+    order_policy=None,
 ) -> tuple[tuple[tuple[str, str], ...], _Run]:
     """Drive one IStrategy through the live driver over the same candles.
 
@@ -245,6 +246,7 @@ async def _drive(
             capital_weight=1_000.0,
             calendar=calendar,
             entry_lead_seconds=entry_lead_seconds,
+            order_policy=order_policy,
         )
 
     coordinator = coordinate()
@@ -681,6 +683,62 @@ async def test_the_driver_enters_short_when_the_row_asks_and_the_strategy_allows
     commands = await driver.on_tick(_context(venue, _AlwaysEmpty(), opened + timedelta(seconds=1)))
 
     assert [_kind(command) for command in commands] == ["enter_short"]
+
+
+async def test_each_instrument_is_driven_with_base_params_then_its_override() -> None:
+    """Live instantiation follows the same merge and instance rule as backtest."""
+
+    from ohlryn.application.live import LiveStrategyDriver, StrategyDataRequirements
+
+    other = "SECOND/USDT:USDT"
+    seen: dict[str, set[int]] = {PAIR: set(), other: set()}
+
+    class _PerInstrument(CrossoverStrategy):
+        async def calculate_indicators(self, pair, dataframe):
+            seen[pair].add(self.fast)
+            return await super().calculate_indicators(pair, dataframe)
+
+    frame = candles()
+    venue = ReplayVenue(frame)
+    driver = LiveStrategyDriver(
+        strategy_id=STRATEGY_ID,
+        strategy_type=_PerInstrument,
+        params={"fast": 2, "slow": 4},
+        pair_params={other: {"fast": 3}},
+        instrument_ids=(PAIR, other),
+        requirements=StrategyDataRequirements(
+            primary_timeframe=TIMEFRAME,
+            required_history_bars=len(frame),
+        ),
+        capital_weight=1.0,
+    )
+    now = frame.index[-1].to_pydatetime()
+    context = _context(venue, _AlwaysEmpty(), now)
+
+    await driver.start(context)
+    await driver.on_tick(context)
+    await driver.stop()
+
+    assert seen == {PAIR: {2}, other: {3}}
+
+
+def test_an_instrument_override_must_match_the_strategy_parameter_type() -> None:
+    from ohlryn.application.live import (
+        LiveConfigError,
+        LiveStrategyDriver,
+        StrategyDataRequirements,
+    )
+
+    with pytest.raises(LiveConfigError, match="fast.*not an integer"):
+        LiveStrategyDriver(
+            strategy_id=STRATEGY_ID,
+            strategy_type=CrossoverStrategy,
+            params={"fast": 2},
+            pair_params={PAIR: {"fast": "3"}},
+            instrument_ids=(PAIR,),
+            requirements=StrategyDataRequirements(primary_timeframe=TIMEFRAME),
+            capital_weight=1.0,
+        )
 
 
 async def test_a_signalled_exit_is_withheld_from_a_losing_position_when_told_to() -> None:
@@ -2351,6 +2409,23 @@ async def test_the_default_order_choice_is_still_a_market_order() -> None:
     assert all(intent.timeout is None for intent in run.placed)
 
 
+async def test_a_declarative_limit_policy_has_one_attempt_and_no_market_fallback() -> None:
+    from ohlryn.application.live.bot_config import LiveOrderPolicy
+
+    _, run = await _drive(
+        order_policy=LiveOrderPolicy(
+            order_type=OrderType.LIMIT,
+            time_in_force=TimeInForce.GTC,
+            timeout_seconds=60,
+        )
+    )
+
+    assert run.placed
+    assert all(intent.order_type is OrderType.LIMIT for intent in run.placed)
+    assert all(intent.time_in_force is TimeInForce.GTC for intent in run.placed)
+    assert all(intent.timeout == timedelta(seconds=60) for intent in run.placed)
+
+
 async def test_a_limits_time_in_force_is_the_patience_the_order_is_given() -> None:
     """Ten seconds means ten seconds here, where there is a clock to mean it in.
 
@@ -2645,6 +2720,94 @@ def test_a_boundary_drops_what_was_analyzed_under_the_old_parameters() -> None:
 
     assert driver._strategy.fast == 3
     assert driver._analyzed_through == {}
+
+
+def test_the_bot_documents_parameter_schedule_is_the_one_the_driver_binds() -> None:
+    """A class default cannot replace the schedule stated by the bot document."""
+
+    from ohlryn.application.live import LiveStrategyDriver, StrategyDataRequirements
+
+    boundary = EPOCH + STEP * 8
+    driver = LiveStrategyDriver(
+        strategy_id=STRATEGY_ID,
+        strategy_type=CrossoverStrategy,
+        params={},
+        instrument_ids=(PAIR,),
+        requirements=StrategyDataRequirements(
+            primary_timeframe=TIMEFRAME,
+            required_history_bars=8,
+        ),
+        capital_weight=1.0,
+        parameter_schedule=(
+            {
+                "start": boundary.isoformat().replace("+00:00", "Z"),
+                "end": (EPOCH + STEP * 400).isoformat().replace("+00:00", "Z"),
+                "params": {"fast": 3},
+            },
+        ),
+    )
+    driver._now = boundary
+
+    driver._bind_schedule()
+    driver._apply_schedule()
+
+    assert driver._strategy.fast == 3
+
+
+def test_dynamic_universe_refresh_uses_catalog_content_and_declared_cadence() -> None:
+    from ohlryn.application.live import LiveStrategyDriver, StrategyDataRequirements
+    from ohlryn.application.live.shared_config import InstrumentUniverse
+    from ohlryn.live import InstrumentCatalogEntry, InstrumentCatalogSnapshot
+
+    now = datetime(2026, 9, 1, tzinfo=UTC)
+    driver = LiveStrategyDriver(
+        strategy_id=STRATEGY_ID,
+        strategy_type=CrossoverStrategy,
+        params={"fast": 2, "slow": 4},
+        pair_params={"ETH/USDT:USDT": {"fast": 3, "custom_leverage": 3}},
+        instrument_ids=(),
+        instrument_universe=InstrumentUniverse(
+            source="exchange",
+            quote="USDT",
+            contract="perpetual",
+            status="trading",
+            refresh_interval_seconds=300,
+        ),
+        requirements=StrategyDataRequirements(
+            primary_timeframe=TIMEFRAME,
+            required_history_bars=8,
+        ),
+        capital_weight=1.0,
+    )
+    first = InstrumentCatalogSnapshot.from_entries(
+        [InstrumentCatalogEntry("BTC/USDT:USDT", "BTCUSDT", "USDT", "perpetual", "trading")],
+        observed_at=now,
+    )
+    second = InstrumentCatalogSnapshot.from_entries(
+        [InstrumentCatalogEntry("ETH/USDT:USDT", "ETHUSDT", "USDT", "perpetual", "trading")],
+        observed_at=now + timedelta(minutes=5),
+    )
+
+    assert driver.resolve_instrument_universe(first, now=now) == ("BTC/USDT:USDT",)
+    assert not driver.universe_refresh_due(now + timedelta(seconds=299))
+    assert driver.universe_refresh_due(now + timedelta(seconds=300))
+    assert driver.resolve_instrument_universe(second, now=now + timedelta(seconds=300)) == (
+        "ETH/USDT:USDT",
+    )
+    driver._strategy = driver._strategy_by_instrument["ETH/USDT:USDT"]
+    third = InstrumentCatalogSnapshot.from_entries(
+        [
+            InstrumentCatalogEntry("BTC/USDT:USDT", "BTCUSDT", "USDT", "perpetual", "trading"),
+            InstrumentCatalogEntry("ETH/USDT:USDT", "ETHUSDT", "USDT", "perpetual", "trading"),
+        ],
+        observed_at=now + timedelta(minutes=10),
+    )
+    driver.resolve_instrument_universe(third, now=now + timedelta(minutes=10))
+
+    assert driver._strategy_by_instrument["BTC/USDT:USDT"].fast == 2
+    assert driver.sizing_leverage == 1.0
+    assert driver.sizing_leverage_for("ETH/USDT:USDT") == 3.0
+    assert driver.universe_snapshot_identity == third.identity
 
 
 def test_a_scheduled_key_affects_analysis_unless_the_strategy_says_otherwise() -> None:
