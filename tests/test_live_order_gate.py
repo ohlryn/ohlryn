@@ -11,6 +11,7 @@ agree.
 from __future__ import annotations
 
 import json
+from importlib import import_module
 from pathlib import Path
 
 import pytest
@@ -18,8 +19,9 @@ from _bot_configs import with_strategy, write_bot
 
 from ohlryn.application.live.composition import compose_live_run
 from ohlryn.application.live.config import load_live_run_config
-from ohlryn.application.live.errors import OrdersNotEnabledError
+from ohlryn.application.live.errors import LiveConfigError, OrdersNotEnabledError
 from ohlryn.application.live.orders import OrderAuthorization, decide_order_gate
+from ohlryn.cli import main
 
 _EXAMPLE = Path(__file__).parents[1] / "examples" / "live-walkthrough"
 _DIGEST = "b" * 64
@@ -70,6 +72,113 @@ def test_an_authorization_cannot_be_built_outside_the_gate() -> None:
 
     with pytest.raises(TypeError, match="decide_order_gate"):
         OrderAuthorization(account_id="demo")
+
+
+def test_composition_refuses_strategy_sizing_above_the_account_ceiling(tmp_path: Path) -> None:
+    """The bot-wide account limit is a hard ceiling on resolved strategy sizing."""
+
+    document = with_strategy(strategy_params={"custom_leverage": 20})
+    document["account"]["margin"]["max_leverage"] = 10
+    config = write_bot(tmp_path, document)
+
+    with pytest.raises(
+        LiveConfigError,
+        match=r"strategy 'demo-momentum'.*resolved sizing leverage 20.*account ceiling 10",
+    ):
+        compose_live_run(load_live_run_config(config))
+
+
+@pytest.mark.parametrize("ceiling", [20, None])
+def test_composition_accepts_strategy_sizing_at_the_ceiling_or_without_one(
+    tmp_path: Path, ceiling: int | None
+) -> None:
+    document = with_strategy(strategy_params={"custom_leverage": 20})
+    document["account"]["margin"]["max_leverage"] = ceiling
+
+    composition = compose_live_run(load_live_run_config(write_bot(tmp_path, document)))
+
+    assert composition.strategies[0].sizing_leverage == 20
+
+
+def test_doctor_refuses_strategy_sizing_above_the_account_ceiling(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    document = with_strategy(strategy_params={"custom_leverage": 20})
+    document["account"]["margin"]["max_leverage"] = 10
+    config = write_bot(tmp_path, document)
+
+    assert main(["live", "doctor", "--config", str(config)]) == 1
+    assert (
+        "strategy 'demo-momentum' resolved sizing leverage 20.0 above account ceiling 10.0"
+        in capsys.readouterr().out
+    )
+
+
+def test_composition_refuses_instrument_sizing_above_the_account_ceiling(
+    tmp_path: Path,
+) -> None:
+    instrument_id = "BTC/USDT:USDT"
+    document = with_strategy(
+        strategy_params={"custom_leverage": 5},
+        pair_params={instrument_id: {"custom_leverage": 20}},
+    )
+    document["account"]["margin"]["max_leverage"] = 10
+    config = write_bot(tmp_path, document)
+
+    with pytest.raises(
+        LiveConfigError,
+        match=(
+            r"strategy 'demo-momentum'.*instrument 'BTC/USDT:USDT'.*"
+            r"resolved sizing leverage 20.*account ceiling 10"
+        ),
+    ):
+        compose_live_run(load_live_run_config(config))
+
+
+@pytest.mark.parametrize(
+    ("ceiling", "instrument_leverage"),
+    [(10, 10), (10, 8), (None, 20)],
+)
+def test_composition_accepts_configured_instrument_sizing_within_or_without_a_ceiling(
+    tmp_path: Path, ceiling: int | None, instrument_leverage: int
+) -> None:
+    instrument_id = "BTC/USDT:USDT"
+    document = with_strategy(
+        strategy_params={"custom_leverage": 5},
+        pair_params={instrument_id: {"custom_leverage": instrument_leverage}},
+    )
+    document["account"]["margin"]["max_leverage"] = ceiling
+
+    composition = compose_live_run(load_live_run_config(write_bot(tmp_path, document)))
+
+    assert composition.strategies[0].sizing_leverage_for(instrument_id) == instrument_leverage
+
+
+def test_composition_checks_configured_overrides_before_dynamic_universe_resolution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    instrument_id = "ETH/USDT:USDT"
+    document = with_strategy(
+        strategy_params={"custom_leverage": 5},
+        pair_params={instrument_id: {"custom_leverage": 20}},
+    )
+    document["strategies"][0].pop("instrument_ids")
+    document["strategies"][0]["instrument_universe"] = {
+        "source": "exchange",
+        "quote": "USDT",
+        "contract": "perpetual",
+        "status": "trading",
+        "refresh_interval_seconds": 300,
+    }
+    document["account"]["margin"]["max_leverage"] = 10
+    monkeypatch.syspath_prepend(str(_EXAMPLE / "workspace"))
+    monkeypatch.setattr(import_module("demo_venue").DemoVenue, "INSTRUMENT_CATALOG_SUPPORTED", True)
+
+    with pytest.raises(
+        LiveConfigError,
+        match=r"instrument 'ETH/USDT:USDT'.*sizing leverage 20.*account ceiling 10",
+    ):
+        compose_live_run(load_live_run_config(write_bot(tmp_path, document)))
 
 
 async def test_a_read_only_run_is_handed_a_venue_that_cannot_write() -> None:

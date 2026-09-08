@@ -289,6 +289,14 @@ Both modes read it. The following is one entry, not a standalone config:
     the runner rejects a conflict before any venue write and otherwise binds
     that symbol once.
 
+    A strategy's `custom_leverage` remains its own sizing and risk setting;
+    `account.margin.max_leverage` is the bot-wide hard ceiling, not a replacement
+    or a default for that setting. Composition resolves each strategy default
+    and every instrument override named in `pair_params`. `live doctor` and
+    `live run` both refuse the whole bot when any resolved value is above the
+    ceiling, even when orders are disabled. Values equal to or below the ceiling
+    pass, and omitting the ceiling leaves strategy sizing uncapped as before.
+
     Safety limits are also runner-owned rather than strategy-owned. They apply
     only to logical strategy-risk `INCREASE`; a strategy `DECREASE` is never
     trapped by a ceiling already exceeded, regardless of the account-level

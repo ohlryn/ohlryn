@@ -80,6 +80,7 @@ def compose_live_run(config: LiveRunConfig) -> LiveComposition:
         # Held against the run that verified it while the strategies are still
         # importable from the same workspace they were resolved in.
         verified = _verified(config)
+        _validate_account_leverage(config.strategies, strategies, config.account.max_leverage)
     gate = decide_order_gate(
         account_id=venue_settings.exchange,
         config_requested=config.orders_requested,
@@ -136,6 +137,29 @@ def _validate_dynamic_universe(venue: IExchange, config: LiveRunConfig) -> None:
             f"venue {venue.name!r} does not publish the authoritative instrument catalog "
             f"required by dynamic universe strategy {declared[0]!r}"
         )
+
+
+def _validate_account_leverage(
+    declarations: tuple[SharedStrategyConfig, ...],
+    strategies: tuple[LiveStrategyDriver, ...],
+    ceiling: float | None,
+) -> None:
+    if ceiling is None:
+        return
+    for declaration, strategy in zip(declarations, strategies, strict=True):
+        leverage = strategy.sizing_leverage
+        if leverage > ceiling:
+            raise LiveConfigError(
+                f"strategy {strategy.strategy_id!r} resolved sizing leverage {leverage} "
+                f"above account ceiling {ceiling}"
+            )
+        for instrument_id in declaration.pair_params:
+            leverage = strategy.sizing_leverage_for(instrument_id)
+            if leverage > ceiling:
+                raise LiveConfigError(
+                    f"strategy {strategy.strategy_id!r} instrument {instrument_id!r} resolved "
+                    f"sizing leverage {leverage} above account ceiling {ceiling}"
+                )
 
 
 def _venue_reference(config: LiveRunConfig) -> str:
@@ -260,7 +284,7 @@ def _without_credentials(message: str, credentials: Mapping[str, Secret]) -> str
     return message
 
 
-def _strategy(shared: SharedStrategyConfig, config: LiveRunConfig) -> TickHandler:
+def _strategy(shared: SharedStrategyConfig, config: LiveRunConfig) -> LiveStrategyDriver:
     """Wrap one canonical ``IStrategy`` in the driver that runs it live.
 
     The class is found the way a backtest finds it: by name, in the workspace

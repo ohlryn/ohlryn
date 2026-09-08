@@ -933,7 +933,13 @@ class LiveStrategyDriver:
     def sizing_leverage_for(self, instrument_id: str) -> float:
         """The leverage resolved for one instrument's strategy instance."""
 
-        strategy = self._strategy_by_instrument[instrument_id]
+        strategy = self._strategy_by_instrument.get(instrument_id)
+        if strategy is None:
+            # A configured override for a dynamic universe exists before the
+            # first venue catalog is resolved. Composition must still be able
+            # to inspect that declared instrument without guessing which other
+            # instruments the future catalog may contain.
+            strategy = self._override_strategies[instrument_id]
         current, self._strategy = self._strategy, strategy
         try:
             return self._sizing_leverage()

@@ -281,6 +281,14 @@ bot 문서의 `strategies[]` 항목마다 전략 하나의 의미를 서술하�
     같은 canonical symbol을 공유하는 전략은 같은 leverage를 선언해야 한다. 충돌은
     venue write 전에 거부하고, 같으면 symbol당 한 번만 binding한다.
 
+    전략의 `custom_leverage`는 전략별 sizing·risk 설정으로 남는다.
+    `account.margin.max_leverage`는 그 값을 대신하거나 기본값을 주는 설정이 아니라
+    봇 전체의 hard ceiling이다. Composition은 각 전략의 기본값과 `pair_params`에
+    명시된 모든 종목 override를 resolve한다. 하나라도 ceiling을 넘으면 주문이
+    비활성화된 실행도 포함해 `live doctor`와 `live run`이 봇 전체를 거부한다.
+    ceiling과 같거나 낮으면 통과하고, ceiling을 생략하면 기존처럼 전략 sizing을
+    제한하지 않는다.
+
     safety limit도 전략이 아니라 runner가 소유한다. logical strategy-risk
     `INCREASE`에만 적용되므로 account-level `reduceOnly` wire flag와 관계없이 전략
     `DECREASE`는 이미 넘은 상한 때문에 갇히지 않는다. 시장가
