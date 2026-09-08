@@ -71,7 +71,7 @@ def require_verified(
                 "nothing to hold it against; point it at the backtest that verified it, or "
                 "run with orders disabled"
             )
-        _require_match(shared, workspace, execution_policy)
+        _require_match(shared, workspace, shared.execution_policy or execution_policy)
 
 
 def _require_match(
@@ -171,10 +171,20 @@ def _require_resolved_config_match(
             f"strategy {shared.strategy_id!r} resolved parameters or instruments differ "
             "from the run that verified it; back-test this bot document again"
         )
-    if execution_policy is not None:
+    if "execution_policy" in ran:
+        ran_execution = ran["execution_policy"]
+        if not isinstance(ran_execution, dict):
+            raise LiveVerificationError(
+                f"the run that verified strategy {shared.strategy_id!r} has an invalid "
+                "strategy execution policy"
+            )
+    else:
         ran_execution = spec.get("execution_policy")
-        ran_orders = ran_execution.get("orders") if isinstance(ran_execution, dict) else None
-        current_orders = {
+    ran_orders = ran_execution.get("orders") if isinstance(ran_execution, dict) else None
+    current_orders = (
+        None
+        if execution_policy is None
+        else {
             "order_type": execution_policy.order_type.value,
             "timeout_seconds": execution_policy.timeout_seconds,
             **(
@@ -183,11 +193,12 @@ def _require_resolved_config_match(
                 else {"time_in_force": execution_policy.time_in_force.value}
             ),
         }
-        if _canonical(ran_orders) != _canonical(current_orders):
-            raise LiveVerificationError(
-                "the live execution order policy differs from the run that verified it; "
-                "back-test this bot document again"
-            )
+    )
+    if _canonical(ran_orders) != _canonical(current_orders):
+        raise LiveVerificationError(
+            f"strategy {shared.strategy_id!r} live execution order policy differs from the "
+            "run that verified it; back-test this bot document again"
+        )
 
 
 def _canonical(value: object) -> object:

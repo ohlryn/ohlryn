@@ -95,6 +95,7 @@ strategy 'demo-momentum' -> MomentumStrategy
   capital weight 1x of the account
   calendar always_open
   decides on closed candles only
+  effective primary orders follow the strategy OrderSpec (existing driver default)
   driver runs calculate_indicators, calculate_entry_trend, calculate_exit_trend, bot_start, bot_end, confirm_trade_entry, custom_stake_amount, custom_exit, custom_stop_loss, custom_take_profit, after_close_position, adjust_trade_position, long_entry_target, short_entry_target, grid_entries, rank_candidates, get_entry_order, get_exit_order, get_adjust_order
   driver refuses nothing it is asked
 strategy 'demo-momentum': no verified run named; cannot open orders
@@ -290,8 +291,7 @@ not reconstruct in an adapter:
   "execution_policy": {
     "event_order": "candle_event_order_v1",
     "orders": {
-      "order_type": "LIMIT",
-      "time_in_force": "GTC",
+      "order_type": "MARKET",
       "timeout_seconds": 60
     }
   },
@@ -307,6 +307,13 @@ not reconstruct in an adapter:
     },
     "strategy_params": {"lookback": 20, "threshold": 1.5},
     "pair_params": {"ETH/USDT:USDT": {"threshold": 2.5}},
+    "execution_policy": {
+      "orders": {
+        "order_type": "LIMIT",
+        "time_in_force": "GTC",
+        "timeout_seconds": 60
+      }
+    },
     "parameter_schedule": [{
       "start": "2026-09-01T00:00:00Z",
       "end": "2026-09-02T00:00:00Z",
@@ -326,6 +333,12 @@ it. The document's `parameter_schedule` is then applied to every resolved
 instrument instance with the same interval semantics as backtest. These values,
 including per-instrument overrides and the order policy, participate in resolved
 and verified identity.
+
+The bot-level order policy is the default for every strategy. A strategy's own
+`execution_policy.orders` replaces that default for that strategy only. If
+neither level declares one, the live driver keeps the strategy's existing
+`OrderSpec` behavior. `live doctor`, venue capability validation, the driver,
+and verified identity all use this same effective policy.
 
 A strategy states exactly one of fixed `instrument_ids` and
 `instrument_universe`. A dynamic universe is resolved from the catalog the

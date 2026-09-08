@@ -89,7 +89,8 @@
         "verified_run": {"$ref": "../../shared/v1/shared-contracts.schema.json#/$defs/nonBlankString"},
         "stop_loss": {"$ref": "../../shared/v1/shared-contracts.schema.json#/$defs/protectivePlacement"},
         "take_profit": {"$ref": "../../shared/v1/shared-contracts.schema.json#/$defs/protectivePlacement"},
-        "entry_lead_seconds": {"type": "number", "minimum": 0}
+        "entry_lead_seconds": {"type": "number", "minimum": 0},
+        "execution_policy": {"$ref": "#/$defs/strategyExecutionPolicy"}
       },
       "anyOf": [
         {"required": ["timeframe"]},
@@ -99,6 +100,15 @@
         {"required": ["instrument_ids"], "not": {"required": ["instrument_universe"]}},
         {"required": ["instrument_universe"], "not": {"required": ["instrument_ids"]}}
       ],
+      "additionalProperties": false
+    },
+    "strategyExecutionPolicy": {
+      "type": "object",
+      "required": ["orders"],
+      "properties": {
+        "event_order": {"const": "candle_event_order_v1"},
+        "orders": {"$ref": "../../backtest/v1/common.schema.json#/$defs/orderPolicy"}
+      },
       "additionalProperties": false
     },
     "instrumentUniverse": {

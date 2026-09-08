@@ -27,6 +27,7 @@ from ohlryn.application.live.bot_config import (
     read_account,
     read_execution_policy,
     read_runtime,
+    read_strategy_execution_policy,
     read_venue,
 )
 from ohlryn.application.live.errors import LiveConfigError
@@ -76,6 +77,7 @@ def load_live_run_config(
 
     document = load_bot_document(path)
     root = path.parent.resolve()
+    execution_policy = read_execution_policy(document)
     return LiveRunConfig(
         schema_version=SCHEMA_VERSION,
         config_path=path.resolve(),
@@ -83,8 +85,13 @@ def load_live_run_config(
         account=read_account(document),
         runtime=read_runtime(document, root, runtime_directory),
         venue=read_venue(document),
-        execution_policy=read_execution_policy(document),
-        strategies=_strategies(document, root=root, config_path=path.resolve()),
+        execution_policy=execution_policy,
+        strategies=_strategies(
+            document,
+            root=root,
+            config_path=path.resolve(),
+            default_execution_policy=execution_policy,
+        ),
     )
 
 
@@ -107,7 +114,11 @@ def _workspace(override: Path | None, declared: object, root: Path) -> Path | No
 
 
 def _strategies(
-    document: dict[str, Any], *, root: Path, config_path: Path
+    document: dict[str, Any],
+    *,
+    root: Path,
+    config_path: Path,
+    default_execution_policy: LiveOrderPolicy | None,
 ) -> tuple[SharedStrategyConfig, ...]:
     declared = document.get("strategies")
     if not isinstance(declared, list) or not declared:
@@ -117,7 +128,18 @@ def _strategies(
     for index, entry in enumerate(declared):
         if not isinstance(entry, dict):
             raise LiveConfigError(f"bot config strategies[{index}] must be an object")
-        settings = strategy_settings(document, entry, root=root, config_path=config_path)
+        raw_id = entry.get("id")
+        settings = strategy_settings(
+            document,
+            entry,
+            root=root,
+            config_path=config_path,
+            execution_policy=read_strategy_execution_policy(
+                entry,
+                default_execution_policy,
+                strategy_id=raw_id if isinstance(raw_id, str) else f"index {index}",
+            ),
+        )
         if settings.strategy_id in seen:
             raise LiveConfigError(f"bot config repeats strategy id {settings.strategy_id!r}")
         seen.add(settings.strategy_id)

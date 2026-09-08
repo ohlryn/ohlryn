@@ -341,6 +341,74 @@ def test_live_doctor_reports_a_supported_limit_policy_without_opening_the_venue(
     assert "primary orders LIMIT/GTC, timeout 60s; no retry or MARKET fallback" in out
 
 
+def test_live_doctor_reports_each_strategy_effective_order_policy(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    monkeypatch.setenv("OHLRYN_DEMO_API_KEY", "demo-key")
+    monkeypatch.setenv("OHLRYN_DEMO_SECRET_KEY", "demo-secret")
+    config = _offline_run(
+        tmp_path,
+        config={
+            "execution_policy": {
+                "event_order": "candle_event_order_v1",
+                "orders": {"order_type": "MARKET", "timeout_seconds": 60},
+            }
+        },
+    )
+    document = json.loads(config.read_text(encoding="utf-8"))
+    inherited = {**document["strategies"][0], "id": "inherited-market"}
+    overridden = {
+        **document["strategies"][0],
+        "id": "overridden-limit",
+        "execution_policy": {
+            "orders": {
+                "order_type": "LIMIT",
+                "time_in_force": "GTC",
+                "timeout_seconds": 60,
+            }
+        },
+    }
+    document["strategies"] = [overridden, inherited]
+    config.write_text(json.dumps(document), encoding="utf-8")
+
+    assert main(["live", "doctor", "--config", str(config)]) == 0
+    out = capsys.readouterr().out
+    assert "strategy 'overridden-limit'" in out
+    assert "effective primary orders LIMIT/GTC, timeout 60s" in out
+    assert "strategy 'inherited-market'" in out
+    assert "effective primary orders MARKET, timeout 60s" in out
+
+
+def test_live_doctor_validates_each_strategy_policy_against_the_venue(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    monkeypatch.setenv("OHLRYN_DEMO_API_KEY", "demo-key")
+    monkeypatch.setenv("OHLRYN_DEMO_SECRET_KEY", "demo-secret")
+    config = _offline_run(
+        tmp_path,
+        config={
+            "execution_policy": {
+                "event_order": "candle_event_order_v1",
+                "orders": {"order_type": "MARKET", "timeout_seconds": 60},
+            }
+        },
+    )
+    document = json.loads(config.read_text(encoding="utf-8"))
+    document["strategies"][0]["execution_policy"] = {
+        "orders": {
+            "order_type": "LIMIT",
+            "time_in_force": "FOK",
+            "timeout_seconds": 60,
+        }
+    }
+    config.write_text(json.dumps(document), encoding="utf-8")
+
+    assert main(["live", "doctor", "--config", str(config)]) == 1
+    out = capsys.readouterr().out
+    assert "strategy 'demo'" in out
+    assert "does not support LIMIT/FOK" in out
+
+
 def test_live_doctor_refuses_an_unsupported_limit_tif_before_any_order(
     tmp_path: Path, monkeypatch, capsys
 ) -> None:

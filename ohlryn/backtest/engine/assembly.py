@@ -101,6 +101,7 @@ _OPTIONAL_STRATEGY_FIELDS = frozenset(
         "entry_lead_seconds",
         "stop_loss",
         "take_profit",
+        "execution_policy",
     }
 )
 # What one window of an inline schedule is. Nothing upstream declares this

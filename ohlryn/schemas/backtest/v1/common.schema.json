@@ -311,6 +311,23 @@
         "off_us_rth"
       ]
     },
+    "orderPolicy": {
+      "type": "object",
+      "required": ["order_type", "timeout_seconds"],
+      "properties": {
+        "order_type": {"enum": ["MARKET", "LIMIT"]},
+        "time_in_force": {"enum": ["GTC", "IOC", "FOK", "GTD", "POST_ONLY", "RPI"]},
+        "timeout_seconds": {"type": "integer", "minimum": 1}
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"order_type": {"const": "LIMIT"}}},
+          "then": {"required": ["time_in_force"]},
+          "else": {"not": {"required": ["time_in_force"]}}
+        }
+      ],
+      "additionalProperties": false
+    },
     "executionPolicy": {
       "type": "object",
       "required": [
@@ -320,23 +337,7 @@
         "event_order": {
           "const": "candle_event_order_v1"
         },
-        "orders": {
-          "type": "object",
-          "required": ["order_type", "timeout_seconds"],
-          "properties": {
-            "order_type": {"enum": ["MARKET", "LIMIT"]},
-            "time_in_force": {"enum": ["GTC", "IOC", "FOK", "GTD", "POST_ONLY", "RPI"]},
-            "timeout_seconds": {"type": "integer", "minimum": 1}
-          },
-          "allOf": [
-            {
-              "if": {"properties": {"order_type": {"const": "LIMIT"}}},
-              "then": {"required": ["time_in_force"]},
-              "else": {"not": {"required": ["time_in_force"]}}
-            }
-          ],
-          "additionalProperties": false
-        }
+        "orders": {"$ref": "#/$defs/orderPolicy"}
       },
       "additionalProperties": false
     },

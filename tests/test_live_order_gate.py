@@ -151,7 +151,7 @@ def test_even_an_authorized_run_hands_what_it_drives_a_read_only_venue(
     assert probe.outcome == "OrdersNotEnabledError"
 
 
-def _authorized_composition(tmp_path: Path):
+def _authorized_composition(tmp_path: Path, *, strategy_execution_policy: dict | None = None):
     """One composition whose order path is open, from one document.
 
     Authorized means both gates agreed: the document asks for orders, and the
@@ -187,6 +187,8 @@ def _authorized_composition(tmp_path: Path):
     document["venue"] = {**document["venue"], "connector": "probe_venue:make_connector"}
     document["runtime"] = {**document["runtime"], "orders": "enabled"}
     document["strategies"][0]["verified_run"] = str(run)
+    if strategy_execution_policy is not None:
+        document["strategies"][0]["execution_policy"] = strategy_execution_policy
     config = write_bot(tmp_path, document)
 
     # The manifest that run would have written, attesting this very class.
@@ -220,4 +222,22 @@ def test_verified_identity_includes_resolved_strategy_and_pair_parameters(tmp_pa
     path.write_text(json.dumps(document), encoding="utf-8")
 
     with pytest.raises(LiveVerificationError, match="resolved parameters"):
+        compose_live_run(load_live_run_config(path))
+
+
+def test_verified_identity_includes_the_strategy_effective_order_policy(tmp_path: Path) -> None:
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.errors import LiveVerificationError
+
+    composition = _authorized_composition(
+        tmp_path,
+        strategy_execution_policy={"orders": {"order_type": "MARKET", "timeout_seconds": 60}},
+    )
+    path = composition.config.config_path
+    document = json.loads(path.read_text(encoding="utf-8"))
+    document["strategies"][0]["execution_policy"]["orders"]["timeout_seconds"] = 30
+    path.write_text(json.dumps(document), encoding="utf-8")
+
+    with pytest.raises(LiveVerificationError, match="execution order policy"):
         compose_live_run(load_live_run_config(path))

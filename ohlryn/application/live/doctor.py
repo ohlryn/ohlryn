@@ -114,6 +114,7 @@ def _strategy(shared: SharedStrategyConfig, handler: TickHandler) -> Iterator[st
     yield f"  capital weight {shared.capital_weight:g}x of the account"
     yield f"  calendar {shared.calendar.id.value}"
     yield f"  {_entry_lead(shared)}"
+    yield f"  {_effective_order_policy(shared)}"
     if shared.safety_limits:
         stated = ", ".join(
             f"{name} {shared.safety_limits[name]:g}" for name in sorted(shared.safety_limits)
@@ -180,6 +181,17 @@ def _entry_lead(shared: SharedStrategyConfig) -> str:
     return (
         f"decides {shared.entry_lead_seconds:g}s before a candle closes, to be filled "
         "ahead of the boundary; the last seconds of that candle could still move the signal"
+    )
+
+
+def _effective_order_policy(shared: SharedStrategyConfig) -> str:
+    policy = shared.execution_policy
+    if policy is None:
+        return "effective primary orders follow the strategy OrderSpec (existing driver default)"
+    tif = "" if policy.time_in_force is None else f"/{policy.time_in_force.value}"
+    return (
+        f"effective primary orders {policy.order_type.value}{tif}, "
+        f"timeout {policy.timeout_seconds}s; no retry or MARKET fallback"
     )
 
 

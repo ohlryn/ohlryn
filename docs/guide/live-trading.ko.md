@@ -93,6 +93,7 @@ strategy 'demo-momentum' -> MomentumStrategy
   capital weight 1x of the account
   calendar always_open
   decides on closed candles only
+  effective primary orders follow the strategy OrderSpec (existing driver default)
   driver runs calculate_indicators, calculate_entry_trend, calculate_exit_trend, bot_start, bot_end, confirm_trade_entry, custom_stake_amount, custom_exit, custom_stop_loss, custom_take_profit, after_close_position, adjust_trade_position, long_entry_target, short_entry_target, grid_entries, rank_candidates, get_entry_order, get_exit_order, get_adjust_order
   driver refuses nothing it is asked
 strategy 'demo-momentum': no verified run named; cannot open orders
@@ -281,8 +282,7 @@ Canonical bot document는 production 실행이 adapter에서 재구성하면 안
   "execution_policy": {
     "event_order": "candle_event_order_v1",
     "orders": {
-      "order_type": "LIMIT",
-      "time_in_force": "GTC",
+      "order_type": "MARKET",
       "timeout_seconds": 60
     }
   },
@@ -298,6 +298,13 @@ Canonical bot document는 production 실행이 adapter에서 재구성하면 안
     },
     "strategy_params": {"lookback": 20, "threshold": 1.5},
     "pair_params": {"ETH/USDT:USDT": {"threshold": 2.5}},
+    "execution_policy": {
+      "orders": {
+        "order_type": "LIMIT",
+        "time_in_force": "GTC",
+        "timeout_seconds": 60
+      }
+    },
     "parameter_schedule": [{
       "start": "2026-09-01T00:00:00Z",
       "end": "2026-09-02T00:00:00Z",
@@ -316,6 +323,12 @@ Canonical bot document는 production 실행이 adapter에서 재구성하면 안
 문서의 `parameter_schedule`을 backtest와 같은 interval 의미로 모든 해석된 종목
 instance에 적용한다. 종목별 override와 order policy를 포함한 이 값들은 resolved·
 verified identity에 포함된다.
+
+Bot-level order policy는 모든 전략의 기본값이다. 전략 자체의
+`execution_policy.orders`는 해당 전략에 대해서만 그 기본값을 대체한다. 두 level 모두
+선언하지 않으면 live driver는 전략의 기존 `OrderSpec` 동작을 유지한다. `live doctor`,
+venue capability validation, driver, verified identity는 모두 이 effective policy를
+사용한다.
 
 전략은 고정 `instrument_ids`와 `instrument_universe` 중 정확히 하나만 진술한다.
 Dynamic universe는 초기화된 exchange connector가 발행한 catalog에서 해석되고 선언된

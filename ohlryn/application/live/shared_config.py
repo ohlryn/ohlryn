@@ -31,6 +31,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
+from ohlryn.application.live.bot_config import EVENT_ORDER, LiveOrderPolicy
 from ohlryn.application.live.errors import LiveConfigError
 from ohlryn.calendar import TradingCalendar, get_calendar
 from ohlryn.data import parse_timeframe
@@ -57,11 +58,6 @@ PROTECTIVE_PLACEMENTS = ("local", "venue", "both")
 CLOSED_CANDLE_ONLY = "closed-candle-only"
 
 SCHEMA_VERSION = 1
-
-#: The public execution policy identifier. One version, no compatibility alias:
-#: a document naming another is describing an event order this engine does not
-#: resolve.
-EVENT_ORDER = "candle_event_order_v1"
 
 _TIMEFRAME = re.compile(r"^[1-9][0-9]*[smhdw]$")
 _DATA_FIELDS = frozenset(
@@ -220,6 +216,9 @@ class SharedStrategyConfig:
     #: to generate.
     verified_run: Path | None
     safety_limits: Mapping[str, Any]
+    #: Effective primary-order policy after strategy override and bot default
+    #: resolution. ``None`` preserves the driver's existing OrderSpec behavior.
+    execution_policy: LiveOrderPolicy | None = None
 
     def params_for(self, instrument_id: str) -> dict[str, Any]:
         """Base parameters overlaid by this instrument's declared overrides."""
@@ -248,6 +247,7 @@ _ENTRY_FIELDS = frozenset(
         "stop_loss",
         "take_profit",
         "entry_lead_seconds",
+        "execution_policy",
     }
 )
 
@@ -258,6 +258,7 @@ def strategy_settings(
     *,
     root: Path,
     config_path: Path,
+    execution_policy: LiveOrderPolicy | None = None,
 ) -> SharedStrategyConfig:
     """Read one strategy out of a bot document, defaults and all.
 
@@ -315,6 +316,7 @@ def strategy_settings(
         capital_weight=_capital_weight(entry.get("capital_weight"), label),
         safety_limits=_safety_limits(entry.get("safety_limits"), label),
         verified_run=_verified_run(entry.get("verified_run"), label, root),
+        execution_policy=execution_policy,
     )
 
 

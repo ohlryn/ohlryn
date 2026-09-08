@@ -27,6 +27,7 @@ from ohlryn.application.live.errors import LiveApplicationError
 
 _REPOSITORY = Path(__file__).parents[1]
 _EXAMPLE = _REPOSITORY / "examples" / "live-walkthrough"
+_LIVE_FIXTURES = _REPOSITORY / "tests" / "fixtures" / "live"
 _SHARED_SCHEMAS = ("shared-contracts.schema.json",)
 
 #: One document, so the live schema composes the backtest's own profile fields
@@ -114,6 +115,38 @@ def test_the_production_contract_fixture_satisfies_schema_and_runtime_parser() -
 
     assert resolved.strategies[0].instrument_universe is not None
     assert resolved.execution_policy is not None
+
+
+def test_redacted_7a6a475244eadee5_resolves_strategy_override_before_bot_default() -> None:
+    """The override keeps its own policy while the sibling inherits the bot policy."""
+
+    path = _LIVE_FIXTURES / "redacted_7a6a475244eadee5-mixed-policy.json"
+    document = json.loads(path.read_text(encoding="utf-8"))
+
+    _validator("live", "v1", "bot-config.schema.json").validate(document)
+    config = load_live_run_config(path)
+    override, sibling = config.strategies
+
+    assert config.execution_policy is not None
+    assert config.execution_policy.order_type.value == "MARKET"
+    assert override.execution_policy is not None
+    assert override.execution_policy.order_type.value == "LIMIT"
+    assert override.execution_policy.time_in_force.value == "GTC"
+    assert override.execution_policy.timeout_seconds == 45
+    assert sibling.execution_policy == config.execution_policy
+
+
+def test_redacted_ca6833242f8292e4_keeps_the_existing_driver_default_when_no_policy_is_stated() -> None:
+    """A bot and strategies that never selected a policy still resolve to no override."""
+
+    path = _LIVE_FIXTURES / "redacted_ca6833242f8292e4-default-policy.json"
+    document = json.loads(path.read_text(encoding="utf-8"))
+
+    _validator("live", "v1", "bot-config.schema.json").validate(document)
+    config = load_live_run_config(path)
+
+    assert config.execution_policy is None
+    assert [strategy.execution_policy for strategy in config.strategies] == [None, None]
 
 
 def test_the_schema_and_parser_accept_the_same_timeframe_history_map(tmp_path: Path) -> None:
@@ -277,6 +310,28 @@ def _mutations() -> list[tuple[str, dict[str, Any]]]:
         (
             "a strategy field nothing reads",
             strategy(unread_field="value"),
+        ),
+        (
+            "a strategy execution policy with no order override",
+            strategy(execution_policy={}),
+        ),
+        (
+            "a strategy execution policy field nothing reads",
+            strategy(
+                execution_policy={
+                    "orders": {"order_type": "MARKET", "timeout_seconds": 60},
+                    "retry": True,
+                }
+            ),
+        ),
+        (
+            "a strategy execution policy with another event order",
+            strategy(
+                execution_policy={
+                    "event_order": "future_event_order_v2",
+                    "orders": {"order_type": "MARKET", "timeout_seconds": 60},
+                }
+            ),
         ),
         (
             "an instrument universe field nothing reads",

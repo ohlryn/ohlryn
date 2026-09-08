@@ -89,6 +89,8 @@ def resolve_fingerprints(
 ) -> ReleaseFingerprints:
     """Compute what this strategy config *means*, from content rather than names."""
 
+    effective_execution_policy = shared.execution_policy or execution_policy
+
     strategy_class = _strategy_class(shared, workspace)
     try:
         source = strategy_source_fingerprint(strategy_class)
@@ -150,14 +152,14 @@ def resolve_fingerprints(
         "event_order": EVENT_ORDER,
         "calendar": shared.calendar.id.value,
     }
-    if execution_policy is not None:
+    if effective_execution_policy is not None:
         execution_payload["orders"] = {
-            "order_type": execution_policy.order_type.value,
-            "timeout_seconds": execution_policy.timeout_seconds,
+            "order_type": effective_execution_policy.order_type.value,
+            "timeout_seconds": effective_execution_policy.timeout_seconds,
             **(
                 {}
-                if execution_policy.time_in_force is None
-                else {"time_in_force": execution_policy.time_in_force.value}
+                if effective_execution_policy.time_in_force is None
+                else {"time_in_force": effective_execution_policy.time_in_force.value}
             ),
         }
     execution = _digest("execution", execution_payload)

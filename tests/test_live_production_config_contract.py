@@ -15,6 +15,7 @@ from ohlryn.application.live import (
     LiveContext,
     LiveOrderBook,
     LiveStrategyDriver,
+    compose_live_run,
     load_live_run_config,
 )
 from ohlryn.application.live.driven_services import VenueCandleSource
@@ -30,6 +31,9 @@ from ohlryn.models.trade import OrderType
 from ohlryn.strategy import IStrategy
 
 _FIXTURE = Path(__file__).parent / "fixtures" / "live" / "production-config-contract.json"
+_MIXED_POLICY_FIXTURE = (
+    Path(__file__).parent / "fixtures" / "live" / "redacted_7a6a475244eadee5-mixed-policy.json"
+)
 
 
 def test_timeframe_history_budgets_survive_the_public_bot_loader(tmp_path: Path) -> None:
@@ -250,6 +254,97 @@ async def test_the_production_fixture_reaches_runtime_and_wire_without_semantic_
         submission["params"] == {"timeInForce": TimeInForce.GTC} for submission in venue.submissions
     )
     assert driver.universe_snapshot_identity == catalog.identity
+
+
+@pytest.mark.asyncio
+async def test_redacted_7a6a475244eadee5_mixed_policies_reach_distinct_strategy_orders_on_one_account(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One shared account can carry distinct policies for sibling strategies."""
+
+    example_workspace = Path(__file__).parents[1] / "examples" / "live-walkthrough" / "workspace"
+    workspace = tmp_path / "workspace"
+    (workspace / "strategies").mkdir(parents=True)
+    (workspace / "demo_venue.py").write_text(
+        (example_workspace / "demo_venue.py").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    (workspace / "strategies" / "momentum.py").write_text(
+        (example_workspace / "strategies" / "momentum.py").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    (workspace / "fixture_venue.py").write_text(
+        "from demo_venue import DemoVenue\n"
+        "from ohlryn.live import Secret, TimeInForce\n"
+        "from ohlryn.models.trade import OrderType\n\n"
+        "class FixtureVenue(DemoVenue):\n"
+        "    def supported_time_in_force(self, order_type):\n"
+        "        return frozenset({TimeInForce.GTC}) if order_type is OrderType.LIMIT "
+        "else frozenset()\n\n"
+        "def make_connector(api_key: Secret, secret_key: Secret):\n"
+        "    return FixtureVenue(api_key=api_key, secret_key=secret_key)\n",
+        encoding="utf-8",
+    )
+    document = json.loads(_MIXED_POLICY_FIXTURE.read_text(encoding="utf-8"))
+    document["workspace"]["path"] = str(workspace)
+    document["venue"] = {
+        **document["venue"],
+        "exchange": "fixture",
+        "connector": "fixture_venue:make_connector",
+    }
+    for strategy in document["strategies"]:
+        strategy["class_name"] = "MomentumStrategy"
+        strategy["data_requirements"]["required_history_bars"] = 20
+        strategy["strategy_params"] = {"lookback": 20, "stake_amount": 100.0}
+    config_path = tmp_path / "redacted_7a6a475244eadee5.json"
+    config_path.write_text(json.dumps(document), encoding="utf-8")
+    monkeypatch.setenv("redacted_7a6a475244eadee5_API_KEY", "fixture-api-key")
+    monkeypatch.setenv("redacted_7a6a475244eadee5_SECRET_KEY", "fixture-secret-key")
+    composition = compose_live_run(load_live_run_config(config_path))
+
+    opened = pd.date_range("2026-09-01", periods=21, freq="1h", tz="UTC")
+    closes = [100.0 + index for index in range(len(opened))]
+    frame = pd.DataFrame(
+        {
+            "date": opened,
+            "open": [value - 0.5 for value in closes],
+            "high": [value + 0.5 for value in closes],
+            "low": [value - 1.0 for value in closes],
+            "close": closes,
+            "volume": [1.0] * len(opened),
+        },
+        index=opened,
+    )
+    venue = ReplayVenue(frame, defer_fills=True)
+    now = opened[-1].to_pydatetime()
+    venue.now = now
+    repository, sink, store = MemoryRepository(), MemoryEventSink(), MemoryTradeStore()
+    coordinator = LiveExecutionCoordinator(venue, repository, sink)
+    context = LiveContext(
+        now=now,
+        market=venue,
+        order_book=LiveOrderBook(coordinator),
+        orders_enabled=True,
+        store=store,
+        ledger=LivePositionLedger(store),
+    )
+
+    commands = []
+    for driver in composition.strategies:
+        await driver.start(context)
+        strategy_commands = await driver.on_tick(context)
+        commands.extend(strategy_commands)
+        for command in strategy_commands:
+            await coordinator.submit(command.intent)
+        await driver.stop()
+
+    intents = {command.intent.strategy_id: command.intent for command in commands}
+    assert set(intents) == {"redacted_880b8ec63dda8675", "paxg-trend"}
+    assert intents["redacted_880b8ec63dda8675"].order_type is OrderType.LIMIT
+    assert intents["redacted_880b8ec63dda8675"].time_in_force is TimeInForce.GTC
+    assert intents["redacted_880b8ec63dda8675"].timeout == timedelta(seconds=60)
+    assert intents["paxg-trend"].order_type is OrderType.MARKET
+    assert intents["paxg-trend"].time_in_force is None
+    assert intents["redacted_880b8ec63dda8675"].client_order_id != intents["paxg-trend"].client_order_id
 
 
 @pytest.mark.asyncio

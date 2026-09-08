@@ -1,0 +1,77 @@
+{
+  "schema_version": 1,
+  "workspace": {"source": "external", "path": "workspace"},
+  "account": {
+    "settlement_currency": "USDT",
+    "initial_cash": 10000,
+    "margin": {"policy": "cross", "max_leverage": 10, "short_enabled": true}
+  },
+  "venue": {
+    "exchange": "binance",
+    "market": "futures",
+    "position_mode": "one-way",
+    "credentials": {
+      "api_key_env": "redacted_7a6a475244eadee5_API_KEY",
+      "secret_key_env": "redacted_7a6a475244eadee5_SECRET_KEY"
+    }
+  },
+  "instruments": [
+    {
+      "id": "BTC/USDT:USDT",
+      "currency": "BTC",
+      "settlement_currency": "USDT",
+      "type": "perpetual",
+      "multiplier": 1
+    }
+  ],
+  "execution_policy": {
+    "event_order": "candle_event_order_v1",
+    "orders": {"order_type": "MARKET", "timeout_seconds": 60}
+  },
+  "cost_model": {
+    "commission": {"enabled": true, "model": "proportional", "rate": 0.0005},
+    "slippage": {"enabled": false, "model": "none", "rate": 0},
+    "funding": {"enabled": true}
+  },
+  "mark_policy": {"policy": "position_worst"},
+  "liquidation_policy": {"maintenance_margin_rate": 0.01},
+  "data": {"dir": "data", "exchange": "binance", "market_type": "crypto"},
+  "runtime": {"directory": "runtime", "orders": "disabled"},
+  "strategies": [
+    {
+      "id": "redacted_880b8ec63dda8675",
+      "class_name": "redacted_22519de132dfa21e",
+      "instrument_ids": ["BTC/USDT:USDT"],
+      "data_requirements": {
+        "primary_timeframe": "1h",
+        "informative_timeframes": [],
+        "required_history_bars": 2,
+        "event_timing": "closed-candle-only"
+      },
+      "strategy_params": {},
+      "capital_weight": 0.5,
+      "calendar": "always_open",
+      "execution_policy": {
+        "orders": {
+          "order_type": "LIMIT",
+          "time_in_force": "GTC",
+          "timeout_seconds": 45
+        }
+      }
+    },
+    {
+      "id": "paxg-trend",
+      "class_name": "PaxgTrendStrategy",
+      "instrument_ids": ["BTC/USDT:USDT"],
+      "data_requirements": {
+        "primary_timeframe": "1h",
+        "informative_timeframes": [],
+        "required_history_bars": 2,
+        "event_timing": "closed-candle-only"
+      },
+      "strategy_params": {},
+      "capital_weight": 0.5,
+      "calendar": "always_open"
+    }
+  ]
+}

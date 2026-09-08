@@ -32,6 +32,7 @@ from ohlryn.live import TimeInForce
 from ohlryn.models.trade import OrderType
 
 SCHEMA_VERSION = 1
+EVENT_ORDER = "candle_event_order_v1"
 
 #: The two order modes. ``disabled`` is not a default a caller may drift out of
 #: by editing one field: opening writes needs this *and* a verified run whose
@@ -244,49 +245,73 @@ def read_runtime(
 def read_execution_policy(document: Mapping[str, Any]) -> LiveOrderPolicy | None:
     """Read the optional primary-order policy without inventing a fallback."""
 
-    execution = _object(document.get("execution_policy", {}), "bot config execution_policy")
-    _closed(execution, _EXECUTION_FIELDS, "bot config execution_policy")
+    return _read_execution_policy(
+        document.get("execution_policy", {}),
+        label="bot config execution_policy",
+        require_orders=False,
+    )
+
+
+def read_strategy_execution_policy(
+    entry: Mapping[str, Any],
+    default: LiveOrderPolicy | None,
+    *,
+    strategy_id: str,
+) -> LiveOrderPolicy | None:
+    """Resolve one strategy's override over the bot default."""
+
+    if "execution_policy" not in entry:
+        return default
+    return _read_execution_policy(
+        entry["execution_policy"],
+        label=f"strategy {strategy_id!r} execution_policy",
+        require_orders=True,
+    )
+
+
+def _read_execution_policy(
+    value: object,
+    *,
+    label: str,
+    require_orders: bool,
+) -> LiveOrderPolicy | None:
+    execution = _object(value, label)
+    _closed(execution, _EXECUTION_FIELDS, label)
+    event_order = execution.get("event_order")
+    if event_order is not None and event_order != EVENT_ORDER:
+        raise LiveConfigError(f"{label} event_order must be {EVENT_ORDER}")
     stated = execution.get("orders")
     if stated is None:
+        if require_orders:
+            raise LiveConfigError(f"{label} requires orders")
         return None
-    policy = _object(stated, "bot config execution_policy orders")
-    _closed(policy, _ORDER_POLICY_FIELDS, "bot config execution_policy orders")
+    policy_label = f"{label} orders"
+    policy = _object(stated, policy_label)
+    _closed(policy, _ORDER_POLICY_FIELDS, policy_label)
     raw_type = policy.get("order_type")
     if type(raw_type) is not str:
-        raise LiveConfigError(
-            "bot config execution_policy orders order_type must be MARKET or LIMIT"
-        )
+        raise LiveConfigError(f"{policy_label} order_type must be MARKET or LIMIT")
     try:
         order_type = OrderType(raw_type.upper())
     except ValueError as exc:
-        raise LiveConfigError(
-            "bot config execution_policy orders order_type must be MARKET or LIMIT"
-        ) from exc
+        raise LiveConfigError(f"{policy_label} order_type must be MARKET or LIMIT") from exc
     if order_type not in {OrderType.MARKET, OrderType.LIMIT}:
-        raise LiveConfigError(
-            "bot config execution_policy orders order_type must be MARKET or LIMIT"
-        )
+        raise LiveConfigError(f"{policy_label} order_type must be MARKET or LIMIT")
     raw_tif = policy.get("time_in_force")
     if order_type is OrderType.LIMIT:
         if type(raw_tif) is not str:
-            raise LiveConfigError("bot config execution_policy LIMIT orders require time_in_force")
+            raise LiveConfigError(f"{label} LIMIT orders require time_in_force")
         try:
             time_in_force = TimeInForce(raw_tif.upper())
         except ValueError as exc:
-            raise LiveConfigError(
-                f"bot config execution_policy orders has unknown time_in_force {raw_tif!r}"
-            ) from exc
+            raise LiveConfigError(f"{policy_label} has unknown time_in_force {raw_tif!r}") from exc
     else:
         if raw_tif is not None:
-            raise LiveConfigError(
-                "bot config execution_policy MARKET orders must not state time_in_force"
-            )
+            raise LiveConfigError(f"{label} MARKET orders must not state time_in_force")
         time_in_force = None
     timeout = policy.get("timeout_seconds")
     if type(timeout) is not int or timeout < 1:
-        raise LiveConfigError(
-            "bot config execution_policy orders timeout_seconds must be a positive integer"
-        )
+        raise LiveConfigError(f"{policy_label} timeout_seconds must be a positive integer")
     return LiveOrderPolicy(
         order_type=order_type,
         time_in_force=time_in_force,
@@ -348,6 +373,7 @@ def _plugin_reference(value: object, label: str) -> str:
 
 
 __all__ = [
+    "EVENT_ORDER",
     "ORDER_MODES",
     "SCHEMA_VERSION",
     "AccountSettings",
@@ -358,5 +384,6 @@ __all__ = [
     "read_account",
     "read_runtime",
     "read_execution_policy",
+    "read_strategy_execution_policy",
     "read_venue",
 ]

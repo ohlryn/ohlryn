@@ -41,6 +41,7 @@ def _resolve(
     *,
     extra: str = "",
     execution_orders: dict[str, Any] | None = None,
+    strategy_execution_orders: dict[str, Any] | None = None,
     **changes: Any,
 ):
     """Resolve one bot document's only strategy, from its own workspace."""
@@ -56,6 +57,8 @@ def _resolve(
         "strategy_params": {"lookback": 20},
     }
     stated.update(changes)
+    if strategy_execution_orders is not None:
+        stated["execution_policy"] = {"orders": strategy_execution_orders}
     document = with_strategy(**stated)
     if execution_orders is not None:
         document["execution_policy"] = {
@@ -65,9 +68,7 @@ def _resolve(
     document["workspace"] = {"source": "external", "path": str(workspace)}
     config = write_bot(workspace, document)
     resolved = load_live_run_config(config)
-    return resolve_fingerprints(
-        resolved.strategies[0], resolved.workspace, resolved.execution_policy
-    )
+    return resolve_fingerprints(resolved.strategies[0], resolved.workspace)
 
 
 def test_the_same_release_resolves_to_the_same_numbers(tmp_path: Path) -> None:
@@ -223,6 +224,20 @@ def test_the_declarative_order_policy_is_part_of_execution_identity(tmp_path: Pa
     limit = _resolve(
         tmp_path,
         execution_orders={
+            "order_type": "LIMIT",
+            "time_in_force": "GTC",
+            "timeout_seconds": 60,
+        },
+    )
+
+    assert limit.execution != _resolve(tmp_path).execution
+    assert limit.semantic != _resolve(tmp_path).semantic
+
+
+def test_a_strategy_order_override_is_part_of_its_own_execution_identity(tmp_path: Path) -> None:
+    limit = _resolve(
+        tmp_path,
+        strategy_execution_orders={
             "order_type": "LIMIT",
             "time_in_force": "GTC",
             "timeout_seconds": 60,

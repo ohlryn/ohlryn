@@ -74,7 +74,7 @@ def compose_live_run(config: LiveRunConfig) -> LiveComposition:
     reference = _venue_reference(config)
     with plugin_path(config.workspace):
         delegate = _venue(reference, credentials, testnet=venue_settings.testnet)
-        _validate_execution_policy(delegate, config)
+        _validate_execution_policies(delegate, config.strategies)
         _validate_dynamic_universe(delegate, config)
         strategies = tuple(_strategy(declaration, config) for declaration in config.strategies)
         # Held against the run that verified it while the strategies are still
@@ -106,21 +106,25 @@ def _verified(config: LiveRunConfig) -> bool:
 
     if not config.orders_requested:
         return False
-    require_verified(config.strategies, config.workspace, config.execution_policy)
+    require_verified(config.strategies, config.workspace)
     return True
 
 
-def _validate_execution_policy(venue: IExchange, config: LiveRunConfig) -> None:
-    policy = config.execution_policy
-    if policy is None or policy.time_in_force is None:
-        return
-    supported = venue.supported_time_in_force(policy.order_type)
-    if policy.time_in_force not in supported:
-        stated = ", ".join(sorted(value.value for value in supported)) or "none"
-        raise LiveConfigError(
-            f"venue {venue.name!r} does not support {policy.order_type.value}/"
-            f"{policy.time_in_force.value}; supported time_in_force values: {stated}"
-        )
+def _validate_execution_policies(
+    venue: IExchange, strategies: tuple[SharedStrategyConfig, ...]
+) -> None:
+    for shared in strategies:
+        policy = shared.execution_policy
+        if policy is None or policy.time_in_force is None:
+            continue
+        supported = venue.supported_time_in_force(policy.order_type)
+        if policy.time_in_force not in supported:
+            stated = ", ".join(sorted(value.value for value in supported)) or "none"
+            raise LiveConfigError(
+                f"venue {venue.name!r} does not support {policy.order_type.value}/"
+                f"{policy.time_in_force.value} for strategy {shared.strategy_id!r}; "
+                f"supported time_in_force values: {stated}"
+            )
 
 
 def _validate_dynamic_universe(venue: IExchange, config: LiveRunConfig) -> None:
@@ -292,7 +296,7 @@ def _strategy(shared: SharedStrategyConfig, config: LiveRunConfig) -> TickHandle
         take_profit_placement=shared.take_profit_placement,
         entry_lead_seconds=shared.entry_lead_seconds,
         parameter_schedule=shared.parameter_schedule,
-        order_policy=config.execution_policy,
+        order_policy=shared.execution_policy,
     )
 
 
