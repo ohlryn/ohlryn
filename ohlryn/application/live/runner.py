@@ -23,7 +23,7 @@ from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from ohlryn.application.live.composition import LiveComposition, compose_live_run
 from ohlryn.application.live.config import load_live_run_config
@@ -37,6 +37,7 @@ from ohlryn.application.live.errors import (
     LiveVenueError,
     SafetyControlError,
 )
+from ohlryn.application.live.monitoring import MonitorStrategy, RuntimeMonitorRecorder
 from ohlryn.application.live.notify import (
     Notifier,
     SilentNotifier,
@@ -428,11 +429,13 @@ class LiveApplication:
             )
             stack.push_async_callback(_bounded, lambda: drain(notifier), "the notifier")
             await self._record(lambda: recorder.running(at=self._clock.now()))
+            monitor = RuntimeMonitorRecorder(runtime.directory)
             ticks = await self._drive(
                 coordinator,
                 safety,
                 context,
                 recorder,
+                monitor,
                 venue=venue,
                 costs=costs,
                 max_ticks=max_ticks,
@@ -726,6 +729,7 @@ class LiveApplication:
         safety: FileSafetyRepository,
         context: LiveContext,
         recorder: RuntimeObservationRecorder,
+        monitor: RuntimeMonitorRecorder,
         *,
         venue: IExchange,
         costs: LiveCostLedger,
@@ -740,6 +744,13 @@ class LiveApplication:
             await self._record(lambda: recorder.tick_started(at=self._clock.now()))
             await self._refresh_dynamic_universes(venue, costs, context, self._clock.now())
             await self._tick(coordinator, safety, context, self._clock.now())
+            await self._record(
+                lambda: monitor.capture(
+                    at=self._clock.now(),
+                    market=context.market,
+                    strategies=cast(Sequence[MonitorStrategy], self._composition.strategies),
+                )
+            )
             ticks += 1
             await self._record(
                 lambda: recorder.tick_completed(

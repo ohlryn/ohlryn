@@ -37,6 +37,7 @@ from ohlryn.application.live.errors import OrdersNotEnabledError
 from ohlryn.application.live.streams import MarkPriceCache
 from ohlryn.live import (
     AccountBalance,
+    AccountCashFlow,
     ExchangeExecution,
     ExchangeOrder,
     ExchangePosition,
@@ -214,6 +215,15 @@ class ReadOnlyExchange(IExchange):
 
     async def get_balance(self) -> dict[str, AccountBalance]:
         return await self.__delegate.get_balance()
+
+    async def get_account_cash_flows(
+        self,
+        start_date: datetime,
+        end_date: datetime,
+    ) -> list[AccountCashFlow]:
+        """Preserve the account ledger read while withholding every write."""
+
+        return await self.__delegate.get_account_cash_flows(start_date, end_date)
 
     async def get_positions(self) -> list[ExchangePosition]:
         return await self.__delegate.get_positions()

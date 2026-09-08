@@ -38,6 +38,7 @@ from ohlryn.live.errors import LiveError
 from ohlryn.live.exchange.stream import MarketStreamBinding, OrderStreamBinding
 from ohlryn.live.models import (
     AccountBalance,
+    AccountCashFlow,
     ExchangeExecution,
     ExchangeOrder,
     ExchangePosition,
@@ -352,6 +353,17 @@ class IExchange(ABC):
 
         raise UnsupportedOperation(
             f"{self.name} does not support account-wide funding fee ledger collection"
+        )
+
+    async def get_account_cash_flows(
+        self,
+        start_date: datetime,
+        end_date: datetime,
+    ) -> list[AccountCashFlow]:
+        """Deposits and withdrawals visible to this trading-account connector."""
+
+        raise UnsupportedOperation(
+            f"{self.name} does not support account cash-flow ledger collection"
         )
 
 

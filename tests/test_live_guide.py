@@ -146,7 +146,7 @@ def test_both_live_guides_publish_the_safety_control_and_recovery_contract() -> 
         "uninitialized",
         "reduce-only",
         "external",
-        "/api/v1/runtimes/{runtime_id}/snapshot",
+        "/api/v1/snapshot",
     )
     for page in _PAGES:
         body = page.read_text(encoding="utf-8")
@@ -158,8 +158,8 @@ def test_canary_runbook_keeps_production_and_control_outside_the_api_gate() -> N
     """관측 API의 healthy 값이 production 주문 승인으로 읽혀서는 안 된다."""
 
     required = (
-        "/api/v1/runtimes/canary/snapshot",
-        "/api/v1/runtimes/canary/ws",
+        "/api/v1/snapshot",
+        "/api/v1/ws",
         "runtime-stale",
         "actual-fee-not-recorded",
         "circuit breaker",

@@ -116,6 +116,23 @@ class AccountBalance:
     unrealized_pnl: float
 
 
+class AccountCashFlowKind(StrEnum):
+    DEPOSIT = "deposit"
+    WITHDRAWAL = "withdrawal"
+
+
+@dataclass(frozen=True, slots=True)
+class AccountCashFlow:
+    """One venue-observed movement into or out of the trading account."""
+
+    exchange: str
+    event_id: str
+    kind: AccountCashFlowKind
+    amount: float
+    asset: str
+    event_time: datetime
+
+
 @dataclass(frozen=True, slots=True)
 class OrderFill:
     """One execution against an order."""
@@ -282,6 +299,8 @@ class StreamData:
 
 __all__ = [
     "AccountBalance",
+    "AccountCashFlow",
+    "AccountCashFlowKind",
     "ConnectionState",
     "ExchangeExecution",
     "ExchangeOrder",

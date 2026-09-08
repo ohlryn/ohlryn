@@ -21,6 +21,8 @@ import pytest
 
 from ohlryn.live import (
     AccountBalance,
+    AccountCashFlow,
+    AccountCashFlowKind,
     ExchangeExecution,
     ExchangeOrder,
     ExchangePosition,
@@ -113,7 +115,34 @@ async def test_a_ledger_read_the_venue_lacks_refuses_rather_than_reporting_zero(
     with pytest.raises(UnsupportedOperation):
         await venue.get_account_funding_fee_events(*_WINDOW)
     with pytest.raises(UnsupportedOperation):
+        await venue.get_account_cash_flows(*_WINDOW)
+    with pytest.raises(UnsupportedOperation):
         await venue.get_executions_window("BTC/USDT:USDT", *_WINDOW)
+
+
+async def test_the_read_only_strategy_view_preserves_account_cash_flow_reads() -> None:
+    """Order refusal must not erase a connector's read-only account ledger."""
+
+    from ohlryn.application.live.orders import ReadOnlyExchange
+
+    class CashFlowVenue(BareVenue):
+        async def get_account_cash_flows(
+            self, start_date: datetime, end_date: datetime
+        ) -> list[AccountCashFlow]:
+            return [
+                AccountCashFlow(
+                    exchange="fixture",
+                    event_id="transfer-1",
+                    kind=AccountCashFlowKind.DEPOSIT,
+                    amount=100,
+                    asset="USDT",
+                    event_time=end_date,
+                )
+            ]
+
+    flows = await ReadOnlyExchange(CashFlowVenue()).get_account_cash_flows(*_WINDOW)
+
+    assert [(flow.kind, flow.amount) for flow in flows] == [(AccountCashFlowKind.DEPOSIT, 100)]
 
 
 async def test_the_refusal_names_the_venue_even_if_it_never_set_one() -> None:

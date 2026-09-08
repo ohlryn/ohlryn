@@ -956,6 +956,38 @@ async def test_the_account_wide_ledger_asks_without_a_symbol() -> None:
     assert "symbol" not in session.params_at(0)
 
 
+async def test_account_cash_flows_distinguish_futures_wallet_in_and_out() -> None:
+    client, session = client_with(
+        [
+            {
+                "symbol": "",
+                "incomeType": "TRANSFER",
+                "income": "250.5",
+                "asset": "USDT",
+                "time": 1_735_689_600_000,
+                "tranId": 11,
+            },
+            {
+                "symbol": "",
+                "incomeType": "TRANSFER",
+                "income": "-40",
+                "asset": "USDT",
+                "time": 1_735_689_601_000,
+                "tranId": 12,
+            },
+        ]
+    )
+
+    flows = await client.get_account_cash_flows(*_A_DAY)
+
+    assert [(flow.kind.value, flow.amount) for flow in flows] == [
+        ("deposit", 250.5),
+        ("withdrawal", 40.0),
+    ]
+    assert session.params_at(0)["incomeType"] == "TRANSFER"
+    assert not hasattr(flows[0], "raw")
+
+
 # ---------------------------------------------------------------------------
 # Capabilities the venue does not have
 # ---------------------------------------------------------------------------

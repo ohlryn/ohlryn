@@ -7,10 +7,18 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
 
+from ohlryn.application.live.diagnostics import DiagnosticEvent, LiveDiagnostics
+from ohlryn.application.live.monitoring import RuntimeMonitorSnapshot
 from ohlryn.application.live.observation import (
     Availability,
     AvailabilityReason,
     LiveObservationSnapshot,
+)
+from ohlryn.application.live.performance import (
+    CumulativePerformancePoint,
+    LivePerformance,
+    PerformanceBreakdown,
+    PeriodPerformance,
 )
 
 
@@ -127,6 +135,160 @@ class EvidenceDTO(_DTO):
     costs: ObservationValueDTO[CostReconcileDTO]
 
 
+class PerformanceBreakdownDTO(_DTO):
+    instrument_id: str | None
+    strategy_id: str | None
+    trade_count: int
+    win_count: int
+    loss_count: int
+    gross_realized_pnl: float
+    commission: ObservationValueDTO[float]
+    funding: ObservationValueDTO[float]
+    net_realized_pnl: ObservationValueDTO[float]
+
+    @classmethod
+    def from_observation(cls, value: PerformanceBreakdown) -> PerformanceBreakdownDTO:
+        return cls.model_validate(value)
+
+
+class CumulativePerformancePointDTO(_DTO):
+    trade_id: int
+    at: datetime
+    gross_realized_pnl: float
+    net_realized_pnl: ObservationValueDTO[float]
+
+    @classmethod
+    def from_observation(cls, value: CumulativePerformancePoint) -> CumulativePerformancePointDTO:
+        return cls.model_validate(value)
+
+
+class PeriodPerformanceDTO(_DTO):
+    period: str
+    trade_count: int
+    gross_realized_pnl: float
+    net_realized_pnl: ObservationValueDTO[float]
+
+    @classmethod
+    def from_observation(cls, value: PeriodPerformance) -> PeriodPerformanceDTO:
+        return cls.model_validate(value)
+
+
+class PerformanceDTO(_DTO):
+    closed_trade_count: int
+    open_trade_count: int
+    win_count: int
+    loss_count: int
+    win_rate: float | None
+    profit_factor: float | None
+    gross_realized_pnl: float
+    commission: ObservationValueDTO[float]
+    funding: ObservationValueDTO[float]
+    net_realized_pnl: ObservationValueDTO[float]
+    return_on_baseline: ObservationValueDTO[float]
+    first_trade_at: datetime | None
+    last_trade_at: datetime | None
+    per_instrument: tuple[PerformanceBreakdownDTO, ...]
+    per_strategy: tuple[PerformanceBreakdownDTO, ...]
+    cumulative: tuple[CumulativePerformancePointDTO, ...]
+    daily: tuple[PeriodPerformanceDTO, ...]
+
+    @classmethod
+    def from_observation(cls, value: LivePerformance) -> PerformanceDTO:
+        return cls.model_validate(value)
+
+
+class DiagnosticEventDTO(_DTO):
+    event_id: str
+    kind: str
+    severity: str
+    instrument_id: str
+    occurred_at: datetime
+    status: str | None
+    strategy_id: str | None
+    side: str | None
+    order_type: str | None
+    role: str | None
+    logical_risk: str | None
+    tag: str | None
+    client_order_id: str | None
+    venue_order_id: str | None
+    fill_quantity: float
+    fill_price: float
+
+    @classmethod
+    def from_observation(cls, value: DiagnosticEvent) -> DiagnosticEventDTO:
+        return cls.model_validate(value)
+
+
+class DiagnosticsDTO(_DTO):
+    total_events: int
+    events: tuple[DiagnosticEventDTO, ...]
+    next_cursor: str | None
+
+    @classmethod
+    def from_observation(cls, value: LiveDiagnostics) -> DiagnosticsDTO:
+        return cls.model_validate(value)
+
+
+class MonitorCandleDTO(_DTO):
+    open_time: datetime
+    open: float
+    high: float
+    low: float
+    close: float
+    volume: float
+
+
+class InstrumentMonitorDTO(_DTO):
+    instrument_id: str
+    current_price: ObservationValueDTO[float]
+    candles: tuple[MonitorCandleDTO, ...]
+
+
+class StrategyMonitorDTO(_DTO):
+    strategy_id: str
+    primary_timeframe: str
+    capital_weight: float
+    universe_snapshot_identity: str | None
+    instruments: tuple[InstrumentMonitorDTO, ...]
+
+
+class AccountMonitorDTO(_DTO):
+    currency: str
+    baseline_at: datetime
+    baseline_equity: float
+    total_equity: float
+    wallet_balance: float
+    free: float
+    used: float
+    unrealized_pnl: float
+
+
+class AccountCashFlowDTO(_DTO):
+    event_id: str
+    kind: str
+    amount: float
+    asset: str
+    event_time: datetime
+
+
+class AccountCashFlowHistoryDTO(_DTO):
+    observed_from: datetime
+    observed_to: datetime
+    flows: tuple[AccountCashFlowDTO, ...]
+
+
+class RuntimeMonitorDTO(_DTO):
+    captured_at: datetime
+    account: ObservationValueDTO[AccountMonitorDTO]
+    cash_flows: ObservationValueDTO[AccountCashFlowHistoryDTO]
+    strategies: ObservationValueDTO[tuple[StrategyMonitorDTO, ...]]
+
+    @classmethod
+    def from_observation(cls, value: RuntimeMonitorSnapshot) -> RuntimeMonitorDTO:
+        return cls.model_validate(value)
+
+
 class SnapshotDTO(_DTO):
     """The complete v1 answer for one registered runtime."""
 
@@ -196,12 +358,18 @@ def delta_between(previous: SnapshotDTO, current: SnapshotDTO) -> DeltaMessageDT
 
 
 __all__ = [
+    "DiagnosticEventDTO",
+    "DiagnosticsDTO",
+    "RuntimeMonitorDTO",
     "EvidenceDTO",
     "DeltaChangesDTO",
     "DeltaMessageDTO",
     "ManagedOrderDTO",
     "ObservationValueDTO",
     "PositionDTO",
+    "PerformanceBreakdownDTO",
+    "PerformanceDTO",
+    "CumulativePerformancePointDTO",
     "ProcessDTO",
     "ReconciliationDTO",
     "SafetyDTO",

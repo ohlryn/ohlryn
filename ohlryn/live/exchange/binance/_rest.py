@@ -64,6 +64,8 @@ from ohlryn.live.exchange.rate_limit import AsyncRateLimiter, AsyncRequestAdmiss
 from ohlryn.live.exchange.stream import MarketStreamBinding, OrderStreamBinding, _loads
 from ohlryn.live.models import (
     AccountBalance,
+    AccountCashFlow,
+    AccountCashFlowKind,
     ExchangeExecution,
     ExchangeOrder,
     ExchangePosition,
@@ -1792,6 +1794,64 @@ class BinanceFuturesClient(IExchange):
         """
 
         return await self._funding_fee_events(start_date, end_date, None)
+
+    async def get_account_cash_flows(
+        self,
+        start_date: datetime,
+        end_date: datetime,
+    ) -> list[AccountCashFlow]:
+        """Futures-wallet transfers, signed by direction and stripped of raw rows."""
+
+        limit = 1000
+        flows: list[AccountCashFlow] = []
+        seen: set[str] = set()
+        page_number = 1
+        while True:
+            rows = await self._request_async(
+                "GET",
+                "/fapi/v1/income",
+                params={
+                    "incomeType": "TRANSFER",
+                    "startTime": int(start_date.timestamp() * 1000),
+                    "endTime": int(end_date.timestamp() * 1000),
+                    "page": page_number,
+                    "limit": limit,
+                },
+                signed=True,
+                retry_rate_limit=False,
+                low_priority=True,
+            )
+            fresh = 0
+            for row in rows:
+                amount = _float_field(row, "income")
+                if amount == 0:
+                    continue
+                event_time_ms = int(row["time"])
+                event_id = str(
+                    row.get("tranId") or f"transfer:{event_time_ms}:{row.get('asset', '')}:{amount}"
+                )
+                if event_id in seen:
+                    continue
+                seen.add(event_id)
+                fresh += 1
+                flows.append(
+                    AccountCashFlow(
+                        exchange=self.name,
+                        event_id=event_id,
+                        kind=(
+                            AccountCashFlowKind.DEPOSIT
+                            if amount > 0
+                            else AccountCashFlowKind.WITHDRAWAL
+                        ),
+                        amount=abs(amount),
+                        asset=str(row.get("asset") or self.balance_currency),
+                        event_time=datetime.fromtimestamp(event_time_ms / 1000, tz=UTC),
+                    )
+                )
+            if len(rows) < limit or fresh == 0:
+                break
+            page_number += 1
+        return flows
 
 
 def _as_datetime(ms: int | None) -> datetime | None:

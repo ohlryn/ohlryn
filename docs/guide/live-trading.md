@@ -741,9 +741,10 @@ trading or authorize mutation of shared-account state.
 
 The read-only observation v1 snapshot exposes the public safety state,
 artifact status, revision, incident and reason at
-`/api/v1/runtimes/{runtime_id}/snapshot`; WebSocket deltas include safety
-changes in the combined revision. The server has no halt or re-arm route. Local
-CLI access to the config and runtime directory remains the mutation authority.
+`/api/v1/snapshot`; each server URL identifies one bot runtime and WebSocket
+deltas include safety changes in the combined revision. The server has no halt
+or re-arm route. Local CLI access to the config and runtime directory remains
+the mutation authority.
 
 This pre-release contract intentionally keeps `api_version: "v1"` while adding
 the required top-level `safety` projection and safety component of `revision`.

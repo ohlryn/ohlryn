@@ -686,7 +686,7 @@ mismatch는 advisory evidence일 뿐이다. safety-control을 trip하거나 tick
 거래를 막거나 shared-account state 변경 권한을 만들지 않는다.
 
 읽기 전용 observation v1 snapshot은 public safety state, artifact status, revision,
-incident와 reason을 `/api/v1/runtimes/{runtime_id}/snapshot`에 노출한다. WebSocket
+incident와 reason을 bot별 server URL의 `/api/v1/snapshot`에 노출한다. WebSocket
 delta의 combined revision에도 safety 변경이 반영된다. server에는 halt·re-arm
 route가 없다. config와 runtime 디렉터리에 접근하는 로컬 CLI만 mutation authority다.
 

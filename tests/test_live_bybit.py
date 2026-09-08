@@ -1281,6 +1281,52 @@ async def test_account_funding_collects_all_symbols_in_one_cursor_walk() -> None
     assert "symbol" not in session.requests[0]["params"]
 
 
+async def test_account_cash_flows_distinguish_unified_account_transfer_direction() -> None:
+    client, session = client_with(
+        ok(
+            {
+                "list": [
+                    {
+                        "id": "transfer-in-1",
+                        "cashFlow": "100",
+                        "currency": "USDT",
+                        "transactionTime": "1704067200000",
+                    }
+                ],
+                "nextPageCursor": "",
+            }
+        ),
+        ok(
+            {
+                "list": [
+                    {
+                        "id": "transfer-out-1",
+                        "cashFlow": "-25",
+                        "currency": "USDT",
+                        "transactionTime": "1704067300000",
+                    }
+                ],
+                "nextPageCursor": "",
+            }
+        ),
+    )
+
+    flows = await client.get_account_cash_flows(
+        datetime(2024, 1, 1, tzinfo=UTC),
+        datetime(2024, 1, 2, tzinfo=UTC),
+    )
+
+    assert [(flow.kind.value, flow.amount) for flow in flows] == [
+        ("deposit", 100.0),
+        ("withdrawal", 25.0),
+    ]
+    assert [request["params"]["type"] for request in session.requests] == [
+        "TRANSFER_IN",
+        "TRANSFER_OUT",
+    ]
+    assert all("category" not in request["params"] for request in session.requests)
+
+
 async def test_pair_funding_filters_account_rows_without_api_symbol_filter() -> None:
     client, session = client_with(
         ok(

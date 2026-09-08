@@ -55,6 +55,7 @@ from ohlryn.application.live.driven_services import (
     VenueCandleSource,
 )
 from ohlryn.application.live.errors import LiveConfigError, LivePluginError
+from ohlryn.application.live.monitoring import StrategyMarketState
 from ohlryn.application.live.shared_config import (
     PROTECTIVE_PLACEMENTS,
     InstrumentUniverse,
@@ -83,7 +84,7 @@ from ohlryn.backtest.execution import (
 )
 from ohlryn.backtest.schedule import ParameterSchedule, ParameterScheduleCursor
 from ohlryn.calendar import TradingCalendar, get_calendar, is_order_eligible
-from ohlryn.data import LiveCandleProvider, parse_timeframe
+from ohlryn.data import CandleFrame, LiveCandleProvider, parse_timeframe
 from ohlryn.live import (
     CONDITIONAL_ORDER_TYPES,
     ExecutionOrderRole,
@@ -835,6 +836,34 @@ class LiveStrategyDriver:
         """The instruments this driver trades, sorted as the backtest sorts pairs."""
 
         return self._instrument_ids
+
+    def monitor_market_state(self) -> StrategyMarketState:
+        """Publish only declared metadata and the provider's closed candles."""
+
+        provider = self._provider
+        frames: tuple[CandleFrame, ...] = ()
+        if provider is not None:
+            timeframe = parse_timeframe(self._requirements.primary_timeframe)
+            frames = tuple(
+                frame
+                for instrument_id in self._instrument_ids
+                if (
+                    frame := provider.read_candles(
+                        instrument_id,
+                        timeframe,
+                        as_of=self._now,
+                        limit=500,
+                    )
+                )
+                is not None
+            )
+        return StrategyMarketState(
+            strategy_id=self.strategy_id,
+            primary_timeframe=self._requirements.primary_timeframe,
+            capital_weight=self._capital_weight,
+            candles=frames,
+            universe_snapshot_identity=self._universe_snapshot_identity,
+        )
 
     @property
     def universe_snapshot_identity(self) -> str | None:

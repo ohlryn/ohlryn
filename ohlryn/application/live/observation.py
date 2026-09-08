@@ -55,6 +55,10 @@ class AvailabilityReason(StrEnum):
     COST_RECONCILE_PENDING = "cost-reconcile-pending"
     COST_RECONCILE_FAILED = "cost-reconcile-failed"
     COST_HISTORY_UNAVAILABLE = "cost-history-unavailable"
+    ACCOUNT_OBSERVATION_FAILED = "account-observation-failed"
+    ACCOUNT_LEDGER_UNSUPPORTED = "account-ledger-unsupported"
+    ACCOUNT_BASELINE_UNAVAILABLE = "account-baseline-unavailable"
+    MARKET_OBSERVATION_FAILED = "market-observation-failed"
     RUNTIME_STALE = "runtime-stale"
 
 

@@ -24,9 +24,10 @@ offline form is:
 ohlryn live run --config bot.jsonc
 ```
 
-In another terminal, bind a public runtime id to that runtime directory. The
-path is accepted only at server startup; HTTP and WebSocket requests cannot
-supply a path.
+In another terminal, start one observation server for that bot runtime. Its URL
+identifies the bot endpoint; `runtime_id` remains server-owned snapshot identity.
+The path is accepted only at server startup, exactly one runtime per server
+process, and HTTP or WebSocket requests cannot supply a path.
 
 ```bash
 python -m ohlryn.server \
@@ -37,9 +38,12 @@ python -m ohlryn.server \
 
 The server is a disposable reader. It never repairs the directory, writes a
 runtime artifact or enters the trading import path. Stopping it does not stop
-the bot. The default bind is loopback because this server has no authentication
-or TLS; do not bind it publicly. A private authenticated proxy is deployment
-work outside this runbook.
+the bot. The default loopback bind may run without authentication for local
+development. A non-loopback bind refuses to start unless `--auth-token-env NAME`
+names a non-empty environment variable. That monitor-only shared token protects
+both REST and WebSocket reads and is separate from exchange credentials. It is
+not a substitute for TLS; public exposure and a TLS-terminating private proxy are
+deployment work outside this runbook.
 
 ## Read the v1 contract
 
@@ -47,15 +51,15 @@ Fetch a complete snapshot:
 
 ```bash
 curl --fail --silent \
-  http://127.0.0.1:8000/api/v1/runtimes/canary/snapshot
+  http://127.0.0.1:8000/api/v1/snapshot
 ```
 
-Subscribe at `ws://127.0.0.1:8000/api/v1/runtimes/canary/ws`. The first message
+Subscribe at `ws://127.0.0.1:8000/api/v1/ws`. The first message
 has `type: "snapshot"`. Later messages have `type: "delta"`, name both the
 previous and new revision, and contain only changed top-level sections. No
 message is sent while a revision is unchanged.
 
-The API exposes only startup-registered runtime ids, public safety state and
+The API exposes only its startup-registered runtime id, public safety state and
 incident, process lifecycle, coordinator-owned orders, strategy trades and
 positions, and summarized evidence. It does not expose filesystem paths,
 credentials, account ids, raw

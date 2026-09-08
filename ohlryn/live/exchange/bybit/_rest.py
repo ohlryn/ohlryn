@@ -40,6 +40,8 @@ from ohlryn.live.exchange.rate_limit import AsyncRateLimiter, AsyncRequestAdmiss
 from ohlryn.live.exchange.stream import MarketStreamBinding, OrderStreamBinding, _dumps, _loads
 from ohlryn.live.models import (
     AccountBalance,
+    AccountCashFlow,
+    AccountCashFlowKind,
     ExchangeExecution,
     ExchangeOrder,
     ExchangePosition,
@@ -1204,6 +1206,71 @@ class BybitFuturesClient(IExchange):
         self, start_date: datetime, end_date: datetime
     ) -> list[ObservedCostEvent]:
         return await self._funding_events(start_date, end_date, None)
+
+    async def get_account_cash_flows(
+        self,
+        start_date: datetime,
+        end_date: datetime,
+    ) -> list[AccountCashFlow]:
+        """Unified-account transfer rows, without wallet or raw account identity."""
+
+        flows: list[AccountCashFlow] = []
+        window_start = start_date
+        while window_start < end_date:
+            window_end = min(window_start + timedelta(days=7), end_date)
+            for venue_type, kind in (
+                ("TRANSFER_IN", AccountCashFlowKind.DEPOSIT),
+                ("TRANSFER_OUT", AccountCashFlowKind.WITHDRAWAL),
+            ):
+                cursor: str | None = None
+                while True:
+                    params: dict[str, Any] = {
+                        "accountType": "UNIFIED",
+                        "currency": self.balance_currency,
+                        "type": venue_type,
+                        "startTime": int(window_start.timestamp() * 1000),
+                        "endTime": int(window_end.timestamp() * 1000),
+                        "limit": 50,
+                    }
+                    if cursor:
+                        params["cursor"] = cursor
+                    response = await self._request_async(
+                        "GET",
+                        "/v5/account/transaction-log",
+                        params=params,
+                        signed=True,
+                        retry_rate_limit=False,
+                        low_priority=True,
+                    )
+                    result = response.get("result", {})
+                    for row in result.get("list", []):
+                        amount = abs(_float(row.get("cashFlow") or row.get("change")))
+                        if amount == 0:
+                            continue
+                        event_ms = int(
+                            row.get("transactionTime")
+                            or row.get("execTime")
+                            or row.get("createdTime")
+                        )
+                        flows.append(
+                            AccountCashFlow(
+                                exchange=self.name,
+                                event_id=str(
+                                    row.get("id")
+                                    or row.get("transactionId")
+                                    or f"{venue_type}:{event_ms}:{amount}"
+                                ),
+                                kind=kind,
+                                amount=amount,
+                                asset=str(row.get("currency") or self.balance_currency),
+                                event_time=datetime.fromtimestamp(event_ms / 1000, tz=UTC),
+                            )
+                        )
+                    cursor = result.get("nextPageCursor") or None
+                    if not cursor:
+                        break
+            window_start = window_end + timedelta(milliseconds=1)
+        return flows
 
 
 __all__ = ["BybitFuturesClient", "require_aiohttp", "require_requests"]

@@ -23,6 +23,7 @@ from _bot_configs import with_strategy, write_bot
 from ohlryn import __version__
 from ohlryn.application.live.driver import decision_id
 from ohlryn.application.live.errors import LiveConfigError
+from ohlryn.application.live.monitoring import RuntimeMonitorReader
 from ohlryn.application.live.observation import Availability, LiveObservationReader, ProcessStatus
 from ohlryn.application.live.trade_store import SqliteTradeStore
 from ohlryn.cli import main
@@ -148,6 +149,15 @@ def test_a_finished_no_order_run_leaves_process_and_counter_evidence(tmp_path: P
     assert evidence.suppressed == 1
     assert evidence.refused == 0
     assert evidence.limit_breaches == 0
+
+    monitor = asyncio.run(RuntimeMonitorReader(tmp_path / "runtime").read())
+    assert monitor.availability is Availability.AVAILABLE
+    assert monitor.value is not None
+    assert monitor.value.account.availability is Availability.UNAVAILABLE
+    assert monitor.value.account.reason is not None
+    assert monitor.value.strategies.value is not None
+    assert monitor.value.strategies.value[0].strategy_id == "demo-momentum"
+    assert monitor.value.strategies.value[0].instruments[0].candles
 
 
 @pytest.mark.asyncio

@@ -167,6 +167,15 @@ order-enabling command and an accepted release lock, the venue capability it
 holds has no order-writing method at all. Start at
 [Trading live](docs/guide/live-trading.md).
 
+## Monitoring live bots
+
+The read-only React monitor can observe several isolated live bot runtimes from
+one dashboard. Each bot keeps its own observation server URL and monitor-only
+access token; exchange credentials never enter the browser. For the Vector-like
+local `web_ui` flow, including explicit browser-origin access and an SSH tunnel
+that does not expose bot ports, see the
+[monitor runbook](apps/monitor/README.md#monitor-remote-bots-like-vector-web-ui).
+
 ## Trading calendar runtime
 
 The public runtime resolves five canonical, versioned profiles:

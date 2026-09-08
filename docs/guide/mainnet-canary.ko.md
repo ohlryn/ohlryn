@@ -23,8 +23,10 @@ uv sync --extra live --extra server
 ohlryn live run --config bot.jsonc
 ```
 
-다른 terminal에서 public runtime id를 그 runtime directory에 묶는다. 경로는 server
-시작 시에만 받으며 HTTP·WebSocket request로는 경로를 넘길 수 없다.
+다른 terminal에서 해당 bot runtime 하나만 담당하는 observation server를 시작한다.
+URL이 bot endpoint를 식별하고 `runtime_id`는 server가 snapshot에 넣는 identity로
+남는다. server process마다 runtime 하나만 시작 시 등록하며 HTTP·WebSocket
+request로는 경로를 넘길 수 없다.
 
 ```bash
 python -m ohlryn.server \
@@ -35,8 +37,11 @@ python -m ohlryn.server \
 
 server는 버려도 되는 reader다. directory를 수선하거나 runtime artifact를 쓰거나
 trading import path에 들어가지 않는다. server를 멈춰도 bot은 멈추지 않는다.
-이 server에는 인증과 TLS가 없으므로 기본 bind가 loopback이다. public bind를 하지
-않는다. 인증된 private proxy는 이 runbook 바깥의 배포 작업이다.
+기본 loopback bind는 local development에서 인증 없이 실행할 수 있다. non-loopback
+bind는 `--auth-token-env NAME`이 non-empty environment variable을 가리키지 않으면
+시작을 거부한다. 이 monitor 전용 shared token은 REST·WebSocket read를 함께 보호하며
+거래소 credential과 별개다. token은 TLS를 대체하지 않는다. public 노출과 TLS를
+종료하는 private proxy는 이 runbook 바깥의 배포 작업이다.
 
 ## v1 contract 읽기
 
@@ -44,15 +49,15 @@ trading import path에 들어가지 않는다. server를 멈춰도 bot은 멈추
 
 ```bash
 curl --fail --silent \
-  http://127.0.0.1:8000/api/v1/runtimes/canary/snapshot
+  http://127.0.0.1:8000/api/v1/snapshot
 ```
 
-`ws://127.0.0.1:8000/api/v1/runtimes/canary/ws`를 구독한다. 첫 message는
+`ws://127.0.0.1:8000/api/v1/ws`를 구독한다. 첫 message는
 `type: "snapshot"`이고, 이후 message는 `type: "delta"`다. delta는 이전 revision과
 새 revision을 함께 이름 붙이고 바뀐 최상위 section만 담는다. revision이 그대로면
 message를 보내지 않는다.
 
-API는 시작 시 등록한 runtime id, public safety state·incident, process lifecycle,
+API는 이 server가 시작 시 등록한 runtime id, public safety state·incident, process lifecycle,
 coordinator가 소유한 주문, 전략별 trade·position, 요약 evidence만 노출한다.
 filesystem path, credential,
 account id, raw venue payload, private strategy/config field는 노출하지 않는다.
