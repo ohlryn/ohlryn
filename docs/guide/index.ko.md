@@ -32,9 +32,11 @@
 
 [라이브 거래](live-trading.md)는 백테스트와 같은 `IStrategy`를 구동하고,
 [메인넷 canary 관측](mainnet-canary.md)은 그 runtime evidence를 읽기 전용으로
-노출합니다. 이 가이드는 그 API의 operator UI·인증·공개 배포를 제공하지 않으며,
-production 주문을 열기 전에 필요한 control plane·rollback receipt·circuit
-breaker도 제공하지 않습니다.
+노출합니다. 읽기 전용 React client와 monitor token 인증은 구현되어 있습니다.
+[monitor runbook](https://github.com/ohlryn/ohlryn/blob/main/apps/monitor/README.md)을
+참조하세요. [라이브 거래](live-trading.md)는 durable safety-control과 선택적인
+연속 실패 trigger도 설명합니다. production hosting·배포/rollback 자동화·운영
+승인은 이 가이드 범위 밖입니다.
 
 ## 더 정확한 규칙이 필요할 때
 

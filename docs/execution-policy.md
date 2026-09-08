@@ -66,7 +66,7 @@ The historical simulator ran liquidation last in the candle for a different
 reason: later stages such as grid fills add exposure mid-candle, and a single
 end-of-candle check was the one place that saw all of it. `candle_event_order_v1`
 replaces that design with the re-application rule above — every fill that opens
-or increases exposure (entry, position adjustment, and grid when it ships)
+or increases exposure (entry, position adjustment, and grid)
 re-applies the same candle's liquidation decision immediately, so late-stage
 exposure keeps exactly the coverage the end-of-candle check provided, while
 carried exposure is judged before any exit can rescue it at a better price.

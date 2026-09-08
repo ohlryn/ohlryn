@@ -11,7 +11,7 @@ cannot place an order by mistake, because there is nothing to call.
 
 ## What Ohlryn owns, and what you bring
 
-Ohlryn owns the process: it reads one config, binds an account profile's
+Ohlryn owns the process: it reads one config, binds the venue's credential
 environment references to secret values, loads your strategy, decides the order
 gate, opens the venue, restores the last checkpoint, drives a tick, and unwinds
 everything in reverse when it stops or is stopped.
@@ -19,8 +19,8 @@ everything in reverse when it stops or is stopped.
 You bring the strategy — the same `IStrategy` you backtested. Ohlryn's live
 driver owns everything that differs between the two modes: refreshing the
 candles your strategy declared it needs, deciding which of them have closed,
-running your indicator and signal callbacks over that prefix, reading the
-position the venue reports, and turning the last closed candle's signal into an
+running your indicator and signal callbacks over that prefix, reading each
+strategy's position from its owned-fill ledger, and turning the last closed candle's signal into an
 order under an id a restart can reproduce.
 
 !!! note "There is one strategy contract, not two"
@@ -61,7 +61,7 @@ plugin that lives in the same process, and its strategy is an ordinary
 `IStrategy` — the same kind of file you would backtest. Nothing here can touch
 an exchange.
 
-Its account profile names two environment variables, so export something for
+Its venue credentials name two environment variables, so export something for
 them — the demo venue never signs anything with them:
 
 ```bash
@@ -141,58 +141,86 @@ place a second one.
 
 ## What a live config states
 
-A live run config states what a *process* is. What a *strategy* is lives in its
-own document, and the run names it:
+One bot document states the process and its inline `strategies[]`. This is the
+shape of `examples/live-walkthrough/bot.jsonc`, with paths relative to that
+example directory. Its demo connector is offline and orders stay disabled:
 
 ```jsonc
 {
   "schema_version": 1,
-  "workspace": "workspace",
-  "runtime": {
-    "directory": "runtime",
-    "tick_interval_seconds": 5,
-    "orders": "disabled"
+  "workspace": {"source": "external", "path": "workspace"},
+  "account": {
+    "settlement_currency": "USDT", "initial_cash": 10000,
+    "margin": {"policy": "cross", "max_leverage": 1, "short_enabled": false}
   },
-  "account": {"profile": "account.jsonc"},
-  "strategies": [{"config": "strategies/momentum.jsonc"}]
+  "venue": {
+    "exchange": "demo", "market": "futures", "position_mode": "one-way",
+    "connector": "demo_venue:make_connector",
+    "credentials": {
+      "api_key_env": "OHLRYN_DEMO_API_KEY",
+      "secret_key_env": "OHLRYN_DEMO_SECRET_KEY"
+    }
+  },
+  "instruments": [
+    {"id": "BTC/USDT:USDT", "currency": "BTC", "settlement_currency": "USDT",
+     "type": "perpetual", "multiplier": 1}
+  ],
+  "execution_policy": {"event_order": "candle_event_order_v1"},
+  "cost_model": {
+    "commission": {"enabled": true, "model": "proportional", "rate": 0.0005},
+    "slippage": {"enabled": false, "model": "none", "rate": 0},
+    "funding": {"enabled": false}
+  },
+  "mark_policy": {"policy": "position_worst"},
+  "liquidation_policy": {"maintenance_margin_rate": 0.005},
+  "data": {"dir": "data", "exchange": "demo", "market_type": "crypto"},
+  "runtime": {"directory": "runtime", "tick_interval_seconds": 1, "orders": "disabled"},
+  "strategies": [{
+    "id": "demo-momentum", "class_name": "MomentumStrategy",
+    "instrument_ids": ["BTC/USDT:USDT"], "calendar": "always_open",
+    "data_requirements": {
+      "primary_timeframe": "1h", "informative_timeframes": [],
+      "required_history_bars": 200, "event_timing": "closed-candle-only"
+    },
+    "strategy_params": {"lookback": 20, "stake_amount": 100.0},
+    "capital_weight": 1.0
+  }]
 }
 ```
 
 | Field | What it states |
 |---|---|
-| `workspace` | Directory put on the import path while your strategy and plugins resolve, so a run keeps its code beside its config |
+| `workspace.path` | Directory put on the import path while your strategy and plugins resolve, so a run keeps its code beside its config |
 | `runtime.directory` | Where process observation, the checkpoint, trade store, event log and process lock live |
 | `runtime.tick_interval_seconds` | How often every strategy is asked. Defaults to 5 |
 | `account.margin.policy` | `cross`, `isolated` or `cash`. An order-enabled run sets the venue before the first tick, and the backtest resolves the same field |
-| `connector` | Only when the account's exchange is not one Ohlryn ships. `binance` and `bybit` need no line |
+| `venue.connector` | For a custom exchange connector factory. `binance` and `bybit` need no line |
 | `venue.testnet` | Ask the connector for its rehearsal endpoint. A connector that cannot be asked for one refuses rather than quietly using the live one |
 | `strategies[]` | One strategy each, stated inline in this same document |
 | `runtime.orders` | `disabled` (the default) or `enabled`. `enabled` also needs every strategy to name a `verified_run` that still matches |
 | `runtime.safety.account_observation_failure_threshold` | Optional consecutive account-observation failures before an automatic entry halt. Omit it to disable this trigger |
 | `runtime.safety.order_command_refusal_threshold` | Optional consecutive routed order-command refusals before an automatic entry halt. Omit it to disable this trigger |
-| `plugins.repository` | Your own `ExecutionRepository`, instead of the portable file one |
-| `plugins.event_sink` | Your own `EventSink`, instead of the portable JSONL log |
+| `runtime.plugins.repository` | Your own `ExecutionRepository`, instead of the portable file one |
+| `runtime.plugins.event_sink` | Your own `EventSink`, instead of the portable JSONL log |
 
 Every path resolves against the config file, so the same config is the same run
 wherever it is checked out. A field this runtime does not read is refused rather
 than ignored.
 
-## The account profile and its credentials
+## The venue and its credentials
 
-An account profile names the **environment variables** its credentials live in.
-No key, secret, passphrase or `.env` content is ever a field of it, of a run
-artifact, or of a verified run.
+The bot's `venue.credentials` names **environment variables**, never their
+values. This fragment replaces the demo venue when configuring Binance; it is
+not a standalone account profile or a complete bot document:
 
 ```jsonc
 {
-  "schema_version": 1,
-  "account_id": "redacted_1f8eecd84180eb13",
-  "exchange": "binance",
-  "market": "futures",
-  "position_mode": "one-way",
-  "credentials": {
-    "api_key_env": "redacted_1f8eecd84180eb13_API_KEY",
-    "secret_key_env": "redacted_1f8eecd84180eb13_SECRET_KEY"
+  "venue": {
+    "exchange": "binance", "market": "futures", "position_mode": "one-way",
+    "credentials": {
+      "api_key_env": "redacted_1f8eecd84180eb13_API_KEY",
+      "secret_key_env": "redacted_1f8eecd84180eb13_SECRET_KEY"
+    }
   }
 }
 ```
@@ -213,19 +241,14 @@ status: error
 
 ## The strategy config: one document, both modes
 
-A strategy config states a strategy's meaning once. It is the document a
-backtest of that strategy and a live run of it both read, which is what makes
-the live run a deployment of the research rather than a second implementation
-of it.
+Each entry in the bot document's `strategies[]` states one strategy's meaning.
+Both modes read it. The following is one entry, not a standalone config:
 
 ```jsonc
 {
-  "schema_version": 1,
-  "strategy_id": "momentum-btc",
-  "strategy": {
-    "loader": "strategies.momentum:MomentumStrategy",
-    "params": {"lookback": 20, "stake_amount": 100.0}
-  },
+  "id": "momentum-btc",
+  "class_name": "MomentumStrategy",
+  "strategy_params": {"lookback": 20, "stake_amount": 100.0},
   "instrument_ids": ["BTC/USDT:USDT"],
   "calendar": "always_open",
   "data_requirements": {
@@ -234,36 +257,27 @@ of it.
     "required_history_bars": 200,
     "event_timing": "closed-candle-only"
   },
-  "margin": {"policy": "cross", "leverage": 1},
-  "execution": {"event_order": "candle_event_order_v1"},
-  "live": {
-    "account_profile": "redacted_1f8eecd84180eb13",
-    "deployment_target": "targets/production-local.jsonc",
-    "capital_allocation": 10000,
-    "stop_loss": "both"
-  }
+  "capital_weight": 1.0,
+  "stop_loss": "both"
 }
 ```
 
 | Field | What it states |
 |---|---|
-| `strategy_id` | The stable identity of this strategy, used in order ids and reports |
-| `strategy.loader` | The `IStrategy` **class**, as `module:attribute`, resolved against `workspace` |
-| `strategy.params` | Values assigned onto the class attributes it declares. A name it does not declare is refused |
+| `id` | The stable identity of this strategy, used in order ids and reports |
+| `class_name` | The `IStrategy` **class name**, selected from `workspace/strategies` |
+| `strategy_params` | Values assigned onto the class attributes it declares. A name it does not declare is refused |
 | `instrument_ids` | What it trades |
 | `calendar` | Which sessions it may trade in. Defaults to `always_open` |
 | `data_requirements.primary_timeframe` | The candles it decides on |
 | `data_requirements.informative_timeframes` | Coarser frames it also reads. Each is refreshed at its declared history budget |
 | `data_requirements.required_history_bars` | Closed-candle history to keep. A scalar applies to every declared timeframe; a map states each primary/informative timeframe exactly once |
 | `data_requirements.event_timing` | `closed-candle-only`. A candle in progress is never a decision input |
-| `margin` | The leverage used for sizing. An order-enabled run also applies the margin mode and leverage to each instrument before recovery and the first tick |
-| `execution.event_order` | `candle_event_order_v1` |
-| `live.account_profile` | The `account_id` this strategy is for. A run binding a different account is refused |
-| `live.capital_allocation` | What `get_capital()` answers |
-| `live.safety_limits.max_notional` | Refuse an exposure-increasing order whose notional is over this deployment ceiling |
-| `live.safety_limits.max_open_positions` | Refuse an order that would open another strategy position beyond this deployment ceiling |
-| `live.stop_loss.placement` | Where this strategy's stop is enforced: `local`, `venue` or `both`. Defaults to `local` |
-| `live.take_profit.placement` | The same, for its target |
+| `capital_weight` | Fraction of startup account equity made available to this strategy |
+| `safety_limits.max_notional` | Refuse an exposure-increasing order whose notional is over this deployment ceiling |
+| `safety_limits.max_open_positions` | Refuse an order that would open another strategy position beyond this deployment ceiling |
+| `stop_loss` | Where this strategy's stop is enforced: `local`, `venue` or `both`. Defaults to `local` |
+| `take_profit` | The same, for its target |
 
 !!! warning "Account writes happen only after the order gate opens"
 
@@ -441,7 +455,7 @@ orders nor cancels, replaces or flattens them.
 
 A same-symbol collision does not close the order gate or stop strategy ticks.
 Ohlryn submits the strategy's request through the normal verified-run,
-explicit-enable, account binding, margin/leverage and safety-limit checks. The
+explicit-enable, margin/leverage and safety-limit checks. The
 venue then owns the actual result: one-way netting, reduce-only enforcement and
 any rejection are observed as the venue reports them. Ohlryn never changes its
 strategy ledger to make that actual account state disappear, and never adopts
@@ -537,12 +551,11 @@ run, so an operator reading an empty column is reading a guarantee rather than
 an omission. `live doctor` prints both, and prints "refuses nothing it is
 asked" where there is nothing to list.
 
-**The backtest runs every one of them.** The engine resolves stop losses, take
-profits, grid ladders, entry targets, position adjustments and ranking against
-each candle, and holds an independent position per strategy on a shared pair.
-So this table is a gap between the two modes rather than a limit on what a
-strategy may be, and every row of the right column is work this driver has yet
-to do.
+**Backtest invokes `bot_start` but not `bot_end`; live invokes both.** Both
+execute the trading callback groups, including order selection, while their
+fill timing differs. An empty live refusal column does not mean the two modes
+have identical clocks or resource-cleanup behavior. General capability preflight
+still refuses unsupported requests such as legacy filters.
 
 A parameter schedule is resolved by the same schedule builder as a backtest.
 At each tick the live driver applies the interval covering that instant; after
@@ -619,12 +632,20 @@ lived in that file anyway — ceremony rather than a gate.
 }
 ```
 
-That is a backtest run directory you already produced. Assembling the bot reads
-its manifest, recomputes the strategy's resolved components from the document
-about to run, and compares them. A strategy whose source, parameters,
-instruments, margin, requirements or calendar have moved since resolves
-differently and is refused — so editing a strategy and restarting cannot trade
-what was never verified.
+That is a backtest run directory you already produced. Assembly reads its
+manifest and compares the engine version string and strategy source digest.
+When the manifest contains a resolved `spec` object, it also compares strategy
+parameters, per-instrument parameters, the inline schedule, instruments or the
+universe declaration, and the effective primary-order policy. A mismatch in
+those checked values refuses startup.
+
+The comparison does **not** cover every computed fingerprint component. Margin,
+data requirements and calendar declarations are not compared to the saved run,
+and the computed semantic aggregate is not checked against a saved aggregate.
+Legacy manifests without a resolved `spec` object skip the resolved-config
+comparison entirely. Use a current backtest artifact and review those remaining
+inputs explicitly; `live doctor`'s fingerprint calculation is not proof that
+all components were compared.
 
 Every strategy, not any: a process that traded three strategies on the strength
 of one being verified would be trading two that were not.
@@ -667,7 +688,7 @@ trading edited strategy semantics.
 !!! danger "Beyond this point orders reach a real account"
 
     With both gates passed, `ohlryn live run` places and cancels orders on
-    the account the profile names. Before the first such run: check the
+    the account whose credentials the bot resolves. Before the first such run: check the
     account is the one you meant, check the instruments and sizes the config
     states, run `live doctor` and read every line of it, and
     start with a runtime directory that has no checkpoint from another
@@ -769,11 +790,10 @@ compatibility fixture. Later incompatible shapes require a new API version.
 | What you see | What it means |
 |---|---|
 | `another process already owns this runtime directory` | A live process is already running on it, or one was killed in a way that kept the file open. Point the new run elsewhere with `--runtime-dir`, or stop the old one |
-| `these environment variables are unset or empty` | The deployment did not export what the account profile names. The message names the variable, never its value |
+| `these environment variables are unset or empty` | The deployment did not export what venue.credentials names. The message names the variable, never its value |
 | `declares behaviour the live driver does not run` | Your strategy uses a callback this release cannot drive live. The message names each one and why |
-| `names ... not an IStrategy subclass` | A strategy config's `loader` must name the class itself, not a factory |
-| `requires config, naming this strategy's own document` | A `strategies[]` entry states where a strategy is declared, and nothing else |
-| `states live.account_profile ...` | The strategy config is for a different account than the run binds |
+| `bot config strategy id must be a non-empty string` | Each inline strategy needs a stable `id` and a `class_name` selected from the workspace |
+| `unknown strategy ... field: config` | External strategy-config references are withdrawn; state the entry inline in `strategies[]` |
 | `must be spelled 'module.path:attribute'` | A plugin reference is missing its attribute half |
 | `was verified by Ohlryn <version> and this is Ohlryn <version>` | The named run came from a different engine. Verify with this engine, or run the engine it names |
 | `orders a read-only run cannot manage` | The checkpoint has live orders and this run cannot cancel them. Their timeouts are not driven until a run with orders enabled takes the directory over |
@@ -840,18 +860,17 @@ never estimated.
 
 Being honest about the edge of the evidence is part of the contract:
 
-- **The `verified_run` comparison is not full projection preflight.** It reads
-  the run manifest, requires the engine to match, then recomputes the resolved
-  strategy components and compares them with what that run attested. A strategy
-  whose source, parameters, instruments, margin, requirements or calendar moved
-  since that run is refused. What is still **not** done is reading originating
-  build and verification receipts, which Ohlryn does not publish. `live doctor`
-  prints both lists so you read what was proved rather than assume it.
-- **No field in a verified run names an account**, so the second gate cannot
-  prove this run is bound to the account the run was meant for. It does prove
-  the strategy is the verified one. Point `verified_run` at the backtest run
-  directory already produced; there is no separate lock document to generate
-  or keep in sync.
+- **The `verified_run` comparison is not full projection preflight.** It checks
+  the engine version string and strategy source digest, plus resolved parameters,
+  schedule, instruments/universe and effective order policy when a `spec` object
+  exists. It does not compare margin, data requirements, calendar or the full
+  semantic aggregate to saved components. A legacy manifest without that object
+  skips resolved-config checks. Build and verification receipts are not read
+  because Ohlryn does not publish them.
+- **No field in a verified run names an account**, so this gate does not bind
+  the run to an intended account. `verified_run` names an existing backtest
+  directory; there is no separate lock document to generate. The operator owns
+  the verification verdict and the inputs the comparison does not cover.
 - **A read-only run observes fills but drives nothing.** It applies what the
   venue reports about orders it recovered, so its checkpoint and event log
   stay honest — but no timeout expires and no cancellation is requested until
@@ -877,9 +896,10 @@ Being honest about the edge of the evidence is part of the contract:
 - **The offline example is a teaching fixture, not a paper venue.** It has no
   market, no latency and no rejections. A run against it is evidence about this
   package, never about a strategy.
-- **Nothing here is tested against a real venue's authentication, rate limits,
-  long websocket staleness, or a live fill-versus-cancel race.** Those are the
-  failures a first real run finds.
+- **Offline tests do not establish production readiness.** A bounded mainnet
+  canary can support only its recorded revision, venue and exercised paths. It
+  does not establish long websocket recovery, rate-limit behavior or every
+  fill-versus-cancel race; retain that evidence separately for each deployment.
 - **A no-order run does not prove sizing.** It proves what would have been
   asked for, not that the venue would have accepted it. The driver sizes at
   contract multiplier one, which is right for a USDⓈ-margined perpetual and is

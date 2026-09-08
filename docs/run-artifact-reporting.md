@@ -232,9 +232,10 @@ Because a metric now inherits its dataset's state verbatim, `cost_total` and
 missing — `profit_factor` with no losing trade, `win_rate` with no scored
 trade. The `reason` string, not the state alone, says which.
 
-This repo's own runner does not yet write either dataset, so every artifact it
-produces still reports both as unavailable. The reader support above is what a
-producer needs in order to start writing them.
+The current event-driven runner publishes both costs and liquidations as
+`present` datasets, including when they are empty. The unavailable datasets in
+the historical reporting fixture describe that fixture's producer, not the
+current runner. See [Run artifacts](run-artifacts.md).
 
 ### Cost and liquidation record fields
 
@@ -502,16 +503,14 @@ level declines too (`non-positive-first-equity`,
 `non-positive-first-realized-equity`), because the running peak never falls below
 it and the ratio would have no denominator.
 
-**This repo's runner records `min_equity` but currently learns nothing from it.**
-Its observation loop marks at closes only, so the ledger's worst-mark bound falls
-back to the close-marked equity and `intrabar_mdd` equals `mtm_mdd` on every run
-it produces. That is the account's worst value under close-only marking, and
-feeding candle extremes in as worst marks changes what the account is worth at
-every observation — a decision about equity marking rather than about persisting a
-field. A consumer that needs to tell "no intrabar excursion" from "no intrabar
-marking" reads the producer, not this metric: on this producer the value is
-present and equal, while an artifact that never wrote the field declines with
-`intrabar-equity-not-recorded`.
+The current event-driven runner passes candle lows/highs to the position
+manager's equity update and publishes its `min_equity` and realized capital.
+Consequently `intrabar_mdd` need not equal `mtm_mdd`. These are marks of the
+positions remaining at the observation after the candle's events, not a
+reconstruction of every intra-candle account value. Underlying netting uses the
+account's shared worst-mark policy. The historical close-only reporting fixture
+still has equal intrabar and close drawdowns; it is not the current runtime
+contract. Artifacts without the field decline with `intrabar-equity-not-recorded`.
 
 ## Gross r multiple version 2
 

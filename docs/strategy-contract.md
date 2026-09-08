@@ -280,9 +280,10 @@ duplicating counters that can drift.
   every threshold, resume condition, scale, and trigger action to be stated.
 
 These protocols describe what strategy source can ask for. The engine
-injects minimal in-memory implementations for one local candle frame and one
-long cash trade; it claims no general storage, market-data, or execution
-service. It does not construct or choose a general risk policy: a caller that
+injects market reads, an in-memory repository and an account-backed executor
+for multi-strategy, multi-instrument cross/isolated runs. These backtest services
+are simulation-scoped, not live transports or durable deployment stores.
+It does not construct or choose a general risk policy: a caller that
 wants the concrete risk-state service constructs it with an explicit spec and
 injects it through the same protocol as any other implementation.
 
@@ -316,21 +317,25 @@ callbacks. The filter group remains unsupported.
 The live strategy driver (`live.strategy_driver`) runs the same contract on the
 candles that have closed: every callback in the table above, together with
 `can_short`, `exit_profit_only`, `max_open_trades`, `position_adjustment_enable`
-and the declared leverage. It applies the same instance preflight, and then
-refuses **by name** a non-empty `param_schedule`, which switches indicator state
-at a boundary this driver recomputes no variants for. The manifest entry states
-the same inventory, so a reader who has the package has it without this page.
-The two runtimes therefore differ in what they execute, and neither differs in
-what a callback *means*: both compose the three signal callbacks through the
-same `ohlryn.strategy.analyze_signals` pass.
+and the declared leverage. It applies the same instance preflight. Both an
+inline `parameter_schedule` and the strategy's `param_schedule` are supported;
+live applies the current interval and holds the last one after its range ends.
+Scheduled keys must satisfy the strategy's parameter contracts, and live refuses
+scheduled `custom_leverage` because venue leverage is bound before the first tick.
+The manifest entry states the same callback inventory. Both runtimes compose
+signals through `ohlryn.strategy.analyze_signals`; backtest prepares causal
+columns over the full executed frame, while live analyzes the closed prefix.
+Backtest invokes `bot_start` but not `bot_end`; live invokes both.
 
-Current public support includes the strategy source contract, callback domain
-values, injected service protocols, identity-preserving imports, capability
-preflight, trusted external workspace loader, and the executable path in
-`backtest-engine.md`. That path supports repeated entry-to-exit cycles over
-local `CandleFrame`, one public calendar profile, explicit seed, proportional
-fills, a canonical non-symlink strategy tree of ordinary modules and regular
-packages, and local `RunArtifact`. General account/margin/calendar execution and
-public WFA remain unsupported. ESS and neighbor selection, the vector legacy
-adapter, production strategy catalogs, and Rust strategy acceleration are
-private extensions.
+Current public support includes the source contract, callback values and service
+protocols, capability preflight, trusted workspace loading from a
+canonical non-symlink strategy tree of ordinary modules and regular packages,
+multi-strategy and
+multi-instrument backtests with cross/isolated margin, all five public calendar
+profiles, local RunArtifact publication, and public WFA windows/search with
+`sqn`, `sortino`, `cagr` and `calmar` fitness. The event-driven backtest consumes
+no randomness and records no seed. Cash-account execution remains refused.
+ESS, neighbor selection, legacy migration adapters, production strategy catalogs
+and Rust strategy acceleration remain private extensions. See
+[Backtest engine](backtest-engine.md), [Walk-forward search](wfa-search.md) and
+[Trading live](guide/live-trading.md) for mode-specific limits.

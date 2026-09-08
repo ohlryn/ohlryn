@@ -35,9 +35,11 @@ guide covers.
 
 [Trading live](live-trading.md) drives the same `IStrategy` used by a backtest,
 and [Observing a mainnet canary](mainnet-canary.md) exposes its read-only
-runtime evidence. The guide does not provide an operator UI, authentication or
-public deployment for that API, nor the control plane, rollback receipts or
-circuit breaker required before enabling production orders.
+runtime evidence. A read-only React client and monitor-token authentication are
+implemented; see the [monitor runbook](https://github.com/ohlryn/ohlryn/blob/main/apps/monitor/README.md).
+[Trading live](live-trading.md) also documents durable safety-control and optional
+consecutive-failure triggers. Production hosting, deployment/rollback automation
+and operational approval remain outside the guide.
 
 ## When you need the exact rule
 

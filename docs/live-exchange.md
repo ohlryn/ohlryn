@@ -4,20 +4,23 @@
 orders, fills, funding, and the websocket streams that report them as they
 happen.
 
-It is the only part of this package that authenticates and opens a socket, so
-it is installed separately and it never resolves a credential itself.
+Authenticated exchange transports are an optional extra. The connector layer
+receives credentials from its caller; it never resolves them itself.
 
 !!! warning "A connector is not the lifecycle owner"
 
     Nothing here decides what to trade. A connector performs authenticated
     transport and parsing. The separate [live execution lifecycle](live-execution.md)
-    owns canonical order state and recovery; strategy composition and scheduling
-    remain a consumer's job.
+    owns canonical order state and recovery. The [live application](guide/live-trading.md)
+    composes strategies and drives their schedules; a custom host may compose
+    these library seams itself.
 
 ## Installing
 
+From a repository checkout (the package is not published to an index yet):
+
 ```
-pip install 'ohlryn[live]'
+pip install '.[live]'
 ```
 
 A default install has no HTTP or websocket client at all, because a backtest

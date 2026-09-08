@@ -11,7 +11,7 @@
 
 ## Ohlryn이 소유하는 것과 당신이 가져오는 것
 
-Ohlryn은 프로세스를 소유한다. 설정 하나를 읽고, 계좌 프로필이 가리키는
+Ohlryn은 프로세스를 소유한다. 설정 하나를 읽고, venue credential이 가리키는
 환경변수를 secret 값으로 묶고, 당신의 전략을 로드하고, 주문 게이트를
 판정하고, 거래소를 열고, 마지막 checkpoint를 복구하고, tick을 돌리고, 멈추거나
 멈춰질 때 획득한 순서의 역순으로 전부 되돌린다.
@@ -19,7 +19,7 @@ Ohlryn은 프로세스를 소유한다. 설정 하나를 읽고, 계좌 프로�
 당신이 가져오는 것은 전략이다 — 백테스트한 그 `IStrategy` 그대로다. 두 모드
 사이에서 달라지는 것은 전부 Ohlryn의 라이브 driver가 소유한다. 전략이 선언한
 캔들을 갱신하고, 그중 무엇이 닫혔는지 판정하고, 그 prefix 위에서 당신의 지표·
-신호 콜백을 실행하고, 거래소가 보고하는 포지션을 읽고, 마지막으로 닫힌 캔들의
+신호 콜백을 실행하고, owned-fill 원장에서 전략별 포지션을 읽고, 마지막으로 닫힌 캔들의
 신호를 재시작이 재현할 수 있는 id를 단 주문으로 옮긴다.
 
 !!! note "전략 계약은 둘이 아니라 하나다"
@@ -59,7 +59,7 @@ python -m pip install -e '.[live]'
 같은 프로세스 안에 사는 plugin이고, 전략은 평범한 `IStrategy` — 백테스트에
 넣었을 바로 그런 파일이다. 여기서 거래소에 닿을 수 있는 것은 없다.
 
-계좌 프로필이 환경변수 두 개를 가리키므로 아무 값이나 내보내면 된다 — demo
+venue credential이 환경변수 두 개를 가리키므로 아무 값이나 내보내면 된다 — demo
 거래소는 그것으로 아무것도 서명하지 않는다.
 
 ```bash
@@ -136,57 +136,85 @@ stable version prefix 뒤에서 줄을 자른 이유는 나머지가 strategy·i
 
 ## 라이브 설정이 서술하는 것
 
-라이브 실행 설정은 *프로세스*가 무엇인지를 서술한다. *전략*이 무엇인지는 그
-전략 자신의 문서에 있고, 실행 설정은 그 문서를 가리킨다.
+bot 문서 하나가 프로세스와 inline `strategies[]`를 서술한다. 아래는
+`examples/live-walkthrough/bot.jsonc`의 형태이며 경로는 그 예제 디렉터리
+기준이다. demo connector는 offline이고 주문은 disabled다:
 
 ```jsonc
 {
   "schema_version": 1,
-  "workspace": "workspace",
-  "runtime": {
-    "directory": "runtime",
-    "tick_interval_seconds": 5,
-    "orders": "disabled"
+  "workspace": {"source": "external", "path": "workspace"},
+  "account": {
+    "settlement_currency": "USDT", "initial_cash": 10000,
+    "margin": {"policy": "cross", "max_leverage": 1, "short_enabled": false}
   },
-  "account": {"profile": "account.jsonc"},
-  "strategies": [{"config": "strategies/momentum.jsonc"}]
+  "venue": {
+    "exchange": "demo", "market": "futures", "position_mode": "one-way",
+    "connector": "demo_venue:make_connector",
+    "credentials": {
+      "api_key_env": "OHLRYN_DEMO_API_KEY",
+      "secret_key_env": "OHLRYN_DEMO_SECRET_KEY"
+    }
+  },
+  "instruments": [
+    {"id": "BTC/USDT:USDT", "currency": "BTC", "settlement_currency": "USDT",
+     "type": "perpetual", "multiplier": 1}
+  ],
+  "execution_policy": {"event_order": "candle_event_order_v1"},
+  "cost_model": {
+    "commission": {"enabled": true, "model": "proportional", "rate": 0.0005},
+    "slippage": {"enabled": false, "model": "none", "rate": 0},
+    "funding": {"enabled": false}
+  },
+  "mark_policy": {"policy": "position_worst"},
+  "liquidation_policy": {"maintenance_margin_rate": 0.005},
+  "data": {"dir": "data", "exchange": "demo", "market_type": "crypto"},
+  "runtime": {"directory": "runtime", "tick_interval_seconds": 1, "orders": "disabled"},
+  "strategies": [{
+    "id": "demo-momentum", "class_name": "MomentumStrategy",
+    "instrument_ids": ["BTC/USDT:USDT"], "calendar": "always_open",
+    "data_requirements": {
+      "primary_timeframe": "1h", "informative_timeframes": [],
+      "required_history_bars": 200, "event_timing": "closed-candle-only"
+    },
+    "strategy_params": {"lookback": 20, "stake_amount": 100.0},
+    "capital_weight": 1.0
+  }]
 }
 ```
 
 | 필드 | 무엇을 서술하는가 |
 |---|---|
-| `workspace` | 전략과 plugin을 푸는 동안 import 경로에 얹히는 디렉터리. 실행이 코드를 설정 옆에 둘 수 있게 한다 |
+| `workspace.path` | 전략과 plugin을 푸는 동안 import 경로에 얹히는 디렉터리. 실행이 코드를 설정 옆에 둘 수 있게 한다 |
 | `runtime.directory` | 프로세스 관측, checkpoint, trade store, 이벤트 로그, 프로세스 lock이 사는 곳 |
 | `runtime.tick_interval_seconds` | 모든 전략에게 묻는 주기. 기본값 5 |
 | `account.margin.policy` | `cross`·`isolated`·`cash`. 주문 활성 실행은 첫 틱 전에 거래소를 이 값으로 설정하고, 백테스트도 같은 필드를 읽는다 |
-| `connector` | 계좌의 거래소가 Ohlryn이 제공하지 않는 곳일 때만. `binance`·`bybit`는 이 줄이 필요 없다 |
+| `venue.connector` | custom exchange connector factory. `binance`·`bybit`는 이 줄이 필요 없다 |
 | `venue.testnet` | 커넥터에 리허설 endpoint를 요청한다. 그 요청을 받을 수 없는 커넥터는 조용히 실계좌 쪽을 쓰지 않고 거부한다 |
 | `strategies[]` | 전략 하나씩. 같은 문서 안에 직접 적는다 |
 | `runtime.orders` | `disabled`(기본) 또는 `enabled`. `enabled`는 각 전략이 지금도 일치하는 `verified_run`을 가리킬 것을 함께 요구한다 |
 | `runtime.safety.account_observation_failure_threshold` | 자동 진입 halt까지 허용할 연속 account-observation 실패 횟수. 생략하면 이 trigger는 꺼진다 |
 | `runtime.safety.order_command_refusal_threshold` | 자동 진입 halt까지 허용할 연속 routed order-command 거부 횟수. 생략하면 이 trigger는 꺼진다 |
-| `plugins.repository` | 휴대용 파일 저장소 대신 쓸 당신의 `ExecutionRepository` |
-| `plugins.event_sink` | 휴대용 JSONL 로그 대신 쓸 당신의 `EventSink` |
+| `runtime.plugins.repository` | 휴대용 파일 저장소 대신 쓸 당신의 `ExecutionRepository` |
+| `runtime.plugins.event_sink` | 휴대용 JSONL 로그 대신 쓸 당신의 `EventSink` |
 
 모든 경로는 설정 파일을 기준으로 풀린다. 그래서 어디에 체크아웃하든 같은
 설정이 같은 실행이다. 이 런타임이 읽지 않는 필드는 무시되지 않고 거부된다.
 
-## 계좌 프로필과 credential
+## venue와 credential
 
-계좌 프로필은 credential이 들어 있는 **환경변수 이름**을 가리킨다. 키, secret,
-passphrase, `.env` 내용은 프로필의 필드도, run artifact의 필드도, verified run의
-필드도 아니다.
+bot의 `venue.credentials`는 실제 값 대신 **환경변수 이름**을 가리킨다.
+아래 fragment는 Binance를 설정할 때 demo venue를 대체하며, 별도 account
+profile이나 완전한 bot 문서는 아니다:
 
 ```jsonc
 {
-  "schema_version": 1,
-  "account_id": "redacted_1f8eecd84180eb13",
-  "exchange": "binance",
-  "market": "futures",
-  "position_mode": "one-way",
-  "credentials": {
-    "api_key_env": "redacted_1f8eecd84180eb13_API_KEY",
-    "secret_key_env": "redacted_1f8eecd84180eb13_SECRET_KEY"
+  "venue": {
+    "exchange": "binance", "market": "futures", "position_mode": "one-way",
+    "credentials": {
+      "api_key_env": "redacted_1f8eecd84180eb13_API_KEY",
+      "secret_key_env": "redacted_1f8eecd84180eb13_SECRET_KEY"
+    }
   }
 }
 ```
@@ -206,18 +234,14 @@ status: error
 
 ## 전략 설정: 한 문서, 두 모드
 
-전략 설정은 전략의 의미를 한 번만 서술한다. 그 전략의 백테스트와 라이브 실행이
-함께 읽는 문서이며, 그래서 라이브 실행이 연구의 재구현이 아니라 연구의 배포가
-된다.
+bot 문서의 `strategies[]` 항목마다 전략 하나의 의미를 서술하며 두 모드가
+함께 읽는다. 아래는 항목 하나이며 standalone config가 아니다:
 
 ```jsonc
 {
-  "schema_version": 1,
-  "strategy_id": "momentum-btc",
-  "strategy": {
-    "loader": "strategies.momentum:MomentumStrategy",
-    "params": {"lookback": 20, "stake_amount": 100.0}
-  },
+  "id": "momentum-btc",
+  "class_name": "MomentumStrategy",
+  "strategy_params": {"lookback": 20, "stake_amount": 100.0},
   "instrument_ids": ["BTC/USDT:USDT"],
   "calendar": "always_open",
   "data_requirements": {
@@ -226,36 +250,27 @@ status: error
     "required_history_bars": 200,
     "event_timing": "closed-candle-only"
   },
-  "margin": {"policy": "cross", "leverage": 1},
-  "execution": {"event_order": "candle_event_order_v1"},
-  "live": {
-    "account_profile": "redacted_1f8eecd84180eb13",
-    "deployment_target": "targets/production-local.jsonc",
-    "capital_allocation": 10000,
-    "stop_loss": "both"
-  }
+  "capital_weight": 1.0,
+  "stop_loss": "both"
 }
 ```
 
 | 필드 | 무엇을 서술하는가 |
 |---|---|
-| `strategy_id` | 이 전략의 안정적인 정체성. 주문 id와 보고에 쓰인다 |
-| `strategy.loader` | `IStrategy` **클래스**를 `module:attribute`로. `workspace` 기준으로 풀린다 |
-| `strategy.params` | 클래스가 선언한 속성에 대입할 값. 선언하지 않은 이름은 거부된다 |
+| `id` | 이 전략의 안정적인 정체성. 주문 id와 보고에 쓰인다 |
+| `class_name` | `workspace/strategies`에서 선택할 `IStrategy` **클래스 이름** |
+| `strategy_params` | 클래스가 선언한 속성에 대입할 값. 선언하지 않은 이름은 거부된다 |
 | `instrument_ids` | 무엇을 거래하는가 |
 | `calendar` | 어떤 세션에서 거래할 수 있는가. 기본값 `always_open` |
 | `data_requirements.primary_timeframe` | 결정의 근거가 되는 캔들 |
 | `data_requirements.informative_timeframes` | 함께 읽는 더 굵은 프레임. 각 frame의 선언된 history budget으로 갱신된다 |
 | `data_requirements.required_history_bars` | 보유할 closed-candle history. scalar는 모든 선언 timeframe에 적용되고 map은 primary/informative 각각을 정확히 한 번 서술한다 |
 | `data_requirements.event_timing` | `closed-candle-only`. 진행 중인 캔들은 결코 결정의 입력이 아니다 |
-| `margin` | 수량 계산에 쓰는 레버리지. 주문 활성 실행은 복구와 첫 tick 전에 종목별 margin mode·leverage도 적용한다 |
-| `execution.event_order` | `candle_event_order_v1` |
-| `live.account_profile` | 이 전략이 향하는 `account_id`. 다른 계좌를 묶은 실행은 거부된다 |
-| `live.capital_allocation` | `get_capital()`이 답하는 값 |
-| `live.safety_limits.max_notional` | 이 배포 상한을 넘는 노출 증가 주문을 거부한다 |
-| `live.safety_limits.max_open_positions` | 이 배포 상한을 넘어 전략 포지션을 하나 더 열 주문을 거부한다 |
-| `live.stop_loss.placement` | 이 전략의 stop을 어디서 강제하는가: `local`·`venue`·`both`. 기본값 `local` |
-| `live.take_profit.placement` | target에 대해 같은 것 |
+| `capital_weight` | 시작 시 account equity 중 이 전략에 배정할 비율 |
+| `safety_limits.max_notional` | 이 배포 상한을 넘는 노출 증가 주문을 거부한다 |
+| `safety_limits.max_open_positions` | 이 배포 상한을 넘어 전략 포지션을 하나 더 열 주문을 거부한다 |
+| `stop_loss` | 이 전략의 stop을 어디서 강제하는가: `local`·`venue`·`both`. 기본값 `local` |
+| `take_profit` | target에 대해 같은 것 |
 
 !!! warning "계좌 쓰기는 주문 게이트가 열린 뒤에만 일어난다"
 
@@ -422,7 +437,7 @@ Ohlryn 주문도 이 counter에 포함된다. Ohlryn은 외부 주문을 가져�
 flatten하지 않는다.
 
 같은 symbol 충돌은 order gate를 닫거나 strategy tick을 멈추지 않는다. Ohlryn은
-verified-run, 명시적 order enable, account binding, margin/leverage, safety limit을
+verified-run, 명시적 order enable, margin/leverage, safety limit을
 그대로 거쳐 전략 주문을 제출한다. 이후 one-way netting, reduce-only 강제, rejection의
 실제 결과는 거래소가 판정하고 Ohlryn은 그 결과를 관측한다. 실제 계좌 상태를
 감추려고 전략 원장을 바꾸거나 외부 수량을 임의 전략 trade로 채택하지 않는다.
@@ -507,10 +522,11 @@ checkpoint를 잃은 프로세스가 남겼거나 손으로 건 것은 startup�
 누락이 아니라 보장을 읽는 것이다. `live doctor`는 둘 다 출력하고, 나열할 것이
 없으면 "refuses nothing it is asked"라고 말한다.
 
-**백테스트는 이 전부를 돌린다.** 엔진은 stop loss·take profit·grid 사다리·진입
-목표가·포지션 증감·랭킹을 캔들마다 해석하고, 같은 종목에 전략별 독립 포지션을
-들고 있다. 그러므로 이 표는 전략이 무엇일 수 있는가에 대한 한계가 아니라 **두 모드
-사이의 격차**이며, 오른쪽 열의 모든 행은 이 driver가 아직 하지 않은 일이다.
+**backtest는 `bot_start`만 호출하고 `bot_end`는 호출하지 않으며, live는 둘 다
+호출한다.** 주문 선택을 포함한 거래 콜백 그룹은 두 모드 모두 실행하지만 체결
+시점은 다르다. live 거부 열이 비었다고 두 모드의 시계나 리소스 정리 동작까지
+같은 것은 아니다. 일반 capability preflight는 legacy filter 같은 미지원 요청을
+여전히 거부한다.
 
 parameter schedule은 백테스트와 같은 builder로 해석한다. 매 tick 그 시점을
 덮는 구간을 적용하며, 선언 구간이 끝난 뒤에는 base 값으로 돌아가지 않고 마지막으로
@@ -578,11 +594,17 @@ parameter schedule은 백테스트와 같은 builder로 해석한다. 매 tick �
 }
 ```
 
-이미 만든 백테스트 실행 디렉터리다. 봇을 조립할 때 그 manifest를 읽고, 실행할
-문서에서 전략의 component를 다시 계산해 대조한다. 검증한 실행 이후 소스·
-파라미터·종목·마진·데이터 요건·캘린더가 움직인 전략은 다르게 해석되어
-거부된다 — 그래서 전략을 고치고 재시작하는 것으로는 검증되지 않은 것을 거래할
-수 없다.
+이미 만든 백테스트 실행 디렉터리다. 조립 시 manifest의 엔진 version 문자열과
+전략 source digest를 대조한다. resolved `spec` object가 있으면 strategy params,
+종목별 params, inline schedule, 종목 또는 universe 선언, effective primary-order
+policy도 비교한다. 이 검사 항목이 다르면 시작을 거부한다.
+
+계산한 fingerprint component를 **전부 대조하는 것은 아니다.** margin·data
+requirements·calendar 선언은 저장된 run과 비교하지 않으며, 계산한 semantic
+aggregate도 저장 aggregate와 대조하지 않는다. resolved `spec` object가 없는
+legacy manifest는 resolved-config 비교 자체를 건너뛴다. 현재 backtest artifact를
+사용하고 나머지 입력은 명시적으로 검토해야 한다. `live doctor`가 fingerprint를
+계산했다는 사실은 모든 component를 대조했다는 증거가 아니다.
 
 **모든** 전략이다. 하나가 검증됐다는 이유로 셋을 거래하는 프로세스는 검증되지
 않은 둘을 거래하는 것이다.
@@ -621,7 +643,7 @@ verified-run 대조가 수정된 전략 의미를 거래하지 못하게 하는 
 
 !!! danger "이 지점을 넘으면 주문이 실계좌에 닿는다"
 
-    두 관문을 모두 통과하면 `ohlryn live run`은 프로필이 가리키는 계좌에
+    두 관문을 모두 통과하면 `ohlryn live run`은 bot이 해석한 credential의 계좌에
     주문을 내고 취소한다. 첫 실행 전에 확인하라. 계좌가 의도한 그 계좌인지,
     설정이 서술하는 종목과 수량이 맞는지, `live doctor`를 돌려
     모든 줄을 읽었는지, 그리고 다른 전략의 checkpoint가 남지 않은 runtime
@@ -713,11 +735,10 @@ consumer는 이 release와 함께 갱신해야 하며 검증된 example이 compa
 | 보이는 것 | 무슨 뜻인가 |
 |---|---|
 | `another process already owns this runtime directory` | 이미 라이브 프로세스가 돌고 있거나, 파일을 연 채로 죽었다. `--runtime-dir`로 새 실행을 다른 곳에 두거나 이전 것을 멈춰라 |
-| `these environment variables are unset or empty` | 계좌 프로필이 가리키는 것을 배포가 내보내지 않았다. 메시지는 변수 이름만 말하고 값은 말하지 않는다 |
+| `these environment variables are unset or empty` | venue credential이 가리키는 것을 배포가 내보내지 않았다. 메시지는 변수 이름만 말하고 값은 말하지 않는다 |
 | `declares behaviour the live driver does not run` | 전략이 이번 릴리스가 라이브로 구동할 수 없는 콜백을 쓴다. 메시지가 각각의 이름과 이유를 든다 |
-| `names ... not an IStrategy subclass` | 전략 설정의 `loader`는 팩토리가 아니라 클래스 자체를 가리켜야 한다 |
-| `requires config, naming this strategy's own document` | `strategies[]` 항목은 전략이 어디에 선언됐는지만 서술한다 |
-| `states live.account_profile ...` | 전략 설정이 향하는 계좌와 실행이 묶은 계좌가 다르다 |
+| `bot config strategy id must be a non-empty string` | inline 전략마다 stable `id`와 workspace에서 선택할 `class_name`이 필요하다 |
+| `unknown strategy ... field: config` | 외부 strategy-config 참조는 철회됐다. `strategies[]` 안에 항목을 직접 서술하라 |
 | `must be spelled 'module.path:attribute'` | plugin 참조에 attribute 쪽이 없다 |
 | `was verified by Ohlryn <version> and this is Ohlryn <version>` | 가리킨 run이 다른 엔진에서 나왔다. 이 엔진으로 다시 검증하거나 그 run의 엔진을 사용하라 |
 | `orders a read-only run cannot manage` | checkpoint에 살아 있는 주문이 있는데 이 실행은 취소할 수 없다. 주문이 활성화된 실행이 그 디렉터리를 넘겨받기 전까지 타임아웃이 구동되지 않는다 |
@@ -778,18 +799,16 @@ log 2년으로 다루며, 그보다 오래된 range는 추정하지 않고 unava
 
 증거의 가장자리를 솔직하게 말하는 것도 계약의 일부다.
 
-- **`verified_run` 대조는 완전한 projection preflight가 아니다.** 봇을 조립할
-  때 그 실행의 manifest를 읽어 엔진 동일성과 전략 소스 지문을 확인하고, **실행할
-  문서에서 component fingerprint를 다시 계산**한다. 그래서 검증한 실행 이후
-  소스·파라미터·종목·마진·데이터 요건·캘린더가 움직인 전략은 거부된다. 아직
-  하지 않는 것은 원본 build receipt와 verification receipt를 읽는 일이고,
-  Ohlryn은 둘 다 발행하지 않는다 — 그래서 `verified_run`은 「운영자가 자기가
-  검증한 실행을 가리켰다」는 뜻이다. `live doctor`가 두 목록을 모두 찍으므로,
-  무엇이 증명됐는지 가정하지 말고 읽어라.
-- **어떤 필드도 계좌를 이름 붙이지 않는다.** 그래서 두 번째 관문은 이 실행이
-  그 릴리스가 의도한 계좌에 묶였음을 증명하지 못한다. 증명하는 것은 전략이
-  검증된 그 전략이라는 것이다. 생성할 문서도, 맞춰 둘 파일도 없다 — 이미 만든
-  백테스트 실행 디렉터리를 가리키면 된다.
+- **`verified_run` 대조는 완전한 projection preflight가 아니다.** 엔진 version
+  문자열과 전략 source digest를 확인하며, `spec` object가 있으면 resolved params,
+  schedule, 종목/universe, effective order policy도 비교한다. margin·data
+  requirements·calendar·전체 semantic aggregate는 저장 component와 대조하지
+  않는다. 해당 object가 없는 legacy manifest는 resolved-config 검사를 건너뛴다.
+  build/verification receipt는 발행하지 않으므로 읽지 않는다.
+- **어떤 필드도 계좌를 이름 붙이지 않는다.** 따라서 이 gate는 실행을 의도한
+  계좌에 묶지 않는다. `verified_run`은 기존 backtest 디렉터리를 가리키며 별도로
+  생성할 lock 문서는 없다. 검증 verdict와 비교하지 않는 입력의 확인은 운영자
+  책임이다.
 - **읽기 전용 실행은 체결을 관측하지만 아무것도 구동하지 않는다.** 복구한
   주문에 대해 거래소가 보고하는 것을 반영하므로 checkpoint와 이벤트 로그는
   정직하게 유지된다. 하지만 주문이 활성화된 실행이 runtime 디렉터리를
@@ -812,9 +831,10 @@ log 2년으로 다루며, 그보다 오래된 range는 추정하지 않고 unava
 - **오프라인 예제는 교육용 fixture이지 paper 거래소가 아니다.** 시장도, 지연도,
   거부도 없다. 그것을 상대로 한 실행은 이 패키지에 대한 증거이지 전략에 대한
   증거가 아니다.
-- **실제 거래소의 인증, rate limit, 장시간 websocket staleness, 실주문의
-  체결·취소 경합은 어느 것도 검증되지 않았다.** 첫 실거래가 발견하게 되는
-  실패들이다.
+- **오프라인 테스트는 production readiness를 증명하지 않는다.** 제한된 mainnet
+  canary는 기록된 revision·venue·실행 경로만 뒷받침한다. 장시간 websocket 복구,
+  rate-limit 동작, 모든 체결·취소 경합을 증명하지 않으므로 배포별 운영 evidence를
+  별도로 보존해야 한다.
 - **주문 없는 실행은 사이징을 증명하지 않는다.** 무엇을 요청했을지를 증명할
   뿐, 거래소가 그것을 받아들였을지는 증명하지 않는다. driver는 계약 승수 1로
   수량을 계산한다. USDⓈ 마진 무기한 계약에는 맞는 값이지만 종목 registry에서

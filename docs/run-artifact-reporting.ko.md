@@ -224,9 +224,10 @@ unavailable로 진술하므로 그 리포트도 그렇게 보고합니다.
 손실 거래가 없는 `profit_factor`, 채점된 거래가 없는 `win_rate`. 어느 쪽인지는
 상태가 아니라 `reason` 문자열이 말합니다.
 
-이 레포의 러너는 아직 두 데이터셋 중 어느 것도 쓰지 않으므로, 그것이 만드는 모든
-아티팩트는 여전히 둘 다 unavailable로 보고합니다. 위의 reader 지원은 생산자가
-그것들을 쓰기 시작하기 위해 필요한 것입니다.
+현재 event-driven runner는 costs와 liquidations를 비어 있어도 `present`
+dataset으로 발행합니다. 과거 reporting fixture의 unavailable은 그 fixture의
+생산자를 설명하며 현재 runner의 상태가 아닙니다. [Run artifacts](run-artifacts.md)를
+참조하세요.
 
 ### Cost and liquidation record fields
 
@@ -476,15 +477,13 @@ availability를 지니므로, 원장이 없는 런은 비용 0이 아니라 **�
 `non-positive-first-realized-equity`) — 최고점이 그 아래로 내려가지 않으므로 비율에
 분모가 없기 때문입니다.
 
-**이 레포의 러너는 `min_equity`를 기록하지만 현재 그것으로부터 아무것도 배우지
-않습니다.** 관측 루프가 종가에서만 마킹하므로 원장의 worst 마크 경계가 종가 마크
-자본으로 되돌아가고, 그것이 만드는 모든 런에서 `intrabar_mdd`는 `mtm_mdd`와
-같습니다. 그것은 종가만으로 마킹했을 때의 계좌 최악값이며, 캔들 극값을 worst
-마크로 넣는 것은 **모든 관측에서 계좌의 값어치를 바꾸는 일** — 필드를 영속화하는
-문제가 아니라 자본 마킹에 대한 결정입니다. "장중 이탈이 없었다"와 "장중 마킹이
-없었다"를 구분해야 하는 소비자는 이 지표가 아니라 생산자를 봅니다. 이 생산자에서는
-값이 present이고 같으며, 그 필드를 쓴 적 없는 아티팩트는
-`intrabar-equity-not-recorded`로 사절합니다.
+현재 event-driven runner는 candle low/high를 position manager의 equity
+update에 전달하고 `min_equity`와 실현 자본을 발행합니다. 따라서 `intrabar_mdd`는
+`mtm_mdd`와 다를 수 있습니다. 이는 캔들 이벤트 처리 후 관측 시점에 남은
+포지션의 mark이며, 캔들 내부의 모든 계좌 값을 재구성한 것은 아닙니다.
+underlying netting은 계좌의 공통 worst-mark policy를 사용합니다. 과거 close-only
+reporting fixture에서는 두 낙폭이 같지만 현재 runtime 계약이 아닙니다. 해당
+필드가 없는 artifact는 `intrabar-equity-not-recorded`로 사절합니다.
 
 ## gross r multiple 버전 2
 

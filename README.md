@@ -65,33 +65,23 @@ when the first one finishes.
 
 ## Development Status
 
-Pre-alpha. The executable backtest runs one or more external strategies over one
-or more instruments and timeframes, with same-currency cross or isolated margin;
-long or short entries; strategy parameters injected from the
-configuration, per instrument where declared, and swapped mid-run where a
-referenced walk-forward parameter schedule declares intervals for them; and a
-local OHLCV input in JSON, feather, or parquet, alongside optional point-in-time
-open-interest and taker-volume series where the configuration declares them. It
-executes every public trading-calendar profile by filtering candles into the
-declared session at load time. The public config can represent cash margin, but
-the current event-driven engine refuses it before execution. The published
-artifact carries the cost ledger and the forced closes the run produced,
-alongside its trades and equity.
+Pre-alpha. `ohlryn backtest` runs the event-driven engine over one or more
+external strategies, instruments and timeframes with same-currency cross or
+isolated margin. Cash margin is representable in config but refused by this
+runtime. Strategy parameters and per-instrument overrides are injected from the
+config; inline parameter schedules can change declared parameters during a run.
 
-An event-driven engine runs alongside that path. It walks the union timeline of
-every instrument's candles and resolves, per candle in a fixed order, funding
-accrual, liquidation, stop losses, entries, position adjustments, exit signals,
-grid levels and take profits, so an account-wide effect is decided before any
-instrument creates or increases exposure. It places repeated entry-to-exit
-cycles, ranks candidates across instruments, and settles a shared account across
-several strategies at once. Fill and liquidation prices come from the published
-resolvers, and capital and positions from the account ledger.
+Candles come from venue-partitioned local files: feather for crypto and parquet
+for equities. Strategy callbacks may read stored open-interest, taker-volume and
+funding series; enabled funding requires observed settlement data. All five
+public calendar profiles filter candles at load time. Signal analysis prepares
+causal columns over the executed frame, and the loop reads them in time order.
 
-`ohlryn backtest` runs the event-driven engine. The older path is still present
-and still reachable as a library call, but nothing ships pointing at it: it
-completes exactly one entry-to-exit cycle per strategy and instrument, which the
-engine does not, and it is on its way out. `## Scope` above states the intended
-range, and neither path should be read as having reached it.
+The loop resolves funding, liquidation, stops, entries, adjustments, exits,
+grid levels, ranking and take profits through the canonical execution and
+accounting kernels. It publishes trades, orders, equity, costs and liquidation
+datasets in a local RunArtifact. There is one executable backtest path; see the
+[engine contract](docs/backtest-engine.md) for its support and limits.
 
 ## Acquiring candles
 
@@ -99,7 +89,7 @@ range, and neither path should be read as having reached it.
 reads, so nothing converts in between:
 
 ```bash
-pip install 'ohlryn[download]'
+pip install '.[download]'   # from this checkout
 ohlryn download --pair BTC/USDT:USDT --timeframe 1h 4h --start 2024-01-01 --data ./data
 ```
 
@@ -118,16 +108,16 @@ dependency that can open a socket.
 
 `ohlryn.live` reads and writes a real exchange account — balances, positions,
 orders, fills, funding, and the websocket streams that report them. Binance
-USDⓈ-M futures is implemented.
+USDⓈ-M and Bybit V5 futures connectors are implemented.
 
 ```bash
-pip install 'ohlryn[live]'
+pip install '.[live]'       # from this checkout
 ```
 
-Credentials are passed in as values. This package never reads an environment
-variable, never resolves an account profile, and never learns which account it
-is trading; a deployment resolves its own secrets and injects the results. That
-is also why nothing here can leak a credential into a run artifact.
+Connectors receive credential values and do not resolve environment variables
+or account profiles. The Ohlryn live application resolves an account profile
+and injects its secrets at this boundary; credentials are excluded from public
+run and observation artifacts.
 
 What an exchange charged is kept apart from what a backtest modeled:
 `ObservedCostEvent` is a venue's ledger fact, signed so that positive means
@@ -144,8 +134,8 @@ itself. See the [live exchange contract](docs/live-exchange.md) and
 `ohlryn live` is the process around those seams, so nothing else has to be
 written to run one. It reads a config, binds an account profile's environment
 references to secret values, loads external strategies and adapters, owns
-startup, the tick, shutdown and restart recovery, and keeps durable state
-without bringing a database.
+startup, the tick, shutdown and restart recovery. Its runtime directory holds
+checkpoints, event logs and SQLite strategy trade/state and cost ledgers.
 
 ```bash
 uv sync --extra live
@@ -162,9 +152,11 @@ turning the last closed candle's signal into an order under an id a restart can
 reproduce. A callback this release cannot drive live is refused by name before
 the run, never dropped during it.
 
-The default run **cannot** place an order: without an order-enabling config, an
-order-enabling command and an accepted release lock, the venue capability it
-holds has no order-writing method at all. Start at
+The default run **cannot** place an order. Enabling orders requires
+`runtime.orders: "enabled"` and a matching `verified_run` for every strategy.
+There is no extra order-enabling command flag or generated release lock. Durable
+safety-control further restricts exposure: missing or invalid safety state
+effectively halts entries. Start at
 [Trading live](docs/guide/live-trading.md).
 
 ## Monitoring live bots

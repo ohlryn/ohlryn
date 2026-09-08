@@ -266,8 +266,9 @@ Exact executable AST counts live in
   반드시 진술해야 합니다.
 
 이 프로토콜들은 전략 소스가 **무엇을 요청할 수 있는지**를 서술합니다. 엔진은
-로컬 캔들 프레임 하나와 롱 현금 거래 하나를 위한 최소 인메모리 구현을 주입하며,
-범용 저장소·시장 데이터·실행 서비스를 주장하지 않습니다. 범용 리스크 정책도
+다중 전략·종목 cross/isolated 실행에 market read, 인메모리 repository,
+계좌 기반 executor를 주입합니다. 이 backtest service는 시뮬레이션 scope이며
+live transport나 durable deployment store가 아닙니다. 범용 리스크 정책도
 만들거나 선택하지 않습니다. 구체 리스크 상태 서비스를 쓰는 호출자는 명시적
 spec으로 직접 생성하고 다른 구현과 같은 프로토콜을 통해 주입합니다.
 
@@ -299,18 +300,21 @@ adjustment·grid·ranking·order 콜백을 실행합니다. filter 그룹은 미
 라이브 전략 driver(`live.strategy_driver`)는 닫힌 캔들 위에서 같은 계약을
 실행합니다. 위 표의 모든 콜백과 함께 `can_short`·`exit_profit_only`·
 `max_open_trades`·`position_adjustment_enable`·선언된 레버리지를 읽습니다. 같은
-인스턴스 preflight를 적용한 뒤, 비어 있지 않은 `param_schedule`만 **이름을 들어**
-거부합니다. 그것은 경계에서 지표 상태를 바꾸는데 이 driver는 그 변형을 다시
-계산하지 않기 때문입니다. 같은 목록을 manifest 항목이 진술하므로 이 페이지 없이도
-패키지만으로 읽을 수 있습니다. 두 런타임은 무엇을 실행하는지에서 다르고, 콜백이 무엇을 *뜻하는지*
-에서는 다르지 않습니다. 둘 다 같은 `ohlryn.strategy.analyze_signals` pass로 세
-시그널 콜백을 합성합니다.
+인스턴스 preflight를 적용합니다. inline `parameter_schedule`과 전략의
+`param_schedule`을 모두 지원하며, live는 현재 구간을 적용하고 범위가 끝난 뒤
+마지막 구간을 유지합니다. scheduled key는 전략 parameter contract를 만족해야
+하며, venue leverage는 첫 tick 전에 설정하므로 live의 `custom_leverage`
+schedule은 거부합니다. manifest도 같은 콜백 목록을 진술합니다. 두 runtime은
+`ohlryn.strategy.analyze_signals`를 공유합니다. backtest는 전체 실행 frame에서
+causal column을 준비하고 live는 닫힌 prefix를 분석합니다. backtest는
+`bot_start`만 호출하고 `bot_end`는 호출하지 않으며, live는 둘 다 호출합니다.
 
-현재 공개 지원 범위는 전략 소스 계약, 콜백 도메인 값, 주입 서비스 프로토콜,
-정체성을 보존하는 import, capability preflight, 신뢰 외부 workspace 로더, 그리고
-`backtest-engine.md`의 실행 가능한 경로입니다. 그 경로는 로컬 `CandleFrame` 위의
-반복적인 진입→청산 사이클, 공개 캘린더 프로필, 명시적 seed, 비례 체결, 평범한
-모듈과 일반 패키지로 이루어진 canonical 비심볼릭 전략 트리, 로컬 `RunArtifact`를
-지원합니다. 범용 account/margin/calendar 실행과 공개 WFA는 미지원으로
-남습니다. ESS와 neighbor selection, vector legacy 어댑터, 프로덕션 전략 카탈로그,
-Rust 전략 가속은 private 확장입니다.
+현재 공개 지원에는 소스 계약, 콜백 값과 service protocol, capability preflight,
+일반 module/package로 된 canonical 비심볼릭 전략 트리의 신뢰 workspace 로더,
+cross/isolated margin의 다중 전략·종목 backtest, 공개
+캘린더 5종, 로컬 RunArtifact 발행, `sqn`·`sortino`·`cagr`·`calmar` fitness를
+사용하는 public WFA windows/search가 포함됩니다. event-driven backtest는
+난수를 소비하지 않고 seed를 기록하지 않습니다. cash account 실행은 거부합니다.
+ESS·neighbor selection·legacy migration adapter·production strategy catalog·Rust
+전략 가속은 private extension입니다. 모드별 한계는 [백테스트 엔진](backtest-engine.md),
+[Walk-forward search](wfa-search.md), [라이브 거래](guide/live-trading.md)를 참조하세요.

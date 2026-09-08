@@ -3,19 +3,23 @@
 `ohlryn.live`는 실제 거래소 계좌를 읽고 씁니다. 잔고, 포지션, 주문, 체결,
 펀딩, 그리고 그것들을 실시간으로 알려주는 WebSocket 스트림을 다룹니다.
 
-이 패키지에서 인증을 하고 소켓을 여는 곳은 여기뿐입니다. 그래서 설치가 분리되어
-있고, credential을 스스로 찾아내지 않습니다.
+인증된 거래소 transport는 optional extra입니다. 커넥터 계층은 호출자가
+주입한 credential을 사용하며 스스로 찾아내지 않습니다.
 
 !!! warning "커넥터는 lifecycle owner가 아닙니다"
 
     여기에는 무엇을 거래할지 정하는 것이 없습니다. 커넥터는 인증된 transport와
     parsing을 수행합니다. 별도의 [라이브 실행 생명주기](live-execution.md)가 canonical
-    주문 상태와 recovery를 소유하며, 전략 조합과 scheduling은 소비자의 몫입니다.
+    주문 상태와 recovery를 소유합니다. [라이브 application](guide/live-trading.md)이
+    전략을 조합하고 schedule을 구동하며, custom host도 이 library seam을 직접
+    조합할 수 있습니다.
 
 ## 설치
 
+레포지토리 checkout에서 설치합니다(아직 package index에 배포되지 않았습니다):
+
 ```
-pip install 'ohlryn[live]'
+pip install '.[live]'
 ```
 
 기본 설치에는 HTTP·WebSocket 클라이언트가 아예 없습니다. 백테스트는 소켓을 열지
