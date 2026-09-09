@@ -85,5 +85,6 @@
 - vector-backtester import 호환 모듈이나 서브클래스 어댑터
 - 위의 정확한 공개 생성자·코덱·변경 헬퍼를 넘어서는 런타임 의미
 
-canonical 런타임 소유자는 `ohlryn.models.trade`입니다. vector 전용 동작은 이
-패키지 경계 밖에 남으며 이후 소비자 이관 작업이 소유합니다.
+canonical 런타임 소유자는 `ohlryn.models.trade`입니다. vector 전용 DB 이관과
+그 밖의 소비자 동작은 이 패키지 경계 밖에 남으며 vector-backtester가
+소유합니다.

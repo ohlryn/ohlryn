@@ -89,4 +89,5 @@ The contract does not add or imply:
   mutation helpers above
 
 The canonical runtime owner is `ohlryn.models.trade`; vector-only behavior stays
-outside this package boundary and is owned by later consumer migration work.
+outside this package boundary. That includes database migration and is owned by
+vector-backtester.

@@ -127,7 +127,7 @@
     },
     "migration.vector_legacy_adapter": {
       "state": "private-extension",
-      "notes": "Legacy config and discovery semantics remain outside Ohlryn."
+      "notes": "Legacy database migration, config, and discovery semantics remain outside Ohlryn."
     },
     "strategy.production_catalog": {
       "state": "private-extension",

@@ -162,32 +162,3 @@ changed here. The Vite proxy is a loopback development/preview seam only; a
 production browser deployment must provide separately reviewed TLS and routing.
 
 The full source-by-source disposition is in [PORTING_MANIFEST.md](PORTING_MANIFEST.md).
-
-## Importing an existing Vector live database
-
-Inspect first; this writes nothing:
-
-```bash
-uv run python scripts/migrate_vector_live_db.py /path/to/vector.db \
-  --output /path/to/new-ohlryn.db --dry-run
-```
-
-Stop the Vector process that owns the database and ensure SQLite has
-checkpointed/removed any non-empty `-wal` or `-journal` sidecar first. Migration
-refuses an active sidecar because a one-file backup could otherwise omit live
-transactions. It requires both a new output and a new backup path. The source
-is opened read-only, the backup SHA-256 is verified, the source digest is
-checked again before publish, and the converted temporary database is accepted
-by Ohlryn's own reader before it is atomically published:
-
-```bash
-uv run python scripts/migrate_vector_live_db.py /path/to/vector.db \
-  --backup /path/to/vector.before-ohlryn.db \
-  --output /path/to/new-ohlryn.db
-```
-
-Run this once per bot/account database. A database may contain multiple
-strategies; their `strategy_id`, trades, orders, latest strategy state, internal
-`custom_data`, and public-safe cost attribution move together. Re-running the
-same source/output pair verifies and reuses the recorded source digest; a
-different or unrelated existing output is never overwritten.

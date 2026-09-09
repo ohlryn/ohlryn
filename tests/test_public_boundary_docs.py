@@ -1,5 +1,6 @@
-"""Public entry-point documentation must preserve the private Rust boundary."""
+"""Public entry-point documentation must preserve private extension boundaries."""
 
+import json
 from pathlib import Path
 
 
@@ -103,6 +104,35 @@ def test_public_docs_include_the_trade_runtime_contract_receipt():
         "vector-only behavior stays outside this package boundary",
     ):
         assert statement in trade_doc
+
+
+def test_vector_legacy_database_migration_remains_consumer_owned():
+    repository = Path(__file__).parents[1]
+    for private_adapter_path in (
+        repository / "ohlryn" / "application" / "live" / "vector_migration.py",
+        repository / "scripts" / "migrate_vector_live_db.py",
+    ):
+        assert not private_adapter_path.exists()
+
+    capabilities = json.loads(
+        (repository / "ohlryn" / "strategy" / "capabilities.json").read_text(encoding="utf-8")
+    )["capabilities"]
+    migration = capabilities["migration.vector_legacy_adapter"]
+    assert migration["state"] == "private-extension"
+    assert "Legacy database migration" in migration["notes"]
+
+    english = " ".join(
+        (repository / "docs" / "trade-runtime-contract.md").read_text(encoding="utf-8").split()
+    )
+    korean = " ".join(
+        (repository / "docs" / "trade-runtime-contract.ko.md").read_text(encoding="utf-8").split()
+    )
+    monitor_readme = (repository / "apps" / "monitor" / "README.md").read_text(encoding="utf-8")
+    assert "That includes database migration" in english
+    assert "owned by vector-backtester" in english
+    assert "vector 전용 DB 이관" in korean
+    assert "vector-backtester가 소유" in korean
+    assert "migrate_vector_live_db.py" not in monitor_readme
 
 
 def test_public_docs_include_the_live_execution_contract():
