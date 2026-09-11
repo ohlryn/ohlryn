@@ -672,6 +672,8 @@ read/modify/write lock이 있다. 유효한 문서는 schema version, 단조 증
 public-safe reason을 담는다. `entry-halted`는 restart 뒤에도 남고 첫 strategy
 decision 전에 적용된다. missing·unreadable·corrupt·unsupported 상태는 모두
 효과상 `entry-halted`이며, 어느 것도 조용히 `running`으로 복구하지 않는다.
+public-safe 문서는 별도 권한의 관측 process가 읽도록 owner/group-readable
+(`0640`)이고, process lock은 owner-only(`0600`)로 유지된다.
 
 그래서 새 디렉터리는 synthetic incident id `uninitialized`로 시작한다. 상태를
 확인한 뒤 첫 `running` revision을 의도적으로 만든다.

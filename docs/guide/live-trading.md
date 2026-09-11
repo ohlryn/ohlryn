@@ -718,7 +718,9 @@ monotonic revision, `running` or `entry-halted`, and the current incident id,
 occurrence time, trigger, source and public-safe reason. `entry-halted` survives
 restart and is applied before the first strategy decision. Missing, unreadable,
 corrupt or unsupported state is effectively `entry-halted`; none is silently
-repaired to `running`.
+repaired to `running`. The public-safe document is owner/group-readable (`0640`)
+for a separately privileged observation process; its process lock remains
+owner-only (`0600`).
 
 A new directory therefore starts with the synthetic incident id
 `uninitialized`. Inspect it, then deliberately create the first `running`

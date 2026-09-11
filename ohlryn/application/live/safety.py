@@ -248,9 +248,10 @@ class FileSafetyRepository:
     def _write(self, state: SafetyStatus) -> None:
         payload = json.dumps(_encode_state(state), sort_keys=True)
         temporary = self._path.with_name(f"{self._path.name}.{uuid4().hex}.tmp")
-        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o640)
         try:
             with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                os.fchmod(handle.fileno(), 0o640)
                 handle.write(payload)
                 handle.flush()
                 os.fsync(handle.fileno())

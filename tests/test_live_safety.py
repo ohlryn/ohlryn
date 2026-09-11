@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import stat
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -11,6 +13,7 @@ import pytest
 
 from ohlryn.application.live.errors import SafetyTransitionError
 from ohlryn.application.live.safety import (
+    SAFETY_LOCK_FILE,
     UNINITIALIZED_INCIDENT_ID,
     FileSafetyRepository,
     SafetyArtifactStatus,
@@ -38,6 +41,31 @@ async def test_missing_state_is_fail_closed_until_explicitly_rearmed(tmp_path: P
     assert running.revision == 1
     assert running.incident_id is None
     assert running.exposure_allowed
+
+
+async def test_safety_document_stays_group_readable_across_atomic_replaces(
+    tmp_path: Path,
+) -> None:
+    """별도 observer principal은 safety 원장을 읽되 process lock은 열 수 없다."""
+
+    repository = FileSafetyRepository(tmp_path / "runtime")
+    previous_umask = os.umask(0o077)
+    try:
+        await repository.rearm(UNINITIALIZED_INCIDENT_ID)
+        assert stat.S_IMODE(repository.path.stat().st_mode) == 0o640
+
+        await repository.halt(
+            occurred_at=datetime(2026, 9, 11, 5, 30, tzinfo=UTC),
+            trigger="manual",
+            source="operator-cli",
+            reason="operator requested an entry halt",
+        )
+        assert stat.S_IMODE(repository.path.stat().st_mode) == 0o640
+    finally:
+        os.umask(previous_umask)
+
+    lock_path = repository.path.with_name(SAFETY_LOCK_FILE)
+    assert stat.S_IMODE(lock_path.stat().st_mode) == 0o600
 
 
 async def test_rearm_must_name_the_latest_persisted_incident(tmp_path: Path) -> None:
