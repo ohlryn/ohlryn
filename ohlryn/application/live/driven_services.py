@@ -70,14 +70,16 @@ class VenueCandleSource:
         incremental = loaded_through is not None and (
             current_open - loaded_through <= timeframe * _OHLCV_PAGE_SIZE
         )
-        request_limit = min(limit, _OHLCV_PAGE_SIZE) if incremental else limit
+        request_limit = (
+            min(limit, _OHLCV_PAGE_SIZE)
+            if incremental
+            else _source_history_budget(current_open, timeframe, limit, self._calendar)
+        )
         frame = await self._fetch_window(instrument_id, label, timeframe, request_limit)
         if frame is None or frame.empty:
             return None
         frame = frame.drop_duplicates(subset=["date"], keep="last").sort_values("date")
         newest = _as_utc(frame["date"].max())
-        if incremental or len(frame) >= limit:
-            self._loaded_through[key] = newest
         # The same filter the backtest applies at load, through the same
         # function: a bar is kept when its interval overlaps an open instant at
         # all. Doing it here rather than at the decision means retention and the
@@ -87,6 +89,10 @@ class VenueCandleSource:
         frame = filter_calendar_overlaps(frame, self._calendar, timeframe, open_time_column="date")
         if frame.empty:
             return None
+        if not incremental:
+            frame = frame.iloc[-limit:].reset_index(drop=True)
+        if incremental or len(frame) >= limit:
+            self._loaded_through[key] = newest
         _assert_contiguous_history(
             frame,
             instrument_id=instrument_id,
@@ -149,6 +155,30 @@ class VenueCandleSource:
         combined = pd.concat(frames, ignore_index=True)
         combined = combined.drop_duplicates(subset=["date"], keep="last").sort_values("date")
         return combined.iloc[-limit:].reset_index(drop=True)
+
+
+def _source_history_budget(
+    current_open: datetime,
+    timeframe: timedelta,
+    visible_limit: int,
+    calendar: TradingCalendar,
+) -> int:
+    """Count source intervals needed for ``visible_limit`` calendar-filtered bars."""
+
+    if calendar.id is CalendarId.ALWAYS_OPEN:
+        return visible_limit
+    periods = visible_limit
+    while True:
+        starts = pd.date_range(
+            end=current_open,
+            periods=periods,
+            freq=pd.Timedelta(timeframe),
+        )
+        visible = intervals_overlap_open(calendar, starts, timeframe)
+        positions = visible.nonzero()[0]
+        if len(positions) >= visible_limit:
+            return periods - int(positions[-visible_limit])
+        periods *= 2
 
 
 def _assert_contiguous_history(

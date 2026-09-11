@@ -518,6 +518,51 @@ async def test_runtime_pages_a_history_budget_larger_than_a_venue_request() -> N
 
 
 @pytest.mark.asyncio
+async def test_runtime_fetches_enough_raw_history_for_a_session_filtered_budget() -> None:
+    """A declared budget counts strategy-visible bars, not closed-session source bars."""
+
+    step = timedelta(minutes=15)
+    budget = 6001
+    opened = pd.date_range("2026-06-01", periods=9000, freq=step, tz="UTC")
+    frame = pd.DataFrame(
+        {
+            "date": opened,
+            "open": [100.0] * len(opened),
+            "high": [101.0] * len(opened),
+            "low": [99.0] * len(opened),
+            "close": [100.0] * len(opened),
+            "volume": [1.0] * len(opened),
+        },
+        index=opened,
+    )
+    requests: list[tuple[int, datetime | None]] = []
+
+    class PagedVenue(ReplayVenue):
+        async def fetch_ohlcv(self, symbol, timeframe, limit=1000, since=None):
+            requests.append((limit, since))
+            assert limit <= 1000
+            visible = frame
+            if since is not None:
+                visible = visible[visible.index >= pd.Timestamp(since)]
+                return visible.head(limit).copy()
+            return visible.tail(limit).copy()
+
+    clock = opened[-1].to_pydatetime() + timedelta(minutes=7)
+    source = VenueCandleSource(
+        PagedVenue(frame, step=step),
+        limits={step: budget},
+        labels={step: "15m"},
+        calendar=get_calendar("cme_globex"),
+        clock=lambda: clock,
+    )
+
+    loaded = await source.fetch_candles("PAXG/USDT:USDT", step)
+
+    assert loaded is not None and len(loaded.candles) == budget
+    assert sum(limit for limit, _since in requests) > budget
+
+
+@pytest.mark.asyncio
 async def test_runtime_rejects_an_internal_gap_in_a_single_history_page() -> None:
     """A same-length response cannot hide a missing declared-timeframe candle."""
 

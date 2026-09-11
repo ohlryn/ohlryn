@@ -1074,6 +1074,13 @@ class LiveStrategyDriver:
 
         held = context.ledger.position(symbol, self.strategy_id)
         if held is not None:
+            # A driven strategy's lifecycle callbacks have the same analyzed
+            # frame available here that they have in a backtest.  This matters
+            # on restart: a recovered position reaches its stop callback before
+            # this run has made a candle decision of its own.
+            raw = view.load_ohlcv_data(symbol, self._requirements.primary_timeframe)
+            if not raw.empty:
+                await self._publish_analysis(symbol, view, raw, _as_utc(raw.index[-1]))
             stopped = await self._stop_loss(context, symbol, held)
             if stopped:
                 return stopped
@@ -1267,6 +1274,22 @@ class LiveStrategyDriver:
         )
         return tuple(commands)
 
+    async def _publish_analysis(
+        self,
+        symbol: str,
+        view: StrategyDataView,
+        raw: pd.DataFrame,
+        closed_at: datetime,
+    ) -> None:
+        """Publish one closed-candle analysis once for every lifecycle consumer."""
+
+        if self._analyzed_through.get(symbol) != closed_at:
+            analyzed = await analyze_signals(self._strategy, symbol, raw)
+            view.publish_analyzed(symbol, self._requirements.primary_timeframe, analyzed)
+            # Written here, where the name becomes true. An analysis that raised
+            # did not reach this line, so the next tick runs it again.
+            self._analyzed_through[symbol] = closed_at
+
     async def _candle_decision(
         self,
         context: LiveContext,
@@ -1298,12 +1321,7 @@ class LiveStrategyDriver:
         if self._decided_through.get(symbol) == closed_at:
             return ()
 
-        if self._analyzed_through.get(symbol) != closed_at:
-            analyzed = await analyze_signals(self._strategy, symbol, raw)
-            view.publish_analyzed(symbol, self._requirements.primary_timeframe, analyzed)
-            # Written here, where the name becomes true. An analysis that raised
-            # did not reach this line, so the next tick runs it again.
-            self._analyzed_through[symbol] = closed_at
+        await self._publish_analysis(symbol, view, raw, closed_at)
 
         row = view.get_latest_bar(symbol, self._requirements.primary_timeframe, self._now)
         if row is None:  # pragma: no cover - a published prefix always has a last row

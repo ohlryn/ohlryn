@@ -993,6 +993,33 @@ class _StoppedStrategy(CrossoverStrategy):
         return self.stop_at
 
 
+class _AnalyzedStopStrategy(CrossoverStrategy):
+    observed_rows: list[int] = []
+
+    async def custom_stop_loss(self, current_time, trade, current_rate, side, context):
+        frame = self.dp.get_analyzed_dataframe(trade.pair, TIMEFRAME, current_time)
+        type(self).observed_rows.append(len(frame))
+        return None
+
+
+async def test_a_recovered_position_stop_callback_sees_the_current_analysis() -> None:
+    frame = candles()
+    venue = ReplayVenue(frame)
+    ledger = await _holding(frame)
+    driver = await _started(
+        venue,
+        frame,
+        _AlwaysEmpty(),
+        strategy_type=_AnalyzedStopStrategy,
+    )
+    now = frame.index[-1].to_pydatetime() + timedelta(seconds=1)
+    _AnalyzedStopStrategy.observed_rows = []
+
+    await driver.on_tick(_context(venue, _AlwaysEmpty(), now, ledger=ledger))
+
+    assert _AnalyzedStopStrategy.observed_rows[0] == len(frame) - 1
+
+
 class _FillLifecycleStrategy(_StoppedStrategy):
     contexts: list[tuple[str, StopLossTakeProfitContext]] = []
 
