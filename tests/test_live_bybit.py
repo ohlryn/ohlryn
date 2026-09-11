@@ -23,6 +23,7 @@ from ohlryn.live import (
     ExchangePositionDirection,
     ExchangePositionSide,
     InvalidClientOrderIdentity,
+    LiveError,
     MarginMode,
     TimeInForce,
     UnsupportedOperation,
@@ -59,6 +60,107 @@ def timestamp_error() -> FakeResponse:
             "retMsg": "The request time exceeds the time window range.",
         }
     )
+
+
+async def test_margin_assurance_reads_account_once_for_all_symbols() -> None:
+    client, session = client_with(ok({"unifiedMarginStatus": 5, "marginMode": "REGULAR_MARGIN"}))
+
+    await client.ensure_margin_mode(("BTC/USDT:USDT", "ETH/USDT:USDT"), MarginMode.CROSS)
+
+    assert len(session.requests) == 1
+    request = session.requests[0]
+    assert request["method"] == "GET"
+    assert request["url"].endswith("/v5/account/info")
+    assert request["params"] == {}
+    assert "X-BAPI-SIGN" in request["headers"]
+
+
+@pytest.mark.parametrize("mode", ["ISOLATED_MARGIN", "PORTFOLIO_MARGIN"])
+async def test_margin_assurance_refuses_mismatched_account_without_write(mode: str) -> None:
+    client, session = client_with(ok({"unifiedMarginStatus": 5, "marginMode": mode}))
+
+    with pytest.raises(LiveError, match="margin mode mismatch.*cross"):
+        await client.ensure_margin_mode(("BTC/USDT:USDT",), MarginMode.CROSS)
+
+    assert [request["method"] for request in session.requests] == ["GET"]
+
+
+@pytest.mark.parametrize("status", [1, 2, 7, None, "5", True, 5.0, [], {}])
+async def test_margin_assurance_requires_known_uta_account(status: object) -> None:
+    client, session = client_with(
+        ok({"unifiedMarginStatus": status, "marginMode": "REGULAR_MARGIN"})
+    )
+
+    with pytest.raises(UnsupportedOperation, match="UTA"):
+        await client.ensure_margin_mode(("BTC/USDT:USDT",), MarginMode.CROSS)
+
+    assert len(session.requests) == 1
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        None,
+        [],
+        {},
+        {"unifiedMarginStatus": 5},
+        {"unifiedMarginStatus": 5, "marginMode": None},
+        {"unifiedMarginStatus": 5, "marginMode": []},
+        {"unifiedMarginStatus": 5, "marginMode": "FUTURE_MODE"},
+    ],
+)
+async def test_margin_assurance_refuses_unavailable_account_mode(result: object) -> None:
+    client, session = client_with(FakeResponse({"retCode": 0, "result": result}))
+
+    with pytest.raises(LiveError, match="account|UTA"):
+        await client.ensure_margin_mode(("BTC/USDT:USDT",), MarginMode.CROSS)
+
+    assert len(session.requests) == 1
+
+
+async def test_margin_assurance_requires_explicit_success() -> None:
+    client, _ = client_with(
+        FakeResponse({"result": {"unifiedMarginStatus": 5, "marginMode": "REGULAR_MARGIN"}})
+    )
+    with pytest.raises(LiveError, match="account"):
+        await client.ensure_margin_mode(("BTC/USDT:USDT",), MarginMode.CROSS)
+
+
+@pytest.mark.parametrize("status", [3, 4, 5, 6])
+@pytest.mark.parametrize(
+    "mode, observed",
+    [(MarginMode.CROSS, "REGULAR_MARGIN"), (MarginMode.ISOLATED, "ISOLATED_MARGIN")],
+)
+async def test_margin_assurance_accepts_matching_uta_modes(status, mode, observed) -> None:
+    client, session = client_with(
+        ok(
+            {
+                "unifiedMarginStatus": status,
+                "marginMode": observed,
+                "futureField": None,
+                "dcpStatus": None,
+            }
+        )
+    )
+    await client.ensure_margin_mode(("BTC/USDT:USDT",), mode)
+    assert [r["method"] for r in session.requests] == ["GET"]
+
+
+async def test_margin_assurance_does_not_cache_across_binding_batches() -> None:
+    client, session = client_with(
+        ok({"unifiedMarginStatus": 5, "marginMode": "REGULAR_MARGIN"}),
+        ok({"unifiedMarginStatus": 5, "marginMode": "ISOLATED_MARGIN"}),
+    )
+    await client.ensure_margin_mode(("BTC/USDT:USDT",), MarginMode.CROSS)
+    with pytest.raises(LiveError, match="mismatch"):
+        await client.ensure_margin_mode(("BTC/USDT:USDT", "ETH/USDT:USDT"), MarginMode.CROSS)
+    assert len(session.requests) == 2
+
+
+async def test_margin_assurance_empty_batch_needs_no_account_request() -> None:
+    client, session = client_with()
+    await client.ensure_margin_mode((), MarginMode.CROSS)
+    assert session.requests == []
 
 
 async def test_ohlcv_since_bounds_the_requested_page_forward() -> None:

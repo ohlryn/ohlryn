@@ -149,6 +149,18 @@ class IExchange(ABC):
     async def set_margin_mode(self, symbol: str, margin_mode: MarginMode) -> None:
         """Set a symbol's margin mode. Already being in it is not an error."""
 
+    async def ensure_margin_mode(self, symbols: Sequence[str], margin_mode: MarginMode) -> None:
+        """Assure the desired mode for a binding batch before leverage or orders.
+
+        Scope belongs to the connector. The default sets each instrument's
+        mode; account-scoped venues override this with a fresh account read
+        and refuse a mismatch. This operation never authorizes account-wide
+        margin changes. Failure must propagate to the caller.
+        """
+
+        for symbol in symbols:
+            await self.set_margin_mode(symbol, margin_mode)
+
     async def get_max_leverage(self, symbol: str) -> int | None:
         """The venue's maximum leverage for a symbol, or ``None`` if unknown.
 

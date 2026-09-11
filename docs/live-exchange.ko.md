@@ -151,6 +151,29 @@ one-way mode에서는 `BOTH`, hedge mode에서는 `LONG`/`SHORT`입니다. `dire
   `set_margin_mode(symbol, ...)`는 Bybit에서 명시적으로 미지원입니다. 이 호출이
   관련 없는 포지션까지 바꾼다면 symbol-scoped 계약을 위반하기 때문입니다.
 
+### 거래 전 margin mode 보장
+
+live runner는 binding batch마다 `ensure_margin_mode(symbols, desired_mode)`를
+한 번 호출하고, 성공한 뒤에만 symbol별 leverage 설정·복구·주문을 진행합니다.
+동일 symbol의 leverage 충돌은 이 호출 전에 거부합니다. 적용 범위는 connector가
+소유하며, 기본 구현은 각 instrument에 기존 setter를 호출해 Binance 동작을 유지합니다.
+
+Bybit linear는 비어 있지 않은 batch에 signed `GET /v5/account/info`를 한 번
+호출합니다. 알려진 UTA status(`3`, `4`, `5`, `6`)에서 `cross`는 `REGULAR_MARGIN`,
+`isolated`는 `ISOLATED_MARGIN`과 정확히 일치해야 합니다. Portfolio margin,
+classic·미지 계정, 필수 필드 누락·미지 값, 불일치·조회 실패는 leverage·주문 전에
+중단합니다. 무관한 optional/deprecated 필드는 무시합니다. 폐기된 symbol endpoint와
+account-wide margin write는 호출하지 않으며 계정 mode 변경은 별도 operator 행동입니다.
+
+universe 재선정 등 새 binding batch에서는 다시 조회합니다. 영구 cache나 다른 actor의
+이후 계정 변경까지 보장하는 계약은 아닙니다. 기존 transport retry 정책을 유지하며,
+orders-disabled 실행은 margin assurance와 leverage write를 모두 건너뜁니다.
+
+2026-09-11 공식 [account info](https://bybit-exchange.github.io/docs/v5/account/account-info),
+[account modes](https://bybit-exchange.github.io/docs/v5/acct-mode),
+[margin mode 값](https://bybit-exchange.github.io/docs/v5/account/set-margin-mode),
+[V5 changelog](https://bybit-exchange.github.io/docs/changelog/v5)와 대조했습니다.
+
 ## 스트림
 
 스트림 매니저는 WebSocket 연결을 유지하고, 재연결이 일어나면 요청했던 구독을 다시

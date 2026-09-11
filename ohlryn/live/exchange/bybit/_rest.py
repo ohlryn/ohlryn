@@ -34,6 +34,7 @@ from ohlryn.live.errors import (
     DefinitiveOrderRejection,
     InvalidClientOrderIdentity,
     LiveDependencyError,
+    LiveError,
 )
 from ohlryn.live.exchange.base import IExchange, UnsupportedOperation
 from ohlryn.live.exchange.rate_limit import AsyncRateLimiter, AsyncRequestAdmission
@@ -629,6 +630,43 @@ class BybitFuturesClient(IExchange):
         raise UnsupportedOperation(
             "bybit does not support symbol-scoped margin mode; UTA margin mode is account-wide"
         )
+
+    async def ensure_margin_mode(self, symbols: Sequence[str], margin_mode: MarginMode) -> None:
+        """Read UTA margin mode once for the batch, without changing the account."""
+
+        if not symbols:
+            return
+        response = await self._request_async("GET", "/v5/account/info", signed=True)
+        if (
+            not isinstance(response, Mapping)
+            or type(response.get("retCode")) is not int
+            or response["retCode"] != 0
+        ):
+            raise LiveError("bybit account margin mode unavailable: invalid account info response")
+        result = response.get("result")
+        if not isinstance(result, Mapping):
+            raise LiveError("bybit account margin mode unavailable: invalid account info result")
+        status = result.get("unifiedMarginStatus")
+        if type(status) is not int or status not in {3, 4, 5, 6}:
+            raise UnsupportedOperation(
+                "bybit account margin assurance requires a known UTA account"
+            )
+        observed = result.get("marginMode")
+        if not isinstance(observed, str) or observed not in {
+            "REGULAR_MARGIN",
+            "ISOLATED_MARGIN",
+            "PORTFOLIO_MARGIN",
+        }:
+            raise LiveError("bybit account margin mode unavailable: missing or unknown marginMode")
+        expected = {
+            MarginMode.CROSS: "REGULAR_MARGIN",
+            MarginMode.ISOLATED: "ISOLATED_MARGIN",
+        }[margin_mode]
+        if observed != expected:
+            raise LiveError(
+                f"bybit account margin mode mismatch: requested {margin_mode.value}; "
+                "account-wide changes require separate operator action"
+            )
 
     async def fetch_ohlcv(
         self,

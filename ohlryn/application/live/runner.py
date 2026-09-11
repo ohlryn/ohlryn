@@ -999,7 +999,7 @@ class LiveApplication:
         )
 
     async def _bind_margin(self, venue: IExchange) -> None:
-        """Put the account on the margin and leverage the config states.
+        """Assure the configured margin mode, then set each symbol's leverage.
 
         Order size is computed from a declared leverage. Until this ran, that
         declaration reached the arithmetic and never reached the account, so a
@@ -1047,8 +1047,9 @@ class LiveApplication:
                     bindings[key] = (canonical, leverage, [handler.strategy_id])
                 else:
                     existing[2].append(handler.strategy_id)
-        for symbol, leverage, strategy_ids in sorted(bindings.values()):
-            await venue.set_margin_mode(symbol, mode)
+        ordered_bindings = sorted(bindings.values())
+        await venue.ensure_margin_mode(tuple(symbol for symbol, _, _ in ordered_bindings), mode)
+        for symbol, leverage, strategy_ids in ordered_bindings:
             await venue.set_leverage(symbol, leverage)
             logger.info(
                 "strategies %s: %s set to %s margin at %dx",

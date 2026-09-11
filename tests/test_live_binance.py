@@ -51,6 +51,22 @@ from tests._live_fixtures import (
 )
 
 _A_DAY = (datetime(2025, 1, 1, tzinfo=UTC), datetime(2025, 1, 2, tzinfo=UTC))
+
+
+@pytest.mark.parametrize(
+    "mode, wire_mode", [(MarginMode.CROSS, "CROSSED"), (MarginMode.ISOLATED, "ISOLATED")]
+)
+async def test_margin_assurance_sets_each_instrument(mode, wire_mode) -> None:
+    client, session = client_with({}, error(-4046, "No need to change margin type."))
+    await client.ensure_margin_mode(("BTC/USDT:USDT", "ETH/USDT:USDT"), mode)
+    assert len(session.requests) == 2
+    assert [session.params_at(i)["symbol"] for i in range(2)] == ["BTCUSDT", "ETHUSDT"]
+    assert all(session.params_at(i)["marginType"] == wire_mode for i in range(2))
+    assert all(
+        r["method"] == "POST" and r["url"].endswith("/fapi/v1/marginType") for r in session.requests
+    )
+
+
 _SUBMISSION_FIXTURES = json.loads(
     (Path(__file__).parent / "fixtures" / "live_order_submission_outcomes.json").read_text()
 )

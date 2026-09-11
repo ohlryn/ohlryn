@@ -163,6 +163,33 @@ emptily:
   making that call change unrelated positions would violate its symbol-scoped
   contract.
 
+### Margin assurance before trading
+
+The live runner calls `ensure_margin_mode(symbols, desired_mode)` once per
+binding batch, before setting any symbol's leverage, recovery or the first
+order. Shared-symbol leverage conflicts are rejected before this call. The
+connector owns the scope: the default implementation applies the existing
+symbol setter to each instrument, preserving Binance's behavior.
+
+Bybit linear reads signed `GET /v5/account/info` once for a nonempty batch and
+requires a known UTA status (`3`, `4`, `5`, `6`) and an exact mode match:
+`cross` → `REGULAR_MARGIN`, `isolated` → `ISOLATED_MARGIN`. Portfolio margin
+does not match either policy. Unknown/classic accounts, missing or unknown
+fields, a mismatch and lookup failures stop the binding before leverage or
+orders. Unrelated optional/deprecated response fields are ignored. Neither
+the abandoned symbol endpoint nor an account-wide margin write is called.
+Changing account mode remains a separate operator action.
+
+Assurance is a fresh observation on every binding batch, including universe
+reselection; it is not a permanent cache or a guarantee against another actor
+changing the account later. Existing transport retries remain in effect.
+Orders-disabled runs skip margin assurance and leverage writes.
+
+Verified against the official [account info](https://bybit-exchange.github.io/docs/v5/account/account-info),
+[account modes](https://bybit-exchange.github.io/docs/v5/acct-mode),
+[margin mode values](https://bybit-exchange.github.io/docs/v5/account/set-margin-mode)
+and [V5 changelog](https://bybit-exchange.github.io/docs/changelog/v5) on 2026-09-11.
+
 ## Streams
 
 A stream manager keeps a websocket connected and re-subscribes to what you

@@ -2275,6 +2275,136 @@ async def test_shared_symbol_leverage_conflict_is_rejected_before_any_venue_writ
     assert writes == []
 
 
+async def test_runner_assures_account_margin_before_leverage_and_orders(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.runner import LiveApplication
+    from ohlryn.live import SystemClock
+    from tests.test_live_bybit import client_with, ok
+
+    client, session = client_with(ok({"unifiedMarginStatus": 5, "marginMode": "REGULAR_MARGIN"}))
+    composition = compose_live_run(load_live_run_config(_enabled_config(tmp_path)))
+    venue = composition.venue
+    monkeypatch.setattr(venue, "ensure_margin_mode", client.ensure_margin_mode, raising=False)
+
+    async def unsupported(symbol, mode):
+        pytest.fail("runner called the symbol setter instead of margin assurance")
+
+    original_leverage = venue.set_leverage
+
+    async def leverage(symbol, value):
+        assert len(session.requests) == 1
+        await original_leverage(symbol, value)
+
+    monkeypatch.setattr(venue, "set_margin_mode", unsupported)
+    monkeypatch.setattr(venue, "set_leverage", leverage)
+    summary = await LiveApplication(composition, clock=SystemClock()).run(max_ticks=1)
+
+    assert summary.ticks == 1
+    assert summary.submitted == 1
+    assert len(session.requests) == 1
+
+
+@pytest.mark.parametrize("failure", ["mismatch", "portfolio", "missing", "api", "transport"])
+async def test_account_margin_failure_stops_runner_before_leverage_recovery_or_orders(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.errors import LiveApplicationError
+    from ohlryn.application.live.runner import LiveApplication
+    from ohlryn.live import SystemClock
+    from tests.test_live_bybit import FakeResponse, client_with, ok
+
+    response = {
+        "mismatch": ok({"unifiedMarginStatus": 5, "marginMode": "ISOLATED_MARGIN"}),
+        "portfolio": ok({"unifiedMarginStatus": 5, "marginMode": "PORTFOLIO_MARGIN"}),
+        "missing": ok({"unifiedMarginStatus": 5}),
+        "api": FakeResponse({"retCode": 10005, "retMsg": "Permission denied"}),
+        "transport": ok({}),
+    }[failure]
+    client, session = client_with(response)
+    if failure == "transport":
+
+        def timeout(*args, **kwargs):
+            raise TimeoutError("account lookup timed out")
+
+        monkeypatch.setattr(session, "request", timeout)
+        monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    composition = compose_live_run(load_live_run_config(_enabled_config(tmp_path)))
+    venue = composition.venue
+    monkeypatch.setattr(venue, "ensure_margin_mode", client.ensure_margin_mode)
+    leverage = AsyncMock()
+    orders = AsyncMock()
+    recovery = AsyncMock()
+    monkeypatch.setattr(venue, "set_leverage", leverage)
+    monkeypatch.setattr(venue, "create_order", orders)
+    application = LiveApplication(composition, clock=SystemClock())
+    monkeypatch.setattr(application, "_recover", recovery)
+
+    with pytest.raises(LiveApplicationError, match="margin and leverage"):
+        await application.run(max_ticks=1)
+
+    leverage.assert_not_awaited()
+    orders.assert_not_awaited()
+    recovery.assert_not_awaited()
+    assert all(r["method"] == "GET" for r in session.requests)
+
+
+async def test_read_only_runner_skips_margin_assurance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.runner import LiveApplication
+    from ohlryn.live import SystemClock
+
+    composition = compose_live_run(load_live_run_config(_enabled_config(tmp_path, orders=False)))
+    assurance = AsyncMock(side_effect=AssertionError("read-only run queried margin"))
+    monkeypatch.setattr(composition.venue, "ensure_margin_mode", assurance)
+    await LiveApplication(composition, clock=SystemClock()).run(max_ticks=1)
+    assurance.assert_not_awaited()
+
+
+async def test_multiple_symbols_share_one_account_assurance_before_any_leverage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dataclasses import replace
+
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.runner import LiveApplication
+    from ohlryn.live import SystemClock
+    from tests.test_live_bybit import client_with, ok
+
+    class Handler:
+        strategy_id = "multi"
+        instrument_ids = ("BTC/USDT:USDT", "ETH/USDT:USDT")
+        sizing_leverage = 3
+
+    composition = compose_live_run(load_live_run_config(_enabled_config(tmp_path)))
+    composition = replace(composition, strategies=(Handler(),))
+    client, session = client_with(
+        ok({"unifiedMarginStatus": 5, "marginMode": "REGULAR_MARGIN"}), ok({}), ok({})
+    )
+    # Use the real Bybit connector for the entire binding batch.
+    await LiveApplication(composition, clock=SystemClock())._bind_margin(client)
+    assert [(r["method"], r["url"].split(".com")[-1]) for r in session.requests] == [
+        ("GET", "/v5/account/info"),
+        ("POST", "/v5/position/set-leverage"),
+        ("POST", "/v5/position/set-leverage"),
+    ]
+    bodies = [json.loads(r["data"]) for r in session.requests[1:]]
+    assert [body["symbol"] for body in bodies] == ["BTCUSDT", "ETHUSDT"]
+    assert all(body["buyLeverage"] == body["sellLeverage"] == "3" for body in bodies)
+
+
 async def test_shared_symbol_matching_leverage_is_bound_once(tmp_path: Path) -> None:
     from dataclasses import replace
 
