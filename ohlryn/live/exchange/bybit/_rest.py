@@ -667,7 +667,7 @@ class BybitFuturesClient(IExchange):
         return pd.DataFrame(
             [
                 {
-                    "date": pd.to_datetime(int(row[0]), unit="ms"),
+                    "date": pd.to_datetime(int(row[0]), unit="ms", utc=True),
                     "open": float(row[1]),
                     "high": float(row[2]),
                     "low": float(row[3]),

@@ -68,11 +68,12 @@ async def test_ohlcv_since_bounds_the_requested_page_forward() -> None:
     client, session = client_with(ok({"list": [row]}))
     since = datetime(2026, 1, 1, tzinfo=UTC)
 
-    await client.fetch_ohlcv("BTC/USDT:USDT", "15m", limit=1000, since=since)
+    frame = await client.fetch_ohlcv("BTC/USDT:USDT", "15m", limit=1000, since=since)
 
     params = session.requests[0]["params"]
     assert params["start"] == int(since.timestamp() * 1000)
     assert params["end"] == int((since + timedelta(minutes=15) * 999).timestamp() * 1000)
+    assert str(frame["date"].dt.tz) == "UTC"
 
 
 def server_time() -> FakeResponse:

@@ -950,7 +950,7 @@ class BinanceFuturesClient(IExchange):
                 "ignore",
             ],
         )
-        df["date"] = pd.to_datetime(df["open_time"], unit="ms")
+        df["date"] = pd.to_datetime(df["open_time"], unit="ms", utc=True)
         for col in ("open", "high", "low", "close", "volume"):
             df[col] = df[col].astype(float)
         return df[["date", "open", "high", "low", "close", "volume"]]
