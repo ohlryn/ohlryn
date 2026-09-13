@@ -25,7 +25,7 @@ from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Protocol, cast
 
 from ohlryn.application.live.composition import LiveComposition, compose_live_run
 from ohlryn.application.live.config import load_live_run_config
@@ -208,6 +208,20 @@ def _sizing_leverage(handler: TickHandler) -> float:
     return float(stated)
 
 
+class AttachedService(Protocol):
+    """Something the run keeps alive for exactly as long as it is itself alive.
+
+    The runner starts it once the runtime directory is held and cancels it
+    before that directory is released, so a service can never answer for a
+    runtime this process does not own. What the service *is* stays outside:
+    an HTTP transport belongs to whoever chose to expose one, and naming it
+    here would put a deployment's choice inside the lifecycle that hosts it.
+    """
+
+    async def serve(self) -> None:
+        """Run until cancelled."""
+
+
 class LiveApplication:
     """One assembled run, from the first resource it opens to the last it closes."""
 
@@ -234,6 +248,13 @@ class LiveApplication:
         )
         self._operator_recorder: OperatorObservationRecorder | None = None
         self._runtime_logs: RuntimeLogHandler | None = None
+        self._services: list[AttachedService] = []
+        # The document the last tick assembled, held rather than re-read. A
+        # reader takes this reference and is then done with us: the next tick
+        # publishes a new mapping instead of mutating this one, so whatever a
+        # slow reader is part-way through serialising stays the answer it
+        # started from.
+        self._current: Mapping[str, Any] | None = None
         self._market_binding: Any = None
         self._order_binding: Any = None
         self._control_store: ControlStore | None = None
@@ -266,6 +287,29 @@ class LiveApplication:
         """Ask the loop to finish the tick it is on and unwind."""
 
         self._stopping.set()
+
+    def attach(self, service: AttachedService) -> None:
+        """Hand the run a service to keep alive for the length of the run.
+
+        Attaching after the run has started would give the caller a service
+        this run never begins, and the silence would read as one that started
+        and found nothing to do.
+        """
+
+        if self._live_context is not None or self._stopping.is_set():
+            raise LiveApplicationError("a service must be attached before the run starts")
+        self._services.append(service)
+
+    @property
+    def current(self) -> Mapping[str, Any] | None:
+        """The document the last completed tick assembled, or None before the first.
+
+        ``None`` is the honest answer for a process that has not finished a
+        tick; substituting an empty document here would make "nothing has been
+        observed yet" indistinguishable from "there is nothing to observe".
+        """
+
+        return self._current
 
     async def run(self, *, max_ticks: int | None = None) -> LiveRunSummary:
         config = self._composition.config
@@ -302,6 +346,11 @@ class LiveApplication:
                 if self._control_directory is not None:
                     self._control_store = ControlStore(self._control_directory, runtime.directory)
                     self._control_store.recover_interrupted()
+                # Started here, under the acquired directory and before the venue:
+                # an operator whose start-up is slow gets an endpoint that answers
+                # "not observed yet" rather than a refused connection, which is the
+                # difference between a run that is still opening and one that died.
+                await self._attached(stack)
                 recorder = RuntimeObservationRecorder(runtime.directory)
                 await self._record(
                     lambda: recorder.started(
@@ -901,10 +950,33 @@ class LiveApplication:
                 )
         return ticks
 
+    async def _attached(self, stack: AsyncExitStack) -> None:
+        """Run every attached service beside the loop, and take it down with the loop.
+
+        Each gets its own task so one failing cannot take the others with it,
+        and the stack cancels them on the way out -- before the runtime
+        directory is released, so none of them outlives the claim it answers
+        for. A service that fails is reported rather than swallowed: an
+        observation endpoint that died at start-up looks exactly like one that
+        is merely quiet, and an operator would go on trusting it.
+        """
+
+        for service in self._services:
+            task = asyncio.create_task(service.serve())
+            stack.push_async_callback(_cancel_service, task)
+
     async def _publish_operator(self, context: LiveContext) -> None:
+        document = await self._observation_document(context)
+        # Assigned before the durable write, and by rebinding rather than
+        # mutating: a reader that already holds the previous mapping keeps
+        # reading a whole, consistent tick instead of one being edited
+        # underneath it.
+        self._current = document
         recorder = self._operator_recorder
-        if recorder is None:
-            return
+        if recorder is not None:
+            await recorder.publish(dict(document))
+
+    async def _observation_document(self, context: LiveContext) -> Mapping[str, Any]:
         strategies = []
         for strategy in self._composition.strategies:
             observe = getattr(strategy, "operator_observation", None)
@@ -920,39 +992,34 @@ class LiveApplication:
         order_expected = (
             [] if self._order_binding is None else list(self._order_binding.subscriptions)
         )
-        await recorder.publish(
-            {
-                "captured_at": self._clock.now(),
-                "strategies": strategies,
-                "streams": {
-                    "market": await self._stream_observation(self._market_binding, market_expected),
-                    "orders": await self._stream_observation(self._order_binding, order_expected),
-                },
-                "risk": self._risk_snapshot(),
-                "capital": {
-                    "availability": monitoring.availability.value
-                    if account is None
-                    else account.availability.value,
-                    "reason": json_value(monitoring.reason if account is None else account.reason),
-                    "captured_at": None
-                    if monitoring.value is None
-                    else monitoring.value.captured_at,
-                    "account": None if account is None else json_value(account.value),
-                    "cashflows": None
-                    if monitoring.value is None
-                    else json_value(monitoring.value.cash_flows),
-                    "strategies": [
-                        {"strategy_id": item["strategy_id"], **item["capital"]}
-                        for item in strategies
-                    ],
-                },
-                "logs": {
-                    "dropped_records": 0
-                    if self._runtime_logs is None
-                    else self._runtime_logs.dropped_records
-                },
-            }
-        )
+        return {
+            "captured_at": self._clock.now(),
+            "strategies": strategies,
+            "streams": {
+                "market": await self._stream_observation(self._market_binding, market_expected),
+                "orders": await self._stream_observation(self._order_binding, order_expected),
+            },
+            "risk": self._risk_snapshot(),
+            "capital": {
+                "availability": monitoring.availability.value
+                if account is None
+                else account.availability.value,
+                "reason": json_value(monitoring.reason if account is None else account.reason),
+                "captured_at": None if monitoring.value is None else monitoring.value.captured_at,
+                "account": None if account is None else json_value(account.value),
+                "cashflows": None
+                if monitoring.value is None
+                else json_value(monitoring.value.cash_flows),
+                "strategies": [
+                    {"strategy_id": item["strategy_id"], **item["capital"]} for item in strategies
+                ],
+            },
+            "logs": {
+                "dropped_records": 0
+                if self._runtime_logs is None
+                else self._runtime_logs.dropped_records
+            },
+        }
 
     async def _stream_observation(self, binding: Any, expected: list[str]) -> dict[str, Any]:
         unknown: dict[str, Any] = {
@@ -1720,6 +1787,25 @@ async def _bounded(close: Callable[[], Awaitable[None]], label: str) -> None:
         )
     except Exception:
         logger.exception("closing %s failed", label)
+
+
+async def _cancel_service(task: asyncio.Task[None]) -> None:
+    """Take one attached service down with the run that hosts it.
+
+    A service that already failed is re-raised here rather than dropped: its
+    exception is otherwise only ever seen by the garbage collector, and an
+    endpoint that never came up is indistinguishable from one nobody called.
+    """
+
+    if task.done():
+        # `.exception()` on a cancelled task raises CancelledError, which is
+        # not this run's failure to report.
+        if not task.cancelled() and (error := task.exception()) is not None:
+            raise error
+        return
+    task.cancel()
+    with suppress(asyncio.CancelledError):
+        await task
 
 
 def _remove_signal_handler(loop: asyncio.AbstractEventLoop, number: int) -> None:
