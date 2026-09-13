@@ -1,5 +1,6 @@
 import logging
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 from ohlryn.application.live.observation import Availability, AvailabilityReason
 from ohlryn.application.live.operator_observation import (
@@ -337,3 +338,111 @@ def test_a_missing_instant_is_published_as_null_and_a_naive_one_is_still_refused
 
     with pytest.raises(ValueError, match="timezone"):
         json_value(datetime(2026, 9, 13))
+
+
+async def test_an_unchanged_account_is_not_stored_again_every_tick(tmp_path):
+    """같은 답을 시각만 바꿔 다시 적지 않는다.
+
+    자본 관측은 tick마다 오지만 그 답은 대개 직전과 같다. `captured_at`이 키라서
+    같은 답이 tick마다 새 행이 됐고, 5초 tick이면 하루 17,280행이 되며 그중 대부분이
+    바로 앞 행의 사본이다. 캔들 이력은 이미 내용을 비교해 같으면 쓰지 않는다 --
+    자본도 같은 규칙을 따른다.
+    """
+    recorder = OperatorObservationRecorder(tmp_path)
+    account = {"currency": "USDT", "equity": 1000.0}
+
+    for second in range(4):
+        await recorder.publish(
+            {
+                **snapshot(),
+                "captured_at": (NOW + timedelta(seconds=5 * second)).isoformat(),
+                "capital": {
+                    "captured_at": (NOW + timedelta(seconds=5 * second)).isoformat(),
+                    "account": account,
+                },
+            }
+        )
+
+    def stored_rows() -> int:
+        import sqlite3
+
+        connection = sqlite3.connect(f"file:{tmp_path / 'operator.db'}?mode=ro", uri=True)
+        try:
+            return connection.execute("SELECT COUNT(*) FROM capital_history").fetchone()[0]
+        finally:
+            connection.close()
+
+    assert stored_rows() == 1
+
+    await recorder.publish(
+        {
+            **snapshot(),
+            "captured_at": (NOW + timedelta(seconds=20)).isoformat(),
+            "capital": {
+                "captured_at": (NOW + timedelta(seconds=20)).isoformat(),
+                "account": {**account, "equity": 1001.0},
+            },
+        }
+    )
+    assert stored_rows() == 2
+
+
+async def test_analysis_rows_are_rebuilt_only_when_the_analysis_changes(monkeypatch):
+    """분석이 그대로면 발행 문서도 다시 조립하지 않는다.
+
+    닫힌 캔들의 분석은 몇 번을 물어도 같은 답이라 드라이버는 캔들마다 한 번만
+    분석한다. 그런데 관측 발행은 그 캐시된 프레임 전체를 tick마다 다시 직렬화했다 --
+    15분봉 전략을 5초 tick으로 돌리면 같은 답을 180번 만들어 버리는 셈이고, 저장 쪽은
+    내용을 비교해 한 줄도 쓰지 않으므로 그 작업은 통째로 버려진다.
+    """
+    import pandas as pd
+
+    from ohlryn.application.live.driver import LiveStrategyDriver
+
+    def _context():
+        return SimpleNamespace(ledger=SimpleNamespace(positions_of=lambda _: []))
+
+    built = 0
+    original = pd.DataFrame.iterrows
+
+    def counting_iterrows(self):
+        nonlocal built
+        built += 1
+        return original(self)
+
+    monkeypatch.setattr(pd.DataFrame, "iterrows", counting_iterrows)
+
+    driver = object.__new__(LiveStrategyDriver)
+    frame = pd.DataFrame(
+        {"close": [1.0, 2.0]},
+        index=pd.DatetimeIndex([NOW, NOW + timedelta(minutes=15)], tz=UTC),
+    )
+    driver._requirements = SimpleNamespace(primary_timeframe="15m")
+    driver._instrument_ids = ("BTC/USDT:USDT",)
+    driver._strategy_by_instrument = {"BTC/USDT:USDT": SimpleNamespace(charts={})}
+    driver._view = SimpleNamespace(get_analyzed_dataframe=lambda *a, **k: frame)
+    driver._analyzed_through = {"BTC/USDT:USDT": NOW + timedelta(minutes=15)}
+    driver._observed_rows = {}
+    driver._now = NOW
+    driver._ranks = None
+    driver._ranked_candidates = []
+    driver._selected_candidates = []
+    driver._selection_at = None
+    driver.strategy_id = "example"
+    driver._default_strategy = SimpleNamespace(charts={})
+    driver._executor = SimpleNamespace(current_capital=1000.0)
+    driver._capital_weight = 1.0
+    driver._capital_basis_at = None
+    driver._universe_snapshot_identity = {}
+    driver._instrument_universe = None
+
+    first = driver.operator_observation(_context())["instruments"][0]["rows"]
+    after_first = built
+    second = driver.operator_observation(_context())["instruments"][0]["rows"]
+    assert second == first
+    assert built == after_first, "같은 분석을 다시 직렬화했다"
+
+    # 새 캔들이 분석되면 다시 만든다.
+    driver._analyzed_through["BTC/USDT:USDT"] = NOW + timedelta(minutes=30)
+    driver.operator_observation(_context())
+    assert built > after_first

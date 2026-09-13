@@ -273,6 +273,12 @@ class LiveStrategyDriver:
         # is gated on its own map and that map is written only once a decision
         # has actually been reached.
         self._analyzed_through: dict[str, datetime] = {}
+        # The rows last published per instrument, with the analysis they came
+        # from. A closed candle's analysis is done once for the same reason it is
+        # published once: asking again cannot answer differently, and rebuilding
+        # the whole frame every tick only to have the store compare it and write
+        # nothing is work that is thrown away.
+        self._observed_rows: dict[str, tuple[datetime | None, list[dict[str, Any]]]] = {}
         self._decided_through: dict[str, datetime] = {}
         # Decisions whose order is placed and not yet answered, so a later tick
         # can place the next attempt without asking the strategy again. Only a
@@ -594,6 +600,9 @@ class LiveStrategyDriver:
         runtime_only = frozenset(getattr(self._strategy, "runtime_only_param_keys", ()))
         if changed - runtime_only:
             self._analyzed_through.clear()
+            # The published rows came from the old parameters, and clearing only
+            # the analysis would leave them standing until the next candle.
+            self._observed_rows.clear()
 
     async def _report_stray_conditionals(self, context: LiveContext) -> None:
         """Say what conditional orders are resting that this run did not place.
@@ -873,14 +882,18 @@ class LiveStrategyDriver:
                     instrument_id, timeframe, current_time=self._now
                 )
             )
-            rows = (
-                []
-                if frame is None
-                else [
+            analyzed_at = self._analyzed_through.get(instrument_id)
+            cached = self._observed_rows.get(instrument_id)
+            if frame is None:
+                rows: list[dict[str, Any]] = []
+            elif cached is not None and cached[0] == analyzed_at:
+                rows = cached[1]
+            else:
+                rows = [
                     {**json_value(row.to_dict()), "date": json_value(opened)}
                     for opened, row in frame.iterrows()
                 ]
-            )
+                self._observed_rows[instrument_id] = (analyzed_at, rows)
             instruments.append(
                 {
                     "instrument_id": instrument_id,

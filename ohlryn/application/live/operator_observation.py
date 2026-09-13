@@ -238,10 +238,27 @@ class OperatorObservationRecorder:
             capital = document.get("capital")
             if isinstance(capital, dict) and capital.get("captured_at") is not None:
                 capital["captured_at"] = _instant(capital["captured_at"])
-                connection.execute(
-                    "INSERT OR REPLACE INTO capital_history VALUES (?,?)",
-                    (capital["captured_at"], json.dumps(capital, allow_nan=False)),
-                )
+                payload = json.dumps(capital, allow_nan=False)
+                # An account answers the same thing most ticks, and `captured_at`
+                # is the key, so storing it unconditionally wrote the previous row
+                # again under a new time -- 17,280 rows a day on a five-second
+                # tick, nearly all of them copies. Candle history already compares
+                # before writing; this is the same rule.
+                latest = connection.execute(
+                    "SELECT payload FROM capital_history ORDER BY captured_at DESC LIMIT 1"
+                ).fetchone()
+                unchanged = False
+                if latest is not None:
+                    previous = json.loads(latest["payload"])
+                    previous.pop("captured_at", None)
+                    current = dict(capital)
+                    current.pop("captured_at", None)
+                    unchanged = previous == current
+                if not unchanged:
+                    connection.execute(
+                        "INSERT OR REPLACE INTO capital_history VALUES (?,?)",
+                        (capital["captured_at"], payload),
+                    )
             connection.execute(
                 "INSERT OR REPLACE INTO snapshot VALUES (1,?)",
                 (json.dumps(document, allow_nan=False),),
