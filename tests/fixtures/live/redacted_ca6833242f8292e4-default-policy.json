@@ -15,22 +15,6 @@
       "secret_key_env": "redacted_ca6833242f8292e4_SECRET_KEY"
     }
   },
-  "instruments": [
-    {
-      "id": "BTC/USDT:USDT",
-      "currency": "BTC",
-      "settlement_currency": "USDT",
-      "type": "perpetual",
-      "multiplier": 1
-    },
-    {
-      "id": "PAXG/USDT:USDT",
-      "currency": "PAXG",
-      "settlement_currency": "USDT",
-      "type": "perpetual",
-      "multiplier": 1
-    }
-  ],
   "execution_policy": {"event_order": "candle_event_order_v1"},
   "cost_model": {
     "commission": {"enabled": true, "model": "proportional", "rate": 0.0005},
@@ -45,7 +29,7 @@
     {
       "id": "redacted_d6f8ea3bb31d2c61",
       "class_name": "redacted_c1e270530ecdec1f",
-      "instrument_ids": ["BTC/USDT:USDT"],
+      "instruments": ["BTC/USDT:USDT"],
       "data_requirements": {
         "primary_timeframe": "15m",
         "informative_timeframes": ["1h", "4h"],
@@ -59,7 +43,7 @@
     {
       "id": "paxg-trend",
       "class_name": "PaxgTrendStrategy",
-      "instrument_ids": ["PAXG/USDT:USDT"],
+      "instruments": ["PAXG/USDT:USDT"],
       "data_requirements": {
         "primary_timeframe": "1h",
         "informative_timeframes": [],

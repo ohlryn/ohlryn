@@ -53,7 +53,7 @@ def _resolve(
     )
     stated: dict[str, Any] = {
         "class_name": "Pinned",
-        "instrument_ids": ["BTC/USDT:USDT"],
+        "instruments": ["BTC/USDT:USDT"],
         "strategy_params": {"lookback": 20},
     }
     stated.update(changes)
@@ -126,7 +126,7 @@ def test_parameter_contracts_are_part_of_what_the_source_attests(tmp_path: Path)
 @pytest.mark.parametrize(
     "overrides, component",
     [
-        pytest.param({"instrument_ids": ["ETH/USDT:USDT"]}, "strategy_config", id="instruments"),
+        pytest.param({"instruments": ["ETH/USDT:USDT"]}, "strategy_config", id="instruments"),
         pytest.param(
             {"pair_params": {"BTC/USDT:USDT": {"lookback": 30}}},
             "strategy_config",

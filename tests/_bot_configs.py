@@ -35,15 +35,6 @@ BOT: dict[str, Any] = {
             "secret_key_env": "OHLRYN_DEMO_SECRET_KEY",
         },
     },
-    "instruments": [
-        {
-            "id": "BTC/USDT:USDT",
-            "currency": "BTC",
-            "settlement_currency": "USDT",
-            "type": "perpetual",
-            "multiplier": 1,
-        }
-    ],
     "execution_policy": {"event_order": "candle_event_order_v1"},
     "cost_model": {
         "commission": {"enabled": True, "model": "proportional", "rate": 0.0005},
@@ -62,7 +53,7 @@ BOT: dict[str, Any] = {
         {
             "id": "demo-momentum",
             "class_name": "MomentumStrategy",
-            "instrument_ids": ["BTC/USDT:USDT"],
+            "instruments": ["BTC/USDT:USDT"],
             "data_requirements": {
                 "primary_timeframe": "1h",
                 "informative_timeframes": [],

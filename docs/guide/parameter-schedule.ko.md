@@ -11,7 +11,7 @@ Ohlryn은 그 목록을 **소비**하고, 이제 생산도 합니다. 구간이 
 {
   "id": "crossover-spot",
   "class_name": "CrossoverStrategy",
-  "instrument_ids": ["DEMO/USDT"],
+  "instruments": ["DEMO/USDT"],
   "timeframe": "1d",
   "strategy_params": {"fast": 10, "slow": 40, "stake_amount": 4000.0},
   "parameter_schedule": [

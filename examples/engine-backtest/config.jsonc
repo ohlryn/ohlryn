@@ -11,21 +11,15 @@
       "short_enabled": false
     }
   },
-  "instruments": [{
-    "id": "EXAMPLE/USDT",
-    "currency": "EXAMPLE",
-    "settlement_currency": "USDT",
-    "type": "spot",
-    "multiplier": 1
-  }],
+  // Shorthand: a number enables a cost at that rate, `false` disables it.
   "cost_model": {
-    "commission": {"enabled": true, "model": "proportional", "rate": 0.001},
-    "slippage": {"enabled": false, "model": "none", "rate": 0},
-    "funding": {"enabled": false}
+    "commission": 0.001,
+    "slippage": false,
+    "funding": false
   },
   "execution_policy": {"event_order": "candle_event_order_v1"},
-  "mark_policy": {"policy": "position_worst"},
-  "liquidation_policy": {"maintenance_margin_rate": 0.005},
+  "mark_policy": "position_worst",
+  "liquidation_policy": 0.005,
   // Where the candles are, and which venue's layout they are stored in. The
   // run window is left unstated, so the run walks whatever the files hold.
   "data": {"dir": "data", "exchange": "example-venue", "market_type": "crypto"},
@@ -33,7 +27,9 @@
   "strategies": [{
     "id": "example",
     "class_name": "ExampleStrategy",
-    "instrument_ids": ["EXAMPLE/USDT"],
+    // Instruments are declared where they are traded. A bare id in canonical
+    // BASE/QUOTE form derives currency/settlement_currency/type from itself.
+    "instruments": ["EXAMPLE/USDT"],
     "timeframe": "1h",
     // Which sessions these instruments have candles in. Stated here because it
     // is the strategy that chooses what to trade, and both modes read it.

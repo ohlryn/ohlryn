@@ -41,7 +41,7 @@
       "surface": "complete",
       "schema_valid": true,
       "runtime_valid": false,
-      "reason": "Schema uniqueItems compares complete objects; instrument ID uniqueness is runtime-only."
+      "reason": "uniqueItems treats two full instrument objects as distinct once any field differs; instrument ID uniqueness within one strategy is runtime-only."
     },
     {
       "file": "boundary/missing-fx-route-complete.json",
@@ -51,11 +51,11 @@
       "reason": "Required directed FX route coverage depends on account and instrument relations at runtime."
     },
     {
-      "file": "boundary/unknown-strategy-instrument-complete.json",
+      "file": "boundary/conflicting-strategy-instrument-complete.json",
       "surface": "complete",
       "schema_valid": true,
       "runtime_valid": false,
-      "reason": "Strategy instrument membership in the profile registry is runtime-only."
+      "reason": "Two strategies declaring the same instrument id must agree on its metadata; that cross-strategy agreement is runtime-only."
     },
     {
       "file": "invalid/complete-unknown-root.json",
@@ -83,7 +83,7 @@
       "surface": "strategy",
       "schema_valid": false,
       "runtime_valid": false,
-      "reason": "Strategy instrument_ids are unique when declared."
+      "reason": "Strategy instruments are unique when declared."
     },
     {
       "file": "invalid/strategy-unknown-root.json",

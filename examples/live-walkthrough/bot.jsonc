@@ -28,23 +28,19 @@
     }
   },
 
-  "instruments": [
-    { "id": "BTC/USDT:USDT", "currency": "BTC", "settlement_currency": "USDT",
-      "type": "perpetual", "multiplier": 1 }
-  ],
-
   // Read by both modes: how a candle resolves. When this may trade is stated by
   // each strategy, because that is where the choice is made.
   "execution_policy": { "event_order": "candle_event_order_v1" },
 
   // The simulation's own: what it charges, how it marks, when it liquidates.
+  // Shorthand: a number enables a cost at that rate, `false` disables it.
   "cost_model": {
-    "commission": { "enabled": true, "model": "proportional", "rate": 0.0005 },
-    "slippage": { "enabled": false, "model": "none", "rate": 0 },
-    "funding": { "enabled": false }
+    "commission": 0.0005,
+    "slippage": false,
+    "funding": false
   },
-  "mark_policy": { "policy": "position_worst" },
-  "liquidation_policy": { "maintenance_margin_rate": 0.005 },
+  "mark_policy": "position_worst",
+  "liquidation_policy": 0.005,
   "data": { "dir": "data", "exchange": "demo", "market_type": "crypto" },
 
   // The process. A simulation has none of this.
@@ -61,7 +57,7 @@
     {
       "id": "demo-momentum",
       "class_name": "MomentumStrategy",
-      "instrument_ids": [ "BTC/USDT:USDT" ],
+      "instruments": [ "BTC/USDT:USDT" ],
       "data_requirements": {
         "primary_timeframe": "1h",
         "informative_timeframes": [],

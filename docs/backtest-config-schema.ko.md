@@ -29,8 +29,10 @@ Complete config 예제가 있습니다. 그 루트는 `schema_version`, `strateg
 Profile config 필드, 선택적 `data`·`workspace` 객체를 소유합니다.
 
 Profile config는 그 Complete config에서 `strategies`를 뺀 것과 같은 루트를
-가집니다. 조합은 호출자가 준 순서대로 Strategy config 파일을 더합니다. 예를 들어
-아래는 완전한 Strategy config 문서 두 개입니다.
+가집니다 — 그리고 instrument는 run-wide 등록부가 아니라 전략 안에서 선언되므로,
+Profile config는 결코 `instruments` 필드를 갖지 않습니다. 조합은 호출자가 준
+순서대로 Strategy config 파일을 더합니다. 예를 들어 아래는 완전한 Strategy
+config 문서 두 개입니다.
 
 `breakout.json`:
 
@@ -39,7 +41,7 @@ Profile config는 그 Complete config에서 `strategies`를 뺀 것과 같은 �
   "schema_version": 1,
   "strategy": {
     "id": "breakout",
-    "instrument_ids": ["BTC-USD"],
+    "instruments": ["BTC/USDT:USDT"],
     "params": {"window": 20}
   }
 }
@@ -52,11 +54,19 @@ Profile config는 그 Complete config에서 `strategies`를 뺀 것과 같은 �
   "schema_version": 1,
   "strategy": {
     "id": "redacted_5f7bfad4f8f43baf",
-    "instrument_ids": ["BTC-USD"],
+    "instruments": ["BTC/USDT:USDT"],
     "params": {"window": 50}
   }
 }
 ```
+
+각 전략의 `instruments` 배열 항목은 canonical `BASE/QUOTE`(spot) 또는
+`BASE/QUOTE:QUOTE`(linear perpetual) 형태의 bare id이거나 — 위 `BTC/USDT:USDT`
+처럼 id 자체에서 currency·settlement_currency·type이 유도됩니다 — 그 문법 밖의
+id나 1이 아닌 multiplier를 위한 완전한 instrument 객체(`id`, `currency`,
+`settlement_currency`, `type`, 선택적 `multiplier`)입니다. 두 전략이 같은
+instrument id를 선언할 수 있으며, 런타임은 두 선언이 해석하는 메타데이터가
+정확히 일치하기를 요구합니다.
 
 런타임에 넘기는 순서는 명시적입니다.
 
@@ -123,7 +133,7 @@ registry = Registry().with_resources(
 )
 strategy_config = {
     "schema_version": 1,
-    "strategy": {"id": "demo", "instrument_ids": ["BTC-USD"]},
+    "strategy": {"id": "demo", "instruments": ["BTC/USDT:USDT"]},
 }
 Draft202012Validator(
     schemas["strategy-config.schema.json"], registry=registry
@@ -144,14 +154,25 @@ execution·mark·liquidation 객체는 알 수 없는 필드에 대해 닫혀 �
 `data`·`workspace` 객체는 **설계상** 열린 JSON
 객체로 남습니다.
 
+`cost_model.commission`·`cost_model.slippage`·`cost_model.funding`·
+`mark_policy`·`liquidation_policy`는 각각 Complete config 예제에 나온 명시적
+typed 객체, 또는 [설정·계좌·비용](config-and-account.md)에 서술된 동등한 스칼라
+축약형을 받아들입니다 — cost component에는 부호 있는 숫자 또는 `false`,
+funding에는 `false`나 `true`, `mark_policy`에는 bare policy 이름, `liquidation_
+policy`에는 bare maintenance-margin-rate 숫자. 두 형태 모두 런타임에서 동일한
+typed 값으로 해석되며, 스키마는 둘 다 받아들입니다.
+
 스키마는 JSON Schema가 표현할 수 있는 구조 규칙을 표현합니다.
 
 - 정확한 enum과 양수/비음수 수치 범위
-- Complete config의 strategies와 Profile config의 instruments에 대한 비어 있지 않은 배열
+- Complete config의 strategies와 각 전략 고유의 instruments에 대한 비어 있지
+  않은 배열
 - 부호 있는 수수료와 비음수 슬리피지의 정확한 enabled/model/rate 결합 및 funding
-  enabled 스위치
-- cash·cross·isolated 마진/리스크 조합
-- 전략 `instrument_ids`, 완전한 instrument 객체, 완전한 FX rate 객체에 대한
+  enabled 스위치 — 명시적 객체 형태와 스칼라 축약 형태 모두에서
+- cash·cross·isolated 마진/리스크 조합 — `mark_policy`/`liquidation_policy`의
+  객체 형태에 대해서만 검사되며, 축약형에 대한 cross-field 검사는 아래 런타임
+  전용 경계에 기록된 대로 수행되지 않습니다
+- 전략 고유의 `instruments`, 완전한 instrument 객체, 완전한 FX rate 객체에 대한
   `uniqueItems`
 
 스키마 검증은 엔진·로더·CLI·기본값을 활성화하지 않습니다. 검증 성공은 작성
@@ -168,7 +189,7 @@ JSON Schema는 JSONC 소스 텍스트가 아니라 파싱된 JSON 값을 평가�
 한계, 64단계 중첩 한계, UTF-8 인코딩 가능성, 순환하는 직접 생성자 컨테이너.
 스키마 검증기가 그 검사들을 대체하는 것처럼 제시되어서는 안 됩니다.
 
-v1 스키마는 `schema_version`에 `const: 1`을 씁니다. JSON Schema의 수치 동등성은
+스키마는 `schema_version`에 `const: 1`을 씁니다. JSON Schema의 수치 동등성은
 `1.0`을 `1`과 정수 동치로 취급하지만, Ohlryn 런타임 검증은 정확한 정수 값을
 요구하고 `1.0`을 거부합니다. fixture manifest가 이 의도된 "스키마 유효 / 런타임
 무효" 경계를 기록합니다.
@@ -177,7 +198,12 @@ v1 스키마는 `schema_version`에 `const: 1`을 씁니다. JSON Schema의 수�
 전용으로 남습니다.
 
 - 선택한 registry ID에서 calendar metadata 해석
-- instrument ID 유일성과 instrument 등록부에 대한 전략의 소속
+- 전략 고유 instruments 안에서의 instrument ID 유일성, 그리고 두 전략이 같은
+  id를 공유할 때의 cross-strategy 메타데이터 일치
+- bare instrument id의 settlement 접미사가 quote 통화를 그대로 반복하는지
+  (`BTC/USD:USDT`는 스키마 유효지만 런타임에서 거부됩니다)
+- cash·cross·isolated 마진-리스크 cross-field 검사를 `mark_policy`/
+  `liquidation_policy` 스칼라 축약형에 대해 수행하는 것
 - FX 경로 유일성과 정산 통화 → 리포트 통화의 정확한 커버리지
 - FX rate 안에서의 `from_currency != to_currency`
 - Strategy config 조합 순서와 문서 간 정체성/참조 검사

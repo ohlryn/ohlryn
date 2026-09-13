@@ -38,19 +38,19 @@ config 하나와 Strategy config 하나 이상을 사용합니다. Strategy conf
 |---|---:|---|---|
 | `schema_version` | 예 | 정확한 정수 `1` | **실행 반영.** v1 해석을 선택합니다. `1.0`은 schema-valid이지만 runtime-invalid입니다 |
 | `account` | Profile/Complete에서 예 | 닫힌 object | 계좌와 보고 가정. 하위 field는 아래에서 설명합니다 |
-| `instruments` | Profile/Complete에서 예 | 닫힌 instrument object로 이루어진 비어 있지 않은 unique array | strategy `instrument_ids`를 검증하고 engine이 거래 metadata를 읽는 registry |
-| `cost_model` | Profile/Complete에서 예 | 닫힌 object | Commission·slippage·observed funding switch |
+| `cost_model` | Profile/Complete에서 예 | 닫힌 object; 컴포넌트별 스칼라 축약형도 허용 | Commission·slippage·observed funding switch |
 | `calendar` | Profile/Complete에서 예 | 5개 ID 중 하나 | session profile 선택 |
 | `execution_policy` | Profile/Complete에서 예 | 닫힌 object | candle 내부 event 순서 선택 |
-| `mark_policy` | Profile/Complete에서 예 | 닫힌 object | risk 계산에서 open position을 평가하는 방식 선택 |
-| `liquidation_policy` | Profile/Complete에서 예 | 닫힌 object | maintenance-margin rate 제공 |
+| `mark_policy` | Profile/Complete에서 예 | 닫힌 object; bare policy 이름 문자열도 허용 | risk 계산에서 open position을 평가하는 방식 선택 |
+| `liquidation_policy` | Profile/Complete에서 예 | 닫힌 object; bare rate 숫자도 허용 | maintenance-margin rate 제공 |
 | `data` | 아니요 | object; schema에서는 열림 | Runtime은 [Data](#data)에 적힌 field만 허용합니다 |
 | `workspace` | 아니요 | object; schema에서는 열림 | Runtime은 [Workspace](#workspace)에 적힌 field만 허용합니다 |
 | `strategies` | Complete에서만 예 | strategy payload의 비어 있지 않은 array | 하나의 shared-account run으로 조립되는 전략들 |
 | `strategy` | Strategy config에서만 예 | strategy payload 하나 | 호출자가 전달한 문서 순서대로 composed run에 추가됨 |
 
-현재 v1 계약은 여전히 최상위 `instruments` registry를 요구합니다.
-`strategies[].instrument_ids`에 ID를 적는 것만으로 metadata가 만들어지지는 않습니다.
+최상위 `instruments` registry는 없습니다. 각 전략이 자신이 거래하는 instrument를
+`strategies[].instruments` 아래에 직접 선언합니다 — 아래 [Strategy payload](#strategy-payload)와
+[Instruments](#instruments)를 참고하세요.
 
 ## Account와 margin
 
@@ -72,17 +72,24 @@ config 하나와 Strategy config 하나 이상을 사용합니다. Strategy conf
 
 ## Instruments
 
-각 instrument object는 닫혀 있습니다. `id`·`currency`·`settlement_currency`·`type`은
-필수이고 `multiplier`는 선택입니다. Instrument ID는 config·candle 저장소·strategy 배정·
-run provenance를 잇는 join key입니다. Engine은 이 registry를 직접 읽으며 여기에 없는
-ID를 거래하려는 run을 거부합니다.
+각 전략의 `instruments` 배열은 두 형태를 섞어 쓸 수 있습니다. canonical
+`BASE/QUOTE`(spot) 또는 `BASE/QUOTE:QUOTE`(linear perpetual, settlement 접미사는
+quote를 반복해야 함) 형태의 **bare id** 문자열은 `currency`·`settlement_currency`·
+`type`을 스스로에서 유도하며 `multiplier`는 선언하지 않은 채로 남습니다. 그 문법
+밖의 id, 1이 아닌 `multiplier`, id의 base와 다른 `currency`에는 **완전한 객체**가
+필요합니다 — 닫혀 있고 `id`·`currency`·`settlement_currency`·`type`이 필수이며
+`multiplier`는 선택입니다. Instrument ID는 config·candle 저장소·strategy 배정·run
+provenance를 잇는 join key입니다. Engine은 각 전략이 선언한 instrument를 직접
+읽으며 그 안에 없는 ID를 거래하려는 run을 거부합니다. 두 전략이 같은 id를
+선언하려면 두 선언이 해석하는 메타데이터가 정확히 일치해야 합니다.
 
 | Field | 필수 | 허용값 | Runtime 지원과 의미 |
 |---|---:|---|---|
-| `instruments[].id` | 예 | 공백이 아닌 문자열; runtime에서 ID가 고유해야 함 | **실행 반영.** Strategy membership과 candle 조회 key |
-| `instruments[].currency` | 예 | 공백이 아닌 문자열 | **실행 반영.** `mark_policy.policy`가 `underlying_netting`일 때 position을 묶는 선언된 underlying이며 ID에서 추론하지 않습니다 |
-| `instruments[].settlement_currency` | 예 | 공백이 아닌 문자열 | **실행 반영.** Runtime이 FX conversion을 적용하지 않으므로 실행 가능한 engine에서는 `account.settlement_currency`와 같아야 합니다 |
-| `instruments[].type` | 예 | `spot`, `perpetual`, `synthetic` | **검증·기록만.** 어휘는 닫혀 있지만 engine은 이 field로 분기하지 않습니다. Funding은 instrument ID의 `:` suffix를 따르고 storage 동작은 `data.market_type`을 따릅니다 |
+| `instruments[]` (bare 형태) | - | `BASE/QUOTE` 또는 `BASE/QUOTE:QUOTE`와 일치하는 문자열 | **실행 반영.** 아래 완전한 객체를 id 자체에서 유도합니다 |
+| `instruments[].id` | 예 (완전한 형태) | 공백이 아닌 문자열; runtime에서 ID가 고유해야 함 | **실행 반영.** Strategy membership과 candle 조회 key |
+| `instruments[].currency` | 예 (완전한 형태) | 공백이 아닌 문자열 | **실행 반영.** `mark_policy.policy`가 `underlying_netting`일 때 position을 묶는 선언된 underlying이며 ID에서 추론하지 않습니다 |
+| `instruments[].settlement_currency` | 예 (완전한 형태) | 공백이 아닌 문자열 | **실행 반영.** Runtime이 FX conversion을 적용하지 않으므로 실행 가능한 engine에서는 `account.settlement_currency`와 같아야 합니다 |
+| `instruments[].type` | 예 (완전한 형태) | `spot`, `perpetual`, `synthetic` | **검증·기록만.** 어휘는 닫혀 있지만 engine은 이 field로 분기하지 않습니다. Funding은 instrument ID의 `:` suffix를 따르고 storage 동작은 `data.market_type`을 따릅니다 |
 | `instruments[].multiplier` | 아니요 | 유한한 수 `> 0` 또는 `null` | **선언 시 실행 반영.** 계약 하나가 나타내는 base 단위 수입니다. Quantity는 계약 수이고 notional은 `price × quantity × multiplier`이며 stake sizing은 quantity를 multiplier로 나눕니다. 생략/`null`이면 선언된 contract convention이 없으며 산술에는 contract size `1`을 사용합니다 |
 
 Tick size, quantity step, minimum quantity, minimum notional은 v1 backtest-config field가
@@ -155,7 +162,7 @@ JSON Schema는 조합 호환성을 위해 strategy payload를 열어 둡니다. 
 |---|---:|---|---|
 | `id` | 예 | 공백이 아닌 문자열; resolved run에서 ID가 고유해야 함 | **실행 반영.** Allocation·position·cache·artifact·schedule에 쓰는 안정적인 strategy instance 식별자입니다. Resolved-spec preflight가 strategy loading이나 candle I/O 전에 중복을 거부하며 artifact 검증도 방어 검사를 유지합니다 |
 | `class_name` | 예 | 공백이 아닌 문자열 | **실행 반영.** Workspace에서 선택할 정확한 `IStrategy` subclass |
-| `instrument_ids` | 예 | 등록된 공백 없는 ID의 비어 있지 않은 unique array | **실행 반영.** 이 strategy instance가 거래하는 instrument |
+| `instruments` | 예 | 비어 있지 않은 array. 각 항목은 canonical bare id 문자열이거나 완전한 instrument 객체([Instruments](#instruments) 참고); 중복 id 불가 | **실행 반영.** 이 strategy instance가 거래하는 instrument |
 | `timeframe` | 예 | 양의 정수와 `m`, `h`, `d` 중 하나의 조합, 최대 `7d` | **실행 반영.** 배정된 각 instrument에서 요청할 candle frame |
 | `strategy_params` | 아니요 | object 또는 `null`; 생략/`null`이면 class default 사용 | **전략 소유.** 이름은 callable이 아닌 public class attribute여야 하고 값은 default의 넓은 타입과 맞아야 합니다 |
 | `pair_params` | 아니요 | 이 strategy의 instrument ID를 key로 하고 각 값이 object인 object 또는 `null` | **전략 소유.** `strategy_params`와 같은 규칙으로 검사하는 instrument별 override이며 생략/`null`이면 없습니다 |

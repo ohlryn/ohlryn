@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -29,6 +30,14 @@ from ohlryn.backtest._validation import (
 
 SCHEMA_VERSION = 1
 _OPAQUE_PROFILE_FIELDS = frozenset({"data", "workspace"})
+#: The freqtrade-style bare id grammar a shorthand instrument declaration must
+#: match: BASE/QUOTE for spot, BASE/QUOTE:QUOTE for a linear perpetual. This is
+#: the same shape already codified for live venue ids -- an id outside it does
+#: not carry enough information to derive currency/type from, so it stays on
+#: the full object form rather than guessing.
+_CANONICAL_INSTRUMENT_ID = re.compile(
+    r"^(?P<base>[A-Z0-9]+)/(?P<quote>[A-Z0-9]+)(:(?P<settlement>[A-Z0-9]+))?$"
+)
 
 
 class MarginPolicy(StrEnum):
@@ -612,6 +621,8 @@ def _coerce_account(value: object, label: str) -> AccountSpec:
 def _coerce_instrument(value: object, label: str) -> InstrumentSpec:
     if isinstance(value, InstrumentSpec):
         return value
+    if isinstance(value, str):
+        return _derive_instrument_from_id(value, label)
     mapping = _require_mapping(value, label)
     _validate_mapping_fields(
         mapping,
@@ -628,9 +639,61 @@ def _coerce_instrument(value: object, label: str) -> InstrumentSpec:
     )
 
 
+def _derive_instrument_from_id(instrument_id: str, label: str) -> InstrumentSpec:
+    """Resolve a bare freqtrade-style id into full instrument metadata.
+
+    Only the id's own grammar is trusted: BASE is the currency, QUOTE (or the
+    settlement suffix, which must repeat it) is the settlement currency, and a
+    settlement suffix is what makes it a perpetual rather than spot. Anything
+    the id cannot state -- a non-unit multiplier, a currency that is not the
+    id's base -- has no shorthand and must use the full object form instead.
+    """
+
+    match = _CANONICAL_INSTRUMENT_ID.match(instrument_id)
+    if match is None:
+        raise SpecValidationError(
+            f"{label} bare instrument id {instrument_id!r} must be canonical "
+            "BASE/QUOTE or BASE/QUOTE:QUOTE (uppercase alphanumeric currency codes); "
+            "use the full instrument object to state an id outside that form or to "
+            "declare currency, type, or multiplier explicitly"
+        )
+    quote = match.group("quote")
+    settlement = match.group("settlement")
+    if settlement is not None and settlement != quote:
+        raise SpecValidationError(
+            f"{label} bare instrument id {instrument_id!r} settlement suffix must "
+            "repeat the quote currency"
+        )
+    instrument_type = InstrumentType.PERPETUAL if settlement is not None else InstrumentType.SPOT
+    return InstrumentSpec(
+        id=instrument_id,
+        currency=match.group("base"),
+        settlement_currency=quote,
+        instrument_type=instrument_type,
+    )
+
+
 def _coerce_cost_component(value: object, label: str) -> CostComponentSpec:
+    """Accept either the explicit component object or its scalar shorthand.
+
+    The shorthand states only the rate, because the enabled model is not a
+    choice: an enabled component is always proportional here, so a bare number
+    already says everything the verbose form's ``model``/``enabled`` pair would.
+    ``False`` is the disabled component; there is no shorthand for an enabled
+    component at rate zero, since that is indistinguishable from disabled.
+    """
+
     if isinstance(value, CostComponentSpec):
         return value
+    if isinstance(value, bool):
+        if value:
+            raise SpecValidationError(
+                f"{label} shorthand does not accept true; state a numeric rate to enable, "
+                "or the full object to declare a model explicitly"
+            )
+        return CostComponentSpec(enabled=False, model="none", rate=0)
+    if isinstance(value, (int, float)):
+        return CostComponentSpec(enabled=True, model="proportional", rate=value)
     mapping = _require_mapping(value, label)
     _validate_mapping_fields(mapping, label, required={"enabled", "model", "rate"})
     return CostComponentSpec(
@@ -643,6 +706,8 @@ def _coerce_cost_component(value: object, label: str) -> CostComponentSpec:
 def _coerce_funding_cost(value: object, label: str) -> FundingCostSpec:
     if isinstance(value, FundingCostSpec):
         return value
+    if isinstance(value, bool):
+        return FundingCostSpec(enabled=value)
     mapping = _require_mapping(value, label)
     _validate_mapping_fields(mapping, label, required={"enabled"})
     return FundingCostSpec(enabled=mapping["enabled"])
@@ -715,6 +780,8 @@ def _coerce_execution_policy(value: object, label: str) -> ExecutionPolicySpec:
 def _coerce_mark_policy(value: object, label: str) -> MarkPolicySpec:
     if isinstance(value, MarkPolicySpec):
         return value
+    if isinstance(value, str):
+        return MarkPolicySpec(policy=cast(MarkPolicy, value))
     mapping = _require_mapping(value, label)
     _validate_mapping_fields(mapping, label, required={"policy"})
     return MarkPolicySpec(policy=mapping["policy"])
@@ -723,6 +790,8 @@ def _coerce_mark_policy(value: object, label: str) -> MarkPolicySpec:
 def _coerce_liquidation_policy(value: object, label: str) -> LiquidationPolicySpec:
     if isinstance(value, LiquidationPolicySpec):
         return value
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return LiquidationPolicySpec(maintenance_margin_rate=value)
     mapping = _require_mapping(value, label)
     _validate_mapping_fields(mapping, label, required={"maintenance_margin_rate"})
     return LiquidationPolicySpec(maintenance_margin_rate=mapping["maintenance_margin_rate"])

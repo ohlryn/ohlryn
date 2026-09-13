@@ -21,31 +21,35 @@ execution policy는 없습니다.
     "margin": {"policy": "cross"}
   },
 
-  "instruments": [
-    {"id": "DEMO/USDT", "currency": "DEMO", "settlement_currency": "USDT",
-     "type": "spot"}
-  ],
-
   "cost_model": {
-    "commission": {"enabled": true, "model": "proportional", "rate": 0.0006},
-    "slippage": {"enabled": true, "model": "proportional", "rate": 0.0002},
-    "funding": {"enabled": true}
+    "commission": 0.0006,
+    "slippage": 0.0002,
+    "funding": true
   },
 
   "execution_policy": {"event_order": "candle_event_order_v1"},
-  "mark_policy": {"policy": "position_worst"},
-  "liquidation_policy": {"maintenance_margin_rate": 0.005},
+  "mark_policy": "position_worst",
+  "liquidation_policy": 0.005,
 
   "data": {"dir": "data", "exchange": "demo-venue", "market_type": "crypto"},
   "workspace": {"source": "external", "path": "workspace"},
 
   "strategies": [
     {"id": "crossover-spot", "class_name": "CrossoverStrategy",
-     "instrument_ids": ["DEMO/USDT"], "timeframe": "1d",
+     "instruments": ["DEMO/USDT"], "timeframe": "1d",
      "calendar": "always_open"}
   ]
 }
 ```
+
+`cost_model.commission`/`slippage`는 숫자를 그 rate의 활성화된 proportional
+비용으로 받는 축약형이거나 비활성화의 `false`를, `funding`은 bare `true`/`false`를,
+`mark_policy`는 bare policy 이름을, `liquidation_policy`는 bare rate를 받습니다.
+`strategies[].instruments`는 canonical `BASE/QUOTE`(spot) 또는
+`BASE/QUOTE:QUOTE`(perpetual) 형태의 bare id를 받으며, currency·
+settlement_currency·type을 스스로에서 유도합니다 — 위 `DEMO/USDT`는 `:` 접미사가
+없으므로 spot으로 유도됩니다. 이 페이지 아래에 나오는 명시적 객체 형태도 이
+필드들 모두에서 계속 완전히 지원됩니다.
 
 위 형태가 기본값 중심의 출발점입니다. 실제
 `examples/guide-walkthrough/config.jsonc`에는 뒤쪽 가이드에서 설명할 기능을 실제로
@@ -63,7 +67,7 @@ runtime 지원 범위는
 |---|---|
 | `schema_version` | 해석 규칙 식별자. 현재 `1` |
 | `account` | 초기 자본·정산 통화·마진 정책. 정산 통화가 곧 리포트 통화입니다 |
-| `instruments` | 거래 대상 등록부. 여기 없는 id는 전략이 쓸 수 없습니다 |
+| `strategies[].instruments` | 그 전략이 거래하는 것. run 전체의 등록부가 아니라 거래하는 자리에서 선언합니다 |
 | `cost_model` | 수수료·슬리피지·funding |
 | `execution_policy` | 한 캔들 안에서 단계가 풀리는 순서 |
 | `mark_policy` | 열린 포지션을 **어느 가격으로 평가**하는가 |
@@ -84,14 +88,14 @@ runtime 지원 범위는
 | `workspace.path` | config 파일이 있는 디렉터리 |
 | `account.margin.max_leverage` | cross·isolated에는 계좌 수준 상한 없음 |
 | `account.margin.short_enabled` | cross·isolated에서는 `true` |
-| `instruments[].multiplier` | 선언된 contract convention 없음. 산술에서는 수량 하나를 base 단위 하나로 셈 |
+| `strategies[].instruments[].multiplier` (완전한 객체 형태에서만) | 선언된 contract convention 없음. 산술에서는 수량 하나를 base 단위 하나로 셈 |
 | `strategies[].calendar` | `always_open` — 24시간 개장 |
 | `strategies[].capital_weight` | `1.0` |
 | `strategies[].strategy_params` | 전략 클래스의 기본값 |
 | `strategies[].pair_params` | 없음 |
 | `strategies[].parameter_schedule` | 없음 |
 
-전략 하나는 `id` · `class_name` · `instrument_ids` · `timeframe` 넷을 반드시
+전략 하나는 `id` · `class_name` · `instruments` · `timeframe` 넷을 반드시
 가집니다.
 
 첫 run에는 이 기본값이면 충분합니다. Leverage를 제한하거나, short fill을 금지하거나,
@@ -129,8 +133,12 @@ runtime 지원 범위는
 쓰셔도 됩니다 — 무엇을 고르면 무엇이 달라지는지는
 [고급 설정](advanced.md)에 모아두었습니다.
 
-**`instrument_ids`의 값은 `instruments`에 등록된 id여야 합니다.** 그리고
-`timeframe`은 전략이 선언하며, [데이터 준비](data.md)에서 보듯 **데이터 파일 경로의 일부**가 됩니다.
+**`instruments`의 각 항목은 canonical bare id이거나 완전한 instrument 객체입니다.**
+`BASE/QUOTE`(spot) 또는 `BASE/QUOTE:QUOTE`(perpetual) 형태의 bare id는 스스로에서
+메타데이터를 유도합니다. 그 외 — canonical하지 않은 id, 1이 아닌 `multiplier`,
+id의 base와 다른 currency — 는 완전한 객체가 필요합니다. 두 전략이 같은 instrument
+id를 공유하려면 선언이 정확히 일치해야 합니다. 그리고 `timeframe`은 전략이
+선언하며, [데이터 준비](data.md)에서 보듯 **데이터 파일 경로의 일부**가 됩니다.
 
 **한 계약이 몇 base 단위를 나타내는지 venue가 정의할 때만 `multiplier`를 추가하세요.**
 선언하면 quantity를 세는 단위가 바뀌지만 engine은 같은 stake를 같은 notional로

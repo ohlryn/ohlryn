@@ -136,7 +136,7 @@ def _run_config(tmp_path: Path, *, orders: bool, **strategy: object) -> Path:
     strategy_document: dict[str, object] = {
         "id": "crossover",
         "class_name": "Crossover",
-        "instrument_ids": [PAIR],
+        "instruments": [PAIR],
         "data_requirements": {
             "primary_timeframe": TIMEFRAME,
             "informative_timeframes": [],

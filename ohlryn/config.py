@@ -31,6 +31,7 @@ from ohlryn.backtest.spec import (
     SpecValidationError,
     StrategyConfig,
     TradingCalendarSpec,
+    _coerce_instrument,
     _validate_container_nesting,
     _validate_schema_version,
 )
@@ -63,10 +64,13 @@ __all__ = [
     "parse_jsonc",
 ]
 
+#: ``instruments`` is deliberately absent: an instrument is stated once, by
+#: whichever strategy trades it, rather than in a run-wide registry a strategy
+#: then references by id -- the same duplication removed here that
+#: ``_agreed_calendar`` already refuses for the calendar.
 _PROFILE_FIELDS = frozenset(
     {
         "account",
-        "instruments",
         "cost_model",
         "execution_policy",
         "mark_policy",
@@ -81,7 +85,6 @@ _PROFILE_FIELDS = frozenset(
 _REQUIRED_PROFILE_FIELDS = frozenset(
     {
         "account",
-        "instruments",
         "cost_model",
         "mark_policy",
         "liquidation_policy",
@@ -137,12 +140,14 @@ def load_backtest_spec(text: str) -> BacktestSpec:
     if not isinstance(strategies, list):
         raise SpecValidationError("strategies must be an array")
 
+    resolved_strategies, instruments = _resolve_strategy_instruments(strategies)
     payload = _profile_payload(config)
-    payload["calendar"] = _agreed_calendar(strategies, config)
+    payload["instruments"] = instruments
+    payload["calendar"] = _agreed_calendar(resolved_strategies, config)
     return BacktestSpec(
         schema_version=SCHEMA_VERSION,
         strategies=tuple(
-            _load_strategy_payload(strategy, "strategies item") for strategy in strategies
+            _load_strategy_payload(strategy, "strategies item") for strategy in resolved_strategies
         ),
         **cast(Any, payload),
     )
@@ -208,7 +213,7 @@ def compose_backtest_spec(profile_text: str, strategy_texts: Sequence[str]) -> B
     _validate_top_level_fields(profile, _PROFILE_TOP_LEVEL_FIELDS)
     _validate_schema_version(profile.get("schema_version"))
 
-    strategies = []
+    raw_strategies = []
     for index, strategy_text_value in enumerate(strategy_values):
         strategy_text = _require_text(strategy_text_value, f"strategy config {index} text")
         strategy_config = _require_object(parse_jsonc(strategy_text), f"strategy config {index}")
@@ -216,15 +221,22 @@ def compose_backtest_spec(profile_text: str, strategy_texts: Sequence[str]) -> B
         _validate_schema_version(strategy_config.get("schema_version"))
         if "strategy" not in strategy_config:
             raise SpecValidationError("strategy config requires strategy")
-        strategies.append(
-            _load_strategy_payload(strategy_config["strategy"], f"strategy config {index}")
+        raw_strategies.append(
+            _require_mapping(strategy_config["strategy"], f"strategy config {index}")
         )
 
+    resolved_strategies, instruments = _resolve_strategy_instruments(raw_strategies)
+    strategies = tuple(
+        _load_strategy_payload(strategy, f"strategy config {index}")
+        for index, strategy in enumerate(resolved_strategies)
+    )
+
     payload = _profile_payload(profile)
-    payload["calendar"] = _agreed_calendar([strategy.payload for strategy in strategies], profile)
+    payload["instruments"] = instruments
+    payload["calendar"] = _agreed_calendar(resolved_strategies, profile)
     return BacktestSpec(
         schema_version=SCHEMA_VERSION,
-        strategies=tuple(strategies),
+        strategies=strategies,
         **cast(Any, payload),
     )
 
@@ -365,6 +377,60 @@ def _profile_payload(config: Mapping[str, object]) -> dict[str, object]:
         }
     )
     return payload
+
+
+def _resolve_strategy_instruments(
+    strategies: Sequence[Any],
+) -> tuple[list[Any], list[InstrumentSpec]]:
+    """Fold each strategy's own ``instruments`` into one deduplicated registry.
+
+    An instrument is declared where it is traded, not in a run-wide section a
+    strategy references by id. Two strategies may declare the same id -- that is
+    sharing, not duplication -- but only when every declaration resolves to the
+    same metadata; a mismatch is a document contradicting itself, refused before
+    either declaration is trusted.
+
+    ``instrument_ids`` is no longer an authoring key: it was a reference into the
+    registry this function replaces, so a document that still writes it is
+    refused with the field to move rather than left to fail confusingly once the
+    registry it pointed at no longer exists.
+    """
+
+    registry: dict[str, InstrumentSpec] = {}
+    resolved: list[Any] = []
+    for index, strategy in enumerate(strategies):
+        if not isinstance(strategy, Mapping):
+            resolved.append(strategy)
+            continue
+        if "instrument_ids" in strategy:
+            raise SpecValidationError(
+                f"strategies[{index}] instrument_ids is no longer supported; declare this "
+                "strategy's instruments directly under its own instruments field"
+            )
+        if "instruments" not in strategy:
+            resolved.append(strategy)
+            continue
+        declared = _require_sequence(strategy["instruments"], f"strategies[{index}] instruments")
+        ids: list[str] = []
+        seen: set[str] = set()
+        for item in declared:
+            instrument = _coerce_instrument(item, f"strategies[{index}] instruments item")
+            if instrument.id in seen:
+                raise SpecValidationError(f"duplicate instrument id: {instrument.id}")
+            seen.add(instrument.id)
+            existing = registry.get(instrument.id)
+            if existing is not None and existing != instrument:
+                raise SpecValidationError(
+                    f"strategies[{index}] instrument {instrument.id!r} conflicts with "
+                    "an earlier strategy's declaration of the same id"
+                )
+            registry[instrument.id] = instrument
+            ids.append(instrument.id)
+        strategy = dict(strategy)
+        del strategy["instruments"]
+        strategy["instrument_ids"] = ids
+        resolved.append(strategy)
+    return resolved, list(registry.values())
 
 
 def _load_strategy_payload(value: object, label: str) -> StrategyConfig:

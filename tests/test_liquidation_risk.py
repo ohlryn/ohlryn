@@ -40,15 +40,6 @@ def _complete_payload(
                 "short_enabled": margin_policy != "cash",
             },
         },
-        "instruments": [
-            {
-                "id": "BTC-USDT",
-                "currency": "BTC",
-                "settlement_currency": "USDT",
-                "type": "perpetual",
-                "multiplier": 1,
-            }
-        ],
         "cost_model": {
             "commission": disabled,
             "slippage": disabled,
@@ -57,7 +48,21 @@ def _complete_payload(
         "execution_policy": {"event_order": "candle_event_order_v1"},
         "mark_policy": {"policy": mark_policy},
         "liquidation_policy": {"maintenance_margin_rate": maintenance_margin_rate},
-        "strategies": [{"id": "demo", "instrument_ids": ["BTC-USDT"], "calendar": "always_open"}],
+        "strategies": [
+            {
+                "id": "demo",
+                "instruments": [
+                    {
+                        "id": "BTC-USDT",
+                        "currency": "BTC",
+                        "settlement_currency": "USDT",
+                        "type": "perpetual",
+                        "multiplier": 1,
+                    }
+                ],
+                "calendar": "always_open",
+            }
+        ],
     }
 
 

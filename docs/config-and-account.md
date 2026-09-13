@@ -23,10 +23,11 @@ remain compatible and re-export the exact canonical type objects from
 `ohlryn.backtest.spec`.
 
 The current schema is `schema_version: 1`. The Profile config owns account,
-instrument registry, cost model, calendar, execution policy, mark policy,
-liquidation policy, data, and workspace inputs. Strategy config files
-only own a single `strategy` payload; profile-owned fields in strategy config
-files are rejected as unknown top-level fields.
+cost model, calendar, execution policy, mark policy, liquidation policy, data,
+and workspace inputs. It does not own an instrument registry: each strategy
+declares the instruments it trades directly. Strategy config files only own a
+single `strategy` payload; profile-owned fields in strategy config files are
+rejected as unknown top-level fields.
 
 For a field-by-field list of accepted values and the narrower set the current
 runtime executes, see the [backtest config field reference](backtest-config-reference.md).
@@ -75,15 +76,6 @@ guardrail. Cash policy remains inherently one-times and long-only.
       ],
     },
   },
-  "instruments": [
-    {
-      "id": "BTC-USD",
-      "currency": "BTC",
-      "settlement_currency": "USD",
-      "type": "perpetual",
-      "multiplier": 1,
-    },
-  ],
   "cost_model": {
     "commission": {"enabled": true, "model": "proportional", "rate": 0.0004},
     "slippage": {"enabled": true, "model": "proportional", "rate": 0.0002},
@@ -100,22 +92,37 @@ guardrail. Cash policy remains inherently one-times and long-only.
     "maintenance_margin_rate": 0,
   },
   "strategies": [
-    {"id": "demo", "instrument_ids": ["BTC-USD"]},
+    {
+      "id": "demo",
+      "instruments": [
+        {
+          "id": "BTC-USD",
+          "currency": "BTC",
+          "settlement_currency": "USD",
+          "type": "perpetual",
+          "multiplier": 1,
+        },
+      ],
+    },
   ],
 }
 ```
 
-When a strategy payload declares `instrument_ids`, it must be an array of
-unique, non-empty IDs present in the profile registry. The field remains
-optional for compatibility with strategies whose existing public contract does
-not declare instrument ownership there. An executable `BacktestSpec` requires
-at least one strategy and one instrument.
+A strategy's `instruments` array holds either a bare id in canonical
+`BASE/QUOTE` (spot) or `BASE/QUOTE:QUOTE` (linear perpetual) form -- which
+derives `currency`, `settlement_currency`, and `type` from the id itself -- or
+the full object shown above, needed for an id outside that grammar (as `BTC-USD`
+is here) or a non-unit `multiplier`. It must be a non-empty array with no
+duplicate IDs. Two strategies may declare the same instrument id, but only
+when every declaration resolves to identical metadata; a mismatch is refused.
+An executable `BacktestSpec` requires at least one strategy and one instrument
+declared somewhere across its strategies.
 
-## What the instrument registry decides
+## What an instrument declaration decides
 
-`instruments[]` is not provenance the run writes down and ignores. The engine
+An instrument is not provenance the run writes down and ignores. The engine
 reads it directly and never invents metadata for a pair it is asked to trade;
-a run whose registry omits a traded instrument is refused before it walks a
+a run whose declarations omit a traded instrument is refused before it walks a
 candle.
 
 **`multiplier` is optional, and absent is not one.** No supported venue
@@ -173,6 +180,16 @@ positive rate makes longs pay and shorts receive and a negative rate reverses
 that direction. A zero-cost run declares commission and slippage with
 `enabled: false`, `model: "none"`, `rate: 0`, and funding with
 `enabled: false`.
+
+**Shorthand.** `cost_model.commission`/`slippage`, `mark_policy`, and
+`liquidation_policy` each also accept a scalar form that resolves to the exact
+same typed value: a signed number enables a commission/slippage component at
+that rate (`"commission": 0.0004`), `false` disables it; `funding` accepts a
+bare `true`/`false`; `mark_policy` accepts a bare policy name
+(`"mark_policy": "position_worst"`); `liquidation_policy` accepts a bare
+maintenance-margin-rate number (`"liquidation_policy": 0`). The verbose object
+forms shown above remain fully supported -- the shorthand is additive, not a
+replacement, and a document may mix both forms freely.
 
 The only supported FX conversion model is `external_series`. Each mixed
 settlement currency requires an exact directed `from_currency` → reporting

@@ -235,7 +235,12 @@ def test_every_strategy_field_the_bot_schema_publishes_loads_in_both_modes() -> 
     published = set(
         _schema("live", "v1", "bot-config.schema.json")["$defs"]["strategy"]["properties"]
     )
-    accepted = _REQUIRED_STRATEGY_FIELDS | _OPTIONAL_STRATEGY_FIELDS
+    # ``instruments`` is the one authored field the backtest side never sees by
+    # that name: ``ohlryn.config`` resolves it into the registry and rewrites
+    # the strategy's own ``instrument_ids`` before assembly ever reads the
+    # payload, the same way ``calendar`` is read off the strategy but recorded
+    # only on the resolved spec.
+    accepted = _REQUIRED_STRATEGY_FIELDS | _OPTIONAL_STRATEGY_FIELDS | {"instruments"}
 
     assert not published - accepted, (
         f"the backtest refuses bot-document strategy fields: {sorted(published - accepted)}"
@@ -264,7 +269,7 @@ def _mutations() -> list[tuple[str, dict[str, Any]]]:
 
     def dynamic_strategy(**changes: Any) -> dict[str, Any]:
         entry = dict(strategies[0])
-        entry.pop("instrument_ids")
+        entry.pop("instruments")
         entry.update(changes)
         return mutate(strategies=[entry])
 
@@ -289,10 +294,10 @@ def _mutations() -> list[tuple[str, dict[str, Any]]]:
         ),
         ("no strategies at all", mutate(strategies=[])),
         ("a strategy with no class", strategy(class_name=None)),
-        ("a strategy with no instruments", strategy(instrument_ids=[])),
+        ("a strategy with no instruments", strategy(instruments=[])),
         (
             "the same instrument twice",
-            strategy(instrument_ids=["BTC/USDT:USDT", "BTC/USDT:USDT"]),
+            strategy(instruments=["BTC/USDT:USDT", "BTC/USDT:USDT"]),
         ),
         (
             "an order mode that is neither",

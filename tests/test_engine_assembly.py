@@ -98,15 +98,6 @@ def _spec_document(**overrides) -> dict:
                 "short_enabled": False,
             },
         },
-        "instruments": [
-            {
-                "id": _PAIR,
-                "currency": "EXAMPLE",
-                "settlement_currency": "USDT",
-                "type": "spot",
-                "multiplier": 1,
-            }
-        ],
         "cost_model": {
             "commission": {"enabled": True, "model": "proportional", "rate": 0.0007},
             "slippage": {"enabled": True, "model": "proportional", "rate": 0.0003},
@@ -121,7 +112,15 @@ def _spec_document(**overrides) -> dict:
             {
                 "id": "example",
                 "class_name": "ExampleStrategy",
-                "instrument_ids": [_PAIR],
+                "instruments": [
+                    {
+                        "id": _PAIR,
+                        "currency": "EXAMPLE",
+                        "settlement_currency": "USDT",
+                        "type": "spot",
+                        "multiplier": 1,
+                    }
+                ],
                 "timeframe": "1h",
                 "calendar": "always_open",
             }
@@ -182,13 +181,8 @@ def test_dynamic_universe_uses_the_declared_registry_as_backtest_snapshot(
     futures.mkdir()
     (futures / "EXAMPLE_USDT_USDT-1h-futures.feather").write_bytes(source.read_bytes())
     document = _spec_document()
-    document["instruments"][0] = {
-        **document["instruments"][0],
-        "id": pair,
-        "type": "perpetual",
-    }
     strategy = document["strategies"][0]
-    strategy.pop("instrument_ids")
+    strategy.pop("instruments", None)
     strategy["instrument_universe"] = {
         "source": "exchange",
         "quote": "USDT",
@@ -196,11 +190,28 @@ def test_dynamic_universe_uses_the_declared_registry_as_backtest_snapshot(
         "status": "trading",
         "refresh_interval_seconds": 300,
     }
+    # A dynamic universe matches the backtest's own declared registry, which is
+    # now seeded by whichever strategy trades a fixed instrument -- a sibling
+    # here, since this strategy states none of its own.
+    seed_instrument = {
+        **_spec_document()["strategies"][0]["instruments"][0],
+        "id": pair,
+        "type": "perpetual",
+    }
+    document["strategies"].append(
+        {
+            "id": "seed",
+            "class_name": "ExampleStrategy",
+            "instruments": [seed_instrument],
+            "timeframe": "1h",
+            "calendar": "always_open",
+        }
+    )
 
     spec = load_backtest_spec(json.dumps(document))
     engine = build_engine(spec, config_root=workspace)
 
-    assert list(engine.strategy_map) == [(pair, "example")]
+    assert (pair, "example") in engine.strategy_map
     assert spec.snapshot()["strategies"][0]["instrument_universe"]["source"] == "exchange"
 
 
@@ -600,7 +611,7 @@ def test_an_unstated_window_takes_the_narrowest_bound_each_side(workspace: Path)
         {
             "id": "coarse",
             "class_name": "ExampleStrategy",
-            "instrument_ids": [_PAIR],
+            "instruments": [document["strategies"][0]["instruments"][0]],
             "timeframe": "4h",
         }
     )

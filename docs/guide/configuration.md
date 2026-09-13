@@ -22,31 +22,35 @@ cost model, calendar, or execution policy, so those remain explicit.
     "margin": {"policy": "cross"}
   },
 
-  "instruments": [
-    {"id": "DEMO/USDT", "currency": "DEMO", "settlement_currency": "USDT",
-     "type": "spot"}
-  ],
-
   "cost_model": {
-    "commission": {"enabled": true, "model": "proportional", "rate": 0.0006},
-    "slippage": {"enabled": true, "model": "proportional", "rate": 0.0002},
-    "funding": {"enabled": true}
+    "commission": 0.0006,
+    "slippage": 0.0002,
+    "funding": true
   },
 
   "execution_policy": {"event_order": "candle_event_order_v1"},
-  "mark_policy": {"policy": "position_worst"},
-  "liquidation_policy": {"maintenance_margin_rate": 0.005},
+  "mark_policy": "position_worst",
+  "liquidation_policy": 0.005,
 
   "data": {"dir": "data", "exchange": "demo-venue", "market_type": "crypto"},
   "workspace": {"source": "external", "path": "workspace"},
 
   "strategies": [
     {"id": "crossover-spot", "class_name": "CrossoverStrategy",
-     "instrument_ids": ["DEMO/USDT"], "timeframe": "1d",
+     "instruments": ["DEMO/USDT"], "timeframe": "1d",
      "calendar": "always_open"}
   ]
 }
 ```
+
+`cost_model.commission`/`slippage` take a number as shorthand for an enabled
+proportional cost at that rate, or `false` to disable; `funding` takes a bare
+`true`/`false`; `mark_policy` takes a bare policy name; `liquidation_policy`
+takes a bare rate. `strategies[].instruments` takes a bare id in canonical
+`BASE/QUOTE` (spot) or `BASE/QUOTE:QUOTE` (perpetual) form, which derives
+currency, settlement_currency, and type from itself -- `DEMO/USDT` above has no
+`:` suffix, so it derives to spot. The verbose object forms shown further down
+this page remain fully supported for every one of these fields.
 
 The shape above is the defaults-first starting point. The committed
 `examples/guide-walkthrough/config.jsonc` adds strategy parameters, a parameter
@@ -65,7 +69,7 @@ Leave any of these out and the run is **refused**. Nothing stands in for them.
 |---|---|
 | `schema_version` | Which interpretation rules apply. Currently `1` |
 | `account` | Starting capital, settlement currency, margin policy. The settlement currency is also the reporting currency |
-| `instruments` | The registry of what can be traded. A strategy cannot name an id that is not here |
+| `strategies[].instruments` | What that strategy trades. Declared where it is traded, not in a run-wide registry |
 | `cost_model` | Commission, slippage, funding |
 | `execution_policy` | The order stages resolve in within one candle |
 | `mark_policy` | **What price an open position is valued at** |
@@ -87,14 +91,14 @@ refused when there is none.
 | `workspace.path` | The directory the config file is in |
 | `account.margin.max_leverage` | No account-level ceiling for cross/isolated |
 | `account.margin.short_enabled` | `true` for cross/isolated |
-| `instruments[].multiplier` | No declared contract convention; arithmetic counts one quantity as one base unit |
+| `strategies[].instruments[].multiplier` (full-object form only) | No declared contract convention; arithmetic counts one quantity as one base unit |
 | `strategies[].calendar` | `always_open` -- open around the clock |
 | `strategies[].capital_weight` | `1.0` |
 | `strategies[].strategy_params` | The strategy class's own defaults |
 | `strategies[].pair_params` | None |
 | `strategies[].parameter_schedule` | None |
 
-One strategy always carries `id`, `class_name`, `instrument_ids` and
+One strategy always carries `id`, `class_name`, `instruments` and
 `timeframe`.
 
 These defaults are enough for the first run. When you need to cap leverage,
@@ -136,9 +140,13 @@ position is valued at, and `liquidation_policy` the maintenance margin rate. The
 example values are a fine starting point — what changes when you pick something
 else is collected in [Advanced settings](advanced.md).
 
-**Every entry in `instrument_ids` must be a registered id.** The `timeframe` is
-declared by the strategy and, as [Preparing data](data.md) shows, becomes **part
-of the data file's path**.
+**Every entry in `instruments` is a bare canonical id or a full instrument
+object.** A bare id in `BASE/QUOTE` (spot) or `BASE/QUOTE:QUOTE` (perpetual)
+form derives its metadata from itself; anything else -- a non-canonical id, a
+non-unit `multiplier`, a currency that isn't the id's base -- needs the full
+object. Two strategies may share an instrument id only when their declarations
+agree exactly. The `timeframe` is declared by the strategy and, as
+[Preparing data](data.md) shows, becomes **part of the data file's path**.
 
 **Leave `multiplier` out unless the venue defines how many base units one
 contract represents.** If declared, it changes the unit in which quantity is

@@ -356,7 +356,7 @@ async def test_runtime_loads_each_timeframe_at_its_declared_history_budget(
     document = json.loads(_FIXTURE.read_text(encoding="utf-8"))
     strategy = document["strategies"][0]
     strategy.pop("instrument_universe")
-    strategy["instrument_ids"] = ["BTC/USDT:USDT"]
+    strategy["instruments"] = ["BTC/USDT:USDT"]
     strategy["data_requirements"] = {
         "primary_timeframe": "1h",
         "informative_timeframes": ["4h"],

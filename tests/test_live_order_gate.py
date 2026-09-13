@@ -162,7 +162,7 @@ def test_composition_checks_configured_overrides_before_dynamic_universe_resolut
         strategy_params={"custom_leverage": 5},
         pair_params={instrument_id: {"custom_leverage": 20}},
     )
-    document["strategies"][0].pop("instrument_ids")
+    document["strategies"][0].pop("instruments")
     document["strategies"][0]["instrument_universe"] = {
         "source": "exchange",
         "quote": "USDT",
@@ -300,9 +300,13 @@ def _authorized_composition(tmp_path: Path, *, strategy_execution_policy: dict |
         document["strategies"][0]["execution_policy"] = strategy_execution_policy
     config = write_bot(tmp_path, document)
 
-    # The manifest that run would have written, attesting this very class.
+    # The manifest that run would have written, attesting this very class. A
+    # resolved backtest spec records ``instrument_ids``, not the raw document's
+    # own ``instruments`` -- the same substitution ``ohlryn.config`` makes.
     resolved = load_live_run_config(config)
     attested = resolve_fingerprints(resolved.strategies[0], resolved.workspace)
+    attested_strategy = dict(document["strategies"][0])
+    attested_strategy["instrument_ids"] = attested_strategy.pop("instruments")
     run.mkdir(parents=True, exist_ok=True)
     (run / "manifest.json").write_text(
         json.dumps(
@@ -311,7 +315,7 @@ def _authorized_composition(tmp_path: Path, *, strategy_execution_policy: dict |
                 "run_id": "verified",
                 "engine_version": __version__,
                 "strategy_fingerprints": {"probe": attested.source_only},
-                "spec": {"strategies": [document["strategies"][0]]},
+                "spec": {"strategies": [attested_strategy]},
             }
         ),
         encoding="utf-8",

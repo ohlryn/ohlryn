@@ -13,15 +13,6 @@
         },
         "fx_conversion": null
       },
-      "instruments": [
-        {
-          "id": "SYNTH-A",
-          "currency": "ASSET",
-          "settlement_currency": "UNIT",
-          "type": "synthetic",
-          "multiplier": 1
-        }
-      ],
       "cost_model": {
         "commission": {
           "enabled": false,
@@ -64,7 +55,13 @@
     "adapter_context": {
       "strategy_instruments": {
         "source-one": [
-          "SYNTH-A"
+          {
+            "id": "SYNTH-A",
+            "currency": "ASSET",
+            "settlement_currency": "UNIT",
+            "type": "synthetic",
+            "multiplier": 1
+          }
         ]
       },
       "strategy_markets": {
@@ -100,15 +97,6 @@
         },
         "fx_conversion": null
       },
-      "instruments": [
-        {
-          "id": "SYNTH-A",
-          "currency": "ASSET",
-          "settlement_currency": "UNIT",
-          "type": "synthetic",
-          "multiplier": 1
-        }
-      ],
       "cost_model": {
         "commission": {
           "enabled": false,
@@ -140,8 +128,14 @@
       "strategies": [
         {
           "id": "source-one",
-          "instrument_ids": [
-            "SYNTH-A"
+          "instruments": [
+            {
+              "id": "SYNTH-A",
+              "currency": "ASSET",
+              "settlement_currency": "UNIT",
+              "type": "synthetic",
+              "multiplier": 1
+            }
           ],
           "implementation": "synthetic-handler",
           "tag": "one",
@@ -161,15 +155,6 @@
         },
         "fx_conversion": null
       },
-      "instruments": [
-        {
-          "id": "SYNTH-A",
-          "currency": "ASSET",
-          "settlement_currency": "UNIT",
-          "type": "synthetic",
-          "multiplier": 1
-        }
-      ],
       "cost_model": {
         "commission": {
           "enabled": false,
@@ -201,8 +186,14 @@
       "strategies": [
         {
           "id": "source-two",
-          "instrument_ids": [
-            "SYNTH-A"
+          "instruments": [
+            {
+              "id": "SYNTH-A",
+              "currency": "ASSET",
+              "settlement_currency": "UNIT",
+              "type": "synthetic",
+              "multiplier": 1
+            }
           ],
           "implementation": "synthetic-handler",
           "tag": "two",
@@ -210,8 +201,14 @@
         },
         {
           "id": "source-one",
-          "instrument_ids": [
-            "SYNTH-A"
+          "instruments": [
+            {
+              "id": "SYNTH-A",
+              "currency": "ASSET",
+              "settlement_currency": "UNIT",
+              "type": "synthetic",
+              "multiplier": 1
+            }
           ],
           "implementation": "synthetic-handler",
           "tag": "one",
@@ -231,15 +228,6 @@
         },
         "fx_conversion": null
       },
-      "instruments": [
-        {
-          "id": "SYNTH-A",
-          "currency": "ASSET",
-          "settlement_currency": "UNIT",
-          "type": "synthetic",
-          "multiplier": 1
-        }
-      ],
       "cost_model": {
         "commission": {
           "enabled": false,
@@ -273,8 +261,14 @@
       "strategies": [
         {
           "id": "source-one",
-          "instrument_ids": [
-            "SYNTH-A"
+          "instruments": [
+            {
+              "id": "SYNTH-A",
+              "currency": "ASSET",
+              "settlement_currency": "UNIT",
+              "type": "synthetic",
+              "multiplier": 1
+            }
           ],
           "implementation": "synthetic-handler",
           "tag": "one",
@@ -366,7 +360,13 @@
           "2h"
         ],
         "pairs": [
-          "SYNTH-A"
+          {
+            "id": "SYNTH-A",
+            "currency": "ASSET",
+            "settlement_currency": "UNIT",
+            "type": "synthetic",
+            "multiplier": 1
+          }
         ],
         "strategy_params": {
           "custom_leverage": 2,
@@ -512,10 +512,22 @@
           ],
           "value": {
             "source-two": [
-              "SYNTH-A"
+              {
+                "id": "SYNTH-A",
+                "currency": "ASSET",
+                "settlement_currency": "UNIT",
+                "type": "synthetic",
+                "multiplier": 1
+              }
             ],
             "source-one": [
-              "SYNTH-A"
+              {
+                "id": "SYNTH-A",
+                "currency": "ASSET",
+                "settlement_currency": "UNIT",
+                "type": "synthetic",
+                "multiplier": 1
+              }
             ]
           }
         },
@@ -825,18 +837,91 @@
         {
           "op": "set",
           "path": [
-            "adapter_context",
-            "strategy_instruments",
-            "source-one",
-            0
+            "strategy_records"
           ],
-          "value": "SYNTH-B"
+          "value": [
+            {
+              "source_id": "source-one",
+              "payload": {
+                "implementation": "synthetic-handler",
+                "tag": "one"
+              }
+            },
+            {
+              "source_id": "source-two",
+              "payload": {
+                "implementation": "synthetic-handler",
+                "tag": "two"
+              }
+            }
+          ]
+        },
+        {
+          "op": "set",
+          "path": [
+            "adapter_context",
+            "strategy_instruments"
+          ],
+          "value": {
+            "source-one": [
+              {
+                "id": "SYNTH-A",
+                "currency": "ASSET",
+                "settlement_currency": "UNIT",
+                "type": "synthetic",
+                "multiplier": 1
+              }
+            ],
+            "source-two": [
+              {
+                "id": "SYNTH-A",
+                "currency": "ASSET",
+                "settlement_currency": "UNIT",
+                "type": "synthetic",
+                "multiplier": 2
+              }
+            ]
+          }
+        },
+        {
+          "op": "set",
+          "path": [
+            "adapter_context",
+            "strategy_markets"
+          ],
+          "value": {
+            "source-one": {
+              "calendar_id": "always_open",
+              "timeframe": "1h"
+            },
+            "source-two": {
+              "calendar_id": "always_open",
+              "timeframe": "1h"
+            }
+          }
+        },
+        {
+          "op": "set",
+          "path": [
+            "adapter_context",
+            "strategy_source_fields"
+          ],
+          "value": {
+            "source-one": [
+              "strategy_name",
+              "timeframe"
+            ],
+            "source-two": [
+              "strategy_name",
+              "timeframe"
+            ]
+          }
         }
       ],
       "expected_error": {
         "category": "unresolved_reference",
-        "path": "$.adapter_context.strategy_instruments.source-one[0]",
-        "source_id": "source-one"
+        "path": "$.adapter_context.strategy_instruments.source-two[0]",
+        "source_id": "source-two"
       }
     },
     {
@@ -903,10 +988,22 @@
           ],
           "value": {
             "source-one": [
-              "SYNTH-A"
+              {
+                "id": "SYNTH-A",
+                "currency": "ASSET",
+                "settlement_currency": "UNIT",
+                "type": "synthetic",
+                "multiplier": 1
+              }
             ],
             "source-two": [
-              "SYNTH-A"
+              {
+                "id": "SYNTH-A",
+                "currency": "ASSET",
+                "settlement_currency": "UNIT",
+                "type": "synthetic",
+                "multiplier": 1
+              }
             ]
           }
         },
@@ -962,7 +1059,13 @@
             "orphan"
           ],
           "value": [
-            "SYNTH-A"
+            {
+              "id": "SYNTH-A",
+              "currency": "ASSET",
+              "settlement_currency": "UNIT",
+              "type": "synthetic",
+              "multiplier": 1
+            }
           ]
         }
       ],
@@ -1077,8 +1180,20 @@
             "source-one"
           ],
           "value": [
-            "SYNTH-A",
-            "SYNTH-A"
+            {
+              "id": "SYNTH-A",
+              "currency": "ASSET",
+              "settlement_currency": "UNIT",
+              "type": "synthetic",
+              "multiplier": 1
+            },
+            {
+              "id": "SYNTH-A",
+              "currency": "ASSET",
+              "settlement_currency": "UNIT",
+              "type": "synthetic",
+              "multiplier": 1
+            }
           ]
         }
       ],

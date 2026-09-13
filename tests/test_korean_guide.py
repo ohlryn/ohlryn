@@ -699,7 +699,7 @@ def test_the_advanced_chapter_names_exactly_the_policy_values_the_schema_allows(
             encoding="utf-8"
         )
     )
-    marks = set(schema["$defs"]["markPolicy"]["properties"]["policy"]["enum"])
+    marks = set(schema["$defs"]["markPolicyName"]["enum"])
     margins = set(schema["$defs"]["margin"]["properties"]["policy"]["enum"])
 
     for locale in ("en", "ko"):

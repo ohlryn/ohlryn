@@ -16,22 +16,6 @@
       "secret_key_env": "OHLRYN_FIXTURE_SECRET_KEY"
     }
   },
-  "instruments": [
-    {
-      "id": "BTC/USDT:USDT",
-      "currency": "BTC",
-      "settlement_currency": "USDT",
-      "type": "perpetual",
-      "multiplier": 1
-    },
-    {
-      "id": "ETH/USDT:USDT",
-      "currency": "ETH",
-      "settlement_currency": "USDT",
-      "type": "perpetual",
-      "multiplier": 1
-    }
-  ],
   "execution_policy": {
     "event_order": "candle_event_order_v1",
     "orders": {

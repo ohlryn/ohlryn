@@ -156,23 +156,19 @@ bot 문서 하나가 프로세스와 inline `strategies[]`를 서술한다. 아�
       "secret_key_env": "OHLRYN_DEMO_SECRET_KEY"
     }
   },
-  "instruments": [
-    {"id": "BTC/USDT:USDT", "currency": "BTC", "settlement_currency": "USDT",
-     "type": "perpetual", "multiplier": 1}
-  ],
   "execution_policy": {"event_order": "candle_event_order_v1"},
   "cost_model": {
-    "commission": {"enabled": true, "model": "proportional", "rate": 0.0005},
-    "slippage": {"enabled": false, "model": "none", "rate": 0},
-    "funding": {"enabled": false}
+    "commission": 0.0005,
+    "slippage": false,
+    "funding": false
   },
-  "mark_policy": {"policy": "position_worst"},
-  "liquidation_policy": {"maintenance_margin_rate": 0.005},
+  "mark_policy": "position_worst",
+  "liquidation_policy": 0.005,
   "data": {"dir": "data", "exchange": "demo", "market_type": "crypto"},
   "runtime": {"directory": "runtime", "tick_interval_seconds": 1, "orders": "disabled"},
   "strategies": [{
     "id": "demo-momentum", "class_name": "MomentumStrategy",
-    "instrument_ids": ["BTC/USDT:USDT"], "calendar": "always_open",
+    "instruments": ["BTC/USDT:USDT"], "calendar": "always_open",
     "data_requirements": {
       "primary_timeframe": "1h", "informative_timeframes": [],
       "required_history_bars": 200, "event_timing": "closed-candle-only"
@@ -242,7 +238,7 @@ bot 문서의 `strategies[]` 항목마다 전략 하나의 의미를 서술하�
   "id": "momentum-btc",
   "class_name": "MomentumStrategy",
   "strategy_params": {"lookback": 20, "stake_amount": 100.0},
-  "instrument_ids": ["BTC/USDT:USDT"],
+  "instruments": ["BTC/USDT:USDT"],
   "calendar": "always_open",
   "data_requirements": {
     "primary_timeframe": "1h",
@@ -260,7 +256,7 @@ bot 문서의 `strategies[]` 항목마다 전략 하나의 의미를 서술하�
 | `id` | 이 전략의 안정적인 정체성. 주문 id와 보고에 쓰인다 |
 | `class_name` | `workspace/strategies`에서 선택할 `IStrategy` **클래스 이름** |
 | `strategy_params` | 클래스가 선언한 속성에 대입할 값. 선언하지 않은 이름은 거부된다 |
-| `instrument_ids` | 무엇을 거래하는가 |
+| `instruments` | 무엇을 거래하는가. canonical `BASE/QUOTE`/`BASE/QUOTE:QUOTE` 형태의 bare id이거나 완전한 instrument 객체 |
 | `calendar` | 어떤 세션에서 거래할 수 있는가. 기본값 `always_open` |
 | `data_requirements.primary_timeframe` | 결정의 근거가 되는 캔들 |
 | `data_requirements.informative_timeframes` | 함께 읽는 더 굵은 프레임. 각 frame의 선언된 history budget으로 갱신된다 |
@@ -353,15 +349,15 @@ Bot-level order policy는 모든 전략의 기본값이다. 전략 자체의
 venue capability validation, driver, verified identity는 모두 이 effective policy를
 사용한다.
 
-전략은 고정 `instrument_ids`와 `instrument_universe` 중 정확히 하나만 진술한다.
+전략은 고정 `instruments`와 `instrument_universe` 중 정확히 하나만 진술한다.
 Dynamic universe는 초기화된 exchange connector가 발행한 catalog에서 해석되고 선언된
 주기로 갱신되며, 결정론적인 `sha256:` snapshot identity를 남긴다. Selector에서 빠진
 종목은 이 전략이 소유한 포지션이나 pending order가 있을 때만 유지한다. 외부·수동
 포지션과 주문은 관찰만 하며 adopt·cancel·flatten하거나 전역 거래 중단 근거로 쓰지
 않는다.
 
-Backtest는 같은 selector를 문서에 선언된 instrument registry 위에서 해석하고, 이
-registry를 재현 가능한 historical catalog snapshot으로 취급한다. 원본 selector도
+Backtest는 같은 selector를 run의 전략들에 선언된 모든 instrument 위에서 해석하고,
+그 합집합을 재현 가능한 historical catalog snapshot으로 취급한다. 원본 selector도
 resolved run manifest에 그대로 보존한다.
 
 선언형 `LIMIT`에는 `time_in_force`가 필수이고 intent·checkpoint·connector request까지

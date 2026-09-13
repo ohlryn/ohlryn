@@ -38,6 +38,15 @@ def _required_profile_payload():
     }
 
 
+def _profile_without_instruments():
+    """The required profile fields for a JSONC document, which owns no
+    top-level ``instruments`` -- each strategy declares its own instead."""
+
+    profile = _required_profile_payload()
+    del profile["instruments"]
+    return profile
+
+
 def _nested_lists(container_count):
     value = "leaf"
     for _ in range(container_count):
@@ -135,12 +144,20 @@ def test_complete_config_and_composed_profile_resolve_to_equal_specs():
 
     profile = {
         "schema_version": 1,
-        **_required_profile_payload(),
+        **_profile_without_instruments(),
         "data": {"instrument_ids": ["BTC-USDT"], "timeframe": "1h"},
     }
     strategies = [
-        {"id": "breakout", "source": {"module": "strategies.breakout", "class": "Breakout"}},
-        {"id": "mean", "source": {"module": "strategies.mean", "class": "redacted_5f7bfad4f8f43baf"}},
+        {
+            "id": "breakout",
+            "instruments": ["BTC/USDT:USDT"],
+            "source": {"module": "strategies.breakout", "class": "Breakout"},
+        },
+        {
+            "id": "mean",
+            "instruments": ["BTC/USDT:USDT"],
+            "source": {"module": "strategies.mean", "class": "redacted_5f7bfad4f8f43baf"},
+        },
     ]
     complete = load_backtest_spec(json.dumps({**profile, "strategies": strategies}))
     composed = compose_backtest_spec(
@@ -191,10 +208,10 @@ def test_strategy_configs_cannot_override_profile_scope_and_preserve_order():
         )
 
     spec = compose_backtest_spec(
-        json.dumps({"schema_version": 1, **_required_profile_payload()}),
+        json.dumps({"schema_version": 1, **_profile_without_instruments()}),
         [
-            '{"schema_version": 1, "strategy": {"id": "first"}}',
-            '{"schema_version": 1, "strategy": {"id": "second"}}',
+            '{"schema_version": 1, "strategy": {"id": "first", "instruments": ["BTC/USDT:USDT"]}}',
+            '{"schema_version": 1, "strategy": {"id": "second", "instruments": ["BTC/USDT:USDT"]}}',
         ],
     )
 
@@ -210,27 +227,33 @@ def test_resolved_spec_rejects_duplicate_strategy_ids_before_references(surface)
         load_backtest_spec,
     )
 
-    profile = _required_profile_payload()
-    strategies = [
+    jsonc_strategies = [
+        {"id": "duplicate", "instruments": ["BTC/USDT:USDT"]},
+        {"id": "duplicate", "instruments": ["ETH/USDT:USDT"]},
+    ]
+    direct_strategies = [
         {"id": "duplicate", "instrument_ids": ["BTC-USDT"]},
         {"id": "duplicate", "instrument_ids": ["UNKNOWN"]},
     ]
 
     with pytest.raises(SpecValidationError) as error:
         if surface == "complete":
+            profile = _profile_without_instruments()
             load_backtest_spec(
-                json.dumps({"schema_version": 1, **profile, "strategies": strategies})
+                json.dumps({"schema_version": 1, **profile, "strategies": jsonc_strategies})
             )
         elif surface == "composed":
+            profile = _profile_without_instruments()
             compose_backtest_spec(
                 json.dumps({"schema_version": 1, **profile}),
                 [
                     json.dumps({"schema_version": 1, "strategy": strategy})
-                    for strategy in strategies
+                    for strategy in jsonc_strategies
                 ],
             )
         else:
-            BacktestSpec(schema_version=1, strategies=tuple(strategies), **profile)
+            profile = _required_profile_payload()
+            BacktestSpec(schema_version=1, strategies=tuple(direct_strategies), **profile)
 
     assert str(error.value) == "duplicate strategy id: duplicate"
 
@@ -292,24 +315,37 @@ def test_fingerprint_is_stable_under_key_ordering_differences():
     from ohlryn.config import load_backtest_spec
 
     profile = _required_profile_payload()
+    instrument = profile["instruments"][0]
+    profile = _profile_without_instruments()
     left = load_backtest_spec(
         json.dumps(
             {
                 "schema_version": 1,
                 **profile,
-                "strategies": [{"id": "a", "source": {"module": "x", "class": "Y"}}],
+                "strategies": [
+                    {
+                        "id": "a",
+                        "instruments": [instrument],
+                        "source": {"module": "x", "class": "Y"},
+                    }
+                ],
             }
         )
     )
     right = load_backtest_spec(
         json.dumps(
             {
-                "strategies": [{"source": {"class": "Y", "module": "x"}, "id": "a"}],
+                "strategies": [
+                    {
+                        "source": {"class": "Y", "module": "x"},
+                        "id": "a",
+                        "instruments": [dict(reversed(list(instrument.items())))],
+                    }
+                ],
                 "cost_model": dict(reversed(list(profile["cost_model"].items()))),
                 "execution_policy": dict(reversed(list(profile["execution_policy"].items()))),
                 "mark_policy": dict(reversed(list(profile["mark_policy"].items()))),
                 "liquidation_policy": dict(reversed(list(profile["liquidation_policy"].items()))),
-                "instruments": [dict(reversed(list(profile["instruments"][0].items())))],
                 "account": dict(reversed(list(profile["account"].items()))),
                 "schema_version": 1,
             }
@@ -322,17 +358,21 @@ def test_fingerprint_is_stable_under_key_ordering_differences():
 def test_fingerprint_canonicalizes_equal_int_and_float_values_recursively():
     from ohlryn.config import load_backtest_spec
 
-    left = _required_profile_payload()
+    left_instrument = {**_required_profile_payload()["instruments"][0], "multiplier": 1}
+    left = _profile_without_instruments()
     left["account"]["initial_cash"] = 10_000
-    left["instruments"][0]["multiplier"] = 1
     left["data"] = {"nested": {"limit": 5, "zero": 0}}
-    left["strategies"] = [{"id": "a", "params": {"window": 10, "threshold": 1}}]
+    left["strategies"] = [
+        {"id": "a", "instruments": [left_instrument], "params": {"window": 10, "threshold": 1}}
+    ]
 
-    right = _required_profile_payload()
+    right_instrument = {**_required_profile_payload()["instruments"][0], "multiplier": 1.0}
+    right = _profile_without_instruments()
     right["account"]["initial_cash"] = 10_000.0
-    right["instruments"][0]["multiplier"] = 1.0
     right["data"] = {"nested": {"limit": 5.0, "zero": -0.0}}
-    right["strategies"] = [{"id": "a", "params": {"window": 10.0, "threshold": 1.0}}]
+    right["strategies"] = [
+        {"id": "a", "instruments": [right_instrument], "params": {"window": 10.0, "threshold": 1.0}}
+    ]
 
     left_spec = load_backtest_spec(json.dumps({"schema_version": 1, **left}))
     right_spec = load_backtest_spec(json.dumps({"schema_version": 1, **right}))
@@ -344,10 +384,14 @@ def test_fingerprint_canonicalizes_equal_int_and_float_values_recursively():
 def test_backtest_spec_equality_distinguishes_json_bool_from_numeric_values():
     from ohlryn.config import BacktestSpec, load_backtest_spec
 
-    boolean_profile = _required_profile_payload()
-    boolean_profile["strategies"] = [{"id": "a", "params": {"flag": True}}]
-    numeric_profile = _required_profile_payload()
-    numeric_profile["strategies"] = [{"id": "a", "params": {"flag": 1}}]
+    boolean_profile = _profile_without_instruments()
+    boolean_profile["strategies"] = [
+        {"id": "a", "instruments": ["BTC/USDT:USDT"], "params": {"flag": True}}
+    ]
+    numeric_profile = _profile_without_instruments()
+    numeric_profile["strategies"] = [
+        {"id": "a", "instruments": ["BTC/USDT:USDT"], "params": {"flag": 1}}
+    ]
 
     boolean_spec = load_backtest_spec(json.dumps({"schema_version": 1, **boolean_profile}))
     numeric_spec = load_backtest_spec(json.dumps({"schema_version": 1, **numeric_profile}))
@@ -481,8 +525,8 @@ def test_fingerprint_defensively_rejects_over_limit_integer_state():
         json.dumps(
             {
                 "schema_version": 1,
-                **_required_profile_payload(),
-                "strategies": [{"id": "a"}],
+                **_profile_without_instruments(),
+                "strategies": [{"id": "a", "instruments": ["BTC/USDT:USDT"]}],
             }
         )
     )
@@ -499,8 +543,8 @@ def test_fingerprint_defensively_rejects_non_utf8_state_after_hostile_mutation()
         json.dumps(
             {
                 "schema_version": 1,
-                **_required_profile_payload(),
-                "strategies": [{"id": "a"}],
+                **_profile_without_instruments(),
+                "strategies": [{"id": "a", "instruments": ["BTC/USDT:USDT"]}],
             }
         )
     )
@@ -538,8 +582,8 @@ def test_fingerprint_translates_unexpected_json_serialization_errors():
         json.dumps(
             {
                 "schema_version": 1,
-                **_required_profile_payload(),
-                "strategies": [{"id": "a"}],
+                **_profile_without_instruments(),
+                "strategies": [{"id": "a", "instruments": ["BTC/USDT:USDT"]}],
             }
         )
     )
@@ -580,8 +624,8 @@ def test_canonical_spec_operations_translate_hostile_cycle_recursion(operation):
         json.dumps(
             {
                 "schema_version": 1,
-                **_required_profile_payload(),
-                "strategies": [{"id": "a"}],
+                **_profile_without_instruments(),
+                "strategies": [{"id": "a", "instruments": ["BTC/USDT:USDT"]}],
             }
         )
     )
@@ -668,6 +712,6 @@ def test_compose_normalizes_non_sequence_strategy_documents(strategy_texts):
 def test_compose_normalizes_non_string_strategy_document_items(strategy_text):
     from ohlryn.config import SpecValidationError, compose_backtest_spec
 
-    profile = json.dumps({"schema_version": 1, **_required_profile_payload()})
+    profile = json.dumps({"schema_version": 1, **_profile_without_instruments()})
     with pytest.raises(SpecValidationError, match="strategy config 0 text.*string"):
         compose_backtest_spec(profile, [strategy_text])

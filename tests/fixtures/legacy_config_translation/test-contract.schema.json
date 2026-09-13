@@ -451,7 +451,6 @@
       "type": "object",
       "required": [
         "account",
-        "instruments",
         "cost_model",
         "calendar",
         "execution_policy",
@@ -463,13 +462,6 @@
       "properties": {
         "account": {
           "$ref": "#/$defs/normalizedAccount"
-        },
-        "instruments": {
-          "type": "array",
-          "items": {
-            "$ref": "https://ohlryn.github.io/ohlryn/schemas/backtest/v1/common.schema.json#/$defs/instrument"
-          },
-          "minItems": 1
         },
         "cost_model": {
           "$ref": "https://ohlryn.github.io/ohlryn/schemas/backtest/v1/common.schema.json#/$defs/costModel"
@@ -531,10 +523,9 @@
     "instrumentBinding": {
       "type": "array",
       "items": {
-        "$ref": "#/$defs/nonBlankString"
+        "$ref": "https://ohlryn.github.io/ohlryn/schemas/backtest/v1/common.schema.json#/$defs/instrument"
       },
-      "minItems": 1,
-      "uniqueItems": true
+      "minItems": 1
     },
     "rawFieldName": {
       "enum": [

@@ -9,15 +9,6 @@
       "short_enabled": false
     }
   },
-  "instruments": [
-    {
-      "id": "BTC-USDT",
-      "currency": "BTC",
-      "settlement_currency": "USDT",
-      "type": "perpetual",
-      "multiplier": 1
-    }
-  ],
   "cost_model": {
     "commission": {
       "enabled": true,
@@ -57,8 +48,14 @@
     {
       "calendar": "always_open",
       "id": "demo",
-      "instrument_ids": [
-        "BTC-USDT"
+      "instruments": [
+        {
+          "id": "BTC-USDT",
+          "currency": "BTC",
+          "settlement_currency": "USDT",
+          "type": "perpetual",
+          "multiplier": 1
+        }
       ],
       "params": {
         "window": 20,

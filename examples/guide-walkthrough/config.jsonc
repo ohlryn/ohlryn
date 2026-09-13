@@ -16,37 +16,18 @@
     }
   },
 
-  // One spot instrument and one perpetual. The perpetual's id carries its
-  // settlement currency after `:`, which is also what makes it accrue funding.
-  "instruments": [
-    {
-      "id": "DEMO/USDT",
-      "currency": "DEMO",
-      "settlement_currency": "USDT",
-      "type": "spot",
-      "multiplier": 1
-    },
-    {
-      "id": "DEMOPERP/USDT:USDT",
-      "currency": "DEMOPERP",
-      "settlement_currency": "USDT",
-      "type": "perpetual",
-      "multiplier": 1
-    }
-  ],
-
   // All three components are stated even when one is off. Commission and
-  // slippage rates are decimal fractions: 0.0006 is 6 basis points. Funding
-  // has no configured rate; enabling it consumes the observed 8h series.
+  // slippage are decimal-fraction rates: 0.0006 is 6 basis points. Funding has
+  // no configured rate; enabling it consumes the observed 8h series.
   "cost_model": {
-    "commission": {"enabled": true, "model": "proportional", "rate": 0.0006},
-    "slippage": {"enabled": true, "model": "proportional", "rate": 0.0002},
-    "funding": {"enabled": true}
+    "commission": 0.0006,
+    "slippage": 0.0002,
+    "funding": true
   },
 
   "execution_policy": {"event_order": "candle_event_order_v1"},
-  "mark_policy": {"policy": "position_worst"},
-  "liquidation_policy": {"maintenance_margin_rate": 0.005},
+  "mark_policy": "position_worst",
+  "liquidation_policy": 0.005,
 
   // Where the candles are. The run window is left unstated, so the run walks
   // whatever the files hold.
@@ -57,7 +38,9 @@
     {
       "id": "crossover-spot",
       "class_name": "CrossoverStrategy",
-      "instrument_ids": ["DEMO/USDT"],
+      // A bare id in canonical BASE/QUOTE form derives currency,
+      // settlement_currency, and type (spot, since there is no `:` suffix).
+      "instruments": ["DEMO/USDT"],
       "timeframe": "1d",
       // Which sessions these instruments have candles in. Stated here rather
       // than once for the run, because choosing what to trade is the strategy's
@@ -85,7 +68,10 @@
       // A different class: the same crossover, plus the open-interest series
       // this instrument has a file for.
       "class_name": "OpenInterestCrossoverStrategy",
-      "instrument_ids": ["DEMOPERP/USDT:USDT"],
+      // The `:USDT` settlement suffix is also what makes this instrument
+      // accrue funding, and what makes the derived type perpetual rather
+      // than spot.
+      "instruments": ["DEMOPERP/USDT:USDT"],
       "timeframe": "1d",
       "calendar": "always_open",
       // Half the shared account is this strategy's to spend.

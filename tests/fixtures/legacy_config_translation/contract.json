@@ -49,14 +49,14 @@
       "disposition": "explicit-context",
       "target": "adapter_context.strategy_instruments",
       "owner": "adapter-context",
-      "reason": "references must resolve through the explicit profile registry"
+      "reason": "each declared pair carries its own fully-resolved instrument metadata; strategies sharing an id must agree on identical declarations"
     },
     {
       "name": "pair_universe",
       "disposition": "explicit-context",
-      "target": "profile.instruments",
-      "owner": "profile",
-      "reason": "the normalized profile is the sole instrument registry owner"
+      "target": "strategy_records[].instruments",
+      "owner": "adapter-context",
+      "reason": "each strategy is the sole owner of its own instrument declarations; a separate universe-level list is unsupported"
     },
     {
       "name": "strategy_params",
@@ -152,9 +152,9 @@
     {
       "name": "market_type",
       "disposition": "explicit-context",
-      "target": "profile.instruments",
-      "owner": "profile",
-      "reason": "instrument type must be explicit in the profile registry"
+      "target": "strategy_records[].instruments[].type",
+      "owner": "adapter-context",
+      "reason": "instrument type must be explicit within each strategy's own instrument declaration, not a separate top-level override"
     },
     {
       "name": "exchange",
@@ -308,7 +308,6 @@
   ],
   "profile_owned_fields": [
     "account",
-    "instruments",
     "cost_model",
     "calendar",
     "execution_policy",

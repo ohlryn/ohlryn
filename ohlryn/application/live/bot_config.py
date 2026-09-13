@@ -28,11 +28,15 @@ from typing import Any
 
 from ohlryn.application.live.documents import require_exact_schema_version
 from ohlryn.application.live.errors import LiveConfigError
-from ohlryn.config import parse_jsonc
+
+# One document, one ``schema_version`` field -- read here for the live half and
+# by ``load_backtest_spec`` for the backtest half. Declaring a second literal
+# here would need it bumped in lockstep by hand forever; importing the one the
+# backtest side owns makes that impossible to forget.
+from ohlryn.config import SCHEMA_VERSION, parse_jsonc
 from ohlryn.live import TimeInForce
 from ohlryn.models.trade import OrderType
 
-SCHEMA_VERSION = 1
 EVENT_ORDER = "candle_event_order_v1"
 
 #: The two order modes. ``disabled`` is not a default a caller may drift out of
@@ -40,13 +44,15 @@ EVENT_ORDER = "candle_event_order_v1"
 #: fingerprints still match what is about to trade.
 ORDER_MODES = ("disabled", "enabled")
 
+#: ``instruments`` is deliberately absent: it is no longer a top-level document
+#: field. Each strategy states the instruments it trades under its own
+#: ``instruments`` key, read by ``shared_config.strategy_settings``.
 _TOP_LEVEL_FIELDS = frozenset(
     {
         "schema_version",
         "workspace",
         "account",
         "venue",
-        "instruments",
         "cost_model",
         "execution_policy",
         "mark_policy",

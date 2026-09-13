@@ -2,7 +2,7 @@
   "schema_version": 1,
   "strategy": {
     "id": "demo",
-    "instrument_ids": ["BTC-USDT"],
+    "instruments": ["BTC/USDT:USDT"],
     "source": {"module": "strategies.demo", "class": "Demo"},
     "params": {"window": 20}
   }

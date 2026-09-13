@@ -161,23 +161,19 @@ example directory. Its demo connector is offline and orders stay disabled:
       "secret_key_env": "OHLRYN_DEMO_SECRET_KEY"
     }
   },
-  "instruments": [
-    {"id": "BTC/USDT:USDT", "currency": "BTC", "settlement_currency": "USDT",
-     "type": "perpetual", "multiplier": 1}
-  ],
   "execution_policy": {"event_order": "candle_event_order_v1"},
   "cost_model": {
-    "commission": {"enabled": true, "model": "proportional", "rate": 0.0005},
-    "slippage": {"enabled": false, "model": "none", "rate": 0},
-    "funding": {"enabled": false}
+    "commission": 0.0005,
+    "slippage": false,
+    "funding": false
   },
-  "mark_policy": {"policy": "position_worst"},
-  "liquidation_policy": {"maintenance_margin_rate": 0.005},
+  "mark_policy": "position_worst",
+  "liquidation_policy": 0.005,
   "data": {"dir": "data", "exchange": "demo", "market_type": "crypto"},
   "runtime": {"directory": "runtime", "tick_interval_seconds": 1, "orders": "disabled"},
   "strategies": [{
     "id": "demo-momentum", "class_name": "MomentumStrategy",
-    "instrument_ids": ["BTC/USDT:USDT"], "calendar": "always_open",
+    "instruments": ["BTC/USDT:USDT"], "calendar": "always_open",
     "data_requirements": {
       "primary_timeframe": "1h", "informative_timeframes": [],
       "required_history_bars": 200, "event_timing": "closed-candle-only"
@@ -249,7 +245,7 @@ Both modes read it. The following is one entry, not a standalone config:
   "id": "momentum-btc",
   "class_name": "MomentumStrategy",
   "strategy_params": {"lookback": 20, "stake_amount": 100.0},
-  "instrument_ids": ["BTC/USDT:USDT"],
+  "instruments": ["BTC/USDT:USDT"],
   "calendar": "always_open",
   "data_requirements": {
     "primary_timeframe": "1h",
@@ -267,7 +263,7 @@ Both modes read it. The following is one entry, not a standalone config:
 | `id` | The stable identity of this strategy, used in order ids and reports |
 | `class_name` | The `IStrategy` **class name**, selected from `workspace/strategies` |
 | `strategy_params` | Values assigned onto the class attributes it declares. A name it does not declare is refused |
-| `instrument_ids` | What it trades |
+| `instruments` | What it trades. A bare id in canonical `BASE/QUOTE`/`BASE/QUOTE:QUOTE` form or a full instrument object |
 | `calendar` | Which sessions it may trade in. Defaults to `always_open` |
 | `data_requirements.primary_timeframe` | The candles it decides on |
 | `data_requirements.informative_timeframes` | Coarser frames it also reads. Each is refreshed at its declared history budget |
@@ -362,7 +358,7 @@ neither level declares one, the live driver keeps the strategy's existing
 `OrderSpec` behavior. `live doctor`, venue capability validation, the driver,
 and verified identity all use this same effective policy.
 
-A strategy states exactly one of fixed `instrument_ids` and
+A strategy states exactly one of fixed `instruments` and
 `instrument_universe`. A dynamic universe is resolved from the catalog the
 initialized exchange connector publishes, refreshed at the declared cadence,
 and logged with a deterministic `sha256:` snapshot identity. Instruments that
@@ -370,9 +366,10 @@ leave the selector are retained only while this strategy still owns a position
 or pending order. External/manual positions and orders are observed but never
 adopted, cancelled, flattened, or used to halt all trading.
 
-Backtest resolves the same selector over the document's declared instrument
-registry, treating that registry as the reproducible historical catalog
-snapshot while preserving the selector itself in the resolved run manifest.
+Backtest resolves the same selector over every instrument declared across the
+run's strategies, treating that combined set as the reproducible historical
+catalog snapshot while preserving the selector itself in the resolved run
+manifest.
 
 For declarative `LIMIT`, `time_in_force` is required and is preserved through
 the intent, checkpoint, and connector request. `live doctor` rejects a venue

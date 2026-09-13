@@ -229,13 +229,35 @@ def _validate_envelope_stable_keys(envelope: Mapping[str, object]) -> None:
 
 
 def _resolved_expected_output(value: Mapping[str, object]) -> dict[str, object]:
-    expected = copy.deepcopy(value)
+    """Project the translator's authored output into ohlryn's resolved shape.
+
+    ``load_backtest_spec`` folds each strategy's own ``instruments`` into one
+    deduplicated top-level registry and replaces the strategy's authored
+    ``instruments`` with the resolved ``instrument_ids`` -- the same
+    resolution ``ohlryn.config._resolve_strategy_instruments`` performs. This
+    mirrors that so the canonical snapshot can be compared directly.
+    """
+
+    expected = copy.deepcopy(dict(value))
     expected["calendar"] = {
         "id": "always_open",
         "kind": "always_open",
         "version": "1",
         "timezone": "UTC",
     }
+    registry: dict[str, dict[str, object]] = {}
+    resolved_strategies = []
+    for strategy in expected["strategies"]:
+        strategy = dict(strategy)
+        declared_instruments = strategy.pop("instruments")
+        instrument_ids = []
+        for instrument in declared_instruments:
+            registry[instrument["id"]] = instrument
+            instrument_ids.append(instrument["id"])
+        strategy["instrument_ids"] = instrument_ids
+        resolved_strategies.append(strategy)
+    expected["strategies"] = resolved_strategies
+    expected["instruments"] = list(registry.values())
     return expected
 
 
@@ -452,9 +474,11 @@ def _fail(category: str, path: str, source_id: str | None = None) -> None:
     raise TranslationFailure(category, path, source_id)
 
 
-def _require_mapping(value: object, category: str, path: str) -> dict[str, object]:
+def _require_mapping(
+    value: object, category: str, path: str, source_id: str | None = None
+) -> dict[str, object]:
     if not isinstance(value, dict):
-        _fail(category, path)
+        _fail(category, path, source_id)
     return value
 
 
@@ -580,22 +604,6 @@ def _validate_closed_profile(profile: dict[str, object], contract: Mapping[str, 
             _reject_unexpected_fields(rate, rate_fields, path)
             _require_fields(rate, rate_fields, path)
 
-    instruments = profile["instruments"]
-    if not isinstance(instruments, list) or not instruments:
-        _fail("missing_required", "$.profile.instruments")
-    instrument_fields = {
-        "id",
-        "currency",
-        "settlement_currency",
-        "type",
-        "multiplier",
-    }
-    for index, instrument_value in enumerate(instruments):
-        path = f"$.profile.instruments[{index}]"
-        instrument = _require_mapping(instrument_value, "invalid_record", path)
-        _reject_unexpected_fields(instrument, instrument_fields, path)
-        _require_fields(instrument, instrument_fields, path)
-
     cost_model = _require_mapping(profile["cost_model"], "invalid_record", "$.profile.cost_model")
     cost_fields = {"commission", "slippage", "funding"}
     _reject_unexpected_fields(cost_model, cost_fields, "$.profile.cost_model")
@@ -691,7 +699,7 @@ def _translate_test_only(
         _fail("invalid_record", "$.strategy_records")
     source_ids: list[str] = []
     normalized_records: list[tuple[str, dict[str, object]]] = []
-    translator_owned_strategy_fields = {"id", "instrument_ids"}
+    translator_owned_strategy_fields = {"id", "instruments"}
     profile_owned_fields = set(contract["profile_owned_fields"])
     for index, value in enumerate(records):
         path = f"$.strategy_records[{index}]"
@@ -793,47 +801,45 @@ def _translate_test_only(
         if origins[field] != expected_origins[field]:
             _fail("invalid_record", f"{origin_path}.{field}")
 
-    instruments = profile["instruments"]
-    if not isinstance(instruments, list):
-        _fail("invalid_record", "$.profile.instruments")
-    registry_ids = {
-        instrument.get("id") for instrument in instruments if isinstance(instrument, dict)
-    }
     expected_market = {
         "calendar_id": profile["calendar"],
         "timeframe": profile["data"].get("timeframe"),
     }
 
+    instrument_fields = {"id", "currency", "settlement_currency", "type", "multiplier"}
+    instrument_required_fields = {"id", "currency", "settlement_currency", "type"}
+    instrument_registry: dict[str, dict[str, object]] = {}
+
     strategies = []
     for source_id, payload in normalized_records:
-        instrument_ids = instrument_bindings[source_id]
-        if not isinstance(instrument_ids, list) or not instrument_ids:
+        declared_instruments = instrument_bindings[source_id]
+        if not isinstance(declared_instruments, list) or not declared_instruments:
             _fail(
                 "missing_context",
                 f"$.adapter_context.strategy_instruments.{source_id}",
                 source_id,
             )
-        seen_instruments: set[str] = set()
-        for index, instrument_id in enumerate(instrument_ids):
+        seen_instrument_ids: set[str] = set()
+        resolved_instruments: list[dict[str, object]] = []
+        for index, instrument_value in enumerate(declared_instruments):
+            path = f"$.adapter_context.strategy_instruments.{source_id}[{index}]"
+            instrument = _require_mapping(instrument_value, "invalid_record", path, source_id)
+            _reject_unexpected_fields(instrument, instrument_fields, path, source_id)
+            _require_fields(instrument, instrument_required_fields, path, source_id)
+            instrument_id = instrument["id"]
             if not isinstance(instrument_id, str) or not instrument_id.strip():
-                _fail(
-                    "unresolved_reference",
-                    f"$.adapter_context.strategy_instruments.{source_id}[{index}]",
-                    source_id,
-                )
-            if instrument_id in seen_instruments:
-                _fail(
-                    "unresolved_reference",
-                    f"$.adapter_context.strategy_instruments.{source_id}[{index}]",
-                    source_id,
-                )
-            seen_instruments.add(instrument_id)
-            if instrument_id not in registry_ids:
-                _fail(
-                    "unresolved_reference",
-                    f"$.adapter_context.strategy_instruments.{source_id}[{index}]",
-                    source_id,
-                )
+                _fail("invalid_record", f"{path}.id", source_id)
+            if instrument_id in seen_instrument_ids:
+                _fail("unresolved_reference", path, source_id)
+            seen_instrument_ids.add(instrument_id)
+            # Sharing an id across strategies is allowed, but only when every
+            # strategy's declaration resolves to identical metadata -- a
+            # mismatch is the document contradicting itself.
+            existing = instrument_registry.get(instrument_id)
+            if existing is not None and existing != instrument:
+                _fail("unresolved_reference", path, source_id)
+            instrument_registry[instrument_id] = instrument
+            resolved_instruments.append(copy.deepcopy(instrument))
         market = _require_mapping(
             market_bindings[source_id],
             "invalid_record",
@@ -862,7 +868,7 @@ def _translate_test_only(
         strategies.append(
             {
                 "id": source_id,
-                "instrument_ids": instrument_ids,
+                "instruments": resolved_instruments,
                 **payload,
                 "calendar": market["calendar_id"],
             }
@@ -1255,7 +1261,22 @@ def test_translation_rejects_source_ids_outside_run_manifest_stable_key_boundary
         ),
         (
             ["adapter_context", "strategy_instruments", "source-one"],
-            ["SYNTH-A", "SYNTH-A"],
+            [
+                {
+                    "id": "SYNTH-A",
+                    "currency": "ASSET",
+                    "settlement_currency": "UNIT",
+                    "type": "synthetic",
+                    "multiplier": 1,
+                },
+                {
+                    "id": "SYNTH-A",
+                    "currency": "ASSET",
+                    "settlement_currency": "UNIT",
+                    "type": "synthetic",
+                    "multiplier": 1,
+                },
+            ],
             {
                 "category": "unresolved_reference",
                 "path": "$.adapter_context.strategy_instruments.source-one[1]",
@@ -1325,7 +1346,15 @@ def test_representable_raw_semantics_have_accurate_executable_targets() -> None:
         assert translated["data"] == case["expected_profile_data"], case["name"]
         assert translated["strategies"][0] == {
             "id": "source-one",
-            "instrument_ids": ["SYNTH-A"],
+            "instruments": [
+                {
+                    "id": "SYNTH-A",
+                    "currency": "ASSET",
+                    "settlement_currency": "UNIT",
+                    "type": "synthetic",
+                    "multiplier": 1,
+                }
+            ],
             **case["expected_strategy_payload"],
             # Written onto the strategy, which is where the canonical document
             # states it.
@@ -1445,7 +1474,15 @@ def test_invalid_context_binding_keys_are_sanitized_in_safe_failure_records() ->
     contract = _load_json(CONTRACT_PATH)
     cases = _load_json(CASES_PATH)
     binding_values = {
-        "strategy_instruments": ["SYNTH-A"],
+        "strategy_instruments": [
+            {
+                "id": "SYNTH-A",
+                "currency": "ASSET",
+                "settlement_currency": "UNIT",
+                "type": "synthetic",
+                "multiplier": 1,
+            }
+        ],
         "strategy_markets": {"calendar_id": "calendar-neutral", "timeframe": "1h"},
         "strategy_source_fields": ["strategy_name"],
     }
@@ -1502,7 +1539,17 @@ def test_provenance_is_split_by_semantic_owner_and_tracks_profile_origins() -> N
         "profile_field_origins",
     ]
     assert cases["base_envelope"]["adapter_context"] == {
-        "strategy_instruments": {"source-one": ["SYNTH-A"]},
+        "strategy_instruments": {
+            "source-one": [
+                {
+                    "id": "SYNTH-A",
+                    "currency": "ASSET",
+                    "settlement_currency": "UNIT",
+                    "type": "synthetic",
+                    "multiplier": 1,
+                }
+            ]
+        },
         "strategy_markets": {"source-one": {"calendar_id": "always_open", "timeframe": "1h"}},
         "profile_source_fields": [],
         "strategy_source_fields": {"source-one": ["strategy_name", "timeframe"]},

@@ -82,11 +82,16 @@
       "properties": {
         "id": {"$ref": "../../shared/v1/shared-contracts.schema.json#/$defs/stableId"},
         "class_name": {"$ref": "../../shared/v1/shared-contracts.schema.json#/$defs/nonBlankString"},
-        "instrument_ids": {
+        "instruments": {
           "type": "array",
           "minItems": 1,
           "uniqueItems": true,
-          "items": {"$ref": "../../shared/v1/shared-contracts.schema.json#/$defs/nonBlankString"}
+          "items": {
+            "anyOf": [
+              {"$ref": "../../backtest/v1/common.schema.json#/$defs/instrumentId"},
+              {"$ref": "../../backtest/v1/common.schema.json#/$defs/instrument"}
+            ]
+          }
         },
         "instrument_universe": {"$ref": "#/$defs/instrumentUniverse"},
         "timeframe": {"$ref": "../../shared/v1/shared-contracts.schema.json#/$defs/timeframe"},
@@ -112,8 +117,8 @@
         {"required": ["data_requirements"]}
       ],
       "oneOf": [
-        {"required": ["instrument_ids"], "not": {"required": ["instrument_universe"]}},
-        {"required": ["instrument_universe"], "not": {"required": ["instrument_ids"]}}
+        {"required": ["instruments"], "not": {"required": ["instrument_universe"]}},
+        {"required": ["instrument_universe"], "not": {"required": ["instruments"]}}
       ],
       "additionalProperties": false
     },

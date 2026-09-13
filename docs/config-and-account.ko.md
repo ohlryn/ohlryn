@@ -19,11 +19,12 @@ config에 순서 있는 Strategy config 파일 하나 이상을 더한 것을 �
 `BacktestSpec`으로 해석합니다. 기존의 `ohlryn.config` import는 계속 호환되며
 `ohlryn.backtest.spec`의 정확한 canonical 타입 객체를 재수출합니다.
 
-현재 스키마는 `schema_version: 1`입니다. Profile config가 account, instrument
-registry, cost model, calendar, execution policy, mark policy, liquidation
-policy, data, workspace 입력을 소유합니다. Strategy config 파일은 `strategy`
-페이로드 하나만 소유하며, strategy config 파일에 있는 profile 소유 필드는 알 수
-없는 top-level 필드로 거부됩니다.
+현재 스키마는 `schema_version: 1`입니다. Profile config가 account, cost model,
+calendar, execution policy, mark policy, liquidation policy, data, workspace
+입력을 소유합니다. instrument registry는 소유하지 않습니다 — 각 전략이 자신이
+거래하는 종목을 직접 선언합니다. Strategy config 파일은 `strategy` 페이로드
+하나만 소유하며, strategy config 파일에 있는 profile 소유 필드는 알 수 없는
+top-level 필드로 거부됩니다.
 
 Field별 허용값과 현재 runtime이 실행하는 더 좁은 범위는
 [backtest config field reference](backtest-config-reference.md)를 참고하세요.
@@ -69,15 +70,6 @@ entry나 성공 artifact로 기록되지 않습니다.
       ],
     },
   },
-  "instruments": [
-    {
-      "id": "BTC-USD",
-      "currency": "BTC",
-      "settlement_currency": "USD",
-      "type": "perpetual",
-      "multiplier": 1,
-    },
-  ],
   "cost_model": {
     "commission": {"enabled": true, "model": "proportional", "rate": 0.0004},
     "slippage": {"enabled": true, "model": "proportional", "rate": 0.0002},
@@ -94,21 +86,36 @@ entry나 성공 artifact로 기록되지 않습니다.
     "maintenance_margin_rate": 0,
   },
   "strategies": [
-    {"id": "demo", "instrument_ids": ["BTC-USD"]},
+    {
+      "id": "demo",
+      "instruments": [
+        {
+          "id": "BTC-USD",
+          "currency": "BTC",
+          "settlement_currency": "USD",
+          "type": "perpetual",
+          "multiplier": 1,
+        },
+      ],
+    },
   ],
 }
 ```
 
-전략 페이로드가 `instrument_ids`를 진술하면, 그것은 profile 등록부에 존재하는
-유일하고 비어 있지 않은 ID의 배열이어야 합니다. 기존 공개 계약이 거기서 종목
-소유를 진술하지 않는 전략과의 호환을 위해 이 필드는 선택으로 남습니다. 실행
-가능한 `BacktestSpec`은 전략 하나와 종목 하나를 최소로 요구합니다.
+전략의 `instruments` 배열 항목은 canonical `BASE/QUOTE`(spot) 또는
+`BASE/QUOTE:QUOTE`(linear perpetual) 형태의 bare id 문자열(currency·
+settlement_currency·type을 id 자체에서 유도)이거나, 그 문법 밖의 id(여기 `BTC-USD`
+처럼)나 1이 아닌 `multiplier`를 위한 위와 같은 완전한 객체입니다. 비어 있지
+않은 배열이어야 하고 중복 ID를 가질 수 없습니다. 두 전략이 같은 종목 id를
+선언할 수 있지만, 두 선언이 해석하는 메타데이터가 정확히 일치할 때만
+허용됩니다. 실행 가능한 `BacktestSpec`은 어느 전략에서든 종목 하나가 선언되어
+있기를 최소로 요구합니다.
 
-## 종목 등록부가 결정하는 것
+## 종목 선언이 결정하는 것
 
-`instruments[]`는 실행이 적어만 두고 무시하는 provenance가 아닙니다. 엔진이
+종목은 실행이 적어만 두고 무시하는 provenance가 아닙니다. 엔진이
 직접 읽으며, 거래하라고 받은 종목의 metadata를 지어내지 않습니다. 거래하는
-종목이 등록부에 없는 실행은 캔들을 걷기 전에 거부됩니다.
+종목이 선언에 없는 실행은 캔들을 걷기 전에 거부됩니다.
 
 **`multiplier`는 선택값이며, 부재는 1이 아닙니다.** 지원하는 어느 venue도 contract
 multiplier를 발행하지 않으므로, 이를 필수로 두면 모든 문서가 들은 적 없는 계약 관례를
@@ -158,6 +165,16 @@ notional로 사고, 같은 수수료를 내고, 같은 손익을 실현합니다
 요율은 롱이 지불하고 숏이 수취하고 음의 요율은 그 방향을 뒤집습니다. 비용이 0인
 런은 수수료와 슬리피지를 `enabled: false`, `model: "none"`, `rate: 0`으로,
 funding을 `enabled: false`로 진술합니다.
+
+**축약형.** `cost_model.commission`/`slippage`, `mark_policy`,
+`liquidation_policy`는 각각 동일한 typed 값으로 해석되는 스칼라 형태도
+받아들입니다 — 부호 있는 숫자는 그 rate로 commission/slippage 컴포넌트를
+활성화하고(`"commission": 0.0004`), `false`는 비활성화합니다. `funding`은 bare
+`true`/`false`를, `mark_policy`는 bare policy 이름(`"mark_policy":
+"position_worst"`)을, `liquidation_policy`는 bare maintenance-margin-rate
+숫자(`"liquidation_policy": 0`)를 받아들입니다. 위에 보인 명시적 객체 형태도
+계속 완전히 지원됩니다 — 축약형은 대체가 아니라 추가이며, 한 문서에서 두 형태를
+자유롭게 섞어 쓸 수 있습니다.
 
 지원되는 FX 변환 모델은 `external_series` 하나뿐입니다. 혼합 정산 통화마다
 `from_currency` → 리포트 `to_currency`의 정확한 방향 경로가 필요합니다. 역방향

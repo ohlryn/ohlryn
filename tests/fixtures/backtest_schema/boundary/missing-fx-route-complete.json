@@ -5,9 +5,6 @@
     "initial_cash": 10000,
     "margin": {"policy": "cash", "max_leverage": 1, "short_enabled": false}
   },
-  "instruments": [
-    {"id": "BTC-USD", "currency": "BTC", "settlement_currency": "USD", "type": "perpetual", "multiplier": 1}
-  ],
   "cost_model": {
     "commission": {"enabled": false, "model": "none", "rate": 0},
     "slippage": {"enabled": false, "model": "none", "rate": 0},
@@ -16,5 +13,7 @@
   "execution_policy": {"event_order": "candle_event_order_v1"},
   "mark_policy": {"policy": "position_worst"},
   "liquidation_policy": {"maintenance_margin_rate": 0},
-  "strategies": [{"calendar": "always_open","id": "demo", "instrument_ids": ["BTC-USD"]}]
+  "strategies": [{"calendar": "always_open", "id": "demo", "instruments": [
+    {"id": "BTC-USD", "currency": "BTC", "settlement_currency": "USD", "type": "perpetual", "multiplier": 1}
+  ]}]
 }

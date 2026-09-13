@@ -5,9 +5,6 @@
     "initial_cash": 10000,
     "margin": {"policy": "cash", "max_leverage": 1, "short_enabled": false}
   },
-  "instruments": [
-    {"id": "BTC-USDT", "currency": "BTC", "settlement_currency": "USDT", "type": "perpetual", "multiplier": 1}
-  ],
   "cost_model": {
     "commission": {"enabled": false, "model": "none", "rate": 0},
     "slippage": {"enabled": false, "model": "none", "rate": 0},

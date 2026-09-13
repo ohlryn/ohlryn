@@ -33,7 +33,13 @@ from typing import Any
 
 from ohlryn.application.live.bot_config import EVENT_ORDER, LiveOrderPolicy
 from ohlryn.application.live.errors import LiveConfigError
+from ohlryn.backtest.spec import SpecValidationError, _coerce_instrument
 from ohlryn.calendar import TradingCalendar, get_calendar
+
+# Re-exported from the one place the shared document's schema_version is owned,
+# so this module cannot drift from what ``load_backtest_spec`` and
+# ``bot_config`` expect on the same field. See ``bot_config``'s import for why.
+from ohlryn.config import SCHEMA_VERSION
 from ohlryn.data import parse_timeframe
 from ohlryn.live import InstrumentCatalogSnapshot
 
@@ -56,8 +62,6 @@ PROTECTIVE_PLACEMENTS = ("local", "venue", "both")
 #: requirement document naming another would be describing a different
 #: relationship between a candle and a decision.
 CLOSED_CANDLE_ONLY = "closed-candle-only"
-
-SCHEMA_VERSION = 1
 
 _TIMEFRAME = re.compile(r"^[1-9][0-9]*[smhdw]$")
 _DATA_FIELDS = frozenset(
@@ -233,7 +237,7 @@ _ENTRY_FIELDS = frozenset(
     {
         "id",
         "class_name",
-        "instrument_ids",
+        "instruments",
         "instrument_universe",
         "timeframe",
         "data_requirements",
@@ -271,6 +275,11 @@ def strategy_settings(
 
     strategy_id = _text(entry.get("id"), "bot config strategy id")
     label = f"strategy {strategy_id!r}"
+    if "instrument_ids" in entry:
+        raise LiveConfigError(
+            f"{label} instrument_ids is no longer supported; declare this strategy's "
+            "instruments directly under its own instruments field"
+        )
     _closed(entry, _ENTRY_FIELDS, label)
     execution = _object(document.get("execution_policy", {}), "bot config execution_policy")
 
@@ -289,7 +298,7 @@ def strategy_settings(
     calendar = _calendar(entry.get("calendar"), label)
 
     requirements = _entry_requirements(entry, label)
-    instrument_ids = _instruments(entry.get("instrument_ids"), label, required=False)
+    instrument_ids = _instruments(entry.get("instruments"), label, required=False)
     instrument_universe = _instrument_universe(entry.get("instrument_universe"), label)
     if bool(instrument_ids) == (instrument_universe is not None):
         raise LiveConfigError(
@@ -602,14 +611,30 @@ def _safety_limits(value: object, label: str) -> Mapping[str, Any]:
 
 
 def _instruments(value: object, label: str, *, required: bool = True) -> tuple[str, ...]:
+    """This strategy's traded instrument ids, from its own ``instruments``.
+
+    Resolution reuses the backtest side's coercion so a bare id (freqtrade-style
+    ``BASE/QUOTE`` or ``BASE/QUOTE:QUOTE``) or a full instrument object is
+    accepted identically here and in ``load_backtest_spec`` -- one grammar, read
+    by both modes, rather than two that could drift apart. Only the id survives:
+    a live run keys everything else it needs by id, and currency/type/multiplier
+    are the backtest engine's concern.
+    """
+
     if value is None and not required:
         return ()
     if not isinstance(value, list) or not value:
-        raise LiveConfigError(f"{label} requires a non-empty instrument_ids")
-    instruments = tuple(_text(entry, f"{label} instrument") for entry in value)
-    if len(set(instruments)) != len(instruments):
+        raise LiveConfigError(f"{label} requires a non-empty instruments list")
+    ids: list[str] = []
+    for entry in value:
+        try:
+            instrument = _coerce_instrument(entry, f"{label} instruments item")
+        except SpecValidationError as exc:
+            raise LiveConfigError(str(exc)) from exc
+        ids.append(instrument.id)
+    if len(set(ids)) != len(ids):
         raise LiveConfigError(f"{label} repeats an instrument")
-    return instruments
+    return tuple(ids)
 
 
 def _timeframe(value: object, label: str) -> str:

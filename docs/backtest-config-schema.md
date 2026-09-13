@@ -29,8 +29,10 @@ Complete config example, including every required typed object. Its root owns
 `data` and `workspace` objects.
 
 A Profile config has the same root as that Complete config with `strategies`
-removed. Composition adds Strategy config files in caller-provided order. For
-example, these are two complete Strategy config documents:
+removed -- and, because instruments are declared inside strategies rather than
+in a run-wide registry, a Profile config never owns an `instruments` field.
+Composition adds Strategy config files in caller-provided order. For example,
+these are two complete Strategy config documents:
 
 `breakout.json`:
 
@@ -39,7 +41,7 @@ example, these are two complete Strategy config documents:
   "schema_version": 1,
   "strategy": {
     "id": "breakout",
-    "instrument_ids": ["BTC-USD"],
+    "instruments": ["BTC/USDT:USDT"],
     "params": {"window": 20}
   }
 }
@@ -52,11 +54,19 @@ example, these are two complete Strategy config documents:
   "schema_version": 1,
   "strategy": {
     "id": "redacted_5f7bfad4f8f43baf",
-    "instrument_ids": ["BTC-USD"],
+    "instruments": ["BTC/USDT:USDT"],
     "params": {"window": 50}
   }
 }
 ```
+
+Each entry in a strategy's `instruments` array is either a bare id in the
+canonical `BASE/QUOTE` (spot) or `BASE/QUOTE:QUOTE` (linear perpetual) form --
+currency, settlement currency, and type are derived from the id itself, as
+`BTC/USDT:USDT` is above -- or the full instrument object (`id`, `currency`,
+`settlement_currency`, `type`, optional `multiplier`) for an id outside that
+grammar or a non-unit multiplier. Two strategies may declare the same
+instrument id; the runtime requires their resolved metadata to agree exactly.
 
 The order passed to the runtime is explicit:
 
@@ -123,7 +133,7 @@ registry = Registry().with_resources(
 )
 strategy_config = {
     "schema_version": 1,
-    "strategy": {"id": "demo", "instrument_ids": ["BTC-USD"]},
+    "strategy": {"id": "demo", "instruments": ["BTC/USDT:USDT"]},
 }
 Draft202012Validator(
     schemas["strategy-config.schema.json"], registry=registry
@@ -145,15 +155,29 @@ unknown fields. `calendar` is one of the five registry IDs. Strategy payloads
 and the optional `data` and `workspace` objects remain open
 JSON objects by design.
 
+`cost_model.commission`, `cost_model.slippage`, `cost_model.funding`,
+`mark_policy`, and `liquidation_policy` each accept the explicit typed object
+shown in the Complete config example, or the equivalent scalar shorthand
+described in [Configuration, account and costs](config-and-account.md): a
+signed number or `false` for a cost component, `false` or `true` for funding, a
+bare policy name for `mark_policy`, and a bare maintenance-margin-rate number
+for `liquidation_policy`. Both forms resolve to the identical typed value at
+runtime; the schema accepts either.
+
 The schemas express the structural rules that JSON Schema can represent:
 
 - exact enums and positive/non-negative numeric ranges;
-- non-empty arrays for Complete config strategies and Profile config instruments;
+- non-empty arrays for Complete config strategies and each strategy's own
+  instruments;
 - exact commission/slippage enabled/model/rate coupling, signed commission and
-  non-negative slippage, plus the funding enabled switch;
-- cash, cross, and isolated margin/risk combinations;
-- `uniqueItems` for strategy `instrument_ids`, complete instrument objects, and
-  complete FX-rate objects.
+  non-negative slippage, plus the funding enabled switch, in both the explicit
+  object and scalar-shorthand forms;
+- cash, cross, and isolated margin/risk combinations, checked against the
+  object form of `mark_policy`/`liquidation_policy` only -- the cross-field
+  check does not evaluate against the shorthand form, which is a documented
+  runtime-only boundary below;
+- `uniqueItems` for one strategy's own `instruments`, complete instrument
+  objects, and complete FX-rate objects.
 
 Schema validation does not enable an engine, loader, CLI, or default values.
 Successful validation means only that an authoring document satisfies this
@@ -172,7 +196,7 @@ floating-point overflow, the 512-digit integer limit, 64-level nesting limit,
 UTF-8 encodability, and cyclic direct-constructor containers. A schema validator
 must not be presented as replacing those checks.
 
-The v1 schemas use `const: 1` for `schema_version`. JSON Schema number equality
+The schemas use `const: 1` for `schema_version`. JSON Schema number equality
 treats `1.0` as integer-equivalent to `1`, while Ohlryn runtime validation
 requires the exact integer value and rejects `1.0`. The fixture manifest records
 this intentional schema-valid/runtime-invalid boundary.
@@ -181,7 +205,12 @@ The following relations also remain runtime-only because they depend on a
 registry, external knowledge, multiple values, or composition history:
 
 - calendar metadata resolution from the selected registry ID;
-- instrument ID uniqueness and strategy membership in the instrument registry;
+- instrument ID uniqueness within one strategy's own instruments, and
+  cross-strategy metadata agreement when two strategies share an id;
+- a bare instrument id's settlement suffix repeating its quote currency
+  (`BTC/USD:USDT` is schema-valid but runtime-rejected);
+- the cash/cross/isolated margin-risk cross-field check against the
+  `mark_policy`/`liquidation_policy` scalar shorthand forms;
 - FX route uniqueness and exact settlement-currency-to-reporting-currency
   coverage;
 - `from_currency != to_currency` within an FX rate;

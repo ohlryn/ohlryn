@@ -440,7 +440,7 @@ def test_live_doctor_accepts_a_dynamic_universe_without_querying_the_exchange(
     config = _offline_run(tmp_path)
     document = json.loads(config.read_text(encoding="utf-8"))
     strategy = document["strategies"][0]
-    strategy.pop("instrument_ids")
+    strategy.pop("instruments")
     strategy["instrument_universe"] = {
         "source": "exchange",
         "quote": "USDT",

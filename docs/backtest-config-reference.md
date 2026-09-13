@@ -39,19 +39,19 @@ only `schema_version` and a single `strategy` payload.
 |---|---:|---|---|
 | `schema_version` | yes | exact integer `1` | **Executed.** Selects the v1 interpretation. `1.0` is schema-valid but runtime-invalid |
 | `account` | yes, Profile/Complete | closed object | Account and reporting assumptions; fields are below |
-| `instruments` | yes, Profile/Complete | non-empty array of unique closed instrument objects | Registry against which strategy `instrument_ids` are checked and from which the engine reads trading metadata |
-| `cost_model` | yes, Profile/Complete | closed object | Commission, slippage, and observed funding switches |
+| `cost_model` | yes, Profile/Complete | closed object; scalar shorthand also accepted per component | Commission, slippage, and observed funding switches |
 | `calendar` | yes, Profile/Complete | one of five IDs | Selects the session profile |
 | `execution_policy` | yes, Profile/Complete | closed object | Selects within-candle event order |
-| `mark_policy` | yes, Profile/Complete | closed object | Selects how open positions are marked for risk |
-| `liquidation_policy` | yes, Profile/Complete | closed object | Supplies the maintenance-margin rate |
+| `mark_policy` | yes, Profile/Complete | closed object; bare policy-name string also accepted | Selects how open positions are marked for risk |
+| `liquidation_policy` | yes, Profile/Complete | closed object; bare rate number also accepted | Supplies the maintenance-margin rate |
 | `data` | no | object; schema-open | Runtime accepts only the fields listed under [Data](#data) |
 | `workspace` | no | object; schema-open | Runtime accepts only the fields listed under [Workspace](#workspace) |
 | `strategies` | yes, Complete only | non-empty array of strategy payloads | Strategies assembled into one shared-account run |
 | `strategy` | yes, Strategy config only | one strategy payload | Added to the composed run in caller-supplied document order |
 
-The current v1 contract still requires the top-level `instruments` registry.
-Putting an ID in `strategies[].instrument_ids` does not create its metadata.
+There is no top-level `instruments` registry. Each strategy declares the
+instruments it trades directly, under `strategies[].instruments` -- see
+[Strategy payloads](#strategy-payloads) and [Instruments](#instruments) below.
 
 ## Account and margin
 
@@ -74,18 +74,26 @@ For exact liquidation behavior, see the
 
 ## Instruments
 
-Every instrument object is closed. `id`, `currency`, `settlement_currency`, and
-`type` are required; `multiplier` is optional. Instrument IDs are the join key
-between config, candle storage, strategy assignment, and run provenance. The
-engine reads this registry directly and refuses a traded ID that is absent from
-it.
+Each strategy's `instruments` array holds a mix of two forms. A **bare id**
+string in canonical `BASE/QUOTE` (spot) or `BASE/QUOTE:QUOTE` (linear
+perpetual, settlement suffix must repeat the quote) form derives `currency`,
+`settlement_currency`, and `type` from itself, with `multiplier` left
+undeclared. A **full object** is required for an id outside that grammar, a
+non-unit `multiplier`, or a `currency` that differs from the id's base; it is
+closed, with `id`, `currency`, `settlement_currency`, and `type` required and
+`multiplier` optional. Instrument IDs are the join key between config, candle
+storage, strategy assignment, and run provenance. The engine reads each
+strategy's declared instruments directly and refuses a traded ID that is
+absent from them. Two strategies may declare the same id only when every
+declaration resolves to identical metadata.
 
 | Field | Required | Accepted value | Runtime status and meaning |
 |---|---:|---|---|
-| `instruments[].id` | yes | non-blank string; IDs must be unique at runtime | **Executed.** Strategy membership and candle lookup key |
-| `instruments[].currency` | yes | non-blank string | **Executed.** Declared underlying used to group positions when `mark_policy.policy` is `underlying_netting`; it is not inferred from the ID |
-| `instruments[].settlement_currency` | yes | non-blank string | **Executed.** Must match `account.settlement_currency` for a runnable engine because the runtime applies no FX conversion |
-| `instruments[].type` | yes | `spot`, `perpetual`, or `synthetic` | **Validated / recorded.** The vocabulary is closed, but the engine does not branch on this field. Funding follows the `:` suffix in the instrument ID and storage behavior follows `data.market_type` |
+| `instruments[]` (bare form) | -- | string matching `BASE/QUOTE` or `BASE/QUOTE:QUOTE` | **Executed.** Derives the full object below from the id itself |
+| `instruments[].id` | yes (full form) | non-blank string; IDs must be unique at runtime | **Executed.** Strategy membership and candle lookup key |
+| `instruments[].currency` | yes (full form) | non-blank string | **Executed.** Declared underlying used to group positions when `mark_policy.policy` is `underlying_netting`; it is not inferred from the ID |
+| `instruments[].settlement_currency` | yes (full form) | non-blank string | **Executed.** Must match `account.settlement_currency` for a runnable engine because the runtime applies no FX conversion |
+| `instruments[].type` | yes (full form) | `spot`, `perpetual`, or `synthetic` | **Validated / recorded.** The vocabulary is closed, but the engine does not branch on this field. Funding follows the `:` suffix in the instrument ID and storage behavior follows `data.market_type` |
 | `instruments[].multiplier` | no | finite number `> 0` or `null` | **Executed when declared.** Base units represented by one contract. Quantity is contracts and notional is `price × quantity × multiplier`; stake sizing divides quantity by the multiplier. Omitted/`null` means no declared contract convention, so arithmetic uses a contract size of `1` |
 
 Tick size, quantity step, minimum quantity, and minimum notional are not v1
@@ -163,7 +171,7 @@ unknown field rather than silently ignoring it.
 |---|---:|---|---|
 | `id` | yes | non-blank string; IDs must be unique in the resolved run | **Executed.** Stable strategy-instance identity used for allocation, positions, caches, artifacts, and schedules. Resolved-spec preflight rejects a duplicate before strategy loading or candle I/O; artifact validation retains a defensive check |
 | `class_name` | yes | non-blank string | **Executed.** Exact `IStrategy` subclass selected from the workspace |
-| `instrument_ids` | yes | non-empty array of unique non-blank registered IDs | **Executed.** Instruments this strategy instance trades |
+| `instruments` | yes | non-empty array, each item a bare canonical id string or a full instrument object (see [Instruments](#instruments)); no duplicate ids | **Executed.** Instruments this strategy instance trades |
 | `timeframe` | yes | positive integer plus `m`, `h`, or `d`, at most `7d` | **Executed.** Candle frame requested for every assigned instrument |
 | `strategy_params` | no | object or `null`; omitted/`null` uses the class defaults | **Strategy-owned.** A name must be a non-callable public class attribute and the value must match the default's broad type |
 | `pair_params` | no | object keyed by this strategy's instrument IDs, or `null`; each keyed value is an object | **Strategy-owned.** Per-instrument overrides checked by the same rules as `strategy_params`; omitted/`null` means none |

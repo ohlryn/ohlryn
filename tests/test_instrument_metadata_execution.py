@@ -146,7 +146,7 @@ def _document(multiplier: int | float) -> dict:
     from test_engine_assembly import _spec_document
 
     document = _spec_document()
-    document["instruments"][0]["multiplier"] = multiplier
+    document["strategies"][0]["instruments"][0]["multiplier"] = multiplier
     return document
 
 

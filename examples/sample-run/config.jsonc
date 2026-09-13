@@ -9,27 +9,26 @@
       "short_enabled": false
     }
   },
-  "instruments": [{
-    "id": "TOY-USDT",
-    "currency": "TOY",
-    "settlement_currency": "USDT",
-    "type": "spot",
-    "multiplier": 1
-  }],
   "cost_model": {
-    "commission": {"enabled": true, "model": "proportional", "rate": 0.001},
-    "slippage": {"enabled": false, "model": "none", "rate": 0},
-    "funding": {"enabled": false}
+    "commission": 0.001,
+    "slippage": false,
+    "funding": false
   },
   "execution_policy": {"event_order": "candle_event_order_v1"},
-  "mark_policy": {"policy": "position_worst"},
-  "liquidation_policy": {"maintenance_margin_rate": 0},
+  "mark_policy": "position_worst",
+  "liquidation_policy": 0,
   "data": {"format": "ohlryn-candle-frame-json-v1"},
   "workspace": {"source": "external"},
   "strategies": [{
     "id": "public-toy",
     "class_name": "PublicToyStrategy",
-    "instrument_ids": ["TOY-USDT"],
+    "instruments": [{
+      "id": "TOY-USDT",
+      "currency": "TOY",
+      "settlement_currency": "USDT",
+      "type": "spot",
+      "multiplier": 1
+    }],
     "timeframe": "1h",
     "direction": "long_only",
     "stake_amount": 99,

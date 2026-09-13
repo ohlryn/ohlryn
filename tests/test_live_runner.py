@@ -482,7 +482,7 @@ def test_startup_reconciles_a_binance_wire_position_with_its_canonical_ledger_id
 ) -> None:
     config = _fixture_config(tmp_path, monkeypatch, strategy=_QUIET_STRATEGY)
     document = json.loads(config.read_text(encoding="utf-8"))
-    document["strategies"][0]["instrument_ids"] = ["DOGE/USDT:USDT"]
+    document["strategies"][0]["instruments"] = ["DOGE/USDT:USDT"]
     config.write_text(json.dumps(document), encoding="utf-8")
 
     store = SqliteTradeStore(tmp_path / "runtime" / "trades.db")
@@ -519,7 +519,7 @@ def test_duplicate_venue_symbols_refuse_startup_before_the_first_private_read(
 ) -> None:
     config = _fixture_config(tmp_path, monkeypatch, strategy=_QUIET_STRATEGY)
     document = json.loads(config.read_text(encoding="utf-8"))
-    document["strategies"][0]["instrument_ids"] = [
+    document["strategies"][0]["instruments"] = [
         "DOG/EUSDT:EUSDT",
         "DOGE/USDT:USDT",
     ]
@@ -538,7 +538,17 @@ def test_noncanonical_configured_symbol_refuses_before_venue_initialization(
 ) -> None:
     config = _fixture_config(tmp_path, monkeypatch, strategy=_QUIET_STRATEGY)
     document = json.loads(config.read_text(encoding="utf-8"))
-    document["strategies"][0]["instrument_ids"] = ["DOGEUSDT"]
+    # The full object form states an id outside the canonical grammar, so this
+    # reaches the venue's own canonical-naming check rather than being refused
+    # by config-loading's shorthand derivation first.
+    document["strategies"][0]["instruments"] = [
+        {
+            "id": "DOGEUSDT",
+            "currency": "DOGE",
+            "settlement_currency": "USDT",
+            "type": "perpetual",
+        }
+    ]
     config.write_text(json.dumps(document), encoding="utf-8")
     monkeypatch.setenv("OHLRYN_TEST_PRIVATE_READ_REFUSES", "1")
 
@@ -554,7 +564,7 @@ def test_unknown_external_position_stays_unmanaged_and_does_not_stop_the_run(
 ) -> None:
     config = _fixture_config(tmp_path, monkeypatch, strategy=_QUIET_STRATEGY)
     document = json.loads(config.read_text(encoding="utf-8"))
-    document["strategies"][0]["instrument_ids"] = ["DOGE/USDT:USDT"]
+    document["strategies"][0]["instruments"] = ["DOGE/USDT:USDT"]
     config.write_text(json.dumps(document), encoding="utf-8")
     monkeypatch.setenv("OHLRYN_TEST_POSITION", "5")
     monkeypatch.setenv("OHLRYN_TEST_POSITION_SYMBOL", "MANUALUSDT")

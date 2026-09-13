@@ -633,8 +633,8 @@ async def test_two_strategies_may_share_an_instrument_in_one_run(tmp_path: Path)
     # is the ledger's to know; the venue reports one net position and will not
     # say whose.
     document["strategies"] = [
-        {**entry, "id": "momentum", "instrument_ids": [_PAIR], "capital_weight": 0.6},
-        {**entry, "id": "reversion", "instrument_ids": [_PAIR], "capital_weight": 0.4},
+        {**entry, "id": "momentum", "instruments": [_PAIR], "capital_weight": 0.6},
+        {**entry, "id": "reversion", "instruments": [_PAIR], "capital_weight": 0.4},
     ]
     config = load_live_run_config(write_bot(tmp_path, document))
 

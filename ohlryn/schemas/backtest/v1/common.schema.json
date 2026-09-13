@@ -11,16 +11,28 @@
       "type": "object",
       "additionalProperties": true
     },
+    "instrumentId": {
+      "type": "string",
+      "pattern": "^[A-Z0-9]+/[A-Z0-9]+(:[A-Z0-9]+)?$"
+    },
     "strategyPayload": {
       "type": "object",
       "properties": {
         "calendar": {
           "$ref": "#/$defs/calendar"
         },
-        "instrument_ids": {
+        "instruments": {
           "type": "array",
+          "minItems": 1,
           "items": {
-            "$ref": "#/$defs/nonBlankString"
+            "anyOf": [
+              {
+                "$ref": "#/$defs/instrumentId"
+              },
+              {
+                "$ref": "#/$defs/instrument"
+              }
+            ]
           },
           "uniqueItems": true
         }
@@ -174,38 +186,79 @@
       },
       "additionalProperties": false
     },
-    "commissionCost": {
-      "$ref": "#/$defs/signedCostComponent",
-      "allOf": [
+    "costComponentShorthand": {
+      "anyOf": [
         {
-          "$ref": "#/$defs/proportionalWhenEnabled"
+          "type": "number"
+        },
+        {
+          "const": false
+        }
+      ]
+    },
+    "commissionCost": {
+      "anyOf": [
+        {
+          "allOf": [
+            {
+              "$ref": "#/$defs/signedCostComponent"
+            },
+            {
+              "$ref": "#/$defs/proportionalWhenEnabled"
+            }
+          ]
+        },
+        {
+          "$ref": "#/$defs/costComponentShorthand"
         }
       ]
     },
     "slippageCost": {
-      "$ref": "#/$defs/signedCostComponent",
-      "properties": {
-        "rate": {
-          "minimum": 0
-        }
-      },
-      "allOf": [
+      "anyOf": [
         {
-          "$ref": "#/$defs/proportionalWhenEnabled"
+          "allOf": [
+            {
+              "$ref": "#/$defs/signedCostComponent"
+            },
+            {
+              "properties": {
+                "rate": {
+                  "minimum": 0
+                }
+              }
+            },
+            {
+              "$ref": "#/$defs/proportionalWhenEnabled"
+            }
+          ]
+        },
+        {
+          "type": "number",
+          "minimum": 0
+        },
+        {
+          "const": false
         }
       ]
     },
     "fundingCost": {
-      "type": "object",
-      "required": [
-        "enabled"
-      ],
-      "properties": {
-        "enabled": {
+      "anyOf": [
+        {
+          "type": "object",
+          "required": [
+            "enabled"
+          ],
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
           "type": "boolean"
         }
-      },
-      "additionalProperties": false
+      ]
     },
     "signedCostComponent": {
       "type": "object",
@@ -342,40 +395,59 @@
       "additionalProperties": false
     },
     "markPolicy": {
-      "type": "object",
-      "required": [
-        "policy"
-      ],
-      "properties": {
-        "policy": {
-          "enum": [
-            "position_worst",
-            "underlying_netting"
-          ]
+      "anyOf": [
+        {
+          "type": "object",
+          "required": [
+            "policy"
+          ],
+          "properties": {
+            "policy": {
+              "$ref": "#/$defs/markPolicyName"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "$ref": "#/$defs/markPolicyName"
         }
-      },
-      "additionalProperties": false
+      ]
+    },
+    "markPolicyName": {
+      "enum": [
+        "position_worst",
+        "underlying_netting"
+      ]
     },
     "liquidationPolicy": {
-      "type": "object",
-      "required": [
-        "maintenance_margin_rate"
-      ],
-      "properties": {
-        "maintenance_margin_rate": {
-          "type": "number",
-          "minimum": 0,
-          "exclusiveMaximum": 1
+      "anyOf": [
+        {
+          "type": "object",
+          "required": [
+            "maintenance_margin_rate"
+          ],
+          "properties": {
+            "maintenance_margin_rate": {
+              "$ref": "#/$defs/maintenanceMarginRate"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "$ref": "#/$defs/maintenanceMarginRate"
         }
-      },
-      "additionalProperties": false
+      ]
+    },
+    "maintenanceMarginRate": {
+      "type": "number",
+      "minimum": 0,
+      "exclusiveMaximum": 1
     },
     "profileFields": {
       "type": "object",
       "required": [
         "schema_version",
         "account",
-        "instruments",
         "cost_model",
         "mark_policy",
         "liquidation_policy"
@@ -386,14 +458,6 @@
         },
         "account": {
           "$ref": "#/$defs/account"
-        },
-        "instruments": {
-          "type": "array",
-          "minItems": 1,
-          "items": {
-            "$ref": "#/$defs/instrument"
-          },
-          "uniqueItems": true
         },
         "cost_model": {
           "$ref": "#/$defs/costModel"
@@ -434,18 +498,34 @@
           "then": {
             "properties": {
               "mark_policy": {
-                "properties": {
-                  "policy": {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "policy": {
+                        "const": "position_worst"
+                      }
+                    }
+                  },
+                  {
                     "const": "position_worst"
                   }
-                }
+                ]
               },
               "liquidation_policy": {
-                "properties": {
-                  "maintenance_margin_rate": {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "maintenance_margin_rate": {
+                        "const": 0
+                      }
+                    }
+                  },
+                  {
                     "const": 0
                   }
-                }
+                ]
               }
             }
           }
@@ -472,11 +552,20 @@
           "then": {
             "properties": {
               "liquidation_policy": {
-                "properties": {
-                  "maintenance_margin_rate": {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "maintenance_margin_rate": {
+                        "exclusiveMinimum": 0
+                      }
+                    }
+                  },
+                  {
+                    "type": "number",
                     "exclusiveMinimum": 0
                   }
-                }
+                ]
               }
             }
           }
@@ -500,11 +589,19 @@
           "then": {
             "properties": {
               "mark_policy": {
-                "properties": {
-                  "policy": {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "policy": {
+                        "const": "position_worst"
+                      }
+                    }
+                  },
+                  {
                     "const": "position_worst"
                   }
-                }
+                ]
               }
             }
           }

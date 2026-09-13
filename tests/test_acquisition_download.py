@@ -480,15 +480,6 @@ def _spec_document() -> dict:
             "initial_cash": 5000,
             "margin": {"policy": "cross", "max_leverage": 1, "short_enabled": False},
         },
-        "instruments": [
-            {
-                "id": "BTC/USDT",
-                "currency": "BTC",
-                "settlement_currency": "USDT",
-                "type": "spot",
-                "multiplier": 1,
-            }
-        ],
         "cost_model": {
             "commission": {"enabled": False, "model": "none", "rate": 0},
             "slippage": {"enabled": False, "model": "none", "rate": 0},
@@ -503,7 +494,7 @@ def _spec_document() -> dict:
             {
                 "id": "redacted_0b5fba314f889c17",
                 "class_name": "redacted_0394df5c8b59ca05",
-                "instrument_ids": ["BTC/USDT"],
+                "instruments": ["BTC/USDT"],
                 "calendar": "always_open",
                 "timeframe": "1d",
             }

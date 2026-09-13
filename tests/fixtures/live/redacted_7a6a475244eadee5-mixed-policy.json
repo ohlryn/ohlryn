@@ -15,15 +15,6 @@
       "secret_key_env": "redacted_7a6a475244eadee5_SECRET_KEY"
     }
   },
-  "instruments": [
-    {
-      "id": "BTC/USDT:USDT",
-      "currency": "BTC",
-      "settlement_currency": "USDT",
-      "type": "perpetual",
-      "multiplier": 1
-    }
-  ],
   "execution_policy": {
     "event_order": "candle_event_order_v1",
     "orders": {"order_type": "MARKET", "timeout_seconds": 60}
@@ -41,7 +32,7 @@
     {
       "id": "redacted_880b8ec63dda8675",
       "class_name": "redacted_22519de132dfa21e",
-      "instrument_ids": ["BTC/USDT:USDT"],
+      "instruments": ["BTC/USDT:USDT"],
       "data_requirements": {
         "primary_timeframe": "1h",
         "informative_timeframes": [],
@@ -62,7 +53,7 @@
     {
       "id": "paxg-trend",
       "class_name": "PaxgTrendStrategy",
-      "instrument_ids": ["BTC/USDT:USDT"],
+      "instruments": ["BTC/USDT:USDT"],
       "data_requirements": {
         "primary_timeframe": "1h",
         "informative_timeframes": [],

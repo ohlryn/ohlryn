@@ -26,15 +26,6 @@ def _complete_config(
         {
             "schema_version": 1,
             "account": account,
-            "instruments": [
-                {
-                    "id": "BTC-USDT",
-                    "currency": "BTC",
-                    "settlement_currency": instrument_settlement,
-                    "type": "perpetual",
-                    "multiplier": 1,
-                }
-            ],
             "cost_model": {
                 "commission": {"enabled": False, "model": "none", "rate": 0},
                 "slippage": {"enabled": False, "model": "none", "rate": 0},
@@ -46,7 +37,15 @@ def _complete_config(
             "strategies": [
                 {
                     "id": "demo",
-                    "instrument_ids": ["BTC-USDT"],
+                    "instruments": [
+                        {
+                            "id": "BTC-USDT",
+                            "currency": "BTC",
+                            "settlement_currency": instrument_settlement,
+                            "type": "perpetual",
+                            "multiplier": 1,
+                        }
+                    ],
                     "calendar": "always_open",
                 }
             ],
@@ -386,7 +385,7 @@ def test_complete_config_rejects_removed_instrument_precision_fields(field, valu
     from ohlryn.config import SpecValidationError, load_backtest_spec, parse_jsonc
 
     payload = parse_jsonc(_complete_config())
-    payload["instruments"][0][field] = value
+    payload["strategies"][0]["instruments"][0][field] = value
 
     with pytest.raises(SpecValidationError, match=f"instruments item.*{field}"):
         load_backtest_spec(json.dumps(payload))
@@ -396,7 +395,6 @@ def test_complete_config_rejects_removed_instrument_precision_fields(field, valu
     "missing",
     [
         "account",
-        "instruments",
         "cost_model",
         "mark_policy",
         "liquidation_policy",
@@ -412,14 +410,23 @@ def test_domain_profile_fields_are_required(missing):
         load_backtest_spec(json.dumps(payload))
 
 
-@pytest.mark.parametrize("empty_field", ["strategies", "instruments"])
-def test_executable_backtest_spec_rejects_empty_strategies_and_instruments(empty_field):
+def test_executable_backtest_spec_rejects_empty_strategies():
     from ohlryn.config import SpecValidationError, load_backtest_spec, parse_jsonc
 
     payload = parse_jsonc(_complete_config())
-    payload[empty_field] = []
+    payload["strategies"] = []
 
-    with pytest.raises(SpecValidationError, match=f"{empty_field}.*at least one"):
+    with pytest.raises(SpecValidationError, match="strategies.*at least one"):
+        load_backtest_spec(json.dumps(payload))
+
+
+def test_executable_backtest_spec_rejects_a_strategy_with_no_instruments():
+    from ohlryn.config import SpecValidationError, load_backtest_spec, parse_jsonc
+
+    payload = parse_jsonc(_complete_config())
+    payload["strategies"][0]["instruments"] = []
+
+    with pytest.raises(SpecValidationError, match="instruments.*at least one"):
         load_backtest_spec(json.dumps(payload))
 
 
@@ -526,49 +533,77 @@ def test_instrument_registry_rejects_duplicate_ids():
     from ohlryn.config import SpecValidationError, load_backtest_spec, parse_jsonc
 
     payload = parse_jsonc(_complete_config())
-    payload["instruments"].append(payload["instruments"][0])
+    instruments = payload["strategies"][0]["instruments"]
+    instruments.append(instruments[0])
 
     with pytest.raises(SpecValidationError, match="duplicate instrument id"):
         load_backtest_spec(json.dumps(payload))
 
 
 @pytest.mark.parametrize(
-    ("instrument_ids", "message"),
+    ("instruments", "message"),
     [
-        ("BTC-USDT", "array"),
-        ([""], "non-empty"),
-        (["BTC-USDT", "BTC-USDT"], "duplicate"),
-        (["MISSING"], "unknown instrument id"),
+        ("BTC/USDT:USDT", "array"),
+        ([""], "canonical"),
+        (["BTC/USDT:USDT", "BTC/USDT:USDT"], "duplicate"),
     ],
 )
-def test_strategy_instrument_ids_fail_fast_against_registry(instrument_ids, message):
+def test_strategy_instruments_fail_fast_against_new_schema(instruments, message):
     from ohlryn.config import SpecValidationError, load_backtest_spec, parse_jsonc
 
     payload = parse_jsonc(_complete_config())
-    payload["strategies"][0]["instrument_ids"] = instrument_ids
+    payload["strategies"][0]["instruments"] = instruments
 
     with pytest.raises(SpecValidationError, match=message):
         load_backtest_spec(json.dumps(payload))
 
 
-def test_strategy_payload_may_omit_instrument_ids_for_contract_compatibility():
+def test_strategy_instrument_ids_key_is_refused_with_migration_guidance():
+    from ohlryn.config import SpecValidationError, load_backtest_spec, parse_jsonc
+
+    payload = parse_jsonc(_complete_config())
+    payload["strategies"][0]["instrument_ids"] = ["BTC-USDT"]
+
+    with pytest.raises(SpecValidationError, match="instrument_ids is no longer supported"):
+        load_backtest_spec(json.dumps(payload))
+
+
+def test_strategy_payload_may_omit_instruments_when_another_strategy_declares_the_registry():
     from ohlryn.config import load_backtest_spec, parse_jsonc
 
     payload = parse_jsonc(_complete_config())
-    del payload["strategies"][0]["instrument_ids"]
+    universe_strategy = dict(payload["strategies"][0])
+    del universe_strategy["instruments"]
+    universe_strategy["id"] = "universe-demo"
+    universe_strategy["instrument_universe"] = {
+        "source": "exchange",
+        "quote": "USDT",
+        "contract": "perpetual",
+        "status": "trading",
+        "refresh_interval_seconds": 300,
+    }
+    payload["strategies"].append(universe_strategy)
 
-    assert load_backtest_spec(json.dumps(payload)).strategies[0].payload["id"] == "demo"
+    spec = load_backtest_spec(json.dumps(payload))
+
+    assert spec.strategies[1].payload["id"] == "universe-demo"
+    assert "instrument_ids" not in spec.strategies[1].payload
 
 
 def test_backtest_spec_constructor_detaches_typed_inputs_from_mutable_mappings():
+    # ``BacktestSpec`` itself is unchanged by the config-shorthand rework: its
+    # constructor still takes a top-level ``instruments`` registry plus each
+    # strategy's own ``instrument_ids`` -- only the JSONC document surface
+    # moved instrument declaration into the strategy that trades it.
     from ohlryn.config import BacktestSpec
 
     payload = json.loads(_complete_config())
     strategy = payload["strategies"][0]
+    instruments = strategy.pop("instruments")
+    strategy["instrument_ids"] = [instruments[0]["id"]]
     account = payload["account"]
-    instruments = payload["instruments"]
     cost_model = payload["cost_model"]
-    calendar = payload["strategies"][0]["calendar"]
+    calendar = strategy["calendar"]
     execution_policy = payload["execution_policy"]
     mark_policy = payload["mark_policy"]
     liquidation_policy = payload["liquidation_policy"]

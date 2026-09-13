@@ -60,7 +60,9 @@ def _walk_refs(value: object):
 
 def _runtime_accepts(surface: str, payload: dict[str, object]) -> bool:
     profile = (FIXTURE_ROOT / "valid" / "profile.json").read_text(encoding="utf-8")
-    neutral_strategy = json.dumps({"schema_version": 1, "strategy": {}})
+    neutral_strategy = json.dumps(
+        {"schema_version": 1, "strategy": {"instruments": ["BTC/USDT:USDT"]}}
+    )
     text = json.dumps(payload)
     try:
         if surface == "complete":
@@ -94,7 +96,6 @@ def test_schema_roots_match_the_exact_config_authoring_surfaces() -> None:
     profile_names = {
         "schema_version",
         "account",
-        "instruments",
         "cost_model",
         "execution_policy",
         "mark_policy",
@@ -130,15 +131,19 @@ def test_schema_roots_match_the_exact_config_authoring_surfaces() -> None:
         "account",
         "instrument",
         "signedCostComponent",
-        "fundingCost",
         "costModel",
         "executionPolicy",
-        "markPolicy",
-        "liquidationPolicy",
     ):
         assert common["$defs"][definition]["additionalProperties"] is False
     for definition in ("strategyPayload", "jsonObject"):
         assert common["$defs"][definition]["additionalProperties"] is True
+    # fundingCost/markPolicy/liquidationPolicy each also accept a scalar
+    # shorthand, so the closed object shape lives on their anyOf's object
+    # branch rather than on the definition itself.
+    assert common["$defs"]["fundingCost"]["anyOf"][0]["additionalProperties"] is False
+    assert common["$defs"]["fundingCost"]["anyOf"][1]["type"] == "boolean"
+    assert common["$defs"]["markPolicy"]["anyOf"][0]["additionalProperties"] is False
+    assert common["$defs"]["liquidationPolicy"]["anyOf"][0]["additionalProperties"] is False
 
     instrument = common["$defs"]["instrument"]
     assert set(instrument["required"]) == {
@@ -322,12 +327,6 @@ def test_schema_and_runtime_accept_explicit_null_fx_conversion(surface: str, fix
     assert _runtime_accepts(surface, payload)
 
 
-def test_profile_runtime_harness_does_not_require_the_fixture_strategy_registry() -> None:
-    profile = json.loads((FIXTURE_ROOT / "valid" / "profile.json").read_text(encoding="utf-8"))
-    profile["instruments"][0]["id"] = "RENAMED-USDT"
-    assert _runtime_accepts("profile", profile)
-
-
 def test_schema_documentation_names_all_three_surfaces_and_runtime_only_checks() -> None:
     documentation = (Path(__file__).parents[1] / "docs" / "backtest-config-schema.md").read_text(
         encoding="utf-8"
@@ -343,7 +342,7 @@ def test_schema_documentation_names_all_three_surfaces_and_runtime_only_checks()
         "duplicate",
         "non-finite",
         "registry ID",
-        "instrument registry",
+        "cross-strategy metadata agreement",
         "FX route",
         "composition order",
         "fingerprint",
@@ -379,6 +378,6 @@ def test_the_published_schema_closes_the_instrument_type_vocabulary():
     document = json.loads((FIXTURE_ROOT / "valid" / "complete.json").read_text(encoding="utf-8"))
     assert validator.is_valid(document)
 
-    document["instruments"][0]["type"] = "perp"
+    document["strategies"][0]["instruments"][0]["type"] = "perp"
 
     assert not validator.is_valid(document)
