@@ -118,6 +118,33 @@ def _prepare(path: Path) -> None:
             raise _UnsupportedOperator("unsupported operator observation version")
 
 
+def _current_state(document: dict[str, Any]) -> dict[str, Any]:
+    """The document without the analysis archive that `history` already owns.
+
+    Every analysed row reaches `history` in the same transaction, deduplicated,
+    and is read back through `read_history`. Carrying the whole frame here as
+    well made this one row grow with the run rather than state what is true now
+    -- 25MB and 0.4s of serialising on every five-second tick of a live bot.
+    """
+
+    return {
+        **document,
+        "strategies": [
+            {
+                **strategy,
+                "instruments": [
+                    {
+                        **{key: value for key, value in instrument.items() if key != "rows"},
+                        "row_count": len(instrument.get("rows") or ()),
+                    }
+                    for instrument in strategy.get("instruments", [])
+                ],
+            }
+            for strategy in document.get("strategies", [])
+        ],
+    }
+
+
 class OperatorObservationRecorder:
     """Use only inside the existing exclusive runtime writer lifetime."""
 
@@ -261,7 +288,7 @@ class OperatorObservationRecorder:
                     )
             connection.execute(
                 "INSERT OR REPLACE INTO snapshot VALUES (1,?)",
-                (json.dumps(document, allow_nan=False),),
+                (json.dumps(_current_state(document), allow_nan=False),),
             )
 
 

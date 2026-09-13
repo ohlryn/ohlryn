@@ -1,4 +1,6 @@
+import json
 import logging
+import sqlite3
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
@@ -43,6 +45,68 @@ def snapshot(value=1):
     }
 
 
+def _analysis(count):
+    return [
+        {
+            "date": NOW - timedelta(hours=count - n),
+            "close": 100 + n,
+            "ma": n,
+            "enter_long": False,
+        }
+        for n in range(count)
+    ]
+
+
+def _stored_snapshot(writer):
+    connection = sqlite3.connect(writer.path)
+    try:
+        return connection.execute("SELECT payload FROM snapshot WHERE id=1").fetchone()[0]
+    finally:
+        connection.close()
+
+
+async def test_the_snapshot_states_current_analysis_without_carrying_its_history(tmp_path):
+    """The snapshot answers what is true now; `history` owns the archive.
+
+    Republishing the whole analysed frame every tick made the single snapshot row
+    grow with the run -- 25MB and 0.4s of serialising per five-second tick on a
+    live bot -- although every row in it had already been written to `history` in
+    the same transaction, deduplicated, and read back through `read_history`.
+    """
+
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    writer = OperatorObservationRecorder(runtime)
+    reader = OperatorObservationReader(runtime)
+
+    brief = snapshot()
+    brief["strategies"][0]["instruments"][0]["rows"] = _analysis(10)
+    await writer.publish(brief)
+    ten_rows = len(_stored_snapshot(writer))
+
+    whole = snapshot()
+    whole["captured_at"] = NOW + timedelta(seconds=5)
+    whole["strategies"][0]["instruments"][0]["rows"] = _analysis(1000)
+    await writer.publish(whole)
+    thousand_rows = len(_stored_snapshot(writer))
+
+    # A hundredfold more analysis must only cost the extra digits of the count
+    # the document now states in the frame's place.
+    assert thousand_rows - ten_rows <= 8
+
+    observed = (await reader.read()).value["strategies"][0]["instruments"][0]
+    assert observed.get("rows", []) == []
+    assert observed["row_count"] == 1000
+    assert observed["columns"] == ["date", "close", "ma", "enter_long"]
+
+    # Nothing is lost: the archive still holds every row the driver analysed.
+    archived = await reader.read_history(
+        strategy_id="alpha", instrument_id="BTC/USDT:USDT", timeframe="1h", limit=0
+    )
+    assert len(archived.value["rows"]) == 1000
+    assert json.loads(_stored_snapshot(writer))["captured_at"].startswith("2026-09-13T00:00:05")
+
+
 async def test_snapshot_and_causal_history_are_readonly_and_versioned(tmp_path):
     runtime = tmp_path / "runtime"
     reader = OperatorObservationReader(runtime)
@@ -54,7 +118,7 @@ async def test_snapshot_and_causal_history_are_readonly_and_versioned(tmp_path):
     await writer.publish(snapshot(float("nan")))
     result = await reader.read()
     assert result.reason is AvailabilityReason.OBSERVATION_NOT_RECORDED
-    assert result.value["strategies"][0]["instruments"][0]["rows"][0]["ma"] is None
+    assert result.value["strategies"][0]["instruments"][0]["row_count"] == 1
     changed = snapshot(2)
     changed["captured_at"] = NOW + timedelta(seconds=5)
     await writer.publish(changed)
@@ -174,7 +238,16 @@ def test_runner_publishes_actual_analysis_capital_and_runtime_logs(tmp_path, mon
     reader = OperatorObservationReader(tmp_path / "runtime")
     observed = asyncio.run(reader.read())
     assert observed.value is not None
-    assert observed.value["strategies"][0]["instruments"][0]["rows"]
+    assert observed.value["strategies"][0]["instruments"][0]["row_count"]
+    archived = asyncio.run(
+        reader.read_history(
+            strategy_id="demo-momentum",
+            instrument_id="BTC/USDT:USDT",
+            timeframe="1h",
+            limit=0,
+        )
+    )
+    assert archived.value["rows"]
     assert observed.value["capital"]["availability"] == "unavailable"
     assert observed.value["capital"]["account"] is None
     assert observed.value["risk"] == {"enabled": False, "status": "disabled", "strategies": []}
