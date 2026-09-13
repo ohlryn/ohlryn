@@ -34,6 +34,7 @@ report numbers for a strategy nobody configured.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -204,6 +205,7 @@ def build_engine(
     # `always_open` while describing a custom weekly calendar in Seoul would
     # otherwise run around the clock and attest the calendar it described.
     pair_session_map: dict[str, str] = {}
+    resolved_runs: list[StrategyRun] = []
     for declaration, run in zip(payloads, strategy_runs, strict=True):
         try:
             calendar_id = get_calendar(declaration.get("calendar", spec.calendar)).id.value
@@ -211,8 +213,14 @@ def build_engine(
             raise EngineAssemblyError(
                 f"strategy {run.strategy_id!r} declares a calendar that cannot be resolved: {exc}"
             ) from exc
+        # The strategy carries what it declared. Two strategies on one instrument
+        # may declare different sessions -- one working a market's regular hours
+        # and another what is left of the same day -- and each then reads only
+        # its own candles.
+        resolved_runs.append(replace(run, calendar=calendar_id))
         for pair in run.pairs:
-            pair_session_map[pair] = calendar_id
+            pair_session_map.setdefault(pair, calendar_id)
+    strategy_runs = resolved_runs
 
     cost_model = spec.cost_model
     try:

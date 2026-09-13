@@ -155,6 +155,11 @@ class StrategyRun:
     # run-level values apply.
     exchange: str | None = None
     market_type: MarketType | None = None
+    # Which sessions this strategy's candles are drawn from. Stated here because
+    # choosing when to act is the strategy's job: one strategy may work a
+    # market's regular hours while another works what is left of the same
+    # instrument's day. Left unset, the pair's own profile applies unchanged.
+    calendar: str | None = None
 
 
 def _stake_for_quantity(quantity: float, position: Trade, price: float) -> float:
@@ -239,11 +244,35 @@ class Backtester:
             for pair, calendar_id in pair_session_map.items()
         }
         self.pair_session_map = pair_session_map
+        # What each strategy actually reads. A strategy may narrow its pair's
+        # profile; two on one instrument may narrow it differently, which is a
+        # statement about when each acts rather than about the market.
+        self.strategy_session_map = {
+            (pair, run.strategy_id or f"strategy_{index}"): normalize_session_name(
+                run.calendar if run.calendar is not None else pair_session_map[pair]
+            )
+            for index, run in enumerate(strategy_runs)
+            for pair in run.pairs
+        }
+        # The shared source keeps only what every strategy on a pair agrees on.
+        # Where they differ it serves the widest set and each strategy's own view
+        # narrows it, because a filter can remove candles but not restore them.
+        shared_session_map = dict(pair_session_map)
+        for pair in {pair for run in strategy_runs for pair in run.pairs}:
+            profiles = {
+                calendar
+                for (mapped_pair, _), calendar in self.strategy_session_map.items()
+                if mapped_pair == pair
+            }
+            if len(profiles) == 1:
+                shared_session_map[pair] = profiles.pop()
+            else:
+                shared_session_map[pair] = "always_open"
         if data_provider is not None:
             # The stated profiles govern, whoever loads the candles. Without
             # this an injected source keeps its own map and a pair the caller
             # declared as session-bound would trade around the clock.
-            data_provider.pair_session_map = pair_session_map
+            data_provider.pair_session_map = shared_session_map
         self.data_provider = data_provider or HistoricalDataSource(
             start_date=_as_utc(start_date),
             end_date=_as_utc(end_date),
@@ -267,7 +296,7 @@ class Backtester:
             strategy_id = strategy_run.strategy_id or f"strategy_{i}"
             strategy_weights[strategy_id] = strategy_run.capital_weight
 
-            proxy = StrategyDataProxy(self.data_provider)
+            proxy = StrategyDataProxy(self.data_provider, strategy_run.calendar)
 
             strategy_instance = strategy_run.strategy_cls(
                 timeframe=strategy_run.timeframe,
@@ -288,7 +317,7 @@ class Backtester:
             for pair in strategy_run.pairs:
                 if pair in pair_params:
                     # A pair with its own overrides gets its own instance.
-                    pair_proxy = StrategyDataProxy(self.data_provider)
+                    pair_proxy = StrategyDataProxy(self.data_provider, strategy_run.calendar)
                     pair_instance = strategy_run.strategy_cls(
                         timeframe=strategy_run.timeframe,
                         data_provider=pair_proxy,

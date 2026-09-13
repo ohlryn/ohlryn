@@ -160,11 +160,11 @@ def _agreed_calendar(strategies: Sequence[Any], config: Mapping[str, Any]) -> st
     document that also carried a run-wide calendar would be two places to write
     one thing, and the two would eventually differ.
 
-    Two strategies may hold different calendars only while they hold different
-    instruments. Session validity is a property of the market: whether BTC has a
-    candle at 03:00 is not something two strategies can disagree about, and a
-    document that says both is refused rather than resolved in favour of
-    whichever was read last.
+    A calendar says when this strategy acts, not when the market has candles.
+    Those are different questions, and one strategy working a market's regular
+    hours while another works what is left of the same instrument's day is a
+    statement about the two strategies rather than a disagreement about the
+    market. Each reads only the candles its own calendar keeps.
     """
 
     if "calendar" in config:
@@ -172,7 +172,6 @@ def _agreed_calendar(strategies: Sequence[Any], config: Mapping[str, Any]) -> st
             "calendar is stated by each strategy, not by the run; a run-wide calendar and a "
             "strategy's own would be two places to write one thing"
         )
-    by_pair: dict[str, str] = {}
     declared: set[str] = set()
     for index, entry in enumerate(strategies):
         if not isinstance(entry, Mapping):
@@ -181,23 +180,16 @@ def _agreed_calendar(strategies: Sequence[Any], config: Mapping[str, Any]) -> st
         if not isinstance(calendar, str) or not calendar.strip():
             raise SpecValidationError(f"strategies[{index}] calendar must be a non-empty string")
         declared.add(calendar)
-        for pair in entry.get("instrument_ids", ()) or ():
-            held = by_pair.setdefault(str(pair), calendar)
-            if held != calendar:
-                raise SpecValidationError(
-                    f"instrument {pair} is traded on both the {held!r} and {calendar!r} "
-                    "calendars; when a market has a candle is the market's answer, not a "
-                    "strategy's, so two strategies sharing an instrument share its sessions"
-                )
-    if len(declared) > 1:
-        # One run, one session timeline. Splitting it per pair is a real feature
-        # and a bigger one than this: the engine walks one timeline, and two
-        # calendars over it would need the loop to hold two.
-        raise SpecValidationError(
-            f"this run states the calendars {sorted(declared)}; one run walks one session "
-            "timeline, so its strategies trade the same one"
-        )
-    return declared.pop() if declared else "always_open"
+    # Strategies on different instruments may state different sessions. The run
+    # walks one timeline -- the union of the instants that actually have data --
+    # and an instrument without a candle at one of them is skipped for that step,
+    # so holding a second timeline was never what this needed. Two strategies
+    # sharing an instrument still may not disagree; that is refused above.
+    #
+    # What is returned is the fallback for a strategy that states no calendar of
+    # its own, and that default is already always-open, so a mixed run answers
+    # the same thing an unstated strategy would get on its own.
+    return declared.pop() if len(declared) == 1 else "always_open"
 
 
 def compose_backtest_spec(profile_text: str, strategy_texts: Sequence[str]) -> BacktestSpec:

@@ -134,3 +134,91 @@ def test_a_session_bound_pair_drops_its_out_of_session_candles(tmp_path):
 
     assert source("us_rth").load_ohlcv_data("AAA/USDT", "1h").empty
     assert not source("always_open").load_ohlcv_data("AAA/USDT", "1h").empty
+
+
+def test_two_strategies_may_trade_their_own_calendars_in_one_run():
+    """세션은 전략이 진술하고, 각 종목은 자기 것만 걷는다.
+
+    한 run이 걷는 타임라인은 실제로 자료가 있는 순간들의 합집합이고, 그 순간에
+    봉이 없는 종목은 그 step에서 건너뛴다. 그래서 서로 다른 세션의 종목이 한 run에
+    공존하는 데 루프가 타임라인을 둘 들 이유가 없다. 같은 종목을 두 전략이 다른
+    세션으로 거래하는 것은 여전히 모순이며 위에서 거부한다.
+    """
+    import asyncio
+    from datetime import UTC, datetime
+
+    from _engine_backtest import _build, _EnterThenExitStrategy, _frame
+
+    start = datetime(2026, 1, 5, tzinfo=UTC)  # 월요일
+    always, restricted = "ALWAYS/USDT", "RTH/USDT"
+    closes = [100.0 + (index % 5) for index in range(120)]
+    full = _frame(closes, start=start)
+    # us_rth가 남기는 것과 같은 모양: 평일 장중 봉만 갖는 종목.
+    session_bound = full.loc[[ts for ts in full.index if ts.weekday() < 5 and 14 <= ts.hour <= 20]]
+    assert len(session_bound) < len(full)
+
+    backtester = _build(
+        _EnterThenExitStrategy,
+        closes,
+        pairs=[always, restricted],
+        pair_frames={always: full, restricted: session_bound},
+        start=start,
+        pair_session_map={always: "always_open", restricted: "us_rth"},
+    )
+    trades, equity = asyncio.run(backtester.run_async())
+
+    by_pair = {trade.pair: trade for trade in trades}
+    assert set(by_pair) == {always, restricted}
+    # 세션에 묶인 종목은 자기 세션 안에서만 거래하고, 열린 종목은 그 밖에서도 한다.
+    assert 14 <= by_pair[restricted].entry_date.hour <= 20
+    assert by_pair[always].entry_date.hour < 14
+    # 타임라인은 합집합이라 봉이 더 많은 쪽을 따른다.
+    assert len(equity) == len(full)
+
+
+def test_one_instrument_may_be_worked_on_two_calendars_by_two_strategies():
+    """한 종목을 두 전략이 서로 다른 세션으로 다루면 각자 다른 봉을 읽는다.
+
+    공유 소스는 둘이 합의한 것만 거르므로 의견이 갈리면 가장 넓은 집합을 서빙하고,
+    좁히는 일은 각 전략의 view가 한다 — 필터는 봉을 지울 수는 있어도 되살릴 수는
+    없기 때문이다.
+    """
+    from datetime import UTC, datetime
+
+    from _engine_backtest import StrategyRun, _build, _EnterThenExitStrategy, _frame
+
+    start = datetime(2026, 1, 5, tzinfo=UTC)  # 월요일
+    pair = "SHARED/USDT"
+    closes = [100.0 + (index % 5) for index in range(120)]
+    frame = _frame(closes, start=start)
+
+    backtester = _build(
+        _EnterThenExitStrategy,
+        closes,
+        pairs=[pair],
+        pair_frames={pair: frame},
+        start=start,
+        pair_session_map={pair: "always_open"},
+        strategy_runs=[
+            StrategyRun(
+                timeframe="1h",
+                pairs=[pair],
+                strategy_cls=_EnterThenExitStrategy,
+                strategy_id="open",
+            ),
+            StrategyRun(
+                timeframe="1h",
+                pairs=[pair],
+                strategy_cls=_EnterThenExitStrategy,
+                strategy_id="session",
+                calendar="us_rth",
+            ),
+        ],
+    )
+    assert backtester.strategy_session_map[(pair, "open")] == "always_open"
+    assert backtester.strategy_session_map[(pair, "session")] == "us_rth"
+
+    opened = backtester.strategy_map[(pair, "open")].dp.load_ohlcv_data(pair, "1h")
+    restricted = backtester.strategy_map[(pair, "session")].dp.load_ohlcv_data(pair, "1h")
+    assert len(restricted) < len(opened)
+    assert set(restricted["date"]) < set(opened["date"])

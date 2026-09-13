@@ -732,8 +732,12 @@ class HistoricalDataSource:
 class StrategyDataProxy:
     """Strategy-scoped data view plus the optional series a strategy may read."""
 
-    def __init__(self, delegate: HistoricalDataSource) -> None:
+    def __init__(self, delegate: HistoricalDataSource, calendar: str | None = None) -> None:
         self._delegate = delegate
+        # The sessions this strategy reads. The shared source serves what every
+        # strategy on a pair agrees on, so this can only narrow it -- which is
+        # what lets two strategies work one instrument's day differently.
+        self._calendar = None if calendar is None else normalize_session_name(calendar)
         self._reader = _HistoricalFrameReader()
         self._market_time: datetime | None = None
         self._view = StrategyDataView(
@@ -766,6 +770,15 @@ class StrategyDataProxy:
     def load_ohlcv_data(self, pair: str, timeframe: str) -> pd.DataFrame:
         """Load shared raw candles through the canonical frame seam."""
         dataframe = self._delegate.load_ohlcv_data(pair, timeframe)
+        if self._calendar is not None and self._calendar != self._delegate.pair_session_map.get(
+            pair, "always_open"
+        ):
+            dataframe = filter_calendar_overlaps(
+                normalize_ohlcv_dates_for_calendar(dataframe.copy()),
+                get_calendar(self._calendar),
+                parse_timeframe(timeframe),
+                open_time_column="date",
+            )
         if _needs_normalization(dataframe):
             dataframe = _canonical_raw_frame(dataframe)
         result = self._view.publish_raw(pair, timeframe, dataframe)

@@ -122,8 +122,13 @@ the run is refused -- one value with two homes eventually disagrees with itself.
 The value is one registry ID; the registry resolves its kind, version, and
 timezone, and the manifest still records that complete resolved identity.
 
-Two strategies may not claim different calendars for one instrument. When a
-market has a candle is the market's answer, not a strategy's.
+A calendar says when a strategy acts, not when the market has candles. Two
+strategies may state different ones -- including for the same instrument, where
+one works a market's regular hours and another what is left of the same day.
+Each reads only the candles its own calendar keeps.
+
+The run walks the union of the instants that have data, and an instrument
+without a candle at one of them is skipped for that step.
 
 **All three cost components are stated even when one is off.** Commission and
 slippage use `enabled: false`, `model: "none"`, `rate: 0`; funding uses

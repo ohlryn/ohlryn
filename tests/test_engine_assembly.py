@@ -548,17 +548,29 @@ def test_a_run_wide_calendar_is_refused_so_one_field_has_one_home(workspace: Pat
         _build(workspace, document)
 
 
-def test_two_strategies_may_not_disagree_about_one_instrument_s_sessions(
+def test_two_strategies_may_work_one_instrument_on_their_own_calendars(
     workspace: Path,
 ) -> None:
+    """한 종목을 두 전략이 서로 다른 세션으로 다룰 수 있다.
+
+    calendar는 "이 전략이 언제 행동하는가"이지 "시장에 봉이 있는가"가 아니다.
+    한 전략은 장중을, 다른 전략은 같은 날의 나머지를 다루는 것은 시장에 대한
+    의견 충돌이 아니라 두 전략에 대한 진술이다. 공유 소스는 둘이 합의한 것만
+    거르고 각 전략의 view가 자기 것으로 좁힌다 — 필터는 봉을 지울 수는 있어도
+    되살릴 수는 없기 때문이다.
+    """
     document = _spec_document()
     second = dict(document["strategies"][0])
     second["id"] = "second"
     second["calendar"] = "us_rth"
     document["strategies"] = [document["strategies"][0], second]
 
-    with pytest.raises(SpecValidationError, match="is traded on both"):
-        _build(workspace, document)
+    engine = _build(workspace, document)
+    pair = document["strategies"][0]["instruments"][0]["id"]
+    assert engine.strategy_session_map[(pair, "example")] == "always_open"
+    assert engine.strategy_session_map[(pair, "second")] == "us_rth"
+    # 공유 소스는 가장 넓은 집합을 서빙하고, 좁히는 일은 각 전략이 한다.
+    assert engine.data_provider.pair_session_map[pair] == "always_open"
 
 
 @pytest.mark.parametrize(
@@ -1179,3 +1191,34 @@ def test_disabled_funding_reaches_the_run_without_opening_a_series(workspace: Pa
     engine = _build(workspace, _spec_document())
 
     assert engine.applies_funding_fee is False
+
+
+def test_strategies_on_different_instruments_may_state_different_sessions(
+    workspace: Path,
+) -> None:
+    """세션은 전략이 진술한다 — 종목이 겹치지 않으면 한 run이 둘을 함께 걷는다.
+
+    타임라인은 자료가 실제로 있는 순간들의 합집합이고, 그 순간에 봉이 없는 종목은
+    그 step에서 건너뛴다. 그래서 루프가 타임라인을 둘 들 필요가 없다. 종목을 공유하는
+    두 전략이 세션을 달리하는 것은 여전히 모순이며 위 검사가 막는다.
+    """
+    document = _spec_document()
+    first = document["strategies"][0]
+    second = dict(first)
+    second["id"] = "second"
+    second["calendar"] = "us_rth"
+    second["instruments"] = [
+        {
+            "id": "ETH/USDT:USDT",
+            "currency": "ETH",
+            "settlement_currency": "USDT",
+            "type": "spot",
+            "multiplier": 1,
+        }
+    ]
+    document["strategies"] = [first, second]
+
+    engine = _build(workspace, document)
+    sessions = engine.pair_session_map
+    assert sessions[first["instruments"][0]["id"]] == "always_open"
+    assert sessions["ETH/USDT:USDT"] == "us_rth"

@@ -116,8 +116,13 @@ runtime 지원 범위는
 있으면 결국 어긋납니다. 값은 registry ID 하나이고, registry가 kind·version·timezone을
 해석하며 manifest에는 해석된 전체 정체성이 계속 기록됩니다.
 
-한 instrument를 두 전략이 서로 다른 calendar로 거래하면 거부됩니다. 시장에 캔들이
-있는 시각은 시장의 답이지 전략의 선택이 아닙니다.
+calendar는 전략이 언제 행동하는지를 말하지, 시장에 캔들이 있는지를 말하지 않습니다.
+두 전략이 서로 다른 calendar를 진술할 수 있으며, 같은 instrument에 대해서도 그렇습니다
+— 한 전략은 장중을, 다른 전략은 같은 날의 나머지를 다룰 수 있습니다. 각 전략은 자기
+calendar가 남긴 캔들만 읽습니다.
+
+런은 자료가 있는 시각의 합집합을 걷고, 그 시각에 캔들이 없는 instrument는 그 step에서
+건너뜁니다.
 
 **세 비용 성분을 모두 진술합니다.** 수수료와 슬리피지는 `enabled: false`,
 `model: "none"`, `rate: 0`을 쓰고 funding은 `enabled: false`를 씁니다. 그래서
