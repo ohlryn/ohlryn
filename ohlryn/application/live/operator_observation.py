@@ -44,7 +44,15 @@ def json_value(value: Any) -> Any:
     if isinstance(value, float):
         return value if math.isfinite(value) else None
     if isinstance(value, datetime):
-        return _instant(value)
+        # A missing instant is a fact about the analysis, not a broken contract. Higher
+        # timeframes are attached one interval late so a candle never sees an unfinished
+        # one, which leaves the warmup head of every merged frame without a counterpart
+        # -- pandas spells that `NaT`, and `NaT` is a `datetime`. Refusing it lets one
+        # row stop the whole run's publication, and the screen then loses positions and
+        # performance too. Non-finite floats already become null here for the same
+        # reason. An instant that exists but names no timezone is still refused: not
+        # knowing when something happened is different from it not having happened.
+        return None if value != value else _instant(value)
     if isinstance(value, Enum):
         return json_value(value.value)
     if is_dataclass(value) and not isinstance(value, type):

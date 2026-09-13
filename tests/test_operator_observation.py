@@ -310,3 +310,30 @@ async def test_selection_records_actual_ranked_candidates_and_selected_side(monk
     ]
     assert selection["selected"][0]["side"] == "long"
     assert selection["selected"][0]["instrument_id"] == "ZZZ/USDT:USDT"
+
+
+def test_a_missing_instant_is_published_as_null_and_a_naive_one_is_still_refused():
+    """분석 행의 결측 시각은 관측의 정상 상태다 — 발행을 멈출 이유가 아니다.
+
+    상위 timeframe을 붙이면 대응 봉이 없는 구간의 시각 열이 비는데, pandas는 그걸
+    `NaT`로 표현하고 `NaT`는 `datetime`의 서브클래스다. 그것을 계약 위반으로 다루면
+    행 하나가 그 run의 관측 발행 전체를 멈추고, 화면은 포지션까지 잃는다. 같은 함수가
+    비유한 float를 이미 null로 바꾸는 것과 같은 이유로 결측 시각도 null이다.
+
+    모르는 시각과 없는 시각은 다르다. tz 없는 실제 시각은 계속 거부한다 — 그건 어느
+    순간을 가리키는지 말하지 않은 값이다.
+    """
+    import pandas as pd
+    import pytest
+
+    from ohlryn.application.live.operator_observation import json_value
+
+    assert json_value(pd.NaT) is None
+    assert json_value({"date_1d": pd.NaT, "close": 1.5}) == {"date_1d": None, "close": 1.5}
+    assert json_value([pd.NaT, datetime(2026, 9, 13, tzinfo=UTC)]) == [
+        None,
+        "2026-09-13T00:00:00.000000+00:00",
+    ]
+
+    with pytest.raises(ValueError, match="timezone"):
+        json_value(datetime(2026, 9, 13))
