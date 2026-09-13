@@ -2994,3 +2994,52 @@ async def test_a_tick_outside_the_lead_window_still_waits_for_the_close() -> Non
     assert [intent.client_order_id for intent in leading.placed] == [
         intent.client_order_id for intent in plain.placed
     ]
+
+
+async def test_the_provider_retains_more_candles_than_the_strategy_analyses() -> None:
+    """Loading enough to analyse and keeping enough to chart are two budgets.
+
+    Vector's live provider fetches what the strategy declared but keeps
+    ``max(5000, declared + 500)``, so an operator can chart further back than
+    the strategy looks. Ohlryn passed the one budget to both the source and the
+    retention, which a separate accumulating history store happened to hide --
+    remove that store and the chart becomes exactly as deep as the analysis
+    window.
+    """
+
+    from ohlryn.application.live import LiveStrategyDriver, StrategyDataRequirements
+
+    frame = candles(closes=[100.0 + step for step in range(40)])
+    venue = ReplayVenue(frame)
+    book = _AlwaysEmpty()
+    declared = 8
+    driver = LiveStrategyDriver(
+        strategy_id="alpha",
+        strategy_type=_ShortStrategy,
+        params={},
+        instrument_ids=(PAIR,),
+        requirements=StrategyDataRequirements(
+            primary_timeframe=TIMEFRAME,
+            required_history_bars=declared,
+        ),
+        capital_weight=1_000.0,
+    )
+    opened_at = 10
+    venue.now = frame.index[opened_at].to_pydatetime()
+    await driver.start(_context(venue, book, venue.now))
+
+    for index in range(opened_at + 1, len(frame)):
+        venue.now = frame.index[index].to_pydatetime()
+        await driver.on_tick(_context(venue, book, venue.now))
+
+    # The first fetch took `declared + 1` rows ending at the candle in progress,
+    # and every candle since has been added to them. Nothing in between may be
+    # dropped to make room, so the oldest row is still the oldest ever fetched
+    # and only the row still in progress is missing from the closed end.
+    oldest = opened_at - declared
+    expected = len(frame) - 1 - oldest
+    retained = len(driver.monitor_market_state().candles[0].candles)
+    assert retained == expected, (
+        f"the provider kept {retained} of the {expected} candles it has seen; "
+        f"fetching {declared + 1} must not cap what it keeps"
+    )

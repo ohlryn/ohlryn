@@ -177,6 +177,28 @@ _GRID = "g"
 _VENUE_TAKE_PROFIT = "vtp"
 
 
+_CHART_HISTORY_BARS = 5_000
+_RETENTION_HEADROOM_BARS = 500
+
+
+def _retained_history(fetch_budget: int) -> int:
+    """Keep more candles than the strategy analyses, so an operator can chart back.
+
+    How many candles a strategy needs to decide and how many an operator wants
+    to look at are two different questions, and they had one answer here: the
+    declared budget went to both the venue source and the provider's retention,
+    so the provider dropped a candle for every one it took. A separately
+    accumulating history store hid that -- charts read it, not the provider --
+    and it stops hiding it the moment that store goes away.
+
+    The numbers are the ones Vector's live provider has always used:
+    ``max(5000, declared + 500)``, where 5000 is also the candle endpoint's
+    maximum page.
+    """
+
+    return max(_CHART_HISTORY_BARS, fetch_budget + _RETENTION_HEADROOM_BARS)
+
+
 class LiveStrategyDriver:
     """One canonical ``IStrategy``, driven as a live decision maker.
 
@@ -410,7 +432,9 @@ class LiveStrategyDriver:
                 labels=self._timeframe_labels,
                 clock=lambda: self._now,
             ),
-            max_candles=history,
+            max_candles={
+                duration: _retained_history(budget) for duration, budget in history.items()
+            },
             clock=lambda: self._now,
         )
         self._view = StrategyDataView(self._provider, clock=self._data_as_of)
