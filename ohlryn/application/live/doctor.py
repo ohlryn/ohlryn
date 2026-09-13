@@ -229,6 +229,8 @@ def _notifier_label(config: LiveRunConfig) -> str:
     found by noticing that nothing happened, which takes as long as it takes.
     """
 
+    if config.runtime.telegram is not None:
+        return "Telegram (environment references; credentials checked at run time)"
     if config.runtime.notifier is None:
         return "the log only; this config names no notifier"
     return config.runtime.notifier

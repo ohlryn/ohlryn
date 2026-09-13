@@ -39,6 +39,7 @@ from ohlryn.application.live.errors import (
 )
 from ohlryn.application.live.monitoring import MonitorStrategy, RuntimeMonitorRecorder
 from ohlryn.application.live.notify import (
+    EventNotifier,
     Notifier,
     SilentNotifier,
     announce,
@@ -237,6 +238,10 @@ class LiveApplication:
                 # is draining, and the outage is silent until somebody notices by
                 # other means.
                 notifier = self._notifier(runtime)
+                # This callback is registered before startup and outlives venue,
+                # strategy and ledger teardown, keeping ERROR forwarding alive.
+                if isinstance(notifier, EventNotifier):
+                    stack.push_async_callback(notifier.close)
                 await notifier.start()
                 try:
                     summary = await self._opened(
@@ -291,6 +296,8 @@ class LiveApplication:
             repository = self._repository(runtime)
             safety = FileSafetyRepository(runtime.directory)
             event_sink = self._event_sink(runtime)
+            if isinstance(notifier, EventNotifier):
+                event_sink = notifier.connect_events(repository, event_sink)
             # Opened after the directory is this process's own, so two runs
             # cannot both hold the ledger, and closed by the same stack that
             # releases the lock.
@@ -532,6 +539,11 @@ class LiveApplication:
     def _notifier(self, runtime: RuntimeDirectory) -> Notifier:
         """Where this run's news goes, which is the log unless a config says otherwise."""
 
+        telegram = self._composition.config.runtime.telegram
+        if telegram is not None:
+            from ohlryn.application.live.telegram import TelegramNotifier
+
+            return TelegramNotifier(runtime.directory, telegram)
         if self._composition.config.runtime.notifier is None:
             return SilentNotifier()
         return as_notifier(

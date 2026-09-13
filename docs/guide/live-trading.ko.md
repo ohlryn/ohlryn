@@ -892,3 +892,50 @@ log 2년으로 다루며, 그보다 오래된 range는 추정하지 않고 unava
 
 배포 대상·계획·롤백 receipt는 명세는 있지만 실행 가능하지 않고, 이 runner는
 그것을 구현하지 않는다.
+
+## Telegram 알림
+
+`ohlryn[live]`를 설치하고 `runtime.notifier`에 아래 설정을 추가하면
+`ohlryn live run`이 provider와 이벤트 연결·종료 처리를 직접 소유한다.
+Vector adapter나 별도의 event-sink 설정은 필요 없다. 값은 비밀값이 아니라
+환경변수 이름이며 네 필드 모두 필수다.
+
+```json
+{
+  "runtime": {
+    "directory": "runtime",
+    "notifier": {
+      "type": "telegram",
+      "token_env": "TELEGRAM_TOKEN",
+      "chat_id_env": "TELEGRAM_CHAT_ID",
+      "server_name_env": "SERVER_NAME"
+    }
+  }
+}
+```
+
+기동 성공·실패, ERROR 로그, 종료, LIMIT 배치, 첫 진입, 추가/부분 축소 체결,
+최종 청산을 기존 Vector 형식으로 보낸다. cross-sectional 전용 요약은 제외다.
+설정을 생략하면 log-only이며 기존 `runtime.plugins.notifier`도 유지한다.
+두 방식을 동시에 지정하면 거부한다. token/chat 환경값이 없으면 log-only다.
+`live doctor`는 외부 연결이나 비밀값 노출 없이 provider 이름만 보여 준다.
+
+원장 반영 후 기본 `events.jsonl` 또는 지정한 event sink에 fan-out한다.
+custom repository도 사용하며, 이미 사라진 LIMIT 주문의 재전달은 상세정보
+부재 경고 한 건으로 처리해 이후 fill을 막지 않는다. terminal 이벤트는
+체결 알림을 만들지 않는다.
+
+전송은 메모리 FIFO·최대 3회 시도·요청별 10초·연결 오류 1/2초 backoff다.
+429는 Telegram JSON `parameters.retry_after`를 읽으며 proxy header도 허용한다.
+기동 실패 drain은 40초, 정상 drain과 마지막 worker stop은 각각 10초다.
+venue/strategy 정리 중 ERROR까지 전달한 뒤 HTTP session과 handler를 닫는다.
+provider 생성 이전의 config/composition/lock 오류는 로그로만 확인한다.
+
+`telegram-receipts.sqlite3`는 event ID별 **로컬 전송 접수** 중복을 막는다.
+실제 수신이나 exactly-once를 보장하지 않으므로 접수 직후 crash, 재시도
+소진·drain timeout에서는 유실될 수 있고 모호한 HTTP retry는 중복될 수 있다.
+JSONL에는 재전달도 남는다. HTTP fake 검증과 운영 실제 수신 확인은 별도다.
+
+공식 [sendMessage](https://core.telegram.org/bots/api#sendmessage) 및
+[ResponseParameters](https://core.telegram.org/bots/api#responseparameters)를
+2026-09-13 Bot API 10.3 기준으로 대조했다.

@@ -1,11 +1,7 @@
 """Getting a live process's bad news to a person, and the order that decides it.
 
-Ohlryn carries no transport. Which chat, which pager, which mailbox an operator
-watches is theirs, and a public engine that shipped one would be shipping a
-dependency and an opinion. What it does carry is the part that is easy to get
-wrong and expensive to get wrong: *when* the channel is opened, and what happens
-to a message when the process is dying.
-
+The lifecycle contract is transport-neutral. A run can select the built-in
+Telegram provider or supply a custom notifier plugin.
 The order is the whole lesson. A notifier opened after the things that can fail
 cannot report them failing -- the messages go somewhere nothing is draining, and
 an outage is silent for as long as it takes somebody to notice by other means.
@@ -22,6 +18,8 @@ from __future__ import annotations
 
 import logging
 from typing import Any, Protocol, runtime_checkable
+
+from ohlryn.live import EventSink, ExecutionRepository
 
 logger = logging.getLogger("ohlryn.live")
 
@@ -44,6 +42,15 @@ class Notifier(Protocol):
     async def notify(self, level: str, message: str) -> None: ...
 
     async def drain(self, timeout: float) -> None: ...
+
+
+@runtime_checkable
+class EventNotifier(Notifier, Protocol):
+    """Optional provider that also consumes events and owns transport resources."""
+
+    def connect_events(self, repository: ExecutionRepository, events: EventSink) -> EventSink: ...
+
+    async def close(self) -> None: ...
 
 
 class SilentNotifier:

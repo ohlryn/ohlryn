@@ -961,3 +961,57 @@ Being honest about the edge of the evidence is part of the contract:
 
 Deployment targets, plans and rollback receipts are specified but not
 executable, and this runner does not implement them.
+
+## Telegram notifications
+
+Install `ohlryn[live]` and select the built-in provider in the bot document. It
+runs directly under `ohlryn live run`; no consumer adapter or event-sink plugin
+is needed. Values below are environment variable **names**, never credentials:
+
+```json
+{
+  "runtime": {
+    "directory": "runtime",
+    "notifier": {
+      "type": "telegram",
+      "token_env": "TELEGRAM_TOKEN",
+      "chat_id_env": "TELEGRAM_CHAT_ID",
+      "server_name_env": "SERVER_NAME"
+    }
+  }
+}
+```
+
+This provider sends startup success/failure, ERROR logs, shutdown, accepted LIMIT
+orders, first entry, additional/partial reduction fills, and final exit. The
+messages retain the existing Vector layout. Cross-sectional rebalance summaries
+are not included. Missing token/chat values keep logging-only behavior. Without
+`runtime.notifier`, the default remains log-only; `runtime.plugins.notifier`
+continues to accept a custom `module:factory`. Selecting both is an error.
+`live doctor` names the provider without opening Telegram or reporting secrets.
+
+The native runner attaches the provider after the durable trade projection and
+fans out to the configured event sink (the default is `events.jsonl`). Custom
+repository and event-sink plugins remain usable. An accepted LIMIT event whose
+order has already retired produces one unavailable-details warning, so it cannot
+block subsequent fill events. Terminal events do not manufacture fill alerts.
+
+Delivery uses an in-memory FIFO with three HTTP attempts, a 10-second request
+timeout and 1/2-second connection backoff. Telegram's `parameters.retry_after`
+controls rate-limit retries (a proxy `Retry-After` header is also accepted).
+Startup failure receives a 40-second drain; normal drain and final worker stop
+have separate 10-second budgets. ERROR forwarding stays attached through venue
+and strategy teardown, then the provider closes its HTTP session and handler.
+Failures before notifier creation (config parsing, composition or runtime lock
+acquisition) are still reported through the command/log, not Telegram.
+
+`telegram-receipts.sqlite3` deduplicates **local dispatch admission** by durable
+event ID, including replay after a restart. It is not a remote-delivery receipt
+or exactly-once guarantee: a crash after claiming an ID, exhausted retries, or a
+drain timeout can lose an alert; an ambiguous HTTP retry can send a duplicate.
+JSONL still records every attempted event delivery. The provider's tests use fake
+HTTP; deployment and actual Telegram receipt are separate operator checks.
+
+Transport reference: [Telegram sendMessage and formatting](https://core.telegram.org/bots/api#sendmessage)
+and [ResponseParameters](https://core.telegram.org/bots/api#responseparameters),
+checked 2026-09-13 against Bot API 10.3.

@@ -20,6 +20,7 @@ them.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -59,7 +60,9 @@ _VENUE_FIELDS = frozenset(
     {"exchange", "market", "position_mode", "connector", "testnet", "credentials"}
 )
 _CREDENTIAL_FIELDS = frozenset({"api_key_env", "secret_key_env", "passphrase_env"})
-_RUNTIME_FIELDS = frozenset({"directory", "tick_interval_seconds", "orders", "plugins", "safety"})
+_RUNTIME_FIELDS = frozenset(
+    {"directory", "tick_interval_seconds", "orders", "plugins", "safety", "notifier"}
+)
 _PLUGIN_FIELDS = frozenset({"repository", "event_sink", "notifier"})
 _SAFETY_FIELDS = frozenset(
     {"account_observation_failure_threshold", "order_command_refusal_threshold"}
@@ -86,6 +89,15 @@ class VenueSettings:
 
 
 @dataclass(frozen=True, slots=True)
+class TelegramSettings:
+    """Environment references for the explicitly selected built-in provider."""
+
+    token_env: str
+    chat_id_env: str
+    server_name_env: str
+
+
+@dataclass(frozen=True, slots=True)
 class RuntimeSettings:
     """The process: where its durable state lives and how often it wakes."""
 
@@ -97,6 +109,7 @@ class RuntimeSettings:
     notifier: str | None
     account_observation_failure_threshold: int | None
     order_command_refusal_threshold: int | None
+    telegram: TelegramSettings | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -226,7 +239,9 @@ def read_runtime(
     _closed(plugins, _PLUGIN_FIELDS, "bot config runtime plugins")
     safety = _object(runtime.get("safety", {}), "bot config runtime safety")
     _closed(safety, _SAFETY_FIELDS, "bot config runtime safety")
+    telegram = _read_notifier(runtime, plugins)
     return RuntimeSettings(
+        telegram=telegram,
         directory=directory,
         tick_interval_seconds=float(interval),
         orders_enabled=mode == "enabled",
@@ -240,6 +255,29 @@ def read_runtime(
             safety, "order_command_refusal_threshold"
         ),
     )
+
+
+def _read_notifier(
+    runtime: Mapping[str, Any], plugins: Mapping[str, Any]
+) -> TelegramSettings | None:
+    if "notifier" not in runtime:
+        return None
+    settings = _object(runtime["notifier"], "bot config runtime notifier")
+    fields = {"type", "token_env", "chat_id_env", "server_name_env"}
+    _closed(settings, frozenset(fields), "bot config runtime notifier")
+    if settings.get("type") != "telegram":
+        raise LiveConfigError("bot config runtime notifier type must be telegram")
+    if plugins.get("notifier") is not None:
+        raise LiveConfigError("choose runtime.notifier or runtime.plugins.notifier, not both")
+    envs = {}
+    for field in ("token_env", "chat_id_env", "server_name_env"):
+        value = settings.get(field)
+        if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", value):
+            raise LiveConfigError(
+                f"bot config runtime notifier {field} must be an environment variable name"
+            )
+        envs[field] = value
+    return TelegramSettings(**envs)
 
 
 def read_execution_policy(document: Mapping[str, Any]) -> LiveOrderPolicy | None:

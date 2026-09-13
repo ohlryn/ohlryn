@@ -478,3 +478,77 @@ def test_only_the_order_gate_hands_a_run_a_write_capable_venue() -> None:
             if name in text:
                 offenders.append(f"{source.relative_to(_REPOSITORY)}: {name}")
     assert not offenders, offenders
+
+
+@pytest.mark.parametrize(
+    "settings,custom,valid",
+    [
+        (
+            {
+                "type": "telegram",
+                "token_env": "TOKEN",
+                "chat_id_env": "CHAT",
+                "server_name_env": "SERVER",
+            },
+            False,
+            True,
+        ),
+        (
+            {
+                "type": "telegram",
+                "token_env": "TOKEN",
+                "chat_id_env": "CHAT",
+                "server_name_env": "SERVER",
+            },
+            True,
+            False,
+        ),
+        (
+            {
+                "type": "telegram",
+                "token_env": "secret-token",
+                "chat_id_env": "CHAT",
+                "server_name_env": "SERVER",
+            },
+            False,
+            False,
+        ),
+        (
+            {
+                "type": "other",
+                "token_env": "TOKEN",
+                "chat_id_env": "CHAT",
+                "server_name_env": "SERVER",
+            },
+            False,
+            False,
+        ),
+        ({"type": "telegram", "token_env": "TOKEN", "chat_id_env": "CHAT"}, False, False),
+        (
+            {
+                "type": "telegram",
+                "token_env": "TOKEN",
+                "chat_id_env": "CHAT",
+                "server_name_env": "SERVER",
+                "token": "secret",
+            },
+            False,
+            False,
+        ),
+    ],
+)
+def test_telegram_selection_schema_and_runtime_agree(tmp_path, settings, custom, valid):
+    from ohlryn.application.live.bot_config import read_runtime
+
+    document = _example_document()
+    document["runtime"]["notifier"] = settings
+    if custom:
+        document["runtime"]["plugins"] = {"notifier": "custom:factory"}
+    assert _validator("live", "v1", "bot-config.schema.json").is_valid(document) == valid
+    if valid:
+        runtime = read_runtime(document, tmp_path)
+        assert runtime.telegram.token_env == "TOKEN"
+        assert runtime.notifier is None
+    else:
+        with pytest.raises(LiveApplicationError):
+            read_runtime(document, tmp_path)

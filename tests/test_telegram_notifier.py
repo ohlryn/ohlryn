@@ -1,0 +1,707 @@
+"""Offline Telegram provider behavior through the standalone live application."""
+
+import json
+import logging
+from contextlib import asynccontextmanager
+
+import pytest
+
+from ohlryn.cli import main
+from ohlryn.config import parse_jsonc
+
+SETTINGS = {
+    "type": "telegram",
+    "token_env": "TELEGRAM_TOKEN",
+    "chat_id_env": "TELEGRAM_CHAT_ID",
+    "server_name_env": "SERVER_NAME",
+}
+
+
+@pytest.fixture
+def telegram(monkeypatch):
+    class Session:
+        closed = False
+
+        def __init__(self):
+            self.payloads = []
+
+        @asynccontextmanager
+        async def post(self, url, *, json, timeout):
+            assert url == "https://api.telegram.org/botfixture-token/sendMessage"
+            self.payloads.append(json)
+            yield type("Response", (), {"status": 200})()
+
+        async def close(self):
+            self.closed = True
+
+    session = Session()
+    monkeypatch.setattr("aiohttp.ClientSession", lambda: session)
+    monkeypatch.setenv("OHLRYN_DEMO_API_KEY", "fixture-key")
+    monkeypatch.setenv("OHLRYN_DEMO_SECRET_KEY", "fixture-secret")
+    monkeypatch.setenv("TELEGRAM_TOKEN", "fixture-token")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "fixture-chat")
+    monkeypatch.setenv("SERVER_NAME", "fixture-server")
+    return session
+
+
+def test_standalone_cli_sends_startup_and_shutdown_using_only_config(tmp_path, telegram):
+    from pathlib import Path
+
+    example = Path(__file__).parents[1] / "examples/live-walkthrough"
+    document = parse_jsonc((example / "bot.jsonc").read_text())
+    document["workspace"]["path"] = str(example / "workspace")
+    document["runtime"]["directory"] = str(tmp_path / "runtime")
+    document["runtime"]["notifier"] = SETTINGS
+    path = tmp_path / "bot.json"
+    path.write_text(json.dumps(document))
+    assert main(["live", "run", "--config", str(path), "--max-ticks", "0"]) == 0
+    texts = [item["text"] for item in telegram.payloads]
+    assert texts == [
+        "[fixture-server] Live Trader startup complete.",
+        "[fixture-server] Telegram Notifier stopped.",
+    ]
+    assert telegram.closed
+
+
+@asynccontextmanager
+async def provider(runtime_directory):
+    from ohlryn.application.live.bot_config import TelegramSettings
+    from ohlryn.application.live.telegram import TelegramNotifier
+
+    notifier = TelegramNotifier(
+        runtime_directory,
+        TelegramSettings(
+            token_env="TELEGRAM_TOKEN",
+            chat_id_env="TELEGRAM_CHAT_ID",
+            server_name_env="SERVER_NAME",
+        ),
+    )
+    try:
+        await notifier.start()
+        yield notifier
+    finally:
+        await notifier.close()
+
+
+async def test_fill_lifecycle_fans_out_and_deduplicates_across_restart(tmp_path, telegram):
+    import json
+    from dataclasses import replace
+    from datetime import UTC, datetime, timedelta
+
+    from ohlryn.application.live.position_ledger import LedgerFedSink, LivePositionLedger
+    from ohlryn.application.live.trade_store import SqliteTradeStore
+    from ohlryn.live import (
+        ExecutionEvent,
+        ExecutionEventKind,
+        ExecutionEventSeverity,
+        ExecutionStatus,
+        OrderSide,
+    )
+    from ohlryn.models.trade import OrderType
+
+    now = datetime(2026, 9, 13, tzinfo=UTC)
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    ledger = LivePositionLedger(store)
+    base = ExecutionEvent(
+        event_id="fill-1",
+        kind=ExecutionEventKind.FILL_APPLIED,
+        severity=ExecutionEventSeverity.INFO,
+        client_order_id="entry",
+        order_id="order-entry",
+        symbol="BTC/USDT:USDT",
+        occurred_at=now,
+        status=ExecutionStatus.PARTIALLY_FILLED,
+        strategy_id="grid",
+        side=OrderSide.BUY,
+        order_type=OrderType.LIMIT,
+        fill_quantity=2,
+        fill_price=100,
+        fill_quote=200,
+        cumulative_filled_quantity=2,
+        cumulative_filled_quote=200,
+        tag="grid-entry",
+    )
+    events = [
+        base,
+        replace(
+            base,
+            event_id="fill-2",
+            occurred_at=now + timedelta(seconds=1),
+            fill_quantity=1,
+            fill_quote=100,
+            cumulative_filled_quantity=3,
+            cumulative_filled_quote=300,
+            status=ExecutionStatus.FILLED,
+        ),
+        replace(
+            base,
+            event_id="fill-3",
+            client_order_id="exit",
+            order_id="order-exit",
+            side=OrderSide.SELL,
+            occurred_at=now + timedelta(seconds=2),
+            fill_quantity=1,
+            fill_price=110,
+            fill_quote=110,
+            cumulative_filled_quantity=1,
+            cumulative_filled_quote=110,
+            tag="grid-exit",
+        ),
+        replace(
+            base,
+            event_id="fill-4",
+            client_order_id="exit",
+            order_id="order-exit",
+            side=OrderSide.SELL,
+            occurred_at=now + timedelta(seconds=3),
+            fill_quantity=2,
+            fill_price=120,
+            fill_quote=240,
+            cumulative_filled_quantity=3,
+            cumulative_filled_quote=350,
+            status=ExecutionStatus.FILLED,
+            tag="grid-exit",
+        ),
+    ]
+    try:
+        async with provider(tmp_path) as adapter:
+            sink = LedgerFedSink(ledger, adapter, {"grid": 10})
+            for event in events:
+                await sink.emit(event)
+                await sink.emit(event)
+            terminal = replace(
+                events[-1],
+                event_id="terminal",
+                kind=ExecutionEventKind.TERMINAL_CONFIRMED,
+                fill_quantity=0,
+                fill_quote=0,
+            )
+            await sink.emit(terminal)
+        texts = [p["text"] for p in telegram.payloads]
+        assert sum("<b>Entry:</b>" in text for text in texts) == 1
+        assert sum("Position Increased (Adjust)" in text for text in texts) == 1
+        assert sum("Position Reduced (Profit)" in text for text in texts) == 1
+        assert sum("<b>Trade Exit:</b>" in text for text in texts) == 1
+        assert any("<b>PnL:</b> 50.0000" in text and "Tag: grid-exit" in text for text in texts)
+        assert all("[fixture-server]" in text for text in texts)
+        async with provider(tmp_path) as adapter:
+            for event in events:
+                await adapter.emit(event)
+        assert sum("<b>Entry:</b>" in p["text"] for p in telegram.payloads) == 1
+        assert len(telegram.payloads) == len(texts) + 1  # shutdown only
+        logged = [json.loads(line) for line in (tmp_path / "events.jsonl").read_text().splitlines()]
+        assert [e["event_id"] for e in logged] == [e.event_id for e in events for _ in range(2)] + [
+            "terminal"
+        ] + [e.event_id for e in events]
+    finally:
+        store.close()
+
+
+async def test_limit_batch_uses_durable_order_price_amount_and_skips_market(tmp_path, telegram):
+    from dataclasses import replace
+    from datetime import UTC, datetime, timedelta
+
+    from ohlryn.application.live.persistence import FileExecutionRepository
+    from ohlryn.live import (
+        ExecutionCheckpoint,
+        ExecutionEvent,
+        ExecutionEventKind,
+        ExecutionEventSeverity,
+        ExecutionOrderRole,
+        ExecutionOrderSnapshot,
+        ExecutionStatus,
+        OrderSide,
+    )
+    from ohlryn.models.trade import OrderType
+
+    now = datetime(2026, 9, 13, tzinfo=UTC)
+    order = ExecutionOrderSnapshot(
+        client_order_id="limit-1",
+        order_id="venue-1",
+        symbol="BTC/USDT:USDT",
+        side=OrderSide.BUY,
+        order_type=OrderType.LIMIT,
+        amount=2,
+        price=100,
+        reduce_only=False,
+        role=ExecutionOrderRole.PRIMARY,
+        strategy_id="grid",
+        status=ExecutionStatus.PENDING,
+        cumulative_filled_quantity=0,
+        cumulative_filled_quote=0,
+        average_fill_price=0,
+        created_at=now,
+        updated_at=now,
+        deadline=now + timedelta(hours=1),
+        cancel_requested_at=None,
+        last_fill_at=None,
+        event_sequence=2,
+        tag="buy-grid",
+    )
+    orders = (
+        order,
+        replace(
+            order,
+            client_order_id="limit-2",
+            order_id="venue-2",
+            side=OrderSide.SELL,
+            amount=3,
+            price=110,
+            tag="sell-grid",
+        ),
+        replace(order, client_order_id="market", order_id="venue-3", order_type=OrderType.MARKET),
+    )
+    events = tuple(
+        ExecutionEvent(
+            event_id=f"accepted-{o.client_order_id}",
+            kind=ExecutionEventKind.ORDER_ACCEPTED,
+            severity=ExecutionEventSeverity.INFO,
+            client_order_id=o.client_order_id,
+            order_id=o.order_id,
+            symbol=o.symbol,
+            occurred_at=now,
+            status=o.status,
+            strategy_id=o.strategy_id,
+            side=o.side,
+            order_type=o.order_type,
+            tag=o.tag,
+        )
+        for o in orders
+    )
+    checkpoint = ExecutionCheckpoint(1, 1, now, orders, (), events, 0)
+    await FileExecutionRepository(tmp_path / "checkpoint.json").save_checkpoint(checkpoint)
+    async with provider(tmp_path) as adapter:
+        for event in events:
+            await adapter.emit(event)
+            await adapter.emit(event)
+    texts = [p["text"] for p in telegram.payloads]
+    placed = [text for text in texts if "Order Placed" in text]
+    assert len(placed) == 2
+    assert "BTC/USDT:USDT (BUY)" in placed[0]
+    assert "100.000000" in placed[0] and "2.0000" in placed[0] and "buy-grid" in placed[0]
+    assert "BTC/USDT:USDT (SELL)" in placed[1]
+    assert "110.000000" in placed[1] and "3.0000" in placed[1] and "sell-grid" in placed[1]
+
+
+async def test_unprojected_fill_keeps_jsonl_evidence_and_retries_after_ledger_recovers(
+    tmp_path, telegram
+):
+    from datetime import UTC, datetime
+
+    from ohlryn.application.live.position_ledger import LedgerFedSink, LivePositionLedger
+    from ohlryn.application.live.trade_store import SqliteTradeStore
+    from ohlryn.live import (
+        ExecutionEvent,
+        ExecutionEventKind,
+        ExecutionEventSeverity,
+        ExecutionStatus,
+        OrderSide,
+    )
+    from ohlryn.models.trade import OrderType
+
+    event = ExecutionEvent(
+        event_id="unprojected",
+        kind=ExecutionEventKind.FILL_APPLIED,
+        severity=ExecutionEventSeverity.INFO,
+        client_order_id="entry",
+        order_id="order-entry",
+        symbol="BTC/USDT:USDT",
+        occurred_at=datetime(2026, 9, 13, tzinfo=UTC),
+        status=ExecutionStatus.FILLED,
+        strategy_id="grid",
+        side=OrderSide.BUY,
+        order_type=OrderType.MARKET,
+        fill_quantity=1,
+        fill_price=100,
+        fill_quote=100,
+        cumulative_filled_quantity=1,
+    )
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    try:
+        async with provider(tmp_path) as adapter:
+            with pytest.raises(RuntimeError, match="projection is not durable"):
+                await adapter.emit(event)
+            assert (tmp_path / "events.jsonl").read_text().count("unprojected") == 1
+            assert not telegram.payloads
+            await LedgerFedSink(LivePositionLedger(store), adapter, {"grid": 5}).emit(event)
+        assert sum("<b>Entry:</b>" in p["text"] for p in telegram.payloads) == 1
+    finally:
+        store.close()
+
+
+async def test_http_rejections_retry_three_times_without_error_bridge_recursion(
+    tmp_path, monkeypatch, telegram
+):
+    import asyncio
+
+    original_sleep = asyncio.sleep
+    attempts = []
+    sleeps = []
+
+    async def fast_sleep(delay):
+        sleeps.append(delay)
+        await original_sleep(0)
+
+    class Rejected:
+        status = 429
+        headers = {"Retry-After": "2"}
+
+        async def text(self):
+            return '{"ok":false,"error_code":429}'
+
+    @asynccontextmanager
+    async def rejecting_post(url, *, json, timeout):
+        attempts.append(json["text"])
+        yield Rejected()
+
+    monkeypatch.setattr(asyncio, "sleep", fast_sleep)
+    monkeypatch.setattr(telegram, "post", rejecting_post)
+    async with provider(tmp_path) as adapter:
+        logging.getLogger("ohlryn.live").error("fixture error")
+        await adapter.drain(10)
+        assert len(attempts) == 3
+        assert sleeps == [2, 2, 2]
+    assert len(attempts) == 6  # three stop-message attempts, no recursive ERROR alerts
+    assert telegram.closed
+
+
+async def test_shutdown_cancels_hung_http_and_removes_handler(tmp_path, monkeypatch, telegram):
+    import asyncio
+    import time
+
+    from ohlryn.application.live.telegram_transport import TelegramTransport
+
+    @asynccontextmanager
+    async def hanging_post(*args, **kwargs):
+        await asyncio.Event().wait()
+        yield
+
+    monkeypatch.setattr(telegram, "post", hanging_post)
+    monkeypatch.setattr(TelegramTransport, "STOP_DRAIN_TIMEOUT", 0.02)
+    handlers = list(logging.getLogger().handlers)
+    started = time.monotonic()
+    async with provider(tmp_path) as adapter:
+        await adapter.notify("info", "live run started on fixture with orders disabled")
+    assert time.monotonic() - started < 1
+    assert telegram.closed
+    assert logging.getLogger().handlers == handlers
+
+
+async def test_no_credentials_logs_without_opening_http(tmp_path, monkeypatch, caplog):
+    monkeypatch.delenv("TELEGRAM_TOKEN", raising=False)
+    monkeypatch.delenv("TELEGRAM_CHAT_ID", raising=False)
+    monkeypatch.setattr(
+        "aiohttp.ClientSession", lambda: pytest.fail("logging-only must not open HTTP")
+    )
+    async with provider(tmp_path) as adapter:
+        logging.getLogger("ohlryn.live").error("offline error")
+        await adapter.drain(10)
+    assert "offline error" in caplog.text
+
+
+async def test_retired_limit_redelivery_does_not_block_later_fill_projection(tmp_path, telegram):
+    import json
+    from dataclasses import replace
+    from datetime import UTC, datetime, timedelta
+
+    from ohlryn.application.live.persistence import FileExecutionRepository
+    from ohlryn.application.live.position_ledger import LedgerFedSink, LivePositionLedger
+    from ohlryn.application.live.trade_store import SqliteTradeStore
+    from ohlryn.live import (
+        ExecutionCheckpoint,
+        ExecutionEvent,
+        ExecutionEventKind,
+        ExecutionEventSeverity,
+        ExecutionOrderRole,
+        ExecutionOrderSnapshot,
+        ExecutionStatus,
+        LiveExecutionCoordinator,
+        OrderSide,
+    )
+    from ohlryn.models.trade import OrderType
+
+    at = datetime(2026, 9, 13, tzinfo=UTC)
+    retired = ExecutionOrderSnapshot(
+        client_order_id="retired-limit",
+        order_id="venue-retired",
+        symbol="BTC/USDT:USDT",
+        side=OrderSide.BUY,
+        order_type=OrderType.LIMIT,
+        amount=2,
+        price=100,
+        reduce_only=False,
+        role=ExecutionOrderRole.PRIMARY,
+        strategy_id="grid",
+        status=ExecutionStatus.CANCELED,
+        cumulative_filled_quantity=0,
+        cumulative_filled_quote=0,
+        average_fill_price=0,
+        created_at=at,
+        updated_at=at,
+        deadline=at + timedelta(minutes=1),
+        cancel_requested_at=at,
+        last_fill_at=None,
+        event_sequence=3,
+    )
+    accepted = ExecutionEvent(
+        event_id="retired-accepted",
+        kind=ExecutionEventKind.ORDER_ACCEPTED,
+        severity=ExecutionEventSeverity.INFO,
+        client_order_id=retired.client_order_id,
+        order_id=retired.order_id,
+        symbol=retired.symbol,
+        occurred_at=at,
+        status=ExecutionStatus.PENDING,
+        strategy_id="grid",
+        side=OrderSide.BUY,
+        order_type=OrderType.LIMIT,
+    )
+    later = replace(
+        accepted,
+        event_id="later-fill",
+        kind=ExecutionEventKind.FILL_APPLIED,
+        client_order_id="later-entry",
+        order_id="venue-later",
+        order_type=OrderType.MARKET,
+        status=ExecutionStatus.FILLED,
+        fill_quantity=1,
+        fill_quote=110,
+        fill_price=110,
+        cumulative_filled_quantity=1,
+        cumulative_filled_quote=110,
+    )
+    repo = FileExecutionRepository(tmp_path / "checkpoint.json")
+    filled_order = replace(
+        retired,
+        client_order_id=later.client_order_id,
+        order_id=later.order_id,
+        order_type=OrderType.MARKET,
+        price=None,
+        status=ExecutionStatus.FILLED,
+        cumulative_filled_quantity=1,
+        cumulative_filled_quote=110,
+        average_fill_price=110,
+        last_fill_at=at,
+        cancel_requested_at=None,
+    )
+    await repo.save_checkpoint(
+        ExecutionCheckpoint(1, 1, at, (retired, filled_order), (), (accepted, later), 0)
+    )
+    store = SqliteTradeStore(tmp_path / "trades.db")
+
+    class InterruptedDelivery:
+        unavailable = True
+
+        async def emit(self, event):
+            if self.unavailable:
+                raise OSError("fixture transient storage failure")
+            await delegate.emit(event)
+
+    try:
+        async with provider(tmp_path) as adapter:
+            delegate = LedgerFedSink(LivePositionLedger(store), adapter, {"grid": 5})
+            delivery = InterruptedDelivery()
+            coordinator = LiveExecutionCoordinator(object(), repo, delivery)
+            await coordinator.recover(())
+            delivery.unavailable = False
+            await coordinator.tick(at + timedelta(minutes=6))
+            checkpoint = await repo.load_checkpoint()
+            assert [order.client_order_id for order in checkpoint.orders] == [later.client_order_id]
+            assert checkpoint.pending_events == ()
+            await adapter.emit(accepted)  # same unavailable notice is not dispatched twice
+        texts = [p["text"] for p in telegram.payloads]
+        assert sum("LIMIT order details unavailable" in text for text in texts) == 1
+        assert not any("Order Placed" in text for text in texts)
+        assert sum("<b>Entry:</b>" in text for text in texts) == 1
+        assert (await store.get_trades())[0].current_amount == 1
+        logged = [
+            json.loads(line)["event_id"]
+            for line in (tmp_path / "events.jsonl").read_text().splitlines()
+        ]
+        assert logged == [accepted.event_id, later.event_id, accepted.event_id]
+    finally:
+        store.close()
+
+
+async def test_native_runner_failure_drains_before_teardown_and_closes_after_errors(
+    tmp_path, monkeypatch, telegram
+):
+    from _bot_configs import bot, write_bot
+
+    from ohlryn.application.live.composition import LiveComposition
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.orders import decide_order_gate
+    from ohlryn.application.live.runner import LiveApplication, SystemClock
+    from ohlryn.application.live.telegram_transport import TelegramTransport
+
+    budgets = []
+    original = TelegramTransport.drain
+
+    async def measured_drain(self, timeout=None):
+        budgets.append(timeout)
+        return await original(self, timeout)
+
+    monkeypatch.setattr(TelegramTransport, "drain", measured_drain)
+    config = load_live_run_config(write_bot(tmp_path, bot(runtime={"notifier": SETTINGS})))
+    handlers = list(logging.getLogger().handlers)
+
+    class FailingVenue:
+        name = "fixture"
+        closed = False
+
+        def clean_symbol(self, symbol):
+            return symbol
+
+        async def initialize(self):
+            raise RuntimeError("fixture <initialization> refused")
+
+        async def close(self):
+            assert any("initialization" in p["text"] for p in telegram.payloads)
+            logging.getLogger("ohlryn.cleanup").error("fixture cleanup error")
+            self.closed = True
+
+    venue = FailingVenue()
+    composition = LiveComposition(
+        config=config,
+        venue=venue,
+        venue_reference="fixture",
+        strategies=(),
+        gate=decide_order_gate(account_id="fixture", config_requested=False, verified=False),
+        testnet_confirmed=None,
+    )
+    with pytest.raises(Exception, match="fixture <initialization> refused"):
+        await LiveApplication(composition, clock=SystemClock()).run(max_ticks=0)
+    texts = [p["text"] for p in telegram.payloads]
+    assert budgets == [40.0]
+    assert len(texts) == 3
+    assert "fixture &lt;initialization&gt; refused" in texts[0]
+    assert "fixture cleanup error" in texts[1]
+    assert texts[-1] == "[fixture-server] Telegram Notifier stopped."
+    assert venue.closed and telegram.closed
+    assert logging.getLogger().handlers == handlers
+
+
+async def test_network_failure_retries_without_leaking_token(
+    tmp_path, monkeypatch, telegram, caplog
+):
+    import asyncio
+
+    import aiohttp
+
+    original_sleep = asyncio.sleep
+    sleeps = []
+    attempts = []
+
+    async def fast_sleep(delay):
+        sleeps.append(delay)
+        await original_sleep(0)
+
+    @asynccontextmanager
+    async def flaky_post(url, *, json, timeout):
+        attempts.append(json["text"])
+        if len(attempts) < 3:
+            raise aiohttp.ClientConnectionError(f"cannot connect to {url}")
+        telegram.payloads.append(json)
+        yield type("Response", (), {"status": 200})()
+
+    monkeypatch.setattr(telegram, "post", flaky_post)
+    monkeypatch.setattr(asyncio, "sleep", fast_sleep)
+    async with provider(tmp_path) as notifier:
+        await notifier.notify("error", "live run failed to start: fixture failure")
+        await notifier.drain(10)
+    assert attempts[:3] == [attempts[0]] * 3
+    assert sleeps[:2] == [1, 2]
+    assert "fixture-token" not in caplog.text
+
+
+async def test_custom_event_sink_and_repository_are_preserved(tmp_path, telegram):
+    from dataclasses import replace
+    from datetime import UTC, datetime
+
+    from ohlryn.live import (
+        ExecutionEvent,
+        ExecutionEventKind,
+        ExecutionEventSeverity,
+        ExecutionStatus,
+    )
+    from ohlryn.models.trade import OrderType
+
+    delivered = []
+
+    class Repository:
+        async def load_checkpoint(self):
+            return type("Checkpoint", (), {"orders": ()})()
+
+    class Sink:
+        async def emit(self, event):
+            delivered.append(event.event_id)
+
+    event = ExecutionEvent(
+        event_id="custom-accepted",
+        kind=ExecutionEventKind.ORDER_ACCEPTED,
+        severity=ExecutionEventSeverity.INFO,
+        client_order_id="retired",
+        order_id="venue-order",
+        symbol="BTC/USDT:USDT",
+        occurred_at=datetime.now(UTC),
+        status=ExecutionStatus.PENDING,
+        order_type=OrderType.LIMIT,
+    )
+    async with provider(tmp_path) as notifier:
+        sink = notifier.connect_events(Repository(), Sink())
+        await sink.emit(event)
+        await sink.emit(event)
+        await sink.emit(
+            replace(event, event_id="custom-terminal", kind=ExecutionEventKind.TERMINAL_CONFIRMED)
+        )
+    assert delivered == ["custom-accepted", "custom-accepted", "custom-terminal"]
+    assert sum("LIMIT order details unavailable" in p["text"] for p in telegram.payloads) == 1
+    assert not (tmp_path / "events.jsonl").exists()
+
+
+async def test_rate_limit_uses_telegram_response_parameters(tmp_path, monkeypatch, telegram):
+    import asyncio
+
+    original_sleep = asyncio.sleep
+    sleeps = []
+
+    async def fast_sleep(delay):
+        sleeps.append(delay)
+        await original_sleep(0)
+
+    class RateLimited:
+        status = 429
+        headers = {}
+
+        async def json(self):
+            return {"ok": False, "parameters": {"retry_after": 3}}
+
+        async def text(self):
+            return '{"ok":false,"parameters":{"retry_after":3}}'
+
+    @asynccontextmanager
+    async def limited_post(*args, **kwargs):
+        yield RateLimited()
+
+    monkeypatch.setattr(asyncio, "sleep", fast_sleep)
+    monkeypatch.setattr(telegram, "post", limited_post)
+    async with provider(tmp_path) as notifier:
+        await notifier.notify("error", "fixture")
+        await notifier.drain(10)
+        assert sleeps == [3, 3, 3]
+
+
+def test_standalone_cli_automatically_projects_fills_to_telegram(tmp_path, telegram):
+    from test_live_runner import _enabled_config
+
+    path = _enabled_config(tmp_path)
+    document = json.loads(path.read_text())
+    document["runtime"]["notifier"] = SETTINGS
+    path.write_text(json.dumps(document))
+    assert main(["live", "run", "--config", str(path), "--max-ticks", "1"]) == 0
+    texts = [item["text"] for item in telegram.payloads]
+    assert sum("<b>Entry:</b>" in text for text in texts) == 1
+    events = (tmp_path / "runtime/events.jsonl").read_text()
+    assert '"kind": "fill_applied"' in events
+    assert (tmp_path / "runtime/telegram-receipts.sqlite3").exists()
+    assert telegram.closed

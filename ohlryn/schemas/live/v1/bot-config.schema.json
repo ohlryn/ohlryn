@@ -49,6 +49,17 @@
           },
           "additionalProperties": false
         },
+        "notifier": {
+          "type": "object",
+          "required": ["type", "token_env", "chat_id_env", "server_name_env"],
+          "properties": {
+            "type": {"const": "telegram"},
+            "token_env": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"},
+            "chat_id_env": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"},
+            "server_name_env": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"}
+          },
+          "additionalProperties": false
+        },
         "plugins": {
           "type": "object",
           "properties": {
@@ -58,6 +69,10 @@
           },
           "additionalProperties": false
         }
+      },
+      "not": {
+        "required": ["notifier", "plugins"],
+        "properties": {"plugins": {"required": ["notifier"]}}
       },
       "additionalProperties": false
     },
