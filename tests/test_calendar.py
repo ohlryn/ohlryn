@@ -12,6 +12,7 @@ import pytest
 from ohlryn.backtest.spec import CalendarKind, TradingCalendarSpec
 from ohlryn.calendar import (
     CalendarId,
+    SessionBounds,
     TradingCalendar,
     get_calendar,
     intervals_overlap_open,
@@ -73,6 +74,59 @@ def test_nyse_rth_session_bounds_report_holidays_and_early_closes() -> None:
     assert early_close.closes_at == datetime(
         2026, 11, 27, 13, 0, tzinfo=ZoneInfo("America/New_York")
     )
+
+
+def test_nyse_rth_session_bounds_are_correct_across_multiple_calendar_years() -> None:
+    calendar = get_calendar(CalendarId.NYSE_RTH)
+    eastern = ZoneInfo("America/New_York")
+
+    assert session_bounds(calendar, date(2019, 1, 1)) is None
+    assert session_bounds(calendar, date(2019, 1, 2)) == SessionBounds(
+        opens_at=datetime(2019, 1, 2, 9, 30, tzinfo=eastern),
+        closes_at=datetime(2019, 1, 2, 16, 0, tzinfo=eastern),
+    )
+    assert session_bounds(calendar, date(2019, 11, 29)) == SessionBounds(
+        opens_at=datetime(2019, 11, 29, 9, 30, tzinfo=eastern),
+        closes_at=datetime(2019, 11, 29, 13, 0, tzinfo=eastern),
+    )
+    assert session_bounds(calendar, date(2020, 1, 2)) == SessionBounds(
+        opens_at=datetime(2020, 1, 2, 9, 30, tzinfo=eastern),
+        closes_at=datetime(2020, 1, 2, 16, 0, tzinfo=eastern),
+    )
+
+
+def test_nyse_rth_schedule_lookup_hits_the_provider_at_most_once_per_calendar_year(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression guard for the per-date provider fetch that made caching a no-op.
+
+    ``_nyse_schedule_for`` used to memoize by exact date, so a multi-year
+    backtest never repeated a key and paid a full provider recomputation on
+    every session date. This pins the fetch to one provider call per calendar
+    year actually touched, regardless of how many distinct dates in that year
+    are queried.
+    """
+    from ohlryn import calendar as calendar_module
+
+    calendar_module._nyse_schedule_for.cache_clear()
+    calendar_module._nyse_schedule_year.cache_clear()
+
+    calls: list[str] = []
+    real_get_calendar = calendar_module.mcal.get_calendar
+
+    def counting_get_calendar(name: str):
+        calls.append(name)
+        return real_get_calendar(name)
+
+    monkeypatch.setattr(calendar_module.mcal, "get_calendar", counting_get_calendar)
+
+    calendar = get_calendar(CalendarId.NYSE_RTH)
+    for month in range(1, 13):
+        session_bounds(calendar, date(2019, month, 15))
+    session_bounds(calendar, date(2019, 6, 3))  # repeat a distinct date already fetched
+    session_bounds(calendar, date(2020, 1, 15))  # crosses into a new calendar year
+
+    assert calls == ["NYSE", "NYSE"]
 
 
 def test_session_bounds_fail_closed_for_weekly_only_profiles() -> None:

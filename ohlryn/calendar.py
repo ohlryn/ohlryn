@@ -124,19 +124,31 @@ def get_calendar(
 
 
 @cache
-def _nyse_schedule_for(session_date: date) -> SessionBounds | None:
+def _nyse_schedule_year(year: int) -> dict[date, SessionBounds]:
+    """Materialize one calendar year of NYSE session bounds in a single provider call.
+
+    ``mcal`` recomputes the full holiday ruleset on every ``schedule()`` call
+    regardless of the requested range, so fetching one day at a time (as a
+    per-date cache key implies) pays that cost once per session date instead
+    of once per year actually touched.
+    """
     schedule = mcal.get_calendar("NYSE").schedule(
-        start_date=session_date,
-        end_date=session_date,
+        start_date=date(year, 1, 1),
+        end_date=date(year, 12, 31),
         tz="America/New_York",
     )
-    if schedule.empty:
-        return None
-    row = schedule.iloc[0]
-    return SessionBounds(
-        opens_at=row["market_open"].to_pydatetime(),
-        closes_at=row["market_close"].to_pydatetime(),
-    )
+    return {
+        cast(pd.Timestamp, timestamp).date(): SessionBounds(
+            opens_at=row["market_open"].to_pydatetime(),
+            closes_at=row["market_close"].to_pydatetime(),
+        )
+        for timestamp, row in schedule.iterrows()
+    }
+
+
+@cache
+def _nyse_schedule_for(session_date: date) -> SessionBounds | None:
+    return _nyse_schedule_year(session_date.year).get(session_date)
 
 
 def session_bounds(
