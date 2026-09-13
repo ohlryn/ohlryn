@@ -189,7 +189,7 @@ example directory. Its demo connector is offline and orders stay disabled:
 | `workspace.path` | Directory put on the import path while your strategy and plugins resolve, so a run keeps its code beside its config |
 | `runtime.directory` | Where process observation, the checkpoint, trade store, event log and process lock live |
 | `runtime.tick_interval_seconds` | How often every strategy is asked. Defaults to 5 |
-| `account.margin.policy` | `cross`, `isolated` or `cash`. An order-enabled run sets the venue before the first tick, and the backtest resolves the same field |
+| `account.margin.policy` | `cross`, `isolated` or `cash`. Before the first tick, an order-enabled run asks the connector to assure the declared mode; how it does so depends on the venue. The backtest resolves the same field |
 | `venue.connector` | For a custom exchange connector factory. `binance` and `bybit` need no line |
 | `venue.testnet` | Ask the connector for its rehearsal endpoint. A connector that cannot be asked for one refuses rather than quietly using the live one |
 | `strategies[]` | One strategy each, stated inline in this same document |
@@ -268,7 +268,7 @@ Both modes read it. The following is one entry, not a standalone config:
 | `data_requirements.primary_timeframe` | The candles it decides on |
 | `data_requirements.informative_timeframes` | Coarser frames it also reads. Each is refreshed at its declared history budget |
 | `data_requirements.required_history_bars` | Closed-candle history to keep. A scalar applies to every declared timeframe; a map states each primary/informative timeframe exactly once |
-| `data_requirements.event_timing` | `closed-candle-only`. A candle in progress is never a decision input |
+| `data_requirements.event_timing` | `closed-candle-only`. By default, decisions use closed candles |
 | `capital_weight` | Fraction of startup account equity made available to this strategy |
 | `safety_limits.max_notional` | Refuse an exposure-increasing order whose notional is over this deployment ceiling |
 | `safety_limits.max_open_positions` | Refuse an order that would open another strategy position beyond this deployment ceiling |
@@ -278,9 +278,13 @@ Both modes read it. The following is one entry, not a standalone config:
 !!! warning "Account writes happen only after the order gate opens"
 
     A read-only run sizes diagnostics from the declaration but does not change
-    the account. Once both order gates pass, the runner sets every instrument's
-    margin mode and leverage before recovery and before the first tick. A venue
-    refusal stops startup rather than trading at account state nobody chose.
+    the account. Once both order gates pass, the runner asks the connector to
+    assure the declared margin mode, then sets each instrument's leverage before
+    recovery and the first tick. Binance applies the mode per instrument. Bybit
+    reads the UTA account mode and refuses startup if it differs from the config
+    or cannot be verified; it does not change the account-wide mode. Any required
+    Bybit mode change is a separate operator action. See the
+    [exchange contract](../live-exchange.md) for supported modes and refusal rules.
     Strategies sharing one canonical symbol must declare the same leverage;
     the runner rejects a conflict before any venue write and otherwise binds
     that symbol once.
@@ -796,7 +800,7 @@ compatibility fixture. Later incompatible shapes require a new API version.
 
 | What you see | What it means |
 |---|---|
-| `another process already owns this runtime directory` | A live process is already running on it, or one was killed in a way that kept the file open. Point the new run elsewhere with `--runtime-dir`, or stop the old one |
+| `another process already owns this runtime directory` | Another process holds the runtime lock. Identify the owner and stop it normally before restarting with the same runtime directory and ledger. Do not bypass the lock with `--runtime-dir` for the same bot/account: that can create a second writer without the existing checkpoint. On POSIX, process exit releases the lock; a leftover lock file alone does not mean it is held |
 | `these environment variables are unset or empty` | The deployment did not export what venue.credentials names. The message names the variable, never its value |
 | `declares behaviour the live driver does not run` | Your strategy uses a callback this release cannot drive live. The message names each one and why |
 | `bot config strategy id must be a non-empty string` | Each inline strategy needs a stable `id` and a `class_name` selected from the workspace |
@@ -912,8 +916,9 @@ Being honest about the edge of the evidence is part of the contract:
   contract multiplier one, which is right for a USDⓈ-margined perpetual and is
   not read from an instrument registry.
 - **A read-only run does not set venue leverage or margin mode.** An
-  order-enabled run does set both before recovery and the first tick, and
-  refuses startup if the venue will not apply them.
+  order-enabled run assures margin mode and then sets leverage before recovery
+  and the first tick. Bybit only verifies the account mode and refuses startup
+  on a mismatch or unavailable evidence; it never changes that mode automatically.
 - **A simulated fill is instant and a real one is not.** A decision that would
   open and close inside one backtest candle opens here and closes on a later
   tick, once the position it would close exists.

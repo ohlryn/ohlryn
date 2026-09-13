@@ -184,7 +184,7 @@ bot 문서 하나가 프로세스와 inline `strategies[]`를 서술한다. 아�
 | `workspace.path` | 전략과 plugin을 푸는 동안 import 경로에 얹히는 디렉터리. 실행이 코드를 설정 옆에 둘 수 있게 한다 |
 | `runtime.directory` | 프로세스 관측, checkpoint, trade store, 이벤트 로그, 프로세스 lock이 사는 곳 |
 | `runtime.tick_interval_seconds` | 모든 전략에게 묻는 주기. 기본값 5 |
-| `account.margin.policy` | `cross`·`isolated`·`cash`. 주문 활성 실행은 첫 틱 전에 거래소를 이 값으로 설정하고, 백테스트도 같은 필드를 읽는다 |
+| `account.margin.policy` | `cross`·`isolated`·`cash`. 주문 활성 실행은 첫 tick 전에 connector에 선언한 mode의 보장을 요청하며, 방법은 거래소마다 다르다. 백테스트도 같은 필드를 읽는다 |
 | `venue.connector` | custom exchange connector factory. `binance`·`bybit`는 이 줄이 필요 없다 |
 | `venue.testnet` | 커넥터에 리허설 endpoint를 요청한다. 그 요청을 받을 수 없는 커넥터는 조용히 실계좌 쪽을 쓰지 않고 거부한다 |
 | `strategies[]` | 전략 하나씩. 같은 문서 안에 직접 적는다 |
@@ -261,7 +261,7 @@ bot 문서의 `strategies[]` 항목마다 전략 하나의 의미를 서술하�
 | `data_requirements.primary_timeframe` | 결정의 근거가 되는 캔들 |
 | `data_requirements.informative_timeframes` | 함께 읽는 더 굵은 프레임. 각 frame의 선언된 history budget으로 갱신된다 |
 | `data_requirements.required_history_bars` | 보유할 closed-candle history. scalar는 모든 선언 timeframe에 적용되고 map은 primary/informative 각각을 정확히 한 번 서술한다 |
-| `data_requirements.event_timing` | `closed-candle-only`. 진행 중인 캔들은 결코 결정의 입력이 아니다 |
+| `data_requirements.event_timing` | `closed-candle-only`. 기본 동작에서는 닫힌 캔들로 판단한다 |
 | `capital_weight` | 시작 시 account equity 중 이 전략에 배정할 비율 |
 | `safety_limits.max_notional` | 이 배포 상한을 넘는 노출 증가 주문을 거부한다 |
 | `safety_limits.max_open_positions` | 이 배포 상한을 넘어 전략 포지션을 하나 더 열 주문을 거부한다 |
@@ -271,9 +271,12 @@ bot 문서의 `strategies[]` 항목마다 전략 하나의 의미를 서술하�
 !!! warning "계좌 쓰기는 주문 게이트가 열린 뒤에만 일어난다"
 
     읽기 전용 실행은 선언으로 진단 수량을 계산하지만 계좌를 바꾸지 않는다. 두
-    주문 게이트가 모두 열리면 runner가 복구와 첫 tick 전에 모든 종목의 margin
-    mode와 leverage를 설정한다. 거래소가 거부하면 아무도 선택하지 않은 계좌
-    상태로 거래하지 않고 startup을 멈춘다.
+    주문 게이트가 모두 열리면 runner가 connector에 선언한 margin mode의 보장을
+    요청하고, 성공한 뒤 복구와 첫 tick 전에 종목별 leverage를 설정한다. Binance는
+    종목별 mode를 적용한다. Bybit은 UTA 계정 mode를 조회해 설정과 다르거나 확인할
+    수 없으면 startup을 거부하며, 계정 전체의 mode를 변경하지 않는다. 필요한
+    Bybit mode 변경은 별도 운영자 작업이다. 지원 mode와 거부 조건은
+    [거래소 계약](../live-exchange.md)을 참고하라.
     같은 canonical symbol을 공유하는 전략은 같은 leverage를 선언해야 한다. 충돌은
     venue write 전에 거부하고, 같으면 symbol당 한 번만 binding한다.
 
@@ -740,7 +743,7 @@ consumer는 이 release와 함께 갱신해야 하며 검증된 example이 compa
 
 | 보이는 것 | 무슨 뜻인가 |
 |---|---|
-| `another process already owns this runtime directory` | 이미 라이브 프로세스가 돌고 있거나, 파일을 연 채로 죽었다. `--runtime-dir`로 새 실행을 다른 곳에 두거나 이전 것을 멈춰라 |
+| `another process already owns this runtime directory` | 다른 프로세스가 runtime lock을 보유하고 있다. 소유 프로세스를 확인하고 정상 종료한 뒤 같은 runtime 디렉터리와 원장으로 재시작하라. 같은 봇/계좌에서 `--runtime-dir`로 우회하면 기존 checkpoint 없이 두 번째 writer를 띄울 수 있다. POSIX에서는 프로세스 종료 시 lock이 해제되므로 lock 파일이 남았다는 사실만으로 잠금 상태를 판정하지 않는다 |
 | `these environment variables are unset or empty` | venue credential이 가리키는 것을 배포가 내보내지 않았다. 메시지는 변수 이름만 말하고 값은 말하지 않는다 |
 | `declares behaviour the live driver does not run` | 전략이 이번 릴리스가 라이브로 구동할 수 없는 콜백을 쓴다. 메시지가 각각의 이름과 이유를 든다 |
 | `bot config strategy id must be a non-empty string` | inline 전략마다 stable `id`와 workspace에서 선택할 `class_name`이 필요하다 |
@@ -846,8 +849,9 @@ log 2년으로 다루며, 그보다 오래된 range는 추정하지 않고 unava
   수량을 계산한다. USDⓈ 마진 무기한 계약에는 맞는 값이지만 종목 registry에서
   읽어 온 값은 아니다.
 - **읽기 전용 실행은 거래소 leverage나 margin mode를 설정하지 않는다.** 주문
-  활성 실행은 복구와 첫 tick 전에 둘 다 설정하며, 거래소가 적용하지 않으면
-  startup을 거부한다.
+  활성 실행은 복구와 첫 tick 전에 margin mode를 보장한 뒤 leverage를 설정한다.
+  Bybit은 계정 mode를 확인만 하며, 불일치하거나 확인할 수 없으면 startup을
+  거부한다. 계정 mode를 자동으로 바꾸지는 않는다.
 - **시뮬레이션 체결은 즉시이고 실제 체결은 그렇지 않다.** 백테스트 캔들 하나
   안에서 열고 닫혔을 결정은 여기서는 열리고, 닫을 포지션이 생긴 뒤의 다음
   tick에서 닫힌다.
