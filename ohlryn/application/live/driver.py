@@ -258,6 +258,7 @@ class LiveStrategyDriver:
         # way -- a multiple of what the account holds.
         self._capital_weight = max(float(capital_weight), 0.0)
         self._executor = DriverTradeExecutor(0.0)
+        self._capital_basis_at: datetime | None = None
         self._repository = DriverRepository()
         self._provider: LiveCandleProvider | None = None
         self._view: StrategyDataView | None = None
@@ -366,6 +367,9 @@ class LiveStrategyDriver:
         )
         # Every built instance was held to both preflights above, because only
         # the instance carries callbacks bound by its constructor.
+        self._selection_at: datetime | None = None
+        self._ranked_candidates: list[Any] = []
+        self._selected_candidates: list[Any] = []
         self._bind_schedule()
 
     @property
@@ -438,6 +442,7 @@ class LiveStrategyDriver:
         holding = balances.get(currency)
         equity = 0.0 if holding is None else float(holding.total_equity)
         self._executor.current_capital = equity * self._capital_weight
+        self._capital_basis_at = context.now
         logger.info(
             "strategy %s: %g of the account's %g %s",
             self.strategy_id,
@@ -786,6 +791,10 @@ class LiveStrategyDriver:
         ranked = await self._strategy.rank_candidates(
             current_time=self._now, candidates=list(self._candidates)
         )
+        ranked = list(ranked)
+        self._selection_at = self._now
+        self._ranked_candidates = ranked
+        self._selected_candidates = []
         cap = self._strategy.max_open_trades
         open_count = len(context.ledger.positions_of(self.strategy_id))
         commands: list[OrderCommand] = []
@@ -819,6 +828,7 @@ class LiveStrategyDriver:
                 tag=candidate.tag,
             )
             if placed:
+                self._selected_candidates.append(candidate)
                 open_count += 1
             commands.extend(placed)
         return tuple(commands)
@@ -836,6 +846,87 @@ class LiveStrategyDriver:
         """The instruments this driver trades, sorted as the backtest sorts pairs."""
 
         return self._instrument_ids
+
+    def capital_observation(self) -> dict[str, Any]:
+        """The sizing baseline's amount and provenance, independent of analysis rows."""
+        return {
+            "current_capital": self._executor.current_capital,
+            "capital_weight": self._capital_weight,
+            "source": "startup_account_equity_times_weight",
+            "basis_at": None
+            if self._capital_basis_at is None
+            else self._capital_basis_at.isoformat(),
+        }
+
+    def operator_observation(self, context: LiveContext) -> dict[str, Any]:
+        """Publish the actual strategy instances and their causally visible analysis."""
+        from ohlryn.application.live.operator_observation import json_value
+
+        timeframe = self._requirements.primary_timeframe
+        instruments = []
+        for instrument_id in self._instrument_ids:
+            strategy = self._strategy_by_instrument[instrument_id]
+            frame = (
+                None
+                if self._view is None
+                else self._view.get_analyzed_dataframe(
+                    instrument_id, timeframe, current_time=self._now
+                )
+            )
+            rows = (
+                []
+                if frame is None
+                else [
+                    {**json_value(row.to_dict()), "date": json_value(opened)}
+                    for opened, row in frame.iterrows()
+                ]
+            )
+            instruments.append(
+                {
+                    "instrument_id": instrument_id,
+                    "timeframe": timeframe,
+                    "as_of": json_value(self._now),
+                    "columns": [] if frame is None else list(frame.columns),
+                    "rows": rows,
+                    "charts": json_value(getattr(strategy, "charts", {})),
+                }
+            )
+        selected = {id(candidate) for candidate in self._selected_candidates}
+        candidates = [
+            {
+                "instrument_id": candidate.pair,
+                "side": "long" if candidate.side is PositionSide.LONG else "short",
+                "entry_price": candidate.entry_price,
+                "tag": candidate.tag,
+                "ranking_data": json_value(candidate.ranking_data),
+                "selected": id(candidate) in selected,
+            }
+            for candidate in self._ranked_candidates
+        ]
+        return {
+            "strategy_id": self.strategy_id,
+            "charts": json_value(getattr(self._default_strategy, "charts", {})),
+            "instruments": instruments,
+            "capital": self.capital_observation(),
+            "selection": {
+                "capability": "cross_sectional" if self._ranks else "candle",
+                "dynamic_universe": self._instrument_universe is not None,
+                "instruments": list(self._instrument_ids),
+                "universe_snapshot_identity": self._universe_snapshot_identity,
+                "captured_at": json_value(self._selection_at),
+                "candidates": candidates,
+                "selected": [candidate for candidate in candidates if candidate["selected"]],
+                "held": [
+                    {
+                        "instrument_id": position.pair,
+                        "side": "long" if position.side is PositionSide.LONG else "short",
+                        "amount": position.current_amount,
+                    }
+                    for position in context.ledger.positions_of(self.strategy_id)
+                ],
+                "last_rebalance": None,
+            },
+        }
 
     def monitor_market_state(self) -> StrategyMarketState:
         """Publish only declared metadata and the provider's closed candles."""
@@ -919,6 +1010,15 @@ class LiveStrategyDriver:
             self._universe_refresh_at.isoformat(),
         )
         return self._instrument_ids
+
+    async def manual_entry_stake(
+        self, context: LiveContext, instrument_id: str, side: PositionSide, current_rate: float
+    ) -> float:
+        """Resolve an operator entry's omitted stake using the selected strategy."""
+        strategy = self._strategy_by_instrument[instrument_id]
+        return await strategy.custom_stake_amount(
+            current_time=context.now, pair=instrument_id, current_rate=current_rate, side=side
+        )
 
     @property
     def sizing_leverage(self) -> float:
@@ -2178,6 +2278,8 @@ class LiveStrategyDriver:
                     strategy_id=self.strategy_id,
                     tag=tag,
                     time_in_force=time_in_force,
+                    sizing_leverage=int(self._sizing_leverage()),
+                    risk_scale_eligible=decision in {_ENTRY_LONG, _ENTRY_SHORT},
                 )
             ),
         )

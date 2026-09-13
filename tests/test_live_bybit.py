@@ -1479,3 +1479,40 @@ async def test_funding_windows_advance_past_the_inclusive_boundary() -> None:
     assert session.requests[1]["params"]["startTime"] == (
         session.requests[0]["params"]["endTime"] + 1
     )
+
+
+async def test_strict_leverage_sets_both_sides_and_accepts_only_actual_unchanged():
+    client, session = client_with(
+        ok({}), FakeResponse({"retCode": 110043, "retMsg": "leverage not modified", "result": {}})
+    )
+    await client.set_leverage_strict("BTC/USDT:USDT", 5)
+    payload = json.loads(session.requests[0]["data"])
+    assert payload["buyLeverage"] == payload["sellLeverage"] == "5"
+    await client.set_leverage_strict("BTC/USDT:USDT", 5)
+    failed, _ = client_with(
+        FakeResponse({"retCode": 110013, "retMsg": "Cannot set leverage", "result": {}})
+    )
+    with pytest.raises(BybitAPIError):
+        await failed.set_leverage_strict("BTC/USDT:USDT", 5)
+
+
+async def test_strict_leverage_rejects_missing_success_acknowledgement():
+    client, _ = client_with(FakeResponse({"result": {}}))
+    with pytest.raises(ValueError, match="leverage acknowledgement"):
+        await client.set_leverage_strict("BTC/USDT:USDT", 5)
+
+
+async def test_strict_open_orders_pages_all_types_and_refuses_missing_or_repeated_cursor():
+    client, session = client_with(
+        ok({"list": [order_row()], "nextPageCursor": "second"}),
+        ok({"list": [order_row(orderId="second-order")], "nextPageCursor": ""}),
+    )
+    assert len(await client.get_open_orders_strict("BTC/USDT:USDT")) == 2
+    assert all("orderFilter" not in row["params"] for row in session.requests)
+    for pages in (
+        [ok({})],
+        [ok({"list": [], "nextPageCursor": "again"}), ok({"list": [], "nextPageCursor": "again"})],
+    ):
+        incomplete, _ = client_with(*pages)
+        with pytest.raises(ValueError, match="open order"):
+            await incomplete.get_open_orders_strict("BTC/USDT:USDT")

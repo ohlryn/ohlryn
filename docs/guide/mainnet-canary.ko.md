@@ -38,10 +38,43 @@ python -m ohlryn.server \
 server는 버려도 되는 reader다. directory를 수선하거나 runtime artifact를 쓰거나
 trading import path에 들어가지 않는다. server를 멈춰도 bot은 멈추지 않는다.
 기본 loopback bind는 local development에서 인증 없이 실행할 수 있다. non-loopback
-bind는 `--auth-token-env NAME`이 non-empty environment variable을 가리키지 않으면
-시작을 거부한다. 이 monitor 전용 shared token은 REST·WebSocket read를 함께 보호하며
+bind에는 `--auth-token-env NAME` 또는 아래의 명시적 Basic 환경변수 쌍이 필요하다.
+지정한 환경값은 모두 존재하고 비어 있지 않아야 한다. 다른 인증 수단이 유효해도
+잘못되거나 일부만 지정된 인증 설정은 startup을 거부한다. 조회용 인증 정보는
 거래소 credential과 별개다. token은 TLS를 대체하지 않는다. public 노출과 TLS를
 종료하는 private proxy는 이 runbook 바깥의 배포 작업이다.
+
+
+### 기존 ID/PW 클라이언트
+
+Basic 인증은 명시적으로 설정하며 기본 ID/PW는 없다. 기존 `WEB_USERNAME`과
+`WEB_PASSWORD`도 아래처럼 환경변수 이름을 지정할 때만 읽는다.
+
+```bash
+python -m ohlryn.server \
+  --runtime canary=/absolute/path/to/runtime \
+  --auth-username-env WEB_USERNAME \
+  --auth-password-env WEB_PASSWORD \
+  --allow-origin http://localhost:5173 \
+  --allow-origin http://127.0.0.1:5173
+```
+
+인자에는 비밀값 대신 환경변수 이름을 쓴다. 프로그램에서 생성할 때는
+`create_app(basic_username=..., basic_password=...)`의 두 값을 함께 제공한다.
+빈 값·제어문자는 허용하지 않고 username의 콜론은 거부한다. UTF-8과 password의
+콜론은 지원한다. 두 값을 고정 길이 digest로 비교하며 실패는 비밀값을 노출하지
+않는 일반 401 challenge로 반환한다.
+
+HTTP 조회에는 Basic과 기존 Bearer를 병행할 수 있고 기존 Bearer WebSocket
+subprotocol은 유지된다. 비브라우저 WebSocket client는 Basic Authorization
+header도 사용할 수 있다. header를 설정할 수 없는 브라우저는 Bearer WebSocket
+또는 Basic HTTP polling을 사용한다. Basic만 설정해도 WebSocket 인증이 적용된다.
+`localhost`·`127.0.0.1`과 포트가 다르면 각각 정확한 origin을 허용 목록에 넣는다.
+
+인증만으로 제어 권한은 생기지 않으며 조회 endpoint만 제공한다. Basic credential의
+전송은 TLS 또는 암호화된 로컬 터널로 보호한다. 2026-09-13에
+[RFC 7617](https://www.rfc-editor.org/rfc/rfc7617) 및
+[FastAPI HTTP Basic Auth](https://fastapi.tiangolo.com/advanced/security/http-basic-auth/)를 대조했다.
 
 ## v1 contract 읽기
 
@@ -157,3 +190,5 @@ collision advisory 자체는 stop condition이 아니다.
 
 공유하기 전 credential, account id, absolute path, raw venue payload를 제거한다. 0인
 counter도 그 section이 `available`일 때만 evidence다. 빠진 evidence는 0이 아니다.
+
+명시적으로 활성화하는 거래 제어 계약은 [Operator commands](operator-controls.md)를 참고하세요.

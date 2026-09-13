@@ -619,6 +619,32 @@ class BybitFuturesClient(IExchange):
             if exc.code != _LEVERAGE_UNCHANGED:
                 raise
 
+    async def set_leverage_strict(self, symbol: str, leverage: int) -> None:
+        """V5 confirms both sides, with 110043 meaning this value is already set."""
+
+        try:
+            response = await self._request_async(
+                "POST",
+                "/v5/position/set-leverage",
+                params={
+                    "category": "linear",
+                    "symbol": self.clean_symbol(symbol),
+                    "buyLeverage": str(leverage),
+                    "sellLeverage": str(leverage),
+                },
+                signed=True,
+            )
+        except BybitAPIError as exc:
+            if exc.code == _LEVERAGE_UNCHANGED:
+                return
+            raise
+        if (
+            not isinstance(response, Mapping)
+            or type(response.get("retCode")) is not int
+            or response["retCode"] != 0
+        ):
+            raise ValueError("invalid Bybit leverage acknowledgement")
+
     async def set_margin_mode(self, symbol: str, margin_mode: MarginMode) -> None:
         """Refuse a symbol-scoped operation Bybit UTA cannot truthfully perform.
 
@@ -825,6 +851,12 @@ class BybitFuturesClient(IExchange):
         )
 
     async def get_open_orders(self, symbol: str | None = None) -> list[ExchangeOrder]:
+        return await self._get_open_orders(symbol, strict=False)
+
+    async def get_open_orders_strict(self, symbol: str | None = None) -> list[ExchangeOrder]:
+        return await self._get_open_orders(symbol, strict=True)
+
+    async def _get_open_orders(self, symbol: str | None, *, strict: bool) -> list[ExchangeOrder]:
         params: dict[str, Any] = {"category": "linear", "openOnly": 0, "limit": 50}
         if symbol:
             params["symbol"] = self.clean_symbol(symbol)
@@ -832,6 +864,7 @@ class BybitFuturesClient(IExchange):
             params["settleCoin"] = "USDT"
         orders: list[ExchangeOrder] = []
         cursor: str | None = None
+        seen: set[str] = set()
         while True:
             page_params = dict(params)
             if cursor:
@@ -839,11 +872,23 @@ class BybitFuturesClient(IExchange):
             response = await self._request_async(
                 "GET", "/v5/order/realtime", params=page_params, signed=True
             )
+            if strict and (
+                not isinstance(response, Mapping)
+                or type(response.get("retCode")) is not int
+                or response["retCode"] != 0
+                or not isinstance(response.get("result"), Mapping)
+                or not isinstance(response["result"].get("list"), list)
+                or not isinstance(response["result"].get("nextPageCursor"), str)
+            ):
+                raise ValueError("incomplete Bybit open order response")
             result = response["result"]
             orders.extend(self._parse_order(row) for row in result.get("list", []))
             cursor = result.get("nextPageCursor") or None
             if not cursor:
                 return orders
+            if strict and cursor in seen:
+                raise ValueError("repeated Bybit open order cursor")
+            seen.add(cursor)
 
     def validate_order(self, symbol: str, amount: float, price: float | None = None) -> None:
         lot_filter = self._lot_filter(symbol)

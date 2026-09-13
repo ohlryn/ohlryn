@@ -39,11 +39,49 @@ python -m ohlryn.server \
 The server is a disposable reader. It never repairs the directory, writes a
 runtime artifact or enters the trading import path. Stopping it does not stop
 the bot. The default loopback bind may run without authentication for local
-development. A non-loopback bind refuses to start unless `--auth-token-env NAME`
-names a non-empty environment variable. That monitor-only shared token protects
-both REST and WebSocket reads and is separate from exchange credentials. It is
+development. A non-loopback bind requires either `--auth-token-env NAME` or the
+explicit Basic environment pair below. All named variables must be set and
+nonempty; invalid or partial authentication configuration refuses startup even
+when another authentication method is valid. These observation credentials are
+separate from exchange credentials. It is
 not a substitute for TLS; public exposure and a TLS-terminating private proxy are
 deployment work outside this runbook.
+
+
+### Existing username/password clients
+
+Basic authentication is optional and explicitly configured. No default username
+or password is supplied, and existing `WEB_USERNAME`/`WEB_PASSWORD` variables are
+not read unless named by these options:
+
+```bash
+python -m ohlryn.server \
+  --runtime canary=/absolute/path/to/runtime \
+  --auth-username-env WEB_USERNAME \
+  --auth-password-env WEB_PASSWORD \
+  --allow-origin http://localhost:5173 \
+  --allow-origin http://127.0.0.1:5173
+```
+
+Only environment variable names belong in command arguments. Programmatic hosts
+can pass `basic_username` and `basic_password` to `create_app`; both are required
+together. Username cannot contain a colon; neither credential may be empty or
+contain control characters. UTF-8 credentials and colons in passwords are
+supported. Comparisons use fixed-size digests for both fields, and failures
+return a generic 401 challenge without echoing credentials.
+
+Basic and the existing Bearer token can coexist for HTTP reads. Bearer WebSocket
+subprotocol authentication remains unchanged. A non-browser WebSocket client can
+also send a Basic `Authorization` header; a browser client that cannot set that
+header should use Bearer WebSocket authentication or Basic HTTP polling. Enabling
+Basic also protects the WebSocket endpoint. Origins are exact: `localhost` and
+`127.0.0.1`, and different ports, require separate allowlist entries.
+
+Authentication does not enable trading controls: the server still offers only
+observation endpoints. Use TLS or an encrypted local tunnel to protect Basic
+credentials in transit. References checked 2026-09-13:
+[RFC 7617](https://www.rfc-editor.org/rfc/rfc7617) and
+[FastAPI HTTP Basic Auth](https://fastapi.tiangolo.com/advanced/security/http-basic-auth/).
 
 ## Read the v1 contract
 
@@ -172,3 +210,5 @@ For every review window, retain:
 Redact credentials, account ids, absolute paths and raw venue payloads before
 sharing evidence. A zero counter is evidence only when its containing section
 is `available`; missing evidence is never zero.
+
+For explicitly opted-in trading controls, see [Operator commands](operator-controls.md).

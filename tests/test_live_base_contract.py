@@ -175,3 +175,13 @@ def test_a_connector_names_the_balance_currency_consumers_usually_select() -> No
     """Returning every balance does not hide the venue's settlement currency."""
 
     assert BareVenue().balance_currency == "USDT"
+
+
+async def test_strict_leverage_is_not_assumed_for_custom_venues():
+    with pytest.raises(UnsupportedOperation):
+        await BareVenue().set_leverage_strict("BTC/USDT:USDT", 5)
+
+
+async def test_strict_open_orders_is_not_assumed_for_custom_venues():
+    with pytest.raises(UnsupportedOperation):
+        await BareVenue().get_open_orders_strict("BTC/USDT:USDT")

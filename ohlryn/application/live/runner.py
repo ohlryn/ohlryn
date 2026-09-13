@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
+import os
 import signal
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
@@ -27,6 +29,8 @@ from typing import Any, cast
 
 from ohlryn.application.live.composition import LiveComposition, compose_live_run
 from ohlryn.application.live.config import load_live_run_config
+from ohlryn.application.live.control import ControlStore, validate_control_directory
+from ohlryn.application.live.control_runner import ControlRejection, OperatorControl
 from ohlryn.application.live.cost_ledger import LiveCostLedger
 from ohlryn.application.live.decrease_admission import StrategyDecreaseAdmission
 from ohlryn.application.live.doctor import describe
@@ -37,7 +41,12 @@ from ohlryn.application.live.errors import (
     LiveVenueError,
     SafetyControlError,
 )
-from ohlryn.application.live.monitoring import MonitorStrategy, RuntimeMonitorRecorder
+from ohlryn.application.live.leverage import LeverageAdmission, LeverageAdmissionError
+from ohlryn.application.live.monitoring import (
+    MonitorStrategy,
+    RuntimeMonitorReader,
+    RuntimeMonitorRecorder,
+)
 from ohlryn.application.live.notify import (
     EventNotifier,
     Notifier,
@@ -46,7 +55,17 @@ from ohlryn.application.live.notify import (
     as_notifier,
     drain,
 )
-from ohlryn.application.live.observation import RunCounters, RuntimeObservationRecorder
+from ohlryn.application.live.observation import (
+    Availability,
+    ObservationValue,
+    RunCounters,
+    RuntimeObservationRecorder,
+)
+from ohlryn.application.live.operator_observation import (
+    OperatorObservationRecorder,
+    RuntimeLogHandler,
+    json_value,
+)
 from ohlryn.application.live.persistence import (
     FileExecutionRepository,
     JsonlEventSink,
@@ -54,6 +73,13 @@ from ohlryn.application.live.persistence import (
 )
 from ohlryn.application.live.plugins import call_plugin, plugin_path
 from ohlryn.application.live.position_ledger import LedgerFedSink, LivePositionLedger
+from ohlryn.application.live.risk import (
+    LiveRiskDecision,
+    LiveRiskObservation,
+    LiveRiskService,
+    LiveStrategyRiskInput,
+)
+from ohlryn.application.live.risk_execution import RiskClosures
 from ohlryn.application.live.safety import FileSafetyRepository
 from ohlryn.application.live.streams import (
     MarkPriceCache,
@@ -84,12 +110,26 @@ from ohlryn.live import (
     LiveExecutionCoordinator,
     MarginMode,
     OrderIntent,
+    OrderSide,
     PositionReconciliationKind,
     StrategyRisk,
     SystemClock,
 )
+from ohlryn.models.trade import OrderType
 
 logger = logging.getLogger("ohlryn.live")
+
+
+def _unprojected_fill(coordinator: LiveExecutionCoordinator) -> Callable[[str], bool]:
+    """Whether a fill on this symbol is still waiting in the delivery outbox."""
+
+    def pending(symbol: str) -> bool:
+        return any(
+            coordinator.has_pending_fill_projection(order.client_order_id)
+            for order in coordinator.orders(symbol)
+        )
+
+    return pending
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,6 +156,7 @@ async def run_live_application(
     workspace: Path | None = None,
     max_ticks: int | None = None,
     clock: Clock | None = None,
+    control_directory: Path | None = None,
 ) -> int:
     """Assemble, open, drive and close one live process.
 
@@ -132,7 +173,9 @@ async def run_live_application(
     for line in describe(composition):
         print(line)
 
-    application = LiveApplication(composition, clock=clock or SystemClock())
+    application = LiveApplication(
+        composition, clock=clock or SystemClock(), control_directory=control_directory
+    )
     summary = await application.run(max_ticks=max_ticks)
     if summary.unmanaged_orders:
         print(f"unmanaged orders observed and left untouched: {summary.unmanaged_orders}")
@@ -173,9 +216,28 @@ class LiveApplication:
         composition: LiveComposition,
         *,
         clock: Clock,
+        control_directory: Path | None = None,
+        risk_service: LiveRiskService | None = None,
     ) -> None:
+        self._leverage_admission: LeverageAdmission | None = None
+        self._live_context: LiveContext | None = None
+        self._risk_closures = RiskClosures()
+        self._risk_service = risk_service
+        self._risk_decisions: dict[str, LiveRiskDecision] = {}
+        self._risk_failure: str | None = None
         self._composition = composition
         self._clock = clock
+        self._control_directory = (
+            validate_control_directory(control_directory, composition.config.runtime.directory)
+            if control_directory is not None
+            else None
+        )
+        self._operator_recorder: OperatorObservationRecorder | None = None
+        self._runtime_logs: RuntimeLogHandler | None = None
+        self._market_binding: Any = None
+        self._order_binding: Any = None
+        self._control_store: ControlStore | None = None
+        self._operator_control: OperatorControl | None = None
         self._stopping = asyncio.Event()
         self._submitted = 0
         self._cancelled = 0
@@ -225,6 +287,21 @@ class LiveApplication:
 
             async with AsyncExitStack() as stack:
                 runtime = stack.enter_context(RuntimeDirectory(config.runtime.directory).acquired())
+                self._operator_recorder = OperatorObservationRecorder(runtime.directory)
+                secret_envs = list(config.venue.credential_envs.values())
+                if config.runtime.telegram is not None:
+                    secret_envs.append(config.runtime.telegram.token_env)
+                runtime_logs = RuntimeLogHandler(
+                    runtime.directory,
+                    secrets=[os.environ[name] for name in secret_envs if name in os.environ],
+                )
+                self._runtime_logs = runtime_logs
+                stack.callback(runtime_logs.close)
+                logging.getLogger().addHandler(runtime_logs)
+                stack.callback(logging.getLogger().removeHandler, runtime_logs)
+                if self._control_directory is not None:
+                    self._control_store = ControlStore(self._control_directory, runtime.directory)
+                    self._control_store.recover_interrupted()
                 recorder = RuntimeObservationRecorder(runtime.directory)
                 await self._record(
                     lambda: recorder.started(
@@ -357,6 +434,7 @@ class LiveApplication:
             # what every read did before there was a cache.
             prices = MarkPriceCache()
             market = market_stream_binding(venue, instruments)
+            self._market_binding = market
             if market is not None:
                 quotes = StreamedPrices(market, prices)
                 stack.push_async_callback(_bounded, quotes.close, "the venue price stream")
@@ -368,6 +446,7 @@ class LiveApplication:
                     logger.exception("could not open this venue's price stream; prices are fetched")
 
             binding = order_stream_binding(venue)
+            self._order_binding = binding
             if binding is not None:
                 fills = StreamedFills(
                     binding,
@@ -393,6 +472,13 @@ class LiveApplication:
                         "could not open this venue's order stream; fills are polled for"
                     )
 
+            self._leverage_admission = LeverageAdmission(
+                venue,
+                self._composition.config.account.max_leverage,
+                self._composition.strategies,
+                instrument_symbols,
+            )
+            await self._leverage_admission.restore(store)
             async with _venue_phase("setting the account's margin and leverage"):
                 await self._bind_margin(venue)
 
@@ -421,12 +507,27 @@ class LiveApplication:
                 store=store,
                 ledger=ledger,
             )
+            self._live_context = context
             for strategy in self._composition.strategies:
                 stack.push_async_callback(
                     _bounded, strategy.stop, f"strategy {strategy.strategy_id}"
                 )
                 await strategy.start(context)
 
+            if self._control_store is not None:
+                self._operator_control = OperatorControl(
+                    self._control_store,
+                    self._composition.strategies,
+                    coordinator,
+                    self._route,
+                    self._breaches_limits,
+                    safety,
+                    admission,
+                    handlers={
+                        "import_capital_baseline": self._import_capital,
+                        "resolve_leverage": self._resolve_leverage,
+                    },
+                )
             self._install_signal_handlers(stack)
             await announce(
                 notifier,
@@ -763,6 +864,7 @@ class LiveApplication:
                     strategies=cast(Sequence[MonitorStrategy], self._composition.strategies),
                 )
             )
+            await self._record(lambda: self._publish_operator(context))
             ticks += 1
             await self._record(
                 lambda: recorder.tick_completed(
@@ -798,6 +900,90 @@ class LiveApplication:
                     self._stopping.wait(), timeout=interval - (elapsed % interval)
                 )
         return ticks
+
+    async def _publish_operator(self, context: LiveContext) -> None:
+        recorder = self._operator_recorder
+        if recorder is None:
+            return
+        strategies = []
+        for strategy in self._composition.strategies:
+            observe = getattr(strategy, "operator_observation", None)
+            if callable(observe):
+                strategies.append(observe(context))
+        monitoring = await RuntimeMonitorReader(self._composition.config.runtime.directory).read()
+        account = None if monitoring.value is None else monitoring.value.account
+        market_expected = (
+            []
+            if self._market_binding is None
+            else list(self._market_binding.mark_price_streams.values())
+        )
+        order_expected = (
+            [] if self._order_binding is None else list(self._order_binding.subscriptions)
+        )
+        await recorder.publish(
+            {
+                "captured_at": self._clock.now(),
+                "strategies": strategies,
+                "streams": {
+                    "market": await self._stream_observation(self._market_binding, market_expected),
+                    "orders": await self._stream_observation(self._order_binding, order_expected),
+                },
+                "risk": self._risk_snapshot(),
+                "capital": {
+                    "availability": monitoring.availability.value
+                    if account is None
+                    else account.availability.value,
+                    "reason": json_value(monitoring.reason if account is None else account.reason),
+                    "captured_at": None
+                    if monitoring.value is None
+                    else monitoring.value.captured_at,
+                    "account": None if account is None else json_value(account.value),
+                    "cashflows": None
+                    if monitoring.value is None
+                    else json_value(monitoring.value.cash_flows),
+                    "strategies": [
+                        {"strategy_id": item["strategy_id"], **item["capital"]}
+                        for item in strategies
+                    ],
+                },
+                "logs": {
+                    "dropped_records": 0
+                    if self._runtime_logs is None
+                    else self._runtime_logs.dropped_records
+                },
+            }
+        )
+
+    async def _stream_observation(self, binding: Any, expected: list[str]) -> dict[str, Any]:
+        unknown: dict[str, Any] = {
+            "availability": "unavailable",
+            "connection_state": None,
+            "registered": [],
+            "active": [],
+            "pending": [],
+            "failed": {},
+            "expected": expected,
+            "missing_expected": expected,
+        }
+        if binding is None:
+            return unknown
+        status = getattr(binding.manager, "get_subscription_status", None)
+        if not callable(status):
+            return {**unknown, "availability": "unknown"}
+        try:
+            result = json_value(await status())
+        except Exception:
+            return {**unknown, "availability": "unknown"}
+        # Subscription error strings originate remotely and may echo credentials.
+        # Preserve failed stream identities while exposing a bounded reason.
+        result["failed"] = {str(key): "subscription_failed" for key in result.get("failed", {})}
+        return {
+            **unknown,
+            **result,
+            "availability": "available",
+            "expected": expected,
+            "missing_expected": sorted(set(expected) - set(result.get("active", []))),
+        }
 
     async def _refresh_dynamic_universes(
         self,
@@ -844,9 +1030,11 @@ class LiveApplication:
         context: LiveContext,
         now: datetime,
     ) -> None:
+        reconciliation_ready = True
         try:
             await self._observe_account(coordinator, context.ledger)
         except Exception:
+            reconciliation_ready = False
             self._account_observation_failure_streak += 1
             logger.exception("live account observation failed for this tick")
             threshold = self._composition.config.runtime.account_observation_failure_threshold
@@ -877,6 +1065,7 @@ class LiveApplication:
                 # so the reading half is driven here instead.
                 await self._observe(coordinator)
         except Exception:
+            reconciliation_ready = False
             logger.exception("live order reconciliation failed for this tick")
 
         await self._converge_safety(coordinator, safety)
@@ -889,6 +1078,16 @@ class LiveApplication:
             store=context.store,
             ledger=context.ledger,
         )
+        self._live_context = tick_context
+        await self._refresh_risk(tick_context)
+        if reconciliation_ready:
+            await self._converge_risk(coordinator, safety, tick_context)
+        if self._operator_control is not None:
+            await self._operator_control.consume(
+                tick_context, reconciliation_ready=reconciliation_ready
+            )
+            if self._operator_control.store.status()["paused"]:
+                return
         for strategy in self._composition.strategies:
             try:
                 commands = await strategy.on_tick(tick_context)
@@ -898,6 +1097,238 @@ class LiveApplication:
                 logger.exception("strategy %s failed this tick", strategy.strategy_id)
                 continue
             await self._apply(coordinator, safety, strategy, commands, now, tick_context)
+
+    async def _resolve_leverage(
+        self, request: dict[str, Any], context: LiveContext
+    ) -> tuple[str, dict[str, Any]]:
+        helper, control = self._leverage_admission, self._operator_control
+        if helper is None or control is None or not context.orders_enabled:
+            raise ControlRejection("leverage_resolution_unavailable")
+        original = control.store.get(request["original_request_id"])
+        client_id, symbol = request["client_order_id"], request["instrument_id"]
+        if (
+            original is None
+            or original["action"] != "manual_entry"
+            or original["status"] != "uncertain"
+        ):
+            raise ControlRejection("original_request_not_uncertain_entry")
+        if control.coordinator.get_order(client_id) is not None:
+            raise ControlRejection("order_submission_already_observed")
+        if not any(
+            row.get("client_order_id") == client_id
+            for row in (original.get("result") or {}).get("outcomes", [])
+        ):
+            raise ControlRejection("original_order_identity_mismatch")
+        proof_key = "ohlryn:live:leverage-resolution:" + request["original_request_id"]
+        binding = helper.pending_binding(symbol)
+        proof = await context.store.get_kv(proof_key)
+        expected = {
+            "client_order_id": client_id,
+            "strategy_id": request["strategy_id"],
+            "leverage": request["leverage"],
+            "symbol": symbol,
+        }
+        if binding is not None:
+            if any(binding.get(key) != value for key, value in expected.items() if key != "symbol"):
+                raise ControlRejection("pending_leverage_identity_mismatch")
+            await context.store.set_kv(proof_key, expected)
+        elif proof != expected or helper.bindings().get(symbol) != request["leverage"]:
+            raise ControlRejection("pending_leverage_evidence_missing")
+        intent = OrderIntent(
+            client_id,
+            symbol,
+            OrderSide.BUY,
+            OrderType.MARKET,
+            1,
+            strategy_id=request["strategy_id"],
+            sizing_leverage=int(request["leverage"]),
+        )
+        async with control.safety.exposure_admission() as status:
+            if not status.exposure_allowed:
+                raise ControlRejection("safety_halted")
+            try:
+                await helper.admit(
+                    intent,
+                    context,
+                    fill_projection_pending=_unprojected_fill(control.coordinator),
+                )
+            except LeverageAdmissionError:
+                raise ControlRejection("leverage_admission_refused") from None
+            except Exception:
+                return "uncertain", {"outcomes": [], "reason": "leverage_confirmation_uncertain"}
+        resolution = {
+            "retry_allowed": True,
+            "resolving_request_id": request["request_id"],
+            "resolved_at": context.now.isoformat(),
+            "kind": "leverage_binding_confirmed_no_order_submission",
+        }
+        control.store.finish(
+            original["request_id"],
+            "uncertain",
+            result={**(original.get("result") or {}), "resolution": resolution},
+            error=original.get("error"),
+        )
+        return "completed", {"outcomes": [], "resolution": resolution}
+
+    async def _import_capital(
+        self, request: dict[str, Any], context: LiveContext
+    ) -> tuple[str, dict[str, Any]]:
+        if self._operator_recorder is None or self._control_store is None:
+            raise ControlRejection("capital_writer_unavailable")
+        evidence = request["evidence"]
+        selected = evidence.get("strategy_id")
+        if "strategy_id" in evidence and (
+            not isinstance(selected, str)
+            or selected == "account"
+            or selected not in {strategy.strategy_id for strategy in self._composition.strategies}
+        ):
+            raise ControlRejection("invalid_capital_evidence")
+        trades = await context.store.get_trades(strategy_id=selected)
+        earliest = min((trade.entry_date for trade in trades), default=None)
+        try:
+            basis = await self._operator_recorder.import_capital_evidence(
+                evidence,
+                runtime_identity=self._control_store.runtime_identity,
+                exchange=self._composition.config.venue.exchange,
+                currency=context.market.balance_currency,
+                strategy_ids={strategy.strategy_id for strategy in self._composition.strategies},
+                earliest_trade_at=earliest,
+                now=context.now,
+            )
+        except (ValueError, TypeError, KeyError, OverflowError):
+            raise ControlRejection("invalid_capital_evidence") from None
+        return "completed", {"outcomes": [], "basis": basis}
+
+    async def _refresh_risk(self, context: LiveContext) -> None:
+        service = self._risk_service
+        if service is None:
+            return
+        self._risk_decisions = {}
+        try:
+            await self._risk_closures.restore(context)
+            monitor = await RuntimeMonitorReader(self._composition.config.runtime.directory).read()
+            account = (
+                monitor.value.account
+                if monitor.value is not None
+                else ObservationValue(Availability.UNKNOWN, None, monitor.reason)
+            )
+            inputs = []
+            for strategy in self._composition.strategies:
+                observe_capital = getattr(strategy, "capital_observation", None)
+                capital = observe_capital() if callable(observe_capital) else {}
+                basis_at = capital.get("basis_at")
+                inputs.append(
+                    LiveStrategyRiskInput(
+                        strategy_id=strategy.strategy_id,
+                        trades=tuple(
+                            await context.store.get_trades(strategy_id=strategy.strategy_id)
+                        ),
+                        capital=capital.get("current_capital"),
+                        basis_at=None if basis_at is None else datetime.fromisoformat(basis_at),
+                    )
+                )
+            decisions = list(
+                await service.observe(
+                    LiveRiskObservation(
+                        context.now,
+                        account,
+                        tuple(inputs),
+                        None if monitor.value is None else monitor.value.captured_at,
+                    )
+                )
+            )
+            expected = {strategy.strategy_id for strategy in self._composition.strategies}
+            if (
+                len(decisions) != len(expected)
+                or {row.strategy_id for row in decisions} != expected
+            ):
+                raise ValueError("risk service omitted or repeated a strategy")
+            for row in decisions:
+                if (
+                    not isinstance(row, LiveRiskDecision)
+                    or type(row.enabled) is not bool
+                    or type(row.should_close) is not bool
+                ):
+                    raise ValueError("invalid risk decision")
+                if (
+                    type(row.entry_scale) not in (int, float)
+                    or not math.isfinite(row.entry_scale)
+                    or not 0 <= row.entry_scale <= 1
+                ):
+                    raise ValueError("invalid risk scale")
+                if (
+                    row.state not in (None, "normal", "defensive", "blocked")
+                    or row.as_of != context.now
+                ):
+                    raise ValueError("invalid risk state or observation time")
+                if not row.enabled and (row.entry_scale != 1 or row.should_close):
+                    raise ValueError("disabled risk must not alter orders")
+                for value in (row.current_value, row.peak_value, row.drawdown_pct):
+                    if value is not None and (
+                        type(value) not in (int, float) or not math.isfinite(value)
+                    ):
+                        raise ValueError("invalid risk metric")
+            await self._risk_closures.observe(decisions, context)
+            self._risk_decisions = {row.strategy_id: row for row in decisions}
+            self._risk_failure = None
+        except Exception:
+            # Provider failures must not turn a configured gate into an implicit pass.
+            self._risk_failure = "risk_service_unavailable"
+
+    async def _converge_risk(
+        self,
+        coordinator: LiveExecutionCoordinator,
+        safety: FileSafetyRepository,
+        context: LiveContext,
+    ) -> None:
+        if self._risk_service is None or not context.orders_enabled:
+            return
+        try:
+            await self._risk_closures.advance(
+                context, coordinator, safety, self._decrease_admission, self._route
+            )
+        except Exception:
+            self._risk_failure = "risk_close_unavailable"
+            self._risk_decisions = {}
+
+    def _risk_snapshot(self) -> dict[str, Any]:
+        if self._risk_service is None:
+            return {"enabled": False, "status": "disabled", "strategies": []}
+        enabled = bool(self._risk_failure) or any(
+            row.enabled for row in self._risk_decisions.values()
+        )
+        return {
+            "enabled": enabled,
+            "status": "unavailable" if self._risk_failure else "enabled" if enabled else "disabled",
+            "closures": json_value(self._risk_closures.events),
+            "reason": self._risk_failure,
+            "strategies": [
+                {**json_value(row), "is_defensive": row.state == "defensive"}
+                for row in self._risk_decisions.values()
+            ],
+        }
+
+    def _risk_adjusted(self, command: OrderCommand) -> OrderCommand | None:
+        if (
+            self._risk_service is None
+            or not isinstance(command, SubmitOrder)
+            or command.intent.logical_risk is not StrategyRisk.INCREASE
+        ):
+            return command
+        if self._risk_closures.blocks_increase(command.intent.strategy_id or ""):
+            return None
+        if not command.intent.risk_scale_eligible:
+            return command
+        row = self._risk_decisions.get(command.intent.strategy_id or "")
+        if row is None or row.should_close or row.entry_scale <= 0:
+            return None
+        return SubmitOrder(
+            replace(
+                command.intent,
+                amount=command.intent.amount * row.entry_scale,
+                risk_scale=row.entry_scale,
+            )
+        )
 
     async def _resume_decreases(
         self,
@@ -951,6 +1382,16 @@ class LiveApplication:
         context: LiveContext,
     ) -> None:
         for command in commands:
+            if (
+                self._operator_control is not None
+                and isinstance(command, SubmitOrder)
+                and command.intent.logical_risk is StrategyRisk.INCREASE
+                and self._operator_control.blocks_increase(
+                    strategy.strategy_id, command.intent.symbol
+                )
+            ):
+                self._suppressed += 1
+                continue
             breach = await self._breaches_limits(strategy, command, context)
             if breach is not None:
                 self._breached += 1
@@ -1061,7 +1502,10 @@ class LiveApplication:
                     existing[2].append(handler.strategy_id)
         ordered_bindings = sorted(bindings.values())
         await venue.ensure_margin_mode(tuple(symbol for symbol, _, _ in ordered_bindings), mode)
+        restored = {} if self._leverage_admission is None else self._leverage_admission.bindings()
         for symbol, leverage, strategy_ids in ordered_bindings:
+            if symbol in restored:
+                continue
             await venue.set_leverage(symbol, leverage)
             logger.info(
                 "strategies %s: %s set to %s margin at %dx",
@@ -1093,6 +1537,10 @@ class LiveApplication:
         this question on a shared one-way symbol.
         """
 
+        adjusted = self._risk_adjusted(command)
+        if adjusted is None:
+            return "risk service refused an exposure increase"
+        command = adjusted
         if not isinstance(command, SubmitOrder):
             return None
         intent = command.intent
@@ -1139,6 +1587,11 @@ class LiveApplication:
         command: OrderCommand,
         now: datetime,
     ) -> bool:
+        adjusted = self._risk_adjusted(command)
+        if adjusted is None:
+            self._suppressed += 1
+            return False
+        command = adjusted
         enabled = self._composition.gate.orders_enabled
         if isinstance(command, SubmitOrder):
             if not enabled:
@@ -1156,7 +1609,20 @@ class LiveApplication:
                             command.intent.client_order_id,
                         )
                         return False
-                    await coordinator.submit(command.intent)
+                    if self._leverage_admission is not None:
+                        if self._live_context is None:
+                            raise RuntimeError("live leverage context unavailable")
+                        try:
+                            intent = await self._leverage_admission.admit(
+                                command.intent,
+                                self._live_context,
+                                fill_projection_pending=_unprojected_fill(coordinator),
+                            )
+                        except LeverageAdmissionError:
+                            raise ControlRejection("leverage_admission_refused") from None
+                    else:
+                        intent = command.intent
+                    await coordinator.submit(intent)
             else:
                 admission = self._decrease_admission
                 if admission is not None and command.intent.logical_risk is StrategyRisk.DECREASE:

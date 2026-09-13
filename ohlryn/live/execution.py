@@ -184,8 +184,21 @@ class OrderIntent:
     logical_risk: StrategyRisk | None = None
     tag: str | None = None
     time_in_force: TimeInForce | None = None
+    sizing_leverage: int | None = None
+    risk_scale: float | None = None
+    risk_scale_eligible: bool = False
 
     def __post_init__(self) -> None:
+        if type(self.risk_scale_eligible) is not bool:
+            raise ValueError("risk scale eligibility must be a boolean")
+        if self.sizing_leverage is not None and (
+            type(self.sizing_leverage) is not int or self.sizing_leverage < 1
+        ):
+            raise ValueError("order sizing leverage must be a positive integer")
+        if self.risk_scale is not None and (
+            type(self.risk_scale) not in (int, float) or not 0 < self.risk_scale <= 1
+        ):
+            raise ValueError("order risk scale must be finite and in (0, 1]")
         if type(self.client_order_id) is not str or not self.client_order_id.strip():
             raise ValueError("order intent client_order_id must be a non-empty string")
         if type(self.symbol) is not str or not self.symbol.strip():
@@ -256,6 +269,9 @@ class ExecutionOrderSnapshot:
     logical_risk: StrategyRisk | None = None
     tag: str | None = None
     time_in_force: TimeInForce | None = None
+    sizing_leverage: int | None = None
+    risk_scale: float | None = None
+    risk_scale_eligible: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -284,6 +300,10 @@ class ExecutionEvent:
     expected_position_quantity: float | None = None
     observed_position_direction: ExchangePositionDirection | None = None
     observed_position_quantity: float | None = None
+
+    sizing_leverage: int | None = None
+    risk_scale: float | None = None
+    risk_scale_eligible: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -396,6 +416,9 @@ class _ManagedOrder:
             event_sequence=self.event_sequence,
             logical_risk=self.intent.logical_risk,
             tag=self.intent.tag,
+            sizing_leverage=self.intent.sizing_leverage,
+            risk_scale=self.intent.risk_scale,
+            risk_scale_eligible=self.intent.risk_scale_eligible,
             time_in_force=self.intent.time_in_force,
         )
 
@@ -813,6 +836,9 @@ class LiveExecutionCoordinator:
                 strategy_id=snapshot.strategy_id,
                 logical_risk=snapshot.logical_risk,
                 tag=snapshot.tag,
+                sizing_leverage=snapshot.sizing_leverage,
+                risk_scale=snapshot.risk_scale,
+                risk_scale_eligible=snapshot.risk_scale_eligible,
                 time_in_force=snapshot.time_in_force,
                 timeout=timeout if timeout > timedelta(0) else self._policy.order_timeout,
             )
@@ -1130,6 +1156,9 @@ class LiveExecutionCoordinator:
                 role=order.intent.role,
                 logical_risk=order.intent.logical_risk,
                 tag=order.intent.tag,
+                sizing_leverage=order.intent.sizing_leverage,
+                risk_scale=order.intent.risk_scale,
+                risk_scale_eligible=order.intent.risk_scale_eligible,
                 fill_quantity=fill_quantity,
                 fill_quote=fill_quote,
                 fill_price=fill_quote / fill_quantity if fill_quantity > 0 else 0.0,

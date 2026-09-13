@@ -791,6 +791,23 @@ class BinanceFuturesClient(IExchange):
             else:
                 raise
 
+    async def set_leverage_strict(self, symbol: str, leverage: int) -> None:
+        """Require the leverage endpoint to acknowledge the requested symbol and value."""
+
+        response = await self._request_async(
+            "POST",
+            "/fapi/v1/leverage",
+            params={"symbol": self.clean_symbol(symbol), "leverage": leverage},
+            signed=True,
+        )
+        if (
+            not isinstance(response, dict)
+            or response.get("symbol") != self.clean_symbol(symbol)
+            or type(response.get("leverage")) is not int
+            or response["leverage"] != leverage
+        ):
+            raise ValueError("invalid Binance leverage acknowledgement")
+
     async def get_max_leverage(self, symbol: str) -> int | None:
         """The symbol's maximum leverage, or ``None`` when it is not known.
 
@@ -1351,8 +1368,16 @@ class BinanceFuturesClient(IExchange):
         stop-loss resting on the exchange would otherwise report none.
         """
 
+        return await self._get_open_orders(symbol, strict=False)
+
+    async def get_open_orders_strict(self, symbol: str | None = None) -> list[ExchangeOrder]:
+        return await self._get_open_orders(symbol, strict=True)
+
+    async def _get_open_orders(self, symbol: str | None, *, strict: bool) -> list[ExchangeOrder]:
         params = {"symbol": self.clean_symbol(symbol)} if symbol else {}
         data = await self._request_async("GET", "/fapi/v1/openOrders", params=params, signed=True)
+        if strict and not isinstance(data, list):
+            raise ValueError("invalid Binance open order response")
         orders = [self._parse_rest_order(o) for o in data]
 
         try:
@@ -1360,12 +1385,16 @@ class BinanceFuturesClient(IExchange):
                 "GET", "/fapi/v1/openAlgoOrders", params=params, signed=True
             )
         except Exception as exc:
+            if strict:
+                raise
             logger.warning("failed to fetch algo open orders: %s", exc)
             return orders
 
         algo_orders = (
             algo_data.get("orders", algo_data) if isinstance(algo_data, dict) else algo_data
         )
+        if strict and not isinstance(algo_orders, list):
+            raise ValueError("invalid Binance conditional open order response")
         for o in algo_orders:
             orders.append(_parse_algo_order(o))
         return orders

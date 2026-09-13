@@ -537,3 +537,45 @@ async def test_a_revision_change_during_read_is_retried_as_updating(
     assert snapshot.process.value is not None
     assert snapshot.process.value.status is ProcessStatus.UPDATING
     assert snapshot.orders.reason is AvailabilityReason.RUNTIME_UPDATING
+
+
+@pytest.mark.parametrize("completed_tick", [False, True], ids=["first-tick", "later-tick"])
+@pytest.mark.parametrize("age_seconds", [15, 16], ids=["within-grace", "past-grace"])
+async def test_an_unfinished_tick_obeys_the_same_freshness_grace_as_running(
+    tmp_path, completed_tick, age_seconds
+) -> None:
+    from datetime import timedelta
+
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    at = datetime(2026, 8, 27, 5, 30, tzinfo=UTC)
+    recorder = RuntimeObservationRecorder(runtime, run_id="unfinished-tick")
+    await recorder.started(
+        at=at - timedelta(minutes=1) if completed_tick else at,
+        orders_enabled=False,
+        tick_interval_seconds=5,
+    )
+    await recorder.running(at=at)
+    if completed_tick:
+        await recorder.tick_started(at=at)
+        await recorder.tick_completed(at=at, counters=RunCounters())
+    await recorder.tick_started(at=at)
+    before = (runtime / "observation.json").read_bytes()
+
+    snapshot = await LiveObservationReader(runtime).snapshot(
+        captured_at=at + timedelta(seconds=age_seconds)
+    )
+
+    assert snapshot.process.value is not None
+    assert snapshot.process.value.status is ProcessStatus.UPDATING
+    if age_seconds > 15:
+        assert snapshot.process.availability is Availability.UNKNOWN
+        assert snapshot.process.reason is AvailabilityReason.RUNTIME_STALE
+    else:
+        assert snapshot.process.availability is Availability.AVAILABLE
+        assert snapshot.process.reason is None
+    for section in (snapshot.orders, snapshot.strategies, snapshot.evidence):
+        assert section.value is None
+        assert section.availability is Availability.UNKNOWN
+        assert section.reason is AvailabilityReason.RUNTIME_UPDATING
+    assert (runtime / "observation.json").read_bytes() == before

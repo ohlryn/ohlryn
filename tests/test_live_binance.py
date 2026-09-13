@@ -1865,3 +1865,28 @@ async def test_an_income_page_that_cannot_add_new_ids_stops_without_retrying_for
     assert len(events) == 1000
     # Two reads, not more: page two proves that advancing adds no new rows.
     assert len(session.requests) == 2
+
+
+async def test_strict_leverage_propagates_open_order_refusal():
+    client, _ = client_with(error(-4067, "Open orders prevent leverage change"))
+    with pytest.raises(BinanceAPIError):
+        await client.set_leverage_strict("BTC/USDT:USDT", 5)
+
+
+async def test_strict_leverage_requires_matching_venue_acknowledgement():
+    client, session = client_with(
+        {"symbol": "BTCUSDT", "leverage": 5, "maxNotionalValue": "100000"}
+    )
+    await client.set_leverage_strict("BTC/USDT:USDT", 5)
+    assert session.params_at(0)["leverage"] == 5
+    mismatched, _ = client_with({"symbol": "BTCUSDT", "leverage": 3})
+    with pytest.raises(ValueError, match="leverage acknowledgement"):
+        await mismatched.set_leverage_strict("BTC/USDT:USDT", 5)
+
+
+async def test_strict_open_orders_rejects_failed_conditional_read():
+    client, _ = client_with([], error(-1121, "Conditional read unavailable"))
+    with pytest.raises(BinanceAPIError):
+        await client.get_open_orders_strict("BTC/USDT:USDT")
+    complete, _ = client_with([], {"orders": []})
+    assert await complete.get_open_orders_strict("BTC/USDT:USDT") == []

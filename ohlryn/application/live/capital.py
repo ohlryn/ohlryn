@@ -1,0 +1,312 @@
+"""Capital evidence projection with separate cash-flow and equity-path coverage."""
+
+from __future__ import annotations
+
+import math
+from datetime import datetime
+from typing import Any
+
+
+def _time(value: str) -> datetime:
+    result = datetime.fromisoformat(value)
+    if result.tzinfo is None:
+        raise ValueError("capital time must be timezone aware")
+    return result
+
+
+def _number(value: Any) -> float:
+    if type(value) not in (int, float) or not math.isfinite(value):
+        raise ValueError("capital values must be finite")
+    return float(value)
+
+
+def _covers(windows: list[tuple[datetime, datetime]], start: datetime, end: datetime) -> bool:
+    covered = start
+    found = False
+    for left, right in sorted(windows):
+        if left > covered:
+            break
+        if right >= covered:
+            found = True
+            covered = max(covered, right)
+    return found and covered >= end
+
+
+def project_capital(
+    records: list[dict[str, Any]], bases: dict[str, dict[str, Any]]
+) -> dict[str, Any] | None:
+    available = [record for record in records if isinstance(record.get("account"), dict)]
+    if not available and not bases:
+        return None
+    latest = available[-1] if available else None
+    account = {} if latest is None else latest["account"]
+    basis = bases.get("account")
+    if basis is None and account:
+        basis = {
+            "amount": _number(account["baseline_equity"]),
+            "currency": account["currency"],
+            "effective_at": account["baseline_at"],
+            "history_scope": "since_baseline",
+            "source": "monitor",
+            "source_reference": "monitor.json:account.baseline",
+            "certified": True,
+            "certification": "venue_observed",
+        }
+    if basis is None:
+        return {
+            "account": None,
+            "strategies": [
+                {"strategy_id": key, "basis": value}
+                for key, value in bases.items()
+                if key != "account"
+            ],
+        }
+    start = _time(basis["effective_at"])
+    initial = _number(basis["amount"])
+    currency = basis["currency"]
+    windows: list[tuple[datetime, datetime]] = []
+    flows: dict[str, dict[str, Any]] = {}
+    invalid_flows = False
+    for record in records:
+        observed = record.get("cashflows") or {}
+        value = observed.get("value")
+        if observed.get("availability") != "available" or not isinstance(value, dict):
+            continue
+        windows.append((_time(value["observed_from"]), _time(value["observed_to"])))
+        for raw_flow in value["flows"]:
+            flow = {**raw_flow, "event_time": _time(raw_flow["event_time"]).isoformat()}
+            previous = flows.get(flow["event_id"])
+            if previous is not None and previous != flow:
+                invalid_flows = True
+            if flow["asset"] != currency or flow["kind"] not in {"deposit", "withdrawal"}:
+                invalid_flows = True
+            flows[flow["event_id"]] = flow
+    points = []
+    peak: float | None = None
+    worst: float | None = None
+    complete_path = True
+    for record in available:
+        at = _time(record["captured_at"])
+        if at < start:
+            continue
+        current = _number(record["account"]["total_equity"])
+        complete = not invalid_flows and _covers(windows, start, at)
+        net = (
+            sum(
+                (_number(flow["amount"]) if flow["kind"] == "deposit" else -_number(flow["amount"]))
+                for flow in flows.values()
+                if start < _time(flow["event_time"]) <= at
+            )
+            if complete
+            else None
+        )
+        adjusted = None if net is None else current - net
+        profit = None if adjusted is None or initial <= 0 else (adjusted - initial) / initial * 100
+        drawdown = None
+        if adjusted is not None:
+            peak = max(adjusted, peak if peak is not None else adjusted)
+            if peak > 0:
+                drawdown = max(0.0, (peak - adjusted) / peak * 100)
+                worst = max(drawdown, worst or 0.0)
+        else:
+            complete_path = False
+        points.append(
+            {
+                "timestamp": record["captured_at"],
+                "equity": current,
+                "net_cashflow": net,
+                "adjusted_equity": adjusted,
+                "profit_on_baseline_pct": profit,
+                "drawdown_pct": drawdown,
+            }
+        )
+    last = points[-1] if points else None
+    complete = last is not None and last["adjusted_equity"] is not None
+    return {
+        "account": {
+            "basis": basis,
+            "current_equity": None if last is None else last["equity"],
+            "observed_at": None if last is None else last["timestamp"],
+            "equity_history": points,
+            "metrics": {
+                "profit_on_baseline_pct": None if last is None else last["profit_on_baseline_pct"],
+                "max_drawdown_pct": worst if complete_path else None,
+                "return_from": basis["effective_at"],
+                "drawdown_from": None if not points else points[0]["timestamp"],
+                "to": None if last is None else last["timestamp"],
+                "basis": "cashflow_adjusted_account_equity",
+                "sampling": "observed_points",
+                "drawdown_unit": "positive_percentage_points",
+            },
+            "cashflows": {
+                "availability": "available" if complete else "unknown",
+                "reason": None if complete else "account-cashflow-coverage-unavailable",
+                "entries": sorted(flows.values(), key=lambda flow: flow["event_time"]),
+            },
+        },
+        "strategies": [
+            {"strategy_id": key, "basis": value} for key, value in bases.items() if key != "account"
+        ],
+    }
+
+
+def capital_evidence_digest(evidence: dict[str, Any]) -> str:
+    """Digest an operator-attested JSON document, excluding its digest field."""
+    import hashlib
+    import json
+
+    return hashlib.sha256(
+        json.dumps(
+            {key: value for key, value in evidence.items() if key != "evidence_sha256"},
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode()
+    ).hexdigest()
+
+
+def validate_capital_evidence(
+    evidence: Any,
+    *,
+    runtime_identity: str,
+    exchange: str,
+    currency: str,
+    strategy_ids: set[str],
+    earliest_trade_at: datetime | None,
+    now: datetime,
+) -> tuple[str, dict[str, Any], list[dict[str, Any]]]:
+    """Validate identity, chronology and integrity; attestations are not venue verification."""
+    import hmac
+
+    required = {
+        "runtime_identity",
+        "exchange",
+        "amount",
+        "currency",
+        "effective_at",
+        "history_scope",
+        "source_reference",
+        "evidence_sha256",
+    }
+    optional = {"strategy_id", "equity_history", "cashflows"}
+    if (
+        not isinstance(evidence, dict)
+        or not required <= evidence.keys()
+        or evidence.keys() - required - optional
+    ):
+        raise ValueError("invalid capital evidence fields")
+    if (
+        evidence["runtime_identity"] != runtime_identity
+        or evidence["exchange"] != exchange
+        or evidence["currency"] != currency
+    ):
+        raise ValueError("capital evidence belongs to another runtime or account")
+    scope = evidence.get("strategy_id", "account")
+    if "strategy_id" in evidence and (
+        not isinstance(scope, str) or not scope or scope == "account" or scope not in strategy_ids
+    ):
+        raise ValueError("capital evidence strategy is not configured")
+    if not isinstance(evidence["evidence_sha256"], str) or not hmac.compare_digest(
+        evidence["evidence_sha256"], capital_evidence_digest(evidence)
+    ):
+        raise ValueError("capital evidence digest does not match")
+    amount = _number(evidence["amount"])
+    effective = _time(evidence["effective_at"])
+    if amount <= 0 or effective > now:
+        raise ValueError("capital basis must be positive and not in the future")
+    history_scope = evidence["history_scope"]
+    if history_scope not in {"since_baseline", "full_history"}:
+        raise ValueError("invalid capital history scope")
+    if (
+        history_scope == "full_history"
+        and earliest_trade_at is not None
+        and effective > earliest_trade_at
+    ):
+        raise ValueError("full-history capital starts after the first canonical trade")
+    reference = evidence["source_reference"]
+    if not isinstance(reference, str) or not reference.strip() or len(reference) > 512:
+        raise ValueError("capital evidence needs an explicit source reference")
+    rows = evidence.get("equity_history", [])
+    if not isinstance(rows, list) or len(rows) > 10000:
+        raise ValueError("invalid capital equity history")
+    records = []
+    previous = None
+    cashflows = evidence.get("cashflows")
+    if cashflows is not None:
+        if not isinstance(cashflows, dict) or set(cashflows) != {
+            "observed_from",
+            "observed_to",
+            "flows",
+        }:
+            raise ValueError("invalid capital cash-flow coverage")
+        left, right = _time(cashflows["observed_from"]), _time(cashflows["observed_to"])
+        if left > right or right > now or not isinstance(cashflows["flows"], list):
+            raise ValueError("invalid capital cash-flow interval")
+        ids = set()
+        for flow in cashflows["flows"]:
+            if not isinstance(flow, dict) or set(flow) != {
+                "event_id",
+                "event_time",
+                "kind",
+                "amount",
+                "asset",
+            }:
+                raise ValueError("invalid capital cash-flow event")
+            if (
+                not isinstance(flow["event_id"], str)
+                or not flow["event_id"]
+                or flow["event_id"] in ids
+            ):
+                raise ValueError("duplicate or invalid capital cash-flow event")
+            ids.add(flow["event_id"])
+            if (
+                flow["asset"] != currency
+                or flow["kind"] not in {"deposit", "withdrawal"}
+                or _number(flow["amount"]) < 0
+            ):
+                raise ValueError("invalid capital cash-flow units")
+            if not left <= _time(flow["event_time"]) <= right:
+                raise ValueError("cash-flow event is outside certified coverage")
+    for row in rows:
+        if not isinstance(row, dict) or set(row) != {"timestamp", "equity"}:
+            raise ValueError("invalid capital equity point")
+        at, equity = _time(row["timestamp"]), _number(row["equity"])
+        if at < effective or at > now or (previous is not None and at <= previous):
+            raise ValueError("capital equity history must be chronological and within its basis")
+        if previous is None and (at != effective or equity != amount):
+            raise ValueError("capital history must start at the stated baseline")
+        previous = at
+        records.append(
+            {
+                "availability": "available",
+                "captured_at": at.isoformat(),
+                "account": {
+                    "currency": currency,
+                    "baseline_at": effective.isoformat(),
+                    "baseline_equity": amount,
+                    "total_equity": equity,
+                },
+                "cashflows": {
+                    "availability": "available" if cashflows is not None else "unknown",
+                    "reason": None,
+                    "value": cashflows,
+                },
+                "source": "operator_import",
+                "evidence_sha256": evidence["evidence_sha256"],
+            }
+        )
+    if scope != "account" and (records or cashflows is not None):
+        raise ValueError("per-strategy basis cannot assert account equity or cash flows")
+    basis = {
+        "amount": amount,
+        "currency": currency,
+        "effective_at": effective.isoformat(),
+        "history_scope": history_scope,
+        "source": "operator_import",
+        "source_reference": reference,
+        "evidence_sha256": evidence["evidence_sha256"],
+        "certified": True,
+        "certification": "operator_attested",
+    }
+    return scope, basis, records

@@ -25,11 +25,26 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument(
+        "--control-directory",
+        type=Path,
+        help="opt in to Basic operator commands using this separate inbox directory",
+    )
     parser.add_argument("--poll-interval", type=float, default=1.0)
     parser.add_argument(
         "--auth-token-env",
         metavar="NAME",
         help="read the monitor access token from this environment variable",
+    )
+    parser.add_argument(
+        "--auth-username-env",
+        metavar="NAME",
+        help="Basic username environment variable (requires --auth-password-env)",
+    )
+    parser.add_argument(
+        "--auth-password-env",
+        metavar="NAME",
+        help="Basic password environment variable (requires --auth-username-env)",
     )
     parser.add_argument(
         "--allow-origin",
@@ -73,15 +88,28 @@ def main(argv: Sequence[str] | None = None) -> int:
             validate_access_token(access_token)
         except ValueError as error:
             parser.error(str(error))
-    elif not _is_loopback_host(arguments.host):
-        parser.error("non-loopback --host requires --auth-token-env")
+    basic_username = basic_password = None
+    if (arguments.auth_username_env is None) != (arguments.auth_password_env is None):
+        parser.error("--auth-username-env and --auth-password-env must be specified together")
+    if arguments.auth_username_env is not None:
+        basic_username = os.environ.get(arguments.auth_username_env)
+        basic_password = os.environ.get(arguments.auth_password_env)
+        if not basic_username or not basic_password:
+            parser.error("Basic authentication environment variables must both be set and nonempty")
+    if access_token is None and basic_username is None and not _is_loopback_host(arguments.host):
+        parser.error(
+            "non-loopback --host requires --auth-token-env or an explicit Basic credential pair"
+        )
     try:
         app = create_app(
             runtime_id,
             Path(raw_path),
             poll_interval_seconds=arguments.poll_interval,
             access_token=access_token,
+            basic_username=basic_username,
+            basic_password=basic_password,
             allowed_origins=arguments.allow_origin,
+            control_directory=arguments.control_directory,
         )
     except ValueError as error:
         parser.error(str(error))

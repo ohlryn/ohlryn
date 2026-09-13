@@ -71,6 +71,12 @@ class StrategyDecreaseAdmission:
         self._state_lock = asyncio.Lock()
         self._deferred: dict[tuple[str, str], _DeferredDecrease] = {}
 
+    def deferred_request_id(self, symbol: str, strategy_id: str) -> str | None:
+        """Identity of the durable decrease waiting behind this strategy's protectors."""
+
+        pending = self._deferred.get((self._instrument_symbols.canonical(symbol), strategy_id))
+        return None if pending is None else pending.intent.client_order_id
+
     async def submit(self, intent: OrderIntent) -> bool:
         """Submit one admitted primary decrease, or defer behind protectors."""
 

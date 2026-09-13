@@ -40,6 +40,57 @@ def token_matches(candidate: str | None, expected: str) -> bool:
     return hmac.compare_digest(candidate_digest, expected_digest)
 
 
+def validate_basic_credentials(username: str | None, password: str | None) -> None:
+    """Require an explicit usable pair, without echoing either secret on failure."""
+    if username is None and password is None:
+        return
+    for value in (username, password):
+        if (
+            not isinstance(value, str)
+            or not value.strip()
+            or any(ord(character) < 32 or ord(character) == 127 for character in value)
+        ):
+            raise ValueError(
+                "Basic authentication requires a nonempty username/password pair "
+                "without control characters"
+            )
+    if username is not None and ":" in username:
+        raise ValueError("Basic authentication username must not contain a colon")
+
+
+def basic_credentials(authorization: str | None) -> tuple[str, str] | None:
+    """Decode RFC 7617 UTF-8 user-pass; split only the first colon."""
+    if authorization is None:
+        return None
+    scheme, separator, encoded = authorization.partition(" ")
+    if not separator or scheme.casefold() != "basic" or not encoded:
+        return None
+    try:
+        decoded = base64.b64decode(encoded.lstrip(" "), validate=True).decode("utf-8")
+    except (ValueError, binascii.Error, UnicodeDecodeError):
+        return None
+    username, separator, password = decoded.partition(":")
+    if not separator:
+        return None
+    try:
+        validate_basic_credentials(username, password)
+    except ValueError:
+        return None
+    return username, password
+
+
+def basic_is_authorized(
+    authorization: str | None, username: str | None, password: str | None
+) -> bool:
+    """Compare both credentials even if the username differs."""
+    candidate = basic_credentials(authorization)
+    if candidate is None or username is None or password is None:
+        return False
+    username_matches = token_matches(candidate[0], username)
+    password_matches = token_matches(candidate[1], password)
+    return username_matches & password_matches
+
+
 def websocket_token(protocols: Iterable[str]) -> str | None:
     """Decode the first well-formed auth subprotocol without reflecting it."""
 
@@ -68,8 +119,11 @@ def websocket_is_authorized(protocols: Iterable[str], expected: str) -> bool:
 
 __all__ = [
     "MONITOR_WS_PROTOCOL",
+    "basic_credentials",
+    "basic_is_authorized",
     "bearer_token",
     "token_matches",
     "validate_access_token",
+    "validate_basic_credentials",
     "websocket_is_authorized",
 ]

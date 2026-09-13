@@ -164,6 +164,7 @@ class LivePositionLedger:
         multiplier: float = 1.0,
         fees: float = 0.0,
         tag: str | None = None,
+        risk_scale: float | None = None,
         event_id: str | None = None,
         cumulative_filled_quantity: float | None = None,
         terminal: bool = False,
@@ -252,6 +253,9 @@ class LivePositionLedger:
                     tag=tag,
                 )
             )
+            if risk_scale is not None:
+                trade.custom_data["risk_scale"] = risk_scale
+                trade.custom_data["order_risk_scales"] = {client_order_id: risk_scale}
             self._open[key] = trade
             try:
                 persisted = await self._persist_fill(
@@ -308,6 +312,8 @@ class LivePositionLedger:
                 tag=tag,
             )
         )
+        if risk_scale is not None:
+            held.custom_data.setdefault("order_risk_scales", {})[client_order_id] = risk_scale
         if effect is PositionEffect.CLOSE:
             self._open.pop(key, None)
             self._closed.setdefault(key, []).append(held)
@@ -566,11 +572,13 @@ class LedgerFedSink:
             order_id=event.order_id or "",
             client_order_id=event.client_order_id or "",
             order_type=event.order_type or OrderType.MARKET,
-            leverage=self._leverage.get(
+            leverage=event.sizing_leverage
+            or self._leverage.get(
                 (event.strategy_id, event.symbol),
                 self._leverage.get(event.strategy_id, 1),
             ),
             tag=event.tag,
+            risk_scale=event.risk_scale,
             event_id=event.event_id,
             cumulative_filled_quantity=event.cumulative_filled_quantity,
             terminal=event.status is not None and event.status.is_terminal,

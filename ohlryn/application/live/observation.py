@@ -304,7 +304,7 @@ class LiveObservationReader:
                 revision=_safety_revision(revision, safety),
                 captured_at=now,
                 safety=safety,
-                process=ObservationValue(Availability.AVAILABLE, process),
+                process=_process_value(process, captured_at=now),
                 orders=ObservationValue(
                     Availability.UNKNOWN, None, AvailabilityReason.RUNTIME_UPDATING
                 ),
@@ -644,7 +644,7 @@ def _process_value(
 ) -> ObservationValue[ProcessObservation]:
     cadence_anchor = process.last_tick_at or process.started_at
     if (
-        process.status is ProcessStatus.RUNNING
+        process.status in {ProcessStatus.RUNNING, ProcessStatus.UPDATING}
         and (captured_at - cadence_anchor).total_seconds() > process.tick_interval_seconds * 3
     ):
         return ObservationValue(

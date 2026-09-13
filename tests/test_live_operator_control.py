@@ -1,0 +1,524 @@
+"""Operator commands use the same owned order and decrease admission boundaries."""
+
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from test_live_decrease_admission import NOW, PAIR, _setup
+
+from ohlryn.application.live.control import ControlStore, parse_command
+from ohlryn.application.live.control_runner import OperatorControl
+from ohlryn.application.live.runner import LiveApplication
+from ohlryn.application.live.safety import FileSafetyRepository
+from ohlryn.application.live.tick import LiveContext, LiveOrderBook
+
+
+async def setup_control(tmp_path):
+    store, ledger, venue, repository, coordinator, admission, _ = await _setup(tmp_path)
+    strategy = SimpleNamespace(strategy_id="strategy-a", instrument_ids=(PAIR,), sizing_leverage=1)
+    composition = SimpleNamespace(
+        strategies=(strategy,),
+        config=SimpleNamespace(strategies=()),
+        gate=SimpleNamespace(orders_enabled=True),
+    )
+    app = LiveApplication(composition, clock=SimpleNamespace(now=lambda: NOW))
+    app._decrease_admission = admission
+    context = LiveContext(
+        NOW,
+        SimpleNamespace(get_current_price=AsyncMock(return_value=100)),
+        LiveOrderBook(coordinator),
+        True,
+        store,
+        ledger,
+    )
+    safety = FileSafetyRepository(tmp_path / "runtime")
+    await safety.rearm((await safety.status()).incident_id)
+    inbox = ControlStore(tmp_path / "control", tmp_path / "runtime")
+    control = OperatorControl(
+        inbox, (strategy,), coordinator, app._route, app._breaches_limits, safety, admission
+    )
+    return store, ledger, venue, coordinator, admission, context, inbox, control
+
+
+async def test_close_is_deferred_behind_owned_protector_and_idempotent(tmp_path):
+    store, ledger, venue, coordinator, admission, context, inbox, control = await setup_control(
+        tmp_path
+    )
+    try:
+        request = parse_command(
+            {"request_id": "close-1", "action": "close_position", "instrument_id": PAIR}
+        )
+        inbox.accept(request)
+        await control.consume(context)
+        receipt = inbox.get("close-1")
+        assert receipt["status"] == "completed"
+        assert receipt["result"]["outcomes"][0]["status"] == "deferred"
+        assert venue.cancelled == ["venue-1"]
+        inbox.accept(request)
+        await control.consume(context)
+        assert len(venue.created) == 1
+    finally:
+        store.close()
+
+
+async def test_controls_refuse_wrong_ownership_and_read_only_gate(tmp_path):
+    store, _, venue, _, _, context, inbox, control = await setup_control(tmp_path)
+    try:
+        for request_id, extra in [
+            ("external", {"client_order_id": "external"}),
+            ("mismatch", {"client_order_id": "protector", "venue_order_id": "other"}),
+        ]:
+            inbox.accept(
+                parse_command({"request_id": request_id, "action": "cancel_order", **extra})
+            )
+        await control.consume(context)
+        assert inbox.get("external")["status"] == "rejected"
+        assert inbox.get("mismatch")["status"] == "rejected"
+        assert venue.cancelled == []
+    finally:
+        store.close()
+
+
+async def test_stop_keeps_control_available_and_start_restores_pause_flag(tmp_path):
+    store, _, venue, _, _, context, inbox, control = await setup_control(tmp_path)
+    try:
+        inbox.accept(parse_command({"request_id": "stop-1", "action": "stop"}))
+        await control.consume(context)
+        assert inbox.status()["paused"] is True
+        inbox.accept(
+            parse_command(
+                {
+                    "request_id": "cancel-1",
+                    "action": "cancel_order",
+                    "client_order_id": "protector",
+                    "venue_order_id": "venue-1",
+                }
+            )
+        )
+        await control.consume(context)
+        assert venue.cancelled == ["venue-1"]
+        inbox.accept(parse_command({"request_id": "start-1", "action": "start"}))
+        await control.consume(context)
+        assert inbox.status()["paused"] is False
+    finally:
+        store.close()
+
+
+async def test_runner_pause_skips_decisions_but_keeps_reconciliation_and_manual_controls(tmp_path):
+    store, _, _, coordinator, admission, context, inbox, control = await setup_control(tmp_path)
+    try:
+        strategy = control.strategies[0]
+        strategy.on_tick = AsyncMock(return_value=())
+        composition = SimpleNamespace(
+            strategies=(strategy,),
+            config=SimpleNamespace(strategies=()),
+            gate=SimpleNamespace(orders_enabled=True),
+        )
+        app = LiveApplication(composition, clock=SimpleNamespace(now=lambda: NOW))
+        app._operator_control = control
+        app._observe_account = AsyncMock()
+        app._converge_safety = AsyncMock()
+        coordinator.tick = AsyncMock(return_value=())
+        inbox.accept(parse_command({"request_id": "pause", "action": "stop"}))
+        await app._tick(coordinator, control.safety, context, NOW)
+        strategy.on_tick.assert_not_called()
+        coordinator.tick.assert_awaited_once()
+        inbox.accept(parse_command({"request_id": "resume", "action": "start"}))
+        await app._tick(coordinator, control.safety, context, NOW)
+        strategy.on_tick.assert_awaited_once()
+        assert coordinator.tick.await_count == 2
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    "close_fields",
+    [
+        {"action": "close_position"},
+        {"action": "manual_reduce", "amount": 0.999},
+    ],
+)
+async def test_close_waits_for_increase_cancellation_before_sizing_latest_position(
+    tmp_path, close_fields
+):
+    from test_live_decrease_admission import _order
+
+    from ohlryn.live import OrderIntent, OrderSide, OrderStatus
+    from ohlryn.models.trade import OrderType
+
+    store, ledger, venue, coordinator, admission, context, inbox, control = await setup_control(
+        tmp_path
+    )
+    try:
+        await coordinator.on_exchange_update(_order(status=OrderStatus.CANCELED, executed=0))
+        await coordinator.submit(
+            OrderIntent(
+                "pending-add",
+                PAIR,
+                OrderSide.BUY,
+                OrderType.LIMIT,
+                0.5,
+                price=100,
+                strategy_id="strategy-a",
+            )
+        )
+        inbox.accept(
+            parse_command({"request_id": "close-after-add", "instrument_id": PAIR, **close_fields})
+        )
+        await control.consume(context)
+        receipt = inbox.get("close-after-add")
+        assert receipt["status"] == "executing"
+        assert receipt["result"]["outcomes"][-1]["status"] == "waiting_for_cancellation"
+        assert control.blocks_increase("strategy-a", PAIR)
+        assert len(venue.created) == 2
+        await coordinator.on_exchange_update(
+            _order(
+                client_order_id="pending-add",
+                order_id="venue-2",
+                order_type=OrderType.LIMIT,
+                side=OrderSide.BUY,
+                status=OrderStatus.FILLED,
+                executed=0.5,
+                original=0.5,
+            )
+        )
+        await control.consume(context)
+        assert len(venue.created) == 3
+        assert venue.created[-1]["amount"] == 1.5
+        assert inbox.get("close-after-add")["status"] == "completed"
+        assert control.blocks_increase("strategy-a", PAIR)
+    finally:
+        store.close()
+
+
+async def test_manual_entry_uses_default_stake_and_owned_add_reduce_are_sized(tmp_path):
+    from test_live_decrease_admission import _order
+
+    from ohlryn.live import OrderSide, OrderStatus
+    from ohlryn.models.trade import PositionSide
+
+    store, ledger, venue, coordinator, admission, context, inbox, control = await setup_control(
+        tmp_path
+    )
+    try:
+        strategy = control.strategies[0]
+        await coordinator.on_exchange_update(_order(status=OrderStatus.CANCELED, executed=0))
+        add = await control._plan(
+            parse_command(
+                {
+                    "request_id": "add",
+                    "action": "manual_add",
+                    "instrument_id": PAIR,
+                    "stake_amount": 25,
+                }
+            ),
+            context,
+        )
+        assert add[0][1].intent.amount == 0.25
+        reduce = await control._plan(
+            parse_command(
+                {
+                    "request_id": "reduce",
+                    "action": "manual_reduce",
+                    "instrument_id": PAIR,
+                    "amount": 0.999,
+                }
+            ),
+            context,
+        )
+        assert reduce[0][1].intent.amount == 1
+        assert reduce[0][1].intent.tag == "operator_close_position"
+        assert reduce[0][1].intent.side is OrderSide.SELL
+        await ledger.apply_fill(
+            pair=PAIR,
+            strategy_id="strategy-a",
+            side=OrderSide.SELL,
+            quantity=1,
+            price=100,
+            at=NOW,
+            order_id="flatten",
+            client_order_id="flatten",
+        )
+        strategy.manual_entry_stake = AsyncMock(return_value=42)
+        entry = await control._plan(
+            parse_command(
+                {
+                    "request_id": "entry",
+                    "action": "manual_entry",
+                    "instrument_id": PAIR,
+                    "side": "short",
+                }
+            ),
+            context,
+        )
+        assert entry[0][1].intent.amount == 0.42
+        assert entry[0][1].intent.side is OrderSide.SELL
+        strategy.manual_entry_stake.assert_awaited_once_with(context, PAIR, PositionSide.SHORT, 100)
+    finally:
+        store.close()
+
+
+async def test_managed_grid_and_all_cancellation_exclude_external_orders(tmp_path):
+    from ohlryn.live import OrderIntent, OrderSide, is_compact_grid_order_id
+    from ohlryn.live._order_identity import compact_grid_order_id
+    from ohlryn.models.trade import OrderType
+
+    store, _, venue, coordinator, _, context, inbox, control = await setup_control(tmp_path)
+    try:
+        grid_id = compact_grid_order_id("strategy-a", PAIR, "cycle", "level")
+        assert is_compact_grid_order_id(grid_id)
+        await coordinator.submit(
+            OrderIntent(
+                grid_id,
+                PAIR,
+                OrderSide.BUY,
+                OrderType.LIMIT,
+                0.1,
+                price=100,
+                rests=True,
+                strategy_id="strategy-a",
+            )
+        )
+        await coordinator.submit(
+            OrderIntent(
+                "external-owned-by-no-strategy",
+                PAIR,
+                OrderSide.BUY,
+                OrderType.LIMIT,
+                0.1,
+                price=100,
+            )
+        )
+        inbox.accept(parse_command({"request_id": "grid", "action": "cancel_grid_orders"}))
+        await control.consume(context)
+        assert venue.cancelled == ["venue-2"]
+        inbox.accept(parse_command({"request_id": "all", "action": "cancel_all_orders"}))
+        await control.consume(context)
+        assert "venue-1" in venue.cancelled
+        assert "venue-3" not in venue.cancelled
+    finally:
+        store.close()
+
+
+async def test_trade_controls_do_not_bypass_orders_gate_or_safety_halt(tmp_path):
+    from dataclasses import replace
+
+    store, _, venue, _, _, context, inbox, control = await setup_control(tmp_path)
+    try:
+        inbox.accept(
+            parse_command(
+                {"request_id": "readonly", "action": "cancel_order", "client_order_id": "protector"}
+            )
+        )
+        await control.consume(replace(context, orders_enabled=False))
+        assert inbox.get("readonly")["error"]["code"] == "orders_disabled"
+        assert venue.cancelled == []
+    finally:
+        store.close()
+
+
+def test_cli_control_opt_in_consumes_pause_without_stopping_process(tmp_path, monkeypatch):
+    from test_live_runner import _example
+
+    from ohlryn.cli import main
+
+    monkeypatch.setenv("OHLRYN_DEMO_API_KEY", "demo-key")
+    monkeypatch.setenv("OHLRYN_DEMO_SECRET_KEY", "demo-secret")
+    inbox = ControlStore(tmp_path / "control", tmp_path / "runtime")
+    inbox.accept(parse_command({"request_id": "initial-pause", "action": "stop"}))
+    assert (
+        main(["live", "run", *_example(tmp_path), "--control-directory", str(tmp_path / "control")])
+        == 0
+    )
+    assert inbox.get("initial-pause")["status"] == "completed"
+    assert inbox.status()["paused"] is True
+    assert inbox.status()["runner_updated_at"] is not None
+
+
+async def test_native_driver_manual_default_stake_uses_selected_strategy(tmp_path):
+    from _live_driver_fixtures import CrossoverStrategy
+
+    from ohlryn.application.live import LiveStrategyDriver, StrategyDataRequirements
+    from ohlryn.models.trade import PositionSide
+
+    store, _, _, _, _, context, _, _ = await setup_control(tmp_path)
+    try:
+        driver = LiveStrategyDriver(
+            strategy_id="strategy-a",
+            strategy_type=CrossoverStrategy,
+            params={},
+            instrument_ids=(PAIR,),
+            requirements=StrategyDataRequirements(
+                primary_timeframe="1h", required_history_bars=10, event_timing="closed-candle-only"
+            ),
+            capital_weight=1000,
+        )
+        assert await driver.manual_entry_stake(context, PAIR, PositionSide.LONG, 100) == 100
+    finally:
+        store.close()
+
+
+async def test_claimed_crash_does_not_reexecute_cancellation_after_reopen(tmp_path):
+    store, _, venue, _, _, context, inbox, control = await setup_control(tmp_path)
+    try:
+        inbox.accept(
+            parse_command(
+                {
+                    "request_id": "interrupted",
+                    "action": "cancel_order",
+                    "client_order_id": "protector",
+                }
+            )
+        )
+        assert inbox.claim() is not None
+        inbox.recover_interrupted()
+        await control.consume(context)
+        assert venue.cancelled == []
+        assert inbox.get("interrupted")["status"] == "uncertain"
+    finally:
+        store.close()
+
+
+async def test_safety_halt_refuses_manual_add_but_preserves_cancellation(tmp_path):
+    store, _, venue, _, _, context, inbox, control = await setup_control(tmp_path)
+    try:
+        await control.safety.halt(trigger="test", source="test", reason="fixture")
+        inbox.accept(
+            parse_command(
+                {
+                    "request_id": "halted-add",
+                    "action": "manual_add",
+                    "instrument_id": PAIR,
+                    "stake_amount": 10,
+                }
+            )
+        )
+        await control.consume(context)
+        assert inbox.get("halted-add")["status"] == "rejected"
+        assert len(venue.created) == 1
+        inbox.accept(
+            parse_command(
+                {
+                    "request_id": "halted-cancel",
+                    "action": "cancel_order",
+                    "client_order_id": "protector",
+                }
+            )
+        )
+        await control.consume(context)
+        assert venue.cancelled == ["venue-1"]
+    finally:
+        store.close()
+
+
+async def test_venue_failure_is_durable_and_not_silently_reported_as_submitted(tmp_path):
+    from ohlryn.live import DefinitiveOrderRejection
+
+    store, _, venue, _, _, context, inbox, control = await setup_control(tmp_path)
+    try:
+        venue.create_order = AsyncMock(
+            side_effect=DefinitiveOrderRejection("fixture", "rejected", "private venue text")
+        )
+        request = parse_command(
+            {
+                "request_id": "rejected-add",
+                "action": "manual_add",
+                "instrument_id": PAIR,
+                "stake_amount": 10,
+            }
+        )
+        inbox.accept(request)
+        await control.consume(context)
+        receipt = inbox.get("rejected-add")
+        assert receipt["status"] == "rejected"
+        assert "private venue text" not in str(receipt)
+        inbox.accept(request)
+        await control.consume(context)
+        venue.create_order.assert_awaited_once()
+    finally:
+        store.close()
+
+
+async def test_deferred_close_fences_strategy_increases_until_primary_close_is_terminal(tmp_path):
+    from test_live_decrease_admission import _order
+
+    from ohlryn.application.live.tick import SubmitOrder
+    from ohlryn.live import OrderIntent, OrderSide, OrderStatus
+    from ohlryn.models.trade import OrderType
+
+    store, _, venue, coordinator, admission, context, inbox, control = await setup_control(tmp_path)
+    try:
+        inbox.accept(
+            parse_command(
+                {"request_id": "fenced-close", "action": "close_position", "instrument_id": PAIR}
+            )
+        )
+        await control.consume(context)
+        assert control.blocks_increase("strategy-a", PAIR)
+        application = control.route.__self__
+        application._operator_control = control
+        await application._apply(
+            coordinator,
+            control.safety,
+            control.strategies[0],
+            [
+                SubmitOrder(
+                    OrderIntent(
+                        "new-strategy-entry",
+                        PAIR,
+                        OrderSide.BUY,
+                        OrderType.MARKET,
+                        0.5,
+                        strategy_id="strategy-a",
+                    )
+                )
+            ],
+            NOW,
+            context,
+        )
+        assert len(venue.created) == 1
+        await coordinator.on_exchange_update(_order(status=OrderStatus.CANCELED, executed=0))
+        assert await admission.on_projection(PAIR) == 1
+        assert control.blocks_increase("strategy-a", PAIR)
+        client_id = inbox.get("fenced-close")["result"]["outcomes"][0]["client_order_id"]
+        await coordinator.on_exchange_update(
+            _order(
+                client_order_id=client_id,
+                order_id="venue-2",
+                order_type=OrderType.MARKET,
+                status=OrderStatus.FILLED,
+                executed=1,
+            )
+        )
+        assert not control.blocks_increase("strategy-a", PAIR)
+    finally:
+        store.close()
+
+
+async def test_pause_is_processed_during_account_reconciliation_failure(tmp_path):
+    store, _, _, coordinator, _, context, inbox, control = await setup_control(tmp_path)
+    try:
+        app = control.route.__self__
+        app._operator_control = control
+        app._composition.config.runtime = SimpleNamespace(account_observation_failure_threshold=10)
+        app._observe_account = AsyncMock(side_effect=RuntimeError("fixture account failure"))
+        app._converge_safety = AsyncMock()
+        coordinator.tick = AsyncMock(return_value=())
+        strategy = control.strategies[0]
+        strategy.on_tick = AsyncMock(return_value=())
+        inbox.accept(
+            parse_command(
+                {
+                    "request_id": "trade-waits",
+                    "action": "cancel_order",
+                    "client_order_id": "protector",
+                }
+            )
+        )
+        inbox.accept(parse_command({"request_id": "pause-now", "action": "stop"}))
+        await app._tick(coordinator, control.safety, context, NOW)
+        assert inbox.get("pause-now")["status"] == "completed"
+        assert inbox.get("trade-waits")["status"] == "queued"
+        strategy.on_tick.assert_not_called()
+    finally:
+        store.close()

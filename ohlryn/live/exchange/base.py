@@ -145,6 +145,11 @@ class IExchange(ABC):
     async def set_leverage(self, symbol: str, leverage: int) -> None:
         """Set a symbol's leverage. Already being at it is not an error."""
 
+    async def set_leverage_strict(self, symbol: str, leverage: int) -> None:
+        """Confirm a symbol binding or raise; legacy setters may tolerate refusals."""
+
+        raise UnsupportedOperation("venue does not confirm strict leverage changes")
+
     @abstractmethod
     async def set_margin_mode(self, symbol: str, margin_mode: MarginMode) -> None:
         """Set a symbol's margin mode. Already being in it is not an error."""
@@ -301,6 +306,11 @@ class IExchange(ABC):
     @abstractmethod
     async def get_open_orders(self, symbol: str | None = None) -> list[ExchangeOrder]:
         """Open orders, for one symbol or the whole account."""
+
+    async def get_open_orders_strict(self, symbol: str | None = None) -> list[ExchangeOrder]:
+        """Return complete regular and conditional open orders, or raise."""
+
+        raise UnsupportedOperation("venue does not confirm complete open-order observations")
 
     @abstractmethod
     async def get_order(

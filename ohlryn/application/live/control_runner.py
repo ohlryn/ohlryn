@@ -1,0 +1,437 @@
+"""Translate operator intent into runner-admitted, strategy-owned commands."""
+
+from __future__ import annotations
+
+import logging
+import math
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import replace
+from datetime import datetime
+from typing import Any
+
+from ohlryn.application.live.control import ControlStore
+from ohlryn.application.live.decrease_admission import StrategyDecreaseAdmission
+from ohlryn.application.live.safety import FileSafetyRepository
+from ohlryn.application.live.tick import (
+    CancelOrder,
+    LiveContext,
+    OrderCommand,
+    SubmitOrder,
+    TickHandler,
+)
+from ohlryn.live import (
+    DefinitiveOrderRejection,
+    ExecutionOrderRole,
+    InvalidClientOrderIdentity,
+    LiveExecutionCoordinator,
+    OrderIntent,
+    OrderSide,
+    StrategyRisk,
+)
+from ohlryn.live._order_identity import compact_client_order_id, is_compact_grid_order_id
+from ohlryn.models.trade import OrderType, PositionSide
+
+logger = logging.getLogger("ohlryn.live")
+Route = Callable[
+    [LiveExecutionCoordinator, FileSafetyRepository, OrderCommand, datetime], Awaitable[bool]
+]
+Limits = Callable[[TickHandler, OrderCommand, LiveContext], Awaitable[str | None]]
+CommandHandler = Callable[[dict[str, Any], LiveContext], Awaitable[tuple[str, dict[str, Any]]]]
+
+
+class ControlRejection(ValueError):
+    """A safe, public rejection code, never an exchange response body."""
+
+
+class OperatorControl:
+    def __init__(
+        self,
+        store: ControlStore,
+        strategies: Sequence[TickHandler],
+        coordinator: LiveExecutionCoordinator,
+        route: Route,
+        limits: Limits,
+        safety: FileSafetyRepository,
+        admission: StrategyDecreaseAdmission | None = None,
+        handlers: Mapping[str, CommandHandler] | None = None,
+    ) -> None:
+        self.handlers = dict(handlers or {})
+        self.store = store
+        self.strategies = tuple(strategies)
+        self.coordinator = coordinator
+        self.route = route
+        self.limits = limits
+        self.safety = safety
+        self.admission = admission
+        self._waiting: dict[
+            str, tuple[list[tuple[TickHandler, OrderCommand]], list[dict[str, Any]], set[str]]
+        ] = {}
+
+    async def consume(
+        self, context: LiveContext, *, limit: int = 16, reconciliation_ready: bool = True
+    ) -> None:
+        self.store.heartbeat()
+        if reconciliation_ready:
+            for request_id, (plan, outcomes, blockers) in tuple(self._waiting.items()):
+                await self._execute(request_id, plan, outcomes, blockers, context)
+        for _ in range(limit):
+            request = self.store.claim(lifecycle_only=not reconciliation_ready)
+            if request is None:
+                return
+            request_id = request["request_id"]
+            try:
+                if request["action"] in {"start", "stop"}:
+                    paused = request["action"] == "stop"
+                    self.store.set_paused(paused)
+                    self.store.finish(
+                        request_id, "completed", result={"paused": paused, "outcomes": []}
+                    )
+                    continue
+                handler = self.handlers.get(request["action"])
+                if handler is not None:
+                    status, result = await handler(request, context)
+                    self.store.finish(request_id, status, result={"outcomes": [], **result})
+                    continue
+                if not context.orders_enabled:
+                    raise ControlRejection("orders_disabled")
+                plan = await self._plan(request, context)
+            except ControlRejection as error:
+                self.store.finish(
+                    request_id,
+                    "rejected",
+                    error={
+                        "code": str(error),
+                        "message": "Command refused before order submission.",
+                    },
+                )
+                continue
+            except Exception:
+                logger.exception("operator command planning failed")
+                self.store.finish(
+                    request_id,
+                    "rejected",
+                    error={
+                        "code": "planning_failed",
+                        "message": "Could not safely resolve command targets or sizing.",
+                    },
+                )
+                continue
+            blockers = set()
+            cancellations: dict[str, tuple[TickHandler, OrderCommand]] = {}
+            for strategy, command in plan:
+                if (
+                    isinstance(command, SubmitOrder)
+                    and command.intent.logical_risk is StrategyRisk.DECREASE
+                ):
+                    for pending in self.coordinator.pending_orders(
+                        command.intent.symbol, strategy_id=strategy.strategy_id
+                    ):
+                        if pending.logical_risk is StrategyRisk.INCREASE:
+                            blockers.add(pending.client_order_id)
+                            cancellations[pending.client_order_id] = (
+                                strategy,
+                                CancelOrder(pending.client_order_id),
+                            )
+            plan = [*cancellations.values(), *plan]
+            outcomes = [self._outcome(strategy, command, "planned") for strategy, command in plan]
+            # Freeze every batch target before the first venue operation.
+            self.store.finish(request_id, "executing", result={"outcomes": outcomes})
+            await self._execute(request_id, plan, outcomes, blockers, context)
+
+    def blocks_increase(self, strategy_id: str, symbol: str) -> bool:
+        if self.admission is not None and self.admission.deferred_request_id(symbol, strategy_id):
+            return True
+        if any(
+            order.logical_risk is StrategyRisk.DECREASE
+            and order.role is ExecutionOrderRole.PRIMARY
+            and (order.tag or "").startswith("operator_")
+            for order in self.coordinator.pending_orders(symbol, strategy_id=strategy_id)
+        ):
+            return True
+        return any(
+            isinstance(command, SubmitOrder)
+            and command.intent.logical_risk is StrategyRisk.DECREASE
+            and command.intent.symbol == symbol
+            and strategy.strategy_id == strategy_id
+            for plan, _outcomes, _blockers in self._waiting.values()
+            for strategy, command in plan
+        )
+
+    async def _execute(
+        self,
+        request_id: str,
+        plan: list[tuple[TickHandler, OrderCommand]],
+        outcomes: list[dict[str, Any]],
+        blockers: set[str],
+        context: LiveContext,
+    ) -> None:
+        waiting = False
+        for index, (strategy, command) in enumerate(plan):
+            if outcomes[index]["status"] not in {"planned", "waiting_for_cancellation"}:
+                continue
+            try:
+                if isinstance(command, SubmitOrder) and blockers:
+                    if any(
+                        outcome["status"] in {"rejected", "uncertain"}
+                        for outcome in outcomes
+                        if outcome["client_order_id"] in blockers
+                    ):
+                        raise ControlRejection("increase_cancellation_failed")
+                    if any(
+                        (known := self.coordinator.get_order(client_id)) is None
+                        or not known.status.is_terminal
+                        or self.coordinator.has_pending_fill_projection(client_id)
+                        for client_id in blockers
+                    ):
+                        outcomes[index]["status"] = "waiting_for_cancellation"
+                        waiting = True
+                        continue
+                    # A cancelled increase can still fill before its terminal
+                    # projection. Full closes use the resulting owned quantity.
+                    if command.intent.tag == "operator_close_position":
+                        held = context.ledger.position(command.intent.symbol, strategy.strategy_id)
+                        if held is None:
+                            raise ControlRejection("position_already_flat")
+                        command = SubmitOrder(replace(command.intent, amount=held.current_amount))
+                if await self.limits(strategy, command, context) is not None:
+                    raise ControlRejection("safety_limit")
+                routed = await self.route(self.coordinator, self.safety, command, context.now)
+                if routed:
+                    status = "submitted" if isinstance(command, SubmitOrder) else "cancel_requested"
+                elif (
+                    isinstance(command, SubmitOrder)
+                    and self.admission is not None
+                    and self.admission.deferred_request_id(
+                        command.intent.symbol, strategy.strategy_id
+                    )
+                    == command.intent.client_order_id
+                ):
+                    status = "deferred"
+                else:
+                    raise ControlRejection("admission_refused")
+                outcomes[index]["status"] = status
+            except (DefinitiveOrderRejection, InvalidClientOrderIdentity):
+                outcomes[index].update(
+                    status="rejected",
+                    error={
+                        "code": "venue_rejected",
+                        "message": "Venue definitively rejected this order.",
+                    },
+                )
+            except ControlRejection as error:
+                outcomes[index].update(
+                    status="rejected",
+                    error={
+                        "code": str(error),
+                        "message": "Runner admission refused this operation.",
+                    },
+                )
+            except Exception:
+                logger.exception("operator order attempt could not be confirmed")
+                outcomes[index].update(
+                    status="uncertain",
+                    error={
+                        "code": "order_attempt_uncertain",
+                        "message": "Inspect canonical order state; do not resubmit automatically.",
+                    },
+                )
+            self.store.finish(request_id, "executing", result={"outcomes": outcomes})
+        if waiting:
+            self._waiting[request_id] = (plan, outcomes, blockers)
+            self.store.finish(request_id, "executing", result={"outcomes": outcomes})
+            return
+        self._waiting.pop(request_id, None)
+        statuses = {outcome["status"] for outcome in outcomes}
+        status = (
+            "uncertain"
+            if "uncertain" in statuses
+            else "rejected"
+            if statuses == {"rejected"}
+            else "completed"
+        )
+        self.store.finish(request_id, status, result={"outcomes": outcomes})
+
+    @staticmethod
+    def _outcome(strategy: TickHandler, command: OrderCommand, status: str) -> dict[str, Any]:
+        return {
+            "client_order_id": command.intent.client_order_id
+            if isinstance(command, SubmitOrder)
+            else command.client_order_id,
+            "strategy_id": strategy.strategy_id,
+            "instrument_id": command.intent.symbol if isinstance(command, SubmitOrder) else None,
+            "status": status,
+            "error": None,
+        }
+
+    def _strategy(self, request: dict[str, Any], instrument: str | None = None) -> TickHandler:
+        matches = [
+            strategy
+            for strategy in self.strategies
+            if (
+                request.get("strategy_id") is None or strategy.strategy_id == request["strategy_id"]
+            )
+            and (instrument is None or instrument in strategy.instrument_ids)
+        ]
+        if len(matches) != 1:
+            raise ControlRejection("strategy_missing_or_ambiguous")
+        return matches[0]
+
+    async def _plan(
+        self, request: dict[str, Any], context: LiveContext
+    ) -> list[tuple[TickHandler, OrderCommand]]:
+        action, instrument = request["action"], request.get("instrument_id")
+        if action.startswith("cancel_"):
+            return self._cancellations(request)
+        if action == "close_all_positions":
+            if request.get("strategy_id") is not None:
+                self._strategy(request)
+            targets = [
+                position
+                for position in context.ledger.positions(instrument)
+                if request.get("strategy_id") is None
+                or position.strategy_id == request["strategy_id"]
+            ]
+            plan = []
+            for target in targets:
+                child = dict(
+                    request,
+                    action="close_position",
+                    strategy_id=target.strategy_id,
+                    instrument_id=target.pair,
+                )
+                plan.extend(await self._plan(child, context))
+            return plan
+        if not isinstance(instrument, str):
+            raise ControlRejection("instrument_required")
+        strategy = self._strategy(request, instrument)
+        position = context.ledger.position(instrument, strategy.strategy_id)
+        leverage_for = getattr(strategy, "sizing_leverage_for", None)
+        leverage = (
+            leverage_for(instrument)
+            if callable(leverage_for)
+            else getattr(strategy, "sizing_leverage", 1.0)
+        )
+        if not math.isfinite(leverage) or leverage <= 0:
+            raise ControlRejection("invalid_configured_leverage")
+        leverage = request.get("leverage", leverage) if position is None else position.leverage
+        if (
+            type(leverage) not in (int, float)
+            or not math.isfinite(leverage)
+            or leverage < 1
+            or int(leverage) != leverage
+        ):
+            raise ControlRejection("invalid_leverage")
+        leverage = int(leverage)
+        if action == "manual_entry" and position is not None:
+            raise ControlRejection("position_already_owned")
+        if action != "manual_entry" and position is None:
+            raise ControlRejection("position_not_owned")
+        decreases = action in {"manual_reduce", "close_position"}
+        if self.blocks_increase(strategy.strategy_id, instrument):
+            raise ControlRejection("close_waiting_for_cancellation")
+        if (
+            self.admission is not None
+            and self.admission.deferred_request_id(instrument, strategy.strategy_id) is not None
+        ):
+            raise ControlRejection("decrease_already_deferred")
+        if decreases:
+            assert position is not None
+            amount = request.get("amount", position.current_amount)
+            if amount >= position.current_amount * 0.999:
+                amount = position.current_amount
+                action = "close_position"
+            side = OrderSide.SELL if position.side is PositionSide.LONG else OrderSide.BUY
+        else:
+            if action == "manual_entry" and context.order_book.pending(
+                instrument, strategy_id=strategy.strategy_id
+            ):
+                raise ControlRejection("strategy_orders_pending")
+            assert action == "manual_entry" or position is not None
+            direction = (
+                request["side"]
+                if action == "manual_entry"
+                else "long"
+                if position is not None and position.side is PositionSide.LONG
+                else "short"
+            )
+            side = OrderSide.BUY if direction == "long" else OrderSide.SELL
+            price = float(await context.market.get_current_price(instrument))
+            if not math.isfinite(price) or price <= 0:
+                raise ControlRejection("market_price_unavailable")
+            stake = request.get("stake_amount")
+            if stake is None:
+                sizing = getattr(strategy, "manual_entry_stake", None)
+                if not callable(sizing):
+                    raise ControlRejection("strategy_default_stake_unavailable")
+                stake = await sizing(
+                    context,
+                    instrument,
+                    PositionSide.LONG if direction == "long" else PositionSide.SHORT,
+                    price,
+                )
+            if type(stake) not in (int, float) or not math.isfinite(stake) or stake <= 0:
+                raise ControlRejection("invalid_stake")
+            amount = stake * leverage / price
+        client_id = compact_client_order_id(
+            "operator",
+            self.store.runtime_identity,
+            request["request_id"],
+            strategy.strategy_id,
+            instrument,
+        )
+        intent = OrderIntent(
+            client_id,
+            instrument,
+            side,
+            OrderType.MARKET,
+            amount,
+            strategy_id=strategy.strategy_id,
+            logical_risk=StrategyRisk.DECREASE if decreases else StrategyRisk.INCREASE,
+            tag="operator_" + action,
+            sizing_leverage=leverage,
+        )
+        return [(strategy, SubmitOrder(intent))]
+
+    def _cancellations(self, request: dict[str, Any]) -> list[tuple[TickHandler, OrderCommand]]:
+        action = request["action"]
+        strategy_ids = {strategy.strategy_id for strategy in self.strategies}
+        if request.get("strategy_id") is not None:
+            strategy_ids = {self._strategy(request).strategy_id}
+        orders = [
+            order
+            for order in self.coordinator.orders(request.get("instrument_id"))
+            if order.strategy_id in strategy_ids and not order.status.is_terminal
+        ]
+        if action == "cancel_order":
+            orders = [
+                order
+                for order in orders
+                if (
+                    not request.get("client_order_id")
+                    or order.client_order_id == request["client_order_id"]
+                )
+                and (
+                    not request.get("venue_order_id") or order.order_id == request["venue_order_id"]
+                )
+            ]
+            if len(orders) != 1:
+                raise ControlRejection("managed_order_not_found_or_ids_disagree")
+        if action == "cancel_grid_orders":
+            orders = [
+                order
+                for order in orders
+                if order.rests
+                and order.role is ExecutionOrderRole.PRIMARY
+                and order.order_type is OrderType.LIMIT
+                and order.logical_risk is StrategyRisk.INCREASE
+                and (
+                    is_compact_grid_order_id(order.client_order_id)
+                    or order.client_order_id.startswith(
+                        f"{order.strategy_id}:{order.symbol.replace('/', '_').replace(':', '_')}:g:"
+                    )
+                )
+            ]
+        return [
+            (self._strategy({"strategy_id": order.strategy_id}), CancelOrder(order.client_order_id))
+            for order in orders
+        ]

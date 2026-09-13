@@ -15,6 +15,7 @@ serve more than one deployment.
 
 from __future__ import annotations
 
+from ohlryn.live._order_identity import is_compact_grid_order_id
 from ohlryn.live.catalog import InstrumentCatalogEntry, InstrumentCatalogSnapshot
 from ohlryn.live.credentials import Secret
 from ohlryn.live.errors import (
@@ -126,6 +127,7 @@ __all__ = [
     "ExecutionRepository",
     "ExecutionStatus",
     "IExchange",
+    "is_compact_grid_order_id",
     "InvalidClientOrderIdentity",
     "InstrumentSymbols",
     "InstrumentCatalogEntry",

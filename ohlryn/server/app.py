@@ -12,16 +12,20 @@ from fastapi import FastAPI, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from ohlryn.application.live.control import ControlStore
 from ohlryn.application.live.diagnostics import LiveDiagnosticsReader
 from ohlryn.application.live.monitoring import RuntimeMonitorReader
 from ohlryn.application.live.performance import LivePerformanceReader
 from ohlryn.server.auth import (
     MONITOR_WS_PROTOCOL,
+    basic_is_authorized,
     bearer_token,
     token_matches,
     validate_access_token,
+    validate_basic_credentials,
     websocket_is_authorized,
 )
+from ohlryn.server.control import install_control_routes
 from ohlryn.server.dto import (
     DiagnosticsDTO,
     ObservationValueDTO,
@@ -31,6 +35,7 @@ from ohlryn.server.dto import (
     SnapshotMessageDTO,
     delta_between,
 )
+from ohlryn.server.operator_auth import OperatorAuthorization
 from ohlryn.server.registry import RegisteredRuntime
 
 
@@ -103,32 +108,63 @@ def create_app(
     *,
     poll_interval_seconds: float = 1.0,
     access_token: str | None = None,
+    basic_username: str | None = None,
+    basic_password: str | None = None,
     allowed_origins: Iterable[str] = (),
+    control_directory: Path | None = None,
+    operator_writes_enabled: bool = False,
 ) -> FastAPI:
-    """Create a read-only API for one bot runtime fixed at assembly time."""
+    """Create an observation API, with separately opted-in operator commands."""
 
     if not math.isfinite(poll_interval_seconds) or poll_interval_seconds <= 0:
         raise ValueError("poll interval must be positive")
     if access_token is not None:
         validate_access_token(access_token)
+    validate_basic_credentials(basic_username, basic_password)
+    if type(operator_writes_enabled) is not bool:
+        raise ValueError("operator_writes_enabled must be boolean")
+    writes_enabled = operator_writes_enabled or control_directory is not None
+    if writes_enabled and basic_username is None:
+        raise ValueError("control directory requires explicit Basic credentials")
+    authentication_enabled = access_token is not None or basic_username is not None
+    challenges = []
+    if basic_username is not None:
+        challenges.append('Basic realm="ohlryn", charset="UTF-8"')
+    if access_token is not None:
+        challenges.append("Bearer")
     browser_origins = _validated_browser_origins(allowed_origins)
     runtime = RegisteredRuntime(runtime_id, runtime_path)
     app = FastAPI(title="Ohlryn observation API", version="1")
     app.state.registered_runtime = runtime
     app.state.poll_interval_seconds = poll_interval_seconds
-    app.state.monitor_auth_enabled = access_token is not None
+    app.state.monitor_auth_enabled = authentication_enabled
+    if writes_enabled:
+        assert basic_username is not None and basic_password is not None
+        app.state.operator_authorization = OperatorAuthorization(
+            basic_username, basic_password, browser_origins
+        )
 
     @app.middleware("http")
     async def authenticate_monitor(request: Request, call_next):
         if (
-            access_token is not None
+            authentication_enabled
             and request.url.path.startswith("/api/v1/")
-            and not token_matches(bearer_token(request.headers.get("authorization")), access_token)
+            and not (
+                (
+                    access_token is not None
+                    and token_matches(
+                        bearer_token(request.headers.get("authorization")), access_token
+                    )
+                )
+                or basic_is_authorized(
+                    request.headers.get("authorization"), basic_username, basic_password
+                )
+            )
         ):
             return JSONResponse(
                 status_code=401,
                 content={"detail": "authentication required"},
-                headers={"WWW-Authenticate": "Bearer"},
+                headers={"WWW-Authenticate": ", ".join(challenges)},
             )
         return await call_next(request)
 
@@ -136,8 +172,18 @@ def create_app(
         app.add_middleware(
             CORSMiddleware,
             allow_origins=list(browser_origins),
-            allow_methods=["GET"],
-            allow_headers=["Authorization"],
+            allow_methods=["GET", "POST", "DELETE"] if writes_enabled else ["GET"],
+            allow_headers=["Authorization", "Content-Type"],
+        )
+
+    if control_directory is not None:
+        assert basic_username is not None and basic_password is not None
+        install_control_routes(
+            app,
+            ControlStore(control_directory, runtime.path),
+            username=basic_username,
+            password=basic_password,
+            allowed_origins=browser_origins,
         )
 
     @app.get("/api/v1/snapshot", response_model=SnapshotDTO)
@@ -182,7 +228,12 @@ def create_app(
     @app.websocket("/api/v1/ws")
     async def observe_runtime(websocket: WebSocket) -> None:
         protocols = websocket.scope.get("subprotocols", [])
-        if access_token is not None and not websocket_is_authorized(protocols, access_token):
+        if authentication_enabled and not (
+            (access_token is not None and websocket_is_authorized(protocols, access_token))
+            or basic_is_authorized(
+                websocket.headers.get("authorization"), basic_username, basic_password
+            )
+        ):
             await websocket.close(code=4401, reason="authentication required")
             return
         if not _websocket_origin_is_allowed(

@@ -85,7 +85,7 @@ class LivePerformanceReader:
             )
         try:
             snapshots = await read_live_trade_snapshot(database)
-            funding = await asyncio.to_thread(_funding_availability, database)
+            funding = await asyncio.to_thread(read_funding_availability, database)
             monitor = await RuntimeMonitorReader(self._runtime).read()
             return ObservationValue(
                 Availability.AVAILABLE,
@@ -300,7 +300,8 @@ def _net_of(
     )
 
 
-def _funding_availability(path: Path) -> ObservationValue[None]:
+def read_funding_availability(path: Path) -> ObservationValue[None]:
+    """Read canonical funding reconciliation provenance without mutating the store."""
     connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
     try:
         version = int(connection.execute("PRAGMA user_version").fetchone()[0])
@@ -337,6 +338,7 @@ __all__ = [
     "CumulativePerformancePoint",
     "LivePerformance",
     "LivePerformanceReader",
+    "read_funding_availability",
     "PeriodPerformance",
     "PerformanceBreakdown",
 ]
