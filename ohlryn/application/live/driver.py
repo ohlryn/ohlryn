@@ -1183,11 +1183,15 @@ class LiveStrategyDriver:
     ) -> tuple[OrderCommand, ...]:
         """One instrument, in the order the backtest resolves a candle in.
 
-        Stop loss, then what the signal asked for, then take profit. The two
-        risk stages are looked at every tick rather than once a candle: a stop
-        that is only consulted when a candle closes was not there for the hour
-        it mattered. The signal in between is answered once per closed candle,
-        because that is what a signal is.
+        Stop loss, then what a held position asks for, then the signal, then
+        take profit. Everything about a position this run already holds is
+        looked at every tick rather than once a candle: a stop that is only
+        consulted when a candle closes was not there for the hour it mattered,
+        and neither was an exit condition that came true a minute after the
+        one tick that asked. Only the signal is answered once per closed
+        candle, because that is what a signal is -- a candle either asked to
+        open a position or it did not, and asking again inside the same candle
+        would be asking for a second position on one signal.
         """
 
         provider, view = self._provider, self._view
@@ -1221,6 +1225,9 @@ class LiveStrategyDriver:
             stopped = await self._stop_loss(context, symbol, held)
             if stopped:
                 return stopped
+            managed = await self._manage(context, symbol, view, held)
+            if managed:
+                return managed
 
         decided = await self._candle_decision(context, symbol, view)
         if decided:
@@ -1426,6 +1433,49 @@ class LiveStrategyDriver:
             # Written here, where the name becomes true. An analysis that raised
             # did not reach this line, so the next tick runs it again.
             self._analyzed_through[symbol] = closed_at
+
+    async def _manage(
+        self,
+        context: LiveContext,
+        symbol: str,
+        view: StrategyDataView,
+        position: Trade,
+    ) -> tuple[OrderCommand, ...]:
+        """Scale a held position, or close it, on every tick that holds one.
+
+        The two questions a backtest asks of an open candle -- should this be
+        bigger or smaller, and should it still be held -- read the current
+        price, not a signal. The backtest asks them once a candle because a
+        candle is all the time it has; a live run has every tick, and asking
+        only on the tick that first sees a closed candle makes the answer
+        depend on where in the candle that tick landed. A condition that comes
+        true a minute later is then not seen until the next candle, or ever.
+
+        Scaled before asked whether to hold, as the loop resolves them.
+        """
+
+        if self._working.get(symbol) is not None:
+            # This decision's order is being worked. Re-asking would be the
+            # wrong question, and ``_candle_decision`` places the next attempt.
+            return ()
+        if context.order_book.has_pending(symbol, strategy_id=self.strategy_id):
+            return ()
+        if not is_order_eligible(self._calendar, self._now):
+            return ()
+        raw = view.load_ohlcv_data(symbol, self._requirements.primary_timeframe)
+        if raw.empty:
+            return ()
+        closed_at = _as_utc(raw.index[-1])
+        row = view.get_latest_bar(symbol, self._requirements.primary_timeframe, self._now)
+        if row is None:  # pragma: no cover - a published prefix always has a last row
+            return ()
+        price = float(await context.market.get_current_price(symbol))
+        adjusted = await self._adjust(context, symbol, position, price, closed_at)
+        if adjusted:
+            return adjusted
+        return await self._exit(
+            context, symbol, row, position, price, closed_at, stages=("custom",)
+        )
 
     async def _candle_decision(
         self,
@@ -1770,23 +1820,26 @@ class LiveStrategyDriver:
         position: Trade | None,
         closed_at: datetime,
     ) -> tuple[OrderCommand, ...]:
-        """The backtest's per-candle order, over the stages this driver runs.
+        """What this instrument's closed candle asked for: an entry, or nothing.
 
         Entry before exit, as the loop resolves them. A flat instrument that
         signals both ways therefore enters, and the exit waits for the position
         to exist -- which is the honest translation of an instant simulated fill
         into an order that has to be filled first.
+
+        Scaling and exiting a position this run already holds are not asked
+        here. They are asked every tick, in ``_manage``, beside the stop and
+        the target: they are answers about a position and the current price,
+        not about a candle's signal, and a once-a-candle ask makes them depend
+        on where in the candle that one ask happened to land.
         """
 
         price = float(await context.market.get_current_price(symbol))
         if position is None:
             return await self._entry(context, symbol, row, price, closed_at)
-        # Between the two, as the loop resolves them: a position is scaled
-        # before it is asked whether it should still be held at all.
-        adjusted = await self._adjust(context, symbol, position, price, closed_at)
-        if adjusted:
-            return adjusted
-        return await self._exit(context, symbol, row, position, price, closed_at)
+        return await self._exit(
+            context, symbol, row, position, price, closed_at, stages=("signal",)
+        )
 
     async def _adjust(
         self,
@@ -2023,8 +2076,10 @@ class LiveStrategyDriver:
         position: Trade,
         price: float,
         closed_at: datetime,
+        *,
+        stages: tuple[str, ...],
     ) -> tuple[OrderCommand, ...]:
-        if not await self._wants_out(symbol, row, position, price):
+        if not await self._wants_out(symbol, row, position, price, stages=stages):
             return ()
         resolved = self._resolved(
             await self._strategy.get_exit_order(
@@ -2058,10 +2113,18 @@ class LiveStrategyDriver:
         row: Mapping[str, Any],
         position: Trade,
         price: float,
+        *,
+        stages: tuple[str, ...],
     ) -> bool:
-        """The exit stages this driver runs, in the loop's own order."""
+        """The exit stages this driver runs, in the loop's own order.
 
-        if wants_signal_exit(
+        Which stages are asked depends on when this is being asked. A signal
+        belongs to the candle that carried it, so it is read once that candle
+        is decided. ``custom_exit`` answers about the position and the price in
+        front of it, so it is asked on every tick that holds one.
+        """
+
+        if "signal" in stages and wants_signal_exit(
             exit_long=_flag(row, "exit_long"),
             exit_short=_flag(row, "exit_short"),
             side=position.side,
@@ -2069,6 +2132,8 @@ class LiveStrategyDriver:
             unrealized_pnl=position.calculate_total_pnl(price),
         ):
             return True
+        if "custom" not in stages:
+            return False
         custom = await self._strategy.custom_exit(
             current_time=self._now,
             pair=symbol,

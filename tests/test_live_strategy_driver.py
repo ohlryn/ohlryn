@@ -3043,3 +3043,77 @@ async def test_the_provider_retains_more_candles_than_the_strategy_analyses() ->
         f"the provider kept {retained} of the {expected} candles it has seen; "
         f"fetching {declared + 1} must not cap what it keeps"
     )
+
+
+class _MinuteExitStrategy(CrossoverStrategy):
+    """Exits on a condition that only part of a candle satisfies.
+
+    The shape of a real one: ``redacted_22519de132dfa21e`` asks whether the hour is up and
+    answers ``False`` outside the minute it looks at, because the runtime it
+    was written for asked it every tick. A runtime that asks once a candle
+    either lands in that minute or the condition is never seen at all.
+    """
+
+    asked: int = 0
+    minute: int = 1
+
+    async def calculate_exit_trend(self, pair, dataframe):
+        dataframe["exit_long"] = 0
+        dataframe["exit_short"] = 0
+        return dataframe
+
+    async def custom_exit(self, current_time, pair, trade, current_rate):
+        type(self).asked += 1
+        return current_time.minute == type(self).minute
+
+
+class _MinuteAdjustStrategy(_MinuteExitStrategy):
+    """The same shape, on the callback that scales a position rather than ends it."""
+
+    position_adjustment_enable = True
+    adjusted: int = 0
+
+    async def custom_exit(self, current_time, pair, trade, current_rate):
+        return False
+
+    async def adjust_trade_position(
+        self, current_time, trade, current_rate, current_profit, min_stake=None, max_stake=None
+    ):
+        type(self).adjusted += 1
+        return None
+
+
+#: One tick at the top of the hour and one a minute into it. A five-second
+#: scheduler puts many ticks in an hour; two is enough to tell "asked once" from
+#: "asked every tick", and the second one is the only one that can answer here.
+_LATE_TICKS = (1.0, 61.0)
+
+
+async def test_an_open_position_is_asked_to_exit_on_every_tick() -> None:
+    """A held position is asked whether to close as often as it is ticked.
+
+    Asking once a candle makes the answer depend on where in the candle that
+    one ask lands. A condition that becomes true a minute in is then never
+    seen, and the position is held through every hour it should have left --
+    which is how a five-day hold limit went three days past.
+    """
+
+    _MinuteExitStrategy.asked = 0
+    decisions, _run = await _drive(strategy_type=_MinuteExitStrategy, tick_offsets=_LATE_TICKS)
+
+    assert any(kind == "exit" for kind, _ in decisions)
+    assert _MinuteExitStrategy.asked > 0
+
+
+async def test_a_held_position_is_asked_to_scale_on_every_tick() -> None:
+    """The same for the callback that adds to a position or trims it."""
+
+    _MinuteAdjustStrategy.asked = 0
+    _MinuteAdjustStrategy.adjusted = 0
+    await _drive(strategy_type=_MinuteAdjustStrategy, tick_offsets=_LATE_TICKS)
+
+    once, _ = _MinuteAdjustStrategy.adjusted, None
+    _MinuteAdjustStrategy.adjusted = 0
+    await _drive(strategy_type=_MinuteAdjustStrategy, tick_offsets=(1.0,))
+
+    assert once > _MinuteAdjustStrategy.adjusted
