@@ -70,7 +70,6 @@ class OperatorControl:
     async def consume(
         self, context: LiveContext, *, limit: int = 16, reconciliation_ready: bool = True
     ) -> None:
-        self.store.heartbeat()
         if reconciliation_ready:
             for request_id, (plan, outcomes, blockers) in tuple(self._waiting.items()):
                 await self._execute(request_id, plan, outcomes, blockers, context)

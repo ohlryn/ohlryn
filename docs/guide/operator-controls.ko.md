@@ -1,31 +1,31 @@
 # 운영자 명령
 
-관측 서버는 `control_directory`를 명시하지 않으면 읽기 전용이다. Basic 인증만으로
-거래 제어가 활성화되지 않는다. 기존 monitor Bearer 자격 증명은 receipt와 snapshot을
-조회할 수 있지만 명령을 제출할 수 없다.
+Basic 자격 증명이 운영자의 신원이다. 그것을 선언한 서버는 명령을 받고, monitor
+Bearer 토큰만 선언한 서버는 읽기 전용으로 남는다. 별도 opt-in 플래그는 두지 않는다 —
+기존 UI가 조회에도 같은 Basic 쌍으로 로그인하므로, 로그인하는 모든 배포에서 참이어야
+하는 스위치는 틀릴 수만 있다.
 
-runner와 서버에 **runtime과 겹치지 않는 별도 디렉터리**를 동일하게 지정한다.
+인박스는 runtime의 원장(`trades.db`) 안에 있다. 지정할 두 번째 경로가 없으므로
+가리킬 곳을 틀릴 수도 없다.
 
 ```bash
-ohlryn live run --config bot.jsonc --control-directory /srv/bot-control
+ohlryn live run --config bot.jsonc
 python -m ohlryn.server --runtime bot=/srv/bot-runtime \
-  --control-directory /srv/bot-control \
   --auth-username-env WEB_USERNAME --auth-password-env WEB_PASSWORD \
   --allow-origin http://localhost:5173
 ```
 
 기존 주문 활성화 gate와 safety latch는 그대로 적용된다. 제어 설정이나 `start`는 주문을
 활성화하거나 safety halt를 rearm하지 않는다. Runtime JSON 설정은 바뀌지 않는다.
-Python 소비자는 `LiveApplication(composition, clock=clock, control_directory=path)`와
+Python 소비자는 `LiveApplication(composition, clock=clock, control_enabled=True)`와
 `create_app(id, runtime, basic_username=username, basic_password=password,
-control_directory=path, allowed_origins=origins)`를 사용한다.
+control_enabled=True, allowed_origins=origins)`를 사용한다.
 
-관측 프로세스에는 runtime 읽기 권한과 control 디렉터리 쓰기 권한만 필요하다. runner는
-기존 runtime 배타 잠금을 잡고 canonical 주문·체결·포지션 상태를 기록한다. 명령 DB는
-canonical runtime 경로에 바인딩되어 다른 runtime에 재사용하면 거부한다. 재시작 후에도
-두 경로를 유지한다. 이 파일시스템 경계는 신뢰하는 프로세스와 디렉터리 소유권을
-전제한다. Inbox의 파일 쓰기 권한 자체가 운영자 권한이다. 호스트 외부로 연결할 때
-Basic 자격 증명은 HTTPS나 SSH 터널로 보호한다.
+명령을 제출하려면 runtime 원장에 쓸 수 있어야 한다. 그 파일 쓰기 권한 자체가 운영자
+권한이다. runner는 기존 runtime 배타 잠금을 잡고 canonical 주문·체결·포지션 상태를
+같은 파일에 기록한다. 인박스가 원장 안에 있으므로 다른 runtime의 인박스를 실수로
+집어 드는 경로가 없다. 호스트 외부로 연결할 때 Basic 자격 증명은 HTTPS나 SSH
+터널로 보호한다.
 
 ## HTTP 계약
 
@@ -59,11 +59,11 @@ admission이 보호 주문 뒤에 청산을 내구성 있게 보관했다는 뜻
 명령 receipt가 아니라 기존 snapshot과 주문 event stream에서 확인한다.
 
 `GET /api/v1/control/status`는 `enabled`, 저장된 `paused`, `runner_updated_at`을
-반환한다. 첫 control tick 이전의 timestamp는 null이다. Timestamp는 heartbeat이며
-명령의 즉시 실행을 보장하지 않는다. Python 소비자는
-`ohlryn.application.live.control.read_control_status(control_directory,
-runtime_directory)`로 파일을 만들지 않고 같은 상태를 읽을 수 있다. 명령 DB가 없으면
-`None`, 상태가 잘못되었거나 다른 runtime에 바인딩되었으면 `ValueError`다.
+반환한다. `runner_updated_at`은 항상 null이다 — 명령을 실행하는 프로세스가 이 질문에
+답하는 프로세스이므로, 답을 받았다는 것 자체가 heartbeat이 주던 근거와 같다. Python
+소비자는 `ohlryn.application.live.control.read_control_status(runtime_directory)`로
+파일을 만들지 않고 같은 상태를 읽을 수 있다. 원장이 없으면 `None`(한 번도 돌지 않은
+run이며, "멈춰 있지 않다"와 다른 답이다), 상태가 잘못되었으면 `ValueError`다.
 
 ## Action과 소유권
 

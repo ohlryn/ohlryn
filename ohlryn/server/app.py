@@ -111,7 +111,6 @@ def create_app(
     basic_username: str | None = None,
     basic_password: str | None = None,
     allowed_origins: Iterable[str] = (),
-    control_directory: Path | None = None,
     operator_writes_enabled: bool = False,
 ) -> FastAPI:
     """Create an observation API, with separately opted-in operator commands."""
@@ -123,9 +122,19 @@ def create_app(
     validate_basic_credentials(basic_username, basic_password)
     if type(operator_writes_enabled) is not bool:
         raise ValueError("operator_writes_enabled must be boolean")
-    writes_enabled = operator_writes_enabled or control_directory is not None
-    if writes_enabled and basic_username is None:
-        raise ValueError("control directory requires explicit Basic credentials")
+    # Basic credentials are the operator's identity, so having them is what
+    # makes an operator. A separate opt-in flag would have to be true on every
+    # deployment that logs in at all -- the existing UI signs in with the same
+    # pair to read -- and a switch that is always on is a switch that can only
+    # be wrong. The Bearer token stays read-only, which is the distinction that
+    # does work.
+    #
+    # Writes asked for outright still have to name who is asking. Inferring an
+    # operator from a deployment that never stated one would open a surface
+    # nobody can be held to.
+    if operator_writes_enabled and basic_username is None:
+        raise ValueError("operator writes require explicit Basic credentials")
+    writes_enabled = operator_writes_enabled or basic_username is not None
     authentication_enabled = access_token is not None or basic_username is not None
     challenges = []
     if basic_username is not None:
@@ -176,11 +185,11 @@ def create_app(
             allow_headers=["Authorization", "Content-Type"],
         )
 
-    if control_directory is not None:
-        assert basic_username is not None and basic_password is not None
+    if basic_username is not None:
+        assert basic_password is not None
         install_control_routes(
             app,
-            ControlStore(control_directory, runtime.path),
+            ControlStore(runtime.path),
             username=basic_username,
             password=basic_password,
             allowed_origins=browser_origins,

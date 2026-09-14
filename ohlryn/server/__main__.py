@@ -25,11 +25,6 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
-    parser.add_argument(
-        "--control-directory",
-        type=Path,
-        help="opt in to Basic operator commands using this separate inbox directory",
-    )
     parser.add_argument("--poll-interval", type=float, default=1.0)
     parser.add_argument(
         "--auth-token-env",
@@ -109,7 +104,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             basic_username=basic_username,
             basic_password=basic_password,
             allowed_origins=arguments.allow_origin,
-            control_directory=arguments.control_directory,
         )
     except ValueError as error:
         parser.error(str(error))

@@ -1,16 +1,17 @@
 # Operator commands
 
-The observation server remains read-only unless `control_directory` is explicitly
-provided. Basic authentication alone does not enable trading controls. Existing
-monitor Bearer credentials can read receipts and snapshots but cannot submit
-commands.
+Basic credentials are the operator's identity: a server that declares them can
+be commanded, and one that declares only a monitor Bearer token stays read-only.
+There is no separate opt-in flag, because the existing UI signs in with the same
+Basic pair to read -- a switch that had to be on wherever anyone logs in could
+only ever be wrong.
 
-Configure the same **separate, disjoint directory** on the runner and server:
+The inbox lives in the runtime's own ledger (`trades.db`). There is no second
+path to configure, and so none to point at the wrong runtime:
 
 ```bash
-ohlryn live run --config bot.jsonc --control-directory /srv/bot-control
+ohlryn live run --config bot.jsonc
 python -m ohlryn.server --runtime bot=/srv/bot-runtime \
-  --control-directory /srv/bot-control \
   --auth-username-env WEB_USERNAME --auth-password-env WEB_PASSWORD \
   --allow-origin http://localhost:5173
 ```
@@ -18,9 +19,9 @@ python -m ohlryn.server --runtime bot=/srv/bot-runtime \
 The existing order-enable gate and safety latch still apply. Neither command
 configuration nor `start` enables orders or rearms a safety halt. Runtime JSON
 configuration is unchanged. Programmatic consumers pass
-`LiveApplication(composition, clock=clock, control_directory=path)` and
+`LiveApplication(composition, clock=clock, control_enabled=True)` and
 `create_app(id, runtime, basic_username=username, basic_password=password,
-control_directory=path, allowed_origins=origins)`.
+control_enabled=True, allowed_origins=origins)`.
 
 The observer needs read access to the runtime and write access only to the control
 directory; the runner holds the existing exclusive runtime lock and writes its
@@ -66,13 +67,13 @@ protective orders. Subsequent exchange state belongs to the existing snapshots
 and order event stream, not the command receipt.
 
 `GET /api/v1/control/status` returns `enabled`, persisted `paused`, and
-`runner_updated_at` (null before the first control tick). The timestamp is a
-heartbeat, not a guarantee that a command will execute immediately. Python
-consumers can use
-`ohlryn.application.live.control.read_control_status(control_directory,
-runtime_directory)` to read the same state without creating files; it returns
-`None` when no command database exists and raises `ValueError` for invalid state
-or a different runtime binding.
+`runner_updated_at`, which is always null: the process that executes commands is
+the process answering this, so being answered at all is the evidence the
+heartbeat used to carry. Python consumers can use
+`ohlryn.application.live.control.read_control_status(runtime_directory)` to read
+the same state without creating files; it returns `None` when the run has no
+ledger -- which is not the same answer as "running and not paused" -- and raises
+`ValueError` for invalid state.
 
 ## Actions and ownership
 

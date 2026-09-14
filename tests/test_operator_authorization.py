@@ -6,14 +6,13 @@ from test_server_basic_auth import basic
 from ohlryn.server import create_app, require_operator
 
 
-def app_for(tmp_path, enabled):
+def app_for(tmp_path, *, credentials=True):
     app = create_app(
         "bot",
         tmp_path,
-        basic_username="operator",
-        basic_password="fixture:password",
+        basic_username="operator" if credentials else None,
+        basic_password="fixture:password" if credentials else None,
         access_token="monitor-access-token-for-tests-32",
-        operator_writes_enabled=enabled,
         allowed_origins=["http://localhost:5173"],
     )
 
@@ -28,10 +27,12 @@ def app_for(tmp_path, enabled):
     return TestClient(app)
 
 
-def test_addon_operator_dependency_requires_optin_basic_origin_and_json(tmp_path):
-    denied = app_for(tmp_path, False)
-    assert denied.post("/api/v1/addon", headers=basic(), json={}).status_code == 403
-    client = app_for(tmp_path, True)
+def test_addon_operator_dependency_requires_basic_origin_and_json(tmp_path):
+    # 자격증명을 선언하지 않은 배포에는 운영자가 없다. Basic 헤더를 지어내도
+    # 대조할 상대가 없으므로 인증 단계에서 거부된다 — 권한 이전에 신원이 없다.
+    denied = app_for(tmp_path / "readonly", credentials=False)
+    assert denied.post("/api/v1/addon", headers=basic(), json={}).status_code == 401
+    client = app_for(tmp_path)
     assert (
         client.post(
             "/api/v1/addon",
@@ -66,6 +67,7 @@ def test_addon_operator_dependency_requires_optin_basic_origin_and_json(tmp_path
     )
 
 
-def test_operator_optin_requires_basic_credentials(tmp_path):
+def test_writes_asked_for_outright_must_still_name_who_is_asking(tmp_path):
+    """제어는 자격증명을 따라가지만, 명시적으로 요청한 쓰기는 여전히 신원을 요구한다."""
     with pytest.raises(ValueError, match="Basic"):
         create_app("bot", tmp_path, operator_writes_enabled=True)

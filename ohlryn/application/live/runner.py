@@ -28,7 +28,7 @@ from typing import Any, Protocol, cast
 
 from ohlryn.application.live.composition import LiveComposition, compose_live_run
 from ohlryn.application.live.config import load_live_run_config
-from ohlryn.application.live.control import ControlStore, validate_control_directory
+from ohlryn.application.live.control import ControlStore
 from ohlryn.application.live.control_runner import ControlRejection, OperatorControl
 from ohlryn.application.live.cost_ledger import LiveCostLedger
 from ohlryn.application.live.decrease_admission import StrategyDecreaseAdmission
@@ -151,7 +151,6 @@ async def run_live_application(
     workspace: Path | None = None,
     max_ticks: int | None = None,
     clock: Clock | None = None,
-    control_directory: Path | None = None,
 ) -> int:
     """Assemble, open, drive and close one live process.
 
@@ -169,7 +168,7 @@ async def run_live_application(
         print(line)
 
     application = LiveApplication(
-        composition, clock=clock or SystemClock(), control_directory=control_directory
+        composition, clock=clock or SystemClock()
     )
     summary = await application.run(max_ticks=max_ticks)
     if summary.unmanaged_orders:
@@ -225,7 +224,6 @@ class LiveApplication:
         composition: LiveComposition,
         *,
         clock: Clock,
-        control_directory: Path | None = None,
         risk_service: LiveRiskService | None = None,
     ) -> None:
         self._leverage_admission: LeverageAdmission | None = None
@@ -236,11 +234,6 @@ class LiveApplication:
         self._risk_failure: str | None = None
         self._composition = composition
         self._clock = clock
-        self._control_directory = (
-            validate_control_directory(control_directory, composition.config.runtime.directory)
-            if control_directory is not None
-            else None
-        )
         self._services: list[AttachedService] = []
         # The run's own handle on the ledger. `context.store` is the narrower
         # protocol a strategy sees, and the account's capital is not something
@@ -328,9 +321,15 @@ class LiveApplication:
 
             async with AsyncExitStack() as stack:
                 runtime = stack.enter_context(RuntimeDirectory(config.runtime.directory).acquired())
-                if self._control_directory is not None:
-                    self._control_store = ControlStore(self._control_directory, runtime.directory)
-                    self._control_store.recover_interrupted()
+                # Always. Whether an operator can reach this run is decided by
+                # the API's credentials, not here -- and a run that accepted a
+                # command with nothing to consume it would answer "queued" to a
+                # request that never executes.
+                self._control_store = ControlStore(runtime.directory)
+                # Called only after the runtime lock is this process's own: a
+                # request that was executing when the last run died is marked
+                # uncertain, never requeued.
+                self._control_store.recover_interrupted()
                 # Started here, under the acquired directory and before the venue:
                 # an operator whose start-up is slow gets an endpoint that answers
                 # "not observed yet" rather than a refused connection, which is the

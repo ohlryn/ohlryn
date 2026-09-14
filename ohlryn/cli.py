@@ -183,7 +183,6 @@ def build_parser() -> argparse.ArgumentParser:
             help="Override the plugin workspace the config declares.",
         )
     live_doctor.set_defaults(func=run_live_doctor_command)
-    live_run.add_argument("--control-directory", type=Path, default=None)
     live_run.add_argument(
         "--max-ticks",
         type=int,
@@ -347,7 +346,6 @@ def run_live_run_command(args: argparse.Namespace) -> int:
                 runtime_directory=args.runtime_dir,
                 workspace=args.workspace,
                 max_ticks=args.max_ticks,
-                control_directory=args.control_directory,
             )
         )
     except _live_boundary_errors() as exc:

@@ -33,7 +33,7 @@ async def setup_control(tmp_path):
     )
     safety = FileSafetyRepository(tmp_path / "runtime")
     await safety.rearm((await safety.status()).incident_id)
-    inbox = ControlStore(tmp_path / "control", tmp_path / "runtime")
+    inbox = ControlStore(tmp_path / "runtime")
     control = OperatorControl(
         inbox, (strategy,), coordinator, app._route, app._breaches_limits, safety, admission
     )
@@ -317,22 +317,18 @@ async def test_trade_controls_do_not_bypass_orders_gate_or_safety_halt(tmp_path)
         store.close()
 
 
-def test_cli_control_opt_in_consumes_pause_without_stopping_process(tmp_path, monkeypatch):
+def test_a_queued_pause_is_consumed_without_stopping_the_process(tmp_path, monkeypatch):
     from test_live_runner import _example
 
     from ohlryn.cli import main
 
     monkeypatch.setenv("OHLRYN_DEMO_API_KEY", "demo-key")
     monkeypatch.setenv("OHLRYN_DEMO_SECRET_KEY", "demo-secret")
-    inbox = ControlStore(tmp_path / "control", tmp_path / "runtime")
+    inbox = ControlStore(tmp_path / "runtime")
     inbox.accept(parse_command({"request_id": "initial-pause", "action": "stop"}))
-    assert (
-        main(["live", "run", *_example(tmp_path), "--control-directory", str(tmp_path / "control")])
-        == 0
-    )
+    assert main(["live", "run", *_example(tmp_path)]) == 0
     assert inbox.get("initial-pause")["status"] == "completed"
     assert inbox.status()["paused"] is True
-    assert inbox.status()["runner_updated_at"] is not None
 
 
 async def test_native_driver_manual_default_stake_uses_selected_strategy(tmp_path):

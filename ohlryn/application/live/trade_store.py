@@ -51,7 +51,7 @@ from ohlryn.models.trade import (
 #: Bumped when the stored shape changes in a way a reader has to know about.
 #: Held in SQLite's own ``user_version`` so it travels with the file rather
 #: than in a table a migration would have to create first.
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 _MAX_FUNDING_EVIDENCE_DISTANCE = timedelta(minutes=5)
 _RESIDUAL_EVIDENCE_INTERVAL = timedelta(minutes=1)
 
@@ -192,6 +192,32 @@ CREATE TABLE IF NOT EXISTS capital_basis_history (
     payload TEXT NOT NULL
 );
 """
+
+#: The operator inbox, stated once. The control store may open this file before
+#: the ledger has been prepared -- the API is built before the run acquires its
+#: runtime directory -- so both apply it, and writing it twice would be two
+#: definitions to keep in step.
+CONTROL_SCHEMA = """
+-- What an operator asked for, and what came of it. Durable because the one
+-- answer that matters is the one nobody can reconstruct: a request that was
+-- being executed when the process died may or may not have reached the venue,
+-- and "we do not know" is the only honest thing to say about it. A queue that
+-- lived only in memory would come back empty, and that request would read as
+-- though it had never been made.
+CREATE TABLE IF NOT EXISTS commands (
+    request_id TEXT PRIMARY KEY,
+    payload TEXT NOT NULL,
+    payload_hash TEXT NOT NULL,
+    status TEXT NOT NULL,
+    accepted_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    result TEXT,
+    error TEXT
+);
+CREATE TABLE IF NOT EXISTS control_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+"""
+
+_SCHEMA += CONTROL_SCHEMA
 
 _ORDER_COLUMNS = (
     "trade_id",
@@ -336,7 +362,7 @@ class SqliteTradeStore:
         cursor.execute("PRAGMA foreign_keys = ON")
         cursor.execute("PRAGMA synchronous = FULL")
         version = int(cursor.execute("PRAGMA user_version").fetchone()[0])
-        if version not in (0, 1, 2, 3, SCHEMA_VERSION):
+        if version not in (0, 1, 2, 3, 4, SCHEMA_VERSION):
             raise UnsupportedTradeStoreError(
                 f"{self._path} was written with trade store schema {version}; "
                 f"this engine reads {SCHEMA_VERSION}"

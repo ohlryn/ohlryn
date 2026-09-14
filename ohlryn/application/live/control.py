@@ -1,8 +1,9 @@
-"""Durable operator inbox, outside the runner-owned runtime directory.
+"""Durable operator inbox, in the same ledger as the orders it produces.
 
-The observer may append requests here, but only the runtime lock owner claims
-and executes them. Claimed requests are never automatically resubmitted after
-a crash; an ambiguous attempt remains visible for operator reconciliation.
+It was a separate file while a second process appended to it. One process now
+accepts and executes, so what is left to make durable is the receipt: a claimed
+request is never automatically resubmitted after a crash, and an ambiguous
+attempt stays visible for an operator to reconcile against the venue.
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ import json
 import math
 import re
 import sqlite3
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -112,36 +114,42 @@ def _now() -> str:
     return datetime.now(UTC).isoformat()
 
 
-def validate_control_directory(directory: Path, runtime_directory: Path) -> Path:
-    directory, runtime = Path(directory).resolve(), Path(runtime_directory).resolve()
-    if directory == runtime or directory in runtime.parents or runtime in directory.parents:
-        raise ValueError("control directory must be outside and disjoint from runtime directory")
-    return directory
+def read_control_status(runtime_directory: Path) -> dict[str, Any] | None:
+    """Read control state without creating the ledger or writing to it.
 
+    `None` means a run that never opened its ledger, which is not the same as
+    one that is running and not paused.
+    """
 
-def read_control_status(control_directory: Path, runtime_directory: Path) -> dict[str, Any] | None:
-    """Read configured control state without creating directories, files or journals."""
-    directory = validate_control_directory(control_directory, runtime_directory)
-    path = directory / "commands.db"
+    path = Path(runtime_directory).resolve() / "trades.db"
     if not path.exists():
         return None
     try:
         connection = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
         try:
-            values = dict(connection.execute("SELECT key, value FROM metadata").fetchall())
+            if (
+                connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE name='control_state'"
+                ).fetchone()
+                is None
+            ):
+                return None
+            values = dict(connection.execute("SELECT key, value FROM control_state").fetchall())
         finally:
             connection.close()
-        binding = hashlib.sha256(str(Path(runtime_directory).resolve()).encode()).hexdigest()
-        if values.get("runtime") != binding:
-            raise ValueError("control directory is bound to another runtime")
-        paused = json.loads(values["paused"])
+        # An ledger that exists but was never paused is not paused. The row is
+        # written the first time the inbox is used, and "nothing has paused this
+        # run" is the same answer whether or not that has happened yet.
+        paused = json.loads(values.get("paused", "false"))
         if type(paused) is not bool:
             raise ValueError("invalid control pause state")
         return {
             "enabled": True,
-            "runtime_identity": values["runtime"],
+            "runtime_identity": hashlib.sha256(
+                str(Path(runtime_directory).resolve()).encode()
+            ).hexdigest(),
             "paused": paused,
-            "runner_updated_at": values.get("runner_updated_at"),
+            "runner_updated_at": None,
         }
     except (sqlite3.Error, KeyError, json.JSONDecodeError) as error:
         raise ValueError("control state is unavailable or invalid") from error
@@ -150,34 +158,54 @@ def read_control_status(control_directory: Path, runtime_directory: Path) -> dic
 class ControlStore:
     """Small SQLite transactions shared by observer and the single runtime writer."""
 
-    def __init__(self, directory: Path, runtime_directory: Path) -> None:
-        directory, runtime = Path(directory).resolve(), Path(runtime_directory).resolve()
-        if directory == runtime or directory in runtime.parents or runtime in directory.parents:
-            raise ValueError(
-                "control directory must be outside and disjoint from runtime directory"
-            )
-        directory.mkdir(parents=True, exist_ok=True)
-        self.path = directory / "commands.db"
-        binding = hashlib.sha256(str(runtime).encode()).hexdigest()
-        self.runtime_identity = binding
-        with self._connect() as connection:
-            connection.executescript(
-                "CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);"
-                "CREATE TABLE IF NOT EXISTS commands ("
-                "request_id TEXT PRIMARY KEY, payload TEXT NOT NULL, payload_hash TEXT NOT NULL, "
-                "status TEXT NOT NULL, accepted_at TEXT NOT NULL, updated_at TEXT NOT NULL, "
-                "result TEXT, error TEXT);"
-            )
-            connection.execute("INSERT OR IGNORE INTO metadata VALUES ('runtime', ?)", (binding,))
-            if (
-                connection.execute("SELECT value FROM metadata WHERE key='runtime'").fetchone()[0]
-                != binding
-            ):
-                raise ValueError("control directory is bound to another runtime")
-            connection.execute("INSERT OR IGNORE INTO metadata VALUES ('paused', 'false')")
+    def __init__(self, runtime_directory: Path) -> None:
+        runtime = Path(runtime_directory).resolve()
+        self.path = runtime / "trades.db"
+        self._prepared = False
+        self._preparing = threading.Lock()
+        # The runtime directory is the identity. A separate file had to carry a
+        # digest of it, because a directory can be pointed at the wrong runtime;
+        # the ledger a run opened cannot be some other run's.
+        self.runtime_identity = hashlib.sha256(str(runtime).encode()).hexdigest()
+
+    def _prepare(self) -> None:
+        """Create the inbox the first time something is actually asked of it.
+
+        Lazily, and on a connection of its own. Nothing is created by a run
+        that never receives a command, so a runtime directory named by mistake
+        does not quietly gain an empty ledger -- and `executescript` commits,
+        which would break a caller that had already opened a transaction.
+        """
+
+        # Under a lock because requests arrive on threads: without it eight of
+        # them race to run the same `executescript`, and `journal_mode = WAL`
+        # wants the file to itself for a moment.
+        with self._preparing:
+            if self._prepared:
+                return
+            self._create()
+            self._prepared = True
+
+    def _create(self) -> None:
+        from ohlryn.application.live.trade_store import CONTROL_SCHEMA
+
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        connection = sqlite3.connect(self.path, timeout=5)
+        try:
+            # WAL because the run writes fills through its own connection to
+            # this same file while an operator request arrives on another.
+            connection.execute("PRAGMA journal_mode = WAL")
+            connection.executescript(CONTROL_SCHEMA)
+            connection.execute("INSERT OR IGNORE INTO control_state VALUES ('paused', 'false')")
+            connection.commit()
+        finally:
+            connection.close()
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
+        self._prepare()
+        # The run holds its own connection to this file, so a request may find
+        # a fill mid-write. Five seconds is long enough for one.
         connection = sqlite3.connect(self.path, timeout=5)
         connection.row_factory = sqlite3.Row
         try:
@@ -287,21 +315,18 @@ class ControlStore:
     def set_paused(self, paused: bool) -> None:
         with self._connect() as connection:
             connection.execute(
-                "UPDATE metadata SET value=? WHERE key='paused'", (json.dumps(paused),)
-            )
-
-    def heartbeat(self) -> None:
-        with self._connect() as connection:
-            connection.execute(
-                "INSERT OR REPLACE INTO metadata VALUES ('runner_updated_at', ?)", (_now(),)
+                "UPDATE control_state SET value=? WHERE key='paused'", (json.dumps(paused),)
             )
 
     def status(self) -> dict[str, Any]:
         with self._connect() as connection:
-            values = dict(connection.execute("SELECT key, value FROM metadata").fetchall())
+            values = dict(connection.execute("SELECT key, value FROM control_state").fetchall())
             return {
                 "enabled": True,
-                "runtime_identity": values["runtime"],
+                "runtime_identity": self.runtime_identity,
                 "paused": json.loads(values["paused"]),
-                "runner_updated_at": values.get("runner_updated_at"),
+                # The heartbeat said whether the process that executes commands
+                # was still alive. The process answering this question is that
+                # process, so being answered at all is the same evidence.
+                "runner_updated_at": None,
             }

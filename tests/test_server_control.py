@@ -1,6 +1,5 @@
-"""A monitor credential cannot acquire the explicit operator write capability."""
+"""A monitor credential reads; an operator credential commands."""
 
-import pytest
 from fastapi.testclient import TestClient
 from test_server_basic_auth import basic
 
@@ -17,28 +16,40 @@ def client_for(tmp_path, **kwargs):
             basic_username="operator",
             basic_password="fixture:password",
             access_token=TOKEN,
-            control_directory=tmp_path / "control",
             allowed_origins=["http://localhost:5173"],
             **kwargs,
         )
     )
 
 
-def test_command_requires_explicit_control_opt_in_and_basic_pair(tmp_path):
-    client = TestClient(
+def test_a_bearer_only_deployment_cannot_be_commanded(tmp_path):
+    """Basic 자격증명이 운영자의 신원이다. Bearer는 읽기 전용이다.
+
+    별도 opt-in 플래그는 두지 않는다 — 기존 UI가 조회에도 같은 Basic 쌍으로
+    로그인하므로 그 플래그는 로그인하는 모든 배포에서 참이어야 했고, 항상 참인
+    스위치는 틀릴 수만 있는 스위치다.
+    """
+    commandable = TestClient(
         create_app("bot", tmp_path, basic_username="operator", basic_password="fixture:password")
     )
     assert (
-        client.post(
+        commandable.post(
             "/api/v1/commands", headers=basic(), json={"request_id": "x", "action": "stop"}
+        ).status_code
+        == 202
+    )
+
+    read_only = TestClient(create_app("bot", tmp_path / "readonly", access_token=TOKEN))
+    assert (
+        read_only.post(
+            "/api/v1/commands",
+            headers={"Authorization": f"Bearer {TOKEN}"},
+            json={"request_id": "x", "action": "stop"},
         ).status_code
         == 404
     )
-    with pytest.raises(ValueError, match="Basic"):
-        create_app(
-            "bot", tmp_path / "runtime", access_token=TOKEN, control_directory=tmp_path / "control"
-        )
-    assert not (tmp_path / "control").exists()
+    # 조회만 하는 배포는 인박스를 만들지도 않는다.
+    assert not (tmp_path / "readonly" / "trades.db").exists()
 
 
 def test_basic_commands_have_durable_receipts_and_bearer_remains_read_only(tmp_path):
@@ -60,7 +71,9 @@ def test_basic_commands_have_durable_receipts_and_bearer_remains_read_only(tmp_p
         == 409
     )
     assert client.get("/api/v1/control/status", headers=basic()).json()["paused"] is False
-    assert not (tmp_path / "runtime").exists()
+    # 인박스는 그 명령이 만들 주문과 같은 파일에 있다. 별도 commands.db는 없다.
+    assert (tmp_path / "runtime" / "trades.db").exists()
+    assert not list((tmp_path / "runtime").glob("commands.db"))
 
 
 def test_cross_origin_commands_require_exact_origin_and_json(tmp_path):
