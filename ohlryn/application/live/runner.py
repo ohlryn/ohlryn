@@ -18,7 +18,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
-import os
 import signal
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
@@ -61,11 +60,7 @@ from ohlryn.application.live.observation import (
     RunCounters,
     RuntimeObservationRecorder,
 )
-from ohlryn.application.live.operator_observation import (
-    OperatorObservationRecorder,
-    RuntimeLogHandler,
-    json_value,
-)
+from ohlryn.application.live.operator_observation import json_value
 from ohlryn.application.live.persistence import (
     FileExecutionRepository,
     JsonlEventSink,
@@ -246,9 +241,11 @@ class LiveApplication:
             if control_directory is not None
             else None
         )
-        self._operator_recorder: OperatorObservationRecorder | None = None
-        self._runtime_logs: RuntimeLogHandler | None = None
         self._services: list[AttachedService] = []
+        # The run's own handle on the ledger. `context.store` is the narrower
+        # protocol a strategy sees, and the account's capital is not something
+        # a strategy writes.
+        self._trade_store: SqliteTradeStore | None = None
         # The document the last tick assembled, held rather than re-read. A
         # reader takes this reference and is then done with us: the next tick
         # publishes a new mapping instead of mutating this one, so whatever a
@@ -331,18 +328,6 @@ class LiveApplication:
 
             async with AsyncExitStack() as stack:
                 runtime = stack.enter_context(RuntimeDirectory(config.runtime.directory).acquired())
-                self._operator_recorder = OperatorObservationRecorder(runtime.directory)
-                secret_envs = list(config.venue.credential_envs.values())
-                if config.runtime.telegram is not None:
-                    secret_envs.append(config.runtime.telegram.token_env)
-                runtime_logs = RuntimeLogHandler(
-                    runtime.directory,
-                    secrets=[os.environ[name] for name in secret_envs if name in os.environ],
-                )
-                self._runtime_logs = runtime_logs
-                stack.callback(runtime_logs.close)
-                logging.getLogger().addHandler(runtime_logs)
-                stack.callback(logging.getLogger().removeHandler, runtime_logs)
                 if self._control_directory is not None:
                     self._control_store = ControlStore(self._control_directory, runtime.directory)
                     self._control_store.recover_interrupted()
@@ -428,6 +413,7 @@ class LiveApplication:
             # cannot both hold the ledger, and closed by the same stack that
             # releases the lock.
             store = SqliteTradeStore(runtime.directory / "trades.db")
+            self._trade_store = store
             stack.callback(store.close)
             ledger = LivePositionLedger(store)
             await ledger.restore()
@@ -967,14 +953,16 @@ class LiveApplication:
 
     async def _publish_operator(self, context: LiveContext) -> None:
         document = await self._observation_document(context)
-        # Assigned before the durable write, and by rebinding rather than
-        # mutating: a reader that already holds the previous mapping keeps
-        # reading a whole, consistent tick instead of one being edited
-        # underneath it.
+        # The account's worth is durable evidence, not an observation artefact:
+        # a single reading answers "how much is there now", and only the series
+        # answers "how far below its peak". It goes in the same file as the
+        # trades that moved it, so a run keeps one database rather than two.
+        if self._trade_store is not None:
+            await self._trade_store.record_capital(document["capital"])
+        # Assigned by rebinding rather than mutating: a reader that already
+        # holds the previous mapping keeps reading a whole, consistent tick
+        # instead of one being edited underneath it.
         self._current = document
-        recorder = self._operator_recorder
-        if recorder is not None:
-            await recorder.publish(dict(document))
 
     async def _observation_document(self, context: LiveContext) -> Mapping[str, Any]:
         strategies = []
@@ -1013,11 +1001,6 @@ class LiveApplication:
                 "strategies": [
                     {"strategy_id": item["strategy_id"], **item["capital"]} for item in strategies
                 ],
-            },
-            "logs": {
-                "dropped_records": 0
-                if self._runtime_logs is None
-                else self._runtime_logs.dropped_records
             },
         }
 
@@ -1240,7 +1223,7 @@ class LiveApplication:
     async def _import_capital(
         self, request: dict[str, Any], context: LiveContext
     ) -> tuple[str, dict[str, Any]]:
-        if self._operator_recorder is None or self._control_store is None:
+        if self._control_store is None or self._trade_store is None:
             raise ControlRejection("capital_writer_unavailable")
         evidence = request["evidence"]
         selected = evidence.get("strategy_id")
@@ -1253,7 +1236,7 @@ class LiveApplication:
         trades = await context.store.get_trades(strategy_id=selected)
         earliest = min((trade.entry_date for trade in trades), default=None)
         try:
-            basis = await self._operator_recorder.import_capital_evidence(
+            basis = await self._trade_store.import_capital_evidence(
                 evidence,
                 runtime_identity=self._control_store.runtime_identity,
                 exchange=self._composition.config.venue.exchange,

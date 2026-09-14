@@ -51,7 +51,7 @@ from ohlryn.models.trade import (
 #: Bumped when the stored shape changes in a way a reader has to know about.
 #: Held in SQLite's own ``user_version`` so it travels with the file rather
 #: than in a table a migration would have to create first.
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 _MAX_FUNDING_EVIDENCE_DISTANCE = timedelta(minutes=5)
 _RESIDUAL_EVIDENCE_INTERVAL = timedelta(minutes=1)
 
@@ -171,6 +171,26 @@ CREATE TABLE IF NOT EXISTS position_residual_evidence (
 );
 CREATE INDEX IF NOT EXISTS position_residual_time
     ON position_residual_evidence (symbol, observed_at);
+-- What the account was worth, over time. A single reading answers "how much is
+-- there now"; only the series answers "how far below its peak", which is the
+-- question an operator actually asks of a live account. It lives here rather
+-- than beside the observation artefacts because it is durable evidence about
+-- the account, in the same file as the trades that moved it.
+CREATE TABLE IF NOT EXISTS capital_history (
+    captured_at TEXT PRIMARY KEY,
+    payload TEXT NOT NULL
+);
+-- The certified starting point the series is measured from, and the evidence
+-- that certified it. Separate from the series because one is re-observed every
+-- tick and the other is established once and then checked for conflicts.
+CREATE TABLE IF NOT EXISTS capital_basis (
+    scope TEXT PRIMARY KEY,
+    payload TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS capital_basis_history (
+    digest TEXT PRIMARY KEY,
+    payload TEXT NOT NULL
+);
 """
 
 _ORDER_COLUMNS = (
@@ -316,7 +336,7 @@ class SqliteTradeStore:
         cursor.execute("PRAGMA foreign_keys = ON")
         cursor.execute("PRAGMA synchronous = FULL")
         version = int(cursor.execute("PRAGMA user_version").fetchone()[0])
-        if version not in (0, 1, 2, SCHEMA_VERSION):
+        if version not in (0, 1, 2, 3, SCHEMA_VERSION):
             raise UnsupportedTradeStoreError(
                 f"{self._path} was written with trade store schema {version}; "
                 f"this engine reads {SCHEMA_VERSION}"
@@ -1168,6 +1188,128 @@ class SqliteTradeStore:
             (trade_id, trade_id),
         )
 
+    # ---- what the account was worth, over time ----------------------------
+
+    async def record_capital(self, observation: Mapping[str, Any]) -> None:
+        """Append one reading of the account, unless it says what the last one said.
+
+        An account answers the same thing most ticks and `captured_at` is the
+        key, so storing every reading wrote the previous row again under a new
+        time -- on a five-second tick that is over seventeen thousand rows a
+        day, nearly all of them copies. What the series is for is the shape of
+        the account over time, and a repeated value adds no shape.
+        """
+
+        from ohlryn.application.live.operator_observation import json_value
+
+        captured_at = observation.get("captured_at")
+        if captured_at is None:
+            return
+        # Shaped here rather than trusted from the caller: this is the boundary
+        # that owns the bytes, and a datetime reaching `json.dumps` fails the
+        # whole tick rather than the one field that was not converted.
+        record = {**json_value(observation), "captured_at": _capital_instant(captured_at)}
+        payload = json.dumps(record, allow_nan=False)
+        rows = await self._read(
+            "SELECT payload FROM capital_history ORDER BY captured_at DESC LIMIT 1", ()
+        )
+        if rows:
+            previous = json.loads(rows[0]["payload"])
+            previous.pop("captured_at", None)
+            current = dict(record)
+            current.pop("captured_at", None)
+            if previous == current:
+                return
+        await self._write(
+            "INSERT OR REPLACE INTO capital_history VALUES (?,?)",
+            (record["captured_at"], payload),
+        )
+
+    async def import_capital_evidence(
+        self,
+        evidence: dict[str, Any],
+        *,
+        runtime_identity: str,
+        exchange: str,
+        currency: str,
+        strategy_ids: set[str],
+        earliest_trade_at: datetime | None,
+        now: datetime,
+    ) -> dict[str, Any]:
+        """Establish the starting point a return is measured from.
+
+        Two conflicts are refused rather than absorbed. The same cashflow event
+        arriving with different numbers means one of the two submissions is
+        wrong, and silently keeping the newer one would move a published return
+        with nothing to show why. An equity reading that disagrees with one
+        already stored for the same instant means the same about the series.
+        """
+
+        from ohlryn.application.live.capital import validate_capital_evidence
+
+        scope, basis, records = validate_capital_evidence(
+            evidence,
+            runtime_identity=runtime_identity,
+            exchange=exchange,
+            currency=currency,
+            strategy_ids=strategy_ids,
+            earliest_trade_at=earliest_trade_at,
+            now=now,
+        )
+        incoming = {
+            event["event_id"]: {**event, "event_time": _capital_instant(event["event_time"])}
+            for event in (evidence.get("cashflows") or {}).get("flows", [])
+        }
+        for row in await self._read("SELECT payload FROM capital_basis_history", ()):
+            for event in (json.loads(row["payload"]).get("cashflows") or {}).get("flows", []):
+                normalized = {**event, "event_time": _capital_instant(event["event_time"])}
+                if event["event_id"] in incoming and incoming[event["event_id"]] != normalized:
+                    raise ValueError("capital cashflow evidence conflicts with prior evidence")
+        for record in records:
+            at = _capital_instant(record["captured_at"])
+            record["captured_at"] = at
+            existing = await self._read(
+                "SELECT payload FROM capital_history WHERE captured_at=?", (at,)
+            )
+            if existing:
+                previous = json.loads(existing[0]["payload"])
+                if (
+                    previous.get("account", {}).get("total_equity")
+                    != record["account"]["total_equity"]
+                ):
+                    raise ValueError(
+                        "capital evidence conflicts with an existing equity observation"
+                    )
+                continue
+            await self._write(
+                "INSERT INTO capital_history VALUES (?,?)",
+                (at, json.dumps(record, allow_nan=False)),
+            )
+        await self._write(
+            "INSERT OR IGNORE INTO capital_basis_history VALUES (?,?)",
+            (basis["evidence_sha256"], json.dumps(evidence, allow_nan=False)),
+        )
+        await self._write(
+            "INSERT OR REPLACE INTO capital_basis VALUES (?,?)",
+            (scope, json.dumps(basis, allow_nan=False)),
+        )
+        return basis
+
+    async def read_capital_records(self) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+        """The series and the bases, in the order a projection expects them."""
+
+        records = [
+            json.loads(row["payload"])
+            for row in await self._read(
+                "SELECT payload FROM capital_history ORDER BY captured_at", ()
+            )
+        ]
+        bases = {
+            row["scope"]: json.loads(row["payload"])
+            for row in await self._read("SELECT scope,payload FROM capital_basis", ())
+        }
+        return records, bases
+
     # ---- the one place that touches the connection ------------------------
 
     async def _read(self, statement: str, arguments: tuple[Any, ...]) -> list[sqlite3.Row]:
@@ -1180,6 +1322,15 @@ class SqliteTradeStore:
 
     def _execute(self, statement: str, arguments: tuple[Any, ...]) -> list[sqlite3.Row]:
         return self._connection.execute(statement, arguments).fetchall()
+
+
+def _capital_instant(value: Any) -> str:
+    """One spelling for the key, so the same instant cannot store two rows."""
+
+    moment = value if isinstance(value, datetime) else datetime.fromisoformat(str(value))
+    if moment.tzinfo is None:
+        raise ValueError("capital observation time must state its offset")
+    return moment.astimezone(UTC).isoformat(timespec="microseconds")
 
 
 async def read_cost_reconcile_snapshot(path: Path) -> CostReconcileSnapshot:

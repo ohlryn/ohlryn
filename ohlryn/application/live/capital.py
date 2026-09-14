@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 
@@ -148,6 +149,55 @@ def project_capital(
             {"strategy_id": key, "basis": value} for key, value in bases.items() if key != "account"
         ],
     }
+
+
+async def read_account_capital(path: Path | str) -> dict[str, Any] | None:
+    """Project the account's capital from the trade store that recorded it.
+
+    The series lives beside the trades that moved it, in the one durable file a
+    live run keeps. Reading it here rather than from a separate observation
+    database is what lets that second database go: nothing else was left in it
+    that a restart had to remember.
+    """
+
+    from ohlryn.application.live.trade_store import SqliteTradeStore
+
+    database = Path(path)
+    if not database.exists():
+        # A run that has not opened its ledger has nothing to say about the
+        # account. That is "not recorded", not "zero".
+        return None
+    store = SqliteTradeStore(database, read_only=True)
+    try:
+        records, bases = await store.read_capital_records()
+    finally:
+        store.close()
+    digest = (bases.get("account") or {}).get("evidence_sha256")
+    if digest is not None:
+        evidence = await _read_capital_evidence(database, digest)
+        if evidence.get("cashflows") is not None:
+            records.append(
+                {"cashflows": {"availability": "available", "value": evidence["cashflows"]}}
+            )
+    return project_capital(records, bases)
+
+
+async def _read_capital_evidence(database: Path, digest: str) -> dict[str, Any]:
+    import asyncio
+    import json
+    import sqlite3
+
+    def operation() -> dict[str, Any]:
+        connection = sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", uri=True)
+        try:
+            row = connection.execute(
+                "SELECT payload FROM capital_basis_history WHERE digest=?", (digest,)
+            ).fetchone()
+        finally:
+            connection.close()
+        return {} if row is None else dict(json.loads(row[0]))
+
+    return await asyncio.to_thread(operation)
 
 
 def capital_evidence_digest(evidence: dict[str, Any]) -> str:
