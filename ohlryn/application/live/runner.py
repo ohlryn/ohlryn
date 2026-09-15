@@ -58,6 +58,7 @@ from ohlryn.application.live.observation import (
     Availability,
     ObservationValue,
     RunCounters,
+    RuntimeObservationReader,
     RuntimeObservationRecorder,
 )
 from ohlryn.application.live.operator_observation import json_value
@@ -167,9 +168,7 @@ async def run_live_application(
     for line in describe(composition):
         print(line)
 
-    application = LiveApplication(
-        composition, clock=clock or SystemClock()
-    )
+    application = LiveApplication(composition, clock=clock or SystemClock())
     summary = await application.run(max_ticks=max_ticks)
     if summary.unmanaged_orders:
         print(f"unmanaged orders observed and left untouched: {summary.unmanaged_orders}")
@@ -245,6 +244,16 @@ class LiveApplication:
         # slow reader is part-way through serialising stays the answer it
         # started from.
         self._current: Mapping[str, Any] | None = None
+        # The two things a reader standing beside this run needs, bound as the
+        # run reaches them. A transport is attached before either exists, so
+        # both stay readable as `None` rather than being promised up front.
+        self._recorder: RuntimeObservationRecorder | None = None
+        self._coordinator: LiveExecutionCoordinator | None = None
+        self._observations = RuntimeObservationReader(
+            composition.config.runtime.directory,
+            recorded=lambda: None if self._recorder is None else self._recorder.observation(),
+            orders=lambda: None if self._coordinator is None else self._coordinator.orders(),
+        )
         self._market_binding: Any = None
         self._order_binding: Any = None
         self._control_store: ControlStore | None = None
@@ -301,6 +310,17 @@ class LiveApplication:
 
         return self._current
 
+    @property
+    def observations(self) -> RuntimeObservationReader:
+        """This run answering for itself, for a transport attached beside it.
+
+        Readable before the run starts because the transport is attached before
+        it: what it answers then is "nothing observed yet", which is what an
+        operator watching a slow start-up needs to be told.
+        """
+
+        return self._observations
+
     async def run(self, *, max_ticks: int | None = None) -> LiveRunSummary:
         config = self._composition.config
         recorder: RuntimeObservationRecorder | None = None
@@ -336,6 +356,7 @@ class LiveApplication:
                 # difference between a run that is still opening and one that died.
                 await self._attached(stack)
                 recorder = RuntimeObservationRecorder(runtime.directory)
+                self._recorder = recorder
                 await self._record(
                     lambda: recorder.started(
                         at=self._clock.now(),
@@ -523,6 +544,12 @@ class LiveApplication:
                     self._decrease_admission_ready = True
                     for symbol in instruments:
                         await self._resume_decreases(admission, symbol)
+            # Offered to a reader only now. A coordinator that exists but has
+            # not read back what the last run left resting answers "no orders",
+            # and an empty answer is indistinguishable from a true one -- an
+            # operator watching a restart would see the orders they are
+            # restarting *for* disappear and come back.
+            self._coordinator = coordinator
             # Said before the first decision: the ledger has just been taken
             # back from disk and the venue has just been read, and this is the
             # one moment where the two can be compared before anything acts.

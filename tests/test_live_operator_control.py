@@ -18,7 +18,9 @@ async def setup_control(tmp_path):
     strategy = SimpleNamespace(strategy_id="strategy-a", instrument_ids=(PAIR,), sizing_leverage=1)
     composition = SimpleNamespace(
         strategies=(strategy,),
-        config=SimpleNamespace(strategies=()),
+        config=SimpleNamespace(
+            strategies=(), runtime=SimpleNamespace(directory=tmp_path / "runtime")
+        ),
         gate=SimpleNamespace(orders_enabled=True),
     )
     app = LiveApplication(composition, clock=SimpleNamespace(now=lambda: NOW))
@@ -111,7 +113,9 @@ async def test_runner_pause_skips_decisions_but_keeps_reconciliation_and_manual_
         strategy.on_tick = AsyncMock(return_value=())
         composition = SimpleNamespace(
             strategies=(strategy,),
-            config=SimpleNamespace(strategies=()),
+            config=SimpleNamespace(
+                strategies=(), runtime=SimpleNamespace(directory=tmp_path / "runtime")
+            ),
             gate=SimpleNamespace(orders_enabled=True),
         )
         app = LiveApplication(composition, clock=SimpleNamespace(now=lambda: NOW))

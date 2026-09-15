@@ -754,3 +754,49 @@ def test_v1_snapshot_dto_refuses_fields_outside_the_public_contract() -> None:
 
     with pytest.raises(ValueError, match="account_id"):
         SnapshotDTO.model_validate(document)
+
+
+def test_a_run_hosting_this_server_is_read_instead_of_the_files_it_writes(tmp_path) -> None:
+    """run이 자기 상태를 넘기면 API는 그 파일이 아니라 그 run을 읽는다.
+
+    관측 문서를 깨뜨려 두 경로를 갈라놓는다. 파일을 읽는 앱은 할 말이 없어지고,
+    run을 읽는 앱은 그대로 답한다 -- 그것이 "네이티브 API는 파일 리더를 쓰지
+    않는다"의 관측 가능한 형태다.
+    """
+
+    from ohlryn.application.live.observation import (
+        RuntimeObservationReader,
+        RuntimeObservationRecorder,
+    )
+
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    at = datetime(2026, 9, 15, 5, 30, tzinfo=UTC)
+    recorder = RuntimeObservationRecorder(runtime, run_id="hosted")
+    asyncio.run(recorder.started(at=at, orders_enabled=True, tick_interval_seconds=5))
+    asyncio.run(recorder.running(at=at))
+    asyncio.run(recorder.tick_started(at=at))
+    (runtime / "observation.json").write_text("{ not json", encoding="utf-8")
+
+    hosted = TestClient(
+        create_app(
+            "canary",
+            runtime,
+            observations=RuntimeObservationReader(
+                runtime, recorded=recorder.observation, orders=lambda: ()
+            ),
+        )
+    ).get("/api/v1/snapshot")
+    from_files = TestClient(create_app("canary", runtime)).get("/api/v1/snapshot")
+
+    assert hosted.status_code == 200
+    payload = hosted.json()
+    assert payload["process"]["value"]["status"] == "updating"
+    assert payload["orders"] == {"availability": "available", "reason": None, "value": []}
+    assert payload["evidence"]["availability"] == "available"
+
+    assert from_files.json()["orders"] == {
+        "availability": "unavailable",
+        "reason": "artifact-corrupt",
+        "value": None,
+    }

@@ -15,6 +15,7 @@ from fastapi.responses import JSONResponse
 from ohlryn.application.live.control import ControlStore
 from ohlryn.application.live.diagnostics import LiveDiagnosticsReader
 from ohlryn.application.live.monitoring import RuntimeMonitorReader
+from ohlryn.application.live.observation import LiveObservationSource
 from ohlryn.application.live.performance import LivePerformanceReader
 from ohlryn.server.auth import (
     MONITOR_WS_PROTOCOL,
@@ -112,8 +113,15 @@ def create_app(
     basic_password: str | None = None,
     allowed_origins: Iterable[str] = (),
     operator_writes_enabled: bool = False,
+    observations: LiveObservationSource | None = None,
 ) -> FastAPI:
-    """Create an observation API, with separately opted-in operator commands."""
+    """Create an observation API, with separately opted-in operator commands.
+
+    `observations` is how a run that hosts this server hands over its own state.
+    Left out, the API reads the runtime's files, which is the only thing a
+    process watching someone else's runtime can do -- and which costs that
+    process the sections a tick is touching while it touches them.
+    """
 
     if not math.isfinite(poll_interval_seconds) or poll_interval_seconds <= 0:
         raise ValueError("poll interval must be positive")
@@ -142,7 +150,7 @@ def create_app(
     if access_token is not None:
         challenges.append("Bearer")
     browser_origins = _validated_browser_origins(allowed_origins)
-    runtime = RegisteredRuntime(runtime_id, runtime_path)
+    runtime = RegisteredRuntime(runtime_id, runtime_path, observations)
     app = FastAPI(title="Ohlryn observation API", version="1")
     app.state.registered_runtime = runtime
     app.state.poll_interval_seconds = poll_interval_seconds

@@ -591,6 +591,21 @@ A default read-only run has no order state, so it normally leaves the lock,
 `observation.json` and `trades.db`, but no checkpoint or event log. Missing
 order artifacts mean “not recorded”, not an empty healthy order book.
 
+Two things read those artifacts, and how far away each stands decides what it
+can honestly say. A process watching a runtime it does not own reads the files.
+Each of them is whole on its own — the checkpoint is replaced by rename, the
+ledger is a SQLite transaction, the event log only grows — so a tick in flight
+is no reason to refuse; what such a reader cannot rule out is that the run moved
+between one file and the next, and it checks for exactly that by re-reading
+`observation.json` afterwards. Only a read the run outran is reported as
+`runtime-updating`.
+
+A deployment that serves the observation API from inside the run hands the API
+the run's own state instead: the document the recorder last published, and the
+coordinator's own order snapshots. There is nothing to outrun, so that path has
+no such answer at all. `observation.json` is written either way — it is what
+the reader at a distance still has.
+
 Delivery is **at-least-once** by design: an event stays in the checkpoint until
 its sink call succeeds, so a crash between the two redelivers the same
 `event_id` rather than losing it. Anything that must act once per event keys on

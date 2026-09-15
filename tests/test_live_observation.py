@@ -209,12 +209,32 @@ async def test_semantically_invalid_observation_values_are_corrupt(tmp_path, fie
     assert snapshot.process.reason is AvailabilityReason.ARTIFACT_CORRUPT
 
 
-async def test_an_in_progress_tick_never_exposes_a_mixed_public_snapshot(tmp_path) -> None:
+async def test_an_in_progress_tick_no_longer_hides_artifacts_that_are_whole(tmp_path) -> None:
+    """틱 중이라는 사실만으로 읽을 수 있는 artifact를 가리지 않는다.
+
+    가리던 규칙은 찢긴 읽기를 **관측**한 것이 아니라 **예측**했다. 체크포인트는
+    rename으로 교체되고 원장은 트랜잭션이며 이벤트 로그는 자라기만 하므로, 틱이
+    도는 동안에도 각각은 통째로 읽힌다. 실제로 런이 움직였는지는 아래의 재확인
+    가드가 답한다.
+    """
+
     runtime = tmp_path / "runtime"
     runtime.mkdir()
     recorder = RuntimeObservationRecorder(runtime, run_id="run-2")
     at = datetime(2026, 8, 27, 5, 30, tzinfo=UTC)
     await recorder.started(at=at, orders_enabled=False, tick_interval_seconds=5)
+    repository = FileExecutionRepository(runtime / "checkpoint.json")
+    await repository.save_checkpoint(
+        ExecutionCheckpoint(
+            version=1,
+            revision=7,
+            saved_at=at,
+            orders=(),
+            unmatched_updates=(),
+            pending_events=(),
+            position_event_sequence=0,
+        )
+    )
     await recorder.running(at=at)
     await recorder.tick_started(at=at)
 
@@ -223,18 +243,31 @@ async def test_an_in_progress_tick_never_exposes_a_mixed_public_snapshot(tmp_pat
     assert snapshot.revision == "run-2:3"
     assert snapshot.process.value is not None
     assert snapshot.process.value.status is ProcessStatus.UPDATING
-    for section in (snapshot.orders, snapshot.strategies, snapshot.evidence):
-        assert section.availability is Availability.UNKNOWN
-        assert section.reason is AvailabilityReason.RUNTIME_UPDATING
-        assert section.value is None
+    assert snapshot.orders.availability is Availability.AVAILABLE
+    assert snapshot.orders.value == ()
+    assert snapshot.evidence.availability is Availability.AVAILABLE
 
 
-async def test_a_stopping_runtime_hides_artifacts_until_teardown_is_complete(tmp_path) -> None:
+async def test_a_stopping_runtime_still_shows_what_it_recorded(tmp_path) -> None:
+    """내려가는 중이 바로 보고 싶은 순간이다. 그때 섹션을 가리지 않는다."""
+
     runtime = tmp_path / "runtime"
     runtime.mkdir()
     at = datetime(2026, 8, 27, 5, 30, tzinfo=UTC)
     recorder = RuntimeObservationRecorder(runtime, run_id="run-stopping")
     await recorder.started(at=at, orders_enabled=False, tick_interval_seconds=5)
+    repository = FileExecutionRepository(runtime / "checkpoint.json")
+    await repository.save_checkpoint(
+        ExecutionCheckpoint(
+            version=1,
+            revision=7,
+            saved_at=at,
+            orders=(),
+            unmatched_updates=(),
+            pending_events=(),
+            position_event_sequence=0,
+        )
+    )
     await recorder.running(at=at)
     await recorder.stopping(at=at)
 
@@ -242,13 +275,13 @@ async def test_a_stopping_runtime_hides_artifacts_until_teardown_is_complete(tmp
 
     assert snapshot.process.value is not None
     assert snapshot.process.value.status is ProcessStatus.STOPPING
-    for section in (snapshot.orders, snapshot.strategies, snapshot.evidence):
-        assert section.availability is Availability.UNKNOWN
-        assert section.reason is AvailabilityReason.RUNTIME_UPDATING
-        assert section.value is None
+    assert snapshot.orders.availability is Availability.AVAILABLE
+    assert snapshot.evidence.availability is Availability.AVAILABLE
 
 
-async def test_overlapping_artifact_updates_keep_the_snapshot_guard_closed(tmp_path) -> None:
+async def test_overlapping_updates_report_running_only_when_the_last_one_finishes(
+    tmp_path,
+) -> None:
     runtime = tmp_path / "runtime"
     runtime.mkdir()
     at = datetime(2026, 8, 27, 5, 30, tzinfo=UTC)
@@ -263,7 +296,6 @@ async def test_overlapping_artifact_updates_keep_the_snapshot_guard_closed(tmp_p
 
     assert updating.process.value is not None
     assert updating.process.value.status is ProcessStatus.UPDATING
-    assert updating.orders.reason is AvailabilityReason.RUNTIME_UPDATING
 
     await recorder.update_completed(at=at, counters=RunCounters())
     completed = await LiveObservationReader(runtime).snapshot(captured_at=at)
@@ -508,10 +540,12 @@ async def test_a_running_process_that_never_completed_its_first_tick_becomes_sta
     assert snapshot.process.value.last_tick_at is None
 
 
-async def test_a_revision_change_during_read_is_retried_as_updating(
+async def test_a_revision_change_during_read_is_retried_and_then_answered(
     tmp_path,
     monkeypatch,
 ) -> None:
+    """읽는 도중 런이 한 번 움직이면 다시 읽어서 답한다. 포기하지 않는다."""
+
     runtime = tmp_path / "runtime"
     runtime.mkdir()
     at = datetime(2026, 8, 27, 5, 30, tzinfo=UTC)
@@ -536,7 +570,44 @@ async def test_a_revision_change_during_read_is_retried_as_updating(
     assert snapshot.revision == "run-7:3"
     assert snapshot.process.value is not None
     assert snapshot.process.value.status is ProcessStatus.UPDATING
-    assert snapshot.orders.reason is AvailabilityReason.RUNTIME_UPDATING
+    assert snapshot.evidence.availability is Availability.AVAILABLE
+
+
+async def test_a_run_that_moves_on_every_attempt_is_reported_as_updating(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    """매번 움직이는 런은 결국 「지금은 못 잡는다」로 답한다.
+
+    이것이 남은 하나의 updating 가드다. 틱 중이라는 상태를 보고 예측하는 것이
+    아니라, 이 읽기가 실제로 움직이는 런을 따라잡지 못했음을 관측한 결과다.
+    """
+
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    at = datetime(2026, 8, 27, 5, 30, tzinfo=UTC)
+    recorder = RuntimeObservationRecorder(runtime, run_id="run-8")
+    await recorder.started(at=at, orders_enabled=False, tick_interval_seconds=5)
+    await recorder.running(at=at)
+    original = LiveObservationReader._orders
+    attempts = 0
+
+    async def change_revision_after_orders(self):
+        nonlocal attempts
+        result = await original(self)
+        attempts += 1
+        await recorder.update_started(at=at)
+        return result
+
+    monkeypatch.setattr(LiveObservationReader, "_orders", change_revision_after_orders)
+
+    snapshot = await LiveObservationReader(runtime).snapshot(captured_at=at)
+
+    assert attempts == 3
+    for section in (snapshot.orders, snapshot.strategies, snapshot.evidence):
+        assert section.availability is Availability.UNKNOWN
+        assert section.reason is AvailabilityReason.RUNTIME_UPDATING
+        assert section.value is None
 
 
 @pytest.mark.parametrize("completed_tick", [False, True], ids=["first-tick", "later-tick"])
@@ -574,8 +645,12 @@ async def test_an_unfinished_tick_obeys_the_same_freshness_grace_as_running(
     else:
         assert snapshot.process.availability is Availability.AVAILABLE
         assert snapshot.process.reason is None
-    for section in (snapshot.orders, snapshot.strategies, snapshot.evidence):
+    # Freshness is the only thing an unfinished tick decides. The artifacts
+    # it has not written yet are absent, which is a different answer from
+    # "present but not to be trusted while a tick runs".
+    for section in (snapshot.orders, snapshot.strategies):
         assert section.value is None
         assert section.availability is Availability.UNKNOWN
-        assert section.reason is AvailabilityReason.RUNTIME_UPDATING
+        assert section.reason is AvailabilityReason.ARTIFACT_NOT_RECORDED
+    assert snapshot.evidence.availability is Availability.AVAILABLE
     assert (runtime / "observation.json").read_bytes() == before

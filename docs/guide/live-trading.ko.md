@@ -558,6 +558,19 @@ parameter schedule은 백테스트와 같은 builder로 해석한다. 매 tick �
 `trades.db`만 남고 checkpoint와 이벤트 로그는 없다. 주문 artifact 부재는
 「기록되지 않음」이지 빈 healthy 주문 장부가 아니다.
 
+이 artifact를 읽는 주체는 둘이고, 얼마나 떨어져 있는지가 무엇을 정직하게 말할 수
+있는지를 가른다. 자기 것이 아닌 runtime을 지켜보는 프로세스는 파일을 읽는다. 각
+파일은 그 자체로 통째다 — checkpoint는 rename으로 교체되고, 원장은 SQLite
+트랜잭션이며, 이벤트 로그는 자라기만 한다. 그래서 tick이 돈다는 사실은 거절의
+이유가 되지 않는다. 그런 리더가 배제할 수 없는 것은 파일 하나와 다음 파일 사이에
+run이 움직였을 가능성뿐이고, 다 읽은 뒤 `observation.json`을 다시 읽어 바로 그것을
+확인한다. `runtime-updating`은 run에게 따라잡히지 못한 읽기에만 붙는다.
+
+관측 API를 run 안에서 서빙하는 배포는 그 run의 상태를 API에 직접 넘긴다 —
+recorder가 마지막으로 발행한 문서와 coordinator 자신의 주문 snapshot이다. 따라잡힐
+것이 없으므로 그 경로에는 이 답 자체가 없다. `observation.json`은 어느 쪽이든 계속
+쓰인다. 멀리서 읽는 쪽에 남는 것이 그것이다.
+
 배달은 설계상 **at-least-once**다. 이벤트는 sink 호출이 성공할 때까지 checkpoint에
 남으므로, 그 사이의 crash는 같은 `event_id`를 잃는 대신 다시 배달한다. 이벤트당
 정확히 한 번 움직여야 하는 소비자는 줄 수가 아니라 `event_id`를 기준으로 삼는다.

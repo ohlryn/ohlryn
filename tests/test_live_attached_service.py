@@ -164,3 +164,109 @@ async def test_a_held_observation_stays_whole_when_the_next_tick_publishes(
     for document, copied in held:
         assert dict(document) == copied
     assert application.current is held[-1][0]
+
+
+async def test_the_run_answers_for_itself_while_a_tick_is_in_flight(tmp_path: Path) -> None:
+    """실제 run에서, tick이 도는 중에 물어도 섹션이 비지 않는다."""
+
+    from ohlryn.application.live.observation import Availability, ProcessStatus
+
+    application = _application(tmp_path)
+    during: list[object] = []
+    tick = application._tick
+
+    async def capture(coordinator, safety, context, now):
+        # `_tick` runs between `tick_started` and `tick_completed` -- the window
+        # the observation used to be blanked for.
+        during.append(await application.observations.snapshot())
+        await tick(coordinator, safety, context, now)
+
+    application._tick = capture  # type: ignore[method-assign]
+
+    await application.run(max_ticks=1)
+
+    assert len(during) == 1
+    beside = during[0]
+    assert beside.process.value is not None
+    assert beside.process.value.status is ProcessStatus.UPDATING
+    assert beside.orders.availability is Availability.AVAILABLE
+    assert beside.evidence.availability is Availability.AVAILABLE
+
+    stopped = await application.observations.snapshot()
+    assert stopped.process.value is not None
+    assert stopped.process.value.status is ProcessStatus.STOPPED
+    assert stopped.orders.availability is Availability.AVAILABLE
+    assert stopped.strategies.availability is Availability.AVAILABLE
+
+
+async def test_asking_before_the_run_starts_is_answered_not_refused(tmp_path: Path) -> None:
+    """붙은 transport가 run보다 먼저 물어도 예외가 아니라 '아직 없다'가 온다.
+
+    서비스는 runtime 디렉터리를 쥔 뒤, 그러나 첫 tick보다 먼저 시작한다. 그
+    구간에서 물어도 답이 있어야 하고, 아예 run 이전이라면 그 답은 '아직
+    관측된 것이 없다'이지 빈 스냅샷이 아니다.
+    """
+
+    from ohlryn.application.live.observation import (
+        Availability,
+        AvailabilityReason,
+        ProcessStatus,
+    )
+
+    application = _application(tmp_path)
+
+    before = await application.observations.snapshot()
+    assert before.revision.startswith("unavailable:observation-not-recorded")
+    for section in (before.process, before.orders, before.strategies, before.evidence):
+        assert section.availability is Availability.UNKNOWN
+        assert section.reason is AvailabilityReason.OBSERVATION_NOT_RECORDED
+        assert section.value is None
+
+    opening: list[object] = []
+
+    class Peeking:
+        async def serve(self) -> None:
+            opening.append(await application.observations.snapshot())
+            await asyncio.Event().wait()
+
+    application.attach(Peeking())
+
+    await application.run(max_ticks=1)
+
+    assert len(opening) == 1
+    snapshot = opening[0]
+    # Started but not yet trading: the process says so, and the orders it has
+    # not opened an execution path for stay unknown rather than empty.
+    assert snapshot.process.value is not None
+    assert snapshot.process.value.status is ProcessStatus.STARTING
+    assert snapshot.orders.availability is Availability.UNKNOWN
+    assert snapshot.orders.reason is AvailabilityReason.EXECUTION_NOT_OPENED
+
+
+async def test_orders_stay_unknown_until_the_run_reads_back_what_was_resting(
+    tmp_path: Path,
+) -> None:
+    """복구 전 빈 주문 목록은 「없다」가 아니라 「아직 모른다」다.
+
+    coordinator는 생성 직후 비어 있고, 지난 실행이 남긴 주문은 그 뒤에야 읽힌다.
+    그 사이를 available·빈 목록으로 답하면, 재시작을 지켜보는 운영자는 바로 그
+    재시작의 이유인 주문들이 사라졌다 돌아오는 것을 보게 된다.
+    """
+
+    from ohlryn.application.live.observation import Availability, AvailabilityReason
+
+    application = _application(tmp_path)
+    recover = application._recover
+    during: list[object] = []
+
+    async def capture(coordinator, venue):
+        during.append(await application.observations.snapshot())
+        await recover(coordinator, venue)
+
+    application._recover = capture  # type: ignore[method-assign]
+
+    await application.run(max_ticks=1)
+
+    assert len(during) == 1
+    assert during[0].orders.availability is Availability.UNKNOWN
+    assert during[0].orders.reason is AvailabilityReason.EXECUTION_NOT_OPENED
