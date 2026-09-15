@@ -824,6 +824,35 @@ def test_zscore_counts_deviations_from_the_mean() -> None:
     )
 
 
+def test_a_gap_in_the_input_ends_wma_and_only_wma() -> None:
+    """A missing close stops `wma` for good; its siblings resume without it.
+
+    The guard that does this lives in `wma` alone, and a refactor that folded
+    the weighted means onto one helper dropped it silently -- the fixtures the
+    change was checked against had no gaps to notice with.
+    """
+
+    close = np.arange(1.0, 21.0)
+    close[6] = np.nan
+    frame = pd.DataFrame({"close": close})
+
+    assert indicators.wma(frame, 3).iloc[6:].isna().all()
+    assert indicators.hma(frame, 4).iloc[6:].isna().all()
+    for sibling in ("sma", "alma", "swma", "sinma", "pwma", "fwma"):
+        resumed = getattr(indicators, sibling)(frame, 3)
+        assert resumed.iloc[-1] == resumed.iloc[-1], f"{sibling} did not resume"
+
+
+def test_natr_is_undefined_rather_than_zero_at_a_zero_close() -> None:
+    """A reading measured against price has no value where price is zero, and
+    zero is a reading rather than the absence of one."""
+
+    frame = _market(60)
+    frame.loc[frame.index[-5:], "close"] = 0.0
+
+    assert indicators.natr(frame).iloc[-5:].isna().all()
+
+
 def test_variance_scales_with_the_square_of_the_unit() -> None:
     """A second-moment reading is neither a spread nor dimensionless."""
 

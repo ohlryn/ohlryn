@@ -231,6 +231,13 @@ alone suggests.
 `mpi` applies `volume_length` to relative volume and `price_length` to the
 pressure smoothing stage. This makes both public parameters effective.
 
+Two readings answer a degenerate input differently from the rest. `wma` stops
+at the first missing close and stays stopped, where every other weighted mean
+resumes once the gap leaves its window; `hma` inherits that through the two
+`wma` stages it is built from. `natr` is undefined at a close of zero rather
+than zero, because a reading measured against price has no value where price
+has none.
+
 `stochastic` separates its three modes by how much it smooths %K: `fast` does
 not smooth, `slow` uses three bars, and `full` uses `smooth_k`. `rsi` and `kdj`
 report `NaN` rather than `0` on a bar with no movement, because no movement is

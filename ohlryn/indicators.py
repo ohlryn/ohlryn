@@ -261,7 +261,20 @@ def ema(dataframe: pd.DataFrame, length: int = 10) -> pd.Series:
 
 
 def wma(dataframe: pd.DataFrame, length: int = 10) -> pd.Series:
-    return _weighted_mean(dataframe["close"], np.arange(1, length + 1, dtype=float), "wma")
+    """Linearly weighted mean, and the one member of the family that stops.
+
+    Its siblings resume once a missing close falls out of the window. This one
+    does not: a gap in the input ends the series. That has been its behavior
+    since the module was extracted and callers test for it, so it stays until
+    somebody decides otherwise rather than because a refactor dropped it.
+    """
+
+    close = dataframe["close"]
+    result = _weighted_mean(close, np.arange(1, length + 1, dtype=float), "wma")
+    raw = close.to_numpy(dtype=float)
+    if np.isnan(raw).any():
+        result.iloc[int(np.flatnonzero(np.isnan(raw))[0]) :] = np.nan
+    return result
 
 
 def hma(dataframe: pd.DataFrame, length: int = 10) -> pd.Series:
