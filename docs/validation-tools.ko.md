@@ -58,7 +58,9 @@ ruin_threshold, cone_percentiles, seed=None) -> MonteCarloResult`
 
 잡음 척도는 첫 봉부터 값을 보고하는 private ATR입니다. `ohlryn.indicators.atr`는
 canonical 지표이고 warm-up 창을 정의하지 않은 채로 둡니다. 그것을 시그널로 읽는
-전략에게는 옳지만, 모든 봉이 섭동 가능해야 하는 여기서는 틀립니다.
+전략에게는 옳지만, 모든 봉이 섭동 가능해야 하는 여기서는 틀립니다. 둘은 같은 true
+range를 평균하며 Wilder 평활이 seed되는 봉에서는 값이 정확히 일치합니다. 그 뒤로는
+지표만 계속 평활하고 척도는 하지 않습니다.
 
 ## `ohlryn.validation.significance`
 

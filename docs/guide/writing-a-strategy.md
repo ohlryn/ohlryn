@@ -75,6 +75,60 @@ candle has no next open to fill at, so it does not fill.
 The frame you return must **exactly preserve** the index, row count, row order,
 `date` and OHLCV values. Adding columns is free.
 
+## Using the indicator library
+
+The crossover above computes its own averages, and for two rolling means that is
+the right amount of machinery. Once a strategy wants a Wilder-smoothed ATR or a
+Supertrend, writing it inline means owning the warm-up, the smoothing family and
+the degenerate-bar handling yourself.
+
+`ohlryn.indicators` owns fifty-five of them. Import the module rather than the
+names, because the package root does not re-export them:
+
+```python
+import ohlryn.indicators as indicators
+
+
+async def calculate_indicators(self, pair, dataframe):
+    dataframe["atr"] = indicators.atr(dataframe, length=14)
+    dataframe["rsi"] = indicators.rsi(dataframe, length=self.rsi_length)
+    bands = indicators.bollinger_bands(dataframe, length=20, multiplier=2.0)
+    dataframe["bb_upper"] = bands["upper"]
+    dataframe["bb_lower"] = bands["lower"]
+    return dataframe
+```
+
+Three things are worth knowing before the first call.
+
+- **Every function takes the whole frame, not a column.** Even `sma`, which only
+  reads `close`, is called as `indicators.sma(dataframe, length=20)`. The frame
+  is never mutated and its index is preserved, so the result aligns on
+  assignment. The [indicator reference](../indicators.md) lists which columns
+  each one needs.
+- **Warm-up rows are `NaN`, and that is load-bearing.** A reading is absent until
+  the indicator has enough history, and it is never filled backward from a later
+  row. Compare against it directly — `dataframe["rsi"] < 30` is `False` while the
+  value is missing, which is what you want. Reaching for `fillna` puts a
+  fabricated reading where the engine guaranteed there was none.
+- **Some return a frame, not a series.** `bollinger_bands`, `macd`, `stochastic`,
+  `adx`, `supertrend` and the other multi-line indicators return a
+  `pandas.DataFrame` whose columns are documented per callable. Pull the columns
+  you want out by name rather than concatenating the whole frame.
+
+A returned series is named after the callable it came from, so
+`dataframe.assign(rsi=indicators.rsi(dataframe))` and a plain column assignment
+both work without the result colliding with `close`.
+
+Indicators are computed once over the instrument's whole timeline, like every
+other derived column, so the causality rule above applies unchanged: the library
+never reads past the row it writes, and
+`tests/test_indicator_pipeline_causality.py` holds that for the callbacks you
+write around it.
+
+If an indicator you need is not there, compute it inline. The library is a
+convenience, not a gate — nothing in the engine requires a derived column to
+have come from it.
+
 ## Parameters
 
 A config can only set **attributes the class declares**, and the class default

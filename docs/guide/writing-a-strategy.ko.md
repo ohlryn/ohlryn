@@ -72,6 +72,56 @@ pandas가 관리하는 쓰기로 분리되기 전까지 raw OHLCV buffer를 공�
 반환한 프레임은 인덱스·행 수·행 순서·`date`·OHLCV 값을 **정확히 보존**해야
 합니다. 컬럼을 더하는 것은 자유롭습니다.
 
+## 지표 라이브러리 쓰기
+
+위 크로스오버는 이동평균을 직접 계산합니다. rolling 평균 두 개라면 그게 맞는
+분량입니다. 다만 Wilder로 평활한 ATR이나 Supertrend가 필요해지는 순간, 인라인으로
+쓴다는 것은 warm-up과 평활 계열과 퇴화 봉 처리를 직접 떠안는다는 뜻입니다.
+
+`ohlryn.indicators`가 그런 것 55개를 소유합니다. 패키지 루트는 이 함수들을
+재수출하지 않으므로 이름이 아니라 모듈을 import합니다.
+
+```python
+import ohlryn.indicators as indicators
+
+
+async def calculate_indicators(self, pair, dataframe):
+    dataframe["atr"] = indicators.atr(dataframe, length=14)
+    dataframe["rsi"] = indicators.rsi(dataframe, length=self.rsi_length)
+    bands = indicators.bollinger_bands(dataframe, length=20, multiplier=2.0)
+    dataframe["bb_upper"] = bands["upper"]
+    dataframe["bb_lower"] = bands["lower"]
+    return dataframe
+```
+
+첫 호출 전에 알아 둘 것이 셋 있습니다.
+
+- **모든 함수가 컬럼이 아니라 프레임 전체를 받습니다.** `close`만 읽는 `sma`조차
+  `indicators.sma(dataframe, length=20)`으로 부릅니다. 프레임은 변경되지 않고
+  인덱스가 보존되므로 대입하면 그대로 정렬됩니다. 어떤 컬럼이 필요한지는
+  [지표 레퍼런스](../indicators.md)가 함수별로 열거합니다.
+- **warm-up 행은 `NaN`이고, 그게 일을 합니다.** 판독은 이력이 충분해질 때까지
+  부재하며, 나중 행에서 거꾸로 채워지지 않습니다. 그대로 비교하십시오 —
+  값이 없는 동안 `dataframe["rsi"] < 30`은 `False`이고, 그게 원하는 동작입니다.
+  `fillna`에 손을 뻗으면 엔진이 없다고 보장한 자리에 지어낸 판독을 집어넣게
+  됩니다.
+- **일부는 Series가 아니라 프레임을 돌려줍니다.** `bollinger_bands`, `macd`,
+  `stochastic`, `adx`, `supertrend` 같은 다중선 지표는 `pandas.DataFrame`을
+  돌려주며 컬럼은 함수별로 문서화돼 있습니다. 프레임을 통째로 이어 붙이지 말고
+  필요한 컬럼을 이름으로 꺼내 쓰십시오.
+
+반환된 Series는 자기 callable의 이름을 달고 나오므로,
+`dataframe.assign(rsi=indicators.rsi(dataframe))`도 평범한 컬럼 대입도 결과가
+`close`와 충돌하지 않습니다.
+
+지표는 다른 파생 컬럼과 마찬가지로 종목의 전체 타임라인에 대해 한 번 계산되므로
+위의 인과성 규칙이 그대로 적용됩니다. 라이브러리는 자기가 쓰는 행보다 앞을 읽지
+않으며, 그 주위에 작성하는 콜백에 대해서는
+`tests/test_indicator_pipeline_causality.py`가 그것을 붙듭니다.
+
+필요한 지표가 없으면 인라인으로 계산하십시오. 라이브러리는 편의이지 관문이
+아닙니다 — 파생 컬럼이 여기서 나왔을 것을 요구하는 곳은 엔진에 없습니다.
+
 ## 파라미터
 
 config가 넣을 수 있는 값은 **클래스가 선언한 속성뿐**이고, 클래스 기본값이 그

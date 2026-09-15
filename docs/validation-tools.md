@@ -64,7 +64,9 @@ to the caller.
 The noise scale is a private ATR that reports from the first bar.
 `ohlryn.indicators.atr` is the canonical indicator and leaves its warm-up window
 undefined, which is right for a strategy reading it as a signal and wrong here,
-where every bar has to be perturbable.
+where every bar has to be perturbable. The two average the same true range and
+agree exactly at the bar where Wilder's smoothing is seeded; past that the
+indicator keeps smoothing and the scale does not.
 
 ## `ohlryn.validation.significance`
 

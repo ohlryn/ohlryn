@@ -11,110 +11,123 @@ import pytest
 import ohlryn.indicators as indicators
 
 PUBLIC_SIGNATURES = {
-    "atr": "(dataframe: pandas.DataFrame, window: int = 14) -> pandas.Series",
-    "sma": "(dataframe: pandas.DataFrame, window: int = 10) -> pandas.Series",
-    "ema": "(dataframe: pandas.DataFrame, window: int = 10) -> pandas.Series",
-    "wma": "(dataframe: pandas.DataFrame, window: int = 10) -> pandas.Series",
-    "hma": "(dataframe: pandas.DataFrame, window: int = 10) -> pandas.Series",
-    "t3": (
-        "(dataframe: pandas.DataFrame, period: int = 10, vfactor: float = 0.7) -> pandas.Series"
-    ),
-    "vwma": "(dataframe: pandas.DataFrame, window: int = 10) -> pandas.Series",
-    "smma": "(dataframe: pandas.DataFrame, window: int = 10) -> pandas.Series",
-    "tema": "(dataframe: pandas.DataFrame, window: int = 10) -> pandas.Series",
-    "dema": "(dataframe: pandas.DataFrame, window: int = 10) -> pandas.Series",
-    "zlema": "(dataframe: pandas.DataFrame, window: int = 10) -> pandas.Series",
+    "atr": "(dataframe: pandas.DataFrame, length: int = 14) -> pandas.Series",
+    "sma": "(dataframe: pandas.DataFrame, length: int = 10) -> pandas.Series",
+    "ema": "(dataframe: pandas.DataFrame, length: int = 10) -> pandas.Series",
+    "wma": "(dataframe: pandas.DataFrame, length: int = 10) -> pandas.Series",
+    "hma": "(dataframe: pandas.DataFrame, length: int = 10) -> pandas.Series",
+    "t3": "(dataframe: pandas.DataFrame, length: int = 10, vfactor: float = 0.7) -> pandas.Series",
+    "vwma": "(dataframe: pandas.DataFrame, length: int = 10) -> pandas.Series",
+    "smma": "(dataframe: pandas.DataFrame, length: int = 10) -> pandas.Series",
+    "tema": "(dataframe: pandas.DataFrame, length: int = 10) -> pandas.Series",
+    "dema": "(dataframe: pandas.DataFrame, length: int = 10) -> pandas.Series",
+    "zlema": "(dataframe: pandas.DataFrame, length: int = 10) -> pandas.Series",
     "kama": (
-        "(dataframe: pandas.DataFrame, period: int = 10, fast_sc: int = 2, "
-        "slow_sc: int = 30) -> pandas.Series"
+        "(dataframe: pandas.DataFrame, length: int = 10, fast_length: int = 2, "
+        "slow_length: int = 30) -> pandas.Series"
     ),
-    "natr": "(dataframe: pandas.DataFrame, period: int = 14) -> pandas.Series",
+    "natr": "(dataframe: pandas.DataFrame, length: int = 14) -> pandas.Series",
     "alma": (
-        "(dataframe: pandas.DataFrame, window: int = 10, offset: float = 0.85, "
+        "(dataframe: pandas.DataFrame, length: int = 10, offset: float = 0.85, "
         "sigma: float = 6) -> pandas.Series"
     ),
-    "trima": "(dataframe: pandas.DataFrame, window: int = 10) -> pandas.Series",
-    "swma": "(dataframe: pandas.DataFrame, window: int = 10) -> pandas.Series",
-    "sinma": "(dataframe: pandas.DataFrame, window: int = 10) -> pandas.Series",
-    "rma": "(dataframe: pandas.DataFrame, window: int = 10) -> pandas.Series",
-    "pwma": "(dataframe: pandas.DataFrame, window: int = 10) -> pandas.Series",
-    "linreg": "(dataframe: pandas.DataFrame, window: int = 10) -> pandas.Series",
-    "fwma": "(dataframe: pandas.DataFrame, window: int = 10) -> pandas.Series",
-    "chop": ("(dataframe: pandas.DataFrame, period=14, atr_period=1, ln=False, scalar=100)"),
-    "macd": (
-        "(dataframe: pandas.DataFrame, fast_period: int = 12, slow_period: int = 26, "
-        "signal_period: int = 9) -> pandas.DataFrame"
+    "trima": "(dataframe: pandas.DataFrame, length: int = 10) -> pandas.Series",
+    "swma": "(dataframe: pandas.DataFrame, length: int = 10) -> pandas.Series",
+    "sinma": "(dataframe: pandas.DataFrame, length: int = 10) -> pandas.Series",
+    "rma": "(dataframe: pandas.DataFrame, length: int = 10) -> pandas.Series",
+    "pwma": "(dataframe: pandas.DataFrame, length: int = 10) -> pandas.Series",
+    "linreg": "(dataframe: pandas.DataFrame, length: int = 10) -> pandas.Series",
+    "fwma": "(dataframe: pandas.DataFrame, length: int = 10) -> pandas.Series",
+    "chop": (
+        "(dataframe: pandas.DataFrame, length: int = 14, atr_length: int = 1, "
+        "ln: bool = False, scalar: float = 100) -> pandas.Series"
     ),
-    "rsi": "(dataframe: pandas.DataFrame, window_size: int = 14) -> pandas.Series",
+    "macd": (
+        "(dataframe: pandas.DataFrame, fast_length: int = 12, slow_length: int = 26, "
+        "signal_length: int = 9) -> pandas.DataFrame"
+    ),
+    "rsi": "(dataframe: pandas.DataFrame, length: int = 14) -> pandas.Series",
     "bollinger_bands": (
-        "(dataframe: pandas.DataFrame, window: int = 20, std_dev: int = 2) -> pandas.DataFrame"
+        "(dataframe: pandas.DataFrame, length: int = 20, multiplier: float = 2) -> pandas.DataFrame"
     ),
     "stochastic": (
-        "(dataframe: pandas.DataFrame, k_period: int = 14, d_period: int = 3, "
+        "(dataframe: pandas.DataFrame, k_length: int = 14, d_length: int = 3, "
         "smooth_k: int = 1, stoch_type: str = 'fast') -> pandas.DataFrame"
     ),
-    "directional_indicators": (
-        "(dataframe: pandas.DataFrame, period: int = 14) -> pandas.DataFrame"
-    ),
+    "dmi": "(dataframe: pandas.DataFrame, length: int = 14) -> pandas.DataFrame",
     "awesome_oscillator": (
-        "(dataframe: pandas.DataFrame, fast_period: int = 5, "
-        "slow_period: int = 34) -> pandas.Series"
+        "(dataframe: pandas.DataFrame, fast_length: int = 5, "
+        "slow_length: int = 34) -> pandas.Series"
     ),
-    "bear_power": "(dataframe: pandas.DataFrame, period: int = 13) -> pandas.Series",
+    "bear_power": "(dataframe: pandas.DataFrame, length: int = 13) -> pandas.Series",
     "ultimate_oscillator": (
-        "(dataframe: pandas.DataFrame, period1: int = 7, period2: int = 14, "
-        "period3: int = 28, weight1: int = 4, weight2: int = 2, "
-        "weight3: int = 1) -> pandas.Series"
+        "(dataframe: pandas.DataFrame, length_1: int = 7, length_2: int = 14, "
+        "length_3: int = 28, weight_1: int = 4, weight_2: int = 2, "
+        "weight_3: int = 1) -> pandas.Series"
     ),
-    "mom": "(dataframe: pandas.DataFrame, period: int = 10) -> pandas.Series",
+    "momentum": "(dataframe: pandas.DataFrame, length: int = 10) -> pandas.Series",
     "supertrend": (
-        "(dataframe: pandas.DataFrame, window: int = 10, "
+        "(dataframe: pandas.DataFrame, length: int = 10, "
         "multiplier: float = 3.0) -> pandas.DataFrame"
     ),
     "mpi": (
-        "(dataframe: pandas.DataFrame, volume_period: int = 14, "
-        "price_period: int = 14) -> pandas.Series"
+        "(dataframe: pandas.DataFrame, volume_length: int = 14, "
+        "price_length: int = 14) -> pandas.Series"
     ),
-    "fibonacci_bollinger_bands": ("(dataframe: pandas.DataFrame, length=200, mult=3.0)"),
-    "williams_percent_range": "(dataframe: pandas.DataFrame, window=14)",
-    "simple_stochastic_oscillator": ("(dataframe: pandas.DataFrame, window=14)"),
-    "toss_std_ev_all": ("(dataframe: pandas.DataFrame, window=30, std1=0.5, std2=1.0, std3=1.5)"),
-    "efi": "(dataframe: pandas.DataFrame, window=13, mamode='ema', drift=1)",
-    "traditional_stochastic_oscillator": (
-        "(dataframe: pandas.DataFrame, k_period=14, d_period=3, smooth_k=1)"
+    "fibonacci_bollinger_bands": (
+        "(dataframe: pandas.DataFrame, length: int = 200, "
+        "multiplier: float = 3.0) -> pandas.DataFrame"
+    ),
+    "williams_percent_range": "(dataframe: pandas.DataFrame, length: int = 14) -> pandas.Series",
+    "stochastic_k": "(dataframe: pandas.DataFrame, length: int = 14) -> pandas.Series",
+    "linreg_channel": (
+        "(dataframe: pandas.DataFrame, length: int = 30, multiplier_1: float = 0.5, "
+        "multiplier_2: float = 1.0, multiplier_3: float = 1.5) -> pandas.DataFrame"
+    ),
+    "efi": (
+        "(dataframe: pandas.DataFrame, length: int = 13, mamode: str = 'ema', "
+        "drift: int = 1) -> pandas.Series"
+    ),
+    "stochastic_kd": (
+        "(dataframe: pandas.DataFrame, k_length: int = 14, d_length: int = 3, "
+        "smooth_k: int = 1) -> pandas.DataFrame"
     ),
     "svapo": (
-        "(dataframe: pandas.DataFrame, window=8, cutoff=1, dev_h=1.5, dev_l=1.3, stdevper=100)"
+        "(dataframe: pandas.DataFrame, length: int = 8, cutoff: float = 1, "
+        "upper_multiplier: float = 1.5, lower_multiplier: float = 1.3, "
+        "stdev_length: int = 100) -> pandas.DataFrame"
     ),
-    "vhf": "(dataframe: pandas.DataFrame, period=120)",
-    "cti": "(dataframe: pandas.DataFrame, length=12) -> pandas.Series",
-    "kdj": "(dataframe: pandas.DataFrame, length=9, signal=3) -> pandas.DataFrame",
-    "know_sure_thing": (
-        "(dataframe: pandas.DataFrame, roc1=10, roc2=15, roc3=20, roc4=30, "
-        "sma1=10, sma2=10, sma3=10, sma4=15, signal=9) -> pandas.DataFrame"
+    "vhf": "(dataframe: pandas.DataFrame, length: int = 28) -> pandas.Series",
+    "cti": "(dataframe: pandas.DataFrame, length: int = 12) -> pandas.Series",
+    "kdj": (
+        "(dataframe: pandas.DataFrame, length: int = 9, signal_length: int = 3) -> pandas.DataFrame"
     ),
-    "pgo": "(dataframe: pandas.DataFrame, length=14) -> pandas.Series",
+    "kst": (
+        "(dataframe: pandas.DataFrame, roc_length_1: int = 10, roc_length_2: int = 15, "
+        "roc_length_3: int = 20, roc_length_4: int = 30, sma_length_1: int = 10, "
+        "sma_length_2: int = 10, sma_length_3: int = 10, sma_length_4: int = 15, "
+        "signal_length: int = 9) -> pandas.DataFrame"
+    ),
+    "pgo": "(dataframe: pandas.DataFrame, length: int = 14) -> pandas.Series",
     "ppo": (
-        "(dataframe: pandas.DataFrame, fast_period: int = 12, slow_period: int = 26, "
-        "signal_period: int = 9, scalar: float = 100, "
-        "mamode: str = 'sma') -> pandas.DataFrame"
+        "(dataframe: pandas.DataFrame, fast_length: int = 12, slow_length: int = 26, "
+        "signal_length: int = 9, scalar: float = 100, "
+        "mamode: str = 'ema') -> pandas.DataFrame"
     ),
     "psl": (
         "(dataframe: pandas.DataFrame, length: int = 12, scalar: float = 100, "
         "drift: int = 1) -> pandas.Series"
     ),
     "pvo": (
-        "(dataframe: pandas.DataFrame, fast_period: int = 12, slow_period: int = 26, "
-        "signal_period: int = 9, scalar: float = 100) -> pandas.DataFrame"
+        "(dataframe: pandas.DataFrame, fast_length: int = 12, slow_length: int = 26, "
+        "signal_length: int = 9, scalar: float = 100) -> pandas.DataFrame"
     ),
     "qqe": (
-        "(dataframe: pandas.DataFrame, length: int = 14, smooth: int = 5, "
+        "(dataframe: pandas.DataFrame, length: int = 14, smooth_length: int = 5, "
         "factor: float = 4.236, mamode: str = 'ema', "
         "drift: int = 1) -> pandas.DataFrame"
     ),
-    "roc": (
-        "(dataframe: pandas.DataFrame, length: int = 10, scalar: float = 100) -> pandas.Series"
-    ),
+    "roc": "(dataframe: pandas.DataFrame, length: int = 10, scalar: float = 100) -> pandas.Series",
     "rsx": "(dataframe: pandas.DataFrame, length: int = 14) -> pandas.Series",
     "rvgi": (
         "(dataframe: pandas.DataFrame, length: int = 14, swma_length: int = 4) -> pandas.DataFrame"
@@ -123,8 +136,88 @@ PUBLIC_SIGNATURES = {
         "(dataframe: pandas.DataFrame, length: int = 1, as_angle: bool = False, "
         "to_degrees: bool = False) -> pandas.Series"
     ),
-    "adx": "(dataframe: pandas.DataFrame, period: int = 14) -> pandas.DataFrame",
-    "ker": "(dataframe: pandas.DataFrame, period: int = 14) -> pandas.Series",
+    "adx": "(dataframe: pandas.DataFrame, length: int = 14) -> pandas.DataFrame",
+    "ker": "(dataframe: pandas.DataFrame, length: int = 14) -> pandas.Series",
+    "hl2": "(dataframe: pandas.DataFrame) -> pandas.Series",
+    "hlc3": "(dataframe: pandas.DataFrame) -> pandas.Series",
+    "hlcc4": "(dataframe: pandas.DataFrame) -> pandas.Series",
+    "ohlc4": "(dataframe: pandas.DataFrame) -> pandas.Series",
+    "avgdev": "(dataframe: pandas.DataFrame, length: int = 14) -> pandas.Series",
+    "heikin_ashi": "(dataframe: pandas.DataFrame) -> pandas.DataFrame",
+    "obv": "(dataframe: pandas.DataFrame) -> pandas.Series",
+    "ad": "(dataframe: pandas.DataFrame) -> pandas.Series",
+    "chaikin_oscillator": (
+        "(dataframe: pandas.DataFrame, fast_length: int = 3, "
+        "slow_length: int = 10) -> pandas.Series"
+    ),
+    "cmf": "(dataframe: pandas.DataFrame, length: int = 20) -> pandas.Series",
+    "mfi": "(dataframe: pandas.DataFrame, length: int = 14) -> pandas.Series",
+    "vwap": "(dataframe: pandas.DataFrame) -> pandas.Series",
+    "pvt": "(dataframe: pandas.DataFrame) -> pandas.Series",
+    "nvi": "(dataframe: pandas.DataFrame) -> pandas.Series",
+    "pvi": "(dataframe: pandas.DataFrame) -> pandas.Series",
+    "rvol": "(dataframe: pandas.DataFrame, length: int = 20) -> pandas.Series",
+    "stdev": (
+        "(dataframe: pandas.DataFrame, length: int = 5, multiplier: float = 1.0) -> pandas.Series"
+    ),
+    "variance": (
+        "(dataframe: pandas.DataFrame, length: int = 5, multiplier: float = 1.0) -> pandas.Series"
+    ),
+    "correlation": "(dataframe: pandas.DataFrame, length: int = 30) -> pandas.Series",
+    "beta": "(dataframe: pandas.DataFrame, length: int = 5) -> pandas.Series",
+    "linreg_slope": "(dataframe: pandas.DataFrame, length: int = 14) -> pandas.Series",
+    "linreg_intercept": "(dataframe: pandas.DataFrame, length: int = 14) -> pandas.Series",
+    "linreg_angle": (
+        "(dataframe: pandas.DataFrame, length: int = 14, to_degrees: bool = True) -> pandas.Series"
+    ),
+    "tsf": "(dataframe: pandas.DataFrame, length: int = 14) -> pandas.Series",
+    "percentile": (
+        "(dataframe: pandas.DataFrame, length: int = 30, percent: float = 50.0) -> pandas.Series"
+    ),
+    "percent_rank": "(dataframe: pandas.DataFrame, length: int = 100) -> pandas.Series",
+    "adr": "(dataframe: pandas.DataFrame, length: int = 14) -> pandas.Series",
+    "cvi": "(dataframe: pandas.DataFrame, length: int = 10, roc_length: int = 10) -> pandas.Series",
+    "mass_index": (
+        "(dataframe: pandas.DataFrame, fast_length: int = 9, "
+        "slow_length: int = 25) -> pandas.Series"
+    ),
+    "rvi": (
+        "(dataframe: pandas.DataFrame, length: int = 14, stdev_length: int = 10) -> pandas.Series"
+    ),
+    "cci": "(dataframe: pandas.DataFrame, length: int = 14) -> pandas.Series",
+    "aroon": "(dataframe: pandas.DataFrame, length: int = 14) -> pandas.DataFrame",
+    "trix": "(dataframe: pandas.DataFrame, length: int = 30) -> pandas.Series",
+    "tsi": (
+        "(dataframe: pandas.DataFrame, long_length: int = 25, "
+        "short_length: int = 13) -> pandas.Series"
+    ),
+    "stochastic_rsi": (
+        "(dataframe: pandas.DataFrame, length: int = 14, k_length: int = 5, "
+        "d_length: int = 3) -> pandas.DataFrame"
+    ),
+    "vortex": "(dataframe: pandas.DataFrame, length: int = 14) -> pandas.DataFrame",
+    "cmo": "(dataframe: pandas.DataFrame, length: int = 14) -> pandas.Series",
+    "bop": "(dataframe: pandas.DataFrame) -> pandas.Series",
+    "dpo": "(dataframe: pandas.DataFrame, length: int = 20) -> pandas.Series",
+    "adxr": "(dataframe: pandas.DataFrame, length: int = 14) -> pandas.Series",
+    "donchian": "(dataframe: pandas.DataFrame, length: int = 20) -> pandas.DataFrame",
+    "keltner": (
+        "(dataframe: pandas.DataFrame, length: int = 20, atr_length: int = 10, "
+        "multiplier: float = 2.0) -> pandas.DataFrame"
+    ),
+    "squeeze": (
+        "(dataframe: pandas.DataFrame, length: int = 20, "
+        "bollinger_multiplier: float = 2.0, keltner_multiplier: float = 1.5, "
+        "atr_length: int = 10) -> pandas.DataFrame"
+    ),
+    "bull_power": "(dataframe: pandas.DataFrame, length: int = 13) -> pandas.Series",
+    "percent_b": (
+        "(dataframe: pandas.DataFrame, length: int = 20, multiplier: float = 2.0) -> pandas.Series"
+    ),
+    "bandwidth": (
+        "(dataframe: pandas.DataFrame, length: int = 20, multiplier: float = 2.0) -> pandas.Series"
+    ),
+    "zscore": "(dataframe: pandas.DataFrame, length: int = 20) -> pandas.Series",
 }
 
 BEHAVIOR_FIXTURE = json.loads(
@@ -196,15 +289,15 @@ def _output_contract(result: pd.Series | pd.DataFrame) -> dict[str, object]:
     }
 
 
-def _wma_reference(series: pd.Series, window: int) -> pd.Series:
-    weights = np.arange(1, window + 1, dtype=float)
-    return series.rolling(window).apply(
+def _wma_reference(series: pd.Series, length: int) -> pd.Series:
+    weights = np.arange(1, length + 1, dtype=float)
+    return series.rolling(length).apply(
         lambda values: np.dot(values, weights) / weights.sum(),
         raw=True,
     )
 
 
-def test_public_surface_has_exactly_the_approved_55_callables() -> None:
+def test_public_surface_has_exactly_the_approved_callables() -> None:
     assert indicators.__all__ == tuple(PUBLIC_SIGNATURES)
     assert {
         name: str(inspect.signature(getattr(indicators, name))) for name in indicators.__all__
@@ -261,17 +354,36 @@ def test_public_indicator_is_prefix_stable_across_warmup(name: str) -> None:
 
 
 def test_behavior_fixture_covers_the_approved_scope() -> None:
-    behavior_deltas = {"adx", "hma", "mpi", "supertrend"}
-    assert BEHAVIOR_FIXTURE["schema_version"] == 2
+    """The baseline records three groups, and every callable is in exactly one.
+
+    Thirty still reproduce the migration source exactly. Twenty-five were moved
+    onto the definition their name carries and deliberately no longer do. Forty
+    came later, from the TA-Lib surface, and are checked against TA-Lib's own
+    recorded answers in `tests/test_indicator_references.py`.
+    """
+
+    scope = BEHAVIOR_FIXTURE["scope"]
+    corrected = set(scope["conventional_corrections"])
+    added = set(scope["added_from_talib"])
+    parity = set(scope["numerical_parity"])
+
+    assert BEHAVIOR_FIXTURE["schema_version"] == 5
     assert BEHAVIOR_FIXTURE["reference"] == {
         "implementation": "vector-backtester",
         "sha": "d3bdbdd024a0c0b7cfd4be95082815f93d76f0d6",
     }
-    assert set(BEHAVIOR_FIXTURE["scope"]["behavior_deltas"]) == behavior_deltas
-    assert set(BEHAVIOR_FIXTURE["scope"]["implementation_changes"]) == {"cti"}
-    assert set(BEHAVIOR_FIXTURE["scope"]["numerical_parity"]) == (
-        set(indicators.__all__) - behavior_deltas
-    )
+    assert corrected | added | parity == set(indicators.__all__)
+    assert not (corrected & added) and not (corrected & parity) and not (added & parity)
+    assert scope["renames"] == {
+        "directional_indicators": "dmi",
+        "know_sure_thing": "kst",
+        "mom": "momentum",
+        "simple_stochastic_oscillator": "stochastic_k",
+        "toss_std_ev_all": "linreg_channel",
+        "traditional_stochastic_oscillator": "stochastic_kd",
+    }
+    assert set(scope["renames"].values()) <= set(indicators.__all__)
+    assert not set(scope["renames"]) & set(indicators.__all__)
     assert set(BEHAVIOR_FIXTURE["contracts"]) == set(indicators.__all__)
 
 
@@ -316,7 +428,7 @@ def test_cti_matches_pearson_r_without_scipy() -> None:
         )
     )
 
-    pd.testing.assert_series_equal(indicators.cti(dataframe, length), expected)
+    pd.testing.assert_series_equal(indicators.cti(dataframe, length), expected.rename("cti"))
 
 
 def test_cti_returns_nan_for_constant_windows() -> None:
@@ -325,33 +437,33 @@ def test_cti_returns_nan_for_constant_windows() -> None:
     assert indicators.cti(dataframe, 4).isna().all()
 
 
-def test_mpi_uses_price_period_to_smooth_volume_weighted_pressure() -> None:
+def test_mpi_uses_price_length_to_smooth_volume_weighted_pressure() -> None:
     dataframe = pd.DataFrame(
         {
             "close": [100.0, 102.0, 101.0, 104.0, 103.0, 107.0],
             "volume": [10.0, 20.0, 30.0, 20.0, 40.0, 30.0],
         }
     )
-    volume_period = 3
-    price_period = 2
+    volume_length = 3
+    price_length = 2
     price_change = dataframe["close"].pct_change() * 100
-    relative_volume = dataframe["volume"] / dataframe["volume"].rolling(volume_period).mean()
-    expected = (price_change * relative_volume).rolling(price_period).mean()
+    relative_volume = dataframe["volume"] / dataframe["volume"].rolling(volume_length).mean()
+    expected = (price_change * relative_volume).rolling(price_length).mean()
 
     pd.testing.assert_series_equal(
-        indicators.mpi(dataframe, volume_period, price_period),
-        expected,
+        indicators.mpi(dataframe, volume_length, price_length),
+        expected.rename("mpi"),
     )
 
 
 def test_hma_matches_the_three_stage_weighted_moving_average_formula() -> None:
     dataframe = pd.DataFrame({"close": np.arange(1.0, 31.0)})
-    window = 10
-    half = _wma_reference(dataframe["close"], window // 2)
-    full = _wma_reference(dataframe["close"], window)
-    expected = _wma_reference(2 * half - full, int(np.sqrt(window))).rename(None)
+    length = 10
+    half = _wma_reference(dataframe["close"], length // 2)
+    full = _wma_reference(dataframe["close"], length)
+    expected = _wma_reference(2 * half - full, int(round(np.sqrt(length)))).rename("hma")
 
-    result = indicators.hma(dataframe, window)
+    result = indicators.hma(dataframe, length)
 
     pd.testing.assert_series_equal(result, expected)
     assert result.first_valid_index() == 11
@@ -360,11 +472,11 @@ def test_hma_matches_the_three_stage_weighted_moving_average_formula() -> None:
 def test_adx_matches_wilder_warmup_and_reference_values() -> None:
     dataframe = _ohlcv(40)
 
-    result = indicators.adx(dataframe, period=5)
+    result = indicators.adx(dataframe, length=5)
 
     assert result["adx"].first_valid_index() == dataframe.index[9]
-    assert result["+di"].first_valid_index() == dataframe.index[5]
-    assert result["-di"].first_valid_index() == dataframe.index[5]
+    assert result["plus_di"].first_valid_index() == dataframe.index[5]
+    assert result["minus_di"].first_valid_index() == dataframe.index[5]
     np.testing.assert_allclose(
         result.iloc[[9, 10, 20, 39]].to_numpy(),
         [
@@ -381,12 +493,12 @@ def test_adx_matches_wilder_warmup_and_reference_values() -> None:
 def test_adx_prefix_before_full_lookback_preserves_di_and_adx_warmup() -> None:
     dataframe = _ohlcv(8)
 
-    result = indicators.adx(dataframe, period=5)
+    result = indicators.adx(dataframe, length=5)
 
     assert result.index.equals(dataframe.index)
-    assert list(result.columns) == ["adx", "+di", "-di"]
+    assert list(result.columns) == ["adx", "plus_di", "minus_di"]
     assert result["adx"].isna().all()
-    assert result.iloc[:5][["+di", "-di"]].isna().all(axis=None)
+    assert result.iloc[:5][["plus_di", "minus_di"]].isna().all(axis=None)
 
 
 def test_adx_flat_market_matches_wilder_zero_directional_movement() -> None:
@@ -398,24 +510,24 @@ def test_adx_flat_market_matches_wilder_zero_directional_movement() -> None:
         }
     )
 
-    result = indicators.adx(dataframe, period=5)
+    result = indicators.adx(dataframe, length=5)
 
     assert result["adx"].iloc[:9].isna().all()
     assert result["adx"].iloc[9:].eq(0).all()
-    assert result[["+di", "-di"]].iloc[:5].isna().all(axis=None)
-    assert result[["+di", "-di"]].iloc[5:].eq(0).all(axis=None)
+    assert result[["plus_di", "minus_di"]].iloc[:5].isna().all(axis=None)
+    assert result[["plus_di", "minus_di"]].iloc[5:].eq(0).all(axis=None)
 
 
 def test_supertrend_is_non_mutating_and_has_causal_nan_warmup() -> None:
     dataframe = _ohlcv(30)
     original = dataframe.copy(deep=True)
 
-    result = indicators.supertrend(dataframe, window=5)
+    result = indicators.supertrend(dataframe, length=5)
 
     pd.testing.assert_frame_equal(dataframe, original)
-    assert list(result.columns) == ["up_band", "dn_band", "in_uptrend", "supertrend"]
-    assert result.iloc[:4].isna().all(axis=None)
-    assert result.iloc[4:].notna().all(axis=None)
+    assert list(result.columns) == ["upper", "lower", "in_uptrend", "supertrend"]
+    assert result.iloc[:5].isna().all(axis=None)
+    assert result.iloc[5:].notna().all(axis=None)
 
 
 def test_runtime_dependencies_include_numpy_and_exclude_scipy() -> None:

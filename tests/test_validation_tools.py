@@ -178,6 +178,15 @@ def test_original_percentile_reproduces_the_vector_tie_and_empty_handling(case: 
 
 
 def test_the_noise_scale_is_not_the_canonical_indicator_warmup() -> None:
+    """The perturbation scale and the published indicator are the same measure
+    of range, smoothed differently on purpose.
+
+    Both average the same true range, and at the bar where Wilder's smoothing is
+    seeded they are the same number. After that the indicator keeps smoothing
+    and the scale does not, because a scale has one job: every bar has to be
+    perturbable, so it reports from the first bar and never goes undefined.
+    """
+
     from ohlryn import indicators
 
     frame = _ohlcv(60)
@@ -186,8 +195,11 @@ def test_the_noise_scale_is_not_the_canonical_indicator_warmup() -> None:
     canonical = indicators.atr(frame, 14).to_numpy(dtype=float)
 
     assert np.isfinite(scale).all()
-    assert np.isnan(canonical[:13]).all()
-    np.testing.assert_allclose(scale[13:], canonical[13:])
+    assert np.isnan(canonical[:14]).all()
+    # Wilder seeds on the mean of the first fourteen true ranges, which is
+    # exactly what the scale's rolling window holds at that bar.
+    assert scale[14] == pytest.approx(canonical[14])
+    assert not np.allclose(scale[15:], canonical[15:])
 
 
 # --- policy boundary -------------------------------------------------------
