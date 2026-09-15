@@ -123,6 +123,14 @@ class TelegramNotifier:
                     "The order is no longer in checkpoint.json; see the configured event sink.",
                 )
                 return renderer.message
+            if order_snapshot.rests:
+                # A level placed to sit there until the market reaches it. The
+                # grid re-arms its whole ladder whenever it opens a position or
+                # this process restarts, so announcing each placement turns one
+                # restart into as many messages as the ladder has levels and
+                # buries the fills among them. What actually happens to a level
+                # -- its fill -- is announced on its own.
+                return None
             if order_snapshot.price is None:
                 raise RuntimeError(
                     f"accepted LIMIT order has no durable price for {event.event_id}"

@@ -705,3 +705,89 @@ def test_standalone_cli_automatically_projects_fills_to_telegram(tmp_path, teleg
     assert '"kind": "fill_applied"' in events
     assert (tmp_path / "runtime/telegram-receipts.sqlite3").exists()
     assert telegram.closed
+
+
+async def test_a_resting_ladder_level_is_not_announced_when_it_is_placed(tmp_path, telegram):
+    """A grid re-arming its ladder is not twenty things happening.
+
+    An alert is for something that happened. A level resting at the venue is
+    the grid standing still: it waits for the market, and if the market reaches
+    it the fill is announced on its own. Announcing the placement as well turns
+    one restart into twenty messages and buries the fills among them.
+    """
+
+    from dataclasses import replace
+    from datetime import UTC, datetime, timedelta
+
+    from ohlryn.application.live.persistence import FileExecutionRepository
+    from ohlryn.live import (
+        ExecutionCheckpoint,
+        ExecutionEvent,
+        ExecutionEventKind,
+        ExecutionEventSeverity,
+        ExecutionOrderRole,
+        ExecutionOrderSnapshot,
+        ExecutionStatus,
+        OrderSide,
+    )
+    from ohlryn.models.trade import OrderType
+
+    now = datetime(2026, 9, 15, tzinfo=UTC)
+    working = ExecutionOrderSnapshot(
+        client_order_id="limit-decision",
+        order_id="venue-1",
+        symbol="BTC/USDT:USDT",
+        side=OrderSide.BUY,
+        order_type=OrderType.LIMIT,
+        amount=2,
+        price=100,
+        reduce_only=False,
+        role=ExecutionOrderRole.PRIMARY,
+        strategy_id="grid",
+        status=ExecutionStatus.PENDING,
+        cumulative_filled_quantity=0,
+        cumulative_filled_quote=0,
+        average_fill_price=0,
+        created_at=now,
+        updated_at=now,
+        deadline=now + timedelta(hours=1),
+        cancel_requested_at=None,
+        last_fill_at=None,
+        event_sequence=2,
+        tag="entry",
+    )
+    ladder = replace(
+        working,
+        client_order_id="limit-ladder",
+        order_id="venue-2",
+        price=90,
+        rests=True,
+        tag="9:L:90",
+    )
+    orders = (working, ladder)
+    events = tuple(
+        ExecutionEvent(
+            event_id=f"accepted-{o.client_order_id}",
+            kind=ExecutionEventKind.ORDER_ACCEPTED,
+            severity=ExecutionEventSeverity.INFO,
+            client_order_id=o.client_order_id,
+            order_id=o.order_id,
+            symbol=o.symbol,
+            occurred_at=now,
+            status=o.status,
+            strategy_id=o.strategy_id,
+            side=o.side,
+            order_type=o.order_type,
+            tag=o.tag,
+        )
+        for o in orders
+    )
+    checkpoint = ExecutionCheckpoint(1, 1, now, orders, (), events, 0)
+    await FileExecutionRepository(tmp_path / "checkpoint.json").save_checkpoint(checkpoint)
+    async with provider(tmp_path) as adapter:
+        for event in events:
+            await adapter.emit(event)
+
+    placed = [p["text"] for p in telegram.payloads if "Order Placed" in p["text"]]
+    assert len(placed) == 1
+    assert "entry" in placed[0]
