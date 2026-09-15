@@ -612,6 +612,9 @@ class _AlwaysEmpty:
     def has_pending(self, symbol: str, **_keywords: object) -> bool:
         return False
 
+    def pending(self, symbol=None, **_keywords: object) -> tuple:
+        return ()
+
 
 class _PendingOnce(_AlwaysEmpty):
     """One order working, then none: the settling this driver has to notice."""
@@ -1576,6 +1579,12 @@ class _RestingBook(_AlwaysEmpty):
             if symbol is None or intent.symbol == symbol
         )
 
+    def has_pending(self, symbol: str, **keywords: object) -> bool:
+        # A book that remembers what it was given has to answer for it. The
+        # base double answers "nothing is working" always, which would hide the
+        # very guard a resting ladder runs into.
+        return bool(self.pending(symbol, **keywords))
+
     def pending(self, symbol=None, *, strategy_id=None, include_protective=False):
         from ohlryn.live import ExecutionOrderRole
 
@@ -2290,6 +2299,7 @@ async def _tick_ladder(
     *,
     strategy_id: str = "grid-strategy-with-a-long-readable-identity",
     store=None,
+    strategy_type=None,
 ):
     frame = candles()
     venue = ReplayVenue(frame)
@@ -2303,7 +2313,7 @@ async def _tick_ladder(
         venue,
         frame,
         book,
-        strategy_type=_LadderStrategy,
+        strategy_type=strategy_type or _LadderStrategy,
         strategy_id=strategy_id,
     )
     now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
@@ -3117,3 +3127,109 @@ async def test_a_held_position_is_asked_to_scale_on_every_tick() -> None:
     await _drive(strategy_type=_MinuteAdjustStrategy, tick_offsets=(1.0,))
 
     assert once > _MinuteAdjustStrategy.adjusted
+
+
+class _ExitingLadderStrategy(_LadderStrategy):
+    """Rests a ladder and wants out of the position that ladder opened."""
+
+    async def custom_exit(self, current_time, pair, trade, current_rate):
+        return True, "hold_limit"
+
+
+async def test_a_resting_ladder_does_not_stop_its_own_position_from_leaving() -> None:
+    """A grid holds its ladder open while it holds a position. That is the design.
+
+    So the orders waiting to make the position bigger are always there, and a
+    gate that refuses to decide anything while this strategy has an order
+    working refuses to ever ask whether the position should be closed. The
+    position is then held for as long as the ladder rests, which for a grid is
+    until it fills or the position is gone -- and a hold limit measured in days
+    is never read.
+    """
+
+    strategy_id = "grid-strategy-with-a-long-readable-identity"
+    store = MemoryTradeStore()
+    levels = [_level(1, 90.0), _level(2, 80.0)]
+    submitted, book = await _tick_ladder(levels, strategy_id=strategy_id, store=store)
+    # The ladder is where a grid keeps it: resting at the venue, not filled.
+    book.rest(submitted)
+    ledger = LivePositionLedger(store)
+    await ledger.apply_fill(
+        pair=PAIR,
+        strategy_id=strategy_id,
+        side=OrderSide.BUY,
+        quantity=1.0,
+        price=90.0,
+        at=EPOCH,
+        order_id="grid-fill",
+        client_order_id=submitted[0].intent.client_order_id,
+    )
+
+    out, _ = await _tick_ladder(
+        levels,
+        book=book,
+        strategy_id=strategy_id,
+        store=store,
+        strategy_type=_ExitingLadderStrategy,
+    )
+
+    assert [command.intent.logical_risk for command in out if isinstance(command, SubmitOrder)] == [
+        StrategyRisk.DECREASE
+    ]
+
+
+async def test_an_exit_already_working_is_not_asked_for_twice() -> None:
+    """Narrowing the gate to resting orders must not open it to working ones.
+
+    A resting order waits for the market; an order that does not rest waits for
+    an answer, and asking again while it waits is asking for a second of the
+    same thing. So the position that has an exit working is left alone even
+    though its ladder is resting beside it.
+    """
+
+    strategy_id = "grid-strategy-with-a-long-readable-identity"
+    store = MemoryTradeStore()
+    levels = [_level(1, 90.0), _level(2, 80.0)]
+    submitted, book = await _tick_ladder(levels, strategy_id=strategy_id, store=store)
+    book.rest(submitted)
+    ledger = LivePositionLedger(store)
+    await ledger.apply_fill(
+        pair=PAIR,
+        strategy_id=strategy_id,
+        side=OrderSide.BUY,
+        quantity=1.0,
+        price=90.0,
+        at=EPOCH,
+        order_id="grid-fill",
+        client_order_id=submitted[0].intent.client_order_id,
+    )
+    # An exit this run already asked for, still unanswered. It does not rest.
+    book.rest(
+        (
+            SubmitOrder(
+                OrderIntent(
+                    client_order_id="oh1_exit_already_working",
+                    symbol=PAIR,
+                    side=OrderSide.SELL,
+                    order_type=OrderType.LIMIT,
+                    amount=1.0,
+                    price=95.0,
+                    reduce_only=True,
+                    strategy_id=strategy_id,
+                    logical_risk=StrategyRisk.DECREASE,
+                )
+            ),
+        )
+    )
+
+    out, _ = await _tick_ladder(
+        levels,
+        book=book,
+        strategy_id=strategy_id,
+        store=store,
+        strategy_type=_ExitingLadderStrategy,
+    )
+
+    assert [
+        command.intent.logical_risk for command in out if isinstance(command, SubmitOrder)
+    ] == []

@@ -1458,7 +1458,7 @@ class LiveStrategyDriver:
             # This decision's order is being worked. Re-asking would be the
             # wrong question, and ``_candle_decision`` places the next attempt.
             return ()
-        if context.order_book.has_pending(symbol, strategy_id=self.strategy_id):
+        if self._blocking_pending(context, symbol):
             return ()
         if not is_order_eligible(self._calendar, self._now):
             return ()
@@ -1475,6 +1475,28 @@ class LiveStrategyDriver:
             return adjusted
         return await self._exit(
             context, symbol, row, position, price, closed_at, stages=("custom",)
+        )
+
+    def _blocking_pending(self, context: LiveContext, symbol: str) -> bool:
+        """Whether an order this run is working should stop it managing a position.
+
+        One should: an entry, an adjustment or an exit that has been asked for
+        and not yet answered. Deciding again while one of those is working
+        would ask for a second of the same thing.
+
+        A resting order is not one of those. It was placed to sit on the book
+        until the market reaches it -- a grid level is the case here -- so it
+        is a standing declaration rather than a question awaiting its answer,
+        and it is there for as long as the position is. Counting it means never
+        asking whether the position should be closed, which is how a hold limit
+        measured in days went unread for four of them. ``rests`` is the order's
+        own word for this, and it is said for precisely this reason: a thing
+        that waits for the market is not a thing that waits for a reply.
+        """
+
+        return any(
+            not order.rests
+            for order in context.order_book.pending(symbol, strategy_id=self.strategy_id)
         )
 
     async def _candle_decision(
