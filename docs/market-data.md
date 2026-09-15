@@ -70,6 +70,11 @@ a price: interval-based open interest and taker volume, plus event-based
 funding. It carries one instrument, one kind, one positive timeframe label, and
 validated observations.
 
+Taker volume is the one series here that records who crossed the spread, which
+makes it the primitive any order flow reading would be built from; what that
+does and does not reach is set out under order flow in the
+[indicator reference](indicators.md).
+
 Its value contract is its own, not the candle one. There is no OHLC envelope to
 satisfy, so the price-envelope rule does not apply. Every kind requires an aware
 UTC `date` equal to a strictly ascending unique index and finite values in its

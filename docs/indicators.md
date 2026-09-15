@@ -321,6 +321,47 @@ interpolating between two, and `rvol` measures a bar against the bars before it
 so that a spike cannot dilute its own baseline. Each is pinned by the recorded
 fixture.
 
+## Order Flow
+
+Every callable here reads candles, and a candle does not record who crossed the
+spread. Several readings approximate that; none measures it.
+
+`ad` and `cmf` split a bar's volume by where the close sat inside its range,
+`obv` assigns the whole bar to one side by the sign of its change, and `mfi`,
+`bop`, `efi` and `pvt` infer the same thing from other combinations of price
+and volume. The inference is reasonable and it is still an inference: the same
+bar shape can come out of opposite order flow, because a hundred contracts
+lifted from the offer and a hundred rested on the bid leave the same high, low
+and total.
+
+What the engine does hold is coarser than a trade and finer than a candle. The
+`taker_volume` market series carries `taker_buy_volume` and
+`taker_buy_quote_volume` per interval -- aggressor-side volume, already
+aggregated -- so a bar's signed imbalance is
+`2 * taker_buy_volume - volume` without inferring anything. A strategy reads it
+through the market series reader described in the
+[market data contract](market-data.md), bounded by that series' own timeframe.
+Two limits apply today: only the Binance source supplies it, and no callable in
+this module consumes it, because every one of them takes a candle frame.
+
+Three inputs are absent entirely, and each rules out a family of readings.
+
+- **Trade prints with an aggressor flag.** Without them, cumulative volume
+  delta exists only at bar resolution, and divergences that live inside a bar
+  are invisible.
+- **Volume at price within a bar.** Footprint charts, the point of control, and
+  value area high and low are all distributions across a bar's range, which a
+  single volume figure has already collapsed.
+- **Book depth snapshots.** Imbalance, absorption and order flow imbalance read
+  resting size on each side, which no candle or aggregated series carries.
+
+Closing those is data collection before it is indicator work, and in that
+order: a second acquisition path, a storage layout for series two or three
+orders of magnitude larger than candles, and a decision about how a strategy
+receives them -- pre-aggregated onto the candle frame, or as a separate frame
+with its own causality bound. Only after that does an indicator have anything
+to read. It is future work rather than a gap in this module.
+
 ## Renames
 
 Applying the naming rules renamed six callables. The change is a hard rename:

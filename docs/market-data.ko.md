@@ -63,6 +63,10 @@ open interest, taker volume, funding rate는 최소 캔들 provider의 메서드
 구간 기반 open interest·taker volume과 이벤트 기반 funding을 함께 표현합니다.
 종목 하나, kind 하나, 양의 timeframe 라벨 하나, 그리고 검증된 관측을 지닙니다.
 
+taker volume은 여기서 **누가 스프레드를 건넜는지**를 기록하는 유일한 시리즈이고,
+그래서 어떤 오더플로 판독이든 그 위에서 만들어집니다. 그것이 어디까지 닿고 어디부터
+닿지 않는지는 [지표 레퍼런스](indicators.md)의 오더플로 절에 정리돼 있습니다.
+
 값 계약은 캔들의 것이 아니라 자기 것입니다. 만족시켜야 할 OHLC 봉투가 없으므로
 가격 봉투 규칙이 적용되지 않습니다. 모든 kind는 엄격히 오름차순인 유일 인덱스와
 같은 aware UTC `date`, 이름을 딴 컬럼의 유한한 값을 요구합니다. Open interest와
