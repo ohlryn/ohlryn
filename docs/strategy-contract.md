@@ -10,11 +10,11 @@ survey covered the base interface, backtest and live call sites, and the shape o
 58 tracked strategy subclasses. Counts below are compatibility evidence, not an
 endorsement of any strategy or parameter.
 
-The companion
-`audit/strategy-dependency-ownership.json`
-records the complete direct and transitive source-dependency audit and assigns
-each surface to public Ohlryn, the private vector extension, an external
-workspace, or an explicitly deferred package decision.
+Every direct and transitive source-dependency surface in that survey belongs to
+public Ohlryn, the private vector extension, an external workspace, or an
+explicitly deferred package decision. This page states those boundaries. It does
+not restate the underlying call counts: they were measured against a private
+baseline and drift with it, while the boundary they illustrate does not.
 
 ## Import and identity contract
 
@@ -243,11 +243,8 @@ capabilities.
 preserves the positional constructor shape. The engine sets `risk_manager` and
 `strategy_id` after construction.
 
-Exact executable AST counts live in
-`audit/strategy-dependency-ownership.json`.
-That audit counts parsed attribute nodes at baseline `4327cba`, excluding
-comments and docstrings; prose here describes the durable boundary rather than
-duplicating counters that can drift.
+The surfaces below are described rather than counted, for the reason given at the
+top of this page.
 
 - `TradeExecutor` exposes weighted `get_capital`, raw `current_capital`, and
   `has_position`. Executable strategy source directly reads raw capital and

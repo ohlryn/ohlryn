@@ -1,6 +1,7 @@
 """Public entry-point documentation must preserve private extension boundaries."""
 
 import json
+import tomllib
 from pathlib import Path
 
 
@@ -25,16 +26,20 @@ def test_public_strategy_examples_use_the_engine_owned_working_frame():
 
 
 def test_public_entry_docs_keep_rust_strategy_acceleration_private():
+    """README의 Not Included가 이 경계의 유일한 소유자다.
+
+    `crates/`는 README 한 장짜리 예약 스캐폴드였고, 그 README는 같은 경계를 두
+    번째로 서술했다. 자리를 비워 두는 것과 그 자리에 무엇이 없는지 적는 것은
+    다른 일이라, 문장만 README에 남기고 디렉터리는 지웠다. 그래서 여기서는
+    디렉터리가 돌아오지 않았다는 것까지 함께 확인한다.
+    """
+
     repository = Path(__file__).parents[1]
     readme = (repository / "README.md").read_text(encoding="utf-8")
-    crates_readme = (repository / "crates" / "README.md").read_text(encoding="utf-8")
-    crates_words = " ".join(crates_readme.split())
 
+    assert not (repository / "crates").exists()
     assert "Rust acceleration crates" not in readme
     assert "Rust strategy acceleration remains in `vector-backtester`" in readme
-    assert "will be migrated here" not in crates_words
-    assert "not an Ohlryn migration target" in crates_words
-    assert "private `vector-backtester` extension" in crates_words
 
 
 def test_public_docs_define_the_read_only_allocation_kernel_boundary():
@@ -360,3 +365,45 @@ def test_public_docs_state_that_the_engine_consumes_the_scheduling_contract():
 
     assert "The event-driven engine consumes the declaration." in contract
     assert "schedule consumption remain later" not in contract
+
+
+def test_strategy_contract_does_not_restate_drifting_call_counts():
+    """정확한 호출 개수는 사설 기준선에서 나온 값이라 문서가 복제하면 안 된다.
+
+    이 개수들은 `vector-backtester`의 `4327cba`를 AST로 센 결과였다. 그 감사
+    기록은 사설 레포 메타데이터라 공개 트리에서 제거했고, 문서가 숫자를 다시
+    적으면 대조할 근거 없이 어긋나는 값만 남는다. 경계는 산문으로 서술한다.
+    """
+
+    repository = Path(__file__).parents[1]
+    for name in ("strategy-contract.md", "strategy-contract.ko.md"):
+        contract = (repository / "docs" / name).read_text(encoding="utf-8")
+        assert "audit/strategy-dependency-ownership.json" not in contract, name
+        for counter in (
+            "trade retrieval 6 times",
+            "analyzed frames 128 times",
+            "OHLCV loads 51 times",
+        ):
+            assert counter not in contract, (name, counter)
+
+
+def test_the_wheel_does_not_ship_the_documentation_tree():
+    """`docs/`는 발행되는 사이트의 소스이지 wheel이 싣는 런타임 리소스가 아니다.
+
+    포함을 실제로 결정하는 것 -- build backend의 inclusion 설정 -- 을 보고
+    판단한다. 파일 전체에서 "docs"를 찾으면 문서 toolchain을 설치하는 optional
+    dependency group까지 걸리는데, 그 절은 backend가 파일 포함에 쓰지 않는다.
+    """
+
+    repository = Path(__file__).parents[1]
+    manifest = tomllib.loads((repository / "pyproject.toml").read_text(encoding="utf-8"))
+    build = manifest.get("tool", {}).get("hatch", {}).get("build", {})
+    scopes = [build, *build.get("targets", {}).values()]
+
+    inclusions: list[str] = []
+    for scope in scopes:
+        for key in ("include", "artifacts", "force-include", "only-include"):
+            entry = scope.get(key, [])
+            inclusions.extend([entry] if isinstance(entry, str) else [str(item) for item in entry])
+
+    assert not [entry for entry in inclusions if "docs" in entry], inclusions

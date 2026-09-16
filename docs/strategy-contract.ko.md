@@ -9,11 +9,11 @@ canonical 목록입니다. **공개 메커니즘만** 서술합니다. 전략 �
 다뤘습니다. 아래 개수는 **호환성 증거이지 어떤 전략이나 파라미터에 대한 보증이
 아닙니다.**
 
-The companion
-`audit/strategy-dependency-ownership.json`
-가 직접·추이적 소스 의존성 감사 전체를 기록하고, 각 표면을 공개 Ohlryn, private
-vector 확장, 외부 workspace, 또는 명시적으로 유보된 패키지 결정 중 하나에
-배정합니다.
+그 조사에서 나온 직접·추이적 소스 의존성 표면은 모두 공개 Ohlryn, private vector
+확장, 외부 workspace, 또는 명시적으로 유보된 패키지 결정 중 하나에 속합니다. 이
+문서는 그 경계를 서술합니다. 바탕이 된 호출 개수는 다시 적지 않습니다. 그 개수는
+사설 기준선에서 측정된 값이라 기준선과 함께 어긋나지만, 그것이 보여주는 경계는
+그렇지 않기 때문입니다.
 
 ## import와 정체성 계약
 
@@ -230,11 +230,7 @@ canonical `ohlryn.models.trade` 모듈은 콜백 주석과 반환에 쓰이는 �
 위치 인자 생성자 모양을 보존합니다. 엔진은 생성 이후에 `risk_manager`와
 `strategy_id`를 설정합니다.
 
-Exact executable AST counts live in
-`audit/strategy-dependency-ownership.json`.
-그 감사는 기준선 `4327cba`에서 파싱된 속성 노드를 세며 주석과 docstring은
-제외합니다. 여기의 산문은 어긋날 수 있는 카운터를 복제하는 대신 **지속되는
-경계**를 서술합니다.
+아래 표면들은 세는 대신 서술합니다. 이유는 이 문서 첫머리에 적은 것과 같습니다.
 
 - `TradeExecutor`는 가중된 `get_capital`, raw `current_capital`, `has_position`을
   노출합니다. 실행 가능한 전략 소스는 raw 자본과 포지션 상태를 직접 읽지만
