@@ -1,9 +1,10 @@
-"""Offline compatibility checks for the named Vector deployment profiles.
+"""Offline compatibility checks for the deployment shapes this seam has to carry.
 
-The repository does not contain credentials or a ``deploy.yml``.  These tests
-exercise the public monitor seam with the two deployment aliases and the
-multi-strategy shapes visible in ``deploy/deploy.toml`` instead of contacting a
-real exchange account.
+Shapes, not identities. What these pin is that one account running several
+strategies answers the monitor contract the same way a smaller one does, and
+that it holds on more than one venue -- so the cases are parametrised by the
+number of strategies and the exchange, with names that belong to no deployment.
+The repository holds no credentials and contacts no exchange.
 """
 
 from __future__ import annotations
@@ -89,16 +90,16 @@ class _ProfileStrategy:
 @pytest.mark.parametrize(
     ("runtime_id", "exchange", "strategy_ids"),
     [
-        ("redacted_7a6a475244eadee5", "binance", ("redacted_096bde8620fa434d", "sample-ladder")),
+        ("bot-a", "binance", ("momentum", "grid")),
         (
-            "redacted_ca6833242f8292e4",
+            "bot-b",
             "bybit",
-            ("redacted_d6f8ea3bb31d2c61", "sample-ladder", "redacted_c813f82dc2c0a781", "redacted_5a7d514ee37539ad"),
+            ("momentum", "grid", "crossover", "breakout"),
         ),
     ],
 )
 @pytest.mark.asyncio
-async def test_named_deploy_profiles_share_the_same_read_only_monitor_contract(
+async def test_multi_strategy_profiles_share_the_same_read_only_monitor_contract(
     tmp_path: Path,
     runtime_id: str,
     exchange: str,

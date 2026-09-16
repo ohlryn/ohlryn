@@ -11,8 +11,8 @@
     "market": "futures",
     "position_mode": "one-way",
     "credentials": {
-      "api_key_env": "redacted_ca6833242f8292e4_API_KEY",
-      "secret_key_env": "redacted_ca6833242f8292e4_SECRET_KEY"
+      "api_key_env": "OHLRYN_FIXTURE_API_KEY",
+      "secret_key_env": "OHLRYN_FIXTURE_SECRET_KEY"
     }
   },
   "execution_policy": {"event_order": "candle_event_order_v1"},
@@ -27,8 +27,8 @@
   "runtime": {"directory": "runtime", "orders": "disabled"},
   "strategies": [
     {
-      "id": "redacted_d6f8ea3bb31d2c61",
-      "class_name": "redacted_c1e270530ecdec1f",
+      "id": "momentum",
+      "class_name": "MomentumStrategy",
       "instruments": ["BTC/USDT:USDT"],
       "data_requirements": {
         "primary_timeframe": "15m",
@@ -41,8 +41,8 @@
       "calendar": "always_open"
     },
     {
-      "id": "paxg-trend",
-      "class_name": "PaxgTrendStrategy",
+      "id": "crossover",
+      "class_name": "CrossoverStrategy",
       "instruments": ["PAXG/USDT:USDT"],
       "data_requirements": {
         "primary_timeframe": "1h",

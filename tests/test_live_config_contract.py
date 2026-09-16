@@ -117,10 +117,10 @@ def test_the_production_contract_fixture_satisfies_schema_and_runtime_parser() -
     assert resolved.execution_policy is not None
 
 
-def test_redacted_7a6a475244eadee5_resolves_strategy_override_before_bot_default() -> None:
+def test_a_strategy_override_resolves_before_the_bot_default() -> None:
     """The override keeps its own policy while the sibling inherits the bot policy."""
 
-    path = _LIVE_FIXTURES / "redacted_7a6a475244eadee5-mixed-policy.json"
+    path = _LIVE_FIXTURES / "binance-mixed-policy.json"
     document = json.loads(path.read_text(encoding="utf-8"))
 
     _validator("live", "v1", "bot-config.schema.json").validate(document)
@@ -136,10 +136,10 @@ def test_redacted_7a6a475244eadee5_resolves_strategy_override_before_bot_default
     assert sibling.execution_policy == config.execution_policy
 
 
-def test_redacted_ca6833242f8292e4_keeps_the_existing_driver_default_when_no_policy_is_stated() -> None:
+def test_no_stated_policy_keeps_the_existing_driver_default() -> None:
     """A bot and strategies that never selected a policy still resolve to no override."""
 
-    path = _LIVE_FIXTURES / "redacted_ca6833242f8292e4-default-policy.json"
+    path = _LIVE_FIXTURES / "bybit-default-policy.json"
     document = json.loads(path.read_text(encoding="utf-8"))
 
     _validator("live", "v1", "bot-config.schema.json").validate(document)

@@ -31,9 +31,7 @@ from ohlryn.models.trade import OrderType
 from ohlryn.strategy import IStrategy
 
 _FIXTURE = Path(__file__).parent / "fixtures" / "live" / "production-config-contract.json"
-_MIXED_POLICY_FIXTURE = (
-    Path(__file__).parent / "fixtures" / "live" / "redacted_7a6a475244eadee5-mixed-policy.json"
-)
+_MIXED_POLICY_FIXTURE = Path(__file__).parent / "fixtures" / "live" / "binance-mixed-policy.json"
 
 
 def test_timeframe_history_budgets_survive_the_public_bot_loader(tmp_path: Path) -> None:
@@ -257,7 +255,7 @@ async def test_the_production_fixture_reaches_runtime_and_wire_without_semantic_
 
 
 @pytest.mark.asyncio
-async def test_redacted_7a6a475244eadee5_mixed_policies_reach_distinct_strategy_orders_on_one_account(
+async def test_mixed_policies_reach_distinct_strategy_orders_on_one_account(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """One shared account can carry distinct policies for sibling strategies."""
@@ -295,10 +293,10 @@ async def test_redacted_7a6a475244eadee5_mixed_policies_reach_distinct_strategy_
         strategy["class_name"] = "MomentumStrategy"
         strategy["data_requirements"]["required_history_bars"] = 20
         strategy["strategy_params"] = {"lookback": 20, "stake_amount": 100.0}
-    config_path = tmp_path / "redacted_7a6a475244eadee5.json"
+    config_path = tmp_path / "binance.json"
     config_path.write_text(json.dumps(document), encoding="utf-8")
-    monkeypatch.setenv("redacted_7a6a475244eadee5_API_KEY", "fixture-api-key")
-    monkeypatch.setenv("redacted_7a6a475244eadee5_SECRET_KEY", "fixture-secret-key")
+    monkeypatch.setenv("OHLRYN_FIXTURE_API_KEY", "fixture-api-key")
+    monkeypatch.setenv("OHLRYN_FIXTURE_SECRET_KEY", "fixture-secret-key")
     composition = compose_live_run(load_live_run_config(config_path))
 
     opened = pd.date_range("2026-09-01", periods=21, freq="1h", tz="UTC")
@@ -338,13 +336,13 @@ async def test_redacted_7a6a475244eadee5_mixed_policies_reach_distinct_strategy_
         await driver.stop()
 
     intents = {command.intent.strategy_id: command.intent for command in commands}
-    assert set(intents) == {"redacted_880b8ec63dda8675", "paxg-trend"}
-    assert intents["redacted_880b8ec63dda8675"].order_type is OrderType.LIMIT
-    assert intents["redacted_880b8ec63dda8675"].time_in_force is TimeInForce.GTC
-    assert intents["redacted_880b8ec63dda8675"].timeout == timedelta(seconds=60)
-    assert intents["paxg-trend"].order_type is OrderType.MARKET
-    assert intents["paxg-trend"].time_in_force is None
-    assert intents["redacted_880b8ec63dda8675"].client_order_id != intents["paxg-trend"].client_order_id
+    assert set(intents) == {"momentum", "crossover"}
+    assert intents["momentum"].order_type is OrderType.LIMIT
+    assert intents["momentum"].time_in_force is TimeInForce.GTC
+    assert intents["momentum"].timeout == timedelta(seconds=45)
+    assert intents["crossover"].order_type is OrderType.MARKET
+    assert intents["crossover"].time_in_force is None
+    assert intents["momentum"].client_order_id != intents["crossover"].client_order_id
 
 
 @pytest.mark.asyncio
