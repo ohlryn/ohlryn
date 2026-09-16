@@ -1547,8 +1547,39 @@ def _row_of(trade: Trade) -> dict[str, Any]:
         "max_stake_amount": float(trade.max_stake_amount),
         "nr_of_successful_entries": int(trade.nr_of_successful_entries),
         "nr_of_successful_exits": int(trade.nr_of_successful_exits),
-        "custom_data": json.dumps(trade.custom_data) if trade.custom_data else None,
+        "custom_data": _custom_data_text(trade.custom_data),
     }
+
+
+def _custom_data_text(custom_data: Mapping[str, Any]) -> str | None:
+    """A strategy's own notes, in a form the ledger can store.
+
+    The slot is free-form by design, so what arrives is whatever the strategy
+    put there. A value read out of a candle column is a `pandas.Timestamp`,
+    which is a `datetime` subclass the JSON encoder does not know, and handing
+    it straight to `json.dumps` raised -- which stopped the *fill* from being
+    recorded and left the ledger disagreeing with the venue over a note nobody
+    but the strategy reads.
+
+    `json_value` already maps those onto JSON for the capital series, so this
+    reuses it rather than inventing a second answer. A note it cannot map is
+    dropped on its own, because losing one is not worth failing to record the
+    fill it was attached to.
+    """
+
+    if not custom_data:
+        return None
+    from ohlryn.application.live.operator_observation import json_value
+
+    stored: dict[str, Any] = {}
+    for key, value in custom_data.items():
+        try:
+            stored[str(key)] = json_value(value)
+        except ValueError:
+            # An instant with no timezone is the one thing `json_value` refuses,
+            # and a note is not worth the fill.
+            continue
+    return json.dumps(stored, allow_nan=False) if stored else None
 
 
 def _order_row_of(order: Order, *, trade_id: int | None) -> dict[str, Any]:

@@ -13,6 +13,8 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import numpy as np
+import pandas as pd
 import pytest
 
 from ohlryn.application.live.trade_store import (
@@ -149,6 +151,63 @@ async def test_the_optional_shapes_a_trade_carries_survive(tmp_path: Path) -> No
     assert restored.take_profit_request == TakeProfitRequest(price=120.0, percent=0.5, tag="half")
     assert restored.custom_data == {"enter_tag": "breakout", "risk_pct": 0.012}
     assert restored.stop_loss == 95.0
+    store.close()
+
+
+async def test_a_note_a_strategy_leaves_never_stops_the_fill_from_being_recorded(
+    tmp_path: Path,
+) -> None:
+    """`custom_data` is the strategy's own slot, so the ledger takes what lands in it.
+
+    A value read out of a candle column is a `pandas.Timestamp`. It is a
+    `datetime` subclass the JSON encoder does not know, and handing it straight
+    to `json.dumps` raised inside the fill projection -- so the fill went
+    unrecorded and the ledger disagreed with the venue over a note nobody but
+    the strategy reads. In production that retried and raised again, hundreds of
+    thousands of times.
+    """
+
+    path = tmp_path / "trades.db"
+    store = SqliteTradeStore(path)
+    entered_at = datetime(2026, 9, 15, 4, 0, tzinfo=UTC)
+    trade = _trade(
+        custom_data={
+            "grid_entry_time": pd.Timestamp(entered_at),
+            "adjust_count": np.int64(3),
+            "risk_scale": np.float64(0.5),
+            "enter_tag": "grid",
+        }
+    )
+
+    await store.save_trade(trade)
+
+    store = _reopened(path, store)
+    (restored,) = await store.get_trades()
+    assert restored.custom_data["grid_entry_time"] == entered_at.isoformat(timespec="microseconds")
+    assert restored.custom_data["adjust_count"] == 3
+    assert restored.custom_data["risk_scale"] == 0.5
+    assert restored.custom_data["enter_tag"] == "grid"
+    store.close()
+
+
+async def test_a_note_that_cannot_be_stored_is_dropped_alone(tmp_path: Path) -> None:
+    """One unusable note does not take the rest of them, or the trade, with it."""
+
+    path = tmp_path / "trades.db"
+    store = SqliteTradeStore(path)
+    trade = _trade(
+        custom_data={
+            # Naive: `json_value` refuses an instant that names no timezone.
+            "opened_at": datetime(2026, 9, 15, 4, 0),
+            "enter_tag": "grid",
+        }
+    )
+
+    await store.save_trade(trade)
+
+    store = _reopened(path, store)
+    (restored,) = await store.get_trades()
+    assert restored.custom_data == {"enter_tag": "grid"}
     store.close()
 
 
