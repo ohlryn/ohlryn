@@ -23,7 +23,16 @@ def _number(value: Any) -> float:
     return float(value)
 
 
-def _covers(windows: list[tuple[datetime, datetime]], start: datetime, end: datetime) -> bool:
+def _reach(windows: list[tuple[datetime, datetime]], start: datetime) -> tuple[bool, datetime]:
+    """How far unbroken observation reaches from `start`, and whether any window met it.
+
+    This answers for the whole series at once. The walk never looks at where a
+    caller wants coverage to end, so asking it once per equity point re-sorted
+    the same windows and re-merged the same intervals for every point: a run
+    recording the account once a minute made that quadratic, and the projection
+    it feeds took seconds where the ledger read took milliseconds.
+    """
+
     covered = start
     found = False
     for left, right in sorted(windows):
@@ -32,6 +41,11 @@ def _covers(windows: list[tuple[datetime, datetime]], start: datetime, end: date
         if right >= covered:
             found = True
             covered = max(covered, right)
+    return found, covered
+
+
+def _covers(windows: list[tuple[datetime, datetime]], start: datetime, end: datetime) -> bool:
+    found, covered = _reach(windows, start)
     return found and covered >= end
 
 
@@ -85,18 +99,24 @@ def project_capital(
     peak: float | None = None
     worst: float | None = None
     complete_path = True
+    # Both of these describe the series, not the point being projected, so they
+    # are computed once rather than per equity point.
+    reached, reach = _reach(windows, start)
+    movements = [
+        (
+            _time(flow["event_time"]),
+            _number(flow["amount"]) if flow["kind"] == "deposit" else -_number(flow["amount"]),
+        )
+        for flow in flows.values()
+    ]
     for record in available:
         at = _time(record["captured_at"])
         if at < start:
             continue
         current = _number(record["account"]["total_equity"])
-        complete = not invalid_flows and _covers(windows, start, at)
+        complete = not invalid_flows and reached and reach >= at
         net = (
-            sum(
-                (_number(flow["amount"]) if flow["kind"] == "deposit" else -_number(flow["amount"]))
-                for flow in flows.values()
-                if start < _time(flow["event_time"]) <= at
-            )
+            sum(amount for event_time, amount in movements if start < event_time <= at)
             if complete
             else None
         )

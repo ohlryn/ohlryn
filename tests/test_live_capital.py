@@ -382,3 +382,48 @@ async def test_a_damaged_latest_baseline_stops_adoption_instead_of_reaching_past
     assert adopted is not None
     assert adopted["amount"] == 100
     assert adopted["source_reference"] == "trades.db:capital_history.account.baseline"
+
+
+def test_projection_cost_does_not_grow_with_the_square_of_the_series():
+    """A long series must not re-merge its coverage windows once per point.
+
+    Every reading of the account carries the window it was observed over, so a
+    run recording once a minute has as many windows as points. Asking "is this
+    point covered?" per point re-sorted and re-walked all of them: 3,300 points
+    took seven seconds, and the cost quadruples each time the series doubles.
+    Twenty thousand points is minutes that way and milliseconds this way, so the
+    bound below separates the two without being sensitive to a slow machine.
+    """
+
+    import time
+
+    from ohlryn.application.live.capital import project_capital
+
+    count = 20_000
+    start = NOW
+    records = [
+        {
+            "captured_at": (at := start + timedelta(minutes=index)).isoformat(),
+            "account": {"total_equity": 100 + index},
+            "cashflows": {
+                "availability": "available",
+                "value": {
+                    "observed_from": start.isoformat(),
+                    "observed_to": at.isoformat(),
+                    "flows": [],
+                },
+            },
+        }
+        for index in range(count)
+    ]
+    bases = {"account": {"effective_at": start.isoformat(), "amount": 100, "currency": "USDT"}}
+
+    began = time.perf_counter()
+    value = project_capital(records, bases)
+    elapsed = time.perf_counter() - began
+
+    account = value["account"]
+    assert len(account["equity_history"]) == count
+    assert account["equity_history"][-1]["adjusted_equity"] == 100 + count - 1
+    assert account["cashflows"]["availability"] == "available"
+    assert elapsed < 5, f"projecting {count} points took {elapsed:.1f}s"
