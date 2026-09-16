@@ -234,6 +234,134 @@ The Bybit V5 behavior above was checked against the official
 Transport tests use deterministic response fixtures; they do not contact an
 account or place orders.
 
+## What a stream is for, and what a poll is for
+
+A venue tells a run about its account twice: it pushes what changed, and it
+answers what is. Those are different questions, and confusing them is how a
+trading loop ends up waiting on a rate limit.
+
+| Role | Means | Why |
+|---|---|---|
+| **Detection** — what changed | the stream | it arrives when there is something to say, and it arrives at once |
+| **Audit** — did anything get missed | a poll, rarely | a stream cannot prove it delivered everything |
+| **Action** — submit, amend, cancel | REST, then | that is a request, not an observation |
+
+A poll used for detection is a poll that has to be frequent, and a frequent
+poll is one that competes with order submission for the same budget.
+
+### What is already derived from pushes
+
+A position is not fetched. `ORDER_TRADE_UPDATE` (Binance) and `order` (Bybit)
+carry fills, `LivePositionLedger.apply_fill` accumulates them, and
+`expectation()` reports the position they imply — *the account position implied
+by every strategy's durable ledger*. Manual and external orders are included,
+because both venues publish account-wide rather than per-key.
+
+Prices are the same shape: `MarkPriceCache` holds what the mark price stream
+pushed and `IExchange.with_prices` reads it before reaching for
+`/fapi/v1/ticker/price`. A cached price older than `PRICE_STALE_AFTER` is not
+a cheap price but a wrong one, so the read falls through rather than using it.
+
+A balance is pushed too — Binance in `a.B` of the same event, Bybit in its own
+`wallet` topic, both with the account totals a monitor wants. A run that
+consumes them has no reason to sample `/fapi/v2/balance` on a timer; what is
+left for the poll is the audit below, on the audit's interval.
+
+### What only a poll can tell you
+
+- **Completeness after a gap.** Neither venue publishes a sequence a consumer
+  can use to prove nothing was dropped between reconnects.
+- **Changes with no order behind them.** Funding settlement, auto-deleveraging,
+  liquidation, wallet transfers. A fill-derived ledger will keep believing in a
+  position the venue already took away.
+- **Drift on an instrument that never changes.** A push corrects the symbol it
+  is about; one that has been quiet for a day is corrected by nothing.
+
+That is the whole list, and it is what sets a sane audit interval: an interval
+is long enough when the operator can tolerate learning about the items above
+that late.
+
+### The venues do not push the same way
+
+Verified against [Binance USDⓈ-M user data
+streams](https://developers.binance.com/docs/derivatives/usds-margined-futures/user-data-streams/Event-Balance-and-Position-Update),
+[Bybit position](https://bybit-exchange.github.io/docs/v5/websocket/private/position)
+and [Bybit wallet](https://bybit-exchange.github.io/docs/v5/websocket/private/wallet),
+and against live accounts on 2026-09-17.
+
+| | Binance `ACCOUNT_UPDATE` | Bybit `position` / `wallet` |
+|---|---|---|
+| Fires when | balance or position actually changed | **every order create, amend or cancel**, changed or not |
+| Carries | only the changed entries (`a.P`, `a.B`) | the instrument's current state, change or not |
+| Balance | same event, `a.B` | a **separate** `wallet` topic |
+| Reason | `a.m` (`ORDER`, `FUNDING_FEE`, …) | **none** — infer it |
+| Per order round trip | 3 events | 6 events |
+
+Two consequences for an adapter. Bybit needs de-duplication — a push is not
+evidence that anything moved, and `seq` is what tells one apart from a repeat.
+Binance needs its reason code read, because `a.m` is how one push is told from
+another: `ORDER`, `FUNDING_FEE`, `DEPOSIT`, `WITHDRAW`, `WITHDRAW_REJECT`,
+`ADJUSTMENT`, `INSURANCE_CLEAR`, `ADMIN_DEPOSIT`, `ADMIN_WITHDRAW`,
+`MARGIN_TRANSFER`, `MARGIN_TYPE_CHANGE`, `ASSET_TRANSFER`,
+`OPTIONS_PREMIUM_FEE`, `OPTIONS_SETTLE_PROFIT`, `AUTO_EXCHANGE`,
+`COIN_SWAP_DEPOSIT`, `COIN_SWAP_WITHDRAW`. Funding moves a balance and no
+position; a deposit moves a balance that no fill explains. Treating either as
+an order would be wrong, and treating the balance as unexplained would be worse
+— the run would have no account history at all between audits.
+
+Money entering and leaving is therefore observable rather than inferred, which
+matters for a return curve: an equity series that cannot tell a deposit from a
+profit is not measuring a strategy.
+
+There is already a place for that. `project_capital` measures return and
+drawdown against a certified baseline and subtracts net cash flow from the
+equity it compares — `flows` of `kind` `deposit` or `withdrawal`, each inside an
+`observed_from`/`observed_to` window, and a point is only called complete when
+those windows cover it. Today that record arrives as an operator-attested
+document through `import_capital_evidence`. A stream that publishes `DEPOSIT`
+and `WITHDRAW` with `bc` can supply the same flows, and the coverage window it
+claims is simply the time the stream was connected — which is also why the
+window exists rather than being assumed.
+
+Both push authoritative numbers, not just the fact of a change: Binance sends
+`pa`/`ep` for the position and `wb`/`cw`/`bc` for the balance, Bybit sends
+`size`/`entryPrice` and a full account block. A consumer can therefore snap its
+accumulated value to the venue's on every event it receives, which is drift
+correction that no longer waits for the audit. Bybit additionally pushes
+`liqPrice` and `adlRankIndicator`, so on that venue the risk of an
+auto-deleverage is announced before it happens rather than discovered after.
+
+### The budget is shared and the venue reports it
+
+Binance answers every request with `X-MBX-USED-WEIGHT-1M`, and the number it
+reports is **the whole IP's consumption**, not this process's. On a host
+running several bots that is the only honest signal any one of them has.
+
+Measured on a deployment host on 2026-09-17: the counter resets at each minute
+boundary and climbs to about 1,600 of the 2,400 ceiling before it does. A run
+that lives there is refused near the end of every minute, which is why refusals
+look periodic even though the calls that draw them are not.
+
+A refusal answered by sleeping inside the tick turns venue congestion into
+trading latency. Prefer failing that read fast, skipping the observation for
+that tick, and deferring the next attempt.
+
+### Adding a venue
+
+Answer these before writing the adapter:
+
+1. Which pushes carry fills, and do they include orders this key did not place?
+2. Does a position push mean something changed, or only that something was
+   asked?
+3. Is there a reason code, and if not, what distinguishes funding from a fill?
+4. What does the venue report about its own rate limit, and is it per key or
+   per IP?
+5. What does it publish before a forced reduction — a liquidation price, an ADL
+   rank, nothing?
+
+Questions 2 and 3 are where the two supported venues disagree most, so an
+adapter that answers them explicitly is one whose behavior can be compared.
+
 ## Related
 
 - [Live execution lifecycle](live-execution.md) — canonical order identity,
