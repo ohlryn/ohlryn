@@ -5,56 +5,14 @@
 캔들 이력·로그·capital의 계약은 각각 지금 그것을 소유하는 곳에서 본다.
 """
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from types import SimpleNamespace
 
 NOW = datetime(2026, 9, 13, tzinfo=UTC)
+INSTRUMENT = "BTC/USDT:USDT"
 
 
-def snapshot(value=1):
-    return {
-        "captured_at": NOW,
-        "strategies": [
-            {
-                "strategy_id": "alpha",
-                "charts": {"price": {"ma": {"color": "blue"}}},
-                "instruments": [
-                    {
-                        "instrument_id": "BTC/USDT:USDT",
-                        "timeframe": "1h",
-                        "as_of": NOW,
-                        "columns": ["date", "close", "ma", "enter_long"],
-                        "rows": [
-                            {
-                                "date": NOW - timedelta(hours=1),
-                                "close": 100,
-                                "ma": value,
-                                "enter_long": True,
-                            }
-                        ],
-                    }
-                ],
-            }
-        ],
-        "streams": {},
-        "risk": {"enabled": False, "status": "disabled", "strategies": []},
-        "capital": {"availability": "unknown", "account": None, "strategies": []},
-    }
-
-
-def _analysis(count):
-    return [
-        {
-            "date": NOW - timedelta(hours=count - n),
-            "close": 100 + n,
-            "ma": n,
-            "enter_long": False,
-        }
-        for n in range(count)
-    ]
-
-
-async def test_actual_driver_publishes_dynamic_charts_and_causal_analyzed_rows(monkeypatch):
+async def test_actual_driver_publishes_dynamic_charts_and_answers_with_causal_rows(monkeypatch):
     from _live_driver_fixtures import CrossoverStrategy
     from test_live_strategy_driver import _drive
 
@@ -71,18 +29,23 @@ async def test_actual_driver_publishes_dynamic_charts_and_causal_analyzed_rows(m
 
     async def capture(self, context):
         commands = await original(self, context)
-        observed.append(self.operator_observation(context))
+        document = self.operator_observation(context)
+        instrument_id = document["instruments"][0]["instrument_id"]
+        observed.append((document, self.analyzed_rows(instrument_id)))
         return commands
 
     monkeypatch.setattr(LiveStrategyDriver, "on_tick", capture)
     await _drive(strategy_type=Charts)
-    result = observed[-1]
+    result, rows = observed[-1]
     assert "slow_ma" in result["charts"]["price"]
     instrument = result["instruments"][0]
     assert "fast_ma" in instrument["columns"]
     assert "enter_long" in instrument["columns"]
-    assert instrument["rows"]
-    for row in instrument["rows"]:
+    # 문서는 분석의 모양만 말하고, 그 내용은 물었을 때 프레임에서 나온다.
+    assert "rows" not in instrument
+    assert rows
+    assert set(instrument["columns"]) <= set(rows[0])
+    for row in rows:
         assert datetime.fromisoformat(row["date"]) + timedelta(hours=1) <= datetime.fromisoformat(
             instrument["as_of"]
         )
@@ -143,42 +106,29 @@ def test_a_missing_instant_is_published_as_null_and_a_naive_one_is_still_refused
         json_value(datetime(2026, 9, 13))
 
 
-async def test_analysis_rows_are_rebuilt_only_when_the_analysis_changes(monkeypatch):
-    """분석이 그대로면 발행 문서도 다시 조립하지 않는다.
+def _context():
+    return SimpleNamespace(ledger=SimpleNamespace(positions_of=lambda _: []))
 
-    닫힌 캔들의 분석은 몇 번을 물어도 같은 답이라 드라이버는 캔들마다 한 번만
-    분석한다. 그런데 관측 발행은 그 캐시된 프레임 전체를 tick마다 다시 직렬화했다 --
-    15분봉 전략을 5초 tick으로 돌리면 같은 답을 180번 만들어 버리는 셈이고, 저장 쪽은
-    내용을 비교해 한 줄도 쓰지 않으므로 그 작업은 통째로 버려진다.
-    """
+
+def _frame(bars, columns=("close",)):
+    import numpy as np
     import pandas as pd
 
+    return pd.DataFrame(
+        {name: np.arange(bars, dtype=float) for name in columns},
+        index=pd.DatetimeIndex([NOW + timedelta(minutes=15 * n) for n in range(bars)], tz=UTC),
+    )
+
+
+def _driver(frame):
+    """런 없이 드라이버를 세워, 관측이 분석 프레임을 어떻게 다루는지만 본다."""
     from ohlryn.application.live.driver import LiveStrategyDriver
 
-    def _context():
-        return SimpleNamespace(ledger=SimpleNamespace(positions_of=lambda _: []))
-
-    built = 0
-    original = pd.DataFrame.iterrows
-
-    def counting_iterrows(self):
-        nonlocal built
-        built += 1
-        return original(self)
-
-    monkeypatch.setattr(pd.DataFrame, "iterrows", counting_iterrows)
-
     driver = object.__new__(LiveStrategyDriver)
-    frame = pd.DataFrame(
-        {"close": [1.0, 2.0]},
-        index=pd.DatetimeIndex([NOW, NOW + timedelta(minutes=15)], tz=UTC),
-    )
     driver._requirements = SimpleNamespace(primary_timeframe="15m")
-    driver._instrument_ids = ("BTC/USDT:USDT",)
-    driver._strategy_by_instrument = {"BTC/USDT:USDT": SimpleNamespace(charts={})}
+    driver._instrument_ids = (INSTRUMENT,)
+    driver._strategy_by_instrument = {INSTRUMENT: SimpleNamespace(charts={})}
     driver._view = SimpleNamespace(get_analyzed_dataframe=lambda *a, **k: frame)
-    driver._analyzed_through = {"BTC/USDT:USDT": NOW + timedelta(minutes=15)}
-    driver._observed_rows = {}
     driver._now = NOW
     driver._ranks = None
     driver._ranked_candidates = []
@@ -191,17 +141,132 @@ async def test_analysis_rows_are_rebuilt_only_when_the_analysis_changes(monkeypa
     driver._capital_basis_at = None
     driver._universe_snapshot_identity = {}
     driver._instrument_universe = None
+    return driver
 
-    first = driver.operator_observation(_context())["instruments"][0]["rows"]
-    after_first = built
-    second = driver.operator_observation(_context())["instruments"][0]["rows"]
-    assert second == first
-    assert built == after_first, "같은 분석을 다시 직렬화했다"
 
-    # 새 캔들이 분석되면 다시 만든다.
-    driver._analyzed_through["BTC/USDT:USDT"] = NOW + timedelta(minutes=30)
-    driver.operator_observation(_context())
-    assert built > after_first
+def _converted_row_counts(monkeypatch):
+    """행 단위 변환이 일어날 때마다 그 대상 행 수를 기록한다 — 호출당 한 항목."""
+    import pandas as pd
+
+    converted = []
+    original = pd.DataFrame.iterrows
+
+    def counting_iterrows(self):
+        converted.append(len(self))
+        return original(self)
+
+    monkeypatch.setattr(pd.DataFrame, "iterrows", counting_iterrows)
+    return converted
+
+
+def test_publishing_the_document_converts_no_analysis_row_at_all(monkeypatch):
+    """문서는 분석의 모양만 싣는다 — tick마다 프레임을 직렬화하지 않는다.
+
+    보유 프레임은 `max(5000, budget + 500)`봉이고 행별 dict로 바꾸면 프레임 자체의
+    열두 배쯤 된다. 그 사본을 종목마다 들고 분석이 움직일 때마다 다시 만드는 값을
+    이 엔진 안의 누구도 읽지 않았다 -- 유일한 소비자는 한 종목의 한 구간을 묻고,
+    그 답은 물었을 때 프레임에서 나온다.
+    """
+    converted = _converted_row_counts(monkeypatch)
+
+    instrument = _driver(_frame(64)).operator_observation(_context())["instruments"][0]
+
+    assert "rows" not in instrument
+    assert instrument["columns"] == ["close"]
+    assert converted == [], "발행이 분석 프레임을 직렬화했다"
+
+
+def test_a_request_converts_its_own_window_and_not_the_retained_frame(monkeypatch):
+    """조회는 자기가 물은 구간만 dict로 만든다.
+
+    좁히기를 변환 뒤에 하면 마지막 세 봉을 묻는 요청도 보유분 전체를 만들어 놓고
+    버린다. 프레임에서 먼저 자르므로 변환 비용이 응답 크기에 비례한다.
+    """
+    frame = _frame(5_000)
+    driver = _driver(frame)
+    converted = _converted_row_counts(monkeypatch)
+
+    window = driver.analyzed_rows(INSTRUMENT, limit=3)
+
+    assert converted == [3]
+    assert [row["close"] for row in window] == [4997.0, 4998.0, 4999.0]
+
+
+def test_a_window_carries_the_same_values_publishing_everything_would_have():
+    """응답 계약은 그대로다 -- 바뀐 것은 언제 얼마나 변환하는가뿐이다."""
+    from ohlryn.application.live.operator_observation import json_value
+
+    frame = _frame(8, columns=("close", "ma", "enter_long"))
+    driver = _driver(frame)
+    published = [
+        {**json_value(row.to_dict()), "date": json_value(opened)}
+        for opened, row in frame.iterrows()
+    ]
+
+    assert driver.analyzed_rows(INSTRUMENT) == published
+    assert driver.analyzed_rows(INSTRUMENT, limit=3) == published[-3:]
+    since = frame.index[5].to_pydatetime()
+    assert driver.analyzed_rows(INSTRUMENT, since=since) == published[5:]
+    # 두 경계가 함께 오면 좁은 쪽이 남는다.
+    assert driver.analyzed_rows(INSTRUMENT, since=since, limit=2) == published[-2:]
+
+
+def test_an_instrument_this_run_does_not_trade_is_told_apart_from_an_empty_window():
+    """거래하지 않는 종목은 `None`, 아직 볼 것이 없는 종목은 빈 창이다.
+
+    소비자는 `None`을 받으면 지표 없는 정본 캔들로 물러선다. 아직 분석이 없는 종목을
+    `None`으로 답하면, 이 run이 곧 분석할 종목의 차트가 조용히 다른 출처로 바뀐다.
+
+    빈 창이 되는 경로가 둘이라 둘 다 본다 — 종목은 거래하지만 분석 프레임이 아직
+    비어 있는 경우(운영 중 대부분의 시작 구간)와, run이 데이터 뷰조차 갖기 전.
+    """
+    from ohlryn.data.frames import empty_strategy_frame
+
+    assert _driver(_frame(4)).analyzed_rows("ETH/USDT:USDT") is None
+
+    # 거래하는 종목이지만 볼 행이 없다. `get_analyzed_dataframe`가 실제로 주는 값이다.
+    assert _driver(empty_strategy_frame()).analyzed_rows(INSTRUMENT) == []
+
+    without_view = _driver(_frame(4))
+    without_view._view = None
+    assert without_view.analyzed_rows(INSTRUMENT) == []
+
+
+def test_a_since_without_a_timezone_is_refused_but_any_offset_is_accepted():
+    """`since`는 순간을 가리켜야 하지만 UTC여야 하지는 않다.
+
+    tz 없는 값은 어느 순간인지 말하지 않았으므로 거부한다 — 발행되는 시각을 거부하는
+    것과 같은 이유다. 거부를 pandas에 맡기면 dtype 비교 오류가 호출자에게 나가는데,
+    그건 호출자가 무엇을 잘못했는지 말해 주지 않는다.
+
+    반대로 offset이 UTC가 아닌 값은 정상 입력이다. 이 레포의 `require_utc_datetime`은
+    offset 0만 허용하므로 여기 쓰면 지금 올바르게 답하는 경로를 막는다.
+    """
+    import pytest
+
+    driver = _driver(_frame(8))
+
+    with pytest.raises(ValueError, match="timezone"):
+        driver.analyzed_rows(INSTRUMENT, since=datetime(2026, 9, 13))
+    # 종목을 찾기 전에 거부한다 — 요청이 온전한지가 어느 종목을 물었는지에 달릴 수 없다.
+    with pytest.raises(ValueError, match="timezone"):
+        driver.analyzed_rows("ETH/USDT:USDT", since=datetime(2026, 9, 13))
+
+    ahead = timezone(timedelta(hours=9))
+    at_utc = NOW + timedelta(minutes=15 * 5)
+    assert driver.analyzed_rows(INSTRUMENT, since=at_utc.astimezone(ahead)) == (
+        driver.analyzed_rows(INSTRUMENT, since=at_utc)
+    )
+
+
+def test_a_negative_limit_is_refused_rather_than_answered_from_the_wrong_end():
+    """음수 `limit`은 `iloc[-limit:]`에서 앞을 버리는 답이 된다 — 창이 아니다."""
+    import pytest
+
+    driver = _driver(_frame(8))
+
+    with pytest.raises(ValueError, match="negative"):
+        driver.analyzed_rows(INSTRUMENT, limit=-3)
 
 
 def test_redaction_is_public_so_every_destination_cleans_the_same_line() -> None:

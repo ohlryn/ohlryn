@@ -295,12 +295,6 @@ class LiveStrategyDriver:
         # is gated on its own map and that map is written only once a decision
         # has actually been reached.
         self._analyzed_through: dict[str, datetime] = {}
-        # The rows last published per instrument, with the analysis they came
-        # from. A closed candle's analysis is done once for the same reason it is
-        # published once: asking again cannot answer differently, and rebuilding
-        # the whole frame every tick only to have the store compare it and write
-        # nothing is work that is thrown away.
-        self._observed_rows: dict[str, tuple[datetime | None, list[dict[str, Any]]]] = {}
         self._decided_through: dict[str, datetime] = {}
         # Decisions whose order is placed and not yet answered, so a later tick
         # can place the next attempt without asking the strategy again. Only a
@@ -624,9 +618,6 @@ class LiveStrategyDriver:
         runtime_only = frozenset(getattr(self._strategy, "runtime_only_param_keys", ()))
         if changed - runtime_only:
             self._analyzed_through.clear()
-            # The published rows came from the old parameters, and clearing only
-            # the analysis would leave them standing until the next candle.
-            self._observed_rows.clear()
 
     async def _report_stray_conditionals(self, context: LiveContext) -> None:
         """Say what conditional orders are resting that this run did not place.
@@ -892,39 +883,39 @@ class LiveStrategyDriver:
         }
 
     def operator_observation(self, context: LiveContext) -> dict[str, Any]:
-        """Publish the actual strategy instances and their causally visible analysis."""
+        """Publish the actual strategy instances and what their analysis is shaped like.
+
+        What the analysis *says* is not in here. The document used to carry every
+        retained row of every instrument, converted to one dict per row -- and a
+        retained frame is ``max(5000, budget + 500)`` candles, which as row dicts
+        costs about twelve times what the frame itself does and took 150-200ms
+        per instrument to build, on the loop, at every candle close. Nothing in
+        this engine reads those rows; the one consumer that does asks for a
+        window of one instrument and is answered from the frame by
+        :meth:`analyzed_rows` when it asks. Keeping a pre-converted copy of
+        everything so that a request for part of one instrument can be served
+        without touching pandas is paying, per instrument and per candle, for
+        work no request needed done in advance.
+
+        ``columns`` is therefore this tick's answer while the rows are the
+        asking tick's. A parameter change that adds or drops an indicator column
+        leaves the two disagreeing until the next tick republishes, so a caller
+        that builds series from ``columns`` should tolerate a key it does not
+        find rather than treat the pair as one reading.
+        """
         from ohlryn.application.live.operator_observation import json_value
 
         timeframe = self._requirements.primary_timeframe
         instruments = []
         for instrument_id in self._instrument_ids:
             strategy = self._strategy_by_instrument[instrument_id]
-            frame = (
-                None
-                if self._view is None
-                else self._view.get_analyzed_dataframe(
-                    instrument_id, timeframe, current_time=self._now
-                )
-            )
-            analyzed_at = self._analyzed_through.get(instrument_id)
-            cached = self._observed_rows.get(instrument_id)
-            if frame is None:
-                rows: list[dict[str, Any]] = []
-            elif cached is not None and cached[0] == analyzed_at:
-                rows = cached[1]
-            else:
-                rows = [
-                    {**json_value(row.to_dict()), "date": json_value(opened)}
-                    for opened, row in frame.iterrows()
-                ]
-                self._observed_rows[instrument_id] = (analyzed_at, rows)
+            frame = self._analyzed_frame(instrument_id)
             instruments.append(
                 {
                     "instrument_id": instrument_id,
                     "timeframe": timeframe,
                     "as_of": json_value(self._now),
                     "columns": [] if frame is None else list(frame.columns),
-                    "rows": rows,
                     "charts": json_value(getattr(strategy, "charts", {})),
                 }
             )
@@ -964,6 +955,79 @@ class LiveStrategyDriver:
                 "last_rebalance": None,
             },
         }
+
+    def _analyzed_frame(self, instrument_id: str) -> pd.DataFrame | None:
+        """One instrument's analysis as far as this run is allowed to see it.
+
+        ``None`` only before the run owns a data view, which is the same window
+        in which it owns no analysis either.
+        """
+
+        if self._view is None:
+            return None
+        return self._view.get_analyzed_dataframe(
+            instrument_id,
+            self._requirements.primary_timeframe,
+            current_time=self._now,
+        )
+
+    def analyzed_rows(
+        self,
+        instrument_id: str,
+        *,
+        since: datetime | None = None,
+        limit: int = 0,
+    ) -> list[dict[str, Any]] | None:
+        """The analysed candles this run holds for one instrument, as the caller asked.
+
+        Narrowed before it is converted, not after. The window is chosen on the
+        frame -- where a row is columns of an array -- and only what survives
+        both bounds becomes a dict, so conversion is proportional to the answer
+        rather than to what is retained.
+
+        ``None`` is an instrument this run is not trading, which is a different
+        answer from an instrument it is trading and has not analysed yet: that
+        one is an empty window.
+
+        Converting rows is CPU-bound and synchronous here, at roughly 4ms per
+        hundred bars of a forty-column frame, because how long a caller may hold
+        its own thread is the caller's to decide: a hundred bars is cheaper than
+        the hop to a worker thread, and the default -- ``limit=0``, the whole
+        retained frame at 150-200ms -- is not. A transport serving this from an
+        event loop should offload anything but a small window. The frame is
+        captured before conversion and a tick replaces its analysis rather than
+        editing it, so offloading cannot read a half-updated one.
+
+        ``since`` has to name an instant, but not in UTC: any offset is compared
+        as the moment it denotes. A naive one is refused rather than guessed at,
+        for the reason the published instants are -- not knowing when something
+        happened is different from it not having happened -- and refused here
+        rather than left to pandas, whose dtype error says nothing a caller can
+        act on.
+        """
+
+        from ohlryn.application.live.operator_observation import json_value
+
+        # Argument shape is checked before the lookup: whether a request is
+        # well-formed cannot depend on which instrument it happened to name, or
+        # a naive `since` reads as "no such instrument" for everything else.
+        if since is not None and (since.tzinfo is None or since.utcoffset() is None):
+            raise ValueError("analysed rows since must name a timezone")
+        if limit < 0:
+            raise ValueError("analysed rows limit cannot be negative")
+        if instrument_id not in self._strategy_by_instrument:
+            return None
+        frame = self._analyzed_frame(instrument_id)
+        if frame is None:
+            return []
+        if since is not None:
+            frame = frame.loc[frame.index >= pd.Timestamp(since)]
+        if limit:
+            frame = frame.iloc[-limit:]
+        return [
+            {**json_value(row.to_dict()), "date": json_value(opened)}
+            for opened, row in frame.iterrows()
+        ]
 
     def monitor_market_state(self) -> StrategyMarketState:
         """Publish only declared metadata and the provider's closed candles."""

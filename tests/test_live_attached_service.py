@@ -331,3 +331,50 @@ async def test_an_api_assembled_without_the_run_is_refused_rather_than_served(
 
     with _pytest.raises(TypeError, match="observations"):
         create_app("canary", tmp_path / "runtime")  # type: ignore[call-arg]
+
+
+async def test_the_run_slices_analysed_candles_for_a_chart_when_the_chart_asks(
+    tmp_path: Path,
+) -> None:
+    """차트가 무는 창은 발행 문서가 아니라 그때 프레임에서 잘린다.
+
+    발행 문서는 종목마다 분석의 모양(열과 as_of)만 싣는다. 내용을 미리 풀어
+    담으면 보유분 전체 -- `max(5000, budget + 500)`봉 -- 를 종목마다 행별 dict로
+    들고 있어야 하고, 정작 요청은 한 종목의 한 구간만 묻는다.
+    """
+
+    application = _application(tmp_path)
+    sliced = []
+    publish = application._publish_operator
+
+    async def capture(context):
+        await publish(context)
+        document = application.current
+        assert document is not None
+        observed = document["strategies"][0]
+        instrument = observed["instruments"][0]
+        sliced.append(
+            (
+                observed["strategy_id"],
+                instrument,
+                application.analyzed_rows(
+                    observed["strategy_id"], instrument["instrument_id"], limit=2
+                ),
+            )
+        )
+
+    application._publish_operator = capture  # type: ignore[method-assign]
+
+    await application.run(max_ticks=1)
+
+    strategy_id, instrument, rows = sliced[-1]
+    assert "rows" not in instrument
+    assert instrument["columns"]
+    assert rows is not None
+    assert 0 < len(rows) <= 2
+    assert set(instrument["columns"]) <= set(rows[-1])
+    # 없는 전략·없는 종목은 빈 창이 아니라 「이 run 의 것이 아니다」다. 소비자는
+    # 그때 지표 없는 정본 캔들로 물러서므로, 두 답이 섞이면 차트의 출처가
+    # 조용히 달라진다.
+    assert application.analyzed_rows("not-composed", instrument["instrument_id"]) is None
+    assert application.analyzed_rows(strategy_id, "ETH/USDT:USDT") is None

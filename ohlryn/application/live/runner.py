@@ -358,6 +358,37 @@ class LiveApplication:
 
         return self._market
 
+    def analyzed_rows(
+        self,
+        strategy_id: str,
+        instrument_id: str,
+        *,
+        since: datetime | None = None,
+        limit: int = 0,
+    ) -> list[dict[str, Any]] | None:
+        """One instrument's analysed candles, sliced out of the run when asked.
+
+        Asked for rather than published: :attr:`current` says what the last tick
+        observed and is assembled once per tick for every strategy, while a chart
+        wants a window of one instrument at the moment someone opens it. Those
+        are different questions on different cadences, so they are different
+        accessors rather than one document carrying both. Why the document no
+        longer carries the rows is in
+        :meth:`~ohlryn.application.live.driver.LiveStrategyDriver.operator_observation`.
+
+        ``None`` is a strategy this run is not composed of, or an instrument that
+        strategy is not trading.
+        """
+
+        for strategy in self._composition.strategies:
+            if getattr(strategy, "strategy_id", None) != strategy_id:
+                continue
+            slice_rows = getattr(strategy, "analyzed_rows", None)
+            if not callable(slice_rows):
+                return None
+            return slice_rows(instrument_id, since=since, limit=limit)
+        return None
+
     async def run(self, *, max_ticks: int | None = None) -> LiveRunSummary:
         config = self._composition.config
         recorder: RuntimeObservationRecorder | None = None
