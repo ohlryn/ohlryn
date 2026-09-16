@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import math
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
@@ -113,6 +114,11 @@ def create_app(
     basic_password: str | None = None,
     allowed_origins: Iterable[str] = (),
     operator_writes_enabled: bool = False,
+    bot_config: Path | None = None,
+    workspace: Path | None = None,
+    reference_directory: Path | None = None,
+    current: Callable[[], Mapping[str, Any] | None] | None = None,
+    analyzed_rows: Callable[..., list[dict[str, Any]] | None] | None = None,
 ) -> FastAPI:
     """Create an observation API, with separately opted-in operator commands.
 
@@ -123,6 +129,17 @@ def create_app(
     passed them spent a year answering from files and calling a third of its
     own requests `runtime-updating`. A missing argument is now a refusal at
     assembly rather than a slow answer in production.
+
+    `bot_config` is what turns the Web UI's own read routes on: naming the
+    run's config document is what those routes need and what a deployment that
+    does not serve a screen has no reason to have. Left out, the app is the
+    engine's observation API and nothing else. `workspace`, `reference_directory`
+    and `current` are the rest of what those routes read -- the strategy sources
+    on disk, the risk references beside them, and the state the last completed
+    tick left in memory. `analyzed_rows` is the one the run answers on demand:
+    a chart's window of one instrument's analysed candles, which the run holds
+    and does not publish. Without it a chart still draws, from the canonical
+    candles and without the indicator overlay.
     """
 
     if not math.isfinite(poll_interval_seconds) or poll_interval_seconds <= 0:
@@ -272,6 +289,30 @@ def create_app(
                 previous = current
         except WebSocketDisconnect:
             return
+
+    if bot_config is not None:
+        # Included on this app rather than beside it so the authentication
+        # middleware above covers these routes too. It matches on `/api/v1/`,
+        # which is where the Web UI's routes live, and a second app mounted
+        # next to this one would be reachable without credentials.
+        #
+        # Imported here rather than at module scope: these routes read a live
+        # run's config, trade store and risk references, and a deployment that
+        # serves no screen should not pay for loading them.
+        from ohlryn.server.webui import create_router
+
+        app.include_router(
+            create_router(
+                bot_config,
+                runtime_directory=runtime_path,
+                workspace=workspace,
+                reference_directory=reference_directory,
+                current=current,
+                observations=observations,
+                market=market,
+                analyzed_rows=analyzed_rows,
+            )
+        )
 
     return app
 

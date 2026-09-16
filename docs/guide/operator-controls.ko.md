@@ -120,6 +120,20 @@ Force rebalance와 backtest 실행은 이번 운영자 slice에 포함되지 않
 
 애플리케이션 addon 라우트는 `from ohlryn.server import require_operator`를 FastAPI dependency로 재사용할 수 있다. `create_app(operator_writes_enabled=True)`는 live command inbox 없이 이 권한을 명시적으로 활성화하며 Basic 자격 증명이 필요하다. Control-directory opt-in도 같은 권한을 활성화한다. POST는 JSON이 필요하고 DELETE는 본문이 있을 때만 JSON이 필요하다. 브라우저 origin은 정확히 일치해야 하며 monitor Bearer는 계속 읽기 전용이다.
 
+## 번들 UI 전용 라우트
+
+`create_app(bot_config=...)`은 이 프로젝트가 함께 배포하는 대시보드가 읽는
+라우트도 `/api/v1/vector` 아래에 붙인다. `/api/v1/` 아래의 다른 것들과 같은 자격
+증명 뒤에 있고, `bot_config`를 지정하지 않은 배포에는 아예 없다.
+
+**이것은 공개 API가 아니다.** 그 화면의 뷰다 — `is_running`·`position_side`·
+`unrealized_pnl_pct`·`sl_exited`는 run이 무엇인지가 아니라 대시보드가 무엇을 그려야
+하는지를 말한다. `ohlryn.server.webui`의 어떤 것도 `ohlryn.server`에서 export하지
+않으며, 공개 표면은 `create_app`·`SnapshotDTO`·`RegisteredRuntime`·
+`require_operator` 넷 그대로다. 외부 소비자에게 이 경로·필드 이름·값의 안정성을
+약속하지 않는다 — 화면이 바뀌면 함께 바뀐다. run 자체는
+`/api/v1/snapshot`·`/api/v1/market`·`/api/v1/performance`로 읽는다.
+
 ## 운영 관측과 이력
 
 Runner는 runtime 단일 writer lock을 보유한 동안 `operator.db`에 관측과 Python

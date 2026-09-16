@@ -26,11 +26,15 @@ def store(tmp_path: Path):
 class _Market:
     balance_currency = "USDT"
 
-    def __init__(self, *, balance_fails: bool = False) -> None:
+    def __init__(self, *, balance_fails: bool = False, price_precision: object = 1) -> None:
         self.balance_fails = balance_fails
         self.price_calls: list[str] = []
         self.balance_calls = 0
         self.equity = 10_250
+        # Whatever this venue answers when asked how it quotes an instrument --
+        # including answers a venue has no business giving, which is what the
+        # recorder has to survive.
+        self.price_precision = price_precision
 
     async def get_balance(self) -> dict[str, AccountBalance]:
         self.balance_calls += 1
@@ -49,6 +53,11 @@ class _Market:
     async def get_current_price(self, symbol: str) -> float:
         self.price_calls.append(symbol)
         return 60_100.0
+
+    def get_price_precision(self, symbol: str) -> object:
+        if isinstance(self.price_precision, BaseException):
+            raise self.price_precision
+        return self.price_precision
 
     async def get_account_cash_flows(
         self, start_date: datetime, end_date: datetime
@@ -326,3 +335,57 @@ async def test_an_operator_import_reaches_this_surface_without_a_restart(
     assert account is not None
     assert account.baseline_equity == 750
     assert account.baseline_at == certified_at
+
+
+async def test_the_venues_own_tick_size_reaches_the_snapshot(tmp_path) -> None:
+    """거래소가 말한 자릿수는 가격 옆에 그대로 실린다."""
+
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    try:
+        recorder = RuntimeMonitorRecorder(store)
+        await recorder.capture(
+            at=datetime.now(UTC), market=_Market(price_precision=4), strategies=[_Strategy("s1")]
+        )
+        observed = (await recorder.read()).value
+    finally:
+        store.close()
+
+    assert observed is not None
+    assert observed.strategies.value[0].instruments[0].price_precision == 4
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        None,
+        True,  # bool 은 int 지만 자릿수가 아니다
+        2.5,  # 소수점 자리 수가 소수일 수 없다
+        -1,  # 음수 자릿수는 거래소가 줄 수 있는 답이 아니다
+        RuntimeError("venue exploded"),
+    ],
+    ids=["unstated", "bool", "fractional", "negative", "raised"],
+)
+async def test_an_answer_that_is_not_a_digit_count_reads_as_not_said(tmp_path, answer) -> None:
+    """모른다와 지어낸다 사이에 중간은 없다 — 읽을 수 없는 답은 말하지 않은 것이다.
+
+    거래소가 아예 터져도 tick size 만 잃고 시장 스냅샷 전체를 잃지는 않는다.
+    가격은 화면이 없으면 안 되는 쪽이고 자릿수는 없어도 되는 쪽이다.
+    """
+
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    try:
+        recorder = RuntimeMonitorRecorder(store)
+        await recorder.capture(
+            at=datetime.now(UTC),
+            market=_Market(price_precision=answer),
+            strategies=[_Strategy("s1")],
+        )
+        observed = (await recorder.read()).value
+    finally:
+        store.close()
+
+    assert observed is not None
+    instrument = observed.strategies.value[0].instruments[0]
+    assert instrument.price_precision is None
+    # 가격은 살아남는다.
+    assert instrument.current_price.value == 60_100.0

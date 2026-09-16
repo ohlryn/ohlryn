@@ -196,6 +196,7 @@ class InstrumentMonitorDTO(_DTO):
     instrument_id: str
     current_price: ObservationValueDTO[float]
     candles: tuple[MonitorCandleDTO, ...]
+    price_precision: int | None = None
 
 
 class StrategyMonitorDTO(_DTO):

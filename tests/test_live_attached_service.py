@@ -378,3 +378,63 @@ async def test_the_run_slices_analysed_candles_for_a_chart_when_the_chart_asks(
     # 조용히 달라진다.
     assert application.analyzed_rows("not-composed", instrument["instrument_id"]) is None
     assert application.analyzed_rows(strategy_id, "ETH/USDT:USDT") is None
+
+
+async def test_the_chart_a_deployment_serves_is_drawn_from_the_run_it_lives_in(
+    tmp_path: Path,
+) -> None:
+    """한 프로세스가 자기 관측과 자기 화면을 함께 답한다 — 같은 run 에서.
+
+    화면의 캔들 라우트는 발행 문서에서 행을 읽던 것이었고 그 행은 문서에서
+    빠졌다. 여기서 고정하는 것은 그 자리를 run 의 접근자가 실제로 메운다는
+    것이다 — 흉내 낸 접근자가 아니라, 배포가 넘기는 바로 그것으로.
+    """
+
+    from urllib.parse import quote
+
+    from fastapi.testclient import TestClient
+
+    from ohlryn.server import create_app
+
+    config = _enabled_config(tmp_path)
+    resolved = load_live_run_config(config)
+    application = LiveApplication(compose_live_run(resolved), clock=SystemClock())
+
+    await application.run(max_ticks=1)
+
+    document = application.current
+    assert document is not None
+    observed = document["strategies"][0]
+    instrument = observed["instruments"][0]
+    assert "rows" not in instrument
+
+    app = create_app(
+        "canary",
+        resolved.runtime.directory,
+        observations=application.observations,
+        market=application.market,
+        bot_config=config,
+        workspace=resolved.workspace,
+        current=lambda: application.current,
+        analyzed_rows=application.analyzed_rows,
+    )
+    client = TestClient(app)
+    pair = quote(instrument["instrument_id"], safe="")
+    candles = client.get(f"/api/v1/vector/{pair}/candles?limit=3")
+
+    assert candles.status_code == 200, candles.text
+    drawn = candles.json()
+    assert 0 < len(drawn) <= 3
+    # 정본 캔들 폴백과 구별되는 지점. 폴백은 `signals` 를 빈 dict 로 내려보낸다
+    # -- 원장의 봉에는 전략이 무엇을 판정했는지가 없기 때문이다. 네 판정이 값과
+    # 함께 도착했다는 것은 이 창이 run 의 분석에서 왔다는 뜻이다.
+    assert set(drawn[-1]["signals"]) == {
+        "enter_long",
+        "enter_short",
+        "exit_long",
+        "exit_short",
+    }
+    assert drawn[-1]["signals"]["enter_long"] is True
+    # 이 예제 전략은 chart 를 선언하지 않는다. 선언한 이름만 오버레이로 실린다.
+    assert drawn[-1]["indicators"] == {}
+    assert [row["time"] for row in drawn] == sorted(row["time"] for row in drawn)

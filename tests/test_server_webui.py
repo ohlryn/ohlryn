@@ -1,0 +1,1847 @@
+"""Existing UI DTOs read real canonical artifacts without opening a writer."""
+
+import json
+from datetime import UTC, datetime, timedelta
+
+import httpx
+import pytest
+import pytest_asyncio
+from fastapi import FastAPI
+
+from ohlryn.application.live.observation import (
+    RunCounters,
+    RuntimeObservationReader,
+    RuntimeObservationRecorder,
+)
+from ohlryn.application.live.persistence import FileExecutionRepository
+from ohlryn.application.live.trade_store import SqliteTradeStore
+from ohlryn.live import ExecutionCheckpoint
+
+
+def bot_document(root, workspace) -> dict:
+    """One run's config document, written the way a deployment states it.
+
+    Spelled out rather than produced by a translator: the subject here is what
+    these routes answer for a configured run, and a builder standing between
+    the test and the document would let a change in the builder decide what
+    this is testing.
+    """
+
+    return {
+        "schema_version": 1,
+        "workspace": {"source": "external", "path": str(workspace)},
+        "account": {
+            "settlement_currency": "USDT",
+            "initial_cash": 1000,
+            "margin": {"policy": "cross", "max_leverage": 1.0, "short_enabled": True},
+            "fx_conversion": None,
+        },
+        "venue": {
+            "exchange": "binance",
+            "market": "futures",
+            "position_mode": "one-way",
+            "testnet": False,
+            "credentials": {"api_key_env": "FIXTURE_KEY", "secret_key_env": "FIXTURE_SECRET"},
+        },
+        "cost_model": {
+            "commission": {"enabled": True, "model": "proportional", "rate": 0.0005},
+            "slippage": {"enabled": True, "model": "proportional", "rate": 0.0002},
+            "funding": {"enabled": True},
+        },
+        "execution_policy": {"event_order": "candle_event_order_v1"},
+        "mark_policy": {"policy": "position_worst"},
+        "liquidation_policy": {"maintenance_margin_rate": 0.01},
+        "data": {"dir": "data", "exchange": "binance", "market_type": "crypto"},
+        "runtime": {"directory": str(root), "tick_interval_seconds": 5.0, "orders": "disabled"},
+        "strategies": [
+            {
+                "id": "fixture",
+                "class_name": "FixtureStrategy",
+                "data_requirements": {
+                    "primary_timeframe": "1h",
+                    "informative_timeframes": [],
+                    "required_history_bars": 1000,
+                    "event_timing": "closed-candle-only",
+                },
+                "calendar": "always_open",
+                "strategy_params": {},
+                "capital_weight": 1.0,
+                "stop_loss": "local",
+                "take_profit": "local",
+                "entry_lead_seconds": 0.0,
+                "instruments": ["BTC/USDT:USDT"],
+            }
+        ],
+    }
+
+
+@pytest_asyncio.fixture
+async def runtime(tmp_path):
+    now = datetime.now(UTC)
+    root = tmp_path / "runtime"
+    root.mkdir()
+    path = tmp_path / "bot.json"
+    path.write_text(json.dumps(bot_document(root, tmp_path)))
+    await FileExecutionRepository(root / "checkpoint.json").save_checkpoint(
+        ExecutionCheckpoint(1, 1, now, (), (), (), 0)
+    )
+    SqliteTradeStore(root / "trades.db").close()
+    recorder = RuntimeObservationRecorder()
+    await recorder.started(
+        at=now - timedelta(seconds=20), orders_enabled=False, tick_interval_seconds=5
+    )
+    await recorder.running(at=now)
+    await recorder.tick_started(at=now)
+    await recorder.tick_completed(at=now, counters=RunCounters())
+    # What the run is holding. The engine no longer writes these to the runtime
+    # directory -- the reader stands beside the run instead of at a distance --
+    # so a test that builds the surface has to stand where the run would.
+    _SOURCES["recorder"] = recorder
+    resting(root)
+    _SOURCES["market"] = _UnstartedMarket()
+    _SOURCES["analyzed_rows"] = None
+    return path, root, now
+
+
+#: What the run would be holding. The `operator_reader` fixture fills it, and
+#: `client_for` hands it to the router the way `run_ohlryn_bot` hands it the
+#: live application's own current state.
+_CURRENT: dict = {"document": None}
+
+#: The same idea for the engine's own observation and market state, which the
+#: run holds rather than writes. The `runtime` fixture fills these.
+#:
+#: `analyzed_rows` is the accessor the run answers a chart's window with. It is
+#: not in the document: publishing every strategy's whole retained frame on
+#: every tick is what it replaced, so a test that wants a chart drawn registers
+#: the rows here rather than writing them into the snapshot.
+_SOURCES: dict = {
+    "observations": None,
+    "market": None,
+    "recorder": None,
+    "analyzed_rows": None,
+}
+
+
+def rows_accessor(owned):
+    """Stand where the run stands: slice on the request, refuse what is not ours.
+
+    `owned` maps (strategy_id, instrument_id) to the analysed rows that run
+    holds. Anything else answers `None` -- not this run's -- which is the
+    signal a chart falls back to canonical candles on.
+    """
+
+    def analyzed_rows(strategy_id, instrument_id, *, since=None, limit=0):
+        rows = owned.get((strategy_id, instrument_id))
+        if rows is None:
+            return None
+        if since is not None:
+            rows = [row for row in rows if datetime.fromisoformat(row["date"]) >= since]
+        return rows[-limit:] if limit else rows
+
+    return analyzed_rows
+
+
+def observing(root) -> RuntimeObservationRecorder:
+    """Put a fresh recorder behind the router, and hand it back to drive.
+
+    These cases used to re-shape the run's state by writing `observation.json`
+    and letting the router's file reader pick it up. The run holds that state
+    now, so what they re-shape is which run the router is reading.
+    """
+
+    recorder = RuntimeObservationRecorder()
+    _SOURCES["recorder"] = recorder
+    resting(root)
+    return recorder
+
+
+def resting(root, *orders) -> None:
+    """What the coordinator is holding, for a case that stages resting orders.
+
+    Orders come from the coordinator now, not from the checkpoint it writes.
+    The freshness is the same -- the checkpoint is written on every change --
+    but a test that wants the router to see an order has to put it where the
+    run keeps it.
+    """
+
+    _SOURCES["observations"] = RuntimeObservationReader(
+        root, recorded=_SOURCES["recorder"].observation, orders=lambda: orders
+    )
+
+
+class _UnstartedMarket:
+    """A run whose market capture has not happened yet."""
+
+    def __init__(self):
+        self.snapshot = None
+
+    async def read(self):
+        from ohlryn.application.live.monitoring import not_recorded
+        from ohlryn.application.live.observation import Availability, ObservationValue
+
+        if self.snapshot is None:
+            return not_recorded()
+        return ObservationValue(Availability.AVAILABLE, self.snapshot)
+
+
+def path_of(runtime):
+    """The bot config path the `runtime` fixture wrote, for a case that only needs it."""
+
+    return runtime[0]
+
+
+def client_for(path, **kwargs):
+    from ohlryn.server.webui import create_router
+
+    kwargs.setdefault("current", lambda: _CURRENT["document"])
+    kwargs.setdefault("observations", _SOURCES["observations"])
+    kwargs.setdefault("market", _SOURCES["market"])
+    kwargs.setdefault("analyzed_rows", _SOURCES["analyzed_rows"])
+    app = FastAPI()
+    app.include_router(create_router(path, **kwargs))
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
+
+
+@pytest.mark.asyncio
+async def test_dashboard_uses_canonical_process_and_strategy_metadata(runtime):
+    path, root, _ = runtime
+    # SQLite read-only snapshots may update the WAL read-mark shared memory.
+    files = ("checkpoint.json", "trades.db")
+    before = {name: (root / name).read_bytes() for name in files}
+    async with client_for(path) as client:
+        response = await client.get("/api/v1/vector/bots")
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["bots"][0]["pair"] == "BTC/USDT:USDT"
+    assert result["bots"][0]["config_name"] == "fixture"
+    assert result["bots"][0]["strategy_name"] == "FixtureStrategy"
+    assert result["bots"][0]["timeframe"] == "1h"
+    assert result["bots"][0]["is_running"] is True
+    assert result["bots"][0]["current_price"] is None
+    assert result["account_balance"] is None
+    assert result["open_position_count"] == 0
+    assert result["availability"]["streams"] == "unavailable"
+    assert before == {name: (root / name).read_bytes() for name in files}
+
+
+@pytest.mark.asyncio
+async def test_dashboard_reports_positions_through_a_tick_rather_than_blanking(runtime):
+    """틱이 도는 중에도 포지션이 보인다. 다만 지어낸 값이어서는 안 된다.
+
+    예전에는 틱 중의 읽기가 관측 없음으로 돌아와 화면이 틱마다 비었다. ohlryn
+    `#135` 가 그 규칙을 걷어냈다 — 그건 찢어진 읽기를 관측한 게 아니라 예측한
+    것이었고, 밑의 artifact 들은 그 동안에도 각각 온전했다.
+
+    그래서 이제 확인하는 것은 **값이 관측에서 나왔다는 것**이다. 포지션이 없으면
+    0 이고, 그 0 은 관측이 0 이라고 말해서 0 이다 — 틱이 끝나도 답이 달라지지
+    않는 것이 그 증거다.
+    """
+
+    path, root, now = runtime
+    recorder = observing(root)
+    await recorder.started(at=now, orders_enabled=False, tick_interval_seconds=5)
+    await recorder.running(at=now)
+    await recorder.tick_started(at=now)
+    async with client_for(path) as client:
+        response = await client.get("/api/v1/vector/bots")
+        assert response.status_code == 200, response.text
+        result = response.json()
+        assert result["bots"][0]["is_running"] is True
+        assert result["bots"][0]["position_side"] is None
+        during = result["open_position_count"]
+        assert during == 0
+        assert result["availability"]["positions"] == "available"
+        assert result["bots"][0]["availability"]["position"] == "available"
+        await recorder.tick_completed(at=now, counters=RunCounters())
+        settled = (await client.get("/api/v1/vector/bots")).json()
+        # 틱이 끝났다고 답이 달라지지 않는다 — 둘 다 같은 관측을 읽었다.
+        assert settled["open_position_count"] == during
+        assert settled["availability"]["positions"] == "available"
+
+
+async def publish_market(root, now, *, price_precision=None):
+    from ohlryn.application.live.monitoring import RuntimeMonitorRecorder, StrategyMarketState
+    from ohlryn.data import Candle, CandleFrame
+    from ohlryn.live import AccountBalance
+
+    class Market:
+        balance_currency = "USDT"
+
+        async def get_balance(self):
+            return {"USDT": AccountBalance(1020, 1000, 980, 20, 20)}
+
+        async def get_current_price(self, symbol):
+            return 110
+
+        def get_price_precision(self, symbol):
+            """자릿수를 말하지 않는 거래소가 기본값이다 -- 대부분의 fixture 가 그렇다."""
+
+            return price_precision
+
+        async def get_account_cash_flows(self, start, end):
+            return []
+
+    class Strategy:
+        strategy_id = "fixture"
+
+        def monitor_market_state(self):
+            return StrategyMarketState(
+                "fixture",
+                "1h",
+                1,
+                (
+                    CandleFrame(
+                        "BTC/USDT:USDT",
+                        timedelta(hours=1),
+                        [
+                            Candle(now - timedelta(hours=2), 99, 102, 98, 100, 7),
+                            Candle(now - timedelta(hours=1), 100, 112, 99, 110, 9),
+                        ],
+                    ),
+                ),
+            )
+
+    store = SqliteTradeStore(root / "trades.db")
+    try:
+        recorder = RuntimeMonitorRecorder(store)
+        await recorder.capture(at=now, market=Market(), strategies=[Strategy()])
+        _SOURCES["market"].snapshot = (await recorder.read()).value
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_candles_balance_and_missing_market_are_explicit(runtime):
+    path, root, now = runtime
+    async with client_for(path) as client:
+        absent = await client.get("/api/v1/vector/BTC%2FUSDT%3AUSDT/candles")
+        assert absent.status_code == 503
+        assert absent.json()["detail"]["availability"] == "unavailable"
+        await publish_market(root, now)
+        candles = await client.get(
+            "/api/v1/vector/BTC%2FUSDT%3AUSDT/candles?limit=1&config=fixture"
+        )
+        assert candles.status_code == 200, candles.text
+        assert candles.json() == [
+            {
+                "time": int((now - timedelta(hours=1)).timestamp()),
+                "open": 100,
+                "high": 112,
+                "low": 99,
+                "close": 110,
+                "volume": 9,
+                "indicators": {},
+                "signals": {},
+            }
+        ]
+        incremental = await client.get(
+            "/api/v1/vector/BTC%2FUSDT%3AUSDT/candles"
+            f"?since={int((now - timedelta(hours=2)).timestamp())}"
+        )
+        assert len(incremental.json()) == 2
+        same_bar = await client.get(
+            "/api/v1/vector/BTCUSDT/candles"
+            f"?since={int((now - timedelta(hours=1)).timestamp())}&config=fixture"
+        )
+        assert same_bar.json() == candles.json()
+        balance = await client.get("/api/v1/vector/balance")
+        assert balance.json()["wallet_balance"] == 1000
+        unknown = await client.get("/api/v1/vector/ETHUSDT/candles")
+        assert unknown.status_code == 404
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [0, 1000, 5000])
+async def test_candle_request_from_bot_selection_returns_available_window(runtime, limit):
+    path, root, now = runtime
+    await publish_market(root, now)
+    async with client_for(path) as client:
+        response = await client.get(
+            f"/api/v1/vector/BTCUSDT/candles?limit={limit}&since=0&config=fixture"
+        )
+        assert response.status_code == 200, response.text
+        assert [row["time"] for row in response.json()] == [
+            int((now - timedelta(hours=2)).timestamp()),
+            int((now - timedelta(hours=1)).timestamp()),
+        ]
+        assert (await client.get("/api/v1/vector/BTCUSDT/candles?limit=-1")).status_code == 422
+        assert (await client.get("/api/v1/vector/BTCUSDT/candles?limit=5001")).status_code == 422
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "client_order_id", ["fixture:BTC_USDT_USDT:g:2:L:95", "ohg_0123456789abcdef0123456789abcdef"]
+)
+async def test_pending_grid_order_keeps_ids_remaining_quantity_and_strategy_scope(
+    runtime, client_order_id
+):
+    from ohlryn.live import ExecutionOrderRole, ExecutionOrderSnapshot, ExecutionStatus, OrderSide
+    from ohlryn.models.trade import OrderType
+
+    path, root, now = runtime
+    order = ExecutionOrderSnapshot(
+        client_order_id=client_order_id,
+        order_id="venue-limit",
+        symbol="BTC/USDT:USDT",
+        side=OrderSide.BUY,
+        order_type=OrderType.LIMIT,
+        amount=3,
+        price=95,
+        reduce_only=False,
+        role=ExecutionOrderRole.PRIMARY,
+        strategy_id="fixture",
+        status=ExecutionStatus.PARTIALLY_FILLED,
+        cumulative_filled_quantity=1,
+        cumulative_filled_quote=95,
+        average_fill_price=95,
+        created_at=now,
+        updated_at=now,
+        deadline=now + timedelta(hours=1),
+        cancel_requested_at=None,
+        last_fill_at=now,
+        event_sequence=2,
+        tag="2:L:95",
+    )
+    await FileExecutionRepository(root / "checkpoint.json").save_checkpoint(
+        ExecutionCheckpoint(1, 2, now, (order,), (), (), 0)
+    )
+    resting(root, order)
+    async with client_for(path) as client:
+        response = await client.get("/api/v1/vector/grid_orders")
+        assert response.status_code == 200, response.text
+        assert response.json()[0]["order_id"] == "venue-limit"
+        assert response.json()[0]["amount"] == 2
+        assert response.json()[0]["level"] == 2
+        detail = await client.get("/api/v1/vector/BTCUSDT/detail?config=fixture")
+        assert detail.status_code == 200, detail.text
+        assert detail.json()["active_orders"][0]["client_order_id"] == order.client_order_id
+        assert detail.json()["active_orders"][0]["status"] == "PARTIALLY_FILLED"
+        assert (
+            await client.get("/api/v1/vector/BTCUSDT/detail?config=not-owner")
+        ).status_code == 404
+
+
+async def fill_trade(root, now, *, close=False, reconcile=True, reconcile_funding=True):
+    from ohlryn.application.live.position_ledger import LivePositionLedger
+    from ohlryn.live import OrderSide
+
+    store = SqliteTradeStore(root / "trades.db")
+    try:
+        ledger = LivePositionLedger(store)
+        await ledger.apply_fill(
+            pair="BTC/USDT:USDT",
+            strategy_id="fixture",
+            side=OrderSide.BUY,
+            quantity=2,
+            price=100,
+            at=now - timedelta(hours=2),
+            order_id="entry",
+            client_order_id="entry-client",
+            event_id="entry-event",
+            leverage=10,
+            cumulative_filled_quantity=2,
+            terminal=True,
+        )
+        if close:
+            await ledger.apply_fill(
+                pair="BTC/USDT:USDT",
+                strategy_id="fixture",
+                side=OrderSide.SELL,
+                quantity=2,
+                price=110,
+                at=now - timedelta(hours=1),
+                order_id="exit",
+                client_order_id="exit-client",
+                event_id="exit-event",
+                leverage=10,
+                cumulative_filled_quantity=2,
+                terminal=True,
+            )
+        if reconcile:
+            jobs = await store.claim_due_commission_jobs(
+                now=now, scheduled_before=now, limit=10, lease=timedelta(minutes=1)
+            )
+            for job in jobs:
+                await store.complete_commission_reconcile(
+                    job, exchange="fixture", events=[], observed_at=now
+                )
+        if reconcile_funding:
+            await store.set_reconcile_state(
+                "funding:fixture:account",
+                status="succeeded",
+                updated_at=now,
+                cursor_at=now,
+                last_success_at=now,
+            )
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_position_and_trade_details_use_owned_ledger_with_real_mark_price(runtime):
+    path, root, now = runtime
+    await publish_market(root, now)
+    await fill_trade(root, now)
+    async with client_for(path) as client:
+        positions = await client.get("/api/v1/vector/positions")
+        assert positions.status_code == 200, positions.text
+        position = positions.json()[0]
+        assert position["amount"] == 2 and position["entry_price"] == 100
+        assert position["current_price"] == 110 and position["unrealized_pnl"] == 20
+        assert position["strategy_id"] == "fixture"
+        assert position["orders"][0]["client_order_id"] == "entry-client"
+        detail = await client.get("/api/v1/vector/BTCUSDT/detail?config=fixture")
+        assert detail.status_code == 200, detail.text
+        assert detail.json()["position"] == position
+        history = await client.get("/api/v1/vector/BTCUSDT/trades?config=fixture")
+        assert history.status_code == 200, history.text
+        assert history.json()[0]["is_open"] is True
+        assert history.json()[0]["net_pnl"] is None
+
+
+@pytest.mark.asyncio
+async def test_performance_closed_trades_and_unconfirmed_costs_are_not_fabricated(runtime):
+    path, root, now = runtime
+    await publish_market(root, now)
+    await fill_trade(root, now, close=True)
+    async with client_for(path) as client:
+        trades = await client.get("/api/v1/vector/trades")
+        assert trades.status_code == 200, trades.text
+        assert trades.json()[0]["pnl"] == 20
+        assert trades.json()[0]["net_pnl"] == 20
+        performance = await client.get("/api/v1/vector/performance?strategy_id=fixture")
+        assert performance.status_code == 200, performance.text
+        report = performance.json()
+        assert report["total_pnl"] == 20 and report["trade_count"] == 1
+        assert report["total_unrealized_pnl"] == 0
+        assert report["per_pair"][0]["pair"] == "BTC/USDT:USDT"
+        assert report["monthly_returns"][0]["net_pnl"] == 20
+        assert report["cumulative_pnl"][0]["pnl"] == 20
+        assert report["cost_availability"] == "available"
+        assert report["initial_capital"] is None and report["roi_pct"] is None
+        assert report["capital_basis"] == "unavailable"
+
+
+@pytest.mark.asyncio
+async def test_unknown_costs_leave_gross_history_and_performance_visible(runtime):
+    path, root, now = runtime
+    await publish_market(root, now)
+    await fill_trade(root, now, close=True, reconcile=False)
+    async with client_for(path) as client:
+        response = await client.get("/api/v1/vector/trades")
+        assert response.status_code == 200, response.text
+        trade = response.json()[0]
+        assert trade["pnl"] == 20
+        assert trade["fees"] is None and trade["total_costs"] is None and trade["net_pnl"] is None
+        assert trade["orders"][0]["fees"] is None
+        assert trade["cost_availability"] == "unavailable"
+        response = await client.get("/api/v1/vector/performance")
+        assert response.status_code == 200, response.text
+        report = response.json()
+        assert report["total_pnl"] == 20 and report["trade_count"] == 1
+        assert (
+            report["total_fees"] is None
+            and report["total_costs"] is None
+            and report["net_pnl"] is None
+        )
+        assert report["per_pair"][0]["net_pnl"] is None
+        assert report["monthly_returns"][0]["net_pnl"] is None
+        assert report["cumulative_pnl"] == []
+        assert report["cumulative_pnl_gross"][0]["pnl"] == 20
+        assert report["initial_capital"] is None and report["roi_pct"] is None
+        assert report["capital_basis"] == "unavailable"
+        assert report["cost_availability"] == "unavailable"
+        assert report["availability"]["net_pnl"] == "unavailable"
+
+
+@pytest.mark.asyncio
+async def test_event_logs_have_stable_byte_cursor_and_do_not_expose_raw_payload(runtime):
+    path, root, now = runtime
+    events = root / "events.jsonl"
+    first = {
+        "event_id": "first",
+        "kind": "order_accepted",
+        "severity": "info",
+        "symbol": "BTC/USDT:USDT",
+        "occurred_at": now.isoformat(),
+        "strategy_id": "fixture",
+        "message": "private raw payload",
+    }
+    events.write_text(json.dumps(first) + "\n")
+    async with client_for(path) as client:
+        response = await client.get("/api/v1/vector/logs?limit=1")
+        assert response.status_code == 200, response.text
+        result = response.json()
+        assert result["file_name"] == "events.jsonl (execution events)"
+        assert "first" in result["lines"][0]
+        assert "private raw payload" not in response.text
+        with events.open("a") as target:
+            target.write(json.dumps({**first, "event_id": "second", "severity": "error"}) + "\n")
+        fresh = await client.get(f"/api/v1/vector/logs?cursor={result['cursor']}&level=ERROR")
+        assert len(fresh.json()["lines"]) == 1
+        assert "second" in fresh.json()["lines"][0]
+        repeated = await client.get(f"/api/v1/vector/logs?cursor={fresh.json()['cursor']}")
+        assert repeated.json()["lines"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("level", "expected"),
+    [
+        ("INFO", ["INFO", "WARNING", "ERROR", "CRITICAL"]),
+        ("WARNING", ["WARNING", "ERROR", "CRITICAL"]),
+        ("ERROR", ["ERROR", "CRITICAL"]),
+    ],
+)
+async def test_event_log_minimum_level_includes_critical_with_ui_color_markers(
+    runtime, level, expected
+):
+    path, root, now = runtime
+    events = root / "events.jsonl"
+    records = [
+        {
+            "event_id": severity,
+            "kind": "runtime_event",
+            "severity": severity.lower(),
+            "symbol": "BTC/USDT:USDT",
+            "occurred_at": now.isoformat(),
+        }
+        for severity in ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
+    ]
+    events.write_text("".join(json.dumps(record) + "\n" for record in records))
+    async with client_for(path) as client:
+        response = await client.get(f"/api/v1/vector/logs?level={level}")
+        assert response.status_code == 200, response.text
+        result = response.json()
+        assert [line.split()[1] for line in result["lines"]] == [
+            f"[{severity}]" for severity in expected
+        ]
+        assert result["cursor"] == events.stat().st_size
+        repeated = await client.get(f"/api/v1/vector/logs?level={level}&cursor={result['cursor']}")
+        assert repeated.json()["lines"] == []
+
+
+@pytest.mark.asyncio
+async def test_strategy_metadata_is_configured_source_without_importing_or_creating_strategy(
+    runtime,
+):
+    path, root, _ = runtime
+    source = path.parent / "fixture_strategy.py"
+    source.write_text(
+        'raise RuntimeError("must never import strategy in observer")\n'
+        'class FixtureStrategy:\n    charts = {"main_plot": {"sma": {"color": "blue"}}}\n'
+    )
+    async with client_for(path) as client:
+        response = await client.get("/api/v1/vector/strategy/info")
+        assert response.status_code == 200, response.text
+        info = response.json()[0]
+        assert info["strategy_name"] == "FixtureStrategy"
+        assert info["config_content"]["pairs"] == ["BTC/USDT:USDT"]
+        assert "must never import" in info["strategy_source"]
+        assert info["strategy_file"] == "fixture_strategy.py"
+        for endpoint in ("streams/status", "universe"):
+            response = await client.get(f"/api/v1/vector/{endpoint}")
+            assert response.status_code == 503
+            assert response.json()["detail"]["availability"] == "unavailable"
+
+
+@pytest.mark.asyncio
+async def test_stale_or_missing_runtime_never_looks_empty_and_healthy(runtime):
+    path, root, now = runtime
+    # A run whose last completed tick is an hour behind its own cadence.
+    stale = observing(root)
+    await stale.started(at=now - timedelta(hours=2), orders_enabled=False, tick_interval_seconds=5)
+    await stale.running(at=now - timedelta(hours=1))
+    await stale.tick_started(at=now - timedelta(hours=1))
+    await stale.tick_completed(at=now - timedelta(hours=1), counters=RunCounters())
+    async with client_for(path) as client:
+        response = await client.get("/api/v1/vector/bots")
+        assert response.status_code == 503
+        assert response.json()["detail"]["reason"] == "runtime-stale"
+        # And a run that has observed nothing at all is refused too, rather
+        # than answered empty.
+        observing(root)
+        assert (await client.get("/api/v1/vector/bots")).status_code == 503
+
+
+@pytest.mark.asyncio
+async def test_stale_monitor_values_are_not_presented_as_current(runtime):
+    path, root, now = runtime
+    await publish_market(root, now - timedelta(hours=1))
+    async with client_for(path) as client:
+        dashboard = await client.get("/api/v1/vector/bots")
+        assert dashboard.status_code == 200
+        assert dashboard.json()["bots"][0]["current_price"] is None
+        assert dashboard.json()["account_balance"] is None
+        assert (await client.get("/api/v1/vector/balance")).status_code == 503
+
+
+@pytest.mark.asyncio
+async def test_performance_selection_does_not_depend_on_unrelated_unknown_costs(runtime):
+    from ohlryn.models.trade import PositionSide, Trade
+
+    path, root, now = runtime
+    await publish_market(root, now)
+    await fill_trade(root, now, close=True)
+    store = SqliteTradeStore(root / "trades.db")
+    try:
+        await store.save_trade(
+            Trade(
+                pair="ETH/USDT:USDT",
+                strategy_id="other",
+                side=PositionSide.LONG,
+                entry_date=now - timedelta(days=4),
+                entry_price=50,
+                stake_amount=50,
+                amount=1,
+                leverage=1,
+                is_open=False,
+                # 하루 전이 아니라 사흘 전이다. `fill_trade`는 `now - 1시간`에
+                # 청산하는데, UTC 자정 직후에는 그것이 전날로 넘어가 "하루 전"
+                # 거래와 같은 날짜 버킷으로 합쳐진다 — 그러면 이 테스트는
+                # 하루 중 한 시간 동안만 실패한다.
+                exit_date=now - timedelta(days=3),
+                exit_price=40,
+                pnl=-10,
+            )
+        )
+    finally:
+        store.close()
+    async with client_for(path) as client:
+        selected = await client.get("/api/v1/vector/performance?strategy_id=fixture")
+        assert selected.status_code == 200, selected.text
+        assert selected.json()["net_pnl"] == 20
+        assert selected.json()["available_strategies"] == ["fixture", "other"]
+        overall = await client.get("/api/v1/vector/performance")
+        assert overall.status_code == 200, overall.text
+        assert overall.json()["total_pnl"] == 10
+        assert overall.json()["net_pnl"] is None
+        assert [p["net_pnl"] for p in overall.json()["per_pair"]] == [20, None]
+        assert [p["cost_availability"] for p in overall.json()["per_pair"]] == [
+            "available",
+            "unavailable",
+        ]
+        assert [p["net_pnl"] for p in overall.json()["daily_returns"]] == [None, 20]
+        by_pair = await client.get("/api/v1/vector/performance?pair=BTC%2FUSDT%3AUSDT")
+        assert by_pair.status_code == 200, by_pair.text
+        assert by_pair.json()["net_pnl"] == 20
+
+
+@pytest.mark.asyncio
+async def test_open_position_remains_visible_with_unconfirmed_commission(runtime):
+    path, root, now = runtime
+    await publish_market(root, now)
+    await fill_trade(root, now, reconcile=False)
+    async with client_for(path) as client:
+        response = await client.get("/api/v1/vector/positions")
+        assert response.status_code == 200, response.text
+        position = response.json()[0]
+        assert position["unrealized_pnl"] == 20
+        assert position["orders"][0]["fees"] is None
+        assert position["cost_availability"] == "unavailable"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("updating", [False, True])
+async def test_pause_projection_uses_only_the_public_control_reader(runtime, monkeypatch, updating):
+    import sys
+    from types import ModuleType
+
+    path, root, now = runtime
+    if updating:
+        recorder = observing(root)
+        await recorder.started(at=now, orders_enabled=False, tick_interval_seconds=5)
+        await recorder.running(at=now)
+        await recorder.tick_started(at=now)
+    module = ModuleType("ohlryn.application.live.control")
+
+    def read_control_status(runtime_directory):
+        assert runtime_directory == root
+        return {"enabled": True, "paused": True, "runner_updated_at": None}
+
+    module.read_control_status = read_control_status
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    async with client_for(path) as client:
+        response = await client.get("/api/v1/vector/bots")
+        assert response.status_code == 200, response.text
+        assert response.json()["bots"][0]["is_running"] is False
+        assert response.json()["control_enabled"] is True
+
+        def unreadable(*args):
+            raise ValueError("control-state-invalid")
+
+        module.read_control_status = unreadable
+        rejected = await client.get("/api/v1/vector/bots")
+        assert rejected.status_code == 503
+        assert rejected.json()["detail"]["section"] == "control"
+
+
+@pytest.mark.asyncio
+async def test_the_installed_reader_reads_pause_state_without_writing_to_the_ledger(runtime):
+    """제어 상태는 그 명령이 만들 주문과 같은 원장에서 읽는다.
+
+    별도 control 디렉터리를 가리킬 일이 없으므로 다른 runtime을 집는 경로도 없다 —
+    막던 실수가 구조적으로 사라졌다. 남은 성질은 조회가 원장을 쓰지 않는다는 것이다.
+    """
+    from ohlryn.application.live.control import ControlStore
+
+    path, root, _ = runtime
+    async with client_for(path) as client:
+        assert (await client.get("/api/v1/vector/bots")).json()["bots"][0]["is_running"] is True
+
+        ControlStore(root).set_paused(True)
+        before = (root / "trades.db").read_bytes()
+        paused = await client.get("/api/v1/vector/bots")
+        assert paused.status_code == 200, paused.text
+        assert paused.json()["bots"][0]["is_running"] is False
+        assert paused.json()["control"]["paused"] is True
+        assert (root / "trades.db").read_bytes() == before
+
+        ControlStore(root).set_paused(False)
+        assert (await client.get("/api/v1/vector/bots")).json()["bots"][0]["is_running"] is True
+
+
+@pytest.mark.asyncio
+async def test_risk_references_preserve_metadata_and_trade_filters_without_claiming_runtime_state(
+    runtime,
+):
+    from ohlryn.models.trade import PositionSide, Trade
+
+    path, root, now = runtime
+    references = root.parent / "references"
+    references.mkdir()
+    trade = Trade(
+        pair="BTC/USDT:USDT",
+        strategy_id="fixture",
+        side=PositionSide.LONG,
+        entry_date=now - timedelta(days=2),
+        entry_price=100,
+        stake_amount=100,
+        amount=1,
+        leverage=1,
+        is_open=False,
+        exit_date=now - timedelta(days=1),
+        exit_price=110,
+        pnl=10,
+    )
+    managed = Trade.from_dict(trade.to_dict())
+    managed.set_custom_data("risk_scale", 0.5)
+    document = {
+        "generated_at": now.isoformat(),
+        "data_end": (now - timedelta(days=1)).isoformat(),
+        "trades": [trade.to_dict()],
+        "risk_managed_trades": [managed.to_dict()],
+        "trade_mdd": -3.25,
+        "equity_curve": [{"equity": 1000}, {"equity": 1100}, {"equity": 1080}],
+    }
+    reference = references / "fixture.ref.json"
+    reference.write_text(json.dumps(document))
+    before = reference.read_bytes()
+    async with client_for(path, reference_directory=references) as client:
+        response = await client.get(
+            "/api/v1/vector/risk_status?config=fixture&pair=BTCUSDT&include_trades=both"
+        )
+        assert response.status_code == 200, response.text
+        status = response.json()
+        assert status["strategy_id"] == "fixture" and status["has_reference"] is True
+        assert status["enabled"] is None and status["state"] == "unavailable"
+        assert status["scale"] is None and status["drawdown_pct"] is None
+        assert status["equity"] is None and status["peak"] is None
+        assert status["availability"]["runtime"] == "unavailable"
+        assert status["ref_generated_at"] == document["generated_at"]
+        assert status["ref_data_end"] == document["data_end"]
+        assert status["reference_drawdown_pct"] == -3.25
+        assert status["reference_drawdown_basis"] == "trade_mdd"
+        assert status["reference_equity"] == 1080 and status["reference_peak"] == 1100
+        assert status["reference_trade_count"] == 1
+        assert status["vanilla_trades"][0]["pnl"] == 10
+        assert status["simulated_trades"][0]["flags"] == ["simulated", "defensive"]
+        for step, present, absent in (
+            ("step1", "vanilla_trades", "simulated_trades"),
+            ("step2", "simulated_trades", "vanilla_trades"),
+        ):
+            single = (
+                await client.get(f"/api/v1/vector/risk_status?config=fixture&include_trades={step}")
+            ).json()
+            assert len(single[present]) == 1 and single[absent] is None
+        all_statuses = (await client.get("/api/v1/vector/risk_status")).json()
+        assert len(all_statuses) == 1 and all_statuses[0]["vanilla_trades"] is None
+        other_pair = (
+            await client.get("/api/v1/vector/risk_status?pair=ETHUSDT&include_trades=both")
+        ).json()
+        assert other_pair[0]["vanilla_trades"] == [] and other_pair[0]["simulated_trades"] == []
+        assert (await client.get("/api/v1/vector/risk_status?config=other")).status_code == 404
+        assert (
+            await client.get("/api/v1/vector/risk_status?include_trades=invalid")
+        ).status_code == 422
+    assert reference.read_bytes() == before
+
+
+@pytest.mark.asyncio
+async def test_risk_reference_absence_corruption_and_escape_are_explicit(runtime):
+    path, root, _ = runtime
+    references = root.parent / "references"
+    async with client_for(path) as client:
+        status = (await client.get("/api/v1/vector/risk_status?config=fixture")).json()
+        assert status["has_reference"] is None
+        assert status["state"] == "unavailable"
+        assert status["reference_reason"] == "reference-directory-not-configured"
+    async with client_for(path, reference_directory=references) as client:
+        status = (await client.get("/api/v1/vector/risk_status?config=fixture")).json()
+        assert status["has_reference"] is False
+        assert status["reference_reason"] == "reference-not-found"
+        assert not references.exists()
+        references.mkdir()
+        reference = references / "fixture.ref.json"
+        for document in (
+            '{"trades": [null]}',
+            '{"trades": [], "trade_mdd": NaN}',
+            '{"broken": true}',
+        ):
+            reference.write_text(document)
+            response = await client.get(
+                "/api/v1/vector/risk_status?config=fixture&include_trades=both"
+            )
+            assert response.status_code == 503, response.text
+        reference.unlink()
+        outside = root.parent / "outside.json"
+        outside.write_text('{"trades": []}')
+        reference.symlink_to(outside)
+        assert (await client.get("/api/v1/vector/risk_status?config=fixture")).status_code == 503
+        reference.unlink()
+        reference.write_text('{"trades": []}')
+        empty = (
+            await client.get("/api/v1/vector/risk_status?config=fixture&include_trades=both")
+        ).json()
+        assert empty["has_reference"] is True and empty["reference_trade_count"] == 0
+        assert empty["vanilla_trades"] == [] and empty["simulated_trades"] == []
+        assert empty["reference_equity"] is None and empty["reference_peak"] is None
+        assert empty["reference_drawdown_pct"] is None
+
+
+@pytest.fixture
+def operator_history(runtime):
+    """The analysed rows `read_history` serves.
+
+    The snapshot states only how many there are, so a test that wants to change
+    what the chart shows changes them here rather than through the snapshot.
+    """
+
+    _, _, now = runtime
+    return [
+        {
+            "date": (now - timedelta(hours=1)).isoformat(),
+            "open": 100,
+            "high": 112,
+            "low": 99,
+            "close": 111,
+            "volume": 9,
+            "dynamic_line": 105,
+            "enter_long": True,
+            "exit_short": None,
+        }
+    ]
+
+
+@pytest.fixture
+def operator_reader(runtime, operator_history):
+    _, _root, now = runtime
+    rows = operator_history
+    data = {
+        "captured_at": now.isoformat(),
+        "strategies": [
+            {
+                "strategy_id": "fixture",
+                "charts": {"main_plot": {"dynamic_line": {"color": "blue"}}},
+                "instruments": [
+                    {
+                        "instrument_id": "BTC/USDT:USDT",
+                        "timeframe": "1h",
+                        "as_of": now.isoformat(),
+                        "columns": list(rows[0]),
+                        # driver 는 종목마다 이것을 싣는다. 빼 두면 대표 assertion 들이
+                        # 프로덕션이 타지 않는 전략 단위 fall-through 를 검사하게 된다.
+                        "charts": {"main_plot": {"dynamic_line": {"color": "blue"}}},
+                    }
+                ],
+                "selection": {
+                    "capability": "candle",
+                    "dynamic_universe": False,
+                    "instruments": ["BTC/USDT:USDT"],
+                    "candidates": [],
+                    "selected": [],
+                    "held": [],
+                },
+            }
+        ],
+        "streams": {},
+        "risk": {"enabled": False, "status": "disabled", "strategies": []},
+    }
+    # 이 문서가 곧 run의 현재 상태다. 저장본을 흉내 내던 가짜 모듈은 그 저장본이
+    # 없어지면서 함께 갔다 — 이제 조회는 도는 루프가 들고 있는 참조를 읽는다.
+    #
+    # 행 자체는 문서에 없다. 문서는 분석의 모양(열과 as_of)만 싣고, 창은 물을 때
+    # run이 잘라 준다 — 그래서 여기서도 접근자로 등록한다.
+    _CURRENT["document"] = data
+    _SOURCES["analyzed_rows"] = rows_accessor({("fixture", "BTC/USDT:USDT"): rows})
+    try:
+        yield data
+    finally:
+        _CURRENT["document"] = None
+        _SOURCES["analyzed_rows"] = None
+
+
+@pytest.mark.asyncio
+async def test_native_analyzed_history_and_dynamic_charts_are_served_without_reexecuting_strategy(
+    runtime, operator_reader, operator_history
+):
+    path, root, now = runtime
+    await publish_market(root, now)
+    (path.parent / "fixture_strategy.py").write_text(
+        'raise RuntimeError("do not import")\nclass FixtureStrategy: pass\n'
+    )
+    async with client_for(path) as client:
+        detail = await client.get("/api/v1/vector/BTCUSDT/detail?config=fixture")
+        assert detail.status_code == 200, detail.text
+        assert detail.json()["chart_config"] == operator_reader["strategies"][0]["charts"]
+        candles = await client.get("/api/v1/vector/BTCUSDT/candles?config=fixture&limit=0")
+        assert candles.status_code == 200, candles.text
+        row = candles.json()[0]
+        assert row["close"] == 111 and row["indicators"] == {"dynamic_line": 105}
+        assert row["signals"] == {
+            "enter_long": True,
+            "enter_short": None,
+            "exit_long": None,
+            "exit_short": None,
+        }
+        operator_history[0]["dynamic_line"] = 107
+        updated = await client.get(
+            f"/api/v1/vector/BTCUSDT/candles?since={row['time']}&config=fixture"
+        )
+        assert updated.json()[0]["indicators"]["dynamic_line"] == 107
+        info = (await client.get("/api/v1/vector/strategy/info")).json()[0]
+        assert info["chart_config"] == detail.json()["chart_config"]
+        instrument = operator_reader["strategies"][0]["instruments"][0]
+        instrument["charts"] = {"main_plot": {"pair_only": {"color": "red"}}}
+        operator_history[0]["pair_only"] = 108
+        pair_detail = (await client.get("/api/v1/vector/BTCUSDT/detail?config=fixture")).json()
+        pair_candles = (await client.get("/api/v1/vector/BTCUSDT/candles?config=fixture")).json()
+        assert pair_detail["chart_config"] == instrument["charts"]
+        assert pair_candles[0]["indicators"] == {"pair_only": 108}
+
+
+@pytest.mark.asyncio
+async def test_native_stream_subscription_facts_and_disabled_risk_are_visible(
+    runtime, operator_reader
+):
+    path, _, _ = runtime
+    operator_reader["streams"] = {
+        "market": {
+            "availability": "available",
+            "connection_state": "connected",
+            "registered": ["btc", "eth"],
+            "active": ["btc"],
+            "pending": ["eth"],
+            "failed": {},
+            "expected": ["btc", "eth"],
+            "missing_expected": ["eth"],
+        },
+        "orders": {
+            "availability": "available",
+            "connection_state": "reconnecting",
+            "registered": ["orders"],
+            "active": [],
+            "pending": [],
+            "failed": {"orders": "connection-interrupted"},
+            "expected": ["orders"],
+            "missing_expected": ["orders"],
+        },
+    }
+    async with client_for(path) as client:
+        response = await client.get("/api/v1/vector/streams/status")
+        assert response.status_code == 200, response.text
+        streams = response.json()
+        assert streams[0]["stream_type"] == "market" and streams[0]["active"] == ["btc"]
+        assert streams[0]["missing_expected"] == ["eth"]
+        assert streams[1]["connection_state"] == "reconnecting" and streams[1]["failed"] == [
+            "orders"
+        ]
+        dashboard = (await client.get("/api/v1/vector/bots")).json()
+        assert (
+            dashboard["streams"] == streams and dashboard["availability"]["streams"] == "available"
+        )
+        risk = (await client.get("/api/v1/vector/risk_status?config=fixture")).json()
+        assert risk["enabled"] is False and risk["state"] == "disabled"
+        assert risk["availability"]["runtime"] == "available"
+        assert risk["drawdown_pct"] is None and risk["scale"] is None
+
+
+@pytest.mark.asyncio
+async def test_native_universe_keeps_policy_selection_and_held_instruments_without_fills(
+    runtime, operator_reader
+):
+    path, _, now = runtime
+    strategy = operator_reader["strategies"][0]
+    selected = {
+        "instrument_id": "BTC/USDT:USDT",
+        "side": "long",
+        "entry_price": 100,
+        "tag": None,
+        "ranking_data": {"_sampletrend": 0.75, "_avg_dollar_volume": 1000000},
+        "selected": True,
+    }
+    excluded = {
+        "instrument_id": "ETH/USDT:USDT",
+        "side": "short",
+        "entry_price": 50,
+        "tag": None,
+        "ranking_data": {"_sampletrend": -0.1},
+        "selected": False,
+    }
+    strategy["selection"] = {
+        "capability": "cross_sectional",
+        "dynamic_universe": True,
+        "instruments": ["BTC/USDT:USDT", "ETH/USDT:USDT"],
+        "captured_at": now.isoformat(),
+        "universe_snapshot_identity": "selection-1",
+        "candidates": [selected, excluded],
+        "selected": [selected],
+        "held": [{"instrument_id": "ETH/USDT:USDT", "side": "short", "amount": 1}],
+        "last_rebalance": None,
+    }
+    document = json.loads(path.read_text())
+    # Keep the configured fixed list: cross-sectional capability comes from the
+    # runtime, not from the shape of the config.
+    assert "instrument_universe" not in document["strategies"][0]
+    async with client_for(path) as client:
+        response = await client.get("/api/v1/vector/universe")
+        assert response.status_code == 200, response.text
+        result = response.json()
+        assert result["universe_snapshot_identity"] == "selection-1"
+        assert result["entries"][0]["score"] == 0.75 and result["entries"][0]["side"] == "LONG"
+        assert result["entries"][0]["is_position"] is False
+        assert result["entries"][0]["sl_exited"] is None
+        assert result["entries"][1]["is_position"] is True and result["entries"][1]["side"] is None
+        assert result["entries"][1]["avg_dollar_volume"] is None
+        assert result["last_rebalance"] is None and result["rebalanced_today"] is None
+        dashboard = (await client.get("/api/v1/vector/bots")).json()
+        assert [b["pair"] for b in dashboard["bots"]] == ["BTC/USDT:USDT", "ETH/USDT:USDT"]
+        assert all(b["is_cross_sectional"] for b in dashboard["bots"])
+
+
+@pytest.mark.asyncio
+async def test_runtime_logs_come_from_the_run_own_log_file(runtime, operator_reader):
+    """로그는 이제 런타임 디렉터리의 파일에서 온다.
+
+    같은 텍스트가 stdout으로도 나가 service manager의 journal에 들어간다.
+    화면이 읽는 것은 파일 쪽이고, 커서는 바이트 오프셋이다.
+    """
+    from ohlryn.server.webui.router import RUNTIME_LOG_NAME
+
+    path, root, now = runtime
+    (root / RUNTIME_LOG_NAME).write_text(
+        f"[{now.isoformat()}] [INFO] routine\n"
+        f"[{now.isoformat()}] [CRITICAL] restart failed token=[REDACTED]\n",
+        encoding="utf-8",
+    )
+    async with client_for(path) as client:
+        response = await client.get("/api/v1/vector/logs?level=ERROR")
+        assert response.status_code == 200, response.text
+        result = response.json()
+        assert result["file_name"] == RUNTIME_LOG_NAME
+        assert result["cursor_kind"] == "byte_offset"
+        assert "[CRITICAL] restart failed token=[REDACTED]" in result["lines"][0]
+        assert "routine" not in "".join(result["lines"])
+        assert result["truncated"] is False
+        repeated = await client.get(f"/api/v1/vector/logs?level=ERROR&cursor={result['cursor']}")
+        assert repeated.json()["lines"] == [] and repeated.json()["cursor"] == result["cursor"]
+
+
+@pytest.mark.asyncio
+async def test_universe_defaults_to_sorted_strategy_and_lists_empty_cross_sectional_strategies(
+    runtime, operator_reader
+):
+    from copy import deepcopy
+
+    path, _, _ = runtime
+    document = json.loads(path.read_text())
+    template = document["strategies"][0]
+    document["strategies"] = [
+        {**template, "id": name, "capital_weight": 0.5} for name in ("zeta", "alpha")
+    ]
+    path.write_text(json.dumps(document))
+    observed = operator_reader["strategies"][0]
+    operator_reader["strategies"] = []
+    for name in ("zeta", "alpha"):
+        row = deepcopy(observed)
+        row["strategy_id"] = name
+        row["selection"]["capability"] = "cross_sectional"
+        operator_reader["strategies"].append(row)
+    async with client_for(path) as client:
+        default = await client.get("/api/v1/vector/universe")
+        assert default.status_code == 200, default.text
+        assert default.json()["strategy_id"] == "alpha"
+        assert default.json()["strategies"] == ["alpha", "zeta"]
+        assert default.json()["entries"] == []
+        selected = (await client.get("/api/v1/vector/universe?config=zeta")).json()
+        assert selected["strategy_id"] == "zeta" and selected["strategies"] == ["alpha", "zeta"]
+        assert (await client.get("/api/v1/vector/universe?config=missing")).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_risk_projection_uses_each_strategy_enabled_state_and_actual_policy_thresholds(
+    runtime, operator_reader
+):
+    path, _, now = runtime
+    row = {
+        "strategy_id": "fixture",
+        "enabled": False,
+        "state": None,
+        "entry_scale": 1,
+        "should_close": False,
+        "as_of": now.isoformat(),
+        "current_value": None,
+        "peak_value": None,
+        "drawdown_pct": None,
+        "reason": "policy-not-configured",
+    }
+    operator_reader["risk"] = {"enabled": True, "strategies": [row]}
+    async with client_for(path) as client:
+        disabled = (await client.get("/api/v1/vector/risk_status?config=fixture")).json()
+        assert disabled["enabled"] is False and disabled["state"] == "disabled"
+        assert disabled["risk_reason"] == "policy-not-configured"
+        row.update(
+            enabled=True,
+            state="blocked",
+            entry_scale=0,
+            current_value=700,
+            peak_value=1000,
+            drawdown_pct=-30,
+            reason=None,
+            defensive_trigger_pct=10,
+            cb_trigger_pct=20,
+            cb_resume_pct=10,
+            ref_data_end="2026-01-01T00:00:00+00:00",
+            ref_generated_at="2026-01-02T00:00:00+00:00",
+        )
+        enabled = (await client.get("/api/v1/vector/risk_status?config=fixture")).json()
+        assert enabled["state"] == "blocked" and enabled["scale"] == 0
+        assert enabled["drawdown_pct"] == -30 and enabled["drawdown_unit"] == "percentage_points"
+        assert enabled["cb_trigger_pct"] == 20 and enabled["defensive_trigger_pct"] == 10
+        assert enabled["ref_generated_at"] == row["ref_generated_at"]
+
+
+@pytest.mark.asyncio
+async def test_funding_without_reconciliation_provenance_is_unknown_not_zero(runtime):
+    path, root, now = runtime
+    await publish_market(root, now)
+    await fill_trade(root, now, close=True, reconcile=True, reconcile_funding=False)
+    async with client_for(path) as client:
+        trade = (await client.get("/api/v1/vector/trades")).json()[0]
+        assert trade["fees"] == 0
+        assert trade["funding_fee"] is None
+        assert trade["total_costs"] is None
+        report = (await client.get("/api/v1/vector/performance")).json()
+        assert report["total_funding_fee"] is None
+        assert report["net_pnl"] is None
+        assert report["total_pnl"] == 20
+
+
+@pytest.mark.asyncio
+async def test_active_native_risk_remains_visible_when_reference_reload_is_rejected(
+    runtime, operator_reader
+):
+    path, root, now = runtime
+    references = root.parent / "references"
+    references.mkdir()
+    (references / "fixture.ref.json").write_text("invalid replacement")
+    operator_reader["risk"] = {
+        "enabled": True,
+        "strategies": [
+            {
+                "strategy_id": "fixture",
+                "enabled": True,
+                "state": "blocked",
+                "entry_scale": 0,
+                "current_value": 700,
+                "peak_value": 1000,
+                "drawdown_pct": -30,
+                "as_of": now.isoformat(),
+                "cb_trigger_pct": 20,
+                "ref_generated_at": "last-good",
+            }
+        ],
+    }
+    async with client_for(path, reference_directory=references) as client:
+        response = await client.get("/api/v1/vector/risk_status?config=fixture&include_trades=both")
+    assert response.status_code == 200, response.text
+    row = response.json()
+    assert row["state"] == "blocked" and row["scale"] == 0
+    assert row["cb_trigger_pct"] == 20 and row["ref_generated_at"] == "last-good"
+    assert row["availability"] == {"runtime": "available", "reference": "unavailable"}
+    assert row["reference_reason"] == "reference-artifact-unreadable-or-invalid"
+    assert row["vanilla_trades"] is None and row["simulated_trades"] is None
+
+
+@pytest.mark.asyncio
+async def test_unrecorded_selection_is_unavailable_and_still_shows_held_instruments(
+    runtime, operator_reader
+):
+    """재시작 직후부터 다음 리밸런싱까지 선정 기록이 없다 — 그건 빈 유니버스가 아니다.
+
+    driver는 후보가 실제로 signal한 tick에만 ranked candidates를 채우고 durable하게
+    복원하지 않는다. 그 창에서 candidates만 보고 화면을 그리면 보유 종목까지 사라진다.
+    """
+    path, _, now = runtime
+    strategy = operator_reader["strategies"][0]
+    strategy["selection"] = {
+        "capability": "cross_sectional",
+        "dynamic_universe": True,
+        "instruments": ["BTC/USDT:USDT", "ETH/USDT:USDT"],
+        "captured_at": None,
+        "universe_snapshot_identity": None,
+        "candidates": [],
+        "selected": [],
+        "held": [{"instrument_id": "ETH/USDT:USDT", "side": "short", "amount": 1}],
+        "last_rebalance": None,
+    }
+    async with client_for(path) as client:
+        result = (await client.get("/api/v1/vector/universe")).json()
+        assert result["availability"]["selection"] == "unavailable"
+        assert result["reason"] == "selection-not-recorded"
+        assert result["open_positions"] == 1
+        # 보유 종목은 선정 기록 없이도 원장에서 확인된 사실이므로 사라지면 안 된다.
+        assert [row["pair"] for row in result["entries"]] == ["ETH/USDT:USDT"]
+        assert result["entries"][0]["is_position"] is True
+        assert result["entries"][0]["score"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_universe_instrument_that_is_not_selected_or_held_is_unavailable_not_a_crash(
+    runtime, operator_reader
+):
+    """동적 유니버스에는 있지만 지금 고르지도 들고 있지도 않은 종목의 상세.
+
+    대시보드는 선정/보유만 싣고 selection은 유니버스 전체를 해석하므로 둘이 어긋난다.
+    availability 봉투 없는 500은 소비자가 "무슨 일이 일어났는지"를 알 수 없게 만든다.
+    """
+    path, _, now = runtime
+    strategy = operator_reader["strategies"][0]
+    strategy["selection"] = {
+        "capability": "cross_sectional",
+        "dynamic_universe": True,
+        "instruments": ["BTC/USDT:USDT", "ETH/USDT:USDT"],
+        "captured_at": now.isoformat(),
+        "universe_snapshot_identity": "selection-1",
+        "candidates": [],
+        "selected": [],
+        "held": [],
+        "last_rebalance": None,
+    }
+    async with client_for(path) as client:
+        response = await client.get("/api/v1/vector/ETH/USDT:USDT/detail")
+        assert response.status_code == 503, response.text
+        assert response.json()["detail"]["reason"] == "instrument-not-selected"
+
+
+@pytest.mark.asyncio
+async def test_a_runtime_risk_entry_missing_a_declared_field_does_not_kill_the_whole_report(
+    runtime, operator_reader
+):
+    """ohlryn pin이 올라가며 risk DTO의 키 하나가 빠져도 /risk_status 전체가 죽지 않는다.
+
+    merge_risk는 엔드포인트의 try 밖에서 돌아 참조 자료가 멀쩡해도 같이 500이 된다.
+    """
+    path, _, now = runtime
+    operator_reader["risk"] = {
+        "enabled": True,
+        "strategies": [
+            {
+                "strategy_id": "fixture",
+                "enabled": True,
+                "state": "normal",
+                "should_close": False,
+                "as_of": now.isoformat(),
+                "current_value": 100,
+                "peak_value": 100,
+                "drawdown_pct": 0,
+                "reason": None,
+                # entry_scale이 빠졌다 — 계약이 어긋난 쪽이다.
+            }
+        ],
+    }
+    async with client_for(path) as client:
+        response = await client.get("/api/v1/vector/risk_status?config=fixture")
+        assert response.status_code == 200, response.text
+        row = response.json()
+        assert row["state"] == "unavailable"
+        assert row["scale"] is None
+        assert row["availability"]["runtime"] == "unavailable"
+
+
+@pytest.mark.asyncio
+async def test_the_answer_comes_from_what_the_run_is_holding(runtime, operator_reader):
+    """조회는 run이 건넨 문서를 그대로 답한다.
+
+    저장본을 읽지 않는다는 것은 이제 테스트가 지킬 성질이 아니라 구조다 —
+    읽을 저장본이 없다. 남은 것은 건넨 값이 나오는가다.
+    """
+    from ohlryn.server.webui.operator import streams as operator_streams
+
+    path, _root, _now = runtime
+    live = {
+        **operator_reader,
+        "streams": {
+            "market": {"availability": "available", "connection_state": "read-from-the-run"}
+        },
+    }
+
+    async with client_for(path, current=lambda: live) as client:
+        response = await client.get("/api/v1/vector/streams/status")
+
+    assert response.status_code == 200, response.text
+    assert operator_streams(operator_reader) == []
+    assert [entry["connection_state"] for entry in response.json()] == ["read-from-the-run"]
+
+
+@pytest.mark.asyncio
+async def test_a_run_that_has_not_finished_a_tick_says_so(runtime, operator_reader):
+    """tick을 하나도 못 끝낸 run의 답은 빈 문서가 아니라 '없음'이다."""
+
+    path, _root, _now = runtime
+
+    async with client_for(path, current=lambda: None) as client:
+        response = await client.get("/api/v1/vector/streams/status")
+
+    assert response.status_code == 503, response.text
+    assert response.json()["detail"]["reason"] == "stream-state-not-recorded"
+
+
+@pytest.mark.asyncio
+async def test_the_chart_is_drawn_from_the_rows_the_run_is_already_holding(
+    runtime, operator_reader, operator_history
+):
+    """분석된 봉은 run이 이미 들고 있다. `since`/`limit`은 요청 때 좁힌다.
+
+    어떤 요청이 어떻게 잘라 갔는지에 맞춰 두 번째 사본을 두면, 그 사본이 곧
+    다른 질문에는 틀린 답이 된다.
+    """
+    path, _root, now = runtime
+
+    async with client_for(path) as client:
+        response = await client.get("/api/v1/vector/BTCUSDT/candles?config=fixture")
+        ahead = await client.get(
+            f"/api/v1/vector/BTCUSDT/candles?config=fixture&since={int(now.timestamp()) + 3600}"
+        )
+
+    assert response.status_code == 200, response.text
+    assert [row["close"] for row in response.json()] == [111]
+    # 원장 그대로가 아니라 분석된 행이라는 증거: raw 폴백에는 signals가 없다.
+    assert response.json()[0]["signals"]["enter_long"] is True
+    assert ahead.json() == []
+
+
+@pytest.mark.asyncio
+async def test_the_ledger_stays_readable_while_a_tick_is_in_flight(runtime, operator_reader):
+    """tick이 도는 중에도 원장은 읽힌다.
+
+    러너는 tick이 도는 동안 자기 상태를 `updating`으로 선언하고, 그 선언은
+    간격의 절반가량을 차지한다. 조회가 그 선언만 보고 실패하면 디스크에
+    멀쩡히 있는 원장을 두고 네 번에 한 번꼴로 "연결 끊김"이 뜬다.
+
+    프로세스가 하나가 되면서 그 선언이 답하던 질문("다른 프로세스가 쓰는 중인가")
+    자체가 사라졌다.
+    """
+    path, root, now = runtime
+    await fill_trade(root, now, close=False)
+    await publish_market(root, now)
+
+    recorder = observing(root)
+    await recorder.started(at=now, orders_enabled=False, tick_interval_seconds=5)
+    await recorder.running(at=now)
+    await recorder.tick_started(at=now)  # 이 시점부터 status는 `updating`이다
+
+    async with client_for(path) as client:
+        trades = await client.get("/api/v1/vector/trades")
+        positions = await client.get("/api/v1/vector/positions")
+
+    assert trades.status_code == 200, trades.text
+    assert positions.status_code == 200, positions.text
+    assert [row["pair"] for row in positions.json()] == ["BTC/USDT:USDT"]
+
+
+@pytest.mark.asyncio
+async def test_a_stopped_run_can_still_show_what_it_traded(runtime, operator_reader):
+    """멈춘 run의 거래 내역은 그때 가장 보고 싶은 것이다.
+
+    이건 원래도 되던 동작이고, 프로세스 상태 확인을 걷어내면서 깨지지 않았음을
+    고정한다. 거래는 durable fact이라 그것을 남긴 프로세스가 살아 있는지와
+    무관하다.
+    """
+    path, root, now = runtime
+    await fill_trade(root, now, close=True)
+
+    recorder = observing(root)
+    await recorder.started(at=now, orders_enabled=False, tick_interval_seconds=5)
+    await recorder.running(at=now)
+    from ohlryn.application.live.observation import RunCounters
+
+    await recorder.stopped(at=now, counters=RunCounters())
+
+    async with client_for(path) as client:
+        response = await client.get("/api/v1/vector/trades")
+
+    assert response.status_code == 200, response.text
+    assert [row["pair"] for row in response.json()] == ["BTC/USDT:USDT"]
+
+
+@pytest.mark.asyncio
+async def test_the_bot_app_serves_the_screen_beside_its_own_observation_routes(runtime):
+    """한 프로세스가 자기 API 와 자기 화면의 API 를 함께 서빙한다.
+
+    번역 계층이 프로세스 경계를 넘으려고 존재했는데 그 경계가 없어졌다. 여기서
+    고정하는 것은 두 표면이 같은 앱 위에 있고, 앱을 세울 때 화면 쪽이 엔진 쪽을
+    가리지 않는다는 것이다.
+    """
+
+    from ohlryn.server.app import create_app
+
+    path, root, now = runtime
+    await publish_market(root, now)
+    app = create_app(
+        "fixture-runtime",
+        root,
+        observations=_SOURCES["observations"],
+        market=_SOURCES["market"],
+        bot_config=path,
+        workspace=path.parent,
+        current=lambda: _CURRENT["document"],
+    )
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        assert (await client.get("/api/v1/snapshot")).status_code == 200
+        assert (await client.get("/api/v1/market")).status_code == 200
+        screen = await client.get("/api/v1/vector/bots")
+
+    assert screen.status_code == 200, screen.text
+    assert [bot["pair"] for bot in screen.json()["bots"]] == ["BTC/USDT:USDT"]
+
+
+@pytest.mark.asyncio
+async def test_a_deployment_that_serves_no_screen_does_not_carry_its_routes(runtime):
+    """화면을 서빙하지 않는 배포에는 화면의 라우트가 없다.
+
+    이 DTO 들은 한 소비자의 계약이다. 그 소비자가 없는 배포에까지 공개 표면으로
+    따라붙으면, 엔진이 안 쓰이는 화면 모양에 묶인다.
+    """
+
+    from ohlryn.server.app import create_app
+
+    path, root, now = runtime
+    app = create_app(
+        "fixture-runtime", root, observations=_SOURCES["observations"], market=_SOURCES["market"]
+    )
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        assert (await client.get("/api/v1/snapshot")).status_code == 200
+        assert (await client.get("/api/v1/vector/bots")).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_the_screens_routes_are_behind_the_same_credentials_as_the_engines(runtime):
+    """화면의 라우트도 엔진의 라우트와 같은 자격증명 뒤에 있다.
+
+    이것들은 포지션·잔고·체결을 그대로 싣는다. 앱 옆에 따로 세우면 미들웨어가
+    `/api/v1/` 로 매칭하는 범위 밖으로 나가고, 인증 없이 읽히는 표면이 생긴다.
+    """
+
+    from ohlryn.server.app import create_app
+
+    path, root, now = runtime
+    await publish_market(root, now)
+    app = create_app(
+        "fixture-runtime",
+        root,
+        observations=_SOURCES["observations"],
+        market=_SOURCES["market"],
+        access_token="monitor-access-token-for-tests-32",
+        bot_config=path,
+        workspace=path.parent,
+        current=lambda: _CURRENT["document"],
+    )
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        refused = await client.get("/api/v1/vector/bots")
+        allowed = await client.get(
+            "/api/v1/vector/bots",
+            headers={"Authorization": "Bearer monitor-access-token-for-tests-32"},
+        )
+
+    assert refused.status_code == 401
+    assert refused.json() == {"detail": "authentication required"}
+    assert allowed.status_code == 200, allowed.text
+
+
+def test_owning_the_screen_did_not_publish_it():
+    """화면을 소유하기로 한 것이 그 화면을 공개 표면으로 올린 것은 아니다.
+
+    이 15 라우트의 DTO 는 한 소비자의 어휘다. `ohlryn.server` 의 공개 export 에
+    끼면 화면 문구 하나 고치는 일이 공개 계약을 바꾸는 일이 된다. 그래서 여기서
+    고정하는 것은 넷이 그대로라는 것이다.
+    """
+
+    import ohlryn.server as server
+
+    assert sorted(server.__all__) == [
+        "RegisteredRuntime",
+        "SnapshotDTO",
+        "create_app",
+        "require_operator",
+    ]
+    assert not hasattr(server, "create_router")
+
+
+@pytest.mark.asyncio
+async def test_indicator_availability_follows_the_data_not_the_chart_settings(
+    runtime, operator_reader
+):
+    """지표가 "사용 가능"인지는 설정이 아니라 행이 정한다.
+
+    차트 설정은 관측 문서에 남는다. 행은 남지 않는다 — run 이 물을 때 답한다.
+    설정으로 판정하면 run 이 분석을 하나도 들고 있지 않아도 계속 available 이라
+    답하고, 화면은 그 배지 아래에 지표 없는 캔들을 그린다. 배지가 틀린 화면은
+    정직하게 unavailable 인 화면보다 원인을 찾기 어렵다.
+    """
+
+    path, _root, _now = runtime
+    (path.parent / "fixture_strategy.py").write_text(
+        'class FixtureStrategy:\n    charts = {"main_plot": {"dynamic_line": {"color": "blue"}}}\n'
+    )
+
+    async with client_for(path) as client:
+        detail = await client.get("/api/v1/vector/BTCUSDT/detail?config=fixture")
+        info = await client.get("/api/v1/vector/strategy/info")
+
+    assert detail.status_code == 200, detail.text
+    assert detail.json()["availability"]["chart_indicators"] == "available"
+    assert info.status_code == 200, info.text
+    assert info.json()[0]["availability"]["chart_indicators"] == "available"
+
+
+@pytest.mark.asyncio
+async def test_a_run_holding_no_analysis_says_so_instead_of_claiming_indicators(
+    runtime, operator_reader
+):
+    """정본 캔들로 떨어지는 바로 그 조건에서 unavailable 이라고 답한다.
+
+    캔들 라우트가 폴백하는 조건과 같은 신호를 본다 — 그래야 배지와 화면이
+    갈리지 않는다. 설정(`chart_config`)은 그대로 내려간다: 무엇을 그릴지는
+    아는데 그릴 것이 없다는 뜻이고, 둘은 다른 질문이다.
+    """
+
+    path, root, now = runtime
+    # 폴백이 실제로 내려가는 것을 보려면 정본 캔들이 있어야 한다.
+    await publish_market(root, now)
+    (path.parent / "fixture_strategy.py").write_text(
+        'class FixtureStrategy:\n    charts = {"main_plot": {"dynamic_line": {"color": "blue"}}}\n'
+    )
+    # 같은 문서, 같은 차트 설정. 달라진 것은 run 이 분석을 들고 있지 않다는 것뿐.
+    _SOURCES["analyzed_rows"] = rows_accessor({})
+
+    async with client_for(path) as client:
+        detail = await client.get("/api/v1/vector/BTCUSDT/detail?config=fixture")
+        info = await client.get("/api/v1/vector/strategy/info")
+        candles = await client.get("/api/v1/vector/BTCUSDT/candles?config=fixture&limit=1")
+
+    assert detail.json()["availability"]["chart_indicators"] == "unavailable"
+    assert info.json()[0]["availability"]["chart_indicators"] == "unavailable"
+    # 설정은 여전히 안다.
+    assert detail.json()["chart_config"] == {"main_plot": {"dynamic_line": {"color": "blue"}}}
+    # 그리고 캔들은 실제로 폴백했다 — 배지가 화면과 같은 말을 한다.
+    assert candles.status_code == 200, candles.text
+    assert candles.json()[0]["indicators"] == {}
+    assert candles.json()[0]["signals"] == {}
+
+
+@pytest.mark.asyncio
+async def test_a_price_is_rounded_the_way_its_venue_says_to_round_it(runtime):
+    """자릿수는 화면의 취향이 아니라 거래소가 말하는 종목 사실이다.
+
+    모든 종목에 8 을 쓰고 있었다. 그래서 축과 현재가와 SL 라인이
+    `77038.55069843` 로 렌더된다 — 그 거래소가 그렇게 호가하지 않는데도.
+    """
+
+    path, root, now = runtime
+    await publish_market(root, now, price_precision=3)
+
+    async with client_for(path) as client:
+        bots = await client.get("/api/v1/vector/bots")
+
+    assert bots.status_code == 200, bots.text
+    entry = bots.json()["bots"][0]
+    assert entry["price_precision"] == 3
+    assert entry["availability"]["price_precision"] == "available"
+
+
+@pytest.mark.asyncio
+async def test_a_venue_that_never_said_is_not_quoted_as_if_it_had(runtime):
+    """모른다와 2 자리다는 다른 답이다. 화면은 그릴 숫자가 필요하고, 둘은 구분된다.
+
+    엔진은 `None` 을 싣고 값을 지어내지 않는다. 표시 기본값은 소비자가 고르되,
+    고른 티를 낸다 — 스스로 알리지 않는 폴백은 이 브리프가 방금 고친 거짓
+    `available` 배지와 같은 종류의 실수다.
+    """
+
+    path, root, now = runtime
+    await publish_market(root, now)
+
+    async with client_for(path) as client:
+        bots = await client.get("/api/v1/vector/bots")
+
+    # 엔진이 들고 있는 것: 말해 주지 않았다.
+    observed = _SOURCES["market"].snapshot.strategies.value[0].instruments[0]
+    assert observed.price_precision is None
+    # 화면이 받는 것: 그릴 수 있는 숫자와, 그것이 거래소의 답이 아니라는 표시.
+    entry = bots.json()["bots"][0]
+    assert entry["price_precision"] == 2
+    assert entry["availability"]["price_precision"] == "unavailable"
+
+
+@pytest.mark.asyncio
+async def test_the_universe_counts_analysed_instruments_from_what_the_run_publishes(
+    runtime, operator_reader
+):
+    """`cached_pairs` 는 run 이 분석을 들고 있는 종목 수다.
+
+    옛 계약이 `row_count` 였고 그 필드는 문서에서 사라졌다. 소비자가 따라오지
+    못해 `/universe` 가 KeyError 로 500 을 냈다 — 교차 종목 전략을 쓰는 배포에서
+    화면 한 칸이 아니라 라우트 전체가 죽는다. 세는 값 자체는 없어지지 않았다:
+    분석 프레임이 없는 종목은 `columns` 를 비운 채로 실린다.
+    """
+
+    path, _root, now = runtime
+    strategy = operator_reader["strategies"][0]
+    strategy["instruments"].append(
+        # 아직 분석되지 않은 종목. 프레임이 없으면 열도 없다.
+        {
+            "instrument_id": "ETH/USDT:USDT",
+            "timeframe": "1h",
+            "as_of": now.isoformat(),
+            "columns": [],
+        }
+    )
+    strategy["selection"] = {
+        "capability": "cross_sectional",
+        "dynamic_universe": True,
+        "instruments": ["BTC/USDT:USDT", "ETH/USDT:USDT"],
+        "captured_at": now.isoformat(),
+        "candidates": [],
+        "selected": [],
+        "held": [],
+    }
+
+    async with client_for(path) as client:
+        response = await client.get("/api/v1/vector/universe")
+
+    assert response.status_code == 200, response.text
+    assert response.json()["cached_pairs"] == 1
+
+
+@pytest.mark.asyncio
+async def test_an_instrument_analysed_yet_is_told_apart_from_one_that_is_not_ours(
+    runtime, operator_reader
+):
+    """빈 창과 「우리 것이 아니다」는 다른 답이고, 다른 그림으로 이어진다.
+
+    `None` 은 이 run 이 다루지 않는 종목이라 정본 캔들로 물러선다. `[]` 는 다루긴
+    하는데 아직 분석이 없는 종목이라 빈 분석 차트가 된다. 배지는 둘 다
+    `unavailable` 이다 — 어느 쪽도 지표를 싣지 않기 때문이고, 배지가 답하는 질문은
+    그것 하나다.
+    """
+
+    path, root, now = runtime
+    await publish_market(root, now)
+    (path.parent / "fixture_strategy.py").write_text(
+        'class FixtureStrategy:\n    charts = {"main_plot": {"dynamic_line": {"color": "blue"}}}\n'
+    )
+    # 다루는 종목인데 아직 프레임이 없다 -- 접근자가 빈 창으로 답한다.
+    _SOURCES["analyzed_rows"] = rows_accessor({("fixture", "BTC/USDT:USDT"): []})
+
+    async with client_for(path) as client:
+        detail = await client.get("/api/v1/vector/BTCUSDT/detail?config=fixture")
+        info = await client.get("/api/v1/vector/strategy/info")
+        candles = await client.get("/api/v1/vector/BTCUSDT/candles?config=fixture&limit=1")
+
+    assert detail.json()["availability"]["chart_indicators"] == "unavailable"
+    assert info.json()[0]["availability"]["chart_indicators"] == "unavailable"
+    # 폴백이 아니다: run 이 답했고, 그 답이 비어 있다. 정본 캔들로 내려갔다면
+    # 이 종목의 봉이 실려 나온다.
+    assert candles.status_code == 200, candles.text
+    assert candles.json() == []
+
+
+@pytest.mark.asyncio
+async def test_asking_for_the_whole_window_still_names_a_ceiling(runtime, operator_reader):
+    """`limit=0` 은 접근자에게 "전부" 이고, 화면은 차트를 열 때마다 그렇게 부른다.
+
+    그 변환은 순수 파이썬이라 GIL 을 쥔다. 쥐고 있는 루프가 거래 tick 을 도는
+    그 루프다. 예전에는 run 이 tick 마다 미리 변환해 캐시했고 요청은 그 캐시를
+    잘랐다 — #144 가 그 비용을 걷어내면서 변환이 요청 쪽으로 왔다. 그래서 "전부"
+    는 이 라우트가 이미 서명에 적어 둔 상한이어야 한다.
+    """
+
+    asked: list[int] = []
+
+    def spy(strategy_id, instrument_id, *, since=None, limit=0):
+        asked.append(limit)
+        return []
+
+    _SOURCES["analyzed_rows"] = spy
+
+    async with client_for(path_of(runtime)) as client:
+        await client.get("/api/v1/vector/BTCUSDT/candles?config=fixture&limit=0")
+        await client.get("/api/v1/vector/BTCUSDT/candles?config=fixture&limit=250")
+
+    assert asked == [5000, 250]
+
+
+@pytest.mark.asyncio
+async def test_the_badge_converts_one_row_rather_than_the_window(runtime, operator_reader):
+    """배지는 "행이 있는가" 만 묻는다. 그 답에 창 전체를 변환할 이유가 없다.
+
+    `/strategy/info` 는 전략마다 한 번씩 이걸 부른다. 한 행과 보유 프레임 전체는
+    4ms 와 150-200ms 의 차이다.
+    """
+
+    asked: list[int] = []
+
+    def spy(strategy_id, instrument_id, *, since=None, limit=0):
+        asked.append(limit)
+        return [{"date": "2026-01-01T00:00:00+00:00", "close": 1}]
+
+    _SOURCES["analyzed_rows"] = spy
+    (path_of(runtime).parent / "fixture_strategy.py").write_text("class FixtureStrategy: pass\n")
+
+    async with client_for(path_of(runtime)) as client:
+        await client.get("/api/v1/vector/strategy/info")
+
+    assert asked == [1]
+
+
+@pytest.mark.asyncio
+async def test_a_venue_that_quotes_whole_numbers_is_taken_at_its_word(runtime):
+    """0 자릿수는 거래소가 실제로 줄 수 있는 답이고, "모른다" 가 아니다.
+
+    둘을 하나의 참/거짓으로 읽으면 정수로 호가하는 종목이 표시 기본값 2 로
+    렌더되면서 `available` 배지를 달게 된다 — 스스로 모순인 응답이다.
+    """
+
+    path, root, now = runtime
+    await publish_market(root, now, price_precision=0)
+
+    async with client_for(path) as client:
+        entry = (await client.get("/api/v1/vector/bots")).json()["bots"][0]
+
+    assert entry["price_precision"] == 0
+    assert entry["availability"]["price_precision"] == "available"

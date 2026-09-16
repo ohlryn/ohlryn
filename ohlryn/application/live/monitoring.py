@@ -42,6 +42,14 @@ class InstrumentMonitorObservation:
     instrument_id: str
     current_price: ObservationValue[float]
     candles: tuple[MonitorCandle, ...]
+    #: Decimal places this venue's price tick allows for this instrument, or
+    #: `None` when the venue has not said. A fact about the instrument rather
+    #: than a preference of whoever draws it -- which is why it is observed
+    #: beside the price it applies to instead of chosen at the screen. The run
+    #: does not guess one: not knowing the tick and knowing it is two places
+    #: are different answers, and a consumer that cannot tell them apart will
+    #: round a price it was never told how to round.
+    price_precision: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,6 +103,8 @@ class _MonitorMarket(Protocol):
     async def get_balance(self) -> dict[str, AccountBalance]: ...
 
     async def get_current_price(self, symbol: str) -> float: ...
+
+    def get_price_precision(self, symbol: str) -> int | None: ...
 
     async def get_account_cash_flows(
         self, start_date: datetime, end_date: datetime
@@ -194,6 +204,17 @@ class RuntimeMonitorRecorder:
             dict[str, float | BaseException],
             dict(zip(symbols, price_results, strict=True)),
         )
+        # Read here, not awaited: the connectors answer this out of the
+        # instrument catalogue they already hold, so it costs no venue call.
+        # A venue that has not loaded one says `None` rather than raising, and
+        # a venue that raises anyway loses its tick size, not its whole market
+        # snapshot -- the price is the part of this a screen cannot do without.
+        precisions: dict[str, int | None] = {}
+        for symbol in symbols:
+            try:
+                precisions[symbol] = _precision(market.get_price_precision(symbol))
+            except Exception:  # noqa: BLE001 - a venue's own failure is "unknown", not a lost tick
+                precisions[symbol] = None
         account: ObservationValue[AccountMonitorObservation]
         if isinstance(account_result, BaseException):  # pragma: no cover - method catches
             account = ObservationValue(
@@ -204,7 +225,7 @@ class RuntimeMonitorRecorder:
         else:
             account = cast(ObservationValue[AccountMonitorObservation], account_result)
         cash_flows = cast(ObservationValue[AccountCashFlowHistory], cash_flow_result)
-        strategy_values = tuple(_strategy(state, prices) for state in states)
+        strategy_values = tuple(_strategy(state, prices, precisions) for state in states)
         snapshot = RuntimeMonitorSnapshot(
             captured_at=captured_at,
             account=account,
@@ -364,6 +385,7 @@ def _account(
 def _strategy(
     state: StrategyMarketState,
     prices: Mapping[str, float | BaseException],
+    precisions: Mapping[str, int | None],
 ) -> StrategyMonitorObservation:
     instruments = []
     for frame in state.candles:
@@ -382,6 +404,7 @@ def _strategy(
             InstrumentMonitorObservation(
                 instrument_id=frame.instrument_id,
                 current_price=current,
+                price_precision=precisions.get(frame.instrument_id),
                 candles=tuple(
                     MonitorCandle(
                         open_time=candle.open_time,
@@ -417,6 +440,18 @@ def _finite(value: object) -> float:
     if not math.isfinite(parsed):
         raise ValueError("monitor number must be finite")
     return parsed
+
+
+def _precision(value: object) -> int | None:
+    """A venue's decimal places, or `None` -- never something in between.
+
+    A float, a bool or a negative count is a venue whose answer this cannot
+    read, and the honest reading of that is that it did not say.
+    """
+
+    if value is None or isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
 
 
 def _instant(value: object) -> datetime:

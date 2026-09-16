@@ -136,6 +136,22 @@ runtime/control directories.
 
 Application addon routes can reuse `from ohlryn.server import require_operator` as a FastAPI dependency. `create_app(operator_writes_enabled=True)` explicitly enables this capability without a live command inbox and still requires Basic credentials. Control-directory opt-in also enables it. POST requires JSON; DELETE requires JSON only when it has a body. Browser origins remain exact, and monitor Bearer credentials remain read-only.
 
+## The bundled UI's own routes
+
+`create_app(bot_config=...)` also mounts the routes the dashboard this project
+ships reads, under `/api/v1/vector`. They are behind the same credentials as
+everything else under `/api/v1/`, and a deployment that names no `bot_config`
+does not carry them at all.
+
+**These are not a public API.** They are that screen's views: `is_running`,
+`position_side`, `unrealized_pnl_pct` and `sl_exited` state what a dashboard
+needs to draw, not what the run is. Nothing in `ohlryn.server.webui` is
+exported from `ohlryn.server`, whose public surface stays `create_app`,
+`SnapshotDTO`, `RegisteredRuntime` and `require_operator`. No stability is
+promised to an outside consumer for these paths, these field names or these
+values -- they move when the screen moves. Read the run itself through
+`/api/v1/snapshot`, `/api/v1/market` and `/api/v1/performance`.
+
 ## Operator observations and history
 
 The runner publishes `operator.db` while holding the runtime's exclusive writer
