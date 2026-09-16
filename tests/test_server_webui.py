@@ -1517,6 +1517,7 @@ async def test_the_bot_app_serves_the_screen_beside_its_own_observation_routes(r
         bot_config=path,
         workspace=path.parent,
         current=lambda: _CURRENT["document"],
+        analyzed_rows=rows_accessor({}),
     )
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -1569,6 +1570,7 @@ async def test_the_screens_routes_are_behind_the_same_credentials_as_the_engines
         bot_config=path,
         workspace=path.parent,
         current=lambda: _CURRENT["document"],
+        analyzed_rows=rows_accessor({}),
     )
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -1845,3 +1847,31 @@ async def test_a_venue_that_quotes_whole_numbers_is_taken_at_its_word(runtime):
 
     assert entry["price_precision"] == 0
     assert entry["availability"]["price_precision"] == "available"
+
+
+@pytest.mark.asyncio
+async def test_serving_the_screen_without_the_runs_rows_is_refused_at_assembly(runtime):
+    """화면을 서빙한다고 해 놓고 행을 못 내놓는 배포는 조립 때 거절한다.
+
+    `observations`·`market` 이 필수인 이유와 같다. 빠뜨림이 조용히 기능을 줄이는
+    자리이기 때문이다 — 차트는 계속 그려지고 지표만 없어지므로, 원인이 배선에
+    있다는 것을 아무것도 말해 주지 않는다.
+    """
+
+    from ohlryn.server.app import create_app
+
+    path, root, _now = runtime
+    common = {
+        "observations": _SOURCES["observations"],
+        "market": _SOURCES["market"],
+        "bot_config": path,
+        "workspace": path.parent,
+    }
+
+    with pytest.raises(ValueError, match="analyzed_rows"):
+        create_app("fixture-runtime", root, **common)
+
+    # 화면을 서빙하지 않는 배포는 그대로 조립된다 -- 규칙은 `bot_config` 에 붙는다.
+    create_app(
+        "fixture-runtime", root, observations=common["observations"], market=common["market"]
+    )

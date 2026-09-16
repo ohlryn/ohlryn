@@ -138,8 +138,8 @@ def create_app(
     on disk, the risk references beside them, and the state the last completed
     tick left in memory. `analyzed_rows` is the one the run answers on demand:
     a chart's window of one instrument's analysed candles, which the run holds
-    and does not publish. Without it a chart still draws, from the canonical
-    candles and without the indicator overlay.
+    and does not publish. It is required wherever `bot_config` is, because a
+    chart drawn without it loses its indicators and says nothing about it.
     """
 
     if not math.isfinite(poll_interval_seconds) or poll_interval_seconds <= 0:
@@ -149,6 +149,21 @@ def create_app(
     validate_basic_credentials(basic_username, basic_password)
     if type(operator_writes_enabled) is not bool:
         raise ValueError("operator_writes_enabled must be boolean")
+    if bot_config is not None and analyzed_rows is None:
+        # The same rule `observations` and `market` are under, for the same
+        # reason. Naming a config is saying this deployment serves the screen,
+        # and every run that serves one can answer for its own analysed rows --
+        # so the absence is always a wiring mistake, never a configuration.
+        #
+        # Left to degrade, it degrades quietly and in the one place hardest to
+        # attribute: charts keep drawing, from the canonical candles, with the
+        # indicator overlay simply gone. Refusing here costs the caller one
+        # argument; the alternative costs someone an afternoon.
+        raise ValueError(
+            "serving the Web UI requires analyzed_rows: pass the run's own accessor "
+            "(LiveApplication.analyzed_rows), or leave bot_config out to serve only "
+            "the observation API"
+        )
     # Basic credentials are the operator's identity, so having them is what
     # makes an operator. A separate opt-in flag would have to be true on every
     # deployment that logs in at all -- the existing UI signs in with the same
