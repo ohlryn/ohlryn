@@ -12,6 +12,7 @@ import sys
 from pathlib import Path
 
 from _bot_configs import with_strategy, write_bot
+from _safety_state import raw_safety_state, safety_state
 
 from ohlryn.cli import main
 
@@ -165,7 +166,7 @@ def test_live_safety_status_is_fail_closed_for_a_pristine_runtime(tmp_path: Path
     assert "artifact: missing" in out
     assert "incident-id: uninitialized" in out
     assert "exposure: blocked" in out
-    assert not (tmp_path / "runtime" / "safety.json").exists()
+    assert raw_safety_state(tmp_path / "runtime") is None
 
 
 def test_live_safety_cli_initializes_halts_and_rejects_a_stale_rearm(
@@ -244,7 +245,7 @@ def test_live_safety_halt_rejects_control_characters_in_public_reason(
 
     assert result == 2
     assert "control characters" in capsys.readouterr().err
-    assert not (tmp_path / "runtime" / "safety.json").exists()
+    assert raw_safety_state(tmp_path / "runtime") is None
 
 
 def test_concurrent_operator_processes_do_not_lose_a_newer_halt(tmp_path: Path) -> None:
@@ -287,7 +288,7 @@ def test_concurrent_operator_processes_do_not_lose_a_newer_halt(tmp_path: Path) 
     completed = [process.communicate(timeout=30) + (process.returncode,) for process in processes]
 
     assert all(returncode == 0 for _stdout, _stderr, returncode in completed), completed
-    state = json.loads((tmp_path / "runtime" / "safety.json").read_text(encoding="utf-8"))
+    state = safety_state(tmp_path / "runtime")
     assert state["revision"] == 5
     assert state["state"] == "entry-halted"
 

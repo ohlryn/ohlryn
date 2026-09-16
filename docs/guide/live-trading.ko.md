@@ -549,27 +549,24 @@ parameter schedule은 백테스트와 같은 builder로 해석한다. 매 tick �
 | 파일 | 무엇인가 | 언제 생기는가 |
 |---|---|---|
 | `live.lock` | 배타적 소유권. 같은 디렉터리를 쓰는 두 번째 프로세스는 거부된다. coordinator 둘이 각자 주문 장부를 소유한다고 믿게 되기 때문이다 | 모든 실행 |
-| `observation.json` | 원자적인 process generation·lifecycle·마지막 완료 tick·거부/상한/unmanaged-order counter. 일관된 read snapshot의 guard이며 credential·account id·전략 config를 담지 않는다 | 모든 실행. 관측 저장 자체가 실패하면 빠질 수 있지만 그 실패는 로그에 남고 거래를 멈추지 않는다 |
+| `safety.lock` | safety 래치 전이를 줄 세우는 process lock. 0 바이트이며 래치 자체는 `trades.db` 의 한 행이다 | 래치를 처음 arm 하거나 halt 한 뒤 |
 | `checkpoint.json` | aggregate 하나. 변경마다 원자적으로 교체된다. 어떤 crash 뒤에도 이전 상태 아니면 새 상태이며 그 중간은 없다 | 저장할 주문 상태나 position-reconciliation evidence가 생긴 뒤 |
-| `trades.db` | 실행의 trade와 전략이 `Repository`로 저장한 상태. 변경마다 한 행씩 쓰는 SQLite | 모든 실행 |
+| `trades.db` | 실행의 trade, capital 시계열과 인증된 baseline, 운영자 인박스, 그리고 전략이 `Repository`로 저장한 상태. 변경마다 한 행씩 쓰는 SQLite | 모든 실행 |
 | `events.jsonl` | 배달된 실행·reconciliation 이벤트 한 줄씩 | 둘 중 하나가 이벤트를 만든 뒤 |
 
-기본 읽기 전용 실행에는 주문 상태가 없으므로 보통 lock·`observation.json`·
-`trades.db`만 남고 checkpoint와 이벤트 로그는 없다. 주문 artifact 부재는
-「기록되지 않음」이지 빈 healthy 주문 장부가 아니다.
+기본 읽기 전용 실행에는 주문 상태가 없으므로 보통 lock과 `trades.db`만 남고
+checkpoint와 이벤트 로그는 없다. 주문 artifact 부재는 「기록되지 않음」이지 빈
+healthy 주문 장부가 아니다.
 
-이 artifact를 읽는 주체는 둘이고, 얼마나 떨어져 있는지가 무엇을 정직하게 말할 수
-있는지를 가른다. 자기 것이 아닌 runtime을 지켜보는 프로세스는 파일을 읽는다. 각
-파일은 그 자체로 통째다 — checkpoint는 rename으로 교체되고, 원장은 SQLite
-트랜잭션이며, 이벤트 로그는 자라기만 한다. 그래서 tick이 돈다는 사실은 거절의
-이유가 되지 않는다. 그런 리더가 배제할 수 없는 것은 파일 하나와 다음 파일 사이에
-run이 움직였을 가능성뿐이고, 다 읽은 뒤 `observation.json`을 다시 읽어 바로 그것을
-확인한다. `runtime-updating`은 run에게 따라잡히지 못한 읽기에만 붙는다.
-
-관측 API를 run 안에서 서빙하는 배포는 그 run의 상태를 API에 직접 넘긴다 —
-recorder가 마지막으로 발행한 문서와 coordinator 자신의 주문 snapshot이다. 따라잡힐
-것이 없으므로 그 경로에는 이 답 자체가 없다. `observation.json`은 어느 쪽이든 계속
-쓰인다. 멀리서 읽는 쪽에 남는 것이 그것이다.
+process lifecycle과 시장 상태는 여기 없다. 예전에는 `observation.json`과
+`monitor.json`으로 썼고, 그것은 자기 것이 아닌 runtime을 다른 프로세스가 지켜보라고
+있었다. 이제 그런 프로세스는 없고 — 관측 API는 run 안에서 서빙된다 — 멀리서 읽는
+리더는 그 거리를 두 번 치렀다. 한 번은 쓰는 쪽에서, 또 한 번은 run이 밑에서
+움직이지 않았음을 증명할 수 없을 때 거절하는 쪽에서. API는 대신 run 자신의 상태를
+받는다 — recorder가 쥐고 있는 문서와 coordinator 자신의 주문 snapshot이다. 둘 다
+tick만큼 신선하고 따라잡힐 대상이 아니므로, `runtime-updating`이라는 답은 이제
+존재하지 않는다. 프로세스보다 오래 살아야 하는 것 — 수익률을 재는 계좌 baseline은
+`trades.db`에 있다.
 
 배달은 설계상 **at-least-once**다. 이벤트는 sink 호출이 성공할 때까지 checkpoint에
 남으므로, 그 사이의 crash는 같은 `event_id`를 잃는 대신 다시 배달한다. 이벤트당
@@ -678,14 +675,19 @@ Safety-control은 노출을 늘릴 수 있는 운영 권한이다. 전략 `RiskM
 verified-run이 만든 구조적 capability를 좁힐 수만 있다. 닫힌 capability를 열지는
 못한다.
 
-runtime 디렉터리마다 원자적으로 교체되는 `safety.json`과 별도의 process-safe
-read/modify/write lock이 있다. 유효한 문서는 schema version, 단조 증가 revision,
-`running` 또는 `entry-halted`, current incident id, 발생 시각, trigger, source,
-public-safe reason을 담는다. `entry-halted`는 restart 뒤에도 남고 첫 strategy
-decision 전에 적용된다. missing·unreadable·corrupt·unsupported 상태는 모두
-효과상 `entry-halted`이며, 어느 것도 조용히 `running`으로 복구하지 않는다.
-public-safe 문서는 별도 권한의 관측 process가 읽도록 owner/group-readable
-(`0640`)이고, process lock은 owner-only(`0600`)로 유지된다.
+래치는 runtime 원장 안의 한 행이다. 운영자 인박스와, 래치가 막는 주문이 같은
+파일에 있다. 유효한 상태는 schema version, 단조 증가 revision, `running` 또는
+`entry-halted`, current incident id, 발생 시각, trigger, source, public-safe
+reason을 담는다. `entry-halted`는 restart 뒤에도 남고 첫 strategy decision 전에
+적용된다. missing·unreadable·corrupt·unsupported 상태는 모두 효과상
+`entry-halted`이며, 어느 것도 조용히 `running`으로 복구하지 않는다.
+
+파일로 남는 것은 `safety.lock` 하나이고, 의도적이다. 노출 admission 은 그것이
+허가한 거래소 제출 전구간에 걸쳐 열려 있다. halt 가 이미 허가된 주문이 아직
+날아가는 중에 성공을 보고하지 않게 하려는 것이다. SQLite 쓰기 트랜잭션을 그만큼
+오래 잡으면 같은 런이 기다리고 있는 체결을 원장에 쓰지 못한다 — 래치가 자기가
+멈추려던 거래를 멈춰 세우게 된다. 이 락은 0 바이트이고 자라지 않으며
+owner-only(`0600`)로 유지된다.
 
 그래서 새 디렉터리는 synthetic incident id `uninitialized`로 시작한다. 상태를
 확인한 뒤 첫 `running` revision을 의도적으로 만든다.

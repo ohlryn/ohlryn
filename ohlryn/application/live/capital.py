@@ -7,6 +7,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from ohlryn.application.live.trade_store import SqliteTradeStore, adopted_account_basis
+
 
 def _time(value: str) -> datetime:
     result = datetime.fromisoformat(value)
@@ -43,16 +45,13 @@ def project_capital(
     account = {} if latest is None else latest["account"]
     basis = bases.get("account")
     if basis is None and account:
-        basis = {
-            "amount": _number(account["baseline_equity"]),
-            "currency": account["currency"],
-            "effective_at": account["baseline_at"],
-            "history_scope": "since_baseline",
-            "source": "monitor",
-            "source_reference": "monitor.json:account.baseline",
-            "certified": True,
-            "certification": "venue_observed",
-        }
+        # A series recorded before the basis had a row of its own still names
+        # the point it was measured from, in every reading. Reading it back here
+        # keeps an already-published return curve continuous, rather than
+        # restarting it at whatever the account is worth now. The rule is the
+        # ledger's, not a second copy of it: the run adopts the same value into
+        # a durable row, and the two must not answer differently.
+        basis = adopted_account_basis(reversed(available))
     if basis is None:
         return {
             "account": None,
@@ -159,8 +158,6 @@ async def read_account_capital(path: Path | str) -> dict[str, Any] | None:
     database is what lets that second database go: nothing else was left in it
     that a restart had to remember.
     """
-
-    from ohlryn.application.live.trade_store import SqliteTradeStore
 
     database = Path(path)
     if not database.exists():

@@ -9,19 +9,23 @@ only ever be wrong.
 The inbox lives in the runtime's own ledger (`trades.db`). There is no second
 path to configure, and so none to point at the wrong runtime:
 
-```bash
-ohlryn live run --config bot.jsonc
-python -m ohlryn.server --runtime bot=/srv/bot-runtime \
-  --auth-username-env WEB_USERNAME --auth-password-env WEB_PASSWORD \
-  --allow-origin http://localhost:5173
+```python
+application = LiveApplication(composition, clock=clock, control_enabled=True)
+app = create_app(
+    "bot",
+    Path("/srv/bot-runtime"),
+    observations=application.observations,
+    market=application.market,
+    basic_username=os.environ["WEB_USERNAME"],
+    basic_password=os.environ["WEB_PASSWORD"],
+    allowed_origins=["http://localhost:5173"],
+)
+application.attach(YourHttpService(app))
 ```
 
 The existing order-enable gate and safety latch still apply. Neither command
 configuration nor `start` enables orders or rearms a safety halt. Runtime JSON
-configuration is unchanged. Programmatic consumers pass
-`LiveApplication(composition, clock=clock, control_enabled=True)` and
-`create_app(id, runtime, basic_username=username, basic_password=password,
-control_enabled=True, allowed_origins=origins)`.
+configuration is unchanged.
 
 The observer needs read access to the runtime and write access only to the control
 directory; the runner holds the existing exclusive runtime lock and writes its

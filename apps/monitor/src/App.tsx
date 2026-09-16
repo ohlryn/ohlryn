@@ -5,7 +5,6 @@ import { Navbar } from './components/Navbar'
 import { BotDetail } from './pages/BotDetail'
 import { ConnectionDetail } from './pages/ConnectionDetail'
 import { Dashboard } from './pages/Dashboard'
-import { Logs } from './pages/Logs'
 import { Performance } from './pages/Performance'
 import { Strategy } from './pages/Strategy'
 import { Universe } from './pages/Universe'
@@ -66,7 +65,6 @@ const App = () => {
             <Route path="/bots/:connectionId" element={<ConnectionDetail />} />
             <Route path="/bot/:connectionId/:pair" element={<BotDetail />} />
             <Route path="/performance/:connectionId" element={<Performance />} />
-            <Route path="/logs/:connectionId" element={<Logs />} />
             <Route path="/strategy/:connectionId" element={<Strategy />} />
             <Route path="/universe/:connectionId" element={<Universe />} />
           </Routes>

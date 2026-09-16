@@ -24,48 +24,59 @@ offline form is:
 ohlryn live run --config bot.jsonc
 ```
 
-In another terminal, start one observation server for that bot runtime. Its URL
-identifies the bot endpoint; `runtime_id` remains server-owned snapshot identity.
-The path is accepted only at server startup, exactly one runtime per server
-process, and HTTP or WebSocket requests cannot supply a path.
+The observation API is hosted **by the run**, not beside it. `create_app`
+requires the run's own observation and market sources, so the only process that
+can serve for a runtime is the process executing it. There is no second command
+to start and nothing to point at a directory: the application that embeds the
+engine builds the app and attaches it to the run.
 
-```bash
-python -m ohlryn.server \
-  --runtime canary=/absolute/path/to/runtime \
-  --host 127.0.0.1 \
-  --port 8000
+```python
+from ohlryn.application.live.runner import LiveApplication
+from ohlryn.server import create_app
+
+application = LiveApplication(composition, clock=clock)
+app = create_app(
+    "canary",
+    runtime_directory,
+    observations=application.observations,
+    market=application.market,
+)
+application.attach(YourHttpService(app, host="127.0.0.1", port=8000))
 ```
 
-The server is a disposable reader. It never repairs the directory, writes a
-runtime artifact or enters the trading import path. Stopping it does not stop
-the bot. The default loopback bind may run without authentication for local
-development. A non-loopback bind requires either `--auth-token-env NAME` or the
-explicit Basic environment pair below. All named variables must be set and
-nonempty; invalid or partial authentication configuration refuses startup even
-when another authentication method is valid. These observation credentials are
-separate from exchange credentials. It is
-not a substitute for TLS; public exposure and a TLS-terminating private proxy are
+`runtime_id` remains server-owned snapshot identity. The path is fixed when the
+app is assembled, one runtime per app, and HTTP or WebSocket requests cannot
+supply a path. Serving from inside the run is what lets every section answer
+during a tick: there is no artifact between the run and the reader to be caught
+half-written. The endpoint never repairs the directory, writes a runtime
+artifact or enters the trading import path.
+
+A loopback bind may run without authentication for local development. Anything
+else needs an access token or the Basic pair below; these observation
+credentials are separate from exchange credentials, and none of this is a
+substitute for TLS. Public exposure and a TLS-terminating private proxy are
 deployment work outside this runbook.
 
 
 ### Existing username/password clients
 
 Basic authentication is optional and explicitly configured. No default username
-or password is supplied, and existing `WEB_USERNAME`/`WEB_PASSWORD` variables are
-not read unless named by these options:
+or password is supplied, and existing `WEB_USERNAME`/`WEB_PASSWORD` variables
+are read only if the host passes them:
 
-```bash
-python -m ohlryn.server \
-  --runtime canary=/absolute/path/to/runtime \
-  --auth-username-env WEB_USERNAME \
-  --auth-password-env WEB_PASSWORD \
-  --allow-origin http://localhost:5173 \
-  --allow-origin http://127.0.0.1:5173
+```python
+app = create_app(
+    "canary",
+    runtime_directory,
+    observations=application.observations,
+    market=application.market,
+    basic_username=os.environ["WEB_USERNAME"],
+    basic_password=os.environ["WEB_PASSWORD"],
+    allowed_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+)
 ```
 
-Only environment variable names belong in command arguments. Programmatic hosts
-can pass `basic_username` and `basic_password` to `create_app`; both are required
-together. Username cannot contain a colon; neither credential may be empty or
+`basic_username` and `basic_password` are required together. Username cannot contain a colon; neither credential may be empty or
 contain control characters. UTF-8 credentials and colons in passwords are
 supported. Comparisons use fixed-size digests for both fields, and failures
 return a generic 401 challenge without echoing credentials.
@@ -114,11 +125,11 @@ orders, strategies and evidence sections carry `availability`, `reason` and
 | `unknown` | Do not infer empty or healthy. The runtime may be updating, stale, or may never have recorded that artifact. |
 | `unavailable` | The runtime or artifact cannot be read safely, is corrupt, or uses an unsupported version. |
 
-Reasons are stable v1 strings: `runtime-missing`,
-`observation-not-recorded`, `artifact-not-recorded`, `artifact-corrupt`,
-`artifact-unsupported`, `runtime-updating`, `runtime-stale` and
-`actual-fee-not-recorded`, `cost-reconcile-pending`, `cost-reconcile-failed`
-and `cost-history-unavailable`. A running process becomes `runtime-stale` after
+Reasons are stable v1 strings: `observation-not-recorded`,
+`artifact-not-recorded`, `artifact-corrupt`, `artifact-unsupported`,
+`execution-not-opened`, `runtime-stale`, `actual-fee-not-recorded`,
+`cost-reconcile-pending`, `cost-reconcile-failed` and
+`cost-history-unavailable`. A running process becomes `runtime-stale` after
 three stated tick intervals without a completed tick. A stale process value is
 returned for diagnosis, but its availability is still `unknown`.
 
@@ -179,7 +190,7 @@ Stop the canary review and do not enable or increase orders when any of these
 is true:
 
 - any decision-relevant section is `unknown` or `unavailable`, including
-  `runtime-stale`, `runtime-updating`, corrupt or unsupported artifacts;
+  `runtime-stale`, corrupt or unsupported artifacts;
 - safety is not `running`, is not exposure-allowed, or names an incident that
   has not been reviewed;
 - a revision regresses, a delta's `from_revision` does not match the last
@@ -201,8 +212,8 @@ act on a stop condition. A collision advisory is not itself such a condition.
 For every review window, retain:
 
 - the first full snapshot and every accepted revision/delta;
-- process logs and the relevant `safety.json`, `observation.json`, checkpoint,
-  trade store and event-log revisions;
+- process logs and the relevant ledger, checkpoint and event-log revisions,
+  including the safety latch state they carried;
 - the approved config and strategy component fingerprints;
 - the venue's read-only order, position and actual-fee ledger comparison;
 - start/end times, reviewer, stop-condition result and the next explicit gate.

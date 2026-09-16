@@ -23,44 +23,55 @@ uv sync --extra live --extra server
 ohlryn live run --config bot.jsonc
 ```
 
-다른 terminal에서 해당 bot runtime 하나만 담당하는 observation server를 시작한다.
-URL이 bot endpoint를 식별하고 `runtime_id`는 server가 snapshot에 넣는 identity로
-남는다. server process마다 runtime 하나만 시작 시 등록하며 HTTP·WebSocket
-request로는 경로를 넘길 수 없다.
+관측 API는 run **안에서** 서빙된다. `create_app`은 run 자신의 관측·시장 source를
+필수로 요구하므로, 한 runtime을 위해 답할 수 있는 프로세스는 그 runtime을 실행하는
+프로세스뿐이다. 따로 띄울 명령도, 디렉터리를 가리킬 대상도 없다. 엔진을 임베딩하는
+애플리케이션이 app을 만들어 run에 붙인다.
 
-```bash
-python -m ohlryn.server \
-  --runtime canary=/absolute/path/to/runtime \
-  --host 127.0.0.1 \
-  --port 8000
+```python
+from ohlryn.application.live.runner import LiveApplication
+from ohlryn.server import create_app
+
+application = LiveApplication(composition, clock=clock)
+app = create_app(
+    "canary",
+    runtime_directory,
+    observations=application.observations,
+    market=application.market,
+)
+application.attach(YourHttpService(app, host="127.0.0.1", port=8000))
 ```
 
-server는 버려도 되는 reader다. directory를 수선하거나 runtime artifact를 쓰거나
-trading import path에 들어가지 않는다. server를 멈춰도 bot은 멈추지 않는다.
-기본 loopback bind는 local development에서 인증 없이 실행할 수 있다. non-loopback
-bind에는 `--auth-token-env NAME` 또는 아래의 명시적 Basic 환경변수 쌍이 필요하다.
-지정한 환경값은 모두 존재하고 비어 있지 않아야 한다. 다른 인증 수단이 유효해도
-잘못되거나 일부만 지정된 인증 설정은 startup을 거부한다. 조회용 인증 정보는
-거래소 credential과 별개다. token은 TLS를 대체하지 않는다. public 노출과 TLS를
-종료하는 private proxy는 이 runbook 바깥의 배포 작업이다.
+`runtime_id`는 server가 snapshot에 넣는 identity로 남는다. 경로는 app을 조립할 때
+고정되고 app 하나가 runtime 하나를 담당하며 HTTP·WebSocket request로는 경로를 넘길
+수 없다. run 안에서 서빙한다는 것이 tick 중에도 모든 section이 답할 수 있는 이유다.
+run과 리더 사이에 반쯤 쓰인 채로 잡힐 artifact가 없다. 이 endpoint는 directory를
+수선하거나 runtime artifact를 쓰거나 trading import path에 들어가지 않는다.
+
+loopback bind는 local development에서 인증 없이 실행할 수 있다. 그 밖에는 access
+token이나 아래 Basic 쌍이 필요하다. 조회용 인증 정보는 거래소 credential과 별개이며
+어느 것도 TLS를 대체하지 않는다. public 노출과 TLS를 종료하는 private proxy는 이
+runbook 바깥의 배포 작업이다.
 
 
 ### 기존 ID/PW 클라이언트
 
 Basic 인증은 명시적으로 설정하며 기본 ID/PW는 없다. 기존 `WEB_USERNAME`과
-`WEB_PASSWORD`도 아래처럼 환경변수 이름을 지정할 때만 읽는다.
+`WEB_PASSWORD`도 host가 직접 넘길 때만 읽힌다.
 
-```bash
-python -m ohlryn.server \
-  --runtime canary=/absolute/path/to/runtime \
-  --auth-username-env WEB_USERNAME \
-  --auth-password-env WEB_PASSWORD \
-  --allow-origin http://localhost:5173 \
-  --allow-origin http://127.0.0.1:5173
+```python
+app = create_app(
+    "canary",
+    runtime_directory,
+    observations=application.observations,
+    market=application.market,
+    basic_username=os.environ["WEB_USERNAME"],
+    basic_password=os.environ["WEB_PASSWORD"],
+    allowed_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+)
 ```
 
-인자에는 비밀값 대신 환경변수 이름을 쓴다. 프로그램에서 생성할 때는
-`create_app(basic_username=..., basic_password=...)`의 두 값을 함께 제공한다.
+`basic_username`과 `basic_password`는 함께 제공해야 한다.
 빈 값·제어문자는 허용하지 않고 username의 콜론은 거부한다. UTF-8과 password의
 콜론은 지원한다. 두 값을 고정 길이 digest로 비교하며 실패는 비밀값을 노출하지
 않는 일반 401 challenge로 반환한다.
@@ -105,9 +116,9 @@ section에는 `availability`, `reason`, `value`가 있다.
 | `unknown` | 비어 있거나 healthy하다고 추론하지 않는다. runtime이 갱신 중·stale이거나 artifact를 한 번도 기록하지 않았을 수 있다. |
 | `unavailable` | runtime이나 artifact를 안전하게 읽을 수 없거나, 깨졌거나, 지원하지 않는 version이다. |
 
-reason은 안정된 v1 문자열이다. `runtime-missing`, `observation-not-recorded`,
+reason은 안정된 v1 문자열이다. `observation-not-recorded`,
 `artifact-not-recorded`, `artifact-corrupt`, `artifact-unsupported`,
-`runtime-updating`, `runtime-stale`, `actual-fee-not-recorded`,
+`execution-not-opened`, `runtime-stale`, `actual-fee-not-recorded`,
 `cost-reconcile-pending`, `cost-reconcile-failed`, `cost-history-unavailable`가 있다. 실행 중인
 process가 명시한 tick interval 세 번 동안 완료 tick을 남기지 않으면
 `runtime-stale`이 된다. 진단용 process value는 반환하지만 availability는 여전히
@@ -162,7 +173,7 @@ enable, credential·account binding, margin/leverage, `max_notional`,
 다음 중 하나라도 참이면 canary review를 멈추고 주문을 열거나 늘리지 않는다.
 
 - 판단에 필요한 section이 `unknown` 또는 `unavailable`이다. `runtime-stale`,
-  `runtime-updating`, corrupt·unsupported artifact를 포함한다.
+  corrupt·unsupported artifact를 포함한다.
 - safety가 `running`·exposure-allowed가 아니거나 아직 review하지 않은 incident를
   이름 붙인다.
 - revision이 역행하거나, delta의 `from_revision`이 마지막 수락 revision과 다르거나,
@@ -182,8 +193,8 @@ collision advisory 자체는 stop condition이 아니다.
 각 review window마다 다음을 남긴다.
 
 - 첫 전체 snapshot과 수락한 모든 revision/delta;
-- process log와 관련 `safety.json`, `observation.json`, checkpoint, trade store,
-  event-log revision;
+- process log와 관련 원장·checkpoint·event-log revision, 그리고 그때 그것들이
+  담고 있던 safety 래치 상태;
 - 승인된 config와 strategy component fingerprint;
 - 거래소 read-only order·position·actual-fee ledger 대조;
 - 시작·종료 시각, reviewer, stop-condition 결과, 다음 명시적 gate.

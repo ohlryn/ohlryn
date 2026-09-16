@@ -235,12 +235,24 @@ async def test_asking_before_the_run_starts_is_answered_not_refused(tmp_path: Pa
 
     assert len(opening) == 1
     snapshot = opening[0]
-    # Started but not yet trading: the process says so, and the orders it has
-    # not opened an execution path for stay unknown rather than empty.
+    # How far the run had got before this task was first scheduled is the event
+    # loop's business, and the start-up path no longer awaits any I/O to hand it
+    # a turn. So the moment is not pinned here -- what is pinned is that the run
+    # answered for itself at whatever moment it was: a live lifecycle rather
+    # than "no observation", every section an answer rather than a refusal, and
+    # no empty list standing in for a section with no source yet. The moments
+    # that do decide those values are pinned where they are deterministic, in
+    # the test below and in the in-process observation tests.
     assert snapshot.process.value is not None
-    assert snapshot.process.value.status is ProcessStatus.STARTING
-    assert snapshot.orders.availability is Availability.UNKNOWN
-    assert snapshot.orders.reason is AvailabilityReason.EXECUTION_NOT_OPENED
+    assert snapshot.process.value.status in {
+        ProcessStatus.STARTING,
+        ProcessStatus.RUNNING,
+        ProcessStatus.UPDATING,
+    }
+    for section in (snapshot.process, snapshot.orders, snapshot.strategies, snapshot.evidence):
+        assert section.availability is not Availability.UNAVAILABLE
+        assert section.reason is not AvailabilityReason.OBSERVATION_NOT_RECORDED
+    assert snapshot.orders.value is None or snapshot.orders.value == ()
 
 
 async def test_orders_stay_unknown_until_the_run_reads_back_what_was_resting(
@@ -270,3 +282,52 @@ async def test_orders_stay_unknown_until_the_run_reads_back_what_was_resting(
     assert len(during) == 1
     assert during[0].orders.availability is Availability.UNKNOWN
     assert during[0].orders.reason is AvailabilityReason.EXECUTION_NOT_OPENED
+
+
+async def test_the_api_a_host_assembles_answers_from_the_run_it_is_attached_to(
+    tmp_path: Path,
+) -> None:
+    """배포가 실제로 하는 배선. run 이 자기 관측·시장 source 를 API 에 넘긴다.
+
+    `create_app` 은 둘 다 필수로 받는다. 예전에는 빠뜨려도 조용히 파일 리더로
+    떨어졌고, 그래서 한 배포가 내내 파일을 읽으면서 자기 요청의 3 분의 1 을
+    `runtime-updating` 으로 거절하고 있었다. 이제는 조립할 때 거절한다.
+    """
+
+    from fastapi.testclient import TestClient
+
+    from ohlryn.server import create_app
+
+    application = _application(tmp_path)
+    app = create_app(
+        "canary",
+        tmp_path / "runtime",
+        observations=application.observations,
+        market=application.market,
+    )
+    application.attach(_Recorder())
+
+    await application.run(max_ticks=1)
+
+    client = TestClient(app)
+    snapshot = client.get("/api/v1/snapshot")
+    market = client.get("/api/v1/market")
+
+    assert snapshot.status_code == market.status_code == 200
+    assert snapshot.json()["process"]["value"]["ticks"] == 1
+    assert snapshot.json()["orders"]["availability"] == "available"
+    assert market.json()["availability"] == "available"
+    assert market.json()["value"]["strategies"]["availability"] == "available"
+
+
+async def test_an_api_assembled_without_the_run_is_refused_rather_than_served(
+    tmp_path: Path,
+) -> None:
+    """조용한 폴백이 없다는 것을 조립 시점에서 확인한다."""
+
+    import pytest as _pytest
+
+    from ohlryn.server import create_app
+
+    with _pytest.raises(TypeError, match="observations"):
+        create_app("canary", tmp_path / "runtime")  # type: ignore[call-arg]

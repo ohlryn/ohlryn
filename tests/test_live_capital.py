@@ -183,7 +183,7 @@ async def test_capital_import_rejects_wrong_identity_late_full_history_and_confl
     evidence["evidence_sha256"] = "bad"
     with pytest.raises(ValueError):
         await import_evidence(tmp_path, evidence, **arguments)
-    assert (await read_capital(tmp_path))["account"]["basis"]["source"] == "monitor"
+    assert (await read_capital(tmp_path))["account"]["basis"]["source"] == "runtime"
 
 
 async def test_capital_import_runs_only_in_runner_and_replays_one_receipt(tmp_path):
@@ -315,3 +315,70 @@ async def test_the_reader_takes_a_path_however_the_caller_spells_it(tmp_path):
 async def test_a_run_without_a_ledger_says_nothing_rather_than_zero(tmp_path):
     """원장을 연 적 없는 run은 '기록되지 않음'이지 '0'이 아니다."""
     assert await read_account_capital(tmp_path / "trades.db") is None
+
+
+async def test_adoption_takes_the_baseline_the_projection_is_already_measuring_from(tmp_path):
+    """입양이 투영과 다른 레코드를 고르면, 기준점이 durable 해지는 순간 곡선이 움직인다.
+
+    모든 capital 기록은 자기가 잰 기준점을 함께 담는다. 기준점이 시리즈 중간에
+    한 번이라도 바뀐 원장 -- runtime 디렉터리가 교체됐는데 시리즈는 살아남은 경우
+    -- 에는 그 안에 답이 둘 있다. 투영은 최신을 읽으므로 입양도 최신이어야 한다.
+    """
+
+    from ohlryn.application.live.trade_store import SqliteTradeStore
+
+    async def observe(at, baseline_at, baseline_equity, equity):
+        snapshot = capital_snapshot(at, equity)
+        snapshot["capital"]["account"]["baseline_at"] = baseline_at
+        snapshot["capital"]["account"]["baseline_equity"] = baseline_equity
+        await record(tmp_path, snapshot)
+
+    await observe(NOW, NOW, 100, 100)
+    await observe(NOW + timedelta(days=1), NOW + timedelta(days=1), 400, 420)
+
+    projected = (await read_capital(tmp_path))["account"]["basis"]
+
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    try:
+        adopted = await store.account_baseline()
+        # Adopting wrote the row. Reading again must not move what it says.
+        after = (await read_capital(tmp_path))["account"]["basis"]
+    finally:
+        store.close()
+
+    assert projected["amount"] == 400
+    assert adopted is not None
+    assert adopted["amount"] == projected["amount"]
+    assert adopted["effective_at"] == projected["effective_at"]
+    assert after["amount"] == projected["amount"]
+
+
+async def test_a_damaged_latest_baseline_stops_adoption_instead_of_reaching_past_it(tmp_path):
+    """손상이 트리거가 되어 곡선이 움직이면, 이 이전이 막으려던 바로 그 일이다.
+
+    잔고를 못 읽은 tick 의 기록에는 기준점이 아예 없다 -- 그건 지나친다. 기준점을
+    담고 있는데 그 값이 깨진 기록은 다른 경우다. 거기서 더 이전 기준점으로 내려가면
+    게시된 곡선이 조용히 움직이고, 그 이유가 손상이라는 것을 아무도 모른다.
+    """
+
+    from ohlryn.application.live.trade_store import adopted_account_basis
+
+    def reading(baseline_equity):
+        return {"account": {"currency": "USDT", "baseline_at": NOW.isoformat(), **baseline_equity}}
+
+    newest_first = [
+        reading({"baseline_equity": "not a number"}),
+        reading({"baseline_equity": 100}),
+    ]
+    assert adopted_account_basis(newest_first) is None
+
+    non_finite = [reading({"baseline_equity": float("inf")}), reading({"baseline_equity": 100})]
+    assert adopted_account_basis(non_finite) is None
+
+    # A tick the venue refused carries no account. That is absence, not damage,
+    # and the reading behind it still decides.
+    with_gaps = [{"account": None}, {}, reading({"baseline_equity": 100})]
+    adopted = adopted_account_basis(with_gaps)
+    assert adopted is not None
+    assert adopted["amount"] == 100
+    assert adopted["source_reference"] == "trades.db:capital_history.account.baseline"

@@ -8,18 +8,17 @@ real exchange account.
 
 from __future__ import annotations
 
-import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from _hosted_observation import hosted_app
 from fastapi.testclient import TestClient
 
 from ohlryn.application.live.monitoring import RuntimeMonitorRecorder, StrategyMarketState
 from ohlryn.application.live.trade_store import SqliteTradeStore
 from ohlryn.data import Candle, CandleFrame
 from ohlryn.live import AccountBalance, AccountCashFlow, AccountCashFlowKind
-from ohlryn.server import create_app
 
 _NOW = datetime(2026, 9, 1, 12, tzinfo=UTC)
 
@@ -107,39 +106,28 @@ async def test_named_deploy_profiles_share_the_same_read_only_monitor_contract(
 ) -> None:
     runtime = tmp_path / runtime_id
     runtime.mkdir()
-    await RuntimeMonitorRecorder(runtime).capture(
-        at=_NOW,
-        market=_ProfileMarket(exchange),  # type: ignore[arg-type]
-        strategies=tuple(_ProfileStrategy(strategy_id) for strategy_id in strategy_ids),
-    )
-    SqliteTradeStore(runtime / "trades.db").close()
-    (runtime / "events.jsonl").write_text(
-        json.dumps(
-            {
-                "event_id": f"{runtime_id}-tick",
-                "kind": "runtime_tick",
-                "severity": "info",
-                "symbol": "PAXG/USDT:USDT",
-                "occurred_at": _NOW.isoformat(),
-                "status": "running",
-            }
+    store = SqliteTradeStore(runtime / "trades.db")
+    try:
+        recorder = RuntimeMonitorRecorder(store)
+        await recorder.capture(
+            at=_NOW,
+            market=_ProfileMarket(exchange),  # type: ignore[arg-type]
+            strategies=tuple(_ProfileStrategy(strategy_id) for strategy_id in strategy_ids),
         )
-        + "\n",
-        encoding="utf-8",
-    )
+        captured = (await recorder.read()).value
+    finally:
+        store.close()
 
-    client = TestClient(create_app(runtime_id, runtime))
+    client = TestClient(hosted_app(runtime_id, runtime, market=captured))
     market = client.get("/api/v1/market")
     performance = client.get("/api/v1/performance")
-    diagnostics = client.get("/api/v1/diagnostics")
 
-    assert market.status_code == performance.status_code == diagnostics.status_code == 200
+    assert market.status_code == performance.status_code == 200
     assert [
         strategy["strategy_id"] for strategy in market.json()["value"]["strategies"]["value"]
     ] == list(strategy_ids)
     assert market.json()["value"]["account"]["value"]["total_equity"] == 10_125
     assert market.json()["value"]["cash_flows"]["value"]["flows"][0]["kind"] == "deposit"
     assert performance.json()["value"]["closed_trade_count"] == 0
-    assert diagnostics.json()["value"]["events"][0]["status"] == "running"
     for method in (client.post, client.put, client.patch, client.delete):
         assert method("/api/v1/market").status_code == 405

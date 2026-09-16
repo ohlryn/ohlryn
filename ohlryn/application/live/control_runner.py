@@ -11,7 +11,7 @@ from typing import Any
 
 from ohlryn.application.live.control import ControlStore
 from ohlryn.application.live.decrease_admission import StrategyDecreaseAdmission
-from ohlryn.application.live.safety import FileSafetyRepository
+from ohlryn.application.live.safety import LedgerSafetyRepository
 from ohlryn.application.live.tick import (
     CancelOrder,
     LiveContext,
@@ -33,7 +33,7 @@ from ohlryn.models.trade import OrderType, PositionSide
 
 logger = logging.getLogger("ohlryn.live")
 Route = Callable[
-    [LiveExecutionCoordinator, FileSafetyRepository, OrderCommand, datetime], Awaitable[bool]
+    [LiveExecutionCoordinator, LedgerSafetyRepository, OrderCommand, datetime], Awaitable[bool]
 ]
 Limits = Callable[[TickHandler, OrderCommand, LiveContext], Awaitable[str | None]]
 CommandHandler = Callable[[dict[str, Any], LiveContext], Awaitable[tuple[str, dict[str, Any]]]]
@@ -51,7 +51,7 @@ class OperatorControl:
         coordinator: LiveExecutionCoordinator,
         route: Route,
         limits: Limits,
-        safety: FileSafetyRepository,
+        safety: LedgerSafetyRepository,
         admission: StrategyDecreaseAdmission | None = None,
         handlers: Mapping[str, CommandHandler] | None = None,
     ) -> None:

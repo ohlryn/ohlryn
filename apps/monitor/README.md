@@ -36,23 +36,28 @@ URL per bot, and use the dashboard to observe all registered endpoints. Ohlryn
 uses a monitor-only token instead of Vector's username/password and requires the
 browser origin to be explicitly allowed.
 
-The safest immediately usable path does not expose a bot port. On each bot
-server, install the server extra and run one observation server beside each live
-bot. The runtime directory is the directory declared by that bot's live config:
+The safest immediately usable path does not expose a bot port. The observation
+API is hosted by the live run itself -- `create_app` requires the run's own
+observation and market sources, and there is no command that reads a runtime
+directory from outside -- so each bot process serves its own endpoint on its own
+loopback port:
 
-```bash
-uv sync --extra live --extra server
-export OHLRYN_MONITOR_TOKEN="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
-uv run python -m ohlryn.server \
-  --runtime redacted_7a6a475244eadee5=/absolute/path/to/redacted_7a6a475244eadee5-runtime \
-  --host 127.0.0.1 --port 8010 \
-  --auth-token-env OHLRYN_MONITOR_TOKEN \
-  --allow-origin http://127.0.0.1:5173
+```python
+app = create_app(
+    "redacted_7a6a475244eadee5",
+    runtime_directory,
+    observations=application.observations,
+    market=application.market,
+    access_token=os.environ["OHLRYN_MONITOR_TOKEN"],
+    allowed_origins=["http://127.0.0.1:5173"],
+)
+application.attach(YourHttpService(app, host="127.0.0.1", port=8010))
 ```
 
-Use a different port and runtime directory for every bot. Keep those observation
-processes under the same process supervisor that keeps the live bots running;
-the observer is read-only and may restart without stopping the bot.
+Use a different port and runtime directory for every bot. The endpoint lives and
+dies with the bot: it is started once the runtime directory is held and taken
+down before it is released, so it can never answer for a runtime this process
+does not own.
 
 Forward the bot ports over SSH from the machine running `web_ui`. One SSH
 connection can forward several bots from the same server:
@@ -95,28 +100,16 @@ For a fixture-only visual review without a running Ohlryn server, open
 `http://127.0.0.1:5173/?demo=1` in development mode. The demo uses the published
 public v1 fixture and performs no network or production access.
 
-For an API-only local runtime check, start the loopback-only observation server
-in another terminal:
-
-```bash
-uv run python -m ohlryn.server \
-  --runtime canary=/absolute/path/to/runtime \
-  --host 127.0.0.1 --port 8000
-```
-
-Then add a connection with the prefilled monitor URL. `canary` remains the
-server-owned identity returned in snapshots; it is not browser connection
-input. The loopback bind may run without monitor authentication for local
-development. To exercise the authenticated path, place a random token in an
-environment variable and name that variable at server startup. Tokens must
-contain 32-256 URL-safe ASCII characters:
+For an API-only local runtime check, start a live run whose host attaches the
+observation app on `127.0.0.1:8000`, then add a connection with the prefilled
+monitor URL. `canary` remains the server-owned identity returned in snapshots;
+it is not browser connection input. A loopback bind may run without monitor
+authentication for local development. To exercise the authenticated path, pass
+`access_token=` to `create_app`. Tokens must contain 32-256 URL-safe ASCII
+characters:
 
 ```bash
 export OHLRYN_MONITOR_TOKEN="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
-uv run python -m ohlryn.server \
-  --runtime canary=/absolute/path/to/runtime \
-  --host 127.0.0.1 --port 8000 \
-  --auth-token-env OHLRYN_MONITOR_TOKEN
 ```
 
 Enter the value of `OHLRYN_MONITOR_TOKEN` in the connection manager. This token
@@ -136,11 +129,11 @@ topology. A non-loopback server bind refuses to start without
 that directly reads another origin must be named with `--allow-origin`; a
 production browser client still needs reviewed TLS termination.
 
-The live runner publishes `monitor.json` beside its existing observation,
-event, and trade artifacts. It contains only selected account totals, bounded
-closed candles/current prices, public strategy metadata, and explicitly
-observed cash-flow rows. It never contains credentials, account IDs, private
-strategy parameters, source, or raw venue payloads.
+The live run holds this view in memory and serves it at `/api/v1/market`;
+nothing is written to a file in between. It contains only selected account
+totals, bounded closed candles/current prices, public strategy metadata, and
+explicitly observed cash-flow rows. It never contains credentials, account IDs,
+private strategy parameters, source, or raw venue payloads.
 
 ## Verification
 
@@ -152,9 +145,8 @@ npm run audit:read-only
 ```
 
 The production client issues only endpoint-local `GET` requests for `snapshot`,
-`market`, `performance`, and `diagnostics`, and connects to `/api/v1/ws`. One
-observation server process accepts exactly one `--runtime ID=PATH`, so its URL
-identifies one bot. The server can require one environment-backed shared token
+`market`, and `performance`, and connects to `/api/v1/ws`. One app answers for
+exactly one runtime, fixed when it is assembled, so its URL identifies one bot. The server can require one environment-backed shared token
 across those REST and WebSocket reads. Explicitly allowlisted UI origins receive
 GET-only CORS and WebSocket access; wildcard origins are not accepted. Hosting
 topology, reverse proxying, TLS, public exposure, and static serving are not

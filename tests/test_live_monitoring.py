@@ -1,21 +1,26 @@
 from __future__ import annotations
 
-import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
-from ohlryn.application.live.monitoring import (
-    RuntimeMonitorReader,
-    RuntimeMonitorRecorder,
-    StrategyMarketState,
-)
+from ohlryn.application.live.monitoring import RuntimeMonitorRecorder, StrategyMarketState
 from ohlryn.application.live.observation import Availability, AvailabilityReason
+from ohlryn.application.live.trade_store import SqliteTradeStore
 from ohlryn.data import Candle, CandleFrame
 from ohlryn.live import AccountBalance, AccountCashFlow, AccountCashFlowKind
 
 _NOW = datetime(2026, 8, 28, 12, tzinfo=UTC)
+
+
+@pytest.fixture
+def store(tmp_path: Path):
+    opened = SqliteTradeStore(tmp_path / "trades.db")
+    try:
+        yield opened
+    finally:
+        opened.close()
 
 
 class _Market:
@@ -25,6 +30,7 @@ class _Market:
         self.balance_fails = balance_fails
         self.price_calls: list[str] = []
         self.balance_calls = 0
+        self.equity = 10_250
 
     async def get_balance(self) -> dict[str, AccountBalance]:
         self.balance_calls += 1
@@ -32,7 +38,7 @@ class _Market:
             raise TimeoutError("private account name must not escape")
         return {
             "USDT": AccountBalance(
-                total_equity=10_250,
+                total_equity=self.equity,
                 total=10_000,
                 free=8_000,
                 used=2_000,
@@ -81,11 +87,11 @@ class _Strategy:
 
 
 @pytest.mark.asyncio
-async def test_monitor_records_balance_and_deduplicated_prices_without_private_fields(
-    tmp_path: Path,
+async def test_monitor_holds_balance_and_deduplicated_prices_without_private_fields(
+    store: SqliteTradeStore,
 ) -> None:
     market = _Market()
-    recorder = RuntimeMonitorRecorder(tmp_path)
+    recorder = RuntimeMonitorRecorder(store)
 
     await recorder.capture(
         at=_NOW,
@@ -93,7 +99,7 @@ async def test_monitor_records_balance_and_deduplicated_prices_without_private_f
         strategies=(_Strategy("momentum"), _Strategy("redacted_5f7bfad4f8f43baf")),
     )
 
-    result = await RuntimeMonitorReader(tmp_path).read()
+    result = await recorder.read()
     assert result.availability is Availability.AVAILABLE
     assert result.value is not None
     assert result.value.account.value is not None
@@ -106,13 +112,13 @@ async def test_monitor_records_balance_and_deduplicated_prices_without_private_f
     assert result.value.strategies.value[0].instruments[0].current_price.value == 60_100
     assert len(result.value.strategies.value[0].instruments[0].candles) == 2
     assert market.price_calls == ["BTC/USDT:USDT"]
-    text = (tmp_path / "monitor.json").read_text(encoding="utf-8")
-    assert "private account name" not in text
 
 
 @pytest.mark.asyncio
-async def test_account_failure_is_unknown_without_hiding_market_data(tmp_path: Path) -> None:
-    recorder = RuntimeMonitorRecorder(tmp_path)
+async def test_account_failure_is_unknown_without_hiding_market_data(
+    store: SqliteTradeStore,
+) -> None:
+    recorder = RuntimeMonitorRecorder(store)
 
     await recorder.capture(
         at=_NOW,
@@ -120,17 +126,18 @@ async def test_account_failure_is_unknown_without_hiding_market_data(tmp_path: P
         strategies=(_Strategy("momentum"),),
     )
 
-    result = await RuntimeMonitorReader(tmp_path).read()
+    result = await recorder.read()
     assert result.value is not None
+    assert "private account name" not in repr(result)
     assert result.value.account.availability is Availability.UNKNOWN
     assert result.value.account.reason is AvailabilityReason.ACCOUNT_OBSERVATION_FAILED
     assert result.value.strategies.availability is Availability.AVAILABLE
 
 
 @pytest.mark.asyncio
-async def test_account_balance_is_sampled_at_a_bounded_interval(tmp_path: Path) -> None:
+async def test_account_balance_is_sampled_at_a_bounded_interval(store: SqliteTradeStore) -> None:
     market = _Market()
-    recorder = RuntimeMonitorRecorder(tmp_path, account_interval=timedelta(minutes=1))
+    recorder = RuntimeMonitorRecorder(store, account_interval=timedelta(minutes=1))
 
     await recorder.capture(at=_NOW, market=market, strategies=(_Strategy("momentum"),))  # type: ignore[arg-type]
     await recorder.capture(
@@ -149,12 +156,173 @@ async def test_account_balance_is_sampled_at_a_bounded_interval(tmp_path: Path) 
 
 
 @pytest.mark.asyncio
-async def test_missing_or_corrupt_monitor_artifact_is_explicit(tmp_path: Path) -> None:
-    missing = await RuntimeMonitorReader(tmp_path).read()
-    assert missing.availability is Availability.UNAVAILABLE
-    assert missing.reason is AvailabilityReason.ARTIFACT_NOT_RECORDED
+async def test_nothing_captured_yet_is_said_rather_than_answered_empty(
+    store: SqliteTradeStore,
+) -> None:
+    """A transport is attached before the run acquires anything it can observe."""
 
-    (tmp_path / "monitor.json").write_text(json.dumps({"version": 99}), encoding="utf-8")
-    corrupt = await RuntimeMonitorReader(tmp_path).read()
-    assert corrupt.availability is Availability.UNKNOWN
-    assert corrupt.reason is AvailabilityReason.ARTIFACT_UNSUPPORTED
+    result = await RuntimeMonitorRecorder(store).read()
+
+    assert result.availability is Availability.UNKNOWN
+    assert result.reason is AvailabilityReason.OBSERVATION_NOT_RECORDED
+    assert result.value is None
+
+
+@pytest.mark.asyncio
+async def test_the_account_baseline_survives_the_process_that_first_observed_it(
+    tmp_path: Path,
+) -> None:
+    """재시작이 기준점을 새로 잡으면 게시된 수익률 곡선이 끊긴다.
+
+    baseline 은 프로세스보다 오래 살아야 하는 유일한 값이라 원장에 있다. 두 번째
+    런은 계좌가 그동안 얼마가 됐든 첫 런이 인증한 지점에서 계속 잰다.
+    """
+
+    later = _Market()
+    later.equity = 12_000
+
+    first = SqliteTradeStore(tmp_path / "trades.db")
+    try:
+        await RuntimeMonitorRecorder(first).capture(
+            at=_NOW,
+            market=_Market(),  # type: ignore[arg-type]
+            strategies=(_Strategy("momentum"),),
+        )
+    finally:
+        first.close()
+
+    second = SqliteTradeStore(tmp_path / "trades.db")
+    try:
+        recorder = RuntimeMonitorRecorder(second)
+        await recorder.capture(
+            at=_NOW + timedelta(days=1),
+            market=later,  # type: ignore[arg-type]
+            strategies=(_Strategy("momentum"),),
+        )
+        result = await recorder.read()
+    finally:
+        second.close()
+
+    assert result.value is not None
+    account = result.value.account.value
+    assert account is not None
+    assert account.total_equity == 12_000
+    assert account.baseline_equity == 10_250
+    assert account.baseline_at == _NOW
+
+
+@pytest.mark.asyncio
+async def test_a_run_never_overwrites_the_baseline_an_operator_certified(
+    tmp_path: Path,
+) -> None:
+    """운영자가 인증한 기준점을 런이 관측한 잔고로 덮으면 import 가 조용히 지워진다.
+
+    런은 자기가 본 첫 잔고를 인증할 수 있지만, 그것은 아무도 인증하지 않았을
+    때뿐이다. 운영자가 증거와 함께 세운 기준점이 이미 있으면 런은 그것을 읽어 쓸
+    뿐이고, 재시작 때마다 오늘 잔고로 바꿔 쓰지 않는다.
+    """
+
+    from ohlryn.application.live.capital import capital_evidence_digest
+
+    certified_at = _NOW - timedelta(days=30)
+    evidence = {
+        "runtime_identity": "fixture-runtime",
+        "exchange": "fixture",
+        "amount": 500,
+        "currency": "USDT",
+        "effective_at": certified_at.isoformat(),
+        "history_scope": "since_baseline",
+        "source_reference": "operator-ledger-export",
+    }
+    evidence["evidence_sha256"] = capital_evidence_digest(evidence)
+
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    try:
+        await store.import_capital_evidence(
+            evidence,
+            runtime_identity="fixture-runtime",
+            exchange="fixture",
+            currency="USDT",
+            strategy_ids={"momentum"},
+            earliest_trade_at=None,
+            now=_NOW,
+        )
+        recorder = RuntimeMonitorRecorder(store)
+        await recorder.capture(
+            at=_NOW,
+            market=_Market(),  # type: ignore[arg-type]
+            strategies=(_Strategy("momentum"),),
+        )
+        result = await recorder.read()
+        stored = await store.account_baseline()
+    finally:
+        store.close()
+
+    assert result.value is not None
+    account = result.value.account.value
+    assert account is not None
+    # The venue says 10,250 right now. What a return is measured from is still
+    # the 500 the operator certified, at the instant they certified it.
+    assert account.total_equity == 10_250
+    assert account.baseline_equity == 500
+    assert account.baseline_at == certified_at
+    assert stored is not None
+    assert stored["source_reference"] == "operator-ledger-export"
+
+
+@pytest.mark.asyncio
+async def test_an_operator_import_reaches_this_surface_without_a_restart(
+    tmp_path: Path,
+) -> None:
+    """운영자 import 는 런이 이미 인증해 둔 기준점도 대체한다. 재시작 전에.
+
+    두 표면이 같은 행을 읽는다 — 이 관측과 capital 투영이다. 런이 시작할 때 읽은
+    값을 끝까지 쥐고 있으면, import 뒤 한쪽은 옛 기준점을 다른 쪽은 새 기준점을
+    말하고 그 불일치가 재시작까지 간다.
+    """
+
+    from ohlryn.application.live.capital import capital_evidence_digest
+
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    try:
+        recorder = RuntimeMonitorRecorder(store, account_interval=timedelta(minutes=1))
+        await recorder.capture(
+            at=_NOW,
+            market=_Market(),  # type: ignore[arg-type]
+            strategies=(_Strategy("momentum"),),
+        )
+        certified_at = _NOW - timedelta(days=90)
+        evidence = {
+            "runtime_identity": "fixture-runtime",
+            "exchange": "fixture",
+            "amount": 750,
+            "currency": "USDT",
+            "effective_at": certified_at.isoformat(),
+            "history_scope": "since_baseline",
+            "source_reference": "operator-ledger-export",
+        }
+        evidence["evidence_sha256"] = capital_evidence_digest(evidence)
+        await store.import_capital_evidence(
+            evidence,
+            runtime_identity="fixture-runtime",
+            exchange="fixture",
+            currency="USDT",
+            strategy_ids={"momentum"},
+            earliest_trade_at=None,
+            now=_NOW,
+        )
+
+        await recorder.capture(
+            at=_NOW + timedelta(minutes=2),
+            market=_Market(),  # type: ignore[arg-type]
+            strategies=(_Strategy("momentum"),),
+        )
+        result = await recorder.read()
+    finally:
+        store.close()
+
+    assert result.value is not None
+    account = result.value.account.value
+    assert account is not None
+    assert account.baseline_equity == 750
+    assert account.baseline_at == certified_at

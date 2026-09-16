@@ -1,5 +1,4 @@
 import type {
-  LiveDiagnostics,
   LivePerformance,
   ObservationValue,
   RuntimeMonitorSnapshot,
@@ -138,33 +137,5 @@ export const examplePerformance: ObservationValue<LivePerformance> = available({
     { period: '2026-08-26', trade_count: 2, gross_realized_pnl: -18.5, net_realized_pnl: net(-23.2) },
     { period: '2026-08-27', trade_count: 1, gross_realized_pnl: 44.1, net_realized_pnl: net(39.7) },
     { period: '2026-08-28', trade_count: 2, gross_realized_pnl: 73.2, net_realized_pnl: net(65.4) },
-  ],
-})
-
-export const exampleDiagnostics: ObservationValue<LiveDiagnostics> = available({
-  total_events: 3,
-  next_cursor: null,
-  events: [
-    {
-      event_id: 'demo-fill-1', kind: 'fill_applied', severity: 'info',
-      instrument_id: 'BTC/USDT:USDT', occurred_at: '2026-08-28T11:58:15+00:00',
-      status: 'filled', strategy_id: 'canary-momentum', side: 'buy', order_type: 'limit',
-      role: 'primary', logical_risk: 'increase', tag: 'entry', client_order_id: 'demo-client-1',
-      venue_order_id: 'demo-venue-1', fill_quantity: 0.025, fill_price: 61_180,
-    },
-    {
-      event_id: 'demo-order-1', kind: 'order_accepted', severity: 'info',
-      instrument_id: 'ETH/USDT:USDT', occurred_at: '2026-08-28T10:42:00+00:00',
-      status: 'open', strategy_id: 'canary-redacted_5f7bfad4f8f43baf', side: 'sell', order_type: 'limit',
-      role: 'primary', logical_risk: 'reduce', tag: 'exit', client_order_id: 'demo-client-2',
-      venue_order_id: 'demo-venue-2', fill_quantity: 0, fill_price: 0,
-    },
-    {
-      event_id: 'demo-recovery-1', kind: 'recovery_required', severity: 'warning',
-      instrument_id: 'BTC/USDT:USDT', occurred_at: '2026-08-27T22:14:00+00:00',
-      status: 'resolved', strategy_id: 'canary-momentum', side: null, order_type: null,
-      role: null, logical_risk: null, tag: null, client_order_id: null,
-      venue_order_id: null, fill_quantity: 0, fill_price: 0,
-    },
   ],
 })

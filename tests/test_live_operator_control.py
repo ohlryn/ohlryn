@@ -9,7 +9,7 @@ from test_live_decrease_admission import NOW, PAIR, _setup
 from ohlryn.application.live.control import ControlStore, parse_command
 from ohlryn.application.live.control_runner import OperatorControl
 from ohlryn.application.live.runner import LiveApplication
-from ohlryn.application.live.safety import FileSafetyRepository
+from ohlryn.application.live.safety import LedgerSafetyRepository
 from ohlryn.application.live.tick import LiveContext, LiveOrderBook
 
 
@@ -33,7 +33,7 @@ async def setup_control(tmp_path):
         store,
         ledger,
     )
-    safety = FileSafetyRepository(tmp_path / "runtime")
+    safety = LedgerSafetyRepository(tmp_path / "runtime")
     await safety.rearm((await safety.status()).incident_id)
     inbox = ControlStore(tmp_path / "runtime")
     control = OperatorControl(

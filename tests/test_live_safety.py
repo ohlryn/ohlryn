@@ -5,17 +5,18 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import sqlite3
 import stat
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from _safety_state import RUNNING_STATE, raw_safety_state, write_safety_state
 
 from ohlryn.application.live.errors import SafetyTransitionError
 from ohlryn.application.live.safety import (
-    SAFETY_LOCK_FILE,
     UNINITIALIZED_INCIDENT_ID,
-    FileSafetyRepository,
+    LedgerSafetyRepository,
     SafetyArtifactStatus,
     SafetyStateName,
 )
@@ -24,7 +25,7 @@ from ohlryn.application.live.safety import (
 async def test_missing_state_is_fail_closed_until_explicitly_rearmed(tmp_path: Path) -> None:
     """주문 가능 runtime도 safety 원장이 없으면 명시적 operator arm 전에는 닫혀 있다."""
 
-    repository = FileSafetyRepository(tmp_path / "runtime")
+    repository = LedgerSafetyRepository(tmp_path / "runtime")
 
     missing = await repository.status()
 
@@ -32,7 +33,9 @@ async def test_missing_state_is_fail_closed_until_explicitly_rearmed(tmp_path: P
     assert missing.state is SafetyStateName.ENTRY_HALTED
     assert missing.incident_id == UNINITIALIZED_INCIDENT_ID
     assert not missing.exposure_allowed
-    assert not (tmp_path / "runtime" / "safety.json").exists()
+    # Reading did not create the ledger. A runtime directory named by mistake
+    # does not quietly gain one.
+    assert not (tmp_path / "runtime" / "trades.db").exists()
 
     running = await repository.rearm(UNINITIALIZED_INCIDENT_ID)
 
@@ -43,35 +46,35 @@ async def test_missing_state_is_fail_closed_until_explicitly_rearmed(tmp_path: P
     assert running.exposure_allowed
 
 
-async def test_safety_document_stays_group_readable_across_atomic_replaces(
+async def test_the_latch_lives_in_the_ledger_behind_a_private_process_lock(
     tmp_path: Path,
 ) -> None:
-    """별도 observer principal은 safety 원장을 읽되 process lock은 열 수 없다."""
+    """상태는 원장 안에 있고, 밖에 남는 파일은 그 전이를 줄 세우는 락 하나다."""
 
-    repository = FileSafetyRepository(tmp_path / "runtime")
+    runtime = tmp_path / "runtime"
+    repository = LedgerSafetyRepository(runtime)
     previous_umask = os.umask(0o077)
     try:
         await repository.rearm(UNINITIALIZED_INCIDENT_ID)
-        assert stat.S_IMODE(repository.path.stat().st_mode) == 0o640
-
         await repository.halt(
             occurred_at=datetime(2026, 9, 11, 5, 30, tzinfo=UTC),
             trigger="manual",
             source="operator-cli",
             reason="operator requested an entry halt",
         )
-        assert stat.S_IMODE(repository.path.stat().st_mode) == 0o640
     finally:
         os.umask(previous_umask)
 
-    lock_path = repository.path.with_name(SAFETY_LOCK_FILE)
-    assert stat.S_IMODE(lock_path.stat().st_mode) == 0o600
+    assert json.loads(raw_safety_state(runtime) or "")["state"] == "entry-halted"
+    assert not (runtime / "safety.json").exists()
+    assert stat.S_IMODE(repository.lock_path.stat().st_mode) == 0o600
+    assert repository.lock_path.stat().st_size == 0
 
 
 async def test_rearm_must_name_the_latest_persisted_incident(tmp_path: Path) -> None:
     """오래된 operator 요청은 그 뒤에 발생한 halt를 지울 수 없다."""
 
-    repository = FileSafetyRepository(tmp_path / "runtime")
+    repository = LedgerSafetyRepository(tmp_path / "runtime")
     first = await repository.halt(
         occurred_at=datetime(2026, 8, 28, 1, 0, tzinfo=UTC),
         trigger="manual",
@@ -102,10 +105,8 @@ async def test_corrupt_state_stays_observable_and_cannot_be_rearmed(tmp_path: Pa
     """손상 원장을 running으로 고쳐 쓰면 손상이 신규 노출 권한으로 바뀐다."""
 
     runtime = tmp_path / "runtime"
-    runtime.mkdir()
-    path = runtime / "safety.json"
-    path.write_text('{"schema_version": 1,', encoding="utf-8")
-    repository = FileSafetyRepository(runtime)
+    write_safety_state(runtime, '{"schema_version": 1,')
+    repository = LedgerSafetyRepository(runtime)
 
     status = await repository.status()
 
@@ -114,12 +115,11 @@ async def test_corrupt_state_stays_observable_and_cannot_be_rearmed(tmp_path: Pa
     assert not status.exposure_allowed
     with pytest.raises(SafetyTransitionError, match="cannot replace"):
         await repository.rearm(UNINITIALIZED_INCIDENT_ID)
-    assert path.read_text(encoding="utf-8") == '{"schema_version": 1,'
+    assert raw_safety_state(runtime) == '{"schema_version": 1,'
 
 
 async def test_out_of_range_timestamp_is_observable_as_corrupt(tmp_path: Path) -> None:
     runtime = tmp_path / "runtime"
-    runtime.mkdir()
     document = {
         "schema_version": 1,
         "revision": 1,
@@ -130,9 +130,9 @@ async def test_out_of_range_timestamp_is_observable_as_corrupt(tmp_path: Path) -
         "source": "operator-cli",
         "reason": "operator requested an entry halt",
     }
-    (runtime / "safety.json").write_text(json.dumps(document), encoding="utf-8")
+    write_safety_state(runtime, json.dumps(document))
 
-    status = await FileSafetyRepository(runtime).status()
+    status = await LedgerSafetyRepository(runtime).status()
 
     assert status.artifact_status is SafetyArtifactStatus.CORRUPT
     assert status.state is SafetyStateName.ENTRY_HALTED
@@ -141,8 +141,6 @@ async def test_out_of_range_timestamp_is_observable_as_corrupt(tmp_path: Path) -
 
 async def test_unsupported_state_is_fail_closed_and_not_repaired(tmp_path: Path) -> None:
     runtime = tmp_path / "runtime"
-    runtime.mkdir()
-    path = runtime / "safety.json"
     document = {
         "schema_version": 2,
         "revision": 7,
@@ -153,9 +151,9 @@ async def test_unsupported_state_is_fail_closed_and_not_repaired(tmp_path: Path)
         "source": None,
         "reason": None,
     }
-    path.write_text(json.dumps(document), encoding="utf-8")
+    write_safety_state(runtime, json.dumps(document))
 
-    status = await FileSafetyRepository(runtime).status()
+    status = await LedgerSafetyRepository(runtime).status()
 
     assert status.artifact_status is SafetyArtifactStatus.UNSUPPORTED
     assert status.state is SafetyStateName.ENTRY_HALTED
@@ -166,7 +164,6 @@ async def test_future_state_with_added_fields_is_classified_as_unsupported(
     tmp_path: Path,
 ) -> None:
     runtime = tmp_path / "runtime"
-    runtime.mkdir()
     document = {
         "schema_version": 2,
         "revision": 7,
@@ -178,9 +175,9 @@ async def test_future_state_with_added_fields_is_classified_as_unsupported(
         "reason": None,
         "future_field": "defined by schema v2",
     }
-    (runtime / "safety.json").write_text(json.dumps(document), encoding="utf-8")
+    write_safety_state(runtime, json.dumps(document))
 
-    status = await FileSafetyRepository(runtime).status()
+    status = await LedgerSafetyRepository(runtime).status()
 
     assert status.artifact_status is SafetyArtifactStatus.UNSUPPORTED
     assert not status.exposure_allowed
@@ -189,7 +186,7 @@ async def test_future_state_with_added_fields_is_classified_as_unsupported(
 async def test_concurrent_halts_keep_every_revision_under_the_process_lock(
     tmp_path: Path,
 ) -> None:
-    repository = FileSafetyRepository(tmp_path / "runtime")
+    repository = LedgerSafetyRepository(tmp_path / "runtime")
 
     results = await asyncio.gather(
         *(
@@ -209,26 +206,70 @@ async def test_concurrent_halts_keep_every_revision_under_the_process_lock(
     assert (await repository.status()).revision == 12
 
 
-async def test_a_failed_atomic_replace_keeps_the_previous_safety_state(tmp_path: Path) -> None:
-    repository = FileSafetyRepository(tmp_path / "runtime")
+async def test_a_failed_write_keeps_the_previous_safety_state(tmp_path: Path) -> None:
+    """전이가 실패하면 이전 상태 그대로다. 반쯤 적용된 래치는 없다."""
+
+    runtime = tmp_path / "runtime"
+    repository = LedgerSafetyRepository(runtime)
     running = await repository.rearm(UNINITIALIZED_INCIDENT_ID)
-    before = repository.path.read_text(encoding="utf-8")
-    original = FileSafetyRepository._replace
+    before = raw_safety_state(runtime)
+    original = LedgerSafetyRepository._connect
 
-    def fail_replace(self, temporary: Path) -> None:
-        raise OSError("power cut")
+    def fail_connect(self) -> sqlite3.Connection:
+        raise sqlite3.OperationalError("power cut")
 
-    FileSafetyRepository._replace = fail_replace  # type: ignore[method-assign]
+    LedgerSafetyRepository._connect = fail_connect  # type: ignore[method-assign]
     try:
-        with pytest.raises(OSError, match="power cut"):
+        with pytest.raises(sqlite3.OperationalError, match="power cut"):
             await repository.halt(
                 trigger="manual",
                 source="operator-cli",
                 reason="operator requested an entry halt",
             )
     finally:
-        FileSafetyRepository._replace = original  # type: ignore[method-assign]
+        LedgerSafetyRepository._connect = original  # type: ignore[method-assign]
 
     assert running.state is SafetyStateName.RUNNING
-    assert repository.path.read_text(encoding="utf-8") == before
-    assert not list((tmp_path / "runtime").glob("*.tmp"))
+    assert raw_safety_state(runtime) == before
+    assert (await repository.status()).state is SafetyStateName.RUNNING
+
+
+async def test_a_transition_leaves_the_operator_pause_flag_where_it_is(tmp_path: Path) -> None:
+    """래치와 운영자 일시정지가 이제 같은 테이블에 산다. 한쪽이 다른 쪽을 지우면 안 된다."""
+
+    from ohlryn.application.live.control import ControlStore
+
+    runtime = tmp_path / "runtime"
+    control = ControlStore(runtime)
+    control.set_paused(True)
+    repository = LedgerSafetyRepository(runtime)
+
+    await repository.rearm(UNINITIALIZED_INCIDENT_ID)
+    halted = await repository.halt(
+        trigger="manual",
+        source="operator-cli",
+        reason="operator requested an entry halt",
+    )
+
+    assert halted.state is SafetyStateName.ENTRY_HALTED
+    assert control.status()["paused"] is True
+
+
+async def test_a_transition_works_against_a_ledger_that_already_has_the_table(
+    tmp_path: Path,
+) -> None:
+    """스키마는 없을 때만 만든다. 이미 있는 원장에서도 전이는 그대로 된다."""
+
+    runtime = tmp_path / "runtime"
+    write_safety_state(runtime, RUNNING_STATE)
+    repository = LedgerSafetyRepository(runtime)
+
+    halted = await repository.halt(
+        trigger="order-command-refusals",
+        source="live-runner",
+        reason="order commands were refused consecutively",
+    )
+
+    assert halted.state is SafetyStateName.ENTRY_HALTED
+    assert halted.revision == 2
+    assert (await repository.status()).incident_id == halted.incident_id

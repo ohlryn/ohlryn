@@ -8,13 +8,12 @@ from collections.abc import Iterable
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from fastapi import FastAPI, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from ohlryn.application.live.control import ControlStore
-from ohlryn.application.live.diagnostics import LiveDiagnosticsReader
-from ohlryn.application.live.monitoring import RuntimeMonitorReader
+from ohlryn.application.live.monitoring import RuntimeMonitorSource
 from ohlryn.application.live.observation import LiveObservationSource
 from ohlryn.application.live.performance import LivePerformanceReader
 from ohlryn.server.auth import (
@@ -28,7 +27,6 @@ from ohlryn.server.auth import (
 )
 from ohlryn.server.control import install_control_routes
 from ohlryn.server.dto import (
-    DiagnosticsDTO,
     ObservationValueDTO,
     PerformanceDTO,
     RuntimeMonitorDTO,
@@ -107,20 +105,24 @@ def create_app(
     runtime_id: str,
     runtime_path: Path,
     *,
+    observations: LiveObservationSource,
+    market: RuntimeMonitorSource,
     poll_interval_seconds: float = 1.0,
     access_token: str | None = None,
     basic_username: str | None = None,
     basic_password: str | None = None,
     allowed_origins: Iterable[str] = (),
     operator_writes_enabled: bool = False,
-    observations: LiveObservationSource | None = None,
 ) -> FastAPI:
     """Create an observation API, with separately opted-in operator commands.
 
-    `observations` is how a run that hosts this server hands over its own state.
-    Left out, the API reads the runtime's files, which is the only thing a
-    process watching someone else's runtime can do -- and which costs that
-    process the sections a tick is touching while it touches them.
+    `observations` and `market` are how the run that hosts this server hands
+    over its own state, and both are required. They used to be optional, and
+    what filled the gap was a reader that parsed what a previous tick had
+    written -- a fallback nobody chose, which is how a deployment that never
+    passed them spent a year answering from files and calling a third of its
+    own requests `runtime-updating`. A missing argument is now a refusal at
+    assembly rather than a slow answer in production.
     """
 
     if not math.isfinite(poll_interval_seconds) or poll_interval_seconds <= 0:
@@ -150,7 +152,7 @@ def create_app(
     if access_token is not None:
         challenges.append("Bearer")
     browser_origins = _validated_browser_origins(allowed_origins)
-    runtime = RegisteredRuntime(runtime_id, runtime_path, observations)
+    runtime = RegisteredRuntime(runtime_id, runtime_path, observations, market)
     app = FastAPI(title="Ohlryn observation API", version="1")
     app.state.registered_runtime = runtime
     app.state.poll_interval_seconds = poll_interval_seconds
@@ -217,30 +219,11 @@ def create_app(
         )
 
     @app.get(
-        "/api/v1/diagnostics",
-        response_model=ObservationValueDTO[DiagnosticsDTO],
-    )
-    async def get_diagnostics(
-        limit: int = Query(default=200, ge=1, le=1_000),
-        cursor: str | None = Query(default=None, pattern=r"^(0|[1-9]\d*)$"),
-        level: str | None = Query(default=None, pattern=r"^(info|warning|critical)$"),
-    ) -> ObservationValueDTO[DiagnosticsDTO]:
-        return ObservationValueDTO[DiagnosticsDTO].model_validate(
-            await LiveDiagnosticsReader(runtime.path).read(
-                limit=limit,
-                cursor=cursor,
-                severity=level,
-            )
-        )
-
-    @app.get(
         "/api/v1/market",
         response_model=ObservationValueDTO[RuntimeMonitorDTO],
     )
     async def get_market() -> ObservationValueDTO[RuntimeMonitorDTO]:
-        return ObservationValueDTO[RuntimeMonitorDTO].model_validate(
-            await RuntimeMonitorReader(runtime.path).read()
-        )
+        return ObservationValueDTO[RuntimeMonitorDTO].model_validate(await runtime.market.read())
 
     @app.websocket("/api/v1/ws")
     async def observe_runtime(websocket: WebSocket) -> None:

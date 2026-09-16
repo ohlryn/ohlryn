@@ -83,11 +83,6 @@
       "cancelled": 0,
       "suppressed": 1,
       "unmanaged_orders": 0,
-      "reconciliations": {
-        "availability": "available",
-        "reason": null,
-        "value": []
-      },
       "costs": {
         "availability": "available",
         "reason": null,

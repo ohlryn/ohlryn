@@ -9,7 +9,7 @@ from typing import Any
 
 from ohlryn.application.live.decrease_admission import StrategyDecreaseAdmission
 from ohlryn.application.live.risk import LiveRiskDecision
-from ohlryn.application.live.safety import FileSafetyRepository
+from ohlryn.application.live.safety import LedgerSafetyRepository
 from ohlryn.application.live.tick import CancelOrder, LiveContext, OrderCommand, SubmitOrder
 from ohlryn.live import LiveExecutionCoordinator, OrderIntent, OrderSide, StrategyRisk
 from ohlryn.live._order_identity import compact_client_order_id
@@ -17,7 +17,7 @@ from ohlryn.models.trade import OrderType, PositionSide
 
 _KEY = "ohlryn:live:risk-closures:v1"
 Route = Callable[
-    [LiveExecutionCoordinator, FileSafetyRepository, OrderCommand, datetime], Awaitable[bool]
+    [LiveExecutionCoordinator, LedgerSafetyRepository, OrderCommand, datetime], Awaitable[bool]
 ]
 
 
@@ -92,7 +92,7 @@ class RiskClosures:
         self,
         context: LiveContext,
         coordinator: LiveExecutionCoordinator,
-        safety: FileSafetyRepository,
+        safety: LedgerSafetyRepository,
         admission: StrategyDecreaseAdmission | None,
         route: Route,
     ) -> None:

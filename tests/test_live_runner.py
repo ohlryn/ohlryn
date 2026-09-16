@@ -19,12 +19,17 @@ from pathlib import Path
 
 import pytest
 from _bot_configs import with_strategy, write_bot
+from _safety_state import (
+    raw_safety_state,
+    safety_state,
+    write_running_safety,
+    write_safety_state,
+)
 
 from ohlryn import __version__
 from ohlryn.application.live.driver import decision_id
 from ohlryn.application.live.errors import LiveConfigError
-from ohlryn.application.live.monitoring import RuntimeMonitorReader
-from ohlryn.application.live.observation import Availability, LiveObservationReader, ProcessStatus
+from ohlryn.application.live.observation import Availability, ProcessStatus
 from ohlryn.application.live.trade_store import SqliteTradeStore
 from ohlryn.cli import main
 from ohlryn.models.trade import PositionSide, Trade
@@ -98,22 +103,7 @@ def _expected_demo_entry_id(order: dict) -> str:
 
 
 def _write_running_safety(runtime: Path) -> None:
-    runtime.mkdir(parents=True, exist_ok=True)
-    (runtime / "safety.json").write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "revision": 1,
-                "state": "running",
-                "incident_id": None,
-                "occurred_at": None,
-                "trigger": None,
-                "source": None,
-                "reason": None,
-            }
-        ),
-        encoding="utf-8",
-    )
+    write_running_safety(runtime)
 
 
 def test_the_default_run_never_reaches_the_venues_order_endpoint(tmp_path: Path, capsys) -> None:
@@ -134,11 +124,26 @@ def test_the_default_run_never_reaches_the_venues_order_endpoint(tmp_path: Path,
     assert _events(tmp_path) == []
 
 
-def test_a_finished_no_order_run_leaves_process_and_counter_evidence(tmp_path: Path) -> None:
-    assert main(["live", "run", *_example(tmp_path)]) == 0
+def test_a_finished_run_answers_for_itself_while_it_is_still_the_run(tmp_path: Path) -> None:
+    """관측은 런 자신에게 묻는다. 런이 끝나면 답할 사람도 함께 사라진다.
 
-    snapshot = asyncio.run(LiveObservationReader(tmp_path / "runtime").snapshot())
+    이전에는 이 값들을 런이 남긴 문서에서 읽었다. 그 문서는 프로세스 경계를
+    넘기려고 있었고 경계가 사라졌으므로, 읽는 쪽도 런 안으로 들어온다 -- 실제
+    배포에서 이 API 를 호스팅하는 서비스가 서 있는 바로 그 자리다.
+    """
 
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.runner import LiveApplication
+    from ohlryn.live import SystemClock
+
+    config = load_live_run_config(_EXAMPLE / "bot.jsonc", runtime_directory=tmp_path / "runtime")
+    application = LiveApplication(compose_live_run(config), clock=SystemClock())
+
+    summary = asyncio.run(application.run(max_ticks=2))
+    snapshot = asyncio.run(application.observations.snapshot())
+
+    assert summary.ticks == 2
     assert snapshot.process.availability is Availability.AVAILABLE
     process = snapshot.process.value
     assert process is not None
@@ -150,7 +155,7 @@ def test_a_finished_no_order_run_leaves_process_and_counter_evidence(tmp_path: P
     assert evidence.refused == 0
     assert evidence.limit_breaches == 0
 
-    monitor = asyncio.run(RuntimeMonitorReader(tmp_path / "runtime").read())
+    monitor = asyncio.run(application.market.read())
     assert monitor.availability is Availability.AVAILABLE
     assert monitor.value is not None
     assert monitor.value.account.availability is Availability.UNAVAILABLE
@@ -320,7 +325,7 @@ def test_an_order_enabled_pristine_runtime_still_blocks_new_exposure(
     assert "0 submitted" in out
     assert "1 suppressed" in out
     assert not (tmp_path / "runtime" / "checkpoint.json").exists()
-    assert not (tmp_path / "runtime" / "safety.json").exists()
+    assert raw_safety_state(tmp_path / "runtime") is None
 
 
 def test_persisted_manual_halt_blocks_the_first_decision_after_each_restart(
@@ -351,7 +356,7 @@ def test_persisted_manual_halt_blocks_the_first_decision_after_each_restart(
 
     assert "0 submitted" in first and "1 suppressed" in first
     assert "0 submitted" in second and "1 suppressed" in second
-    state = json.loads((tmp_path / "runtime" / "safety.json").read_text(encoding="utf-8"))
+    state = safety_state(tmp_path / "runtime")
     assert state["state"] == "entry-halted"
     assert state["revision"] == 2
 
@@ -360,14 +365,13 @@ def test_corrupt_safety_artifact_blocks_exposure_without_repairing_it(
     tmp_path: Path, capsys
 ) -> None:
     config = _enabled_config(tmp_path)
-    path = tmp_path / "runtime" / "safety.json"
-    path.write_text("not-json", encoding="utf-8")
+    write_safety_state(tmp_path / "runtime", "not-json")
 
     assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
 
     out = capsys.readouterr().out
     assert "0 submitted" in out and "1 suppressed" in out
-    assert path.read_text(encoding="utf-8") == "not-json"
+    assert raw_safety_state(tmp_path / "runtime") == "not-json"
 
 
 def test_a_restart_recovers_the_order_it_already_placed(tmp_path: Path, capsys) -> None:
@@ -414,10 +418,6 @@ def test_a_strategy_that_fails_to_start_leaves_nothing_open(
     with pytest.raises(RuntimeError, match="refusing to start"):
         main(["live", "run", "--config", str(config), "--max-ticks", "1"])
 
-    failed = asyncio.run(LiveObservationReader(tmp_path / "runtime").snapshot())
-    assert failed.process.value is not None
-    assert failed.process.value.status is ProcessStatus.FAILED
-
     probe = json.loads((tmp_path / "runtime" / "venue.json").read_text(encoding="utf-8"))
     assert probe["closed"] is True, "the venue session was left open"
 
@@ -426,19 +426,18 @@ def test_a_strategy_that_fails_to_start_leaves_nothing_open(
     assert main(["live", "run", "--config", str(healthy), "--max-ticks", "1"]) == 0
 
 
-def test_observation_storage_failure_never_becomes_a_trading_dependency(
+def test_observation_failure_never_becomes_a_trading_dependency(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from ohlryn.application.live.observation import RuntimeObservationRecorder
 
-    def refuse_observation(self, payload: str) -> None:
-        raise OSError("observation disk unavailable")
+    async def refuse_observation(self) -> None:
+        raise RuntimeError("observation unavailable")
 
-    monkeypatch.setattr(RuntimeObservationRecorder, "_write", refuse_observation)
+    monkeypatch.setattr(RuntimeObservationRecorder, "_publish", refuse_observation)
 
     assert main(["live", "run", *_example(tmp_path)]) == 0
-    assert not (tmp_path / "runtime" / "observation.json").exists()
 
 
 def test_startup_position_reconciliation_becomes_durable_observation_evidence(
@@ -466,14 +465,13 @@ def test_startup_position_reconciliation_becomes_durable_observation_evidence(
 
     assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
 
-    snapshot = asyncio.run(LiveObservationReader(tmp_path / "runtime").snapshot())
-    evidence = snapshot.evidence.value
-    assert evidence is not None
-    reconciliations = evidence.reconciliations.value
-    assert reconciliations is not None
-    assert reconciliations[-1].kind == "quantity_changed"
-    assert reconciliations[-1].expected_quantity == 1.0
-    assert reconciliations[-1].observed_quantity == 1.5
+    reconciliations = [
+        event for event in _events(tmp_path) if event["kind"] == "position_reconciliation_required"
+    ]
+    assert reconciliations
+    assert reconciliations[-1]["position_reconciliation"] == "quantity_changed"
+    assert reconciliations[-1]["expected_position_quantity"] == 1.0
+    assert reconciliations[-1]["observed_position_quantity"] == 1.5
 
 
 def test_startup_reconciles_a_binance_wire_position_with_its_canonical_ledger_identity(
@@ -1211,7 +1209,7 @@ async def test_order_refusal_trip_blocks_a_later_entry_in_the_same_batch(
 
     assert summary.refused == 1
     assert summary.suppressed == 1
-    safety = json.loads((tmp_path / "runtime" / "safety.json").read_text(encoding="utf-8"))
+    safety = safety_state(tmp_path / "runtime")
     assert safety["state"] == "entry-halted"
     assert safety["trigger"] == "order-command-refusals"
 
@@ -1222,7 +1220,7 @@ async def test_successful_routed_command_resets_only_the_order_refusal_streak(
     from ohlryn.application.live.composition import compose_live_run
     from ohlryn.application.live.config import load_live_run_config
     from ohlryn.application.live.runner import LiveApplication
-    from ohlryn.application.live.safety import FileSafetyRepository
+    from ohlryn.application.live.safety import LedgerSafetyRepository
     from ohlryn.application.live.tick import SubmitOrder
     from ohlryn.live import OrderIntent, OrderSide, SystemClock
     from ohlryn.models.trade import OrderType
@@ -1242,7 +1240,7 @@ async def test_successful_routed_command_resets_only_the_order_refusal_streak(
     )
     composition = compose_live_run(load_live_run_config(config))
     application = LiveApplication(composition, clock=SystemClock())
-    safety = FileSafetyRepository(tmp_path / "runtime")
+    safety = LedgerSafetyRepository(tmp_path / "runtime")
     commands = tuple(
         SubmitOrder(
             OrderIntent(
@@ -1275,7 +1273,7 @@ async def test_halt_convergence_cancels_only_owned_exposure_increasing_orders(
     from ohlryn.application.live.composition import compose_live_run
     from ohlryn.application.live.config import load_live_run_config
     from ohlryn.application.live.runner import LiveApplication
-    from ohlryn.application.live.safety import FileSafetyRepository
+    from ohlryn.application.live.safety import LedgerSafetyRepository
     from ohlryn.live import StrategyRisk, SystemClock
 
     class Status:
@@ -1312,7 +1310,7 @@ async def test_halt_convergence_cancels_only_owned_exposure_increasing_orders(
     application = LiveApplication(
         compose_live_run(load_live_run_config(config)), clock=SystemClock()
     )
-    safety = FileSafetyRepository(tmp_path / "runtime")
+    safety = LedgerSafetyRepository(tmp_path / "runtime")
     await safety.halt(
         trigger="manual",
         source="operator-cli",
@@ -1335,7 +1333,7 @@ async def test_a_submit_already_in_flight_is_cancelled_after_it_becomes_owned(
     from ohlryn.application.live.config import load_live_run_config
     from ohlryn.application.live.persistence import FileExecutionRepository, JsonlEventSink
     from ohlryn.application.live.runner import LiveApplication
-    from ohlryn.application.live.safety import FileSafetyRepository
+    from ohlryn.application.live.safety import LedgerSafetyRepository
     from ohlryn.application.live.tick import SubmitOrder
     from ohlryn.live import (
         ExchangeOrder,
@@ -1352,7 +1350,7 @@ async def test_a_submit_already_in_flight_is_cancelled_after_it_becomes_owned(
     config = _enabled_config(tmp_path)
     composition = compose_live_run(load_live_run_config(config))
     application = LiveApplication(composition, clock=SystemClock())
-    safety = FileSafetyRepository(tmp_path / "runtime")
+    safety = LedgerSafetyRepository(tmp_path / "runtime")
     cancelled: list[str | None] = []
     venue_started = asyncio.Event()
     venue_may_acknowledge = asyncio.Event()
@@ -1432,7 +1430,7 @@ async def test_entry_halt_still_routes_reduce_only_exits(tmp_path: Path) -> None
     from ohlryn.application.live.config import load_live_run_config
     from ohlryn.application.live.persistence import FileExecutionRepository, JsonlEventSink
     from ohlryn.application.live.runner import LiveApplication
-    from ohlryn.application.live.safety import FileSafetyRepository
+    from ohlryn.application.live.safety import LedgerSafetyRepository
     from ohlryn.application.live.tick import SubmitOrder
     from ohlryn.live import LiveExecutionCoordinator, OrderIntent, OrderSide, SystemClock
     from ohlryn.models.trade import OrderType
@@ -1440,7 +1438,7 @@ async def test_entry_halt_still_routes_reduce_only_exits(tmp_path: Path) -> None
     config = _enabled_config(tmp_path)
     composition = compose_live_run(load_live_run_config(config))
     application = LiveApplication(composition, clock=SystemClock())
-    safety = FileSafetyRepository(tmp_path / "runtime")
+    safety = LedgerSafetyRepository(tmp_path / "runtime")
     await safety.halt(trigger="manual", source="operator-cli", reason="operator halt")
     coordinator = LiveExecutionCoordinator(
         composition.venue,
@@ -1472,7 +1470,7 @@ async def test_entry_halt_routes_strategy_decrease_without_wire_reduce_only(
     from ohlryn.application.live.config import load_live_run_config
     from ohlryn.application.live.persistence import FileExecutionRepository, JsonlEventSink
     from ohlryn.application.live.runner import LiveApplication
-    from ohlryn.application.live.safety import FileSafetyRepository
+    from ohlryn.application.live.safety import LedgerSafetyRepository
     from ohlryn.application.live.tick import SubmitOrder
     from ohlryn.live import (
         LiveExecutionCoordinator,
@@ -1486,7 +1484,7 @@ async def test_entry_halt_routes_strategy_decrease_without_wire_reduce_only(
     config = _enabled_config(tmp_path)
     composition = compose_live_run(load_live_run_config(config))
     application = LiveApplication(composition, clock=SystemClock())
-    safety = FileSafetyRepository(tmp_path / "runtime")
+    safety = LedgerSafetyRepository(tmp_path / "runtime")
     await safety.halt(trigger="manual", source="operator-cli", reason="operator halt")
     coordinator = LiveExecutionCoordinator(
         composition.venue,
@@ -1524,7 +1522,7 @@ async def test_both_protector_cancel_pending_defers_the_signed_decrease(
     from ohlryn.application.live.persistence import FileExecutionRepository, JsonlEventSink
     from ohlryn.application.live.position_ledger import LivePositionLedger
     from ohlryn.application.live.runner import LiveApplication
-    from ohlryn.application.live.safety import FileSafetyRepository
+    from ohlryn.application.live.safety import LedgerSafetyRepository
     from ohlryn.application.live.tick import CancelOrder, SubmitOrder
     from ohlryn.application.live.trade_store import SqliteTradeStore
     from ohlryn.live import (
@@ -1540,7 +1538,7 @@ async def test_both_protector_cancel_pending_defers_the_signed_decrease(
     config = _enabled_config(tmp_path)
     composition = compose_live_run(load_live_run_config(config))
     application = LiveApplication(composition, clock=SystemClock())
-    safety = FileSafetyRepository(tmp_path / "runtime")
+    safety = LedgerSafetyRepository(tmp_path / "runtime")
     coordinator = LiveExecutionCoordinator(
         composition.venue,
         FileExecutionRepository(tmp_path / "runtime" / "checkpoint.json"),
@@ -1675,7 +1673,7 @@ async def test_a_read_only_startup_never_resumes_a_durable_decrease(tmp_path: Pa
 
 
 def test_consecutive_account_observation_failures_trip_without_stopping_the_loop(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
 ) -> None:
     """명시된 연속 실패만 latch하고, trip 뒤에도 strategy tick/process는 계속 돈다."""
 
@@ -1689,12 +1687,10 @@ def test_consecutive_account_observation_failures_trip_without_stopping_the_loop
 
     assert main(["live", "run", "--config", str(config), "--max-ticks", "3"]) == 0
 
-    safety = json.loads((tmp_path / "runtime" / "safety.json").read_text(encoding="utf-8"))
+    safety = safety_state(tmp_path / "runtime")
     assert safety["state"] == "entry-halted"
     assert safety["trigger"] == "account-observation-failures"
-    snapshot = asyncio.run(LiveObservationReader(tmp_path / "runtime").snapshot())
-    assert snapshot.process.value is not None
-    assert snapshot.process.value.ticks == 3
+    assert "stopped after 3 ticks" in capsys.readouterr().out
 
 
 def test_account_observation_success_resets_its_streak(
@@ -1710,7 +1706,7 @@ def test_account_observation_success_resets_its_streak(
 
     assert main(["live", "run", "--config", str(config), "--max-ticks", "3"]) == 0
 
-    safety = json.loads((tmp_path / "runtime" / "safety.json").read_text(encoding="utf-8"))
+    safety = safety_state(tmp_path / "runtime")
     assert safety["state"] == "running"
     assert safety["revision"] == 1
 
@@ -1727,7 +1723,7 @@ def test_unstated_account_failure_threshold_never_trips(
 
     assert main(["live", "run", "--config", str(config), "--max-ticks", "3"]) == 0
 
-    safety = json.loads((tmp_path / "runtime" / "safety.json").read_text(encoding="utf-8"))
+    safety = safety_state(tmp_path / "runtime")
     assert safety["state"] == "running"
 
 
@@ -1978,9 +1974,6 @@ def test_a_notional_over_the_stated_limit_is_not_sent(tmp_path: Path, capsys) ->
     out = capsys.readouterr().out
     assert "0 submitted" in out
     assert "1 over a stated limit" in out
-    snapshot = asyncio.run(LiveObservationReader(tmp_path / "runtime").snapshot())
-    assert snapshot.evidence.value is not None
-    assert snapshot.evidence.value.limit_breaches == 1
 
 
 def test_a_notional_under_the_stated_limit_is_sent(tmp_path: Path, capsys) -> None:
@@ -2514,3 +2507,53 @@ async def test_a_limit_that_cannot_be_evaluated_is_not_a_limit_that_passed(
 
     assert breach is not None
     assert "could not read a price" in breach
+
+
+async def test_a_latch_write_that_cannot_reach_the_ledger_stops_the_run_and_says_so(
+    tmp_path: Path, caplog
+) -> None:
+    """래치를 못 쓰면 런이 멈춘다. 계속 도는 쪽이 fail-open 이다.
+
+    잃는 것은 incident 다 -- 아무것도 durable 하게 기록되지 않았으므로 다음 기동은
+    armed 로 올라온다. 그 사실이 보이지 않은 채 지나가면 안 된다.
+    """
+
+    import logging
+    import sqlite3
+
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.errors import SafetyControlError
+    from ohlryn.application.live.runner import LiveApplication
+    from ohlryn.live import SystemClock
+
+    config = _enabled_config(tmp_path, orders=False)
+    application = LiveApplication(
+        compose_live_run(load_live_run_config(config)), clock=SystemClock()
+    )
+
+    class Refusing:
+        def __init__(self, error: Exception) -> None:
+            self._error = error
+
+        async def halt(self, **_arguments: object):
+            raise self._error
+
+    # A fault the repository named is already handled: it is logged and the run
+    # keeps going, because the latch is closed either way.
+    await application._trip_safety(  # type: ignore[arg-type]
+        Refusing(SafetyControlError("ledger refused")),
+        trigger="account-observation-failures",
+        reason="account observation failed",
+    )
+
+    with caplog.at_level(logging.CRITICAL):
+        with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+            await application._trip_safety(  # type: ignore[arg-type]
+                Refusing(sqlite3.OperationalError("database is locked")),
+                trigger="order-command-refusals",
+                reason="order commands were refused consecutively",
+            )
+
+    assert "NOT recorded" in caplog.text
+    assert "will come up armed" in caplog.text

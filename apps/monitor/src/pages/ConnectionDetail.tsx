@@ -4,7 +4,6 @@ import { AvailabilityNotice } from '../components/AvailabilityNotice'
 import { BotCard } from '../components/BotCard'
 import { ConnectionStatusBadge } from '../components/ConnectionStatusBadge'
 import { ManagedOrderTable } from '../components/ManagedOrderTable'
-import { ReconciliationTable } from '../components/ReconciliationTable'
 import { SafetyIncidentDetails } from '../components/SafetyIncidentDetails'
 import { useConnectionStore } from '../store/connectionStore'
 import { useObservationStore } from '../store/observationStore'
@@ -122,17 +121,6 @@ export const ConnectionDetail = () => {
               <ManagedOrderTable orders={snapshot.orders.value} />
             ) : (
               <AvailabilityNotice label="Orders" observation={snapshot.orders} />
-            )}
-          </section>
-
-          <section>
-            <h2 className="mb-3 text-lg font-bold text-white">Reconciliation</h2>
-            {snapshot.evidence.value?.reconciliations.availability === 'available' && snapshot.evidence.value.reconciliations.value ? (
-              <ReconciliationTable entries={snapshot.evidence.value.reconciliations.value} />
-            ) : snapshot.evidence.value ? (
-              <AvailabilityNotice label="Reconciliation" observation={snapshot.evidence.value.reconciliations} />
-            ) : (
-              <AvailabilityNotice label="Evidence" observation={snapshot.evidence} />
             )}
           </section>
 

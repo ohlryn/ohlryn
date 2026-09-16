@@ -55,7 +55,7 @@ Status vocabulary:
 | 39 | `src/pages/BotDetail.tsx` | adapt now | `src/pages/BotDetail.tsx`; retain Vector's sidebar + tab workspace and add the supported read-only candle/current-price chart. |
 | 40 | `src/pages/ConnectionDetail.tsx` | adapt now | `src/pages/ConnectionDetail.tsx`; connection/runtime overview and strategy cards. |
 | 41 | `src/pages/Dashboard.tsx` | adapt now | `src/pages/Dashboard.tsx`; retain the compact vertical `Active Processes` list and prioritize safety/process/evidence inline. |
-| 42 | `src/pages/Logs.tsx` | adapt now | `src/pages/Logs.tsx`; cursor-paged, severity-filtered structured diagnostics only. |
+| 42 | `src/pages/Logs.tsx` | drop | The engine no longer parses its event log to serve diagnostics; the operator log view is served upstream from the same file by byte cursor. |
 | 43 | `src/pages/Performance.test.tsx` | adapt now | `src/pages/Performance.test.tsx`; accounting availability, ROI, and grouping behavior. |
 | 44 | `src/pages/Performance.tsx` | adapt now | `src/pages/Performance.tsx`; authoritative realized/cost metrics, account observation, and explicit unknown values. |
 | 45 | `src/pages/Strategy.tsx` | adapt now | `src/pages/Strategy.tsx`; public runtime strategy ID, timeframe, weight, and instruments only. |

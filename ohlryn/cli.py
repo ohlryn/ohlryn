@@ -361,12 +361,12 @@ def run_live_safety_command(args: argparse.Namespace) -> int:
     import asyncio
 
     from ohlryn.application.live.bot_config import load_bot_document, read_runtime
-    from ohlryn.application.live.safety import FileSafetyRepository, SafetyStatus
+    from ohlryn.application.live.safety import LedgerSafetyRepository, SafetyStatus
 
     async def operate() -> SafetyStatus:
         document = load_bot_document(args.config)
         runtime = read_runtime(document, args.config.parent.resolve(), None)
-        repository = FileSafetyRepository(runtime.directory)
+        repository = LedgerSafetyRepository(runtime.directory)
         if args.safety_command == "status":
             return await repository.status()
         if args.safety_command == "halt":

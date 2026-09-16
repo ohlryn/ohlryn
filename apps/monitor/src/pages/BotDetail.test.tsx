@@ -23,21 +23,7 @@ describe('BotDetail', () => {
       states: {
         canary: {
           status: 'live',
-          snapshot: {
-            ...exampleSnapshot,
-            evidence: {
-              availability: 'available',
-              reason: null,
-              value: {
-                ...exampleSnapshot.evidence.value!,
-                reconciliations: {
-                  availability: 'unavailable',
-                  reason: 'artifact-corrupt',
-                  value: null,
-                },
-              },
-            },
-          },
+          snapshot: exampleSnapshot,
           lastReceivedAt: '2026-08-27T05:30:01Z',
           error: null,
           resyncRequired: false,
@@ -58,14 +44,11 @@ describe('BotDetail', () => {
     expect(screen.getByRole('tab', { name: /Open Positions/ })).toHaveAttribute('aria-selected', 'true')
     expect(screen.getByRole('tab', { name: /Trade History/ })).toBeInTheDocument()
     expect(screen.getByRole('tab', { name: /Managed Orders/ })).toBeInTheDocument()
-    expect(screen.getByRole('tab', { name: /Reconciliation/ })).toBeInTheDocument()
+    expect(screen.queryByRole('tab', { name: /Reconciliation/ })).not.toBeInTheDocument()
     expect(screen.getByText('BTC/USDT:USDT')).toBeInTheDocument()
 
     await user.click(screen.getByRole('tab', { name: /Trade History/ }))
     expect(screen.getByText('Not recorded · actual-fee-not-recorded')).toBeInTheDocument()
-
-    await user.click(screen.getByRole('tab', { name: /Reconciliation/ }))
-    expect(screen.getByText('Unavailable · artifact-corrupt')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /close|cancel|halt|re-arm/i })).not.toBeInTheDocument()
   })
 })

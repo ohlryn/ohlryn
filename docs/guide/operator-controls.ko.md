@@ -8,18 +8,22 @@ Bearer 토큰만 선언한 서버는 읽기 전용으로 남는다. 별도 opt-i
 인박스는 runtime의 원장(`trades.db`) 안에 있다. 지정할 두 번째 경로가 없으므로
 가리킬 곳을 틀릴 수도 없다.
 
-```bash
-ohlryn live run --config bot.jsonc
-python -m ohlryn.server --runtime bot=/srv/bot-runtime \
-  --auth-username-env WEB_USERNAME --auth-password-env WEB_PASSWORD \
-  --allow-origin http://localhost:5173
+```python
+application = LiveApplication(composition, clock=clock, control_enabled=True)
+app = create_app(
+    "bot",
+    Path("/srv/bot-runtime"),
+    observations=application.observations,
+    market=application.market,
+    basic_username=os.environ["WEB_USERNAME"],
+    basic_password=os.environ["WEB_PASSWORD"],
+    allowed_origins=["http://localhost:5173"],
+)
+application.attach(YourHttpService(app))
 ```
 
 기존 주문 활성화 gate와 safety latch는 그대로 적용된다. 제어 설정이나 `start`는 주문을
 활성화하거나 safety halt를 rearm하지 않는다. Runtime JSON 설정은 바뀌지 않는다.
-Python 소비자는 `LiveApplication(composition, clock=clock, control_enabled=True)`와
-`create_app(id, runtime, basic_username=username, basic_password=password,
-control_enabled=True, allowed_origins=origins)`를 사용한다.
 
 명령을 제출하려면 runtime 원장에 쓸 수 있어야 한다. 그 파일 쓰기 권한 자체가 운영자
 권한이다. runner는 기존 runtime 배타 잠금을 잡고 canonical 주문·체결·포지션 상태를

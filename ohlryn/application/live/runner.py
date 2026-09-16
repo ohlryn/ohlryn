@@ -43,8 +43,9 @@ from ohlryn.application.live.errors import (
 from ohlryn.application.live.leverage import LeverageAdmission, LeverageAdmissionError
 from ohlryn.application.live.monitoring import (
     MonitorStrategy,
-    RuntimeMonitorReader,
     RuntimeMonitorRecorder,
+    RuntimeMonitorSnapshot,
+    not_recorded,
 )
 from ohlryn.application.live.notify import (
     EventNotifier,
@@ -76,7 +77,7 @@ from ohlryn.application.live.risk import (
     LiveStrategyRiskInput,
 )
 from ohlryn.application.live.risk_execution import RiskClosures
-from ohlryn.application.live.safety import FileSafetyRepository
+from ohlryn.application.live.safety import LedgerSafetyRepository
 from ohlryn.application.live.streams import (
     MarkPriceCache,
     StreamedFills,
@@ -201,6 +202,28 @@ def _sizing_leverage(handler: TickHandler) -> float:
     return float(stated)
 
 
+class _RunMarketSource:
+    """The run's own account and market view, readable before it has one.
+
+    A transport is attached before the run acquires anything, so this has to be
+    able to say "nothing observed yet" rather than assume the recorder exists.
+
+    The run reads through this too. It used to parse back the document it had
+    just written, once for the operator projection and once for risk, on every
+    tick. Both now see the object the capture produced -- the same value they
+    were getting, and none of the work.
+    """
+
+    __slots__ = ("_recorder",)
+
+    def __init__(self, recorder: Callable[[], RuntimeMonitorRecorder | None]) -> None:
+        self._recorder = recorder
+
+    async def read(self) -> ObservationValue[RuntimeMonitorSnapshot]:
+        recorder = self._recorder()
+        return not_recorded() if recorder is None else await recorder.read()
+
+
 class AttachedService(Protocol):
     """Something the run keeps alive for exactly as long as it is itself alive.
 
@@ -248,12 +271,14 @@ class LiveApplication:
         # run reaches them. A transport is attached before either exists, so
         # both stay readable as `None` rather than being promised up front.
         self._recorder: RuntimeObservationRecorder | None = None
+        self._monitor: RuntimeMonitorRecorder | None = None
         self._coordinator: LiveExecutionCoordinator | None = None
         self._observations = RuntimeObservationReader(
             composition.config.runtime.directory,
             recorded=lambda: None if self._recorder is None else self._recorder.observation(),
             orders=lambda: None if self._coordinator is None else self._coordinator.orders(),
         )
+        self._market = _RunMarketSource(lambda: self._monitor)
         self._market_binding: Any = None
         self._order_binding: Any = None
         self._control_store: ControlStore | None = None
@@ -321,6 +346,18 @@ class LiveApplication:
 
         return self._observations
 
+    @property
+    def market(self) -> _RunMarketSource:
+        """This run's account and market view, for the same transport.
+
+        Separate from :attr:`observations` because they are refreshed on
+        different cadences and one can be absent while the other answers: the
+        account is sampled at a bounded interval and the venue can refuse it,
+        while the run's own lifecycle is always known to the run.
+        """
+
+        return self._market
+
     async def run(self, *, max_ticks: int | None = None) -> LiveRunSummary:
         config = self._composition.config
         recorder: RuntimeObservationRecorder | None = None
@@ -355,7 +392,7 @@ class LiveApplication:
                 # "not observed yet" rather than a refused connection, which is the
                 # difference between a run that is still opening and one that died.
                 await self._attached(stack)
-                recorder = RuntimeObservationRecorder(runtime.directory)
+                recorder = RuntimeObservationRecorder()
                 self._recorder = recorder
                 await self._record(
                     lambda: recorder.started(
@@ -425,7 +462,7 @@ class LiveApplication:
         ticks = 0
         if True:
             repository = self._repository(runtime)
-            safety = FileSafetyRepository(runtime.directory)
+            safety = LedgerSafetyRepository(runtime.directory)
             event_sink = self._event_sink(runtime)
             if isinstance(notifier, EventNotifier):
                 event_sink = notifier.connect_events(repository, event_sink)
@@ -598,7 +635,8 @@ class LiveApplication:
             )
             stack.push_async_callback(_bounded, lambda: drain(notifier), "the notifier")
             await self._record(lambda: recorder.running(at=self._clock.now()))
-            monitor = RuntimeMonitorRecorder(runtime.directory)
+            monitor = RuntimeMonitorRecorder(store)
+            self._monitor = monitor
             ticks = await self._drive(
                 coordinator,
                 safety,
@@ -900,7 +938,7 @@ class LiveApplication:
     async def _drive(
         self,
         coordinator: LiveExecutionCoordinator,
-        safety: FileSafetyRepository,
+        safety: LedgerSafetyRepository,
         context: LiveContext,
         recorder: RuntimeObservationRecorder,
         monitor: RuntimeMonitorRecorder,
@@ -996,7 +1034,7 @@ class LiveApplication:
             observe = getattr(strategy, "operator_observation", None)
             if callable(observe):
                 strategies.append(observe(context))
-        monitoring = await RuntimeMonitorReader(self._composition.config.runtime.directory).read()
+        monitoring = await self._market.read()
         account = None if monitoring.value is None else monitoring.value.account
         market_expected = (
             []
@@ -1102,7 +1140,7 @@ class LiveApplication:
     async def _tick(
         self,
         coordinator: LiveExecutionCoordinator,
-        safety: FileSafetyRepository,
+        safety: LedgerSafetyRepository,
         context: LiveContext,
         now: datetime,
     ) -> None:
@@ -1282,7 +1320,7 @@ class LiveApplication:
         self._risk_decisions = {}
         try:
             await self._risk_closures.restore(context)
-            monitor = await RuntimeMonitorReader(self._composition.config.runtime.directory).read()
+            monitor = await self._market.read()
             account = (
                 monitor.value.account
                 if monitor.value is not None
@@ -1354,7 +1392,7 @@ class LiveApplication:
     async def _converge_risk(
         self,
         coordinator: LiveExecutionCoordinator,
-        safety: FileSafetyRepository,
+        safety: LedgerSafetyRepository,
         context: LiveContext,
     ) -> None:
         if self._risk_service is None or not context.orders_enabled:
@@ -1418,7 +1456,7 @@ class LiveApplication:
     async def _converge_safety(
         self,
         coordinator: LiveExecutionCoordinator,
-        safety: FileSafetyRepository,
+        safety: LedgerSafetyRepository,
     ) -> None:
         """Cancel only this coordinator's pending entry orders while halted.
 
@@ -1451,7 +1489,7 @@ class LiveApplication:
     async def _apply(
         self,
         coordinator: LiveExecutionCoordinator,
-        safety: FileSafetyRepository,
+        safety: LedgerSafetyRepository,
         strategy: TickHandler,
         commands: Sequence[OrderCommand],
         now: datetime,
@@ -1504,7 +1542,7 @@ class LiveApplication:
 
     async def _trip_safety(
         self,
-        safety: FileSafetyRepository,
+        safety: LedgerSafetyRepository,
         *,
         trigger: str,
         reason: str,
@@ -1521,6 +1559,24 @@ class LiveApplication:
         except SafetyControlError:
             logger.exception("could not persist automatic safety-control incident")
             return
+        except Exception:
+            # Not caught -- re-raised below, which takes the run down with the
+            # latch still closed. Catching here would turn a latch that could
+            # not be written into a run that carries on, which is the one thing
+            # this path exists to prevent.
+            #
+            # What is added is visibility. The incident is lost: nothing durable
+            # records it, so the next start-up reads a latch that still says
+            # running and the operator is told the run failed. Say plainly, at
+            # the moment it happens, that the halt was not recorded.
+            logger.critical(
+                "safety-control halt was NOT recorded (%s): this run stops with entry "
+                "still closed, but the next start-up will not know about this incident "
+                "and will come up armed. Re-arm deliberately after reviewing: %s",
+                trigger,
+                reason,
+            )
+            raise
         logger.error(
             "safety-control entry halt latched: incident %s (%s)",
             status.incident_id,
@@ -1659,7 +1715,7 @@ class LiveApplication:
     async def _route(
         self,
         coordinator: LiveExecutionCoordinator,
-        safety: FileSafetyRepository,
+        safety: LedgerSafetyRepository,
         command: OrderCommand,
         now: datetime,
     ) -> bool:

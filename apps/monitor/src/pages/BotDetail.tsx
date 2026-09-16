@@ -5,7 +5,6 @@ import { AvailabilityNotice } from '../components/AvailabilityNotice'
 import { ConnectionStatusBadge } from '../components/ConnectionStatusBadge'
 import { ManagedOrderTable } from '../components/ManagedOrderTable'
 import { PositionTable } from '../components/PositionTable'
-import { ReconciliationTable } from '../components/ReconciliationTable'
 import { SafetyIncidentDetails } from '../components/SafetyIncidentDetails'
 import { StrategyList } from '../components/StrategyList'
 import { TradeHistoryTable } from '../components/TradeHistoryTable'
@@ -16,7 +15,7 @@ import { useObservationStore } from '../store/observationStore'
 import type { ObservationValue, RuntimeMonitorSnapshot } from '../types/observation'
 import { formatNumber } from '../utils/format'
 
-type DetailTab = 'positions' | 'orders' | 'history' | 'reconciliation'
+type DetailTab = 'positions' | 'orders' | 'history'
 
 export const BotDetail = () => {
   const { connectionId, pair } = useParams<{ connectionId: string; pair: string }>()
@@ -52,7 +51,6 @@ export const BotDetail = () => {
   if (!strategy) return <main className="p-8 text-white">Strategy not found or unavailable.</main>
 
   const managedOrders = snapshot.orders.value ?? []
-  const reconciliations = snapshot.evidence.value?.reconciliations
   const monitor = monitorResult?.value
   const marketStrategy = monitor?.strategies.value?.find(
     (item) => item.strategy_id === strategy.strategy_id,
@@ -70,11 +68,6 @@ export const BotDetail = () => {
       count: snapshot.orders.availability === 'available' ? managedOrders.length : undefined,
     },
     { key: 'history', label: 'Trade History', count: strategy.trades.length },
-    {
-      key: 'reconciliation',
-      label: 'Reconciliation',
-      count: reconciliations?.availability === 'available' ? reconciliations.value?.length : undefined,
-    },
   ]
 
   return (
@@ -196,14 +189,6 @@ export const BotDetail = () => {
                   <AvailabilityNotice label="Orders" observation={snapshot.orders} />
                 ))}
               {activeTab === 'history' && <TradeHistoryTable trades={strategy.trades} />}
-              {activeTab === 'reconciliation' &&
-                (reconciliations?.availability === 'available' && reconciliations.value ? (
-                  <ReconciliationTable entries={reconciliations.value} />
-                ) : reconciliations ? (
-                  <AvailabilityNotice label="Reconciliation" observation={reconciliations} />
-                ) : (
-                  <AvailabilityNotice label="Evidence" observation={snapshot.evidence} />
-                ))}
             </div>
           </section>
         </div>

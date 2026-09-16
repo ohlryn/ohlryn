@@ -22,6 +22,7 @@ from pathlib import Path
 import pytest
 from _bot_configs import with_strategy, write_bot
 from _live_driver_fixtures import EPOCH, PAIR, TIMEFRAME, CrossoverStrategy
+from _safety_state import safety_state, write_running_safety
 from test_live_strategy_driver import backtest_decisions_sync
 
 from ohlryn.application.live.driver import decision_id
@@ -87,20 +88,7 @@ def _write(path: Path, document: dict) -> Path:
 
 
 def _write_running_safety(runtime: Path) -> None:
-    runtime.mkdir(parents=True, exist_ok=True)
-    _write(
-        runtime / "safety.json",
-        {
-            "schema_version": 1,
-            "revision": 1,
-            "state": "running",
-            "incident_id": None,
-            "occurred_at": None,
-            "trigger": None,
-            "source": None,
-            "reason": None,
-        },
-    )
+    write_running_safety(runtime)
 
 
 def _workspace(tmp_path: Path) -> Path:
@@ -420,17 +408,15 @@ def test_a_venue_position_no_strategy_accounts_for_is_reported_at_startup(
 
 
 def test_a_shared_account_stays_tradeable_while_external_activity_changes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
 ) -> None:
     """External account activity is evidence, never strategy ownership or a gate."""
 
-    import asyncio
     import sqlite3
     from dataclasses import replace
 
     import _live_driver_fixtures
 
-    from ohlryn.application.live.observation import LiveObservationReader, ProcessStatus
     from ohlryn.live import (
         ExchangeOrder,
         ExchangePositionSide,
@@ -533,28 +519,30 @@ def test_a_shared_account_stays_tradeable_while_external_activity_changes(
     assert not {"manual-startup", "manual-fill", "manual-cancel"} & set(venue.cancelled_client_ids)
     assert _submitted(tmp_path)
 
-    snapshot = asyncio.run(LiveObservationReader(tmp_path / "runtime").snapshot())
-    assert snapshot.process.value is not None
-    assert snapshot.process.value.status is ProcessStatus.STOPPED
-    assert snapshot.process.value.ticks == _TICKS
-    assert snapshot.evidence.value is not None
-    assert snapshot.evidence.value.unmanaged_orders == 3
-    assert snapshot.safety.state == "running"
-    assert snapshot.safety.exposure_allowed
-    reconciliations = snapshot.evidence.value.reconciliations.value
-    assert reconciliations is not None
-    assert any(event.instrument_id == other_pair for event in reconciliations)
-    assert any(event.instrument_id == PAIR for event in reconciliations)
+    # The run reported its own counters as it finished. Nothing external to it
+    # keeps them once it is gone -- the observation the API serves lives in the
+    # process that is being observed.
+    summary = capsys.readouterr().out
+    assert f"stopped after {_TICKS} ticks" in summary
+    assert "unmanaged orders observed and left untouched: 3" in summary
+    assert safety_state(tmp_path / "runtime")["state"] == "running"
+    reconciliations = [
+        json.loads(line)
+        for line in (tmp_path / "runtime" / "events.jsonl").read_text(encoding="utf-8").splitlines()
+        if json.loads(line)["kind"] == "position_reconciliation_required"
+    ]
+    assert any(event["symbol"] == other_pair for event in reconciliations)
+    assert any(event["symbol"] == PAIR for event in reconciliations)
 
     by_instrument: dict[str, list[tuple[object, ...]]] = {}
     for event in reconciliations:
-        by_instrument.setdefault(event.instrument_id, []).append(
+        by_instrument.setdefault(event["symbol"], []).append(
             (
-                event.kind,
-                event.expected_direction,
-                event.expected_quantity,
-                event.observed_direction,
-                event.observed_quantity,
+                event["position_reconciliation"],
+                event.get("expected_position_direction"),
+                event.get("expected_position_quantity"),
+                event.get("observed_position_direction"),
+                event.get("observed_position_quantity"),
             )
         )
     assert all(

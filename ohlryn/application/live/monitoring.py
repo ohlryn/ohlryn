@@ -1,24 +1,20 @@
-"""Runner-published account and market facts for the read-only monitor."""
+"""Runner-held account and market facts for the read-only monitor."""
 
 from __future__ import annotations
 
 import asyncio
-import json
 import math
-import os
+import sqlite3
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from typing import Any, Protocol, cast
-from uuid import uuid4
 
 from ohlryn.application.live.observation import Availability, AvailabilityReason, ObservationValue
+from ohlryn.application.live.trade_store import SqliteTradeStore
 from ohlryn.data import Candle, CandleFrame
 from ohlryn.live import AccountBalance, AccountCashFlow
 
-MONITOR_FILE = "monitor.json"
-MONITOR_VERSION = 1
 _CANDLE_LIMIT = 500
 
 
@@ -111,12 +107,40 @@ class MonitorStrategy(Protocol):
     def monitor_market_state(self) -> StrategyMarketState: ...
 
 
+class RuntimeMonitorSource(Protocol):
+    """Whatever can answer for one run's account and market state."""
+
+    async def read(self) -> ObservationValue[RuntimeMonitorSnapshot]: ...
+
+
+def not_recorded() -> ObservationValue[RuntimeMonitorSnapshot]:
+    """The answer before a run has captured anything, stated in one place.
+
+    Every source has to be able to give it: a transport is attached before the
+    run acquires a venue, and what it is asked then is a real question with a
+    real answer that is not "nothing is there".
+    """
+
+    return ObservationValue(Availability.UNKNOWN, None, AvailabilityReason.OBSERVATION_NOT_RECORDED)
+
+
 class RuntimeMonitorRecorder:
-    """Select public fields and replace one complete artifact after a tick."""
+    """Hold the public account and market view one tick observed.
+
+    Held rather than written. This existed to carry values across a process
+    boundary that is no longer there -- the run and the transport that answers
+    for it are one process now -- and the file in between cost the trading loop
+    a serialise, an fsync and a rename every tick, then cost it a parse again
+    when the same loop read back what it had just written.
+
+    The account baseline is the one value that has to outlive the process, and
+    it lives in the ledger instead. Everything else here is re-observed each
+    tick and has no meaning older than the tick that produced it.
+    """
 
     def __init__(
         self,
-        runtime: Path,
+        store: SqliteTradeStore,
         *,
         account_interval: timedelta = timedelta(minutes=1),
         cash_flow_interval: timedelta = timedelta(hours=1),
@@ -124,15 +148,29 @@ class RuntimeMonitorRecorder:
     ) -> None:
         if min(account_interval, cash_flow_interval, cash_flow_window) <= timedelta(0):
             raise ValueError("monitor observation intervals must be positive")
-        self._path = Path(runtime) / MONITOR_FILE
+        self._store = store
+        self._snapshot: RuntimeMonitorSnapshot | None = None
         self._account_interval = account_interval
         self._account_at: datetime | None = None
         self._account_value: ObservationValue[AccountMonitorObservation] | None = None
-        self._baseline_at, self._baseline_equity = _existing_baseline(self._path)
         self._cash_flow_interval = cash_flow_interval
         self._cash_flow_window = cash_flow_window
         self._cash_flow_at: datetime | None = None
         self._cash_flow_value: ObservationValue[AccountCashFlowHistory] | None = None
+
+    async def read(self) -> ObservationValue[RuntimeMonitorSnapshot]:
+        """What the last completed capture saw, for a reader beside the run.
+
+        ``None`` until the first one finishes, which is what a transport
+        attached before the run has to be able to report rather than assume
+        away. The snapshot is replaced whole, so a reader part-way through
+        serialising one keeps the answer it started from.
+        """
+
+        snapshot = self._snapshot
+        if snapshot is None:
+            return not_recorded()
+        return ObservationValue(Availability.AVAILABLE, snapshot)
 
     async def capture(
         self,
@@ -173,7 +211,9 @@ class RuntimeMonitorRecorder:
             cash_flows=cash_flows,
             strategies=ObservationValue(Availability.AVAILABLE, strategy_values),
         )
-        await asyncio.to_thread(_write, self._path, _encode(snapshot))
+        # Rebound rather than mutated, so a request being answered from the
+        # previous snapshot finishes against a whole one.
+        self._snapshot = snapshot
 
     async def _observe_account(
         self,
@@ -196,18 +236,43 @@ class RuntimeMonitorRecorder:
             )
         else:
             balance = balances.get(market.balance_currency)
-            if balance is not None and self._baseline_at is None:
-                self._baseline_at = at
-                self._baseline_equity = float(balance.total_equity)
-            value = _account(
-                balances,
-                market.balance_currency,
-                baseline_at=self._baseline_at,
-                baseline_equity=self._baseline_equity,
-            )
+            try:
+                basis = await self._account_basis(at, balance, market.balance_currency)
+            except (OSError, sqlite3.DatabaseError, ValueError, TypeError, KeyError):
+                # A baseline the ledger cannot answer for is not a zero and not
+                # today's equity. Saying so keeps a published return curve from
+                # restarting itself against a point nobody certified.
+                value = ObservationValue(
+                    Availability.UNKNOWN,
+                    None,
+                    AvailabilityReason.ACCOUNT_BASELINE_UNAVAILABLE,
+                )
+            else:
+                value = _account(balances, market.balance_currency, basis=basis)
         self._account_at = at
         self._account_value = value
         return value
+
+    async def _account_basis(
+        self, at: datetime, balance: AccountBalance | None, currency: str
+    ) -> dict[str, Any] | None:
+        """The stored starting point, certifying this balance if there is none.
+
+        Re-read rather than cached for the length of the run. An operator can
+        import certified evidence while the run is up, and that replaces this
+        same row -- a value held from start-up would leave this surface showing
+        the pre-import baseline while the capital projection showed the new one,
+        and the two would disagree until the next restart. This runs once per
+        account interval, not once per tick, so the read costs nothing worth
+        holding a stale answer for.
+        """
+
+        basis = await self._store.account_baseline()
+        if basis is None and balance is not None:
+            basis = await self._store.establish_account_baseline(
+                at=at, equity=float(balance.total_equity), currency=currency
+            )
+        return basis
 
     async def _observe_cash_flows(
         self,
@@ -266,44 +331,11 @@ class RuntimeMonitorRecorder:
         return value
 
 
-class RuntimeMonitorReader:
-    def __init__(self, runtime: Path) -> None:
-        self._path = Path(runtime) / MONITOR_FILE
-
-    async def read(self) -> ObservationValue[RuntimeMonitorSnapshot]:
-        try:
-            snapshot = await asyncio.to_thread(_read, self._path)
-        except FileNotFoundError:
-            return ObservationValue(
-                Availability.UNAVAILABLE,
-                None,
-                AvailabilityReason.ARTIFACT_NOT_RECORDED,
-            )
-        except _UnsupportedMonitor:
-            return ObservationValue(
-                Availability.UNKNOWN,
-                None,
-                AvailabilityReason.ARTIFACT_UNSUPPORTED,
-            )
-        except (OSError, UnicodeError, ValueError, TypeError, KeyError, json.JSONDecodeError):
-            return ObservationValue(
-                Availability.UNKNOWN,
-                None,
-                AvailabilityReason.ARTIFACT_CORRUPT,
-            )
-        return ObservationValue(Availability.AVAILABLE, snapshot)
-
-
-class _UnsupportedMonitor(ValueError):
-    pass
-
-
 def _account(
     result: dict[str, AccountBalance],
     currency: str,
     *,
-    baseline_at: datetime | None,
-    baseline_equity: float | None,
+    basis: dict[str, Any] | None,
 ) -> ObservationValue[AccountMonitorObservation]:
     balance = result.get(currency)
     if balance is None:
@@ -312,14 +344,14 @@ def _account(
             None,
             AvailabilityReason.ARTIFACT_NOT_RECORDED,
         )
-    if baseline_at is None or baseline_equity is None:  # pragma: no cover - set above
+    if basis is None:  # pragma: no cover - certified above from this same balance
         raise ValueError("account baseline must exist after a successful balance observation")
     return ObservationValue(
         Availability.AVAILABLE,
         AccountMonitorObservation(
             currency=currency,
-            baseline_at=baseline_at,
-            baseline_equity=baseline_equity,
+            baseline_at=_instant(basis["effective_at"]),
+            baseline_equity=_finite(basis["amount"]),
             total_equity=float(balance.total_equity),
             wallet_balance=float(balance.total),
             free=float(balance.free),
@@ -372,211 +404,6 @@ def _strategy(
     )
 
 
-def _write(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
-    try:
-        with open(temporary, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, sort_keys=True, separators=(",", ":"), allow_nan=False)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-    except BaseException:
-        temporary.unlink(missing_ok=True)
-        raise
-
-
-def _encode(snapshot: RuntimeMonitorSnapshot) -> dict[str, Any]:
-    return {
-        "version": MONITOR_VERSION,
-        "captured_at": snapshot.captured_at.isoformat(),
-        "account": _encode_observation(snapshot.account, _encode_account),
-        "cash_flows": _encode_observation(snapshot.cash_flows, _encode_cash_flows),
-        "strategies": _encode_observation(
-            snapshot.strategies,
-            lambda strategies: [
-                {
-                    "strategy_id": strategy.strategy_id,
-                    "primary_timeframe": strategy.primary_timeframe,
-                    "capital_weight": strategy.capital_weight,
-                    "universe_snapshot_identity": strategy.universe_snapshot_identity,
-                    "instruments": [
-                        {
-                            "instrument_id": instrument.instrument_id,
-                            "current_price": _encode_observation(instrument.current_price, float),
-                            "candles": [
-                                {
-                                    "open_time": candle.open_time.isoformat(),
-                                    "open": candle.open,
-                                    "high": candle.high,
-                                    "low": candle.low,
-                                    "close": candle.close,
-                                    "volume": candle.volume,
-                                }
-                                for candle in instrument.candles
-                            ],
-                        }
-                        for instrument in strategy.instruments
-                    ],
-                }
-                for strategy in strategies
-            ],
-        ),
-    }
-
-
-def _encode_account(value: AccountMonitorObservation) -> dict[str, Any]:
-    return {
-        "currency": value.currency,
-        "baseline_at": value.baseline_at.isoformat(),
-        "baseline_equity": value.baseline_equity,
-        "total_equity": value.total_equity,
-        "wallet_balance": value.wallet_balance,
-        "free": value.free,
-        "used": value.used,
-        "unrealized_pnl": value.unrealized_pnl,
-    }
-
-
-def _encode_cash_flows(value: AccountCashFlowHistory) -> dict[str, Any]:
-    return {
-        "observed_from": value.observed_from.isoformat(),
-        "observed_to": value.observed_to.isoformat(),
-        "flows": [
-            {
-                "event_id": flow.event_id,
-                "kind": flow.kind,
-                "amount": flow.amount,
-                "asset": flow.asset,
-                "event_time": flow.event_time.isoformat(),
-            }
-            for flow in value.flows
-        ],
-    }
-
-
-def _encode_observation(value: ObservationValue[Any], encode: Any) -> dict[str, Any]:
-    return {
-        "availability": value.availability.value,
-        "reason": None if value.reason is None else value.reason.value,
-        "value": None if value.value is None else encode(value.value),
-    }
-
-
-def _read(path: Path) -> RuntimeMonitorSnapshot:
-    document = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(document, Mapping):
-        raise ValueError("monitor artifact must be an object")
-    if document.get("version") != MONITOR_VERSION:
-        raise _UnsupportedMonitor("unsupported monitor artifact")
-    return RuntimeMonitorSnapshot(
-        captured_at=_instant(document["captured_at"]),
-        account=_decode_observation(document["account"], _decode_account),
-        cash_flows=_decode_observation(document["cash_flows"], _decode_cash_flows),
-        strategies=_decode_observation(document["strategies"], _decode_strategies),
-    )
-
-
-def _decode_account(value: object) -> AccountMonitorObservation:
-    row = _mapping(value)
-    return AccountMonitorObservation(
-        currency=_text(row["currency"]),
-        baseline_at=_instant(row["baseline_at"]),
-        baseline_equity=_finite(row["baseline_equity"]),
-        total_equity=_finite(row["total_equity"]),
-        wallet_balance=_finite(row["wallet_balance"]),
-        free=_finite(row["free"]),
-        used=_finite(row["used"]),
-        unrealized_pnl=_finite(row["unrealized_pnl"]),
-    )
-
-
-def _decode_cash_flows(value: object) -> AccountCashFlowHistory:
-    row = _mapping(value)
-    raw_flows = row["flows"]
-    if not isinstance(raw_flows, list):
-        raise ValueError("monitor cash flows must be an array")
-    return AccountCashFlowHistory(
-        observed_from=_instant(row["observed_from"]),
-        observed_to=_instant(row["observed_to"]),
-        flows=tuple(
-            AccountCashFlowObservation(
-                event_id=_text(flow["event_id"]),
-                kind=_text(flow["kind"]),
-                amount=_finite(flow["amount"]),
-                asset=_text(flow["asset"]),
-                event_time=_instant(flow["event_time"]),
-            )
-            for raw_flow in raw_flows
-            for flow in (_mapping(raw_flow),)
-        ),
-    )
-
-
-def _decode_strategies(value: object) -> tuple[StrategyMonitorObservation, ...]:
-    if not isinstance(value, list):
-        raise ValueError("monitor strategies must be an array")
-    output = []
-    for raw_strategy in value:
-        strategy = _mapping(raw_strategy)
-        raw_instruments = strategy["instruments"]
-        if not isinstance(raw_instruments, list):
-            raise ValueError("monitor instruments must be an array")
-        instruments = []
-        for raw_instrument in raw_instruments:
-            instrument = _mapping(raw_instrument)
-            raw_candles = instrument["candles"]
-            if not isinstance(raw_candles, list):
-                raise ValueError("monitor candles must be an array")
-            instruments.append(
-                InstrumentMonitorObservation(
-                    instrument_id=_text(instrument["instrument_id"]),
-                    current_price=_decode_observation(instrument["current_price"], _finite),
-                    candles=tuple(_decode_candle(row) for row in raw_candles),
-                )
-            )
-        output.append(
-            StrategyMonitorObservation(
-                strategy_id=_text(strategy["strategy_id"]),
-                primary_timeframe=_text(strategy["primary_timeframe"]),
-                capital_weight=_finite(strategy["capital_weight"]),
-                universe_snapshot_identity=(
-                    None
-                    if strategy.get("universe_snapshot_identity") is None
-                    else _text(strategy["universe_snapshot_identity"])
-                ),
-                instruments=tuple(instruments),
-            )
-        )
-    return tuple(output)
-
-
-def _decode_candle(value: object) -> MonitorCandle:
-    row = _mapping(value)
-    return MonitorCandle(
-        open_time=_instant(row["open_time"]),
-        open=_finite(row["open"]),
-        high=_finite(row["high"]),
-        low=_finite(row["low"]),
-        close=_finite(row["close"]),
-        volume=_finite(row["volume"]),
-    )
-
-
-def _decode_observation(value: object, decode: Any) -> ObservationValue[Any]:
-    row = _mapping(value)
-    availability = Availability(_text(row["availability"]))
-    reason = None if row.get("reason") is None else AvailabilityReason(_text(row["reason"]))
-    nested = None if row.get("value") is None else decode(row["value"])
-    return ObservationValue(availability, nested, reason)
-
-
-def _mapping(value: object) -> Mapping[str, Any]:
-    if not isinstance(value, Mapping):
-        raise ValueError("monitor value must be an object")
-    return value
-
-
 def _text(value: object) -> str:
     if not isinstance(value, str) or not value:
         raise ValueError("monitor text must be non-empty")
@@ -603,27 +430,17 @@ def _utc(value: datetime) -> datetime:
     return value.astimezone(UTC)
 
 
-def _existing_baseline(path: Path) -> tuple[datetime | None, float | None]:
-    try:
-        document = _mapping(json.loads(path.read_text(encoding="utf-8")))
-        account = _mapping(document["account"])
-        value = _mapping(account["value"])
-        return _instant(value["baseline_at"]), _finite(value["baseline_equity"])
-    except (FileNotFoundError, OSError, UnicodeError, ValueError, TypeError, KeyError):
-        return None, None
-
-
 __all__ = [
     "AccountMonitorObservation",
     "AccountCashFlowHistory",
     "AccountCashFlowObservation",
     "InstrumentMonitorObservation",
-    "MONITOR_FILE",
     "MonitorStrategy",
     "MonitorCandle",
-    "RuntimeMonitorReader",
     "RuntimeMonitorRecorder",
     "RuntimeMonitorSnapshot",
+    "RuntimeMonitorSource",
     "StrategyMarketState",
     "StrategyMonitorObservation",
+    "not_recorded",
 ]

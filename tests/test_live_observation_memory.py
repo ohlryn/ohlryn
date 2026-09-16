@@ -1,14 +1,15 @@
 """What a run answers about itself when the reader is standing next to it.
 
-The file reader has to assume a torn read: a document written while a tick is
-in flight can be read half-written, so the only honest thing it can say about
-the sections that tick touches is "the run is updating". A tick holds that
-state for much of every interval, which is why a third of the requests for
-resting orders used to fail against a run that was working perfectly.
+There used to be a second reader that watched a runtime from another process,
+and it had to assume a torn read: a document written while a tick was in flight
+could be read half-written, so the only honest thing it could say about the
+sections that tick touched was "the run is updating". A tick holds that state
+for much of every interval, which is why a third of the requests for resting
+orders failed against a run that was working perfectly.
 
-These tests pin the two halves of the claim that removing the guard is safe --
-that the in-process reader answers during a tick and outside one alike, and
-that where it has genuinely not been given a source it says so rather than
+That reader is gone, along with the document it parsed. These tests pin what
+the remaining one owes: that it answers during a tick and outside one alike,
+and that where it has genuinely not been given a source it says so rather than
 returning an empty section that reads as "nothing is there".
 """
 
@@ -20,7 +21,6 @@ from pathlib import Path
 from ohlryn.application.live.observation import (
     Availability,
     AvailabilityReason,
-    LiveObservationReader,
     ProcessStatus,
     RunCounters,
     RuntimeObservationReader,
@@ -71,7 +71,7 @@ async def _recorded_runtime(
 ) -> tuple[Path, RuntimeObservationRecorder]:
     runtime = tmp_path / "runtime"
     runtime.mkdir()
-    recorder = RuntimeObservationRecorder(runtime, run_id=run_id)
+    recorder = RuntimeObservationRecorder(run_id=run_id)
     await recorder.started(at=AT, orders_enabled=True, tick_interval_seconds=5)
     await recorder.running(at=AT)
     return runtime, recorder
@@ -172,7 +172,8 @@ async def test_resting_orders_come_from_the_coordinator_not_the_checkpoint_it_wr
     """주문은 체크포인트가 아니라 코디네이터에서 온다.
 
     체크포인트는 주문이 바뀔 때마다 쓰이므로 두 경로의 신선도는 같다. 다른
-    것은 파싱 한 단계와, 그 파싱이 실패할 수 있다는 사실뿐이다.
+    것은 파싱 한 단계와, 그 파싱이 실패할 수 있다는 사실뿐이다 — 아래처럼
+    체크포인트가 읽히지 않아도 주문 섹션은 그대로 답한다.
     """
 
     runtime, recorder = await _recorded_runtime(tmp_path, run_id="from-coordinator")
@@ -189,9 +190,6 @@ async def test_resting_orders_come_from_the_coordinator_not_the_checkpoint_it_wr
     assert order.client_order_id == "live-1"
     assert order.tag == "1:L:grid"
     assert order.logical_risk == "increase"
-
-    corrupt = await LiveObservationReader(runtime).snapshot(captured_at=AT)
-    assert corrupt.orders.availability is Availability.UNAVAILABLE
 
 
 async def test_a_stopping_run_still_shows_the_orders_and_trades_it_held(tmp_path: Path) -> None:
@@ -227,28 +225,3 @@ async def test_a_run_that_stopped_answering_its_cadence_is_still_reported_stale(
     assert snapshot.process.availability is Availability.UNKNOWN
     assert snapshot.process.reason is AvailabilityReason.RUNTIME_STALE
     assert snapshot.orders.availability is Availability.AVAILABLE
-
-
-async def test_a_lost_observation_file_cannot_stop_the_run_answering_for_itself(
-    tmp_path: Path,
-) -> None:
-    """파일이 깨져도 런은 자기 상태를 그대로 답한다.
-
-    이것이 두 리더의 남은 차이다. 파일 리더는 자기가 읽는 문서가 곧 자기가 아는
-    전부라서 그 문서가 깨지면 할 말이 없다. 런 옆에 선 리더는 그 문서를 애초에
-    거치지 않으므로, 관측 저장이 실패한 런도 계속 관측된다.
-    """
-
-    runtime, recorder = await _recorded_runtime(tmp_path, run_id="corrupt-file")
-    reader = RuntimeObservationReader(
-        runtime, recorded=recorder.observation, orders=lambda: (_order("resting-1"),)
-    )
-    (runtime / "observation.json").write_text("{ not json", encoding="utf-8")
-
-    beside = await reader.snapshot(captured_at=AT)
-    at_a_distance = await LiveObservationReader(runtime).snapshot(captured_at=AT)
-
-    assert beside.process.availability is Availability.AVAILABLE
-    assert beside.orders.availability is Availability.AVAILABLE
-    assert at_a_distance.process.availability is Availability.UNAVAILABLE
-    assert at_a_distance.process.reason is AvailabilityReason.ARTIFACT_CORRUPT

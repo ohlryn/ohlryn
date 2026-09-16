@@ -7,13 +7,19 @@ from ohlryn.application.live.cost_ledger import LiveCostLedger
 from ohlryn.application.live.observation import (
     Availability,
     AvailabilityReason,
-    LiveObservationReader,
+    RuntimeObservationReader,
     RuntimeObservationRecorder,
 )
 from ohlryn.application.live.position_ledger import LivePositionLedger
 from ohlryn.application.live.trade_store import SqliteTradeStore
 from ohlryn.live import ExchangeExecution, ObservedCostEvent, OrderSide
 from ohlryn.live.errors import BinanceAPIError
+
+
+def _observations(runtime, recorder: RuntimeObservationRecorder) -> RuntimeObservationReader:
+    """The run answering for itself, which is the only reader there is."""
+
+    return RuntimeObservationReader(runtime, recorded=recorder.observation, orders=lambda: None)
 
 
 class ExecutionLedger:
@@ -156,7 +162,7 @@ async def test_terminal_fill_reconcile_intent_survives_restart_and_publishes_act
     runtime = tmp_path / "runtime"
     runtime.mkdir()
     filled_at = datetime(2026, 8, 29, 3, 0, tzinfo=UTC)
-    recorder = RuntimeObservationRecorder(runtime, run_id="cost-tracer")
+    recorder = RuntimeObservationRecorder(run_id="cost-tracer")
     await recorder.started(at=filled_at, orders_enabled=False, tick_interval_seconds=5)
 
     path = runtime / "trades.db"
@@ -180,7 +186,7 @@ async def test_terminal_fill_reconcile_intent_survives_restart_and_publishes_act
     first_store.close()
     await recorder.running(at=filled_at)
 
-    pending = await LiveObservationReader(runtime).snapshot(captured_at=filled_at)
+    pending = await _observations(runtime, recorder).snapshot(captured_at=filled_at)
     pending_fee = pending.strategies.value[0].trades[0].actual_fee  # type: ignore[index,union-attr]
     assert pending_fee.availability is Availability.UNKNOWN
     assert pending_fee.reason is AvailabilityReason.COST_RECONCILE_PENDING
@@ -203,7 +209,7 @@ async def test_terminal_fill_reconcile_intent_survives_restart_and_publishes_act
     await reopened.save_trade(trade)
     reopened.close()
 
-    reconciled = await LiveObservationReader(runtime).snapshot(
+    reconciled = await _observations(runtime, recorder).snapshot(
         captured_at=filled_at + timedelta(minutes=1)
     )
     actual_fee = reconciled.strategies.value[0].trades[0].actual_fee  # type: ignore[index,union-attr]
@@ -242,7 +248,7 @@ async def test_exchange_confirmed_zero_commission_is_available_not_unknown(tmp_p
     runtime = tmp_path / "runtime"
     runtime.mkdir()
     at = datetime(2026, 8, 29, 3, 0, tzinfo=UTC)
-    recorder = RuntimeObservationRecorder(runtime, run_id="known-zero")
+    recorder = RuntimeObservationRecorder(run_id="known-zero")
     await recorder.started(at=at, orders_enabled=False, tick_interval_seconds=5)
     store = SqliteTradeStore(runtime / "trades.db")
     await _one_terminal_fill(store, at=at)
@@ -250,7 +256,7 @@ async def test_exchange_confirmed_zero_commission_is_available_not_unknown(tmp_p
 
     assert await costs.reconcile_due_commissions(now=at) == 1
     await recorder.running(at=at)
-    snapshot = await LiveObservationReader(runtime).snapshot(captured_at=at)
+    snapshot = await _observations(runtime, recorder).snapshot(captured_at=at)
     fee = snapshot.strategies.value[0].trades[0].actual_fee  # type: ignore[index,union-attr]
     assert fee.availability is Availability.AVAILABLE
     assert fee.value == 0.0

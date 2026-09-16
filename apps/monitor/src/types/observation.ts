@@ -1,12 +1,10 @@
 export type Availability = 'available' | 'unknown' | 'unavailable'
 
 export type AvailabilityReason =
-  | 'runtime-missing'
   | 'observation-not-recorded'
   | 'artifact-not-recorded'
   | 'artifact-corrupt'
   | 'artifact-unsupported'
-  | 'runtime-updating'
   | 'actual-fee-not-recorded'
   | 'cost-reconcile-pending'
   | 'cost-reconcile-failed'
@@ -94,18 +92,6 @@ export interface StrategyObservation {
   positions: Position[]
 }
 
-export interface Reconciliation {
-  event_id: string
-  instrument_id: string
-  occurred_at: string
-  severity: string
-  kind: string
-  expected_direction: string | null
-  expected_quantity: number | null
-  observed_direction: string | null
-  observed_quantity: number | null
-}
-
 export interface CostReconcileObservation {
   pending: number
   failed: number
@@ -122,7 +108,6 @@ export interface EvidenceObservation {
   cancelled: number
   suppressed: number
   unmanaged_orders: number
-  reconciliations: ObservationValue<Reconciliation[]>
   costs?: ObservationValue<CostReconcileObservation>
 }
 
@@ -182,31 +167,6 @@ export interface LivePerformance {
   per_strategy: PerformanceBreakdown[]
   cumulative: CumulativePerformancePoint[]
   daily: PeriodPerformance[]
-}
-
-export interface DiagnosticEvent {
-  event_id: string
-  kind: string
-  severity: string
-  instrument_id: string
-  occurred_at: string
-  status: string | null
-  strategy_id: string | null
-  side: string | null
-  order_type: string | null
-  role: string | null
-  logical_risk: string | null
-  tag: string | null
-  client_order_id: string | null
-  venue_order_id: string | null
-  fill_quantity: number
-  fill_price: number
-}
-
-export interface LiveDiagnostics {
-  total_events: number
-  events: DiagnosticEvent[]
-  next_cursor: string | null
 }
 
 export interface AccountMonitorObservation {

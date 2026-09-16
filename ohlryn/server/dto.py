@@ -7,7 +7,6 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
 
-from ohlryn.application.live.diagnostics import DiagnosticEvent, LiveDiagnostics
 from ohlryn.application.live.monitoring import RuntimeMonitorSnapshot
 from ohlryn.application.live.observation import (
     Availability,
@@ -103,18 +102,6 @@ class StrategyDTO(_DTO):
     positions: tuple[PositionDTO, ...]
 
 
-class ReconciliationDTO(_DTO):
-    event_id: str
-    instrument_id: str
-    occurred_at: datetime
-    severity: str
-    kind: str
-    expected_direction: str | None
-    expected_quantity: float | None
-    observed_direction: str | None
-    observed_quantity: float | None
-
-
 class CostReconcileDTO(_DTO):
     pending: int
     failed: int
@@ -131,7 +118,6 @@ class EvidenceDTO(_DTO):
     cancelled: int
     suppressed: int
     unmanaged_orders: int
-    reconciliations: ObservationValueDTO[tuple[ReconciliationDTO, ...]]
     costs: ObservationValueDTO[CostReconcileDTO]
 
 
@@ -194,39 +180,6 @@ class PerformanceDTO(_DTO):
 
     @classmethod
     def from_observation(cls, value: LivePerformance) -> PerformanceDTO:
-        return cls.model_validate(value)
-
-
-class DiagnosticEventDTO(_DTO):
-    event_id: str
-    kind: str
-    severity: str
-    instrument_id: str
-    occurred_at: datetime
-    status: str | None
-    strategy_id: str | None
-    side: str | None
-    order_type: str | None
-    role: str | None
-    logical_risk: str | None
-    tag: str | None
-    client_order_id: str | None
-    venue_order_id: str | None
-    fill_quantity: float
-    fill_price: float
-
-    @classmethod
-    def from_observation(cls, value: DiagnosticEvent) -> DiagnosticEventDTO:
-        return cls.model_validate(value)
-
-
-class DiagnosticsDTO(_DTO):
-    total_events: int
-    events: tuple[DiagnosticEventDTO, ...]
-    next_cursor: str | None
-
-    @classmethod
-    def from_observation(cls, value: LiveDiagnostics) -> DiagnosticsDTO:
         return cls.model_validate(value)
 
 
@@ -358,8 +311,6 @@ def delta_between(previous: SnapshotDTO, current: SnapshotDTO) -> DeltaMessageDT
 
 
 __all__ = [
-    "DiagnosticEventDTO",
-    "DiagnosticsDTO",
     "RuntimeMonitorDTO",
     "EvidenceDTO",
     "DeltaChangesDTO",
@@ -371,7 +322,6 @@ __all__ = [
     "PerformanceDTO",
     "CumulativePerformancePointDTO",
     "ProcessDTO",
-    "ReconciliationDTO",
     "SafetyDTO",
     "SnapshotDTO",
     "SnapshotMessageDTO",

@@ -8,12 +8,13 @@ from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
-from ohlryn.application.live.monitoring import RuntimeMonitorReader, RuntimeMonitorSnapshot
 from ohlryn.application.live.observation import Availability, AvailabilityReason, ObservationValue
 from ohlryn.application.live.trade_store import (
     TradeCostSnapshot,
     UnsupportedTradeStoreError,
+    read_account_basis,
     read_live_trade_snapshot,
 )
 from ohlryn.models.trade import Trade
@@ -86,10 +87,12 @@ class LivePerformanceReader:
         try:
             snapshots = await read_live_trade_snapshot(database)
             funding = await asyncio.to_thread(read_funding_availability, database)
-            monitor = await RuntimeMonitorReader(self._runtime).read()
+            # The baseline comes out of the same file as the trades measured
+            # against it, so this projection opens one thing and not two.
+            basis = await read_account_basis(database)
             return ObservationValue(
                 Availability.AVAILABLE,
-                _performance_of(snapshots, funding, monitor.value),
+                _performance_of(snapshots, funding, basis),
             )
         except UnsupportedTradeStoreError:
             return ObservationValue(
@@ -104,7 +107,7 @@ class LivePerformanceReader:
 def _performance_of(
     snapshots: tuple[tuple[Trade, TradeCostSnapshot], ...],
     funding_availability: ObservationValue[None],
-    monitor: RuntimeMonitorSnapshot | None,
+    basis: dict[str, Any] | None,
 ) -> LivePerformance:
     open_count = sum(1 for trade, _cost in snapshots if trade.is_open)
     closed = tuple(
@@ -164,7 +167,7 @@ def _performance_of(
         )
         for period, items in sorted(daily_items.items())
     )
-    return_on_baseline = _return_on_baseline(closed, funding_availability, monitor)
+    return_on_baseline = _return_on_baseline(closed, funding_availability, basis)
     return LivePerformance(
         closed_trade_count=len(closed),
         open_trade_count=open_count,
@@ -195,19 +198,30 @@ def _performance_of(
 def _return_on_baseline(
     closed: tuple[tuple[Trade, TradeCostSnapshot], ...],
     funding_availability: ObservationValue[None],
-    monitor: RuntimeMonitorSnapshot | None,
+    basis: dict[str, Any] | None,
 ) -> ObservationValue[float]:
-    account = None if monitor is None else monitor.account.value
-    if account is None or account.baseline_equity <= 0:
-        return ObservationValue(
-            Availability.UNKNOWN,
-            None,
-            AvailabilityReason.ACCOUNT_BASELINE_UNAVAILABLE,
-        )
+    unknown: ObservationValue[float] = ObservationValue(
+        Availability.UNKNOWN,
+        None,
+        AvailabilityReason.ACCOUNT_BASELINE_UNAVAILABLE,
+    )
+    if basis is None:
+        return unknown
+    try:
+        baseline_equity = float(basis["amount"])
+        baseline_at = datetime.fromisoformat(str(basis["effective_at"]))
+    except (KeyError, TypeError, ValueError):
+        return unknown
+    # `not (x > 0)` rather than `x <= 0`: a non-finite baseline compares false
+    # against both, and dividing by it would publish a NaN return as though it
+    # were measured. This is the boundary that publishes, so it checks here too
+    # even though the writers upstream refuse non-finite values.
+    if not baseline_equity > 0 or baseline_at.tzinfo is None:
+        return unknown
     since_baseline = tuple(
         item
         for item in closed
-        if item[0].exit_date is not None and item[0].exit_date >= account.baseline_at
+        if item[0].exit_date is not None and item[0].exit_date >= baseline_at
     )
     gross = sum(float(trade.pnl) for trade, _cost in since_baseline)
     net = _net_of(
@@ -219,7 +233,7 @@ def _return_on_baseline(
         return ObservationValue(net.availability, None, net.reason)
     return ObservationValue(
         Availability.AVAILABLE,
-        net.value / account.baseline_equity * 100,
+        net.value / baseline_equity * 100,
     )
 
 

@@ -1,4 +1,4 @@
-import { Activity, AlertTriangle, Bot, Check, ChevronDown, Code, Globe, LayoutDashboard, ScrollText, Settings } from 'lucide-react'
+import { Activity, AlertTriangle, Bot, Check, ChevronDown, Code, Globe, LayoutDashboard, Settings } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { initialObservationState } from '../state/observationState'
@@ -14,7 +14,7 @@ export const Navbar = ({ onManageConnections }: { onManageConnections: () => voi
   const states = useObservationStore((state) => state.states)
   const [dropdownOpen, setDropdownOpen] = useState(false)
   const dropdownRef = useRef<HTMLDivElement>(null)
-  const routeConnectionId = location.pathname.match(/^\/(?:bot|bots|performance|strategy|logs|universe)\/([^/]+)/)?.[1]
+  const routeConnectionId = location.pathname.match(/^\/(?:bot|bots|performance|strategy|universe)\/([^/]+)/)?.[1]
   const currentConnectionId = routeConnectionId ?? selectedConnectionId
   const currentConnection = connections.find((connection) => connection.id === currentConnectionId)
 
@@ -86,9 +86,6 @@ export const Navbar = ({ onManageConnections }: { onManageConnections: () => voi
                 </button>
                 <button onClick={() => navigate(`/universe/${currentConnectionId}`)} className={navLinkClass('/universe')}>
                   <Globe className="h-3.5 w-3.5" /> Universe
-                </button>
-                <button onClick={() => navigate(`/logs/${currentConnectionId}`)} className={navLinkClass('/logs')}>
-                  <ScrollText className="h-3.5 w-3.5" /> Logs
                 </button>
               </>
             )}

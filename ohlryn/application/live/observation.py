@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import math
-import os
 import re
 import sqlite3
 from collections.abc import Callable
@@ -16,12 +14,7 @@ from pathlib import Path
 from typing import Protocol
 from uuid import uuid4
 
-from ohlryn.application.live.persistence import (
-    CHECKPOINT_FILE,
-    EVENT_LOG_FILE,
-    FileExecutionRepository,
-)
-from ohlryn.application.live.safety import FileSafetyRepository, SafetyStatus
+from ohlryn.application.live.safety import LedgerSafetyRepository, SafetyStatus
 from ohlryn.application.live.trade_store import (
     TradeCostSnapshot,
     UnsupportedTradeStoreError,
@@ -31,8 +24,6 @@ from ohlryn.application.live.trade_store import (
 from ohlryn.live import ExecutionOrderSnapshot
 from ohlryn.models.trade import Trade
 
-OBSERVATION_FILE = "observation.json"
-OBSERVATION_VERSION = 1
 _RUN_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 
 
@@ -47,12 +38,10 @@ class Availability(StrEnum):
 class AvailabilityReason(StrEnum):
     """Why a section has no trustworthy value."""
 
-    RUNTIME_MISSING = "runtime-missing"
     OBSERVATION_NOT_RECORDED = "observation-not-recorded"
     ARTIFACT_NOT_RECORDED = "artifact-not-recorded"
     ARTIFACT_CORRUPT = "artifact-corrupt"
     ARTIFACT_UNSUPPORTED = "artifact-unsupported"
-    RUNTIME_UPDATING = "runtime-updating"
     EXECUTION_NOT_OPENED = "execution-not-opened"
     ACTUAL_FEE_NOT_RECORDED = "actual-fee-not-recorded"
     COST_RECONCILE_PENDING = "cost-reconcile-pending"
@@ -111,7 +100,6 @@ class EvidenceObservation:
     cancelled: int
     suppressed: int
     unmanaged_orders: int
-    reconciliations: ObservationValue[tuple[ReconciliationObservation, ...]]
     costs: ObservationValue[CostReconcileObservation]
 
 
@@ -125,21 +113,6 @@ class CostReconcileObservation:
     unmatched: int
     orphan: int
     last_success_at: datetime | None
-
-
-@dataclass(frozen=True, slots=True)
-class ReconciliationObservation:
-    """One canonical position disagreement, stripped of venue payloads."""
-
-    event_id: str
-    instrument_id: str
-    occurred_at: datetime
-    severity: str
-    kind: str
-    expected_direction: str | None
-    expected_quantity: float | None
-    observed_direction: str | None
-    observed_quantity: float | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -257,139 +230,6 @@ class LiveObservationSource(Protocol):
     async def snapshot(self, *, captured_at: datetime | None = None) -> LiveObservationSnapshot: ...
 
 
-class LiveObservationReader:
-    """Read one configured runtime without creating or repairing it."""
-
-    __slots__ = ("_runtime",)
-
-    def __init__(self, runtime: Path) -> None:
-        self._runtime = Path(runtime)
-
-    async def snapshot(self, *, captured_at: datetime | None = None) -> LiveObservationSnapshot:
-        now = captured_at or datetime.now(UTC)
-        return await self._snapshot(captured_at=now, attempts=3)
-
-    async def _snapshot(self, *, captured_at: datetime, attempts: int) -> LiveObservationSnapshot:
-        now = captured_at
-        safety = _safety_of(await FileSafetyRepository(self._runtime).status())
-        if not self._runtime.is_dir():
-            return _unavailable_snapshot(
-                captured_at=now,
-                availability=Availability.UNAVAILABLE,
-                reason=AvailabilityReason.RUNTIME_MISSING,
-                safety=safety,
-            )
-        observation_path = self._runtime / OBSERVATION_FILE
-        if not observation_path.is_file():
-            return _unavailable_snapshot(
-                captured_at=now,
-                availability=Availability.UNKNOWN,
-                reason=AvailabilityReason.OBSERVATION_NOT_RECORDED,
-                safety=safety,
-            )
-        try:
-            observation_text = await asyncio.to_thread(observation_path.read_text, encoding="utf-8")
-            raw_document = json.loads(observation_text)
-            if not isinstance(raw_document, dict):
-                raise ValueError("observation document must be an object")
-            document: dict[str, object] = raw_document
-            version = document.get("version")
-            if type(version) is not int:
-                raise ValueError("observation version must be an integer")
-            if version != OBSERVATION_VERSION:
-                return _unavailable_snapshot(
-                    captured_at=now,
-                    availability=Availability.UNAVAILABLE,
-                    reason=AvailabilityReason.ARTIFACT_UNSUPPORTED,
-                    safety=safety,
-                )
-            process = _process_of(document)
-            counters = _counters_of(document)
-            revision = _revision_of(document)
-        except (OSError, UnicodeError, json.JSONDecodeError, KeyError, TypeError, ValueError):
-            return _unavailable_snapshot(
-                captured_at=now,
-                availability=Availability.UNAVAILABLE,
-                reason=AvailabilityReason.ARTIFACT_CORRUPT,
-                safety=safety,
-            )
-        # Nothing is refused for being mid-tick. That rule predicted a torn
-        # read rather than observing one: it blanked three sections for the
-        # part of every interval a tick was in flight, while the artifacts
-        # underneath were individually whole the entire time -- the checkpoint
-        # is replaced by rename, the ledger is a SQLite transaction, and the
-        # event log only ever grows. The guard below is the one that answers
-        # the real question, by looking at whether the run actually moved.
-        orders = await self._orders()
-        strategies = await _strategies_of(self._runtime)
-        reconciliations = await _reconciliations_of(self._runtime)
-        costs = await _costs_of(self._runtime)
-        try:
-            current_observation = await asyncio.to_thread(
-                observation_path.read_text, encoding="utf-8"
-            )
-        except (OSError, UnicodeError):
-            current_observation = ""
-        if current_observation != observation_text:
-            if attempts > 1:
-                return await self._snapshot(captured_at=now, attempts=attempts - 1)
-            return _unavailable_snapshot(
-                captured_at=now,
-                availability=Availability.UNKNOWN,
-                reason=AvailabilityReason.RUNTIME_UPDATING,
-                safety=safety,
-            )
-        return LiveObservationSnapshot(
-            revision=_safety_revision(revision, safety),
-            captured_at=now,
-            safety=safety,
-            process=_process_value(process, captured_at=now),
-            orders=orders,
-            strategies=strategies,
-            evidence=ObservationValue(
-                Availability.AVAILABLE,
-                EvidenceObservation(
-                    refused=counters.refused,
-                    limit_breaches=counters.limit_breaches,
-                    submitted=counters.submitted,
-                    cancelled=counters.cancelled,
-                    suppressed=counters.suppressed,
-                    unmanaged_orders=counters.unmanaged_orders,
-                    reconciliations=reconciliations,
-                    costs=costs,
-                ),
-            ),
-        )
-
-    async def _orders(self) -> ObservationValue[tuple[ManagedOrderObservation, ...]]:
-        path = self._runtime / CHECKPOINT_FILE
-        if not path.is_file():
-            return ObservationValue(
-                Availability.UNKNOWN, None, AvailabilityReason.ARTIFACT_NOT_RECORDED
-            )
-        try:
-            checkpoint = await FileExecutionRepository(path).load_checkpoint()
-            if checkpoint is None:
-                return ObservationValue(
-                    Availability.UNKNOWN,
-                    None,
-                    AvailabilityReason.ARTIFACT_NOT_RECORDED,
-                )
-            orders = tuple(_order_of(order) for order in checkpoint.orders)
-        except ValueError as exc:
-            reason = (
-                AvailabilityReason.ARTIFACT_UNSUPPORTED
-                if "unsupported live execution checkpoint version" in str(exc)
-                else AvailabilityReason.ARTIFACT_CORRUPT
-            )
-            return ObservationValue(Availability.UNAVAILABLE, None, reason)
-        except (OSError, UnicodeError, json.JSONDecodeError, KeyError, TypeError):
-            return ObservationValue(
-                Availability.UNAVAILABLE, None, AvailabilityReason.ARTIFACT_CORRUPT
-            )
-        return ObservationValue(Availability.AVAILABLE, orders)
-
-
 class RuntimeObservationReader:
     """Answer for the run this process is executing, without reading what it wrote.
 
@@ -425,7 +265,7 @@ class RuntimeObservationReader:
 
     async def snapshot(self, *, captured_at: datetime | None = None) -> LiveObservationSnapshot:
         now = captured_at or datetime.now(UTC)
-        safety = _safety_of(await FileSafetyRepository(self._runtime).status())
+        safety = _safety_of(await LedgerSafetyRepository(self._runtime).status())
         recorded = self._recorded()
         if recorded is None:
             return _unavailable_snapshot(
@@ -451,7 +291,6 @@ class RuntimeObservationReader:
                     cancelled=counters.cancelled,
                     suppressed=counters.suppressed,
                     unmanaged_orders=counters.unmanaged_orders,
-                    reconciliations=await _reconciliations_of(self._runtime),
                     costs=await _costs_of(self._runtime),
                 ),
             ),
@@ -477,17 +316,21 @@ class RuntimeObservationReader:
 
 
 class RuntimeObservationRecorder:
-    """Atomically publish runner-owned facts without knowing any transport."""
+    """Hold runner-owned facts for a reader beside the run.
 
-    __slots__ = ("_document", "_lock", "_path", "_phase", "_updates")
+    There is no longer a file under this. The document existed to cross a
+    process boundary, and a transport attached to the run reads the same object
+    the run is updating -- which is why the revision still moves on every
+    change: a websocket decides whether to send a delta by comparing it.
+    """
 
-    def __init__(self, runtime: Path, *, run_id: str | None = None) -> None:
-        self._path = Path(runtime) / OBSERVATION_FILE
+    __slots__ = ("_document", "_lock", "_phase", "_updates")
+
+    def __init__(self, *, run_id: str | None = None) -> None:
         self._lock = asyncio.Lock()
         self._phase = ProcessStatus.STARTING
         self._updates = 0
         self._document: dict[str, object] = {
-            "version": OBSERVATION_VERSION,
             "run_id": run_id or uuid4().hex,
             "revision": 0,
             "status": ProcessStatus.STARTING.value,
@@ -613,40 +456,6 @@ class RuntimeObservationRecorder:
 
     async def _publish(self) -> None:
         self._document["revision"] = _integer(self._document["revision"]) + 1
-        payload = json.dumps(self._document, sort_keys=True, separators=(",", ":"))
-        await asyncio.to_thread(self._write, payload)
-
-    def _write(self, payload: str) -> None:
-        temporary = self._path.with_name(f"{self._path.name}.{uuid4().hex}.tmp")
-        try:
-            with open(temporary, "w", encoding="utf-8") as handle:
-                handle.write(payload)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temporary, self._path)
-            _sync_directory(self._path.parent)
-        except BaseException:
-            temporary.unlink(missing_ok=True)
-            try:
-                self._path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
-
-
-def _sync_directory(directory: Path) -> None:
-    """Commit the observation name as well as the bytes it points at."""
-
-    try:
-        descriptor = os.open(directory, os.O_RDONLY)
-    except OSError:  # pragma: no cover - a directory we just wrote into
-        return
-    try:
-        os.fsync(descriptor)
-    except OSError:  # pragma: no cover - not every filesystem supports it
-        pass
-    finally:
-        os.close(descriptor)
 
 
 def _process_of(document: dict[str, object]) -> ProcessObservation:
@@ -710,41 +519,6 @@ async def _strategies_of(runtime: Path) -> ObservationValue[tuple[StrategyObserv
     except (OSError, sqlite3.DatabaseError, KeyError, TypeError, ValueError):
         return ObservationValue(Availability.UNAVAILABLE, None, AvailabilityReason.ARTIFACT_CORRUPT)
     return ObservationValue(Availability.AVAILABLE, strategies)
-
-
-async def _reconciliations_of(
-    runtime: Path,
-) -> ObservationValue[tuple[ReconciliationObservation, ...]]:
-    path = runtime / EVENT_LOG_FILE
-    if not path.is_file():
-        return ObservationValue(
-            Availability.UNKNOWN, None, AvailabilityReason.ARTIFACT_NOT_RECORDED
-        )
-    try:
-        # Parsed in the worker thread, not merely read there. The log holds every
-        # execution event the run has emitted and only reconciliations are kept,
-        # so the work is proportional to the whole file while the answer is a
-        # handful of rows. On the loop that is a pause the trading tick waits
-        # out -- and a reader beside the run asks far more often than one at a
-        # distance, which used to skip this for the part of each interval a tick
-        # was in flight.
-        events = await asyncio.to_thread(_reconciliations_in, path)
-    except (OSError, UnicodeError, json.JSONDecodeError, KeyError, TypeError, ValueError):
-        return ObservationValue(Availability.UNAVAILABLE, None, AvailabilityReason.ARTIFACT_CORRUPT)
-    return ObservationValue(Availability.AVAILABLE, events)
-
-
-def _reconciliations_in(path: Path) -> tuple[ReconciliationObservation, ...]:
-    events: dict[str, ReconciliationObservation] = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
-        raw = json.loads(line)
-        if not isinstance(raw, dict):
-            raise ValueError("event log line must be an object")
-        if raw.get("kind") != "position_reconciliation_required":
-            continue
-        event = _reconciliation_of(raw)
-        events[event.event_id] = event
-    return tuple(sorted(events.values(), key=lambda event: (event.occurred_at, event.event_id)))
 
 
 async def _costs_of(runtime: Path) -> ObservationValue[CostReconcileObservation]:
@@ -843,41 +617,6 @@ def _position_of(trade: Trade) -> PositionObservation:
         stake_amount=_positive_number(trade.current_stake_amount),
         leverage=_positive_integer(trade.leverage),
     )
-
-
-def _reconciliation_of(raw: dict[str, object]) -> ReconciliationObservation:
-    event_id = raw["event_id"]
-    instrument_id = raw["symbol"]
-    severity = raw["severity"]
-    kind = raw["position_reconciliation"]
-    return ReconciliationObservation(
-        event_id=_public_string(event_id),
-        instrument_id=_public_string(instrument_id),
-        occurred_at=_moment(raw["occurred_at"]),
-        severity=_public_string(severity),
-        kind=_public_string(kind),
-        expected_direction=_optional_string(raw.get("expected_position_direction")),
-        expected_quantity=_optional_float(raw.get("expected_position_quantity")),
-        observed_direction=_optional_string(raw.get("observed_position_direction")),
-        observed_quantity=_optional_float(raw.get("observed_position_quantity")),
-    )
-
-
-def _optional_string(value: object) -> str | None:
-    if value is None or isinstance(value, str):
-        return value
-    raise ValueError("optional observation value must be a string")
-
-
-def _optional_float(value: object) -> float | None:
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError("optional observation value must be numeric")
-    result = float(value)
-    if not math.isfinite(result):
-        raise ValueError("optional observation value must be finite")
-    return result
 
 
 def _integer(value: object) -> int:
@@ -1034,7 +773,6 @@ __all__ = [
     "AvailabilityReason",
     "CostReconcileObservation",
     "EvidenceObservation",
-    "LiveObservationReader",
     "LiveObservationSnapshot",
     "LiveObservationSource",
     "ManagedOrderObservation",
@@ -1042,7 +780,6 @@ __all__ = [
     "PositionObservation",
     "ProcessObservation",
     "ProcessStatus",
-    "ReconciliationObservation",
     "RecordedObservation",
     "RunCounters",
     "RuntimeObservationReader",

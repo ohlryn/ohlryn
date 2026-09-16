@@ -162,8 +162,9 @@ effectively halts entries. Start at
 ## Monitoring live bots
 
 The read-only React monitor can observe several isolated live bot runtimes from
-one dashboard. Each bot keeps its own observation server URL and monitor-only
-access token; exchange credentials never enter the browser. For the Vector-like
+one dashboard. Each bot serves its own observation URL from inside the live run
+and keeps its own monitor-only access token; exchange credentials never enter
+the browser. For the Vector-like
 local `web_ui` flow, including explicit browser-origin access and an SSH tunnel
 that does not expose bot ports, see the
 [monitor runbook](apps/monitor/README.md#monitor-remote-bots-like-vector-web-ui).

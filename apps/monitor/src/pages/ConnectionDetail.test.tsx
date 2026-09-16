@@ -46,7 +46,7 @@ describe('ConnectionDetail', () => {
     expect(screen.getByText('Vector bot route')).toBeInTheDocument()
   })
 
-  it('keeps runtime-wide orders and reconciliation visible when there are no strategies', () => {
+  it('keeps runtime-wide orders visible when there are no strategies', () => {
     useConnectionStore.setState({
       connections: [
         {
@@ -82,8 +82,7 @@ describe('ConnectionDetail', () => {
 
     expect(screen.getByRole('heading', { name: 'Managed orders' })).toBeInTheDocument()
     expect(screen.getByText('No managed orders')).toBeInTheDocument()
-    expect(screen.getByRole('heading', { name: 'Reconciliation' })).toBeInTheDocument()
-    expect(screen.getByText('No reconciliation exceptions')).toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: 'Reconciliation' })).not.toBeInTheDocument()
   })
 
   it('shows the latest v1 cost reconciliation evidence without deriving a health verdict', () => {

@@ -1,13 +1,14 @@
 import pytest
+from _hosted_observation import hosted_app
 from fastapi import Depends
 from fastapi.testclient import TestClient
 from test_server_basic_auth import basic
 
-from ohlryn.server import create_app, require_operator
+from ohlryn.server import require_operator
 
 
 def app_for(tmp_path, *, credentials=True):
-    app = create_app(
+    app = hosted_app(
         "bot",
         tmp_path,
         basic_username="operator" if credentials else None,
@@ -70,4 +71,4 @@ def test_addon_operator_dependency_requires_basic_origin_and_json(tmp_path):
 def test_writes_asked_for_outright_must_still_name_who_is_asking(tmp_path):
     """제어는 자격증명을 따라가지만, 명시적으로 요청한 쓰기는 여전히 신원을 요구한다."""
     with pytest.raises(ValueError, match="Basic"):
-        create_app("bot", tmp_path, operator_writes_enabled=True)
+        hosted_app("bot", tmp_path, operator_writes_enabled=True)

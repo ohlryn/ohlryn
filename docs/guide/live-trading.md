@@ -582,29 +582,25 @@ arithmetic disagree.
 | File | What it is | When it appears |
 |---|---|---|
 | `live.lock` | Exclusive ownership. A second process on the same directory is refused, because two coordinators would each believe they own the order book | Every run |
-| `observation.json` | Atomic process generation, lifecycle, last completed tick and refusal/limit/unmanaged-order counters. It guards consistent read snapshots and never contains credentials, account ids or strategy config | Every run, unless observation storage itself failed; that failure is logged and does not stop trading |
+| `safety.lock` | The process lock the safety latch is transitioned under. Zero bytes; the latch itself is a row in `trades.db` | Once the latch is first armed or halted |
 | `checkpoint.json` | One aggregate, replaced atomically on every change. After any crash it holds the previous state or the new one, never half of either | Once there is order state or position-reconciliation evidence to save |
-| `trades.db` | The run's trades and whatever a strategy stored through its `Repository`. SQLite, written one row per change | Every run |
+| `trades.db` | The run's trades, its capital series and certified baseline, the operator inbox, and whatever a strategy stored through its `Repository`. SQLite, written one row per change | Every run |
 | `events.jsonl` | One line per delivered execution or reconciliation event | Once either produces one |
 
-A default read-only run has no order state, so it normally leaves the lock,
-`observation.json` and `trades.db`, but no checkpoint or event log. Missing
-order artifacts mean “not recorded”, not an empty healthy order book.
+A default read-only run has no order state, so it normally leaves the lock and
+`trades.db`, but no checkpoint or event log. Missing order artifacts mean
+“not recorded”, not an empty healthy order book.
 
-Two things read those artifacts, and how far away each stands decides what it
-can honestly say. A process watching a runtime it does not own reads the files.
-Each of them is whole on its own — the checkpoint is replaced by rename, the
-ledger is a SQLite transaction, the event log only grows — so a tick in flight
-is no reason to refuse; what such a reader cannot rule out is that the run moved
-between one file and the next, and it checks for exactly that by re-reading
-`observation.json` afterwards. Only a read the run outran is reported as
-`runtime-updating`.
-
-A deployment that serves the observation API from inside the run hands the API
-the run's own state instead: the document the recorder last published, and the
-coordinator's own order snapshots. There is nothing to outrun, so that path has
-no such answer at all. `observation.json` is written either way — it is what
-the reader at a distance still has.
+Process lifecycle and the market view are **not** among these. They used to be
+written as `observation.json` and `monitor.json`, so that a second process could
+watch a runtime it did not own. Nothing does that any more — the observation API
+is served from inside the run — and a reader at a distance had to pay for the
+distance twice: once in the write, and again in refusing whatever it could not
+prove the run had not changed underneath it. The API is handed the run's own
+state instead: the document the recorder holds, and the coordinator's own order
+snapshots. Both are as fresh as the tick, and neither can be outrun, so an
+answer of `runtime-updating` no longer exists. What has to survive the process
+— the account baseline a return is measured from — is in `trades.db`.
 
 Delivery is **at-least-once** by design: an event stays in the checkpoint until
 its sink call succeeds, so a crash between the two redelivers the same
@@ -728,15 +724,20 @@ functioning market. Safety-control responds to operational incidents and can
 only narrow the structural `runtime.orders` plus verified-run capability. It
 never opens a capability those gates closed.
 
-Each runtime directory has an atomically replaced `safety.json` and a separate
-process-safe read/modify/write lock. A valid document has a schema version, a
-monotonic revision, `running` or `entry-halted`, and the current incident id,
-occurrence time, trigger, source and public-safe reason. `entry-halted` survives
-restart and is applied before the first strategy decision. Missing, unreadable,
-corrupt or unsupported state is effectively `entry-halted`; none is silently
-repaired to `running`. The public-safe document is owner/group-readable (`0640`)
-for a separately privileged observation process; its process lock remains
-owner-only (`0600`).
+The latch is a row in the runtime's ledger, beside the operator inbox and the
+orders it withholds. A valid state has a schema version, a monotonic revision,
+`running` or `entry-halted`, and the current incident id, occurrence time,
+trigger, source and public-safe reason. `entry-halted` survives restart and is
+applied before the first strategy decision. Missing, unreadable, corrupt or
+unsupported state is effectively `entry-halted`; none is silently repaired to
+`running`.
+
+What stays a file is `safety.lock`, and deliberately. An exposure admission is
+held open across the venue submit it authorised, so that a halt cannot report
+success while an already-admitted order is still in flight. A SQLite write
+transaction held that long would block the same run from recording the fill it
+is waiting for -- the latch would stall the trading it exists to stop. The lock
+is zero bytes, never grows, and stays owner-only (`0600`).
 
 A new directory therefore starts with the synthetic incident id
 `uninitialized`. Inspect it, then deliberately create the first `running`

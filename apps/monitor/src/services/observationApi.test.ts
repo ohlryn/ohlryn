@@ -1,6 +1,5 @@
 import {
   ObservationApiError,
-  fetchDiagnostics,
   fetchPerformance,
   fetchRuntimeMonitor,
   fetchSnapshot,
@@ -185,7 +184,7 @@ describe('observation API', () => {
     })
   })
 
-  it('fetches performance and diagnostics through GET-only bot endpoint routes', async () => {
+  it('fetches performance through GET-only bot endpoint routes', async () => {
     setMonitorAccessToken(connection.id, 'session-secret')
     const performanceRequest = vi.fn(async () =>
       new Response(
@@ -228,44 +227,8 @@ describe('observation API', () => {
         }),
       ),
     )
-    const diagnosticsRequest = vi.fn(async () =>
-      new Response(
-        JSON.stringify({
-          availability: 'available',
-          reason: null,
-          value: {
-            total_events: 1,
-            next_cursor: null,
-            events: [
-              {
-                event_id: 'event-1',
-                kind: 'fill_applied',
-                severity: 'info',
-                instrument_id: 'BTC/USDT:USDT',
-                occurred_at: '2026-08-01T00:00:00Z',
-                status: 'filled',
-                strategy_id: 'momentum',
-                side: 'buy',
-                order_type: 'limit',
-                role: 'primary',
-                logical_risk: 'increase',
-                tag: 'entry',
-                client_order_id: 'client-1',
-                venue_order_id: 'venue-1',
-                fill_quantity: 0.25,
-                fill_price: 60000,
-              },
-            ],
-          },
-        }),
-      ),
-    )
-
     await expect(fetchPerformance(connection, undefined, performanceRequest)).resolves.toMatchObject({
       value: { net_realized_pnl: { value: 18.75 } },
-    })
-    await expect(fetchDiagnostics(connection, 25, undefined, diagnosticsRequest)).resolves.toMatchObject({
-      value: { total_events: 1 },
     })
     expect(performanceRequest).toHaveBeenCalledWith(
       'http://127.0.0.1:8000/api/v1/performance',
@@ -277,30 +240,6 @@ describe('observation API', () => {
         },
       }),
     )
-    expect(diagnosticsRequest).toHaveBeenCalledWith(
-      'http://127.0.0.1:8000/api/v1/diagnostics?limit=25',
-      expect.objectContaining({ method: 'GET' }),
-    )
-  })
-
-  it('rejects diagnostics that expose a field outside the public event contract', async () => {
-    const request = vi.fn(async () =>
-      new Response(
-        JSON.stringify({
-          availability: 'available',
-          reason: null,
-          value: {
-            total_events: 1,
-            next_cursor: null,
-            events: [{ raw_venue_payload: { api_key: 'secret' } }],
-          },
-        }),
-      ),
-    )
-
-    await expect(fetchDiagnostics(connection, 25, undefined, request)).rejects.toMatchObject({
-      kind: 'incompatible',
-    })
   })
 
   it('parses account and candle observations from the read-only market route', async () => {

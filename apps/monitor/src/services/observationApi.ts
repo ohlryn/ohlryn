@@ -1,13 +1,8 @@
 import type { MonitorConnection } from '../types/connection'
 import { getMonitorAccessToken } from './authSession'
-import {
-  exampleDiagnostics,
-  examplePerformance,
-  exampleRuntimeMonitor,
-} from '../demo/exampleReadModels'
+import { examplePerformance, exampleRuntimeMonitor } from '../demo/exampleReadModels'
 import type {
   DeltaMessage,
-  LiveDiagnostics,
   LivePerformance,
   ObservationValue,
   RuntimeMonitorSnapshot,
@@ -100,25 +95,11 @@ const requireArray = (value: unknown, label: string): unknown[] => {
   return value
 }
 
-const requireOnlyKeys = (
-  value: Record<string, unknown>,
-  allowed: readonly string[],
-  label: string,
-): void => {
-  const allowedSet = new Set(allowed)
-  const unexpected = Object.keys(value).find((key) => !allowedSet.has(key))
-  if (unexpected) {
-    throw new ObservationApiError('incompatible', `${label}.${unexpected} is not public`)
-  }
-}
-
 const availabilityReasons = new Set([
-  'runtime-missing',
   'observation-not-recorded',
   'artifact-not-recorded',
   'artifact-corrupt',
   'artifact-unsupported',
-  'runtime-updating',
   'actual-fee-not-recorded',
   'cost-reconcile-pending',
   'cost-reconcile-failed',
@@ -234,17 +215,6 @@ const validateStrategy = (value: unknown, label: string): void => {
   )
 }
 
-const validateReconciliation = (value: unknown, label: string): void => {
-  const entry = requireRecord(value, label)
-  for (const field of ['event_id', 'instrument_id', 'occurred_at', 'severity', 'kind']) {
-    requireString(entry[field], `${label}.${field}`)
-  }
-  requireNullableString(entry.expected_direction, `${label}.expected_direction`)
-  requireNullableNumber(entry.expected_quantity, `${label}.expected_quantity`)
-  requireNullableString(entry.observed_direction, `${label}.observed_direction`)
-  requireNullableNumber(entry.observed_quantity, `${label}.observed_quantity`)
-}
-
 const validateCostReconcile = (value: unknown, label: string): void => {
   const costs = requireRecord(value, label)
   for (const field of ['pending', 'failed', 'unavailable', 'unmatched', 'orphan']) {
@@ -265,14 +235,6 @@ const validateEvidence = (value: unknown, label: string): void => {
   ]) {
     requireNumber(evidence[field], `${label}.${field}`)
   }
-  validateObservationValue(
-    evidence.reconciliations,
-    `${label}.reconciliations`,
-    (entries, entriesLabel) =>
-      requireArray(entries, entriesLabel).forEach((entry, index) =>
-        validateReconciliation(entry, `${entriesLabel}[${index}]`),
-      ),
-  )
   if (Object.hasOwn(evidence, 'costs')) {
     validateObservationValue(evidence.costs, `${label}.costs`, validateCostReconcile)
   }
@@ -310,12 +272,12 @@ const normalizedBaseUrl = (baseUrl: string): URL => {
 }
 
 const endpointPath = (
-  suffix: 'snapshot' | 'ws' | 'performance' | 'diagnostics' | 'market',
+  suffix: 'snapshot' | 'ws' | 'performance' | 'market',
 ): string => `/api/v1/${suffix}`
 
 const readModelUrl = (
   connection: MonitorConnection,
-  suffix: 'performance' | 'diagnostics' | 'market',
+  suffix: 'performance' | 'market',
 ): URL => {
   const url = normalizedBaseUrl(connection.baseUrl)
   url.pathname = `${url.pathname.replace(/\/+$/, '')}${endpointPath(suffix)}`
@@ -519,58 +481,6 @@ const validatePerformance = (value: unknown, label: string): void => {
   })
 }
 
-const diagnosticFields = [
-  'event_id',
-  'kind',
-  'severity',
-  'instrument_id',
-  'occurred_at',
-  'status',
-  'strategy_id',
-  'side',
-  'order_type',
-  'role',
-  'logical_risk',
-  'tag',
-  'client_order_id',
-  'venue_order_id',
-  'fill_quantity',
-  'fill_price',
-] as const
-
-const validateDiagnostic = (value: unknown, label: string): void => {
-  const event = requireRecord(value, label)
-  requireOnlyKeys(event, diagnosticFields, label)
-  for (const field of ['event_id', 'kind', 'severity', 'instrument_id', 'occurred_at']) {
-    requireString(event[field], `${label}.${field}`)
-  }
-  for (const field of [
-    'status',
-    'strategy_id',
-    'side',
-    'order_type',
-    'role',
-    'logical_risk',
-    'tag',
-    'client_order_id',
-    'venue_order_id',
-  ]) {
-    requireNullableString(event[field], `${label}.${field}`)
-  }
-  requireNumber(event.fill_quantity, `${label}.fill_quantity`)
-  requireNumber(event.fill_price, `${label}.fill_price`)
-}
-
-const validateDiagnostics = (value: unknown, label: string): void => {
-  const diagnostics = requireRecord(value, label)
-  requireOnlyKeys(diagnostics, ['total_events', 'events', 'next_cursor'], label)
-  requireNumber(diagnostics.total_events, `${label}.total_events`)
-  requireNullableString(diagnostics.next_cursor, `${label}.next_cursor`)
-  requireArray(diagnostics.events, `${label}.events`).forEach((event, index) =>
-    validateDiagnostic(event, `${label}.events[${index}]`),
-  )
-}
-
 const parseReadModel = <T>(
   payload: unknown,
   validateValue: (value: unknown, label: string) => void,
@@ -594,38 +504,6 @@ export const fetchPerformance = async (
     request,
   )
   return parseReadModel(payload, validatePerformance)
-}
-
-export const fetchDiagnostics = async (
-  connection: MonitorConnection,
-  limit = 200,
-  signal?: AbortSignal,
-  request: Fetcher = fetch,
-  cursor?: string,
-  level?: 'info' | 'warning' | 'critical',
-): Promise<ObservationValue<LiveDiagnostics>> => {
-  if (!Number.isInteger(limit) || limit < 1 || limit > 1_000) {
-    throw new ObservationApiError('incompatible', 'Diagnostics limit must be between 1 and 1000')
-  }
-  if (isDemoConnection(connection)) {
-    const parsed = parseReadModel<LiveDiagnostics>(exampleDiagnostics, validateDiagnostics)
-    if (parsed.value === null || level === undefined) return parsed
-    return {
-      ...parsed,
-      value: {
-        ...parsed.value,
-        events: parsed.value.events.filter((event) => event.severity === level),
-      },
-    }
-  }
-  const url = readModelUrl(connection, 'diagnostics')
-  url.searchParams.set('limit', String(limit))
-  if (cursor !== undefined) url.searchParams.set('cursor', cursor)
-  if (level !== undefined) url.searchParams.set('level', level)
-  return parseReadModel(
-    await fetchJson(connection, url.toString(), signal, request),
-    validateDiagnostics,
-  )
 }
 
 const validateAccountMonitor = (value: unknown, label: string): void => {

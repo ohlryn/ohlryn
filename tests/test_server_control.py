@@ -1,16 +1,15 @@
 """A monitor credential reads; an operator credential commands."""
 
+from _hosted_observation import hosted_app
 from fastapi.testclient import TestClient
 from test_server_basic_auth import basic
-
-from ohlryn.server import create_app
 
 TOKEN = "monitor-access-token-for-tests-32"
 
 
 def client_for(tmp_path, **kwargs):
     return TestClient(
-        create_app(
+        hosted_app(
             "bot",
             tmp_path / "runtime",
             basic_username="operator",
@@ -30,7 +29,7 @@ def test_a_bearer_only_deployment_cannot_be_commanded(tmp_path):
     스위치는 틀릴 수만 있는 스위치다.
     """
     commandable = TestClient(
-        create_app("bot", tmp_path, basic_username="operator", basic_password="fixture:password")
+        hosted_app("bot", tmp_path, basic_username="operator", basic_password="fixture:password")
     )
     assert (
         commandable.post(
@@ -39,7 +38,7 @@ def test_a_bearer_only_deployment_cannot_be_commanded(tmp_path):
         == 202
     )
 
-    read_only = TestClient(create_app("bot", tmp_path / "readonly", access_token=TOKEN))
+    read_only = TestClient(hosted_app("bot", tmp_path / "readonly", access_token=TOKEN))
     assert (
         read_only.post(
             "/api/v1/commands",

@@ -31,8 +31,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -47,6 +48,11 @@ from ohlryn.models.trade import (
     TakeProfitRequest,
     Trade,
 )
+
+#: The ``capital_basis`` row that speaks for the whole account rather than one
+#: strategy. Operator-imported evidence lands in the same row, so whichever was
+#: certified first is the one a projection measures from.
+ACCOUNT_BASIS_SCOPE = "account"
 
 #: Bumped when the stored shape changes in a way a reader has to know about.
 #: Held in SQLite's own ``user_version`` so it travels with the file rather
@@ -197,6 +203,14 @@ CREATE TABLE IF NOT EXISTS capital_basis_history (
 #: the ledger has been prepared -- the API is built before the run acquires its
 #: runtime directory -- so both apply it, and writing it twice would be two
 #: definitions to keep in step.
+#:
+#: Add new statements **before** ``control_state``, never after it.
+#: ``safety._write`` skips this script when ``control_state`` already exists,
+#: using the last statement as a sentinel for the whole of it: every ledger in
+#: existence already has that table, so anything added behind it would be
+#: applied on one path and silently skipped on the other. `executescript` is
+#: not atomic either -- each statement autocommits on its own -- so the sentinel
+#: has to be the one that lands last.
 CONTROL_SCHEMA = """
 -- What an operator asked for, and what came of it. Durable because the one
 -- answer that matters is the one nobody can reconstruct: a request that was
@@ -1321,6 +1335,62 @@ class SqliteTradeStore:
         )
         return basis
 
+    async def account_baseline(self) -> dict[str, Any] | None:
+        """The certified starting point this account's return is measured from.
+
+        Read here rather than from an observation artefact because it is the one
+        durable value that a restart must not invent. A run that came up with a
+        fresh baseline would move the published return curve with nothing to
+        show why, so the answer has to outlive the process that first observed
+        it -- which is what this file is for.
+
+        A ledger written before the basis had a row of its own still carries the
+        value: every capital reading recorded the baseline it was measured from.
+        One of those is adopted once, so the series a live account has already
+        published stays measured from the same point. Which one is
+        :func:`adopted_account_basis`'s rule, stated there and nowhere else.
+        """
+
+        rows = await self._read(
+            "SELECT payload FROM capital_basis WHERE scope=?", (ACCOUNT_BASIS_SCOPE,)
+        )
+        if rows:
+            return dict(json.loads(rows[0]["payload"]))
+        adopted = await self._adoptable_account_baseline()
+        if adopted is None:
+            return None
+        await self._write(
+            "INSERT OR IGNORE INTO capital_basis VALUES (?,?)",
+            (ACCOUNT_BASIS_SCOPE, json.dumps(adopted, allow_nan=False)),
+        )
+        return adopted
+
+    async def establish_account_baseline(
+        self, *, at: datetime, equity: float, currency: str
+    ) -> dict[str, Any]:
+        """Certify the starting point from the first balance a run could read.
+
+        ``INSERT OR IGNORE`` rather than a replace: an operator who imported
+        certified evidence has said something this cannot improve on, and a run
+        that overwrote it every start-up would silently undo the import.
+        """
+
+        basis = _observed_account_basis(at=at, equity=equity, currency=currency)
+        await self._write(
+            "INSERT OR IGNORE INTO capital_basis VALUES (?,?)",
+            (ACCOUNT_BASIS_SCOPE, json.dumps(basis, allow_nan=False)),
+        )
+        stored = await self.account_baseline()
+        return basis if stored is None else stored
+
+    async def _adoptable_account_baseline(self) -> dict[str, Any] | None:
+        return adopted_account_basis(
+            json.loads(row["payload"])
+            for row in await self._read(
+                "SELECT payload FROM capital_history ORDER BY captured_at DESC", ()
+            )
+        )
+
     async def read_capital_records(self) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
         """The series and the bases, in the order a projection expects them."""
 
@@ -1348,6 +1418,119 @@ class SqliteTradeStore:
 
     def _execute(self, statement: str, arguments: tuple[Any, ...]) -> list[sqlite3.Row]:
         return self._connection.execute(statement, arguments).fetchall()
+
+
+async def read_account_basis(path: Path) -> dict[str, Any] | None:
+    """The account basis a projection measures from, without opening it to write.
+
+    Same answer the owning run gets, reached without the migration: a reader is
+    not the right place to decide that a value becomes durable, and the run that
+    holds this file is.
+    """
+
+    return await asyncio.to_thread(_read_account_basis, Path(path))
+
+
+def _read_account_basis(path: Path) -> dict[str, Any] | None:
+    connection: sqlite3.Connection | None = None
+    try:
+        # Opening is inside the guard with the queries. A ledger that is absent,
+        # unopenable, or was written before the basis had a table is "not
+        # recorded" -- none of them is an error a reader should raise.
+        connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+        connection.row_factory = sqlite3.Row
+        stored = connection.execute(
+            "SELECT payload FROM capital_basis WHERE scope=?", (ACCOUNT_BASIS_SCOPE,)
+        ).fetchone()
+        if stored is not None:
+            return dict(json.loads(stored["payload"]))
+        return adopted_account_basis(
+            json.loads(row["payload"])
+            for row in connection.execute(
+                "SELECT payload FROM capital_history ORDER BY captured_at DESC"
+            )
+        )
+    except sqlite3.DatabaseError:
+        return None
+    finally:
+        if connection is not None:
+            connection.close()
+
+
+def adopted_account_basis(records: Iterable[Any]) -> dict[str, Any] | None:
+    # Newest first. See below for why the newest is the one that decides.
+    """The baseline a capital series is already measured from, if it carries one.
+
+    The **latest** reading decides, not the earliest. Every capital record names
+    the baseline it was measured from, and a projection with no stored basis
+    reads the newest of them. A ledger whose baseline changed part-way -- a
+    runtime directory replaced while this series survived -- therefore has two
+    answers in it, and adopting the older one would move a published return
+    curve at the moment this value became durable. Adopting what the projection
+    is already using moves nothing, which is the whole point of adopting rather
+    than certifying afresh.
+
+    Shared with that projection rather than restated beside it, so the two
+    cannot drift apart later. ``records`` arrive newest first, so this stops at
+    the row that decides instead of reading a series to reach its end -- the
+    query says the order rather than this reversing one it was handed.
+
+    A record with no account at all is passed over: the venue refuses a balance
+    often enough, and a reading taken while it did carries no baseline to adopt.
+    A record that *has* an account whose baseline is missing, mis-typed or not
+    finite is the opposite case, and it stops the search rather than sending it
+    further back. Reaching past damage to an older baseline would move the
+    published curve at the moment this value became durable -- which is the one
+    thing adopting exists to avoid -- and it would do it because of corruption,
+    silently. No answer is the honest one there.
+    """
+
+    for record in records:
+        account = record.get("account") if isinstance(record, dict) else None
+        if not isinstance(account, dict):
+            continue
+        at = account.get("baseline_at")
+        equity = account.get("baseline_equity")
+        currency = account.get("currency")
+        if not isinstance(at, str | datetime) or not isinstance(currency, str):
+            return None
+        if isinstance(equity, bool) or not isinstance(equity, int | float):
+            return None
+        if not math.isfinite(equity):
+            return None
+        return _observed_account_basis(
+            at=at,
+            equity=float(equity),
+            currency=currency,
+            source_reference="trades.db:capital_history.account.baseline",
+        )
+    return None
+
+
+def _observed_account_basis(
+    *,
+    at: datetime | str,
+    equity: float,
+    currency: str,
+    source_reference: str = "runtime:account_balance",
+) -> dict[str, Any]:
+    """One venue-observed balance, in the shape a capital projection reads.
+
+    ``source_reference`` names where the number came from, not where it ends up.
+    A projection reads this before the row exists as well as after, so pointing
+    at the row would be untrue exactly when it is most likely to be read.
+    """
+
+    return {
+        "amount": float(equity),
+        "currency": currency,
+        "effective_at": _capital_instant(at),
+        "history_scope": "since_baseline",
+        "source": "runtime",
+        "source_reference": source_reference,
+        "certified": True,
+        "certification": "venue_observed",
+    }
 
 
 def _capital_instant(value: Any) -> str:
