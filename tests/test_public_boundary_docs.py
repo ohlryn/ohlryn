@@ -132,12 +132,14 @@ def test_vector_legacy_database_migration_remains_consumer_owned():
     korean = " ".join(
         (repository / "docs" / "trade-runtime-contract.ko.md").read_text(encoding="utf-8").split()
     )
-    monitor_readme = (repository / "apps" / "monitor" / "README.md").read_text(encoding="utf-8")
+    # 번들 앱의 README 가 사설 마이그레이션 스크립트를 광고하지 않는다. 앱이
+    # `apps/monitor` 에서 `apps/console` 로 바뀌었고, 지키려는 경계는 같다.
+    shipped_app_readme = (repository / "apps" / "console" / "README.md").read_text(encoding="utf-8")
     assert "That includes database migration" in english
     assert "owned by vector-backtester" in english
     assert "vector 전용 DB 이관" in korean
     assert "vector-backtester가 소유" in korean
-    assert "migrate_vector_live_db.py" not in monitor_readme
+    assert "migrate_vector_live_db.py" not in shipped_app_readme
 
 
 def test_public_docs_include_the_live_execution_contract():

@@ -161,10 +161,10 @@ effectively halts entries. Start at
 
 ## Monitoring live bots
 
-A bot serves its own dashboard from inside the live run. There is no second
+A bot serves its own operator console from inside the live run. There is no second
 process and no file in between: the run holds the HTTP transport for exactly as
 long as it holds its runtime directory, so the surface can never answer for a
-run this process does not own. One dashboard can observe several isolated bots,
+run this process does not own. One console can observe several isolated bots,
 each at its own URL with its own token; exchange credentials never enter the
 browser.
 
@@ -175,27 +175,27 @@ build against it:
 |---|---|---|
 | Observation API | `/api/v1/snapshot`, `/market`, `/performance`, `/ws` | **Public.** Versioned DTOs. Build against these. |
 | Operator commands | `POST /api/v1/commands` | **Public.** Basic credentials are the operator's identity. |
-| The bundled UI's own views | `/api/v1/vector/*` | **Not public.** One screen's vocabulary; these move when the screen moves. |
+| The bundled console's own views | `/api/v1/vector/*` | **Not public.** One screen's vocabulary; these move when the screen moves. |
 
 The third row is deliberate. `is_running`, `position_side` and
-`unrealized_pnl_pct` state what a dashboard needs to draw, not what the run is,
+`unrealized_pnl_pct` state what that console needs to draw, not what the run is,
 and nothing serving them is exported from `ohlryn.server` — whose public surface
 is `create_app`, `SnapshotDTO`, `RegisteredRuntime` and `require_operator`.
 Read the run itself through the observation API.
 
-The dashboard is **not** read-only: a server that declares Basic credentials
-accepts operator commands, and one that declares only a monitor Bearer token
-stays read-only. See [Operator commands](docs/guide/operator-controls.md).
+The console is **not** read-only, which is why it is not called a dashboard: a
+server that declares Basic credentials accepts operator commands, and one that
+declares only a monitor Bearer token stays read-only. See
+[Operator commands](docs/guide/operator-controls.md).
 
 For remote access, including explicit browser-origin allowlists and an SSH
 tunnel that does not expose bot ports, see the
-[monitor runbook](apps/monitor/README.md#monitor-remote-bots-like-vector-web-ui).
+[operator console runbook](apps/console/README.md#reaching-bots-that-are-not-on-this-machine).
 
-> The shipped dashboard is being replaced by a larger one, which moves into
-> this repository alongside the routes it reads. `/api/v1/vector` is the name
-> those routes answer on today and is renamed with that move; a saved connection
-> records a bot's host, not this path, so nothing stored in a browser depends on
-> it. The observation API and operator commands above are unaffected.
+> `/api/v1/vector` is the name these routes answer on today, kept from the
+> process that used to host them, and it is being renamed. A saved connection
+> records a bot's host rather than this path, so nothing stored in a browser
+> depends on it. The observation API and operator commands above are unaffected.
 
 ## Trading calendar runtime
 

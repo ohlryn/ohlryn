@@ -1,0 +1,174 @@
+import { useState, useEffect } from 'react';
+import type { Position } from '../types';
+import { PositionDetailModal } from './PositionDetailModal';
+import { Inbox } from 'lucide-react';
+import { riskPctColorClass, formatRiskPct } from '../utils/customData';
+import { costColorClass } from '../utils/cost';
+
+interface PositionTableProps {
+    positions: Position[];
+    onClosePosition: (pair: string, strategyId?: string) => void;
+    onCloseAll?: () => void;
+}
+
+export const PositionTable = ({ positions, onClosePosition, onCloseAll }: PositionTableProps) => {
+    const [selectedPosition, setSelectedPosition] = useState<Position | null>(null);
+    const [confirmCloseAll, setConfirmCloseAll] = useState(false);
+    const [confirmCloseKey, setConfirmCloseKey] = useState<string | null>(null);
+
+    useEffect(() => {
+        if (!confirmCloseAll) return;
+        const timer = setTimeout(() => setConfirmCloseAll(false), 3000);
+        return () => clearTimeout(timer);
+    }, [confirmCloseAll]);
+
+    useEffect(() => {
+        if (!confirmCloseKey) return;
+        const timer = setTimeout(() => setConfirmCloseKey(null), 3000);
+        return () => clearTimeout(timer);
+    }, [confirmCloseKey]);
+
+    return (
+        <div className="flex flex-col flex-1 min-h-0">
+            <div className="flex-1 min-h-0 overflow-auto">
+                <table className="w-full text-left text-xs text-gray-400">
+                    <thead className="text-[11px] uppercase text-gray-500 sticky top-0 z-10 bg-surface-elevated border-b border-border-subtle">
+                        <tr>
+                            <th className="px-3 py-1.5 font-semibold">Pair</th>
+                            <th className="px-3 py-1.5 font-semibold">Strategy</th>
+                            <th className="px-3 py-1.5 font-semibold">Side</th>
+                            <th className="px-3 py-1.5 font-semibold">Lev</th>
+                            <th className="px-3 py-1.5 font-semibold">Avg Price</th>
+                            <th className="px-3 py-1.5 font-semibold">Current Price</th>
+                            <th className="px-3 py-1.5 font-semibold">Amount</th>
+                            <th className="px-3 py-1.5 font-semibold">Stake</th>
+                            <th className="px-3 py-1.5 font-semibold">Risk</th>
+                            <th className="px-3 py-1.5 font-semibold">Unrealized PnL</th>
+                            <th className="px-3 py-1.5 font-semibold">Funding</th>
+                            <th className="px-3 py-1.5 font-semibold">Entry Time</th>
+                            <th className="px-3 py-1.5 font-semibold">
+                                <div className="flex items-center gap-2">
+                                    Action
+                                    {positions.length > 0 && onCloseAll && (
+                                        <button
+                                            onClick={() => {
+                                                if (confirmCloseAll) {
+                                                    setConfirmCloseAll(false);
+                                                    onCloseAll();
+                                                } else {
+                                                    setConfirmCloseAll(true);
+                                                }
+                                            }}
+                                            className={`text-[10px] transition-colors normal-case font-normal px-1.5 py-0.5 rounded ${
+                                                confirmCloseAll
+                                                    ? 'text-white bg-red-500 hover:bg-red-400'
+                                                    : 'text-red-400 hover:text-red-300'
+                                            }`}
+                                        >
+                                            {confirmCloseAll ? 'Confirm?' : 'Close All'}
+                                        </button>
+                                    )}
+                                </div>
+                            </th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {positions.length === 0 ? (
+                            <tr>
+                                <td colSpan={12} className="px-4 py-10 text-center">
+                                    <Inbox className="w-8 h-8 text-gray-700 mx-auto mb-2" />
+                                    <span className="text-gray-600 text-sm">No open positions</span>
+                                </td>
+                            </tr>
+                        ) : (
+                            positions.map((pos) => {
+                                const rowKey = `${pos.pair}-${pos.strategy_id ?? 'single'}-${pos.side}`;
+                                return (
+                                <tr key={rowKey} onClick={() => setSelectedPosition(pos)} className="border-b border-border-subtle table-row-hover cursor-pointer">
+                                    <td className={`px-3 py-1.5 font-semibold ${pos.unrealized_pnl >= 0 ? 'text-green-400' : 'text-red-400'}`}>
+                                        <div className="flex items-center gap-1.5">
+                                            {pos.pair}
+                                            {pos.is_managed === false && (
+                                                <span className="text-[10px] font-normal px-1 py-0.5 rounded bg-gray-500/15 text-gray-400 border border-gray-500/20">
+                                                    External
+                                                </span>
+                                            )}
+                                            {pos.custom_data?.risk_scale != null && (pos.custom_data.risk_scale as number) < 1.0 && (
+                                                <span className="text-[10px] font-normal px-1 py-0.5 rounded bg-yellow-500/15 text-yellow-400 border border-yellow-500/20">
+                                                    {(pos.custom_data.risk_scale as number) * 100 | 0}% Def
+                                                </span>
+                                            )}
+                                        </div>
+                                    </td>
+                                    <td className="px-3 py-1.5">
+                                        {pos.strategy_id ? (
+                                            <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-blue-500/10 text-blue-300 border border-blue-500/20">
+                                                {pos.strategy_id}
+                                            </span>
+                                        ) : (
+                                            <span className="text-gray-600">-</span>
+                                        )}
+                                    </td>
+                                    <td className={`px-3 py-1.5 font-semibold ${pos.side === 'LONG' ? 'text-green-400' : 'text-red-400'}`}>
+                                        {pos.side}
+                                    </td>
+                                    <td className="px-3 py-1.5 font-mono text-gray-500">{pos.leverage}x</td>
+                                    <td className="px-3 py-1.5 font-mono">{pos.entry_price.toFixed(4)}</td>
+                                    <td className="px-3 py-1.5 font-mono">{pos.current_price.toFixed(4)}</td>
+                                    <td className="px-3 py-1.5 font-mono">{pos.amount}</td>
+                                    <td className="px-3 py-1.5 font-mono">{(Math.abs(pos.amount * pos.entry_price) / pos.leverage).toFixed(2)}</td>
+                                    <td className="px-3 py-1.5 font-mono">
+                                        {pos.custom_data?.risk_pct != null ? (
+                                            <span className={riskPctColorClass(pos.custom_data.risk_pct as number)}>
+                                                {formatRiskPct(pos.custom_data.risk_pct as number)}
+                                            </span>
+                                        ) : (
+                                            <span className="text-gray-600">-</span>
+                                        )}
+                                    </td>
+                                    <td className={`px-3 py-1.5 font-mono ${pos.unrealized_pnl >= 0 ? 'text-green-400' : 'text-red-400'}`}>
+                                        {pos.unrealized_pnl.toFixed(2)} ({pos.unrealized_pnl_pct.toFixed(2)}%)
+                                    </td>
+                                    <td className={`px-3 py-1.5 font-mono ${costColorClass(pos.funding_fee ?? null)}`}>
+                                        {pos.funding_fee?.toFixed(4) ?? 'Unavailable'}
+                                    </td>
+                                    <td className="px-3 py-1.5 whitespace-nowrap">
+                                        {new Date(pos.entry_time).toLocaleString('sv-SE', { hour12: false }).replaceAll('-', '/')}
+                                    </td>
+                                    <td className="px-3 py-1.5">
+                                        <button
+                                            onClick={(e) => {
+                                                e.stopPropagation();
+                                                if (confirmCloseKey === rowKey) {
+                                                    setConfirmCloseKey(null);
+                                                    onClosePosition(pos.pair, pos.strategy_id ?? undefined);
+                                                } else {
+                                                    setConfirmCloseKey(rowKey);
+                                                }
+                                            }}
+                                            className={`px-2.5 py-1 text-xs rounded-lg transition-all border ${
+                                                confirmCloseKey === rowKey
+                                                    ? 'text-white bg-red-500 hover:bg-red-400 border-red-500'
+                                                    : 'bg-red-500/15 hover:bg-red-500/25 text-red-400 border-red-500/20 hover:border-red-500/40'
+                                            }`}
+                                        >
+                                            {confirmCloseKey === rowKey ? 'Confirm?' : 'Close'}
+                                        </button>
+                                    </td>
+                                </tr>
+                                );
+                            })
+                        )}
+                    </tbody>
+                </table>
+            </div>
+
+            {selectedPosition && (
+                <PositionDetailModal
+                    position={selectedPosition}
+                    onClose={() => setSelectedPosition(null)}
+                />
+            )}
+        </div>
+    );
+};

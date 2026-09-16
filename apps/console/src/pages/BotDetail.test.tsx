@@ -1,0 +1,405 @@
+import { act, render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { describe, expect, it, beforeEach, vi } from 'vitest';
+import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom';
+import { BotDetail } from './BotDetail';
+import type { BotDetail as BotDetailType, RiskReferenceTrade, RiskStatus, TradeHistory } from '../types';
+
+type PollingCall = {
+    callback: () => void | Promise<unknown>;
+    intervalMs: number;
+    enabled: boolean;
+    immediate: boolean;
+};
+
+const pollingCalls = vi.hoisted((): PollingCall[] => []);
+
+const mockStore = vi.hoisted(() => ({
+    fetchBots: vi.fn(),
+    fetchGlobalData: vi.fn(),
+    fetchGlobalTrades: vi.fn(),
+    selectBot: vi.fn(),
+    refreshBot: vi.fn(),
+    cancelInflight: vi.fn(),
+    startBot: vi.fn(),
+    stopBot: vi.fn(),
+    closePosition: vi.fn(),
+    cancelPairOrders: vi.fn(),
+    cancelOrder: vi.fn(),
+    cancelGridOrders: vi.fn(),
+    closeAllPositions: vi.fn(),
+    manualEntry: vi.fn(),
+    manualAdd: vi.fn(),
+    manualReduce: vi.fn(),
+    clearError: vi.fn(),
+    setBotOrder: vi.fn(),
+    getBalance: vi.fn(),
+    getRiskStatus: vi.fn(),
+    getRiskStatusByConfig: vi.fn(),
+    getTrades: vi.fn(),
+}));
+
+vi.mock('../store/connectionStore', () => {
+    const state = {
+        connections: [
+            { id: 'conn-1', name: 'Live Bot', url: 'http://localhost:8000' },
+            { id: 'conn-2', name: 'Paper Bot', url: 'http://localhost:8001' },
+        ],
+    };
+    return {
+        useConnectionStore: (selector?: (value: typeof state) => unknown) =>
+            selector ? selector(state) : state,
+    };
+});
+
+vi.mock('../store/botPreferencesStore', () => ({
+    useBotPreferencesStore: () => ({
+        botOrder: {},
+        setBotOrder: mockStore.setBotOrder,
+    }),
+}));
+
+vi.mock('../store/botStore', () => ({
+    useBotStore: () => botStoreState,
+}));
+
+vi.mock('../hooks/useExchangeStream', () => ({
+    useExchangeStream: () => ({ price: null, kline: null }),
+}));
+
+vi.mock('../hooks/usePolling', () => ({
+    usePolling: (
+        callback: () => void | Promise<unknown>,
+        intervalMs: number,
+        enabled: boolean,
+        immediate: boolean = false,
+    ) => {
+        pollingCalls.push({ callback, intervalMs, enabled, immediate });
+        if (immediate && enabled) void callback();
+    },
+}));
+
+vi.mock('../components/TradingChart', () => ({
+    TradingChart: ({ trades = [], referenceTrades = [] }: { trades?: TradeHistory[]; referenceTrades?: RiskReferenceTrade[] }) => (
+        <>
+            <div data-testid="chart-trades">{trades.map(t => t.pair).join(',')}</div>
+            <div data-testid="chart-reference-trades">{referenceTrades.map(t => t.flags.join(':')).join(',')}</div>
+        </>
+    ),
+}));
+
+vi.mock('../components/SortableBotItem', () => ({
+    SortableBotItem: ({ pair, onClick }: { pair: string; onClick: () => void }) => (
+        <button type="button" onClick={onClick}>{pair}</button>
+    ),
+}));
+
+vi.mock('../services/api', () => ({
+    getBalance: (...args: unknown[]) => mockStore.getBalance(...args),
+    getRiskStatus: (...args: unknown[]) => mockStore.getRiskStatus(...args),
+    getRiskStatusByConfig: (...args: unknown[]) => mockStore.getRiskStatusByConfig(...args),
+    getTrades: (...args: unknown[]) => mockStore.getTrades(...args),
+}));
+
+const makeTrade = (pair: string, id: number): TradeHistory => ({
+    trade_id: id,
+    pair,
+    side: 'LONG',
+    type: 'MARKET',
+    entry_price: 100,
+    exit_price: 110,
+    amount: 1,
+    entry_time: `2026-06-2${id}T00:00:00Z`,
+    exit_time: `2026-06-2${id}T01:00:00Z`,
+    pnl: 10,
+    pnl_pct: 10,
+    exit_reason: 'take_profit',
+    is_open: false,
+    leverage: 1,
+    fees: 0.1,
+    slippage: 0,
+    orders: [],
+    custom_data: {},
+    strategy_id: 'btc_breakout',
+});
+
+const btcTrade = makeTrade('BTC/USDT:USDT', 1);
+const ethTrade = makeTrade('ETH/USDT:USDT', 2);
+
+const makeReferenceTrade = (flag: string): RiskReferenceTrade => ({
+    entry_date: '2026-06-20T00:00:00Z',
+    exit_date: '2026-06-20T01:00:00Z',
+    pair: 'BTC/USDT:USDT',
+    side: 'LONG',
+    entry_price: 100,
+    exit_price: 110,
+    pnl: 10,
+    pnl_pct: 10,
+    amount: 1,
+    stake_amount: 100,
+    leverage: 1,
+    fees: 0,
+    slippage: 0,
+    duration: 3_600,
+    flags: [flag],
+});
+
+const makeRiskStatus = (strategyId: string): RiskStatus => ({
+    strategy_id: strategyId,
+    enabled: true,
+    state: 'normal',
+    scale: 1,
+    drawdown_pct: 0,
+    equity: 1_000,
+    peak: 1_000,
+    has_reference: true,
+    has_simulated: false,
+    reference_trade_count: 1,
+    missed_trade_count: 0,
+    missed_trades: [],
+    defensive_trade_count: 0,
+    ref_data_end: null,
+    ref_generated_at: null,
+    defensive_trigger_pct: null,
+    cb_trigger_pct: null,
+    cb_resume_pct: null,
+});
+
+const deferred = <T,>() => {
+    let resolve!: (value: T) => void;
+    const promise = new Promise<T>(resolver => {
+        resolve = resolver;
+    });
+    return { promise, resolve };
+};
+
+const selectedBotDetail: BotDetailType = {
+    status: {
+        pair: 'BTC/USDT:USDT',
+        timeframe: '15m',
+        strategy_name: 'Breakout',
+        config_name: 'btc_breakout',
+        is_running: true,
+        exchange: 'binance',
+        last_updated: null,
+        current_price: 100,
+        price_precision: 2,
+    },
+    position: null,
+    active_orders: [],
+    grid_orders: [],
+    chart_config: {},
+};
+
+const botStoreState = {
+    bots: [
+        {
+            ...selectedBotDetail.status,
+            connectionId: 'conn-1',
+            connectionName: 'Live Bot',
+        },
+    ],
+    selectedBotDetail,
+    selectedBotCandles: [
+        { time: 1, open: 100, high: 110, low: 90, close: 105, volume: 10 },
+    ],
+    connectionStatuses: {},
+    streamStatuses: {},
+    globalPositions: [],
+    globalTrades: [btcTrade, ethTrade],
+    globalTradesConnectionId: 'conn-1' as string | null,
+    globalGridOrders: [],
+    fetchBots: mockStore.fetchBots,
+    fetchGlobalData: mockStore.fetchGlobalData,
+    fetchGlobalTrades: mockStore.fetchGlobalTrades,
+    selectBot: mockStore.selectBot,
+    refreshBot: mockStore.refreshBot,
+    cancelInflight: mockStore.cancelInflight,
+    startBot: mockStore.startBot,
+    stopBot: mockStore.stopBot,
+    closePosition: mockStore.closePosition,
+    cancelPairOrders: mockStore.cancelPairOrders,
+    cancelOrder: mockStore.cancelOrder,
+    cancelGridOrders: mockStore.cancelGridOrders,
+    closeAllPositions: mockStore.closeAllPositions,
+    manualEntry: mockStore.manualEntry,
+    manualAdd: mockStore.manualAdd,
+    manualReduce: mockStore.manualReduce,
+    error: null,
+    clearError: mockStore.clearError,
+    isLoading: false,
+};
+
+const ConfigSwitcher = () => {
+    const navigate = useNavigate();
+    return (
+        <button type="button" onClick={() => navigate('/bot/conn-1/BTC%2FUSDT%3AUSDT?config=beta')}>
+            Switch config
+        </button>
+    );
+};
+
+function renderBotDetail(initialEntries = ['/bot/conn-1/BTC%2FUSDT%3AUSDT?config=btc_breakout']) {
+    return render(
+        <MemoryRouter initialEntries={initialEntries}>
+            <ConfigSwitcher />
+            <Routes>
+                <Route path="/bot/:connectionId/:pair" element={<BotDetail />} />
+            </Routes>
+        </MemoryRouter>
+    );
+}
+
+describe('BotDetail trade history', () => {
+    beforeEach(() => {
+        vi.clearAllMocks();
+        pollingCalls.length = 0;
+        botStoreState.globalTrades = [btcTrade, ethTrade];
+        botStoreState.globalTradesConnectionId = 'conn-1';
+        botStoreState.selectedBotDetail = selectedBotDetail;
+        mockStore.getBalance.mockResolvedValue(null);
+        mockStore.getRiskStatus.mockResolvedValue([]);
+        mockStore.getRiskStatusByConfig.mockResolvedValue({});
+        mockStore.getTrades.mockResolvedValue([btcTrade]);
+    });
+
+    it('history 탭은 전체 거래 이력을 보여주고 차트 마커는 선택 pair 거래만 유지한다', async () => {
+        // Trade History 탭은 전역 거래 이력을 보여주되, 차트 마커는 현재 선택된 pair 거래만 사용해야 한다.
+        renderBotDetail();
+
+        await waitFor(() => {
+            expect(screen.getByTestId('chart-trades')).toHaveTextContent('BTC/USDT:USDT');
+        });
+        expect(screen.getByTestId('chart-trades')).not.toHaveTextContent('ETH/USDT:USDT');
+        expect(screen.getByRole('button', { name: /Trade History\s+2/ })).toBeInTheDocument();
+
+        await userEvent.click(screen.getByRole('button', { name: /Trade History/ }));
+
+        const historyTable = screen.getByRole('table');
+        expect(within(historyTable).getByText('BTC/USDT:USDT')).toBeInTheDocument();
+        expect(within(historyTable).getByText('ETH/USDT:USDT')).toBeInTheDocument();
+    });
+
+    it('history 탭 폴링은 표시 중인 전역 거래 이력을 다시 가져온다', async () => {
+        // History 탭이 선택된 동안 주기 폴링은 테이블의 source인 전역 거래 이력도 갱신해야 한다.
+        renderBotDetail();
+
+        await userEvent.click(screen.getByRole('button', { name: /Trade History/ }));
+        await waitFor(() => {
+            expect(mockStore.fetchGlobalTrades).toHaveBeenCalledWith('conn-1', 100);
+        });
+
+        mockStore.fetchGlobalTrades.mockClear();
+        const pollDetail = pollingCalls.filter(call => call.intervalMs === 5000).at(-1);
+        expect(pollDetail).toBeDefined();
+
+        await act(async () => {
+            await pollDetail?.callback();
+        });
+
+        expect(mockStore.fetchGlobalTrades).toHaveBeenCalledWith('conn-1', 100);
+    });
+
+    it('다른 connection의 전역 거래 이력은 새 route에서 보여주지 않는다', async () => {
+        // 전역 거래 이력은 connection 단위 데이터이므로 현재 route와 다른 connection의 stale 데이터를 숨겨야 한다.
+        botStoreState.globalTrades = [btcTrade];
+        botStoreState.globalTradesConnectionId = 'conn-1';
+
+        renderBotDetail(['/bot/conn-2/ETH%2FUSDT%3AUSDT?config=eth_breakout']);
+
+        await userEvent.click(screen.getByRole('button', { name: /Trade History/ }));
+
+        const historyTable = screen.getByRole('table');
+        expect(within(historyTable).queryByText('BTC/USDT:USDT')).not.toBeInTheDocument();
+        expect(within(historyTable).getByText('No trades found')).toBeInTheDocument();
+    });
+
+    it('같은 pair에서 config를 바꾸면 이전 reference trade cache를 재사용하지 않는다', async () => {
+        const alphaTrade = makeReferenceTrade('alpha');
+        const betaTrade = makeReferenceTrade('beta');
+        mockStore.getRiskStatus.mockResolvedValue([makeRiskStatus('btc_breakout')]);
+        mockStore.getRiskStatusByConfig.mockResolvedValueOnce({
+            ...makeRiskStatus('btc_breakout'),
+            vanilla_trades: [alphaTrade],
+        });
+
+        renderBotDetail();
+        await userEvent.click(await screen.findByRole('button', { name: 'vs Original' }));
+        await waitFor(() => expect(screen.getByTestId('chart-reference-trades')).toHaveTextContent('alpha'));
+
+        botStoreState.selectedBotDetail = {
+            ...selectedBotDetail,
+            status: { ...selectedBotDetail.status, config_name: 'beta' },
+        };
+        mockStore.getRiskStatus.mockResolvedValue([makeRiskStatus('beta')]);
+        mockStore.getRiskStatusByConfig.mockResolvedValueOnce({
+            ...makeRiskStatus('beta'),
+            vanilla_trades: [betaTrade],
+        });
+
+        await userEvent.click(screen.getByRole('button', { name: 'Switch config' }));
+        await userEvent.click(await screen.findByRole('button', { name: 'vs Original' }));
+
+        await waitFor(() => expect(screen.getByTestId('chart-reference-trades')).toHaveTextContent('beta'));
+        expect(mockStore.getRiskStatusByConfig).toHaveBeenLastCalledWith(
+            expect.anything(),
+            'beta',
+            'BTC/USDT:USDT',
+            'step1',
+        );
+    });
+
+    it('이전 config의 늦은 reference 응답이 현재 config 결과를 지우지 않는다', async () => {
+        const alphaRequest = deferred<RiskStatus>();
+        const betaRequest = deferred<RiskStatus>();
+        mockStore.getRiskStatus.mockResolvedValue([makeRiskStatus('btc_breakout')]);
+        mockStore.getRiskStatusByConfig
+            .mockReturnValueOnce(alphaRequest.promise)
+            .mockReturnValueOnce(betaRequest.promise);
+
+        renderBotDetail();
+        await userEvent.click(await screen.findByRole('button', { name: 'vs Original' }));
+
+        botStoreState.selectedBotDetail = {
+            ...selectedBotDetail,
+            status: { ...selectedBotDetail.status, config_name: 'beta' },
+        };
+        mockStore.getRiskStatus.mockResolvedValue([makeRiskStatus('beta')]);
+        await userEvent.click(screen.getByRole('button', { name: 'Switch config' }));
+        await userEvent.click(await screen.findByRole('button', { name: 'vs Original' }));
+
+        await act(async () => {
+            betaRequest.resolve({ ...makeRiskStatus('beta'), vanilla_trades: [makeReferenceTrade('beta')] });
+            await betaRequest.promise;
+        });
+        await waitFor(() => expect(screen.getByTestId('chart-reference-trades')).toHaveTextContent('beta'));
+
+        await act(async () => {
+            alphaRequest.resolve({ ...makeRiskStatus('btc_breakout'), vanilla_trades: [makeReferenceTrade('alpha')] });
+            await alphaRequest.promise;
+        });
+
+        expect(screen.getByTestId('chart-reference-trades')).toHaveTextContent('beta');
+    });
+
+    it('reference 요청 중 Trades로 돌아가면 늦은 응답이 비교 모드를 다시 켜지 않는다', async () => {
+        const referenceRequest = deferred<RiskStatus>();
+        mockStore.getRiskStatus.mockResolvedValue([makeRiskStatus('btc_breakout')]);
+        mockStore.getRiskStatusByConfig.mockReturnValueOnce(referenceRequest.promise);
+
+        renderBotDetail();
+        await userEvent.click(await screen.findByRole('button', { name: 'vs Original' }));
+        await userEvent.click(screen.getByRole('button', { name: 'Trades' }));
+
+        await act(async () => {
+            referenceRequest.resolve({
+                ...makeRiskStatus('btc_breakout'),
+                vanilla_trades: [makeReferenceTrade('late-original')],
+            });
+            await referenceRequest.promise;
+        });
+
+        expect(screen.getByRole('button', { name: 'Trades' })).toHaveClass('bg-gray-600');
+        expect(screen.getByTestId('chart-reference-trades')).toBeEmptyDOMElement();
+    });
+});

@@ -11,8 +11,8 @@ build/
 site/
 *.egg-info/
 node_modules/
-apps/monitor/dist/
-apps/monitor/.vite/
+apps/console/dist/
+apps/console/.vite/
 .env
 .env.*
 !.env.example
