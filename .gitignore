@@ -17,6 +17,9 @@ apps/monitor/.vite/
 .env.*
 !.env.example
 /data/
+# `ohlryn backtest` writes here when --output is omitted (ohlryn/cli.py).
+# Its datasets are .jsonl, which no other rule below covers.
+/runs/
 reports/
 backtest_results/
 strategy_configs/
