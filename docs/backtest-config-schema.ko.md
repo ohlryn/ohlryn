@@ -2,18 +2,15 @@
 
 Ohlryn은 에디터 자동완성, 이식 가능한 작성 검사, 오프라인 검증을 위해 Draft
 2020-12 JSON Schema 리소스를 발행합니다. `ohlryn.config`가 받아들이는 config
-세 종류를 서술합니다.
+종류를 서술합니다.
 
 | 입력 표면 | 리소스 | 런타임 진입점 |
 | --- | --- | --- |
 | Complete config | `complete-config.schema.json` | `load_backtest_spec` |
-| Profile config | `profile.schema.json` | `compose_backtest_spec`의 첫 인자 |
-| Strategy config | `strategy-config.schema.json` | `compose_backtest_spec`에 넘기는 순서 있는 각 전략 문서 |
 
-조합된 런은 Profile config 하나에 순서 있는 Strategy config 파일 하나 이상을
-더해 씁니다. 각 Strategy config는 `strategy` 페이로드 하나를 소유하며, "순서
-있는"은 조합에 공급되는 목록을 서술하는 것이지 다른 파일 형식이나 반복 형식을
-뜻하지 않습니다.
+문서 하나가 런을 서술합니다 — 필요한 프로필 필드와 돌릴 전략 전부. 두 번째
+작성 표면이 있었습니다(프로필 문서 하나 + 전략마다 문서 하나를 조합). 제거했습니다.
+전략이 자기 파일에 따로 적히면 그 런이 검증받은 전략과 달라질 수 있기 때문입니다.
 
 `common.schema.json`은 공유 정의를 담고 있으며 작성 루트가 아닙니다. 모든
 리소스는 `https://ohlryn.github.io/ohlryn/schemas/backtest/v1/` 아래에 안정적인
@@ -68,20 +65,7 @@ id나 1이 아닌 multiplier를 위한 완전한 instrument 객체(`id`, `curren
 instrument id를 선언할 수 있으며, 런타임은 두 선언이 해석하는 메타데이터가
 정확히 일치하기를 요구합니다.
 
-런타임에 넘기는 순서는 명시적입니다.
-
-```python
-from pathlib import Path
-
-from ohlryn.config import compose_backtest_spec
-
-profile_text = Path("profile.jsonc").read_text(encoding="utf-8")
-strategy_texts = [
-    Path("breakout.json").read_text(encoding="utf-8"),
-    Path("redacted_5f7bfad4f8f43baf.json").read_text(encoding="utf-8"),
-]
-spec = compose_backtest_spec(profile_text, strategy_texts)
-```
+전략을 적은 순서가 런타임이 쓰는 순서입니다.
 
 ## 패키징된 리소스 접근
 
@@ -120,8 +104,6 @@ root = files("ohlryn").joinpath("schemas", "backtest", "v1")
 names = (
     "common.schema.json",
     "complete-config.schema.json",
-    "profile.schema.json",
-    "strategy-config.schema.json",
 )
 schemas = {
     name: json.loads(root.joinpath(name).read_text(encoding="utf-8"))
@@ -131,23 +113,35 @@ registry = Registry().with_resources(
     (schema["$id"], DRAFT202012.create_resource(schema))
     for schema in schemas.values()
 )
-strategy_config = {
+complete_config = {
     "schema_version": 1,
-    "strategy": {"id": "demo", "instruments": ["BTC/USDT:USDT"]},
+    "account": {
+        "settlement_currency": "USDT",
+        "initial_cash": 10000,
+        "margin": {"policy": "cash", "max_leverage": 1, "short_enabled": False},
+    },
+    # 스칼라 축약. 같은 것을 타입 객체로도 쓸 수 있지만, 비례 비용에는 이쪽이
+    # 짧고 읽는 사람이 배울 것이 없다.
+    "cost_model": {"commission": 0.0005, "slippage": 0.0002, "funding": False},
+    "mark_policy": "position_worst",
+    "liquidation_policy": 0,
+    "strategies": [
+        {"id": "demo", "calendar": "always_open", "instruments": ["BTC/USDT:USDT"]}
+    ],
 }
 Draft202012Validator(
-    schemas["strategy-config.schema.json"], registry=registry
-).validate(strategy_config)
+    schemas["complete-config.schema.json"], registry=registry
+).validate(complete_config)
 ```
 
 에디터에서는 로컬 파일 glob을 진입 스키마의 로컬 사본에 연결하세요 — 예를 들어
-Profile config 파일을 `profile.schema.json`에, Strategy config 파일을
-`strategy-config.schema.json`에 매핑합니다. 에디터 설정은 벤더마다 다릅니다.
+config 파일을 `complete-config.schema.json`에 매핑합니다. 에디터 설정은
+벤더마다 다릅니다.
 스키마 `$id` URL이 아니라 체크아웃했거나 추출한 로컬 리소스를 가리키게 하세요.
 
 ## 스키마가 검증하는 것
 
-Complete config·Profile config·Strategy config 루트는 `ohlryn.config`와 정확히
+Complete config 루트는 `ohlryn.config`와 정확히
 같은 필드와 필수 필드를 가집니다. typed account·margin·FX·instrument·cost·
 execution·mark·liquidation 객체는 알 수 없는 필드에 대해 닫혀 있습니다.
 `calendar`는 registry ID 5개 중 하나입니다. 전략 페이로드와 선택적
@@ -224,8 +218,7 @@ JSON Schema `uniqueItems`는 배열 값 전체를 비교합니다. 따라서 동
 
 ### 권위 있는 런타임 레인
 
-애플리케이션은 원본 Complete config를 `load_backtest_spec`에, 또는 원본 Profile
-config와 순서 있는 Strategy config 파일 하나 이상을 `compose_backtest_spec`에
-넘깁니다. 이 API들이 JSONC 파싱과 권위 있는 런타임 의미 전부를 소유합니다. 사전
+애플리케이션은 원본 Complete config를 `load_backtest_spec`에 넘깁니다. 이 API가
+JSONC 파싱과 권위 있는 런타임 의미 전부를 소유합니다. 사전
 스키마 검증을 요구하지 않으며, 호출자가 같은 소스를 두 번 파싱할 필요도
 없습니다.

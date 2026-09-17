@@ -59,7 +59,6 @@ __all__ = [
     "SpecValidationError",
     "StrategyConfig",
     "TradingCalendarSpec",
-    "compose_backtest_spec",
     "load_backtest_spec",
     "parse_jsonc",
 ]
@@ -102,8 +101,6 @@ _LIVE_ONLY_FIELDS = frozenset({"venue", "runtime"})
 _COMPLETE_FIELDS = frozenset(
     {"schema_version", "strategies", "calendar", *_PROFILE_FIELDS, *_LIVE_ONLY_FIELDS}
 )
-_PROFILE_TOP_LEVEL_FIELDS = frozenset({"schema_version", "calendar", *_PROFILE_FIELDS})
-_STRATEGY_TOP_LEVEL_FIELDS = frozenset({"schema_version", "strategy"})
 
 
 def parse_jsonc(text: str) -> object:
@@ -190,47 +187,6 @@ def _agreed_calendar(strategies: Sequence[Any], config: Mapping[str, Any]) -> st
     # its own, and that default is already always-open, so a mixed run answers
     # the same thing an unstated strategy would get on its own.
     return declared.pop() if len(declared) == 1 else "always_open"
-
-
-def compose_backtest_spec(profile_text: str, strategy_texts: Sequence[str]) -> BacktestSpec:
-    """Resolve a profile document and repeated strategy documents into one spec."""
-
-    if isinstance(strategy_texts, str):
-        raise SpecValidationError(
-            "strategy_texts must be a sequence of strategy documents, not a single string"
-        )
-    strategy_values = _require_sequence(strategy_texts, "strategy_texts")
-
-    profile = _require_object(parse_jsonc(profile_text), "profile config")
-    _validate_top_level_fields(profile, _PROFILE_TOP_LEVEL_FIELDS)
-    _validate_schema_version(profile.get("schema_version"))
-
-    raw_strategies = []
-    for index, strategy_text_value in enumerate(strategy_values):
-        strategy_text = _require_text(strategy_text_value, f"strategy config {index} text")
-        strategy_config = _require_object(parse_jsonc(strategy_text), f"strategy config {index}")
-        _validate_top_level_fields(strategy_config, _STRATEGY_TOP_LEVEL_FIELDS)
-        _validate_schema_version(strategy_config.get("schema_version"))
-        if "strategy" not in strategy_config:
-            raise SpecValidationError("strategy config requires strategy")
-        raw_strategies.append(
-            _require_mapping(strategy_config["strategy"], f"strategy config {index}")
-        )
-
-    resolved_strategies, instruments = _resolve_strategy_instruments(raw_strategies)
-    strategies = tuple(
-        _load_strategy_payload(strategy, f"strategy config {index}")
-        for index, strategy in enumerate(resolved_strategies)
-    )
-
-    payload = _profile_payload(profile)
-    payload["instruments"] = instruments
-    payload["calendar"] = _agreed_calendar(resolved_strategies, profile)
-    return BacktestSpec(
-        schema_version=SCHEMA_VERSION,
-        strategies=strategies,
-        **cast(Any, payload),
-    )
 
 
 def _strip_jsonc_comments(text: str) -> str:

@@ -12,21 +12,15 @@ from jsonschema import Draft202012Validator
 from referencing import Registry
 from referencing.jsonschema import DRAFT202012
 
-from ohlryn.config import SpecValidationError, compose_backtest_spec, load_backtest_spec
+from ohlryn.config import SpecValidationError, load_backtest_spec
 
 SCHEMA_BASE_URI = "https://ohlryn.github.io/ohlryn/schemas/backtest/v1/"
 SCHEMA_FILENAMES = (
     "common.schema.json",
     "complete-config.schema.json",
-    "profile.schema.json",
-    "strategy-config.schema.json",
 )
 FIXTURE_ROOT = Path(__file__).parent / "fixtures" / "backtest_schema"
-SURFACE_SCHEMAS = {
-    "complete": "complete-config.schema.json",
-    "profile": "profile.schema.json",
-    "strategy": "strategy-config.schema.json",
-}
+SURFACE_SCHEMAS = {"complete": "complete-config.schema.json"}
 
 
 def _schema_resource(filename: str):
@@ -59,20 +53,10 @@ def _walk_refs(value: object):
 
 
 def _runtime_accepts(surface: str, payload: dict[str, object]) -> bool:
-    profile = (FIXTURE_ROOT / "valid" / "profile.json").read_text(encoding="utf-8")
-    neutral_strategy = json.dumps(
-        {"schema_version": 1, "strategy": {"instruments": ["BTC/USDT:USDT"]}}
-    )
-    text = json.dumps(payload)
+    if surface != "complete":
+        raise AssertionError(f"unknown fixture surface: {surface}")
     try:
-        if surface == "complete":
-            load_backtest_spec(text)
-        elif surface == "profile":
-            compose_backtest_spec(text, [neutral_strategy])
-        elif surface == "strategy":
-            compose_backtest_spec(profile, [text])
-        else:
-            raise AssertionError(f"unknown fixture surface: {surface}")
+        load_backtest_spec(json.dumps(payload))
     except SpecValidationError:
         return False
     return True
@@ -90,7 +74,7 @@ def test_published_v1_schemas_are_valid_draft_2020_12_resources() -> None:
         assert registry.contents(f"{SCHEMA_BASE_URI}{filename}") == _load_schema(filename)
 
 
-def test_schema_roots_match_the_exact_config_authoring_surfaces() -> None:
+def test_the_schema_root_matches_the_one_config_authoring_surface() -> None:
     common = _load_schema("common.schema.json")
     profile_fields = common["$defs"]["profileFields"]
     profile_names = {
@@ -116,13 +100,6 @@ def test_schema_roots_match_the_exact_config_authoring_surfaces() -> None:
     assert complete["unevaluatedProperties"] is False
     assert complete["allOf"][1]["required"] == ["strategies"]
     assert set(complete["allOf"][1]["properties"]) == {"strategies"}
-
-    profile = _load_schema("profile.schema.json")
-    assert profile["unevaluatedProperties"] is False
-    strategy = _load_schema("strategy-config.schema.json")
-    assert set(strategy["properties"]) == {"schema_version", "strategy"}
-    assert set(strategy["required"]) == {"schema_version", "strategy"}
-    assert strategy["additionalProperties"] is False
 
     for definition in (
         "margin",
@@ -313,11 +290,8 @@ def test_schema_accepts_the_runtime_isolated_policy_combination() -> None:
     assert _runtime_accepts("complete", isolated)
 
 
-@pytest.mark.parametrize(
-    ("surface", "fixture"),
-    [("complete", "complete.json"), ("profile", "profile.json")],
-)
-def test_schema_and_runtime_accept_explicit_null_fx_conversion(surface: str, fixture: str) -> None:
+def test_schema_and_runtime_accept_explicit_null_fx_conversion() -> None:
+    surface, fixture = "complete", "complete.json"
     payload = json.loads((FIXTURE_ROOT / "valid" / fixture).read_text(encoding="utf-8"))
     payload["account"]["fx_conversion"] = None
     validator = Draft202012Validator(
@@ -327,15 +301,13 @@ def test_schema_and_runtime_accept_explicit_null_fx_conversion(surface: str, fix
     assert _runtime_accepts(surface, payload)
 
 
-def test_schema_documentation_names_all_three_surfaces_and_runtime_only_checks() -> None:
+def test_schema_documentation_names_the_surface_and_runtime_only_checks() -> None:
     documentation = (Path(__file__).parents[1] / "docs" / "backtest-config-schema.md").read_text(
         encoding="utf-8"
     )
     normalized = " ".join(documentation.split())
     for fact in (
         "complete-config.schema.json",
-        "profile.schema.json",
-        "strategy-config.schema.json",
         "importlib.resources",
         "JSONC",
         "1.0",
@@ -349,10 +321,10 @@ def test_schema_documentation_names_all_three_surfaces_and_runtime_only_checks()
     ):
         assert fact in documentation
     assert "Complete config" in documentation
-    assert "Profile config" in documentation
-    assert "Strategy config" in documentation
-    assert "Profile config plus one or more ordered Strategy config files" in documentation
-    assert "Repeated strategy config" not in documentation
+    # 두 번째 authoring 표면(profile + 전략 문서들)은 제거됐다. 문서가 그것이
+    # 있었다는 것과 없앤 이유를 적되, 쓰라고 제시하지는 않는다.
+    assert "was removed" in documentation
+    assert "a strategy that can differ from the one the run was verified" in documentation
     assert "Edit-time authoring lane" in documentation
     assert "Authoritative runtime lane" in documentation
     assert "install a compatible JSON Schema validator" in normalized

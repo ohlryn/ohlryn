@@ -9,20 +9,6 @@
       "reason": "Complete authoring surface with open strategy, data, workspace, and report objects."
     },
     {
-      "file": "valid/profile.json",
-      "surface": "profile",
-      "schema_valid": true,
-      "runtime_valid": true,
-      "reason": "Profile surface with cross margin, signed funding, and all required typed fields."
-    },
-    {
-      "file": "valid/strategy-config.json",
-      "surface": "strategy",
-      "schema_valid": true,
-      "runtime_valid": true,
-      "reason": "Repeated strategy surface with an open public strategy payload."
-    },
-    {
       "file": "boundary/schema-version-1.0-complete.json",
       "surface": "complete",
       "schema_valid": true,
@@ -70,27 +56,6 @@
       "schema_valid": false,
       "runtime_valid": false,
       "reason": "Typed nested objects are closed to unknown fields."
-    },
-    {
-      "file": "invalid/profile-cash-risk.json",
-      "surface": "profile",
-      "schema_valid": false,
-      "runtime_valid": false,
-      "reason": "Cash requires position_worst marks and zero maintenance margin."
-    },
-    {
-      "file": "invalid/strategy-duplicate-instruments.json",
-      "surface": "strategy",
-      "schema_valid": false,
-      "runtime_valid": false,
-      "reason": "Strategy instruments are unique when declared."
-    },
-    {
-      "file": "invalid/strategy-unknown-root.json",
-      "surface": "strategy",
-      "schema_valid": false,
-      "runtime_valid": false,
-      "reason": "Strategy config roots cannot override profile-owned fields."
     }
   ]
 }

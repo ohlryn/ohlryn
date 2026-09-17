@@ -139,36 +139,6 @@ def test_jsonc_container_nesting_accepts_exact_limit_and_rejects_next_level():
         parse_jsonc(json.dumps(_nested_lists(65)))
 
 
-def test_complete_config_and_composed_profile_resolve_to_equal_specs():
-    from ohlryn.config import compose_backtest_spec, load_backtest_spec
-
-    profile = {
-        "schema_version": 1,
-        **_profile_without_instruments(),
-        "data": {"instrument_ids": ["BTC-USDT"], "timeframe": "1h"},
-    }
-    strategies = [
-        {
-            "id": "breakout",
-            "instruments": ["BTC/USDT:USDT"],
-            "source": {"module": "strategies.breakout", "class": "Breakout"},
-        },
-        {
-            "id": "mean",
-            "instruments": ["BTC/USDT:USDT"],
-            "source": {"module": "strategies.mean", "class": "redacted_5f7bfad4f8f43baf"},
-        },
-    ]
-    complete = load_backtest_spec(json.dumps({**profile, "strategies": strategies}))
-    composed = compose_backtest_spec(
-        json.dumps(profile),
-        [json.dumps({"schema_version": 1, "strategy": strategy}) for strategy in strategies],
-    )
-
-    assert composed == complete
-    assert composed.fingerprint() == complete.fingerprint()
-
-
 @pytest.mark.parametrize(
     "payload",
     [
@@ -183,89 +153,6 @@ def test_schema_version_is_required_integer_one(payload):
 
     with pytest.raises(SpecValidationError):
         load_backtest_spec(payload)
-
-
-def test_unknown_fields_are_rejected_in_profile_and_strategy_configs():
-    from ohlryn.config import SpecValidationError, compose_backtest_spec
-
-    with pytest.raises(SpecValidationError, match="unknown top-level field"):
-        compose_backtest_spec('{"schema_version": 1, "surprise": {}}', [])
-
-    with pytest.raises(SpecValidationError, match="unknown top-level field"):
-        compose_backtest_spec(
-            '{"schema_version": 1, "account": {}}',
-            ['{"schema_version": 1, "strategy": {"id": "a"}, "surprise": {}}'],
-        )
-
-
-def test_strategy_configs_cannot_override_profile_scope_and_preserve_order():
-    from ohlryn.config import SpecValidationError, compose_backtest_spec
-
-    with pytest.raises(SpecValidationError, match="unknown top-level field"):
-        compose_backtest_spec(
-            '{"schema_version": 1, "account": {"currency": "USDT"}}',
-            ['{"schema_version": 1, "account": {"currency": "BTC"}, "strategy": {"id": "a"}}'],
-        )
-
-    spec = compose_backtest_spec(
-        json.dumps({"schema_version": 1, **_profile_without_instruments()}),
-        [
-            '{"schema_version": 1, "strategy": {"id": "first", "instruments": ["BTC/USDT:USDT"]}}',
-            '{"schema_version": 1, "strategy": {"id": "second", "instruments": ["BTC/USDT:USDT"]}}',
-        ],
-    )
-
-    assert [strategy.payload["id"] for strategy in spec.strategies] == ["first", "second"]
-
-
-@pytest.mark.parametrize("surface", ["complete", "composed", "direct"])
-def test_resolved_spec_rejects_duplicate_strategy_ids_before_references(surface):
-    from ohlryn.config import (
-        BacktestSpec,
-        SpecValidationError,
-        compose_backtest_spec,
-        load_backtest_spec,
-    )
-
-    jsonc_strategies = [
-        {"id": "duplicate", "instruments": ["BTC/USDT:USDT"]},
-        {"id": "duplicate", "instruments": ["ETH/USDT:USDT"]},
-    ]
-    direct_strategies = [
-        {"id": "duplicate", "instrument_ids": ["BTC-USDT"]},
-        {"id": "duplicate", "instrument_ids": ["UNKNOWN"]},
-    ]
-
-    with pytest.raises(SpecValidationError) as error:
-        if surface == "complete":
-            profile = _profile_without_instruments()
-            load_backtest_spec(
-                json.dumps({"schema_version": 1, **profile, "strategies": jsonc_strategies})
-            )
-        elif surface == "composed":
-            profile = _profile_without_instruments()
-            compose_backtest_spec(
-                json.dumps({"schema_version": 1, **profile}),
-                [
-                    json.dumps({"schema_version": 1, "strategy": strategy})
-                    for strategy in jsonc_strategies
-                ],
-            )
-        else:
-            profile = _required_profile_payload()
-            BacktestSpec(schema_version=1, strategies=tuple(direct_strategies), **profile)
-
-    assert str(error.value) == "duplicate strategy id: duplicate"
-
-
-def test_compose_rejects_bare_strategy_document_string():
-    from ohlryn.config import SpecValidationError, compose_backtest_spec
-
-    with pytest.raises(SpecValidationError, match="strategy_texts|strategy documents"):
-        compose_backtest_spec(
-            '{"schema_version": 1}',
-            '{"schema_version": 1, "strategy": {"id": "a"}}',
-        )
 
 
 def test_backtest_spec_constructor_coerces_and_freezes_raw_strategy_mappings():
@@ -697,21 +584,3 @@ def test_parse_and_load_normalize_non_string_text_errors(text):
         parse_jsonc(text)
     with pytest.raises(SpecValidationError, match="text.*string"):
         load_backtest_spec(text)
-
-
-@pytest.mark.parametrize("strategy_texts", [None, {"not-a-sequence"}])
-def test_compose_normalizes_non_sequence_strategy_documents(strategy_texts):
-    from ohlryn.config import SpecValidationError, compose_backtest_spec
-
-    profile = json.dumps({"schema_version": 1, **_required_profile_payload()})
-    with pytest.raises(SpecValidationError, match="strategy_texts.*array"):
-        compose_backtest_spec(profile, strategy_texts)
-
-
-@pytest.mark.parametrize("strategy_text", [None, 123, b"{}"])
-def test_compose_normalizes_non_string_strategy_document_items(strategy_text):
-    from ohlryn.config import SpecValidationError, compose_backtest_spec
-
-    profile = json.dumps({"schema_version": 1, **_profile_without_instruments()})
-    with pytest.raises(SpecValidationError, match="strategy config 0 text.*string"):
-        compose_backtest_spec(profile, [strategy_text])

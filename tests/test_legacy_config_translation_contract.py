@@ -16,12 +16,7 @@ from jsonschema import Draft202012Validator, ValidationError
 from referencing import Registry
 from referencing.jsonschema import DRAFT202012
 
-from ohlryn.config import (
-    MAX_INTEGER_DIGITS,
-    SpecValidationError,
-    compose_backtest_spec,
-    load_backtest_spec,
-)
+from ohlryn.config import MAX_INTEGER_DIGITS, SpecValidationError, load_backtest_spec
 
 REPOSITORY = Path(__file__).parents[1]
 CONTRACT_ROOT = Path(__file__).parent / "fixtures" / "legacy_config_translation"
@@ -32,8 +27,6 @@ TEST_CONTRACT_SCHEMA_PATH = CONTRACT_ROOT / "test-contract.schema.json"
 SCHEMA_NAMES = (
     "common.schema.json",
     "complete-config.schema.json",
-    "profile.schema.json",
-    "strategy-config.schema.json",
 )
 DISPOSITIONS = {
     "map",
@@ -979,7 +972,7 @@ def test_source_id_fixture_matrix_matches_run_manifest_stable_key_boundary() -> 
             }
 
 
-def test_success_cases_resolve_through_schema_load_and_compose_with_fingerprint_parity() -> None:
+def test_success_cases_resolve_through_schema_and_load_with_stable_fingerprints() -> None:
     contract = _load_json(CONTRACT_PATH)
     cases = _load_json(CASES_PATH)
     schemas, registry = _schema_registry()
@@ -993,14 +986,6 @@ def test_success_cases_resolve_through_schema_load_and_compose_with_fingerprint_
         validator.validate(expected)
 
         loaded = load_backtest_spec(json.dumps(expected))
-        profile = {key: value for key, value in expected.items() if key != "strategies"}
-        strategy_documents = [
-            json.dumps({"schema_version": 1, "strategy": strategy})
-            for strategy in expected["strategies"]
-        ]
-        composed = compose_backtest_spec(json.dumps(profile), strategy_documents)
-        assert composed == loaded
-        assert composed.fingerprint() == loaded.fingerprint()
         assert json.loads(loaded.canonical_json_bytes()) == _resolved_expected_output(expected)
         assert loaded.fingerprint() == cases["expected_fingerprints"][case["expected_output"]]
 

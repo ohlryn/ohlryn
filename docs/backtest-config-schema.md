@@ -1,25 +1,26 @@
 # Backtest Config JSON Schema v1
 
 Ohlryn publishes Draft 2020-12 JSON Schema resources for editor completion,
-portable authoring checks, and offline validation. They describe the three
-config types accepted by `ohlryn.config`:
+portable authoring checks, and offline validation. They describe the config
+type accepted by `ohlryn.config`:
 
 | Input surface | Resource | Runtime entry point |
 | --- | --- | --- |
 | Complete config | `complete-config.schema.json` | `load_backtest_spec` |
-| Profile config | `profile.schema.json` | first argument to `compose_backtest_spec` |
-| Strategy config | `strategy-config.schema.json` | each ordered strategy document passed to `compose_backtest_spec` |
 
-A composed run uses one Profile config plus one or more ordered Strategy config
-files. Each Strategy config owns one `strategy` payload; “ordered” describes the
-list supplied to composition, not a different or repeated file format.
+One document states the run: the profile fields it needs and every strategy it
+runs. A second authoring surface existed -- a profile document composed with one
+strategy document per strategy -- and was removed, because a strategy stated in
+its own file is a strategy that can differ from the one the run was verified
+against.
 
 `common.schema.json` contains shared definitions and is not an authoring root.
 Every resource has a stable identifier under
 `https://ohlryn.github.io/ohlryn/schemas/backtest/v1/`. These identifiers define
 schema identity and relative-reference bases; they are not fetch endpoints.
-Entry schemas reference `common.schema.json` relatively, so validators should
-register all four packaged resources locally and perform no network retrieval.
+The entry schema references `common.schema.json` relatively, so validators
+should register both packaged resources locally and perform no network
+retrieval.
 
 ## Input shapes
 
@@ -68,20 +69,7 @@ currency, settlement currency, and type are derived from the id itself, as
 grammar or a non-unit multiplier. Two strategies may declare the same
 instrument id; the runtime requires their resolved metadata to agree exactly.
 
-The order passed to the runtime is explicit:
-
-```python
-from pathlib import Path
-
-from ohlryn.config import compose_backtest_spec
-
-profile_text = Path("profile.jsonc").read_text(encoding="utf-8")
-strategy_texts = [
-    Path("breakout.json").read_text(encoding="utf-8"),
-    Path("redacted_5f7bfad4f8f43baf.json").read_text(encoding="utf-8"),
-]
-spec = compose_backtest_spec(profile_text, strategy_texts)
-```
+The order the strategies are stated in is the order the runtime uses.
 
 ## Packaged resource access
 
@@ -120,8 +108,6 @@ root = files("ohlryn").joinpath("schemas", "backtest", "v1")
 names = (
     "common.schema.json",
     "complete-config.schema.json",
-    "profile.schema.json",
-    "strategy-config.schema.json",
 )
 schemas = {
     name: json.loads(root.joinpath(name).read_text(encoding="utf-8"))
@@ -131,25 +117,36 @@ registry = Registry().with_resources(
     (schema["$id"], DRAFT202012.create_resource(schema))
     for schema in schemas.values()
 )
-strategy_config = {
+complete_config = {
     "schema_version": 1,
-    "strategy": {"id": "demo", "instruments": ["BTC/USDT:USDT"]},
+    "account": {
+        "settlement_currency": "USDT",
+        "initial_cash": 10000,
+        "margin": {"policy": "cash", "max_leverage": 1, "short_enabled": False},
+    },
+    # 스칼라 축약. 같은 것을 타입 객체로도 쓸 수 있지만, 비례 비용에는 이쪽이
+    # 짧고 읽는 사람이 배울 것이 없다.
+    "cost_model": {"commission": 0.0005, "slippage": 0.0002, "funding": False},
+    "mark_policy": "position_worst",
+    "liquidation_policy": 0,
+    "strategies": [
+        {"id": "demo", "calendar": "always_open", "instruments": ["BTC/USDT:USDT"]}
+    ],
 }
 Draft202012Validator(
-    schemas["strategy-config.schema.json"], registry=registry
-).validate(strategy_config)
+    schemas["complete-config.schema.json"], registry=registry
+).validate(complete_config)
 ```
 
-For an editor, associate local file globs with local copies of the entry schema:
-for example, map Profile config files to `profile.schema.json` and Strategy
-config files to `strategy-config.schema.json`. Editor configuration is
-vendor-specific. Point it to a checked-out or extracted local resource, not the
-schema `$id` URL.
+For an editor, associate a local file glob with a local copy of the entry
+schema: map config files to `complete-config.schema.json`. Editor configuration
+is vendor-specific. Point it to a checked-out or extracted local resource, not
+the schema `$id` URL.
 
 ## What the schemas validate
 
-The Complete config, Profile config, and Strategy config roots have the same
-exact fields and required fields as `ohlryn.config`. Typed account, margin, FX,
+The Complete config root has the same exact fields and required fields as
+`ohlryn.config`. Typed account, margin, FX,
 instrument, cost, execution, mark, and liquidation objects are closed to
 unknown fields. `calendar` is one of the five registry IDs. Strategy payloads
 and the optional `data` and `workspace` objects remain open
@@ -234,8 +231,6 @@ optional feedback and does not establish runtime validity.
 
 ### Authoritative runtime lane
 
-Applications pass the original Complete config to `load_backtest_spec`, or the
-original Profile config plus one or more ordered Strategy config files to
-`compose_backtest_spec`. Those APIs own JSONC parsing and all authoritative
-runtime semantics. They do not require prior schema validation, and callers do
+Applications pass the original Complete config to `load_backtest_spec`. That
+API owns JSONC parsing and all authoritative runtime semantics. They do not require prior schema validation, and callers do
 not need to parse the same source twice.

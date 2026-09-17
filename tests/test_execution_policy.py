@@ -172,20 +172,14 @@ def test_an_unstated_execution_policy_resolves_to_the_only_order_there_is() -> N
     """
 
     from ohlryn.backtest import EventOrderPolicy
-    from ohlryn.config import compose_backtest_spec, load_backtest_spec
+    from ohlryn.config import load_backtest_spec
 
     payload = _complete_payload()
     del payload["execution_policy"]
-    strategies = payload.pop("strategies")
 
-    direct = load_backtest_spec(json.dumps({**payload, "strategies": strategies}))
-    composed = compose_backtest_spec(
-        json.dumps(payload),
-        [json.dumps({"schema_version": 1, "strategy": strategies[0]})],
-    )
+    spec = load_backtest_spec(json.dumps(payload))
 
-    for spec in (direct, composed):
-        assert spec.execution_policy.event_order is EventOrderPolicy.CANDLE_EVENT_ORDER_V1
+    assert spec.execution_policy.event_order is EventOrderPolicy.CANDLE_EVENT_ORDER_V1
 
 
 @pytest.mark.parametrize(
