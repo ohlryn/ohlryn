@@ -16,6 +16,7 @@ and a single run carries through — the run started in
 | [Reading results](reading-results.md) | Artifact datasets, manifest fingerprints, reports, what `unavailable` means |
 | [Parameter schedules](parameter-schedule.md) | Declaring and running walk-forward intervals |
 | [Trading live](live-trading.md) | The live process, the plugin seam, and the two gates in front of an order |
+| [Deploying a bot](deploying.md) | The three documents a deployment is made of, running one here, then putting it on a server |
 | [Observing a mainnet canary](mainnet-canary.md) | The read-only API, evidence checklist and production stop gates |
 | [When a run is refused](troubleshooting.md) | Asking without running, and what each refusal means |
 

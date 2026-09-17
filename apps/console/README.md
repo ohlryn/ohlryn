@@ -20,32 +20,36 @@ base URL, and the bot's Basic credentials.
 
 ## What a bot has to serve
 
-The endpoint is hosted by the live run itself, so each bot serves its own on its
-own loopback port. `bot_config` is what turns this console's routes on, and the
-run hands over what they read:
+The endpoint is hosted by the live run itself, so each bot serves its own. A
+deploy manifest is what turns these routes on, and the engine assembles the rest:
 
-```python
-app = create_app(
-    "bot-a",
-    runtime_directory,
-    observations=application.observations,
-    market=application.market,
-    basic_username=os.environ["WEB_USERNAME"],
-    basic_password=os.environ["WEB_PASSWORD"],
-    allowed_origins=["http://127.0.0.1:5173"],
-    bot_config=config_path,
-    workspace=workspace_path,
-    current=lambda: application.current,
-    analyzed_rows=application.analyzed_rows,
-)
-application.attach(YourHttpService(app, host="127.0.0.1", port=8010))
+```jsonc
+// ohlryn-deploy.jsonc
+"bots": {
+  "bot-a": {
+    "config": "strategy-run.jsonc",
+    "live": "live-a.jsonc",
+    "serving": {
+      "port": 8010,
+      "allow_origins": ["http://127.0.0.1:5173"],
+      "auth": { "username_env": "WEB_USERNAME", "password_env": "WEB_PASSWORD" }
+    }
+  }
+}
 ```
 
-Leaving out `analyzed_rows` is refused at assembly rather than answered with
-charts that quietly lost their indicator overlay. Use a different port and
-runtime directory for every bot. The endpoint lives and dies with the run: it
-starts once the runtime directory is held and is taken down before it is
-released, so it can never answer for a runtime this process does not own.
+```bash
+ohlryn live run --deploy ohlryn-deploy.jsonc --bot bot-a
+```
+
+Use a different port and runtime directory for every bot; the manifest refuses a
+collision on either. The endpoint lives and dies with the run: it starts once the
+runtime directory is held and is taken down before it is released, so it can
+never answer for a runtime this process does not own.
+
+A host that assembles its own application instead calls `create_app` directly and
+attaches the result — the manifest is the supported path, not the only one. See
+[Deploying a bot](../../docs/guide/deploying.md) for the whole walkthrough.
 
 ## Reaching bots that are not on this machine
 

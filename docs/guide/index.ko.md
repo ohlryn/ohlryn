@@ -14,6 +14,7 @@
 | [결과 읽기](reading-results.md) | 아티팩트 데이터셋, manifest 지문, 리포트, `unavailable`의 의미 |
 | [파라미터 스케줄](parameter-schedule.md) | 워크포워드 구간 선언과 실행 |
 | [라이브 거래](live-trading.md) | 라이브 프로세스, plugin seam, 주문 앞의 두 관문 |
+| [봇 배포하기](deploying.md) | 배포가 이루어지는 문서 셋, 여기서 한 번 돌리기, 그다음 서버에 올리기 |
 | [메인넷 canary 관측](mainnet-canary.md) | 읽기 전용 API, 증거 checklist, production stop gate |
 | [막히는 지점 진단](troubleshooting.md) | 돌리지 않고 물어보기, 거부 문구별 원인 |
 

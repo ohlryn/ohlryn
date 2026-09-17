@@ -1,0 +1,280 @@
+# Deploying a bot
+
+One bot, from a strategy you have backtested to a process running on a server
+with its own screen and its own log. Nothing here needs another repository.
+
+[Trading live](live-trading.md) is the chapter before this one: it explains what
+a live run is and gets one running offline. This one is about the three documents
+a deployment is made of, and the two commands that use them.
+
+## What you need first
+
+- **The offline example running.** Work through
+  [Trading live](live-trading.md#run-the-offline-example) first. A deployment of
+  a bot that has never assembled is a deployment with two problems at once.
+- **A venue account and its API keys.** Read-only is enough to start: the order
+  gate is closed by default and opening it is a separate step.
+- **A server you can `ssh` into**, with `sudo` for `systemctl`, and the engine
+  installed there. Or no server at all — everything up to the last section works
+  on the machine you are typing on.
+
+## Three documents
+
+A deployment is three files, and each answers one question:
+
+| | Answers | Holds |
+|---|---|---|
+| `strategy-run.jsonc` | **What is traded** | `strategies`, `calendar`, `account`, `cost_model`, `data`, `execution_policy`, `mark_policy`, `liquidation_policy`, `workspace` |
+| `live-a.jsonc` | **Which account** | `venue`, `runtime` |
+| `ohlryn-deploy.jsonc` | **Where, and who looks** | `servers`, `bots` |
+
+The first is the file a backtest reads — the same one, not a copy of it. That is
+the point of splitting: the bot trades what was verified, because it is given
+what was verified.
+
+Lay them out like this:
+
+```
+~/trading/bot-a/            <- the bundle: everything shipped together
+  ohlryn-deploy.jsonc
+  strategy-run.jsonc
+  live-a.jsonc
+  workspace/
+    strategies/
+      momentum.py
+
+/srv/ohlryn/bot-a/          <- the runtime directory: NOT in the bundle
+  bot.log  trades.db  checkpoint.json  events.jsonl  live.lock
+```
+
+**The runtime directory is deliberately outside.** It holds the ledger, the
+checkpoint and the log, and those have to survive a release; the bundle is
+replaced every release. Keeping them together would start a new, empty ledger on
+every deploy — and the log that recorded whatever made the deploy necessary would
+go with it. `runtime.directory` is absolute for that reason, and `workspace` is
+relative because it belongs to the release.
+
+Everything else resolves against the file that names it, so a bundle is the same
+bundle wherever it is checked out.
+
+### The strategy document
+
+This is the document you backtested. Nothing is added to it for live trading:
+
+```bash
+ohlryn backtest --config strategy-run.jsonc
+```
+
+If yours currently states `venue` and `runtime` as well, it is a single-document
+bot and still works that way — see
+[One document, or two](live-trading.md#one-document-or-two). Splitting is what
+lets one strategy document serve several accounts.
+
+### The live document
+
+Which venue, which account, where the process keeps what it must not lose:
+
+```jsonc
+// live-a.jsonc
+{
+  "schema_version": 1,
+  "venue": {
+    "exchange": "binance",
+    "market": "linear",
+    "position_mode": "one-way",
+    "credentials": {
+      "api_key_env": "BOT_A_API_KEY",
+      "secret_key_env": "BOT_A_SECRET_KEY"
+    }
+  },
+  "runtime": {
+    "directory": "/srv/ohlryn/bot-a",
+    "tick_interval_seconds": 5,
+    "orders": "disabled"
+  }
+}
+```
+
+It names **environment variables**, never their values. A document carrying a
+secret is a document nobody can check into anything, and the one field it saved
+would cost the file its whole reason for existing.
+
+`orders` stays `disabled` until you have watched the bot for a while. Opening it
+needs this field *and* a verified run that still matches — see
+[Opening orders](live-trading.md#opening-orders).
+
+### The manifest
+
+Where the process runs, and who may watch it:
+
+```jsonc
+// ohlryn-deploy.jsonc
+{
+  "schema_version": 1,
+  "servers": {
+    "trading1": {
+      "host": "ops@10.0.1.20",
+      "release_root": "/srv/ohlryn/releases",
+      "service_user": "ohlryn",
+      "ohlryn": "/srv/ohlryn/venv/bin/ohlryn"
+    }
+  },
+  "bots": {
+    "bot-a": {
+      "config": "strategy-run.jsonc",
+      "live": "live-a.jsonc",
+      "server": "trading1",
+      "serving": {
+        "host": "0.0.0.0",
+        "port": 8014,
+        "allow_origins": ["http://10.0.1.20:5173"],
+        "auth": { "username_env": "BOT_A_CONSOLE_USER", "password_env": "BOT_A_CONSOLE_PASSWORD" }
+      },
+      "logging": { "level": "INFO" },
+      "env_files": ["/etc/ohlryn/bot-a.env", "/etc/ohlryn/bot-a-console.env"]
+    },
+    "here": {
+      "config": "strategy-run.jsonc",
+      "live": "live-a.jsonc",
+      "serving": {
+        "port": 8014,
+        "auth": { "username_env": "BOT_A_CONSOLE_USER", "password_env": "BOT_A_CONSOLE_PASSWORD" }
+      }
+    }
+  }
+}
+```
+
+Two entries over the same two documents: one on the server, one with no `server`
+at all, which runs wherever the command is typed. That is how the same account is
+tried out locally without a fourth file. Field by field, see
+[One manifest, several bots](live-trading.md#one-manifest-several-bots).
+
+## The environment files
+
+The documents name variables; something has to hold the values. On the server
+that is the service manager, which reads `env_files` **before** the process
+starts — so the process never opens them.
+
+`/etc/ohlryn/bot-a.env` reaches the live account:
+
+```bash
+BOT_A_API_KEY=...
+BOT_A_SECRET_KEY=...
+```
+
+`/etc/ohlryn/bot-a-console.env` only lets somebody look:
+
+```bash
+BOT_A_CONSOLE_USER=...
+BOT_A_CONSOLE_PASSWORD=...
+```
+
+Two files, because they are worth different amounts. Keeping the console
+credentials apart is what lets an account that may read them be unable to read
+the venue keys. Give each `0600` and the owner that reads it.
+
+Locally, export them in the shell instead.
+
+## Run it here first
+
+The local entry needs no server and no ssh:
+
+```bash
+export BOT_A_API_KEY=... BOT_A_SECRET_KEY=...
+export BOT_A_CONSOLE_USER=operator BOT_A_CONSOLE_PASSWORD=...
+
+ohlryn live doctor --deploy ohlryn-deploy.jsonc --bot here
+```
+
+`doctor` answers what the process asks in its first second — does the pair of
+documents resolve, do the plugins import, are the credentials in the
+environment, is the order gate open — and stops before opening anything. No
+credential value is ever printed.
+
+Then run it:
+
+```bash
+ohlryn live run --deploy ohlryn-deploy.jsonc --bot here
+```
+
+It trades on its tick interval with orders closed, writes `bot.log` into the
+runtime directory, and serves its API on port 8014.
+
+### Opening the screen
+
+**The bot serves an API; it does not serve the screen.** The console is a
+separate app that you host, and it reads one or more bots over that API:
+
+```bash
+cd apps/console
+npm install
+npm run dev
+```
+
+Register one connection per bot: a display name, the bot's base URL
+(`http://127.0.0.1:8014`), and the Basic credentials from the env file. The URL
+needs its scheme — `127.0.0.1:8014` on its own is not one.
+
+`serving.allow_origins` is the origin **the console is served from**, not the bot's
+own address. Vite's dev server is `http://localhost:5173`, so that is what a local
+entry allows; a console hosted on the trading host is `http://10.0.1.20:5173`.
+Getting this backwards is the usual reason a screen loads and then answers
+nothing.
+
+## Then put it on the server
+
+```bash
+ohlryn deploy --deploy ohlryn-deploy.jsonc --bot bot-a
+```
+
+That prints the plan and does nothing. Read it: the bundle it will ship, the unit
+it will install, and every command in order. When it looks right:
+
+```bash
+ohlryn deploy --deploy ohlryn-deploy.jsonc --bot bot-a --yes
+```
+
+The order is ship, check, then restart — the new release is assembled by
+`live doctor` while the old process is still running, so a bundle that does not
+hold together never becomes a stopped bot. See
+[Putting a bot on a machine](live-trading.md#putting-a-bot-on-a-machine) for what
+each step does.
+
+Before the first deploy, the server needs three things that are not the engine's
+to create: `release_root` writable by the ssh user, the runtime directory
+writable by `service_user`, and the env files in place. Everything else the plan
+does itself.
+
+## After the first deploy
+
+```bash
+ssh ops@10.0.1.20 'systemctl status ohlryn-bot-a --no-pager'
+ssh ops@10.0.1.20 'journalctl -u ohlryn-bot-a -n 50 --no-pager'
+```
+
+The same lines are in `bot.log` inside the runtime directory, which is also what
+the console's log view reads. Credentials are removed from both.
+
+When more than one bot is deployed, ask the manifest about all of them:
+
+```bash
+ohlryn live doctor --deploy ohlryn-deploy.jsonc
+```
+
+That is the one question a single bot cannot be asked — whether two of them
+collide on a port, on a runtime directory, or on an account. The last is the
+expensive one: the process lock guards a *directory*, so two bots with different
+directories and the same credentials both start, and both believe they own the
+order book.
+
+## Releasing again, and going back
+
+Change a document or a strategy file and deploy again. The release directory is
+named after the bundle's contents, so a new one appears and the old one stays
+where it is. Going back is deploying the bundle that produced the earlier digest
+— the files are what the name means, so the same contents publish to the same
+place.
+
+Nothing prunes old releases. They are small (documents and strategy source), and
+the one you would want is the one an automatic cleanup would have taken.

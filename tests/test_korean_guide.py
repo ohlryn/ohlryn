@@ -31,6 +31,7 @@ _CHAPTERS = (
     "reading-results",
     "parameter-schedule",
     "live-trading",
+    "deploying",
     "troubleshooting",
     "advanced",
 )

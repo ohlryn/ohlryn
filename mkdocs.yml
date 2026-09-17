@@ -78,6 +78,7 @@ nav:
       - guide/reading-results.md
       - guide/parameter-schedule.md
       - guide/live-trading.md
+      - guide/deploying.md
       - guide/mainnet-canary.md
       - guide/troubleshooting.md
       - guide/advanced.md

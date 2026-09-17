@@ -1,0 +1,267 @@
+# 봇 배포하기
+
+백테스트한 전략에서, 자기 화면과 자기 로그를 가진 프로세스가 서버에서 도는
+데까지. 다른 레포는 필요하지 않다.
+
+[라이브 거래](live-trading.md)가 이 앞 장이다. 라이브 실행이 무엇이고 그것을
+오프라인으로 띄우는 법이 거기 있다. 이 장은 배포가 무엇으로 이루어지는지 —
+문서 셋과, 그것을 쓰는 명령 둘이다.
+
+## 먼저 있어야 할 것
+
+- **오프라인 예제가 도는 상태.** [라이브 거래](live-trading.md)를 먼저 끝낸다.
+  한 번도 조립된 적 없는 봇을 배포하는 것은 문제 둘을 한꺼번에 안는 일이다.
+- **거래소 계좌와 API 키.** 읽기 전용으로 시작해도 된다. 주문 게이트는 기본으로
+  닫혀 있고, 여는 것은 별도의 단계다.
+- **`ssh` 로 들어갈 수 있는 서버.** `systemctl` 을 쓸 `sudo` 와, 그곳에 설치된
+  엔진. 서버가 없어도 된다 — 마지막 절 전까지는 지금 타이핑하는 기계에서 전부
+  된다.
+
+## 문서 셋
+
+배포는 파일 셋이고, 각자 질문 하나에 답한다:
+
+| | 답하는 것 | 담는 것 |
+|---|---|---|
+| `strategy-run.jsonc` | **무엇을 거래하나** | `strategies`, `calendar`, `account`, `cost_model`, `data`, `execution_policy`, `mark_policy`, `liquidation_policy`, `workspace` |
+| `live-a.jsonc` | **어느 계좌로** | `venue`, `runtime` |
+| `ohlryn-deploy.jsonc` | **어디서, 누가 보나** | `servers`, `bots` |
+
+첫 번째는 백테스트가 읽는 그 파일이다 — 사본이 아니라 같은 것. 그것이 나눈
+이유다: 봇은 검증된 것을 거래한다. 검증된 것을 그대로 받으니까.
+
+배치는 이렇게 한다:
+
+```
+~/trading/bot-a/            <- the bundle: everything shipped together
+  ohlryn-deploy.jsonc
+  strategy-run.jsonc
+  live-a.jsonc
+  workspace/
+    strategies/
+      momentum.py
+
+/srv/ohlryn/bot-a/          <- the runtime directory: NOT in the bundle
+  bot.log  trades.db  checkpoint.json  events.jsonl  live.lock
+```
+
+**런타임 디렉터리는 일부러 밖에 있다.** 원장과 체크포인트와 로그를 담고, 그것들은
+릴리스를 넘어 살아남아야 한다. 번들은 릴리스마다 교체된다. 함께 두면 배포마다
+원장이 새로 빈 채로 시작하고 — 그 배포가 왜 필요했는지 기록한 로그도 같이
+사라진다. `runtime.directory` 가 절대 경로인 이유가 그것이고, `workspace` 가 상대
+경로인 이유는 그것이 릴리스에 속하기 때문이다.
+
+나머지는 자기를 이름 부른 파일을 기준으로 잡히므로, 번들은 어디에 체크아웃돼도
+같은 번들이다.
+
+### 전략 문서
+
+백테스트한 그 문서다. 라이브 거래를 위해 더할 것이 없다:
+
+```bash
+ohlryn backtest --config strategy-run.jsonc
+```
+
+지금 `venue` 와 `runtime` 까지 적혀 있다면 그것은 한 문서짜리 봇이고, 그대로도
+돈다 — [문서 하나, 또는 둘](live-trading.md#문서-하나-또는-둘)을 본다. 나누는
+것이 전략 문서 하나를 여러 계좌에 쓰게 해 준다.
+
+### 라이브 문서
+
+어느 거래소, 어느 계좌, 프로세스가 잃어서는 안 되는 것을 어디에 두는지:
+
+```jsonc
+// live-a.jsonc
+{
+  "schema_version": 1,
+  "venue": {
+    "exchange": "binance",
+    "market": "linear",
+    "position_mode": "one-way",
+    "credentials": {
+      "api_key_env": "BOT_A_API_KEY",
+      "secret_key_env": "BOT_A_SECRET_KEY"
+    }
+  },
+  "runtime": {
+    "directory": "/srv/ohlryn/bot-a",
+    "tick_interval_seconds": 5,
+    "orders": "disabled"
+  }
+}
+```
+
+**환경 변수 이름**을 말하고 값은 절대 담지 않는다. 비밀을 나르는 문서는 아무 데도
+체크인할 수 없는 문서이고, 그렇게 아낀 필드 하나가 그 파일의 존재 이유를 앗아간다.
+
+`orders` 는 봇을 한동안 지켜본 뒤까지 `disabled` 로 둔다. 여는 데는 이 필드 **와**
+아직 일치하는 verified run 이 필요하다 — [주문 열기](live-trading.md#주문-열기)를
+본다.
+
+### 매니페스트
+
+프로세스가 어디서 도는지, 누가 들여다볼 수 있는지:
+
+```jsonc
+// ohlryn-deploy.jsonc
+{
+  "schema_version": 1,
+  "servers": {
+    "trading1": {
+      "host": "ops@10.0.1.20",
+      "release_root": "/srv/ohlryn/releases",
+      "service_user": "ohlryn",
+      "ohlryn": "/srv/ohlryn/venv/bin/ohlryn"
+    }
+  },
+  "bots": {
+    "bot-a": {
+      "config": "strategy-run.jsonc",
+      "live": "live-a.jsonc",
+      "server": "trading1",
+      "serving": {
+        "host": "0.0.0.0",
+        "port": 8014,
+        "allow_origins": ["http://10.0.1.20:5173"],
+        "auth": { "username_env": "BOT_A_CONSOLE_USER", "password_env": "BOT_A_CONSOLE_PASSWORD" }
+      },
+      "logging": { "level": "INFO" },
+      "env_files": ["/etc/ohlryn/bot-a.env", "/etc/ohlryn/bot-a-console.env"]
+    },
+    "here": {
+      "config": "strategy-run.jsonc",
+      "live": "live-a.jsonc",
+      "serving": {
+        "port": 8014,
+        "auth": { "username_env": "BOT_A_CONSOLE_USER", "password_env": "BOT_A_CONSOLE_PASSWORD" }
+      }
+    }
+  }
+}
+```
+
+같은 두 문서 위에 항목 둘이다. 하나는 서버에, 하나는 `server` 가 아예 없어서 명령을
+치는 곳에서 돈다. 네 번째 파일 없이 같은 계좌를 로컬에서 시험해 보는 방법이 그것이다.
+필드별 설명은 [매니페스트 하나, 봇 여러 대](live-trading.md#매니페스트-하나-봇-여러-대)에 있다.
+
+## 환경 파일
+
+문서는 변수를 이름 부르고, 값은 무언가가 들고 있어야 한다. 서버에서 그것은 서비스
+매니저이고, `env_files` 를 프로세스가 뜨기 **전에** 읽는다 — 그래서 프로세스는 그
+파일을 열지 않는다.
+
+`/etc/ohlryn/bot-a.env` 는 라이브 계좌에 닿는다:
+
+```bash
+BOT_A_API_KEY=...
+BOT_A_SECRET_KEY=...
+```
+
+`/etc/ohlryn/bot-a-console.env` 는 들여다보는 것까지만 허락한다:
+
+```bash
+BOT_A_CONSOLE_USER=...
+BOT_A_CONSOLE_PASSWORD=...
+```
+
+두 파일인 것은 값어치가 다르기 때문이다. 콘솔 자격 증명을 떼어 두는 것이, 그것을
+읽어도 되는 계정이 거래소 키는 읽을 수 없게 하는 방법이다. 각각 `0600` 과 그것을
+읽을 소유자를 준다.
+
+로컬에서는 대신 셸에 export 한다.
+
+## 먼저 여기서 돌린다
+
+로컬 항목에는 서버도 ssh도 필요 없다:
+
+```bash
+export BOT_A_API_KEY=... BOT_A_SECRET_KEY=...
+export BOT_A_CONSOLE_USER=operator BOT_A_CONSOLE_PASSWORD=...
+
+ohlryn live doctor --deploy ohlryn-deploy.jsonc --bot here
+```
+
+`doctor` 는 프로세스가 첫 1초에 묻는 것에 답한다 — 문서 쌍이 풀리는지, 플러그인이
+import 되는지, 자격 증명이 환경에 있는지, 주문 게이트가 열려 있는지 — 그리고 무엇도
+열기 전에 멈춘다. 자격 증명 값은 어디에도 찍히지 않는다.
+
+그다음 띄운다:
+
+```bash
+ohlryn live run --deploy ohlryn-deploy.jsonc --bot here
+```
+
+주문이 닫힌 채로 틱 간격마다 돌고, 런타임 디렉터리에 `bot.log` 를 쓰고, 8014 포트로
+자기 API 를 서빙한다.
+
+### 화면 열기
+
+**봇은 API 를 서빙하고, 화면은 서빙하지 않는다.** 콘솔은 당신이 호스팅하는 별도
+앱이고, 그 API 를 통해 봇 하나 또는 여러 대를 읽는다:
+
+```bash
+cd apps/console
+npm install
+npm run dev
+```
+
+봇마다 연결 하나를 등록한다: 표시 이름, 봇의 base URL(`http://127.0.0.1:8014`),
+그리고 환경 파일에 든 Basic 자격 증명. URL 에는 스킴이 있어야 한다 —
+`127.0.0.1:8014` 만으로는 URL 이 아니다.
+
+`serving.allow_origins` 는 **콘솔이 서빙되는 origin** 이고 봇 자신의 주소가 아니다.
+Vite 개발 서버는 `http://localhost:5173` 이므로 로컬 항목이 허용하는 것이 그것이고,
+트레이딩 호스트에서 호스팅한 콘솔이면 `http://10.0.1.20:5173` 이다. 이것을 거꾸로
+적는 것이 화면은 뜨는데 아무것도 답하지 않는 흔한 이유다.
+
+## 그다음 서버에 올린다
+
+```bash
+ohlryn deploy --deploy ohlryn-deploy.jsonc --bot bot-a
+```
+
+계획을 찍고 아무것도 하지 않는다. 읽어 본다 — 실을 번들, 설치할 유닛, 그리고 모든
+명령을 순서대로. 맞아 보이면:
+
+```bash
+ohlryn deploy --deploy ohlryn-deploy.jsonc --bot bot-a --yes
+```
+
+순서는 싣고, 확인하고, 재시작이다 — 옛 프로세스가 아직 도는 동안 `live doctor` 가 새
+릴리스를 조립하므로, 버티지 못하는 번들이 멈춰 있는 봇이 되는 일이 없다. 각 단계가
+무엇을 하는지는 [봇을 기계에 올리기](live-trading.md#봇을-기계에-올리기)에 있다.
+
+첫 배포 전에 서버에 세 가지가 있어야 하고, 그것은 엔진이 만들 것이 아니다: ssh
+사용자가 쓸 수 있는 `release_root`, `service_user` 가 쓸 수 있는 런타임 디렉터리,
+그리고 제자리에 놓인 환경 파일. 나머지는 계획이 스스로 한다.
+
+## 첫 배포 뒤
+
+```bash
+ssh ops@10.0.1.20 'systemctl status ohlryn-bot-a --no-pager'
+ssh ops@10.0.1.20 'journalctl -u ohlryn-bot-a -n 50 --no-pager'
+```
+
+같은 줄이 런타임 디렉터리의 `bot.log` 에도 있고, 콘솔의 로그 화면이 읽는 것도
+그것이다. 자격 증명은 양쪽에서 지워진다.
+
+봇이 둘 이상 배포되면 매니페스트에 전부를 묻는다:
+
+```bash
+ohlryn live doctor --deploy ohlryn-deploy.jsonc
+```
+
+한 봇에게는 물을 수 없는 질문 하나가 그것이다 — 둘이 포트에서, 런타임
+디렉터리에서, 또는 계좌에서 충돌하는가. 마지막이 가장 비싸다: 프로세스 잠금은
+*디렉터리*를 지키므로, 디렉터리가 다르고 자격 증명이 같은 두 봇은 둘 다 뜨고 둘 다
+주문장을 자기 것으로 믿는다.
+
+## 다시 내기, 그리고 되돌리기
+
+문서나 전략 파일을 바꾸고 다시 배포한다. 릴리스 디렉터리는 번들의 내용으로 이름
+붙으므로 새 것이 생기고 옛 것은 그 자리에 남는다. 되돌리기는 이전 다이제스트를 낸
+그 번들을 배포하는 것이다 — 파일이 곧 그 이름의 뜻이므로, 같은 내용은 같은 곳으로
+발행된다.
+
+옛 릴리스를 지우는 것은 아무도 하지 않는다. 작고(문서와 전략 소스), 자동 청소가
+가져갔을 것이 바로 당신이 원할 그것이다.
