@@ -38,7 +38,12 @@ from ohlryn.application.live.tick import TickHandler
 from ohlryn.application.live.verified import require_verified
 from ohlryn.live import IExchange, Secret
 from ohlryn.strategy import IStrategy
-from ohlryn.strategy.loader import StrategyLoader, WorkspaceStrategySource
+from ohlryn.strategy.loader import (
+    DiagnosticStatus,
+    StrategyCatalog,
+    StrategyLoader,
+    WorkspaceStrategySource,
+)
 
 # Venues this package ships a connector for. A profile that names one of these
 # needs no plugin; anything else states its own ``connector`` reference, which
@@ -357,6 +362,29 @@ def _without_credentials(message: str, credentials: Mapping[str, Secret]) -> str
     return message
 
 
+def _sources_that_did_not_import(catalog: StrategyCatalog[IStrategy]) -> str:
+    """Why the workspace may not hold the class, when it does not hold it.
+
+    The loader records each file it could not import and carries the reason;
+    ``select`` answers only with the names it did find, which for a workspace
+    whose one file failed is ``<none>``. A deployment reads that as "I named the
+    class wrong" when what happened is a dependency the target host does not
+    have -- the likeliest way a first deploy to a new machine fails.
+
+    Only on the way to a refusal, and only the import failures. A workspace ships
+    whole, so it can hold files for bots other than this one; a file that failed
+    is worth naming as a possible cause, never worth refusing a healthy bot for.
+    The backtest half makes the stricter choice for its own reason: there, every
+    source belongs to the run being assembled.
+    """
+
+    failed = [item for item in catalog.diagnostics if item.status is DiagnosticStatus.IMPORT_ERROR]
+    if not failed:
+        return ""
+    reported = "; ".join(f"{item.path} did not import: {item.message}" for item in failed)
+    return f" ({reported})"
+
+
 def _strategy(shared: SharedStrategyConfig, config: LiveRunConfig) -> LiveStrategyDriver:
     """Wrap one canonical ``IStrategy`` in the driver that runs it live.
 
@@ -376,9 +404,14 @@ def _strategy(shared: SharedStrategyConfig, config: LiveRunConfig) -> LiveStrate
     try:
         loader = StrategyLoader(IStrategy)  # type: ignore[type-abstract]
         catalog = loader.load(WorkspaceStrategySource(config.workspace), attested_sources=True)
-        strategy_type = catalog.select(shared.class_name)
     except (ValueError, LookupError, TypeError, OSError) as exc:
         raise LivePluginError(f"{label} could not be loaded: {exc}") from None
+    try:
+        strategy_type = catalog.select(shared.class_name)
+    except (ValueError, LookupError, TypeError) as exc:
+        raise LivePluginError(
+            f"{label} could not be loaded: {exc}{_sources_that_did_not_import(catalog)}"
+        ) from None
     return LiveStrategyDriver(
         strategy_id=shared.strategy_id,
         strategy_type=strategy_type,

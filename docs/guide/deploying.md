@@ -15,7 +15,12 @@ a deployment is made of, and the two commands that use them.
 - **A venue account and its API keys.** Read-only is enough to start: the order
   gate is closed by default and opening it is a separate step.
 - **A server you can `ssh` into**, with `sudo` for `systemctl`, and the engine
-  installed there. Or no server at all — everything up to the last section works
+  installed there — in a virtualenv the manifest's `servers.X.ohlryn` points at,
+  or on the service user's `PATH`. **That environment also has to hold whatever
+  your strategies import.** A deploy ships your workspace; it does not install
+  its dependencies, because the workspace is your code and its requirements are
+  yours to state. A missing one is caught by the plan's check step, before the
+  restart, and named: `did not import: ModuleNotFoundError: No module named 'x'`. Or no server at all — everything up to the last section works
   on the machine you are typing on.
 
 ## Three documents

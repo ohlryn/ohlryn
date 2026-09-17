@@ -842,6 +842,58 @@ def test_live_doctor_says_what_verifying_a_run_did_not_prove(
     assert "status: error" in out
 
 
+def test_a_dependency_the_host_does_not_have_is_named_as_the_reason(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """새 기계로의 첫 배포가 실패하는 가장 흔한 이유가 이것이다.
+
+    로더는 import 하지 못한 파일마다 이유를 기록하는데, `select` 는 찾은 이름만
+    답한다 -- 파일 하나짜리 워크스페이스가 import 에 실패하면 그 답이
+    `<none>` 이다. 배포하는 사람은 그걸 "클래스 이름을 잘못 적었다" 로 읽는다.
+    백테스트 쪽(`assembly.py`)은 같은 진단을 읽고 이유를 말한다.
+    """
+
+    monkeypatch.setenv("OHLRYN_DEMO_API_KEY", "demo-key")
+    monkeypatch.setenv("OHLRYN_DEMO_SECRET_KEY", "demo-secret")
+    config = _offline_run(tmp_path)
+    strategy = tmp_path / "workspace" / "strategies" / "demo_strategy.py"
+    lines = strategy.read_text(encoding="utf-8").splitlines(keepends=True)
+    # `from __future__` 뒤에 넣는다. 앞에 넣으면 SyntaxError 가 나서 이 테스트가
+    # 의존성 누락이 아니라 다른 것을 시험하게 된다.
+    future = [n for n, line in enumerate(lines) if line.startswith("from __future__")]
+    lines.insert(future[0] + 1 if future else 0, "\nimport a_library_nobody_installed  # noqa\n")
+    strategy.write_text("".join(lines), encoding="utf-8")
+
+    assert main(["live", "doctor", "--config", str(config)]) == 1
+
+    out = capsys.readouterr().out
+    assert "did not import" in out
+    assert "No module named 'a_library_nobody_installed'" in out
+    assert "status: error" in out
+
+
+def test_a_file_for_another_bot_that_does_not_import_is_named_but_not_fatal(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """워크스페이스는 통째로 실리므로 다른 봇의 전략 파일이 함께 온다.
+
+    그중 하나가 import 되지 않는다고 멀쩡한 봇을 막으면 안 된다 -- 이유로 이름
+    붙일 값어치는 있어도 거절할 값어치는 없다. 백테스트 쪽은 더 엄한 선택을
+    하는데, 거기서는 모든 소스가 조립 중인 그 실행의 것이다.
+    """
+
+    monkeypatch.setenv("OHLRYN_DEMO_API_KEY", "demo-key")
+    monkeypatch.setenv("OHLRYN_DEMO_SECRET_KEY", "demo-secret")
+    config = _offline_run(tmp_path)
+    other = tmp_path / "workspace" / "strategies" / "another_bots_strategy.py"
+    other.write_text("import a_library_nobody_installed  # noqa\n", encoding="utf-8")
+
+    assert main(["live", "doctor", "--config", str(config)]) == 0
+
+    out = capsys.readouterr().out
+    assert "status: ok" in out
+
+
 def test_live_doctor_refuses_a_loader_that_does_not_name_a_strategy(
     tmp_path: Path, monkeypatch, capsys
 ) -> None:
