@@ -4,11 +4,11 @@ from datetime import timedelta
 
 import pytest
 
-from tests.test_server_webui import (
+from tests.test_server_console import (
     client_for,
     publish_market,
 )
-from tests.test_server_webui import (
+from tests.test_server_console import (
     runtime as runtime,
 )
 
@@ -16,8 +16,8 @@ from tests.test_server_webui import (
 @pytest.mark.asyncio
 async def test_native_publication_reaches_http_without_mutating_runtime(runtime):  # noqa: F811 - shared pytest fixture
     from ohlryn.application.live.operator_observation import json_value
-    from ohlryn.server.webui.router import RUNTIME_LOG_NAME
-    from tests.test_server_webui import _CURRENT, _SOURCES, rows_accessor
+    from ohlryn.server.console.router import RUNTIME_LOG_NAME
+    from tests.test_server_console import _CURRENT, _SOURCES, rows_accessor
 
     path, root, now = runtime
     await publish_market(root, now)
@@ -77,18 +77,18 @@ async def test_native_publication_reaches_http_without_mutating_runtime(runtime)
     paths = ("checkpoint.json", "trades.db")
     before = {name: (root / name).read_bytes() for name in paths}
     async with client_for(path) as client:
-        response = await client.get("/api/v1/vector/BTCUSDT/candles?limit=0&config=fixture")
+        response = await client.get("/api/v1/console/BTCUSDT/candles?limit=0&config=fixture")
         assert response.status_code == 200, response.text
         assert response.json()[0]["indicators"] == {"band": None}
         assert response.json()[0]["signals"]["enter_long"] is True
-        detail = await client.get("/api/v1/vector/BTCUSDT/detail?config=fixture")
+        detail = await client.get("/api/v1/console/BTCUSDT/detail?config=fixture")
         assert detail.json()["chart_config"] == snapshot["strategies"][0]["charts"]
-        logs = await client.get("/api/v1/vector/logs?level=ERROR")
+        logs = await client.get("/api/v1/console/logs?level=ERROR")
         assert logs.status_code == 200, logs.text
         assert "[CRITICAL]" in logs.json()["lines"][0]
         # INFO 줄은 걸러진다 -- 요청한 레벨이 서빙되는 것을 고정한다.
         assert logs.json()["lines"] == ["[t] [CRITICAL] callback failed token=[REDACTED]"]
-        assert (await client.get("/api/v1/vector/risk_status?config=fixture")).json()[
+        assert (await client.get("/api/v1/console/risk_status?config=fixture")).json()[
             "enabled"
         ] is False
     assert before == {name: (root / name).read_bytes() for name in paths}
@@ -99,7 +99,7 @@ async def test_native_publication_reaches_http_without_mutating_runtime(runtime)
     publish()
     async with client_for(path) as client:
         response = await client.get(
-            f"/api/v1/vector/BTCUSDT/candles?since={int(row['date'].timestamp())}&config=fixture"
+            f"/api/v1/console/BTCUSDT/candles?since={int(row['date'].timestamp())}&config=fixture"
         )
         assert len(response.json()) == 1
         assert response.json()[0]["indicators"] == {"band": 107}
@@ -108,7 +108,7 @@ async def test_native_publication_reaches_http_without_mutating_runtime(runtime)
 @pytest.mark.asyncio
 async def test_native_capital_window_reaches_performance_with_no_lifetime_denominator(runtime):  # noqa: F811
     from ohlryn.application.live.trade_store import SqliteTradeStore
-    from tests.test_server_webui import fill_trade
+    from tests.test_server_console import fill_trade
 
     path, root, now = runtime
     await fill_trade(root, now, close=True)
@@ -144,7 +144,7 @@ async def test_native_capital_window_reaches_performance_with_no_lifetime_denomi
     # published return curve continuous across the upgrade.
     await publish_market(root, now)
     async with client_for(path) as client:
-        response = await client.get("/api/v1/vector/performance")
+        response = await client.get("/api/v1/console/performance")
     assert response.status_code == 200, response.text
     value = response.json()
     assert value["initial_capital"] is None
@@ -157,7 +157,7 @@ async def test_native_capital_window_reaches_performance_with_no_lifetime_denomi
 async def test_native_import_restores_only_the_certified_capital_scope(runtime):  # noqa: F811
     from ohlryn.application.live.capital import capital_evidence_digest
     from ohlryn.application.live.trade_store import SqliteTradeStore
-    from tests.test_server_webui import fill_trade
+    from tests.test_server_console import fill_trade
 
     path, root, now = runtime
     await publish_market(root, now)
@@ -188,9 +188,9 @@ async def test_native_import_restores_only_the_certified_capital_scope(runtime):
     # 조회가 원장을 건드리지 않는다는 성질은 그대로다. 파일이 바뀌었을 뿐이다.
     before = (root / "trades.db").read_bytes()
     async with client_for(path) as client:
-        whole = (await client.get("/api/v1/vector/performance")).json()
-        selected = (await client.get("/api/v1/vector/performance?strategy_id=fixture")).json()
-        pair = (await client.get("/api/v1/vector/performance?pair=BTC/USDT:USDT")).json()
+        whole = (await client.get("/api/v1/console/performance")).json()
+        selected = (await client.get("/api/v1/console/performance?strategy_id=fixture")).json()
+        pair = (await client.get("/api/v1/console/performance?pair=BTC/USDT:USDT")).json()
     assert whole["initial_capital"] == 1000
     assert whole["roi_pct"] == 2
     assert whole["account_capital"]["basis"]["certification"] == "operator_attested"

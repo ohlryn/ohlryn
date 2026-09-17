@@ -1,157 +1,107 @@
 import axios, { AxiosError, type InternalAxiosRequestConfig } from 'axios';
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import { getBots, getAllGridOrders, invalidateApiCache, controlTrader } from './api';
+import { afterEach, expect, it, vi } from 'vitest';
 
-const connection = { id: 'compat-test', name: 'Binance', url: 'http://localhost:18010', username: 'operator', password: 'fixture' };
+import { getAllGridOrders, getBots, invalidateApiCache, controlTrader, triggerRebalance } from './api';
+
+const connection = { id: 'surface-test', name: 'Bot A', url: 'http://localhost:18010', username: 'operator', password: 'fixture' };
 const adapter = axios.defaults.adapter;
 const reply = (config: InternalAxiosRequestConfig, data: unknown, status = 200) => ({ config, data, status, statusText: String(status), headers: {} });
+const receipt = (config: InternalAxiosRequestConfig) => {
+    const body = JSON.parse(config.data);
+    return reply(config, { request_id: body.request_id, action: body.action, status: 'completed', error: null, result: { paused: true, outcomes: [] } });
+};
 afterEach(() => { axios.defaults.adapter = adapter; invalidateApiCache(connection.id); });
 
-describe('existing ID/password connections', () => {
-    it('negotiates the Ohlryn compatibility prefix and preserves Basic credentials', async () => {
-        const seen: InternalAxiosRequestConfig[] = [];
-        axios.defaults.adapter = async config => {
-            seen.push(config);
-            if (config.baseURL?.endsWith('/api/v1')) {
-                throw new AxiosError('Not found', 'ERR_BAD_REQUEST', config, undefined, reply(config, {}, 404));
-            }
-            return reply(config, config.url === '/bots' ? { bots: [], streams: [] } : [{ order_id: 'doge-order' }]);
-        };
-        expect(await getBots(connection)).toEqual({ bots: [], streams: [] });
-        expect(await getAllGridOrders(connection)).toEqual([{ order_id: 'doge-order' }]);
-        expect(seen.map(c => c.baseURL)).toEqual([
-            connection.url + '/api/v1', connection.url + '/api/v1/vector', connection.url + '/api/v1/vector',
-        ]);
-        expect(seen.every(c => c.auth?.username === 'operator' && c.auth.password === 'fixture')).toBe(true);
-    });
+it('reads the screen from the console surface, with Basic credentials', async () => {
+    const seen: InternalAxiosRequestConfig[] = [];
+    axios.defaults.adapter = async config => {
+        seen.push(config);
+        return reply(config, config.url === '/bots' ? { bots: [], streams: [] } : [{ order_id: 'doge-order' }]);
+    };
+
+    expect(await getBots(connection)).toEqual({ bots: [], streams: [] });
+    expect(await getAllGridOrders(connection)).toEqual([{ order_id: 'doge-order' }]);
+    expect(seen.map(c => c.baseURL)).toEqual([
+        connection.url + '/api/v1/console',
+        connection.url + '/api/v1/console',
+    ]);
+    expect(seen.every(c => c.auth?.username === 'operator' && c.auth.password === 'fixture')).toBe(true);
 });
 
-it('keeps legacy servers on their existing API', async () => {
+it('asks once, with no round-trip spent discovering which API answers', async () => {
+    // 예전에는 매 연결이 404 하나를 지불해 레거시인지 Ohlryn 인지 알아냈다.
+    // 콘솔이 봇과 같은 레포에서 오므로 알아낼 것이 없다.
     const transport = vi.fn(async (config: InternalAxiosRequestConfig) => reply(config, { bots: [], streams: [] }));
     axios.defaults.adapter = transport;
+
     await getBots(connection);
+
     expect(transport).toHaveBeenCalledTimes(1);
-    expect(transport.mock.calls[0][0].baseURL).toBe(connection.url + '/api/v1');
+    expect(transport.mock.calls[0][0].baseURL).toBe(connection.url + '/api/v1/console');
 });
 
-it('does not negotiate after an authentication failure', async () => {
-    const transport = vi.fn(async (config: InternalAxiosRequestConfig) => {
-        throw new AxiosError('Unauthorized', 'ERR_BAD_REQUEST', config, undefined, reply(config, {}, 401));
-    });
-    axios.defaults.adapter = transport;
-    await expect(getBots(connection)).rejects.toMatchObject({ response: { status: 401 } });
-    expect(transport).toHaveBeenCalledTimes(1);
-});
-
-it('invalidates negotiated routes when a saved connection changes', async () => {
-    const seen: string[] = [];
-    let useLegacy = false;
-    axios.defaults.adapter = async config => {
-        seen.push(config.baseURL!);
-        if (!useLegacy && config.baseURL?.endsWith('/api/v1')) {
-            throw new AxiosError('Not found', 'ERR_BAD_REQUEST', config, undefined, reply(config, {}, 404));
-        }
-        return reply(config, { bots: [], streams: [] });
-    };
-    await getBots(connection);
-    invalidateApiCache(connection.id);
-    useLegacy = true;
-    await getBots(connection);
-    expect(seen.at(-1)).toBe(connection.url + '/api/v1');
-});
-
-it('negotiates before a direct detail-page read', async () => {
-    const seen: string[] = [];
-    axios.defaults.adapter = async config => {
-        seen.push(config.baseURL + config.url!);
-        if (config.baseURL?.endsWith('/api/v1')) {
-            throw new AxiosError('Not found', 'ERR_BAD_REQUEST', config, undefined, reply(config, {}, 404));
-        }
-        return reply(config, config.url === '/bots' ? { bots: [], streams: [] } : []);
-    };
-    expect(await getAllGridOrders(connection)).toEqual([]);
-    expect(seen.at(-1)).toBe(connection.url + '/api/v1/vector/grid_orders');
-});
-
-it('routes a control to the native command API once, after read-only negotiation', async () => {
+it('sends every control to the engine command inbox', async () => {
+    // 제어는 화면의 표면이 아니라 엔진의 공개 표면에 있다. 예전에는 라우트마다
+    // 레거시 POST 구현이 하나씩 더 있었고, 그것들은 Ohlryn 봇에 존재하지 않는
+    // 경로였다.
     const writes: InternalAxiosRequestConfig[] = [];
     axios.defaults.adapter = async config => {
-        if (config.method === 'post') {
-            writes.push(config);
-            const body = JSON.parse(config.data);
-            return reply(config, { request_id: body.request_id, action: body.action, status: 'completed', error: null, result: { paused: true, outcomes: [] } });
-        }
-        if (config.baseURL?.endsWith('/api/v1')) {
-            throw new AxiosError('Not found', 'ERR_BAD_REQUEST', config, undefined, reply(config, {}, 404));
-        }
+        if (config.method === 'post') { writes.push(config); return receipt(config); }
         return reply(config, { bots: [], streams: [] });
     };
+
     await controlTrader(connection, 'stop');
-    expect(writes).toHaveLength(1);
-    expect(writes[0].baseURL + writes[0].url!).toBe(connection.url + '/api/v1/commands');
+    await triggerRebalance(connection, 'ranked-carry');
+
+    expect(writes.map(w => w.baseURL + w.url!)).toEqual([
+        connection.url + '/api/v1/commands',
+        connection.url + '/api/v1/commands',
+    ]);
     expect(JSON.parse(writes[0].data)).toMatchObject({ action: 'stop', request_id: expect.any(String) });
+    expect(JSON.parse(writes[1].data)).toMatchObject({ action: 'force_rebalance', strategy_id: 'ranked-carry' });
 });
 
-it('preserves legacy control routing and body', async () => {
-    const writes: InternalAxiosRequestConfig[] = [];
-    axios.defaults.adapter = async config => {
-        if (config.method === 'post') writes.push(config);
-        return reply(config, { bots: [], streams: [] });
-    };
-    await controlTrader(connection, 'stop');
-    expect(writes).toHaveLength(1);
-    expect(writes[0].baseURL + writes[0].url!).toBe(connection.url + '/api/v1/control');
-    expect(JSON.parse(writes[0].data)).toEqual({ action: 'stop' });
-});
-
-it('does not send a control when discovery is unauthorized', async () => {
+it('sends a control once and lets the refusal stand', async () => {
+    // 제어 앞에 읽기를 하나 끼우던 것은 mutation 을 엉뚱한 backend 로 보내지
+    // 않으려는 장치였다. 표면이 하나면 엉뚱한 backend 가 없으므로 곧장 보내고,
+    // 거절은 서버가 한다. 다시 시도하지 않는다.
     const methods: string[] = [];
     axios.defaults.adapter = async config => {
         methods.push(config.method!);
         throw new AxiosError('Unauthorized', 'ERR_BAD_REQUEST', config, undefined, reply(config, {}, 401));
     };
+
     await expect(controlTrader(connection, 'stop')).rejects.toMatchObject({ response: { status: 401 } });
-    expect(methods).toEqual(['get']);
+    expect(methods).toEqual(['post']);
 });
 
-it('sends force rebalance to the native inbox with the selected strategy', async () => {
-    const { triggerRebalance } = await import('./api');
-    const writes: InternalAxiosRequestConfig[] = [];
-    axios.defaults.adapter = async config => {
-        if (config.method === 'post') {
-            writes.push(config);
-            const body = JSON.parse(config.data);
-            return reply(config, { request_id: body.request_id, action: body.action,
-                status: 'completed', result: { outcomes: [] }, error: null });
-        }
-        if (config.baseURL?.endsWith('/api/v1')) {
-            throw new AxiosError('Not found', 'ERR_BAD_REQUEST', config, undefined, reply(config, {}, 404));
-        }
-        return reply(config, { bots: [], streams: [] });
-    };
-    await triggerRebalance(connection, 'ranked-carry');
-    expect(writes).toHaveLength(1);
-    expect(writes[0].baseURL + writes[0].url!).toBe(connection.url + '/api/v1/commands');
-    expect(JSON.parse(writes[0].data)).toMatchObject({ action: 'force_rebalance', strategy_id: 'ranked-carry' });
+it('surfaces an authentication failure rather than trying somewhere else', async () => {
+    const transport = vi.fn(async (config: InternalAxiosRequestConfig) => {
+        throw new AxiosError('Unauthorized', 'ERR_BAD_REQUEST', config, undefined, reply(config, {}, 401));
+    });
+    axios.defaults.adapter = transport;
+
+    await expect(getBots(connection)).rejects.toMatchObject({ response: { status: 401 } });
+    expect(transport).toHaveBeenCalledTimes(1);
 });
 
-it('refuses a 200 that is not a bot list, on either negotiation path', async () => {
-    // scheme 없는 base URL 은 상대 경로가 되어 요청이 이 앱의 origin 을 떠나지
-    // 않고, SPA fallback 이 `index.html` 을 200 으로 답한다. 예전에는 첫 시도에만
-    // 모양 검증이 없어서 그 HTML 이 유효한 `/bots` 응답으로 통과했고, 연결이
-    // 저장된 뒤 `data.bots.forEach` 에서 터졌다 -- 원인에서 멀리 떨어진 자리다.
-    const html = '<!doctype html><title>Ohlryn Operator Console</title>';
+it('drops cached instances when a saved connection changes', async () => {
+    const seen: string[] = [];
+    axios.defaults.adapter = async config => { seen.push(config.baseURL!); return reply(config, { bots: [], streams: [] }); };
 
-    axios.defaults.adapter = async config => reply(config, html);
-    await expect(getBots(connection)).rejects.toThrow(/did not answer with a bot list/);
-
+    await getBots(connection);
     invalidateApiCache(connection.id);
-    axios.defaults.adapter = async config => {
-        if (config.baseURL?.endsWith('/api/v1')) {
-            throw new AxiosError('Not found', 'ERR_BAD_REQUEST', config, undefined, reply(config, {}, 404));
-        }
-        return reply(config, html);
-    };
+    await getBots(connection);
+
+    expect(seen).toHaveLength(2);
+});
+
+it('refuses a 200 that is not a bot list', async () => {
+    // scheme 없는 base URL 은 상대 경로가 되어 요청이 이 앱의 origin 을 떠나지
+    // 않고, SPA fallback 이 `index.html` 을 200 으로 답한다. 그 HTML 이 유효한
+    // `/bots` 응답으로 통과하면 연결이 저장된 뒤 `data.bots.forEach` 에서
+    // 터진다 -- 원인에서 멀리 떨어진 자리다.
+    axios.defaults.adapter = async config => reply(config, '<!doctype html><title>Ohlryn Operator Console</title>');
     await expect(getBots(connection)).rejects.toThrow(/did not answer with a bot list/);
 });
 

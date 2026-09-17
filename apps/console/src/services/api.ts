@@ -1,25 +1,41 @@
 import axios, { type AxiosInstance } from 'axios';
-import type { BotDetail, ControlCommand, ControlAction, ManualEntryRequest, ManualAddRequest, ManualReduceRequest } from '../types';
+import type { BotDetail, ControlAction, ManualEntryRequest, ManualAddRequest, ManualReduceRequest } from '../types';
 import type { BotConnection } from '../store/connectionStore';
 import { normalizeStreamStatuses } from '../utils/streamStatus';
 import { sendOperatorCommand } from './operatorCommands';
 
 // Cache axios instances per connection (keyed by id + url + credentials)
 const apiCache = new Map<string, AxiosInstance>();
-const compatibilityConnections = new Set<string>();
-const connectedApis = new Set<string>();
-const connectionProbes = new Map<string, Promise<unknown>>();
+/**
+ * The two surfaces one bot serves, and what each is for.
+ *
+ * `engine` is the versioned observation API and the operator command inbox --
+ * public, stable, and where `POST /api/v1/commands` lives. `console` is this
+ * screen's own read views, which are not a public promise and move when the
+ * screen moves.
+ *
+ * There is no negotiation. There used to be: a boolean chose between these
+ * routes and the pre-Ohlryn bot API, so every connection paid a 404 to discover
+ * which it was talking to and every control carried a second implementation for
+ * the other answer. This console ships from the same repository as the bot it
+ * reads, so the surface is known rather than found, and a bot that does not
+ * serve it is a bot to deploy rather than one to guess at.
+ */
+const SURFACE = { engine: '/api/v1', console: '/api/v1/console' } as const;
+
+type Surface = keyof typeof SURFACE;
+
 
 function getCacheKey(connection: BotConnection): string {
     return `${connection.id}:${connection.url}:${connection.username ?? ''}:${connection.password ?? ''}`;
 }
 
-const getApi = (connection: BotConnection, compatibility = compatibilityConnections.has(getCacheKey(connection))): AxiosInstance => {
-    const key = `${getCacheKey(connection)}:${compatibility ? "ohlryn" : "legacy"}`;
+const getApi = (connection: BotConnection, surface: Surface = 'console'): AxiosInstance => {
+    const key = `${getCacheKey(connection)}:${surface}`;
     const cached = apiCache.get(key);
     if (cached) return cached;
 
-    const baseUrl = connection.url.replace(/\/$/, '') + (compatibility ? '/api/v1/vector' : '/api/v1');
+    const baseUrl = connection.url.replace(/\/$/, '') + SURFACE[surface];
     const instance = axios.create({
         baseURL: baseUrl,
         timeout: 10_000,
@@ -35,15 +51,6 @@ const getApi = (connection: BotConnection, compatibility = compatibilityConnecti
 
 /** Remove cached instance when a connection is deleted or updated. */
 export const invalidateApiCache = (connectionId: string) => {
-    for (const key of connectedApis) {
-        if (key.startsWith(`${connectionId}:`)) connectedApis.delete(key);
-    }
-    for (const key of connectionProbes.keys()) {
-        if (key.startsWith(`${connectionId}:`)) connectionProbes.delete(key);
-    }
-    for (const key of compatibilityConnections) {
-        if (key.startsWith(`${connectionId}:`)) compatibilityConnections.delete(key);
-    }
     for (const key of apiCache.keys()) {
         if (key.startsWith(`${connectionId}:`)) {
             apiCache.delete(key);
@@ -73,39 +80,9 @@ const asBotsResponse = (data: unknown, url: string): import('../types').BotsResp
 };
 
 export const getBots = async (connection: BotConnection, signal?: AbortSignal): Promise<import('../types').BotsResponse> => {
-    const api = getApi(connection);
-    try {
-        const response = await api.get('/bots', { signal });
-        const body = asBotsResponse(response.data, connection.url);
-        connectedApis.add(getCacheKey(connection));
-        return body;
-    } catch (error) {
-        // Only a missing legacy route permits negotiation. Never retry auth failures
-        // or mutations against a different API, and retain the saved connection.
-        if (!axios.isAxiosError(error) || error.response?.status !== 404
-            || compatibilityConnections.has(getCacheKey(connection))) throw error;
-        const response = await getApi(connection, true).get('/bots', { signal });
-        const body = asBotsResponse(response.data, connection.url);
-        compatibilityConnections.add(getCacheKey(connection));
-        connectedApis.add(getCacheKey(connection));
-        return body;
-    }
+    const response = await getApi(connection).get('/bots', { signal });
+    return asBotsResponse(response.data, connection.url);
 };
-
-// Deep links and controls can run before the dashboard poll. Discover the
-// read API once first; a mutation is never replayed to negotiate a backend.
-async function getConnectedApi(connection: BotConnection): Promise<AxiosInstance> {
-    const key = getCacheKey(connection);
-    if (!connectedApis.has(key)) {
-        let probe = connectionProbes.get(key);
-        if (!probe) {
-            probe = getBots(connection).finally(() => connectionProbes.delete(key));
-            connectionProbes.set(key, probe);
-        }
-        await probe;
-    }
-    return getApi(connection);
-}
 
 export const getBotDetail = async (
     connection: BotConnection,
@@ -113,7 +90,7 @@ export const getBotDetail = async (
     signal?: AbortSignal,
     configName?: string,
 ): Promise<BotDetail> => {
-    const api = await getConnectedApi(connection);
+    const api = getApi(connection);
     const encodedPair = encodeURIComponent(pair);
     const params = configName ? { config: configName } : undefined;
     const response = await api.get(`/${encodedPair}/detail`, { signal, params });
@@ -121,12 +98,7 @@ export const getBotDetail = async (
 };
 
 export const controlTrader = async (connection: BotConnection, action: 'start' | 'stop'): Promise<unknown> => {
-    const api = await getConnectedApi(connection);
-    if (compatibilityConnections.has(getCacheKey(connection))) {
-        return sendOperatorCommand(getApi(connection, false), connection, { action });
-    }
-    const response = await api.post('/control', { action });
-    return response.data;
+    return sendOperatorCommand(getApi(connection, 'engine'), connection, { action });
 };
 
 export const controlBot = async (
@@ -135,16 +107,8 @@ export const controlBot = async (
     action: ControlAction,
     strategyId?: string,
 ): Promise<unknown> => {
-    const api = await getConnectedApi(connection);
-    if (compatibilityConnections.has(getCacheKey(connection))) {
-        if (action === "start" || action === "stop") throw new Error("Use the connection control to start or stop trading.");
-        return sendOperatorCommand(getApi(connection, false), connection, { action, instrument_id: pair, strategy_id: strategyId });
-    }
-    const encodedPair = encodeURIComponent(pair);
-    const command: ControlCommand = strategyId ? { action, strategy_id: strategyId } : { action };
-    const params = strategyId ? { config: strategyId } : undefined;
-    const response = await api.post(`/${encodedPair}/control`, command, { params });
-    return response.data;
+    if (action === "start" || action === "stop") throw new Error("Use the connection control to start or stop trading.");
+    return sendOperatorCommand(getApi(connection, 'engine'), connection, { action, instrument_id: pair, strategy_id: strategyId });
 };
 
 export const getCandles = async (
@@ -155,7 +119,7 @@ export const getCandles = async (
     signal?: AbortSignal,
     configName?: string,
 ): Promise<import('../types').Candle[]> => {
-    const api = await getConnectedApi(connection);
+    const api = getApi(connection);
     const encodedPair = encodeURIComponent(pair);
     const params = new URLSearchParams(since > 0 ? { since: String(since) } : { limit: String(limit) });
     if (configName) params.set('config', configName);
@@ -170,7 +134,7 @@ export const getTrades = async (
     configName?: string,
     signal?: AbortSignal,
 ): Promise<import('../types').TradeHistory[]> => {
-    const api = await getConnectedApi(connection);
+    const api = getApi(connection);
     const encodedPair = encodeURIComponent(pair);
     const params = new URLSearchParams({ limit: String(limit) });
     if (configName) params.set('config', configName);
@@ -179,19 +143,19 @@ export const getTrades = async (
 };
 
 export const getAllPositions = async (connection: BotConnection, signal?: AbortSignal): Promise<import('../types').Position[]> => {
-    const api = await getConnectedApi(connection);
+    const api = getApi(connection);
     const response = await api.get('/positions', { signal });
     return response.data;
 };
 
 export const getAllTrades = async (connection: BotConnection, limit: number = 100, signal?: AbortSignal): Promise<import('../types').TradeHistory[]> => {
-    const api = await getConnectedApi(connection);
+    const api = getApi(connection);
     const response = await api.get(`/trades?limit=${limit}`, { signal });
     return response.data;
 };
 
 export const getAllGridOrders = async (connection: BotConnection, signal?: AbortSignal): Promise<import('../types').GridOrder[]> => {
-    const api = await getConnectedApi(connection);
+    const api = getApi(connection);
     const response = await api.get('/grid_orders', { signal });
     return response.data;
 };
@@ -201,39 +165,19 @@ export const cancelOrder = async (
     pair: string,
     ids: { client_order_id?: string; order_id?: string },
 ): Promise<unknown> => {
-    const api = await getConnectedApi(connection);
-    if (compatibilityConnections.has(getCacheKey(connection))) {
-        return sendOperatorCommand(getApi(connection, false), connection, { action: "cancel_order", instrument_id: pair, client_order_id: ids.client_order_id, venue_order_id: ids.order_id });
-    }
-    const response = await api.post('/cancel_order', { pair, ...ids });
-    return response.data;
+    return sendOperatorCommand(getApi(connection, 'engine'), connection, { action: "cancel_order", instrument_id: pair, client_order_id: ids.client_order_id, venue_order_id: ids.order_id });
 };
 
 export const cancelAllOrders = async (connection: BotConnection): Promise<unknown> => {
-    const api = await getConnectedApi(connection);
-    if (compatibilityConnections.has(getCacheKey(connection))) {
-        return sendOperatorCommand(getApi(connection, false), connection, { action: "cancel_all_orders" });
-    }
-    const response = await api.post('/cancel_all_orders');
-    return response.data;
+    return sendOperatorCommand(getApi(connection, 'engine'), connection, { action: "cancel_all_orders" });
 };
 
 export const cancelGridOrders = async (connection: BotConnection): Promise<unknown> => {
-    const api = await getConnectedApi(connection);
-    if (compatibilityConnections.has(getCacheKey(connection))) {
-        return sendOperatorCommand(getApi(connection, false), connection, { action: "cancel_grid_orders" });
-    }
-    const response = await api.post('/cancel_grid_orders');
-    return response.data;
+    return sendOperatorCommand(getApi(connection, 'engine'), connection, { action: "cancel_grid_orders" });
 };
 
 export const closeAllPositions = async (connection: BotConnection): Promise<unknown> => {
-    const api = await getConnectedApi(connection);
-    if (compatibilityConnections.has(getCacheKey(connection))) {
-        return sendOperatorCommand(getApi(connection, false), connection, { action: "close_all_positions" });
-    }
-    const response = await api.post('/close_all_positions');
-    return response.data;
+    return sendOperatorCommand(getApi(connection, 'engine'), connection, { action: "close_all_positions" });
 };
 
 export interface PerformanceFilters {
@@ -246,7 +190,7 @@ export const getPerformance = async (
     filters: PerformanceFilters = {},
     signal?: AbortSignal,
 ): Promise<import('../types').PerformanceData> => {
-    const api = await getConnectedApi(connection);
+    const api = getApi(connection);
     const params = new URLSearchParams();
     filters.pairs?.forEach(pair => params.append('pair', pair));
     filters.strategyIds?.forEach(strategyId => params.append('strategy_id', strategyId));
@@ -258,7 +202,7 @@ export const getPerformance = async (
 };
 
 export const getStrategyInfo = async (connection: BotConnection, signal?: AbortSignal): Promise<import('../types').StrategyInfo[]> => {
-    const api = await getConnectedApi(connection);
+    const api = getApi(connection);
     const response = await api.get('/strategy/info', { signal });
     return response.data;
 };
@@ -270,7 +214,7 @@ export const getLogs = async (
     level?: string,
     signal?: AbortSignal,
 ): Promise<import('../types').LogResponse> => {
-    const api = await getConnectedApi(connection);
+    const api = getApi(connection);
     const params = new URLSearchParams({ limit: String(limit), cursor: String(cursor) });
     if (level) params.set('level', level);
     const response = await api.get(`/logs?${params.toString()}`, { signal });
@@ -278,13 +222,13 @@ export const getLogs = async (
 };
 
 export const getStreamStatus = async (connection: BotConnection, signal?: AbortSignal): Promise<import('../types').StreamStatus[]> => {
-    const api = await getConnectedApi(connection);
+    const api = getApi(connection);
     const response = await api.get('/streams/status', { signal });
     return normalizeStreamStatuses(response.data);
 };
 
 export const getBalance = async (connection: BotConnection, signal?: AbortSignal): Promise<import('../types').AccountBalance | null> => {
-    const api = await getConnectedApi(connection);
+    const api = getApi(connection);
     const response = await api.get('/balance', { signal });
     return response.data;
 };
@@ -294,7 +238,7 @@ export const getRiskStatus = async (
     connection: BotConnection,
     signal?: AbortSignal,
 ): Promise<import('../types').RiskStatus[]> => {
-    const api = await getConnectedApi(connection);
+    const api = getApi(connection);
     const response = await api.get('/risk_status', { signal });
     return response.data;
 };
@@ -307,7 +251,7 @@ export const getRiskStatusByConfig = async (
     includeTrades?: 'step1' | 'step2' | 'both',
     signal?: AbortSignal,
 ): Promise<import('../types').RiskStatus> => {
-    const api = await getConnectedApi(connection);
+    const api = getApi(connection);
     const params = new URLSearchParams({ config });
     if (pair) params.set('pair', pair);
     if (includeTrades) params.set('include_trades', includeTrades);
@@ -323,14 +267,7 @@ export const manualEntry = async (
     request: ManualEntryRequest,
     configName?: string,
 ): Promise<unknown> => {
-    const api = await getConnectedApi(connection);
-    if (compatibilityConnections.has(getCacheKey(connection))) {
-        return sendOperatorCommand(getApi(connection, false), connection, { action: "manual_entry", instrument_id: pair, strategy_id: configName, side: request.side, stake_amount: request.stake_amount ?? undefined, leverage: request.leverage ?? undefined });
-    }
-    const encodedPair = encodeURIComponent(pair);
-    const params = configName ? { config: configName } : undefined;
-    const response = await api.post(`/${encodedPair}/manual_entry`, request, { params });
-    return response.data;
+    return sendOperatorCommand(getApi(connection, 'engine'), connection, { action: "manual_entry", instrument_id: pair, strategy_id: configName, side: request.side, stake_amount: request.stake_amount ?? undefined, leverage: request.leverage ?? undefined });
 };
 
 export const manualAdd = async (
@@ -339,14 +276,7 @@ export const manualAdd = async (
     request: ManualAddRequest,
     configName?: string,
 ): Promise<unknown> => {
-    const api = await getConnectedApi(connection);
-    if (compatibilityConnections.has(getCacheKey(connection))) {
-        return sendOperatorCommand(getApi(connection, false), connection, { action: "manual_add", instrument_id: pair, strategy_id: configName, ...request });
-    }
-    const encodedPair = encodeURIComponent(pair);
-    const params = configName ? { config: configName } : undefined;
-    const response = await api.post(`/${encodedPair}/manual_add`, request, { params });
-    return response.data;
+    return sendOperatorCommand(getApi(connection, 'engine'), connection, { action: "manual_add", instrument_id: pair, strategy_id: configName, ...request });
 };
 
 export const manualReduce = async (
@@ -355,14 +285,7 @@ export const manualReduce = async (
     request: ManualReduceRequest,
     configName?: string,
 ): Promise<unknown> => {
-    const api = await getConnectedApi(connection);
-    if (compatibilityConnections.has(getCacheKey(connection))) {
-        return sendOperatorCommand(getApi(connection, false), connection, { action: "manual_reduce", instrument_id: pair, strategy_id: configName, ...request });
-    }
-    const encodedPair = encodeURIComponent(pair);
-    const params = configName ? { config: configName } : undefined;
-    const response = await api.post(`/${encodedPair}/manual_reduce`, request, { params });
-    return response.data;
+    return sendOperatorCommand(getApi(connection, 'engine'), connection, { action: "manual_reduce", instrument_id: pair, strategy_id: configName, ...request });
 };
 
 // ── Cross-Sectional (sampletrend) ──
@@ -392,16 +315,11 @@ export interface UniverseResponse {
 }
 
 export const getUniverse = async (connection: BotConnection, signal?: AbortSignal, config?: string): Promise<UniverseResponse> => {
-    const api = await getConnectedApi(connection);
+    const api = getApi(connection);
     const response = await api.get('/universe', { signal, params: config ? { config } : undefined });
     return response.data;
 };
 
 export const triggerRebalance = async (connection: BotConnection, config?: string): Promise<unknown> => {
-    const api = await getConnectedApi(connection);
-    if (compatibilityConnections.has(getCacheKey(connection))) {
-        return sendOperatorCommand(getApi(connection, false), connection, { action: 'force_rebalance', strategy_id: config });
-    }
-    const response = await api.post('/rebalance');
-    return response.data;
+    return sendOperatorCommand(getApi(connection, 'engine'), connection, { action: 'force_rebalance', strategy_id: config });
 };

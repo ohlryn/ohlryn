@@ -8,6 +8,6 @@ that screen's vocabulary, not the engine's. The engine's own contract is
 a field this screen reads is changing a screen, not a published promise.
 """
 
-from ohlryn.server.webui.router import create_router
+from ohlryn.server.console.router import create_router
 
 __all__ = ["create_router"]

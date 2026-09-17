@@ -420,7 +420,7 @@ async def test_the_chart_a_deployment_serves_is_drawn_from_the_run_it_lives_in(
     )
     client = TestClient(app)
     pair = quote(instrument["instrument_id"], safe="")
-    candles = client.get(f"/api/v1/vector/{pair}/candles?limit=3")
+    candles = client.get(f"/api/v1/console/{pair}/candles?limit=3")
 
     assert candles.status_code == 200, candles.text
     drawn = candles.json()

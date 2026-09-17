@@ -175,7 +175,7 @@ build against it:
 |---|---|---|
 | Observation API | `/api/v1/snapshot`, `/market`, `/performance`, `/ws` | **Public.** Versioned DTOs. Build against these. |
 | Operator commands | `POST /api/v1/commands` | **Public.** Basic credentials are the operator's identity. |
-| The bundled console's own views | `/api/v1/vector/*` | **Not public.** One screen's vocabulary; these move when the screen moves. |
+| The bundled console's own views | `/api/v1/console/*` | **Not public.** One screen's vocabulary; these move when the screen moves. |
 
 The third row is deliberate. `is_running`, `position_side` and
 `unrealized_pnl_pct` state what that console needs to draw, not what the run is,
@@ -192,10 +192,12 @@ For remote access, including explicit browser-origin allowlists and an SSH
 tunnel that does not expose bot ports, see the
 [operator console runbook](apps/console/README.md#reaching-bots-that-are-not-on-this-machine).
 
-> `/api/v1/vector` is the name these routes answer on today, kept from the
-> process that used to host them, and it is being renamed. A saved connection
-> records a bot's host rather than this path, so nothing stored in a browser
-> depends on it. The observation API and operator commands above are unaffected.
+> These routes answered on `/api/v1/vector` until the console moved into this
+> repository — the name of the process that used to host them. A saved connection
+> records a bot's host rather than any path, so nothing stored in a browser
+> depended on the old name. The console speaks only the new one: it ships from
+> this repository alongside the bot it reads, so a bot that answers elsewhere is
+> a bot to deploy rather than one to negotiate with.
 
 ## Trading calendar runtime
 

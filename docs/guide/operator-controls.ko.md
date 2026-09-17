@@ -123,12 +123,12 @@ Force rebalance와 backtest 실행은 이번 운영자 slice에 포함되지 않
 ## 번들 UI 전용 라우트
 
 `create_app(bot_config=...)`은 이 프로젝트가 함께 배포하는 대시보드가 읽는
-라우트도 `/api/v1/vector` 아래에 붙인다. `/api/v1/` 아래의 다른 것들과 같은 자격
+라우트도 `/api/v1/console` 아래에 붙인다. `/api/v1/` 아래의 다른 것들과 같은 자격
 증명 뒤에 있고, `bot_config`를 지정하지 않은 배포에는 아예 없다.
 
 **이것은 공개 API가 아니다.** 그 화면의 뷰다 — `is_running`·`position_side`·
 `unrealized_pnl_pct`·`sl_exited`는 run이 무엇인지가 아니라 대시보드가 무엇을 그려야
-하는지를 말한다. `ohlryn.server.webui`의 어떤 것도 `ohlryn.server`에서 export하지
+하는지를 말한다. `ohlryn.server.console`의 어떤 것도 `ohlryn.server`에서 export하지
 않으며, 공개 표면은 `create_app`·`SnapshotDTO`·`RegisteredRuntime`·
 `require_operator` 넷 그대로다. 외부 소비자에게 이 경로·필드 이름·값의 안정성을
 약속하지 않는다 — 화면이 바뀌면 함께 바뀐다. run 자체는

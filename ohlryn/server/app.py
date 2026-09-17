@@ -314,7 +314,7 @@ def create_app(
         # Imported here rather than at module scope: these routes read a live
         # run's config, trade store and risk references, and a deployment that
         # serves no screen should not pay for loading them.
-        from ohlryn.server.webui import create_router
+        from ohlryn.server.console import create_router
 
         app.include_router(
             create_router(

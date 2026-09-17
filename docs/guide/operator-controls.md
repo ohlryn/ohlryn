@@ -139,13 +139,13 @@ Application addon routes can reuse `from ohlryn.server import require_operator` 
 ## The bundled UI's own routes
 
 `create_app(bot_config=...)` also mounts the routes the dashboard this project
-ships reads, under `/api/v1/vector`. They are behind the same credentials as
+ships reads, under `/api/v1/console`. They are behind the same credentials as
 everything else under `/api/v1/`, and a deployment that names no `bot_config`
 does not carry them at all.
 
 **These are not a public API.** They are that screen's views: `is_running`,
 `position_side`, `unrealized_pnl_pct` and `sl_exited` state what a dashboard
-needs to draw, not what the run is. Nothing in `ohlryn.server.webui` is
+needs to draw, not what the run is. Nothing in `ohlryn.server.console` is
 exported from `ohlryn.server`, whose public surface stays `create_app`,
 `SnapshotDTO`, `RegisteredRuntime` and `require_operator`. No stability is
 promised to an outside consumer for these paths, these field names or these

@@ -8,8 +8,13 @@ kept as they are because the screen reads them; what changed is who owns them.
 
 Owning the screen is not the same as publishing it. Nothing here is exported
 from `ohlryn.server`, and no external consumer is promised these paths or
-fields: they move when the screen moves. `/api/v1/vector` is the prefix the
-existing saved connections use, which is why it is still spelled that way.
+fields: they move when the screen moves -- and one of them just did. These
+answered on `/api/v1/vector` while the process that used to host them gave them
+its name; the console that reads them lives here now, so the name does too.
+
+One name, on both sides. The console that reads these ships from this repository,
+so it is deployed with the bot rather than negotiated with it -- which is why
+there is no compatibility prefix here and no discovery there.
 
 Mounted only inside the authenticated observer app. This router owns no
 exchange, strategy instance, writer, credentials or background tasks.
@@ -33,24 +38,24 @@ from ohlryn.application.live.observation import Availability, ObservationValue, 
 from ohlryn.application.live.performance import read_funding_availability
 from ohlryn.application.live.trade_store import read_live_trade_snapshot
 from ohlryn.live import is_compact_grid_order_id
-from ohlryn.server.webui.capital import with_capital
-from ohlryn.server.webui.files import event_logs, runtime_logs, strategy_sources
-from ohlryn.server.webui.operator import (
+from ohlryn.server.console.capital import with_capital
+from ohlryn.server.console.files import event_logs, runtime_logs, strategy_sources
+from ohlryn.server.console.operator import (
     candles as operator_candles,
 )
-from ohlryn.server.webui.operator import (
+from ohlryn.server.console.operator import (
     charts_for,
     merge_risk,
     selected_instruments,
 )
-from ohlryn.server.webui.operator import (
+from ohlryn.server.console.operator import (
     streams as operator_streams,
 )
-from ohlryn.server.webui.operator import (
+from ohlryn.server.console.operator import (
     universe as operator_universe,
 )
-from ohlryn.server.webui.risk import read_reference_status
-from ohlryn.server.webui.stats import ObservedCosts, performance, position, trade_history
+from ohlryn.server.console.risk import read_reference_status
+from ohlryn.server.console.stats import ObservedCosts, performance, position, trade_history
 
 #: How a request reaches one instrument's analysed candles. The run answers it
 #: on demand rather than publishing the rows: they used to ride along in the
@@ -525,7 +530,7 @@ def create_router(
         market,
         analyzed_rows,
     )
-    router = APIRouter(prefix="/api/v1/vector")
+    router = APIRouter(prefix="/api/v1/console")
 
     @router.get("/bots")
     async def bots():

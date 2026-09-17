@@ -1,7 +1,7 @@
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
-from ohlryn.server.webui.capital import certified_initial, with_capital
+from ohlryn.server.console.capital import certified_initial, with_capital
 
 
 def evidence(scope="full_history"):

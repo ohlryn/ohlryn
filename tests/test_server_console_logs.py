@@ -13,8 +13,8 @@ from pathlib import Path
 
 import pytest
 
-from ohlryn.server.webui.files import runtime_logs
-from ohlryn.server.webui.router import RUNTIME_LOG_NAME
+from ohlryn.server.console.files import runtime_logs
+from ohlryn.server.console.router import RUNTIME_LOG_NAME
 
 
 @pytest.fixture

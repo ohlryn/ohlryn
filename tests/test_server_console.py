@@ -192,7 +192,7 @@ def path_of(runtime):
 
 
 def client_for(path, **kwargs):
-    from ohlryn.server.webui import create_router
+    from ohlryn.server.console import create_router
 
     kwargs.setdefault("current", lambda: _CURRENT["document"])
     kwargs.setdefault("observations", _SOURCES["observations"])
@@ -210,7 +210,7 @@ async def test_dashboard_uses_canonical_process_and_strategy_metadata(runtime):
     files = ("checkpoint.json", "trades.db")
     before = {name: (root / name).read_bytes() for name in files}
     async with client_for(path) as client:
-        response = await client.get("/api/v1/vector/bots")
+        response = await client.get("/api/v1/console/bots")
     assert response.status_code == 200, response.text
     result = response.json()
     assert result["bots"][0]["pair"] == "BTC/USDT:USDT"
@@ -244,7 +244,7 @@ async def test_dashboard_reports_positions_through_a_tick_rather_than_blanking(r
     await recorder.running(at=now)
     await recorder.tick_started(at=now)
     async with client_for(path) as client:
-        response = await client.get("/api/v1/vector/bots")
+        response = await client.get("/api/v1/console/bots")
         assert response.status_code == 200, response.text
         result = response.json()
         assert result["bots"][0]["is_running"] is True
@@ -254,7 +254,7 @@ async def test_dashboard_reports_positions_through_a_tick_rather_than_blanking(r
         assert result["availability"]["positions"] == "available"
         assert result["bots"][0]["availability"]["position"] == "available"
         await recorder.tick_completed(at=now, counters=RunCounters())
-        settled = (await client.get("/api/v1/vector/bots")).json()
+        settled = (await client.get("/api/v1/console/bots")).json()
         # 틱이 끝났다고 답이 달라지지 않는다 — 둘 다 같은 관측을 읽었다.
         assert settled["open_position_count"] == during
         assert settled["availability"]["positions"] == "available"
@@ -315,12 +315,12 @@ async def publish_market(root, now, *, price_precision=None):
 async def test_candles_balance_and_missing_market_are_explicit(runtime):
     path, root, now = runtime
     async with client_for(path) as client:
-        absent = await client.get("/api/v1/vector/BTC%2FUSDT%3AUSDT/candles")
+        absent = await client.get("/api/v1/console/BTC%2FUSDT%3AUSDT/candles")
         assert absent.status_code == 503
         assert absent.json()["detail"]["availability"] == "unavailable"
         await publish_market(root, now)
         candles = await client.get(
-            "/api/v1/vector/BTC%2FUSDT%3AUSDT/candles?limit=1&config=fixture"
+            "/api/v1/console/BTC%2FUSDT%3AUSDT/candles?limit=1&config=fixture"
         )
         assert candles.status_code == 200, candles.text
         assert candles.json() == [
@@ -336,18 +336,18 @@ async def test_candles_balance_and_missing_market_are_explicit(runtime):
             }
         ]
         incremental = await client.get(
-            "/api/v1/vector/BTC%2FUSDT%3AUSDT/candles"
+            "/api/v1/console/BTC%2FUSDT%3AUSDT/candles"
             f"?since={int((now - timedelta(hours=2)).timestamp())}"
         )
         assert len(incremental.json()) == 2
         same_bar = await client.get(
-            "/api/v1/vector/BTCUSDT/candles"
+            "/api/v1/console/BTCUSDT/candles"
             f"?since={int((now - timedelta(hours=1)).timestamp())}&config=fixture"
         )
         assert same_bar.json() == candles.json()
-        balance = await client.get("/api/v1/vector/balance")
+        balance = await client.get("/api/v1/console/balance")
         assert balance.json()["wallet_balance"] == 1000
-        unknown = await client.get("/api/v1/vector/ETHUSDT/candles")
+        unknown = await client.get("/api/v1/console/ETHUSDT/candles")
         assert unknown.status_code == 404
 
 
@@ -358,15 +358,15 @@ async def test_candle_request_from_bot_selection_returns_available_window(runtim
     await publish_market(root, now)
     async with client_for(path) as client:
         response = await client.get(
-            f"/api/v1/vector/BTCUSDT/candles?limit={limit}&since=0&config=fixture"
+            f"/api/v1/console/BTCUSDT/candles?limit={limit}&since=0&config=fixture"
         )
         assert response.status_code == 200, response.text
         assert [row["time"] for row in response.json()] == [
             int((now - timedelta(hours=2)).timestamp()),
             int((now - timedelta(hours=1)).timestamp()),
         ]
-        assert (await client.get("/api/v1/vector/BTCUSDT/candles?limit=-1")).status_code == 422
-        assert (await client.get("/api/v1/vector/BTCUSDT/candles?limit=5001")).status_code == 422
+        assert (await client.get("/api/v1/console/BTCUSDT/candles?limit=-1")).status_code == 422
+        assert (await client.get("/api/v1/console/BTCUSDT/candles?limit=5001")).status_code == 422
 
 
 @pytest.mark.asyncio
@@ -408,17 +408,17 @@ async def test_pending_grid_order_keeps_ids_remaining_quantity_and_strategy_scop
     )
     resting(root, order)
     async with client_for(path) as client:
-        response = await client.get("/api/v1/vector/grid_orders")
+        response = await client.get("/api/v1/console/grid_orders")
         assert response.status_code == 200, response.text
         assert response.json()[0]["order_id"] == "venue-limit"
         assert response.json()[0]["amount"] == 2
         assert response.json()[0]["level"] == 2
-        detail = await client.get("/api/v1/vector/BTCUSDT/detail?config=fixture")
+        detail = await client.get("/api/v1/console/BTCUSDT/detail?config=fixture")
         assert detail.status_code == 200, detail.text
         assert detail.json()["active_orders"][0]["client_order_id"] == order.client_order_id
         assert detail.json()["active_orders"][0]["status"] == "PARTIALLY_FILLED"
         assert (
-            await client.get("/api/v1/vector/BTCUSDT/detail?config=not-owner")
+            await client.get("/api/v1/console/BTCUSDT/detail?config=not-owner")
         ).status_code == 404
 
 
@@ -484,17 +484,17 @@ async def test_position_and_trade_details_use_owned_ledger_with_real_mark_price(
     await publish_market(root, now)
     await fill_trade(root, now)
     async with client_for(path) as client:
-        positions = await client.get("/api/v1/vector/positions")
+        positions = await client.get("/api/v1/console/positions")
         assert positions.status_code == 200, positions.text
         position = positions.json()[0]
         assert position["amount"] == 2 and position["entry_price"] == 100
         assert position["current_price"] == 110 and position["unrealized_pnl"] == 20
         assert position["strategy_id"] == "fixture"
         assert position["orders"][0]["client_order_id"] == "entry-client"
-        detail = await client.get("/api/v1/vector/BTCUSDT/detail?config=fixture")
+        detail = await client.get("/api/v1/console/BTCUSDT/detail?config=fixture")
         assert detail.status_code == 200, detail.text
         assert detail.json()["position"] == position
-        history = await client.get("/api/v1/vector/BTCUSDT/trades?config=fixture")
+        history = await client.get("/api/v1/console/BTCUSDT/trades?config=fixture")
         assert history.status_code == 200, history.text
         assert history.json()[0]["is_open"] is True
         assert history.json()[0]["net_pnl"] is None
@@ -506,11 +506,11 @@ async def test_performance_closed_trades_and_unconfirmed_costs_are_not_fabricate
     await publish_market(root, now)
     await fill_trade(root, now, close=True)
     async with client_for(path) as client:
-        trades = await client.get("/api/v1/vector/trades")
+        trades = await client.get("/api/v1/console/trades")
         assert trades.status_code == 200, trades.text
         assert trades.json()[0]["pnl"] == 20
         assert trades.json()[0]["net_pnl"] == 20
-        performance = await client.get("/api/v1/vector/performance?strategy_id=fixture")
+        performance = await client.get("/api/v1/console/performance?strategy_id=fixture")
         assert performance.status_code == 200, performance.text
         report = performance.json()
         assert report["total_pnl"] == 20 and report["trade_count"] == 1
@@ -529,14 +529,14 @@ async def test_unknown_costs_leave_gross_history_and_performance_visible(runtime
     await publish_market(root, now)
     await fill_trade(root, now, close=True, reconcile=False)
     async with client_for(path) as client:
-        response = await client.get("/api/v1/vector/trades")
+        response = await client.get("/api/v1/console/trades")
         assert response.status_code == 200, response.text
         trade = response.json()[0]
         assert trade["pnl"] == 20
         assert trade["fees"] is None and trade["total_costs"] is None and trade["net_pnl"] is None
         assert trade["orders"][0]["fees"] is None
         assert trade["cost_availability"] == "unavailable"
-        response = await client.get("/api/v1/vector/performance")
+        response = await client.get("/api/v1/console/performance")
         assert response.status_code == 200, response.text
         report = response.json()
         assert report["total_pnl"] == 20 and report["trade_count"] == 1
@@ -570,7 +570,7 @@ async def test_event_logs_have_stable_byte_cursor_and_do_not_expose_raw_payload(
     }
     events.write_text(json.dumps(first) + "\n")
     async with client_for(path) as client:
-        response = await client.get("/api/v1/vector/logs?limit=1")
+        response = await client.get("/api/v1/console/logs?limit=1")
         assert response.status_code == 200, response.text
         result = response.json()
         assert result["file_name"] == "events.jsonl (execution events)"
@@ -578,10 +578,10 @@ async def test_event_logs_have_stable_byte_cursor_and_do_not_expose_raw_payload(
         assert "private raw payload" not in response.text
         with events.open("a") as target:
             target.write(json.dumps({**first, "event_id": "second", "severity": "error"}) + "\n")
-        fresh = await client.get(f"/api/v1/vector/logs?cursor={result['cursor']}&level=ERROR")
+        fresh = await client.get(f"/api/v1/console/logs?cursor={result['cursor']}&level=ERROR")
         assert len(fresh.json()["lines"]) == 1
         assert "second" in fresh.json()["lines"][0]
-        repeated = await client.get(f"/api/v1/vector/logs?cursor={fresh.json()['cursor']}")
+        repeated = await client.get(f"/api/v1/console/logs?cursor={fresh.json()['cursor']}")
         assert repeated.json()["lines"] == []
 
 
@@ -611,14 +611,14 @@ async def test_event_log_minimum_level_includes_critical_with_ui_color_markers(
     ]
     events.write_text("".join(json.dumps(record) + "\n" for record in records))
     async with client_for(path) as client:
-        response = await client.get(f"/api/v1/vector/logs?level={level}")
+        response = await client.get(f"/api/v1/console/logs?level={level}")
         assert response.status_code == 200, response.text
         result = response.json()
         assert [line.split()[1] for line in result["lines"]] == [
             f"[{severity}]" for severity in expected
         ]
         assert result["cursor"] == events.stat().st_size
-        repeated = await client.get(f"/api/v1/vector/logs?level={level}&cursor={result['cursor']}")
+        repeated = await client.get(f"/api/v1/console/logs?level={level}&cursor={result['cursor']}")
         assert repeated.json()["lines"] == []
 
 
@@ -633,7 +633,7 @@ async def test_strategy_metadata_is_configured_source_without_importing_or_creat
         'class FixtureStrategy:\n    charts = {"main_plot": {"sma": {"color": "blue"}}}\n'
     )
     async with client_for(path) as client:
-        response = await client.get("/api/v1/vector/strategy/info")
+        response = await client.get("/api/v1/console/strategy/info")
         assert response.status_code == 200, response.text
         info = response.json()[0]
         assert info["strategy_name"] == "FixtureStrategy"
@@ -641,7 +641,7 @@ async def test_strategy_metadata_is_configured_source_without_importing_or_creat
         assert "must never import" in info["strategy_source"]
         assert info["strategy_file"] == "fixture_strategy.py"
         for endpoint in ("streams/status", "universe"):
-            response = await client.get(f"/api/v1/vector/{endpoint}")
+            response = await client.get(f"/api/v1/console/{endpoint}")
             assert response.status_code == 503
             assert response.json()["detail"]["availability"] == "unavailable"
 
@@ -656,13 +656,13 @@ async def test_stale_or_missing_runtime_never_looks_empty_and_healthy(runtime):
     await stale.tick_started(at=now - timedelta(hours=1))
     await stale.tick_completed(at=now - timedelta(hours=1), counters=RunCounters())
     async with client_for(path) as client:
-        response = await client.get("/api/v1/vector/bots")
+        response = await client.get("/api/v1/console/bots")
         assert response.status_code == 503
         assert response.json()["detail"]["reason"] == "runtime-stale"
         # And a run that has observed nothing at all is refused too, rather
         # than answered empty.
         observing(root)
-        assert (await client.get("/api/v1/vector/bots")).status_code == 503
+        assert (await client.get("/api/v1/console/bots")).status_code == 503
 
 
 @pytest.mark.asyncio
@@ -670,11 +670,11 @@ async def test_stale_monitor_values_are_not_presented_as_current(runtime):
     path, root, now = runtime
     await publish_market(root, now - timedelta(hours=1))
     async with client_for(path) as client:
-        dashboard = await client.get("/api/v1/vector/bots")
+        dashboard = await client.get("/api/v1/console/bots")
         assert dashboard.status_code == 200
         assert dashboard.json()["bots"][0]["current_price"] is None
         assert dashboard.json()["account_balance"] is None
-        assert (await client.get("/api/v1/vector/balance")).status_code == 503
+        assert (await client.get("/api/v1/console/balance")).status_code == 503
 
 
 @pytest.mark.asyncio
@@ -709,11 +709,11 @@ async def test_performance_selection_does_not_depend_on_unrelated_unknown_costs(
     finally:
         store.close()
     async with client_for(path) as client:
-        selected = await client.get("/api/v1/vector/performance?strategy_id=fixture")
+        selected = await client.get("/api/v1/console/performance?strategy_id=fixture")
         assert selected.status_code == 200, selected.text
         assert selected.json()["net_pnl"] == 20
         assert selected.json()["available_strategies"] == ["fixture", "other"]
-        overall = await client.get("/api/v1/vector/performance")
+        overall = await client.get("/api/v1/console/performance")
         assert overall.status_code == 200, overall.text
         assert overall.json()["total_pnl"] == 10
         assert overall.json()["net_pnl"] is None
@@ -723,7 +723,7 @@ async def test_performance_selection_does_not_depend_on_unrelated_unknown_costs(
             "unavailable",
         ]
         assert [p["net_pnl"] for p in overall.json()["daily_returns"]] == [None, 20]
-        by_pair = await client.get("/api/v1/vector/performance?pair=BTC%2FUSDT%3AUSDT")
+        by_pair = await client.get("/api/v1/console/performance?pair=BTC%2FUSDT%3AUSDT")
         assert by_pair.status_code == 200, by_pair.text
         assert by_pair.json()["net_pnl"] == 20
 
@@ -734,7 +734,7 @@ async def test_open_position_remains_visible_with_unconfirmed_commission(runtime
     await publish_market(root, now)
     await fill_trade(root, now, reconcile=False)
     async with client_for(path) as client:
-        response = await client.get("/api/v1/vector/positions")
+        response = await client.get("/api/v1/console/positions")
         assert response.status_code == 200, response.text
         position = response.json()[0]
         assert position["unrealized_pnl"] == 20
@@ -763,7 +763,7 @@ async def test_pause_projection_uses_only_the_public_control_reader(runtime, mon
     module.read_control_status = read_control_status
     monkeypatch.setitem(sys.modules, module.__name__, module)
     async with client_for(path) as client:
-        response = await client.get("/api/v1/vector/bots")
+        response = await client.get("/api/v1/console/bots")
         assert response.status_code == 200, response.text
         assert response.json()["bots"][0]["is_running"] is False
         assert response.json()["control_enabled"] is True
@@ -772,7 +772,7 @@ async def test_pause_projection_uses_only_the_public_control_reader(runtime, mon
             raise ValueError("control-state-invalid")
 
         module.read_control_status = unreadable
-        rejected = await client.get("/api/v1/vector/bots")
+        rejected = await client.get("/api/v1/console/bots")
         assert rejected.status_code == 503
         assert rejected.json()["detail"]["section"] == "control"
 
@@ -788,18 +788,18 @@ async def test_the_installed_reader_reads_pause_state_without_writing_to_the_led
 
     path, root, _ = runtime
     async with client_for(path) as client:
-        assert (await client.get("/api/v1/vector/bots")).json()["bots"][0]["is_running"] is True
+        assert (await client.get("/api/v1/console/bots")).json()["bots"][0]["is_running"] is True
 
         ControlStore(root).set_paused(True)
         before = (root / "trades.db").read_bytes()
-        paused = await client.get("/api/v1/vector/bots")
+        paused = await client.get("/api/v1/console/bots")
         assert paused.status_code == 200, paused.text
         assert paused.json()["bots"][0]["is_running"] is False
         assert paused.json()["control"]["paused"] is True
         assert (root / "trades.db").read_bytes() == before
 
         ControlStore(root).set_paused(False)
-        assert (await client.get("/api/v1/vector/bots")).json()["bots"][0]["is_running"] is True
+        assert (await client.get("/api/v1/console/bots")).json()["bots"][0]["is_running"] is True
 
 
 @pytest.mark.asyncio
@@ -840,7 +840,7 @@ async def test_risk_references_preserve_metadata_and_trade_filters_without_claim
     before = reference.read_bytes()
     async with client_for(path, reference_directory=references) as client:
         response = await client.get(
-            "/api/v1/vector/risk_status?config=fixture&pair=BTCUSDT&include_trades=both"
+            "/api/v1/console/risk_status?config=fixture&pair=BTCUSDT&include_trades=both"
         )
         assert response.status_code == 200, response.text
         status = response.json()
@@ -862,18 +862,20 @@ async def test_risk_references_preserve_metadata_and_trade_filters_without_claim
             ("step2", "simulated_trades", "vanilla_trades"),
         ):
             single = (
-                await client.get(f"/api/v1/vector/risk_status?config=fixture&include_trades={step}")
+                await client.get(
+                    f"/api/v1/console/risk_status?config=fixture&include_trades={step}"
+                )
             ).json()
             assert len(single[present]) == 1 and single[absent] is None
-        all_statuses = (await client.get("/api/v1/vector/risk_status")).json()
+        all_statuses = (await client.get("/api/v1/console/risk_status")).json()
         assert len(all_statuses) == 1 and all_statuses[0]["vanilla_trades"] is None
         other_pair = (
-            await client.get("/api/v1/vector/risk_status?pair=ETHUSDT&include_trades=both")
+            await client.get("/api/v1/console/risk_status?pair=ETHUSDT&include_trades=both")
         ).json()
         assert other_pair[0]["vanilla_trades"] == [] and other_pair[0]["simulated_trades"] == []
-        assert (await client.get("/api/v1/vector/risk_status?config=other")).status_code == 404
+        assert (await client.get("/api/v1/console/risk_status?config=other")).status_code == 404
         assert (
-            await client.get("/api/v1/vector/risk_status?include_trades=invalid")
+            await client.get("/api/v1/console/risk_status?include_trades=invalid")
         ).status_code == 422
     assert reference.read_bytes() == before
 
@@ -883,12 +885,12 @@ async def test_risk_reference_absence_corruption_and_escape_are_explicit(runtime
     path, root, _ = runtime
     references = root.parent / "references"
     async with client_for(path) as client:
-        status = (await client.get("/api/v1/vector/risk_status?config=fixture")).json()
+        status = (await client.get("/api/v1/console/risk_status?config=fixture")).json()
         assert status["has_reference"] is None
         assert status["state"] == "unavailable"
         assert status["reference_reason"] == "reference-directory-not-configured"
     async with client_for(path, reference_directory=references) as client:
-        status = (await client.get("/api/v1/vector/risk_status?config=fixture")).json()
+        status = (await client.get("/api/v1/console/risk_status?config=fixture")).json()
         assert status["has_reference"] is False
         assert status["reference_reason"] == "reference-not-found"
         assert not references.exists()
@@ -901,18 +903,18 @@ async def test_risk_reference_absence_corruption_and_escape_are_explicit(runtime
         ):
             reference.write_text(document)
             response = await client.get(
-                "/api/v1/vector/risk_status?config=fixture&include_trades=both"
+                "/api/v1/console/risk_status?config=fixture&include_trades=both"
             )
             assert response.status_code == 503, response.text
         reference.unlink()
         outside = root.parent / "outside.json"
         outside.write_text('{"trades": []}')
         reference.symlink_to(outside)
-        assert (await client.get("/api/v1/vector/risk_status?config=fixture")).status_code == 503
+        assert (await client.get("/api/v1/console/risk_status?config=fixture")).status_code == 503
         reference.unlink()
         reference.write_text('{"trades": []}')
         empty = (
-            await client.get("/api/v1/vector/risk_status?config=fixture&include_trades=both")
+            await client.get("/api/v1/console/risk_status?config=fixture&include_trades=both")
         ).json()
         assert empty["has_reference"] is True and empty["reference_trade_count"] == 0
         assert empty["vanilla_trades"] == [] and empty["simulated_trades"] == []
@@ -1002,10 +1004,10 @@ async def test_native_analyzed_history_and_dynamic_charts_are_served_without_ree
         'raise RuntimeError("do not import")\nclass FixtureStrategy: pass\n'
     )
     async with client_for(path) as client:
-        detail = await client.get("/api/v1/vector/BTCUSDT/detail?config=fixture")
+        detail = await client.get("/api/v1/console/BTCUSDT/detail?config=fixture")
         assert detail.status_code == 200, detail.text
         assert detail.json()["chart_config"] == operator_reader["strategies"][0]["charts"]
-        candles = await client.get("/api/v1/vector/BTCUSDT/candles?config=fixture&limit=0")
+        candles = await client.get("/api/v1/console/BTCUSDT/candles?config=fixture&limit=0")
         assert candles.status_code == 200, candles.text
         row = candles.json()[0]
         assert row["close"] == 111 and row["indicators"] == {"dynamic_line": 105}
@@ -1017,16 +1019,16 @@ async def test_native_analyzed_history_and_dynamic_charts_are_served_without_ree
         }
         operator_history[0]["dynamic_line"] = 107
         updated = await client.get(
-            f"/api/v1/vector/BTCUSDT/candles?since={row['time']}&config=fixture"
+            f"/api/v1/console/BTCUSDT/candles?since={row['time']}&config=fixture"
         )
         assert updated.json()[0]["indicators"]["dynamic_line"] == 107
-        info = (await client.get("/api/v1/vector/strategy/info")).json()[0]
+        info = (await client.get("/api/v1/console/strategy/info")).json()[0]
         assert info["chart_config"] == detail.json()["chart_config"]
         instrument = operator_reader["strategies"][0]["instruments"][0]
         instrument["charts"] = {"main_plot": {"pair_only": {"color": "red"}}}
         operator_history[0]["pair_only"] = 108
-        pair_detail = (await client.get("/api/v1/vector/BTCUSDT/detail?config=fixture")).json()
-        pair_candles = (await client.get("/api/v1/vector/BTCUSDT/candles?config=fixture")).json()
+        pair_detail = (await client.get("/api/v1/console/BTCUSDT/detail?config=fixture")).json()
+        pair_candles = (await client.get("/api/v1/console/BTCUSDT/candles?config=fixture")).json()
         assert pair_detail["chart_config"] == instrument["charts"]
         assert pair_candles[0]["indicators"] == {"pair_only": 108}
 
@@ -1059,7 +1061,7 @@ async def test_native_stream_subscription_facts_and_disabled_risk_are_visible(
         },
     }
     async with client_for(path) as client:
-        response = await client.get("/api/v1/vector/streams/status")
+        response = await client.get("/api/v1/console/streams/status")
         assert response.status_code == 200, response.text
         streams = response.json()
         assert streams[0]["stream_type"] == "market" and streams[0]["active"] == ["btc"]
@@ -1067,11 +1069,11 @@ async def test_native_stream_subscription_facts_and_disabled_risk_are_visible(
         assert streams[1]["connection_state"] == "reconnecting" and streams[1]["failed"] == [
             "orders"
         ]
-        dashboard = (await client.get("/api/v1/vector/bots")).json()
+        dashboard = (await client.get("/api/v1/console/bots")).json()
         assert (
             dashboard["streams"] == streams and dashboard["availability"]["streams"] == "available"
         )
-        risk = (await client.get("/api/v1/vector/risk_status?config=fixture")).json()
+        risk = (await client.get("/api/v1/console/risk_status?config=fixture")).json()
         assert risk["enabled"] is False and risk["state"] == "disabled"
         assert risk["availability"]["runtime"] == "available"
         assert risk["drawdown_pct"] is None and risk["scale"] is None
@@ -1115,7 +1117,7 @@ async def test_native_universe_keeps_policy_selection_and_held_instruments_witho
     # runtime, not from the shape of the config.
     assert "instrument_universe" not in document["strategies"][0]
     async with client_for(path) as client:
-        response = await client.get("/api/v1/vector/universe")
+        response = await client.get("/api/v1/console/universe")
         assert response.status_code == 200, response.text
         result = response.json()
         assert result["universe_snapshot_identity"] == "selection-1"
@@ -1125,7 +1127,7 @@ async def test_native_universe_keeps_policy_selection_and_held_instruments_witho
         assert result["entries"][1]["is_position"] is True and result["entries"][1]["side"] is None
         assert result["entries"][1]["avg_dollar_volume"] is None
         assert result["last_rebalance"] is None and result["rebalanced_today"] is None
-        dashboard = (await client.get("/api/v1/vector/bots")).json()
+        dashboard = (await client.get("/api/v1/console/bots")).json()
         assert [b["pair"] for b in dashboard["bots"]] == ["BTC/USDT:USDT", "ETH/USDT:USDT"]
         assert all(b["is_cross_sectional"] for b in dashboard["bots"])
 
@@ -1137,7 +1139,7 @@ async def test_runtime_logs_come_from_the_run_own_log_file(runtime, operator_rea
     같은 텍스트가 stdout으로도 나가 service manager의 journal에 들어간다.
     화면이 읽는 것은 파일 쪽이고, 커서는 바이트 오프셋이다.
     """
-    from ohlryn.server.webui.router import RUNTIME_LOG_NAME
+    from ohlryn.server.console.router import RUNTIME_LOG_NAME
 
     path, root, now = runtime
     (root / RUNTIME_LOG_NAME).write_text(
@@ -1146,7 +1148,7 @@ async def test_runtime_logs_come_from_the_run_own_log_file(runtime, operator_rea
         encoding="utf-8",
     )
     async with client_for(path) as client:
-        response = await client.get("/api/v1/vector/logs?level=ERROR")
+        response = await client.get("/api/v1/console/logs?level=ERROR")
         assert response.status_code == 200, response.text
         result = response.json()
         assert result["file_name"] == RUNTIME_LOG_NAME
@@ -1154,7 +1156,7 @@ async def test_runtime_logs_come_from_the_run_own_log_file(runtime, operator_rea
         assert "[CRITICAL] restart failed token=[REDACTED]" in result["lines"][0]
         assert "routine" not in "".join(result["lines"])
         assert result["truncated"] is False
-        repeated = await client.get(f"/api/v1/vector/logs?level=ERROR&cursor={result['cursor']}")
+        repeated = await client.get(f"/api/v1/console/logs?level=ERROR&cursor={result['cursor']}")
         assert repeated.json()["lines"] == [] and repeated.json()["cursor"] == result["cursor"]
 
 
@@ -1179,14 +1181,14 @@ async def test_universe_defaults_to_sorted_strategy_and_lists_empty_cross_sectio
         row["selection"]["capability"] = "cross_sectional"
         operator_reader["strategies"].append(row)
     async with client_for(path) as client:
-        default = await client.get("/api/v1/vector/universe")
+        default = await client.get("/api/v1/console/universe")
         assert default.status_code == 200, default.text
         assert default.json()["strategy_id"] == "alpha"
         assert default.json()["strategies"] == ["alpha", "zeta"]
         assert default.json()["entries"] == []
-        selected = (await client.get("/api/v1/vector/universe?config=zeta")).json()
+        selected = (await client.get("/api/v1/console/universe?config=zeta")).json()
         assert selected["strategy_id"] == "zeta" and selected["strategies"] == ["alpha", "zeta"]
-        assert (await client.get("/api/v1/vector/universe?config=missing")).status_code == 404
+        assert (await client.get("/api/v1/console/universe?config=missing")).status_code == 404
 
 
 @pytest.mark.asyncio
@@ -1208,7 +1210,7 @@ async def test_risk_projection_uses_each_strategy_enabled_state_and_actual_polic
     }
     operator_reader["risk"] = {"enabled": True, "strategies": [row]}
     async with client_for(path) as client:
-        disabled = (await client.get("/api/v1/vector/risk_status?config=fixture")).json()
+        disabled = (await client.get("/api/v1/console/risk_status?config=fixture")).json()
         assert disabled["enabled"] is False and disabled["state"] == "disabled"
         assert disabled["risk_reason"] == "policy-not-configured"
         row.update(
@@ -1225,7 +1227,7 @@ async def test_risk_projection_uses_each_strategy_enabled_state_and_actual_polic
             ref_data_end="2026-01-01T00:00:00+00:00",
             ref_generated_at="2026-01-02T00:00:00+00:00",
         )
-        enabled = (await client.get("/api/v1/vector/risk_status?config=fixture")).json()
+        enabled = (await client.get("/api/v1/console/risk_status?config=fixture")).json()
         assert enabled["state"] == "blocked" and enabled["scale"] == 0
         assert enabled["drawdown_pct"] == -30 and enabled["drawdown_unit"] == "percentage_points"
         assert enabled["cb_trigger_pct"] == 20 and enabled["defensive_trigger_pct"] == 10
@@ -1238,11 +1240,11 @@ async def test_funding_without_reconciliation_provenance_is_unknown_not_zero(run
     await publish_market(root, now)
     await fill_trade(root, now, close=True, reconcile=True, reconcile_funding=False)
     async with client_for(path) as client:
-        trade = (await client.get("/api/v1/vector/trades")).json()[0]
+        trade = (await client.get("/api/v1/console/trades")).json()[0]
         assert trade["fees"] == 0
         assert trade["funding_fee"] is None
         assert trade["total_costs"] is None
-        report = (await client.get("/api/v1/vector/performance")).json()
+        report = (await client.get("/api/v1/console/performance")).json()
         assert report["total_funding_fee"] is None
         assert report["net_pnl"] is None
         assert report["total_pnl"] == 20
@@ -1274,7 +1276,9 @@ async def test_active_native_risk_remains_visible_when_reference_reload_is_rejec
         ],
     }
     async with client_for(path, reference_directory=references) as client:
-        response = await client.get("/api/v1/vector/risk_status?config=fixture&include_trades=both")
+        response = await client.get(
+            "/api/v1/console/risk_status?config=fixture&include_trades=both"
+        )
     assert response.status_code == 200, response.text
     row = response.json()
     assert row["state"] == "blocked" and row["scale"] == 0
@@ -1307,7 +1311,7 @@ async def test_unrecorded_selection_is_unavailable_and_still_shows_held_instrume
         "last_rebalance": None,
     }
     async with client_for(path) as client:
-        result = (await client.get("/api/v1/vector/universe")).json()
+        result = (await client.get("/api/v1/console/universe")).json()
         assert result["availability"]["selection"] == "unavailable"
         assert result["reason"] == "selection-not-recorded"
         assert result["open_positions"] == 1
@@ -1340,7 +1344,7 @@ async def test_a_universe_instrument_that_is_not_selected_or_held_is_unavailable
         "last_rebalance": None,
     }
     async with client_for(path) as client:
-        response = await client.get("/api/v1/vector/ETH/USDT:USDT/detail")
+        response = await client.get("/api/v1/console/ETH/USDT:USDT/detail")
         assert response.status_code == 503, response.text
         assert response.json()["detail"]["reason"] == "instrument-not-selected"
 
@@ -1372,7 +1376,7 @@ async def test_a_runtime_risk_entry_missing_a_declared_field_does_not_kill_the_w
         ],
     }
     async with client_for(path) as client:
-        response = await client.get("/api/v1/vector/risk_status?config=fixture")
+        response = await client.get("/api/v1/console/risk_status?config=fixture")
         assert response.status_code == 200, response.text
         row = response.json()
         assert row["state"] == "unavailable"
@@ -1387,7 +1391,7 @@ async def test_the_answer_comes_from_what_the_run_is_holding(runtime, operator_r
     저장본을 읽지 않는다는 것은 이제 테스트가 지킬 성질이 아니라 구조다 —
     읽을 저장본이 없다. 남은 것은 건넨 값이 나오는가다.
     """
-    from ohlryn.server.webui.operator import streams as operator_streams
+    from ohlryn.server.console.operator import streams as operator_streams
 
     path, _root, _now = runtime
     live = {
@@ -1398,7 +1402,7 @@ async def test_the_answer_comes_from_what_the_run_is_holding(runtime, operator_r
     }
 
     async with client_for(path, current=lambda: live) as client:
-        response = await client.get("/api/v1/vector/streams/status")
+        response = await client.get("/api/v1/console/streams/status")
 
     assert response.status_code == 200, response.text
     assert operator_streams(operator_reader) == []
@@ -1412,7 +1416,7 @@ async def test_a_run_that_has_not_finished_a_tick_says_so(runtime, operator_read
     path, _root, _now = runtime
 
     async with client_for(path, current=lambda: None) as client:
-        response = await client.get("/api/v1/vector/streams/status")
+        response = await client.get("/api/v1/console/streams/status")
 
     assert response.status_code == 503, response.text
     assert response.json()["detail"]["reason"] == "stream-state-not-recorded"
@@ -1430,9 +1434,9 @@ async def test_the_chart_is_drawn_from_the_rows_the_run_is_already_holding(
     path, _root, now = runtime
 
     async with client_for(path) as client:
-        response = await client.get("/api/v1/vector/BTCUSDT/candles?config=fixture")
+        response = await client.get("/api/v1/console/BTCUSDT/candles?config=fixture")
         ahead = await client.get(
-            f"/api/v1/vector/BTCUSDT/candles?config=fixture&since={int(now.timestamp()) + 3600}"
+            f"/api/v1/console/BTCUSDT/candles?config=fixture&since={int(now.timestamp()) + 3600}"
         )
 
     assert response.status_code == 200, response.text
@@ -1463,8 +1467,8 @@ async def test_the_ledger_stays_readable_while_a_tick_is_in_flight(runtime, oper
     await recorder.tick_started(at=now)  # 이 시점부터 status는 `updating`이다
 
     async with client_for(path) as client:
-        trades = await client.get("/api/v1/vector/trades")
-        positions = await client.get("/api/v1/vector/positions")
+        trades = await client.get("/api/v1/console/trades")
+        positions = await client.get("/api/v1/console/positions")
 
     assert trades.status_code == 200, trades.text
     assert positions.status_code == 200, positions.text
@@ -1490,7 +1494,7 @@ async def test_a_stopped_run_can_still_show_what_it_traded(runtime, operator_rea
     await recorder.stopped(at=now, counters=RunCounters())
 
     async with client_for(path) as client:
-        response = await client.get("/api/v1/vector/trades")
+        response = await client.get("/api/v1/console/trades")
 
     assert response.status_code == 200, response.text
     assert [row["pair"] for row in response.json()] == ["BTC/USDT:USDT"]
@@ -1523,7 +1527,7 @@ async def test_the_bot_app_serves_the_screen_beside_its_own_observation_routes(r
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         assert (await client.get("/api/v1/snapshot")).status_code == 200
         assert (await client.get("/api/v1/market")).status_code == 200
-        screen = await client.get("/api/v1/vector/bots")
+        screen = await client.get("/api/v1/console/bots")
 
     assert screen.status_code == 200, screen.text
     assert [bot["pair"] for bot in screen.json()["bots"]] == ["BTC/USDT:USDT"]
@@ -1546,7 +1550,7 @@ async def test_a_deployment_that_serves_no_screen_does_not_carry_its_routes(runt
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         assert (await client.get("/api/v1/snapshot")).status_code == 200
-        assert (await client.get("/api/v1/vector/bots")).status_code == 404
+        assert (await client.get("/api/v1/console/bots")).status_code == 404
 
 
 @pytest.mark.asyncio
@@ -1574,9 +1578,9 @@ async def test_the_screens_routes_are_behind_the_same_credentials_as_the_engines
     )
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        refused = await client.get("/api/v1/vector/bots")
+        refused = await client.get("/api/v1/console/bots")
         allowed = await client.get(
-            "/api/v1/vector/bots",
+            "/api/v1/console/bots",
             headers={"Authorization": "Bearer monitor-access-token-for-tests-32"},
         )
 
@@ -1622,8 +1626,8 @@ async def test_indicator_availability_follows_the_data_not_the_chart_settings(
     )
 
     async with client_for(path) as client:
-        detail = await client.get("/api/v1/vector/BTCUSDT/detail?config=fixture")
-        info = await client.get("/api/v1/vector/strategy/info")
+        detail = await client.get("/api/v1/console/BTCUSDT/detail?config=fixture")
+        info = await client.get("/api/v1/console/strategy/info")
 
     assert detail.status_code == 200, detail.text
     assert detail.json()["availability"]["chart_indicators"] == "available"
@@ -1652,9 +1656,9 @@ async def test_a_run_holding_no_analysis_says_so_instead_of_claiming_indicators(
     _SOURCES["analyzed_rows"] = rows_accessor({})
 
     async with client_for(path) as client:
-        detail = await client.get("/api/v1/vector/BTCUSDT/detail?config=fixture")
-        info = await client.get("/api/v1/vector/strategy/info")
-        candles = await client.get("/api/v1/vector/BTCUSDT/candles?config=fixture&limit=1")
+        detail = await client.get("/api/v1/console/BTCUSDT/detail?config=fixture")
+        info = await client.get("/api/v1/console/strategy/info")
+        candles = await client.get("/api/v1/console/BTCUSDT/candles?config=fixture&limit=1")
 
     assert detail.json()["availability"]["chart_indicators"] == "unavailable"
     assert info.json()[0]["availability"]["chart_indicators"] == "unavailable"
@@ -1678,7 +1682,7 @@ async def test_a_price_is_rounded_the_way_its_venue_says_to_round_it(runtime):
     await publish_market(root, now, price_precision=3)
 
     async with client_for(path) as client:
-        bots = await client.get("/api/v1/vector/bots")
+        bots = await client.get("/api/v1/console/bots")
 
     assert bots.status_code == 200, bots.text
     entry = bots.json()["bots"][0]
@@ -1699,7 +1703,7 @@ async def test_a_venue_that_never_said_is_not_quoted_as_if_it_had(runtime):
     await publish_market(root, now)
 
     async with client_for(path) as client:
-        bots = await client.get("/api/v1/vector/bots")
+        bots = await client.get("/api/v1/console/bots")
 
     # 엔진이 들고 있는 것: 말해 주지 않았다.
     observed = _SOURCES["market"].snapshot.strategies.value[0].instruments[0]
@@ -1744,7 +1748,7 @@ async def test_the_universe_counts_analysed_instruments_from_what_the_run_publis
     }
 
     async with client_for(path) as client:
-        response = await client.get("/api/v1/vector/universe")
+        response = await client.get("/api/v1/console/universe")
 
     assert response.status_code == 200, response.text
     assert response.json()["cached_pairs"] == 1
@@ -1771,9 +1775,9 @@ async def test_an_instrument_analysed_yet_is_told_apart_from_one_that_is_not_our
     _SOURCES["analyzed_rows"] = rows_accessor({("fixture", "BTC/USDT:USDT"): []})
 
     async with client_for(path) as client:
-        detail = await client.get("/api/v1/vector/BTCUSDT/detail?config=fixture")
-        info = await client.get("/api/v1/vector/strategy/info")
-        candles = await client.get("/api/v1/vector/BTCUSDT/candles?config=fixture&limit=1")
+        detail = await client.get("/api/v1/console/BTCUSDT/detail?config=fixture")
+        info = await client.get("/api/v1/console/strategy/info")
+        candles = await client.get("/api/v1/console/BTCUSDT/candles?config=fixture&limit=1")
 
     assert detail.json()["availability"]["chart_indicators"] == "unavailable"
     assert info.json()[0]["availability"]["chart_indicators"] == "unavailable"
@@ -1802,8 +1806,8 @@ async def test_asking_for_the_whole_window_still_names_a_ceiling(runtime, operat
     _SOURCES["analyzed_rows"] = spy
 
     async with client_for(path_of(runtime)) as client:
-        await client.get("/api/v1/vector/BTCUSDT/candles?config=fixture&limit=0")
-        await client.get("/api/v1/vector/BTCUSDT/candles?config=fixture&limit=250")
+        await client.get("/api/v1/console/BTCUSDT/candles?config=fixture&limit=0")
+        await client.get("/api/v1/console/BTCUSDT/candles?config=fixture&limit=250")
 
     assert asked == [5000, 250]
 
@@ -1826,7 +1830,7 @@ async def test_the_badge_converts_one_row_rather_than_the_window(runtime, operat
     (path_of(runtime).parent / "fixture_strategy.py").write_text("class FixtureStrategy: pass\n")
 
     async with client_for(path_of(runtime)) as client:
-        await client.get("/api/v1/vector/strategy/info")
+        await client.get("/api/v1/console/strategy/info")
 
     assert asked == [1]
 
@@ -1843,7 +1847,7 @@ async def test_a_venue_that_quotes_whole_numbers_is_taken_at_its_word(runtime):
     await publish_market(root, now, price_precision=0)
 
     async with client_for(path) as client:
-        entry = (await client.get("/api/v1/vector/bots")).json()["bots"][0]
+        entry = (await client.get("/api/v1/console/bots")).json()["bots"][0]
 
     assert entry["price_precision"] == 0
     assert entry["availability"]["price_precision"] == "available"
