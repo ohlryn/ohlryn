@@ -246,6 +246,15 @@ hold together never becomes a stopped bot. See
 [Putting a bot on a machine](live-trading.md#putting-a-bot-on-a-machine) for what
 each step does.
 
+Two things the plan refuses rather than carries out. `release_root` has to be an
+absolute path and not the filesystem root — the plan creates directories under it
+and removes a staging one with `rm -rf`, so a relative path would put the release
+wherever the ssh session happened to start and `/` is a typo. And a deployed bot
+cannot keep its runtime directory inside the bundle: a release replaces the
+bundle, so the ledger and the log would start empty on every deploy. Resolving
+inside it is the right answer for a bot that runs where you are sitting, so it is
+refused only for one being shipped.
+
 Before the first deploy, the server needs three things that are not the engine's
 to create: `release_root` writable by the ssh user, the runtime directory
 writable by `service_user`, and the env files in place. Everything else the plan

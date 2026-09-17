@@ -150,12 +150,10 @@ def build_deploy_plan(manifest: DeployManifest, bot_name: str) -> DeployPlan:
             f"run it here with: ohlryn live run --deploy {manifest.path} --bot {bot_name}"
         )
     server = manifest.servers[bot.server or ""]
-    if server.release_root is None:
-        raise LiveConfigError(
-            f"deploy manifest servers.{server.name} needs release_root to receive a bundle"
-        )
+    release_root = _release_root(server)
     bundle = build_bundle(manifest, bot.name)
-    release = PurePosixPath(server.release_root.as_posix()) / bot.name / bundle.digest
+    _outlives_the_release(manifest, bot)
+    release = PurePosixPath(release_root.as_posix()) / bot.name / bundle.digest
     incoming = release.with_name(f"{bundle.digest}.incoming")
     unit_name = f"ohlryn-{bot.name}.service"
     unit_text = render_unit(server, bot, release=release, manifest_name=manifest.path.name)
@@ -200,6 +198,61 @@ def build_deploy_plan(manifest: DeployManifest, bot_name: str) -> DeployPlan:
         bundle=bundle,
         steps=steps,
     )
+
+
+def _release_root(server: ServerSettings) -> Path:
+    """Where bundles are published, held to a shape a deploy can act on.
+
+    Absolute, because the target host resolves it and a relative path would be
+    read against whatever directory the ssh session started in -- the release
+    would land somewhere nobody chose. And not the filesystem root: the plan
+    creates directories under this and removes a staging one with `rm -rf`, so a
+    value that names the whole filesystem is a typo worth refusing rather than
+    carrying out.
+    """
+
+    if server.release_root is None:
+        raise LiveConfigError(
+            f"deploy manifest servers.{server.name} needs release_root to receive a bundle"
+        )
+    root = server.release_root
+    if not root.is_absolute():
+        raise LiveConfigError(
+            f"deploy manifest servers.{server.name}.release_root must be an absolute path "
+            f"on the target host, not {root}"
+        )
+    if root == Path(root.anchor):
+        raise LiveConfigError(
+            f"deploy manifest servers.{server.name}.release_root is the filesystem root; "
+            "name a directory to publish releases under"
+        )
+    return root
+
+
+def _outlives_the_release(manifest: DeployManifest, bot: BotDeployment) -> None:
+    """Refuse a deployed bot whose durable state sits inside what a release replaces.
+
+    The runtime directory holds the ledger, the checkpoint, the event log and the
+    bot's own log. A release directory is named after its contents, so the next
+    one is a different directory -- and a runtime directory inside the bundle
+    goes with it. The bot would start every release with an empty ledger, and the
+    log that recorded whatever made the release necessary would be gone with it.
+
+    Only for a deployed bot. Resolving to somewhere under the bundle is the right
+    answer for a run on the machine a person is sitting at, and the committed
+    example does exactly that.
+    """
+
+    from ohlryn.application.live.config import load_live_run_config
+
+    directory = load_live_run_config(bot.config, live=bot.live).runtime.directory
+    root = manifest.path.parent.resolve()
+    if directory.is_relative_to(root):
+        raise LiveConfigError(
+            f"bots.{bot.name} keeps its runtime directory inside the bundle "
+            f"({directory}); a release replaces the bundle, so the ledger and the log "
+            "would start empty on every deploy. Give runtime.directory a path outside it"
+        )
 
 
 def render_unit(

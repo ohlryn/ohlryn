@@ -9,6 +9,7 @@ becomes a stopped bot.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -36,7 +37,14 @@ def _manifest(tmp_path: Path, **entry_fields) -> Path:
     (workspace / "strategies" / "demo.py").write_text("# strategy\n", encoding="utf-8")
     (workspace / "__pycache__").mkdir()
     (workspace / "__pycache__" / "stale.pyc").write_bytes(b"\x00")
-    write_split_bot(tmp_path, bot(workspace={"source": "external", "path": "workspace"}))
+    _strategy, live = write_split_bot(
+        tmp_path, bot(workspace={"source": "external", "path": "workspace"})
+    )
+    # 원장은 번들 밖에 산다. 배포는 그것을 요구하고, 그 이유를 고정하는 테스트가
+    # 아래에 따로 있다 -- 여기서는 다른 것을 보려고 조건을 맞춘다.
+    document = json.loads(live.read_text(encoding="utf-8"))
+    document["runtime"]["directory"] = str(tmp_path.parent / f"state-{tmp_path.name}")
+    live.write_text(json.dumps(document), encoding="utf-8")
     entry = {
         "config": "strategy.jsonc",
         "live": "live.jsonc",
@@ -392,3 +400,100 @@ def test_a_manifest_that_does_not_resolve_is_a_refusal_not_a_traceback(
 
     assert calls == []
     assert "deploy error:" in capsys.readouterr().err
+
+
+def test_a_runtime_directory_inside_the_bundle_is_refused_for_a_deployed_bot(
+    tmp_path: Path,
+) -> None:
+    """릴리스가 번들을 교체하므로, 번들 안의 원장은 배포마다 새로 시작한다.
+
+    체크포인트와 이벤트 로그와 봇 자기 로그가 함께 간다 -- 그 릴리스가 왜
+    필요했는지 기록한 로그까지. 가이드가 경고하는 그것을 계획이 실제로
+    거절하는지 본다.
+    """
+
+    workspace = tmp_path / "workspace" / "strategies"
+    workspace.mkdir(parents=True)
+    (workspace / "demo.py").write_text("# strategy\n", encoding="utf-8")
+    _strategy, live = write_split_bot(
+        tmp_path, bot(workspace={"source": "external", "path": "workspace"})
+    )
+    document = json.loads(live.read_text(encoding="utf-8"))
+    document["runtime"]["directory"] = "runtime"  # 문서 옆, 곧 번들 안
+    live.write_text(json.dumps(document), encoding="utf-8")
+    path = write_manifest(
+        tmp_path,
+        bots={
+            "bot-a": {
+                "config": "strategy.jsonc",
+                "live": "live.jsonc",
+                "server": "server1",
+                "serving": SERVING,
+            }
+        },
+        servers=_SERVERS,
+    )
+
+    with pytest.raises(LiveConfigError, match="inside the bundle"):
+        build_deploy_plan(load_deploy_manifest(path), "bot-a")
+
+
+def test_the_same_layout_is_fine_for_a_bot_that_runs_here(tmp_path: Path) -> None:
+    """번들 안으로 풀리는 것은 사람이 자기 기계에서 돌릴 때의 올바른 답이다.
+
+    committed example 이 정확히 그렇게 한다. 배포될 때만 문제이므로 배포될 때만
+    거절한다.
+    """
+
+    workspace = tmp_path / "workspace" / "strategies"
+    workspace.mkdir(parents=True)
+    (workspace / "demo.py").write_text("# strategy\n", encoding="utf-8")
+    write_split_bot(tmp_path, bot(workspace={"source": "external", "path": "workspace"}))
+    path = write_manifest(
+        tmp_path,
+        bots={"here": {"config": "strategy.jsonc", "live": "live.jsonc", "serving": SERVING}},
+    )
+
+    assert load_deploy_manifest(path).bot("here").is_local
+
+
+@pytest.mark.parametrize(
+    ("release_root", "refusal"),
+    [("releases", "absolute path"), ("/", "filesystem root")],
+)
+def test_a_release_root_a_deploy_should_not_act_on_is_refused(
+    tmp_path: Path, release_root: str, refusal: str
+) -> None:
+    """계획은 이 아래에 디렉터리를 만들고 staging 하나를 rm -rf 로 지운다.
+
+    상대 경로는 ssh 세션이 시작된 디렉터리를 기준으로 읽히므로 릴리스가 아무도
+    고르지 않은 곳에 내린다. 파일시스템 뿌리는 수행할 값이 아니라 거절할 오타다.
+    """
+
+    workspace = tmp_path / "workspace" / "strategies"
+    workspace.mkdir(parents=True)
+    (workspace / "demo.py").write_text("# strategy\n", encoding="utf-8")
+    _strategy, live = write_split_bot(
+        tmp_path, bot(workspace={"source": "external", "path": "workspace"})
+    )
+    # 원장을 번들 밖으로 옮긴다. 안에 두면 이 테스트가 release_root 가 아니라
+    # 그 검사에 걸려 통과한다 -- 그 메시지도 "absolute path" 를 담고 있어서
+    # match 가 맞아 버린다.
+    document = json.loads(live.read_text(encoding="utf-8"))
+    document["runtime"]["directory"] = str(tmp_path.parent / f"state-{tmp_path.name}")
+    live.write_text(json.dumps(document), encoding="utf-8")
+    path = write_manifest(
+        tmp_path,
+        bots={
+            "bot-a": {
+                "config": "strategy.jsonc",
+                "live": "live.jsonc",
+                "server": "server1",
+                "serving": SERVING,
+            }
+        },
+        servers={"server1": {"host": "ops@10.0.1.20", "release_root": release_root}},
+    )
+
+    with pytest.raises(LiveConfigError, match=refusal):
+        build_deploy_plan(load_deploy_manifest(path), "bot-a")
