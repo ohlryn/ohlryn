@@ -260,7 +260,11 @@ def test_live_run_serves_the_screen_the_manifest_asks_for(tmp_path: Path, monkey
     assert (host, port) == ("127.0.0.1", 8014)
     # 엔진의 관측 API 와 화면의 읽기 라우트가 둘 다 한 앱에 있다 -- 한 프로세스가
     # 자기 API 와 자기 화면을 서빙한다는 것이 이 작업의 목적이다.
-    paths = {route.path for route in app.routes}
+    #
+    # 스키마에 대고 묻는다. `app.routes` 는 FastAPI 의 내부 표현이고, 0.141 부터
+    # `include_router` 가 라우트를 펼쳐 담는 대신 경로가 없는 중첩 노드 하나로
+    # 담는다. 그 노드를 헤집으면 이 단언은 다음 번 내부 변경에 또 깨진다.
+    paths = set(app.openapi()["paths"])
     assert "/api/v1/snapshot" in paths
     assert any(path.startswith("/api/v1/console/") for path in paths)
 
