@@ -39,6 +39,11 @@ def describe(composition: LiveComposition) -> Iterator[str]:
     venue = config.venue
 
     yield f"config: {_display(config.config_path)}"
+    # Named whenever there is one. A report that showed only the strategy
+    # document would leave the reader unable to tell which account this run
+    # assembled, which is the whole reason the second file exists.
+    if config.live_path is not None:
+        yield f"live: {_display(config.live_path)}"
     yield f"venue: {venue.exchange} {venue.market} {venue.position_mode}"
     for field in sorted(venue.credential_envs):
         yield f"  credential {field}: ${venue.credential_envs[field]} resolved"
@@ -303,6 +308,7 @@ def _event_sink_label(config: LiveRunConfig) -> str:
 def check_live_config(
     path: Path,
     *,
+    live: Path | None = None,
     runtime_directory: Path | None = None,
     workspace: Path | None = None,
 ) -> tuple[bool, list[str]]:
@@ -319,7 +325,7 @@ def check_live_config(
 
     try:
         config = load_live_run_config(
-            path, runtime_directory=runtime_directory, workspace=workspace
+            path, live=live, runtime_directory=runtime_directory, workspace=workspace
         )
         composition = compose_live_run(config)
         # Drained inside the try as well: ``describe`` is a generator, so a

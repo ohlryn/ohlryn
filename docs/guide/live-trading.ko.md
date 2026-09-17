@@ -197,6 +197,58 @@ bot 문서 하나가 프로세스와 inline `strategies[]`를 서술한다. 아�
 모든 경로는 설정 파일을 기준으로 풀린다. 그래서 어디에 체크아웃하든 같은
 설정이 같은 실행이다. 이 런타임이 읽지 않는 필드는 무시되지 않고 거부된다.
 
+### 문서 하나, 또는 둘
+
+봇은 위처럼 한 파일에 전부 적을 수 있다. **라이브 절반** — `venue` 와
+`runtime` — 을 라이브 설정으로 떼어내고, 전략 문서에는 백테스트가 읽는 것만
+남길 수도 있다:
+
+```bash
+ohlryn backtest  --config strategy-run.jsonc
+ohlryn live run  --config strategy-run.jsonc --live live-a.jsonc
+ohlryn live run  --config strategy-run.jsonc --live live-b.jsonc
+```
+
+```jsonc
+// live-a.jsonc
+{
+  "schema_version": 1,
+  "venue": {
+    "exchange": "binance", "market": "linear", "position_mode": "one-way",
+    "credentials": {
+      "api_key_env": "BOT_A_API_KEY",
+      "secret_key_env": "BOT_A_SECRET_KEY"
+    }
+  },
+  "runtime": {"directory": "/srv/ohlryn/bot-a", "tick_interval_seconds": 5, "orders": "disabled"}
+}
+```
+
+왜 나누나: 같은 전략을 여러 계좌에 배포하는 일이 흔하다. 한 파일에 적으면
+계좌마다 전략 사본이 필요하고, 사본은 검증한 실행과 달라질 수 있는 것이다.
+나누면 모든 계좌가 **백테스트에 준 그 전략 문서**를 그대로 받는다.
+
+둘은 덮어쓰기가 아니라 합집합으로 읽힌다. 필드가 겹치지 않으므로 주인이 둘인
+필드가 없고, 어느 파일이 이기는지의 규칙도 없다 — 양쪽에 적힌 라이브 블록은
+해석되지 않고 거절된다. 각 파일이 담을 수 있는 것은 양방향으로 닫혀 있다:
+라이브 설정은 `strategies` 나 `account` 를 적을 수 없고, 라이브 설정을 함께
+받은 전략 문서는 `venue` 나 `runtime` 을 적을 수 없다.
+
+각 파일은 자기 상대 경로를 자기 자신에 대해 해석한다. 배포 옆에 둔 라이브
+설정의 `runtime.directory` 는 전략 문서가 체크아웃된 곳이 아니라 그 디렉터리를
+기준으로 잡힌다.
+
+`--live` 는 받는 모든 곳에서 선택이다. 없으면 한 문서를 지금까지와 똑같이
+읽는다. `live doctor` 와 `live safety` 도 받는다 — `safety` 가 받아야 하는
+이유는 그것이 래치를 내리는 런타임 디렉터리를 라이브 설정이 말하기 때문이다.
+
+| 작성 표면 | 스키마 |
+|---|---|
+| 완전한 봇 문서 하나 | `live/v1/bot-config.schema.json` |
+| 전략 절반 | `live/v1/strategy-config.schema.json` |
+| 라이브 절반 | `live/v1/live-config.schema.json` |
+
+
 ## venue와 credential
 
 bot의 `venue.credentials`는 실제 값 대신 **환경변수 이름**을 가리킨다.

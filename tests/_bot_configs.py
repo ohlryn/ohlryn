@@ -94,3 +94,41 @@ def write_bot(
     path = tmp_path / name
     path.write_text(json.dumps(resolved), encoding="utf-8")
     return path
+
+
+#: The blocks a live document owns. Kept here as data so a test that splits the
+#: demo bot cannot drift from what the loader closes the live document to.
+LIVE_BLOCKS = ("venue", "runtime")
+
+
+def write_split_bot(
+    tmp_path: Path,
+    document: dict[str, Any] | None = None,
+    *,
+    name: str = "strategy.jsonc",
+    live_name: str = "live.jsonc",
+    live_directory: Path | None = None,
+    **live_changes: Any,
+) -> tuple[Path, Path]:
+    """Write the same bot as two documents: the strategy half and the live half.
+
+    The split is a move, not a copy: every live block leaves the strategy
+    document, so the pair states each field exactly once and a test cannot pass
+    because the value it checks was written twice.
+    """
+
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    resolved = copy.deepcopy(BOT if document is None else document)
+    live: dict[str, Any] = {"schema_version": resolved["schema_version"]}
+    for block in LIVE_BLOCKS:
+        if block in resolved:
+            live[block] = resolved.pop(block)
+    live.setdefault("runtime", {})["directory"] = str(tmp_path / "runtime")
+    live.update(copy.deepcopy(live_changes))
+    strategy_path = tmp_path / name
+    strategy_path.write_text(json.dumps(resolved), encoding="utf-8")
+    live_root = tmp_path if live_directory is None else live_directory
+    live_root.mkdir(parents=True, exist_ok=True)
+    live_path = live_root / live_name
+    live_path.write_text(json.dumps(live), encoding="utf-8")
+    return strategy_path, live_path

@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ohlryn.github.io/ohlryn/schemas/live/v1/live-config.schema.json",
+  "title": "Ohlryn live config v1",
+  "description": "The live half of one bot, in a file of its own: which venue this deployment reaches and how its process runs. Stated separately so one strategy document -- the file a backtest verified -- can serve several accounts without being copied. Closed to these blocks alone, because a live config that could restate a strategy or an account would be a second place to write what the backtest verified.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "venue",
+    "runtime"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "venue": {
+      "$ref": "./bot-config.schema.json#/$defs/venue"
+    },
+    "runtime": {
+      "$ref": "./bot-config.schema.json#/$defs/runtime"
+    }
+  },
+  "additionalProperties": false
+}

@@ -11,7 +11,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from _bot_configs import with_strategy, write_bot
+from _bot_configs import with_strategy, write_bot, write_split_bot
 from _safety_state import raw_safety_state, safety_state
 
 from ohlryn.cli import main
@@ -152,6 +152,112 @@ def _offline_run(tmp_path: Path, *, config: dict | None = None) -> Path:
     if config is not None:
         document.update(config)
     return write_bot(tmp_path, document, name="bot.jsonc")
+
+
+def _offline_split_run(tmp_path: Path, **live_changes) -> tuple[Path, Path]:
+    """The same offline bot, stated as a strategy document and a live document.
+
+    The live document goes in its own directory, because that is where a
+    deployment keeps it and because it is the arrangement that would expose a
+    path resolved against the wrong file.
+    """
+
+    single = _offline_run(tmp_path)
+    document = json.loads(single.read_text(encoding="utf-8"))
+    # Removed so nothing in the test directory is a bot document but the pair.
+    # A leftover single file is the one thing that could make a split test pass
+    # for the wrong reason.
+    single.unlink()
+    return write_split_bot(tmp_path, document, live_directory=tmp_path / "deploy", **live_changes)
+
+
+def test_live_safety_refuses_the_pair_live_run_would_refuse(tmp_path: Path) -> None:
+    """운영자 도구와 실행이 같은 쌍을 같게 판정해야 한다.
+
+    safety 가 라이브 문서만 읽으면, 두 문서가 runtime 을 양쪽에 적은 잘못된
+    쌍에서도 래치는 내려간다. 그러면 운영자는 멈췄다고 믿고 봇은 애초에 뜨지
+    않는다 -- 가장 나쁜 종류의 어긋남이다.
+    """
+
+    strategy, live = _offline_split_run(tmp_path)
+    document = json.loads(strategy.read_text(encoding="utf-8"))
+    document["runtime"] = json.loads(live.read_text(encoding="utf-8"))["runtime"]
+    strategy.write_text(json.dumps(document), encoding="utf-8")
+
+    assert main(["live", "safety", "status", "--config", str(strategy), "--live", str(live)]) == 2
+    assert main(["live", "run", "--config", str(strategy), "--live", str(live)]) == 2
+
+
+def test_live_doctor_answers_for_a_split_pair_and_names_both_halves(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """두 문서로 나뉘어도 doctor 의 답은 같고, 어느 계좌였는지 보고에 남는다.
+
+    보고가 전략 문서만 적으면 읽는 사람이 이 실행이 어느 계좌를 조립했는지 알
+    수 없다. 두 번째 파일이 존재하는 이유가 바로 그 구분이다.
+    """
+
+    monkeypatch.setenv("OHLRYN_DEMO_API_KEY", "demo-key")
+    monkeypatch.setenv("OHLRYN_DEMO_SECRET_KEY", "demo-secret")
+    strategy, live = _offline_split_run(tmp_path)
+
+    assert main(["live", "doctor", "--config", str(strategy), "--live", str(live)]) == 0
+
+    out = capsys.readouterr().out
+    assert "venue: demo futures one-way" in out
+    assert "orders: disabled" in out
+    assert "strategy 'demo'" in out
+    assert "status: ok" in out
+    assert f"live: {live.resolve()}" in out
+    assert "demo-key" not in out
+    assert "demo-secret" not in out
+
+
+def test_live_run_drives_a_split_pair(tmp_path: Path, monkeypatch) -> None:
+    """나뉜 두 문서로 실제로 틱이 돈다. 설정값 플래그는 필요하지 않다."""
+
+    monkeypatch.setenv("OHLRYN_DEMO_API_KEY", "demo-key")
+    monkeypatch.setenv("OHLRYN_DEMO_SECRET_KEY", "demo-secret")
+    strategy, live = _offline_split_run(tmp_path)
+
+    exit_code = main(
+        ["live", "run", "--config", str(strategy), "--live", str(live), "--max-ticks", "1"]
+    )
+
+    assert exit_code == 0
+    # 원장은 라이브 문서가 말한 곳에 있다 -- 전략 문서 옆이 아니다.
+    assert (tmp_path / "runtime" / "trades.db").exists()
+
+
+def test_live_safety_latches_the_runtime_the_live_document_names(tmp_path: Path, capsys) -> None:
+    """런타임 디렉터리를 라이브 문서가 소유하므로 safety 도 그 문서를 받아야 한다.
+
+    받지 못하면 운영자의 halt 가 엉뚱한 디렉터리의 래치를 건드리고, 정작 도는
+    프로세스는 멈추지 않는다. 그래서 디렉터리 이름을 전략 문서 옆이 아닌 곳으로
+    두고, 래치가 정확히 그곳에 내려앉는지를 본다.
+    """
+
+    ledger = tmp_path / "deploy" / "state"
+    strategy, live = _offline_split_run(tmp_path, runtime={"directory": str(ledger)})
+
+    exit_code = main(
+        [
+            "live",
+            "safety",
+            "halt",
+            "--config",
+            str(strategy),
+            "--live",
+            str(live),
+            "--reason",
+            "operator drill",
+        ]
+    )
+
+    assert exit_code == 0
+    assert "state: entry-halted" in capsys.readouterr().out
+    assert raw_safety_state(ledger) is not None
+    assert raw_safety_state(tmp_path / "runtime") is None
 
 
 def test_live_safety_status_is_fail_closed_for_a_pristine_runtime(tmp_path: Path, capsys) -> None:

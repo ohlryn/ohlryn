@@ -190,6 +190,7 @@ class LiveRunSummary:
 async def run_live_application(
     config_path: Path,
     *,
+    live: Path | None = None,
     runtime_directory: Path | None = None,
     workspace: Path | None = None,
     max_ticks: int | None = None,
@@ -204,7 +205,7 @@ async def run_live_application(
     """
 
     config = load_live_run_config(
-        config_path, runtime_directory=runtime_directory, workspace=workspace
+        config_path, live=live, runtime_directory=runtime_directory, workspace=workspace
     )
     composition = compose_live_run(config)
     for line in describe(composition):

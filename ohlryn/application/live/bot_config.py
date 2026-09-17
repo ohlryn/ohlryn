@@ -62,6 +62,11 @@ _TOP_LEVEL_FIELDS = frozenset(
         "strategies",
     }
 )
+#: What a live document may state. It is the live half of ``_TOP_LEVEL_FIELDS``
+#: and nothing else: a live document that could restate a strategy or an
+#: account would be a second place to write what the backtest verified, which
+#: is the one thing splitting the document must not buy.
+_LIVE_DOCUMENT_FIELDS = frozenset({"schema_version", "venue", "runtime"})
 _VENUE_FIELDS = frozenset(
     {"exchange", "market", "position_mode", "connector", "testnet", "credentials"}
 )
@@ -127,24 +132,69 @@ class LiveOrderPolicy:
     timeout_seconds: int
 
 
-def load_bot_document(path: Path) -> dict[str, Any]:
-    """Read one bot document and hold it to the shape both modes read."""
+def _read_document(path: Path, label: str) -> dict[str, Any]:
+    """Parse one JSONC contract document and hold it to this engine's version.
+
+    The version is checked here rather than by each caller because both halves
+    of a split bot must name the same one; a check placed per document type is a
+    check a later document type can be added without.
+    """
 
     try:
         text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeError) as exc:
-        raise LiveConfigError(f"cannot read bot config {path}: {exc}") from exc
-    document = _object(parse_jsonc(text), "bot config")
-    unknown = sorted(set(document) - _TOP_LEVEL_FIELDS)
-    if unknown:
-        raise LiveConfigError(f"unknown bot config field: {unknown[0]}")
+        raise LiveConfigError(f"cannot read {label} {path}: {exc}") from exc
+    document = _object(parse_jsonc(text), label)
     require_exact_schema_version(
         document.get("schema_version"),
         expected=SCHEMA_VERSION,
-        label="bot config",
+        label=label,
         error=LiveConfigError,
     )
     return document
+
+
+def load_bot_document(path: Path) -> dict[str, Any]:
+    """Read one bot document and hold it to the shape both modes read."""
+
+    document = _read_document(path, "bot config")
+    unknown = sorted(set(document) - _TOP_LEVEL_FIELDS)
+    if unknown:
+        raise LiveConfigError(f"unknown bot config field: {unknown[0]}")
+    return document
+
+
+def load_live_document(path: Path) -> dict[str, Any]:
+    """Read one live document: which venue this bot reaches and how it runs.
+
+    The same two blocks a single-document bot states inline, in a file of their
+    own so that one strategy document can be deployed to several accounts
+    without being copied. It is closed to those blocks alone, so a live document
+    cannot quietly become a second place a strategy is written.
+    """
+
+    document = _read_document(path, "live config")
+    unknown = sorted(set(document) - _LIVE_DOCUMENT_FIELDS)
+    if unknown:
+        raise LiveConfigError(f"unknown live config field: {unknown[0]}")
+    return document
+
+
+def require_no_live_blocks(document: Mapping[str, Any]) -> None:
+    """Refuse a bot document that states what the live document now owns.
+
+    Stated in both files, ``venue`` and ``runtime`` would need a rule for which
+    one wins, and the pair would be free to disagree. There is no such rule
+    here: the two documents are read as a union because their fields do not
+    overlap, and this is what keeps that true.
+    """
+
+    for field in sorted(_LIVE_DOCUMENT_FIELDS - {"schema_version"}):
+        if field in document:
+            raise LiveConfigError(
+                f"bot config must not state {field} when a live config is given: "
+                "the live config owns it"
+            )
 
 
 #: What the account permits, which is not a strategy's to choose. Cross margin
@@ -425,9 +475,11 @@ __all__ = [
     "LiveOrderPolicy",
     "VenueSettings",
     "load_bot_document",
+    "load_live_document",
     "read_account",
     "read_runtime",
     "read_execution_policy",
     "read_strategy_execution_policy",
     "read_venue",
+    "require_no_live_blocks",
 ]

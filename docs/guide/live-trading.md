@@ -203,6 +203,60 @@ Every path resolves against the config file, so the same config is the same run
 wherever it is checked out. A field this runtime does not read is refused rather
 than ignored.
 
+### One document, or two
+
+A bot may state everything in one file, as above. It may also split off the
+**live half** -- `venue` and `runtime` -- into a live config, leaving the
+strategy document holding exactly what a backtest reads:
+
+```bash
+ohlryn backtest  --config strategy-run.jsonc
+ohlryn live run  --config strategy-run.jsonc --live live-a.jsonc
+ohlryn live run  --config strategy-run.jsonc --live live-b.jsonc
+```
+
+```jsonc
+// live-a.jsonc
+{
+  "schema_version": 1,
+  "venue": {
+    "exchange": "binance", "market": "linear", "position_mode": "one-way",
+    "credentials": {
+      "api_key_env": "BOT_A_API_KEY",
+      "secret_key_env": "BOT_A_SECRET_KEY"
+    }
+  },
+  "runtime": {"directory": "/srv/ohlryn/bot-a", "tick_interval_seconds": 5, "orders": "disabled"}
+}
+```
+
+Why split: the same strategy is often deployed to several accounts. Stated in
+one file, each account needs its own copy of the strategies -- and a copy is
+something that can differ from the run that verified it. Split, every account
+is given **the same strategy document a backtest was given**.
+
+The two are read as a union, not as an override. Their fields do not overlap, so
+no field has two possible owners and there is no rule about which file wins: a
+live block stated in both is refused rather than resolved. What each file may
+hold is closed both ways -- a live config cannot state `strategies` or
+`account`, and a strategy document handed a live config cannot state `venue` or
+`runtime`.
+
+Each file resolves its own relative paths against itself, so a live config kept
+beside its deployment names `runtime.directory` relative to that directory
+rather than to wherever the strategy document is checked out.
+
+`--live` is optional everywhere it is accepted. Without it a single document is
+read exactly as before. `live doctor` and `live safety` take it too -- `safety`
+needs it because the runtime directory it latches is what the live config names.
+
+| Surface | Schema |
+|---|---|
+| One complete bot document | `live/v1/bot-config.schema.json` |
+| Strategy half | `live/v1/strategy-config.schema.json` |
+| Live half | `live/v1/live-config.schema.json` |
+
+
 ## The venue and its credentials
 
 The bot's `venue.credentials` names **environment variables**, never their

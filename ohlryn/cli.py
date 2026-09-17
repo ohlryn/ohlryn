@@ -173,6 +173,14 @@ def build_parser() -> argparse.ArgumentParser:
     for command in (live_doctor, live_run):
         command.add_argument("--config", type=Path, required=True)
         command.add_argument(
+            "--live",
+            type=Path,
+            help=(
+                "Read venue and runtime from this live config instead of --config, "
+                "so one verified strategy document serves several accounts."
+            ),
+        )
+        command.add_argument(
             "--runtime-dir",
             type=Path,
             help="Override the runtime directory the config declares.",
@@ -210,6 +218,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     for command in (safety_status, safety_halt, safety_rearm):
         command.add_argument("--config", type=Path, required=True)
+        command.add_argument(
+            "--live",
+            type=Path,
+            help="Read the runtime directory from this live config instead of --config.",
+        )
         command.set_defaults(func=run_live_safety_command)
     safety_halt.add_argument(
         "--reason",
@@ -322,6 +335,7 @@ def run_live_doctor_command(args: argparse.Namespace) -> int:
     print(f"Ohlryn {__version__}")
     healthy, lines = check_live_config(
         args.config,
+        live=args.live,
         runtime_directory=args.runtime_dir,
         workspace=args.workspace,
     )
@@ -343,6 +357,7 @@ def run_live_run_command(args: argparse.Namespace) -> int:
         return asyncio.run(
             run_live_application(
                 args.config,
+                live=args.live,
                 runtime_directory=args.runtime_dir,
                 workspace=args.workspace,
                 max_ticks=args.max_ticks,
@@ -360,12 +375,27 @@ def run_live_safety_command(args: argparse.Namespace) -> int:
 
     import asyncio
 
-    from ohlryn.application.live.bot_config import load_bot_document, read_runtime
+    from ohlryn.application.live.bot_config import (
+        load_bot_document,
+        load_live_document,
+        read_runtime,
+        require_no_live_blocks,
+    )
     from ohlryn.application.live.safety import LedgerSafetyRepository, SafetyStatus
 
     async def operate() -> SafetyStatus:
-        document = load_bot_document(args.config)
-        runtime = read_runtime(document, args.config.parent.resolve(), None)
+        if args.live is None:
+            document = load_bot_document(args.config)
+            root = args.config.parent.resolve()
+        else:
+            # The bot document is read even though nothing here needs a strategy:
+            # it is what refuses a pair that states a live block twice. Without
+            # it an operator could latch the directory one document names while
+            # the run those same two files describe refuses to start at all.
+            require_no_live_blocks(load_bot_document(args.config))
+            document = load_live_document(args.live)
+            root = args.live.parent.resolve()
+        runtime = read_runtime(document, root, None)
         repository = LedgerSafetyRepository(runtime.directory)
         if args.safety_command == "status":
             return await repository.status()

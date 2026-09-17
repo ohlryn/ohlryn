@@ -46,6 +46,8 @@ def _registry() -> Registry:
         (schema["$id"], DRAFT202012.create_resource(schema))
         for schema in (
             _schema("live", "v1", "bot-config.schema.json"),
+            _schema("live", "v1", "live-config.schema.json"),
+            _schema("live", "v1", "strategy-config.schema.json"),
             *[_schema("shared", "v1", name) for name in _SHARED_SCHEMAS],
             *[_schema("backtest", "v1", name) for name in _BACKTEST_SCHEMAS],
         )
@@ -54,6 +56,10 @@ def _registry() -> Registry:
     # cross directories, so each is registered under the path it is written as
     # well as under its own id.
     relative = [
+        (
+            "./bot-config.schema.json",
+            DRAFT202012.create_resource(_schema("live", "v1", "bot-config.schema.json")),
+        ),
         (
             "../../backtest/v1/common.schema.json",
             DRAFT202012.create_resource(_schema("backtest", "v1", "common.schema.json")),
