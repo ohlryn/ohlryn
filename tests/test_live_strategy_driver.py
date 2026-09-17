@@ -2367,6 +2367,54 @@ async def test_the_open_position_cap_counts_what_the_strategy_already_holds() ->
     assert submitted == ()
 
 
+async def test_a_held_instrument_still_becomes_a_candidate_for_ranking() -> None:
+    """The backtest loop collects a candidate whether or not a pair is flat,
+    because exits resolve separately and ranking runs after every instrument
+    has been walked. Live has to build the same candidate set -- a held pair
+    that signals again belongs in it, even though the entry-stage skip for an
+    instrument that already has an open position still applies once ranking
+    has chosen an order, so this alone does not create a new entry.
+    """
+
+    seen: list[list[str]] = []
+
+    class _RecordingRankingStrategy(_RankingStrategy):
+        max_open_trades: int | None = None
+
+        async def rank_candidates(self, current_time, candidates):
+            seen.append(sorted(candidate.pair for candidate in candidates))
+            return await super().rank_candidates(current_time, candidates)
+
+    ledger = LivePositionLedger(MemoryTradeStore())
+    await ledger.apply_fill(
+        pair="AAA/USDT:USDT",
+        strategy_id=STRATEGY_ID,
+        side=OrderSide.BUY,
+        quantity=1.0,
+        price=100.0,
+        at=candles().index[0].to_pydatetime(),
+        order_id="seed",
+        client_order_id="seed",
+    )
+
+    frame = candles()
+    venue = ReplayVenue(frame)
+    venue.price_override = 100.0
+    book = _AlwaysEmpty()
+    driver = await _started(
+        venue,
+        frame,
+        book,
+        instruments=("AAA/USDT:USDT", "ZZZ/USDT:USDT"),
+        strategy_type=_RecordingRankingStrategy,
+    )
+    now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
+    submitted = await driver.on_tick(_context(venue, book, now, ledger=ledger))
+
+    assert seen == [["AAA/USDT:USDT", "ZZZ/USDT:USDT"]]
+    assert [command.intent.symbol for command in submitted] == ["ZZZ/USDT:USDT"]
+
+
 async def test_without_a_cap_every_ranked_candidate_is_taken_in_order() -> None:
     submitted = await _tick_ranking(instruments=("AAA/USDT:USDT", "ZZZ/USDT:USDT"), cap=None)
 

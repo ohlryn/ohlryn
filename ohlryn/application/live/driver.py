@@ -1913,6 +1913,14 @@ class LiveStrategyDriver:
         to exist -- which is the honest translation of an instant simulated fill
         into an order that has to be filled first.
 
+        A ranking strategy is asked for entry candidates whether or not this
+        instrument is flat: exits resolve inside this same call, and ranking
+        happens after every instrument has been walked, so a held pair must
+        stay comparable to the flat ones it is ranked against. ``_entry``
+        never places an order for a ranking strategy -- it only records a
+        candidate -- so calling it while a position is open cannot conflict
+        with the exit decided alongside it.
+
         Scaling and exiting a position this run already holds are not asked
         here. They are asked every tick, in ``_manage``, beside the stop and
         the target: they are answers about a position and the current price,
@@ -1921,8 +1929,10 @@ class LiveStrategyDriver:
         """
 
         price = float(await context.market.get_current_price(symbol))
+        if position is None or self._ranks:
+            entry_commands = await self._entry(context, symbol, row, price, closed_at)
         if position is None:
-            return await self._entry(context, symbol, row, price, closed_at)
+            return entry_commands
         return await self._exit(
             context, symbol, row, position, price, closed_at, stages=("signal",)
         )
