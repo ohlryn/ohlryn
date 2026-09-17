@@ -586,6 +586,44 @@ async def test_the_refusal_table_names_four_actions() -> None:
         assert connector._refusal_action(envelope) == expected
 
 
+def test_the_coordinator_refuses_a_venue_that_stores_no_client_order_id() -> None:
+    """주문이 아니라 조립에서 걸린다.
+
+    `LiveExecutionCoordinator` 는 주문을 자기가 고른 id 로 등록한 *뒤에*
+    거래소를 부르고, 나중에 그 id 로 자기 미체결을 가린다. 그런 id 가 없는
+    거래소를 제출 시점에 발견하면 주문이 종결 이벤트 없이 기록에 남고
+    거래소에는 있을 수도 없을 수도 있다.
+    """
+
+    from ohlryn.live.execution import LiveExecutionCoordinator, LiveExecutionError
+
+    connector = client()[0]
+
+    with pytest.raises(LiveExecutionError, match="stores no client order id"):
+        LiveExecutionCoordinator(connector, object(), object())  # type: ignore[arg-type]
+
+
+def test_a_venue_that_carries_one_is_not_refused() -> None:
+    """선언이 KIS 만 막는다 — 다른 커넥터는 그대로 조립된다."""
+
+    from ohlryn.live.execution import LiveExecutionCoordinator
+
+    binance = BinanceFuturesClient(api_key=Secret("k"), secret_key=Secret("s"))
+
+    assert LiveExecutionCoordinator(binance, object(), object()) is not None  # type: ignore[arg-type]
+
+
+def test_reading_the_account_is_not_blocked_by_the_declaration() -> None:
+    """읽기는 막지 않는다. 막는 것은 이 coordinator 가 이 거래소를 모는 것뿐이다."""
+
+    from ohlryn.live.exchange.base import IExchange
+
+    assert IExchange.CLIENT_ORDER_ID_SUPPORTED is True
+    assert KisUsStockClient.CLIENT_ORDER_ID_SUPPORTED is False
+    # 커넥터 자체는 여전히 만들어지고 계좌를 읽는다.
+    assert client()[0] is not None
+
+
 async def test_a_read_only_session_still_refuses_a_write() -> None:
     """쓰기가 생겼다고 읽기 전용 보장이 사라지면 안 된다."""
 

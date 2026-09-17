@@ -458,6 +458,26 @@ class LiveExecutionCoordinator:
         risk_manager: RiskManager | None = None,
         instrument_symbols: InstrumentSymbols | None = None,
     ) -> None:
+        # `getattr` with the same default `IExchange` declares, because this
+        # class is typed against the contract but not every caller subclasses
+        # it -- a duck-typed exchange is a venue that carries a client order
+        # id, which is every venue but the one that says otherwise.
+        if not getattr(type(exchange), "CLIENT_ORDER_ID_SUPPORTED", True):
+            # Refused here rather than at the first submission. This class
+            # registers an order under the id it chose before calling the
+            # venue, and finds its own resting orders by it afterwards -- so a
+            # venue that stores no such id is not a venue it can drive, and
+            # discovering that mid-submission leaves an order recorded with no
+            # terminal event while the venue may or may not hold one.
+            #
+            # Not refused at assembly: a connector like this is perfectly
+            # usable for reading an account, and for an order path that does
+            # not key by a chosen identifier. What cannot work is this
+            # coordinator over that venue, which is what this says.
+            raise LiveExecutionError(
+                f"{type(exchange).__name__} stores no client order id, and this coordinator "
+                "identifies every order by one; it cannot drive this venue"
+            )
         self._exchange = exchange
         self._repository = repository
         self._event_sink = event_sink

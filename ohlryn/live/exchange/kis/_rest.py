@@ -307,6 +307,11 @@ class KisUsStockClient(IExchange):
     MARGIN_SUPPORTED = False
     SHORT_SELLING_SUPPORTED = False
 
+    #: KIS carries no client order id. The order body names the account, the
+    #: venue, the ticker, a quantity and a price, and the only identifier that
+    #: comes back out is the venue's own ``ODNO``.
+    CLIENT_ORDER_ID_SUPPORTED = False
+
     #: Every market this connector reads settles in this one currency, which
     #: is what lets the balance sum rather than merely list.
     balance_currency: str = "USD"

@@ -442,6 +442,14 @@ That is also why the live candle driver does not run against this venue yet. It
 decides which resting orders are its own by `client_order_id`, and every order
 here would share the same empty one.
 
+The connector declares this: `CLIENT_ORDER_ID_SUPPORTED` is `False`. That is
+not a refusal to read the account — it says which *order machinery* can drive
+this venue. `LiveExecutionCoordinator` keys its whole order book by an
+identifier it chose, registers an order under that key before calling the
+venue, and finds its own resting orders by it afterwards, so it refuses a venue
+that stores no such id when it is built rather than when an order is submitted.
+An order path that identifies orders by the venue's own id is unaffected.
+
 **A write is never retried on the network.** A read that times out can be asked
 again for nothing; an order that times out may already be resting, and asking
 again places a second one. The two outcomes are reported apart, because the

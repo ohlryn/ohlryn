@@ -122,6 +122,21 @@ class IExchange(ABC):
     #: here" for every strategy that never intended to.
     SHORT_SELLING_SUPPORTED: ClassVar[bool] = True
 
+    CLIENT_ORDER_ID_SUPPORTED: ClassVar[bool] = True
+    """Whether this venue stores an identifier the caller chose for an order.
+
+    Most do, and a caller that sends one finds it again on every later read.
+    A venue that does not carries only its own order id, and a connector for
+    one refuses a `client_order_id` rather than echoing a value back from the
+    call that no subsequent read will ever carry.
+
+    `LiveExecutionCoordinator` needs one: it keys its whole order book by the
+    identifier it chose, registers an order under that key *before* the venue
+    is called, and finds its own resting orders by it afterwards. So declaring
+    `False` here is declaring that this coordinator cannot drive this venue,
+    and it says so when it is built rather than when an order is submitted.
+    """
+
     #: The settlement currency a consumer usually selects from ``get_balance``.
     balance_currency: str = "USDT"
 
