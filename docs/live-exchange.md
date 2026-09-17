@@ -460,6 +460,19 @@ session's bars sit outside regular hours. The connector reports what the venue
 reports; selecting a session belongs to the trading calendar. Dropping them
 here would make a live read disagree with the same instrument's stored history.
 
+### The price frame is measured, not transcribed
+
+A live `HDFSCNT0` frame carries **26 fields**, one more than the vendor's
+published column list: the subscription key arrives first, and the documented
+columns follow it. Every documented position is therefore off by one.
+
+Reading the list literally puts the session low where the last price belongs —
+a plausible number, close to the right one — and puts the subscription key
+where the ticker belongs, which makes every price-cache lookup miss while the
+socket stays open and says nothing. Both were found by comparing a real frame
+against `LOW <= LAST <= HIGH` and `PBID < PASK`, not by reading either
+document again.
+
 ### One socket, forty instruments
 
 The price stream carries at most 40 subscriptions per connection, and the

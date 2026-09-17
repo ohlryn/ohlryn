@@ -67,11 +67,17 @@ NOTICE_TR_ID: Final = {"real": "H0GSCNI0", "demo": "H0GSCNI9"}
 #: Per connection, and the vendor's own client raises rather than truncating.
 MAX_SUBSCRIPTIONS: Final = 40
 
-#: Field order of an ``HDFSCNT0`` body, as the vendor publishes it. Read by
-#: name below rather than by number, because the one bug worth not repeating
-#: here was reading a price out of position 1 — which is the quote's decimal
-#: count, not its price.
+#: Field order of an ``HDFSCNT0`` body, measured against a live frame on
+#: 2026-09-17 rather than taken from the vendor's column list.
+#:
+#: The two disagree, and the difference matters: a real frame carries the
+#: subscription key first and *then* the columns the vendor documents, so every
+#: documented position is off by one. Reading the vendor's list literally puts
+#: the session low where the last price should be — a plausible number, close
+#: to the right one, wrong in a way no fixture built from the same list could
+#: expose.
 _PRICE_COLUMNS: Final[tuple[str, ...]] = (
+    "RSYM",
     "SYMB",
     "ZDIV",
     "TYMD",
@@ -362,9 +368,6 @@ class KisStreamManager(BaseStreamManager):
         if not isinstance(row, dict) or "LAST" not in row:
             return None
         try:
-            # Position 10, by name. Reading the price out of position 1 would
-            # return the quote's decimal count instead, which is the shape of
-            # the bug this connector was ported away from.
             last = float(row["LAST"])
         except (TypeError, ValueError):
             return None

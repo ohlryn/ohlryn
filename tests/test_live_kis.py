@@ -1079,24 +1079,27 @@ def test_a_stream_needs_the_websockets_own_credential() -> None:
 
 def test_the_price_is_read_by_name_not_by_position() -> None:
     manager = _manager()
+    # Shaped like a measured frame (2026-09-17): the subscription key first,
+    # then the vendor's documented columns. 26 fields, not the documented 25.
     body = "^".join(
         [
-            "DNASAAPL",
-            "4",
-            "20260720",
-            "20260720",
-            "093500",
-            "20260720",
-            "223500",
-            "150.00",
-            "151.00",
-            "149.50",
-            "150.70",
+            "DNASAAPL",  # RSYM -- the subscription key, absent from the docs
+            "AAPL",  # SYMB
+            "4",  # ZDIV
+            "20260720",  # TYMD
+            "20260720",  # XYMD
+            "093500",  # XHMS -- exchange local
+            "20260720",  # KYMD
+            "223500",  # KHMS -- Korean
+            "150.00",  # OPEN
+            "151.00",  # HIGH
+            "149.50",  # LOW
+            "150.70",  # LAST
             "2",
             "1.20",
             "0.80",
-            "150.60",
-            "150.80",
+            "150.60",  # PBID
+            "150.80",  # PASK
             "300",
             "250",
             "1000",
@@ -1108,8 +1111,7 @@ def test_the_price_is_read_by_name_not_by_position() -> None:
             "1",
         ]
     )
-    frame = manager._parse_message(f"0|{_stream.PRICE_TR_ID}|001|{body}")
-    assert frame is not None
+    assert manager._parse_message(f"0|{_stream.PRICE_TR_ID}|001|{body}") is not None
 
     data = StreamData(
         stream="x",
@@ -1118,11 +1120,15 @@ def test_the_price_is_read_by_name_not_by_position() -> None:
     )
     mark = manager.parse_mark_price_stream(data)
 
-    # 150.70 is LAST, at position 10. Position 1 is the quote's decimal count,
-    # and reading the price from there would report this instrument at 4.
     assert mark is not None
+    # 150.70 is LAST at position 11 of a real frame. The vendor's column list
+    # puts it at 10, which is the session low -- a plausible number and the
+    # wrong one, which is why this is measured rather than transcribed.
     assert mark.price == 150.70
-    assert mark.symbol == "DNASAAPL"
+    # The plain ticker, not the subscription key: the price cache is read by
+    # clean_symbol, so DNASAAPL here would make every lookup miss and every
+    # price be fetched anyway with the socket open.
+    assert mark.symbol == "AAPL"
 
 
 def test_the_pushed_timestamp_is_the_exchanges_own() -> None:
