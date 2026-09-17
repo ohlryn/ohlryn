@@ -1,8 +1,12 @@
-"""KIS access tokens, and where a deployment is allowed to keep one.
+"""KIS access tokens and the separate approval key its websocket wants.
 
 A KIS access token lives about a day and the venue refuses to mint a new one
 more than once a minute, so a process that asks on every start is one restart
 away from being locked out of its own account.
+
+The websocket does not take that token at all: it takes an ``approval_key``
+issued by a different endpoint, which is why both live here rather than one
+being derived from the other.
 
 Where a token is *kept* between processes is a deployment's business, not this
 connector's. ``ohlryn.live`` never learns where a deployment keeps its secrets,
@@ -42,11 +46,7 @@ class KisAuthError(LiveError):
 
 
 class KisAuth:
-    """Holds a KIS access token and mints a new one when this one is spent.
-
-    The websocket's ``approval_key`` is a separate credential from a separate
-    endpoint and is not here, because nothing opens a socket at this stage.
-    """
+    """Holds a KIS access token and the websocket's separate approval key."""
 
     def __init__(
         self,
@@ -62,7 +62,9 @@ class KisAuth:
         self._token_cache_path = token_cache_path
         self._access_token: str | None = None
         self._expires_at: datetime | None = None
+        self._approval_key: str | None = None
         self._token_lock = asyncio.Lock()
+        self._approval_lock = asyncio.Lock()
 
     def invalidate_access_token(self) -> None:
         """Forget the current token so the next request mints a fresh one."""
@@ -99,6 +101,30 @@ class KisAuth:
             self._store_token(token, expires_at)
             logger.info("kis access token acquired, stated expiry %s", expires_at.isoformat())
             return token
+
+    async def approval_key(self, session: Any) -> str:
+        """The websocket's own credential, which the REST token cannot stand in for.
+
+        Minted once and kept: unlike the access token it carries no stated
+        expiry, so there is nothing to renew against.
+        """
+
+        async with self._approval_lock:
+            if self._approval_key is not None:
+                return self._approval_key
+            payload = {
+                "grant_type": "client_credentials",
+                "appkey": self._app_key.reveal(),
+                # Not a typo for ``appsecret``: this endpoint spells it
+                # ``secretkey`` and refuses a request using the other spelling.
+                "secretkey": self._app_secret.reveal(),
+            }
+            data = await self._post("/oauth2/Approval", payload, session)
+            key = data.get("approval_key")
+            if not isinstance(key, str) or not key:
+                raise KisAuthError("kis approval response carried no approval key")
+            self._approval_key = key
+            return key
 
     def has_valid_token(self) -> bool:
         """Whether a request can be signed without minting anything first."""

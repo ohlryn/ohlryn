@@ -37,6 +37,7 @@ _CREDENTIAL_KEYWORDS = {
     "app_key_env": "app_key",
     "app_secret_env": "app_secret",
     "account_no_env": "account_no",
+    "hts_id_env": "hts_id",
 }
 
 

@@ -86,6 +86,7 @@ _CREDENTIAL_FIELDS = frozenset(
         "app_key_env",
         "app_secret_env",
         "account_no_env",
+        "hts_id_env",
     }
 )
 _RUNTIME_FIELDS = frozenset(

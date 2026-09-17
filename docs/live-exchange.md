@@ -254,8 +254,15 @@ poll is one that competes with order submission for the same budget.
 A position is not fetched. `ORDER_TRADE_UPDATE` (Binance) and `order` (Bybit)
 carry fills, `LivePositionLedger.apply_fill` accumulates them, and
 `expectation()` reports the position they imply — *the account position implied
-by every strategy's durable ledger*. Manual and external orders are included,
-because both venues publish account-wide rather than per-key.
+by every strategy's durable ledger*.
+
+Both venues publish account-wide rather than per-key, so a manual or external
+order's fill **arrives** on the same socket. It is not accumulated: a fill that
+names no strategy cannot be attributed to one, and `LivePositionLedger` states
+that the external residual `Q_exchange - ΣQ_strategy` is advisory evidence
+which is never adopted. So what a push updates is the ledger of orders this run
+asked for; what an external order moved is visible as that residual, and only
+from a poll.
 
 Prices are the same shape: `MarkPriceCache` holds what the mark price stream
 pushed and `IExchange.with_prices` reads it before reaching for
@@ -407,6 +414,61 @@ and a run refuses to start against an adapter that does not take it. Under
 `ExchangeRateLimited` — a plain `ExchangeAPIError` for a refusal that was about
 request rate reads to the run as an account it cannot see, and after a couple
 of them the run halts its own entries.
+
+## What a KIS US stock account does and does not carry
+
+`KisUsStockClient` reads a Korea Investment & Securities overseas account for
+the three US markets — NASDAQ, NYSE and AMEX. It is a cash account, and it
+declares what that means rather than absorbing it: `MAX_ACCOUNT_LEVERAGE` is
+`1`, `MARGIN_SUPPORTED` and `SHORT_SELLING_SUPPORTED` are `False`, and Ohlryn
+enforces all three.
+
+### Candle history is a rolling window, and the minute one is short
+
+Measured against a live account on 2026-09-17, for AAPL:
+
+| Timeframe | Reaches back | Asked for more |
+| --- | --- | --- |
+| `5m` and every other minute timeframe | **about 34 days** | `KisHistoryUnavailable`, naming the earliest candle the venue would serve |
+| `1d` | at least five years (1,249 bars over 1,818 days) | served |
+
+The minute limit is the venue's, not a page size: asking three weeks back
+returns 2,688 bars, and five, seven and ten weeks back all refuse with the
+*same* boundary. A separately measured figure of about five weeks on
+2026-03-06 agrees, so this is stable rather than incidental.
+
+`fetch_ohlcv` refuses rather than returning the shorter frame the venue was
+willing to give. A silently short warmup is an indicator computed over a window
+nobody asked for, and it raises nothing on its own — which is the failure worth
+one exception. Nothing is quantised or padded to hide the boundary.
+
+Two consequences for a strategy:
+
+- **A daily strategy needs nothing else.** The window is not a constraint at
+  any warmup a live run would use.
+- **A minute strategy has to fit its warmup inside those 34 days**, or take its
+  warmup from somewhere else. Roughly 2,900 five-minute bars of regular hours,
+  or 6,700 including extended hours. Ohlryn has no second source wired in for
+  this today; `ohlryn.acquisition` owns stored history, and joining the two
+  would have to prove the candles agree where the sources meet rather than
+  assume it.
+
+### Extended hours arrive whether or not they were asked for
+
+KIS publishes minute candles from about 04:00 to 19:00 ET, so roughly half of a
+session's bars sit outside regular hours. The connector reports what the venue
+reports; selecting a session belongs to the trading calendar. Dropping them
+here would make a live read disagree with the same instrument's stored history.
+
+### One socket, forty instruments
+
+The price stream carries at most 40 subscriptions per connection, and the
+execution-notice stream takes one more — it is subscribed with the account's
+HTS id rather than per instrument, so one subscription covers every order and
+leaves 39 for prices. Asking for more raises
+`KisSubscriptionLimitReached`. A universe larger than that runs without the
+stream rather than with part of it: half the instruments pushed and the rest
+silently stale is indistinguishable, downstream, from a quiet market.
 
 ## Related
 

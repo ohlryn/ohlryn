@@ -202,6 +202,24 @@ class ConnectionManager:
                 except Exception as exc:
                     await self._fail_unless_stale(epoch_at_send, "send", exc)
 
+    async def send_pong(self, payload: str = "") -> None:
+        """Answer a venue keepalive with a pong frame.
+
+        A protocol-level reply rather than a message, for a venue whose
+        keepalive is a ping it wants ponged instead of a heartbeat it wants
+        echoed. It takes the same lock and the same staleness check as
+        :meth:`send_message`, because a pong written to a socket that has
+        already been replaced is the same failure.
+        """
+
+        async with self._send_lock:
+            if self.websocket and self.state == ConnectionState.CONNECTED:
+                epoch_at_send = self._connection_epoch
+                try:
+                    await self.websocket.pong(payload.encode())
+                except Exception as exc:
+                    await self._fail_unless_stale(epoch_at_send, "pong", exc)
+
     async def receive_message(self) -> str | None:
         """Return the next frame, or ``None`` once the connection is gone."""
 

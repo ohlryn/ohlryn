@@ -19,10 +19,11 @@ the way a futures venue would answer would be wrong:
   connector that logged and returned would turn "this venue cannot do that"
   into "this venue did that", which is the failure the live runner's margin
   binding exists to prevent.
-- **Minute history is a rolling window**, about five weeks wide as measured on
-  2026-03-06. Asking for a cursor older than that returns a short frame rather
-  than a refusal, so this connector raises instead of handing back a window the
-  caller did not ask for.
+- **Minute history is a rolling window**, measured at about 34 days against a
+  live account on 2026-09-17 and at about five weeks on 2026-03-06. Asking for a
+  cursor older than that returns a short frame rather than a refusal, so this
+  connector raises instead of handing back a window the caller did not ask for.
+  The daily series has no such limit — five years came back on the same account.
 
 Everything here is a read. Order submission, cancellation and the fill ledger
 are refusals, and stay refusals until the order path is designed.
@@ -59,7 +60,13 @@ from ohlryn.live.exchange.kis._master import (
     KisInstrument,
     KisSymbolMaster,
 )
+from ohlryn.live.exchange.kis._stream import (
+    NOTICE_TR_ID,
+    KisStreamManager,
+    price_stream_name,
+)
 from ohlryn.live.exchange.rate_limit import AsyncRateLimiter
+from ohlryn.live.exchange.stream import MarketStreamBinding, OrderStreamBinding
 from ohlryn.live.models import (
     AccountBalance,
     ExchangeExecution,
@@ -271,6 +278,9 @@ class KisUsStockClient(IExchange):
     widening a list of market codes here.
     """
 
+    #: ``hts_id`` is not here: it is only needed for the execution-notice
+    #: stream, which is an accelerator, and requiring it would refuse to
+    #: build a connector that reads the account perfectly well without one.
     REQUIRED_CREDENTIALS = ("app_key", "app_secret", "account_no")
     INSTRUMENT_CATALOG_SUPPORTED = False
 
@@ -292,6 +302,7 @@ class KisUsStockClient(IExchange):
         app_secret: Secret,
         account_no: Secret,
         *,
+        hts_id: Secret | None = None,
         environment: KisEnvironment | None = None,
         testnet: bool = False,
         token_cache_path: Path | None = None,
@@ -305,6 +316,9 @@ class KisUsStockClient(IExchange):
                 raise TypeError(f"{name} must be a Secret value")
         if environment is not None and testnet:
             raise ValueError("state either environment or testnet, not both")
+        if hts_id is not None and not isinstance(hts_id, Secret):
+            raise TypeError("hts_id must be a Secret value")
+        self._hts_id = hts_id
         self.name = "kis"
         # ``testnet`` is the word the live wiring uses for "a rehearsal
         # endpoint", and KIS has one: the paper gateway. ``environment`` stays
@@ -322,6 +336,7 @@ class KisUsStockClient(IExchange):
             token_cache_path=token_cache_path,
         )
         self._master = KisSymbolMaster()
+        self._stream_approval_key: str | None = None
         self.async_session: Any = None
         self.rate_limiter = AsyncRateLimiter(
             max_calls=(
@@ -371,6 +386,10 @@ class KisUsStockClient(IExchange):
             await self._claim_budget("/oauth2/tokenP", wait=True)
             await self._auth.access_token(self.async_session)
             await self._master.load(self.async_session)
+            # The socket's credential, minted here so a caller that opens a
+            # stream does not pay for a round trip mid-run.
+            await self._claim_budget("/oauth2/Approval", wait=True)
+            self._stream_approval_key = await self._auth.approval_key(self.async_session)
             if self.environment is KisEnvironment.DEMO:
                 # The unfilled-order read is the one account endpoint whose
                 # paper transaction id the vendor does not document, and the
@@ -834,6 +853,11 @@ class KisUsStockClient(IExchange):
         - **The window is asserted, not approximated.** If ``since`` reaches
           past what KIS retains, this raises :class:`KisHistoryUnavailable`
           rather than returning the shorter frame the venue was willing to give.
+          For minute timeframes that boundary sits about 34 days back; the daily
+          series reaches years. The limit is read from what the venue answers
+          rather than held as a constant here, because a number hardcoded to
+          today's window would be wrong the day KIS changes it — and wrong in
+          the direction that refuses history the venue would have served.
         """
 
         if limit <= 0:
@@ -1135,6 +1159,69 @@ class KisUsStockClient(IExchange):
             exec_quote=_float(row.get("ft_ccld_amt3")),
             time_in_force=TimeInForce.GTC,
             updated_at=_exchange_local_time(row, order_id=order_id),
+        )
+
+    # ---- streams ---------------------------------------------------------
+
+    def order_stream(self) -> OrderStreamBinding:
+        """The account's execution notices, which need the account's HTS id.
+
+        Subscribed with that id rather than with an instrument, so one
+        subscription covers every order on the account and costs one slot of the
+        socket's cap rather than one per instrument.
+
+        Refused rather than skipped when the id is absent. A stream is an
+        accelerator and a run without one is correct, so the caller catches
+        this and polls — but it has to be told, because a binding that silently
+        carried nothing would report a venue as pushing fills it never sends.
+        """
+
+        if self._stream_approval_key is None:
+            raise UnsupportedOperation(
+                "kis websocket needs an approval key; call initialize() first"
+            )
+        if self._hts_id is None:
+            raise UnsupportedOperation(
+                "kis execution notices are subscribed with the account's HTS id; "
+                "state it as the venue credential hts_id_env to use this stream"
+            )
+        transaction = NOTICE_TR_ID[self.environment.value]
+        return OrderStreamBinding(
+            manager=KisStreamManager(
+                approval_key=self._stream_approval_key,
+                testnet=self.environment is KisEnvironment.DEMO,
+            ),
+            order_events=(transaction,),
+            subscriptions=(f"{transaction}:{self._hts_id.reveal()}",),
+        )
+
+    def market_stream(self, symbols: Sequence[str]) -> MarketStreamBinding:
+        """The price feed, and which stream carries which instrument.
+
+        Built from the instrument master rather than from the symbols as given,
+        because the venue spells an instrument on this socket as ``D`` plus its
+        market plus its ticker — and which market a ticker is on is exactly what
+        the master is for.
+
+        A caller reaching this before :meth:`initialize` gets the master's
+        refusal, not an empty mapping: a binding that silently carried no
+        streams would report every price as needing a fetch.
+        """
+
+        if self._stream_approval_key is None:
+            raise UnsupportedOperation(
+                "kis websocket needs an approval key; call initialize() first"
+            )
+        streams = {}
+        for symbol in symbols:
+            instrument = self._instrument(symbol)
+            streams[symbol] = price_stream_name(instrument.realtime_symbol)
+        return MarketStreamBinding(
+            manager=KisStreamManager(
+                approval_key=self._stream_approval_key,
+                testnet=self.environment is KisEnvironment.DEMO,
+            ),
+            mark_price_streams=streams,
         )
 
     # ---- what this stage does not do -------------------------------------

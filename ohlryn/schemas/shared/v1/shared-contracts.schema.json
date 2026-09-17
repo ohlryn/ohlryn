@@ -110,6 +110,9 @@
         },
         "account_no_env": {
           "$ref": "#/$defs/envName"
+        },
+        "hts_id_env": {
+          "$ref": "#/$defs/envName"
         }
       },
       "additionalProperties": false,

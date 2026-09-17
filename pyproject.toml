@@ -38,12 +38,17 @@ download = [
 # breaking change in a websocket client.
 live = [
   "aiohttp>=3.12,<4",
+  # KIS encrypts its execution-notice frames with AES-256-CBC and hands the key
+  # over in the subscription response. There is no AES in the stdlib, and the
+  # cipher is the venue's choice rather than ours.
+  "cryptography>=43,<47",
   "orjson>=3.11,<4",
   "requests>=2.32,<3",
   "websockets>=15,<17",
 ]
 test = [
   "aiohttp>=3.12,<4",
+  "cryptography>=43,<47",
   "httpx>=0.28,<1",
   "httpx2>=2,<3",
   "jsonschema>=4.22,<5",

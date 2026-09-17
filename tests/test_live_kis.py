@@ -6,6 +6,7 @@ the read-only claim is proved by the suite rather than asserted in a comment.
 
 from __future__ import annotations
 
+import base64
 import copy
 import stat
 from datetime import UTC, datetime
@@ -27,10 +28,12 @@ from ohlryn.live import (
     OrderSide,
     OrderStatus,
     Secret,
+    StreamData,
     UnsupportedOperation,
 )
-from ohlryn.live.exchange.kis import _rest
+from ohlryn.live.exchange.kis import _rest, _stream
 from ohlryn.live.exchange.kis._auth import KisAuth, KisAuthError
+from ohlryn.live.exchange.kis._stream import KisStreamManager, KisSubscriptionLimitReached
 from tests._kis_fixtures import (
     WRITE_PATHS,
     FakeKisSession,
@@ -49,6 +52,10 @@ PRICE = "/uapi/overseas-price/v1/quotations/price"
 DAILY = "/uapi/overseas-price/v1/quotations/dailyprice"
 MINUTE = "/uapi/overseas-price/v1/quotations/inquire-time-itemchartprice"
 HISTORY = "/uapi/overseas-stock/v1/trading/inquire-ccnl"
+
+
+async def _noop(*_a, **_k) -> None:
+    return None
 
 
 @pytest.fixture
@@ -960,6 +967,7 @@ def test_a_bot_config_can_name_this_venue_and_assemble(
     monkeypatch.setenv("KIS_APP_KEY", "app-key")
     monkeypatch.setenv("KIS_APP_SECRET", "app-secret")
     monkeypatch.setenv("KIS_ACCOUNT_NO", "12345678-01")
+    monkeypatch.setenv("KIS_HTS_ID", "hts-id")
     document = with_strategy()
     # 기존 venue 블록을 그대로 두고 이름과 자격 증명만 갈아끼운다 -- 나머지
     # 필드가 무엇을 요구하는지는 이 테스트의 관심이 아니다.
@@ -971,6 +979,10 @@ def test_a_bot_config_can_name_this_venue_and_assemble(
         "app_key_env": "KIS_APP_KEY",
         "app_secret_env": "KIS_APP_SECRET",
         "account_no_env": "KIS_ACCOUNT_NO",
+        # The execution-notice stream's credential, through the document rather
+        # than through a constructor: this is the path an operator uses, and the
+        # schema allowing a field the reader rejects would only show up here.
+        "hts_id_env": "KIS_HTS_ID",
     }
     # 현금 계좌라 레버리지 1 을 넘는 선언은 조립에서 거부된다.
     document["account"]["margin"]["max_leverage"] = 1
@@ -1050,3 +1062,408 @@ async def test_closing_releases_the_session() -> None:
 
     assert fake.closed is True
     assert connector.async_session is None
+
+
+# ---- the price stream ----------------------------------------------------
+
+
+def _manager() -> KisStreamManager:
+    return KisStreamManager(approval_key="test-approval-key")
+
+
+def test_a_stream_needs_the_websockets_own_credential() -> None:
+    # The REST bearer token is not accepted on this socket.
+    with pytest.raises(ValueError, match="approval key"):
+        KisStreamManager(approval_key="")
+
+
+def test_the_price_is_read_by_name_not_by_position() -> None:
+    manager = _manager()
+    body = "^".join(
+        [
+            "DNASAAPL",
+            "4",
+            "20260720",
+            "20260720",
+            "093500",
+            "20260720",
+            "223500",
+            "150.00",
+            "151.00",
+            "149.50",
+            "150.70",
+            "2",
+            "1.20",
+            "0.80",
+            "150.60",
+            "150.80",
+            "300",
+            "250",
+            "1000",
+            "70000",
+            "10500000",
+            "0",
+            "0",
+            "1.5",
+            "1",
+        ]
+    )
+    frame = manager._parse_message(f"0|{_stream.PRICE_TR_ID}|001|{body}")
+    assert frame is not None
+
+    data = StreamData(
+        stream="x",
+        timestamp=0,
+        data=dict(zip(_stream._PRICE_COLUMNS, body.split("^"), strict=False)),
+    )
+    mark = manager.parse_mark_price_stream(data)
+
+    # 150.70 is LAST, at position 10. Position 1 is the quote's decimal count,
+    # and reading the price from there would report this instrument at 4.
+    assert mark is not None
+    assert mark.price == 150.70
+    assert mark.symbol == "DNASAAPL"
+
+
+def test_the_pushed_timestamp_is_the_exchanges_own() -> None:
+    row = {"SYMB": "DNASAAPL", "LAST": "150.70", "XYMD": "20260720", "XHMS": "093500"}
+    mark = _manager().parse_mark_price_stream(StreamData(stream="x", timestamp=1, data=row))
+
+    # 09:35 EDT is 13:35 UTC. The frame carries the Korean pair too, which is
+    # what makes reading the local one unambiguous.
+    assert mark is not None
+    assert mark.timestamp == int(datetime(2026, 7, 20, 13, 35, tzinfo=UTC).timestamp() * 1000)
+
+
+def test_a_frame_that_is_not_a_price_is_not_read_as_one() -> None:
+    manager = _manager()
+
+    assert manager.parse_mark_price_stream(StreamData(stream="x", timestamp=0, data={})) is None
+    assert manager.parse_order_streams(StreamData(stream="x", timestamp=0, data={})) == []
+
+
+def test_a_keepalive_is_told_apart_from_data() -> None:
+    manager = _manager()
+
+    assert manager._parse_message('{"header":{"tr_id":"PINGPONG"}}') == {
+        "kind": "keepalive",
+        "raw": '{"header":{"tr_id":"PINGPONG"}}',
+    }
+    assert manager._parse_message("nonsense") is None
+
+
+def test_data_frames_are_not_decoded_as_json() -> None:
+    # Trying JSON first would throw on every push, since a data frame is
+    # pipe-delimited and only control frames are JSON.
+    frame = _manager()._parse_message("0|HDFSCNT0|001|DNASAAPL^4^x")
+
+    assert frame == {"kind": "data", "tr_id": "HDFSCNT0", "body": "DNASAAPL^4^x"}
+
+
+def test_an_instrument_is_spelled_the_way_this_socket_wants() -> None:
+    # Measured against the real master on 2026-09-17: AAPL's realtime name is
+    # NASAAPL, and the vendor subscribes it as DNASAAPL.
+    assert _stream.price_stream_name("nasaapl") == "HDFSCNT0:DNASAAPL"
+    # A class share keeps its slash all the way through: the master spells it
+    # BRK/B and streams it as NYSBRK/B.
+    assert _stream.price_stream_name("NYSBRK/B") == "HDFSCNT0:DNYSBRK/B"
+
+
+def test_an_instrument_with_no_realtime_name_cannot_be_subscribed() -> None:
+    # Assembling one from market and ticker would be guessing at a spelling the
+    # venue publishes, so an instrument missing it says so.
+    with pytest.raises(ValueError, match="realtime name"):
+        _stream.price_stream_name("")
+
+
+def test_one_socket_carries_the_number_the_vendor_documents() -> None:
+    # 40, and the vendor's own client raises above it. 41 was an off-by-one in
+    # the implementation this connector was ported away from.
+    assert _stream.MAX_SUBSCRIPTIONS == 40
+
+
+async def test_more_instruments_than_one_socket_carries_is_a_refusal() -> None:
+    manager = _manager()
+    manager.connection_manager.send_message = _noop  # type: ignore[method-assign]
+    for index in range(40):
+        await manager.subscribe(f"HDFSCNT0:DNAS{index:04d}")
+
+    # Not a log line and a dropped instrument: that would leave some prices
+    # pushed and the rest silently stale, and nothing downstream can tell a
+    # quiet instrument from an unsubscribed one.
+    with pytest.raises(KisSubscriptionLimitReached, match="without the stream"):
+        await manager.subscribe("HDFSCNT0:DNASOVER")
+
+
+async def test_resubscribing_what_is_already_on_does_not_consume_the_cap() -> None:
+    manager = _manager()
+    manager.connection_manager.send_message = _noop  # type: ignore[method-assign]
+    for index in range(40):
+        await manager.subscribe(f"HDFSCNT0:DNAS{index:04d}")
+
+    await manager.subscribe("HDFSCNT0:DNAS0000")
+
+
+def test_a_stream_name_in_no_known_shape_is_refused() -> None:
+    import asyncio
+
+    with pytest.raises(ValueError, match="TR_ID:KEY"):
+        asyncio.get_event_loop_policy().new_event_loop().run_until_complete(
+            _manager().subscribe("HDFSCNT0")
+        )
+
+
+async def test_the_connector_hands_out_a_binding_built_from_the_master() -> None:
+    connector, _ = await initialized_client()
+
+    binding = connector.market_stream(("AAPL", "SPY/USD:USD"))
+
+    # The market comes from the master, because which market a ticker is on is
+    # exactly what this socket's spelling needs and the caller does not say.
+    assert set(binding.mark_price_streams) == {"AAPL", "SPY/USD:USD"}
+    assert all(name.startswith("HDFSCNT0:D") for name in binding.mark_price_streams.values())
+
+
+async def test_a_binding_asked_for_before_initialize_refuses() -> None:
+    connector, _ = client()
+
+    with pytest.raises(UnsupportedOperation, match="approval key"):
+        connector.market_stream(("AAPL",))
+
+
+async def test_a_subscribe_acknowledgement_confirms_what_was_pending() -> None:
+    manager = _manager()
+    manager.connection_manager.send_message = _noop  # type: ignore[method-assign]
+    await manager.subscribe("HDFSCNT0:DNASAAPL")
+    assert manager.subscription_manager.pending_subscriptions
+
+    # A control frame is JSON, and it is acknowledged by naming the stream
+    # rather than by echoing the request id.
+    await manager._handle_exchange_message(
+        manager._parse_message(
+            '{"header":{"tr_id":"HDFSCNT0","tr_key":"DNASAAPL"},'
+            '"body":{"msg_cd":"OPSP0000","msg1":"SUBSCRIBE SUCCESS"}}'
+        )
+        or {}
+    )
+
+    assert not manager.subscription_manager.pending_subscriptions
+    assert "HDFSCNT0:DNASAAPL" in manager.subscription_manager.active_subscriptions
+
+
+async def test_a_keepalive_is_answered_with_a_pong_frame() -> None:
+    manager = _manager()
+    ponged: list[str] = []
+
+    async def record(payload: str = "") -> None:
+        ponged.append(payload)
+
+    manager.connection_manager.send_pong = record  # type: ignore[method-assign]
+
+    await manager._handle_exchange_message({"kind": "keepalive", "raw": "PINGPONG"})
+
+    # A protocol pong, not a message: KIS pings and wants the frame back.
+    assert ponged == ["PINGPONG"]
+
+
+# ---- execution notices ---------------------------------------------------
+
+_NOTICE_KEY = "0123456789abcdef0123456789abcdef"
+_NOTICE_IV = "abcdef9876543210"
+
+
+def _notice_body(**overrides: str) -> str:
+    row = dict.fromkeys(_stream._NOTICE_COLUMNS, "")
+    row.update(
+        {
+            "CUST_ID": "hts-id",
+            "ACNT_NO": "12345678",
+            "ODER_NO": "0000000009",
+            "SELN_BYOV_CLS": "02",
+            "STCK_SHRN_ISCD": "SPY",
+            "CNTG_QTY": "3",
+            "CNTG_UNPR": "500.25",
+            "STCK_CNTG_HOUR": "103000",
+            "CNTG_YN": "2",
+            "RFUS_YN": "0",
+            "ODER_QTY": "3",
+        }
+    )
+    row.update(overrides)
+    return "^".join(row[name] for name in _stream._NOTICE_COLUMNS)
+
+
+def _encrypted(body: str) -> str:
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+    pad = 16 - (len(body.encode()) % 16)
+    padded = body.encode() + bytes([pad]) * pad
+    encryptor = Cipher(
+        algorithms.AES(_NOTICE_KEY.encode()), modes.CBC(_NOTICE_IV.encode())
+    ).encryptor()
+    return base64.b64encode(encryptor.update(padded) + encryptor.finalize()).decode()
+
+
+def _raw_block(plaintext: bytes) -> str:
+    """Encrypt exactly these bytes, padding and all, so a decrypt sees them."""
+
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+    encryptor = Cipher(
+        algorithms.AES(_NOTICE_KEY.encode()), modes.CBC(_NOTICE_IV.encode())
+    ).encryptor()
+    return base64.b64encode(encryptor.update(plaintext) + encryptor.finalize()).decode()
+
+
+def _notice_manager() -> KisStreamManager:
+    manager = KisStreamManager(approval_key="test-approval-key")
+    manager._notice_key = _NOTICE_KEY
+    manager._notice_iv = _NOTICE_IV
+    return manager
+
+
+def test_the_cipher_arrives_in_the_subscription_response() -> None:
+    manager = KisStreamManager(approval_key="test-approval-key")
+    assert manager._notice_key is None
+
+    frame = manager._parse_message(
+        '{"header":{"tr_id":"H0GSCNI0","tr_key":"hts-id"},'
+        '"body":{"msg_cd":"OPSP0000","output":{"key":"'
+        + _NOTICE_KEY
+        + '","iv":"'
+        + _NOTICE_IV
+        + '"}}}'
+    )
+    assert frame is not None
+    import asyncio
+
+    asyncio.get_event_loop_policy().new_event_loop().run_until_complete(
+        manager._handle_control(frame)
+    )
+
+    assert (manager._notice_key, manager._notice_iv) == (_NOTICE_KEY, _NOTICE_IV)
+
+
+def test_an_encrypted_notice_is_decrypted_and_read() -> None:
+    manager = _notice_manager()
+
+    frame = manager._parse_message(f"1|H0GSCNI0|001|{_encrypted(_notice_body())}")
+
+    assert frame is not None
+    row = dict(zip(_stream._NOTICE_COLUMNS, frame["body"].split("^"), strict=False))
+    orders = manager.parse_order_streams(StreamData(stream="x", timestamp=0, data=row))
+
+    assert len(orders) == 1
+    assert (orders[0].symbol, orders[0].exec_qty, orders[0].price) == ("SPY", 3.0, 500.25)
+    assert orders[0].side is OrderSide.BUY
+    assert orders[0].status is OrderStatus.FILLED
+    # The frame reports this fill, and the coordinator accumulates.
+    assert orders[0].last_fill_qty == 3.0
+
+
+def test_an_encrypted_frame_before_the_key_is_reported_not_skipped(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    manager = KisStreamManager(approval_key="test-approval-key")
+
+    with caplog.at_level("ERROR"):
+        assert manager._parse_message(f"1|H0GSCNI0|001|{_encrypted(_notice_body())}") is None
+
+    # Dropping it quietly would lose a fill with nothing saying so. The reason
+    # is asserted, not just the None: a decryption that threw would also answer
+    # None, and the two need different operator responses.
+    assert "before handing over its key" in caplog.text
+
+
+def test_a_notice_that_reports_no_fill_is_not_read_as_one() -> None:
+    manager = _notice_manager()
+
+    for row in (
+        _notice_body(CNTG_YN="1"),
+        _notice_body(RFUS_YN="1"),
+        _notice_body(CNTG_QTY="0"),
+    ):
+        data = dict(zip(_stream._NOTICE_COLUMNS, row.split("^"), strict=False))
+        # An acceptance and a refusal both arrive on this stream. Reading either
+        # as a fill would credit a position with shares nothing matched.
+        assert manager.parse_order_streams(StreamData(stream="x", timestamp=0, data=data)) == []
+
+
+def test_a_partial_fill_is_not_reported_as_complete() -> None:
+    manager = _notice_manager()
+    row = dict(
+        zip(
+            _stream._NOTICE_COLUMNS,
+            _notice_body(CNTG_QTY="1", ODER_QTY="3").split("^"),
+            strict=False,
+        )
+    )
+
+    orders = manager.parse_order_streams(StreamData(stream="x", timestamp=0, data=row))
+
+    assert orders[0].status is OrderStatus.PARTIALLY_FILLED
+
+
+def test_an_unknown_notice_side_raises_rather_than_moving_a_position_wrongly() -> None:
+    manager = _notice_manager()
+    row = dict(
+        zip(_stream._NOTICE_COLUMNS, _notice_body(SELN_BYOV_CLS="09").split("^"), strict=False)
+    )
+
+    with pytest.raises(ValueError, match="notice buy/sell code"):
+        manager.parse_order_streams(StreamData(stream="x", timestamp=0, data=row))
+
+
+def test_padding_that_describes_nothing_is_refused() -> None:
+    from ohlryn.live.exchange.kis._crypto import decrypt_notice
+
+    with pytest.raises(ValueError, match="describes nothing"):
+        decrypt_notice(_NOTICE_KEY, _NOTICE_IV, _raw_block(b"\x00" * 16))
+
+
+def test_padding_that_is_inconsistent_is_refused() -> None:
+    from ohlryn.live.exchange.kis._crypto import decrypt_notice
+
+    # Last byte says three bytes of padding, and the two before it disagree.
+    # The length check alone would let this through and return a body with
+    # trailing bytes that then become a field.
+    with pytest.raises(ValueError, match="inconsistent"):
+        decrypt_notice(_NOTICE_KEY, _NOTICE_IV, _raw_block(b"A" * 13 + b"\x01\x02\x03"))
+
+
+async def test_the_notice_stream_needs_the_accounts_hts_id() -> None:
+    connector, _ = await initialized_client()
+
+    # Refused rather than handed back empty: a binding carrying nothing would
+    # report a venue as pushing fills it never sends.
+    with pytest.raises(UnsupportedOperation, match="hts_id_env"):
+        connector.order_stream()
+
+
+async def test_a_run_that_states_the_hts_id_gets_one_account_wide_subscription() -> None:
+    session = FakeKisSession()
+    connector = KisUsStockClient(
+        app_key=Secret("k"),
+        app_secret=Secret("s"),
+        account_no=Secret("12345678-01"),
+        hts_id=Secret("hts-id"),
+    )
+    connector.async_session = session
+    await connector.initialize()
+
+    binding = connector.order_stream()
+
+    # One subscription for the whole account, so it costs one slot of the cap
+    # rather than one per instrument.
+    assert binding.order_events == ("H0GSCNI0",)
+    assert binding.subscriptions == ("H0GSCNI0:hts-id",)
+
+
+def test_an_hts_id_must_be_a_secret() -> None:
+    with pytest.raises(TypeError, match="hts_id"):
+        KisUsStockClient(
+            app_key=Secret("k"),
+            app_secret=Secret("s"),
+            account_no=Secret("12345678-01"),
+            hts_id="plain",  # type: ignore[arg-type]
+        )

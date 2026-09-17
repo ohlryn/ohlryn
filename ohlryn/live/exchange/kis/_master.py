@@ -85,6 +85,14 @@ class KisInstrument:
     symbol: str
     market: str
     """Short market code — ``NAS``, ``NYS`` or ``AMS``."""
+    realtime_symbol: str
+    """How the venue names this instrument on its websocket, e.g. ``NASAAPL``.
+
+    Taken from the master rather than assembled from market and ticker. They
+    happen to agree today — including for a class share, which the master spells
+    ``BRK/B`` and streams as ``NYSBRK/B`` — but the venue publishes the stream
+    name, so the venue's value is the one to send.
+    """
     price_decimals: int | None
     """Decimal places the venue quotes this instrument's price in."""
     order_quantity_unit: float | None
@@ -187,7 +195,9 @@ class KisSymbolMaster:
 
     @staticmethod
     def _parse(payload: bytes, market: str) -> dict[str, KisInstrument]:
-        member = f"{market.upper()}mst.cod"
+        # Measured against the real archive: the member is upper-cased whole,
+        # not just the market prefix.
+        member = f"{market}mst.cod".upper()
         try:
             with zipfile.ZipFile(io.BytesIO(payload)) as archive, archive.open(member) as handle:
                 text = io.TextIOWrapper(handle, encoding="cp949", errors="replace")
@@ -208,6 +218,7 @@ class KisSymbolMaster:
             instruments[symbol] = KisInstrument(
                 symbol=symbol,
                 market=market,
+                realtime_symbol=(row.get("realtime_symbol") or "").strip().upper(),
                 price_decimals=_optional_int(row.get("float_position")),
                 # One number has to cover both directions, so the stricter
                 # side wins: a quantity below either unit is refused on that

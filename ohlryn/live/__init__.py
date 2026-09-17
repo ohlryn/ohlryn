@@ -42,6 +42,8 @@ from ohlryn.live.exchange.kis import (
     KisEnvironment,
     KisInstrument,
     KisMasterUnavailable,
+    KisStreamManager,
+    KisSubscriptionLimitReached,
     KisUsStockClient,
 )
 from ohlryn.live.exchange.rate_limit import AsyncRateLimiter
@@ -154,6 +156,8 @@ __all__ = [
     "KisMasterUnavailable",
     "KisUsStockClient",
     "KisRateLimited",
+    "KisStreamManager",
+    "KisSubscriptionLimitReached",
     "LiveDependencyError",
     "LiveError",
     "OrderSubmissionError",

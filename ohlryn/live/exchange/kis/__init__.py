@@ -9,6 +9,11 @@ from ohlryn.live.exchange.kis._master import (
     KisSymbolMaster,
 )
 from ohlryn.live.exchange.kis._rest import KisEnvironment, KisUsStockClient
+from ohlryn.live.exchange.kis._stream import (
+    MAX_SUBSCRIPTIONS,
+    KisStreamManager,
+    KisSubscriptionLimitReached,
+)
 
 __all__ = [
     "KisAuth",
@@ -17,5 +22,8 @@ __all__ = [
     "KisInstrument",
     "KisMasterUnavailable",
     "KisUsStockClient",
+    "KisStreamManager",
+    "KisSubscriptionLimitReached",
     "KisSymbolMaster",
+    "MAX_SUBSCRIPTIONS",
 ]

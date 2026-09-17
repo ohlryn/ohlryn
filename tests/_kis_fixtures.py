@@ -28,7 +28,9 @@ WRITE_PATHS = (
     "/uapi/overseas-stock/v1/trading/daytime-order",
 )
 
-_CREDENTIAL_PATHS = ("/oauth2/tokenP",)
+#: The two endpoints that mint credentials: the REST token and the
+#: websocket's separate approval key. Every other POST is a write.
+_CREDENTIAL_PATHS = ("/oauth2/tokenP", "/oauth2/Approval")
 
 MASTER_HOST = "new.real.download.dws.co.kr"
 
@@ -39,12 +41,14 @@ MASTER_HOST = "new.real.download.dws.co.kr"
 #: while the parser looked at new ones, and every master test would still pass.
 _MASTER_WIDTH = 24
 _SYMBOL_COLUMN = 4
+_REALTIME_COLUMN = 5
 _FLOAT_POSITION_COLUMN = 10
 _BID_SIZE_COLUMN = 13
 _ASK_SIZE_COLUMN = 14
 
 assert len(_MASTER_COLUMNS) == _MASTER_WIDTH
 assert _MASTER_COLUMNS.index("symbol") == _SYMBOL_COLUMN
+assert _MASTER_COLUMNS.index("realtime_symbol") == _REALTIME_COLUMN
 assert _MASTER_COLUMNS.index("float_position") == _FLOAT_POSITION_COLUMN
 assert _MASTER_COLUMNS.index("bid_order_size") == _BID_SIZE_COLUMN
 assert _MASTER_COLUMNS.index("ask_order_size") == _ASK_SIZE_COLUMN
@@ -73,13 +77,14 @@ def master_archive(
     for symbol, float_position, order_size in instruments:
         row = [""] * _MASTER_WIDTH
         row[_SYMBOL_COLUMN] = symbol
+        row[_REALTIME_COLUMN] = f"{market.upper()}{symbol.upper()}"
         row[_FLOAT_POSITION_COLUMN] = float_position
         row[_BID_SIZE_COLUMN] = order_size
         row[_ASK_SIZE_COLUMN] = order_size
         lines.append("\t".join(row))
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w") as archive:
-        archive.writestr(f"{market.upper()}mst.cod", "\n".join(lines).encode("cp949"))
+        archive.writestr(f"{market}mst.cod".upper(), "\n".join(lines).encode("cp949"))
     return buffer.getvalue()
 
 
@@ -111,6 +116,10 @@ class FakeResponse:
 
 def token_response(expires: str = "2099-01-01 00:00:00") -> FakeResponse:
     return FakeResponse({"access_token": "test-token", "access_token_token_expired": expires})
+
+
+def approval_response(key: str = "test-approval-key") -> FakeResponse:
+    return FakeResponse({"approval_key": key})
 
 
 def refusal(msg_cd: str, msg1: str = "refused") -> FakeResponse:
@@ -179,13 +188,13 @@ class FakeKisSession:
         path = _path_of(url)
         if path not in _CREDENTIAL_PATHS:
             raise VenueWriteAttempted(f"read-only connector sent POST {path}")
-        if path == "/oauth2/tokenP":
-            self.requests.append({"method": "POST", "path": path, **kwargs})
-            queue = self._responses.get(path)
-            # A queued token response wins, so a test can say what the venue
-            # answers about expiry instead of watching its fixture be ignored.
-            return queue.pop(0) if queue else token_response()
-        return self._serve("POST", url, kwargs)
+        self.requests.append({"method": "POST", "path": path, **kwargs})
+        queue = self._responses.get(path)
+        # A queued response wins, so a test can say what the venue answers
+        # about expiry instead of watching its fixture be ignored.
+        if queue:
+            return queue.pop(0)
+        return token_response() if path == "/oauth2/tokenP" else approval_response()
 
     def _serve(self, method: str, url: str, kwargs: dict[str, Any]) -> FakeResponse:
         path = _path_of(url)
@@ -248,6 +257,7 @@ __all__ = [
     "FakeKisSession",
     "FakeResponse",
     "VenueWriteAttempted",
+    "approval_response",
     "client",
     "initialized_client",
     "load",
