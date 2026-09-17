@@ -7,7 +7,11 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 
-_CANONICAL_ID = re.compile(r"[A-Z0-9]+/(?P<quote>[A-Z0-9]+):(?P=quote)")
+#: BASE is unconstrained beyond the separators themselves -- a real exchange
+#: lists tickers outside A-Z0-9, such as Binance's CJK-named perpetuals (e.g.
+#: 币安人生/USDT:USDT). QUOTE stays uppercase alphanumeric because it is a
+#: currency code, not a ticker.
+_CANONICAL_ID = re.compile(r"[^/:\s]+/(?P<quote>[A-Z0-9]+):(?P=quote)")
 
 
 @dataclass(slots=True)
@@ -35,8 +39,8 @@ class InstrumentSymbols:
             if _CANONICAL_ID.fullmatch(canonical) is None:
                 raise ValueError(
                     "configured instrument id must use Ohlryn canonical naming "
-                    "BASE/QUOTE:QUOTE for a linear perpetual with uppercase "
-                    f"alphanumeric currency codes: {canonical!r}"
+                    "BASE/QUOTE:QUOTE for a linear perpetual, with QUOTE an "
+                    f"uppercase alphanumeric currency code: {canonical!r}"
                 )
             wire = venue_symbol(canonical)
             for alias in (canonical, wire):

@@ -160,6 +160,10 @@ class ReplayVenue(IExchange):
         # A price a check states directly, for the cases that are about what
         # the driver does at a price rather than about the series.
         self.price_override: float | None = None
+        # Exchange lot-size constraints a check states directly, for the cases
+        # that are about an amount too small for the venue to accept.
+        self.min_order_quantity_override: float | None = None
+        self.min_notional_value_override: float | None = None
         # A venue that publishes one more candle every time it is asked. It is
         # how a whole series is walked by a process whose clock is the real
         # one: every candle these dates carry closed months ago, so what
@@ -192,10 +196,10 @@ class ReplayVenue(IExchange):
     # ---- instrument constraints -----------------------------------------
 
     def get_min_order_quantity(self, symbol: str) -> float | None:
-        return None
+        return self.min_order_quantity_override
 
     def get_min_notional_value(self, symbol: str) -> float | None:
-        return None
+        return self.min_notional_value_override
 
     def get_price_precision(self, symbol: str) -> int | None:
         return 8

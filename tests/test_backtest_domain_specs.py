@@ -558,6 +558,26 @@ def test_strategy_instruments_fail_fast_against_new_schema(instruments, message)
         load_backtest_spec(json.dumps(payload))
 
 
+def test_a_bare_instrument_id_outside_ascii_alphanumeric_is_still_canonical():
+    """A real exchange ticker is not always uppercase A-Z0-9.
+
+    Binance lists CJK-named perpetuals (e.g. 币安人生/USDT:USDT) alongside its
+    ordinary ones. Only QUOTE is a currency code and stays constrained; BASE is
+    whatever the exchange calls the instrument.
+    """
+    from ohlryn.config import load_backtest_spec, parse_jsonc
+
+    payload = parse_jsonc(_complete_config())
+    payload["strategies"][0]["instruments"] = ["币安人生/USDT:USDT"]
+
+    spec = load_backtest_spec(json.dumps(payload))
+
+    (instrument,) = spec.instruments
+    assert instrument.id == "币安人生/USDT:USDT"
+    assert instrument.currency == "币安人生"
+    assert instrument.settlement_currency == "USDT"
+
+
 def test_strategy_instrument_ids_key_is_refused_with_migration_guidance():
     from ohlryn.config import SpecValidationError, load_backtest_spec, parse_jsonc
 

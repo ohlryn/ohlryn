@@ -1787,6 +1787,51 @@ class _RetryingReductionStrategy(_ScalingStrategy):
         )
 
 
+class _EquityReadingStrategy(_ScalingStrategy):
+    """Records the equity the executor offers while deciding on an adjustment."""
+
+    seen_equity: list[float] = []
+
+    async def adjust_trade_position(
+        self,
+        current_time,
+        trade,
+        current_rate,
+        current_profit,
+        min_stake=None,
+        max_stake=None,
+        **kwargs,
+    ):
+        type(self).seen_equity.append(self.executor.get_equity())
+        return self.add_stake
+
+
+async def test_get_equity_reflects_unrealized_profit_marked_this_tick() -> None:
+    """The mark-to-market total a resize decision would need, not the realized one.
+
+    get_capital -- unchanged here -- would answer with only what has settled.
+    A position entered at 100 and marked at 130 this tick carries 30 of
+    unrealized profit that belongs in equity but not in realized capital.
+    """
+
+    _EquityReadingStrategy.seen_equity = []
+    frame = candles()
+    venue = ReplayVenue(frame)
+    venue.price_override = 130.0
+    book = _AlwaysEmpty()
+    ledger = await _holding(frame)
+    _EquityReadingStrategy.add_stake = 100.0
+    _EquityReadingStrategy.max_position_adjustments = None
+    driver = await _started(venue, frame, book, strategy_type=_EquityReadingStrategy)
+    now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
+
+    await driver.on_tick(_context(venue, book, now, ledger=ledger))
+
+    assert _EquityReadingStrategy.seen_equity == [
+        pytest.approx(driver._executor.get_capital() + 30.0)
+    ]
+
+
 async def test_a_strategy_may_scale_into_the_position_it_holds() -> None:
     """분할 진입: the add is an order on the same side, not reduce-only."""
 
@@ -1876,6 +1921,50 @@ async def test_the_adjustment_cap_counts_what_the_position_has_been_through() ->
     assert len(await _tick_scaling(add_stake=100.0, cap=1)) == 1
 
 
+async def test_an_addition_past_available_capital_is_skipped() -> None:
+    """An increase is margin-checked the way the backtest executor already is.
+
+    A strategy's own answer was previously the only limit an addition ever
+    met here; live had no equivalent of the backtest's own refusal to let an
+    increase exceed what the account has free.
+    """
+
+    frame = candles()
+    venue = ReplayVenue(frame)
+    venue.price_override = 100.0
+    book = _AlwaysEmpty()
+    ledger = await _holding(frame)
+    _ScalingStrategy.add_stake = 100.0
+    _ScalingStrategy.max_position_adjustments = None
+    driver = await _started(venue, frame, book, strategy_type=_ScalingStrategy)
+    # The held position already commits 100; capital of 150 leaves only 50
+    # free, less than the 100 this addition asks for.
+    driver._executor.current_capital = 150.0
+    now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
+
+    assert await driver.on_tick(_context(venue, book, now, ledger=ledger)) == ()
+
+
+async def test_an_addition_below_the_venues_minimum_order_is_skipped() -> None:
+    """A resize plan is not yet a legal order; the venue has the last word."""
+
+    frame = candles()
+    venue = ReplayVenue(frame)
+    venue.price_override = 100.0
+    venue.min_order_quantity_override = 10.0
+    book = _AlwaysEmpty()
+    ledger = await _holding(frame)
+    # 1.0 stake at price 100 sizes to 0.01 units, well under the venue's
+    # declared 10-unit minimum order quantity.
+    _ScalingStrategy.add_stake = 1.0
+    _ScalingStrategy.max_position_adjustments = None
+    driver = await _started(venue, frame, book, strategy_type=_ScalingStrategy)
+    driver._executor.current_capital = 10_000.0
+    now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
+
+    assert await driver.on_tick(_context(venue, book, now, ledger=ledger)) == ()
+
+
 async def test_a_round_trip_that_ended_is_announced_before_the_next_is_decided() -> None:
     """`after_close_position` is what a strategy hears when a trade finished.
 
@@ -1932,6 +2021,10 @@ async def _tick_scaling(
     _ScalingStrategy.add_stake = add_stake
     _ScalingStrategy.max_position_adjustments = cap
     driver = await _started(venue, frame, book, strategy_type=_ScalingStrategy)
+    # The venue this fixture starts from reports no balance, so capital binds
+    # to zero; an addition is margin-checked now, and a scaling test is not
+    # about that limit, so it is given room to add freely.
+    driver._executor.current_capital = 10_000.0
     now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
     return await driver.on_tick(_context(venue, book, now, ledger=ledger))
 

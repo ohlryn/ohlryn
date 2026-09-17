@@ -169,6 +169,41 @@ def test_one_instrument_being_decided_does_not_hide_another_instruments_position
     assert executor.has_position("B/USDT")
 
 
+def test_a_mark_a_later_tick_fails_to_refresh_is_not_dropped() -> None:
+    """A pair whose price read fails this tick keeps its last known mark.
+
+    ``mark`` is called with only what a tick managed to read, not the whole
+    of what is held, so it has to merge into the snapshot rather than replace
+    it -- otherwise a single failed read would zero that pair's unrealized
+    profit out of equity instead of leaving it at its last known value.
+    """
+
+    from datetime import UTC, datetime
+
+    from ohlryn.application.live.driven_services import DriverTradeExecutor
+    from ohlryn.models.trade import PositionSide, Trade
+
+    executor = DriverTradeExecutor(1_000.0)
+    trade = Trade(
+        pair="A/USDT",
+        entry_date=datetime(2024, 1, 1, tzinfo=UTC),
+        entry_price=100.0,
+        side=PositionSide.LONG,
+        stake_amount=100.0,
+        amount=1.0,
+        leverage=1,
+        current_amount=1.0,
+        strategy_id="s",
+    )
+    executor.observe("A/USDT", trade)
+
+    executor.mark({"A/USDT": 110.0})
+    assert executor.get_equity() == pytest.approx(1_000.0 + 10.0)
+
+    executor.mark({})  # this tick's read of A/USDT failed
+    assert executor.get_equity() == pytest.approx(1_000.0 + 10.0)
+
+
 def test_a_strategy_cannot_read_candles_before_the_run_has_a_venue() -> None:
     """The refusal says what happened, rather than an AttributeError on None."""
 

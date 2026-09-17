@@ -22,7 +22,13 @@ def test_unknown_external_symbol_passes_through_unchanged() -> None:
 
 @pytest.mark.parametrize(
     "canonical",
-    ["BTC/USDT:USDT", "1000PEPE/USDT:USDT"],
+    [
+        "BTC/USDT:USDT",
+        "1000PEPE/USDT:USDT",
+        # Binance lists perpetuals whose ticker is not uppercase alphanumeric,
+        # e.g. a CJK-named meme perpetual. Only QUOTE is a currency code.
+        "币安人生/USDT:USDT",
+    ],
 )
 def test_configured_ids_accept_ohlryn_canonical_pair_naming(canonical: str) -> None:
     symbols = InstrumentSymbols.bind((canonical,), _wire_symbol)
@@ -41,6 +47,7 @@ def test_configured_ids_accept_ohlryn_canonical_pair_naming(canonical: str) -> N
         "/USDT",
         "DOGE/USDT:",
         "DOGE/USDT:USDT-260927",
+        "DOGE USDT/USDT:USDT",
     ],
 )
 def test_configured_ids_require_ohlryn_canonical_pair_naming(canonical: str) -> None:

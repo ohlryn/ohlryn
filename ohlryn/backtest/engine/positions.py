@@ -208,6 +208,10 @@ class PositionManager:
         # does not hold reaches this path.
         self._external_cash_delta = 0.0
         self.current_trades: dict[str, Trade | None] = {}
+        # Refreshed once a candle, by `mark`, before any strategy is asked
+        # anything -- so every callback this candle reads the same moment's
+        # prices rather than whichever pairs had been visited so far.
+        self._current_prices: dict[str, float] = {}
         self.repository = repository
         self.equity_curve: list[dict] = []
         self.market_type = market_type
@@ -815,8 +819,16 @@ class PositionManager:
 
         requested_amount = (stake_amount / execution_price) * trade.leverage / trade.multiplier
 
-        # A reduce larger than the position becomes a full close.
-        if requested_amount >= trade.current_amount:
+        # A reduce larger than the position becomes a full close. Quantity and
+        # stake are tracked independently -- quantity by this reduce's own
+        # execution price, stake by the dollar amount requested -- so they do
+        # not stay proportional once price has moved since entry. Checking
+        # only quantity let a sequence of dollar-sized reduces at a rising
+        # price outrun current_stake_amount before current_amount ever
+        # reached zero, leaving the position's remaining stake negative and
+        # every cost this trade booked afterward signed by that negative
+        # number instead of the executed price gap alone.
+        if requested_amount >= trade.current_amount or stake_amount >= trade.current_stake_amount:
             closed_trade = await self.close_position(
                 trade.pair, price, timestamp, strategy_id=trade.strategy_id
             )
@@ -945,6 +957,20 @@ class PositionManager:
 
         return self.current_capital + unrealized_pnl
 
+    def mark(self, prices: dict[str, float]) -> None:
+        """Snapshot this candle's prices for `get_equity` to read.
+
+        A strategy asks for its equity from inside a callback, not from the
+        loop, so it has no candle-wide prices dict to pass in the way
+        `get_total_equity` takes one. This is that dict, kept until the next
+        candle marks over it.
+        """
+        self._current_prices = prices
+
+    def get_equity(self, strategy_id: str | None = None) -> float:
+        """Realized capital plus unrealized profit at the last marked prices."""
+        return self.get_total_equity(self._current_prices)
+
 
 class EnsemblePositionManager(PositionManager):
     """Hold an independent position per strategy on the same pair."""
@@ -991,6 +1017,26 @@ class EnsemblePositionManager(PositionManager):
             return self.current_capital
         weight = self.strategy_weights.get(strategy_id, 1.0)
         return self.current_capital * weight
+
+    def get_equity(self, strategy_id: str | None = None) -> float:
+        """A strategy's weighted capital plus unrealized profit on its own positions.
+
+        Unrealized profit is not weighted the way capital is: it is real
+        money sitting in this strategy's own open positions, keyed by
+        `(pair, strategy_id)`, not a share of a pool every strategy draws on.
+        """
+        if strategy_id is None:
+            return self.get_total_equity(self._current_prices)
+        weight = self.strategy_weights.get(strategy_id, 1.0)
+        unrealized_pnl = 0.0
+        for (pair, sid), trade in self.current_trades.items():
+            if sid != strategy_id or trade is None or not trade.is_open:
+                continue
+            price = self._current_prices.get(pair)
+            if price is None:
+                continue
+            unrealized_pnl += trade.calculate_unrealized_pnl(price)
+        return self.current_capital * weight + unrealized_pnl
 
     def get_position(self, pair: str, strategy_id: str | None = None) -> Trade | None:
         assert strategy_id is not None, "strategy_id must be provided"

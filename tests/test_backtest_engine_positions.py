@@ -35,6 +35,69 @@ def make_epm(
     )
 
 
+def test_equity_is_realized_capital_plus_unrealized_profit_at_the_marked_price() -> None:
+    """A single-strategy manager's equity is its own get_total_equity, marked."""
+
+    async def exercise() -> None:
+        pm = PositionManager(
+            initial_capital=1000.0,
+            commission_rate=0.0,
+            slippage_rate=0.0,
+            market_type=MarketType.CRYPTO,
+            repository=InMemoryRepository(),
+        )
+        await pm.open_position("BTC/USDT", PositionSide.LONG, 100.0, TS, 200.0)
+
+        pm.mark({"BTC/USDT": 110.0})
+
+        assert pm.get_equity() == pytest.approx(pm.current_capital + 20.0)
+
+    asyncio.run(exercise())
+
+
+def test_equity_omits_a_pair_the_last_mark_did_not_cover() -> None:
+    """A missing mark degrades the same way get_total_equity already does."""
+
+    async def exercise() -> None:
+        pm = PositionManager(
+            initial_capital=1000.0,
+            commission_rate=0.0,
+            slippage_rate=0.0,
+            market_type=MarketType.CRYPTO,
+            repository=InMemoryRepository(),
+        )
+        await pm.open_position("BTC/USDT", PositionSide.LONG, 100.0, TS, 200.0)
+
+        assert pm.get_equity() == pytest.approx(pm.current_capital)
+
+    asyncio.run(exercise())
+
+
+def test_ensemble_equity_counts_only_the_asking_strategys_own_positions() -> None:
+    """One strategy's equity is not moved by another strategy's open position.
+
+    Capital is weighted the way get_capital already weights it -- it is a
+    shared pool -- but unrealized profit is not: it sits in a position keyed
+    to one strategy, not a share of the pool every strategy draws on.
+    """
+
+    async def exercise() -> None:
+        epm = make_epm(initial_capital=2000.0, strategy_weights={"A": 0.5, "B": 0.5})
+        await epm.open_position("BTC/USDT", PositionSide.LONG, 100.0, TS, 200.0, strategy_id="A")
+        await epm.open_position("ETH/USDT", PositionSide.LONG, 50.0, TS, 100.0, strategy_id="B")
+
+        epm.mark({"BTC/USDT": 110.0, "ETH/USDT": 40.0})
+
+        # A: +20 on its own position, none of B's -20.
+        assert epm.get_equity("A") == pytest.approx(epm.current_capital * 0.5 + 20.0)
+        # B: -20 on its own position, none of A's +20.
+        assert epm.get_equity("B") == pytest.approx(epm.current_capital * 0.5 - 20.0)
+        # The account total sees both.
+        assert epm.get_equity() == pytest.approx(epm.current_capital + 20.0 - 20.0)
+
+    asyncio.run(exercise())
+
+
 def test_decrease_beyond_holding_closes_the_ensemble_position() -> None:
     """A reduce past the holding closes it instead of failing on the book key."""
 

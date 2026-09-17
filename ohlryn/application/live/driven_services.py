@@ -239,6 +239,10 @@ class DriverTradeExecutor:
     def __init__(self, capital: float) -> None:
         self.current_capital = capital
         self._positions: dict[str, Trade] = {}
+        # Refreshed once a tick, by `mark`, before any instrument is decided --
+        # so a strategy's equity reads one tick's prices rather than whatever
+        # the walk across instruments has fetched so far.
+        self._current_prices: dict[str, float] = {}
 
     def observe(self, pair: str, position: Trade | None) -> None:
         """Record what one instrument holds, without forgetting the others.
@@ -256,11 +260,45 @@ class DriverTradeExecutor:
     def get_capital(self, strategy_id: str | None = None) -> float:
         return self.current_capital
 
+    def mark(self, prices: Mapping[str, float]) -> None:
+        """Record this tick's prices for `get_equity` to read.
+
+        Merged rather than replaced: a pair whose read failed this tick keeps
+        its last known price instead of dropping out of equity as if it had
+        no unrealized profit or loss.
+        """
+        self._current_prices.update(prices)
+
+    def get_equity(self, strategy_id: str | None = None) -> float:
+        """Realized capital plus unrealized profit on positions held here.
+
+        Marked at the last prices this tick read: a position on an instrument
+        this walk has not reached yet is marked at its previous tick's price,
+        which a backtest never has to do because every pair's candle is
+        already known at once. See the strategy contract for that difference.
+        """
+        unrealized_pnl = 0.0
+        for pair, trade in self._positions.items():
+            price = self._current_prices.get(pair)
+            if price is None:
+                continue
+            unrealized_pnl += trade.calculate_unrealized_pnl(price)
+        return self.current_capital + unrealized_pnl
+
     def has_position(self, pair: str) -> bool:
         return pair in self._positions
 
     def get_position(self, pair: str) -> Trade | None:
         return self._positions.get(pair)
+
+    def get_used_margin(self) -> float:
+        """Stake committed across this run's own open positions.
+
+        Not part of the public strategy contract -- it is the same margin
+        check the backtest engine already makes on its own executor before
+        letting an increase through, not a number a strategy asks for.
+        """
+        return sum(trade.current_stake_amount for trade in self._positions.values())
 
 
 class UnboundDataProvider:

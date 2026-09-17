@@ -246,10 +246,15 @@ preserves the positional constructor shape. The engine sets `risk_manager` and
 The surfaces below are described rather than counted, for the reason given at the
 top of this page.
 
-- `TradeExecutor` exposes weighted `get_capital`, raw `current_capital`, and
-  `has_position`. Executable strategy source directly reads raw capital and
-  position state but does not call `executor.get_trades`; concrete executor-only
-  access remains a migration risk and new code should use the protocol surface.
+- `TradeExecutor` exposes weighted `get_capital`, raw `current_capital`,
+  `get_equity`, and `has_position`. `get_capital` is realized capital only;
+  `get_equity` adds unrealized profit on the asking strategy's own open
+  positions, marked at the last prices the engine read -- every pair's at
+  once in a backtest candle, one instrument at a time as a live tick walks
+  them, so a pair not yet visited this tick answers from its previous mark.
+  Executable strategy source directly reads raw capital and position state
+  but does not call `executor.get_trades`; concrete executor-only access
+  remains a migration risk and new code should use the protocol surface.
 - `DataProvider` exposes defensive OHLCV and analyzed DataFrames plus
   self-contained immutable point-in-time latest-bar mappings.
   `OpenInterestProvider`, `TakerVolumeProvider`, and `FundingRateProvider` are

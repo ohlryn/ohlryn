@@ -13,7 +13,7 @@
     },
     "instrumentId": {
       "type": "string",
-      "pattern": "^[A-Z0-9]+/[A-Z0-9]+(:[A-Z0-9]+)?$"
+      "pattern": "^[^/:\\s]+/[A-Z0-9]+(:[A-Z0-9]+)?$"
     },
     "strategyPayload": {
       "type": "object",

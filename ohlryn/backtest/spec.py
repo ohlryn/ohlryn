@@ -34,9 +34,13 @@ _OPAQUE_PROFILE_FIELDS = frozenset({"data", "workspace"})
 #: match: BASE/QUOTE for spot, BASE/QUOTE:QUOTE for a linear perpetual. This is
 #: the same shape already codified for live venue ids -- an id outside it does
 #: not carry enough information to derive currency/type from, so it stays on
-#: the full object form rather than guessing.
+#: the full object form rather than guessing. BASE is unconstrained beyond the
+#: separators themselves: a real exchange lists tickers outside A-Z0-9, such as
+#: Binance's CJK-named perpetuals (e.g. 币安人生/USDT:USDT). QUOTE and the
+#: settlement suffix stay uppercase alphanumeric because they are currency
+#: codes, not tickers.
 _CANONICAL_INSTRUMENT_ID = re.compile(
-    r"^(?P<base>[A-Z0-9]+)/(?P<quote>[A-Z0-9]+)(:(?P<settlement>[A-Z0-9]+))?$"
+    r"^(?P<base>[^/:\s]+)/(?P<quote>[A-Z0-9]+)(:(?P<settlement>[A-Z0-9]+))?$"
 )
 
 
@@ -653,9 +657,9 @@ def _derive_instrument_from_id(instrument_id: str, label: str) -> InstrumentSpec
     if match is None:
         raise SpecValidationError(
             f"{label} bare instrument id {instrument_id!r} must be canonical "
-            "BASE/QUOTE or BASE/QUOTE:QUOTE (uppercase alphanumeric currency codes); "
-            "use the full instrument object to state an id outside that form or to "
-            "declare currency, type, or multiplier explicitly"
+            "BASE/QUOTE or BASE/QUOTE:QUOTE, with QUOTE an uppercase alphanumeric "
+            "currency code; use the full instrument object to state an id outside "
+            "that form or to declare currency, type, or multiplier explicitly"
         )
     quote = match.group("quote")
     settlement = match.group("settlement")

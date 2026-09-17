@@ -143,6 +143,23 @@ def test_the_schema_root_matches_the_one_config_authoring_surface() -> None:
     assert set(margin["properties"]) == {"policy", "max_leverage", "short_enabled"}
 
 
+def test_instrument_id_pattern_accepts_a_non_ascii_exchange_ticker() -> None:
+    """A real exchange lists tickers outside A-Z0-9; only QUOTE is a currency code.
+
+    Binance's CJK-named perpetuals (e.g. 币安人生/USDT:USDT) are traded, real
+    instruments -- the published pattern has to admit them rather than only the
+    uppercase-alphanumeric shape most tickers happen to have.
+    """
+    schema = _load_schema("common.schema.json")["$defs"]["instrumentId"]
+    validator = Draft202012Validator(schema)
+
+    assert validator.is_valid("币安人生/USDT:USDT")
+    assert validator.is_valid("BTC/USDT:USDT")
+    assert not validator.is_valid("BTC/usdt:USDT")
+    assert not validator.is_valid("/USDT")
+    assert not validator.is_valid("BTC USDT/USDT")
+
+
 def test_schema_and_runtime_accept_open_margin_permissions_by_default() -> None:
     payload = json.loads((FIXTURE_ROOT / "valid" / "complete.json").read_text(encoding="utf-8"))
     payload["account"]["margin"] = {"policy": "cross"}

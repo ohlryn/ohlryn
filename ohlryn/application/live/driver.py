@@ -89,6 +89,7 @@ from ohlryn.live import (
     CONDITIONAL_ORDER_TYPES,
     ExecutionOrderRole,
     ExecutionOrderSnapshot,
+    IExchange,
     InstrumentCatalogSnapshot,
     OrderIntent,
     OrderSide,
@@ -778,6 +779,7 @@ class LiveStrategyDriver:
         # under the same parameters -- which is the order the backtest applies
         # a schedule in too.
         self._apply_schedule()
+        await self._mark_open_positions(context)
         commands: list[OrderCommand] = []
         for symbol in self._instrument_ids:
             self._strategy = self._strategy_by_instrument[symbol]
@@ -800,6 +802,29 @@ class LiveStrategyDriver:
         if self._candidates:
             commands.extend(await self._rank_and_enter(context))
         return tuple(commands)
+
+    async def _mark_open_positions(self, context: LiveContext) -> None:
+        """Snapshot this tick's price for every pair this strategy holds.
+
+        Read once, before any instrument is decided, so ``get_equity`` answers
+        from one tick's prices rather than whatever the walk across
+        instruments happens to have fetched by the time it is asked. A price
+        read that fails leaves that one pair out of this tick's snapshot;
+        ``mark`` keeps its previous price rather than dropping it, the same
+        degrade a delisted pair gets in the backtest.
+        """
+
+        prices: dict[str, float] = {}
+        for position in context.ledger.positions_of(self.strategy_id):
+            try:
+                prices[position.pair] = float(await context.market.get_current_price(position.pair))
+            except Exception:
+                logger.exception(
+                    "strategy %s could not read %s's price to mark equity this tick",
+                    self.strategy_id,
+                    position.pair,
+                )
+        self._executor.mark(prices)
 
     async def _rank_and_enter(self, context: LiveContext) -> tuple[OrderCommand, ...]:
         """Choose between the instruments that signalled together, then enter.
@@ -1278,6 +1303,11 @@ class LiveStrategyDriver:
             )
 
         held = context.ledger.position(symbol, self.strategy_id)
+        # Observed before the position is asked anything about itself: a
+        # callback this tick reads this tick's own holding, not last tick's,
+        # and that includes get_equity, which sums unrealized profit over
+        # exactly what has been observed so far.
+        self._executor.observe(symbol, held)
         if held is not None:
             # A driven strategy's lifecycle callbacks have the same analyzed
             # frame available here that they have in a backtest.  This matters
@@ -1977,6 +2007,15 @@ class LiveStrategyDriver:
         stake, tag = answered if isinstance(answered, tuple) else (answered, None)
         if stake is None or not stake:
             return ()
+        if stake > 0:
+            # The backtest executor already refuses an increase past what the
+            # account has free; live had no equivalent, so a strategy's own
+            # answer was the only limit an addition ever met here.
+            available = (
+                self._executor.get_capital(self.strategy_id) - self._executor.get_used_margin()
+            )
+            if stake > available:
+                return ()
         resolved = self._resolved(
             await self._strategy.get_adjust_order(
                 current_time=self._now,
@@ -1991,6 +2030,8 @@ class LiveStrategyDriver:
         adjust_price = price if resolved.limit_price is None else resolved.limit_price
         amount = _entry_amount(abs(stake), adjust_price, position.leverage)
         if amount is None:
+            return ()
+        if _below_exchange_minimum(context.market, symbol, amount, adjust_price):
             return ()
         adding = stake > 0
         return self._place(
@@ -2656,6 +2697,29 @@ def _entry_amount(stake: object, price: float, leverage: float) -> float | None:
         return None
     amount = (stake / price) * leverage
     return amount if amount > 0 and math.isfinite(amount) else None
+
+
+def _below_exchange_minimum(market: IExchange, symbol: str, amount: float, price: float) -> bool:
+    """Whether an adjustment this small cannot reach the venue as a real order.
+
+    A resize a strategy asks for is a plan, not yet a legal order -- the venue
+    still gets the last word on whether an amount is tradable at all. Placing
+    it anyway either gets rejected outright or, worse, rounds to a size the
+    strategy never asked for. Declared to a nonexistent minimum answers
+    ``None`` here, and ``None`` never rules an amount out.
+    """
+
+    min_quantity = market.get_min_order_quantity(symbol)
+    if min_quantity is not None and amount < min_quantity:
+        return True
+    min_notional = market.get_min_notional_value(symbol)
+    if min_notional is not None and amount * price < min_notional:
+        return True
+    try:
+        rounded = float(market.round_amount(symbol, amount))
+    except Exception:
+        return False
+    return rounded <= 0
 
 
 def _as_utc(value: Any) -> datetime:

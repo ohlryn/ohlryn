@@ -1368,6 +1368,10 @@ class Backtester:
                         high_prices[pair] = float(cache.high[key][ci])
                         break
 
+            # Marked before anything below can ask a strategy anything, so
+            # get_equity reads this candle's prices rather than last candle's.
+            self.executor.mark(prices)
+
             # Known funding accrual is part of the account state used for risk
             # resolution, so it settles before anything reads equity.
             if self._apply_funding_fee:

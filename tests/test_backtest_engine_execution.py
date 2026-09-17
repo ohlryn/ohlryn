@@ -19,6 +19,8 @@ from _engine_backtest import (
     _WeightedRunStrategy,
 )
 
+from ohlryn.models.trade import PositionEffect
+
 
 def test_a_grid_level_the_candle_reaches_opens_a_position_without_an_entry_signal():
     # The ladder is its own entry path: a strategy that only rests levels still
@@ -295,3 +297,64 @@ def test_equity_is_marked_on_everything_a_position_has_added():
     assert added[0].nr_of_successful_entries == 2
     assert plain[0].nr_of_successful_entries == 1
     assert added_equity["equity"].iloc[-1] > plain_equity["equity"].iloc[-1]
+
+
+class _DollarReducingStrategy(_EnterThenExitStrategy):
+    """Reduce by a fixed dollar amount on every candle after entry, never exiting."""
+
+    position_adjustment_enable = True
+    max_position_adjustments: int | None = None
+    reduce_stake = 20.0
+    reduce_count = 6
+
+    async def calculate_exit_trend(self, pair, dataframe):
+        rows = dataframe.copy()
+        rows["exit_long"] = 0
+        return rows
+
+    async def adjust_trade_position(
+        self,
+        current_time,
+        trade,
+        current_rate,
+        current_profit,
+        min_stake=None,
+        max_stake=None,
+        **kwargs,
+    ):
+        n = trade.nr_of_successful_entries + trade.nr_of_successful_exits - 1
+        if n >= self.reduce_count:
+            return None
+        return -self.reduce_stake
+
+
+def test_a_reduce_that_would_carry_stake_below_zero_closes_instead():
+    """Quantity and dollar stake drift apart once price moves, so both must gate.
+
+    A reduce is promoted to a full close when the requested quantity exceeds
+    what remains -- but quantity is tracked at each reduce's own execution
+    price while stake is a flat dollar subtraction, so a strategy repeatedly
+    reducing by the same dollar amount while price rises can drain the
+    position's dollar stake to zero and past it long before the quantity
+    check would ever fire. What remained then read as negative stake, and
+    every cost the next order booked read as negative slippage with it.
+    """
+
+    # Six dollar-sized reduces at a steadily rising price: the position's
+    # stake is exhausted by the sixth (100 - 6*20 == -20), well before its
+    # quantity is, so the pre-fix quantity-only gate never caught it.
+    prices = [100.0, 100.0] + [
+        200.0 + 50.0 * i for i in range(_DollarReducingStrategy.reduce_count + 1)
+    ]
+    engine = _build(_DollarReducingStrategy, prices, slippage_rate=0.0007, commission_rate=0.0001)
+
+    trades, _ = engine.run()
+
+    (trade,) = trades
+    assert all(order.slippage >= 0 for order in trade.orders)
+    assert all(order.stake_amount >= 0 for order in trade.orders)
+    # The would-be sixth reduce is promoted to a close instead of a reduce
+    # that would have carried the position's stake below zero.
+    assert [order.position_effect for order in trade.orders] == (
+        [PositionEffect.OPEN] + [PositionEffect.REDUCE] * 4 + [PositionEffect.CLOSE]
+    )
