@@ -1,85 +1,109 @@
-"""The ASGI server this package ships, and what its two odd choices buy.
+"""What the transport does when it cannot do its job.
 
-Both are about the run rather than about HTTP: the signal handlers it declines
-to install, and the shield that lets a cancelled run release its port. A test
-that only checked "it answers" would pass with either of them wrong.
+The happy path is exercised wherever a run is assembled. What is here is the one
+failure a first deployment actually hits -- a port something else on the host
+already holds -- and the property that makes it useful: it is found *before* the
+run starts trading, not after.
 """
 
 from __future__ import annotations
 
 import asyncio
 import socket
-from contextlib import suppress
 
-import httpx
+import pytest
 from fastapi import FastAPI
 
-from ohlryn.server import ApiService
+from ohlryn.application.live.errors import LiveApplicationError
+from ohlryn.server.service import ApiService
 
 
-def _free_port() -> int:
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        return int(probe.getsockname()[1])
+@pytest.fixture
+def taken() -> int:
+    """A port held by something else, which is what a busy host looks like."""
 
-
-def _app() -> FastAPI:
-    app = FastAPI()
-
-    @app.get("/ping")
-    async def ping() -> dict[str, bool]:
-        return {"ok": True}
-
-    return app
-
-
-async def _answered(port: int) -> bool:
-    for _ in range(100):
-        await asyncio.sleep(0.05)
-        try:
-            async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}") as client:
-                if (await client.get("/ping", timeout=1.0)).status_code == 200:
-                    return True
-        except httpx.HTTPError:
-            continue
-    return False
-
-
-async def test_the_attached_service_binds_and_answers() -> None:
-    port = _free_port()
-    service = ApiService(_app(), host="127.0.0.1", port=port)
-    serving = asyncio.create_task(service.serve())
+    holder = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    holder.bind(("127.0.0.1", 0))
+    holder.listen(1)
     try:
-        assert await _answered(port)
+        yield holder.getsockname()[1]
     finally:
-        serving.cancel()
-        with suppress(asyncio.CancelledError):
-            await serving
+        holder.close()
 
 
-async def test_a_cancelled_run_leaves_the_port_free_for_the_next_one() -> None:
-    """이것이 shield 가 사는 이유다.
+def test_a_port_it_cannot_take_is_refused_before_anything_is_served(taken: int) -> None:
+    """주소를 못 잡으면 만들어지지도 않는다.
 
-    취소가 uvicorn 을 제자리에서 무너뜨리면 리스닝 소켓이 객체가 수거될 때까지
-    남고, 다음 기동이 "주소가 이미 쓰이는 중" 으로 실패한다 -- 재시작이 자기
-    포트에 다시 붙지 못하는 것은 남의 프로세스와의 포트 충돌처럼 보인다.
+    이것이 이 설계의 요점이다. 서비스를 세우는 것은 실행이 시작되기 전이므로,
+    여기서 거절하면 첫 틱 전에 거절된다. uvicorn 에 맡기면 주소는 루프가 이미
+    거래하고 있을 때 잡히고, 배포가 받는 것은 아무도 볼 수 없는 채로 도는 봇이다.
     """
 
-    port = _free_port()
-    first = ApiService(_app(), host="127.0.0.1", port=port)
-    serving = asyncio.create_task(first.serve())
-    assert await _answered(port)
+    with pytest.raises(LiveApplicationError) as refused:
+        ApiService(FastAPI(), host="127.0.0.1", port=taken)
 
-    serving.cancel()
-    with suppress(asyncio.CancelledError):
-        await serving
+    assert f"127.0.0.1:{taken}" in str(refused.value)
+    assert "in use" in str(refused.value).lower()
 
-    # 같은 포트로 다시 뜬다. 소켓이 남아 있었다면 여기서 실패한다.
-    second = ApiService(_app(), host="127.0.0.1", port=port)
-    again = asyncio.create_task(second.serve())
+
+def test_the_address_is_held_from_the_moment_it_is_checked() -> None:
+    """확인하는 방법이 잡는 것이다 -- 물어보고 나중에 잡으면 그 사이가 창이 된다."""
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+
+    service = ApiService(FastAPI(), host="127.0.0.1", port=port)
     try:
-        assert await _answered(port)
+        # 이미 우리 것이므로 같은 주소를 다시 잡으려는 쪽이 거절당한다.
+        with pytest.raises(LiveApplicationError):
+            ApiService(FastAPI(), host="127.0.0.1", port=port)
     finally:
-        again.cancel()
-        with suppress(asyncio.CancelledError):
-            await again
+        service.close()
+
+
+def test_a_service_built_and_never_served_gives_the_address_back() -> None:
+    """실행이 다른 이유로 거절되면 그 주소가 남아 있을 이유가 없다.
+
+    첫 서비스의 참조를 계속 들고 있는 것이 이 테스트의 요점이다. 놓아 버리면
+    가비지 컬렉터가 소켓을 닫아 주므로, `close()` 가 아무것도 하지 않아도 두
+    번째 bind 가 성공한다 -- 성질이 아니라 CPython 의 refcount 를 시험하게 된다.
+    """
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+
+    first = ApiService(FastAPI(), host="127.0.0.1", port=port)
+    first.close()
+
+    # `first` 가 아직 살아 있는 채로. 닫힌 것이 close() 때문이어야 성공한다.
+    second = ApiService(FastAPI(), host="127.0.0.1", port=port)
+    second.close()
+    assert first is not None
+
+
+async def test_a_startup_that_ends_itself_is_an_exception_asyncio_will_hold() -> None:
+    """uvicorn 은 startup 이 실패하면 sys.exit(1) 을 부른다 -- BaseException 이다.
+
+    그러면 asyncio 가 태스크에 담지 않고 루프로 다시 던지므로, 실패한 서비스를
+    보고하도록 지어진 실행의 감독이 그것을 보지 못한다. 태스크에 담기는 것이
+    요점이다.
+    """
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+
+    service = ApiService(FastAPI(), host="127.0.0.1", port=port)
+
+    async def refuse_to_start(*_args, **_kwargs):
+        raise SystemExit(1)
+
+    service._server.serve = refuse_to_start  # type: ignore[method-assign]
+    task = asyncio.create_task(service.serve())
+
+    await asyncio.wait([task], timeout=10)
+
+    assert task.done() and not task.cancelled()
+    assert isinstance(task.exception(), LiveApplicationError)

@@ -20,6 +20,7 @@ writes its own and attaches that instead.
 from __future__ import annotations
 
 import asyncio
+import socket
 from contextlib import suppress
 
 from fastapi import FastAPI
@@ -30,6 +31,20 @@ class ApiService:
 
     def __init__(self, app: FastAPI, *, host: str, port: int) -> None:
         import uvicorn
+
+        self._host = host
+        self._port = port
+        # Opened here, before the run this attaches to has started. A deployment
+        # that stated a screen and cannot serve one is a deployment that did not
+        # happen, and the only useful moment to say so is before the first tick:
+        # left to uvicorn, the address is claimed after the loop is already
+        # trading, and what a deployment gets is a bot nobody can watch, running,
+        # with one line in a log whose only reader is the screen that is down.
+        #
+        # "Trade without a screen" is already sayable -- a bot entry with no
+        # `serving` block does exactly that -- so the two intents stay distinct
+        # instead of one quietly becoming the other.
+        self._socket = self._bind()
 
         # `install_signal_handlers` is off because the run already installed its
         # own. Letting uvicorn replace them would mean SIGTERM stopped the web
@@ -53,7 +68,7 @@ class ApiService:
     async def serve(self) -> None:
         """Accept requests until the run that hosts this is unwound."""
 
-        running = asyncio.create_task(self._server.serve())
+        running = asyncio.create_task(self._accept())
         try:
             # Shielded so the cancellation that ends the run does not tear
             # uvicorn down where it stands. Cancelling it mid-loop leaves the
@@ -67,6 +82,62 @@ class ApiService:
             with suppress(asyncio.CancelledError):
                 await running
             raise
+
+    def close(self) -> None:
+        """Release the address, for a service that was built and never served."""
+
+        self._socket.close()
+
+    def _bind(self) -> socket.socket:
+        """Claim the address now, and say plainly what stopped it if nothing can.
+
+        Mirrors what uvicorn would do for itself -- same family selection, same
+        ``SO_REUSEADDR`` so a restart is not refused by the previous process's
+        ``TIME_WAIT`` -- and keeps the socket, which is then handed over rather
+        than opened twice. Holding it from here also closes the window a probe
+        would have left: the address is checked by taking it.
+        """
+
+        from ohlryn.application.live.errors import LiveApplicationError
+
+        family = socket.AF_INET6 if ":" in self._host else socket.AF_INET
+        opened = socket.socket(family=family)
+        opened.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            opened.bind((self._host, self._port))
+        except OSError as refused:
+            opened.close()
+            raise LiveApplicationError(
+                f"the API could not take {self._host}:{self._port}: {refused}"
+            ) from refused
+        opened.set_inheritable(True)
+        return opened
+
+    async def _accept(self) -> None:
+        """Serve on the address already held, and refuse rather than exit the process.
+
+        uvicorn ends itself with ``sys.exit(1)`` when its own startup fails. That
+        is a ``SystemExit``, which is a ``BaseException``: asyncio re-raises it
+        into the loop instead of storing it on the task, so the run's supervision
+        -- which is built to report a service that failed -- never sees it, and
+        what an operator gets is an asyncio teardown traceback and a
+        dangling-task warning about the trading loop.
+
+        The address is already ours by now, so what is left here is whatever else
+        a startup can refuse. It still becomes an exception this run can hold.
+        """
+
+        from ohlryn.application.live.errors import LiveApplicationError
+
+        try:
+            await self._server.serve(sockets=[self._socket])
+        except SystemExit as exit_requested:
+            raise LiveApplicationError(
+                f"the API stopped itself while starting on {self._host}:{self._port}; "
+                "the reason is the line logged just before this"
+            ) from exit_requested
+        finally:
+            self._socket.close()
 
 
 __all__ = ["ApiService"]

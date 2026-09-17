@@ -269,6 +269,46 @@ def test_live_run_serves_the_screen_the_manifest_asks_for(tmp_path: Path, monkey
     assert any(path.startswith("/api/v1/console/") for path in paths)
 
 
+def test_a_screen_that_cannot_be_served_stops_the_run_before_it_trades(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """serving 을 적었는데 포트를 못 잡으면 거래를 시작하지 않는다.
+
+    "화면 없이 거래만" 은 serving 블록을 빼는 것으로 이미 말할 수 있으므로,
+    적었다는 것은 화면도 필요하다고 말한 것이다. 못 지키면 조용히 다른 쪽이
+    되는 대신 거절한다 -- 아무도 볼 수 없는 채로 도는 봇은 그 로그를 읽는
+    수단까지 같이 죽어 있다.
+    """
+
+    import socket
+
+    monkeypatch.setenv("OHLRYN_DEMO_API_KEY", "a-long-enough-demo-key")
+    monkeypatch.setenv("OHLRYN_DEMO_SECRET_KEY", "a-long-enough-demo-secret")
+    monkeypatch.setenv("OHLRYN_CONSOLE_TOKEN", "console-token-value-32-chars-long")
+    holder = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    holder.bind(("127.0.0.1", 0))
+    holder.listen(1)
+    try:
+        manifest = _deployed(tmp_path, host="127.0.0.1", port=holder.getsockname()[1])
+
+        # max-ticks 는 상한일 뿐이다 -- 올바른 동작은 틱을 하나도 돌지 않는다.
+        # 없으면 이 테스트가 실패해야 할 자리에서 영원히 매달린다.
+        exit_code = main(
+            ["live", "run", "--deploy", str(manifest), "--bot", "bot-a", "--max-ticks", "1"]
+        )
+
+        captured = capsys.readouterr()
+    finally:
+        holder.close()
+
+    assert exit_code == 2
+    assert "could not take 127.0.0.1:" in captured.err
+    # 틱이 돌지 않았다는 증거: 실행이 자기 시작을 알리는 줄이 없다.
+    assert "live run started" not in captured.out + captured.err
+    # 원장도 열리지 않았다 -- 런타임 디렉터리를 잡기 전에 거절했다.
+    assert not (tmp_path / "runtime" / "trades.db").exists()
+
+
 def test_live_run_without_a_manifest_serves_nothing(tmp_path: Path, monkeypatch) -> None:
     """서빙은 요청해야 생긴다 -- --config 하나로 돌던 실행이 갑자기 포트를 열지 않는다."""
 

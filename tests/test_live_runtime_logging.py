@@ -224,3 +224,67 @@ def test_embedding_the_runner_does_not_take_over_the_host_logging(
     # 명령이 하는 것: 레벨을 요청하면 세운다.
     configure_runtime_logging(config, level="INFO")
     assert len(root.handlers) > installed
+
+
+def test_a_credential_too_short_to_match_does_not_shred_the_log(
+    tmp_path: Path, monkeypatch, restore_logging
+) -> None:
+    """한 글자짜리 비밀은 로그를 지키지 못하고 로그를 부순다.
+
+    자격 증명이 `s` 이면 "Task was destroyed" 가
+    "Ta[REDACTED][REDACTED] wa[REDACTED] de[REDACTED]troyed" 가 된다 -- 사고를
+    설명했을 줄이 아무도 읽을 수 없는 유일한 줄이 된다. 그 길이의 값은 맞춰서
+    지울 수 없고, 지울 수 있는 척하면 비밀은 못 지키면서 로그만 잃는다.
+
+    (실측으로 발견: 가이드를 따라 봇을 띄워 보다가 짧은 자리표시자 값을
+    export 했더니 로그 전체가 이렇게 나왔다.)
+    """
+
+    monkeypatch.setenv("OHLRYN_DEMO_API_KEY", "s")
+    monkeypatch.setenv("OHLRYN_DEMO_SECRET_KEY", "p")
+    config = load_live_run_config(write_bot(tmp_path))
+    configure_runtime_logging(config, level="INFO")
+    log_file = config.runtime.directory / RUNTIME_LOG_NAME
+
+    logging.getLogger("fixture").info("Task was destroyed but it is pending")
+
+    written = _flushed(log_file)
+    assert "Task was destroyed but it is pending" in written
+
+
+def test_the_run_says_which_credentials_it_cannot_remove(
+    tmp_path: Path, monkeypatch, restore_logging
+) -> None:
+    """조용히 사라진 보호는 애초에 주장하지 않은 것보다 나쁘다.
+
+    이름을 말한다 -- 이름은 비밀이 아니고, 들은 운영자는 값을 길게 바꿀 수 있다.
+    """
+
+    monkeypatch.setenv("OHLRYN_DEMO_API_KEY", "s")
+    monkeypatch.setenv("OHLRYN_DEMO_SECRET_KEY", "a-long-enough-secret")
+    config = load_live_run_config(write_bot(tmp_path))
+    configure_runtime_logging(config, level="INFO")
+
+    written = _flushed(config.runtime.directory / RUNTIME_LOG_NAME)
+    assert "OHLRYN_DEMO_API_KEY" in written
+    assert "cannot be removed from logs" in written
+    # 긴 쪽은 여전히 지켜지고, 경고에 이름이 오르지도 않는다.
+    assert "OHLRYN_DEMO_SECRET_KEY" not in written
+
+
+def test_a_short_credential_is_still_removed_where_it_is_labelled(
+    tmp_path: Path, monkeypatch, restore_logging
+) -> None:
+    """맞추기는 포기해도 모양 규칙은 남는다 -- api_key= 필드는 값이 무엇이든 지워진다."""
+
+    monkeypatch.setenv("OHLRYN_DEMO_API_KEY", "s")
+    monkeypatch.setenv("OHLRYN_DEMO_SECRET_KEY", "p")
+    config = load_live_run_config(write_bot(tmp_path))
+    configure_runtime_logging(config, level="INFO")
+    log_file = config.runtime.directory / RUNTIME_LOG_NAME
+
+    logging.getLogger("fixture").info("calling with api_key=s and password=p")
+
+    written = _flushed(log_file)
+    assert "api_key=[REDACTED]" in written
+    assert "password=[REDACTED]" in written

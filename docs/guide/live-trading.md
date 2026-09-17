@@ -720,7 +720,12 @@ ohlryn live doctor --deploy ohlryn-deploy.jsonc
 ```
 
 **Naming a `serving` block is what serves the screen.** `live run` with no
-manifest trades and serves nothing, as before. The block states the port, the
+manifest trades and serves nothing, as before. Stating one and then failing to
+open the address is refused *before the first tick*: a deployment that asked for
+a screen and cannot serve one did not happen, and "trade without a screen" is
+already sayable by leaving the block out. The alternative would be a bot nobody
+can watch, trading, whose only record of the problem is one line in a log the
+screen is the way to read. The block states the port, the
 allowed browser origins, and the **environment names** the credentials are read
 from -- never the credentials. A variable that is unset refuses at assembly
 rather than coming up unauthenticated.
@@ -819,6 +824,12 @@ every release carry a procedure nobody needs any more.
 stderr. Both, deliberately: the file is what the operator screen's `/logs` reads
 and what survives a restart, and stderr is what a service manager collects.
 stdout is left for what a caller reads.
+
+A value shorter than eight characters is left to the shape rules instead of
+being matched: at that length a "credential" is indistinguishable from ordinary
+text, and matching `s` would turn every line containing the letter into noise.
+The run says which variables those are, once, at startup — a protection that
+quietly is not there is worse than one that was never claimed.
 
 **Credentials never reach either.** The values behind
 `venue.credentials.*_env` and `runtime.notifier.token_env` are removed at format

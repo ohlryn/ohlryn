@@ -276,9 +276,12 @@ def test_redaction_is_public_so_every_destination_cleans_the_same_line() -> None
     """
     from ohlryn.application.live.operator_observation import redact
 
-    assert redact("key=abcdef", ("abcdef",)) == "key=[REDACTED]"
+    assert redact("key=abcdef-value", ("abcdef-value",)) == "key=[REDACTED]"
     # 짧은 비밀이 긴 비밀의 접두사여도 긴 쪽 꼬리가 남지 않는다.
-    assert redact("token=abc123", ("abc", "abc123")) == "token=[REDACTED]"
+    assert (
+        redact("token=abcdef-value-and-more", ("abcdef-value", "abcdef-value-and-more"))
+        == "token=[REDACTED]"
+    )
     assert "secret" not in redact("Authorization: Bearer secret-value", ())
     assert redact("api_key=live-value", ()) == "api_key=[REDACTED]"
     assert redact("https://user:pw@host/path", ()) == "https://[REDACTED]@host/path"

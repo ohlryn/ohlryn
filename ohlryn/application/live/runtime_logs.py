@@ -27,7 +27,11 @@ import time
 from collections.abc import Iterator, Sequence
 
 from ohlryn.application.live.config import LiveRunConfig
-from ohlryn.application.live.operator_observation import redact
+from ohlryn.application.live.operator_observation import (
+    MIN_REDACTABLE_LENGTH,
+    redact,
+    unredactable,
+)
 
 #: Where a bot's own log lives, inside the runtime directory. Not beside the
 #: code: a process runs from a directory that changes every release, so a log
@@ -67,7 +71,8 @@ def configure_runtime_logging(config: LiveRunConfig, *, level: str = "INFO") -> 
 
     log_file = config.runtime.directory / RUNTIME_LOG_NAME
     log_file.parent.mkdir(parents=True, exist_ok=True)
-    secrets = tuple(_secret_values(config))
+    held = dict(_secrets(config))
+    secrets = tuple(held.values())
 
     stream = logging.StreamHandler(stream=sys.stderr)
     stream.setFormatter(_RedactingFormatter(_STREAM_FORMAT, secrets=secrets))
@@ -90,6 +95,19 @@ def configure_runtime_logging(config: LiveRunConfig, *, level: str = "INFO") -> 
     for handler in (stream, rotating):
         setattr(handler, OWNED, True)
         root.addHandler(handler)
+    # Said out loud, once, on the handlers just installed. A value this short
+    # cannot be removed by matching it -- the shape rules still cover an
+    # `api_key=` field or an `Authorization` header, but a bare appearance goes
+    # through. An operator who is told can lengthen it; one who is not believes
+    # in a protection that is not there.
+    short = unredactable(held)
+    if short:
+        logging.getLogger(__name__).warning(
+            "credentials shorter than %d characters cannot be removed from logs "
+            "by value, so only their labelled forms are: %s",
+            MIN_REDACTABLE_LENGTH,
+            ", ".join(short),
+        )
 
 
 def _release_owned(logger: logging.Logger) -> None:
@@ -98,14 +116,14 @@ def _release_owned(logger: logging.Logger) -> None:
         existing.close()
 
 
-def _secret_values(config: LiveRunConfig) -> Iterator[str]:
-    """The credential values this run was handed, read from the environment.
+def _secrets(config: LiveRunConfig) -> Iterator[tuple[str, str]]:
+    """Each credential this run was handed, as the name it came from and its value.
 
-    The values rather than the variable names: a line is only dangerous once it
-    contains the secret itself. A name the environment does not hold is skipped
-    rather than refused — whether a missing credential stops the run is the
-    venue's decision, made later and with a better message than a logging
-    helper could give.
+    The values are what a line is dangerous for; the names are what can be said
+    out loud when a value cannot be removed by matching it. A name the
+    environment does not hold is skipped rather than refused — whether a missing
+    credential stops the run is the venue's decision, made later and with a
+    better message than a logging helper could give.
     """
 
     names = list(config.venue.credential_envs.values())
@@ -114,7 +132,7 @@ def _secret_values(config: LiveRunConfig) -> Iterator[str]:
     for name in names:
         value = os.environ.get(name)
         if value:
-            yield value
+            yield name, value
 
 
 class _RedactingFormatter(logging.Formatter):
