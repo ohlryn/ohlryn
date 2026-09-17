@@ -91,14 +91,12 @@ def test_public_docs_separate_the_allocation_loop_from_the_read_only_kernel():
         "snaps forward to the next one",
         "without shortening the history",
         "less information than the fill",
-        "does not search `params` for a private key",
-        "argument of the loop rather than a strategy parameter",
-        "until the next scheduled rebalance clears it",
         "pays the spread twice",
         "dropped rather than filled at an invented price",
         "absence rather than a defect",
         "does not continue on a negative account",
         "Live order submission is outside it too",
+        "The loop has no risk rule of its own",
     ):
         assert statement in loop, statement
 

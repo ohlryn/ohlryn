@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import json
 import math
-from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +17,7 @@ import pandas as pd
 import pandas_market_calendars as mcal
 import pytest
 
-from ohlryn.allocation import AllocationContext, ForcedDefense
+from ohlryn.allocation import AllocationContext
 from ohlryn.backtest.allocation import (
     AllocationBacktester,
     AllocationPriceError,
@@ -89,14 +88,12 @@ def scenario_prices(*, prelisting: str | None = None) -> dict[str, pd.DataFrame]
 
 
 class Rotation:
-    """Top-two momentum with a cash defense; the defense can also be forced."""
+    """Top-two momentum, falling back to cash when nothing has positive momentum."""
 
     universe = ("AAA", "BBB", "CCC", "DDD")
     defensive = "CASH"
 
     def compute_weights(self, context: AllocationContext) -> dict[str, float]:
-        if context.forced_defense is not None:
-            return {self.defensive: 1.0}
         scores: dict[str, float] = {}
         for symbol in self.universe:
             closes = context.price_data[symbol]["close"].dropna()
@@ -118,13 +115,13 @@ class Rotation:
 def golden_scenarios() -> dict[str, dict[str, Any]]:
     """The scenario arguments the fixture pins, by name.
 
-    Between them they cover both execution modes, a stop loss that forces
-    defense, slippage and commission, a prelisted symbol, a start-date filter and
-    explicitly requested rebalancing dates.
+    Between them they cover both execution modes, slippage and commission, a
+    prelisted symbol, a start-date filter and explicitly requested rebalancing
+    dates.
     """
     sessions = scenario_sessions()
     return {
-        "monthly-next-open-stop-loss": {
+        "monthly-next-open-prelisting": {
             "prices": scenario_prices(prelisting="DDD"),
             "arguments": {
                 "initial_capital": 25_000.0,
@@ -132,7 +129,6 @@ def golden_scenarios() -> dict[str, dict[str, Any]]:
                 "slippage_rate": 0.0025,
                 "frequency": RebalanceFrequency.MONTHLY,
                 "execution_mode": ExecutionMode.NEXT_OPEN,
-                "portfolio_stop_loss": 0.06,
                 "start_date": pd.Timestamp("2018-06-01", tz="UTC"),
             },
         },
@@ -187,9 +183,6 @@ def observed(run: AllocationRun) -> dict[str, Any]:
                 },
                 "portfolio_value": repr(float(record.portfolio_value)),
                 "commission": repr(float(record.commission)),
-                "forced_defense": None
-                if record.forced_defense is None
-                else record.forced_defense.value,
             }
             for record in run.rebalances
         ],
@@ -426,82 +419,6 @@ def test_a_target_never_sees_a_row_later_than_its_own_session() -> None:
         assert latest <= pd.Timestamp(context.as_of)
 
 
-class CashWhenForced:
-    """Holds one asset until the loop tells it defense was forced."""
-
-    def compute_weights(self, context: AllocationContext) -> dict[str, float]:
-        if context.forced_defense is not None:
-            return {"CASH": 1.0}
-        return {"AAA": 1.0}
-
-
-def test_a_stop_loss_forces_defense_and_says_why() -> None:
-    sessions = scenario_sessions()[:6]
-    prices = flat_prices(
-        sessions, {"AAA": [100.0, 100.0, 80.0, 80.0, 80.0, 80.0], "CASH": [10.0] * 6}
-    )
-    run = AllocationBacktester(
-        strategy=CashWhenForced(),
-        price_data=prices,
-        frequency=RebalanceFrequency.MONTHLY,
-        commission_rate=0.0,
-        portfolio_stop_loss=0.1,
-    ).run()
-
-    forced = [record for record in run.rebalances if record.forced_defense is not None]
-    assert [record.forced_defense for record in forced] == [ForcedDefense.PORTFOLIO_STOP_LOSS]
-    assert dict(forced[0].target_weights) == {"CASH": 1.0}
-    assert dict(run.final_weights) == {"CASH": 1.0}
-
-
-def test_a_strategy_is_told_defense_was_forced_without_searching_its_parameters() -> None:
-    sessions = scenario_sessions()[:6]
-    prices = flat_prices(sessions, {"AAA": [100.0, 100.0, 70.0, 70.0, 70.0, 70.0]})
-    strategy = Fixed({"AAA": 1.0})
-    AllocationBacktester(
-        strategy=strategy,
-        price_data=prices,
-        params={"lookback": 3},
-        commission_rate=0.0,
-        portfolio_stop_loss=0.1,
-    ).run()
-
-    forced = [context for context in strategy.seen if context.forced_defense is not None]
-    assert forced, "a 30% drawdown did not force defense"
-    assert forced[0].forced_defense is ForcedDefense.PORTFOLIO_STOP_LOSS
-    assert dict(forced[0].params) == {"lookback": 3}
-
-
-def test_a_stop_loss_fires_once_until_the_next_scheduled_rebalance() -> None:
-    """A stop loss is a state, not a per-session test: it latches until rescheduled."""
-    sessions = scenario_sessions()[:45]
-    closes = [100.0] * 5 + [60.0] * (len(sessions) - 5)
-    prices = flat_prices(sessions, {"AAA": closes})
-
-    once = AllocationBacktester(
-        strategy=Fixed({"AAA": 1.0}),
-        price_data=prices,
-        rebalance_dates=[sessions[0]],
-        commission_rate=0.0,
-        portfolio_stop_loss=0.1,
-    ).run()
-    rescheduled = AllocationBacktester(
-        strategy=Fixed({"AAA": 1.0}),
-        price_data=prices,
-        rebalance_dates=[sessions[0], sessions[20]],
-        commission_rate=0.0,
-        portfolio_stop_loss=0.1,
-    ).run()
-
-    assert [record.forced_defense is not None for record in once.rebalances] == [False, True]
-    assert [record.forced_defense is not None for record in rescheduled.rebalances] == [
-        False,
-        True,
-        False,
-        True,
-    ]
-
-
 def test_commission_and_slippage_are_both_charged_on_a_full_turnover() -> None:
     sessions = scenario_sessions()[:3]
     prices = flat_prices(sessions, {"AAA": [100.0] * 3, "BBB": [100.0] * 3})
@@ -711,184 +628,6 @@ def test_a_frequency_or_mode_given_as_a_string_still_means_what_it_says() -> Non
 
     with pytest.raises(ValueError, match="fortnightly"):
         AllocationBacktester(strategy=Fixed({"AAA": 1.0}), frequency="fortnightly", **arguments)
-
-
-def test_the_two_parameters_that_moved_out_of_params_are_refused_there() -> None:
-    """Both relocations fail silently, so presence in `params` is rejected.
-
-    A strategy still reading `_force_defense` would go risk-on while the run
-    booked a forced defense, and a configuration carrying the threshold only in
-    `params` would run with no stop loss at all.
-    """
-    sessions = scenario_sessions()[:6]
-    prices = flat_prices(sessions, {"AAA": [100.0] * 6})
-
-    with pytest.raises(ValueError, match="forced_defense"):
-        AllocationBacktester(
-            strategy=Fixed({"AAA": 1.0}), price_data=prices, params={"_force_defense": False}
-        )
-    with pytest.raises(ValueError, match="portfolio_stop_loss argument"):
-        AllocationBacktester(
-            strategy=Fixed({"AAA": 1.0}), price_data=prices, params={"portfolio_stop_loss": 0.1}
-        )
-
-    # The caller that passes it both ways, as a config dialect makes it do, is fine.
-    AllocationBacktester(
-        strategy=Fixed({"AAA": 1.0}),
-        price_data=prices,
-        params={"portfolio_stop_loss": 0.1},
-        portfolio_stop_loss=0.1,
-    )
-
-
-def test_a_threshold_that_disagrees_with_the_parameter_bag_is_refused() -> None:
-    """Two readers of one number stay equal only until somebody edits one side.
-
-    A `{**base, "portfolio_stop_loss": ...}` override applied after the argument
-    was computed would stop out at one figure while every report reading
-    `params` stated another, and nothing downstream could see the difference.
-    """
-    sessions = scenario_sessions()[:6]
-    prices = flat_prices(sessions, {"AAA": [100.0] * 6})
-
-    with pytest.raises(ValueError, match="one value"):
-        AllocationBacktester(
-            strategy=Fixed({"AAA": 1.0}),
-            price_data=prices,
-            params={"portfolio_stop_loss": 0.06},
-            portfolio_stop_loss=0.10,
-        )
-
-    # A loop-only threshold is the declared design and says nothing contradictory.
-    AllocationBacktester(strategy=Fixed({"AAA": 1.0}), price_data=prices, portfolio_stop_loss=0.10)
-
-    # What is compared is the number, so a dialect that stores the threshold as
-    # text or as a Decimal and passes it both ways has stated one value, not two.
-    for spelling in ("0.10", Decimal("0.10"), 0.1):
-        AllocationBacktester(
-            strategy=Fixed({"AAA": 1.0}),
-            price_data=prices,
-            params={"portfolio_stop_loss": spelling},
-            portfolio_stop_loss=spelling,
-        )
-
-
-def test_a_threshold_that_is_not_a_number_is_refused_from_either_side() -> None:
-    """One definition of a threshold, so one answer wherever the value came from."""
-    sessions = scenario_sessions()[:6]
-    prices = flat_prices(sessions, {"AAA": [100.0] * 6})
-
-    with pytest.raises(ValueError, match="not a number"):
-        AllocationBacktester(
-            strategy=Fixed({"AAA": 1.0}),
-            price_data=prices,
-            params={"portfolio_stop_loss": "high"},
-            portfolio_stop_loss=0.10,
-        )
-    with pytest.raises(ValueError, match="not a number"):
-        AllocationBacktester(
-            strategy=Fixed({"AAA": 1.0}), price_data=prices, portfolio_stop_loss="high"
-        )
-
-    class Unconvertible:
-        """Claims to be a number and then refuses, the way a sized array does."""
-
-        def __float__(self) -> float:
-            raise TypeError("length-1 arrays only")
-
-    with pytest.raises(ValueError, match="not a number"):
-        AllocationBacktester(
-            strategy=Fixed({"AAA": 1.0}), price_data=prices, portfolio_stop_loss=Unconvertible()
-        )
-
-
-def test_a_threshold_outside_the_drawdown_band_is_refused() -> None:
-    """Outside the band the loop accepts the value and then never stops out.
-
-    `nan` and a negative threshold both fail `>= threshold` forever, and one at
-    or above 1 asks for a drawdown the bankruptcy check would already have ended
-    the run on. Each of them reads as "protected" at the call site and behaves as
-    "no stop loss", which is the failure worth refusing rather than running.
-    """
-    sessions = scenario_sessions()[:6]
-    prices = flat_prices(sessions, {"AAA": [100.0] * 6})
-
-    for refused in (float("nan"), float("inf"), -0.1, 1.0, 1.5):
-        with pytest.raises(ValueError, match="drawdown fraction"):
-            AllocationBacktester(
-                strategy=Fixed({"AAA": 1.0}), price_data=prices, portfolio_stop_loss=refused
-            )
-
-    # Zero is how the loop is told there is no stop loss, so it stays legal, and
-    # so does every spelling of a real threshold inside the band.
-    for accepted in (0.0, 0.06, 0.999, "0.15", Decimal("0.2")):
-        AllocationBacktester(
-            strategy=Fixed({"AAA": 1.0}), price_data=prices, portfolio_stop_loss=accepted
-        )
-
-
-def test_a_threshold_in_params_is_held_to_the_same_band() -> None:
-    """The two readers agree on the number, so they agree on what a number may be."""
-    sessions = scenario_sessions()[:6]
-    prices = flat_prices(sessions, {"AAA": [100.0] * 6})
-
-    with pytest.raises(ValueError, match="drawdown fraction"):
-        AllocationBacktester(
-            strategy=Fixed({"AAA": 1.0}),
-            price_data=prices,
-            params={"portfolio_stop_loss": -0.1},
-            portfolio_stop_loss=-0.1,
-        )
-
-
-def test_a_scheduled_rebalance_supersedes_a_stop_loss_decided_the_same_session() -> None:
-    """Pinned because it is surprising, not because it is desirable.
-
-    A session can both stop out and be a scheduled rebalancing session, and the
-    loop deliberately does both. Under `NEXT_OPEN` neither is filled that
-    session, so the defensive target decided first is still waiting when the
-    scheduled target replaces it: that decision is dropped and leaves no trace,
-    while under `CLOSE` the same session books both fills. This is what the
-    engine this loop was ported from did, and changing it is a policy decision
-    rather than a port, so it is fixed here where it can be seen.
-    """
-    sessions = scenario_sessions()[:6]
-    prices = flat_prices(
-        sessions,
-        {"AAA": [100.0, 100.0, 100.0, 60.0, 60.0, 60.0], "CASH": [10.0] * 6},
-    )
-    arguments: dict[str, Any] = {
-        "price_data": prices,
-        "rebalance_dates": [sessions[0], sessions[3]],
-        "commission_rate": 0.0,
-        "portfolio_stop_loss": 0.1,
-    }
-
-    deferred = AllocationBacktester(
-        strategy=CashWhenForced(), execution_mode=ExecutionMode.NEXT_OPEN, **arguments
-    ).run()
-    immediate = AllocationBacktester(
-        strategy=CashWhenForced(), execution_mode=ExecutionMode.CLOSE, **arguments
-    ).run()
-
-    def decided(run: AllocationRun) -> list[tuple[int, ForcedDefense | None]]:
-        return [
-            (list(sessions).index(pd.Timestamp(record.signal_date)), record.forced_defense)
-            for record in run.rebalances
-        ]
-
-    stopped_out = (3, ForcedDefense.PORTFOLIO_STOP_LOSS)
-    scheduled = (3, None)
-
-    # Filling at the close books both decisions the fourth session made.
-    assert stopped_out in decided(immediate)
-    assert scheduled in decided(immediate)
-    # Deferring the fill keeps only the second of them.
-    assert stopped_out not in decided(deferred)
-    assert scheduled in decided(deferred)
-    # The latch clears with it, so the stop loss fires again on the next session
-    # and is filled on the one after: exposure is delayed, not abandoned.
-    assert (4, ForcedDefense.PORTFOLIO_STOP_LOSS) in decided(deferred)
 
 
 def test_an_instant_outside_the_calendar_is_returned_unchanged() -> None:

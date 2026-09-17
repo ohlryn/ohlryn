@@ -9,8 +9,6 @@ from enum import StrEnum
 
 import pandas as pd
 
-from ohlryn.allocation import ForcedDefense
-
 
 class RebalanceFrequency(StrEnum):
     """How often the loop asks the strategy for a target."""
@@ -49,7 +47,6 @@ class RebalanceRecord:
     target_weights: Mapping[str, float]
     portfolio_value: float
     commission: float
-    forced_defense: ForcedDefense | None = None
 
 
 @dataclass(frozen=True)

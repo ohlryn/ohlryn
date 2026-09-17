@@ -3,9 +3,9 @@
 One run walks every session in the data once. On a rebalancing session it asks
 the strategy for a target, fills the whole portfolio into it, and charges
 commission and slippage for doing so; on every session it marks what it holds at
-the close and records the equity. Between those two it enforces the two things a
-target cannot decide for itself: a portfolio-wide stop loss, and whether the
-account survived the session's low at all.
+the close and records the equity. Between those two it enforces the one thing a
+target cannot decide for itself: whether the account survived the session's low
+at all.
 
 What the loop owns is the walk and the account. Which assets a target names, and
 why, belongs to the strategy; where the prices came from belongs to the caller.
@@ -17,16 +17,14 @@ made with less information than the fill.
 
 from __future__ import annotations
 
-import math
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
-from typing import SupportsFloat
 
 import pandas as pd
 
-from ohlryn.allocation import AllocationContext, ForcedDefense, IAllocationStrategy
+from ohlryn.allocation import AllocationContext, IAllocationStrategy
 from ohlryn.backtest.allocation.models import (
     AllocationRun,
     ExecutionMode,
@@ -38,87 +36,6 @@ from ohlryn.backtest.allocation.schedule import scheduled_sessions, snap_to_sess
 from ohlryn.backtest.allocation.sessions import SessionPoint, session_instant
 from ohlryn.calendar import CalendarId, TradingCalendar, get_calendar
 
-_FORCED_DEFENSE_PARAM = "_force_defense"
-"""A configuration written for an earlier loop forced defense through this key."""
-
-_STOP_LOSS_PARAM = "portfolio_stop_loss"
-"""A configuration written for an earlier loop carried the threshold under this key."""
-
-
-def _reject_contradicted_parameters(
-    params: Mapping[str, object],
-    *,
-    portfolio_stop_loss: float,
-) -> None:
-    """Refuse a parameter bag that disagrees with how the loop is configured.
-
-    Both of these are now arguments, and both fail silently if a caller has half
-    moved. A strategy still reading ``_force_defense`` returns its offensive
-    target while the run books the fill as a forced defense. A threshold that
-    lives in ``params`` as well as here has two readers of one number, and they
-    only stay equal until somebody edits one side -- a later
-    ``{**base, "portfolio_stop_loss": 0.06}`` override silently stops out at the
-    argument's figure while every report reading ``params`` says otherwise.
-
-    What is compared is the number, not how it was spelled. A configuration that
-    stores its threshold as text and passes that same text both ways has said one
-    thing once, and is the composition this guard is here to allow.
-
-    This guard exists for callers crossing over, and can be deleted once none
-    are left: a parameter bag that never carried either key never trips it.
-    """
-    if _FORCED_DEFENSE_PARAM in params:
-        raise ValueError(
-            f"{_FORCED_DEFENSE_PARAM!r} is not a strategy parameter; the loop declares a forced "
-            "defense on AllocationContext.forced_defense"
-        )
-    declared = params.get(_STOP_LOSS_PARAM)
-    if declared is None:
-        return
-    stated = _as_threshold(declared)
-    if stated is None:
-        raise ValueError(f"params says {_STOP_LOSS_PARAM}={declared!r}, which is not a number")
-    if stated != portfolio_stop_loss:
-        raise ValueError(
-            f"params says {_STOP_LOSS_PARAM}={declared!r} but the loop was given "
-            f"{portfolio_stop_loss!r}; the threshold has one value -- pass it as the "
-            "portfolio_stop_loss argument, or take it out of params"
-        )
-
-
-def _as_threshold(value: object) -> float | None:
-    """Return a declared threshold as a number, or ``None`` if it is not one.
-
-    Anything a configuration can plausibly have stored a fraction as counts --
-    text, ``Decimal``, whatever a parser produced -- because the disagreement
-    worth refusing is between two numbers, not between two spellings of one.
-    """
-    if isinstance(value, bool) or not isinstance(value, SupportsFloat | str):
-        return None
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        # A multi-element array satisfies `SupportsFloat` and then refuses to
-        # convert. Letting that escape as a bare `TypeError` is the thing this
-        # function exists to prevent.
-        return None
-
-
-def _is_drawdown_fraction(threshold: float) -> bool:
-    """Return whether a number can be a drawdown a run could actually reach.
-
-    Every number outside this band disarms the stop loss instead of setting one,
-    and does it silently: the loop only ever asks whether the threshold is above
-    zero and whether the drawdown has reached it. A negative threshold and a
-    ``nan`` both answer no forever, and a threshold of 1 or more asks for a
-    drawdown that would already have ended the run through the bankruptcy check.
-    A caller who wrote any of them meant to be protected and would not be.
-
-    Zero is the one value outside the band that is kept, because it is how the
-    loop is told there is no stop loss at all.
-    """
-    return math.isfinite(threshold) and 0 <= threshold < 1
-
 
 @dataclass(frozen=True)
 class _Decision:
@@ -127,7 +44,6 @@ class _Decision:
     signal_date: pd.Timestamp
     signal_as_of: pd.Timestamp
     target_weights: dict[str, float]
-    forced_defense: ForcedDefense | None
 
 
 class AllocationBacktester:
@@ -146,19 +62,9 @@ class AllocationBacktester:
         params: Mapping[str, object] | None = None,
         rebalance_dates: Iterable[datetime] | None = None,
         start_date: datetime | None = None,
-        portfolio_stop_loss: SupportsFloat | str = 0.0,
         calendar_id: CalendarId = CalendarId.NYSE_RTH,
     ) -> None:
         """Configure one run.
-
-        ``portfolio_stop_loss`` is a drawdown fraction from the run's equity high
-        water mark: at least ``0``, which disables it, and below ``1``. Anything
-        outside that band is refused here, because the loop would otherwise
-        accept it and never stop out -- a caller who asked to be protected would
-        run unprotected with nothing to show for it. It is an argument rather
-        than a strategy parameter because the loop, not the strategy, is what
-        acts on it: the strategy is told that defense was forced, and is not
-        asked to discover the threshold that forced it.
 
         ``frequency`` and ``execution_mode`` accept the string a configuration
         stored as readily as the member, and an unrecognised one is refused here
@@ -182,16 +88,6 @@ class AllocationBacktester:
         self._frequency = RebalanceFrequency(frequency)
         self._execution_mode = ExecutionMode(execution_mode)
         self._params: Mapping[str, object] = MappingProxyType(dict(params or {}))
-        threshold = _as_threshold(portfolio_stop_loss)
-        if threshold is None:
-            raise ValueError(f"portfolio_stop_loss={portfolio_stop_loss!r} is not a number")
-        if not _is_drawdown_fraction(threshold):
-            raise ValueError(
-                f"portfolio_stop_loss={portfolio_stop_loss!r} is not a drawdown fraction; "
-                "it must be at least 0 and below 1, where 0 disables the stop loss"
-            )
-        self._portfolio_stop_loss = threshold
-        _reject_contradicted_parameters(self._params, portfolio_stop_loss=self._portfolio_stop_loss)
         self._requested_dates = None if rebalance_dates is None else list(rebalance_dates)
         self._start_date = None if start_date is None else pd.Timestamp(start_date)
         self._calendar: TradingCalendar = get_calendar(calendar_id)
@@ -216,8 +112,6 @@ class AllocationBacktester:
         holdings: dict[str, float] = {}
         equity_records: list[dict[str, object]] = []
         rebalances: list[RebalanceRecord] = []
-        equity_high_water = self._initial_capital
-        stop_loss_active = False
         pending: _Decision | None = None
 
         for session in sessions:
@@ -232,8 +126,8 @@ class AllocationBacktester:
                 purpose="held positions",
             )
 
-            # A decision made on the previous session is filled first: what it
-            # buys is what the rest of this session marks and may stop out.
+            # A decision made on the previous session is filled first, so what it
+            # buys is what the rest of this session marks.
             if pending is not None:
                 self._require_rebalance_prices(
                     session,
@@ -255,39 +149,9 @@ class AllocationBacktester:
                 rebalances.append(record)
                 pending = None
 
-            # The two decisions below are independent: a session can both stop
-            # out and be a scheduled rebalancing session, and then it does both.
-            if self._portfolio_stop_loss > 0 and holdings and not stop_loss_active:
-                equity = _mark(capital, holdings, close_prices)
-                drawdown = (equity_high_water - equity) / equity_high_water
-                if drawdown >= self._portfolio_stop_loss:
-                    stop_loss_active = True
-                    decision = self._decide(
-                        session,
-                        forced_defense=ForcedDefense.PORTFOLIO_STOP_LOSS,
-                        holdings=holdings,
-                        close_prices=close_prices,
-                        low_prices=low_prices,
-                    )
-                    if self._execution_mode is ExecutionMode.NEXT_OPEN:
-                        pending = decision
-                    else:
-                        capital, holdings, record = self._fill(
-                            decision,
-                            session,
-                            capital=capital,
-                            holdings=holdings,
-                            execution_prices=self._apply_slippage(close_prices),
-                            execution_at=decision.signal_as_of,
-                            portfolio_value=equity,
-                        )
-                        rebalances.append(record)
-
             if session in rebalance_sessions:
-                stop_loss_active = False
                 decision = self._decide(
                     session,
-                    forced_defense=None,
                     holdings=holdings,
                     close_prices=close_prices,
                     low_prices=low_prices,
@@ -320,10 +184,9 @@ class AllocationBacktester:
                     holdings = {}
                     break
 
-            equity = _mark(capital, holdings, close_prices)
-            equity_records.append({"date": session, "equity": equity})
-            if equity > equity_high_water:
-                equity_high_water = equity
+            equity_records.append(
+                {"date": session, "equity": _mark(capital, holdings, close_prices)}
+            )
 
         return AllocationRun(
             equity_curve=pd.DataFrame(equity_records),
@@ -335,13 +198,12 @@ class AllocationBacktester:
         self,
         session: pd.Timestamp,
         *,
-        forced_defense: ForcedDefense | None,
         holdings: Mapping[str, float],
         close_prices: Mapping[str, float],
         low_prices: Mapping[str, float],
     ) -> _Decision:
         """Take a target for a session, refusing one this session cannot price."""
-        target_weights = self._target_weights(session, forced_defense)
+        target_weights = self._target_weights(session)
         self._require_rebalance_prices(
             session,
             holdings,
@@ -353,7 +215,6 @@ class AllocationBacktester:
             signal_date=session,
             signal_as_of=session_instant(self._calendar, session, SessionPoint.CLOSE),
             target_weights=target_weights,
-            forced_defense=forced_defense,
         )
 
     def _fill(
@@ -387,15 +248,10 @@ class AllocationBacktester:
                 target_weights=decision.target_weights,
                 portfolio_value=portfolio_value,
                 commission=commission,
-                forced_defense=decision.forced_defense,
             ),
         )
 
-    def _target_weights(
-        self,
-        session: pd.Timestamp,
-        forced_defense: ForcedDefense | None,
-    ) -> dict[str, float]:
+    def _target_weights(self, session: pd.Timestamp) -> dict[str, float]:
         """Ask the strategy for a target from rows up to and including a session."""
         context = AllocationContext(
             as_of=session,
@@ -406,7 +262,6 @@ class AllocationBacktester:
                 }
             ),
             params=self._params,
-            forced_defense=forced_defense,
         )
         # A target may be stated in `Decimal`; this account is kept in `float`.
         return {

@@ -12,7 +12,7 @@ from typing import Protocol
 import pandas as pd
 
 from ._validation import is_valid_symbol
-from .models import AllocationSignal, ForcedDefense
+from .models import AllocationSignal
 
 type WeightValue = Decimal | int | float
 
@@ -28,8 +28,6 @@ class AllocationContext:
     as_of: datetime
     price_data: Mapping[str, pd.DataFrame]
     params: Mapping[str, object]
-    forced_defense: ForcedDefense | None = None
-    """Set when the caller requires a defensive target whatever the signal says."""
 
 
 class IAllocationStrategy(Protocol):

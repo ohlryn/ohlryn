@@ -26,7 +26,6 @@ run = AllocationBacktester(
     slippage_rate=0.001,
     frequency=RebalanceFrequency.MONTHLY,
     execution_mode=ExecutionMode.NEXT_OPEN,
-    portfolio_stop_loss=0.15,
 ).run()
 
 for record in run.rebalances:
@@ -73,46 +72,6 @@ away, and the decision is always made with less information than the fill. A
 pending fill is carried across exactly one session; it is not re-decided at the
 open.
 
-## A stop loss is declared, not smuggled
-
-`portfolio_stop_loss` is a drawdown fraction measured from the run's equity high
-water mark: at least `0`, which disables it, and below `1`. A threshold outside
-that band is refused at construction rather than accepted and never reached --
-`nan` and a negative threshold never compare true, and one at or above `1` asks
-for a drawdown the bankruptcy check would already have ended the run on. Each
-reads as protection at the call site and behaves as no stop loss at all. When the mark-to-close drawdown reaches it, the
-loop rebalances immediately -- through the same execution mode as any other
-rebalance -- and tells the strategy why, by setting `forced_defense` on the
-context to `ForcedDefense.PORTFOLIO_STOP_LOSS`. The strategy does not search
-`params` for a private key, and the rebalance record carries the same value, so
-a defensive trade is distinguishable from a scheduled one after the fact.
-
-The threshold is an argument of the loop rather than a strategy parameter
-because the loop is what acts on it. A strategy with no defensive target may
-ignore the field; it is not asked to discover the threshold that set it.
-
-The state latches: once defense is forced it is not forced again until the next
-scheduled rebalance clears it. Without that, every session of a drawdown would
-be a full turnover.
-
-A session that both stops out and is a scheduled rebalancing session does both,
-in that order. Under `CLOSE` that books two fills. Under `NEXT_OPEN` neither is
-filled that session, so the scheduled target replaces the defensive one that is
-still waiting, and that decision leaves no trace in the history. The same
-scheduled branch clears the latch, so the stop loss fires again on the next
-session and is filled on the one after: what is lost is roughly two sessions of
-exposure rather than the stop loss itself. This is inherited behaviour, stated
-here because it is not what the two rules separately suggest.
-
-`_force_defense` and the stop-loss threshold both moved out of `params`, and a
-caller that has half moved is
-refused rather than run: `_force_defense` present in `params` at all, or a
-`portfolio_stop_loss` there that disagrees with the argument, raises at
-construction. A threshold in two places stays equal only until one side is
-edited. What is compared is the number, so a configuration that stores its
-threshold as text and passes that same text both ways is stating one value, not
-two.
-
 ## What a rebalance costs
 
 A rebalance sells the whole book and buys the target, so a period's turnover is
@@ -149,8 +108,8 @@ charged on both sides.
 - **`equity_curve`** — a `date`/`equity` frame with one row per session walked,
   always marked at the close.
 - **`rebalances`** — every `RebalanceRecord` in order: both instants, the target
-  weights as decided, the portfolio value it was decided against, the commission
-  paid, and the `forced_defense` reason when there was one.
+  weights as decided, the portfolio value it was decided against, and the
+  commission paid.
 - **`final_weights`** — what fraction of the book each holding was on the last
   session walked, empty when nothing was held.
 
@@ -158,7 +117,10 @@ charged on both sides.
 
 Loading price history, building a universe, reconstructing or extending price
 series, macro data providers, configuration dialects and report metrics are the
-caller's. So is the strategy's policy: which assets a target names, and why,
+caller's. So is every risk decision a target can express: holding cash, rotating
+into a defensive universe, or refusing to be invested at all are target weights,
+and the strategy decides them. The loop has no risk rule of its own beyond
+refusing to trade what it cannot price. So is the strategy's policy: which assets a target names, and why,
 belongs to the strategy, and this package never edits a target it is given
 beyond converting it to the account's float arithmetic.
 
