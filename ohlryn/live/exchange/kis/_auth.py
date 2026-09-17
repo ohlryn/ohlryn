@@ -29,7 +29,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from ohlryn.live.credentials import Secret
-from ohlryn.live.errors import LiveError
+from ohlryn.live.errors import KisAuthError
 
 logger = logging.getLogger(__name__)
 
@@ -39,10 +39,6 @@ KST = ZoneInfo("Asia/Seoul")
 #: expiry in KST wall time and will not reissue within a minute of the last
 #: request, so a run that waits for the real boundary has no room to recover.
 _RENEWAL_MARGIN = timedelta(hours=1)
-
-
-class KisAuthError(LiveError):
-    """The token endpoint did not issue what was asked for."""
 
 
 class KisAuth:

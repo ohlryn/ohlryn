@@ -14,8 +14,10 @@ from datetime import UTC, datetime
 import pytest
 
 from ohlryn.live import (
+    AmbiguousOrderSubmission,
     BinanceFuturesClient,
     BybitFuturesClient,
+    DefinitiveOrderRejection,
     ExchangePositionDirection,
     ExchangePositionSide,
     KisAPIError,
@@ -24,15 +26,18 @@ from ohlryn.live import (
     KisMasterUnavailable,
     KisRateLimited,
     KisUsStockClient,
+    LiveError,
     MarginMode,
     OrderSide,
     OrderStatus,
     Secret,
     StreamData,
+    TimeInForce,
     UnsupportedOperation,
 )
 from ohlryn.live.exchange.kis import _rest, _stream
 from ohlryn.live.exchange.kis._auth import KisAuth, KisAuthError
+from ohlryn.live.exchange.kis._master import EXCHANGE_LONG_CODES
 from ohlryn.live.exchange.kis._stream import KisStreamManager, KisSubscriptionLimitReached
 from tests._kis_fixtures import (
     WRITE_PATHS,
@@ -230,15 +235,364 @@ def test_the_crypto_venues_declare_none_of_them() -> None:
         assert venue.SHORT_SELLING_SUPPORTED is True
 
 
-async def test_every_order_path_refuses() -> None:
+ORDER = "/uapi/overseas-stock/v1/trading/order"
+CANCEL = "/uapi/overseas-stock/v1/trading/order-rvsecncl"
+
+
+def _accepted() -> FakeResponse:
+    """실계좌가 실제로 돌려준 수락 응답 (2026-09-17, 출처는 픽스처 _meta)."""
+
+    return FakeResponse(load("kis-order-accepted.json"))
+
+
+ACCEPTED_ORDER_ID = "0030787646"
+
+
+async def _order_client(**kwargs):
+    session = FakeKisSession(writes_allowed=True, **kwargs)
+    return await initialized_client(session)
+
+
+async def test_what_this_venue_cannot_be_asked_for_is_refused_by_name() -> None:
+    """거절은 남아 있다 — 다만 '아직 배선 안 됨'이 아니라 거래소의 제약이다."""
+
+    connector, _ = await _order_client()
+
+    with pytest.raises(UnsupportedOperation, match="market order"):
+        await connector.create_order("AAPL", "buy", "market", 1.0)
+    with pytest.raises(UnsupportedOperation, match="require a price"):
+        await connector.create_order("AAPL", "buy", "limit", 1.0)
+    with pytest.raises(UnsupportedOperation, match="BUY or SELL"):
+        await connector.create_order("AAPL", "short", "limit", 1.0, price=100.0)
+
+
+async def test_a_client_order_id_is_refused_rather_than_echoed() -> None:
+    """KIS 에 그 필드가 없다. 돌려주면 다음 읽기에서 못 찾는다."""
+
+    connector, _ = await _order_client()
+
+    with pytest.raises(UnsupportedOperation, match="no client order id"):
+        await connector.create_order(
+            "AAPL", "buy", "limit", 1.0, client_order_id="oh1_abc", price=100.0
+        )
+    with pytest.raises(UnsupportedOperation, match="no client order id"):
+        await connector.cancel_order("AAPL", client_order_id="oh1_abc")
+
+
+async def test_a_buy_states_the_long_market_code_and_rests_for_the_session() -> None:
+    connector, fake = await _order_client()
+    fake.queue(ORDER, _accepted())
+
+    order = await connector.create_order("AAPL", "buy", "limit", 3.0, price=234.567)
+
+    body = fake.requests[-1]["json"]
+    # 마스터는 짧은 코드(NAS)로 적지만 거래 엔드포인트는 긴 코드(NASD)를 받는다.
+    instrument = connector._instrument("AAPL")
+    assert body["OVRS_EXCG_CD"] == EXCHANGE_LONG_CODES[instrument.market]
+    assert body["OVRS_EXCG_CD"] != instrument.market
+    assert body["PDNO"] == "AAPL"
+    assert body["ORD_QTY"] == "3"
+    assert body["ORD_DVSN"] == "00"
+    assert "SLL_TYPE" not in body
+    assert order.order_id == ACCEPTED_ORDER_ID
+    assert order.client_order_id == ""
+    # 장 마감에 사라지는 주문을 GTC 라고 말하지 않는다.
+    assert order.time_in_force is TimeInForce.DAY
+    assert order.side is OrderSide.BUY
+    assert order.orig_qty == 3.0
+
+
+async def test_a_sell_names_which_lot_it_sells_from() -> None:
+    connector, fake = await _order_client()
+    fake.queue(ORDER, _accepted())
+
+    await connector.create_order("AAPL", "sell", "limit", 2.0, price=100.0)
+
+    assert fake.requests[-1]["json"]["SLL_TYPE"] == "00"
+
+
+async def test_an_order_the_venue_refused_is_definitive() -> None:
+    """거래소가 본문으로 답한 거절은 주문이 없다는 뜻이다."""
+
+    connector, fake = await _order_client()
+    fake.queue(ORDER, refusal("40310000", "주문가능수량을 초과하였습니다"))
+
+    with pytest.raises(DefinitiveOrderRejection, match="40310000"):
+        await connector.create_order("AAPL", "buy", "limit", 1.0, price=100.0)
+
+
+async def test_an_order_without_an_answer_is_ambiguous_and_is_not_retried() -> None:
+    """수락된 뒤 타임아웃이면 주문은 살아 있다. 다시 보내면 두 개가 된다."""
+
+    connector, fake = await _order_client()
+    attempts = []
+
+    def explode(url: str, **kwargs):
+        attempts.append(url)
+        raise TimeoutError("no answer")
+
+    fake.post = explode  # type: ignore[method-assign]
+
+    with pytest.raises(AmbiguousOrderSubmission, match="may or may not"):
+        await connector.create_order("AAPL", "buy", "limit", 1.0, price=100.0)
+
+    # 한 번만 보냈다. 이것이 이 테스트의 전부다.
+    assert len(attempts) == 1
+
+
+async def test_an_acknowledgement_without_an_order_id_is_ambiguous() -> None:
+    """ODNO 가 이 거래소가 주는 유일한 손잡이다. 없으면 따라갈 수 없다."""
+
+    connector, fake = await _order_client()
+    fake.queue(ORDER, FakeResponse({"rt_cd": "0", "output": {}}))
+
+    with pytest.raises(AmbiguousOrderSubmission, match="without naming it"):
+        await connector.create_order("AAPL", "buy", "limit", 1.0, price=100.0)
+
+
+async def test_a_cancel_states_the_remaining_quantity_rather_than_one() -> None:
+    """수량을 잘못 적으면 그만큼만 취소되고 나머지가 조용히 남는다."""
+
+    connector, fake = await _order_client()
+    fake.always(OPEN_ORDERS, FakeResponse(load("kis-open-orders.json")))
+    fake.queue(CANCEL, FakeResponse(load("kis-cancel-accepted.json")))
+
+    resting = (await connector.get_open_orders("SPY"))[0]
+    await connector.cancel_order("SPY", order_id=resting.order_id)
+
+    body = fake.requests[-1]["json"]
+    assert body["ORGN_ODNO"] == resting.order_id
+    assert body["RVSE_CNCL_DVSN_CD"] == "02"
+    # 3 주문 · 1 체결 → 2. 거래소도 nccs_qty 로 2 를 말한다.
+    assert body["ORD_QTY"] == "2"
+    assert resting.orig_qty - resting.exec_qty == 2.0
+
+
+def _resting(*order_ids: str) -> FakeResponse:
+    payload = load("kis-open-orders.json")
+    row = payload["output"][0]
+    payload["output"] = [dict(row, odno=order_id) for order_id in order_ids]
+    return FakeResponse(payload)
+
+
+async def test_a_gateway_page_is_not_the_venue_declining() -> None:
+    """프록시의 HTML 502 를 '확실한 거절'로 보고하면 살아 있는 주문이 안 보이게 된다."""
+
+    connector, fake = await _order_client()
+    fake.queue(ORDER, FakeResponse(None, raw=b"<html>502 Bad Gateway</html>", status=502))
+
+    with pytest.raises(AmbiguousOrderSubmission):
+        await connector.create_order("AAPL", "buy", "limit", 1.0, price=100.0)
+
+
+async def test_a_body_without_an_rt_cd_is_not_a_kis_answer() -> None:
+    """KIS 5xx 봉투는 error_description 을 싣는다. 그것을 거절로 읽으면 안 된다."""
+
+    connector, fake = await _order_client()
+    fake.queue(ORDER, FakeResponse({"error_description": "server error", "error_code": "500"}))
+
+    with pytest.raises(AmbiguousOrderSubmission):
+        await connector.create_order("AAPL", "buy", "limit", 1.0, price=100.0)
+
+
+async def test_cancelling_everything_reads_the_book_once(tmp_path) -> None:
+    """취소마다 목록을 다시 읽으면 모의 계좌 예산 2/s 를 스스로 굶긴다."""
+
+    connector, fake = await _order_client()
+    fake.always(OPEN_ORDERS, _resting("0000000001", "0000000002", "0000000003"))
+    fake.always(CANCEL, FakeResponse(load("kis-cancel-accepted.json")))
+
+    result = await connector.cancel_all_open_orders("SPY")
+
+    reads = sum(1 for r in fake.requests if r["path"] == OPEN_ORDERS)
+    writes = sum(1 for r in fake.requests if r["path"] == CANCEL)
+    assert (reads, writes) == (1, 3)
+    assert result["status"] == "CANCELED"
+    assert result["cancelled"] == ["0000000001", "0000000002", "0000000003"]
+
+
+async def test_cancelling_everything_attempts_all_then_names_what_is_left() -> None:
+    """중간에 멈추면 어느 것이 남았는지 기록도 없이 호가에 남는다.
+
+    그렇다고 부분 성공을 조용히 반환하지도 않는다 — binance·bybit 은 실패에
+    raise 하므로 호출자가 쓰는 계약은 "반환됐다 = 호가가 비었다" 이다.
+    """
+
+    connector, fake = await _order_client()
+    fake.always(OPEN_ORDERS, _resting("0000000001", "0000000002", "0000000003"))
+    fake.queue(
+        CANCEL,
+        FakeResponse(load("kis-cancel-accepted.json")),
+        FakeResponse(load("kis-cancel-not-yet.json")),
+        FakeResponse(load("kis-cancel-accepted.json")),
+    )
+
+    with pytest.raises(LiveError) as caught:
+        await connector.cancel_all_open_orders("SPY")
+
+    # 시도는 셋 다 했고, 남은 것을 이름으로 말한다.
+    assert sum(1 for r in fake.requests if r["path"] == CANCEL) == 3
+    assert "cancelled 2 of the 3" in str(caught.value)
+    assert "0000000002" in str(caught.value)
+
+
+async def test_cancelling_none_of_them_is_not_a_successful_flatten() -> None:
+    """하나도 못 취소한 것은 당연히 성공이 아니다."""
+
+    connector, fake = await _order_client()
+    fake.always(OPEN_ORDERS, _resting("0000000001", "0000000002"))
+    fake.always(CANCEL, FakeResponse(load("kis-cancel-not-yet.json")))
+
+    with pytest.raises(LiveError, match="cancelled 0 of the 2"):
+        await connector.cancel_all_open_orders("SPY")
+
+
+async def test_nothing_resting_is_not_a_failure() -> None:
+    """취소할 것이 없는 것과 못 취소한 것은 다르다."""
+
+    connector, fake = await _order_client()
+    fake.always(OPEN_ORDERS, FakeResponse({"rt_cd": "0", "output": []}))
+
+    result = await connector.cancel_all_open_orders("SPY")
+
+    # 형제 커넥터와 같은 모양으로 답한다.
+    assert result["status"] == "CANCELED"
+    assert result["cancelled"] == []
+
+
+async def test_an_order_gone_before_its_cancel_is_not_a_failure() -> None:
+    """체결돼 사라진 주문을 취소해 달라는 것은 이미 이뤄진 요청이다."""
+
+    connector, fake = await _order_client()
+    fake.always(OPEN_ORDERS, _resting("0000000001"))
+
+    result = await connector.cancel_order("SPY", order_id="0000000002")
+
+    assert result["status"] == "not-resting"
+    assert not [r for r in fake.requests if r["path"] == CANCEL]
+
+
+async def test_a_refused_cancel_is_not_a_submission_outcome() -> None:
+    """취소 거절은 '주문이 수락 전에 거절됨'이 아니다. 실계좌가 보여준 경우다.
+
+    수락 직후 취소하면 KIS 가 `APBK0047 거래소 미접수` 로 거절한다 — 미국
+    거래소가 아직 접수하지 않아서이고, 몇 초 뒤 재시도는 성공한다. 이것을
+    `DefinitiveOrderRejection` 으로 보고하면 "이 취소는 영영 안 된다" 로 읽힌다.
+    """
+
+    connector, fake = await _order_client()
+    fake.always(OPEN_ORDERS, _resting(ACCEPTED_ORDER_ID))
+    fake.queue(CANCEL, FakeResponse(load("kis-cancel-not-yet.json")))
+
+    with pytest.raises(KisAPIError) as caught:
+        await connector.cancel_order("SPY", order_id=ACCEPTED_ORDER_ID)
+
+    assert caught.value.code == "APBK0047"
+    assert not isinstance(caught.value, DefinitiveOrderRejection)
+    assert not isinstance(caught.value, AmbiguousOrderSubmission)
+
+
+async def test_a_cancellation_is_answered_with_its_own_order_id() -> None:
+    """취소도 주문이라 자기 ODNO 를 받는다 — 취소한 주문의 것이 아니다."""
+
+    connector, fake = await _order_client()
+    fake.always(OPEN_ORDERS, _resting(ACCEPTED_ORDER_ID))
+    fake.queue(CANCEL, FakeResponse(load("kis-cancel-accepted.json")))
+
+    result = await connector.cancel_order("SPY", order_id=ACCEPTED_ORDER_ID)
+
+    assert result["ODNO"] != ACCEPTED_ORDER_ID
+    assert result["ODNO"] == "0030787983"
+
+
+async def test_a_token_that_cannot_be_minted_is_not_the_venue_refusing() -> None:
+    """토큰을 못 받으면 주문 엔드포인트에 닿은 적이 없다.
+
+    그것을 거래소의 거절로 보고하면 운영자가 만료된 credential 을 두고
+    KIS 거절 코드를 뒤진다.
+    """
+
+    connector, fake = await _order_client()
+    connector._auth.invalidate_access_token()
+    fake.queue("/oauth2/tokenP", FakeResponse(None, raw=b"", status=500))
+
+    with pytest.raises(DefinitiveOrderRejection) as caught:
+        await connector.create_order("AAPL", "buy", "limit", 1.0, price=100.0)
+
+    assert caught.value.code == "auth"
+    assert "authenticate" in caught.value.message
+    # 주문 엔드포인트는 닿지도 않았다.
+    assert not [r for r in fake.requests if r["path"] == ORDER]
+
+
+async def test_a_socket_that_dies_while_minting_is_not_an_order_outcome() -> None:
+    """토큰을 받다 소켓이 죽으면 주문 엔드포인트에 닿은 적이 없다.
+
+    이것이 `_ensure_token` 을 try 밖에 둔 이유다. 안에 두면 전송 오류가
+    `KisUnanswered` 가 되고, 존재한 적 없는 주문에 recovery 가 열린다.
+    """
+
+    connector, fake = await _order_client()
+    connector._auth.invalidate_access_token()
+    reached: list[str] = []
+
+    original = fake.post
+
+    def post(url: str, **kwargs):
+        reached.append(url)
+        if "/oauth2/tokenP" in url:
+            raise TimeoutError("socket died while minting")
+        return original(url, **kwargs)
+
+    fake.post = post  # type: ignore[method-assign]
+
+    with pytest.raises(DefinitiveOrderRejection) as caught:
+        await connector.create_order("AAPL", "buy", "limit", 1.0, price=100.0)
+
+    # 결과는 "아무것도 안 들어갔다" 이고, 문장은 인증 실패라고 말한다.
+    assert caught.value.code == "auth"
+    assert not isinstance(caught.value, AmbiguousOrderSubmission)
+    assert not any(ORDER in url for url in reached)
+
+
+async def test_a_rate_refusal_is_definitive_because_the_venue_answered() -> None:
+    """EGW00201 은 rt_cd 봉투로 온다 — 읽고 거절했다는 뜻이라 아무것도 안 남는다."""
+
+    connector, fake = await _order_client()
+    fake.always(ORDER, refusal("EGW00201", "초당 거래건수를 초과하였습니다"))
+
+    with pytest.raises(DefinitiveOrderRejection) as caught:
+        await connector.create_order("AAPL", "buy", "limit", 1.0, price=100.0)
+
+    assert caught.value.code == "EGW00201"
+    assert not isinstance(caught.value, AmbiguousOrderSubmission)
+
+
+async def test_the_refusal_table_names_four_actions() -> None:
+    """판정 표 자체를 고정한다.
+
+    두 루프가 이것을 *쓴다* 는 것은 여기서 증명되지 않는다 — 그건 읽기 경로의
+    remint·throttle 테스트가 잡고, 쓰기 경로는 그 위의 주문 테스트가 잡는다.
+    """
+
+    connector, _ = await _order_client()
+
+    for envelope, expected in (
+        ({"rt_cd": "0"}, "ok"),
+        ({"rt_cd": "1", "msg_cd": "EGW00123"}, "remint"),
+        ({"rt_cd": "1", "msg_cd": "EGW00201"}, "throttle"),
+        ({"rt_cd": "1", "msg_cd": "APBK0047"}, "refuse"),
+    ):
+        assert connector._refusal_action(envelope) == expected
+
+
+async def test_a_read_only_session_still_refuses_a_write() -> None:
+    """쓰기가 생겼다고 읽기 전용 보장이 사라지면 안 된다."""
+
     connector, _ = await initialized_client()
 
-    with pytest.raises(UnsupportedOperation):
+    with pytest.raises(VenueWriteAttempted):
         await connector.create_order("AAPL", "buy", "limit", 1.0, price=100.0)
-    with pytest.raises(UnsupportedOperation):
-        await connector.cancel_order("AAPL", order_id="1")
-    with pytest.raises(UnsupportedOperation):
-        await connector.cancel_all_open_orders("AAPL")
 
 
 async def test_executions_refuse_rather_than_reporting_a_fee_of_zero() -> None:

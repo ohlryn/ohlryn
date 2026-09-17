@@ -1,0 +1,21 @@
+{
+  "_meta": {
+    "observed_at": "2026-09-17",
+    "source": "live KIS account, cancelling the order in kis-order-accepted.json",
+    "captured": "partial",
+    "observed": [
+      "the whole output object — printed verbatim as {'KRX_FWDG_ORD_ORGNO': '01790', 'ODNO': '0030787983', 'ORD_TMD': '224309'}",
+      "rt_cd — the call did not raise, so the envelope said \"0\""
+    ],
+    "not_observed": ["msg_cd and msg1"],
+    "note": "a cancellation is itself an order and is answered with its own ODNO, not the cancelled order's — 0030787983 cancelled 0030787646"
+  },
+  "rt_cd": "0",
+  "msg_cd": "APBK0013",
+  "msg1": "주문 전송 완료 되었습니다.",
+  "output": {
+    "KRX_FWDG_ORD_ORGNO": "01790",
+    "ODNO": "0030787983",
+    "ORD_TMD": "224309"
+  }
+}

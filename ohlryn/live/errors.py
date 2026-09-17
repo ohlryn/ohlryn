@@ -118,8 +118,36 @@ class KisAPIError(ExchangeAPIError):
     venue = "kis"
 
 
+class KisAuthError(LiveError):
+    """The token endpoint did not issue what was asked for.
+
+    Defined here rather than beside the code that raises it. It was a
+    startup-only failure while the connector only minted a token in
+    `initialize`; now every read and every write can mint one on demand, so it
+    is part of the vocabulary a caller has to be able to name -- and a caller
+    reaching into `ohlryn.live.exchange.kis._auth` for the name would be
+    importing a private module to write an `except`.
+    """
+
+
 class KisRateLimited(KisAPIError, ExchangeRateLimited):
     """KIS refused for calls-per-second, its own ``EGW00201``."""
+
+
+class KisUnanswered(LiveError):
+    """A KIS request came back as something other than a KIS answer.
+
+    Not a `KisAPIError`, and that distinction is the whole point of the class.
+    KIS spells a refusal in the body of an HTTP 200 with ``rt_cd`` set, so a
+    well-formed envelope means the venue read the request and declined it --
+    nothing was done. A gateway's HTML 502, a truncated body, or a JSON object
+    with no ``rt_cd`` means the opposite: the request may have reached the
+    matching engine and the answer was lost on the way back.
+
+    On a read the two are interchangeable; on a write they are not. Reporting
+    the second as a refusal records an order as never placed while it rests on
+    a funded account.
+    """
 
 
 class KisHistoryUnavailable(LiveError):
@@ -183,8 +211,10 @@ __all__ = [
     "ExchangeRateLimited",
     "InvalidClientOrderIdentity",
     "KisAPIError",
+    "KisAuthError",
     "KisHistoryUnavailable",
     "KisRateLimited",
+    "KisUnanswered",
     "LiveDependencyError",
     "LiveError",
     "OrderSubmissionError",

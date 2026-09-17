@@ -370,3 +370,39 @@ def test_the_published_schema_closes_the_instrument_type_vocabulary():
     document["strategies"][0]["instruments"][0]["type"] = "perp"
 
     assert not validator.is_valid(document)
+
+
+def test_the_three_time_in_force_vocabularies_do_not_drift() -> None:
+    """어휘가 세 곳에 손으로 복제돼 있다. 하나만 고치면 조용히 갈린다.
+
+    `TimeInForce` enum, `spec.py` 의 검증 집합, JSON 스키마의 enum 이다. 셋을
+    한 곳에서 유도할 수 없다 — `ohlryn.live.models` 를 import 하면
+    `ohlryn/live/__init__.py` 가 커넥터 전부를 끌어와 `live` extra 없이는
+    backtest 가 import 되지 않는다. 그래서 유도 대신 여기서 대조한다.
+
+    갈리는 방향이 나쁘다. enum 에만 더하면 백테스트 config 가 그 값을 거절하고,
+    스키마에만 더하면 schema 는 통과한 문서를 `spec.py` 가 거절한다.
+    """
+
+    import json
+    from pathlib import Path
+
+    from ohlryn.live.models import TimeInForce
+
+    members = {member.value for member in TimeInForce}
+
+    schema = json.loads(
+        (
+            Path(__file__).resolve().parents[1] / "ohlryn/schemas/backtest/v1/common.schema.json"
+        ).read_text(encoding="utf-8")
+    )
+    schema_values = set(schema["$defs"]["orderPolicy"]["properties"]["time_in_force"]["enum"])
+
+    source = (Path(__file__).resolve().parents[1] / "ohlryn/backtest/spec.py").read_text(
+        encoding="utf-8"
+    )
+    block = source.split('if orders.get("time_in_force") not in {', 1)[1].split("}:", 1)[0]
+    spec_values = {line.strip().strip(",").strip('"') for line in block.splitlines() if '"' in line}
+
+    assert schema_values == members, "JSON 스키마와 TimeInForce 가 갈렸다"
+    assert spec_values == members, "spec.py 검증 집합과 TimeInForce 가 갈렸다"

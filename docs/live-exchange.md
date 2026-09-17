@@ -423,6 +423,62 @@ declares what that means rather than absorbing it: `MAX_ACCOUNT_LEVERAGE` is
 `1`, `MARGIN_SUPPORTED` and `SHORT_SELLING_SUPPORTED` are `False`, and Ohlryn
 enforces all three.
 
+### Placing an order
+
+Limit orders only. KIS publishes no market order for overseas stock, so
+`create_order` refuses one by name rather than turning it into an aggressive
+limit at a price nobody chose. An order rests for the session: its
+`time_in_force` is `DAY`, because the venue cancels what is unfilled at the
+close and reporting that as `GTC` would say "until cancelled" about something
+that disappears at the bell.
+
+**There is no client order id.** The order body names the account, the venue,
+the ticker, a quantity and a price, and nothing else comes back out. A
+`client_order_id` is therefore refused rather than echoed: returned from the
+call it would look like an identity, and no later read would ever carry it.
+Recognise your own resting orders here by the venue's order id.
+
+That is also why the live candle driver does not run against this venue yet. It
+decides which resting orders are its own by `client_order_id`, and every order
+here would share the same empty one.
+
+**A write is never retried on the network.** A read that times out can be asked
+again for nothing; an order that times out may already be resting, and asking
+again places a second one. The two outcomes are reported apart, because the
+runtime does different things with them:
+
+| What happened | Reported as | What follows |
+| --- | --- | --- |
+| KIS answered with a refusal | `DefinitiveOrderRejection` | the order is marked rejected; nothing was placed |
+| KIS did not answer | `AmbiguousOrderSubmission` | recovery is opened; the order may be resting |
+| KIS accepted but named no order id | `AmbiguousOrderSubmission` | same — the venue's id is the only handle it gives out |
+
+A refusal KIS *answered* is definitive because the venue spells one in the body
+of an HTTP 200: a body at all means it read the request and declined it.
+
+**A refused cancel is not a refused order.** Measured on a live account on
+2026-09-17: cancelling immediately after an acknowledgement is refused with
+`APBK0047`, *거래소 미접수* — KIS accepted the order but the US exchange had not,
+and until it does the order can be neither amended nor cancelled. A second
+attempt seconds later succeeded. So a cancellation's failure is raised as the
+venue error it is rather than translated into a submission outcome.
+
+Nothing retries it for you. `LiveExecutionEngine` re-requests a cancel for an
+order left in `CANCEL_PENDING`, but not one whose intent `rests` — it skips
+those deliberately, so that a long-lived resting order is not expired on a
+deadline measured in seconds. A caller that must see a cancel through watches
+for `KisAPIError.code == "APBK0047"` and asks again.
+
+Cancelling states the order's own remaining quantity, read back from the book
+rather than assumed. A cancel that names some other number cancels that many
+shares and leaves the rest resting — silently, because the venue accepts it.
+There is no bulk cancel, so `cancel_all_open_orders` issues one call per resting
+order. It attempts all of them rather than stopping at the first failure — a
+flatten that stops halfway leaves orders resting with no record of which ones —
+and it returns only when every one went, naming the survivors in one refusal
+otherwise. That is the contract the other connectors publish: it returned, so
+the book is empty.
+
 ### Candle history is a rolling window, and the minute one is short
 
 Measured against a live account on 2026-09-17, for AAPL:

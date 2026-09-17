@@ -1,0 +1,24 @@
+{
+  "_meta": {
+    "observed_at": "2026-09-17",
+    "source": "live KIS account, AAPL limit buy 1 @ 232.46 (70% of market, unfillable), then cancelled on the same run",
+    "captured": "partial",
+    "observed": [
+      "output.ODNO — read back as the acknowledged order id, and the id the successful cancel named",
+      "rt_cd — the call did not raise, so the envelope said \"0\""
+    ],
+    "not_observed": [
+      "msg_cd and msg1 — the run printed parsed fields, not the raw body",
+      "output.KRX_FWDG_ORD_ORGNO and output.ORD_TMD — taken from the cancel response on the same endpoint family, which was printed verbatim"
+    ],
+    "note": "ODNO is the only handle this venue gives out; nothing here should be read as evidence about the two unobserved strings"
+  },
+  "rt_cd": "0",
+  "msg_cd": "APBK0013",
+  "msg1": "주문 전송 완료 되었습니다.",
+  "output": {
+    "KRX_FWDG_ORD_ORGNO": "01790",
+    "ODNO": "0030787646",
+    "ORD_TMD": "224251"
+  }
+}

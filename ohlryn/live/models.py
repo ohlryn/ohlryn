@@ -99,6 +99,15 @@ class TimeInForce(StrEnum):
     """Post only, independent of a venue's wire spelling."""
     RPI = "RPI"
     """Retail price improvement order."""
+    DAY = "DAY"
+    """Good for this session only: the venue cancels what is unfilled at the close.
+
+    A cash equity market's ordinary resting order. It is not `GTD` with the
+    close as its expiry -- the venue decides when its own session ends, and a
+    connector that computed that instant would be asserting a calendar the
+    venue never agreed to. Reporting such an order as `GTC` says "until
+    cancelled" about something that disappears at the bell.
+    """
 
 
 @dataclass(frozen=True, slots=True)

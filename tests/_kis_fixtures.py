@@ -127,7 +127,15 @@ def refusal(msg_cd: str, msg1: str = "refused") -> FakeResponse:
 
 
 class FakeKisSession:
-    """Serves queued responses per endpoint path and refuses every write."""
+    """Serves queued responses per endpoint path, refusing writes unless asked.
+
+    Writes are refused by default and a test that means to place or cancel an
+    order says ``writes_allowed=True``. That default is what keeps the read-only
+    paths read-only now that the connector *has* a write path: the allocation
+    dry-run, every account read and every price read are exercised through this
+    session, and any of them reaching an order endpoint is a failure rather than
+    a test that quietly passes.
+    """
 
     def __init__(
         self,
@@ -136,6 +144,7 @@ class FakeKisSession:
         instruments: tuple[tuple[str, str, str], ...] | None = None,
         master: bytes | None = None,
         master_status: int = 200,
+        writes_allowed: bool = False,
     ) -> None:
         self._responses = {path: list(queue) for path, queue in (responses or {}).items()}
         self._repeating: dict[str, FakeResponse] = {}
@@ -144,6 +153,7 @@ class FakeKisSession:
         self._master_status = master_status
         self.requests: list[dict[str, Any]] = []
         self.closed = False
+        self._writes_allowed = writes_allowed
 
     def queue(self, path: str, *responses: FakeResponse) -> None:
         """Serve these responses for a path, in order, once each.
@@ -186,7 +196,7 @@ class FakeKisSession:
 
     def post(self, url: str, **kwargs: Any) -> FakeResponse:
         path = _path_of(url)
-        if path not in _CREDENTIAL_PATHS:
+        if path not in _CREDENTIAL_PATHS and not (self._writes_allowed and path in WRITE_PATHS):
             raise VenueWriteAttempted(f"read-only connector sent POST {path}")
         self.requests.append({"method": "POST", "path": path, **kwargs})
         queue = self._responses.get(path)
@@ -194,11 +204,16 @@ class FakeKisSession:
         # about expiry instead of watching its fixture be ignored.
         if queue:
             return queue.pop(0)
+        repeating = self._repeating.get(path)
+        if repeating is not None:
+            return repeating
+        if path in WRITE_PATHS:
+            raise AssertionError(f"no response was queued for the write to {path}")
         return token_response() if path == "/oauth2/tokenP" else approval_response()
 
     def _serve(self, method: str, url: str, kwargs: dict[str, Any]) -> FakeResponse:
         path = _path_of(url)
-        if path in WRITE_PATHS:
+        if path in WRITE_PATHS and not self._writes_allowed:
             raise VenueWriteAttempted(f"read-only connector reached {method} {path}")
         self.requests.append({"method": method, "path": path, **kwargs})
         queue = self._responses.get(path)

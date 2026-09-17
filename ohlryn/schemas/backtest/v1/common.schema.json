@@ -369,7 +369,7 @@
       "required": ["order_type", "timeout_seconds"],
       "properties": {
         "order_type": {"enum": ["MARKET", "LIMIT"]},
-        "time_in_force": {"enum": ["GTC", "IOC", "FOK", "GTD", "POST_ONLY", "RPI"]},
+        "time_in_force": {"enum": ["GTC", "IOC", "FOK", "GTD", "POST_ONLY", "RPI", "DAY"]},
         "timeout_seconds": {"type": "integer", "minimum": 1}
       },
       "allOf": [

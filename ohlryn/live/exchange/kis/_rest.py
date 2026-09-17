@@ -47,9 +47,13 @@ import pandas as pd
 
 from ohlryn.live.credentials import Secret
 from ohlryn.live.errors import (
+    AmbiguousOrderSubmission,
+    DefinitiveOrderRejection,
     KisAPIError,
+    KisAuthError,
     KisHistoryUnavailable,
     KisRateLimited,
+    KisUnanswered,
     LiveDependencyError,
     LiveError,
 )
@@ -112,6 +116,11 @@ _BUYABLE_TR_ID: Final = {"real": "TTTS3007R", "demo": "VTTS3007R"}
 # looking verified.
 _OPEN_ORDERS_TR_ID: Final = {"real": "TTTS3018R", "demo": "TTTS3018R"}
 _ORDER_HISTORY_TR_ID: Final = {"real": "TTTS3035R", "demo": "VTTS3035R"}
+#: US stock orders share one transaction id across NASDAQ, NYSE and AMEX --
+#: the venue is a body field, not a different endpoint.
+_BUY_TR_ID: Final = {"real": "TTTT1002U", "demo": "VTTT1002U"}
+_SELL_TR_ID: Final = {"real": "TTTT1006U", "demo": "VTTT1006U"}
+_CANCEL_TR_ID: Final = {"real": "TTTT1004U", "demo": "VTTT1004U"}
 _CURRENT_PRICE_TR_ID: Final = "HHDFS00000300"
 _DAILY_PRICE_TR_ID: Final = "HHDFS76240000"
 _MINUTE_PRICE_TR_ID: Final = "HHDFS76950200"
@@ -120,6 +129,12 @@ _BALANCE_PATH: Final = "/uapi/overseas-stock/v1/trading/inquire-balance"
 _BUYABLE_PATH: Final = "/uapi/overseas-stock/v1/trading/inquire-psamount"
 _OPEN_ORDERS_PATH: Final = "/uapi/overseas-stock/v1/trading/inquire-nccs"
 _ORDER_HISTORY_PATH: Final = "/uapi/overseas-stock/v1/trading/inquire-ccnl"
+_ORDER_PATH: Final = "/uapi/overseas-stock/v1/trading/order"
+_CANCEL_PATH: Final = "/uapi/overseas-stock/v1/trading/order-rvsecncl"
+#: ``ORD_DVSN`` for a plain limit order, and ``RVSE_CNCL_DVSN_CD`` for a cancel
+#: rather than an amendment. Both are the venue's wire spelling.
+_LIMIT_ORDER_DIVISION: Final = "00"
+_CANCEL_DIVISION: Final = "02"
 _CURRENT_PRICE_PATH: Final = "/uapi/overseas-price/v1/quotations/price"
 _DAILY_PRICE_PATH: Final = "/uapi/overseas-price/v1/quotations/dailyprice"
 _MINUTE_PRICE_PATH: Final = "/uapi/overseas-price/v1/quotations/inquire-time-itemchartprice"
@@ -548,6 +563,57 @@ class KisUsStockClient(IExchange):
                 endpoint=path,
             )
 
+    def _refusal_action(self, data: Mapping[str, Any]) -> str:
+        """What a KIS envelope that is not ``rt_cd == "0"`` asks the caller to do.
+
+        One copy because the read and the write loop were carrying identical
+        classifications -- the ``rt_cd`` check, the ``msg_cd`` fallback, the
+        expired-token remint and the per-second backoff. The loops are
+        deliberately separate; this is the part that must never differ, because
+        a refusal code that teaches one path to remint and not the other is a
+        silent divergence in the path that places orders.
+
+        Answers ``"ok"``, ``"remint"``, ``"throttle"`` or ``"refuse"``.
+        """
+
+        if str(data.get("rt_cd", "")) == "0":
+            return "ok"
+        code = str(data.get("msg_cd") or data.get("rt_cd") or "")
+        if code == _TOKEN_EXPIRED:
+            return "remint"
+        if code == _RATE_LIMITED:
+            return "throttle"
+        return "refuse"
+
+    @staticmethod
+    def _refusal(data: Mapping[str, Any], *, status: int, path: str) -> KisAPIError:
+        """The exception one refused envelope stands for."""
+
+        code = str(data.get("msg_cd") or data.get("rt_cd") or "")
+        message = str(data.get("msg1") or "kis refused the request")
+        refusal = KisRateLimited if code == _RATE_LIMITED else KisAPIError
+        return refusal(code, message, status=status, endpoint=path)
+
+    async def _ensure_token(self, path: str, *, wait: bool) -> None:
+        """Hold a usable token, turning a failure to get one into an auth error.
+
+        A socket that dies while minting a token never reached the order
+        endpoint. Left as a transport error it would be read as an unanswered
+        *order* and open a recovery for something that does not exist, so it is
+        converted here -- **this conversion is what carries the guarantee**,
+        not where the call sits. Calling it before the request rather than
+        inside it is for reading, and does nothing on its own.
+        """
+
+        aiohttp = require_aiohttp()
+        if self._auth.has_valid_token():
+            return
+        await self._claim_budget(path, wait=wait)
+        try:
+            await self._auth.access_token(self.async_session)
+        except (aiohttp.ClientError, TimeoutError) as exc:
+            raise KisAuthError(f"kis could not mint a token for {path}") from exc
+
     async def _request(
         self,
         path: str,
@@ -591,9 +657,7 @@ class KisUsStockClient(IExchange):
         for attempt in range(attempts):
             # A mint is its own request against the same budget, so it claims
             # its own slot rather than riding in on the read's.
-            if not self._auth.has_valid_token():
-                await self._claim_budget(path, wait=retry_rate_limit)
-                await self._auth.access_token(self.async_session)
+            await self._ensure_token(path, wait=retry_rate_limit)
             await self._claim_budget(path, wait=retry_rate_limit)
 
             headers = self._auth.headers(tr_id)
@@ -614,19 +678,17 @@ class KisUsStockClient(IExchange):
                 continue
 
             # KIS answers a refusal with HTTP 200, so the body decides.
-            if str(data.get("rt_cd", "")) == "0":
+            action = self._refusal_action(data)
+            if action == "ok":
                 return data, continuation
-
-            code = str(data.get("msg_cd") or data.get("rt_cd") or "")
-            message = str(data.get("msg1") or "kis refused the request")
             if attempt < attempts - 1:
-                if code == _TOKEN_EXPIRED:
+                if action == "remint":
                     logger.info("kis rejected the token as expired; minting a new one")
                     self._auth.invalidate_access_token()
                     continue
                 # Unlike a remint, this one is a wait, so it is the caller's
                 # to refuse.
-                if code == _RATE_LIMITED and retry_rate_limit:
+                if action == "throttle" and retry_rate_limit:
                     logger.warning(
                         "kis refused %s for per-second rate; retrying in %.1fs",
                         path,
@@ -635,8 +697,95 @@ class KisUsStockClient(IExchange):
                     await asyncio.sleep(throttle_delay)
                     throttle_delay *= 2
                     continue
-            refusal = KisRateLimited if code == _RATE_LIMITED else KisAPIError
-            raise refusal(code, message, status=status, endpoint=path)
+            raise self._refusal(data, status=status, path=path)
+
+        raise AssertionError("unreachable")
+
+    async def _submit(
+        self,
+        path: str,
+        tr_id: str,
+        body: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """One authenticated write. Separate from :meth:`_request` on purpose.
+
+        Not a ``method`` argument on the read path. That path says every KIS
+        read is a ``GET`` and that its read-only property therefore holds *by
+        construction*; adding a verb to it would make the property depend on
+        every caller passing the right one. Writes are a second, small surface
+        that can be audited on its own, and this is all of it.
+
+        **A failed write is never retried on the network.** That is the whole
+        difference from a read. A read that times out can be asked again for
+        nothing; an order that times out may already be resting on the book,
+        and asking again places a second one. The transport error is raised for
+        the caller to classify.
+
+        A refusal the venue *answered* is different: KIS spells a refusal in
+        the body of an HTTP 200, so a body that says ``rt_cd != 0`` is the
+        venue having read the request and declined it. No order exists, and the
+        two refusals worth repeating -- an expired token and the per-second
+        budget -- are repeated here.
+        """
+
+        aiohttp = require_aiohttp()
+        if self.async_session is None:
+            raise LiveError("kis connector is not initialized; call initialize() first")
+
+        throttle_delay = 1.0
+        for attempt in range(_MAX_REQUEST_ATTEMPTS):
+            # Outside the try below: a token this could not mint means nothing
+            # was sent, and the caller must not read that as an order outcome.
+            await self._ensure_token(path, wait=True)
+            await self._claim_budget(path, wait=True)
+
+            try:
+                async with self.async_session.post(
+                    f"{self._base_url}{path}",
+                    headers=self._auth.headers(tr_id),
+                    json=dict(body),
+                ) as response:
+                    status = int(response.status)
+                    data = _decode(await response.read(), status, path)
+            except (aiohttp.ClientError, TimeoutError) as exc:
+                # Deliberately not retried. The caller classifies it: an
+                # unanswered order and an unanswered cancellation are not the
+                # same thing to recover from.
+                raise KisUnanswered(f"kis did not answer {path}") from exc
+            except KisAPIError as exc:
+                # `_decode` refuses a body that is not JSON at all -- a
+                # gateway's HTML 502 is the case worth naming. That is not the
+                # venue declining, so it must not be reported as one.
+                raise KisUnanswered(f"kis answered {path} with no usable body") from exc
+
+            if "rt_cd" not in data:
+                # A JSON object without `rt_cd` is not a KIS envelope either.
+                # KIS's own 5xx bodies carry `error_description`, and reading
+                # one as a refusal would claim the venue declined a request it
+                # may well have executed.
+                raise KisUnanswered(f"kis answered {path} without an rt_cd")
+
+            action = self._refusal_action(data)
+            if action == "ok":
+                return data
+            if attempt < _MAX_REQUEST_ATTEMPTS - 1:
+                # Both of these are repeated only because the venue *answered*.
+                # It read the request and declined it, so nothing is resting
+                # and a second attempt cannot duplicate anything.
+                if action == "remint":
+                    logger.info("kis rejected the token as expired; minting a new one")
+                    self._auth.invalidate_access_token()
+                    continue
+                if action == "throttle":
+                    logger.warning(
+                        "kis refused %s for per-second rate; retrying in %.1fs",
+                        path,
+                        throttle_delay,
+                    )
+                    await asyncio.sleep(throttle_delay)
+                    throttle_delay *= 2
+                    continue
+            raise self._refusal(data, status=status, path=path)
 
         raise AssertionError("unreachable")
 
@@ -1224,7 +1373,7 @@ class KisUsStockClient(IExchange):
             mark_price_streams=streams,
         )
 
-    # ---- what this stage does not do -------------------------------------
+    # ---- writing -----------------------------------------------------------
 
     async def create_order(
         self,
@@ -1237,7 +1386,88 @@ class KisUsStockClient(IExchange):
         params: dict | None = None,
         reduce_only: bool = False,
     ) -> ExchangeOrder:
-        raise UnsupportedOperation("kis order submission is not wired yet")
+        """Place one limit order and report it as the venue accepted it.
+
+        **A client order id is refused rather than echoed.** KIS carries no
+        field for one: the order body names the account, the venue, the ticker,
+        a quantity and a price, and nothing else comes back out. A caller that
+        passed one would get it returned from this call and then fail to find
+        it on any later read, because the venue never stored it. Refusing names
+        that at the one place that can, instead of handing back an identity
+        that exists only in this process.
+
+        Whoever needs to recognise its own resting orders here has to do it by
+        the venue's order id.
+        """
+
+        if order_type.upper() != "LIMIT":
+            raise UnsupportedOperation(
+                "kis overseas stock takes limit orders only; it has no market order"
+            )
+        if price is None:
+            raise UnsupportedOperation("kis limit orders require a price")
+        if client_order_id is not None:
+            raise UnsupportedOperation(
+                "kis carries no client order id; identify an order by the venue id it answers"
+            )
+        normalized = side.upper()
+        if normalized not in {"BUY", "SELL"}:
+            raise UnsupportedOperation(f"kis order side must be BUY or SELL, not {side!r}")
+
+        instrument = self._instrument(symbol)
+        quantity = self.round_amount(symbol, amount)
+        limit = self.round_price(symbol, price)
+        if Decimal(quantity) <= 0:
+            raise UnsupportedOperation(
+                f"kis order for {symbol} rounds to no whole shares from {amount}"
+            )
+        body = {
+            "CANO": self._cano,
+            "ACNT_PRDT_CD": self._product_code,
+            # The long code. `market` is the master's short spelling (`NAS`),
+            # and the trading endpoints take `NASD`.
+            "OVRS_EXCG_CD": instrument.long_market,
+            "PDNO": instrument.symbol,
+            "ORD_QTY": quantity,
+            "OVRS_ORD_UNPR": limit,
+            "ORD_SVR_DVSN_CD": "0",
+            "ORD_DVSN": _LIMIT_ORDER_DIVISION,
+        }
+        if normalized == "SELL":
+            # The venue asks a sell to name which lot it is selling from, and
+            # "00" is the ordinary one. A buy carries no such field.
+            body["SLL_TYPE"] = "00"
+
+        transaction = (_BUY_TR_ID if normalized == "BUY" else _SELL_TR_ID)[self.environment.value]
+        data = await self._order_write(_ORDER_PATH, transaction, body)
+
+        output = data.get("output") or {}
+        venue_order_id = str(output.get("ODNO", "")).strip()
+        if not venue_order_id:
+            # The only handle this venue gives out. Without it the order cannot
+            # be cancelled or followed, so an acknowledgement that omits it is
+            # not an acknowledgement this connector can report.
+            raise AmbiguousOrderSubmission(
+                self.name, "no-odno", "kis accepted the order without naming it"
+            )
+        return ExchangeOrder(
+            order_id=venue_order_id,
+            client_order_id="",
+            symbol=symbol,
+            status=OrderStatus.PENDING,
+            type=OrderType.LIMIT,
+            side=OrderSide.BUY if normalized == "BUY" else OrderSide.SELL,
+            position_side=ExchangePositionSide.BOTH,
+            price=float(limit),
+            avg_price=0.0,
+            orig_qty=float(quantity),
+            exec_qty=0.0,
+            exec_quote=0.0,
+            # Not GTC. A US stock order rests for this session and the venue
+            # cancels what is unfilled at the close.
+            time_in_force=TimeInForce.DAY,
+            updated_at=datetime.now(UTC),
+        )
 
     async def cancel_order(
         self,
@@ -1245,10 +1475,179 @@ class KisUsStockClient(IExchange):
         order_id: str | None = None,
         client_order_id: str | None = None,
     ) -> dict[str, Any]:
-        raise UnsupportedOperation("kis order cancellation is not wired yet")
+        """Cancel one resting order, by the venue id it was acknowledged with."""
+
+        if client_order_id is not None:
+            raise UnsupportedOperation(
+                "kis carries no client order id; cancel by the venue id it answers"
+            )
+        if not order_id:
+            raise UnsupportedOperation("kis cancellation requires the venue order id")
+
+        resting = await self._open_order(symbol, order_id)
+        if resting is None:
+            # Already gone -- filled or cancelled between the caller deciding
+            # and this call. Nothing is resting, which is what was asked for.
+            return {"symbol": symbol, "order_id": order_id, "status": "not-resting"}
+        return await self._cancel_resting(symbol, resting)
+
+    async def _cancel_resting(self, symbol: str, resting: ExchangeOrder) -> dict[str, Any]:
+        """Cancel an order already read off the book.
+
+        Takes the order rather than its id so a caller that has just listed the
+        book does not make this read it again. Cancelling everything on an
+        instrument is the case that makes the difference: one listing plus one
+        write each, instead of a fresh listing per order -- and a listing is
+        itself one call per account market -- against a budget that is two
+        requests a second on a paper account.
+
+        The quantity is the order's own remaining, from that read. A cancel
+        that states some other number is at best ignored and at worst cancels
+        that many shares and leaves the rest resting; the venue accepts it
+        either way, so nothing here would say which happened.
+        """
+
+        instrument = self._instrument(symbol)
+        remaining = resting.orig_qty - resting.exec_qty
+        body = {
+            "CANO": self._cano,
+            "ACNT_PRDT_CD": self._product_code,
+            "OVRS_EXCG_CD": instrument.long_market,
+            "PDNO": instrument.symbol,
+            "ORGN_ODNO": resting.order_id,
+            "RVSE_CNCL_DVSN_CD": _CANCEL_DIVISION,
+            "ORD_QTY": self.round_amount(symbol, remaining),
+            "OVRS_ORD_UNPR": "0",
+        }
+        # Not `_order_write`. That translates a failure into a *submission*
+        # outcome, and `DefinitiveOrderRejection` means "the venue refused this
+        # order before accepting it" -- which is not what a refused cancel is.
+        # Binance and Bybit both let a cancel's venue error through as itself.
+        #
+        # Measured on a live account 2026-09-17: cancelling immediately after
+        # an acknowledgement is refused with `APBK0047`, "거래소 미접수" -- KIS
+        # accepted the order but the US exchange has not, and until it does the
+        # order cannot be amended or cancelled. A second attempt seconds later
+        # succeeded. Reporting the first as a definitive rejection would read
+        # as "this cancel will never work".
+        #
+        # **Nothing here retries it, and the runtime only sometimes does.**
+        # `LiveExecutionEngine.tick` re-requests a cancel for an order left in
+        # `CANCEL_PENDING` -- but not one whose intent `rests`, which it skips
+        # by design so a long-lived resting order is not expired on a seconds
+        # deadline (`execution.py:783`). So for a resting order a refused
+        # cancel is asked once. A caller that must see it through watches for
+        # `KisAPIError.code == "APBK0047"` and asks again.
+        data = await self._submit(_CANCEL_PATH, _CANCEL_TR_ID[self.environment.value], body)
+        return dict(data.get("output") or {})
 
     async def cancel_all_open_orders(self, symbol: str) -> dict[str, Any]:
-        raise UnsupportedOperation("kis order cancellation is not wired yet")
+        """Cancel every resting order on one instrument.
+
+        KIS has no bulk cancel for overseas stock, so this is one listing and
+        then one write per order.
+
+        **It does not stop at the first failure**, and **it returns only when
+        every one of them went.** Those are two separate decisions and both
+        matter.
+
+        Stopping at the first failure leaves the rest resting with no record of
+        which ones, which is the worst outcome available on a flatten. So every
+        order is attempted.
+
+        Returning after a partial would be worse in a different way. Binance and
+        Bybit both raise on a failed cancel and return `{"status": "CANCELED"}`
+        otherwise, so the contract a caller writes against is "it returned, so
+        the book is empty" -- and `IExchange` states no other. A caller reading
+        a partial result as success records a completed flatten while orders
+        rest on a funded account. Every failure is named in one refusal instead.
+        """
+
+        resting = await self.get_open_orders(symbol)
+        cancelled: list[str] = []
+        failed: dict[str, str] = {}
+        for order in resting:
+            try:
+                await self._cancel_resting(symbol, order)
+            except (LiveError, UnsupportedOperation) as exc:
+                failed[order.order_id] = str(exc)
+            else:
+                cancelled.append(order.order_id)
+        if failed:
+            raise LiveError(
+                f"kis cancelled {len(cancelled)} of the {len(resting)} orders resting on "
+                f"{symbol}; these are still there -- "
+                + "; ".join(f"{order_id}: {reason}" for order_id, reason in failed.items())
+            )
+        return {"status": "CANCELED", "symbol": symbol, "cancelled": cancelled}
+
+    async def _order_write(
+        self,
+        path: str,
+        transaction: str,
+        body: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Submit one order and translate its failure into what it means.
+
+        Only submission goes through here. A cancellation's failure is not a
+        submission outcome, so it is raised as the venue error it is.
+
+        A refusal KIS *answered* is definitive: the venue spells a refusal in
+        the body of an HTTP 200 with `rt_cd` set, so a well-formed envelope
+        means it read the request and declined it. Nothing was placed.
+
+        A body that is *not* that envelope proves nothing. `_submit` raises
+        `KisUnanswered` for it, and it lands here as ambiguous -- an HTML 502
+        from a gateway in front of KIS says the answer was lost, not that the
+        order was refused.
+
+        A request that never got an answer is ambiguous, and the runtime treats
+        the two differently -- one marks the order rejected, the other opens a
+        recovery. Reporting a timeout as a rejection would let a resting order
+        go unwatched.
+
+        **Per-second refusals are definitive here, and they are not on every
+        venue.** `ohlryn.application.live.runner` records that a submission
+        refused for request rate raises `AmbiguousOrderSubmission`, and its
+        coordinator declines to retry one on that basis. KIS is the case where
+        the opposite is provable: `EGW00201` arrives in an `rt_cd` envelope,
+        which is the venue having read the request and declined it, so nothing
+        is resting and a retry cannot double anything. Reporting it as
+        ambiguous would open a recovery for an order that certainly does not
+        exist.
+        """
+
+        try:
+            return await self._submit(path, transaction, body)
+        except KisAuthError as exc:
+            # Nothing was sent, so operationally this is a rejection -- but say
+            # what actually failed. Blaming the venue for declining an order it
+            # never saw sends an operator to read KIS refusal codes for what is
+            # an expired credential or a dead socket to the token endpoint.
+            raise DefinitiveOrderRejection(
+                self.name, "auth", f"kis could not authenticate the order: {exc}"
+            ) from exc
+        except KisAPIError as exc:
+            raise DefinitiveOrderRejection(self.name, exc.code, exc.message) from exc
+        except KisUnanswered as exc:
+            raise AmbiguousOrderSubmission(
+                self.name,
+                "no-answer",
+                "kis did not answer the order; it may or may not have been accepted",
+            ) from exc
+
+    async def _open_order(self, symbol: str, order_id: str) -> ExchangeOrder | None:
+        """One resting order by its venue id, or `None` when it is not on the book.
+
+        `None` rather than a refusal: an order that is gone by the time someone
+        asks to cancel it has usually just filled, and that is an ordinary race
+        rather than a caller mistake.
+        """
+
+        for order in await self.get_open_orders(symbol):
+            if order.order_id == order_id:
+                return order
+        return None
 
     async def get_executions(self, symbol: str, order_id: str) -> list[ExchangeExecution]:
         """Refuse: KIS publishes no per-fill ledger for overseas stock.

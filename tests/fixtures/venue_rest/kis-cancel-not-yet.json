@@ -1,0 +1,17 @@
+{
+  "_meta": {
+    "observed_at": "2026-09-17",
+    "source": "live KIS account, cancelling immediately after the acknowledgement in kis-order-accepted.json",
+    "captured": "partial",
+    "observed": [
+      "msg_cd APBK0047 and msg1 — both carried on the raised KisAPIError",
+      "rt_cd — non-zero, since the connector treated it as a refusal"
+    ],
+    "not_observed": ["the exact rt_cd string and whether output was present or empty"],
+    "note": "KIS accepted the order but the US exchange had not yet; until it does the order cannot be amended or cancelled. A second attempt seconds later succeeded. This is why a refused cancel is not a definitive rejection."
+  },
+  "rt_cd": "1",
+  "msg_cd": "APBK0047",
+  "msg1": "거래소 미접수로 정정취소주문이 불가합니다",
+  "output": {}
+}

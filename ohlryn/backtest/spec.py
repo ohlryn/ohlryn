@@ -341,6 +341,7 @@ class ExecutionPolicySpec:
                 "GTD",
                 "POST_ONLY",
                 "RPI",
+                "DAY",
             }:
                 raise SpecValidationError("execution_policy orders has unknown time_in_force")
             timeout = orders.get("timeout_seconds")
