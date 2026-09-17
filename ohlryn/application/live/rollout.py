@@ -1,0 +1,361 @@
+"""Putting one bot on one machine, as a plan a person can read before it runs.
+
+The unit of a deployment is a **bundle**: the manifest, the documents it names
+for one bot, and that bot's workspace, shipped together into a directory named
+after their combined digest. Content-addressed for two reasons. A restart cannot
+pick up a file somebody edited in place, because editing it changes where it
+lives. And rolling back is pointing the unit at a digest that is still there,
+rather than rebuilding something and hoping it comes out the same.
+
+**The plan is the product.** Every step is a command with a label, printed before
+anything runs and executed only when asked. A deployment that only had the doing
+and not the saying is one nobody can review, and these commands stop a process
+that is holding a live account.
+
+**Order matters, and the order is: ship, check, then restart.** `live doctor`
+runs against the new bundle while the old process is still up -- it does not
+acquire the runtime directory, so it can -- which means a bundle that does not
+assemble is found before anything is stopped.
+
+**What this is not.** It does not migrate a bot from another writer, attest
+ownership, or verify a database was quiesced. That is a one-time cutover with its
+own evidence, it belongs to the deployment that is being moved away from, and
+mixing it in here would put a procedure nobody needs any more in the path of
+every ordinary release.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import shlex
+from collections.abc import Iterable, Iterator, Sequence
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+
+from ohlryn.application.live.deploy import BotDeployment, DeployManifest, ServerSettings
+from ohlryn.application.live.errors import LiveConfigError
+
+#: Where a rendered unit is installed. Fixed rather than configurable: a unit
+#: somewhere else is a unit the service manager does not read, and the one
+#: deployment that needed a different path would be better served by a symlink
+#: than by every reader of this having to find out where units went.
+UNIT_DIRECTORY = PurePosixPath("/etc/systemd/system")
+
+_UNIT_TEMPLATE = """\
+[Unit]
+Description=Ohlryn trading bot {bot}
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+# One process: it trades and it serves its own screen. Every setting it reads is
+# in the documents this release holds, so the command line names the release and
+# nothing else.
+Type=simple
+{user}WorkingDirectory={release}
+{environment}ExecStart={executable} live run --deploy {manifest} --bot {bot}
+Restart=on-failure
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=ohlryn-{bot}
+# SIGINT, because that is what the run installs a handler for: it finishes the
+# tick it is on and releases the runtime directory. SIGTERM would be the default
+# and would leave the lock held until the kernel closed the descriptor.
+KillSignal=SIGINT
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class BundleFile:
+    """One file to ship, and where it goes relative to the release directory."""
+
+    source: Path
+    relative: PurePosixPath
+
+
+@dataclass(frozen=True, slots=True)
+class Bundle:
+    """Everything one bot needs, and the digest that names it."""
+
+    digest: str
+    files: tuple[BundleFile, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class Step:
+    """One command, with the sentence a reviewer reads instead of the command."""
+
+    label: str
+    argv: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class DeployPlan:
+    """What deploying one bot will do, in the order it will do it."""
+
+    bot: str
+    server: str
+    release: PurePosixPath
+    unit_name: str
+    unit_text: str
+    bundle: Bundle
+    steps: tuple[Step, ...]
+
+
+def build_bundle(manifest: DeployManifest, bot_name: str) -> Bundle:
+    """Collect what this bot needs, and name it after its contents.
+
+    The manifest's own directory is the bundle root, so the relative paths inside
+    the documents keep meaning what they meant. A document outside it is refused
+    rather than flattened: rewriting a path would change a file that a digest
+    elsewhere was taken over.
+    """
+
+    bot = manifest.bot(bot_name)
+    root = manifest.path.parent
+    files = [BundleFile(manifest.path, PurePosixPath(manifest.path.name))]
+    for named in (bot.config, bot.live):
+        if named is not None:
+            files.append(BundleFile(named, _inside(root, named, "document")))
+    workspace = _workspace_directory(bot)
+    if workspace is not None:
+        base = _inside(root, workspace, "workspace")
+        files.extend(
+            BundleFile(path, base / PurePosixPath(*path.relative_to(workspace).parts))
+            for path in sorted(_files_under(workspace))
+        )
+    ordered = tuple(sorted(files, key=lambda entry: entry.relative.as_posix()))
+    return Bundle(digest=_digest(ordered), files=ordered)
+
+
+def build_deploy_plan(manifest: DeployManifest, bot_name: str) -> DeployPlan:
+    """Every command that puts one bot on its machine, in order.
+
+    Ship, then check, then restart. The check reads the new bundle while the old
+    process is still running, so a release that does not assemble never becomes a
+    stopped bot.
+    """
+
+    bot = manifest.bot(bot_name)
+    if bot.is_local:
+        raise LiveConfigError(
+            f"bots.{bot_name} names no server, so there is nothing to ship; "
+            f"run it here with: ohlryn live run --deploy {manifest.path} --bot {bot_name}"
+        )
+    server = manifest.servers[bot.server or ""]
+    if server.release_root is None:
+        raise LiveConfigError(
+            f"deploy manifest servers.{server.name} needs release_root to receive a bundle"
+        )
+    bundle = build_bundle(manifest, bot.name)
+    release = PurePosixPath(server.release_root.as_posix()) / bot.name / bundle.digest
+    incoming = release.with_name(f"{bundle.digest}.incoming")
+    unit_name = f"ohlryn-{bot.name}.service"
+    unit_text = render_unit(server, bot, release=release, manifest_name=manifest.path.name)
+    steps = (
+        *_ship(server, bundle, incoming=incoming, release=release),
+        *_install_unit(server, unit_name),
+        Step("reload the service manager", _sudo(server, "systemctl", "daemon-reload")),
+        # Before the restart, deliberately. `doctor` does not acquire the runtime
+        # directory, so it can answer for the new release while the old process
+        # still holds it -- which is the only moment where finding a broken
+        # bundle costs nothing.
+        Step(
+            "assemble the new release without running it",
+            _remote(
+                server,
+                server.executable,
+                "live",
+                "doctor",
+                "--deploy",
+                (release / manifest.path.name).as_posix(),
+                "--bot",
+                bot.name,
+                run_as=server.service_user,
+            ),
+        ),
+        Step(
+            "enable at boot" if bot.enabled else "disable at boot",
+            _sudo(server, "systemctl", "enable" if bot.enabled else "disable", unit_name),
+        ),
+        Step(
+            "restart the bot on the new release",
+            _sudo(server, "systemctl", "restart", unit_name),
+        ),
+        Step("verify it is running", _remote(server, "systemctl", "is-active", unit_name)),
+    )
+    return DeployPlan(
+        bot=bot.name,
+        server=server.name,
+        release=release,
+        unit_name=unit_name,
+        unit_text=unit_text,
+        bundle=bundle,
+        steps=steps,
+    )
+
+
+def render_unit(
+    server: ServerSettings,
+    bot: BotDeployment,
+    *,
+    release: PurePosixPath,
+    manifest_name: str,
+) -> str:
+    """One unit for one bot. Every setting it reads is in the release it names."""
+
+    environment = "".join(f"EnvironmentFile={path.as_posix()}\n" for path in bot.env_files)
+    return _UNIT_TEMPLATE.format(
+        bot=bot.name,
+        user="" if server.service_user is None else f"User={server.service_user}\n",
+        release=release.as_posix(),
+        environment=environment,
+        executable=server.executable,
+        manifest=(release / manifest_name).as_posix(),
+    )
+
+
+def _ship(
+    server: ServerSettings,
+    bundle: Bundle,
+    *,
+    incoming: PurePosixPath,
+    release: PurePosixPath,
+) -> Iterator[Step]:
+    """Into a staging name, then moved. A release directory that exists is whole.
+
+    Copying straight into the final path would leave a half-shipped release
+    looking like a complete one, and the name is a digest -- so the next deploy
+    of the same contents would find it there and ship nothing.
+    """
+
+    yield Step(
+        "make room for the new release",
+        _remote(server, "rm", "-rf", "--", incoming.as_posix()),
+    )
+    directories = sorted({(incoming / entry.relative).parent.as_posix() for entry in bundle.files})
+    yield Step(
+        "create the release directories",
+        _remote(server, "install", "-d", "-m", "0755", "--", *directories),
+    )
+    for entry in bundle.files:
+        yield Step(
+            f"copy {entry.relative.as_posix()}",
+            (
+                "scp",
+                "-q",
+                "--",
+                str(entry.source),
+                f"{server.host}:{(incoming / entry.relative).as_posix()}",
+            ),
+        )
+    yield Step(
+        "publish the release under its digest",
+        _remote(
+            server,
+            "sh",
+            "-c",
+            # Only when it is not already there. The name is the contents, so a
+            # directory that exists holds exactly this bundle; replacing it would
+            # rewrite files a running process is reading for no change at all.
+            f"test -d {shlex.quote(release.as_posix())} "
+            f"|| mv -- {shlex.quote(incoming.as_posix())} {shlex.quote(release.as_posix())}",
+        ),
+    )
+
+
+def _install_unit(server: ServerSettings, unit_name: str) -> Iterator[Step]:
+    staged = PurePosixPath("/tmp") / unit_name
+    yield Step(
+        "stage the unit",
+        ("ssh", server.host, f"cat > {shlex.quote(staged.as_posix())}"),
+    )
+    yield Step(
+        "install the unit",
+        _sudo(
+            server,
+            "install",
+            "-m",
+            "0644",
+            "--",
+            staged.as_posix(),
+            (UNIT_DIRECTORY / unit_name).as_posix(),
+        ),
+    )
+
+
+def _remote(server: ServerSettings, *argv: str, run_as: str | None = None) -> tuple[str, ...]:
+    command = shlex.join(argv)
+    if run_as is not None:
+        command = f"sudo -n -u {shlex.quote(run_as)} {command}"
+    return ("ssh", server.host, command)
+
+
+def _sudo(server: ServerSettings, *argv: str) -> tuple[str, ...]:
+    return ("ssh", server.host, f"sudo -n {shlex.join(argv)}")
+
+
+def _workspace_directory(bot: BotDeployment) -> Path | None:
+    """The strategy source this bot drives, read the way the run reads it."""
+
+    from ohlryn.application.live.config import load_live_run_config
+
+    workspace = load_live_run_config(bot.config, live=bot.live).workspace
+    if workspace is None:
+        return None
+    if not workspace.is_dir():
+        raise LiveConfigError(
+            f"bots.{bot.name} names a workspace that is not a directory: {workspace}"
+        )
+    return workspace
+
+
+def _files_under(directory: Path) -> Iterable[Path]:
+    return (
+        path for path in directory.rglob("*") if path.is_file() and "__pycache__" not in path.parts
+    )
+
+
+def _inside(root: Path, path: Path, what: str) -> PurePosixPath:
+    try:
+        relative = path.relative_to(root)
+    except ValueError:
+        raise LiveConfigError(
+            f"a bundle is the manifest's own directory, and this {what} is outside it: {path}"
+        ) from None
+    return PurePosixPath(*relative.parts)
+
+
+def _digest(files: Sequence[BundleFile]) -> str:
+    """One digest over every shipped path and its bytes.
+
+    The paths are in it as well as the contents: two bundles holding the same
+    files under different names are different deployments, and a digest that
+    could not tell them apart would let one be published as the other.
+    """
+
+    running = hashlib.sha256()
+    for entry in files:
+        running.update(entry.relative.as_posix().encode("utf-8"))
+        running.update(b"\0")
+        running.update(hashlib.sha256(entry.source.read_bytes()).digest())
+    return running.hexdigest()[:16]
+
+
+__all__ = [
+    "UNIT_DIRECTORY",
+    "Bundle",
+    "BundleFile",
+    "DeployPlan",
+    "Step",
+    "build_bundle",
+    "build_deploy_plan",
+    "render_unit",
+]

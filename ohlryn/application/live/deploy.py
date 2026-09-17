@@ -43,8 +43,8 @@ from ohlryn.application.live.errors import LiveConfigError
 from ohlryn.config import parse_jsonc
 
 _TOP_LEVEL_FIELDS = frozenset({"schema_version", "servers", "bots"})
-_SERVER_FIELDS = frozenset({"host", "release_root", "service_user"})
-_BOT_FIELDS = frozenset({"config", "live", "server", "serving", "logging", "enabled"})
+_SERVER_FIELDS = frozenset({"host", "release_root", "service_user", "ohlryn"})
+_BOT_FIELDS = frozenset({"config", "live", "server", "serving", "logging", "enabled", "env_files"})
 _SERVING_FIELDS = frozenset(
     {"id", "host", "port", "allow_origins", "auth", "operator_writes", "reference_directory"}
 )
@@ -54,6 +54,11 @@ _LOGGING_FIELDS = frozenset({"level"})
 #: Loopback. A console reachable from the network is a decision worth stating,
 #: not one to inherit from an omitted field.
 DEFAULT_SERVING_HOST = "127.0.0.1"
+
+#: What the unit runs. A path because a deployment installs the engine into a
+#: virtualenv of its own; the bare name is right when it is on the service
+#: user's PATH, which is the simpler arrangement and so the default.
+DEFAULT_OHLRYN_EXECUTABLE = "ohlryn"
 
 #: Levels this accepts. Spelled out rather than handed to ``logging`` by name,
 #: which would accept any string and leave a typo silently meaning WARNING.
@@ -83,6 +88,7 @@ class ServerSettings:
     host: str
     release_root: Path | None
     service_user: str | None
+    executable: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,6 +102,11 @@ class BotDeployment:
     serving: ServingSettings | None
     log_level: str | None
     enabled: bool
+    #: Files the service manager loads before the process starts, holding the
+    #: values the documents name. Paths on the target host, never contents:
+    #: systemd reads them, so the process itself never sees the file and there is
+    #: no ordering problem in naming it here.
+    env_files: tuple[Path, ...]
 
     @property
     def is_local(self) -> bool:
@@ -238,6 +249,10 @@ def _read_server(name: str, value: object) -> ServerSettings:
             if server.get("service_user") is None
             else _text(server["service_user"], f"deploy manifest servers.{name}.service_user")
         ),
+        executable=_text(
+            server.get("ohlryn", DEFAULT_OHLRYN_EXECUTABLE),
+            f"deploy manifest servers.{name}.ohlryn",
+        ),
     )
 
 
@@ -266,7 +281,30 @@ def _read_bot(
         serving=(None if bot.get("serving") is None else _read_serving(name, bot["serving"], root)),
         log_level=_read_log_level(bot.get("logging"), f"{label}.logging"),
         enabled=enabled,
+        env_files=_read_env_files(bot.get("env_files", ()), f"{label}.env_files"),
     )
+
+
+def _read_env_files(value: object, label: str) -> tuple[Path, ...]:
+    """Absolute paths on the target host, stated once each.
+
+    Absolute because the service manager resolves them, not this file, and a
+    relative path would be read against whatever directory systemd happened to
+    be in. Listed rather than single because the arrangement that keeps an
+    account's keys away from the console's is two files.
+    """
+
+    if not isinstance(value, (list, tuple)):
+        raise LiveConfigError(f"{label} must be an array of paths")
+    files = []
+    for index, entry in enumerate(value):
+        path = Path(_text(entry, f"{label}[{index}]"))
+        if not path.is_absolute():
+            raise LiveConfigError(f"{label}[{index}] must be an absolute path on the target host")
+        if path in files:
+            raise LiveConfigError(f"{label}[{index}] names {path} twice")
+        files.append(path)
+    return tuple(files)
 
 
 def _read_serving(bot_name: str, value: object, root: Path) -> ServingSettings:
@@ -370,6 +408,7 @@ def _refuse_serving_collisions(manifest: DeployManifest) -> None:
 
 
 __all__ = [
+    "DEFAULT_OHLRYN_EXECUTABLE",
     "DEFAULT_SERVING_HOST",
     "LOG_LEVELS",
     "BotDeployment",

@@ -1,0 +1,394 @@
+"""What deploying one bot does, as a plan read before anything runs.
+
+Nothing here reaches a network. The plan is a list of commands with labels, so
+the tests are about the plan: what is shipped, what names the release, what the
+unit says, and the one ordering that matters -- the new release is checked while
+the old process is still running, so a bundle that does not assemble never
+becomes a stopped bot.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+from _bot_configs import SERVING, bot, write_manifest, write_split_bot
+
+from ohlryn.application.live.deploy import load_deploy_manifest
+from ohlryn.application.live.errors import LiveConfigError
+from ohlryn.application.live.rollout import build_bundle, build_deploy_plan
+
+_SERVERS = {
+    "server1": {
+        "host": "ops@10.0.1.20",
+        "release_root": "/srv/ohlryn/releases",
+        "service_user": "ohlryn",
+        "ohlryn": "/srv/ohlryn/venv/bin/ohlryn",
+    }
+}
+
+
+def _manifest(tmp_path: Path, **entry_fields) -> Path:
+    """One deployable bot, with its documents and workspace under the manifest."""
+
+    workspace = tmp_path / "workspace"
+    (workspace / "strategies").mkdir(parents=True)
+    (workspace / "strategies" / "demo.py").write_text("# strategy\n", encoding="utf-8")
+    (workspace / "__pycache__").mkdir()
+    (workspace / "__pycache__" / "stale.pyc").write_bytes(b"\x00")
+    write_split_bot(tmp_path, bot(workspace={"source": "external", "path": "workspace"}))
+    entry = {
+        "config": "strategy.jsonc",
+        "live": "live.jsonc",
+        "server": "server1",
+        "serving": SERVING,
+        **entry_fields,
+    }
+    return write_manifest(tmp_path, bots={"bot-a": entry}, servers=_SERVERS)
+
+
+def _plan(tmp_path: Path, **entry_fields):
+    return build_deploy_plan(load_deploy_manifest(_manifest(tmp_path, **entry_fields)), "bot-a")
+
+
+def _labels(plan) -> list[str]:
+    return [step.label for step in plan.steps]
+
+
+def test_the_bundle_is_the_manifest_its_documents_and_the_workspace(tmp_path: Path) -> None:
+    """한 봇이 뜨는 데 필요한 것 전부가 한 번에 간다 -- 그리고 그것만 간다."""
+
+    plan = _plan(tmp_path)
+
+    shipped = {entry.relative.as_posix() for entry in plan.bundle.files}
+    assert shipped == {
+        "ohlryn-deploy.jsonc",
+        "strategy.jsonc",
+        "live.jsonc",
+        "workspace/strategies/demo.py",
+    }
+
+
+def test_pycache_is_not_shipped(tmp_path: Path) -> None:
+    """빌드 산출물은 릴리스의 내용이 아니다.
+
+    담기면 같은 소스가 기계마다 다른 다이제스트를 내고, 다이제스트는 내용을
+    가리킨다는 성질을 잃는다.
+    """
+
+    plan = _plan(tmp_path)
+
+    assert not any("__pycache__" in entry.relative.as_posix() for entry in plan.bundle.files)
+
+
+def test_the_digest_names_the_contents(tmp_path: Path) -> None:
+    """디스크 위 내용의 함수다 -- 두 번 읽으면 같고, 한 바이트가 달라지면 다르다."""
+
+    path = _manifest(tmp_path)
+    manifest = load_deploy_manifest(path)
+
+    first = build_bundle(manifest, "bot-a").digest
+    again = build_bundle(manifest, "bot-a").digest
+    (tmp_path / "workspace" / "strategies" / "demo.py").write_text("# edited\n", encoding="utf-8")
+    edited = build_bundle(manifest, "bot-a").digest
+
+    assert first == again
+    assert edited != first
+
+
+def test_the_digest_covers_the_paths_as_well_as_the_bytes(tmp_path: Path) -> None:
+    """같은 바이트가 다른 경로에 있으면 다른 배포다.
+
+    워크스페이스 파일 하나를 내용 그대로 다른 디렉터리로 옮긴다. 담기는 내용의
+    수도 순서도 그대로이므로, 다이제스트가 **경로를 덮지 않으면 두 배포가 같은
+    이름으로 발행된다.** 매니페스트는 워크스페이스 파일을 이름으로 부르지 않아서
+    다른 무엇도 바뀌지 않는다 -- 이 성질만 시험한다.
+    """
+
+    path = _manifest(tmp_path)
+    manifest = load_deploy_manifest(path)
+    strategies = tmp_path / "workspace" / "strategies"
+    (strategies / "demo.py").unlink()
+    (strategies / "one.py").write_text("# only file\n", encoding="utf-8")
+    before = build_bundle(manifest, "bot-a")
+    # 옮기기 전에 읽어 둔다: BundleFile 은 경로를 들고 있고, 옮긴 뒤에 읽으면
+    # 사라진 파일을 읽는다.
+    before_bytes = [entry.source.read_bytes() for entry in before.files]
+
+    (strategies / "one.py").unlink()
+    moved_into = tmp_path / "workspace" / "lib"
+    moved_into.mkdir()
+    (moved_into / "one.py").write_text("# only file\n", encoding="utf-8")
+    moved = build_bundle(manifest, "bot-a")
+
+    assert before_bytes == [entry.source.read_bytes() for entry in moved.files]
+    assert moved.digest != before.digest
+
+
+def test_the_release_is_named_after_the_digest(tmp_path: Path) -> None:
+    """편집한 파일을 재시작이 집어들 수 없다 -- 편집하면 사는 곳이 바뀐다."""
+
+    plan = _plan(tmp_path)
+
+    assert plan.release.as_posix() == f"/srv/ohlryn/releases/bot-a/{plan.bundle.digest}"
+
+
+def test_the_release_is_published_only_after_every_file_arrives(tmp_path: Path) -> None:
+    """반쯤 실린 릴리스가 완전한 것처럼 보이면, 다음 배포가 그것을 찾아 아무것도 안 싣는다."""
+
+    plan = _plan(tmp_path)
+    labels = _labels(plan)
+    publish = labels.index("publish the release under its digest")
+
+    assert all(
+        labels.index(f"copy {entry.relative.as_posix()}") < publish for entry in plan.bundle.files
+    )
+    incoming = [step for step in plan.steps if ".incoming" in " ".join(step.argv)]
+    assert incoming, "files are staged under a name that is not the release"
+    # 이미 있는 다이제스트는 덮지 않는다 -- 도는 프로세스가 읽는 파일을 같은
+    # 내용으로 다시 쓰는 것은 이득 없는 위험이다.
+    assert any("test -d" in " ".join(step.argv) for step in plan.steps)
+
+
+def test_the_new_release_is_checked_before_anything_is_restarted(tmp_path: Path) -> None:
+    """이 순서가 이 명령의 핵심이다.
+
+    doctor 는 런타임 디렉터리를 잠그지 않으므로 옛 프로세스가 도는 동안 새
+    릴리스를 조립해 볼 수 있다. 조립 안 되는 번들을 찾는 비용이 0인 유일한
+    순간이고, 순서가 뒤집히면 그 비용은 멈춰 있는 봇이 된다.
+    """
+
+    labels = _labels(_plan(tmp_path))
+
+    assert labels.index("assemble the new release without running it") < labels.index(
+        "restart the bot on the new release"
+    )
+
+
+def test_the_check_runs_as_the_service_user(tmp_path: Path) -> None:
+    """봇이 쓸 권한으로 확인해야 확인이 된다 -- 운영자 권한으로는 읽히는 것이 다르다."""
+
+    step = next(step for step in _plan(tmp_path).steps if step.label.startswith("assemble the new"))
+
+    assert "sudo -n -u ohlryn" in step.argv[2]
+    assert "/srv/ohlryn/venv/bin/ohlryn live doctor" in step.argv[2]
+
+
+def test_the_unit_runs_the_release_and_nothing_else(tmp_path: Path) -> None:
+    """설정값이 전부 문서에 있으므로 명령줄은 릴리스만 가리킨다."""
+
+    plan = _plan(tmp_path)
+
+    assert (
+        f"ExecStart=/srv/ohlryn/venv/bin/ohlryn live run "
+        f"--deploy {plan.release}/ohlryn-deploy.jsonc --bot bot-a" in plan.unit_text
+    )
+    assert "User=ohlryn" in plan.unit_text
+    assert f"WorkingDirectory={plan.release}" in plan.unit_text
+
+
+def test_the_unit_stops_the_run_with_the_signal_it_handles(tmp_path: Path) -> None:
+    """SIGINT 라야 실행이 틱을 끝내고 런타임 디렉터리를 놓는다.
+
+    기본값 SIGTERM 이면 커널이 기술자를 닫을 때까지 잠금이 남는다.
+    """
+
+    unit = _plan(tmp_path).unit_text
+
+    assert "KillSignal=SIGINT" in unit
+    assert "TimeoutStopSec=30" in unit
+
+
+def test_env_files_reach_the_unit(tmp_path: Path) -> None:
+    """systemd 가 프로세스 전에 읽는다 -- 프로세스는 그 파일을 보지 않으므로 순환이 없다."""
+
+    unit = _plan(
+        tmp_path,
+        env_files=["/etc/ohlryn/bot-a.env", "/etc/ohlryn/bot-a-console.env"],
+    ).unit_text
+
+    assert "EnvironmentFile=/etc/ohlryn/bot-a.env\n" in unit
+    assert "EnvironmentFile=/etc/ohlryn/bot-a-console.env\n" in unit
+
+
+def test_a_relative_env_file_is_refused(tmp_path: Path) -> None:
+    """상대 경로는 systemd 가 어느 디렉터리에 있었는지에 따라 달라진다."""
+
+    with pytest.raises(LiveConfigError, match="must be an absolute path"):
+        load_deploy_manifest(_manifest(tmp_path, env_files=["bot-a.env"]))
+
+
+def test_a_disabled_bot_is_disabled_at_boot_rather_than_enabled(tmp_path: Path) -> None:
+    """꺼둔 선언은 재부팅을 넘어 지켜져야 한다 -- 안 그러면 다음 부팅에 살아난다."""
+
+    labels = _labels(_plan(tmp_path, enabled=False))
+
+    assert "disable at boot" in labels
+    assert "enable at boot" not in labels
+
+
+def test_a_bot_with_no_server_says_how_to_run_it_here(tmp_path: Path) -> None:
+    """여기에 배포한다는 것은 그냥 여기서 돌리는 것이다 -- 반쪽 기능을 만들지 않는다."""
+
+    write_split_bot(tmp_path)
+    path = write_manifest(tmp_path, bots={"local": {"config": "strategy.jsonc"}})
+
+    with pytest.raises(LiveConfigError, match="ohlryn live run --deploy"):
+        build_deploy_plan(load_deploy_manifest(path), "local")
+
+
+def test_a_server_without_a_release_root_cannot_receive_a_bundle(tmp_path: Path) -> None:
+    """어디에 둘지 모르는 배포는 조용히 기본 경로를 고르면 안 된다."""
+
+    write_split_bot(tmp_path)
+    path = write_manifest(
+        tmp_path,
+        bots={"bot-a": {"config": "strategy.jsonc", "server": "server1"}},
+        servers={"server1": {"host": "ops@10.0.1.20"}},
+    )
+
+    with pytest.raises(LiveConfigError, match="needs release_root"):
+        build_deploy_plan(load_deploy_manifest(path), "bot-a")
+
+
+def test_a_document_outside_the_manifests_directory_is_refused(tmp_path: Path) -> None:
+    """번들의 뿌리는 매니페스트의 디렉터리다.
+
+    밖의 문서를 평평하게 눌러 담으면 경로가 바뀌고, 그 경로 위에서 잡힌
+    다이제스트가 가리키는 것이 달라진다.
+    """
+
+    outside = tmp_path / "outside"
+    write_split_bot(outside)
+    inside = tmp_path / "bundle"
+    inside.mkdir()
+    path = write_manifest(
+        inside,
+        bots={"bot-a": {"config": "../outside/strategy.jsonc", "server": "server1"}},
+        servers=_SERVERS,
+    )
+
+    with pytest.raises(LiveConfigError, match="outside it"):
+        build_deploy_plan(load_deploy_manifest(path), "bot-a")
+
+
+def test_every_remote_argument_is_quoted(tmp_path: Path) -> None:
+    """원격 셸에 넘기는 것은 전부 인용된다 -- 경로 하나가 명령이 되지 않게."""
+
+    import shlex
+
+    root = tmp_path / "odd name"
+    path = _manifest(root)
+
+    plan = build_deploy_plan(load_deploy_manifest(path), "bot-a")
+
+    for step in plan.steps:
+        if step.argv[0] == "ssh":
+            # 원격 명령은 한 문자열이고, 그것을 다시 쪼갤 수 있어야 한다.
+            assert shlex.split(step.argv[2])
+
+
+# ---------------------------------------------------------------------------
+# The command. Nothing below runs ssh: `subprocess.run` is replaced, and the
+# first thing each test asserts is that it was not called at all.
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def recorded(monkeypatch):
+    """Every command the deploy would run, without running one."""
+
+    calls: list[tuple[tuple[str, ...], str | None]] = []
+    exits = {"code": 0, "fail_at": None}
+
+    class _Completed:
+        def __init__(self, returncode: int) -> None:
+            self.returncode = returncode
+
+    def _run(argv, *, input=None, text=None, check=None):
+        calls.append((tuple(argv), input))
+        if exits["fail_at"] is not None and len(calls) == exits["fail_at"]:
+            return _Completed(1)
+        return _Completed(0)
+
+    monkeypatch.setattr("subprocess.run", _run)
+    return calls, exits
+
+
+def test_the_plan_is_printed_and_nothing_runs_without_yes(tmp_path: Path, recorded, capsys) -> None:
+    """이 명령은 살아 있는 계좌를 든 프로세스를 멈춘다 -- 말하는 것이 하는 것만큼 값어치가 있다."""
+
+    from ohlryn.cli import main
+
+    calls, _ = recorded
+    manifest = _manifest(tmp_path)
+
+    assert main(["deploy", "--deploy", str(manifest), "--bot", "bot-a"]) == 0
+
+    assert calls == []
+    out = capsys.readouterr().out
+    assert "bot bot-a -> server server1" in out
+    assert "assemble the new release without running it" in out
+    assert "nothing done: pass --yes to run this plan" in out
+
+
+def test_yes_runs_every_step_in_order(tmp_path: Path, recorded, capsys) -> None:
+    """계획에 적힌 것이 실행되는 것이고, 순서도 같다."""
+
+    from ohlryn.cli import main
+
+    calls, _ = recorded
+    manifest = _manifest(tmp_path)
+    plan = build_deploy_plan(load_deploy_manifest(manifest), "bot-a")
+
+    assert main(["deploy", "--deploy", str(manifest), "--bot", "bot-a", "--yes"]) == 0
+
+    assert [argv for argv, _ in calls] == [step.argv for step in plan.steps]
+    assert "deployed" in capsys.readouterr().out
+
+
+def test_the_unit_is_fed_on_stdin_and_never_written_locally(tmp_path: Path, recorded) -> None:
+    """운영자 디스크에 렌더된 유닛을 남길 이유가 없다."""
+
+    from ohlryn.cli import main
+
+    calls, _ = recorded
+    manifest = _manifest(tmp_path)
+    plan = build_deploy_plan(load_deploy_manifest(manifest), "bot-a")
+
+    main(["deploy", "--deploy", str(manifest), "--bot", "bot-a", "--yes"])
+
+    with_input = [(argv, text) for argv, text in calls if text is not None]
+    assert len(with_input) == 1
+    assert with_input[0][1] == plan.unit_text
+    assert not list(tmp_path.glob("*.service"))
+
+
+def test_a_failed_step_stops_the_deploy_there(tmp_path: Path, recorded, capsys) -> None:
+    """실패한 뒤에도 계속 밀면, 재시작은 실려 있지 않은 릴리스를 가리킨다."""
+
+    from ohlryn.cli import main
+
+    calls, exits = recorded
+    exits["fail_at"] = 3
+    manifest = _manifest(tmp_path)
+
+    assert main(["deploy", "--deploy", str(manifest), "--bot", "bot-a", "--yes"]) == 1
+
+    assert len(calls) == 3
+    assert "deploy stopped at step 3" in capsys.readouterr().err
+
+
+def test_a_manifest_that_does_not_resolve_is_a_refusal_not_a_traceback(
+    tmp_path: Path, recorded, capsys
+) -> None:
+    """배포 명령의 거절은 종료 코드여야 한다 -- 스크립트가 읽는 것이 그것이다."""
+
+    from ohlryn.cli import main
+
+    calls, _ = recorded
+
+    assert main(["deploy", "--deploy", str(tmp_path / "absent.jsonc"), "--bot", "bot-a"]) == 2
+
+    assert calls == []
+    assert "deploy error:" in capsys.readouterr().err

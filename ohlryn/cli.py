@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import importlib
 import logging
+import shlex
 import sys
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
@@ -258,6 +259,26 @@ def build_parser() -> argparse.ArgumentParser:
         help="Public-safe operator reason; observation and status expose it verbatim.",
     )
     safety_rearm.add_argument("--incident-id", required=True)
+
+    deploy = subcommands.add_parser(
+        "deploy",
+        help="Put one bot on the machine its manifest names.",
+        description=(
+            "Ships the manifest, the documents it names for one bot and that "
+            "bot's workspace into a release directory named after their digest, "
+            "installs a unit that runs them, checks the new release without "
+            "running it, and only then restarts. Prints the plan and does "
+            "nothing unless --yes is given."
+        ),
+    )
+    deploy.add_argument("--deploy", dest="manifest", type=Path, required=True)
+    deploy.add_argument("--bot", required=True)
+    deploy.add_argument(
+        "--yes",
+        action="store_true",
+        help="Run the plan. Without this the plan is printed and nothing happens.",
+    )
+    deploy.set_defaults(func=run_deploy_command)
 
     download = subcommands.add_parser(
         "download",
@@ -863,6 +884,63 @@ def _route_diagnostics_to_stderr() -> None:
     setattr(handler, OWNED, True)
     logger.addHandler(handler)
     logger.setLevel(logging.INFO)
+
+
+def run_deploy_command(args: argparse.Namespace) -> int:
+    """Print what deploying one bot will do, and do it only when asked.
+
+    The plan is printed either way. A command that stops a process holding a live
+    account is one where the saying is worth as much as the doing, and printing
+    it afterwards as well means the record of what ran is in the same output as
+    the result.
+    """
+
+    import subprocess
+
+    from ohlryn.application.live.deploy import load_deploy_manifest
+    from ohlryn.application.live.rollout import build_deploy_plan
+
+    _route_diagnostics_to_stderr()
+    try:
+        manifest = load_deploy_manifest(args.manifest)
+        plan = build_deploy_plan(manifest, args.bot)
+    except _live_boundary_errors() as exc:
+        print(f"deploy error: {exc}", file=sys.stderr)
+        return 2
+
+    print(f"bot {plan.bot} -> server {plan.server}")
+    print(f"release {plan.release}")
+    print(f"bundle {plan.bundle.digest}, {len(plan.bundle.files)} files")
+    for entry in plan.bundle.files:
+        print(f"  {entry.relative}")
+    print(f"unit {plan.unit_name}")
+    for index, step in enumerate(plan.steps, start=1):
+        print(f"{index:2}. {step.label}")
+        print(f"    {shlex.join(step.argv)}")
+    if not args.yes:
+        print("nothing done: pass --yes to run this plan")
+        return 0
+
+    for index, step in enumerate(plan.steps, start=1):
+        print(f"running {index}: {step.label}", file=sys.stderr)
+        # The unit is the one step whose input is text rather than a file, so it
+        # is fed on stdin. Writing it to a local temporary first would leave a
+        # rendered unit on the operator's disk for no reason.
+        stdin = plan.unit_text if step.label == "stage the unit" else None
+        completed = subprocess.run(
+            step.argv,
+            input=stdin,
+            text=True,
+            check=False,
+        )
+        if completed.returncode != 0:
+            print(
+                f"deploy stopped at step {index} ({step.label}): exit {completed.returncode}",
+                file=sys.stderr,
+            )
+            return 1
+    print("deployed")
+    return 0
 
 
 def run_download_command(args: argparse.Namespace) -> int:

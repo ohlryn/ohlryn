@@ -750,6 +750,67 @@ different directories and the same credentials both start, and both believe they
 own the order book. Only a manifest names two bots together, so only here can
 that be seen.
 
+### Putting a bot on a machine
+
+`ohlryn deploy` ships one bot to the server its manifest names, and prints what
+it will do before doing any of it.
+
+```bash
+ohlryn deploy --deploy ohlryn-deploy.jsonc --bot bot-a        # print the plan
+ohlryn deploy --deploy ohlryn-deploy.jsonc --bot bot-a --yes  # run it
+```
+
+The unit of a deployment is a **bundle**: the manifest, the documents it names
+for that bot, and the bot's workspace, shipped together into a directory named
+after their combined digest. A bundle is the manifest's own directory, so the
+relative paths inside the documents keep meaning what they meant; a document
+outside it is refused rather than flattened.
+
+Content-addressed for two reasons. A restart cannot pick up a file somebody
+edited in place, because editing it changes where it lives. And rolling back is
+pointing the unit at a digest that is still there, rather than rebuilding
+something and hoping it comes out the same.
+
+The order is **ship, check, then restart**:
+
+1. copy every file under a staging name, then move it into place — a release
+   directory that exists is a whole one
+2. render and install the unit, and reload the service manager
+3. **`live doctor` against the new release, while the old process is still
+   running.** `doctor` does not acquire the runtime directory, so it can; this is
+   the only moment where finding a bundle that does not assemble costs nothing
+4. enable or disable at boot, to match `enabled`
+5. restart, and verify it came up
+
+These servers fields are what the plan needs:
+
+| Field | What it states |
+|---|---|
+| `servers.X.host` | The ssh destination, `user@host` |
+| `servers.X.release_root` | Where bundles are published on that machine |
+| `servers.X.service_user` | The account the unit runs as, and that the check runs as |
+| `servers.X.ohlryn` | The engine's executable there. Defaults to `ohlryn` on PATH |
+| `bots.X.env_files` | Absolute paths the service manager loads before the process starts |
+
+`env_files` names files the **service manager** reads, so the process never sees
+them and there is no ordering problem in stating them here. Keeping an account's
+keys in a different file from the console's is what lets one be readable by an
+account that cannot read the other.
+
+A bot with no `server` is not deployed — it runs where the command is typed, and
+`deploy` says so rather than doing half of something:
+
+```
+bots.local names no server, so there is nothing to ship;
+run it here with: ohlryn live run --deploy ohlryn-deploy.jsonc --bot local
+```
+
+**This does not migrate a bot away from another writer.** Stopping an existing
+process, attesting who owns an account, and verifying a database was quiesced are
+a one-time cutover with its own evidence. They belong to whatever is being moved
+away from, and putting them in the path of every ordinary release would make
+every release carry a procedure nobody needs any more.
+
 ### The run's own log
 
 `ohlryn live run` writes `bot.log` into `runtime.directory` and the same lines to
