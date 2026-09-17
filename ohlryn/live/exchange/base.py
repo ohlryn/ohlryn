@@ -89,6 +89,39 @@ class IExchange(ABC):
     REQUIRED_CREDENTIALS: ClassVar[tuple[str, ...]] = ()
     INSTRUMENT_CATALOG_SUPPORTED: ClassVar[bool] = False
 
+    #: What this venue's own rules allow an account to be leveraged to, or
+    #: ``None`` where the venue states no account-wide ceiling.
+    #:
+    #: Stated by the venue rather than configured, because a constraint the
+    #: venue enforces is not one an operator can choose to omit. The account
+    #: ceiling an operator writes may only tighten this; a config asking for
+    #: more than the venue permits is a contradiction rather than a request,
+    #: and it is refused while the run is still being assembled.
+    #:
+    #: Distinct from :meth:`get_max_leverage`, which answers per instrument and
+    #: over the network. This is a fact about the account type, known before
+    #: any request, which is what lets assembly use it: a declared leverage
+    #: decides every order's size, so a run that only discovers the ceiling at
+    #: order entry has already sized everything against the wrong number.
+    MAX_ACCOUNT_LEVERAGE: ClassVar[int | None] = None
+
+    #: Whether margin is a thing this venue's account has at all.
+    #:
+    #: ``False`` is not "leave the margin mode alone" — it is "this account has
+    #: no margin mode to be in", and the difference matters at the one place a
+    #: run binds margin before it trades. A connector that answered the binding
+    #: call quietly instead would report an account as configured when nothing
+    #: had configured it.
+    MARGIN_SUPPORTED: ClassVar[bool] = True
+
+    #: Whether this venue lets an account sell what it does not hold.
+    #:
+    #: Read where an order is actually submitted, never at assembly. Strategies
+    #: declare ``can_short`` true by default, so refusing on the declaration
+    #: would turn "this account cannot short" into "this strategy cannot run
+    #: here" for every strategy that never intended to.
+    SHORT_SELLING_SUPPORTED: ClassVar[bool] = True
+
     #: The settlement currency a consumer usually selects from ``get_balance``.
     balance_currency: str = "USDT"
 

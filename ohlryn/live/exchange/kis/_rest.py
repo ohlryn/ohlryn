@@ -274,6 +274,14 @@ class KisUsStockClient(IExchange):
     REQUIRED_CREDENTIALS = ("app_key", "app_secret", "account_no")
     INSTRUMENT_CATALOG_SUPPORTED = False
 
+    #: A cash account holds no borrowed money, has no margin mode to be in, and
+    #: cannot sell what it does not hold. All three are the venue's rules
+    #: rather than this connector's policy, which is why they are declared here
+    #: and enforced by Ohlryn rather than absorbed in the methods below.
+    MAX_ACCOUNT_LEVERAGE = _CASH_ACCOUNT_MAX_LEVERAGE
+    MARGIN_SUPPORTED = False
+    SHORT_SELLING_SUPPORTED = False
+
     #: Every market this connector reads settles in this one currency, which
     #: is what lets the balance sum rather than merely list.
     balance_currency: str = "USD"
@@ -284,7 +292,8 @@ class KisUsStockClient(IExchange):
         app_secret: Secret,
         account_no: Secret,
         *,
-        environment: KisEnvironment = KisEnvironment.REAL,
+        environment: KisEnvironment | None = None,
+        testnet: bool = False,
         token_cache_path: Path | None = None,
     ) -> None:
         for name, value in (
@@ -294,11 +303,18 @@ class KisUsStockClient(IExchange):
         ):
             if not isinstance(value, Secret):
                 raise TypeError(f"{name} must be a Secret value")
+        if environment is not None and testnet:
+            raise ValueError("state either environment or testnet, not both")
         self.name = "kis"
-        self.environment = environment
+        # ``testnet`` is the word the live wiring uses for "a rehearsal
+        # endpoint", and KIS has one: the paper gateway. ``environment`` stays
+        # for a caller assembling this connector directly, which is the only
+        # place the venue's own vocabulary is worth keeping.
+        self.environment = environment or (KisEnvironment.DEMO if testnet else KisEnvironment.REAL)
+        self.testnet = self.environment is KisEnvironment.DEMO
         self._cano, self._product_code = _split_account_no(account_no.reveal())
         self._account_no = account_no
-        self._base_url = _REAL_URL if environment is KisEnvironment.REAL else _DEMO_URL
+        self._base_url = _REAL_URL if self.environment is KisEnvironment.REAL else _DEMO_URL
         self._auth = KisAuth(
             app_key,
             app_secret,
@@ -310,7 +326,7 @@ class KisUsStockClient(IExchange):
         self.rate_limiter = AsyncRateLimiter(
             max_calls=(
                 _REAL_CALLS_PER_SECOND
-                if environment is KisEnvironment.REAL
+                if self.environment is KisEnvironment.REAL
                 else _DEMO_CALLS_PER_SECOND
             ),
             period=1.0,

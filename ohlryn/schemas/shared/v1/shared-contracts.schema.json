@@ -92,10 +92,6 @@
     },
     "credentialEnvRefs": {
       "type": "object",
-      "required": [
-        "api_key_env",
-        "secret_key_env"
-      ],
       "properties": {
         "api_key_env": {
           "$ref": "#/$defs/envName"
@@ -105,9 +101,32 @@
         },
         "passphrase_env": {
           "$ref": "#/$defs/envName"
+        },
+        "app_key_env": {
+          "$ref": "#/$defs/envName"
+        },
+        "app_secret_env": {
+          "$ref": "#/$defs/envName"
+        },
+        "account_no_env": {
+          "$ref": "#/$defs/envName"
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "anyOf": [
+        {
+          "required": [
+            "api_key_env",
+            "secret_key_env"
+          ]
+        },
+        {
+          "required": [
+            "app_key_env",
+            "app_secret_env"
+          ]
+        }
+      ]
     },
     "parameterValue": {
       "type": [

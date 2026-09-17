@@ -25,10 +25,18 @@ _ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]*$")
 # The keyword each credential reference becomes when the connector is built.
 # The bot document closes its credential object, so this mapping is the whole
 # vocabulary rather than a prefix convention a document could extend.
+#: Which document field names which connector keyword. A venue that spells
+#: its credentials differently gets its own entries rather than borrowing
+#: another venue's: an operator copying from KIS's documentation should find
+#: the words they read there, and a brokerage account number is not a
+#: passphrase however similarly it is handled.
 _CREDENTIAL_KEYWORDS = {
     "api_key_env": "api_key",
     "secret_key_env": "secret_key",
     "passphrase_env": "passphrase",
+    "app_key_env": "app_key",
+    "app_secret_env": "app_secret",
+    "account_no_env": "account_no",
 }
 
 

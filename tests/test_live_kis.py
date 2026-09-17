@@ -13,6 +13,8 @@ from datetime import UTC, datetime
 import pytest
 
 from ohlryn.live import (
+    BinanceFuturesClient,
+    BybitFuturesClient,
     ExchangePositionDirection,
     ExchangePositionSide,
     KisAPIError,
@@ -202,6 +204,23 @@ async def test_the_venue_declares_its_own_leverage_ceiling() -> None:
     # Not None. A cash account's ceiling is a fact the venue has, and assembly
     # needs it from here rather than from whatever an operator wrote down.
     assert await connector.get_max_leverage("AAPL") == 1
+
+
+def test_the_cash_account_declares_its_three_constraints() -> None:
+    """어댑터가 삼키는 대신 venue 가 선언하고 Ohlryn 이 강제한다."""
+
+    assert KisUsStockClient.MAX_ACCOUNT_LEVERAGE == 1
+    assert KisUsStockClient.MARGIN_SUPPORTED is False
+    assert KisUsStockClient.SHORT_SELLING_SUPPORTED is False
+
+
+def test_the_crypto_venues_declare_none_of_them() -> None:
+    """기본값이 기존 판정을 그대로 두는지가 이 변경의 회귀 경계다."""
+
+    for venue in (BinanceFuturesClient, BybitFuturesClient):
+        assert venue.MAX_ACCOUNT_LEVERAGE is None
+        assert venue.MARGIN_SUPPORTED is True
+        assert venue.SHORT_SELLING_SUPPORTED is True
 
 
 async def test_every_order_path_refuses() -> None:
@@ -887,6 +906,79 @@ async def test_an_instrument_the_master_does_not_list_is_named() -> None:
 
     with pytest.raises(KisMasterUnavailable, match="NOPE"):
         await connector.get_current_price("NOPE")
+
+
+# ---- the live wiring ----------------------------------------------------
+
+
+def test_the_wiring_asks_for_a_rehearsal_endpoint_in_its_own_word() -> None:
+    """배선은 testnet 이라 부르고 KIS 는 모의투자라 부른다 -- 같은 것이다."""
+
+    paper = KisUsStockClient(
+        app_key=Secret("k"),
+        app_secret=Secret("s"),
+        account_no=Secret("12345678-01"),
+        testnet=True,
+    )
+
+    assert paper.environment is KisEnvironment.DEMO
+    # Read back by the composition root, which refuses a connector that took
+    # the argument and did not act on it.
+    assert paper.testnet is True
+
+
+def test_a_run_that_states_no_rehearsal_reaches_the_live_gateway() -> None:
+    live = KisUsStockClient(
+        app_key=Secret("k"), app_secret=Secret("s"), account_no=Secret("12345678-01")
+    )
+
+    assert live.environment is KisEnvironment.REAL
+    assert live.testnet is False
+
+
+def test_stating_both_spellings_of_the_same_choice_is_refused() -> None:
+    with pytest.raises(ValueError, match="not both"):
+        KisUsStockClient(
+            app_key=Secret("k"),
+            app_secret=Secret("s"),
+            account_no=Secret("12345678-01"),
+            environment=KisEnvironment.REAL,
+            testnet=True,
+        )
+
+
+def test_a_bot_config_can_name_this_venue_and_assemble(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """레지스트리 등록의 의미는 운영자가 exchange: kis 로 고를 수 있다는 것뿐이다."""
+
+    from _bot_configs import with_strategy, write_bot
+
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+
+    monkeypatch.setenv("KIS_APP_KEY", "app-key")
+    monkeypatch.setenv("KIS_APP_SECRET", "app-secret")
+    monkeypatch.setenv("KIS_ACCOUNT_NO", "12345678-01")
+    document = with_strategy()
+    # 기존 venue 블록을 그대로 두고 이름과 자격 증명만 갈아끼운다 -- 나머지
+    # 필드가 무엇을 요구하는지는 이 테스트의 관심이 아니다.
+    document["venue"]["exchange"] = "kis"
+    # connector 를 지운다 -- 그것이 있으면 레지스트리를 보지 않으므로, 지워야
+    # exchange 이름만으로 커넥터가 찾아지는지가 증명된다.
+    document["venue"].pop("connector", None)
+    document["venue"]["credentials"] = {
+        "app_key_env": "KIS_APP_KEY",
+        "app_secret_env": "KIS_APP_SECRET",
+        "account_no_env": "KIS_ACCOUNT_NO",
+    }
+    # 현금 계좌라 레버리지 1 을 넘는 선언은 조립에서 거부된다.
+    document["account"]["margin"]["max_leverage"] = 1
+
+    composition = compose_live_run(load_live_run_config(write_bot(tmp_path, document)))
+
+    assert isinstance(composition.venue_reference, str)
+    assert "KisUsStockClient" in composition.venue_reference
 
 
 # ---- credential storage --------------------------------------------------

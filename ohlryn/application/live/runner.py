@@ -1970,6 +1970,17 @@ class LiveApplication:
 
         if not self._composition.gate.orders_enabled:
             return
+        if not type(venue).MARGIN_SUPPORTED:
+            # Not a skipped step -- a step this account does not have. The
+            # venue says so itself, so the omission is traceable to a
+            # declaration rather than to a connector that answered the call
+            # and did nothing, which is the failure this binding exists to
+            # prevent.
+            logger.info(
+                "%s accounts have no margin mode or leverage to bind; neither was set on the venue",
+                self._composition.venue_reference,
+            )
+            return
         # The policy is the account's -- cross margin pools one account's
         # collateral, so it is not a thing two strategies can hold differently.
         # What each strategy runs *at* is its own declaration.

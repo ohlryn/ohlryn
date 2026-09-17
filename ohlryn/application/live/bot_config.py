@@ -70,7 +70,24 @@ _LIVE_DOCUMENT_FIELDS = frozenset({"schema_version", "venue", "runtime"})
 _VENUE_FIELDS = frozenset(
     {"exchange", "market", "position_mode", "connector", "testnet", "credentials"}
 )
-_CREDENTIAL_FIELDS = frozenset({"api_key_env", "secret_key_env", "passphrase_env"})
+#: One of these pairs has to be stated. Which pair depends on the venue, so
+#: this layer checks that a complete one is present rather than which: a
+#: connector that wanted different keywords than it got fails to build, and
+#: that refusal names the connector.
+_CREDENTIAL_PAIRS = (
+    ("api_key_env", "secret_key_env"),
+    ("app_key_env", "app_secret_env"),
+)
+_CREDENTIAL_FIELDS = frozenset(
+    {
+        "api_key_env",
+        "secret_key_env",
+        "passphrase_env",
+        "app_key_env",
+        "app_secret_env",
+        "account_no_env",
+    }
+)
 _RUNTIME_FIELDS = frozenset(
     {
         "directory",
@@ -289,9 +306,9 @@ def read_venue(document: Mapping[str, Any]) -> VenueSettings:
     _closed(venue, _VENUE_FIELDS, "bot config venue")
     credentials = _object(venue.get("credentials"), "bot config venue credentials")
     _closed(credentials, _CREDENTIAL_FIELDS, "bot config venue credentials")
-    for name in ("api_key_env", "secret_key_env"):
-        if name not in credentials:
-            raise LiveConfigError(f"bot config venue credentials requires {name}")
+    if not any(all(name in credentials for name in pair) for pair in _CREDENTIAL_PAIRS):
+        wanted = " or ".join(" + ".join(pair) for pair in _CREDENTIAL_PAIRS)
+        raise LiveConfigError(f"bot config venue credentials requires {wanted}")
     testnet = venue.get("testnet", False)
     if type(testnet) is not bool:
         raise LiveConfigError("bot config venue testnet must be true or false")

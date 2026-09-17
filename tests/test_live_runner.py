@@ -2949,6 +2949,65 @@ async def test_runner_assures_account_margin_before_leverage_and_orders(
     assert len(session.requests) == 1
 
 
+async def test_a_venue_without_margin_binds_neither_mode_nor_leverage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """현금 계좌에는 바인딩할 마진 모드도 레버리지도 없다."""
+
+    from importlib import import_module
+
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.runner import LiveApplication
+    from ohlryn.live import SystemClock
+
+    monkeypatch.setattr(import_module("demo_venue").DemoVenue, "MARGIN_SUPPORTED", False)
+    composition = compose_live_run(load_live_run_config(_enabled_config(tmp_path)))
+    venue = composition.venue
+
+    async def refuse_margin(symbols, mode):
+        pytest.fail("runner asked a venue with no margin to assure a margin mode")
+
+    async def refuse_leverage(symbol, value):
+        pytest.fail("runner set leverage on an account that cannot be leveraged")
+
+    monkeypatch.setattr(venue, "ensure_margin_mode", refuse_margin)
+    monkeypatch.setattr(venue, "set_leverage", refuse_leverage)
+
+    summary = await LiveApplication(composition, clock=SystemClock()).run(max_ticks=1)
+
+    # 주문은 여전히 돈다 -- 건너뛴 것은 이 계좌에 없는 단계뿐이다.
+    assert summary.ticks == 1
+    assert summary.submitted == 1
+
+
+async def test_a_venue_with_margin_is_still_bound_as_before(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """생략이 어댑터의 조용한 no-op 이 아니라 선언에서 나온 것임을 가른다."""
+
+    from importlib import import_module
+
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.runner import LiveApplication
+    from ohlryn.live import SystemClock
+
+    assert import_module("demo_venue").DemoVenue.MARGIN_SUPPORTED is True
+    composition = compose_live_run(load_live_run_config(_enabled_config(tmp_path)))
+    venue = composition.venue
+    assured: list[object] = []
+
+    async def record(symbols, mode):
+        assured.append((tuple(symbols), mode))
+
+    monkeypatch.setattr(venue, "ensure_margin_mode", record)
+
+    await LiveApplication(composition, clock=SystemClock()).run(max_ticks=1)
+
+    assert len(assured) == 1
+
+
 @pytest.mark.parametrize("failure", ["mismatch", "portfolio", "missing", "api", "transport"])
 async def test_account_margin_failure_stops_runner_before_leverage_recovery_or_orders(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str

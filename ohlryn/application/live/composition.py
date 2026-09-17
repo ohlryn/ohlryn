@@ -46,6 +46,7 @@ from ohlryn.strategy.loader import StrategyLoader, WorkspaceStrategySource
 _BUILTIN_VENUES: Mapping[str, str] = {
     "binance": "ohlryn.live:BinanceFuturesClient",
     "bybit": "ohlryn.live:BybitFuturesClient",
+    "kis": "ohlryn.live:KisUsStockClient",
 }
 
 
@@ -80,7 +81,11 @@ def compose_live_run(config: LiveRunConfig) -> LiveComposition:
         # Held against the run that verified it while the strategies are still
         # importable from the same workspace they were resolved in.
         verified = _verified(config)
-        _validate_account_leverage(config.strategies, strategies, config.account.max_leverage)
+        _validate_account_leverage(
+            config.strategies,
+            strategies,
+            _account_leverage_ceiling(delegate, config.account.max_leverage),
+        )
     gate = decide_order_gate(
         account_id=venue_settings.exchange,
         config_requested=config.orders_requested,
@@ -137,6 +142,34 @@ def _validate_dynamic_universe(venue: IExchange, config: LiveRunConfig) -> None:
             f"venue {venue.name!r} does not publish the authoritative instrument catalog "
             f"required by dynamic universe strategy {declared[0]!r}"
         )
+
+
+def _account_leverage_ceiling(venue: IExchange, configured: float | None) -> float | None:
+    """The ceiling this run is held to, from the venue first and the config second.
+
+    Where the venue states one, that is the limit and the config may only
+    tighten it. This is the whole reason the venue declares it: an operator who
+    omits ``account.margin.max_leverage`` on a cash account was previously left
+    with no check at all, because the ceiling was whatever the config said and
+    the config said nothing.
+
+    A config asking for *more* than the venue permits is refused rather than
+    quietly clamped. Writing ``3`` against an account that cannot leverage at
+    all is a misunderstanding of the account, and clamping it to 1 would let
+    the run proceed with the misunderstanding intact.
+    """
+
+    venue_ceiling = type(venue).MAX_ACCOUNT_LEVERAGE
+    if venue_ceiling is None:
+        return configured
+    if configured is None:
+        return float(venue_ceiling)
+    if configured > venue_ceiling:
+        raise LiveConfigError(
+            f"account ceiling {configured} exceeds what the venue allows ({venue_ceiling}); "
+            "this account cannot be leveraged that far"
+        )
+    return configured
 
 
 def _validate_account_leverage(
