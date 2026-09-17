@@ -1563,6 +1563,53 @@ async def test_the_bot_app_serves_the_screen_beside_its_own_observation_routes(r
 
 
 @pytest.mark.asyncio
+async def test_the_screen_answers_for_a_bot_stated_as_two_documents(runtime, tmp_path):
+    """화면의 라우트는 문서를 다시 읽는다 -- 그러므로 두 절반을 다 받아야 한다.
+
+    라이브 문서에 venue 와 runtime 이 있는 봇에게 전략 문서만 건네면 여기서
+    거절한다. 배포가 고른 바로 그 분리에서 화면이 안 열리는 것이므로, 조용한
+    열화가 아니라 기능의 부재다.
+    """
+
+    from ohlryn.server.app import create_app
+
+    path, root, now = runtime
+    await publish_market(root, now)
+    document = json.loads(path.read_text(encoding="utf-8"))
+    live_path = tmp_path / "live.json"
+    live_path.write_text(
+        json.dumps(
+            {
+                "schema_version": document["schema_version"],
+                "venue": document.pop("venue"),
+                "runtime": document.pop("runtime"),
+            }
+        ),
+        encoding="utf-8",
+    )
+    strategy_path = tmp_path / "strategy.json"
+    strategy_path.write_text(json.dumps(document), encoding="utf-8")
+
+    app = create_app(
+        "fixture-runtime",
+        root,
+        observations=_SOURCES["observations"],
+        market=_SOURCES["market"],
+        bot_config=strategy_path,
+        live_config=live_path,
+        workspace=path.parent,
+        current=lambda: _CURRENT["document"],
+        analyzed_rows=rows_accessor({}),
+    )
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        screen = await client.get("/api/v1/console/bots")
+
+    assert screen.status_code == 200, screen.text
+    assert [bot["pair"] for bot in screen.json()["bots"]] == ["BTC/USDT:USDT"]
+
+
+@pytest.mark.asyncio
 async def test_a_deployment_that_serves_no_screen_does_not_carry_its_routes(runtime):
     """화면을 서빙하지 않는 배포에는 화면의 라우트가 없다.
 

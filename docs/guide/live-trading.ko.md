@@ -635,6 +635,76 @@ tick만큼 신선하고 따라잡힐 대상이 아니므로, `runtime-updating`�
 관측이 종료 상태를 이름 붙일 때까지 계속 소유된다. 재시작이 불확실성을 조용히
 취소로 바꾸지 않는다.
 
+### 매니페스트 하나, 봇 여러 대
+
+`--config` 와 `--live` 는 문서를 직접 가리킨다. **배포 매니페스트**는 봇마다 한
+번 가리키고, 두 문서가 담지 않는 것 둘을 더한다 -- 프로세스가 어디서 도는지,
+그리고 누가 들여다볼 수 있는지.
+
+```bash
+ohlryn live run    --deploy ohlryn-deploy.jsonc --bot bot-a
+ohlryn live doctor --deploy ohlryn-deploy.jsonc
+```
+
+```jsonc
+// ohlryn-deploy.jsonc
+{
+  "schema_version": 1,
+  "servers": {
+    "server1": { "host": "ops@10.0.1.20", "release_root": "/srv/ohlryn/releases", "service_user": "ohlryn" }
+  },
+  "bots": {
+    "bot-a": {
+      "config": "strategy-run.jsonc",
+      "live": "live-a.jsonc",
+      "server": "server1",
+      "serving": {
+        "port": 8014,
+        "host": "0.0.0.0",
+        "allow_origins": ["http://10.0.1.20:5173"],
+        "auth": { "token_env": "BOT_A_API_TOKEN" },
+        "operator_writes": true
+      },
+      "logging": { "level": "INFO" }
+    },
+    // The same account, on the machine this command is typed on. No extra document.
+    "local": { "config": "strategy-run.jsonc", "live": "live-a.jsonc",
+               "serving": { "port": 8014, "auth": { "token_env": "BOT_A_API_TOKEN" } } }
+  }
+}
+```
+
+**`serving` 블록을 적는 것이 화면을 서빙하는 것이다.** 매니페스트 없는
+`live run` 은 지금까지처럼 거래만 하고 아무것도 서빙하지 않는다. 블록은 포트,
+허용할 브라우저 origin, 그리고 자격 증명을 읽을 **환경 변수 이름**을 말한다 --
+자격 증명 자체는 절대 담지 않는다. 변수가 비어 있으면 조립 시점에 거절한다.
+인증 없이 떠버리지 않는다.
+
+| 필드 | 말하는 것 | 기본값 |
+|---|---|---|
+| `config` | 전략 문서. 매니페스트 기준으로 해석 | 필수 |
+| `live` | 두 문서로 나눈 봇의 라이브 절반 | 한 문서 |
+| `server` | 선언된 기계 중 이 봇이 놓일 곳 | 이 기계 |
+| `serving.port` | API 가 답하는 TCP 포트 | 화면 없음 |
+| `serving.host` | 바인딩할 인터페이스 | `127.0.0.1` |
+| `serving.id` | API 에서 답하는 신원 | 봇 이름 |
+| `serving.allow_origins` | 화면을 열 수 있는 브라우저 origin | 없음 |
+| `serving.auth.token_env` | 읽기 전용 Bearer 토큰이 든 변수 | — |
+| `serving.auth.username_env` / `password_env` | 운영자 Basic 쌍이 든 변수. 함께 | — |
+| `serving.operator_writes` | 명시적으로 요청한 명령을 받을지 | `false` |
+| `serving.reference_directory` | 리스크 reference 를 읽는 곳 | 없음 |
+| `logging.level` | 이 봇의 로그 레벨 | `INFO` |
+| `enabled` | `false` 는 설정을 지키고 띄우지 않는다 | `true` |
+
+`serving.auth` 는 토큰 또는 username/password 쌍이 필요하다. 둘 다 없이 서빙되는
+API 는 가벼운 배포가 아니라 열린 배포이므로, 기본값을 주지 않고 거절한다.
+
+**`live doctor --deploy` 는 한 봇에게 물을 수 없는 질문에 답한다.** 두 봇이
+충돌하는가 -- 포트에서, 런타임 디렉터리에서, 그리고 가장 비싼 것으로 계좌에서.
+프로세스 잠금은 *디렉터리*를 지킨다. 디렉터리가 다르고 자격 증명이 같은 두 봇은
+둘 다 뜨고, 둘 다 주문장을 자기 것으로 믿는다. 두 봇을 함께 이름 붙이는 곳이
+매니페스트뿐이므로 여기서만 보인다.
+
 ### 실행이 남기는 자기 로그
 
 `ohlryn live run` 은 `runtime.directory` 에 `bot.log` 를 쓰고 같은 줄을 stderr

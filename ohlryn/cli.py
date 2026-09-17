@@ -6,13 +6,19 @@ import argparse
 import importlib
 import logging
 import sys
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from pathlib import Path
 from types import ModuleType
+from typing import TYPE_CHECKING
 
 from ohlryn import __version__
 from ohlryn.backtest.report_render import DEFAULT_RENDERER, plain_value, renderer_names
+
+if TYPE_CHECKING:  # pragma: no cover - import shape, not behaviour
+    from collections.abc import Callable, Iterable
+
+    from ohlryn.application.live.runner import AttachedService, LiveApplication
 
 # What a run opens before it can read a single candle. `doctor` answers for the
 # installation, so it has to name the same set the engine reaches for: a check
@@ -171,7 +177,21 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     for command in (live_doctor, live_run):
-        command.add_argument("--config", type=Path, required=True)
+        # Not required: a deploy manifest names the documents instead, and one
+        # of the two ways has to be chosen rather than both being half-given.
+        command.add_argument("--config", type=Path)
+        command.add_argument(
+            "--deploy",
+            type=Path,
+            help=(
+                "Read this bot's documents, serving and log level from a deploy "
+                "manifest instead of naming them. Use with --bot."
+            ),
+        )
+        command.add_argument(
+            "--bot",
+            help="Which bot in the deploy manifest to act on.",
+        )
         command.add_argument(
             "--live",
             type=Path,
@@ -334,6 +354,92 @@ def _live_boundary_errors() -> tuple[type[BaseException], ...]:
     return (LiveApplicationError, SpecValidationError)
 
 
+def _report_manifest(path: Path) -> int:
+    """Answer for a whole manifest: what it deploys, and where two bots collide.
+
+    The one question a single bot cannot be asked. Two bots reading the same
+    credentials both start and both believe they own the order book, and nothing
+    else in the system is looking at two bots at once.
+    """
+
+    from ohlryn.application.live.deploy import check_deployments, load_deploy_manifest
+
+    try:
+        manifest = load_deploy_manifest(path)
+    except _live_boundary_errors() as exc:
+        print(f"live error: {exc}", file=sys.stderr)
+        return 2
+    print(f"manifest: {manifest.path}")
+    for name in sorted(manifest.bots):
+        bot = manifest.bots[name]
+        where = "local" if bot.is_local else f"server {bot.server}"
+        state = "" if bot.enabled else ", disabled"
+        served = "no screen" if bot.serving is None else f"{bot.serving.host}:{bot.serving.port}"
+        print(f"bot {name}: {where}, {served}{state}")
+        print(f"  config {bot.config}")
+        if bot.live is not None:
+            print(f"  live {bot.live}")
+    findings = check_deployments(manifest)
+    for finding in findings:
+        print(f"collision: {finding}")
+    print("status: ok" if not findings else "status: error")
+    return 0 if not findings else 1
+
+
+@dataclass(frozen=True, slots=True)
+class _LiveInputs:
+    """What one live command acts on, however the caller chose to say it."""
+
+    config: Path
+    live: Path | None
+    serving: object | None
+    log_level: str | None
+
+
+def _live_inputs(args: argparse.Namespace) -> _LiveInputs:
+    """Resolve --config/--live or --deploy/--bot into one set of inputs.
+
+    One way or the other, never a mixture. A manifest that named the documents
+    and a flag that named a different one would leave the reader of a unit file
+    unable to tell which won, so the combination is refused rather than ordered.
+    """
+
+    from ohlryn.application.live.deploy import load_deploy_manifest
+    from ohlryn.application.live.errors import LiveConfigError
+
+    if args.deploy is None:
+        if args.bot is not None:
+            raise LiveConfigError("--bot names a bot in a --deploy manifest; pass --deploy too")
+        if args.config is None:
+            raise LiveConfigError("name what to act on: --config, or --deploy with --bot")
+        return _LiveInputs(
+            config=args.config,
+            live=args.live,
+            serving=None,
+            log_level=getattr(args, "log_level", None),
+        )
+    for flag, value in (("--config", args.config), ("--live", args.live)):
+        if value is not None:
+            raise LiveConfigError(f"--deploy already names the documents; drop {flag}")
+    if args.bot is None:
+        raise LiveConfigError("--deploy needs --bot to say which bot to act on")
+    manifest = load_deploy_manifest(args.deploy)
+    bot = manifest.bot(args.bot)
+    if not bot.enabled:
+        # Declared off rather than removed, which is how an operator keeps a
+        # bot's settings while it is not running. Starting it anyway would make
+        # that declaration mean nothing.
+        raise LiveConfigError(f"bots.{bot.name} is declared enabled=false in {args.deploy}")
+    return _LiveInputs(
+        config=bot.config,
+        live=bot.live,
+        serving=bot.serving,
+        # The manifest's level is the deployment's own statement, so it is what
+        # applies. The flag stays for the run somebody is watching by hand.
+        log_level=getattr(args, "log_level", None) or bot.log_level,
+    )
+
+
 def run_live_doctor_command(args: argparse.Namespace) -> int:
     """Assemble the live run this config states, report it, and stop."""
 
@@ -341,9 +447,16 @@ def run_live_doctor_command(args: argparse.Namespace) -> int:
 
     _route_diagnostics_to_stderr()
     print(f"Ohlryn {__version__}")
+    if args.deploy is not None and args.bot is None:
+        return _report_manifest(args.deploy)
+    try:
+        inputs = _live_inputs(args)
+    except _live_boundary_errors() as exc:
+        print(f"live error: {exc}", file=sys.stderr)
+        return 2
     healthy, lines = check_live_config(
-        args.config,
-        live=args.live,
+        inputs.config,
+        live=inputs.live,
         runtime_directory=args.runtime_dir,
         workspace=args.workspace,
     )
@@ -365,11 +478,13 @@ def run_live_run_command(args: argparse.Namespace) -> int:
     # adds the file and removes the credentials.
     _route_diagnostics_to_stderr()
     try:
+        inputs = _live_inputs(args)
         return asyncio.run(
             run_live_application(
-                args.config,
-                live=args.live,
-                log_level=args.log_level,
+                inputs.config,
+                live=inputs.live,
+                log_level=inputs.log_level,
+                attach=_serving_attachment(inputs),
                 runtime_directory=args.runtime_dir,
                 workspace=args.workspace,
                 max_ticks=args.max_ticks,
@@ -380,6 +495,30 @@ def run_live_run_command(args: argparse.Namespace) -> int:
         return 2
     except KeyboardInterrupt:  # pragma: no cover - delivered by the terminal
         return 0
+
+
+def _serving_attachment(
+    inputs: _LiveInputs,
+) -> Callable[[LiveApplication], Iterable[AttachedService]] | None:
+    """The screen this run serves, or nothing if the deployment asks for none.
+
+    Imported here rather than at module scope so that a `live run` without a
+    manifest never pulls the server package -- and so that the trading command
+    keeps working in an install where the transport's extras are absent.
+    """
+
+    if inputs.serving is None:
+        return None
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.deploy import ServingSettings
+    from ohlryn.server.deployment import serving_attachment
+
+    assert isinstance(inputs.serving, ServingSettings)
+    # Read once more so the transport is handed the same resolved paths the run
+    # will use. Passing the manifest's own strings would let the screen answer
+    # for a directory the document had moved.
+    config = load_live_run_config(inputs.config, live=inputs.live)
+    return serving_attachment(inputs.serving, config)
 
 
 def run_live_safety_command(args: argparse.Namespace) -> int:

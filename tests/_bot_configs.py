@@ -132,3 +132,28 @@ def write_split_bot(
     live_path = live_root / live_name
     live_path.write_text(json.dumps(live), encoding="utf-8")
     return strategy_path, live_path
+
+
+def write_manifest(
+    tmp_path: Path,
+    *,
+    bots: dict[str, Any] | None = None,
+    servers: dict[str, Any] | None = None,
+    name: str = "ohlryn-deploy.jsonc",
+) -> Path:
+    """One deploy manifest, for the tests that need documents placed somewhere."""
+
+    document: dict[str, Any] = {"schema_version": 1, "bots": bots or {}}
+    if servers is not None:
+        document["servers"] = servers
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    path = tmp_path / name
+    path.write_text(json.dumps(document), encoding="utf-8")
+    return path
+
+
+#: One serving block that satisfies the loader, for tests about something else.
+SERVING: dict[str, Any] = {
+    "port": 8014,
+    "auth": {"token_env": "OHLRYN_CONSOLE_TOKEN"},
+}

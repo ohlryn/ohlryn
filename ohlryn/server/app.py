@@ -115,6 +115,7 @@ def create_app(
     allowed_origins: Iterable[str] = (),
     operator_writes_enabled: bool = False,
     bot_config: Path | None = None,
+    live_config: Path | None = None,
     workspace: Path | None = None,
     reference_directory: Path | None = None,
     current: Callable[[], Mapping[str, Any] | None] | None = None,
@@ -131,7 +132,10 @@ def create_app(
     assembly rather than a slow answer in production.
 
     `bot_config` is what turns the Web UI's own read routes on: naming the
-    run's config document is what those routes need and what a deployment that
+    run's config document is what those routes need. `live_config` is its other
+    half when the run was given one -- those routes re-read the documents, so a
+    bot whose venue and runtime are stated separately needs both named or the
+    screen refuses for the very split the deployment chose and what a deployment that
     does not serve a screen has no reason to have. Left out, the app is the
     engine's observation API and nothing else. `workspace`, `reference_directory`
     and `current` are the rest of what those routes read -- the strategy sources
@@ -329,6 +333,7 @@ def create_app(
                 registered=runtime,
                 workspace=workspace,
                 reference_directory=reference_directory,
+                live_path=live_config,
             )
         )
 

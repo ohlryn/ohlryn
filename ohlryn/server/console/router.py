@@ -115,9 +115,17 @@ class _Runtime:
         observations: Any = None,
         market: Any = None,
         analyzed_rows: AnalyzedRows | None = None,
+        live_path: Path | None = None,
     ):
+        # Both halves, when the run was given both. Reading only the strategy
+        # document would refuse here for a bot whose venue and runtime live in a
+        # live config -- the screen would be unreachable for exactly the split
+        # the deployment chose.
         self.config = load_live_run_config(
-            config_path, runtime_directory=runtime_directory, workspace=workspace
+            config_path,
+            live=live_path,
+            runtime_directory=runtime_directory,
+            workspace=workspace,
         )
         self.directory = self.config.runtime.directory
         # The run answers for itself, here as well as on the engine's own v1
@@ -510,6 +518,7 @@ def create_router(
     registered: ServedRuntime,
     workspace: Path | None = None,
     reference_directory: Path | None = None,
+    live_path: Path | None = None,
 ) -> APIRouter:
     """Attach to an authenticated observer; no standalone app/auth bypass is supplied.
 
@@ -525,6 +534,7 @@ def create_router(
         registered.reader,
         registered.market,
         registered.analyzed_rows,
+        live_path=live_path,
     )
     router = APIRouter(prefix="/api/v1/console")
 

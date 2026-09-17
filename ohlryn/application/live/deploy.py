@@ -1,0 +1,381 @@
+"""Which bots run where, and who may look at them.
+
+A bot is stated by documents that say what it trades and which account it
+reaches. Neither says *where the process runs* or *who may watch it*, and for
+good reason: those change when the machine changes, not when the account does.
+Held in the same file they would multiply -- running one account on a second host
+would mean a second copy of that account's document, and a copy is something
+that can differ from the one a backtest verified.
+
+So they are stated here, once per deployment, beside the pair they point at:
+
+    strategy document   what is traded          (the backtest reads this)
+    live document       which account           (venue, runtime)
+    this manifest       where, and who looks    (server, serving, logging)
+
+**Nothing here reaches the bot spec.** A manifest cannot state a strategy, an
+account, a venue or a runtime. It names the documents that do, so the values a
+run trades on come from the files that were verified and from nowhere else.
+
+**Structural checks happen when this file is read; cross-document checks do
+not.** Whether two bots collide on a port is answerable from this file alone.
+Whether two bots share a runtime directory or an account is not -- it needs
+their documents, which on any one host may not all exist. `check_deployments`
+does those, and `live doctor` is where they are asked.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from ohlryn.application.live.bot_config import (
+    SCHEMA_VERSION,
+    _closed,
+    _env_name,
+    _object,
+    _resolve,
+    _text,
+)
+from ohlryn.application.live.documents import require_exact_schema_version
+from ohlryn.application.live.errors import LiveConfigError
+from ohlryn.config import parse_jsonc
+
+_TOP_LEVEL_FIELDS = frozenset({"schema_version", "servers", "bots"})
+_SERVER_FIELDS = frozenset({"host", "release_root", "service_user"})
+_BOT_FIELDS = frozenset({"config", "live", "server", "serving", "logging", "enabled"})
+_SERVING_FIELDS = frozenset(
+    {"id", "host", "port", "allow_origins", "auth", "operator_writes", "reference_directory"}
+)
+_AUTH_FIELDS = frozenset({"token_env", "username_env", "password_env"})
+_LOGGING_FIELDS = frozenset({"level"})
+
+#: Loopback. A console reachable from the network is a decision worth stating,
+#: not one to inherit from an omitted field.
+DEFAULT_SERVING_HOST = "127.0.0.1"
+
+#: Levels this accepts. Spelled out rather than handed to ``logging`` by name,
+#: which would accept any string and leave a typo silently meaning WARNING.
+LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
+
+
+@dataclass(frozen=True, slots=True)
+class ServingSettings:
+    """What a bot exposes, and which environment holds the credentials for it."""
+
+    id: str
+    host: str
+    port: int
+    allow_origins: tuple[str, ...]
+    token_env: str | None
+    username_env: str | None
+    password_env: str | None
+    operator_writes: bool
+    reference_directory: Path | None
+
+
+@dataclass(frozen=True, slots=True)
+class ServerSettings:
+    """A machine a bot can be placed on. Reached over ssh, never by the bot itself."""
+
+    name: str
+    host: str
+    release_root: Path | None
+    service_user: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class BotDeployment:
+    """One bot: the documents it is, the machine it is on, and who watches it."""
+
+    name: str
+    config: Path
+    live: Path | None
+    server: str | None
+    serving: ServingSettings | None
+    log_level: str | None
+    enabled: bool
+
+    @property
+    def is_local(self) -> bool:
+        """Whether this bot runs wherever the command was typed.
+
+        A bot with no server is not an incomplete bot. It is the one a person
+        runs on their own machine to see the same screen before shipping it.
+        """
+
+        return self.server is None
+
+
+@dataclass(frozen=True, slots=True)
+class DeployManifest:
+    """Every bot one operator deploys, and the machines available to them."""
+
+    path: Path
+    servers: dict[str, ServerSettings]
+    bots: dict[str, BotDeployment]
+
+    def bot(self, name: str) -> BotDeployment:
+        """The named deployment, or a refusal that says which names exist.
+
+        Listing them costs nothing and is what a caller who mistyped needs; a
+        bare "not found" makes them open the file to learn what they meant.
+        """
+
+        try:
+            return self.bots[name]
+        except KeyError:
+            known = ", ".join(sorted(self.bots)) or "none"
+            raise LiveConfigError(
+                f"deploy manifest {self.path} has no bot {name!r}; it states: {known}"
+            ) from None
+
+
+def load_deploy_manifest(path: Path) -> DeployManifest:
+    """Read one deploy manifest, resolving its document paths against itself."""
+
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise LiveConfigError(f"cannot read deploy manifest {path}: {exc}") from exc
+    document = _object(parse_jsonc(text), "deploy manifest")
+    _closed(document, _TOP_LEVEL_FIELDS, "deploy manifest")
+    require_exact_schema_version(
+        document.get("schema_version"),
+        expected=SCHEMA_VERSION,
+        label="deploy manifest",
+        error=LiveConfigError,
+    )
+    root = path.parent.resolve()
+    servers = {
+        name: _read_server(name, value)
+        for name, value in _object(document.get("servers", {}), "deploy manifest servers").items()
+    }
+    declared = _object(document.get("bots"), "deploy manifest bots")
+    if not declared:
+        raise LiveConfigError("deploy manifest requires at least one bot")
+    bots = {name: _read_bot(name, value, root, servers) for name, value in declared.items()}
+    manifest = DeployManifest(path=path.resolve(), servers=servers, bots=bots)
+    _refuse_serving_collisions(manifest)
+    return manifest
+
+
+def check_deployments(manifest: DeployManifest) -> list[str]:
+    """Every collision that needs the bots' own documents, as findings.
+
+    Three, and the third is the expensive one:
+
+    * **Two bots on one runtime directory.** ``flock`` already refuses the
+      second process, so this turns a startup failure into an answer before
+      anything is shipped.
+    * **Two bots on one environment file for credentials.** Two accounts whose
+      keys are read from the same variables are one account.
+    * **Two bots on one account.** This is the one nothing else can see. The
+      lock guards a *directory*, so two bots with different directories and the
+      same credentials both start, both believe they own the order book, and
+      both resubmit what the other placed. It is visible only here, because only
+      here are two bots named together.
+
+    Returned as findings rather than raised: a manifest may reference a document
+    that is not on this host, and a report that stopped at the first missing file
+    would answer nothing about the rest. Reading them all and saying what was
+    unreadable is the more useful answer.
+    """
+
+    from ohlryn.application.live.bot_config import load_bot_document, load_live_document, read_venue
+
+    findings: list[str] = []
+    directories: dict[Path, str] = {}
+    accounts: dict[tuple[str, ...], str] = {}
+    for name in sorted(manifest.bots):
+        bot = manifest.bots[name]
+        if not bot.enabled:
+            continue
+        try:
+            document = load_bot_document(bot.config)
+            if bot.live is not None:
+                document = load_live_document(bot.live)
+            runtime = _object(document.get("runtime"), f"bots.{name} runtime")
+            directory = _resolve(
+                (bot.live or bot.config).parent.resolve(),
+                _text(runtime.get("directory"), f"bots.{name} runtime.directory"),
+            )
+            credentials = tuple(sorted(read_venue(document).credential_envs.values()))
+        except LiveConfigError as exc:
+            findings.append(f"bots.{name}: {exc}")
+            continue
+        first = directories.setdefault(directory, name)
+        if first != name:
+            findings.append(
+                f"bots.{name} and bots.{first} share the runtime directory {directory}; "
+                "the second process to start will be refused"
+            )
+        owner = accounts.setdefault(credentials, name)
+        if owner != name:
+            findings.append(
+                f"bots.{name} and bots.{owner} read the same credentials "
+                f"({', '.join(credentials)}); two processes on one account each believe "
+                "they own the order book"
+            )
+    return findings
+
+
+def _read_server(name: str, value: object) -> ServerSettings:
+    server = _object(value, f"deploy manifest servers.{name}")
+    _closed(server, _SERVER_FIELDS, f"deploy manifest servers.{name}")
+    release_root = server.get("release_root")
+    return ServerSettings(
+        name=name,
+        host=_text(server.get("host"), f"deploy manifest servers.{name}.host"),
+        release_root=(
+            None
+            if release_root is None
+            else Path(_text(release_root, f"deploy manifest servers.{name}.release_root"))
+        ),
+        service_user=(
+            None
+            if server.get("service_user") is None
+            else _text(server["service_user"], f"deploy manifest servers.{name}.service_user")
+        ),
+    )
+
+
+def _read_bot(
+    name: str, value: object, root: Path, servers: dict[str, ServerSettings]
+) -> BotDeployment:
+    label = f"deploy manifest bots.{name}"
+    bot = _object(value, label)
+    _closed(bot, _BOT_FIELDS, label)
+    server = bot.get("server")
+    if server is not None:
+        server = _text(server, f"{label}.server")
+        if server not in servers:
+            known = ", ".join(sorted(servers)) or "none"
+            raise LiveConfigError(f"{label}.server {server!r} is not a declared server: {known}")
+    enabled = bot.get("enabled", True)
+    if type(enabled) is not bool:
+        raise LiveConfigError(f"{label}.enabled must be true or false")
+    return BotDeployment(
+        name=name,
+        config=_resolve(root, _text(bot.get("config"), f"{label}.config")),
+        live=(
+            None if bot.get("live") is None else _resolve(root, _text(bot["live"], f"{label}.live"))
+        ),
+        server=server,
+        serving=(None if bot.get("serving") is None else _read_serving(name, bot["serving"], root)),
+        log_level=_read_log_level(bot.get("logging"), f"{label}.logging"),
+        enabled=enabled,
+    )
+
+
+def _read_serving(bot_name: str, value: object, root: Path) -> ServingSettings:
+    label = f"deploy manifest bots.{bot_name}.serving"
+    serving = _object(value, label)
+    _closed(serving, _SERVING_FIELDS, label)
+    port = serving.get("port")
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise LiveConfigError(f"{label}.port must be a TCP port between 1 and 65535")
+    auth = _object(serving.get("auth"), f"{label}.auth")
+    _closed(auth, _AUTH_FIELDS, f"{label}.auth")
+    token_env = _optional_env(auth, "token_env", f"{label}.auth")
+    username_env = _optional_env(auth, "username_env", f"{label}.auth")
+    password_env = _optional_env(auth, "password_env", f"{label}.auth")
+    # Both or neither: a username without a password is not half an operator,
+    # it is a surface nobody can sign in to that still refuses reads.
+    if bool(username_env) != bool(password_env):
+        raise LiveConfigError(f"{label}.auth needs username_env and password_env together")
+    # A served API with no credentials at all is not a lighter deployment, it is
+    # an open one. Required rather than defaulted, because a default here would
+    # be a protection that is absent exactly where nobody looked.
+    if token_env is None and username_env is None:
+        raise LiveConfigError(f"{label}.auth requires token_env or username_env and password_env")
+    operator_writes = serving.get("operator_writes", False)
+    if type(operator_writes) is not bool:
+        raise LiveConfigError(f"{label}.operator_writes must be true or false")
+    reference_directory = serving.get("reference_directory")
+    return ServingSettings(
+        # Defaults to the bot's own name. Naming it twice is one more thing two
+        # files can disagree about, for a value the manifest already holds.
+        id=_text(serving.get("id", bot_name), f"{label}.id"),
+        host=_text(serving.get("host", DEFAULT_SERVING_HOST), f"{label}.host"),
+        port=port,
+        allow_origins=_read_origins(serving.get("allow_origins", ()), f"{label}.allow_origins"),
+        token_env=token_env,
+        username_env=username_env,
+        password_env=password_env,
+        operator_writes=operator_writes,
+        reference_directory=(
+            None
+            if reference_directory is None
+            else _resolve(root, _text(reference_directory, f"{label}.reference_directory"))
+        ),
+    )
+
+
+def _read_origins(value: object, label: str) -> tuple[str, ...]:
+    if not isinstance(value, (list, tuple)):
+        raise LiveConfigError(f"{label} must be an array of origins")
+    origins = []
+    for index, entry in enumerate(value):
+        origin = _text(entry, f"{label}[{index}]")
+        if not origin.startswith(("http://", "https://")) or origin.endswith("/"):
+            raise LiveConfigError(
+                f"{label}[{index}] must be an http(s) origin with no trailing slash"
+            )
+        origins.append(origin)
+    return tuple(origins)
+
+
+def _read_log_level(value: object, label: str) -> str | None:
+    if value is None:
+        return None
+    logging_block = _object(value, label)
+    _closed(logging_block, _LOGGING_FIELDS, label)
+    if "level" not in logging_block:
+        return None
+    level = _text(logging_block["level"], f"{label}.level")
+    if level not in LOG_LEVELS:
+        raise LiveConfigError(f"{label}.level must be one of {list(LOG_LEVELS)}")
+    return level
+
+
+def _optional_env(auth: dict[str, Any], field: str, label: str) -> str | None:
+    value = auth.get(field)
+    return None if value is None else _env_name(value, f"{label}.{field}")
+
+
+def _refuse_serving_collisions(manifest: DeployManifest) -> None:
+    """Two bots on one machine cannot answer on the same port.
+
+    Answerable from this file alone, so it is answered while reading it. The
+    collision that needs the bots' own documents -- two of them trading one
+    account -- is in `check_deployments`.
+    """
+
+    seen: dict[tuple[str | None, int], str] = {}
+    for name in sorted(manifest.bots):
+        bot = manifest.bots[name]
+        if bot.serving is None or not bot.enabled:
+            continue
+        key = (bot.server, bot.serving.port)
+        first = seen.get(key)
+        if first is not None:
+            where = "this machine" if bot.server is None else f"server {bot.server}"
+            raise LiveConfigError(
+                f"deploy manifest bots.{name} serves port {bot.serving.port} on {where}, "
+                f"which bots.{first} already serves"
+            )
+        seen[key] = name
+
+
+__all__ = [
+    "DEFAULT_SERVING_HOST",
+    "LOG_LEVELS",
+    "BotDeployment",
+    "DeployManifest",
+    "ServerSettings",
+    "ServingSettings",
+    "check_deployments",
+    "load_deploy_manifest",
+]

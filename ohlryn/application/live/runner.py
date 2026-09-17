@@ -20,7 +20,7 @@ import logging
 import math
 import signal
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
@@ -193,12 +193,20 @@ async def run_live_application(
     *,
     live: Path | None = None,
     log_level: str | None = None,
+    attach: Callable[[LiveApplication], Iterable[AttachedService]] | None = None,
     runtime_directory: Path | None = None,
     workspace: Path | None = None,
     max_ticks: int | None = None,
     clock: Clock | None = None,
 ) -> int:
     """Assemble, open, drive and close one live process.
+
+    ``attach`` is how a caller gives this run services to keep alive for its
+    length -- an HTTP transport, typically. A callable rather than the services
+    themselves, because each of them needs the application that does not exist
+    until this function builds it. Named as a callable, and not by what it
+    returns, is also what lets this layer stay ignorant of any transport: the
+    caller imports the server package, this does not.
 
     ``log_level`` is what turns this run's own logging on -- a ``bot.log`` in the
     runtime directory, the same lines on stderr, and every credential removed
@@ -226,6 +234,8 @@ async def run_live_application(
         print(line)
 
     application = LiveApplication(composition, clock=clock or SystemClock())
+    for service in attach(application) if attach is not None else ():
+        application.attach(service)
     summary = await application.run(max_ticks=max_ticks)
     if summary.unmanaged_orders:
         print(f"unmanaged orders observed and left untouched: {summary.unmanaged_orders}")

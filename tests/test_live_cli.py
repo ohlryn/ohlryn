@@ -11,10 +11,12 @@ import subprocess
 import sys
 from pathlib import Path
 
-from _bot_configs import with_strategy, write_bot, write_split_bot
+import pytest
+from _bot_configs import SERVING, with_strategy, write_bot, write_manifest, write_split_bot
 from _safety_state import raw_safety_state, safety_state
 
 from ohlryn.cli import main
+from ohlryn.server.deployment import CredentialMissing
 
 _DEMO_PLUGIN = '''
 """An in-process venue and strategy, for a run that must not reach a network."""
@@ -206,6 +208,150 @@ def test_live_run_logs_where_the_live_document_says(tmp_path: Path, monkeypatch)
     # 해석된 credential 은 실제로 로그를 지난 줄에도 없다.
     assert "demo-key" not in written
     assert "demo-secret" not in written
+
+
+def _deployed(tmp_path: Path, **serving) -> Path:
+    """The offline bot, stated as a split pair plus a manifest that serves it."""
+
+    strategy, live = _offline_split_run(tmp_path)
+    return write_manifest(
+        tmp_path,
+        bots={
+            "bot-a": {
+                "config": strategy.name,
+                "live": str(live.relative_to(tmp_path)),
+                "serving": {**SERVING, **serving},
+            }
+        },
+    )
+
+
+def test_live_run_serves_the_screen_the_manifest_asks_for(tmp_path: Path, monkeypatch) -> None:
+    """A1 -- 매니페스트와 봇 이름만으로 봇이 뜨고 화면이 붙는다.
+
+    설정값 플래그가 하나도 없다. 포트·origin·토큰 env 이름이 모두 문서에 있다.
+    """
+
+    monkeypatch.setenv("OHLRYN_DEMO_API_KEY", "demo-key")
+    monkeypatch.setenv("OHLRYN_DEMO_SECRET_KEY", "demo-secret")
+    monkeypatch.setenv("OHLRYN_CONSOLE_TOKEN", "console-token-value-32-chars-long")
+    manifest = _deployed(tmp_path)
+
+    served: list[object] = []
+
+    class _Recording:
+        """Stands in for the transport, so the test needs no socket."""
+
+        def __init__(self, app, *, host, port):
+            served.append((app, host, port))
+
+        async def serve(self) -> None:
+            return None
+
+    monkeypatch.setattr("ohlryn.server.service.ApiService", _Recording)
+
+    exit_code = main(
+        ["live", "run", "--deploy", str(manifest), "--bot", "bot-a", "--max-ticks", "1"]
+    )
+
+    assert exit_code == 0
+    assert len(served) == 1
+    app, host, port = served[0]
+    assert (host, port) == ("127.0.0.1", 8014)
+    # 엔진의 관측 API 와 화면의 읽기 라우트가 둘 다 한 앱에 있다 -- 한 프로세스가
+    # 자기 API 와 자기 화면을 서빙한다는 것이 이 작업의 목적이다.
+    paths = {route.path for route in app.routes}
+    assert "/api/v1/snapshot" in paths
+    assert any(path.startswith("/api/v1/console/") for path in paths)
+
+
+def test_live_run_without_a_manifest_serves_nothing(tmp_path: Path, monkeypatch) -> None:
+    """서빙은 요청해야 생긴다 -- --config 하나로 돌던 실행이 갑자기 포트를 열지 않는다."""
+
+    monkeypatch.setenv("OHLRYN_DEMO_API_KEY", "demo-key")
+    monkeypatch.setenv("OHLRYN_DEMO_SECRET_KEY", "demo-secret")
+    config = _offline_run(tmp_path)
+
+    def _refuse(*args, **kwargs):
+        raise AssertionError("a run without serving must not build a transport")
+
+    monkeypatch.setattr("ohlryn.server.service.ApiService", _refuse)
+
+    assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
+
+
+def test_a_credential_the_environment_does_not_hold_refuses_before_serving(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """변수가 비어 있어서 인증 없이 떠버리는 것은 아무도 눈치채지 못하는 실패다."""
+
+    monkeypatch.setenv("OHLRYN_DEMO_API_KEY", "demo-key")
+    monkeypatch.setenv("OHLRYN_DEMO_SECRET_KEY", "demo-secret")
+    monkeypatch.delenv("OHLRYN_CONSOLE_TOKEN", raising=False)
+    manifest = _deployed(tmp_path)
+
+    with pytest.raises(CredentialMissing, match="OHLRYN_CONSOLE_TOKEN"):
+        main(["live", "run", "--deploy", str(manifest), "--bot", "bot-a", "--max-ticks", "1"])
+
+
+def test_the_manifest_and_the_flags_are_not_mixed(tmp_path: Path, capsys) -> None:
+    """둘이 섞이면 유닛 파일을 읽는 사람이 어느 쪽이 이겼는지 알 수 없다."""
+
+    manifest = _deployed(tmp_path)
+    config = tmp_path / "bot.jsonc"
+
+    assert (
+        main(["live", "run", "--deploy", str(manifest), "--bot", "bot-a", "--config", str(config)])
+        == 2
+    )
+    assert "drop --config" in capsys.readouterr().err
+
+    assert main(["live", "run", "--deploy", str(manifest)]) == 2
+    assert "needs --bot" in capsys.readouterr().err
+
+    assert main(["live", "run", "--bot", "bot-a"]) == 2
+    assert "pass --deploy too" in capsys.readouterr().err
+
+    assert main(["live", "run"]) == 2
+    assert "--config, or --deploy with --bot" in capsys.readouterr().err
+
+
+def test_a_disabled_bot_is_not_started(tmp_path: Path, capsys) -> None:
+    """꺼둔 선언을 무시하고 띄우면 그 선언이 아무 뜻도 없게 된다."""
+
+    strategy, live = _offline_split_run(tmp_path)
+    manifest = write_manifest(
+        tmp_path,
+        bots={"bot-a": {"config": strategy.name, "enabled": False}},
+    )
+
+    assert main(["live", "run", "--deploy", str(manifest), "--bot", "bot-a"]) == 2
+    assert "enabled=false" in capsys.readouterr().err
+
+
+def test_live_doctor_answers_for_a_whole_manifest(tmp_path: Path, capsys) -> None:
+    """한 봇에게는 물을 수 없는 질문 -- 두 봇이 한 계좌를 읽는가."""
+
+    strategy, first = _offline_split_run(tmp_path)
+    second = tmp_path / "deploy" / "live-b.jsonc"
+    document = json.loads(first.read_text(encoding="utf-8"))
+    document["runtime"]["directory"] = str(tmp_path / "runtime-b")
+    second.write_text(json.dumps(document), encoding="utf-8")
+    manifest = write_manifest(
+        tmp_path,
+        bots={
+            "bot-a": {"config": strategy.name, "live": "deploy/live.jsonc", "serving": SERVING},
+            "bot-b": {"config": strategy.name, "live": "deploy/live-b.jsonc"},
+        },
+    )
+
+    assert main(["live", "doctor", "--deploy", str(manifest)]) == 1
+
+    out = capsys.readouterr().out
+    assert "bot bot-a: local, 127.0.0.1:8014" in out
+    assert "bot bot-b: local, no screen" in out
+    assert "read the same credentials" in out
+    assert "status: error" in out
 
 
 def test_live_safety_refuses_the_pair_live_run_would_refuse(tmp_path: Path) -> None:

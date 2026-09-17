@@ -678,6 +678,78 @@ venue reports. **Absence from the venue's open-order list is not terminal
 evidence**: a known order stays owned until an observation names a terminal
 status, so a restart cannot quietly turn uncertainty into a cancellation.
 
+### One manifest, several bots
+
+`--config` and `--live` name documents directly. A **deploy manifest** names them
+once per bot instead, and adds the two things neither document holds: where the
+process runs, and who may watch it.
+
+```bash
+ohlryn live run    --deploy ohlryn-deploy.jsonc --bot bot-a
+ohlryn live doctor --deploy ohlryn-deploy.jsonc
+```
+
+```jsonc
+// ohlryn-deploy.jsonc
+{
+  "schema_version": 1,
+  "servers": {
+    "server1": { "host": "ops@10.0.1.20", "release_root": "/srv/ohlryn/releases", "service_user": "ohlryn" }
+  },
+  "bots": {
+    "bot-a": {
+      "config": "strategy-run.jsonc",
+      "live": "live-a.jsonc",
+      "server": "server1",
+      "serving": {
+        "port": 8014,
+        "host": "0.0.0.0",
+        "allow_origins": ["http://10.0.1.20:5173"],
+        "auth": { "token_env": "BOT_A_API_TOKEN" },
+        "operator_writes": true
+      },
+      "logging": { "level": "INFO" }
+    },
+    // The same account, on the machine this command is typed on. No extra document.
+    "local": { "config": "strategy-run.jsonc", "live": "live-a.jsonc",
+               "serving": { "port": 8014, "auth": { "token_env": "BOT_A_API_TOKEN" } } }
+  }
+}
+```
+
+**Naming a `serving` block is what serves the screen.** `live run` with no
+manifest trades and serves nothing, as before. The block states the port, the
+allowed browser origins, and the **environment names** the credentials are read
+from -- never the credentials. A variable that is unset refuses at assembly
+rather than coming up unauthenticated.
+
+| Field | What it states | Default |
+|---|---|---|
+| `config` | The strategy document, resolved against the manifest | required |
+| `live` | Its live half, when the bot is stated as two documents | one document |
+| `server` | Which declared machine this bot is placed on | this machine |
+| `serving.port` | The TCP port the API answers on | no screen |
+| `serving.host` | The interface it binds | `127.0.0.1` |
+| `serving.id` | The identity it answers to over the API | the bot's name |
+| `serving.allow_origins` | Browser origins the screen may be opened from | none |
+| `serving.auth.token_env` | Variable holding the read-only Bearer token | — |
+| `serving.auth.username_env` / `password_env` | Variables holding the operator's Basic pair, together | — |
+| `serving.operator_writes` | Whether commands asked for outright are accepted | `false` |
+| `serving.reference_directory` | Where the risk references are read from | none |
+| `logging.level` | This bot's log level | `INFO` |
+| `enabled` | `false` keeps the settings and does not start it | `true` |
+
+`serving.auth` needs a token or a username/password pair. An API served without
+either is not a lighter deployment, it is an open one, so it is refused rather
+than defaulted.
+
+**`live doctor --deploy` answers the question no single bot can be asked.**
+Whether two bots collide -- on a port, on a runtime directory, or, the expensive
+one, on an account. The process lock guards a *directory*: two bots with
+different directories and the same credentials both start, and both believe they
+own the order book. Only a manifest names two bots together, so only here can
+that be seen.
+
 ### The run's own log
 
 `ohlryn live run` writes `bot.log` into `runtime.directory` and the same lines to
