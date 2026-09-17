@@ -1168,7 +1168,7 @@ async def test_runtime_logs_come_from_the_run_own_log_file(runtime, operator_rea
     같은 텍스트가 stdout으로도 나가 service manager의 journal에 들어간다.
     화면이 읽는 것은 파일 쪽이고, 커서는 바이트 오프셋이다.
     """
-    from ohlryn.server.console.router import RUNTIME_LOG_NAME
+    from ohlryn.application.live.runtime_logs import RUNTIME_LOG_NAME
 
     path, root, now = runtime
     (root / RUNTIME_LOG_NAME).write_text(

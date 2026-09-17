@@ -192,6 +192,14 @@ def build_parser() -> argparse.ArgumentParser:
         )
     live_doctor.set_defaults(func=run_live_doctor_command)
     live_run.add_argument(
+        "--log-level",
+        default="INFO",
+        help=(
+            "Level for this run's own log, written to the runtime directory and "
+            "to stderr. Diagnostic, not a deployment setting (default: INFO)."
+        ),
+    )
+    live_run.add_argument(
         "--max-ticks",
         type=int,
         help="Stop after this many scheduler ticks. Runs until stopped when unstated.",
@@ -352,12 +360,16 @@ def run_live_run_command(args: argparse.Namespace) -> int:
 
     from ohlryn.application.live.runner import run_live_application
 
+    # Narration starts here so a config that does not resolve is still heard.
+    # Once the config is read the run installs its own logging over this, which
+    # adds the file and removes the credentials.
     _route_diagnostics_to_stderr()
     try:
         return asyncio.run(
             run_live_application(
                 args.config,
                 live=args.live,
+                log_level=args.log_level,
                 runtime_directory=args.runtime_dir,
                 workspace=args.workspace,
                 max_ticks=args.max_ticks,
@@ -694,15 +706,22 @@ def _route_diagnostics_to_stderr() -> None:
 
     stdout carries what a caller parses; a run that also narrates there cannot be
     piped. Only this entry point decides that, so importing Ohlryn as a library
-    leaves logging configuration to its host.
+    still leaves logging configuration to its host.
+
+    A live run replaces this: once its config is read it installs its own
+    handlers, which add the log file and remove credentials from every line. The
+    marker is shared with that module so the replacement is a takeover rather
+    than a second copy of every line.
     """
 
+    from ohlryn.application.live.runtime_logs import OWNED
+
     logger = logging.getLogger("ohlryn")
-    for existing in [h for h in logger.handlers if getattr(h, "_ohlryn_cli", False)]:
+    for existing in [h for h in logger.handlers if getattr(h, OWNED, False)]:
         logger.removeHandler(existing)
     handler = logging.StreamHandler(sys.stderr)
     handler.setFormatter(logging.Formatter("%(message)s"))
-    handler._ohlryn_cli = True  # type: ignore[attr-defined]
+    setattr(handler, OWNED, True)
     logger.addHandler(handler)
     logger.setLevel(logging.INFO)
 

@@ -171,6 +171,43 @@ def _offline_split_run(tmp_path: Path, **live_changes) -> tuple[Path, Path]:
     return write_split_bot(tmp_path, document, live_directory=tmp_path / "deploy", **live_changes)
 
 
+def test_live_run_logs_where_the_live_document_says(tmp_path: Path, monkeypatch) -> None:
+    """런타임 디렉터리를 라이브 문서가 소유하므로 로그도 그 문서를 따라간다.
+
+    두 변경이 각자 고정하지 못하는 조합이다 -- 문서 분리는 디렉터리가 어디서
+    오는지를, 로깅 소유는 로그가 그 디렉터리로 가는지를 따로 고정한다. 합쳐진
+    경로는 여기서만 지나간다.
+    """
+
+    from ohlryn.application.live.runtime_logs import RUNTIME_LOG_NAME
+
+    monkeypatch.setenv("OHLRYN_DEMO_API_KEY", "demo-key")
+    monkeypatch.setenv("OHLRYN_DEMO_SECRET_KEY", "demo-secret")
+    strategy, live = _offline_split_run(tmp_path, runtime={"directory": str(tmp_path / "state")})
+
+    exit_code = main(
+        [
+            "live",
+            "run",
+            "--config",
+            str(strategy),
+            "--live",
+            str(live),
+            "--log-level",
+            "INFO",
+            "--max-ticks",
+            "1",
+        ]
+    )
+
+    assert exit_code == 0
+    written = (tmp_path / "state" / RUNTIME_LOG_NAME).read_text(encoding="utf-8")
+    assert "live run started" in written
+    # 해석된 credential 은 실제로 로그를 지난 줄에도 없다.
+    assert "demo-key" not in written
+    assert "demo-secret" not in written
+
+
 def test_live_safety_refuses_the_pair_live_run_would_refuse(tmp_path: Path) -> None:
     """운영자 도구와 실행이 같은 쌍을 같게 판정해야 한다.
 

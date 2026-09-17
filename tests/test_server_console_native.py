@@ -16,7 +16,7 @@ from tests.test_server_console import (
 @pytest.mark.asyncio
 async def test_native_publication_reaches_http_without_mutating_runtime(runtime):  # noqa: F811 - shared pytest fixture
     from ohlryn.application.live.operator_observation import json_value
-    from ohlryn.server.console.router import RUNTIME_LOG_NAME
+    from ohlryn.application.live.runtime_logs import RUNTIME_LOG_NAME
     from tests.test_server_console import _CURRENT, _SOURCES, rows_accessor
 
     path, root, now = runtime

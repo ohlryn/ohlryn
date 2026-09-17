@@ -79,6 +79,7 @@ from ohlryn.application.live.risk import (
     LiveStrategyRiskInput,
 )
 from ohlryn.application.live.risk_execution import RiskClosures
+from ohlryn.application.live.runtime_logs import configure_runtime_logging
 from ohlryn.application.live.safety import LedgerSafetyRepository
 from ohlryn.application.live.streams import (
     MarkPriceCache,
@@ -191,12 +192,18 @@ async def run_live_application(
     config_path: Path,
     *,
     live: Path | None = None,
+    log_level: str | None = None,
     runtime_directory: Path | None = None,
     workspace: Path | None = None,
     max_ticks: int | None = None,
     clock: Clock | None = None,
 ) -> int:
     """Assemble, open, drive and close one live process.
+
+    ``log_level`` is what turns this run's own logging on -- a ``bot.log`` in the
+    runtime directory, the same lines on stderr, and every credential removed
+    from both. Left out, logging stays whatever the caller configured, because a
+    host that embedded this owns that decision.
 
     Returns ``0`` for a run that finished with nothing refused and ``1`` for one
     that had a command refused. Everything else either refuses before the run
@@ -207,6 +214,13 @@ async def run_live_application(
     config = load_live_run_config(
         config_path, live=live, runtime_directory=runtime_directory, workspace=workspace
     )
+    # Installed here rather than by the command, because everything it needs is
+    # in the config and this is the first moment the config exists. Only when a
+    # level is asked for: a host that embedded this function owns its own
+    # logging, and taking its root logger over uninvited would move its lines
+    # somewhere it did not choose. The command always asks.
+    if log_level is not None:
+        configure_runtime_logging(config, level=log_level)
     composition = compose_live_run(config)
     for line in describe(composition):
         print(line)

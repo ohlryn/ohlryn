@@ -640,6 +640,7 @@ arithmetic disagree.
 | `checkpoint.json` | One aggregate, replaced atomically on every change. After any crash it holds the previous state or the new one, never half of either | Once there is order state or position-reconciliation evidence to save |
 | `trades.db` | The run's trades, its capital series and certified baseline, the operator inbox, and whatever a strategy stored through its `Repository`. SQLite, written one row per change | Every run |
 | `events.jsonl` | One line per delivered execution or reconciliation event | Once either produces one |
+| `bot.log` | The run's own log, rotated at midnight and kept for 30 days. Every line is also written to stderr, and every credential this run was handed is removed from both | Every run |
 
 A default read-only run has no order state, so it normally leaves the lock and
 `trades.db`, but no checkpoint or event log. Missing order artifacts mean
@@ -676,6 +677,30 @@ On restart the process loads the checkpoint and reconciles it against what the
 venue reports. **Absence from the venue's open-order list is not terminal
 evidence**: a known order stays owned until an observation names a terminal
 status, so a restart cannot quietly turn uncertainty into a cancellation.
+
+### The run's own log
+
+`ohlryn live run` writes `bot.log` into `runtime.directory` and the same lines to
+stderr. Both, deliberately: the file is what the operator screen's `/logs` reads
+and what survives a restart, and stderr is what a service manager collects.
+stdout is left for what a caller reads.
+
+**Credentials never reach either.** The values behind
+`venue.credentials.*_env` and `runtime.notifier.token_env` are removed at format
+time, so the same line is cleaned on its way to both destinations -- and so is a
+traceback, whose text only exists once it has been formatted. Values that merely
+*look* like secrets are removed too: an `Authorization` header, a field named
+like a key, a URL with a password in it. A third-party library logging its own
+request is not obliged to say which of its values are secret.
+
+`--log-level` sets the level for one run; it defaults to `INFO`. It is a
+diagnostic flag rather than a deployment setting.
+
+The engine owns this rather than leaving it to whatever starts the process,
+because the two facts the log needs are facts only the engine holds: which
+directory outlives releases, and which values are this run's credentials. A bot
+started without a host would otherwise keep no log and print its keys into the
+journal.
 
 ## Opening orders
 

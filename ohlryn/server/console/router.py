@@ -36,6 +36,7 @@ from ohlryn.application.live.capital import read_account_capital
 from ohlryn.application.live.config import load_live_run_config
 from ohlryn.application.live.observation import Availability, ObservationValue, ProcessStatus
 from ohlryn.application.live.performance import read_funding_availability
+from ohlryn.application.live.runtime_logs import RUNTIME_LOG_NAME
 from ohlryn.application.live.trade_store import read_live_trade_snapshot
 from ohlryn.live import is_compact_grid_order_id
 from ohlryn.server.console.capital import with_capital
@@ -65,13 +66,6 @@ from ohlryn.server.runtime import ServedRuntime
 #: someone opens it. `None` is a strategy this run is not composed of, or an
 #: instrument it is not trading.
 AnalyzedRows = Callable[..., list[dict[str, Any]] | None]
-
-#: The file name a live run's own log is written under, inside the runtime
-#: directory. The launcher picks the path and this reads it, so the two agree
-#: by this name rather than by a shared import across repositories. A run whose
-#: log went somewhere else is not an error here -- `/logs` falls back to the
-#: execution events, which is a narrower answer rather than no answer.
-RUNTIME_LOG_NAME = "bot.log"
 
 #: The most analysed bars one request may convert. `limit=0` means "the whole
 #: window" to this route's existing callers, and the screen sends exactly that
@@ -584,6 +578,10 @@ def create_router(
         # The run's own log file first. It carries what the process actually
         # said -- including the lines no execution event has a shape for --
         # and it is the same text the service manager's journal collects.
+        # The name is imported from the module that writes the file, so the
+        # reader and the writer cannot disagree about it. A run whose log went
+        # somewhere else is still not an error here: `/logs` falls back to the
+        # execution events, which is a narrower answer rather than no answer.
         log_file = runtime.directory / RUNTIME_LOG_NAME
         if log_file.exists():
             try:
