@@ -67,6 +67,11 @@ quantity가 포함됩니다. mapping과 set의 삽입 순서는 hash에 영향�
 이 hash는 동일 입력을 확인하는 review evidence이며 not an execution idempotency
 key이고 write를 승인하지 않습니다.
 
+시간을 걷는 일도 이 커널의 몫이 아닙니다. 세션을 가로질러 포트폴리오를
+리밸런싱하는 백테스트는 상태를 들고, 비용을 지불하고, 런을 끝낼 수 있으므로
+[자산배분 백테스트 루프](allocation-backtest.md)에 있으며 같은
+`compute_weights(context)` 계약을 바깥에서 소비합니다.
+
 KIS transport, credential, account read, live runner wiring, order submission,
 order state machine, reconciliation, partial fill은 이 커널 밖입니다. application이
 나중에 이 관심사를 adapt할 수 있지만 public allocation strategy 또는 planner

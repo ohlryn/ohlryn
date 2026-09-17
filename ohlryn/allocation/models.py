@@ -9,6 +9,18 @@ from decimal import Decimal
 from enum import StrEnum
 
 
+class ForcedDefense(StrEnum):
+    """Why a caller requires a defensive target regardless of the strategy signal.
+
+    A forced defense is a fact about the account, not about the signal, so it is
+    declared on the context rather than smuggled through ``params``. A strategy
+    that has no defensive target may ignore it; one that has must not have to
+    search a parameter bag for a private key to find out.
+    """
+
+    PORTFOLIO_STOP_LOSS = "portfolio_stop_loss"
+
+
 class PlanStatus(StrEnum):
     """Outcome of a side-effect-free planning attempt."""
 

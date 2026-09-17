@@ -69,6 +69,11 @@ target quantities. Mapping and set insertion order do not affect it. The hash is
 review evidence for identical inputs; it is not an execution idempotency key and
 does not authorize a write.
 
+Walking time is not this kernel's job either. A backtest that rebalances a
+portfolio across sessions carries state, pays costs and can end a run, so it
+lives in [the allocation backtest loop](allocation-backtest.md) and consumes the
+same `compute_weights(context)` contract from outside.
+
 KIS transport, credentials, account reads, live runner wiring, order submission,
 order state machines, reconciliation, and partial fills are outside this kernel.
 An application may adapt those concerns later, but they do not belong in the

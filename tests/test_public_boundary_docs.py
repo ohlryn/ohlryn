@@ -65,6 +65,44 @@ def test_public_docs_define_the_read_only_allocation_kernel_boundary():
         assert statement in contract
 
 
+def test_public_docs_separate_the_allocation_loop_from_the_read_only_kernel():
+    """루프가 커널 안으로 돌아오지 않았다는 것까지 문서로 고정한다.
+
+    `ohlryn.allocation`은 스스로를 read-only kernel로 선언한다. 상태를 갖고
+    시간을 걷는 리밸런싱 루프가 그 패키지로 들어오면 그 선언이 깨지므로,
+    경계를 두 문서가 서로 가리키는 형태로 남긴다.
+    """
+
+    repository = Path(__file__).parents[1]
+    index = " ".join((repository / "docs" / "index.md").read_text(encoding="utf-8").split())
+    kernel = " ".join(
+        (repository / "docs" / "allocation-kernel.md").read_text(encoding="utf-8").split()
+    )
+    loop = " ".join(
+        (repository / "docs" / "allocation-backtest.md").read_text(encoding="utf-8").split()
+    )
+
+    assert "allocation-backtest.md" in index
+    assert "allocation-backtest.md" in kernel
+    assert not (repository / "ohlryn" / "allocation" / "engine.py").exists()
+    for statement in (
+        "stateful half",
+        "last session the calendar has for the month",
+        "snaps forward to the next one",
+        "without shortening the history",
+        "less information than the fill",
+        "does not search `params` for a private key",
+        "argument of the loop rather than a strategy parameter",
+        "until the next scheduled rebalance clears it",
+        "pays the spread twice",
+        "dropped rather than filled at an invented price",
+        "absence rather than a defect",
+        "does not continue on a negative account",
+        "Live order submission is outside it too",
+    ):
+        assert statement in loop, statement
+
+
 def test_public_docs_describe_the_supported_loader_without_overclaiming_engine_support():
     repository = Path(__file__).parents[1]
     readme = " ".join((repository / "README.md").read_text(encoding="utf-8").split())

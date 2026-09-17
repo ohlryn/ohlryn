@@ -36,6 +36,8 @@ Ohlryn(올린)은 외부 전략을 위한 research-to-live 트레이딩 프레�
   legacy 코덱 fallback, 제외된 vector 전용 동작.
 - [읽기 전용 자산배분 커널](allocation-kernel.md) — 임의 Python 목표 전략,
   완료 기간 context, 결정론적 정수 dry-run intent.
+- [자산배분 백테스트 루프](allocation-backtest.md) — 리밸런싱 포트폴리오가 걷는
+  달력, 익일 시가 체결, 선언된 강제 방어, 회전 비용, 런이 멈추는 경우.
 
 ## 데이터와 아티팩트
 

@@ -40,6 +40,9 @@ to: what is true, stated normatively, for when you need the exact rule.
   model parity, legacy codec fallbacks, and excluded vector-only behavior.
 - [Read-only allocation kernel](allocation-kernel.md) — arbitrary Python target
   strategies, completed-period context, and deterministic integer dry-run intents.
+- [Allocation backtest loop](allocation-backtest.md) — the calendar a rebalancing
+  portfolio walks, next-open fills, declared forced defense, turnover costs, and
+  what stops a run.
 
 ## Data in, artifacts out
 
