@@ -1942,7 +1942,10 @@ def test_gross_r_multiple_scores_a_zero_risk_trade_at_zero() -> None:
 _DECLINES_EVERY_METRIC = "all"
 _DECLINES_THE_METRICS_THAT_READ_IT = "some"
 _DEFINITION_INPUTS = {
-    "generic-summary": {"costs_availability": _DECLINES_THE_METRICS_THAT_READ_IT},
+    "generic-summary": {
+        "costs_availability": _DECLINES_THE_METRICS_THAT_READ_IT,
+        "trades_availability": _DECLINES_THE_METRICS_THAT_READ_IT,
+    },
     "trade-quality": {"trades_availability": _DECLINES_EVERY_METRIC},
     "growth-profile": {"equity_availability": _DECLINES_EVERY_METRIC},
     "gross-trade-quality": {

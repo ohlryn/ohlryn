@@ -16,6 +16,11 @@ from typing import TYPE_CHECKING
 from ohlryn import __version__
 from ohlryn.backtest.report_render import DEFAULT_RENDERER, plain_value, renderer_names
 
+#: What a run that was never written to a store is called in its own report.
+#: `ReportSourceIdentity.unpublished` carries empty fingerprints beside it, so
+#: nothing can mistake it for a published run.
+UNPUBLISHED_RUN_ID = "unpublished"
+
 if TYPE_CHECKING:  # pragma: no cover - import shape, not behaviour
     from collections.abc import Callable, Iterable
 
@@ -226,6 +231,25 @@ def build_parser() -> argparse.ArgumentParser:
         help="Stop after this many scheduler ticks. Runs until stopped when unstated.",
     )
     live_run.set_defaults(func=run_live_run_command)
+
+    live_allocation = live_commands.add_parser(
+        "allocation-dry-run",
+        help="Plan one account's rebalance against the live venue, submitting nothing.",
+        description=(
+            "Reads a live account -- cash, holdings, resting orders -- runs the "
+            "allocation strategy this document names over daily candles, and "
+            "reports the integer orders a rebalance would ask for. It is a live "
+            "read rather than a backtest: it prices the account as it is now. "
+            "No order path is opened at any point."
+        ),
+    )
+    live_allocation.add_argument(
+        "--config",
+        required=True,
+        type=Path,
+        help="The allocation document stating credentials, strategy and limits.",
+    )
+    live_allocation.set_defaults(func=run_allocation_dry_run_command)
 
     live_safety = live_commands.add_parser(
         "safety",
@@ -459,6 +483,36 @@ def _live_inputs(args: argparse.Namespace) -> _LiveInputs:
         # applies. The flag stays for the run somebody is watching by hand.
         log_level=getattr(args, "log_level", None) or bot.log_level,
     )
+
+
+def run_allocation_dry_run_command(args: argparse.Namespace) -> int:
+    """Read one account and print the rebalance it implies. Submits nothing."""
+
+    import asyncio
+
+    from ohlryn.application.allocation.dry_run import (
+        AllocationDryRunError,
+        execute,
+        load_strategy,
+        read_request,
+        render,
+    )
+
+    _route_diagnostics_to_stderr()
+    print(f"Ohlryn {__version__}")
+    try:
+        request = read_request(args.config)
+        strategy = load_strategy(request)
+    except AllocationDryRunError as exc:
+        print(f"allocation error: {exc}", file=sys.stderr)
+        return 2
+    try:
+        plan, masked_account = asyncio.run(execute(request, strategy))
+    except Exception as exc:  # noqa: BLE001 - the operator needs the sentence
+        print(f"allocation error: {exc}", file=sys.stderr)
+        return 1
+    print(render(plan, masked_account))
+    return 0
 
 
 def run_live_doctor_command(args: argparse.Namespace) -> int:
@@ -751,11 +805,78 @@ def _report_boundary_errors() -> tuple[type[BaseException], ...]:
     return (*_boundary_errors(), OSError)
 
 
+def _run_allocation_backtest(args: argparse.Namespace, document: dict) -> int:
+    """The other engine: a portfolio walked through rebalances, not a candle loop."""
+
+    from ohlryn.backtest.allocation.report import project_allocation_run
+    from ohlryn.backtest.allocation.run import (
+        UNPUBLISHED_NOTE,
+        AllocationBacktestError,
+        describe,
+        execute,
+        load_strategy,
+        read_request,
+    )
+    from ohlryn.backtest.report_render import render
+
+    try:
+        request = read_request(document, data_override=args.data)
+        strategy = load_strategy(request)
+        run = execute(request, strategy)
+    except AllocationBacktestError as exc:
+        print(f"allocation backtest error: {exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:  # noqa: BLE001 - the operator needs the sentence
+        print(f"allocation backtest error: {exc}", file=sys.stderr)
+        return 1
+
+    # Same division as the candle path: what the run was is the engine's to say,
+    # how it did is the renderer's, and which of them the operator asked for is
+    # this command's alone. Nothing under `ohlryn/backtest/` learns a flag name.
+    for line in describe(run, request):
+        print(line)
+    if not args.no_report and len(run.equity_curve):
+        model = project_allocation_run(
+            run,
+            run_id=args.run_id or UNPUBLISHED_RUN_ID,
+            reporting_currency=request.reporting_currency,
+        )
+        for line in render(args.renderer, model, args.report or []):
+            print(line)
+    print("")
+    # One sentence for one fact. An operator who passed `--output` is told that
+    # flag went unused in the same breath, rather than reading the same thing
+    # twice in two wordings on two streams.
+    print(UNPUBLISHED_NOTE + (" (--output went unused)" if args.output is not None else ""))
+    return 0
+
+
 def run_backtest_command(args: argparse.Namespace) -> int:
+    from ohlryn.backtest.allocation.run import is_allocation_document
     from ohlryn.backtest.engine import publish_engine_run
     from ohlryn.backtest.engine.assembly import build_engine
+    from ohlryn.config import parse_jsonc
 
     _route_diagnostics_to_stderr()
+    # One command for both kinds of backtest, because "backtest" is one idea to
+    # whoever runs it. Which engine is an implementation detail, and it is read
+    # off the document rather than asked for: a candle config that already
+    # exists keeps working without learning a new field.
+    #
+    # Read with the same parser the engine reads with. Every config in this
+    # repository is JSONC; routing with strict JSON would send a commented
+    # allocation document to the candle engine, which then refuses it as
+    # `unknown top-level field: allocation` -- a field it does know, from a
+    # document it never reached.
+    try:
+        document = parse_jsonc(args.config.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        # A file this cannot parse is left to `_load_spec`, which re-reads it
+        # and names the failure. Deciding which engine to route to is not the
+        # place to report a syntax error.
+        document = None
+    if is_allocation_document(document):
+        return _run_allocation_backtest(args, document)
     try:
         spec = _load_spec(args.config)
         created_at = None if args.created_at is None else _parse_utc_timestamp(args.created_at)

@@ -220,7 +220,16 @@ def _build_generic_summary_metrics(
         "period_end": _available(_format_utc(last.timestamp), "utc_timestamp"),
         "roi": _available(roi, "percent"),
         "mtm_mdd": _available(_round_metric(minimum_drawdown), "percent"),
-        "trade_count": _available(len(model.trades), "count"),
+        # Carried from the dataset like every other count here. A producer that
+        # declares no trade ledger -- an allocation run closes no round trip --
+        # would otherwise be summarised as having made zero trades while
+        # `trade-quality` says the axis does not apply, and one report cannot
+        # answer the same question two ways.
+        "trade_count": _from_dataset(
+            model.trades_availability,
+            lambda: len(model.trades),
+            "count",
+        ),
         "cost_total": _from_dataset(
             model.costs_availability,
             lambda: _round_metric(sum(record.amount for record in model.costs)),

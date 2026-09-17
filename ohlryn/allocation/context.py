@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from types import MappingProxyType
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 import pandas as pd
 
@@ -30,8 +30,15 @@ class AllocationContext:
     params: Mapping[str, object]
 
 
+@runtime_checkable
 class IAllocationStrategy(Protocol):
-    """Minimal structural contract implemented by ordinary Python strategies."""
+    """Minimal structural contract implemented by ordinary Python strategies.
+
+    Runtime-checkable so the strategy loader can collect one out of a
+    workspace the same way it collects a candle strategy. The same class an
+    allocation backtest walks is the one a live dry-run plans with — only the
+    engine around it changes.
+    """
 
     def compute_weights(self, context: AllocationContext) -> Mapping[str, WeightValue]: ...
 

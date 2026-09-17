@@ -78,3 +78,62 @@ KIS transport, credentials, account reads, live runner wiring, order submission,
 order state machines, reconciliation, and partial fills are outside this kernel.
 An application may adapt those concerns later, but they do not belong in the
 public allocation strategy or planner contract.
+
+## Running one against a live account
+
+`ohlryn live allocation-dry-run --config <document>` is the application that
+fills the outside of this kernel: it reads a KIS account, runs the strategy the
+document names over daily candles, and prints the whole-share orders a rebalance
+would ask for. **It submits nothing**, and the order path is closed by what can
+be *named* rather than by what refuses at runtime — the run holds a
+`KisAllocationClient`, which declares the four venue calls a plan needs, and the
+reader it builds holds the narrower `KisAccountReadClient`. `create_order` is
+not in scope in either, so adding a submission is a type error rather than a
+review question.
+
+```jsonc
+{
+  "account": {
+    "credentials": {
+      "app_key_env": "KIS_APP_KEY",
+      "app_secret_env": "KIS_APP_SECRET",
+      "account_no_env": "KIS_ACCOUNT_NO"
+    },
+    // Recorded once from a run you trust, and compared before anything is read.
+    "expected_account_fingerprint": "…64 hex characters…",
+    "state_directory": "~/.ohlryn/allocation",
+    "testnet": false
+  },
+  "strategy": {
+    "workspace": "./workspace",
+    "name": "BalancedRotation",
+    "universe": ["SPY", "QQQ", "IEF"],
+    "lookback_days": 730
+  },
+  "plan": {
+    "capital_utilization_pct": 95,
+    "rebalance_tolerance_pct": 1
+  }
+}
+```
+
+Credentials are named, never written: the document states environment variable
+*names* and the run resolves them. `testnet` picks KIS's paper gateway, and it
+is how a document is rehearsed before it is pointed at a funded account.
+
+`expected_account_fingerprint` is required. Without it a run cannot tell which
+account it reached, and a plan built against the wrong one looks entirely
+reasonable — right shapes, plausible numbers. It is compared in constant time
+**before the venue is contacted at all**: the fingerprint is a digest of the
+account number the run was constructed with, so checking it costs nothing, while
+opening the connection mints an OAuth token and persists it.
+
+`state_directory` holds two things, both under the account's own fingerprint: a
+non-blocking `flock` that refuses a second run for that account, and the venue
+token cache. The lock is taken before the connection is opened rather than
+before the account is read — otherwise two runs each mint a token and write the
+same cache file before either discovers the other.
+
+A plan that comes back `BLOCKED` is the kernel working. An unmanaged holding or
+a resting order means the account is not in a state this planner can reason
+about, and that refusal is the point rather than an obstacle to route around.

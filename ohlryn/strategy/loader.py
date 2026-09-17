@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType, ModuleType
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 # Where a discovered strategy class records the file it was read from. A
 # workspace module is unregistered again once it has run, so nothing downstream
@@ -452,3 +452,37 @@ class StrategyLoader[StrategyT]:
         for name in tuple(sys.modules):
             if name.partition(".")[0] in local_roots:
                 sys.modules.pop(name, None)
+
+
+if TYPE_CHECKING:
+    from ohlryn.allocation import IAllocationStrategy
+
+
+def load_allocation_strategy(workspace: Path, name: str) -> IAllocationStrategy:
+    """The named allocation strategy out of a workspace, instantiated.
+
+    One copy because the backtest and the live dry-run were asking the identical
+    question with identical code — same loader, same contract, same catalog
+    lookup — and differed only in which error class they wrapped the answer in.
+    Two copies of a lookup are two chances for the two engines to disagree about
+    which class a name means, which is the one thing they must never do.
+
+    It lives here rather than beside `IAllocationStrategy` because
+    `ohlryn.allocation` imports nothing from this package and is worth keeping
+    that way: it is a kernel that plans, and reading Python files off a disk is
+    not planning.
+
+    Raises the loader's own `StrategyNotFoundError`, which each caller re-wraps
+    in the refusal its own boundary promises.
+    """
+
+    from ohlryn.allocation import IAllocationStrategy
+
+    # The loader is generic over a base type; a Protocol is what an allocation
+    # strategy is measured against, and mypy cannot see that a runtime-checkable
+    # one is instantiable here because the concrete class comes from the
+    # workspace rather than from this call.
+    catalog = StrategyLoader(IAllocationStrategy).load(  # type: ignore[type-abstract]
+        WorkspaceStrategySource(workspace)
+    )
+    return catalog.select(name)()

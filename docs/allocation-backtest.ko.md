@@ -108,6 +108,74 @@ for record in run.rebalances:
 - **`final_weights`** — 마지막으로 걸은 세션에서 각 보유가 차지한 비중이며,
   보유가 없으면 비어 있습니다.
 
+## 문서 하나로 돌리기
+
+`ohlryn backtest`가 이 루프도 돌립니다. 어느 엔진으로 가는지는 플래그로 묻지 않고
+문서에서 읽습니다 — `allocation` 객체를 가진 문서는 여기로 오고, 이미 있는 캔들
+config는 그대로 돕니다. 둘 다 가진 문서는 우선순위를 매기지 않고 거절합니다.
+
+```json
+{
+  "allocation": {
+    "workspace": "./workspace",
+    "strategy": "BalancedRotation",
+    "universe": ["SPY", "QQQ", "IEF"],
+    "data": {"directory": "./data/stocks"},
+    "initial_capital": 10000.0,
+    "commission_rate": 0.003,
+    "slippage_rate": 0.001,
+    "frequency": "monthly",
+    "execution_mode": "close",
+    "currency": "USD"
+  }
+}
+```
+
+`strategy`는 `workspace` 안의 클래스 이름이며, 캔들 전략이 지나는 그 로더가
+`IAllocationStrategy` 기준으로 찾습니다. `universe`는 `data.directory`
+(`--data`로 덮어씁니다)에서 전부 채워져야 합니다 — 저장된 프레임이 없는 종목은
+조용히 빠지지 않고 이름이 불립니다. 다섯 중 넷으로 조용히 돈 런은 아무도
+요청하지 않은 포트폴리오의 수익률을 보고하기 때문입니다. `currency`는 리포트의
+표시일 뿐이고 아무것도 환산하지 않습니다.
+
+### 무엇이 찍히는가
+
+런이 자기를 밝히고, 그다음은 **캔들 런을 그리는 그 요약**으로 그려집니다 — 같은
+`CanonicalReportModel`, 같은 지표 정의, 같은 renderer, 그리고 같은 `--renderer`·
+`--report`·`--no-report`입니다. 같은 전략의 두 엔진 실행은 비교 가능해야 하고,
+엔진마다 자기 ROI를 계산하면 비교가 안 됩니다.
+
+```
+strategy: BalancedRotation
+universe: IEF, QQQ, SPY
+rebalances: 23 (monthly, close)
+equity: 9,990.00 -> 11,698.17 USD
+last rebalance: 2024-05-31 -> QQQ 50.0%, SPY 50.0%
+current: QQQ 50.4%, SPY 49.6%
+
+Time Range: 2022-01-01T00:00:00.000000Z ~ 2024-06-18T00:00:00.000000Z
+  ROI                  17.1% │   MDD                 -4.32%
+  CAGR                 6.62% │   Underwater             27d
+  Commission: -483.3 │ P&L Impact: -483.3
+...
+```
+
+allocation 런이 열지 않은 축은 0이 아니라 "해당 없음"으로 말합니다. 체결은 해당
+없음입니다 — 리밸런스는 비중을 옮길 뿐 왕복 거래를 닫지 않으므로 승률이라는 것이
+없습니다. 강제청산도, 강제로 닫을 것이 없는 현금 포트폴리오이므로 해당 없음이고,
+주문도, 세션 가격에 목표 비중을 채우는 루프이므로 해당 없음입니다. 수수료는
+있습니다 — 엔진이 리밸런스마다 실제로 물리고, 두 주기를 비교한다는 것이 바로
+그것을 비교하는 일이기 때문입니다.
+
+### 무엇을 쓰지 않는가
+
+**아직 run artifact를 쓰지 않습니다.** `--output`은 무시하지 않고 답합니다 —
+아무것도 publish하지 않는다고 말하고 아무것도 쓰지 않습니다. 리포트 모델은 결과
+원장에서 만들어지지만 artifact는 그것을 추가로 증명하는 것이고,
+`RunManifest.spec`은 캔들 `BacktestSpec`으로 못박혀 있습니다. 그 자리를 넓히는
+것은 artifact 계약과 그 모든 독자를 바꾸는 일입니다. 그때까지 `ohlryn report`가
+읽을 allocation artifact는 없으며, 그 사이에 다른 형식을 지어내지 않습니다.
+
 ## 이 루프 밖의 것
 
 가격 이력 적재, 유니버스 구성, 가격 시리즈 재구성·확장, 매크로 데이터 provider,

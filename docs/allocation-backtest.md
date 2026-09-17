@@ -113,6 +113,76 @@ charged on both sides.
 - **`final_weights`** — what fraction of the book each holding was on the last
   session walked, empty when nothing was held.
 
+## Running one from a document
+
+`ohlryn backtest` runs this loop too. Which engine a config reaches is read off
+the document rather than asked for with a flag: a document holding an
+`allocation` object runs here, and every candle config that already exists keeps
+working untouched. A document holding both is refused rather than ranked.
+
+```json
+{
+  "allocation": {
+    "workspace": "./workspace",
+    "strategy": "BalancedRotation",
+    "universe": ["SPY", "QQQ", "IEF"],
+    "data": {"directory": "./data/stocks"},
+    "initial_capital": 10000.0,
+    "commission_rate": 0.003,
+    "slippage_rate": 0.001,
+    "frequency": "monthly",
+    "execution_mode": "close",
+    "currency": "USD"
+  }
+}
+```
+
+`strategy` names a class in `workspace`, found by the same loader a candle
+strategy comes through and measured against `IAllocationStrategy`. `universe`
+must be fillable from `data.directory` (`--data` overrides it): a symbol with no
+stored frame is named rather than dropped, because a run that quietly planned
+over four of five instruments would report a return for a portfolio nobody asked
+for. `currency` only labels the report — nothing converts.
+
+### What it prints
+
+The run identifies itself, and then it is drawn with **the same summary a candle
+run is drawn with** — the same `CanonicalReportModel`, the same metric
+definitions, the same renderer, and the same `--renderer`, `--report` and
+`--no-report` options. Two runs of one strategy through two engines have to be
+comparable, and they cannot be if each engine computes its own ROI.
+
+```
+strategy: BalancedRotation
+universe: IEF, QQQ, SPY
+rebalances: 23 (monthly, close)
+equity: 9,990.00 -> 11,698.17 USD
+last rebalance: 2024-05-31 -> QQQ 50.0%, SPY 50.0%
+current: QQQ 50.4%, SPY 49.6%
+
+Time Range: 2022-01-01T00:00:00.000000Z ~ 2024-06-18T00:00:00.000000Z
+  ROI                  17.1% │   MDD                 -4.32%
+  CAGR                 6.62% │   Underwater             27d
+  Commission: -483.3 │ P&L Impact: -483.3
+...
+```
+
+What an allocation run never opened, it declines rather than reporting as zero.
+Trades are not applicable — a rebalance moves weights and closes no round trip,
+so there is no win rate to measure; so are liquidations, for a cash portfolio
+with nothing to force-close, and orders, for a loop that fills a target weight at
+a session price. Commissions are present, because the engine charges them per
+rebalance and comparing two frequencies is comparing exactly that.
+
+### What it does not write
+
+**No run artifact yet.** `--output` is answered rather than ignored: the command
+says nothing is published and writes nothing. A report model is built from result
+ledgers, but an artifact additionally attests them, and `RunManifest.spec` is
+typed to the candle `BacktestSpec`. Widening it is a change to the artifact
+contract and to every reader of it. Until then `ohlryn report` has no allocation
+artifact to read, and no second format is invented in the meantime.
+
 ## Outside this loop
 
 Loading price history, building a universe, reconstructing or extending price

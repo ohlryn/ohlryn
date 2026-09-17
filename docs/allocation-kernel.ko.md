@@ -76,3 +76,58 @@ KIS transport, credential, account read, live runner wiring, order submission,
 order state machine, reconciliation, partial fill은 이 커널 밖입니다. application이
 나중에 이 관심사를 adapt할 수 있지만 public allocation strategy 또는 planner
 계약에는 속하지 않습니다.
+
+## 실계좌에 대고 한 번 돌리기
+
+`ohlryn live allocation-dry-run --config <문서>` 가 이 커널의 바깥을 채우는
+애플리케이션입니다. KIS 계좌를 읽고, 문서가 지명한 전략을 일봉 위에서 돌리고,
+리밸런스가 요구할 정수 주문을 찍습니다. **아무것도 제출하지 않으며**, 주문
+경로는 런타임 거절이 아니라 **이름 부를 수 있는 것**으로 닫혀 있습니다 —
+실행은 `KisAllocationClient`(계획에 필요한 거래소 호출 넷)를 쥐고, 그것이
+만드는 reader 는 더 좁은 `KisAccountReadClient` 를 쥡니다. 둘 다 `create_order`
+가 scope 에 없으므로 제출을 더하는 것은 리뷰에서 물을 일이 아니라 타입 오류입니다.
+
+```jsonc
+{
+  "account": {
+    "credentials": {
+      "app_key_env": "KIS_APP_KEY",
+      "app_secret_env": "KIS_APP_SECRET",
+      "account_no_env": "KIS_ACCOUNT_NO"
+    },
+    // Recorded once from a run you trust, and compared before anything is read.
+    "expected_account_fingerprint": "…64 hex characters…",
+    "state_directory": "~/.ohlryn/allocation",
+    "testnet": false
+  },
+  "strategy": {
+    "workspace": "./workspace",
+    "name": "BalancedRotation",
+    "universe": ["SPY", "QQQ", "IEF"],
+    "lookback_days": 730
+  },
+  "plan": {
+    "capital_utilization_pct": 95,
+    "rebalance_tolerance_pct": 1
+  }
+}
+```
+
+credential 은 이름만 적고 값은 적지 않습니다. 문서는 환경변수 **이름**을 말하고
+실행이 그것을 풉니다. `testnet` 은 KIS 모의투자 gateway 를 고르며, 문서를
+실계좌에 대기 전에 리허설하는 방법입니다.
+
+`expected_account_fingerprint` 는 필수입니다. 없으면 실행이 어느 계좌에 붙었는지
+스스로 가릴 수 없고, 엉뚱한 계좌로 세운 계획은 모양도 숫자도 그럴듯합니다.
+**거래소에 접속하기 전에** 상수시간으로 대조합니다 — fingerprint 는 실행이 들고
+생성된 계좌번호의 digest 라 확인에 접속이 필요 없는 반면, 접속은 OAuth 토큰을
+발급하고 디스크에 저장하기 때문입니다.
+
+`state_directory` 에는 둘이 들어가고 둘 다 그 계좌의 fingerprint 아래입니다.
+그 계좌의 두 번째 실행을 거절하는 non-blocking `flock`, 그리고 거래소 토큰
+캐시입니다. 락은 읽기 직전이 아니라 **접속 직전**에 잡습니다 — 아니면 두 실행이
+각자 토큰을 발급하고 같은 캐시 파일을 덮어쓰고 나서야 서로를 발견합니다.
+
+`BLOCKED` 로 돌아온 계획은 커널이 제대로 동작한 것입니다. 관리 밖 보유나 미체결
+주문이 있다는 것은 이 planner 가 다룰 수 없는 상태라는 뜻이고, 그 거절이
+우회할 장애물이 아니라 요점입니다.
