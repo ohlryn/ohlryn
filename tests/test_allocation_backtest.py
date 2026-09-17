@@ -802,6 +802,45 @@ def test_a_threshold_that_is_not_a_number_is_refused_from_either_side() -> None:
         )
 
 
+def test_a_threshold_outside_the_drawdown_band_is_refused() -> None:
+    """Outside the band the loop accepts the value and then never stops out.
+
+    `nan` and a negative threshold both fail `>= threshold` forever, and one at
+    or above 1 asks for a drawdown the bankruptcy check would already have ended
+    the run on. Each of them reads as "protected" at the call site and behaves as
+    "no stop loss", which is the failure worth refusing rather than running.
+    """
+    sessions = scenario_sessions()[:6]
+    prices = flat_prices(sessions, {"AAA": [100.0] * 6})
+
+    for refused in (float("nan"), float("inf"), -0.1, 1.0, 1.5):
+        with pytest.raises(ValueError, match="drawdown fraction"):
+            AllocationBacktester(
+                strategy=Fixed({"AAA": 1.0}), price_data=prices, portfolio_stop_loss=refused
+            )
+
+    # Zero is how the loop is told there is no stop loss, so it stays legal, and
+    # so does every spelling of a real threshold inside the band.
+    for accepted in (0.0, 0.06, 0.999, "0.15", Decimal("0.2")):
+        AllocationBacktester(
+            strategy=Fixed({"AAA": 1.0}), price_data=prices, portfolio_stop_loss=accepted
+        )
+
+
+def test_a_threshold_in_params_is_held_to_the_same_band() -> None:
+    """The two readers agree on the number, so they agree on what a number may be."""
+    sessions = scenario_sessions()[:6]
+    prices = flat_prices(sessions, {"AAA": [100.0] * 6})
+
+    with pytest.raises(ValueError, match="drawdown fraction"):
+        AllocationBacktester(
+            strategy=Fixed({"AAA": 1.0}),
+            price_data=prices,
+            params={"portfolio_stop_loss": -0.1},
+            portfolio_stop_loss=-0.1,
+        )
+
+
 def test_a_scheduled_rebalance_supersedes_a_stop_loss_decided_the_same_session() -> None:
     """Pinned because it is surprising, not because it is desirable.
 

@@ -17,6 +17,7 @@ made with less information than the fill.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
@@ -103,6 +104,22 @@ def _as_threshold(value: object) -> float | None:
         return None
 
 
+def _is_drawdown_fraction(threshold: float) -> bool:
+    """Return whether a number can be a drawdown a run could actually reach.
+
+    Every number outside this band disarms the stop loss instead of setting one,
+    and does it silently: the loop only ever asks whether the threshold is above
+    zero and whether the drawdown has reached it. A negative threshold and a
+    ``nan`` both answer no forever, and a threshold of 1 or more asks for a
+    drawdown that would already have ended the run through the bankruptcy check.
+    A caller who wrote any of them meant to be protected and would not be.
+
+    Zero is the one value outside the band that is kept, because it is how the
+    loop is told there is no stop loss at all.
+    """
+    return math.isfinite(threshold) and 0 <= threshold < 1
+
+
 @dataclass(frozen=True)
 class _Decision:
     """A target and the session close it was decided on, before any fill."""
@@ -135,10 +152,13 @@ class AllocationBacktester:
         """Configure one run.
 
         ``portfolio_stop_loss`` is a drawdown fraction from the run's equity high
-        water mark, and ``0`` disables it. It is an argument rather than a
-        strategy parameter because the loop, not the strategy, is what acts on
-        it: the strategy is told that defense was forced, and is not asked to
-        discover the threshold that forced it.
+        water mark: at least ``0``, which disables it, and below ``1``. Anything
+        outside that band is refused here, because the loop would otherwise
+        accept it and never stop out -- a caller who asked to be protected would
+        run unprotected with nothing to show for it. It is an argument rather
+        than a strategy parameter because the loop, not the strategy, is what
+        acts on it: the strategy is told that defense was forced, and is not
+        asked to discover the threshold that forced it.
 
         ``frequency`` and ``execution_mode`` accept the string a configuration
         stored as readily as the member, and an unrecognised one is refused here
@@ -165,6 +185,11 @@ class AllocationBacktester:
         threshold = _as_threshold(portfolio_stop_loss)
         if threshold is None:
             raise ValueError(f"portfolio_stop_loss={portfolio_stop_loss!r} is not a number")
+        if not _is_drawdown_fraction(threshold):
+            raise ValueError(
+                f"portfolio_stop_loss={portfolio_stop_loss!r} is not a drawdown fraction; "
+                "it must be at least 0 and below 1, where 0 disables the stop loss"
+            )
         self._portfolio_stop_loss = threshold
         _reject_contradicted_parameters(self._params, portfolio_stop_loss=self._portfolio_stop_loss)
         self._requested_dates = None if rebalance_dates is None else list(rebalance_dates)

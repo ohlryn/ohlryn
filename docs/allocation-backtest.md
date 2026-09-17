@@ -76,7 +76,11 @@ open.
 ## A stop loss is declared, not smuggled
 
 `portfolio_stop_loss` is a drawdown fraction measured from the run's equity high
-water mark, and `0` disables it. When the mark-to-close drawdown reaches it, the
+water mark: at least `0`, which disables it, and below `1`. A threshold outside
+that band is refused at construction rather than accepted and never reached --
+`nan` and a negative threshold never compare true, and one at or above `1` asks
+for a drawdown the bankruptcy check would already have ended the run on. Each
+reads as protection at the call site and behaves as no stop loss at all. When the mark-to-close drawdown reaches it, the
 loop rebalances immediately -- through the same execution mode as any other
 rebalance -- and tells the strategy why, by setting `forced_defense` on the
 context to `ForcedDefense.PORTFOLIO_STOP_LOSS`. The strategy does not search
