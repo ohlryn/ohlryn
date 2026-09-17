@@ -73,9 +73,12 @@ docs = [
   "mkdocs-static-i18n>=1.2,<2",
 ]
 # The observation application seam stays in the base package; only its HTTP
-# and WebSocket transport needs a server stack. `uvicorn` is here for the host
-# that runs the app rather than for this package -- the API is served from
-# inside the live run, so whoever embeds the engine owns the ASGI server.
+# and WebSocket transport needs a server stack. This package ships the server it
+# hosts that transport with (`ohlryn.server.ApiService`), because what that
+# server configures -- signal handlers, cancellation, the websocket
+# implementation, access logging -- are facts about the run rather than choices
+# a deployment makes. A host that wants a different ASGI server still can:
+# `AttachedService` is a protocol.
 server = [
   "fastapi>=0.116,<1",
   "uvicorn>=0.35,<1",

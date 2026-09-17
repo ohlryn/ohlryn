@@ -1628,7 +1628,11 @@ def test_owning_the_screen_did_not_publish_it():
 
     import ohlryn.server as server
 
+    # `ApiService` 는 화면의 뷰가 아니라 embedder 가 앱을 호스팅하는 도구다 --
+    # `create_app` 과 같은 부류라 공개 표면에 있다. 화면의 라우트는 그 목록에
+    # 들어오지 않는다는 것이 이 테스트가 지키는 것이다.
     assert sorted(server.__all__) == [
+        "ApiService",
         "ServedRuntime",
         "SnapshotDTO",
         "create_app",

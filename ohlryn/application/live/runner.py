@@ -270,9 +270,17 @@ class AttachedService(Protocol):
 
     The runner starts it once the runtime directory is held and cancels it
     before that directory is released, so a service can never answer for a
-    runtime this process does not own. What the service *is* stays outside:
-    an HTTP transport belongs to whoever chose to expose one, and naming it
-    here would put a deployment's choice inside the lifecycle that hosts it.
+    runtime this process does not own.
+
+    A protocol rather than a class, still: a host that would rather run a
+    different ASGI server writes its own and attaches that. What changed is that
+    the transport package now ships one, because this engine also ships the
+    screen that reads its API -- so the choice to expose an HTTP surface is no
+    longer only the embedder's. This used to say the opposite, and the reasoning
+    it gave was the transport's; what such a transport actually configures is
+    this run's own lifecycle. It is not named here: this layer does not know the
+    transport, which is what `test_trading_layers_never_depend_on_the_server_transport`
+    keeps true.
     """
 
     async def serve(self) -> None:
