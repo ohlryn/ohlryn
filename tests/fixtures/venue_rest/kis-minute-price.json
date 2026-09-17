@@ -1,0 +1,62 @@
+{
+  "_meta": {
+    "source": "built from the documented output1/output2 columns of examples_llm/overseas_stock/inquire_time_itemchartprice in koreainvestment/open-trading-api, read 2026-09-17",
+    "captured": false,
+    "note": "field names and shape are the vendor's; the numbers are not a real session"
+  },
+  "rt_cd": "0",
+  "msg_cd": "MCA00000",
+  "msg1": "정상처리 되었습니다.",
+  "output1": {
+    "rsym": "DNASSPY",
+    "zdiv": "4",
+    "stim": "093000",
+    "etim": "160000",
+    "sktm": "223000",
+    "ektm": "050000",
+    "next": "1",
+    "more": "1",
+    "nrec": "3"
+  },
+  "output2": [
+    {
+      "tymd": "20260720",
+      "xymd": "20260720",
+      "xhms": "094500",
+      "kymd": "20260720",
+      "khms": "224500",
+      "open": "500.10",
+      "high": "500.90",
+      "low": "500.00",
+      "last": "500.70",
+      "evol": "12000",
+      "eamt": "6008400"
+    },
+    {
+      "tymd": "20260720",
+      "xymd": "20260720",
+      "xhms": "094000",
+      "kymd": "20260720",
+      "khms": "224000",
+      "open": "499.80",
+      "high": "500.30",
+      "low": "499.50",
+      "last": "500.10",
+      "evol": "9500",
+      "eamt": "4750950"
+    },
+    {
+      "tymd": "20260720",
+      "xymd": "20260720",
+      "xhms": "093500",
+      "kymd": "20260720",
+      "khms": "223500",
+      "open": "499.00",
+      "high": "500.00",
+      "low": "498.90",
+      "last": "499.80",
+      "evol": "18000",
+      "eamt": "8996400"
+    }
+  ]
+}

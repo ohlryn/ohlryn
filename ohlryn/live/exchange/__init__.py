@@ -5,6 +5,7 @@ from __future__ import annotations
 from ohlryn.live.exchange.base import IExchange, UnsupportedOperation
 from ohlryn.live.exchange.binance import BinanceFuturesClient, BinanceStreamManager
 from ohlryn.live.exchange.bybit import BybitFuturesClient, BybitStreamManager
+from ohlryn.live.exchange.kis import KisEnvironment, KisUsStockClient
 from ohlryn.live.exchange.rate_limit import AsyncRateLimiter
 from ohlryn.live.exchange.stream import (
     BaseStreamManager,
@@ -25,6 +26,8 @@ __all__ = [
     "BybitStreamManager",
     "ConnectionManager",
     "IExchange",
+    "KisEnvironment",
+    "KisUsStockClient",
     "SubscriptionManager",
     "UnsupportedOperation",
 ]

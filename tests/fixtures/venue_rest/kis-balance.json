@@ -1,0 +1,44 @@
+{
+  "_meta": {
+    "captured_at": "2026-07-20",
+    "source": "live KIS account response, sensitive values removed",
+    "ported_from": "vector-backtester feat/allocation-live-dry-run e0323b72 tests/fixtures/kis"
+  },
+  "rt_cd": "0",
+  "msg_cd": "MCA00000",
+  "msg1": "정상처리 되었습니다.",
+  "ctx_area_fk200": "",
+  "ctx_area_nk200": "",
+  "output1": [
+    {
+      "cano": "00000000",
+      "acnt_prdt_cd": "01",
+      "prdt_type_cd": "512",
+      "ovrs_pdno": "SPY",
+      "frcr_evlu_pfls_amt": "1000.00",
+      "evlu_pfls_rt": "25.0000",
+      "pchs_avg_pric": "400.00",
+      "ovrs_cblc_qty": "10",
+      "ord_psbl_qty": "8",
+      "frcr_pchs_amt1": "4000.00",
+      "ovrs_stck_evlu_amt": "5000.00",
+      "now_pric2": "500.00",
+      "tr_crcy_cd": "USD",
+      "ovrs_excg_cd": "NASD",
+      "loan_type_cd": "00",
+      "loan_dt": "",
+      "expd_dt": ""
+    }
+  ],
+  "output2": {
+    "frcr_pchs_amt1": "4000.00",
+    "ovrs_rlzt_pfls_amt": "0.00",
+    "ovrs_tot_pfls": "1000.00",
+    "rlzt_erng_rt": "0.0000",
+    "tot_evlu_pfls_amt": "1000.00",
+    "tot_pftrt": "25.0000",
+    "frcr_buy_amt_smtl1": "4000.00",
+    "ovrs_rlzt_pfls_amt2": "0.00",
+    "frcr_buy_amt_smtl2": "4000.00"
+  }
+}

@@ -20,6 +20,7 @@ numbers to compare against.
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any
 
 
@@ -107,6 +108,52 @@ class BybitRateLimited(BybitAPIError, ExchangeRateLimited):
     """Bybit refused for request rate."""
 
 
+class KisAPIError(ExchangeAPIError):
+    """A refusal from Korea Investment & Securities.
+
+    KIS answers ``200`` with ``rt_cd`` set to something other than ``"0"``, so
+    ``code`` here is the venue's ``msg_cd`` string rather than the HTTP status.
+    """
+
+    venue = "kis"
+
+
+class KisRateLimited(KisAPIError, ExchangeRateLimited):
+    """KIS refused for calls-per-second, its own ``EGW00201``."""
+
+
+class KisHistoryUnavailable(LiveError):
+    """A candle window reaches further back than KIS will answer for.
+
+    KIS serves overseas minute candles from a rolling window — measured at
+    about five weeks on 2026-03-06 — and answers a cursor older than that by
+    stopping rather than by refusing. Returning the bars it did give would
+    report a shorter window as the requested one, and an indicator warmed on a
+    window it did not ask for is wrong without ever raising, so the shortfall
+    is this exception instead.
+    """
+
+    def __init__(
+        self,
+        symbol: str,
+        timeframe: str,
+        since: datetime,
+        earliest: datetime | None = None,
+    ) -> None:
+        reach = (
+            f"the earliest candle it would serve is {earliest.isoformat()}"
+            if earliest is not None
+            else "it served no candles at all"
+        )
+        super().__init__(
+            f"kis has no {timeframe} history for {symbol} at {since.isoformat()}; {reach}"
+        )
+        self.symbol = symbol
+        self.timeframe = timeframe
+        self.since = since
+        self.earliest = earliest
+
+
 class OrderSubmissionError(LiveError):
     """A create-order attempt whose outcome is safe to act on explicitly."""
 
@@ -135,6 +182,9 @@ __all__ = [
     "ExchangeAPIError",
     "ExchangeRateLimited",
     "InvalidClientOrderIdentity",
+    "KisAPIError",
+    "KisHistoryUnavailable",
+    "KisRateLimited",
     "LiveDependencyError",
     "LiveError",
     "OrderSubmissionError",

@@ -1,0 +1,65 @@
+{
+  "_meta": {
+    "source": "built from the documented output1/output2 columns of examples_llm/overseas_stock/dailyprice in koreainvestment/open-trading-api, read 2026-09-17",
+    "captured": false,
+    "note": "field names and shape are the vendor's; the numbers are not a real session"
+  },
+  "rt_cd": "0",
+  "msg_cd": "MCA00000",
+  "msg1": "정상처리 되었습니다.",
+  "output1": {
+    "rsym": "DNASSPY",
+    "zdiv": "4",
+    "nrec": "3"
+  },
+  "output2": [
+    {
+      "xymd": "20260720",
+      "clos": "500.70",
+      "sign": "2",
+      "diff": "1.20",
+      "rate": "0.24",
+      "open": "499.00",
+      "high": "501.30",
+      "low": "498.40",
+      "tvol": "70000000",
+      "tamt": "35049000000",
+      "pbid": "500.60",
+      "vbid": "300",
+      "pask": "500.80",
+      "vask": "250"
+    },
+    {
+      "xymd": "20260717",
+      "clos": "499.50",
+      "sign": "5",
+      "diff": "-0.80",
+      "rate": "-0.16",
+      "open": "500.20",
+      "high": "500.60",
+      "low": "499.10",
+      "tvol": "61000000",
+      "tamt": "30469500000",
+      "pbid": "499.40",
+      "vbid": "410",
+      "pask": "499.60",
+      "vask": "380"
+    },
+    {
+      "xymd": "20260716",
+      "clos": "500.30",
+      "sign": "2",
+      "diff": "0.40",
+      "rate": "0.08",
+      "open": "499.90",
+      "high": "500.80",
+      "low": "499.60",
+      "tvol": "58000000",
+      "tamt": "29017400000",
+      "pbid": "500.20",
+      "vbid": "220",
+      "pask": "500.40",
+      "vask": "260"
+    }
+  ]
+}

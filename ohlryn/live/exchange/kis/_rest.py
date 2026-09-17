@@ -1,0 +1,1384 @@
+"""Korea Investment & Securities US stock accounts over REST.
+
+Checked against the vendor's own ``open-trading-api`` samples on 2026-09-17:
+transaction ids, request parameters and every response field read here come
+from ``examples_llm/overseas_stock`` and ``stocks_info/overseas_stock_code.py``
+rather than from an older port.
+
+Four venue facts shape this connector, and each one is a place where answering
+the way a futures venue would answer would be wrong:
+
+- **KIS answers a refusal with HTTP 200.** The body's ``rt_cd`` carries the
+  outcome and ``msg_cd`` carries the code, so the status line says nothing.
+- **Continuation is a header, not an empty cursor.** A response whose
+  ``tr_cont`` is ``F`` or ``M`` has more pages; ``D`` or ``E`` is the last one.
+  Reading continuation off an empty ``CTX_AREA`` instead silently truncates an
+  account at whatever the first page held.
+- **This is a cash account.** There is no leverage to set and no margin mode to
+  be in, so those two operations refuse rather than returning quietly. A
+  connector that logged and returned would turn "this venue cannot do that"
+  into "this venue did that", which is the failure the live runner's margin
+  binding exists to prevent.
+- **Minute history is a rolling window**, about five weeks wide as measured on
+  2026-03-06. Asking for a cursor older than that returns a short frame rather
+  than a refusal, so this connector raises instead of handing back a window the
+  caller did not ask for.
+
+Everything here is a read. Order submission, cancellation and the fill ledger
+are refusals, and stay refusals until the order path is designed.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+from collections.abc import Mapping, Sequence
+from datetime import UTC, date, datetime, timedelta
+from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal
+from enum import StrEnum
+from pathlib import Path
+from typing import Any, Final
+from zoneinfo import ZoneInfo
+
+import pandas as pd
+
+from ohlryn.live.credentials import Secret
+from ohlryn.live.errors import (
+    KisAPIError,
+    KisHistoryUnavailable,
+    KisRateLimited,
+    LiveDependencyError,
+    LiveError,
+)
+from ohlryn.live.exchange.base import IExchange, UnsupportedOperation
+from ohlryn.live.exchange.kis._auth import KisAuth
+from ohlryn.live.exchange.kis._master import (
+    EXCHANGE_LONG_CODES,
+    KisInstrument,
+    KisSymbolMaster,
+)
+from ohlryn.live.exchange.rate_limit import AsyncRateLimiter
+from ohlryn.live.models import (
+    AccountBalance,
+    ExchangeExecution,
+    ExchangeOrder,
+    ExchangePosition,
+    ExchangePositionDirection,
+    ExchangePositionSide,
+    MarginMode,
+    OrderSide,
+    OrderStatus,
+    TimeInForce,
+)
+from ohlryn.models.trade import OrderType
+
+logger = logging.getLogger(__name__)
+
+#: Every candle timestamp KIS reports for a US instrument is local exchange
+#: time, and every window this connector sends is converted into it.
+ET = ZoneInfo("America/New_York")
+
+_REAL_URL: Final = "https://openapi.koreainvestment.com:9443"
+_DEMO_URL: Final = "https://openapivts.koreainvestment.com:29443"
+
+#: KIS meters per account per second: 20 on a live account, 2 on a paper one.
+#: The live figure is shaded by one so a burst that races the window boundary
+#: is refused here rather than by the venue. Confirmed 2026-09-17.
+_REAL_CALLS_PER_SECOND: Final = 19
+_DEMO_CALLS_PER_SECOND: Final = 2
+
+_TOKEN_EXPIRED: Final = "EGW00123"
+_RATE_LIMITED: Final = "EGW00201"
+
+#: ``tr_cont`` values a response uses to say another page exists.
+_CONTINUES: Final = frozenset({"F", "M"})
+
+_BALANCE_TR_ID: Final = {"real": "TTTS3012R", "demo": "VTTS3012R"}
+_BUYABLE_TR_ID: Final = {"real": "TTTS3007R", "demo": "VTTS3007R"}
+# The unfilled-order read is the one account endpoint the vendor's own sample
+# does not give a paper variant: it selects ``TTTS3018R`` unconditionally while
+# branching on every other transaction here (checked 2026-09-17). Following the
+# sample either works on a paper account or draws a refusal naming the id;
+# inventing ``VTTS3018R`` to match the pattern would fail the same way while
+# looking verified.
+_OPEN_ORDERS_TR_ID: Final = {"real": "TTTS3018R", "demo": "TTTS3018R"}
+_ORDER_HISTORY_TR_ID: Final = {"real": "TTTS3035R", "demo": "VTTS3035R"}
+_CURRENT_PRICE_TR_ID: Final = "HHDFS00000300"
+_DAILY_PRICE_TR_ID: Final = "HHDFS76240000"
+_MINUTE_PRICE_TR_ID: Final = "HHDFS76950200"
+
+_BALANCE_PATH: Final = "/uapi/overseas-stock/v1/trading/inquire-balance"
+_BUYABLE_PATH: Final = "/uapi/overseas-stock/v1/trading/inquire-psamount"
+_OPEN_ORDERS_PATH: Final = "/uapi/overseas-stock/v1/trading/inquire-nccs"
+_ORDER_HISTORY_PATH: Final = "/uapi/overseas-stock/v1/trading/inquire-ccnl"
+_CURRENT_PRICE_PATH: Final = "/uapi/overseas-price/v1/quotations/price"
+_DAILY_PRICE_PATH: Final = "/uapi/overseas-price/v1/quotations/dailyprice"
+_MINUTE_PRICE_PATH: Final = "/uapi/overseas-price/v1/quotations/inquire-time-itemchartprice"
+
+#: KIS spells a minute timeframe as a count of minutes.
+_MINUTE_TIMEFRAMES: Final[dict[str, str]] = {
+    "1m": "1",
+    "3m": "3",
+    "5m": "5",
+    "10m": "10",
+    "15m": "15",
+    "30m": "30",
+    "1h": "60",
+    "2h": "120",
+    "4h": "240",
+}
+_DAILY_TIMEFRAME: Final = "1d"
+
+#: Largest page each history endpoint serves.
+_MINUTE_PAGE_SIZE: Final = 120
+
+#: A ceiling on paging, not a window: reaching it means the request asked for
+#: more history than a live read should be walking back through, and it is
+#: reported rather than silently truncated.
+_MAX_HISTORY_PAGES: Final = 240
+_MAX_ACCOUNT_PAGES: Final = 50
+
+#: Attempts a read gets when the caller is willing to wait: the first, one
+#: after a token is reminted, and one after a throttled second passes.
+_MAX_REQUEST_ATTEMPTS: Final = 3
+
+#: A US cash account has no borrowing, so this is a venue fact rather than an
+#: unknown. Ohlryn's ``None`` means "this venue publishes no ceiling"; KIS
+#: publishes one by being what it is.
+_CASH_ACCOUNT_MAX_LEVERAGE: Final = 1
+
+_BUY_CODE: Final = "02"
+_SELL_BUY_CODES: Final = {"01": OrderSide.SELL, _BUY_CODE: OrderSide.BUY}
+
+#: The buying-power endpoint answers "how much of *this* could I buy", so it
+#: needs a symbol even when the caller only wants the account's cash. The cash
+#: field it returns is account-scoped and the same whichever symbol is named;
+#: only the quantity fields this connector ignores depend on it. A liquid,
+#: long-listed name keeps the probe from being the thing that breaks, and a
+#: master that no longer lists it falls back to one that exists.
+_BUYING_POWER_PROBE: Final = "AAPL"
+
+
+class KisEnvironment(StrEnum):
+    """Which KIS gateway an account lives on, spelled as KIS spells it."""
+
+    REAL = "real"
+    DEMO = "demo"
+
+
+def require_aiohttp() -> Any:
+    """Return aiohttp, or name the optional extra that provides it."""
+
+    try:
+        import aiohttp
+    except ImportError as exc:  # pragma: no cover - only without the live extra
+        raise LiveDependencyError(
+            "live exchange access needs the optional live dependency. "
+            "Install it with: pip install 'ohlryn[live]'"
+        ) from exc
+    return aiohttp
+
+
+def _float(value: Any, default: float = 0.0) -> float:
+    if value in (None, ""):
+        return default
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _optional_float(value: Any) -> float | None:
+    if value in (None, ""):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _rows(payload: Mapping[str, Any], key: str) -> list[dict[str, Any]]:
+    """A KIS output block as a list, whether it arrived as one or as an object."""
+
+    value = payload.get(key)
+    if value in (None, ""):
+        return []
+    if isinstance(value, list):
+        return [dict(row) for row in value]
+    if isinstance(value, Mapping):
+        return [dict(value)]
+    raise KisAPIError("output", f"kis {key} was neither an object nor a list")
+
+
+def _order_side(row: Mapping[str, Any]) -> OrderSide:
+    """Read the venue's buy/sell code without a silent default.
+
+    Defaulting an unrecognized code to one side reports a sell as a buy, and a
+    planner reconciling against it would size the opposite trade.
+    """
+
+    code = str(row.get("sll_buy_dvsn_cd") or "").strip()
+    try:
+        return _SELL_BUY_CODES[code]
+    except KeyError as exc:
+        raise ValueError(f"unknown KIS buy/sell code: {code!r}") from exc
+
+
+def _exchange_local_time(row: Mapping[str, Any], *, order_id: str) -> datetime:
+    """``ord_dt`` and ``ord_tmd`` as an aware UTC instant.
+
+    KIS states these in the market's own local time — the ``dmst_ord_dt`` and
+    ``thco_ord_tmd`` beside them in the fill history are the Korean-time
+    counterparts, and an overseas order stamped ``093500`` is five minutes into
+    a New York session rather than an hour before a Seoul one.
+
+    A row that carries no timestamp raises. Substituting the host clock would
+    report the moment this process looked as the moment the venue acted, and
+    the two are only ever compared when they differ.
+    """
+
+    stamp = f"{str(row.get('ord_dt') or '').strip()}{str(row.get('ord_tmd') or '').strip()}"
+    if len(stamp) != 14 or not stamp.isdigit():
+        raise ValueError(f"KIS order {order_id} carries no usable order timestamp")
+    return datetime.strptime(stamp, "%Y%m%d%H%M%S").replace(tzinfo=ET).astimezone(UTC)
+
+
+class KisUsStockClient(IExchange):
+    """A KIS US stock cash account behind Ohlryn's venue contract.
+
+    Read-only by construction at this stage: the account, instrument and market
+    reads are implemented, and every operation that would place, change or
+    settle an order refuses with :class:`UnsupportedOperation`.
+
+    **US, not "overseas".** KIS files NASDAQ, NYSE and AMEX under the same
+    overseas-stock endpoints as Hong Kong, Tokyo, Shanghai and Vietnam, and
+    those endpoints would answer for any of them — the account transactions
+    take the market as a parameter, and the per-instrument constraints this
+    connector reads come from the instrument master, which covers every market
+    KIS lists. What stops here at the US is not the transport.
+
+    It is the currency. This class reports one account balance and sums cash,
+    holdings and reserved cash into one equity, which is only arithmetic while
+    every market settles in the same currency — and the three US markets do,
+    which is why KIS itself lets a live account read all three as ``NASD``.
+    Adding Hong Kong would add HKD to that sum. Whether a second currency
+    becomes a second balance entry or is converted into one is a policy about
+    net asset value, and it belongs to whatever consumes the account, not to a
+    connector: ``ohlryn.allocation`` currently spells its cash ``cash_usd``.
+    Opening another market therefore waits on that decision rather than on
+    widening a list of market codes here.
+    """
+
+    REQUIRED_CREDENTIALS = ("app_key", "app_secret", "account_no")
+    INSTRUMENT_CATALOG_SUPPORTED = False
+
+    #: Every market this connector reads settles in this one currency, which
+    #: is what lets the balance sum rather than merely list.
+    balance_currency: str = "USD"
+
+    def __init__(
+        self,
+        app_key: Secret,
+        app_secret: Secret,
+        account_no: Secret,
+        *,
+        environment: KisEnvironment = KisEnvironment.REAL,
+        token_cache_path: Path | None = None,
+    ) -> None:
+        for name, value in (
+            ("app_key", app_key),
+            ("app_secret", app_secret),
+            ("account_no", account_no),
+        ):
+            if not isinstance(value, Secret):
+                raise TypeError(f"{name} must be a Secret value")
+        self.name = "kis"
+        self.environment = environment
+        self._cano, self._product_code = _split_account_no(account_no.reveal())
+        self._account_no = account_no
+        self._base_url = _REAL_URL if environment is KisEnvironment.REAL else _DEMO_URL
+        self._auth = KisAuth(
+            app_key,
+            app_secret,
+            base_url=self._base_url,
+            token_cache_path=token_cache_path,
+        )
+        self._master = KisSymbolMaster()
+        self.async_session: Any = None
+        self.rate_limiter = AsyncRateLimiter(
+            max_calls=(
+                _REAL_CALLS_PER_SECOND
+                if environment is KisEnvironment.REAL
+                else _DEMO_CALLS_PER_SECOND
+            ),
+            period=1.0,
+        )
+
+    # ---- identity --------------------------------------------------------
+
+    @property
+    def masked_account(self) -> str:
+        """``****5678-01`` — the only spelling of the account this class prints."""
+
+        return f"****{self._cano[-4:]}-{self._product_code}"
+
+    @property
+    def account_fingerprint(self) -> str:
+        """A stable, non-reversible identifier for "is this the intended account".
+
+        A deployment records this once and compares it before acting, which
+        answers the question without a plaintext account number ever being
+        written down beside the run.
+        """
+
+        return hashlib.sha256(
+            f"ohlryn-kis-account:{self._account_no.reveal().strip()}".encode()
+        ).hexdigest()
+
+    def __repr__(self) -> str:
+        return f"KisUsStockClient({self.environment.value}, {self.masked_account})"
+
+    # ---- lifecycle -------------------------------------------------------
+
+    async def initialize(self) -> None:
+        """Open the session, mint a token, and load the instrument master."""
+
+        aiohttp = require_aiohttp()
+        if self.async_session is None:
+            self.async_session = aiohttp.ClientSession()
+        try:
+            # Metered like any other venue call. The instrument master is not,
+            # because it is a plain download from a different host that this
+            # budget does not cover.
+            await self._claim_budget("/oauth2/tokenP", wait=True)
+            await self._auth.access_token(self.async_session)
+            await self._master.load(self.async_session)
+            if self.environment is KisEnvironment.DEMO:
+                # The unfilled-order read is the one account endpoint whose
+                # paper transaction id the vendor does not document, and the
+                # account's equity now depends on it. Asking once here turns a
+                # wrong id into a startup failure rather than into a refusal
+                # somewhere inside a tick, while waiting still costs nothing.
+                # One market is enough: what is in doubt is the transaction id,
+                # which is the same for all three.
+                await self._open_order_rows(markets=self._account_markets[:1])
+        except Exception:
+            await self.close()
+            raise
+        logger.info(
+            "kis connector initialized for %s on %s with %d instruments",
+            self.masked_account,
+            self.environment.value,
+            len(self._master),
+        )
+
+    async def close(self) -> None:
+        if self.async_session is not None:
+            await self.async_session.close()
+            self.async_session = None
+
+    def clean_symbol(self, symbol: str) -> str:
+        """``AAPL/USD:USD`` -> ``AAPL``.
+
+        The inherited normalization concatenates base and quote, which is the
+        right answer for a perpetual and the wrong one for a share: a US ticker
+        has no quote leg to fold in, so the base is the whole symbol.
+        """
+
+        base = symbol.split(":")[0] if ":" in symbol else symbol
+        return base.split("/")[0].strip().upper()
+
+    def _spellings(self, symbol: str) -> tuple[str, ...]:
+        """How this symbol might be listed, most literal first.
+
+        ``clean_symbol`` strips a quote leg, which is right for ``AAPL/USD``
+        and wrong for a class share the venue itself lists with a slash. Trying
+        the venue's own spelling before the stripped one lets both work without
+        this connector having to know which US tickers contain a slash.
+        """
+
+        literal = (symbol.split(":")[0] if ":" in symbol else symbol).strip().upper()
+        stripped = self.clean_symbol(symbol)
+        return (literal,) if literal == stripped else (literal, stripped)
+
+    def _find(self, symbol: str) -> KisInstrument | None:
+        for spelling in self._spellings(symbol):
+            instrument = self._master.get(spelling)
+            if instrument is not None:
+                return instrument
+        return None
+
+    def _instrument(self, symbol: str) -> KisInstrument:
+        instrument = self._find(symbol)
+        if instrument is None:
+            return self._master.require(self.clean_symbol(symbol))
+        return instrument
+
+    # ---- instrument constraints -----------------------------------------
+
+    def get_min_order_quantity(self, symbol: str) -> float | None:
+        """The order-size unit the instrument master publishes for this symbol."""
+
+        instrument = self._find(symbol)
+        return instrument.order_quantity_unit if instrument else None
+
+    def get_min_notional_value(self, symbol: str) -> float | None:
+        """``None``: KIS publishes no minimum order value for US shares."""
+
+        return None
+
+    def get_price_precision(self, symbol: str) -> int | None:
+        """The decimals the master quotes this instrument's price in.
+
+        This is what the venue publishes, not a US-wide constant. Not every US
+        share is quoted to two places — SEC Rule 612 prices a sub-dollar share
+        in ten-thousandths — so a connector that answered ``2`` would round a
+        penny stock's price into a different order.
+        """
+
+        instrument = self._find(symbol)
+        return instrument.price_decimals if instrument else None
+
+    def round_price(self, symbol: str, price: float) -> str:
+        decimals = self.get_price_precision(symbol)
+        if decimals is None:
+            raise ValueError(f"kis publishes no price precision for {symbol}")
+        exponent = Decimal(1).scaleb(-decimals)
+        return str(Decimal(str(price)).quantize(exponent, rounding=ROUND_HALF_UP))
+
+    def round_amount(self, symbol: str, amount: float) -> str:
+        """Quantize down to the venue's order-size unit.
+
+        Down, not to nearest: rounding a quantity up crosses the size the
+        caller sized against its own cash.
+        """
+
+        unit = self.get_min_order_quantity(symbol)
+        if unit is None:
+            raise ValueError(f"kis publishes no order size unit for {symbol}")
+        step = Decimal(str(unit))
+        steps = (Decimal(str(amount)) / step).to_integral_value(rounding=ROUND_DOWN)
+        quantity = steps * step
+        # A whole-share unit is spelled ``1.0`` as a float and would otherwise
+        # send ``3.0`` shares where the venue expects ``3``.
+        if quantity == quantity.to_integral_value():
+            return str(quantity.to_integral_value())
+        return str(quantity)
+
+    # ---- account settings a cash account does not have -------------------
+
+    async def set_leverage(self, symbol: str, leverage: int) -> None:
+        """Refuse: a cash account has no leverage to set.
+
+        Logging and returning would be the same call signature and a different
+        meaning. The live runner binds margin before it enables orders and
+        treats a venue that refuses as a run that stops, which is the correct
+        outcome here — the alternative is a run that believes it bound leverage
+        it never bound.
+        """
+
+        raise UnsupportedOperation(
+            "kis overseas stock is a cash account and has no leverage to set"
+        )
+
+    async def set_margin_mode(self, symbol: str, margin_mode: MarginMode) -> None:
+        """Refuse: a cash account is in no margin mode."""
+
+        raise UnsupportedOperation("kis overseas stock is a cash account and has no margin mode")
+
+    async def ensure_margin_mode(self, symbols: Sequence[str], margin_mode: MarginMode) -> None:
+        """Refuse for the same reason, and for the batch the runner actually calls."""
+
+        raise UnsupportedOperation("kis overseas stock is a cash account and has no margin mode")
+
+    async def get_max_leverage(self, symbol: str) -> int | None:
+        """``1``: the ceiling a cash account enforces, stated rather than unknown."""
+
+        return _CASH_ACCOUNT_MAX_LEVERAGE
+
+    # ---- transport -------------------------------------------------------
+
+    async def _claim_budget(self, path: str, *, wait: bool) -> None:
+        """Take a slot from the per-second budget, or refuse for a caller on a clock."""
+
+        if wait:
+            await self.rate_limiter.acquire()
+            return
+        if not await self.rate_limiter.try_acquire():
+            raise KisRateLimited(
+                _RATE_LIMITED,
+                "kis per-second budget is spent for this window",
+                endpoint=path,
+            )
+
+    async def _request(
+        self,
+        path: str,
+        tr_id: str,
+        *,
+        params: Mapping[str, Any] | None = None,
+        tr_cont: str = "",
+        retry_rate_limit: bool = True,
+    ) -> tuple[dict[str, Any], str]:
+        """One authenticated read, returning the body and the continuation flag.
+
+        There is no method argument because every KIS read is a ``GET`` and
+        this connector makes no other kind of call. The read-only property
+        then holds by construction rather than by every caller agreeing.
+
+        ``retry_rate_limit=False`` is the trading loop asking for a refusal
+        instead of a wait, and it has to hold on both sides of the budget: the
+        venue's refusal is not slept off, and neither is this connector's own
+        meter. Waiting out either one inside a tick spends the candle the tick
+        was awake for.
+
+        One consequence is worth stating rather than discovering: a no-wait
+        read that has to mint a token costs two slots, and a paper account's
+        budget is two a second. So on paper, the first tick after a token
+        expiry is refused even though the mint itself succeeded — the tick
+        goes without that one reading and the next one has a token. That is
+        the accounting working, not failing.
+        """
+
+        aiohttp = require_aiohttp()
+        if self.async_session is None:
+            raise LiveError("kis connector is not initialized; call initialize() first")
+
+        # Two attempts even for a caller that will not wait, because the one
+        # thing worth a second attempt costs no wait: reminting a token is a
+        # round trip, not a sleep. Without it the first tick after an expiry
+        # fails and every tick after it fails the same way, until some other
+        # caller that was willing to wait happens to mint one.
+        attempts = _MAX_REQUEST_ATTEMPTS if retry_rate_limit else 2
+        throttle_delay = 1.0
+        for attempt in range(attempts):
+            # A mint is its own request against the same budget, so it claims
+            # its own slot rather than riding in on the read's.
+            if not self._auth.has_valid_token():
+                await self._claim_budget(path, wait=retry_rate_limit)
+                await self._auth.access_token(self.async_session)
+            await self._claim_budget(path, wait=retry_rate_limit)
+
+            headers = self._auth.headers(tr_id)
+            if tr_cont:
+                headers["tr_cont"] = tr_cont
+            try:
+                async with self.async_session.get(
+                    f"{self._base_url}{path}", headers=headers, params=params
+                ) as response:
+                    status = int(response.status)
+                    data = _decode(await response.read(), status, path)
+                    continuation = str(response.headers.get("tr_cont", "")).strip().upper()
+            except (aiohttp.ClientError, TimeoutError):
+                # A caller on a clock goes without the reading rather than
+                # spending the rest of its tick on a second round trip.
+                if not retry_rate_limit or attempt == attempts - 1:
+                    raise
+                continue
+
+            # KIS answers a refusal with HTTP 200, so the body decides.
+            if str(data.get("rt_cd", "")) == "0":
+                return data, continuation
+
+            code = str(data.get("msg_cd") or data.get("rt_cd") or "")
+            message = str(data.get("msg1") or "kis refused the request")
+            if attempt < attempts - 1:
+                if code == _TOKEN_EXPIRED:
+                    logger.info("kis rejected the token as expired; minting a new one")
+                    self._auth.invalidate_access_token()
+                    continue
+                # Unlike a remint, this one is a wait, so it is the caller's
+                # to refuse.
+                if code == _RATE_LIMITED and retry_rate_limit:
+                    logger.warning(
+                        "kis refused %s for per-second rate; retrying in %.1fs",
+                        path,
+                        throttle_delay,
+                    )
+                    await asyncio.sleep(throttle_delay)
+                    throttle_delay *= 2
+                    continue
+            refusal = KisRateLimited if code == _RATE_LIMITED else KisAPIError
+            raise refusal(code, message, status=status, endpoint=path)
+
+        raise AssertionError("unreachable")
+
+    async def _paginate(
+        self,
+        path: str,
+        tr_id: str,
+        params: Mapping[str, Any],
+        *,
+        output_key: str,
+        retry_rate_limit: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Walk KIS continuation pages, which the response header announces.
+
+        The cursor fields are carried forward because the venue requires it,
+        but they are not what ends the walk: a last page may still echo a
+        cursor, and treating that as "one more page" loops while treating an
+        empty one as "no more pages" stops early on a full account.
+        """
+
+        page_params = dict(params)
+        collected: list[dict[str, Any]] = []
+        tr_cont = ""
+        for _ in range(_MAX_ACCOUNT_PAGES):
+            data, continuation = await self._request(
+                path,
+                tr_id,
+                params=page_params,
+                tr_cont=tr_cont,
+                retry_rate_limit=retry_rate_limit,
+            )
+            collected.extend(_rows(data, output_key))
+            if continuation not in _CONTINUES:
+                return collected
+            page_params["CTX_AREA_FK200"] = str(data.get("ctx_area_fk200", "")).strip()
+            page_params["CTX_AREA_NK200"] = str(data.get("ctx_area_nk200", "")).strip()
+            tr_cont = "N"
+        raise LiveError(
+            f"kis kept offering more pages of {output_key} than {_MAX_ACCOUNT_PAGES} allows"
+        )
+
+    def _account_params(self, market: str) -> dict[str, Any]:
+        return {
+            "CANO": self._cano,
+            "ACNT_PRDT_CD": self._product_code,
+            "OVRS_EXCG_CD": market,
+            "CTX_AREA_FK200": "",
+            "CTX_AREA_NK200": "",
+        }
+
+    @property
+    def _account_markets(self) -> tuple[str, ...]:
+        """Which market codes one account-scoped read has to cover.
+
+        On a live account ``NASD`` means every US market, so one call is the
+        whole account. On a paper account it means NASDAQ alone, and reading
+        only that would report a NYSE holding as sold.
+        """
+
+        if self.environment is KisEnvironment.REAL:
+            return ("NASD",)
+        return tuple(EXCHANGE_LONG_CODES.values())
+
+    async def _balance_rows(self, *, retry_rate_limit: bool = True) -> list[dict[str, Any]]:
+        tr_id = _BALANCE_TR_ID[self.environment.value]
+        rows: list[dict[str, Any]] = []
+        for market in self._account_markets:
+            params = self._account_params(market) | {"TR_CRCY_CD": self.balance_currency}
+            rows.extend(
+                await self._paginate(
+                    _BALANCE_PATH,
+                    tr_id,
+                    params,
+                    output_key="output1",
+                    retry_rate_limit=retry_rate_limit,
+                )
+            )
+        return rows
+
+    # ---- account ---------------------------------------------------------
+
+    async def get_positions(self, *, retry_rate_limit: bool = True) -> list[ExchangePosition]:
+        positions: list[ExchangePosition] = []
+        for row in await self._balance_rows(retry_rate_limit=retry_rate_limit):
+            quantity = _held_quantity(row)
+            if quantity <= 0:
+                continue
+            average = _float(row.get("pchs_avg_pric"))
+            positions.append(
+                ExchangePosition(
+                    symbol=str(row.get("ovrs_pdno") or "").strip().upper(),
+                    leverage=float(_CASH_ACCOUNT_MAX_LEVERAGE),
+                    mark_price=_float(row.get("now_pric2")),
+                    avg_price=average,
+                    # A cash stock account has one net holding per symbol and
+                    # cannot be short, so the slot is one-way and the direction
+                    # is not inferred from anything.
+                    position_side=ExchangePositionSide.BOTH,
+                    direction=ExchangePositionDirection.LONG,
+                    position_amount=quantity,
+                    initial_margin=average * quantity,
+                    # Fully paid shares carry no maintenance requirement. This
+                    # is the value, not a placeholder for one.
+                    maintenance_margin=0.0,
+                    unrealized_pnl=_float(row.get("frcr_evlu_pfls_amt")),
+                )
+            )
+        return positions
+
+    async def get_position(self, symbol: str) -> ExchangePosition | None:
+        clean = self.clean_symbol(symbol)
+        return next(
+            (position for position in await self.get_positions() if position.symbol == clean),
+            None,
+        )
+
+    async def get_balance(self, *, retry_rate_limit: bool = True) -> dict[str, AccountBalance]:
+        """The account's USD equity, in the three parts KIS reports separately.
+
+        The holdings total is built from the per-holding rows rather than from
+        the summary block beside them, because that block states the purchase
+        amount rather than the valuation and is not paged.
+
+        The third part is the reason this read is not simply cash plus
+        holdings. KIS publishes no plain deposit figure here — it publishes
+        *orderable* currency, which already has the money behind every resting
+        buy order taken out of it, while the shares that money is buying are
+        not in the holdings yet. Adding the two alone therefore reports an
+        account as smaller than it is for exactly as long as a buy is working,
+        and a planner sizing against that denominator under-buys. The working
+        notional is read back from the open orders and counted as committed.
+        """
+
+        holdings = await self._balance_rows(retry_rate_limit=retry_rate_limit)
+        holdings_value = sum(_position_value(row) for row in holdings)
+        unrealized = sum(_float(row.get("frcr_evlu_pfls_amt")) for row in holdings)
+        reserved = _reserved_cash(await self._open_order_rows(retry_rate_limit=retry_rate_limit))
+
+        probe = self._buying_power_probe()
+        data, _ = await self._request(
+            _BUYABLE_PATH,
+            _BUYABLE_TR_ID[self.environment.value],
+            params={
+                "CANO": self._cano,
+                "ACNT_PRDT_CD": self._product_code,
+                "OVRS_EXCG_CD": probe.long_market,
+                "OVRS_ORD_UNPR": "0",
+                "ITEM_CD": probe.symbol,
+            },
+            retry_rate_limit=retry_rate_limit,
+        )
+        buying_power = _rows(data, "output")
+        cash = _float(buying_power[0].get("ord_psbl_frcr_amt")) if buying_power else 0.0
+
+        committed = holdings_value + reserved
+        return {
+            self.balance_currency: AccountBalance(
+                total_equity=cash + committed,
+                # Wallet balance excluding unrealized PnL: the holdings are
+                # carried at what they cost rather than at what they are worth,
+                # which is the same subtraction every other venue reports.
+                total=cash + committed - unrealized,
+                # What is available to open with, which is the venue's own
+                # answer and already net of the reserve counted above.
+                free=cash,
+                used=committed,
+                unrealized_pnl=unrealized,
+            )
+        }
+
+    def _buying_power_probe(self) -> KisInstrument:
+        """A real listed instrument to name in the buying-power request."""
+
+        instrument = self._master.get(_BUYING_POWER_PROBE)
+        return instrument if instrument is not None else self._master.first()
+
+    # ---- market ----------------------------------------------------------
+
+    async def get_current_price(self, symbol: str) -> float:
+        instrument = self._instrument(symbol)
+        data, _ = await self._request(
+            _CURRENT_PRICE_PATH,
+            _CURRENT_PRICE_TR_ID,
+            params={"AUTH": "", "EXCD": instrument.market, "SYMB": instrument.symbol},
+        )
+        rows = _rows(data, "output")
+        last = _optional_float(rows[0].get("last")) if rows else None
+        if last is None or last <= 0:
+            raise KisAPIError(
+                "price",
+                f"kis published no last price for {instrument.symbol}",
+                endpoint=_CURRENT_PRICE_PATH,
+            )
+        return last
+
+    async def fetch_ohlcv(
+        self,
+        symbol: str,
+        timeframe: str,
+        limit: int = 1000,
+        since: datetime | None = None,
+    ) -> pd.DataFrame:
+        """Candles as ``date, open, high, low, close, volume``, ascending in UTC.
+
+        KIS serves both history endpoints newest-first from a cursor, so a
+        window is assembled by walking backwards until it is covered and then
+        read forwards. Two things a caller should know about what comes back:
+
+        - **Extended hours are included.** KIS publishes 04:00-19:00 ET minute
+          candles, so roughly half of a session's bars are outside regular
+          hours. Selecting a session belongs to the calendar, not here, and
+          dropping them silently would make this connector disagree with the
+          same instrument's stored history.
+        - **The window is asserted, not approximated.** If ``since`` reaches
+          past what KIS retains, this raises :class:`KisHistoryUnavailable`
+          rather than returning the shorter frame the venue was willing to give.
+        """
+
+        if limit <= 0:
+            raise ValueError("candle limit must be positive")
+        if since is not None and (since.tzinfo is None or since.utcoffset() is None):
+            raise ValueError("since must be timezone-aware")
+
+        instrument = self._instrument(symbol)
+        if timeframe == _DAILY_TIMEFRAME:
+            candles = await self._collect_daily(instrument, limit=limit, since=since)
+        elif timeframe in _MINUTE_TIMEFRAMES:
+            candles = await self._collect_minute(instrument, timeframe, limit=limit, since=since)
+        else:
+            raise ValueError(f"kis does not serve the {timeframe} timeframe")
+
+        columns = ["date", "open", "high", "low", "close", "volume"]
+        if not candles:
+            if since is not None:
+                raise KisHistoryUnavailable(instrument.symbol, timeframe, since)
+            return pd.DataFrame(columns=columns)
+
+        ordered = sorted(candles.values(), key=lambda candle: candle["date"])
+        if since is None:
+            return pd.DataFrame(ordered[-limit:], columns=columns)
+        if ordered[0]["date"] > since:
+            raise KisHistoryUnavailable(instrument.symbol, timeframe, since, ordered[0]["date"])
+        window = [candle for candle in ordered if candle["date"] >= since][:limit]
+        return pd.DataFrame(window, columns=columns)
+
+    async def _collect_daily(
+        self, instrument: KisInstrument, *, limit: int, since: datetime | None
+    ) -> dict[datetime, dict[str, Any]]:
+        """Walk daily pages backwards from the latest, oldest cursor first."""
+
+        collected: dict[datetime, dict[str, Any]] = {}
+        cursor: date | None = None
+        for _ in range(_MAX_HISTORY_PAGES):
+            data, _continuation = await self._request(
+                _DAILY_PRICE_PATH,
+                _DAILY_PRICE_TR_ID,
+                params={
+                    "AUTH": "",
+                    "EXCD": instrument.market,
+                    "SYMB": instrument.symbol,
+                    # ``0`` is the daily series. Weekly and monthly exist here
+                    # too but are not timeframes Ohlryn spells.
+                    "GUBN": "0",
+                    "BYMD": cursor.strftime("%Y%m%d") if cursor else "",
+                    # Split- and dividend-adjusted, so a live read and a stored
+                    # history describe the same instrument across a corporate
+                    # action instead of disagreeing by the split factor.
+                    "MODP": "1",
+                    "KEYB": "",
+                },
+            )
+            page = {
+                candle["date"]: candle
+                for row in _rows(data, "output2")
+                if (candle := _daily_candle(row)) is not None
+            }
+            if not page:
+                return collected
+            collected.update(page)
+            if _window_is_covered(collected, since=since, limit=limit):
+                return collected
+            # The next page is asked for from the oldest bar this one carried,
+            # not from the day before it. Stepping past the boundary would
+            # skip whatever sits between the two cursors whenever the venue
+            # treats its own cursor as exclusive, and a hole in the middle of
+            # a window is invisible to a check on the window's oldest bar.
+            # Re-asking from the boundary costs one repeated bar, which the
+            # timestamp-keyed collection drops.
+            next_cursor = min(page).astimezone(ET).date()
+            if cursor is not None and next_cursor >= cursor:
+                # The venue answered the same window again; another identical
+                # request would loop rather than reach further back.
+                return collected
+            cursor = next_cursor
+        raise LiveError(
+            f"kis daily history for {instrument.symbol} needed more than "
+            f"{_MAX_HISTORY_PAGES} pages; ask for a shorter window"
+        )
+
+    async def _collect_minute(
+        self,
+        instrument: KisInstrument,
+        timeframe: str,
+        *,
+        limit: int,
+        since: datetime | None,
+    ) -> dict[datetime, dict[str, Any]]:
+        """Walk minute pages backwards, advancing KIS's own ``KEYB`` cursor."""
+
+        minutes = _MINUTE_TIMEFRAMES[timeframe]
+        collected: dict[datetime, dict[str, Any]] = {}
+        keyb = ""
+        following = ""
+        for _ in range(_MAX_HISTORY_PAGES):
+            data, _continuation = await self._request(
+                _MINUTE_PRICE_PATH,
+                _MINUTE_PRICE_TR_ID,
+                params={
+                    "AUTH": "",
+                    "EXCD": instrument.market,
+                    "SYMB": instrument.symbol,
+                    "NMIN": minutes,
+                    # Include the previous session, so a page that starts just
+                    # after an open still reaches the session before it.
+                    "PINC": "1",
+                    "NEXT": following,
+                    "NREC": str(_MINUTE_PAGE_SIZE),
+                    "FILL": "",
+                    "KEYB": keyb,
+                },
+            )
+            page = {
+                candle["date"]: candle
+                for row in _rows(data, "output2")
+                if (candle := _minute_candle(row)) is not None
+            }
+            if not page:
+                return collected
+            collected.update(page)
+            if _window_is_covered(collected, since=since, limit=limit):
+                return collected
+            meta = _rows(data, "output1")
+            if meta and str(meta[0].get("next", "")).strip() == "0":
+                return collected
+            # Asked for from the oldest bar itself rather than one step before
+            # it, for the reason in ``_collect_daily``: a cursor that steps
+            # past the boundary drops whatever lies between the pages, and
+            # nothing downstream would see the hole. The repeated boundary bar
+            # is dropped by the timestamp-keyed collection.
+            next_keyb = min(page).astimezone(ET).strftime("%Y%m%d%H%M%S")
+            if keyb and next_keyb >= keyb:
+                return collected
+            keyb = next_keyb
+            following = "1"
+        raise LiveError(
+            f"kis {timeframe} history for {instrument.symbol} needed more than "
+            f"{_MAX_HISTORY_PAGES} pages; ask for a shorter window"
+        )
+
+    # ---- orders ----------------------------------------------------------
+
+    def _parse_open_order(self, row: Mapping[str, Any]) -> ExchangeOrder:
+        order_id = str(row.get("odno") or "").strip()
+        ordered = _float(row.get("ft_ord_qty"))
+        executed = _float(row.get("ft_ccld_qty"))
+        price = _float(row.get("ft_ord_unpr3"))
+        return ExchangeOrder(
+            order_id=order_id,
+            client_order_id="",
+            symbol=str(row.get("pdno") or "").strip().upper(),
+            # An order in the unfilled book is working; whether any of it has
+            # traded is what separates the two open states, and reporting both
+            # as PENDING hides a partial fill from anything sizing against it.
+            status=(
+                OrderStatus.PARTIALLY_FILLED if 0 < executed < ordered else OrderStatus.PENDING
+            ),
+            # The unfilled-order response publishes no order-division field, so
+            # the resting price is the only evidence of the order's kind.
+            type=OrderType.LIMIT if price > 0 else OrderType.MARKET,
+            side=_order_side(row),
+            position_side=ExchangePositionSide.BOTH,
+            price=price,
+            avg_price=_float(row.get("ft_ccld_unpr3")),
+            orig_qty=ordered,
+            exec_qty=executed,
+            exec_quote=_float(row.get("ft_ccld_amt3")),
+            # KIS overseas orders are day orders, and this enum has no member
+            # for one. GTC is the nearest value and it overstates the order's
+            # life; nothing in this read-only stage consumes it.
+            time_in_force=TimeInForce.GTC,
+            updated_at=_exchange_local_time(row, order_id=order_id),
+        )
+
+    async def _open_order_rows(
+        self, *, markets: tuple[str, ...] | None = None, retry_rate_limit: bool = True
+    ) -> list[dict[str, Any]]:
+        tr_id = _OPEN_ORDERS_TR_ID[self.environment.value]
+        rows: list[dict[str, Any]] = []
+        for market in markets if markets is not None else self._account_markets:
+            # Blank on both environments, which is deliberately not what
+            # ``_order_history`` does. The two endpoints document this
+            # parameter differently: the fill history says a paper account
+            # cannot use a sort order at all, so that one splits on
+            # environment; this one is documented as ``""`` against
+            # ``TTTS3018R``, the only transaction id it has, so blank is the
+            # answer for every account. Nothing here depends on the order rows
+            # arrive in either way.
+            params = self._account_params(market) | {"SORT_SQN": ""}
+            rows.extend(
+                await self._paginate(
+                    _OPEN_ORDERS_PATH,
+                    tr_id,
+                    params,
+                    output_key="output",
+                    retry_rate_limit=retry_rate_limit,
+                )
+            )
+        return rows
+
+    async def get_open_orders(
+        self, symbol: str | None = None, *, retry_rate_limit: bool = True
+    ) -> list[ExchangeOrder]:
+        rows = await self._open_order_rows(retry_rate_limit=retry_rate_limit)
+        wanted = self.clean_symbol(symbol) if symbol else None
+        orders = [self._parse_open_order(row) for row in rows]
+        return [order for order in orders if wanted is None or order.symbol == wanted]
+
+    async def get_order(
+        self,
+        symbol: str,
+        order_id: str | None = None,
+        client_order_id: str | None = None,
+    ) -> ExchangeOrder | None:
+        if not order_id:
+            raise ValueError("kis identifies an order by its venue order id")
+        now = datetime.now(ET)
+        history = await self._order_history(
+            start=(now - timedelta(days=7)).date(),
+            end=now.date(),
+            order_id=order_id,
+        )
+        return history[0] if history else None
+
+    async def get_orders(
+        self,
+        symbol: str,
+        start_date: datetime | None = None,
+        end_date: datetime | None = None,
+        limit: int = 500,
+    ) -> list[ExchangeOrder]:
+        now = datetime.now(ET)
+        start = (start_date.astimezone(ET) if start_date else now - timedelta(days=30)).date()
+        end = (end_date.astimezone(ET) if end_date else now).date()
+        history = await self._order_history(start=start, end=end)
+        clean = self.clean_symbol(symbol)
+        return [order for order in history if order.symbol == clean][:limit]
+
+    async def _order_history(
+        self,
+        *,
+        start: date,
+        end: date,
+        order_id: str | None = None,
+    ) -> list[ExchangeOrder]:
+        # A paper account accepts only the blank "everything" spellings of the
+        # product, market and sort parameters; a live one wants ``%`` for the
+        # first two. Sending the live spelling to a paper account is refused
+        # rather than narrowed, so the two are not interchangeable.
+        everything = "%" if self.environment is KisEnvironment.REAL else ""
+        params = {
+            "CANO": self._cano,
+            "ACNT_PRDT_CD": self._product_code,
+            "PDNO": everything,
+            # Both dates are the exchange's own, which is also how the
+            # timestamps in the rows that come back are stated.
+            "ORD_STRT_DT": start.strftime("%Y%m%d"),
+            "ORD_END_DT": end.strftime("%Y%m%d"),
+            "SLL_BUY_DVSN": "00",
+            "CCLD_NCCS_DVSN": "00",
+            "OVRS_EXCG_CD": everything,
+            "SORT_SQN": "DS" if self.environment is KisEnvironment.REAL else "",
+            "ORD_DT": "",
+            "ORD_GNO_BRNO": "",
+            "ODNO": order_id or "",
+            "CTX_AREA_FK200": "",
+            "CTX_AREA_NK200": "",
+        }
+        rows = await self._paginate(
+            _ORDER_HISTORY_PATH,
+            _ORDER_HISTORY_TR_ID[self.environment.value],
+            params,
+            output_key="output",
+        )
+        if order_id:
+            rows = [row for row in rows if str(row.get("odno") or "").strip() == order_id]
+        return [self._parse_historical_order(row) for row in rows]
+
+    def _parse_historical_order(self, row: Mapping[str, Any]) -> ExchangeOrder:
+        order_id = str(row.get("odno") or "").strip()
+        ordered = _float(row.get("ft_ord_qty"))
+        executed = _float(row.get("ft_ccld_qty"))
+        remaining = _float(row.get("nccs_qty"))
+        return ExchangeOrder(
+            order_id=order_id,
+            client_order_id="",
+            symbol=str(row.get("pdno") or "").strip().upper(),
+            status=_history_status(row, ordered=ordered, executed=executed, remaining=remaining),
+            type=OrderType.LIMIT if _float(row.get("ft_ord_unpr3")) > 0 else OrderType.MARKET,
+            side=_order_side(row),
+            position_side=ExchangePositionSide.BOTH,
+            price=_float(row.get("ft_ord_unpr3")),
+            avg_price=_float(row.get("ft_ccld_unpr3")),
+            orig_qty=ordered,
+            exec_qty=executed,
+            exec_quote=_float(row.get("ft_ccld_amt3")),
+            time_in_force=TimeInForce.GTC,
+            updated_at=_exchange_local_time(row, order_id=order_id),
+        )
+
+    # ---- what this stage does not do -------------------------------------
+
+    async def create_order(
+        self,
+        symbol: str,
+        side: str,
+        order_type: str,
+        amount: float,
+        client_order_id: str | None = None,
+        price: float | None = None,
+        params: dict | None = None,
+        reduce_only: bool = False,
+    ) -> ExchangeOrder:
+        raise UnsupportedOperation("kis order submission is not wired yet")
+
+    async def cancel_order(
+        self,
+        symbol: str,
+        order_id: str | None = None,
+        client_order_id: str | None = None,
+    ) -> dict[str, Any]:
+        raise UnsupportedOperation("kis order cancellation is not wired yet")
+
+    async def cancel_all_open_orders(self, symbol: str) -> dict[str, Any]:
+        raise UnsupportedOperation("kis order cancellation is not wired yet")
+
+    async def get_executions(self, symbol: str, order_id: str) -> list[ExchangeExecution]:
+        """Refuse: KIS publishes no per-fill ledger for overseas stock.
+
+        Its fill history reports an order's cumulative executed quantity and
+        average price, not the individual executions or the commission charged
+        for each. Synthesizing one execution from those aggregates would report
+        a fee of zero as a fee the venue charged.
+        """
+
+        raise UnsupportedOperation("kis publishes order-level fill totals, not an execution ledger")
+
+
+def _window_is_covered(
+    candles: Mapping[datetime, Any], *, since: datetime | None, limit: int
+) -> bool:
+    """Whether walking further back would add anything the caller asked for."""
+
+    if not candles:
+        return False
+    if since is not None:
+        return min(candles) <= since
+    return len(candles) >= limit
+
+
+def _held_quantity(row: Mapping[str, Any]) -> float:
+    """Shares held, which is not the same number as shares orderable.
+
+    ``ord_psbl_qty`` is what may still be sold, so a resting sell order
+    subtracts from it while the shares are still held. Sizing against it
+    under-reports the position by exactly the quantity already working.
+
+    A row that does not carry the field raises rather than reading as zero.
+    Zero is how this connector spells "no position", so defaulting to it would
+    turn a renamed or missing field into an account that reports itself flat —
+    and a planner handed a flat account buys its whole target from scratch.
+    """
+
+    quantity = _optional_float(row.get("ovrs_cblc_qty"))
+    if quantity is None:
+        raise ValueError(
+            f"KIS holding {row.get('ovrs_pdno') or '<unnamed>'} carries no balance quantity"
+        )
+    return quantity
+
+
+def _position_value(row: Mapping[str, Any]) -> float:
+    """This holding's market value, falling back to price times quantity.
+
+    ``frcr_pchs_amt1`` beside it is the *purchase* amount and never the
+    valuation, so it is not a fallback: using it would price a position at
+    what it cost.
+
+    When neither the valuation nor a price is there, the holding has no value
+    this connector can state, and it says so. Falling through to zero would
+    put a number into the equity that the subtraction of unrealized PnL then
+    turns negative — a cost basis below nothing, from a field that was simply
+    absent.
+    """
+
+    valued = _optional_float(row.get("ovrs_stck_evlu_amt"))
+    if valued is not None:
+        return valued
+    price = _optional_float(row.get("now_pric2"))
+    if price is None:
+        raise ValueError(
+            f"KIS holding {row.get('ovrs_pdno') or '<unnamed>'} carries neither "
+            "a valuation nor a price"
+        )
+    return _held_quantity(row) * price
+
+
+def _reserved_cash(rows: Sequence[Mapping[str, Any]]) -> float:
+    """Cash the account has committed to buy orders that have not filled.
+
+    KIS answers the balance question with *orderable* currency, which already
+    has this subtracted, and the shares are not in the holdings yet either. So
+    for as long as a buy rests, that money is in neither figure, and an equity
+    built from the two alone is short by the whole working notional. It is
+    reconstructed from the orders rather than guessed at.
+
+    Read from the venue's rows rather than from parsed orders, and reading only
+    the four fields it needs. Equity would otherwise inherit every reason an
+    order fails to parse — a status this connector has not seen, an order with
+    no timestamp — and one unreadable resting order would make the account's
+    NAV unreadable with it. Those refusals belong to :meth:`get_open_orders`,
+    which is about the orders; this is about the money.
+
+    Two things it is not. It is a *lower* bound: KIS holds estimated fees
+    alongside an order's value, and an FX buffer on a cross-currency account,
+    so slightly more was taken out than is added back here. And it is not a
+    snapshot — the holdings are read first, so a buy that fills between the two
+    reads is in neither. That ordering is deliberate: the money goes missing
+    for one read rather than being counted twice, which under-reports equity
+    and makes a planner under-buy rather than overdraw.
+    """
+
+    reserved = 0.0
+    for row in rows:
+        code = str(row.get("sll_buy_dvsn_cd") or "").strip()
+        if code != _BUY_CODE:
+            if code not in _SELL_BUY_CODES:
+                # Not knowably a buy, so it reserves nothing here, and the read
+                # that is *about* the orders refuses the same row loudly. This
+                # is logged at error rather than warning because a deployment
+                # that only reads the balance never meets that refusal: for it,
+                # this line is the sole signal that equity is now understated.
+                logger.error(
+                    "kis open order %s carries an unknown buy/sell code %r; "
+                    "the cash it may reserve is missing from this account's equity",
+                    row.get("odno") or "<unnamed>",
+                    code,
+                )
+            continue
+        remaining = _float(row.get("ft_ord_qty")) - _float(row.get("ft_ccld_qty"))
+        if remaining <= 0:
+            continue
+        price = _optional_float(row.get("ft_ord_unpr3"))
+        if price is None or price <= 0:
+            # A resting buy holds cash whether or not this connector can price
+            # it. KIS converts a US market order to a limit before it rests, so
+            # a working buy without a price is not an expected shape — and
+            # skipping it would put the gap this function exists to close back
+            # into the equity, silently.
+            raise ValueError(
+                f"KIS resting buy {row.get('odno') or '<unnamed>'} carries no usable price, "
+                "so the cash it reserves cannot be stated"
+            )
+        reserved += remaining * price
+    return reserved
+
+
+def _daily_candle(row: Mapping[str, Any]) -> dict[str, Any] | None:
+    """One daily bar, stamped at exchange midnight on the session it covers.
+
+    KIS states a daily bar's date and no time, so there is no venue timestamp
+    to report. Midnight in the exchange's own zone is a normalization of the
+    date the venue did state rather than a session open this host invented,
+    and it lands every bar on the session it belongs to in UTC.
+    """
+
+    day = str(row.get("xymd") or "").strip()
+    if len(day) != 8 or not day.isdigit():
+        return None
+    return {
+        "date": datetime.strptime(day, "%Y%m%d").replace(tzinfo=ET).astimezone(UTC),
+        "open": _float(row.get("open")),
+        "high": _float(row.get("high")),
+        "low": _float(row.get("low")),
+        # The daily series spells the close ``clos`` and the minute series
+        # spells it ``last``. They are the same field under two names.
+        "close": _float(row.get("clos")),
+        "volume": _float(row.get("tvol")),
+    }
+
+
+def _minute_candle(row: Mapping[str, Any]) -> dict[str, Any] | None:
+    """One minute bar, whose ``xymd``/``xhms`` are exchange-local by definition.
+
+    The response carries the Korean-time pair ``kymd``/``khms`` beside them,
+    which is what makes the local reading of these two unambiguous.
+    """
+
+    stamp = f"{str(row.get('xymd') or '').strip()}{str(row.get('xhms') or '').strip()}"
+    if len(stamp) != 14 or not stamp.isdigit():
+        return None
+    return {
+        "date": datetime.strptime(stamp, "%Y%m%d%H%M%S").replace(tzinfo=ET).astimezone(UTC),
+        "open": _float(row.get("open")),
+        "high": _float(row.get("high")),
+        "low": _float(row.get("low")),
+        "close": _float(row.get("last")),
+        "volume": _float(row.get("evol")),
+    }
+
+
+def _decode(body: bytes, status: int, path: str) -> dict[str, Any]:
+    try:
+        decoded = json.loads(body)
+    except ValueError as exc:
+        raise KisAPIError(
+            status,
+            f"kis answered {path} with a body that is not JSON",
+            status=status,
+            endpoint=path,
+        ) from exc
+    if not isinstance(decoded, Mapping):
+        raise KisAPIError(status, f"kis answered {path} with a non-object body", endpoint=path)
+    return dict(decoded)
+
+
+def _split_account_no(value: str) -> tuple[str, str]:
+    """``12345678-01`` -> ``("12345678", "01")``.
+
+    An account number without the product-code suffix is rejected here rather
+    than becoming two empty strings that every request afterwards carries: KIS
+    answers a request with a blank ``CANO`` as a refusal about something else.
+    """
+
+    cano, separator, product_code = value.strip().partition("-")
+    if not separator or not cano.isdigit() or not product_code.isdigit():
+        raise ValueError("kis account number must be spelled as 12345678-01")
+    return cano, product_code
+
+
+def _history_status(
+    row: Mapping[str, Any],
+    *,
+    ordered: float,
+    executed: float,
+    remaining: float,
+) -> OrderStatus:
+    """Derive an order's end state from quantities first, text second.
+
+    Quantities are unambiguous and stable; ``prcs_stat_name`` is localized
+    prose that only has to be consulted for the one distinction quantities
+    cannot express — an order that stopped short because it was cancelled
+    rather than because it is still working.
+    """
+
+    if str(row.get("rjct_rson") or "").strip():
+        return OrderStatus.REJECTED
+    # Three numbers have to agree before an order is called finished: the venue
+    # says nothing is left, and what traded covers what was asked for. When
+    # they disagree the order falls through to the partial reading, which is
+    # the safe one — calling a partial fill complete strands the remainder.
+    if executed >= ordered > 0 and remaining <= 0:
+        return OrderStatus.FILLED
+    if "취소" in str(row.get("prcs_stat_name") or ""):
+        return OrderStatus.CANCELED
+    if executed > 0:
+        return OrderStatus.PARTIALLY_FILLED
+    return OrderStatus.PENDING
+
+
+__all__ = ["KisEnvironment", "KisUsStockClient", "require_aiohttp"]

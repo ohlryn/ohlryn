@@ -1,0 +1,23 @@
+{
+  "_meta": {
+    "source": "built from the documented output columns of examples_llm/overseas_stock/price in koreainvestment/open-trading-api, read 2026-09-17",
+    "captured": false,
+    "note": "field names and shape are the vendor's; the numbers are not a real session"
+  },
+  "rt_cd": "0",
+  "msg_cd": "MCA00000",
+  "msg1": "정상처리 되었습니다.",
+  "output": {
+    "rsym": "DNASSPY",
+    "zdiv": "4",
+    "base": "499.50",
+    "pvol": "61000000",
+    "last": "500.70",
+    "sign": "2",
+    "diff": "1.20",
+    "rate": "0.24",
+    "tvol": "70000000",
+    "tamt": "35049000000",
+    "ordy": "매수불가"
+  }
+}

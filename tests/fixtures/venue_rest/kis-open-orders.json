@@ -1,0 +1,37 @@
+{
+  "_meta": {
+    "captured_at": "2026-07-20",
+    "source": "live KIS account response, sensitive values removed",
+    "ported_from": "vector-backtester feat/allocation-live-dry-run e0323b72 tests/fixtures/kis"
+  },
+  "rt_cd": "0",
+  "msg_cd": "MCA00000",
+  "msg1": "정상처리 되었습니다.",
+  "ctx_area_fk200": "",
+  "ctx_area_nk200": "",
+  "output": [
+    {
+      "ord_dt": "20260720",
+      "ord_gno_brno": "00000",
+      "odno": "0000000001",
+      "orgn_odno": "",
+      "pdno": "SPY",
+      "sll_buy_dvsn_cd": "02",
+      "rvse_cncl_dvsn_cd": "00",
+      "rjct_rson": "",
+      "ord_tmd": "093500",
+      "tr_crcy_cd": "USD",
+      "natn_cd": "840",
+      "ft_ord_qty": "3",
+      "ft_ccld_qty": "1",
+      "nccs_qty": "2",
+      "ft_ord_unpr3": "500.00",
+      "ft_ccld_unpr3": "500.00",
+      "ft_ccld_amt3": "500.00",
+      "ovrs_excg_cd": "NASD",
+      "loan_type_cd": "00",
+      "loan_dt": "",
+      "usa_amk_exts_rqst_yn": "N"
+    }
+  ]
+}

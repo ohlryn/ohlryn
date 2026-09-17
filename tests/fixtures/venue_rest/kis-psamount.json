@@ -1,0 +1,23 @@
+{
+  "_meta": {
+    "captured_at": "2026-07-20",
+    "source": "live KIS account response, sensitive values removed",
+    "ported_from": "vector-backtester feat/allocation-live-dry-run e0323b72 tests/fixtures/kis"
+  },
+  "rt_cd": "0",
+  "msg_cd": "MCA00000",
+  "msg1": "정상처리 되었습니다.",
+  "output": {
+    "tr_crcy_cd": "USD",
+    "ord_psbl_frcr_amt": "1000.00",
+    "sll_ruse_psbl_amt": "0.00",
+    "ovrs_ord_psbl_amt": "1000.00",
+    "max_ord_psbl_qty": "2",
+    "echm_af_ord_psbl_amt": "9000.00",
+    "echm_af_ord_psbl_qty": "18",
+    "ord_psbl_qty": "2",
+    "exrt": "1380.00",
+    "frcr_ord_psbl_amt1": "1000.00",
+    "ovrs_max_ord_psbl_qty": "2"
+  }
+}

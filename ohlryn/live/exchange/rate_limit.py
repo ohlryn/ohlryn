@@ -52,6 +52,24 @@ class AsyncRateLimiter:
 
             self.calls.append(time.time())
 
+    async def try_acquire(self) -> bool:
+        """Claim a slot if one is free right now, and never sleep for one.
+
+        :meth:`acquire` waits out a full window, which is the right answer for
+        a caller that wants the call to happen. It is the wrong answer for the
+        trading loop: a tick that sleeps out a busy second has missed the
+        candle it was awake for. Such a caller asks this instead and goes
+        without the reading rather than without the tick.
+        """
+
+        async with self._lock:
+            now = time.time()
+            self.calls = [t for t in self.calls if now - t < self.period]
+            if len(self.calls) >= self.max_calls:
+                return False
+            self.calls.append(now)
+            return True
+
 
 class AsyncRequestAdmission:
     """Serialize connector requests while giving account recovery first claim.

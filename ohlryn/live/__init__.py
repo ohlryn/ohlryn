@@ -28,6 +28,9 @@ from ohlryn.live.errors import (
     ExchangeAPIError,
     ExchangeRateLimited,
     InvalidClientOrderIdentity,
+    KisAPIError,
+    KisHistoryUnavailable,
+    KisRateLimited,
     LiveDependencyError,
     LiveError,
     OrderSubmissionError,
@@ -35,6 +38,12 @@ from ohlryn.live.errors import (
 from ohlryn.live.exchange.base import IExchange, UnsupportedOperation
 from ohlryn.live.exchange.binance import BinanceFuturesClient, BinanceStreamManager
 from ohlryn.live.exchange.bybit import BybitFuturesClient, BybitStreamManager
+from ohlryn.live.exchange.kis import (
+    KisEnvironment,
+    KisInstrument,
+    KisMasterUnavailable,
+    KisUsStockClient,
+)
 from ohlryn.live.exchange.rate_limit import AsyncRateLimiter
 from ohlryn.live.exchange.stream import (
     BaseStreamManager,
@@ -138,6 +147,13 @@ __all__ = [
     "InstrumentSymbols",
     "InstrumentCatalogEntry",
     "InstrumentCatalogSnapshot",
+    "KisAPIError",
+    "KisEnvironment",
+    "KisHistoryUnavailable",
+    "KisInstrument",
+    "KisMasterUnavailable",
+    "KisUsStockClient",
+    "KisRateLimited",
     "LiveDependencyError",
     "LiveError",
     "OrderSubmissionError",
