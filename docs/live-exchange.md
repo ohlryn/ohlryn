@@ -343,8 +343,39 @@ that lives there is refused near the end of every minute, which is why refusals
 look periodic even though the calls that draw them are not.
 
 A refusal answered by sleeping inside the tick turns venue congestion into
-trading latency. Prefer failing that read fast, skipping the observation for
-that tick, and deferring the next attempt.
+trading latency, so the tick's account reads are the ones that do not sleep.
+`get_positions` and `get_open_orders` take `retry_rate_limit=False`, and the
+connector raises `ExchangeRateLimited` rather than waiting and asking again.
+Which of its own numbers means "too often" is the connector's to know: a run
+that had to compare `-1003` against `10006` itself would be carrying a table it
+has no way to keep current, and would count one venue's congestion as another's
+silence.
+
+The run's side of that bargain is to treat the refusal as being about the
+minute rather than about the account. It skips the reading, leaves its
+account-observation failure streak alone, and stands the reading down for a
+minute — the window the venue counts in, so the next attempt is asked of a
+fresh budget instead of the exhausted one.
+
+A tick asks two questions about that, and only one of them changes. *Did
+anything go wrong?* gates risk convergence, and congestion did not: the ledger
+it acts on is current from the stream, and disarming a run's stops during
+congestion would be the wrong half to pause. *Did this tick look at the venue?*
+gates order reconciliation and the operator queue, and a deferred reading did
+not look — so a manual entry waits for a tick that did, rather than being
+planned against an order book last read up to a minute ago.
+
+That excuse is spent after one window. A venue reports an hours-long IP ban
+with the code it reports a busy minute with — Binance puts `banned until` in a
+`-1003` — so a refusal that survives a whole window of the run not asking at
+all is counted like any other failed observation, and every tick after that
+reports the run as not having seen its account until it does. Otherwise a
+banned run would stand down, report itself reconciled, and go on trading
+against an account nothing had audited for as long as the ban lasted — and on
+a default config, where the failure threshold is omitted, nothing else would
+have stopped it. It keeps standing down rather than asking each tick: a banned
+IP is not made less banned by being asked, and repetition is what extends the
+ban.
 
 ### Adding a venue
 
@@ -361,6 +392,14 @@ Answer these before writing the adapter:
 
 Questions 2 and 3 are where the two supported venues disagree most, so an
 adapter that answers them explicitly is one whose behavior can be compared.
+
+Question 4 is also the one the interface asks back. `get_positions` and
+`get_open_orders` accept a keyword-only `retry_rate_limit`, and an adapter that
+does not take it fails on the first tick that reads the account. Under
+`retry_rate_limit=False` the adapter must not sleep and must raise
+`ExchangeRateLimited` — a plain `ExchangeAPIError` for a refusal that was about
+request rate reads to the run as an account it cannot see, and after a couple
+of them the run halts its own entries.
 
 ## Related
 

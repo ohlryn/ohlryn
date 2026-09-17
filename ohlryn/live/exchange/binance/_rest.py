@@ -55,7 +55,9 @@ from ohlryn.live.credentials import Secret
 from ohlryn.live.errors import (
     AmbiguousOrderSubmission,
     BinanceAPIError,
+    BinanceRateLimited,
     DefinitiveOrderRejection,
+    ExchangeRateLimited,
     InvalidClientOrderIdentity,
     LiveDependencyError,
 )
@@ -112,6 +114,15 @@ _MARGIN_TYPE_UNCHANGED: Final = -4046
 
 _MAX_RETRIES: Final = 5
 
+# What "you asked too often" arrives as. -1003 and -1008 are the codes; 429 and
+# 418 are what a gateway answers with when the body carries no code at all, so
+# both have to be read. -1015 is deliberately absent: it bounds *new orders*,
+# not request weight, it is reachable only from a submission, and a caller
+# skipping an observation because an order was refused would be reading one
+# budget's exhaustion off the other's.
+_RATE_LIMIT_STATUSES: Final = frozenset({418, 429})
+
+
 # The venue's own default when a symbol publishes no MIN_NOTIONAL filter. It is
 # a fallback for a missing field, not a rule this package asserts.
 _DEFAULT_MIN_NOTIONAL: Final = "5.0"
@@ -124,6 +135,25 @@ _CLIENT_ORDER_ID_PATTERN: Final = re.compile(r"^[.A-Za-z0-9_:/-]{1,36}$")
 _KNOWN_ALGO_STATUSES: Final = frozenset(
     {"NEW", "WORKING", "TRIGGERED", "FINISHED", "CANCELED", "CANCELLED", "EXPIRED", "REJECTED"}
 )
+
+
+def _refusal(
+    code: Any,
+    message: str,
+    *,
+    status: int | None = None,
+    endpoint: str | None = None,
+) -> BinanceAPIError:
+    """Name a refusal by what it is about, not only by what it says.
+
+    Deciding here rather than at each raise is what keeps the codes in one
+    place: a caller upstream asks whether this was congestion by catching
+    ``ExchangeRateLimited``, and never by comparing numbers.
+    """
+
+    throttled = code in (_RATE_LIMITED, _THROTTLED) or status in _RATE_LIMIT_STATUSES
+    refusal = BinanceRateLimited if throttled else BinanceAPIError
+    return refusal(code, message, status=status, endpoint=endpoint)
 
 
 def _validate_client_order_id(value: object, field: str) -> None:
@@ -450,7 +480,7 @@ class BinanceFuturesClient(IExchange):
                         error_code = response.status
                         error_msg = content.decode("utf-8", errors="replace")
 
-                    error = BinanceAPIError(
+                    error = _refusal(
                         error_code,
                         error_msg,
                         status=response.status,
@@ -565,7 +595,7 @@ class BinanceFuturesClient(IExchange):
                 data = _loads(response.content)
             except Exception:
                 data = {"code": response.status_code, "msg": response.text}
-            raise BinanceAPIError(
+            raise _refusal(
                 data.get("code", response.status_code),
                 data.get("msg", "unknown error"),
                 status=response.status_code,
@@ -1361,29 +1391,50 @@ class BinanceFuturesClient(IExchange):
         )
         return {"status": "CANCELED"}
 
-    async def get_open_orders(self, symbol: str | None = None) -> list[ExchangeOrder]:
+    async def get_open_orders(
+        self, symbol: str | None = None, *, retry_rate_limit: bool = True
+    ) -> list[ExchangeOrder]:
         """Open orders, including conditional ones.
 
         Conditional orders are on a separate endpoint, so an account with a
-        stop-loss resting on the exchange would otherwise report none.
+        stop-loss resting on the exchange would otherwise report none. Both
+        endpoints honour ``retry_rate_limit``: a caller that must not sleep
+        cannot be made to sleep by whichever of the two is refused.
         """
 
-        return await self._get_open_orders(symbol, strict=False)
+        return await self._get_open_orders(symbol, strict=False, retry_rate_limit=retry_rate_limit)
 
     async def get_open_orders_strict(self, symbol: str | None = None) -> list[ExchangeOrder]:
         return await self._get_open_orders(symbol, strict=True)
 
-    async def _get_open_orders(self, symbol: str | None, *, strict: bool) -> list[ExchangeOrder]:
+    async def _get_open_orders(
+        self, symbol: str | None, *, strict: bool, retry_rate_limit: bool = True
+    ) -> list[ExchangeOrder]:
         params = {"symbol": self.clean_symbol(symbol)} if symbol else {}
-        data = await self._request_async("GET", "/fapi/v1/openOrders", params=params, signed=True)
+        data = await self._request_async(
+            "GET",
+            "/fapi/v1/openOrders",
+            params=params,
+            signed=True,
+            retry_rate_limit=retry_rate_limit,
+        )
         if strict and not isinstance(data, list):
             raise ValueError("invalid Binance open order response")
         orders = [self._parse_rest_order(o) for o in data]
 
         try:
             algo_data = await self._request_async(
-                "GET", "/fapi/v1/openAlgoOrders", params=params, signed=True
+                "GET",
+                "/fapi/v1/openAlgoOrders",
+                params=params,
+                signed=True,
+                retry_rate_limit=retry_rate_limit,
             )
+        except ExchangeRateLimited:
+            # A book short of its conditional half because the venue was busy
+            # is not a smaller book, it is an unanswered question. Reporting it
+            # as an answer would say this run's own resting stops are gone.
+            raise
         except Exception as exc:
             if strict:
                 raise

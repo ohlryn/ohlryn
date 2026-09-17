@@ -225,8 +225,8 @@ class ReadOnlyExchange(IExchange):
 
         return await self.__delegate.get_account_cash_flows(start_date, end_date)
 
-    async def get_positions(self) -> list[ExchangePosition]:
-        return await self.__delegate.get_positions()
+    async def get_positions(self, *, retry_rate_limit: bool = True) -> list[ExchangePosition]:
+        return await self.__delegate.get_positions(retry_rate_limit=retry_rate_limit)
 
     def order_stream(self) -> OrderStreamBinding:
         """Forwarded, because watching fills arrive is a read.
@@ -305,8 +305,10 @@ class ReadOnlyExchange(IExchange):
     async def cancel_all_open_orders(self, symbol: str) -> dict[str, Any]:
         raise OrdersNotEnabledError(_refusal("cancel orders on"))
 
-    async def get_open_orders(self, symbol: str | None = None) -> list[ExchangeOrder]:
-        return await self.__delegate.get_open_orders(symbol)
+    async def get_open_orders(
+        self, symbol: str | None = None, *, retry_rate_limit: bool = True
+    ) -> list[ExchangeOrder]:
+        return await self.__delegate.get_open_orders(symbol, retry_rate_limit=retry_rate_limit)
 
     async def get_order(
         self,

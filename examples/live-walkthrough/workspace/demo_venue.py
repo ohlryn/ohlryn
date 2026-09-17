@@ -78,7 +78,7 @@ class DemoVenue(IExchange):
     async def get_balance(self) -> dict[str, Any]:
         return {}
 
-    async def get_positions(self) -> list[Any]:
+    async def get_positions(self, *, retry_rate_limit: bool = True) -> list[Any]:
         return []
 
     async def get_position(self, symbol: str) -> None:
@@ -159,7 +159,9 @@ class DemoVenue(IExchange):
     async def cancel_all_open_orders(self, symbol: str) -> dict[str, Any]:
         return {"status": "canceled"}
 
-    async def get_open_orders(self, symbol: str | None = None) -> list[ExchangeOrder]:
+    async def get_open_orders(
+        self, symbol: str | None = None, *, retry_rate_limit: bool = True
+    ) -> list[ExchangeOrder]:
         return []
 
     async def get_order(

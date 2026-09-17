@@ -31,6 +31,7 @@ from ohlryn.live.credentials import Secret
 from ohlryn.live.errors import (
     AmbiguousOrderSubmission,
     BybitAPIError,
+    BybitRateLimited,
     DefinitiveOrderRejection,
     InvalidClientOrderIdentity,
     LiveDependencyError,
@@ -61,6 +62,16 @@ logger = logging.getLogger(__name__)
 
 _MAX_RETRIES: Final = 5
 _RATE_LIMITED: Final = 10006
+# Bybit says "too often" twice: once as a code in an answered request, and once
+# as an HTTP refusal that never reaches the body. 429 means only that, so it
+# needs no corroboration -- and it must not ask for any, because a gateway
+# answering it writes prose rather than Bybit's error envelope, leaving nothing
+# for a message test to match. 403 is different: Bybit uses it for an IP asking
+# too fast *and* for a genuinely forbidden request, so there the message is
+# what separates them.
+_TOO_MANY_REQUESTS: Final = 429
+_FORBIDDEN: Final = 403
+_RATE_LIMIT_MESSAGES: Final = ("access too frequent", "too many visits")
 _SERVER_ERRORS: Final = frozenset({10016})
 _TIMESTAMP_OUTSIDE_WINDOW: Final = 10002
 _SERVER_TIME_ENDPOINT: Final = "/v5/market/time"
@@ -319,12 +330,23 @@ class BybitFuturesClient(IExchange):
 
     @staticmethod
     def _error(data: Mapping[str, Any], status: int, endpoint: str) -> BybitAPIError:
-        return BybitAPIError(
-            data.get("retCode", status),
-            str(data.get("retMsg", "Unknown error")),
-            status=status,
-            endpoint=endpoint,
+        """Name a refusal by what it is about, not only by what it says.
+
+        Deciding here rather than at each raise is what keeps the codes in one
+        place: a caller upstream asks whether this was congestion by catching
+        ``ExchangeRateLimited``, and never by comparing numbers.
+        """
+
+        code = data.get("retCode", status)
+        message = str(data.get("retMsg", "Unknown error"))
+        lowered = message.lower()
+        throttled = (
+            code == _RATE_LIMITED
+            or status == _TOO_MANY_REQUESTS
+            or (status == _FORBIDDEN and any(phrase in lowered for phrase in _RATE_LIMIT_MESSAGES))
         )
+        refusal = BybitRateLimited if throttled else BybitAPIError
+        return refusal(code, message, status=status, endpoint=endpoint)
 
     async def _request_async(
         self,
@@ -850,13 +872,17 @@ class BybitFuturesClient(IExchange):
             commission_asset=commission_asset,
         )
 
-    async def get_open_orders(self, symbol: str | None = None) -> list[ExchangeOrder]:
-        return await self._get_open_orders(symbol, strict=False)
+    async def get_open_orders(
+        self, symbol: str | None = None, *, retry_rate_limit: bool = True
+    ) -> list[ExchangeOrder]:
+        return await self._get_open_orders(symbol, strict=False, retry_rate_limit=retry_rate_limit)
 
     async def get_open_orders_strict(self, symbol: str | None = None) -> list[ExchangeOrder]:
         return await self._get_open_orders(symbol, strict=True)
 
-    async def _get_open_orders(self, symbol: str | None, *, strict: bool) -> list[ExchangeOrder]:
+    async def _get_open_orders(
+        self, symbol: str | None, *, strict: bool, retry_rate_limit: bool = True
+    ) -> list[ExchangeOrder]:
         params: dict[str, Any] = {"category": "linear", "openOnly": 0, "limit": 50}
         if symbol:
             params["symbol"] = self.clean_symbol(symbol)
@@ -870,7 +896,11 @@ class BybitFuturesClient(IExchange):
             if cursor:
                 page_params["cursor"] = cursor
             response = await self._request_async(
-                "GET", "/v5/order/realtime", params=page_params, signed=True
+                "GET",
+                "/v5/order/realtime",
+                params=page_params,
+                signed=True,
+                retry_rate_limit=retry_rate_limit,
             )
             if strict and (
                 not isinstance(response, Mapping)

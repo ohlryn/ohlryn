@@ -774,7 +774,7 @@ class AccountObservationVenue(DemoVenue):
         super().__init__(**credentials)
         self._position_reads = 0
 
-    async def get_positions(self):
+    async def get_positions(self, *, retry_rate_limit=True):
         self._position_reads += 1
         if self._position_reads > 1:
             pattern = os.environ.get("OHLRYN_TEST_ACCOUNT_PATTERN", "")
@@ -786,6 +786,22 @@ class AccountObservationVenue(DemoVenue):
 
 def make_connector(**credentials):
     return AccountObservationVenue(**credentials)
+'''
+
+
+_SLEEPING_VENUE = '''
+"""The example venue as it was written before the account reads could fail fast."""
+
+from demo_venue import DemoVenue
+
+
+class SleepingVenue(DemoVenue):
+    async def get_positions(self):
+        return []
+
+
+def make_connector(**credentials):
+    return SleepingVenue(**credentials)
 '''
 
 
@@ -822,7 +838,7 @@ class ProbingVenue(DemoVenue):
         await super().close()
         self._write(True)
 
-    async def get_positions(self):
+    async def get_positions(self, *, retry_rate_limit=True):
         if os.environ.get("OHLRYN_TEST_PRIVATE_READ_REFUSES"):
             raise AssertionError("private position read must not happen")
         quantity = os.environ.get("OHLRYN_TEST_POSITION")
@@ -902,6 +918,7 @@ def _enabled_config(
     (workspace / "refusing_venue.py").write_text(_REFUSING_VENUE, encoding="utf-8")
     (workspace / "recording_venue.py").write_text(_RECORDING_VENUE, encoding="utf-8")
     (workspace / "account_venue.py").write_text(_ACCOUNT_OBSERVATION_VENUE, encoding="utf-8")
+    (workspace / "sleeping_venue.py").write_text(_SLEEPING_VENUE, encoding="utf-8")
 
     run = tmp_path / "runs" / "verified"
     document = with_strategy(
@@ -988,6 +1005,24 @@ def _fixture_config(
         "orders": "disabled",
     }
     return write_bot(tmp_path, document, name=name)
+
+
+def test_a_connector_that_cannot_be_asked_to_fail_fast_is_refused_at_startup(
+    tmp_path: Path, capsys
+) -> None:
+    """A contract a connector cannot meet is a refusal now, not a halt later.
+
+    Left to the first tick, the mismatch arrives as a ``TypeError`` inside the
+    generic observation handler: the operator reads "account observation
+    failed" once a tick until their configured threshold halts entries, and
+    nothing in that says the connector has the wrong signature.
+    """
+
+    config = _enabled_config(tmp_path, connector="sleeping_venue:make_connector")
+
+    assert main(["live", "doctor", "--config", str(config)]) == 1
+
+    assert "does not accept retry_rate_limit on get_positions" in capsys.readouterr().out
 
 
 def test_a_venue_without_a_testnet_refuses_rather_than_using_the_live_one(
@@ -1691,6 +1726,336 @@ def test_consecutive_account_observation_failures_trip_without_stopping_the_loop
     assert safety["state"] == "entry-halted"
     assert safety["trigger"] == "account-observation-failures"
     assert "stopped after 3 ticks" in capsys.readouterr().out
+
+
+async def test_the_tick_asks_about_the_account_in_the_mode_that_does_not_sleep(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The transport's rate-limit retry is a sleep, and this caller is a clock.
+
+    Both reads, not one: the conditional order book is on its own endpoint and
+    is refused as often as the position read is.
+    """
+
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.runner import LiveApplication
+    from ohlryn.live import SystemClock
+
+    asked: list[bool] = []
+
+    class Venue:
+        async def get_positions(self, *, retry_rate_limit: bool = True) -> list:
+            asked.append(retry_rate_limit)
+            return []
+
+        async def get_open_orders(
+            self, symbol: str | None = None, *, retry_rate_limit: bool = True
+        ) -> list:
+            asked.append(retry_rate_limit)
+            return []
+
+    config = _enabled_config(tmp_path)
+    composition = replace(
+        compose_live_run(load_live_run_config(config)),
+        strategies=(),
+        venue=Venue(),  # type: ignore[arg-type]
+    )
+    application = LiveApplication(composition, clock=SystemClock())
+
+    async def reconciled(*args, **kwargs) -> None:
+        return None
+
+    monkeypatch.setattr(application, "_reconcile_positions", reconciled)
+    monkeypatch.setattr(application, "_remember_external_orders", lambda *args: None)
+
+    await application._observe_account(SimpleNamespace(), SimpleNamespace())  # type: ignore[arg-type]
+
+    assert asked == [False, False]
+
+
+async def test_a_congested_tick_keeps_its_stops_and_still_parks_the_operator_queue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One tick, two questions, and they are not the same question.
+
+    Risk convergence asks whether anything went wrong -- congestion did not, so
+    a run's local stops keep being evaluated. The operator queue asks whether
+    this tick looked at the venue, and a deferred reading did not: a manual
+    entry planned against an order book last read up to a minute ago cannot see
+    a position opened by hand in the meantime, so it waits for a tick that did.
+    """
+
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.runner import AccountObservation, LiveApplication
+    from ohlryn.live import SystemClock
+
+    converged: list[bool] = []
+    claimed: list[bool] = []
+
+    class Coordinator:
+        async def tick(self, now: datetime):
+            return ()
+
+    class Control:
+        store = SimpleNamespace(status=lambda: {"paused": False})
+
+        async def consume(self, context, *, reconciliation_ready: bool = True) -> None:
+            claimed.append(reconciliation_ready)
+
+    async def no_op(*args, **kwargs) -> None:
+        return None
+
+    async def deferred(*args, **kwargs) -> AccountObservation:
+        return AccountObservation.DEFERRED
+
+    async def converge(*args, **kwargs) -> None:
+        converged.append(True)
+
+    config = _enabled_config(tmp_path)
+    composition = replace(
+        compose_live_run(load_live_run_config(config)),
+        strategies=(),
+    )
+    application = LiveApplication(composition, clock=SystemClock())
+    application._operator_control = Control()  # type: ignore[assignment]
+    monkeypatch.setattr(application, "_observe_account_if_due", deferred)
+    monkeypatch.setattr(application, "_converge_safety", no_op)
+    monkeypatch.setattr(application, "_refresh_risk", no_op)
+    monkeypatch.setattr(application, "_converge_risk", converge)
+    context = SimpleNamespace(
+        market=object(),
+        order_book=object(),
+        orders_enabled=True,
+        store=object(),
+        ledger=object(),
+    )
+
+    await application._tick(  # type: ignore[arg-type]
+        Coordinator(), object(), context, datetime.now(UTC)
+    )
+
+    assert converged == [True], "congestion must not disarm the defensive path"
+    assert claimed == [False], "a tick that did not look must not admit new operator action"
+
+
+async def test_venue_congestion_is_not_a_run_that_cannot_see_its_account(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The first rate-limit refusal is about the minute, not about the account.
+
+    Counting it would halt entries for being one of several bots on a busy
+    host. The streak is also not *cleared* by one: congestion is no more
+    evidence that the account can be seen than that it cannot.
+    """
+
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.runner import AccountObservation, LiveApplication
+    from ohlryn.live import BinanceRateLimited, SystemClock
+
+    # One: reaching for the threshold at all would halt here, and the safety
+    # repository below is a bare object, so it would raise instead.
+    config = _enabled_config(
+        tmp_path, automatic_safety={"account_observation_failure_threshold": 1}
+    )
+    composition = replace(
+        compose_live_run(load_live_run_config(config)),
+        strategies=(),
+    )
+    application = LiveApplication(composition, clock=SystemClock())
+    attempts = 0
+
+    async def refuse(*args, **kwargs) -> None:
+        nonlocal attempts
+        attempts += 1
+        raise BinanceRateLimited(
+            -1003, "Too many requests.", status=429, endpoint="/fapi/v3/positionRisk"
+        )
+
+    monkeypatch.setattr(application, "_observe_account", refuse)
+    context = SimpleNamespace(ledger=object())
+
+    # The safety repository is a bare object: reaching for it at all would
+    # raise here, which is the assertion that congestion never trips it.
+    observation = await application._observe_account_if_due(object(), object(), context)  # type: ignore[arg-type]
+
+    assert observation is AccountObservation.DEFERRED
+    assert attempts == 1
+    assert application._account_observation_failure_streak == 0
+
+    observation = await application._observe_account_if_due(object(), object(), context)  # type: ignore[arg-type]
+
+    assert observation is AccountObservation.DEFERRED
+    assert attempts == 1, "the next tick stands down instead of spending another refusal"
+
+
+async def test_an_endless_rate_limit_still_reaches_the_configured_halt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A venue reports an hours-long IP ban with the code it reports a busy minute with.
+
+    Without a ceiling on the excuse, a banned run would stand down, report
+    itself reconciled and keep entering positions against an account nothing
+    had audited -- for as long as the ban lasted.
+    """
+
+    import time
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.runner import AccountObservation, LiveApplication
+    from ohlryn.live import BinanceRateLimited, SystemClock
+
+    config = _enabled_config(
+        tmp_path, automatic_safety={"account_observation_failure_threshold": 2}
+    )
+    composition = replace(
+        compose_live_run(load_live_run_config(config)),
+        strategies=(),
+    )
+    application = LiveApplication(composition, clock=SystemClock())
+    halts: list[str] = []
+
+    class Safety:
+        async def halt(self, *, occurred_at, trigger, source, reason):
+            halts.append(trigger)
+            return SimpleNamespace(incident_id="incident-1")
+
+    async def banned(*args, **kwargs) -> None:
+        raise BinanceRateLimited(
+            -1003,
+            "Way too many requests; IP banned until 1700000000.",
+            status=418,
+            endpoint="/fapi/v3/positionRisk",
+        )
+
+    monkeypatch.setattr(application, "_observe_account", banned)
+    safety = Safety()
+    context = SimpleNamespace(ledger=object())
+
+    # The first refusal is the busy minute and is forgiven. Each stand-down is
+    # then expired by hand, standing in for the minute the run would wait.
+    first = await application._observe_account_if_due(object(), safety, context)  # type: ignore[arg-type]
+    assert first is AccountObservation.DEFERRED
+    assert application._account_observation_failure_streak == 0
+    assert halts == []
+
+    for expected_streak in (1, 2):
+        application._account_observation_stand_down_until = time.monotonic() - 1
+        later = await application._observe_account_if_due(object(), safety, context)  # type: ignore[arg-type]
+        assert later is AccountObservation.FAILED
+        assert application._account_observation_failure_streak == expected_streak
+
+    assert halts == ["account-observation-failures"]
+
+
+async def test_a_banned_run_reports_blind_on_every_tick_not_only_the_refused_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The protection that does not need an opt-in number.
+
+    `account_observation_failure_threshold` may be omitted, and then nothing
+    ever trips. So once the congestion excuse is spent, the ticks *between*
+    refusals have to say so too -- otherwise a run under a multi-hour ban would
+    report itself reconciled for 59 of every 60 seconds, keep its operator
+    queue open and keep converging risk, on a default config where no
+    threshold was ever set.
+    """
+
+    import time
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.runner import AccountObservation, LiveApplication
+    from ohlryn.live import BinanceRateLimited, SystemClock
+
+    # No automatic_safety: the trigger is off, which is the default.
+    config = _enabled_config(tmp_path)
+    composition = replace(
+        compose_live_run(load_live_run_config(config)),
+        strategies=(),
+    )
+    application = LiveApplication(composition, clock=SystemClock())
+
+    async def banned(*args, **kwargs) -> None:
+        raise BinanceRateLimited(
+            -1003, "IP banned until 1700000000.", status=418, endpoint="/fapi/v3/positionRisk"
+        )
+
+    monkeypatch.setattr(application, "_observe_account", banned)
+    context = SimpleNamespace(ledger=object())
+
+    # The busy minute, and the ticks that wait it out.
+    assert (
+        await application._observe_account_if_due(object(), object(), context)  # type: ignore[arg-type]
+        is AccountObservation.DEFERRED
+    )
+    assert (
+        await application._observe_account_if_due(object(), object(), context)  # type: ignore[arg-type]
+        is AccountObservation.DEFERRED
+    )
+
+    # The window passes and the refusal comes back. Now it is not a busy minute.
+    application._account_observation_stand_down_until = time.monotonic() - 1
+    assert (
+        await application._observe_account_if_due(object(), object(), context)  # type: ignore[arg-type]
+        is AccountObservation.FAILED
+    )
+
+    # And every tick until the next attempt says the same, rather than
+    # reporting a run that looked.
+    assert (
+        await application._observe_account_if_due(object(), object(), context)  # type: ignore[arg-type]
+        is AccountObservation.FAILED
+    )
+
+
+async def test_an_account_read_that_failed_still_leaves_the_tick_unreconciled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only congestion is excused. Anything else is a run that went blind."""
+
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.runner import AccountObservation, LiveApplication
+    from ohlryn.live import SystemClock
+
+    config = _enabled_config(tmp_path)
+    composition = replace(
+        compose_live_run(load_live_run_config(config)),
+        strategies=(),
+    )
+    application = LiveApplication(composition, clock=SystemClock())
+
+    async def fail(*args, **kwargs) -> None:
+        raise TimeoutError("the account endpoint did not answer")
+
+    monkeypatch.setattr(application, "_observe_account", fail)
+    context = SimpleNamespace(ledger=object())
+
+    observation = await application._observe_account_if_due(object(), object(), context)  # type: ignore[arg-type]
+
+    assert observation is AccountObservation.FAILED
+    assert application._account_observation_failure_streak == 1
+    assert application._account_observation_stand_down_until is None
 
 
 def test_account_observation_success_resets_its_streak(

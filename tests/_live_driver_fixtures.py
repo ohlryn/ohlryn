@@ -211,7 +211,7 @@ class ReplayVenue(IExchange):
     async def get_balance(self) -> dict[str, AccountBalance]:
         return {}
 
-    async def get_positions(self) -> list[ExchangePosition]:
+    async def get_positions(self, *, retry_rate_limit: bool = True) -> list[ExchangePosition]:
         return list(self.positions.values()) if self._reports_positions else []
 
     async def get_position(self, symbol: str) -> ExchangePosition | None:
@@ -349,7 +349,9 @@ class ReplayVenue(IExchange):
     async def cancel_all_open_orders(self, symbol: str) -> dict:
         return {}
 
-    async def get_open_orders(self, symbol: str | None = None) -> list[ExchangeOrder]:
+    async def get_open_orders(
+        self, symbol: str | None = None, *, retry_rate_limit: bool = True
+    ) -> list[ExchangeOrder]:
         return [
             order
             for order in self.orders.values()

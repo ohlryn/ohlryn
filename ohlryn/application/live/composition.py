@@ -215,6 +215,13 @@ def _venue(reference: str, credentials: Mapping[str, Secret], *, testnet: bool) 
         ) from None
     if not isinstance(venue, IExchange):
         raise LivePluginError(f"live connector {reference!r} did not build an IExchange")
+    sleeping = _reads_that_would_sleep(venue)
+    if sleeping:
+        raise LivePluginError(
+            f"live connector {reference!r} does not accept retry_rate_limit on "
+            f"{sleeping[0]}, so the trading loop cannot ask it to fail fast. Take the "
+            "keyword on the account reads and raise ExchangeRateLimited under it"
+        )
     if testnet and getattr(venue, "testnet", None) is False:
         # It took the argument and did not act on it. Nothing downstream would
         # notice, and the operator asked for the one property that decides
@@ -248,6 +255,36 @@ def _accepts_testnet(factory: object) -> bool:
     if any(parameter.kind is parameter.VAR_KEYWORD for parameter in parameters.values()):
         return True
     return "testnet" in parameters
+
+
+def _reads_that_would_sleep(venue: IExchange) -> tuple[str, ...]:
+    """The tick's account reads this connector cannot be asked to fail fast on.
+
+    Asked here because the alternative is finding out on the first tick that
+    reads the account, where a signature mismatch arrives as a ``TypeError``
+    inside the generic observation handler: an operator sees "account
+    observation failed", repeating until their configured threshold halts
+    entries, and nothing points at the connector. A contract a run cannot meet
+    is a refusal at start-up.
+
+    Same benefit of the doubt as :func:`_accepts_testnet`: a signature that
+    cannot be read, or one taking arbitrary keywords, is left alone.
+    """
+
+    unable = []
+    for name in ("get_positions", "get_open_orders"):
+        read = getattr(venue, name, None)
+        if read is None:
+            continue
+        try:
+            parameters = inspect.signature(read).parameters
+        except (TypeError, ValueError):  # pragma: no cover - builtins and C callables
+            continue
+        if any(parameter.kind is parameter.VAR_KEYWORD for parameter in parameters.values()):
+            continue
+        if "retry_rate_limit" not in parameters:
+            unable.append(name)
+    return tuple(unable)
 
 
 def _testnet_confirmation(venue: IExchange) -> bool | None:

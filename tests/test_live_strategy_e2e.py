@@ -440,7 +440,7 @@ def test_a_shared_account_stays_tradeable_while_external_activity_changes(
                 "manual-startup", OrderType.STOP_MARKET
             )
 
-        async def get_positions(self):
+        async def get_positions(self, *, retry_rate_limit=True):
             self._position_snapshots += 1
             return await super().get_positions()
 
@@ -462,7 +462,9 @@ def test_a_shared_account_stays_tradeable_while_external_activity_changes(
                 updated_at=self.now,
             )
 
-        async def get_open_orders(self, symbol: str | None = None) -> list[ExchangeOrder]:
+        async def get_open_orders(
+            self, symbol: str | None = None, *, retry_rate_limit: bool = True
+        ) -> list[ExchangeOrder]:
             self._account_snapshots += 1
             if self._account_snapshots == 2:
                 self.orders["manual-startup"] = replace(

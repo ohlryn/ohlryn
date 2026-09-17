@@ -189,7 +189,7 @@ bot 문서 하나가 프로세스와 inline `strategies[]`를 서술한다. 아�
 | `venue.testnet` | 커넥터에 리허설 endpoint를 요청한다. 그 요청을 받을 수 없는 커넥터는 조용히 실계좌 쪽을 쓰지 않고 거부한다 |
 | `strategies[]` | 전략 하나씩. 같은 문서 안에 직접 적는다 |
 | `runtime.orders` | `disabled`(기본) 또는 `enabled`. `enabled`는 각 전략이 지금도 일치하는 `verified_run`을 가리킬 것을 함께 요구한다 |
-| `runtime.safety.account_observation_failure_threshold` | 자동 진입 halt까지 허용할 연속 account-observation 실패 횟수. 생략하면 이 trigger는 꺼진다 |
+| `runtime.safety.account_observation_failure_threshold` | 자동 진입 halt까지 허용할 연속 account-observation 실패 횟수. 생략하면 이 trigger는 꺼진다. 거래소가 요청 빈도를 이유로 거부한 **첫** 읽기는 여기 세지 않는다 — 그것은 그 분이 붐볐다는 뜻이지 계좌를 볼 수 없다는 뜻이 아니며, 실행은 세는 대신 그 읽기를 1분 쉰다. 그 다음 window 가 부른 거부는 다른 실패와 똑같이 센다. 거래소가 같은 코드로 보고하는 IP ban 도 그래서 이 threshold 에 닿는다. 단위에 주의하라 — 거부는 stand-down 당 한 번이므로, 이 threshold 는 그 실패 종류에 대해서만 tick 이 아니라 1 분 window 를 센다. 변명이 다한 런은 계좌를 다시 볼 때까지 매 tick 을 unreconciled 로 보고하기도 하는데, 이 설정이 없어도 남는 보호는 그쪽이다 |
 | `runtime.safety.order_command_refusal_threshold` | 자동 진입 halt까지 허용할 연속 routed order-command 거부 횟수. 생략하면 이 trigger는 꺼진다 |
 | `runtime.plugins.repository` | 휴대용 파일 저장소 대신 쓸 당신의 `ExecutionRepository` |
 | `runtime.plugins.event_sink` | 휴대용 JSONL 로그 대신 쓸 당신의 `EventSink` |
@@ -845,7 +845,10 @@ log 2년으로 다루며, 그보다 오래된 range는 추정하지 않고 unava
   `get_positions`와 `get_open_orders`를 각각 한 번 부른다. connector는
   `get_open_orders`를 일반·조건부 주문 endpoint로 나눠 호출할 수 있다. 이는 위의
   Ohlryn-owned 미체결 주문별 read에 추가되는 비용이다. 거래소 rate limit에 맞춰
-  `tick_interval_seconds`를 정하라.
+  `tick_interval_seconds`를 정하라. 이 두 read는 transport의 rate-limit 재시도
+  없이 나간다. 그래서 거래소가 붐비면 tick 은 일정이 아니라 그 tick 의 evidence 를
+  잃는다. 요청 빈도를 이유로 한 첫 거부는 두 read 를 1 분 쉬게 하고 account-observation
+  threshold 에 세는 대신 로그로 남지만, 그 다음 window 가 부른 거부는 센다.
 - **요구한 testnet이 언제나 받은 testnet은 아니다.** 임의 키워드를 받는
   커넥터는 그 요구를 삼킬 수 있다. `live doctor`가 확인된 것과 확인되지 않은
   것을 구분하니, 확인되지 않은 것은 모르는 것으로 다뤄라.

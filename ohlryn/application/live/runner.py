@@ -19,10 +19,12 @@ import asyncio
 import logging
 import math
 import signal
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
+from enum import Enum
 from pathlib import Path
 from typing import Any, Protocol, cast
 
@@ -99,6 +101,7 @@ from ohlryn.live import (
     EventSink,
     ExchangeOrder,
     ExchangePosition,
+    ExchangeRateLimited,
     ExecutionPolicy,
     ExecutionRepository,
     IExchange,
@@ -115,6 +118,44 @@ from ohlryn.live import (
 from ohlryn.models.trade import OrderType
 
 logger = logging.getLogger("ohlryn.live")
+
+#: How long the account observation stands down after the venue refuses it for
+#: asking too often. A venue counts request weight in one-minute windows and
+#: resets them on the minute, so a run that was refused has already spent the
+#: window it was refused in; a minute is what it takes for the next attempt to
+#: be asked of a fresh budget rather than of the same exhausted one. Asking
+#: again on the next tick would cost a refusal to learn what this one already
+#: said.
+_RATE_LIMIT_OBSERVATION_STAND_DOWN: float = 60.0
+
+
+#: How many successive stand-downs are still read as a busy minute. One: the
+#: refusal that follows a whole window of this run not asking at all was not
+#: drawn by this run's cadence, and an excuse with no ceiling is how an IP ban
+#: -- which a venue reports with the same code as congestion, and which lasts
+#: hours rather than seconds -- would keep an unaudited run trading forever.
+#: Past this, a refusal counts as the failed observation it has become, and
+#: the operator's own `account_observation_failure_threshold` decides the rest.
+_RATE_LIMIT_OBSERVATION_GRACE_WINDOWS: int = 1
+
+
+class AccountObservation(Enum):
+    """What this tick learned by asking the venue about the account.
+
+    Three states because two consumers want different halves of the answer.
+    Whether a tick may *admit new action* turns on having looked; whether it
+    may run its *defensive* path turns on nothing having gone wrong. A venue
+    that was merely busy separates those two for the first time, which a
+    boolean cannot say.
+    """
+
+    #: The venue answered and the evidence was applied.
+    FRESH = "fresh"
+    #: The venue refused for request rate, or the run is standing down from an
+    #: earlier such refusal. Nothing is wrong; nothing was looked at either.
+    DEFERRED = "deferred"
+    #: The reading did not happen and the reason was not congestion.
+    FAILED = "failed"
 
 
 def _unprojected_fill(coordinator: LiveExecutionCoordinator) -> Callable[[str], bool]:
@@ -292,6 +333,13 @@ class LiveApplication:
         self._unmanaged_orders = 0
         self._passive_recovered_orders = 0
         self._account_observation_failure_streak = 0
+        # When the account observation may be attempted again, on the monotonic
+        # clock, after the venue refused it for asking too often. `None` is
+        # "now"; it is never set by anything but a rate-limit refusal.
+        self._account_observation_stand_down_until: float | None = None
+        # Successive stand-downs with no reading in between. What bounds how
+        # long "the venue was busy" may go on being the answer.
+        self._account_observation_stand_downs = 0
         self._order_command_refusal_streak = 0
         self._external_order_ids: set[tuple[str, str, str]] = set()
         self._logged_position_evidence: dict[str, tuple[object, ...]] = {}
@@ -957,11 +1005,26 @@ class LiveApplication:
         coordinator: LiveExecutionCoordinator,
         ledger: LivePositionLedger,
     ) -> None:
-        """Refresh advisory account evidence once per strategy tick."""
+        """Refresh advisory account evidence once per strategy tick.
 
-        observed_positions = await self._composition.venue.get_positions()
+        Both reads are asked without the transport's rate-limit retry. The
+        retry is a sleep, and a sleep here is a sleep in the trading loop: a
+        tick that waits out a busy minute has missed the candle close it was
+        awake for, and a run whose entry signal fires seconds before a close
+        has no later chance at it. The evidence this gathers is advisory --
+        what the ledger holds is what the run trades on -- so going without it
+        for a tick costs a reading, and waiting for it costs the tick.
+        """
+
+        venue = self._composition.venue
+        # Both readings are taken before either is applied, so a refusal on the
+        # second one leaves the tick having changed nothing. Half-applying it
+        # would record a position reconciliation against a moment whose order
+        # book was never read, and nothing downstream can tell that from a tick
+        # that saw both.
+        observed_positions = await venue.get_positions(retry_rate_limit=False)
+        observed_orders = list(await venue.get_open_orders(retry_rate_limit=False))
         await self._reconcile_positions(coordinator, ledger, observed_positions)
-        observed_orders = list(await self._composition.venue.get_open_orders())
         self._remember_external_orders(coordinator, observed_orders)
 
     # ---- the loop --------------------------------------------------------
@@ -1168,6 +1231,126 @@ class LiveApplication:
             async with _venue_phase("setting newly selected instruments' margin and leverage"):
                 await self._bind_margin(venue)
 
+    async def _observe_account_if_due(
+        self,
+        coordinator: LiveExecutionCoordinator,
+        safety: LedgerSafetyRepository,
+        context: LiveContext,
+    ) -> AccountObservation:
+        """Gather this tick's advisory account evidence, and say what came of it.
+
+        Three outcomes, not two, because "the venue was busy" is not "this run
+        cannot see its account". A read that *failed* counts toward the
+        configured failure threshold. A read the venue *throttled* counts
+        toward nothing and stands the observation down for a minute: the
+        account is not in doubt, the minute's request budget was, and asking
+        again on the next tick would spend a refusal learning what this one
+        already said.
+
+        What the caller does with those is in :meth:`_tick`; the distinction
+        exists because the tick's two consumers want different halves of it.
+
+        The excuse is bounded, and that bound is the point. A venue reports an
+        hours-long IP ban with the same code it reports a busy minute with, so
+        an unbounded "the venue was busy" would let a run trade indefinitely
+        against an account nothing has audited. After
+        ``_RATE_LIMIT_OBSERVATION_GRACE_WINDOWS`` stand-downs with no reading
+        in between, a refusal stops being congestion: it is counted like any
+        other failed observation, *and* the ticks spent waiting out the next
+        stand-down report ``FAILED`` rather than ``DEFERRED``. That second half
+        is what makes the bound hold on a default config, where
+        ``account_observation_failure_threshold`` is omitted and no streak ever
+        trips anything. It also means this run keeps standing down rather than
+        asking again every tick -- a banned IP is not made less banned by being
+        asked, and on some venues repetition is what extends the ban.
+
+        One consequence worth stating: because a refusal only happens once per
+        stand-down, that threshold counts *windows* for this failure kind where
+        it counts ticks for every other one.
+        """
+
+        stand_down_until = self._account_observation_stand_down_until
+        if stand_down_until is not None:
+            if time.monotonic() < stand_down_until:
+                # While the excuse holds, this is a tick that chose not to
+                # look. Once it is spent it is a tick that cannot see the
+                # account, and waiting does not make that less true -- so the
+                # ticks between refusals say so too. Otherwise a banned run
+                # would report itself reconciled for 59 of every 60 seconds,
+                # and the only thing left standing between it and trading blind
+                # for the length of the ban would be a threshold the operator
+                # is free to omit.
+                return (
+                    AccountObservation.DEFERRED
+                    if self._spending_the_congestion_excuse()
+                    else AccountObservation.FAILED
+                )
+            self._account_observation_stand_down_until = None
+            logger.info("asking the venue about the account again after its rate-limit refusal")
+
+        try:
+            await self._observe_account(coordinator, context.ledger)
+        except ExchangeRateLimited as refusal:
+            self._account_observation_stand_downs += 1
+            self._account_observation_stand_down_until = (
+                time.monotonic() + _RATE_LIMIT_OBSERVATION_STAND_DOWN
+            )
+            if self._spending_the_congestion_excuse():
+                # Said out loud rather than swallowed: an audit that quietly
+                # stopped running is the failure this whole path exists to
+                # avoid. The streak is left exactly as it was -- neither
+                # raised, because congestion is not evidence the account cannot
+                # be seen, nor cleared, because it is not evidence that it can.
+                logger.warning(
+                    "the venue refused this tick's account observation for request rate (%s); "
+                    "standing down for %.0fs instead of waiting inside the tick",
+                    refusal,
+                    _RATE_LIMIT_OBSERVATION_STAND_DOWN,
+                )
+                return AccountObservation.DEFERRED
+            logger.warning(
+                "the venue has now refused the account observation in %d successive request-rate "
+                "windows; this run has not seen its account for %.0fs and stops calling that "
+                "congestion",
+                self._account_observation_stand_downs,
+                self._account_observation_stand_downs * _RATE_LIMIT_OBSERVATION_STAND_DOWN,
+            )
+            await self._count_account_observation_failure(safety)
+            return AccountObservation.FAILED
+        except Exception:
+            logger.exception("live account observation failed for this tick")
+            await self._count_account_observation_failure(safety)
+            return AccountObservation.FAILED
+
+        self._account_observation_failure_streak = 0
+        self._account_observation_stand_downs = 0
+        return AccountObservation.FRESH
+
+    def _spending_the_congestion_excuse(self) -> bool:
+        """Whether "the venue was busy" is still an answer this run will accept."""
+
+        return self._account_observation_stand_downs <= _RATE_LIMIT_OBSERVATION_GRACE_WINDOWS
+
+    async def _count_account_observation_failure(self, safety: LedgerSafetyRepository) -> None:
+        """Hold one more tick against the threshold the operator configured.
+
+        Counting only. Each caller has already said in its own words what went
+        wrong, because a rate-limit refusal and a dead endpoint do not read the
+        same to an operator even though they count the same here.
+        """
+
+        self._account_observation_failure_streak += 1
+        threshold = self._composition.config.runtime.account_observation_failure_threshold
+        if threshold == self._account_observation_failure_streak:
+            await self._trip_safety(
+                safety,
+                trigger="account-observation-failures",
+                reason=(
+                    f"account observation failed {threshold} consecutive "
+                    f"time{'s' if threshold != 1 else ''}"
+                ),
+            )
+
     async def _tick(
         self,
         coordinator: LiveExecutionCoordinator,
@@ -1175,25 +1358,22 @@ class LiveApplication:
         context: LiveContext,
         now: datetime,
     ) -> None:
-        reconciliation_ready = True
-        try:
-            await self._observe_account(coordinator, context.ledger)
-        except Exception:
-            reconciliation_ready = False
-            self._account_observation_failure_streak += 1
-            logger.exception("live account observation failed for this tick")
-            threshold = self._composition.config.runtime.account_observation_failure_threshold
-            if threshold == self._account_observation_failure_streak:
-                await self._trip_safety(
-                    safety,
-                    trigger="account-observation-failures",
-                    reason=(
-                        f"account observation failed {threshold} consecutive "
-                        f"time{'s' if threshold != 1 else ''}"
-                    ),
-                )
-        else:
-            self._account_observation_failure_streak = 0
+        observation = await self._observe_account_if_due(coordinator, safety, context)
+        # "This tick looked at the venue and liked what it saw." It is what
+        # gates admitting new action: order reconciliation below, and the
+        # operator's queue at the end, which claims lifecycle requests only
+        # while it is false. A deferred reading has not looked, so it does not
+        # qualify -- an operator's manual entry waits for a tick that did.
+        reconciliation_ready = observation is AccountObservation.FRESH
+        # The defensive half asks a different question: not "did we look" but
+        # "did something go wrong". Congestion is not something going wrong.
+        # What risk convergence acts on is the ledger, which fills keep current
+        # over the stream; the evidence gathered above is classified and
+        # recorded and never consumed by it. Standing it down would disarm a
+        # run's stops exactly during venue congestion -- when a local stop is
+        # most likely to be the thing that matters -- to avoid a reduce-only
+        # order the venue would refuse on its own.
+        risk_convergence_ready = observation is not AccountObservation.FAILED
 
         try:
             if self._composition.gate.orders_enabled:
@@ -1211,6 +1391,9 @@ class LiveApplication:
                 await self._observe(coordinator)
         except Exception:
             reconciliation_ready = False
+            # Unlike congestion, this one *is* something going wrong, and it is
+            # wrong in the aggregate the closures read.
+            risk_convergence_ready = False
             logger.exception("live order reconciliation failed for this tick")
 
         await self._converge_safety(coordinator, safety)
@@ -1225,7 +1408,7 @@ class LiveApplication:
         )
         self._live_context = tick_context
         await self._refresh_risk(tick_context)
-        if reconciliation_ready:
+        if risk_convergence_ready:
             await self._converge_risk(coordinator, safety, tick_context)
         if self._operator_control is not None:
             await self._operator_control.consume(

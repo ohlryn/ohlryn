@@ -27,6 +27,7 @@ from ohlryn.live import (
     DefinitiveOrderRejection,
     ExchangePositionDirection,
     ExchangePositionSide,
+    ExchangeRateLimited,
     InvalidClientOrderIdentity,
     MarginMode,
     ObservedCostEvent,
@@ -484,7 +485,67 @@ async def test_a_refusal_that_retrying_cannot_fix_is_raised_immediately() -> Non
         await client.get_positions()
 
     assert caught.value.code == -1121
+    assert not isinstance(caught.value, ExchangeRateLimited)
     assert len(session.requests) == 1
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        error(-1003, "Too many requests."),
+        error(-1008, "Server is currently overloaded."),
+        # A gateway ban answers before the body is written, so the status is
+        # the only thing that says what happened.
+        FakeResponse({"msg": "Way too many requests"}, status=429),
+        FakeResponse({"msg": "Banned until 1700000000"}, status=418),
+    ],
+)
+async def test_a_refusal_about_request_rate_names_itself_as_one(
+    response: FakeResponse,
+) -> None:
+    """A caller on a clock has to tell congestion from a run that went blind.
+
+    It cannot do that by comparing numbers -- it runs against more than one
+    venue, and the numbers are each venue's own -- so the connector is what
+    names this refusal.
+    """
+
+    client, session = client_with(response)
+
+    with pytest.raises(ExchangeRateLimited):
+        await client.get_positions(retry_rate_limit=False)
+
+    assert len(session.requests) == 1
+
+
+async def test_too_many_new_orders_is_not_a_reason_to_skip_an_observation() -> None:
+    """-1015 bounds new orders, and an observation is not one.
+
+    Reading it as request-rate exhaustion would have a run stand its account
+    audit down because an order was refused, which is one budget's ceiling
+    being read off the other's.
+    """
+
+    client, _ = client_with(error(-1015, "Too many new orders."), [position_row()])
+
+    (position,) = await client.get_positions()
+
+    assert position.symbol == "BTCUSDT"
+
+
+async def test_a_throttled_conditional_book_is_not_reported_as_a_smaller_book() -> None:
+    """Stops live on their own endpoint, and that endpoint can be the refused one.
+
+    Answering with the ordinary half alone would tell a caller that this run's
+    resting stop-losses are gone, which is the opposite of what happened.
+    """
+
+    client, session = client_with([order_row(timeInForce="GTX")], error(-1003))
+
+    with pytest.raises(ExchangeRateLimited):
+        await client.get_open_orders(retry_rate_limit=False)
+
+    assert len(session.requests) == 2
 
 
 async def test_a_low_priority_caller_can_decline_to_wait_out_a_rate_limit() -> None:

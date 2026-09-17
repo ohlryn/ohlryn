@@ -57,7 +57,7 @@ class BareVenue(IExchange):
     async def get_balance(self) -> dict[str, AccountBalance]:
         return {}
 
-    async def get_positions(self) -> list[ExchangePosition]:
+    async def get_positions(self, *, retry_rate_limit: bool = True) -> list[ExchangePosition]:
         return []
 
     async def get_position(self, symbol: str) -> ExchangePosition | None:
@@ -78,7 +78,9 @@ class BareVenue(IExchange):
     async def cancel_all_open_orders(self, symbol: str) -> dict[str, Any]:
         return {}
 
-    async def get_open_orders(self, symbol: str | None = None) -> list[ExchangeOrder]:
+    async def get_open_orders(
+        self, symbol: str | None = None, *, retry_rate_limit: bool = True
+    ) -> list[ExchangeOrder]:
         return []
 
     async def get_order(self, *args: Any, **kwargs: Any) -> ExchangeOrder | None:
@@ -143,6 +145,36 @@ async def test_the_read_only_strategy_view_preserves_account_cash_flow_reads() -
     flows = await ReadOnlyExchange(CashFlowVenue()).get_account_cash_flows(*_WINDOW)
 
     assert [(flow.kind, flow.amount) for flow in flows] == [(AccountCashFlowKind.DEPOSIT, 100)]
+
+
+async def test_the_read_only_strategy_view_forwards_the_fail_fast_account_reads() -> None:
+    """A read-only run ticks through this view, so dropping the flag restores the sleep.
+
+    The wrapper redeclares every method rather than forwarding by attribute,
+    which is what keeps the writing half unreachable -- and also what makes a
+    silently dropped keyword possible.
+    """
+
+    from ohlryn.application.live.orders import ReadOnlyExchange
+
+    asked: list[bool] = []
+
+    class AskingVenue(BareVenue):
+        async def get_positions(self, *, retry_rate_limit: bool = True) -> list[ExchangePosition]:
+            asked.append(retry_rate_limit)
+            return []
+
+        async def get_open_orders(
+            self, symbol: str | None = None, *, retry_rate_limit: bool = True
+        ) -> list[ExchangeOrder]:
+            asked.append(retry_rate_limit)
+            return []
+
+    view = ReadOnlyExchange(AskingVenue())
+    await view.get_positions(retry_rate_limit=False)
+    await view.get_open_orders(retry_rate_limit=False)
+
+    assert asked == [False, False]
 
 
 async def test_the_refusal_names_the_venue_even_if_it_never_set_one() -> None:

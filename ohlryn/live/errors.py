@@ -10,6 +10,12 @@ invented enum would either lose the code an operator needs to look up or
 require this package to keep a translation table current with two changelogs.
 So the taxonomy is shared and the codes are not: callers that handle a specific
 refusal match on the venue subclass and its ``code``.
+
+The exception is :class:`ExchangeRateLimited`, and it is an exception because
+the caller that needs it is the one furthest from the codes. A trading loop has
+to tell "the venue is busy" from "this run cannot see its account" on every
+venue it runs against, and it would learn nothing useful from being handed two
+numbers to compare against.
 """
 
 from __future__ import annotations
@@ -64,16 +70,41 @@ class ExchangeAPIError(LiveError):
         self.endpoint = endpoint
 
 
+class ExchangeRateLimited(ExchangeAPIError):
+    """A refusal about how often the caller asked, not about the account.
+
+    This is the one refusal whose subject is the caller's cadence rather than
+    the venue's answer, and the two need opposite reactions. A read that failed
+    means the run cannot see the account and has to say so. A read the venue
+    throttled means the run asked during a busy minute; the account is fine,
+    and what it should do is ask again later.
+
+    So this one refusal is in the shared taxonomy while the codes stay venue
+    specific, for the reason stated above: no caller above a connector should
+    have to carry a table of which number each venue spells "too often" with,
+    and a caller that guessed wrong would count venue congestion as a run that
+    had gone blind.
+    """
+
+
 class BinanceAPIError(ExchangeAPIError):
     """A refusal from Binance USDⓈ-M futures."""
 
     venue = "binance"
 
 
+class BinanceRateLimited(BinanceAPIError, ExchangeRateLimited):
+    """Binance refused for request weight or for an IP ban that follows one."""
+
+
 class BybitAPIError(ExchangeAPIError):
     """A refusal from Bybit V5."""
 
     venue = "bybit"
+
+
+class BybitRateLimited(BybitAPIError, ExchangeRateLimited):
+    """Bybit refused for request rate."""
 
 
 class OrderSubmissionError(LiveError):
@@ -97,9 +128,12 @@ class AmbiguousOrderSubmission(OrderSubmissionError):
 __all__ = [
     "AmbiguousOrderSubmission",
     "BinanceAPIError",
+    "BinanceRateLimited",
     "BybitAPIError",
+    "BybitRateLimited",
     "DefinitiveOrderRejection",
     "ExchangeAPIError",
+    "ExchangeRateLimited",
     "InvalidClientOrderIdentity",
     "LiveDependencyError",
     "LiveError",

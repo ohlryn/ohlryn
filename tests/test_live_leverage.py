@@ -23,7 +23,7 @@ class Venue:
         self.maximum = 20
         self.on_change = None
 
-    async def get_positions(self):
+    async def get_positions(self, *, retry_rate_limit=True):
         return self.positions
 
     async def get_open_orders_strict(self, symbol=None):

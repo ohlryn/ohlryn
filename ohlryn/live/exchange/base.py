@@ -181,8 +181,17 @@ class IExchange(ABC):
         """Every balance the venue reports, keyed by currency."""
 
     @abstractmethod
-    async def get_positions(self) -> list[ExchangePosition]:
-        """Every open position on the account."""
+    async def get_positions(self, *, retry_rate_limit: bool = True) -> list[ExchangePosition]:
+        """Every open position on the account.
+
+        ``retry_rate_limit=False`` is how a caller on a clock asks for a
+        refusal instead of a wait. A connector that answers a "you asked too
+        often" refusal by sleeping and asking again is holding whatever called
+        it, and the caller holding the trading loop cannot afford that: a tick
+        that waits out a busy minute has missed the candle it was awake for.
+        Such a caller catches :class:`~ohlryn.live.errors.ExchangeRateLimited`
+        and goes without the reading rather than without the tick.
+        """
 
     @abstractmethod
     async def get_position(self, symbol: str) -> ExchangePosition | None:
@@ -304,8 +313,16 @@ class IExchange(ABC):
         """Cancel every open order on a symbol."""
 
     @abstractmethod
-    async def get_open_orders(self, symbol: str | None = None) -> list[ExchangeOrder]:
-        """Open orders, for one symbol or the whole account."""
+    async def get_open_orders(
+        self, symbol: str | None = None, *, retry_rate_limit: bool = True
+    ) -> list[ExchangeOrder]:
+        """Open orders, for one symbol or the whole account.
+
+        ``retry_rate_limit`` means what it means on :meth:`get_positions`, and
+        for the same caller: these two reads are what a tick asks the venue
+        about the account, so they are the two a tick has to be able to ask
+        without being put to sleep.
+        """
 
     async def get_open_orders_strict(self, symbol: str | None = None) -> list[ExchangeOrder]:
         """Return complete regular and conditional open orders, or raise."""

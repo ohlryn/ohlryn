@@ -22,6 +22,7 @@ from ohlryn.live import (
     DefinitiveOrderRejection,
     ExchangePositionDirection,
     ExchangePositionSide,
+    ExchangeRateLimited,
     InvalidClientOrderIdentity,
     LiveError,
     MarginMode,
@@ -369,6 +370,56 @@ async def test_low_priority_rate_limit_refusal_does_not_retry() -> None:
         )
 
     assert len(session.requests) == 1
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        FakeResponse({"retCode": 10006, "retMsg": "Too many visits"}),
+        # Bybit also refuses before the body, and 403 alone does not say why.
+        FakeResponse({"retMsg": "access too frequent"}, status=403),
+    ],
+)
+async def test_a_refusal_about_request_rate_names_itself_as_one(
+    response: FakeResponse,
+) -> None:
+    """The venue knows which of its numbers means "too often"; a caller does not."""
+
+    client, session = client_with(response)
+
+    with pytest.raises(ExchangeRateLimited):
+        await client.get_positions(retry_rate_limit=False)
+
+    assert len(session.requests) == 1
+
+
+async def test_a_gateway_429_is_congestion_even_without_the_error_envelope() -> None:
+    """A gateway refuses before Bybit does, so it writes prose and no `retCode`.
+
+    This is the shape the connector's own fallback builds from an unparseable
+    body. Requiring the venue's wording here would leave the commonest
+    HTTP-level throttle counting as an account this run cannot see.
+    """
+
+    client, _ = client_with(
+        FakeResponse({"retCode": 429, "retMsg": "Too Many Requests"}, status=429)
+    )
+
+    with pytest.raises(ExchangeRateLimited):
+        await client.get_positions(retry_rate_limit=False)
+
+
+async def test_a_forbidden_request_is_not_mistaken_for_congestion() -> None:
+    """403 is also what a key without the permission gets, and that never eases."""
+
+    client, _ = client_with(
+        FakeResponse({"retCode": 10005, "retMsg": "Permission denied"}, status=403)
+    )
+
+    with pytest.raises(BybitAPIError) as caught:
+        await client.get_positions(retry_rate_limit=False)
+
+    assert not isinstance(caught.value, ExchangeRateLimited)
 
 
 async def test_commission_ledger_rate_limit_refuses_once_for_low_priority_defer() -> None:

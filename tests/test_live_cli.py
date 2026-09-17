@@ -61,7 +61,7 @@ class DemoVenue(IExchange):
     async def set_leverage(self, symbol, leverage): return None
     async def set_margin_mode(self, symbol, margin_mode): return None
     async def get_balance(self): return {}
-    async def get_positions(self): return []
+    async def get_positions(self, *, retry_rate_limit=True): return []
     async def get_position(self, symbol): return None
 
     async def fetch_ohlcv(self, symbol, timeframe, limit=1000, since=None):
@@ -92,7 +92,7 @@ class DemoVenue(IExchange):
         self.calls.append("cancel_all_open_orders")
         raise AssertionError("the demo venue must never be asked to write")
 
-    async def get_open_orders(self, symbol=None): return []
+    async def get_open_orders(self, symbol=None, *, retry_rate_limit=True): return []
     async def get_order(self, symbol, order_id=None, client_order_id=None): return None
     async def get_orders(self, symbol, start_date=None, end_date=None, limit=500): return []
     async def get_executions(self, symbol, order_id): return []

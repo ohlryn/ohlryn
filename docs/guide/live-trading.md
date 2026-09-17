@@ -194,7 +194,7 @@ example directory. Its demo connector is offline and orders stay disabled:
 | `venue.testnet` | Ask the connector for its rehearsal endpoint. A connector that cannot be asked for one refuses rather than quietly using the live one |
 | `strategies[]` | One strategy each, stated inline in this same document |
 | `runtime.orders` | `disabled` (the default) or `enabled`. `enabled` also needs every strategy to name a `verified_run` that still matches |
-| `runtime.safety.account_observation_failure_threshold` | Optional consecutive account-observation failures before an automatic entry halt. Omit it to disable this trigger |
+| `runtime.safety.account_observation_failure_threshold` | Optional consecutive account-observation failures before an automatic entry halt. Omit it to disable this trigger. The first read the venue refuses for request rate is not one of these: it says the minute was busy, not that the account cannot be seen, and the run stands the reading down for a minute instead of counting it. A refusal drawn by the *next* window counts like any other failure, so an IP ban — which venues report with the same code — still reaches this threshold. Note the unit: because a refusal happens once per stand-down, this threshold counts one-minute windows for that failure kind where it counts ticks for every other one. A run whose excuse is spent also reports itself unreconciled on every tick until it sees the account again, which is the part that does not depend on this setting being present |
 | `runtime.safety.order_command_refusal_threshold` | Optional consecutive routed order-command refusals before an automatic entry halt. Omit it to disable this trigger |
 | `runtime.plugins.repository` | Your own `ExecutionRepository`, instead of the portable file one |
 | `runtime.plugins.event_sink` | Your own `EventSink`, instead of the portable JSONL log |
@@ -911,7 +911,11 @@ Being honest about the edge of the evidence is part of the contract:
   account. A connector may fan `get_open_orders` out to ordinary and
   conditional-order endpoints. This is in addition to the per-owned-open-order
   reads above; choose `tick_interval_seconds` with the venue's rate limits in
-  mind.
+  mind. These two reads are made without the transport's rate-limit retry, so
+  a busy venue costs the tick its evidence rather than its schedule; the first
+  refusal for request rate stands the pair down for a minute and is logged
+  rather than counted toward the account-observation threshold, and a refusal
+  in the window after that is counted.
 - **A testnet that is asked for is not always a testnet that was given.** A
   connector that accepts arbitrary keyword arguments can swallow the request.
   `live doctor` distinguishes confirmed from unconfirmed; treat unconfirmed as
