@@ -306,7 +306,7 @@ def test_server_rejects_non_finite_poll_intervals(tmp_path) -> None:
         hosted_app("canary", tmp_path, poll_interval_seconds=float("nan"))
 
 
-def test_performance_is_a_registered_runtime_read_model_with_explicit_availability(
+def test_performance_is_a_served_runtime_read_model_with_explicit_availability(
     tmp_path,
 ) -> None:
     runtime = tmp_path / "private-runtime"

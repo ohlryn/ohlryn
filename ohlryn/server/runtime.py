@@ -1,0 +1,63 @@
+"""The one runtime this server answers for, fixed when the server is assembled."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable, Mapping
+from pathlib import Path
+from typing import Any
+
+from ohlryn.application.live.monitoring import RuntimeMonitorSource
+from ohlryn.application.live.observation import LiveObservationSource
+
+_RUNTIME_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+
+
+class ServedRuntime:
+    """The only runtime one isolated observation server process answers for.
+
+    Named for what happens: this server serves this runtime. It was
+    `RegisteredRuntime`, which named a registration step -- and there is none,
+    nor a registry of several. A name that carries a mechanism the code does not
+    have sends the next reader looking for it.
+
+    Everything the server may ask that run, in one place. It held half of it --
+    the observation and market sources -- while the rest travelled as loose
+    arguments beside it, through `create_app` and on into the console routes. So
+    the type that exists to say "this is the run we answer for" did not actually
+    hold the run, and a caller could hand over three of four pieces without
+    anything noticing.
+    """
+
+    __slots__ = ("analyzed_rows", "current", "id", "market", "path", "reader")
+
+    def __init__(
+        self,
+        runtime_id: str,
+        path: Path,
+        observations: LiveObservationSource,
+        market: RuntimeMonitorSource,
+        *,
+        current: Callable[[], Mapping[str, Any] | None] | None = None,
+        analyzed_rows: Callable[..., list[dict[str, Any]] | None] | None = None,
+    ) -> None:
+        if not _RUNTIME_ID.fullmatch(runtime_id):
+            raise ValueError(
+                "runtime id must be 1-64 ASCII letters, digits, underscores, or hyphens"
+            )
+        self.id = runtime_id
+        self.path = Path(path).resolve()
+        # Both come from the run itself. There is no reader of last resort: a
+        # server that could fall back to files would answer for a runtime it
+        # does not host, and it would answer it stale.
+        self.reader = observations
+        self.market = market
+        # What the last completed tick left, and the run's own answer for one
+        # instrument's analysed candles. Only the console routes read these, and
+        # only a deployment that serves a screen supplies them -- which is why
+        # they are optional here and required there.
+        self.current = current
+        self.analyzed_rows = analyzed_rows
+
+
+__all__ = ["ServedRuntime"]

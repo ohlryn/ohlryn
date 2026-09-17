@@ -129,7 +129,7 @@ Force rebalance와 backtest 실행은 이번 운영자 slice에 포함되지 않
 **이것은 공개 API가 아니다.** 그 화면의 뷰다 — `is_running`·`position_side`·
 `unrealized_pnl_pct`·`sl_exited`는 run이 무엇인지가 아니라 대시보드가 무엇을 그려야
 하는지를 말한다. `ohlryn.server.console`의 어떤 것도 `ohlryn.server`에서 export하지
-않으며, 공개 표면은 `create_app`·`SnapshotDTO`·`RegisteredRuntime`·
+않으며, 공개 표면은 `create_app`·`SnapshotDTO`·`ServedRuntime`·
 `require_operator` 넷 그대로다. 외부 소비자에게 이 경로·필드 이름·값의 안정성을
 약속하지 않는다 — 화면이 바뀌면 함께 바뀐다. run 자체는
 `/api/v1/snapshot`·`/api/v1/market`·`/api/v1/performance`로 읽는다.

@@ -180,7 +180,7 @@ build against it:
 The third row is deliberate. `is_running`, `position_side` and
 `unrealized_pnl_pct` state what that console needs to draw, not what the run is,
 and nothing serving them is exported from `ohlryn.server` — whose public surface
-is `create_app`, `SnapshotDTO`, `RegisteredRuntime` and `require_operator`.
+is `create_app`, `SnapshotDTO`, `ServedRuntime` and `require_operator`.
 Read the run itself through the observation API.
 
 The console is **not** read-only, which is why it is not called a dashboard: a

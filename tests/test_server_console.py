@@ -191,15 +191,44 @@ def path_of(runtime):
     return runtime[0]
 
 
+def registered_for(path, **overrides):
+    """The run these routes answer for, as the deployment hands it over.
+
+    One object rather than four arguments, so a case that wants to change one
+    piece of the run says which piece.
+    """
+
+    from ohlryn.server.runtime import ServedRuntime
+
+    fields = {
+        "current": lambda: _CURRENT["document"],
+        "analyzed_rows": _SOURCES["analyzed_rows"],
+        **overrides,
+    }
+    return ServedRuntime(
+        "fixture-runtime",
+        # 설정 문서가 말하는 그 디렉터리다. 추측하면 픽스처가 옮겨질 때 조용히
+        # 다른 곳을 가리킨다.
+        json.loads(path.read_text())["runtime"]["directory"],
+        fields.pop("observations", _SOURCES["observations"]),
+        fields.pop("market", _SOURCES["market"]),
+        **fields,
+    )
+
+
 def client_for(path, **kwargs):
     from ohlryn.server.console import create_router
 
-    kwargs.setdefault("current", lambda: _CURRENT["document"])
-    kwargs.setdefault("observations", _SOURCES["observations"])
-    kwargs.setdefault("market", _SOURCES["market"])
-    kwargs.setdefault("analyzed_rows", _SOURCES["analyzed_rows"])
+    registered = kwargs.pop("registered", None) or registered_for(
+        path,
+        **{
+            k: kwargs.pop(k)
+            for k in ("current", "observations", "market", "analyzed_rows")
+            if k in kwargs
+        },
+    )
     app = FastAPI()
-    app.include_router(create_router(path, **kwargs))
+    app.include_router(create_router(path, registered=registered, **kwargs))
     return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
 
 
@@ -1600,7 +1629,7 @@ def test_owning_the_screen_did_not_publish_it():
     import ohlryn.server as server
 
     assert sorted(server.__all__) == [
-        "RegisteredRuntime",
+        "ServedRuntime",
         "SnapshotDTO",
         "create_app",
         "require_operator",
@@ -1879,3 +1908,39 @@ async def test_serving_the_screen_without_the_runs_rows_is_refused_at_assembly(r
     create_app(
         "fixture-runtime", root, observations=common["observations"], market=common["market"]
     )
+
+
+@pytest.mark.asyncio
+async def test_the_app_hands_the_console_the_whole_run(runtime):
+    """조립이 run 의 네 조각을 하나로 담는다.
+
+    `ServedRuntime` 은 "이 서버가 답하는 run" 을 뜻하는데 절반만 들고 있었고,
+    나머지 절반은 그 옆을 따라 느슨한 인자로 흘렀다. 그래서 세 조각만 건네도
+    아무 계층도 알아채지 못했다. 여기서 고정하는 것은 조립이 넷 다 담는다는
+    것이다 -- 빠지면 화면이 조용히 줄어드는 자리이므로, 그 사실을 화면 응답이
+    아니라 조립 결과에서 본다.
+    """
+
+    from ohlryn.server.app import create_app
+
+    path, root, _now = runtime
+
+    def accessor(strategy_id, instrument_id, *, since=None, limit=0):
+        return []
+
+    app = create_app(
+        "fixture-runtime",
+        root,
+        observations=_SOURCES["observations"],
+        market=_SOURCES["market"],
+        bot_config=path,
+        workspace=path.parent,
+        current=lambda: _CURRENT["document"],
+        analyzed_rows=accessor,
+    )
+
+    registered = app.state.served_runtime
+    assert registered.reader is _SOURCES["observations"]
+    assert registered.market is _SOURCES["market"]
+    assert registered.analyzed_rows is accessor
+    assert registered.current is not None and registered.current() is _CURRENT["document"]

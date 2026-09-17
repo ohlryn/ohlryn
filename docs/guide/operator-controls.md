@@ -147,7 +147,7 @@ does not carry them at all.
 `position_side`, `unrealized_pnl_pct` and `sl_exited` state what a dashboard
 needs to draw, not what the run is. Nothing in `ohlryn.server.console` is
 exported from `ohlryn.server`, whose public surface stays `create_app`,
-`SnapshotDTO`, `RegisteredRuntime` and `require_operator`. No stability is
+`SnapshotDTO`, `ServedRuntime` and `require_operator`. No stability is
 promised to an outside consumer for these paths, these field names or these
 values -- they move when the screen moves. Read the run itself through
 `/api/v1/snapshot`, `/api/v1/market` and `/api/v1/performance`.

@@ -36,7 +36,7 @@ from ohlryn.server.dto import (
     delta_between,
 )
 from ohlryn.server.operator_auth import OperatorAuthorization
-from ohlryn.server.registry import RegisteredRuntime
+from ohlryn.server.runtime import ServedRuntime
 
 
 def _validated_browser_origins(origins: Iterable[str]) -> tuple[str, ...]:
@@ -184,9 +184,16 @@ def create_app(
     if access_token is not None:
         challenges.append("Bearer")
     browser_origins = _validated_browser_origins(allowed_origins)
-    runtime = RegisteredRuntime(runtime_id, runtime_path, observations, market)
+    runtime = ServedRuntime(
+        runtime_id,
+        runtime_path,
+        observations,
+        market,
+        current=current,
+        analyzed_rows=analyzed_rows,
+    )
     app = FastAPI(title="Ohlryn observation API", version="1")
-    app.state.registered_runtime = runtime
+    app.state.served_runtime = runtime
     app.state.poll_interval_seconds = poll_interval_seconds
     app.state.monitor_auth_enabled = authentication_enabled
     if writes_enabled:
@@ -319,13 +326,9 @@ def create_app(
         app.include_router(
             create_router(
                 bot_config,
-                runtime_directory=runtime_path,
+                registered=runtime,
                 workspace=workspace,
                 reference_directory=reference_directory,
-                current=current,
-                observations=observations,
-                market=market,
-                analyzed_rows=analyzed_rows,
             )
         )
 

@@ -56,6 +56,7 @@ from ohlryn.server.console.operator import (
 )
 from ohlryn.server.console.risk import read_reference_status
 from ohlryn.server.console.stats import ObservedCosts, performance, position, trade_history
+from ohlryn.server.runtime import ServedRuntime
 
 #: How a request reaches one instrument's analysed candles. The run answers it
 #: on demand rather than publishing the rows: they used to ride along in the
@@ -512,23 +513,24 @@ class _Runtime:
 def create_router(
     config_path: Path,
     *,
-    runtime_directory: Path | None = None,
+    registered: ServedRuntime,
     workspace: Path | None = None,
     reference_directory: Path | None = None,
-    current: Callable[[], Mapping[str, Any] | None] | None = None,
-    observations: Any,
-    market: Any,
-    analyzed_rows: AnalyzedRows | None = None,
 ) -> APIRouter:
-    """Attach to an authenticated observer; no standalone app/auth bypass is supplied."""
+    """Attach to an authenticated observer; no standalone app/auth bypass is supplied.
+
+    `registered` is the run this server answers for, whole. It used to arrive as
+    four separate arguments beside a type that already held two of them, which
+    let a caller hand over some of a run and none of the layers notice.
+    """
     runtime = _Runtime(
         Path(config_path),
-        runtime_directory,
+        registered.path,
         workspace,
-        current,
-        observations,
-        market,
-        analyzed_rows,
+        registered.current,
+        registered.reader,
+        registered.market,
+        registered.analyzed_rows,
     )
     router = APIRouter(prefix="/api/v1/console")
 
