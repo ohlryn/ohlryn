@@ -334,8 +334,8 @@ def test_a_universe_the_candle_directory_cannot_fill_is_named(tmp_path: Path) ->
 def test_the_same_strategy_object_serves_both_engines(tmp_path: Path) -> None:
     """이 프레임워크의 주장을 한 줄로 고정한다."""
 
-    from ohlryn.application.allocation.dry_run import load_strategy as load_for_live
-    from ohlryn.application.allocation.dry_run import read_request as read_live
+    from ohlryn.application.allocation.document import load_strategy as load_for_live
+    from ohlryn.application.allocation.document import read_request as read_live
     from ohlryn.backtest.allocation.run import execute, load_price_data
     from ohlryn.backtest.allocation.run import load_strategy as load_for_backtest
     from ohlryn.backtest.allocation.run import read_request as read_backtest

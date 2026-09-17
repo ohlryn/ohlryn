@@ -251,6 +251,31 @@ def build_parser() -> argparse.ArgumentParser:
     )
     live_allocation.set_defaults(func=run_allocation_dry_run_command)
 
+    live_submit = live_commands.add_parser(
+        "allocation-submit",
+        help="Submit the orders one confirmed allocation plan asked for.",
+        description=(
+            "Plans exactly as the dry-run does, then submits -- but only if the "
+            "plan it computes still matches the intent hash you confirmed. That "
+            "hash digests the account and the policy the plan was built from, so "
+            "a mismatch means the account moved and the plan you read no longer "
+            "applies. Submission stops at the first order that does not land."
+        ),
+    )
+    live_submit.add_argument(
+        "--config",
+        required=True,
+        type=Path,
+        help="The same document the dry-run takes, plus plan.limit_offset_pct.",
+    )
+    live_submit.add_argument(
+        "--confirm",
+        required=True,
+        metavar="INTENT_HASH",
+        help="The intent hash printed by the dry-run you are acting on.",
+    )
+    live_submit.set_defaults(func=run_allocation_submit_command)
+
     live_safety = live_commands.add_parser(
         "safety",
         help="Inspect or change the local runtime entry-permission latch.",
@@ -490,11 +515,46 @@ def run_allocation_dry_run_command(args: argparse.Namespace) -> int:
 
     import asyncio
 
-    from ohlryn.application.allocation.dry_run import (
-        AllocationDryRunError,
-        execute,
+    from ohlryn.application.allocation.document import (
+        AllocationDocumentError,
         load_strategy,
         read_request,
+    )
+    from ohlryn.application.allocation.dry_run import execute, render
+
+    _route_diagnostics_to_stderr()
+    print(f"Ohlryn {__version__}")
+    try:
+        request = read_request(args.config)
+        strategy = load_strategy(request)
+    except AllocationDocumentError as exc:
+        print(f"allocation error: {exc}", file=sys.stderr)
+        return 2
+    try:
+        plan, snapshot, masked_account = asyncio.run(execute(request, strategy))
+    except Exception as exc:  # noqa: BLE001 - the operator needs the sentence
+        print(f"allocation error: {exc}", file=sys.stderr)
+        return 1
+    print(render(plan, snapshot, masked_account))
+    return 0
+
+
+def run_allocation_submit_command(args: argparse.Namespace) -> int:
+    """Submit one confirmed allocation plan. This one places real orders."""
+
+    import asyncio
+
+    from ohlryn.application.allocation.document import (
+        AllocationDocumentError,
+        read_request,
+    )
+    from ohlryn.application.allocation.document import (
+        load_strategy as load_allocation,
+    )
+    from ohlryn.application.allocation.submit import (
+        AllocationSubmitError,
+        AllocationSubmitStopped,
+        execute,
         render,
     )
 
@@ -502,16 +562,40 @@ def run_allocation_dry_run_command(args: argparse.Namespace) -> int:
     print(f"Ohlryn {__version__}")
     try:
         request = read_request(args.config)
-        strategy = load_strategy(request)
-    except AllocationDryRunError as exc:
+        strategy = load_allocation(request)
+    except AllocationDocumentError as exc:
         print(f"allocation error: {exc}", file=sys.stderr)
         return 2
     try:
-        plan, masked_account = asyncio.run(execute(request, strategy))
-    except Exception as exc:  # noqa: BLE001 - the operator needs the sentence
-        print(f"allocation error: {exc}", file=sys.stderr)
+        plan, masked_account, sent = asyncio.run(execute(request, strategy, confirm=args.confirm))
+    except AllocationSubmitError as exc:
+        # Nothing was sent. This is the arm that refuses before acting.
+        print(f"allocation submit refused: {exc}", file=sys.stderr)
+        return 2
+    except AllocationSubmitStopped as exc:
+        # Something was sent. The operator has to know exactly what.
+        print(f"allocation submit stopped: {exc}", file=sys.stderr)
+        for order in exc.sent:
+            print(
+                f"  already live: {order.side} {order.quantity} {order.symbol} "
+                f"@ {order.limit_price} (venue order {order.venue_order_id})",
+                file=sys.stderr,
+            )
+        print(f"  {exc.unsent} order(s) were not sent", file=sys.stderr)
         return 1
-    print(render(plan, masked_account))
+    except Exception as exc:  # noqa: BLE001 - the operator needs the sentence
+        # Neither of the two arms above: those say "nothing was sent" and
+        # "here is exactly what was sent". This one cannot say either, so it
+        # says that -- an operator who reads only the message would otherwise
+        # not know to go and look.
+        print(f"allocation submit error: {exc}", file=sys.stderr)
+        print(
+            "  whether any order reached the venue is unknown; read the account "
+            "before running this again",
+            file=sys.stderr,
+        )
+        return 1
+    print(render(plan, masked_account, sent))
     return 0
 
 

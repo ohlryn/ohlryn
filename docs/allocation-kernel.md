@@ -134,6 +134,46 @@ token cache. The lock is taken before the connection is opened rather than
 before the account is read — otherwise two runs each mint a token and write the
 same cache file before either discovers the other.
 
+### Submitting one
+
+`ohlryn live allocation-submit --config <document> --confirm <intent hash>`
+plans exactly as the dry-run does and then places the orders that plan asked
+for. Two things make it safe to be a separate command rather than a flag.
+
+**The confirmation is the plan's own hash.** `intent_hash` digests the account
+fingerprint, the cash, the holdings and the policy the plan was built from, so a
+hash that still matches is the account not having moved since you read it. A
+mismatch refuses before anything is sent, and tells you both hashes. That is how
+a human says "that plan, not whatever this run computes now".
+
+**`plan.limit_offset_pct` is required, and only here.** It says how far an order
+reaches past the planned reference price for a fill — buys up, sells down. A
+limit at exactly the reference is the price the plan was *marked* at, and
+submitting there leaves a rebalance resting more often than it fills. How much
+execution cost to accept is a policy, so the document states it rather than the
+connector choosing it.
+
+It is ranged, like the two percents the planner already validates: at least `0`
+and under `5`. Saying the document must state it is not saying it may state
+anything — this one sets the price of a real order. `5` typed for `0.5` fills a
+whole rebalance five percent through the market, a negative one places every
+order away from it so nothing fills, and at `100` a sell prices at zero.
+
+Submission **stops at the first order that does not land**, which is the
+opposite of what cancelling everything does. Cancels are independent; these are
+not. Each order spends cash or frees it, and the plan's later orders were sized
+against the account the earlier ones were supposed to produce, so continuing
+past a failure executes part of one plan against the assumptions of another.
+What already went in is named in the refusal.
+
+**Nothing writes a record of what was sent.** The account is the ledger: the
+next run reads it fresh, and the planner refuses outright when anything is
+resting or unmanaged. An order that landed shows up as a holding and one that
+rests shows up as a block — both from the venue rather than from a file that
+could disagree with it. `ohlryn.live.execution` does keep a durable order
+ledger, and it cannot be used here because it identifies every order by a client
+order id, which KIS does not carry.
+
 A plan that comes back `BLOCKED` is the kernel working. An unmanaged holding or
 a resting order means the account is not in a state this planner can reason
 about, and that refusal is the point rather than an obstacle to route around.

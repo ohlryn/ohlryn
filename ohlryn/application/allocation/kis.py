@@ -92,6 +92,32 @@ class KisAllocationClient(KisAccountReadClient, Protocol):
     async def get_current_price(self, symbol: str) -> float: ...
 
 
+class KisAllocationTrader(KisAllocationClient, Protocol):
+    """A client that may also place an order, for the one run that does.
+
+    Separate from `KisAllocationClient` so that widening is something a caller
+    asks for by name. A dry-run holds the narrower type and cannot write
+    `create_order` at all; only the submission path names this one, and that
+    difference is visible in its signature rather than in a comment.
+
+    Still closed. Cancellation is not here: the run that submits does not take
+    anything back, and an operator undoing a rebalance does it deliberately
+    rather than through a path that was open by default.
+    """
+
+    async def create_order(
+        self,
+        symbol: str,
+        side: str,
+        order_type: str,
+        amount: float,
+        client_order_id: str | None = None,
+        price: float | None = None,
+        params: dict | None = None,
+        reduce_only: bool = False,
+    ) -> ExchangeOrder: ...
+
+
 def require_expected_account(actual: str, expected: str) -> None:
     """Refuse an account this run was not pointed at, in constant time.
 
@@ -203,5 +229,6 @@ __all__ = [
     "KisAccountReadClient",
     "KisAllocationClient",
     "KisAllocationReader",
+    "KisAllocationTrader",
     "require_expected_account",
 ]

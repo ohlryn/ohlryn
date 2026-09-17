@@ -286,7 +286,7 @@ def _document(tmp_path: Path, **overrides) -> Path:
 
 
 def test_a_document_is_checked_before_the_account_is_touched(tmp_path: Path) -> None:
-    from ohlryn.application.allocation.dry_run import read_request
+    from ohlryn.application.allocation.document import read_request
 
     request = read_request(_document(tmp_path))
 
@@ -298,17 +298,17 @@ def test_a_document_is_checked_before_the_account_is_touched(tmp_path: Path) -> 
 
 
 def test_a_document_without_an_expected_account_is_refused(tmp_path: Path) -> None:
-    from ohlryn.application.allocation.dry_run import AllocationDryRunError, read_request
+    from ohlryn.application.allocation.document import AllocationDocumentError, read_request
 
     # 없으면 어느 계좌에 붙었는지 실행이 스스로 가릴 수 없다.
-    with pytest.raises(AllocationDryRunError, match="expected_account_fingerprint"):
+    with pytest.raises(AllocationDocumentError, match="expected_account_fingerprint"):
         read_request(_document(tmp_path, account={"expected_account_fingerprint": ""}))
 
 
 def test_a_document_without_a_universe_is_refused(tmp_path: Path) -> None:
-    from ohlryn.application.allocation.dry_run import AllocationDryRunError, read_request
+    from ohlryn.application.allocation.document import AllocationDocumentError, read_request
 
-    with pytest.raises(AllocationDryRunError, match="universe"):
+    with pytest.raises(AllocationDocumentError, match="universe"):
         read_request(_document(tmp_path, strategy={"universe": []}))
 
 
@@ -317,7 +317,7 @@ def test_the_strategy_a_backtest_walks_is_the_one_a_dry_run_plans_with(
 ) -> None:
     """같은 전략 클래스가 두 엔진에 들어간다 — 그게 이 프레임워크의 주장이다."""
 
-    from ohlryn.application.allocation.dry_run import load_strategy, read_request
+    from ohlryn.application.allocation.document import load_strategy, read_request
     from ohlryn.backtest.allocation import AllocationBacktester
 
     strategies = tmp_path / "workspace" / "strategies"
@@ -450,7 +450,7 @@ class _EqualWeight:
 
 
 def _dry_run_request(tmp_path: Path, **changes):
-    from ohlryn.application.allocation.dry_run import DryRunRequest
+    from ohlryn.application.allocation.document import AllocationRunRequest
 
     fields = {
         "credential_envs": {"app_key_env": "K", "app_secret_env": "S", "account_no_env": "A"},
@@ -464,9 +464,11 @@ def _dry_run_request(tmp_path: Path, **changes):
         "lookback_days": 730,
         "capital_utilization_pct": Decimal("95"),
         "rebalance_tolerance_pct": Decimal("1"),
+        # dry-run 은 이것을 안 쓴다. 제출만 요구한다.
+        "limit_offset_pct": None,
     }
     fields.update(changes)
-    return DryRunRequest(**fields)
+    return AllocationRunRequest(**fields)
 
 
 async def test_the_run_touches_only_reads_and_always_closes(tmp_path: Path) -> None:
@@ -474,7 +476,9 @@ async def test_the_run_touches_only_reads_and_always_closes(tmp_path: Path) -> N
 
     connector = FakeConnector(cash=10_000.0)
 
-    plan, masked = await execute(_dry_run_request(tmp_path), _EqualWeight(), connector=connector)
+    plan, _snapshot, masked = await execute(
+        _dry_run_request(tmp_path), _EqualWeight(), connector=connector
+    )
 
     assert masked == "****6602-01"
     assert plan is not None
@@ -558,7 +562,7 @@ def test_the_document_chooses_the_gateway(
     """모의투자로 리허설할 수 없으면 생애 첫 실행이 실계좌다."""
 
     import ohlryn.live
-    from ohlryn.application.allocation.dry_run import build_connector
+    from ohlryn.application.allocation.document import build_connector
 
     for variable in ("KIS_K", "KIS_S", "KIS_A"):
         monkeypatch.setenv(variable, "x")
@@ -592,10 +596,23 @@ def test_the_document_chooses_the_gateway(
 def test_a_document_that_does_not_say_which_gateway_is_refused_rather_than_guessed(
     tmp_path: Path,
 ) -> None:
-    from ohlryn.application.allocation.dry_run import AllocationDryRunError, read_request
+    from ohlryn.application.allocation.document import AllocationDocumentError, read_request
 
-    with pytest.raises(AllocationDryRunError, match="testnet must be true or false"):
+    with pytest.raises(AllocationDocumentError, match="testnet must be true or false"):
         read_request(_document(tmp_path, account={"testnet": "yes"}))
+
+
+def _snapshot_for(plan) -> object:
+    """render 는 확인 토큰을 찍으므로 스냅샷을 받는다."""
+
+    from ohlryn.allocation.models import AccountSnapshot
+
+    return AccountSnapshot(
+        account_fingerprint=_FINGERPRINT,
+        cash_usd=Decimal("500"),
+        holdings=(),
+        open_orders=(),
+    )
 
 
 def test_the_rendered_plan_carries_no_account_number(tmp_path: Path) -> None:
@@ -612,7 +629,7 @@ def test_the_rendered_plan_carries_no_account_number(tmp_path: Path) -> None:
         intent_hash="c" * 64,
     )
 
-    text = render(plan, "****6602-01")
+    text = render(plan, _snapshot_for(plan), "****6602-01")
 
     assert "****6602-01" in text
     assert "6602-01" == text.splitlines()[0].split("****")[1]
