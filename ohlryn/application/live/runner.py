@@ -139,6 +139,15 @@ _RATE_LIMIT_OBSERVATION_STAND_DOWN: float = 60.0
 #: the operator's own `account_observation_failure_threshold` decides the rest.
 _RATE_LIMIT_OBSERVATION_GRACE_WINDOWS: int = 1
 
+#: The least time between two audits forced by a reconnect. A socket that
+#: reopens faster than this is flapping rather than recovering, and auditing
+#: every one of its reconnections would put the run back on the per-tick REST
+#: it just stopped making -- in the minutes when the venue is least likely to
+#: want it. Normal audits are a minute apart, so this is never in a real
+#: reconnection's way; what a flap loses is the promptness of its audit, not
+#: the coverage, because the next one covers the same gap.
+_MIN_SECONDS_BETWEEN_FORCED_AUDITS: float = 10.0
+
 
 class AccountObservation(Enum):
     """What this tick learned by asking the venue about the account.
@@ -152,6 +161,10 @@ class AccountObservation(Enum):
 
     #: The venue answered and the evidence was applied.
     FRESH = "fresh"
+    #: The audit was not due. Nothing was asked because the last reading is
+    #: still inside its interval, which is the ordinary state of most ticks
+    #: once the audit has its own cadence.
+    NOT_DUE = "not-due"
     #: The venue refused for request rate, or the run is standing down from an
     #: earlier such refusal. Nothing is wrong; nothing was looked at either.
     DEFERRED = "deferred"
@@ -373,6 +386,14 @@ class LiveApplication:
         # Successive stand-downs with no reading in between. What bounds how
         # long "the venue was busy" may go on being the answer.
         self._account_observation_stand_downs = 0
+        # When the account was last audited against the venue, on the monotonic
+        # clock. `None` is "never", which is why the first tick audits.
+        self._account_audited_at: float | None = None
+        # The order stream's socket count when the audit last ran. A change
+        # means the socket was replaced, and the gap it left is precisely the
+        # fills nobody pushed -- so the audit that covers it cannot wait for
+        # its interval.
+        self._account_audited_stream_epoch: int | None = None
         self._order_command_refusal_streak = 0
         self._external_order_ids: set[tuple[str, str, str]] = set()
         self._logged_position_evidence: dict[str, tuple[object, ...]] = {}
@@ -651,6 +672,13 @@ class LiveApplication:
 
             binding = order_stream_binding(venue)
             self._order_binding = binding
+            if binding is not None and self._order_stream_epoch() is None:
+                logger.warning(
+                    "this venue's order stream does not publish how many sockets it has "
+                    "opened, so a reconnection cannot be told from a quiet socket; the "
+                    "account is audited on its interval alone and a dropped socket's gap "
+                    "waits for it"
+                )
             if binding is not None:
                 fills = StreamedFills(
                     binding,
@@ -1300,7 +1328,19 @@ class LiveApplication:
         One consequence worth stating: because a refusal only happens once per
         stand-down, that threshold counts *windows* for this failure kind where
         it counts ticks for every other one.
+
+        ``_account_audited_at`` advances on success and on nothing else. That
+        is what keeps ``NOT_DUE`` meaning "the last reading is still good": a
+        refused or failed audit leaves the clock where it was, so the next tick
+        is due again and the run cannot fall back into ``NOT_DUE`` while stale.
+        Advancing it on a refusal -- to stop asking so often, say -- would
+        invert the enum quietly.
         """
+
+        epoch = self._order_stream_epoch()
+        reconnected = self._order_stream_reconnected(epoch)
+        if not self._account_audit_due(reconnected=reconnected):
+            return AccountObservation.NOT_DUE
 
         stand_down_until = self._account_observation_stand_down_until
         if stand_down_until is not None:
@@ -1320,6 +1360,18 @@ class LiveApplication:
                 )
             self._account_observation_stand_down_until = None
             logger.info("asking the venue about the account again after its rate-limit refusal")
+
+        if reconnected:
+            # Said here rather than where it was decided: a tick can be due and
+            # still not read, and a line that announces an audit no-one made is
+            # worse than no line at all in the one situation -- a socket
+            # dropping while the venue is throttling -- where an operator most
+            # needs the log to be literally true.
+            logger.info(
+                "the order stream reconnected; auditing the account now rather than "
+                "waiting out the interval, because the gap it left is what a stream "
+                "cannot report"
+            )
 
         try:
             await self._observe_account(coordinator, context.ledger)
@@ -1357,7 +1409,60 @@ class LiveApplication:
 
         self._account_observation_failure_streak = 0
         self._account_observation_stand_downs = 0
+        self._account_audited_at = time.monotonic()
+        self._account_audited_stream_epoch = epoch
         return AccountObservation.FRESH
+
+    def _order_stream_epoch(self) -> int | None:
+        """How many sockets this run's order stream has opened, if it has one.
+
+        ``None`` for a run with no order stream, or a binding that does not
+        publish the count: both mean "this cannot tell a reconnect from a
+        quiet socket", and a run that cannot tell falls back to the interval.
+        """
+
+        binding = self._order_binding
+        if binding is None:
+            return None
+        epoch = getattr(getattr(binding, "manager", None), "connection_epoch", None)
+        return epoch if isinstance(epoch, int) else None
+
+    def _order_stream_reconnected(self, epoch: int | None) -> bool:
+        """Whether the socket has been replaced since the last audit covered it.
+
+        Damped rather than taken at face value. A socket cycling on its
+        reconnect backoff produces a new count every couple of seconds, and
+        honouring each one would make every tick due again -- the per-tick REST
+        this cadence exists to stop, arriving during a stream failure. The
+        floor is far below a normal audit interval, so a real reconnection is
+        never delayed by it.
+        """
+
+        if epoch is None or epoch == self._account_audited_stream_epoch:
+            return False
+        audited_at = self._account_audited_at
+        if audited_at is None:
+            return True
+        return time.monotonic() - audited_at >= _MIN_SECONDS_BETWEEN_FORCED_AUDITS
+
+    def _account_audit_due(self, *, reconnected: bool) -> bool:
+        """Whether this tick asks the venue about the account at all.
+
+        Three reasons, and the last two are why this is not a plain timer. The
+        run has never audited; the interval has elapsed; or the order stream
+        has been replaced since the last audit, which is the one case where
+        waiting out the interval would leave the gap unexamined for exactly as
+        long as the gap matters.
+
+        Says nothing. Being due is not being audited -- a stand-down can still
+        turn this tick away -- so the announcement belongs beside the reading
+        it announces, not here.
+        """
+
+        if self._account_audited_at is None or reconnected:
+            return True
+        interval = self._composition.config.runtime.account_audit_interval_seconds
+        return time.monotonic() - self._account_audited_at >= interval
 
     def _spending_the_congestion_excuse(self) -> bool:
         """Whether "the venue was busy" is still an answer this run will accept."""
@@ -1392,21 +1497,36 @@ class LiveApplication:
         now: datetime,
     ) -> None:
         observation = await self._observe_account_if_due(coordinator, safety, context)
-        # "This tick looked at the venue and liked what it saw." It is what
-        # gates admitting new action: order reconciliation below, and the
-        # operator's queue at the end, which claims lifecycle requests only
-        # while it is false. A deferred reading has not looked, so it does not
-        # qualify -- an operator's manual entry waits for a tick that did.
-        reconciliation_ready = observation is AccountObservation.FRESH
-        # The defensive half asks a different question: not "did we look" but
-        # "did something go wrong". Congestion is not something going wrong.
-        # What risk convergence acts on is the ledger, which fills keep current
-        # over the stream; the evidence gathered above is classified and
-        # recorded and never consumed by it. Standing it down would disarm a
-        # run's stops exactly during venue congestion -- when a local stop is
-        # most likely to be the thing that matters -- to avoid a reduce-only
-        # order the venue would refuse on its own.
-        risk_convergence_ready = observation is not AccountObservation.FAILED
+        # "This run's picture of the venue is current." It is what gates
+        # admitting new action: order reconciliation below, and the operator's
+        # queue at the end, which claims lifecycle requests only while it is
+        # false. A tick whose audit was not due qualifies -- the last one
+        # succeeded and its interval has not run out, which is the ordinary
+        # state of most ticks now that the audit has its own cadence. A
+        # *deferred* reading does not: there the audit came due, the venue
+        # refused, and nothing has verified the account since. An operator's
+        # manual entry waits for a tick that did look.
+        reconciliation_ready = observation in (
+            AccountObservation.FRESH,
+            AccountObservation.NOT_DUE,
+        )
+        # Risk convergence runs on the same answer, and for a reason that is
+        # not the one above. An earlier version of this let convergence run on
+        # a throttled tick, reasoning that a local stop matters most during
+        # congestion and that at worst the venue would refuse a reduce-only
+        # order harmlessly. It does not refuse it harmlessly. A submission
+        # refused for request rate raises `AmbiguousOrderSubmission`, and the
+        # coordinator registered the order before the call, so the closure
+        # target reads `submitted` from the next tick onward and is never
+        # retried -- by design, because an ambiguous submission may have landed
+        # and resubmitting it would close the position twice. A stop that was
+        # going to be a tick late becomes a stop that never fires.
+        #
+        # So the signal that matters here is not "is our picture fresh" but
+        # "is the venue refusing us right now". It just refused the cheapest
+        # read this run makes; an order is not going to fare better, and a
+        # closure that waits out the minute still closes.
+        risk_convergence_ready = reconciliation_ready
 
         try:
             if self._composition.gate.orders_enabled:

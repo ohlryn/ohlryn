@@ -213,8 +213,8 @@ class ReadOnlyExchange(IExchange):
     async def get_max_leverage(self, symbol: str) -> int | None:
         return await self.__delegate.get_max_leverage(symbol)
 
-    async def get_balance(self) -> dict[str, AccountBalance]:
-        return await self.__delegate.get_balance()
+    async def get_balance(self, *, retry_rate_limit: bool = True) -> dict[str, AccountBalance]:
+        return await self.__delegate.get_balance(retry_rate_limit=retry_rate_limit)
 
     async def get_account_cash_flows(
         self,

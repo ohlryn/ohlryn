@@ -30,7 +30,7 @@ class _ProfileMarket:
     def __init__(self, exchange: str) -> None:
         self.exchange = exchange
 
-    async def get_balance(self) -> dict[str, AccountBalance]:
+    async def get_balance(self, *, retry_rate_limit: bool = True) -> dict[str, AccountBalance]:
         return {
             "USDT": AccountBalance(
                 total_equity=10_125,

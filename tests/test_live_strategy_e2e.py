@@ -140,6 +140,10 @@ def _run_config(tmp_path: Path, *, orders: bool, **strategy: object) -> Path:
     document["runtime"] = {
         "directory": str(tmp_path / "runtime"),
         "tick_interval_seconds": 0.001,
+        # Audited every tick, stated rather than assumed: these runs are about
+        # what the audit *finds*, and a default cadence measured in minutes
+        # would let a bounded tick run finish before the second one.
+        "account_audit_interval_seconds": 0.001,
         "orders": "enabled" if orders else "disabled",
     }
     if orders:

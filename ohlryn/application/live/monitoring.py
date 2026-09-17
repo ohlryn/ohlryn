@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 import sqlite3
 from collections.abc import Mapping, Sequence
@@ -14,6 +15,8 @@ from ohlryn.application.live.observation import Availability, AvailabilityReason
 from ohlryn.application.live.trade_store import SqliteTradeStore
 from ohlryn.data import Candle, CandleFrame
 from ohlryn.live import AccountBalance, AccountCashFlow
+
+logger = logging.getLogger("ohlryn.live")
 
 _CANDLE_LIMIT = 500
 
@@ -100,7 +103,7 @@ class RuntimeMonitorSnapshot:
 class _MonitorMarket(Protocol):
     balance_currency: str
 
-    async def get_balance(self) -> dict[str, AccountBalance]: ...
+    async def get_balance(self, *, retry_rate_limit: bool = True) -> dict[str, AccountBalance]: ...
 
     async def get_current_price(self, symbol: str) -> float: ...
 
@@ -248,8 +251,18 @@ class RuntimeMonitorRecorder:
         ):
             return self._account_value
         try:
-            balances = await market.get_balance()
+            # Without the transport's rate-limit retry, for the reason the
+            # account audit is: this runs on the loop a tick runs on, and a
+            # retry there is a sleep the trading loop pays for. A reading this
+            # misses is one interval late, never a tick late -- the interval
+            # advances below whether the read answered or not.
+            balances = await market.get_balance(retry_rate_limit=False)
         except Exception:
+            # Said out loud. "Unknown" is a truthful answer for the panel and a
+            # silent one for an operator: a venue too busy for one minute and a
+            # connector that cannot be called at all both render as a capital
+            # figure that never fills in, and only the log tells them apart.
+            logger.warning("could not read the account balance for this capture", exc_info=True)
             value: ObservationValue[AccountMonitorObservation] = ObservationValue(
                 Availability.UNKNOWN,
                 None,

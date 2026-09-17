@@ -61,6 +61,10 @@ def describe(composition: LiveComposition) -> Iterator[str]:
     yield f"account: {config.account.margin_policy} margin{_account_ceiling(config)}"
     yield f"runtime: {_display(config.runtime.directory)}"
     yield f"  tick every {config.runtime.tick_interval_seconds:g}s"
+    # Reported beside the tick because the two are read together and no longer
+    # move together: this one sets what the run spends against the venue's
+    # request budget, and how late a liquidation nobody's order caused is seen.
+    yield f"  account audit every {config.runtime.account_audit_interval_seconds:g}s"
     yield f"  checkpoint {_repository_label(config)}"
     yield f"  events {_event_sink_label(config)}"
     yield f"  news {_notifier_label(config)}"

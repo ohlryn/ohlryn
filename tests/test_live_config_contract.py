@@ -23,7 +23,7 @@ from referencing import Registry
 from referencing.jsonschema import DRAFT202012
 
 from ohlryn.application.live.config import load_live_run_config
-from ohlryn.application.live.errors import LiveApplicationError
+from ohlryn.application.live.errors import LiveApplicationError, LiveConfigError
 
 _REPOSITORY = Path(__file__).parents[1]
 _EXAMPLE = _REPOSITORY / "examples" / "live-walkthrough"
@@ -198,6 +198,134 @@ def test_runtime_closes_the_history_key_relation_json_schema_cannot_express(
 
     with pytest.raises(LiveApplicationError):
         load_live_run_config(path)
+
+
+def test_the_audit_ceiling_is_the_one_its_own_reason_implies() -> None:
+    """The bound is derived, so the constants it is derived from must agree.
+
+    They live in three modules and the config loader cannot import two of them
+    without a cycle, so it mirrors their values and this test is what holds the
+    copies together. Shorten the funding window or lengthen a stand-down
+    elsewhere and the published bound silently stops being safe, with nothing
+    to say so — the symptom is a funding fee attributed to no trade, which only
+    shows up as reported cost being quietly short.
+    """
+
+    from ohlryn.application.live.bot_config import (
+        _CONGESTION_WINDOW_SECONDS,
+        _CONGESTION_WINDOWS_SPENT,
+        _FUNDING_EVIDENCE_WINDOW_SECONDS,
+        _MAX_ACCOUNT_AUDIT_SECONDS,
+    )
+    from ohlryn.application.live.runner import (
+        _RATE_LIMIT_OBSERVATION_GRACE_WINDOWS,
+        _RATE_LIMIT_OBSERVATION_STAND_DOWN,
+    )
+    from ohlryn.application.live.trade_store import _MAX_FUNDING_EVIDENCE_DISTANCE
+
+    assert _FUNDING_EVIDENCE_WINDOW_SECONDS == _MAX_FUNDING_EVIDENCE_DISTANCE.total_seconds()
+    assert _CONGESTION_WINDOW_SECONDS == _RATE_LIMIT_OBSERVATION_STAND_DOWN
+    # The counted refusal stands down too, so it is spent even though it is not
+    # forgiven.
+    assert _CONGESTION_WINDOWS_SPENT == _RATE_LIMIT_OBSERVATION_GRACE_WINDOWS + 1
+
+    spent = _CONGESTION_WINDOWS_SPENT * _CONGESTION_WINDOW_SECONDS
+
+    # The published ceiling is the limit as the tick approaches zero. It is not
+    # on its own a safe setting: the audit fires on the first tick at or past
+    # each deadline, so a real tick adds one of itself per attempt on top.
+    assert _MAX_ACCOUNT_AUDIT_SECONDS + spent == _FUNDING_EVIDENCE_WINDOW_SECONDS
+
+
+def test_the_widest_audit_gap_counts_the_ticks_the_audit_waits_for(tmp_path: Path) -> None:
+    """The bound is joint: a slower tick buys a longer gap for the same interval.
+
+    The audit is not scheduled on a timer. It fires on the first tick at or
+    past its deadline, and again after each stand-down, so every attempt it
+    takes to get through costs up to one more tick. Validating the two knobs
+    independently let a pair through that neither one looked wrong in.
+    """
+
+    document = _example_document()
+    document["runtime"] = {
+        **document["runtime"],
+        "tick_interval_seconds": 30,
+        # Inside the published ceiling, and still too long beside this tick:
+        # 180 + 120 + 3*30 = 390s against a 300s budget.
+        "account_audit_interval_seconds": 180,
+    }
+    path = tmp_path / "bot.jsonc"
+    path.write_text(json.dumps(document), encoding="utf-8")
+
+    with pytest.raises(LiveConfigError) as caught:
+        load_live_run_config(path)
+
+    assert "beside a tick of 30s" in str(caught.value)
+
+
+def test_an_audit_interval_that_would_orphan_funding_fees_is_refused(tmp_path: Path) -> None:
+    """A long interval is a plausible answer to rate limits and a wrong one.
+
+    It reads as the fix for the problem the audit's own cadence exists to
+    solve, so it has to be refused where the operator can still see why.
+    """
+
+    document = _example_document()
+    document["runtime"] = {**document["runtime"], "account_audit_interval_seconds": 600}
+    path = tmp_path / "bot.jsonc"
+    path.write_text(json.dumps(document), encoding="utf-8")
+
+    with pytest.raises(LiveConfigError) as caught:
+        load_live_run_config(path)
+
+    assert "funding fee belongs to" in str(caught.value)
+
+
+def test_every_runtime_field_the_schema_publishes_is_one_the_loader_admits() -> None:
+    """The schema and the closed-field set have to name the same runtime block.
+
+    They are two lists of the same thing kept in two files, which is a pairing
+    that drifts silently in the direction that hurts: a field the schema
+    accepts and the loader's closed set omits is refused at load with "a field
+    nothing reads", after a validator has just said the document is valid. The
+    operator is told their config is both correct and wrong.
+
+    Nothing in this suite enumerated them before, so a field registered in one
+    place and not the other would have shipped.
+    """
+
+    from ohlryn.application.live.bot_config import _RUNTIME_FIELDS
+
+    schema = json.loads(
+        (files("ohlryn.schemas.live.v1") / "bot-config.schema.json").read_text(encoding="utf-8")
+    )
+    published = set(schema["$defs"]["runtime"]["properties"])
+
+    assert published == set(_RUNTIME_FIELDS)
+
+
+def test_every_runtime_field_the_loader_admits_reaches_the_settings_it_builds() -> None:
+    """A field the loader accepts and never stores is a field nothing reads.
+
+    Some are renamed or flattened on the way through and cannot be matched by
+    name, so they are listed with the reason rather than excused silently.
+    """
+
+    from dataclasses import fields
+
+    from ohlryn.application.live.bot_config import _RUNTIME_FIELDS, RuntimeSettings
+
+    stored = {field.name for field in fields(RuntimeSettings)}
+    reshaped = {
+        "directory",  # resolved against the config file, kept as `directory`
+        "orders",  # a mode word, stored as the boolean `orders_enabled`
+        "plugins",  # flattened to `repository`, `event_sink`, `notifier`
+        "safety",  # flattened to the two `*_threshold` fields
+        "notifier",  # read with `plugins.notifier` into `telegram`
+    }
+
+    assert (set(_RUNTIME_FIELDS) - reshaped) <= stored
+    assert reshaped <= set(_RUNTIME_FIELDS), "this list outlived the fields it excuses"
 
 
 def test_runtime_safety_triggers_are_disabled_until_positive_thresholds_are_stated(

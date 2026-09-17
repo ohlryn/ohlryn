@@ -114,7 +114,10 @@ async def test_runner_pause_skips_decisions_but_keeps_reconciliation_and_manual_
         composition = SimpleNamespace(
             strategies=(strategy,),
             config=SimpleNamespace(
-                strategies=(), runtime=SimpleNamespace(directory=tmp_path / "runtime")
+                strategies=(),
+                runtime=SimpleNamespace(
+                    directory=tmp_path / "runtime", account_audit_interval_seconds=0.0
+                ),
             ),
             gate=SimpleNamespace(orders_enabled=True),
         )
@@ -500,7 +503,9 @@ async def test_pause_is_processed_during_account_reconciliation_failure(tmp_path
     try:
         app = control.route.__self__
         app._operator_control = control
-        app._composition.config.runtime = SimpleNamespace(account_observation_failure_threshold=10)
+        app._composition.config.runtime = SimpleNamespace(
+            account_observation_failure_threshold=10, account_audit_interval_seconds=0.0
+        )
         app._observe_account = AsyncMock(side_effect=RuntimeError("fixture account failure"))
         app._converge_safety = AsyncMock()
         coordinator.tick = AsyncMock(return_value=())

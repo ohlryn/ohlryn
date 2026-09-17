@@ -279,7 +279,12 @@ left for the poll is the audit below, on the audit's interval.
 
 That is the whole list, and it is what sets a sane audit interval: an interval
 is long enough when the operator can tolerate learning about the items above
-that late.
+that late. `runtime.account_audit_interval_seconds` states it, and defaults to
+a minute — the window a venue counts request weight in, so one audit per window
+is the most a run can make without its own audits competing for the same
+budget. One item on that list does not wait for the interval: a reconnected
+order stream is audited at once, because the gap the dropped socket left is
+precisely the fills nobody pushed.
 
 ### The venues do not push the same way
 
@@ -357,13 +362,15 @@ account-observation failure streak alone, and stands the reading down for a
 minute — the window the venue counts in, so the next attempt is asked of a
 fresh budget instead of the exhausted one.
 
-A tick asks two questions about that, and only one of them changes. *Did
-anything go wrong?* gates risk convergence, and congestion did not: the ledger
-it acts on is current from the stream, and disarming a run's stops during
-congestion would be the wrong half to pause. *Did this tick look at the venue?*
-gates order reconciliation and the operator queue, and a deferred reading did
-not look — so a manual entry waits for a tick that did, rather than being
-planned against an order book last read up to a minute ago.
+A throttled tick then submits nothing at all — not a risk closure, not an
+operator's manual order. That is worth stating because the opposite is
+tempting: a local stop matters most during congestion, so letting convergence
+run through it reads as the protective choice. It is not. A submission the
+venue refuses for request rate comes back as an *ambiguous* outcome, and an
+ambiguous submission is never retried — it may have landed, and resubmitting
+would close the position twice. The closure target then reads `submitted` from
+the next tick onward while nothing was ever placed. Waiting out the minute
+closes the position; submitting into the refusal does not.
 
 That excuse is spent after one window. A venue reports an hours-long IP ban
 with the code it reports a busy minute with — Binance puts `banned until` in a
@@ -393,9 +400,9 @@ Answer these before writing the adapter:
 Questions 2 and 3 are where the two supported venues disagree most, so an
 adapter that answers them explicitly is one whose behavior can be compared.
 
-Question 4 is also the one the interface asks back. `get_positions` and
-`get_open_orders` accept a keyword-only `retry_rate_limit`, and an adapter that
-does not take it fails on the first tick that reads the account. Under
+Question 4 is also the one the interface asks back. `get_positions`,
+`get_open_orders` and `get_balance` accept a keyword-only `retry_rate_limit`,
+and a run refuses to start against an adapter that does not take it. Under
 `retry_rate_limit=False` the adapter must not sleep and must raise
 `ExchangeRateLimited` — a plain `ExchangeAPIError` for a refusal that was about
 request rate reads to the run as an account it cannot see, and after a couple

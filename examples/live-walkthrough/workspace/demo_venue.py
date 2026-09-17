@@ -75,7 +75,7 @@ class DemoVenue(IExchange):
     async def set_margin_mode(self, symbol: str, margin_mode: MarginMode) -> None:
         return None
 
-    async def get_balance(self) -> dict[str, Any]:
+    async def get_balance(self, *, retry_rate_limit: bool = True) -> dict[str, Any]:
         return {}
 
     async def get_positions(self, *, retry_rate_limit: bool = True) -> list[Any]:

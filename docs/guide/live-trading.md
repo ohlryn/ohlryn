@@ -84,6 +84,7 @@ venue: demo futures one-way
 account: cross margin, at most 1x
 runtime: examples/live-walkthrough/runtime
   tick every 1s
+  account audit every 1s
   checkpoint portable file repository
   events portable JSONL event log
   news the log only; this config names no notifier
@@ -189,6 +190,7 @@ example directory. Its demo connector is offline and orders stay disabled:
 | `workspace.path` | Directory put on the import path while your strategy and plugins resolve, so a run keeps its code beside its config |
 | `runtime.directory` | Where process observation, the checkpoint, trade store, event log and process lock live |
 | `runtime.tick_interval_seconds` | How often every strategy is asked. Defaults to 5 |
+| `runtime.account_audit_interval_seconds` | How often the account is audited against the venue. Defaults to 60. Separate from the tick because they answer different questions: the tick is a clock a candle close and an order deadline need, and the audit is a REST cost paid against a budget the venue counts. What sets the floor of usefulness is how late you can afford to hear about a liquidation or an ADL — those are the only changes no fill reports. The ceiling is not yours to choose, and it is not a number on its own: this audit also writes the evidence that says which trade a funding fee belongs to, and a settlement with no evidence within five minutes on each side has its fee recorded against no trade. The audit fires on the first tick at or past its deadline rather than on a timer, so the tick interval takes part in the bound — a pair that is too wide together is refused naming both, whichever one you would rather change. A value below the tick interval simply audits every tick |
 | `account.margin.policy` | `cross`, `isolated` or `cash`. Before the first tick, an order-enabled run asks the connector to assure the declared mode; how it does so depends on the venue. The backtest resolves the same field |
 | `venue.connector` | For a custom exchange connector factory. `binance` and `bybit` need no line |
 | `venue.testnet` | Ask the connector for its rehearsal endpoint. A connector that cannot be asked for one refuses rather than quietly using the live one |
@@ -1117,17 +1119,18 @@ Being honest about the edge of the evidence is part of the contract:
   costs one venue read per open order per tick, with no backoff, so a
   read-only run left over an order book on a short interval spends a real
   request budget. Lengthen `tick_interval_seconds` for a long watch.
-- **Account evidence spends a fixed request budget each tick.** Every run calls
-  the connector's `get_positions` and `get_open_orders` once at startup and
-  once per tick so runtime external activity cannot be mistaken for a static
-  account. A connector may fan `get_open_orders` out to ordinary and
-  conditional-order endpoints. This is in addition to the per-owned-open-order
-  reads above; choose `tick_interval_seconds` with the venue's rate limits in
-  mind. These two reads are made without the transport's rate-limit retry, so
-  a busy venue costs the tick its evidence rather than its schedule; the first
-  refusal for request rate stands the pair down for a minute and is logged
-  rather than counted toward the account-observation threshold, and a refusal
-  in the window after that is counted.
+- **Account evidence runs on its own clock, not on the tick's.** Every run
+  calls the connector's `get_positions` and `get_open_orders` once at startup
+  and then once per `account_audit_interval_seconds`, so runtime external
+  activity cannot be mistaken for a static account. A connector may fan
+  `get_open_orders` out to ordinary and conditional-order endpoints. A
+  reconnected order stream audits immediately rather than waiting out the
+  interval — the gap a dropped socket left is exactly what a poll is for.
+  These reads are made without the transport's rate-limit retry, so a busy
+  venue costs an audit rather than the schedule; the first refusal for request
+  rate stands them down for a minute and is logged rather than counted toward
+  the account-observation threshold, and a refusal in the window after that is
+  counted.
 - **A testnet that is asked for is not always a testnet that was given.** A
   connector that accepts arbitrary keyword arguments can swallow the request.
   `live doctor` distinguishes confirmed from unconfirmed; treat unconfirmed as

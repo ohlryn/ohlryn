@@ -36,7 +36,7 @@ class _Market:
         # recorder has to survive.
         self.price_precision = price_precision
 
-    async def get_balance(self) -> dict[str, AccountBalance]:
+    async def get_balance(self, *, retry_rate_limit: bool = True) -> dict[str, AccountBalance]:
         self.balance_calls += 1
         if self.balance_fails:
             raise TimeoutError("private account name must not escape")

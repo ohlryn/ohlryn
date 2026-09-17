@@ -24,7 +24,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 from ohlryn.application.live.documents import require_exact_schema_version
 from ohlryn.application.live.errors import LiveConfigError
@@ -72,12 +72,52 @@ _VENUE_FIELDS = frozenset(
 )
 _CREDENTIAL_FIELDS = frozenset({"api_key_env", "secret_key_env", "passphrase_env"})
 _RUNTIME_FIELDS = frozenset(
-    {"directory", "tick_interval_seconds", "orders", "plugins", "safety", "notifier"}
+    {
+        "directory",
+        "tick_interval_seconds",
+        "account_audit_interval_seconds",
+        "orders",
+        "plugins",
+        "safety",
+        "notifier",
+    }
 )
 _PLUGIN_FIELDS = frozenset({"repository", "event_sink", "notifier"})
 _SAFETY_FIELDS = frozenset(
     {"account_observation_failure_threshold", "order_command_refusal_threshold"}
 )
+#: The audit's default cadence. A minute because that is the window a venue
+#: counts request weight in, so one audit per window is the most a run can make
+#: without its own audits competing for the same budget -- and because the
+#: funding attribution this run's residual evidence feeds wants a reading
+#: within five minutes either side of a settlement, which a minute clears with
+#: room for a refusal or two. Long enough to cost almost nothing, short enough
+#: that a liquidation nobody's order caused is seen inside a minute.
+_DEFAULT_ACCOUNT_AUDIT_SECONDS: Final = 60.0
+
+#: What funding attribution needs: a residual-evidence row within this of a
+#: settlement, on *each* side of it. The audit is what writes those rows, which
+#: is what makes the audit's cadence a reporting constraint and not only a
+#: request-budget one. Mirrors `_MAX_FUNDING_EVIDENCE_DISTANCE` in the trade
+#: store; the contract test holds the two together.
+_FUNDING_EVIDENCE_WINDOW_SECONDS: Final = 300.0
+
+#: Stand-downs a congested run spends before it stops calling congestion
+#: congestion: the one it forgives and the one it counts. The counted one still
+#: stands down, so it still suppresses an audit and still belongs in the gap.
+#: Mirrors `_RATE_LIMIT_OBSERVATION_GRACE_WINDOWS + 1` in the runner.
+_CONGESTION_WINDOWS_SPENT: Final = 2
+_CONGESTION_WINDOW_SECONDS: Final = 60.0
+
+#: The longest audit interval any tick interval could permit -- the limit as
+#: the tick approaches zero, which is what the schema publishes. The real bound
+#: is joint and is checked below, because the audit fires on the first tick at
+#: or past its deadline rather than on a timer, so a slower tick buys a longer
+#: gap for the same stated interval.
+_MAX_ACCOUNT_AUDIT_SECONDS: Final = (
+    _FUNDING_EVIDENCE_WINDOW_SECONDS - _CONGESTION_WINDOWS_SPENT * _CONGESTION_WINDOW_SECONDS
+)
+
 _EXECUTION_FIELDS = frozenset({"event_order", "orders"})
 _ORDER_POLICY_FIELDS = frozenset({"order_type", "time_in_force", "timeout_seconds"})
 
@@ -114,6 +154,12 @@ class RuntimeSettings:
 
     directory: Path
     tick_interval_seconds: float
+    #: How often the account is audited against the venue. Separate from the
+    #: tick because they answer different questions: the tick is a clock a
+    #: candle close and an order deadline need, and the audit is a REST cost
+    #: paid against a budget the venue counts. Tying them made the cheap thing
+    #: set the price of the expensive one.
+    account_audit_interval_seconds: float
     orders_enabled: bool
     repository: str | None
     event_sink: str | None
@@ -285,6 +331,34 @@ def read_runtime(
     interval = runtime.get("tick_interval_seconds", 5)
     if type(interval) is bool or not isinstance(interval, (int, float)) or interval <= 0:
         raise LiveConfigError("bot config runtime tick_interval_seconds must be a positive number")
+    audit = runtime.get("account_audit_interval_seconds", _DEFAULT_ACCOUNT_AUDIT_SECONDS)
+    if type(audit) is bool or not isinstance(audit, (int, float)) or audit <= 0:
+        raise LiveConfigError(
+            "bot config runtime account_audit_interval_seconds must be a positive number"
+        )
+    # Both knobs set the widest gap between two evidence rows, so both are named
+    # when it does not fit. The audit is not on a timer: it fires on the first
+    # tick at or past each deadline, so every attempt it takes to get through
+    # costs up to one more tick on top of the interval and the stand-downs.
+    attempts = _CONGESTION_WINDOWS_SPENT + 1
+    widest_gap = (
+        audit + _CONGESTION_WINDOWS_SPENT * _CONGESTION_WINDOW_SECONDS + attempts * interval
+    )
+    if widest_gap > _FUNDING_EVIDENCE_WINDOW_SECONDS:
+        allowed = (
+            _FUNDING_EVIDENCE_WINDOW_SECONDS
+            - _CONGESTION_WINDOWS_SPENT * _CONGESTION_WINDOW_SECONDS
+            - attempts * interval
+        )
+        raise LiveConfigError(
+            f"bot config runtime account_audit_interval_seconds {audit:g}s is too long beside a "
+            f"tick of {interval:g}s: through a congested spell those two can leave "
+            f"{widest_gap:g}s between the evidence rows that say which trade a funding fee "
+            f"belongs to, and anything past {_FUNDING_EVIDENCE_WINDOW_SECONDS:g}s leaves "
+            "settlements with no evidence near them, so their fees are recorded against no "
+            f"trade and this run's reported cost is quietly short by them. Use at most "
+            f"{allowed:g}s, or shorten the tick"
+        )
     # Stated as the value itself. An object holding one field said the same
     # thing in more characters, and every reader had to learn the wrapper
     # before they could read the switch.
@@ -300,6 +374,7 @@ def read_runtime(
         telegram=telegram,
         directory=directory,
         tick_interval_seconds=float(interval),
+        account_audit_interval_seconds=float(audit),
         orders_enabled=mode == "enabled",
         repository=_optional_reference(plugins, "repository"),
         event_sink=_optional_reference(plugins, "event_sink"),

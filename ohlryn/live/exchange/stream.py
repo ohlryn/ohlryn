@@ -162,6 +162,19 @@ class ConnectionManager:
                 self.state = ConnectionState.DISCONNECTED
                 raise
 
+    @property
+    def connection_epoch(self) -> int:
+        """How many sockets this manager has opened.
+
+        Published because a consumer downstream of a stream cannot otherwise
+        tell "still connected" from "connected again". The state alone says
+        ``CONNECTED`` either way, and a reconnect that completes between two of
+        a caller's checks is invisible to it -- which is exactly the reconnect
+        worth knowing about, because the gap it left is the data nobody pushed.
+        """
+
+        return self._connection_epoch
+
     async def disconnect(self) -> None:
         """Close the socket and settle in ``DISCONNECTED``."""
 
@@ -583,12 +596,19 @@ class BaseStreamManager(ABC):
 
         self.subscription_manager.add_user_stream_event_handler(event_type, callback)
 
+    @property
+    def connection_epoch(self) -> int:
+        """How many sockets this manager has opened; see the connection manager."""
+
+        return self.connection_manager.connection_epoch
+
     async def get_subscription_status(self) -> dict[str, Any]:
         """What is subscribed and what the connection state is."""
 
         status = await self.subscription_manager.get_subscription_status()
         status["registered"] = await self.subscription_manager.get_registered_streams()
         status["connection_state"] = await self.connection_manager.get_state()
+        status["connection_epoch"] = self.connection_manager.connection_epoch
         return status
 
     # ---- loops -----------------------------------------------------------

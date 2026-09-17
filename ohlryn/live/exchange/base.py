@@ -177,8 +177,13 @@ class IExchange(ABC):
         return None
 
     @abstractmethod
-    async def get_balance(self) -> dict[str, AccountBalance]:
-        """Every balance the venue reports, keyed by currency."""
+    async def get_balance(self, *, retry_rate_limit: bool = True) -> dict[str, AccountBalance]:
+        """Every balance the venue reports, keyed by currency.
+
+        ``retry_rate_limit`` means what it means on :meth:`get_positions`. The
+        account's worth is read on the same loop a tick runs on, so a caller
+        there asks for a refusal rather than a wait.
+        """
 
     @abstractmethod
     async def get_positions(self, *, retry_rate_limit: bool = True) -> list[ExchangePosition]:

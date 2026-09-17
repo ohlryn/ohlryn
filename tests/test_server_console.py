@@ -297,7 +297,7 @@ async def publish_market(root, now, *, price_precision=None):
     class Market:
         balance_currency = "USDT"
 
-        async def get_balance(self):
+        async def get_balance(self, *, retry_rate_limit=True):
             return {"USDT": AccountBalance(1020, 1000, 980, 20, 20)}
 
         async def get_current_price(self, symbol):

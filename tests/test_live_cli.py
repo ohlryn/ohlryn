@@ -62,7 +62,7 @@ class DemoVenue(IExchange):
 
     async def set_leverage(self, symbol, leverage): return None
     async def set_margin_mode(self, symbol, margin_mode): return None
-    async def get_balance(self): return {}
+    async def get_balance(self, *, retry_rate_limit=True): return {}
     async def get_positions(self, *, retry_rate_limit=True): return []
     async def get_position(self, symbol): return None
 

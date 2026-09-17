@@ -82,6 +82,7 @@ venue: demo futures one-way
 account: cross margin, at most 1x
 runtime: examples/live-walkthrough/runtime
   tick every 1s
+  account audit every 1s
   checkpoint portable file repository
   events portable JSONL event log
   news the log only; this config names no notifier
@@ -184,6 +185,7 @@ bot 문서 하나가 프로세스와 inline `strategies[]`를 서술한다. 아�
 | `workspace.path` | 전략과 plugin을 푸는 동안 import 경로에 얹히는 디렉터리. 실행이 코드를 설정 옆에 둘 수 있게 한다 |
 | `runtime.directory` | 프로세스 관측, checkpoint, trade store, 이벤트 로그, 프로세스 lock이 사는 곳 |
 | `runtime.tick_interval_seconds` | 모든 전략에게 묻는 주기. 기본값 5 |
+| `runtime.account_audit_interval_seconds` | 계좌를 거래소와 대조하는 주기. 기본값 60. tick 과 분리된 이유는 서로 다른 질문이기 때문이다 — tick 은 캔들 마감과 주문 만기가 필요로 하는 시계이고, 감사는 거래소가 세는 예산을 쓰는 REST 다. 얼마나 길게 잡을지는 강제청산·ADL 을 얼마나 늦게 알아도 되는가로 정한다. 그 둘이 어떤 체결로도 보고되지 않는 유일한 변화다. 다만 **상한은 고를 수 없고, 혼자 정해지지도 않는다.** 이 감사가 펀딩 수수료가 어느 거래의 것인지 말해 주는 evidence 도 쓰는데, 정산 시각 양쪽 5 분 안에 evidence 가 없으면 그 수수료는 어느 거래에도 붙지 않는다. 그리고 감사는 타이머가 아니라 **마감 이후 첫 tick** 에 발동하므로 tick 주기도 그 한계에 참여한다 — 둘이 함께 너무 넓으면 둘 다 지목해 거부하고, 어느 쪽을 줄일지는 고를 수 있다. tick 주기보다 작은 값은 그냥 매 tick 감사가 된다 |
 | `account.margin.policy` | `cross`·`isolated`·`cash`. 주문 활성 실행은 첫 tick 전에 connector에 선언한 mode의 보장을 요청하며, 방법은 거래소마다 다르다. 백테스트도 같은 필드를 읽는다 |
 | `venue.connector` | custom exchange connector factory. `binance`·`bybit`는 이 줄이 필요 없다 |
 | `venue.testnet` | 커넥터에 리허설 endpoint를 요청한다. 그 요청을 받을 수 없는 커넥터는 조용히 실계좌 쪽을 쓰지 않고 거부한다 |
@@ -1044,15 +1046,16 @@ log 2년으로 다루며, 그보다 오래된 range는 추정하지 않고 unava
   정직함의 대가는 tick마다 열린 주문 하나당 거래소 읽기 한 번이고 backoff는
   없다. 짧은 간격으로 주문 장부 위에 오래 띄워 두면 실제 요청 예산을 쓴다.
   오래 지켜볼 때는 `tick_interval_seconds`를 늘려라.
-- **계좌 evidence는 tick마다 고정된 요청 예산을 쓴다.** runtime 외부 활동을 정적인
-  계좌로 오해하지 않도록 모든 실행은 startup과 매 tick에 connector의
-  `get_positions`와 `get_open_orders`를 각각 한 번 부른다. connector는
-  `get_open_orders`를 일반·조건부 주문 endpoint로 나눠 호출할 수 있다. 이는 위의
-  Ohlryn-owned 미체결 주문별 read에 추가되는 비용이다. 거래소 rate limit에 맞춰
-  `tick_interval_seconds`를 정하라. 이 두 read는 transport의 rate-limit 재시도
-  없이 나간다. 그래서 거래소가 붐비면 tick 은 일정이 아니라 그 tick 의 evidence 를
-  잃는다. 요청 빈도를 이유로 한 첫 거부는 두 read 를 1 분 쉬게 하고 account-observation
-  threshold 에 세는 대신 로그로 남지만, 그 다음 window 가 부른 거부는 센다.
+- **계좌 evidence는 tick이 아니라 자기 시계로 돈다.** runtime 외부 활동을 정적인
+  계좌로 오해하지 않도록 모든 실행은 startup에 한 번, 그 뒤로는
+  `account_audit_interval_seconds`마다 connector의 `get_positions`와
+  `get_open_orders`를 부른다. connector는 `get_open_orders`를 일반·조건부 주문
+  endpoint로 나눠 호출할 수 있다. 주문 스트림이 재연결되면 주기를 기다리지 않고
+  즉시 감사한다 — 끊긴 소켓이 남긴 구간이 정확히 폴링이 존재하는 이유다. 이
+  read들은 transport의 rate-limit 재시도 없이 나간다. 그래서 거래소가 붐비면
+  일정이 아니라 감사 한 번을 잃는다. 요청 빈도를 이유로 한 첫 거부는 1 분 쉬게 하고
+  account-observation threshold 에 세는 대신 로그로 남지만, 그 다음 window 가 부른
+  거부는 센다.
 - **요구한 testnet이 언제나 받은 testnet은 아니다.** 임의 키워드를 받는
   커넥터는 그 요구를 삼킬 수 있다. `live doctor`가 확인된 것과 확인되지 않은
   것을 구분하니, 확인되지 않은 것은 모르는 것으로 다뤄라.

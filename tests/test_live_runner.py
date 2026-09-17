@@ -805,6 +805,22 @@ def make_connector(**credentials):
 '''
 
 
+_SLEEPING_BALANCE_VENUE = '''
+"""The example venue whose balance read predates the fail-fast keyword."""
+
+from demo_venue import DemoVenue
+
+
+class SleepingBalanceVenue(DemoVenue):
+    async def get_balance(self):
+        return {}
+
+
+def make_connector(**credentials):
+    return SleepingBalanceVenue(**credentials)
+'''
+
+
 _PROBING_VENUE = '''
 """The example venue, plus a file that records whether it was closed."""
 
@@ -897,6 +913,7 @@ def _enabled_config(
     orders: bool = True,
     armed: bool = True,
     automatic_safety: dict | None = None,
+    audit_interval: float | None = None,
 ) -> Path:
     """One bot document whose order path is open, and the run that verified it.
 
@@ -919,6 +936,7 @@ def _enabled_config(
     (workspace / "recording_venue.py").write_text(_RECORDING_VENUE, encoding="utf-8")
     (workspace / "account_venue.py").write_text(_ACCOUNT_OBSERVATION_VENUE, encoding="utf-8")
     (workspace / "sleeping_venue.py").write_text(_SLEEPING_VENUE, encoding="utf-8")
+    (workspace / "sleeping_balance_venue.py").write_text(_SLEEPING_BALANCE_VENUE, encoding="utf-8")
 
     run = tmp_path / "runs" / "verified"
     document = with_strategy(
@@ -939,6 +957,9 @@ def _enabled_config(
     document["runtime"] = {
         "directory": str(tmp_path / "runtime"),
         "tick_interval_seconds": 1,
+        # Audited every tick unless a test says otherwise: these runs are about
+        # what the audit finds, not about how often it runs.
+        "account_audit_interval_seconds": 0.001 if audit_interval is None else audit_interval,
         "orders": "enabled" if orders else "disabled",
         **({} if automatic_safety is None else {"safety": automatic_safety}),
     }
@@ -1005,6 +1026,25 @@ def _fixture_config(
         "orders": "disabled",
     }
     return write_bot(tmp_path, document, name=name)
+
+
+def test_a_balance_read_that_cannot_fail_fast_is_refused_at_startup_too(
+    tmp_path: Path, capsys
+) -> None:
+    """The balance read is the one whose mismatch nobody would ever notice.
+
+    A bad `get_positions` is loud: the TypeError reaches the observation
+    handler, logs, and counts toward the halt threshold. A bad `get_balance`
+    lands in the monitor, which records the account as unknown and carries on.
+    The run trades normally and the only symptom is a capital panel that never
+    fills in, so this one has to be refused before the run starts.
+    """
+
+    config = _enabled_config(tmp_path, connector="sleeping_balance_venue:make_connector")
+
+    assert main(["live", "doctor", "--config", str(config)]) == 1
+
+    assert "does not accept retry_rate_limit on get_balance" in capsys.readouterr().out
 
 
 def test_a_connector_that_cannot_be_asked_to_fail_fast_is_refused_at_startup(
@@ -1728,6 +1768,173 @@ def test_consecutive_account_observation_failures_trip_without_stopping_the_loop
     assert "stopped after 3 ticks" in capsys.readouterr().out
 
 
+async def test_a_flapping_order_stream_does_not_restore_the_per_tick_audit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A socket cycling on its backoff is not a series of reconnections to cover.
+
+    Each cycle raises the socket count, and honouring every one would make
+    every tick due again — the per-tick REST this cadence exists to stop,
+    arriving during a stream failure, which is when the venue is least likely
+    to want it. The gap is covered either way; what a flap loses is only how
+    soon.
+    """
+
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.runner import AccountObservation, LiveApplication
+    from ohlryn.live import SystemClock
+
+    audits = 0
+
+    async def audited(*args, **kwargs) -> None:
+        nonlocal audits
+        audits += 1
+
+    config = _enabled_config(tmp_path, audit_interval=120)
+    composition = replace(
+        compose_live_run(load_live_run_config(config)),
+        strategies=(),
+    )
+    application = LiveApplication(composition, clock=SystemClock())
+    monkeypatch.setattr(application, "_observe_account", audited)
+    manager = SimpleNamespace(connection_epoch=1)
+    application._order_binding = SimpleNamespace(manager=manager)
+    context = SimpleNamespace(ledger=object())
+
+    assert (
+        await application._observe_account_if_due(object(), object(), context)  # type: ignore[arg-type]
+        is AccountObservation.FRESH
+    )
+
+    # The socket drops and reopens repeatedly, faster than an audit is worth.
+    for cycle in range(2, 8):
+        manager.connection_epoch = cycle
+        assert (
+            await application._observe_account_if_due(object(), object(), context)  # type: ignore[arg-type]
+            is AccountObservation.NOT_DUE
+        )
+
+    assert audits == 1, "a flap must not buy one audit per tick"
+
+
+async def test_the_audit_runs_on_its_own_interval_rather_than_once_a_tick(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The tick is a clock; the audit is a REST cost. They are not the same cadence.
+
+    Tying them made the cheap thing set the price of the expensive one, which
+    is how a five-second clock bought twelve audits a minute.
+    """
+
+    import time
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.runner import AccountObservation, LiveApplication
+    from ohlryn.live import SystemClock
+
+    audits = 0
+
+    async def audited(*args, **kwargs) -> None:
+        nonlocal audits
+        audits += 1
+
+    config = _enabled_config(tmp_path, audit_interval=60)
+    composition = replace(
+        compose_live_run(load_live_run_config(config)),
+        strategies=(),
+    )
+    application = LiveApplication(composition, clock=SystemClock())
+    monkeypatch.setattr(application, "_observe_account", audited)
+    context = SimpleNamespace(ledger=object())
+
+    # The first tick has never audited, so it audits.
+    first = await application._observe_account_if_due(object(), object(), context)  # type: ignore[arg-type]
+    assert first is AccountObservation.FRESH
+    assert audits == 1
+
+    # Every tick inside the interval leaves the venue alone -- and says the
+    # picture is current, which is what keeps the operator queue open.
+    for _ in range(5):
+        later = await application._observe_account_if_due(object(), object(), context)  # type: ignore[arg-type]
+        assert later is AccountObservation.NOT_DUE
+    assert audits == 1
+
+    application._account_audited_at = time.monotonic() - 61
+    due = await application._observe_account_if_due(object(), object(), context)  # type: ignore[arg-type]
+
+    assert due is AccountObservation.FRESH
+    assert audits == 2
+
+
+async def test_a_reconnected_order_stream_is_audited_without_waiting_for_the_interval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A replaced socket is the one gap the interval must not sit out.
+
+    What the stream did not deliver while it was down is exactly what only a
+    poll can recover, and the connection state alone cannot report it: a
+    reconnect that completes between two ticks reads as `CONNECTED` both times.
+    The socket count is what distinguishes "still connected" from "connected
+    again".
+    """
+
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.runner import AccountObservation, LiveApplication
+    from ohlryn.live import SystemClock
+
+    audits = 0
+
+    async def audited(*args, **kwargs) -> None:
+        nonlocal audits
+        audits += 1
+
+    # Two minutes: long enough that "did not wait for it" means something, and
+    # short enough to clear the joint bound the tick interval takes part in.
+    config = _enabled_config(tmp_path, audit_interval=120)
+    composition = replace(
+        compose_live_run(load_live_run_config(config)),
+        strategies=(),
+    )
+    application = LiveApplication(composition, clock=SystemClock())
+    monkeypatch.setattr(application, "_observe_account", audited)
+    manager = SimpleNamespace(connection_epoch=1)
+    application._order_binding = SimpleNamespace(manager=manager)
+    context = SimpleNamespace(ledger=object())
+
+    assert (
+        await application._observe_account_if_due(object(), object(), context)  # type: ignore[arg-type]
+        is AccountObservation.FRESH
+    )
+    assert (
+        await application._observe_account_if_due(object(), object(), context)  # type: ignore[arg-type]
+        is AccountObservation.NOT_DUE
+    )
+    assert audits == 1
+
+    # A reconnection some way into the interval, which is where one happens.
+    import time
+
+    application._account_audited_at = time.monotonic() - 30
+    manager.connection_epoch = 2
+
+    assert (
+        await application._observe_account_if_due(object(), object(), context)  # type: ignore[arg-type]
+        is AccountObservation.FRESH
+    )
+    assert audits == 2, "a long interval must not sit out a reconnect"
+
+
 async def test_the_tick_asks_about_the_account_in_the_mode_that_does_not_sleep(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1777,16 +1984,83 @@ async def test_the_tick_asks_about_the_account_in_the_mode_that_does_not_sleep(
     assert asked == [False, False]
 
 
-async def test_a_congested_tick_keeps_its_stops_and_still_parks_the_operator_queue(
+async def test_a_tick_between_audits_still_admits_operator_action(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """One tick, two questions, and they are not the same question.
+    """Once the audit has a cadence, most ticks do not look -- and must not say so.
 
-    Risk convergence asks whether anything went wrong -- congestion did not, so
-    a run's local stops keep being evaluated. The operator queue asks whether
-    this tick looked at the venue, and a deferred reading did not: a manual
-    entry planned against an order book last read up to a minute ago cannot see
-    a position opened by hand in the meantime, so it waits for a tick that did.
+    "Did not look" and "looked and was refused" are the same sentence and
+    opposite facts. Reading the first as the second would hold the operator's
+    queue in `lifecycle_only` for fifty-nine of every sixty seconds, so a
+    manual close would sit unexecuted through the minute someone typed it.
+    """
+
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.runner import AccountObservation, LiveApplication
+    from ohlryn.live import SystemClock
+
+    claimed: list[bool] = []
+
+    class Coordinator:
+        async def tick(self, now: datetime):
+            return ()
+
+    class Control:
+        store = SimpleNamespace(status=lambda: {"paused": False})
+
+        async def consume(self, context, *, reconciliation_ready: bool = True) -> None:
+            claimed.append(reconciliation_ready)
+
+    async def no_op(*args, **kwargs) -> None:
+        return None
+
+    async def not_due(*args, **kwargs) -> AccountObservation:
+        return AccountObservation.NOT_DUE
+
+    config = _enabled_config(tmp_path)
+    composition = replace(
+        compose_live_run(load_live_run_config(config)),
+        strategies=(),
+    )
+    application = LiveApplication(composition, clock=SystemClock())
+    application._operator_control = Control()  # type: ignore[assignment]
+    monkeypatch.setattr(application, "_observe_account_if_due", not_due)
+    monkeypatch.setattr(application, "_converge_safety", no_op)
+    monkeypatch.setattr(application, "_refresh_risk", no_op)
+    monkeypatch.setattr(application, "_converge_risk", no_op)
+    context = SimpleNamespace(
+        market=object(),
+        order_book=object(),
+        orders_enabled=True,
+        store=object(),
+        ledger=object(),
+    )
+
+    await application._tick(  # type: ignore[arg-type]
+        Coordinator(), object(), context, datetime.now(UTC)
+    )
+
+    assert claimed == [True], "a tick inside the audit's interval has a current picture"
+
+
+async def test_a_congested_tick_submits_nothing_and_parks_the_operator_queue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A throttled tick submits nothing, and that is the safe half of the trade.
+
+    Letting risk convergence run here looks protective and is not. The venue
+    just refused the cheapest read this run makes; a reduce-only order fares no
+    better, and a submission refused for request rate comes back as
+    `AmbiguousOrderSubmission` after the coordinator has already registered the
+    order. From the next tick the closure target reads `submitted` and is never
+    retried -- deliberately, because an ambiguous submission may have landed.
+    A stop that would have been one tick late becomes a stop that never fires.
+    Waiting out the minute closes the position; submitting into the refusal
+    does not.
     """
 
     from dataclasses import replace
@@ -1842,7 +2116,7 @@ async def test_a_congested_tick_keeps_its_stops_and_still_parks_the_operator_que
         Coordinator(), object(), context, datetime.now(UTC)
     )
 
-    assert converged == [True], "congestion must not disarm the defensive path"
+    assert converged == [], "a refused venue is not the moment to submit a close"
     assert claimed == [False], "a tick that did not look must not admit new operator action"
 
 

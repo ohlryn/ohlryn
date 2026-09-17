@@ -261,18 +261,21 @@ def _reads_that_would_sleep(venue: IExchange) -> tuple[str, ...]:
     """The tick's account reads this connector cannot be asked to fail fast on.
 
     Asked here because the alternative is finding out on the first tick that
-    reads the account, where a signature mismatch arrives as a ``TypeError``
-    inside the generic observation handler: an operator sees "account
-    observation failed", repeating until their configured threshold halts
-    entries, and nothing points at the connector. A contract a run cannot meet
-    is a refusal at start-up.
+    reads the account, and the three reads fail differently enough that no
+    operator would recognise them as one cause. A mismatched ``get_positions``
+    or ``get_open_orders`` arrives as a ``TypeError`` inside the generic
+    observation handler: "account observation failed", repeating until the
+    configured threshold halts entries. A mismatched ``get_balance`` is worse,
+    because the monitor catches it, records the account as unknown and says
+    nothing else -- the run trades on, and the only symptom is a capital panel
+    that never fills in. A contract a run cannot meet is a refusal at start-up.
 
     Same benefit of the doubt as :func:`_accepts_testnet`: a signature that
     cannot be read, or one taking arbitrary keywords, is left alone.
     """
 
     unable = []
-    for name in ("get_positions", "get_open_orders"):
+    for name in ("get_positions", "get_open_orders", "get_balance"):
         read = getattr(venue, name, None)
         if read is None:
             continue
