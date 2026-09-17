@@ -16,6 +16,8 @@ from __future__ import annotations
 import inspect
 from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import Path
+from typing import Final
 
 from ohlryn.application.live.account import (
     resolve_credentials,
@@ -79,7 +81,12 @@ def compose_live_run(config: LiveRunConfig) -> LiveComposition:
     credentials = resolve_credentials(venue_settings.credential_envs)
     reference = _venue_reference(config)
     with plugin_path(config.workspace):
-        delegate = _venue(reference, credentials, testnet=venue_settings.testnet)
+        delegate = _venue(
+            reference,
+            credentials,
+            testnet=venue_settings.testnet,
+            token_cache_path=_token_cache_path(config),
+        )
         _validate_execution_policies(delegate, config.strategies)
         _validate_dynamic_universe(delegate, config)
         strategies = tuple(_strategy(declaration, config) for declaration in config.strategies)
@@ -220,7 +227,51 @@ def _venue_reference(config: LiveRunConfig) -> str:
     return builtin
 
 
-def _venue(reference: str, credentials: Mapping[str, Secret], *, testnet: bool) -> IExchange:
+#: Where a connector that caches a venue token is told to keep it. Under the
+#: run's own directory rather than a shared temporary one: a venue token is a
+#: bearer credential for a live account, and the run already owns a place for
+#: durable state that a deployment chose.
+_TOKEN_CACHE_NAME: Final = "venue-token.json"
+
+
+def _token_cache_path(config: LiveRunConfig) -> Path:
+    """The file a token-caching connector is offered.
+
+    Offered rather than resolved by the connector, because ``ohlryn.live``
+    never learns where a deployment keeps its secrets. Deciding that is this
+    layer's job, and it is the reason a connector that caches has somewhere
+    safe to cache *by default* — without one, every restart mints a new token
+    and a venue that rate-limits issuance refuses the second restart in a
+    minute.
+    """
+
+    return config.runtime.directory / _TOKEN_CACHE_NAME
+
+
+def _accepts_token_cache(factory: object) -> bool:
+    """Whether this connector keeps a token between processes at all.
+
+    Same benefit of the doubt as :func:`_accepts_testnet`: a signature that
+    cannot be read, or one taking arbitrary keywords, is left alone. A
+    connector that does not take the keyword is simply not offered a path.
+    """
+
+    try:
+        parameters = inspect.signature(factory).parameters  # type: ignore[arg-type]
+    except (TypeError, ValueError):  # pragma: no cover - builtins and C callables
+        return False
+    if any(parameter.kind is parameter.VAR_KEYWORD for parameter in parameters.values()):
+        return False
+    return "token_cache_path" in parameters
+
+
+def _venue(
+    reference: str,
+    credentials: Mapping[str, Secret],
+    *,
+    testnet: bool,
+    token_cache_path: Path | None = None,
+) -> IExchange:
     """Build the connector, asking for a rehearsal endpoint only when one is stated.
 
     ``testnet`` is passed through rather than translated, because which venues
@@ -244,6 +295,8 @@ def _venue(reference: str, credentials: Mapping[str, Secret], *, testnet: bool) 
     keywords: dict[str, object] = {**credentials}
     if testnet:
         keywords["testnet"] = True
+    if token_cache_path is not None and _accepts_token_cache(factory):
+        keywords["token_cache_path"] = token_cache_path
     try:
         venue = factory(**keywords)
     except Exception as exc:  # noqa: BLE001 - the reference is the useful context

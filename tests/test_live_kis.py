@@ -1473,3 +1473,56 @@ def test_an_hts_id_must_be_a_secret() -> None:
             account_no=Secret("12345678-01"),
             hts_id="plain",  # type: ignore[arg-type]
         )
+
+
+async def test_a_bot_config_run_gets_a_token_cache_without_asking(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """캐시가 opt-in 이면 기본 설정에서는 재시작마다 새 토큰이다."""
+
+    from _bot_configs import with_strategy, write_bot
+
+    from ohlryn.application.live import composition as comp
+    from ohlryn.application.live.config import load_live_run_config
+
+    monkeypatch.setenv("KIS_APP_KEY", "app-key")
+    monkeypatch.setenv("KIS_APP_SECRET", "app-secret")
+    monkeypatch.setenv("KIS_ACCOUNT_NO", "12345678-01")
+    document = with_strategy()
+    document["venue"]["exchange"] = "kis"
+    document["venue"].pop("connector", None)
+    document["venue"]["credentials"] = {
+        "app_key_env": "KIS_APP_KEY",
+        "app_secret_env": "KIS_APP_SECRET",
+        "account_no_env": "KIS_ACCOUNT_NO",
+    }
+    document["account"]["margin"]["max_leverage"] = 1
+    config = load_live_run_config(write_bot(tmp_path, document))
+
+    built: dict[str, object] = {}
+    original = comp._venue
+
+    def spy(reference, credentials, **kwargs):
+        built.update(kwargs)
+        return original(reference, credentials, **kwargs)
+
+    monkeypatch.setattr(comp, "_venue", spy)
+    comp.compose_live_run(config)
+
+    # KIS refuses a second token within a minute, so a run that restarts twice
+    # during a deploy cannot come back. Under the run's own directory rather
+    # than a shared temporary one, and with no app key in the name.
+    cache = built["token_cache_path"]
+    assert cache == config.runtime.directory / "venue-token.json"
+    assert "app-key" not in str(cache)
+
+
+def test_a_connector_that_keeps_no_token_is_not_offered_a_path() -> None:
+    """binance·bybit 는 이 키워드를 받지 않으므로 배선이 건드리지 않는다."""
+
+    from ohlryn.application.live.composition import _accepts_token_cache
+    from ohlryn.live import BinanceFuturesClient, BybitFuturesClient
+
+    assert _accepts_token_cache(KisUsStockClient) is True
+    assert _accepts_token_cache(BinanceFuturesClient) is False
+    assert _accepts_token_cache(BybitFuturesClient) is False
