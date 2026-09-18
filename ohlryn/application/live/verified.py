@@ -1,23 +1,13 @@
-"""Holding what is about to trade against the backtest that verified it.
+"""Compare a proposed live strategy with its published backtest settings.
 
-The verified-run gate used to be a generated document an operator produced with a
-separate command and pointed the config at -- which made it a step to forget on
-the way to a deployment, and a safety control that depends on somebody
-remembering is a bad safety control.
+The order gate requires a manifest with a resolved spec. It compares the engine
+version string, source digest, parameters, instruments, data requirements,
+calendar and effective order policy. Components are also recomputed for
+inspection; no stored aggregate or exact engine build is attested here.
 
-So there is no document. A strategy names the backtest run that verified it, and
-this recomputes the strategy's resolved components and compares them with what
-that run attested. A strategy whose source, parameters, instruments, margin,
-requirements or calendar have moved since resolves differently and does not
-match. Nothing to generate, nothing to keep in step, and the artifact is one the
-operator already produced.
-
-**What this still does not prove.** ``spec/shared-backtest-live-config.md``
-describes a projection preflight over three inputs: the run artifact, an engine
-build receipt and a verification receipt. Ohlryn publishes the first and has no
-artifact for the other two, so "this run was verified" means "an operator
-pointed at a run they verified" rather than a receipt chain saying so. That
-limit is reported rather than implied away.
+A matching run is not an investment approval. The operator reviews research
+quality and live-only account and execution settings separately. See
+``docs/guide/live-trading.md`` for the checks and their limits.
 """
 
 from __future__ import annotations
@@ -29,9 +19,9 @@ from typing import Any
 
 from ohlryn import __version__
 from ohlryn.application.live.bot_config import LiveOrderPolicy
-from ohlryn.application.live.errors import LiveVerificationError
+from ohlryn.application.live.errors import LiveConfigError, LiveVerificationError
 from ohlryn.application.live.fingerprints import resolve_fingerprints
-from ohlryn.application.live.shared_config import SharedStrategyConfig
+from ohlryn.application.live.shared_config import SharedStrategyConfig, strategy_settings
 
 logger = logging.getLogger("ohlryn.live")
 
@@ -40,16 +30,18 @@ logger = logging.getLogger("ohlryn.live")
 #: rather than assuming it.
 PERFORMED_CHECKS = (
     "the run manifest parses and names this strategy",
-    "the engine that produced the run is the engine about to run",
+    "the run engine version string matches this package version",
     "the strategy source resolves to the digest that run attested",
-    "the resolved components and their aggregate are recomputed from this document",
+    "resolved parameters, instruments, data requirements, calendar and order policy match",
+    "components and aggregate are recomputed for inspection, not compared to a stored aggregate",
 )
 
 #: What it does not. Named for the same reason.
 DEFERRED_CHECKS = (
     "no engine build receipt or verification receipt is read, so 'verified' means "
     "an operator pointed at a run they verified",
-    "nothing binds the run to the account this process trades on",
+    "nothing binds the run to the account this process trades on; margin, capital and "
+    "live-only execution settings require separate operator review",
 )
 
 
@@ -107,7 +99,7 @@ def _require_match(
         )
     _require_resolved_config_match(manifest, shared, execution_policy)
     logger.info(
-        "strategy %s matches the run that verified it (semantic %s)",
+        "strategy %s matches compared backtest settings (current semantic %s)",
         shared.strategy_id,
         fingerprints.semantic,
     )
@@ -118,11 +110,14 @@ def _require_resolved_config_match(
     shared: SharedStrategyConfig,
     execution_policy: LiveOrderPolicy | None,
 ) -> None:
-    """Hold new run artifacts to resolved parameters while reading legacy ones safely."""
+    """Require the settings needed to compare research with the proposed live run."""
 
     spec = manifest.get("spec")
     if not isinstance(spec, dict):
-        return
+        raise LiveVerificationError(
+            "the verified run has no resolved spec; back-test this bot document again "
+            "before enabling orders"
+        )
     strategies = spec.get("strategies")
     if not isinstance(strategies, list):
         raise LiveVerificationError("the verified run's spec names no strategies")
@@ -137,6 +132,24 @@ def _require_resolved_config_match(
             f"{shared.strategy_id!r}"
         )
     ran = candidates[0]
+    try:
+        previous = strategy_settings(
+            spec,
+            ran,
+            root=shared.verified_run or shared.path.parent,
+            config_path=shared.path,
+            manifest=True,
+        )
+    except LiveConfigError as exc:
+        raise LiveVerificationError(
+            f"the verified run's strategy settings cannot be resolved: {exc}; "
+            "back-test this bot document again"
+        ) from exc
+    if previous.requirements != shared.requirements or previous.calendar != shared.calendar:
+        raise LiveVerificationError(
+            f"strategy {shared.strategy_id!r} data requirements or calendar differ "
+            "from the run that verified it; back-test this bot document again"
+        )
     current: dict[str, Any] = {
         "strategy_params": dict(shared.params),
         "pair_params": {
@@ -155,7 +168,7 @@ def _require_resolved_config_match(
     }
     if shared.instrument_universe is None:
         current["instrument_ids"] = list(shared.instrument_ids)
-        attested["instrument_ids"] = ran.get("instrument_ids")
+        attested["instrument_ids"] = list(previous.instrument_ids)
     else:
         universe = shared.instrument_universe
         current["instrument_universe"] = {
@@ -165,7 +178,18 @@ def _require_resolved_config_match(
             "status": universe.status,
             "refresh_interval_seconds": universe.refresh_interval_seconds,
         }
-        attested["instrument_universe"] = ran.get("instrument_universe")
+        attested_universe = previous.instrument_universe
+        attested["instrument_universe"] = (
+            None
+            if attested_universe is None
+            else {
+                "source": attested_universe.source,
+                "quote": attested_universe.quote,
+                "contract": attested_universe.contract,
+                "status": attested_universe.status,
+                "refresh_interval_seconds": attested_universe.refresh_interval_seconds,
+            }
+        )
     if _canonical(current) != _canonical(attested):
         raise LiveVerificationError(
             f"strategy {shared.strategy_id!r} resolved parameters or instruments differ "

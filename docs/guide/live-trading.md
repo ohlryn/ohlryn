@@ -333,17 +333,18 @@ Both modes read it. The following is one entry, not a standalone config:
 
 !!! warning "Account writes happen only after the order gate opens"
 
-    A read-only run sizes diagnostics from the declaration but does not change
-    the account. Once both order gates pass, the runner asks the connector to
-    assure the declared margin mode, then sets each instrument's leverage before
-    recovery and the first tick. Binance applies the mode per instrument. Bybit
-    reads the UTA account mode and refuses startup if it differs from the config
-    or cannot be verified; it does not change the account-wide mode. Any required
-    Bybit mode change is a separate operator action. See the
-    [exchange contract](../live-exchange.md) for supported modes and refusal rules.
-    Strategies sharing one canonical symbol must declare the same leverage;
-    the runner rejects a conflict before any venue write and otherwise binds
-    that symbol once.
+    A read-only run calculates diagnostic sizes but does not change the account.
+    After both order gates pass, the runner first ensures the declared margin
+    mode, then sets instrument leverage before recovery and the first tick.
+    Binance applies margin mode per instrument. Bybit reads the UTA account mode
+    and refuses startup if it differs from the config or cannot be checked.
+    It never changes the account-wide mode. An operator must make any required
+    Bybit mode change separately. See the [exchange contract](../live-exchange.md)
+    for supported modes and refusal rules.
+
+    Strategies sharing one canonical symbol must declare the same leverage.
+    A conflict is refused before any venue write; matching declarations are
+    applied once per symbol.
 
     A strategy's `custom_leverage` remains its own sizing and risk setting;
     `account.margin.max_leverage` is the bot-wide hard ceiling, not a replacement

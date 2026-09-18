@@ -255,6 +255,14 @@ def _preflight(config_text: str, spec: WalkForwardSearchSpec) -> None:
             f"remove {others[0]!r} or search it separately"
         )
     declared = strategies[0].get("timeframe")
+    requirements = strategies[0].get("data_requirements")
+    if isinstance(requirements, dict):
+        primary = requirements.get("primary_timeframe")
+        if declared is not None and primary is not None and declared != primary:
+            raise SpecValidationError(
+                "strategy timeframe and data_requirements.primary_timeframe disagree"
+            )
+        declared = primary if primary is not None else declared
     if declared != spec.windows.timeframe:
         raise SpecValidationError(
             f"walk-forward windows are planned on {spec.windows.timeframe!r} while "

@@ -1,44 +1,35 @@
 # 가이드
 
-전략 하나를 설치부터 라이브 거래까지 순서대로 따라갑니다. 위에서부터 읽으면
-하나의 런이 이어집니다 — [설치와 첫 실행](installation.md)에서 돌린 런을,
-[config](configuration.md)에서 그 설정으로, [전략 작성](writing-a-strategy.md)에서
-그 전략으로, [결과 읽기](reading-results.md)에서 그 결과로 읽습니다.
+**시장 데이터 받기 → 전략 백테스트 → 내 계좌에서 실행 → 모니터링·알림.**
+아래 네 장을 순서대로 따라갑니다.
+`examples/trading-workflow/bot.jsonc` 하나를 계속 사용합니다.
 
-| 장 | 다루는 것 |
+| 장 | 할 일 |
 |---|---|
-| [설치와 첫 실행](installation.md) | 설치, `doctor`, 예제를 그대로 돌리기, 재현 확인 |
-| [config가 진술하는 것](configuration.md) | 필수 필드와 기본값, 계좌·비용·캘린더, 입력 위치 |
-| [전략 작성](writing-a-strategy.md) | `IStrategy` 콜백이 언제 무엇을 받는가, 파라미터, capability |
-| [데이터 준비](data.md) | 파일 경로 조립 규칙, 컬럼, 런 구간, 캘린더, 가격이 아닌 시리즈 |
-| [결과 읽기](reading-results.md) | 아티팩트 데이터셋, manifest 지문, 리포트, `unavailable`의 의미 |
-| [파라미터 스케줄](parameter-schedule.md) | 워크포워드 구간 선언과 실행 |
-| [라이브 거래](live-trading.md) | 라이브 프로세스, plugin seam, 주문 앞의 두 관문 |
-| [봇 배포하기](deploying.md) | 배포가 이루어지는 문서 셋, 여기서 한 번 돌리기, 그다음 서버에 올리기 |
-| [메인넷 canary 관측](mainnet-canary.md) | 읽기 전용 API, 증거 checklist, production stop gate |
-| [막히는 지점 진단](troubleshooting.md) | 돌리지 않고 물어보기, 거부 문구별 원인 |
+| [1. 시장 데이터 받기](market-data.md) | 검증할 시장을 고르고 가격 데이터 내려받기 |
+| [2. 전략 백테스트하기](backtesting.md) | 받은 데이터로 전략을 실행하고 거래·손익·비용 확인하기 |
+| [3. 내 계좌에 연결하고 실행하기](account-and-trading.md) | 같은 전략에 계좌를 연결하고 자금과 주문 설정 후 실행하기 |
+| [4. 모니터링하고 알림 받기](monitoring-and-notifications.md) | 상태와 결과를 보며 텔레그램 등 알림 채널 연결하기 |
 
-기본값으로 충분하지 않을 때:
+처음 설치한다면 [설치와 첫 실행](installation.md)을 먼저 보세요.
+기본 예제는 Binance BTC 선물 시간봉을 사용합니다.
+첫 장에서 시장 데이터를 받고, 다음 장부터 같은 설정·검토한 결과·runtime을
+이어 사용합니다. 실거래를 시작하기 전에 알림을 미리 설정할 수도 있습니다.
 
-| | |
-|---|---|
-| [고급 설정](advanced.md) | 선택적인 계좌 제약·전략 override·schedule, policy 선택이 바꾸는 것 |
+## 필요할 때 찾아보기
 
-## 예제
+- [설정 상세](configuration.md), [전략 작성](writing-a-strategy.md),
+  [데이터 준비 상세](data.md), [결과 읽기](reading-results.md)에서 필드와 계산법을
+  더 자세히 설명합니다.
+- [라이브 실행 상세](live-trading.md)는 계좌 설정, 안전 제어, 재시작 복구를 다룹니다.
+  원격 접속은 [operator console runbook](https://github.com/ohlryn/ohlryn/blob/main/apps/console/README.md)도
+  참고하세요. [봇 배포하기](deploying.md)는 서버에 올리는 방법을 다룹니다.
+- [파라미터 스케줄](parameter-schedule.md), [탐색과 추가 검증](research-to-live.md),
+  [canary 관측](mainnet-canary.md)은 필요할 때 선택해서 사용합니다.
+- 오류를 조사하거나 기본값을 바꿀 때는 [문제 해결](troubleshooting.md)과
+  [고급 설정](advanced.md)을 보세요.
 
-가이드는 처음부터 끝까지 `examples/guide-walkthrough` 하나를 씁니다. 일봉 180개에
-종목 2개·전략 2개짜리로, 이 문서가 다루는 것을 전부 담고 있습니다.
-
-## 아직 다루지 않는 것
-
-[라이브 거래](live-trading.md)는 백테스트와 같은 `IStrategy`를 구동하고,
-[메인넷 canary 관측](mainnet-canary.md)은 그 runtime evidence를 읽기 전용으로
-노출합니다. 읽기 전용 React client와 monitor token 인증은 구현되어 있습니다.
-[operator console runbook](https://github.com/ohlryn/ohlryn/blob/main/apps/console/README.md)을
-참조하세요. [라이브 거래](live-trading.md)는 durable safety-control과 선택적인
-연속 실패 trigger도 설명합니다. production hosting·배포/rollback 자동화·운영
-승인은 이 가이드 범위 밖입니다.
-
-## 더 정확한 규칙이 필요할 때
-
-필드별 허용값, 수치 규칙, 경계 조건은 [계약 문서](../index.md)에 있습니다.
+상세 백테스트 장에는 일봉 180개, 종목 2개, 전략 2개로 구성된
+`examples/guide-walkthrough` 오프라인 예제도 있습니다.
+시장 데이터를 받기 전에 계산 과정을 살펴보고 싶을 때 사용하세요.
+정확한 필드 규칙과 지원 동작은 [상세 참고 문서](../index.md)에서 확인합니다.

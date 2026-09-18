@@ -56,6 +56,18 @@ def _spec(**overrides) -> WalkForwardSearchSpec:
 
 
 class TestSearch:
+    def test_search_reads_the_shared_bot_data_requirements(self) -> None:
+        document = json.loads(_config_text())
+        strategy = document["strategies"][0]
+        timeframe = strategy.pop("timeframe")
+        strategy["data_requirements"] = {
+            "primary_timeframe": timeframe,
+            "required_history_bars": 40,
+        }
+        result = search(_spec(), config_text=json.dumps(document), config_root=_EXAMPLE)
+
+        assert any(outcome.decided for outcome in result.outcomes)
+
     def test_every_window_reports_a_score_for_every_candidate(self) -> None:
         result = search(_spec(), config_text=_config_text(), config_root=_EXAMPLE)
 

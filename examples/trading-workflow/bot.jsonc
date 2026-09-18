@@ -1,0 +1,67 @@
+// Shared starter for the four guide chapters. Orders start disabled.
+{
+  "schema_version": 1,
+  "workspace": {
+    "source": "external",
+    "path": "../live-walkthrough/workspace"
+  },
+  "account": {
+    "settlement_currency": "USDT",
+    "initial_cash": 10000,
+    "margin": {
+      "policy": "cross",
+      "max_leverage": 1,
+      "short_enabled": false
+    }
+  },
+  "venue": {
+    "exchange": "binance",
+    "market": "futures",
+    "position_mode": "one-way",
+    "credentials": {
+      "api_key_env": "BINANCE_API_KEY",
+      "secret_key_env": "BINANCE_SECRET_KEY"
+    }
+  },
+  "execution_policy": {
+    "event_order": "candle_event_order_v1"
+  },
+  "cost_model": {
+    "commission": 0.0005,
+    "slippage": false,
+    "funding": false
+  },
+  "mark_policy": "position_worst",
+  "liquidation_policy": 0.005,
+  "data": {
+    "dir": "../../data",
+    "exchange": "binance",
+    "market_type": "crypto"
+  },
+  "runtime": {
+    "directory": "runtime",
+    "tick_interval_seconds": 1,
+    "orders": "disabled",
+    "safety": {}
+  },
+  "strategies": [
+    {
+      "id": "momentum-btc",
+      "class_name": "MomentumStrategy",
+      "instruments": ["BTC/USDT:USDT"],
+      "data_requirements": {
+        "primary_timeframe": "1h",
+        "informative_timeframes": [],
+        "required_history_bars": 200,
+        "event_timing": "closed-candle-only"
+      },
+      "calendar": "always_open",
+      "strategy_params": {
+        "lookback": 20,
+        "stake_amount": 100.0
+      },
+      "capital_weight": 1.0,
+      "timeframe": "1h"
+    }
+  ]
+}

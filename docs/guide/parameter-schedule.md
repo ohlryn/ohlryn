@@ -1,11 +1,12 @@
 # Parameter schedules
 
-What a walk-forward analysis produces is a list of intervals — "these parameters
-over this window". Ohlryn **consumes** that list, and now produces it too: see
-[Walk-forward windows](../wfa-windows.md) for where the intervals come from and
-[Walk-forward search](../wfa-search.md) for how their values are chosen.
+Use a parameter schedule when a strategy should use different settings during
+different date ranges. A walk-forward analysis produces those ranges and their
+values. Ohlryn can both create and run the schedule: see
+[Walk-forward windows](../wfa-windows.md) for the ranges and
+[Walk-forward search](../wfa-search.md) for choosing values.
 
-The intervals are stated inline in the strategy payload.
+Put the intervals inside the strategy entry:
 
 ```jsonc
 {
@@ -23,42 +24,45 @@ The intervals are stated inline in the strategy payload.
 }
 ```
 
-Intervals are **start-inclusive and end-exclusive**, ordered, and
-non-overlapping. Overlapping or out-of-order intervals are refused. Outside any
-interval — before the first one, and in a gap between two — the parameters the
-run injected apply again; past the last interval's end, the last values hold.
+Check the dates before running:
+
+- The start is included; the end is excluded.
+- Intervals must be ordered and must not overlap. Otherwise the run is refused.
+- Before the first interval and in gaps, the original parameters injected for
+  the run apply again.
+- After the last interval ends, its values stay in use.
 
 ## The strategy decides what a schedule may do
 
-`parameter_contracts` from [Writing a strategy](writing-a-strategy.md) is what
-gets used here. A schedule cannot exceed that contract.
+Check the strategy's `parameter_contracts`, introduced in
+[Writing a strategy](writing-a-strategy.md), before adding a scheduled key.
 
-- Scheduling a parameter declared `schedulable: false` is refused.
-- **So is scheduling a name the contract does not mention at all**, on a class
-  that declares contracts. A class that wrote down what a schedule may move did
-  not leave the rest open.
+- A parameter marked `schedulable: false` cannot be scheduled.
+- If the class declares contracts, a name missing from those contracts cannot
+  be scheduled either. Both cases stop the run.
 
 ```
 backtest error: strategy 'crossover-spot' in schedule window 1 schedules can_short,
 which CrossoverStrategy does not declare a scheduling contract for
 ```
 
-- `effect` decides what the change costs. `recompute-indicators` rebuilds
-  indicator state at the interval boundary; `runtime-only` applies the new value
-  from the next evaluation onward.
+`effect` tells Ohlryn how to apply the change. `recompute-indicators` rebuilds
+indicators at the interval boundary. `runtime-only` uses the new value from the
+next evaluation onward.
 
-A class that declares no `parameter_contracts` is not constrained here, and the
-legacy `indicator_param_keys` list answers for the effect instead.
+A class without `parameter_contracts` has no such scheduling restrictions.
+For that older form, `indicator_param_keys` determines the effect.
 
 ## Provenance
 
-A run with a schedule leaves `schedule_fingerprints` in its manifest.
+After running, check `schedule_fingerprints` in the manifest:
 
 ```json
 "schedule_fingerprints": {"crossover-spot": "..."}
 ```
 
-Without it, two runs with identical config, strategy source and candles could
-**produce different results and be attested identically**.
+These fingerprints record which schedule was used. Without them, two runs
+could use the same config, strategy source, and candles but different schedules,
+yet appear to have the same recorded inputs.
 
 ---

@@ -1,48 +1,35 @@
 # Guide
 
-One strategy, from install to trading it live, in order. Read top to bottom
-and a single run carries through — the run started in
-[Install and first run](installation.md) is the configuration explained in
-[What a config states](configuration.md), the strategy in
-[Writing a strategy](writing-a-strategy.md), and the artifact in
-[Reading results](reading-results.md).
+**Get market data → backtest your strategy → run it on your account → monitor
+and receive notifications.** Follow these four chapters in order. They use the
+same `examples/trading-workflow/bot.jsonc` throughout.
 
-| Chapter | What it covers |
+| Chapter | What you do |
 |---|---|
-| [Install and first run](installation.md) | Installing, `doctor`, running the example, checking it reproduces |
-| [What a config states](configuration.md) | Required fields and defaults, account, costs, calendar, input locations |
-| [Writing a strategy](writing-a-strategy.md) | What `IStrategy` callbacks receive and when, parameters, capabilities |
-| [Preparing data](data.md) | How a file path is assembled, columns, the run window, calendars, non-price series |
-| [Reading results](reading-results.md) | Artifact datasets, manifest fingerprints, reports, what `unavailable` means |
-| [Parameter schedules](parameter-schedule.md) | Declaring and running walk-forward intervals |
-| [Trading live](live-trading.md) | The live process, the plugin seam, and the two gates in front of an order |
-| [Deploying a bot](deploying.md) | The three documents a deployment is made of, running one here, then putting it on a server |
-| [Observing a mainnet canary](mainnet-canary.md) | The read-only API, evidence checklist and production stop gates |
-| [When a run is refused](troubleshooting.md) | Asking without running, and what each refusal means |
+| [1. Get market data](market-data.md) | Choose a market and download the prices to test |
+| [2. Backtest the strategy](backtesting.md) | Run a strategy on those prices and inspect trades, profit/loss and costs |
+| [3. Connect your account and run](account-and-trading.md) | Link the same strategy to your account, set capital and enable trading |
+| [4. Monitor and receive notifications](monitoring-and-notifications.md) | Watch status and results, and connect Telegram or another provider |
 
-When the defaults stop being enough:
+New installation? Follow [Install and first run](installation.md) first.
+The main example uses Binance BTC futures and hourly candles. The first chapter
+gets market data; the following chapters carry the config, reviewed result and
+runtime forward. You can configure notifications before starting the live bot.
 
-| | |
-|---|---|
-| [Advanced settings](advanced.md) | Optional account guardrails, strategy overrides and schedules; what policy choices change |
+## Look up details when needed
 
-## The example
+- [Configuration](configuration.md), [Writing a strategy](writing-a-strategy.md),
+  [Data preparation](data.md) and [Reading results](reading-results.md) explain
+  the fields and calculations in more detail.
+- [Live execution details](live-trading.md) cover account settings, safety and
+  restart recovery. The [operator console runbook](https://github.com/ohlryn/ohlryn/blob/main/apps/console/README.md)
+  also covers remote connections. [Deploying a bot](deploying.md) puts one on a server.
+- [Parameter schedules](parameter-schedule.md), [search and further validation](research-to-live.md)
+  and [canary observation](mainnet-canary.md) are optional extensions.
+- [Troubleshooting](troubleshooting.md) and [advanced settings](advanced.md)
+  help when you need to investigate an error or change the defaults.
 
-The guide uses one example throughout, `examples/guide-walkthrough`: 180 daily
-candles over two instruments traded by two strategies, carrying everything this
-guide covers.
-
-## Not covered yet
-
-[Trading live](live-trading.md) drives the same `IStrategy` used by a backtest,
-and [Observing a mainnet canary](mainnet-canary.md) exposes its read-only
-runtime evidence. A read-only React client and monitor-token authentication are
-implemented; see the [operator console runbook](https://github.com/ohlryn/ohlryn/blob/main/apps/console/README.md).
-[Trading live](live-trading.md) also documents durable safety-control and optional
-consecutive-failure triggers. Production hosting, deployment/rollback automation
-and operational approval remain outside the guide.
-
-## When you need the exact rule
-
-Per-field permitted values, numeric rules and boundary conditions live in the
-[contracts](../index.md).
+The detailed backtest chapters also include an offline teaching example in
+`examples/guide-walkthrough`: 180 daily candles, two instruments and two
+strategies. Use it to inspect calculations without downloading market data.
+Exact field rules and supported behavior are in the [reference documents](../index.md).

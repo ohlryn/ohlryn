@@ -1,30 +1,13 @@
-"""What a release is, reduced to numbers both execution modes can recompute.
+"""Compute strategy components for inspection and change diagnosis.
 
-A release lock exists to answer one question: is the thing about to trade the
-thing that was verified? Reference strings cannot answer it -- a loader path
-resolves to whatever is at that path today -- so the answer is content, hashed.
+The five components cover source, parameters/instruments, parameter schedule,
+data requirements and execution policy/calendar. Their aggregate describes the
+current resolved strategy. The verified-run gate compares source and selected
+resolved manifest fields; it does not compare this aggregate to a stored lock.
 
-`spec/shared-backtest-live-config.md` defines five components and an aggregate
-over them. This computes exactly those, and computes them from *resolved*
-content: never a loader string, never a schedule path, never a Profile or
-account reference. A rename that resolves to the same content is therefore
-neutral, and a same-named file whose content drifted is not.
-
-**What is deliberately outside.** Account and Profile content belong to a
-mode's own run fingerprint and not to the common semantic one, so a live-only
-account change leaves the backtest's identity alone. This module computes the
-common half -- the half a live preflight can recompute and hold against a lock.
-
-**Two interpretations this makes explicit**, because a hash becomes a contract
-the moment a lock carries it:
-
-- ``data_fingerprint`` covers the resolved data *requirements*. The spec says
-  "requirements and data inputs", and the inputs a backtest hashes are files
-  that a live run does not have -- folding them in would make the common
-  component uncomputable live, which is the one thing it must not be.
-- ``execution_fingerprint`` covers the event order and the calendar. Cost
-  meaning lives in the backtest Profile, and Profile content is explicitly not
-  part of the common component.
+Account settings and simulation costs belong to each mode's own configuration.
+Data fingerprints here cover requirements, while backtest artifact fingerprints
+cover the historical files. A live stream cannot reproduce those file hashes.
 """
 
 from __future__ import annotations

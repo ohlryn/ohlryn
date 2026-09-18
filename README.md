@@ -1,11 +1,12 @@
 # Ohlryn
 
-Research-to-live trading framework for external strategies.
+A trading framework for strategy research and live trading.
 
-Ohlryn is the clean extraction target for the trading engine currently being
-separated from `vector-backtester`. This repository starts private while the
-engine boundary, examples, documentation, and monitoring client are scrubbed for
-public release.
+Get market data, backtest your strategy, connect it to your account, and monitor
+the running bot with Telegram or another notification provider.
+
+The [guide](docs/guide/index.md) follows those four steps with one bot config.
+See [current support](docs/index.md) for supported data sources and live venues.
 
 ## Install
 
@@ -45,10 +46,29 @@ an artifact. Start with the [configuration guide](docs/guide/configuration.md)
 when creating your own run and [reading results](docs/guide/reading-results.md)
 when the first one finishes.
 
+## Run your strategy on your account
+
+Follow these chapters with `examples/trading-workflow/bot.jsonc`:
+
+1. [Get market data](docs/guide/market-data.md).
+2. [Backtest the strategy](docs/guide/backtesting.md).
+3. [Connect your account and run](docs/guide/account-and-trading.md).
+4. [Monitor and receive notifications](docs/guide/monitoring-and-notifications.md).
+
+For parameter search, holdout evaluation and testnet rehearsal, use the optional
+[further validation guide](docs/guide/research-to-live.md). Its offline example
+remains available:
+
+```bash
+python examples/research-to-live/research.py --output /tmp/ohlryn-research
+```
+
+This optional example uses synthetic prices and keeps orders disabled.
+
 ## Scope
 
 - Python core package and CLI
-- External strategy interface
+- Python strategy interface shared by research and live execution
 - Read-only allocation strategy and integer dry-run planning contracts
 - Backtesting, validation, dry-run/live execution
 - Personal monitoring client
@@ -64,6 +84,10 @@ when the first one finishes.
 - Rust strategy acceleration remains in `vector-backtester` as a private extension
 
 ## Development Status
+
+The engine originated in `vector-backtester`. This repository is being prepared
+for public release with a separate engine boundary, examples, documentation and
+monitoring client.
 
 Pre-alpha. `ohlryn backtest` runs the event-driven engine over one or more
 external strategies, instruments and timeframes with same-currency cross or

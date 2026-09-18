@@ -20,7 +20,7 @@ from itertools import pairwise
 from pathlib import Path
 
 import pytest
-from _bot_configs import with_strategy, write_bot
+from _bot_configs import resolved_manifest_spec, with_strategy, write_bot
 from _live_driver_fixtures import EPOCH, PAIR, TIMEFRAME, CrossoverStrategy
 from _safety_state import safety_state, write_running_safety
 from test_live_strategy_driver import backtest_decisions_sync
@@ -160,6 +160,7 @@ def _run_config(tmp_path: Path, *, orders: bool, **strategy: object) -> Path:
                 "run_id": "verified",
                 "engine_version": __version__,
                 "strategy_fingerprints": {"crossover": attested.source_only},
+                "spec": resolved_manifest_spec(document),
             },
         )
         _write_running_safety(tmp_path / "runtime")

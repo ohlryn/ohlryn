@@ -1,16 +1,15 @@
-# What a config states
+# Set up a backtest
 
-One config is the whole run: the account, what it trades, what trading costs,
-when the market is open, where its inputs live, and which strategy trades what.
+The config file tells Ohlryn what to trade, how much money to start with,
+which costs to include, and where to read the data and strategy code.
+Start with the example you ran in the installation chapter. Use the tables
+below to check a setting before you change it.
 
-Start with the runnable shape below. It states the facts needed to reproduce the
-run and leaves optional tuning alone: strategy parameters use their class
-defaults, strategy capital weight is `1.0`, and a cross or isolated account has
-no account-level leverage ceiling and permits short fills. Add a constraint or
-override only when the run needs one.
-
-Some facts cannot be inferred safely. There is no default account currency,
-cost model, calendar, or execution policy, so those remain explicit.
+This smaller example uses the strategy class's default parameters and a capital
+weight of `1.0`. For cross and isolated accounts, it leaves account-level
+leverage uncapped and allows short fills. Add limits only when you need them.
+Account currency, costs, and execution policy must be explicit. A strategy's
+calendar defaults to `always_open`; choose a different one if its market has sessions.
 
 ```jsonc
 {
@@ -43,14 +42,15 @@ cost model, calendar, or execution policy, so those remain explicit.
 }
 ```
 
-`cost_model.commission`/`slippage` take a number as shorthand for an enabled
-proportional cost at that rate, or `false` to disable; `funding` takes a bare
-`true`/`false`; `mark_policy` takes a bare policy name; `liquidation_policy`
-takes a bare rate. `strategies[].instruments` takes a bare id in canonical
-`BASE/QUOTE` (spot) or `BASE/QUOTE:QUOTE` (perpetual) form, which derives
-currency, settlement_currency, and type from itself -- `DEMO/USDT` above has no
-`:` suffix, so it derives to spot. The verbose object forms shown further down
-this page remain fully supported for every one of these fields.
+`cost_model.commission` and `slippage` take a plain number as a shortcut for
+an enabled cost at that rate, or `false` to turn the cost off. `funding` takes
+a bare `true`/`false`, `mark_policy` a bare policy name, and
+`liquidation_policy` a bare rate. Each strategy's `instruments` entry can be a
+bare id such as `DEMO/USDT` (spot) or `BTC/USDT:USDT` (perpetual -- note the
+`:` before the settlement currency); Ohlryn works out the currency, settlement
+currency, and type from the id itself. The longer object forms shown further
+down this page still work for every one of these fields, for the cases the
+shortcut cannot say.
 
 The shape above is the defaults-first starting point. The committed
 `examples/guide-walkthrough/config.jsonc` adds strategy parameters, a parameter
@@ -63,64 +63,66 @@ structural validation mechanics.
 
 ## What you must state
 
-Leave any of these out and the run is **refused**. Nothing stands in for them.
+Check these fields first. The run refuses to start if one is missing.
 
-| Field | What it decides |
+| Field | What to put here |
 |---|---|
-| `schema_version` | Which interpretation rules apply. Currently `1` |
-| `account` | Starting capital, settlement currency, margin policy. The settlement currency is also the reporting currency |
-| `strategies[].instruments` | What that strategy trades. Declared where it is traded, not in a run-wide registry |
-| `cost_model` | Commission, slippage, funding |
-| `execution_policy` | The order stages resolve in within one candle |
-| `mark_policy` | **What price an open position is valued at** |
+| `schema_version` | The config format version: currently `1` |
+| `account` | Starting cash, settlement currency, and margin policy. Reports use the settlement currency too |
+| `strategies[].instruments` | What that strategy trades. Declared where it is traded, not in a separate top-level list |
+| `cost_model` | Commission, slippage, and funding settings |
+| `execution_policy` | The order in which events are handled within a candle |
+| `mark_policy` | The price used to value an open position |
 | `liquidation_policy` | The maintenance margin rate |
-| `strategies` | At least one |
+| `strategies` | At least one strategy |
 
-`data` and `workspace` are optional in the schema but **required in practice**.
-Without `data` the run is refused for a missing `market_type`; without
-`workspace` it looks for a `strategies/` directory beside the config and is
-refused when there is none.
+Also check `data` and `workspace`. The schema permits their omission, but
+without `data` the run fails because `market_type` is missing. Without
+`workspace`, it looks for `strategies/` beside the config and fails if that
+folder does not exist.
 
 ## What omission means
 
+You can leave these fields out when their defaults fit your run:
+
 | Field | If omitted |
 |---|---|
-| `data.dir` | The directory the config file is in |
-| `data.start` · `data.end` | Whatever extent the files hold |
-| `workspace.source` | `external` — the only source this runtime knows |
-| `workspace.path` | The directory the config file is in |
+| `data.dir` | The folder containing the config |
+| `data.start` · `data.end` | Use the dates available in the files |
+| `workspace.source` | `external`, the only supported source |
+| `workspace.path` | The folder containing the config |
 | `account.margin.max_leverage` | No account-level ceiling for cross/isolated |
 | `account.margin.short_enabled` | `true` for cross/isolated |
-| `strategies[].instruments[].multiplier` (full-object form only) | No declared contract convention; arithmetic counts one quantity as one base unit |
-| `strategies[].calendar` | `always_open` -- open around the clock |
+| `strategies[].instruments[].multiplier` (full-object form only) | No declared contract unit; one quantity counts as one base unit |
+| `strategies[].calendar` | `always_open`, open around the clock |
 | `strategies[].capital_weight` | `1.0` |
-| `strategies[].strategy_params` | The strategy class's own defaults |
-| `strategies[].pair_params` | None |
-| `strategies[].parameter_schedule` | None |
+| `strategies[].strategy_params` | Use the strategy class's defaults |
+| `strategies[].pair_params` | No per-instrument overrides |
+| `strategies[].parameter_schedule` | No scheduled changes |
 
-One strategy always carries `id`, `class_name`, `instruments` and
-`timeframe`.
+Every strategy still needs `id`, `class_name`, `instruments`, and `timeframe`.
 
-These defaults are enough for the first run. When you need to cap leverage,
-forbid short fills, divide capital differently, override strategy parameters,
-or schedule parameter changes, continue to [Advanced settings](advanced.md).
-The [field reference](../backtest-config-reference.md) gives the exact accepted
-values and runtime boundary for each option.
+To cap leverage, forbid short fills, change capital shares or parameters, or
+schedule changes, see [Advanced settings](advanced.md).
+Check each option's exact allowed values and support in the
+[field reference](../backtest-config-reference.md).
 
 ## Easy things to get wrong
 
-**`account.margin.policy` is `cross` or `isolated`.** `cash` is valid in the
-schema but refused here, because this execution path resolves no cash-account
-liquidation. `settlement_currency` is the account's settlement currency and also
-the **reporting currency**.
+**Choose `cross` or `isolated` for `account.margin.policy`.** The schema accepts
+`cash`, but this execution path refuses it because it does not handle
+cash-account liquidation. `settlement_currency` is used for both settlement
+and reports.
+`cross` shares collateral across positions; `isolated` checks collateral for
+each position separately.
 
-**Rates are decimal fractions, not basis points.** `0.0006` is 6 bp.
+**Write rates as decimal fractions.** For example, `0.0006` means 6 basis
+points (6 bp), or `0.06%`. One basis point is `0.01%`.
 
-**`calendar` is stated per strategy.** Choosing what to trade is the strategy's
-job, so the sessions it trades in are the strategy's statement too. Stating it for
-the run is refused -- one value with two homes eventually disagrees with itself.
-The value is one registry ID; the registry resolves its kind, version, and
-timezone, and the manifest still records that complete resolved identity.
+**Put `calendar` inside each strategy.** A top-level calendar is refused.
+Use one registered calendar ID. Ohlryn looks up its kind, version, and timezone
+and records all three in the manifest. Two strategies trading the same
+instrument must use the same calendar; different calendars are refused.
 
 A calendar says when a strategy acts, not when the market has candles. Two
 strategies may state different ones -- including for the same instrument, where
@@ -130,51 +132,51 @@ Each reads only the candles its own calendar keeps.
 The run walks the union of the instants that have data, and an instrument
 without a candle at one of them is skipped for that step.
 
-**All three cost components are stated even when one is off.** Commission and
-slippage use `enabled: false`, `model: "none"`, `rate: 0`; funding uses
-`enabled: false`. Thus "left unsaid" and "disabled" stay distinguishable.
+**State all three cost settings, even to disable them.** `commission`,
+`slippage`, and `funding` must each appear — omitting one is not the same as
+disabling it. Use the shorthand (`false`) or the full object's
+`enabled: false` to turn one off explicitly.
 
-**Funding has no configured model or rate.** Enabling it makes the account use
-the perpetual's observed `{instrument}-8h-funding_rate` settlement file. A
-missing file refuses the run; an existing empty file means no settlement in the
-window.
+**Funding reads recorded settlements.** It has no config model or rate.
+When enabled, it reads the perpetual's `{instrument}-8h-funding_rate` file.
+A missing file stops the run. An existing empty file means there were no
+settlements in that window.
 
-**The three policy fields change your numbers.** `execution_policy` decides the
-order stages resolve in within a candle, `mark_policy` what price an open
-position is valued at, and `liquidation_policy` the maintenance margin rate. The
-example values are a fine starting point — what changes when you pick something
-else is collected in [Advanced settings](advanced.md).
+**The three policy settings affect results.** `execution_policy` sets event
+order, `mark_policy` sets the price used to value open positions, and
+`liquidation_policy` sets the maintenance margin rate. Start with the example
+values and see [Advanced settings](advanced.md) before changing them.
 
-**Every entry in `instruments` is a bare canonical id or a full instrument
-object.** A bare id in `BASE/QUOTE` (spot) or `BASE/QUOTE:QUOTE` (perpetual)
-form derives its metadata from itself; anything else -- a non-canonical id, a
-non-unit `multiplier`, a currency that isn't the id's base -- needs the full
-object. Two strategies may share an instrument id only when their declarations
-agree exactly. The `timeframe` is declared by the strategy and, as
-[Preparing data](data.md) shows, becomes **part of the data file's path**.
+**Every entry in a strategy's `instruments` is a bare canonical id or a full
+instrument object.** A bare id in `BASE/QUOTE` (spot) or `BASE/QUOTE:QUOTE`
+(perpetual) form derives its metadata from itself; anything else -- a
+non-canonical id, a non-unit `multiplier`, a currency that isn't the id's base
+-- needs the full object. Two strategies may share an instrument id only when
+their declarations agree exactly. The `timeframe` is declared by the strategy
+and, as [Preparing data](data.md) shows, becomes **part of the data file's
+path**.
 
-**Leave `multiplier` out unless the venue defines how many base units one
-contract represents.** If declared, it changes the unit in which quantity is
-counted; the engine still sizes the same stake to the same notional. See
-[Configuration, account and costs](../config-and-account.md) for the arithmetic.
+**Use `multiplier` only for a venue-defined contract unit.** It says how many
+base units one contract represents. It changes the quantity unit, but the
+same stake still buys the same notional value. The calculation is in
+[Configuration, account and costs](../config-and-account.md).
 
-**`capital_weight`** (`0.5` for the walkthrough's `crossover-perp`) is the share
-of the account that strategy may spend. The account is shared and the weights
-are not normalised.
+**`capital_weight` limits a strategy's share of account capital.** The
+walkthrough uses `0.5` for `crossover-perp`. Strategies share the account;
+Ohlryn does not rescale their weights to add up to one.
 
 ## Where the inputs live
 
-`data.dir` and `workspace.path` resolve **against the directory holding the
-config file**, which is what makes the example run from anywhere. To move only
-the locations:
+`data.dir` and `workspace.path` are relative to the config file's folder.
+To use other input locations for a run, pass:
 
 ```bash
 ohlryn backtest --config path/to/config.jsonc \
   --data path/to/candles --workspace path/to/strategies
 ```
 
-**Those two, plus `--output`, `--run-id` and `--created-at`, are the only things
-the command line can override.** Overriding anything else would make the config
-describe something other than what ran.
+The command line can override those two locations and `--output`, `--run-id`,
+and `--created-at`. Change other run settings in the config itself so the file
+still describes what you ran.
 
 ---

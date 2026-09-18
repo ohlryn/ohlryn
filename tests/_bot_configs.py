@@ -84,6 +84,26 @@ def with_strategy(**changes: Any) -> dict[str, Any]:
     return document
 
 
+def resolved_manifest_spec(document: dict[str, Any]) -> dict[str, Any]:
+    """The ``spec`` a published run artifact would embed for this document.
+
+    A run artifact resolves each strategy's authoring ``instruments`` into
+    plain ``instrument_ids`` (see ``ohlryn.config._resolve_strategy_instruments``),
+    so a fixture standing in for one must make the same substitution rather
+    than reuse the authoring document verbatim.
+    """
+
+    spec = copy.deepcopy(document)
+    for strategy in spec.get("strategies", []):
+        if not isinstance(strategy, dict) or "instruments" not in strategy:
+            continue
+        declared = strategy.pop("instruments")
+        strategy["instrument_ids"] = [
+            item if isinstance(item, str) else item["id"] for item in declared
+        ]
+    return spec
+
+
 def write_bot(
     tmp_path: Path, document: dict[str, Any] | None = None, name: str = "bot.jsonc"
 ) -> Path:

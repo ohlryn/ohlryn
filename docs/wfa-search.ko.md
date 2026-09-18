@@ -1,5 +1,10 @@
 # 워크포워드 탐색
 
+후보 점수, 별도 기간 평가 결과, 연결된 봇 설정을 저장하는 실행 예제는
+[연구부터 실거래까지](guide/research-to-live.md)를 따르세요. 공통 봇 설정은
+`data_requirements.primary_timeframe`에 봉 주기를 적을 수 있습니다.
+`timeframe`도 함께 적었다면 두 값이 같아야 합니다.
+
 [윈도우](wfa-windows.md)는 언제 맞추고 언제 측정할지를 정합니다. 이 문서는 무엇을
 시도하고, 돌아온 결과를 어떻게 비교하며, 그 답이 어떻게 엔진이 소비하는
 [parameter schedule](guide/parameter-schedule.md)이 되는지를 다룹니다.

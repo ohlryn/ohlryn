@@ -18,7 +18,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
-from _bot_configs import with_strategy, write_bot
+from _bot_configs import resolved_manifest_spec, with_strategy, write_bot
 from _safety_state import (
     raw_safety_state,
     safety_state,
@@ -975,6 +975,7 @@ def _enabled_config(
                 "run_id": "verified",
                 "engine_version": package_version,
                 "strategy_fingerprints": {"demo": attested.source_only},
+                "spec": resolved_manifest_spec(document),
             }
         ),
         encoding="utf-8",

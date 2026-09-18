@@ -1,95 +1,87 @@
 # Preparing data
 
-Candles are read from local tabular files under `data.dir`: **feather for a
-crypto venue, parquet for an equity one**. One file holds one instrument at one
-timeframe, so `data.dir` points at a directory rather than at a file.
+Before a backtest, put price files under `data.dir`. Use one file per instrument
+and timeframe: **feather for crypto, parquet for equities**. `data.dir` must
+point to a folder, not an individual file.
 
-A tabular file stores rows only, so it never says which instrument it is. **The
-path is that declaration**, and the path is assembled from what the config
-already states — `data.exchange` names the venue directory, the instrument
-registry names the instrument, and the strategy trading it names the timeframe.
+Ohlryn uses the file path to identify the data. The rows alone do not identify
+the instrument. The path combines `data.exchange`, the registered instrument ID,
+and the strategy's timeframe:
 
-| Instrument | Path (under `data.dir`) |
+| Instrument | Path under `data.dir` |
 |---|---|
 | spot `DEMO/USDT` | `demo-venue/DEMO_USDT-1d.feather` |
 | perpetual `DEMOPERP/USDT:USDT` | `demo-venue/futures/DEMOPERP_USDT_USDT-1d-futures.feather` |
 | equity `AAPL` | `stocks/{exchange}/1d/AAPL.parquet` |
 
-**An instrument id is a market's spelling, not a filename.** `/` and `:` each
-become `_`. Nothing infers in the other direction — a file no declared
-instrument resolves to is simply never opened.
+Replace `/` and `:` in instrument IDs with `_` when forming filenames.
+Ohlryn opens only files that match declared instruments. It does not discover
+instruments from other files in the folder.
 
 ## Where the data comes from
 
-`ohlryn download` acquires public exchange candles **into the paths above**, so
-what it writes needs no further conversion before a run reads it.
+Use `ohlryn download` to save public exchange candles in the required folders.
+No format conversion is needed afterward:
 
 ```bash
 uv sync --extra download
 ohlryn download --pair BTC/USDT:USDT --timeframe 1h --start 2024-01-01 --data ./data
 ```
 
-If you used the pip fallback during installation, install the extra into that editable
-checkout instead:
+If you installed with pip, add the download extra to that editable checkout:
 
 ```bash
 python -m pip install -e '.[download]'
 ```
 
-The pair states the market: `BTC/USDT` is spot, `BTC/USDT:USDT` a USD-margined
-future. `--source` picks the exchange — `binance`, `bybit`, `okx` or
-`hyperliquid` — and names the venue directory a run then declares. Only public
-endpoints are used; **no API key is read, required or accepted**.
+Choose the market with the pair: `BTC/USDT` means spot and `BTC/USDT:USDT`
+means a USD-margined future. Choose the exchange with `--source`: `binance`,
+`bybit`, `okx`, or `hyperliquid`. Use that exchange's folder name in your run
+config. The download uses public endpoints and does not read, require, or
+accept an API key.
 
-Three things worth knowing before you rely on it:
+Check these points before relying on the downloaded data:
 
-- **The network client is an optional extra.** Everything else in Ohlryn runs
-  without it, which is why `doctor` does not check for it. Reaching the network
-  without it installed names what to install rather than failing obscurely.
-- **A repeat run resumes** from the last stored candle and merges rather than
-  replaces, so a backfill is safe to re-issue.
-- **The exit code is the answer, not the absence of an error.** `0` means every
-  interval asked for is present, `1` that files were written with gaps left,
-  `2` that nothing usable arrived. A gap is reported, never interpolated.
+- **Install the optional network client.** The rest of Ohlryn runs without it,
+  so `doctor` does not check it. A download attempted without it tells you what
+  to install.
+- **You can resume a download.** Running it again starts from the last stored
+  candle and merges new data with existing data.
+- **Check the exit code for completeness.** `0` means all requested intervals
+  are present. `1` means files were saved but gaps remain. `2` means no usable
+  data arrived. Gaps are reported; Ohlryn does not invent missing candles.
 
 ## What else it records
 
-Alongside the candles, each pair's published execution constraints are recorded
-in `{venue}/{instrument}-instrument.jsonl` — the price and quantity increments
-an order has to respect, the minimums, and the settlement currency where the
-venue declares one. You do not put these in a config: the exchange already
-publishes them, so the download collects them.
+The download also saves order rules in `{venue}/{instrument}-instrument.jsonl`:
+price and quantity increments, minimums, and settlement currency where the
+exchange publishes it. You do not need to enter these in the config.
 
-You can read the file, and it is worth knowing what it does and does not say:
+Read the metadata with these limits in mind:
 
-- **It says when we looked, not when the rule started.** A line records the
-  first moment we saw that content. It is not an effective date, so it cannot be
-  applied to a candle from before it — and nothing in a backtest applies it at
-  all yet.
-- **Running again writes nothing** when the exchange says the same thing. When
-  the exchange changes something, a line is appended and the earlier one stays.
-- **A value the venue does not publish is absent, not zero.** Binance spot
-  declares no settlement currency and none of the supported markets declares a
-  contract multiplier; each blank names why it is blank.
+- **The timestamp says when Ohlryn first saw the content.** It does not say
+  when the exchange introduced the rule. Do not apply it to earlier candles.
+  Backtests do not apply these metadata rules yet.
+- **Unchanged rules add no new line.** Changed rules are appended; earlier
+  records are kept.
+- **Missing values are not zero.** Binance spot publishes no settlement
+  currency, and none of the supported markets publishes a contract multiplier.
+  Each absent value includes a reason.
 
-It is collected for `binance` and `bybit`; other sources say so and carry on.
-`--no-instrument-metadata` skips the pass, which costs one request per pair.
-A pair whose metadata could not be read exits `1` with the candles still
-written, and names the pair on the error stream.
+Metadata is collected for `binance` and `bybit`. Other sources report that it
+is unsupported and continue. The pass costs one request per pair; use
+`--no-instrument-metadata` to skip it. If a pair's metadata cannot be read,
+the command exits `1`, still saves the candles, and names the pair on stderr.
+See [Market data acquisition](../market-data-acquisition.md) for source-specific rules.
 
-What each source does differently — and each one does something differently —
-is in [Market data acquisition](../market-data-acquisition.md).
-
-You can also supply files yourself: a feather file with the columns below, at
-the path in the table above, saved with pandas.
-`examples/guide-walkthrough/make_data.py` is the minimal shape of that. It uses
-synthetic prices, but **the way a file is written is the same for real data.**
+You can also write your own feather files with pandas. Use the paths above and
+the columns below. `examples/guide-walkthrough/make_data.py` shows how. Its
+prices are synthetic, but real data is saved the same way.
 
 ## Columns
 
-`date` (tz-aware) plus `open`, `high`, `low`, `close`, `volume`. Other columns
-are ignored. This is what `examples/guide-walkthrough/make_data.py` actually
-does:
+Include timezone-aware `date`, plus `open`, `high`, `low`, `close`, and `volume`.
+Other columns are ignored. The walkthrough writes them like this:
 
 ```python
 pd.DataFrame({
@@ -98,43 +90,42 @@ pd.DataFrame({
 }).to_feather(path)
 ```
 
-An equity file may also carry `adjusted_close`, in which case the OHLC is
-adjusted for splits and dividends.
+Equity files may also include `adjusted_close`. When present, Ohlryn adjusts
+OHLC prices for splits and dividends.
 
 ## The run window
 
-Leave `data.start` and `data.end` out and the run walks **whatever the files
-hold**. Across several instruments it takes the latest start and the earliest
-end, so no instrument is walked past the data it has.
+Set `data.start` and `data.end` if you want a smaller date range. If omitted,
+Ohlryn uses the files' available dates. With several instruments, it starts at
+the latest start date and ends at the earliest end date. Every instrument must
+have data for the shared window.
 
 ## Calendars
 
-The declared `calendar` filters candles **once, at load time**. A bar survives
-when its half-open `[open_time, open_time + timeframe)` interval overlaps an
-order-eligible instant. A candle outside the session is absent from the timeline
-entirely, so no marking, no fill and no liquidation evaluation happens on it.
+Ohlryn filters candles once, when loading them. It keeps a candle if any
+order-eligible time overlaps its interval `[open_time, open_time + timeframe)`.
+The opening instant is included and the ending instant is excluded.
+Removed candles do not take part in valuation, fills, or liquidation checks.
 
-**One trap.** That judgement is interval overlap, not a point in time. A daily
-bar's interval is the whole day, so it overlaps every session — which means
-putting `nyse_rth` on 24-hour data **filters nothing at daily resolution**. If
-you meant to filter a session, the data has to be finer than the session. The
-five profiles and their exact boundaries are owned by the
-[trading calendar contract](../trading-calendar.md).
+Check the **interval**, not just the timestamp. A daily candle covers a whole
+day. Setting `nyse_rth` on 24-hour data therefore filters nothing at daily
+resolution. To filter sessions, use data finer than a session. The
+[trading calendar contract](../trading-calendar.md) describes all five profiles
+and their exact boundaries.
 
 ## Non-price series (OI · taker volume · observed funding)
 
-A strategy can read three series alongside its candles. They live under the
-**same venue** as the candles, in `futures/`, named `{instrument}-{timeframe}-oi`,
-`{instrument}-{timeframe}-taker_volume` and `{instrument}-8h-funding_rate`, with
-the same id spelling and the same feather format.
-The walkthrough's concrete file is
+Strategies can also read open interest (OI), taker volume, and recorded funding
+settlements. Store them in `futures/` under the **same venue** as the candles.
+Use the same instrument spelling and feather format, with these names:
+`{instrument}-{timeframe}-oi`, `{instrument}-{timeframe}-taker_volume`, and
+`{instrument}-8h-funding_rate`. The walkthrough uses
 `DEMOPERP_USDT_USDT-8h-funding_rate.feather`.
 
-The acquisition library now writes these reader-owned files directly:
+The acquisition library can write these files directly through
 `download_binance_funding_rate`, `download_binance_open_interest`,
-`download_binance_taker_volume`, `download_bybit_funding_rate` and
-`download_okx_funding_rate`. The current CLI acquisition surface remains
-candle-only.
+`download_binance_taker_volume`, `download_bybit_funding_rate`, and
+`download_okx_funding_rate`. The CLI currently downloads candles only.
 
 ```python
 class OpenInterestCrossoverStrategy(CrossoverStrategy):
@@ -147,24 +138,24 @@ class OpenInterestCrossoverStrategy(CrossoverStrategy):
         return rows
 ```
 
-**A series also arrives as the whole run window at once**, exactly as the candle
-frame does. So join it by date and read it one row at a time; reducing over the
-whole series is reading your own future.
+These calls return the **whole run window at once**. Join the series by date
+and use the values available at each row. Using a whole-series average or maximum that includes future rows to decide
+an earlier row would use future information. Row-wise `rolling` and `shift`
+calculations can still process the frame at once.
 
-**A missing file is a refusal, not an empty frame.**
+A missing file stops the run:
 
 ```
 backtest error: oi series for DEMOPERP/USDT:USDT 1d was asked for and this run has
 no file for it: .../data/demo-venue/futures/DEMOPERP_USDT_USDT-1d-oi.feather
 ```
 
-An empty frame is a legitimate answer — "the series exists and no interval of it
-has ended yet" — so answering absence the same way makes the two
-indistinguishable.
+An existing empty frame is valid: the series exists, but no interval has ended
+yet. A missing file cannot establish that.
 
-> **Note**: `cost_model.funding.enabled` decides whether accounting consumes the
-> observed funding series. The same file may also be read by a strategy. A
-> present empty file means no settlement in the window; a missing file refuses
-> an enabled funding run.
+> **Note**: `cost_model.funding.enabled` controls whether accounting uses the
+> recorded funding series. A strategy can read the same file. An existing empty
+> file means no settlements in the window; a missing file stops a run with
+> funding enabled.
 
 ---

@@ -1,6 +1,8 @@
 # 결과 읽기
 
-런은 `manifest.json` 하나와 `data/` 아래 데이터셋 4종을 발행합니다.
+실행 마지막에 표시된 결과 폴더를 여세요. `manifest.json`과 `data/` 아래의
+데이터셋 다섯 개가 있습니다. 무슨 일이 있었는지 보려면 거래와 비용부터 확인하고,
+요약 수치는 보고서로 계산하세요.
 
 ```
 runs/walkthrough/manifest.json
@@ -11,10 +13,12 @@ runs/walkthrough/data/costs.jsonl
 runs/walkthrough/data/liquidations.jsonl
 ```
 
-**계산된 리포트는 아티팩트에 들어가지 않습니다.** 아티팩트는 불변 원자료이고,
-리포트는 그 위의 질의입니다. 언제든 다시 만들 수 있으므로 넣을 이유가 없습니다.
+결과 파일 묶음인 아티팩트에는 원래 기록을 그대로 남깁니다.
+계산한 보고서는 안에 저장하지 않습니다. 필요할 때 기록에서 다시 계산할 수 있습니다.
 
-## 데이터셋 5종
+## 데이터셋 다섯 개
+
+확인할 내용에 맞는 파일을 고르세요.
 
 ```json
 {
@@ -35,18 +39,17 @@ runs/walkthrough/data/liquidations.jsonl
 }
 ```
 
-`initial_*` 세 필드와 `entry_execution_price`는 **진입 시점에 고정**되고 청산이
-덮지 않습니다. 반면 `quantity`와 `gross_pnl`은 라운드트립 전체를 서술합니다 — 증량하면 `quantity`가
-커지고 부분청산하면 줄어듭니다. 진입 시점 리스크를 계산할 때는 `initial_*`을
-쓰세요.
+**`trades`는 진입부터 청산까지 한 거래를 설명합니다.** 세 개의 `initial_*` 필드와
+`entry_execution_price`는 청산 후에도 진입 당시 값을 유지합니다.
+진입 때 감수한 위험을 계산할 때 이 값을 쓰세요. `quantity`와 `gross_pnl`은 거래
+전체를 설명합니다. 수량은 추가 진입하면 늘고 일부 청산하면 줄어듭니다.
 
-`exit_reason`은 청산 사유입니다. `signal`, `stop_loss`, `take_profit`,
-`liquidation`, 그리고 **`end_of_data`** — 마지막은 전략이 낸 신호가 아니라
-**캔들이 떨어져서 런이 포지션을 정리한 것**입니다. 청산 사유 통계를 낼 때 이
-둘을 합치면 전략이 스스로 닫지 않은 포지션을 닫은 것으로 세게 됩니다.
+`exit_reason`도 확인하세요. `signal`, `stop_loss`, `take_profit`, `liquidation`,
+`end_of_data`가 있습니다. 마지막 값은 캔들이 끝나서 Ohlryn이 포지션을 닫았다는
+뜻입니다. 전략이 선택한 청산과 따로 구분하세요.
 
-`orders`는 **실제로 체결된 주문**입니다. `trades`가 라운드트립 하나를 한 행으로
-요약한다면, `orders`는 그 라운드트립을 만든 체결들을 시간 순으로 폅니다.
+**`orders`는 실제 체결을 시간순으로 보여줍니다.** 거래를 구성한 체결 하나하나를
+확인할 수 있습니다.
 
 ```json
 {
@@ -61,23 +64,22 @@ runs/walkthrough/data/liquidations.jsonl
 }
 ```
 
-`requested_price`와 `fill_price`가 갈리는 폭이 **슬리피지가 실제로 물린
-자리**입니다. `trade_id`로 `trades`와 이어지므로, 증량·부분청산이 섞인
-포지션에서 "언제 얼마에 들어갔는가"를 라운드트립 요약이 아니라 체결 단위로
-읽을 수 있습니다. 체결되지 않은 주문은 발행되지 않습니다 — 움직인 것이 없기
-때문입니다.
+`requested_price`와 `fill_price`의 차이가 슬리피지입니다.
+`trade_id`로 `trades`와 연결하면 언제 어떤 가격으로 추가 진입하거나 일부 청산했는지
+알 수 있습니다. 체결되지 않은 주문은 이 데이터셋에 나오지 않습니다.
 
-`equity` 행은 `equity` 외에 `min_equity`(공급된 최악 마크 기준)와
-`realized_equity`(미결제 마크를 전부 제거한 계좌)를 함께 담습니다.
+**`equity`는 계좌 가치를 기록합니다.** 각 행에는 `equity`, 가장 불리한 평가 가격을
+쓴 `min_equity`, 열린 포지션의 평가액을 뺀 `realized_equity`가 있습니다.
 
-`costs`는 `commission`·`slippage`·`funding` 성분별 이벤트입니다. **슬리피지는
-체결가에 이미 반영돼 있으므로 현금에서 다시 차감하면 안 됩니다** — `costs`의
-슬리피지 항목은 보고용입니다.
+**`costs`는 수수료·슬리피지·펀딩 비용을 기록합니다.** 슬리피지는 이미 체결 가격에
+포함되어 있습니다. 현금에서 다시 빼지 마세요. 이 파일의 슬리피지 항목은 보고용입니다.
 
-`liquidations`는 강제 청산입니다. **0행이어도 존재합니다.** 아무것도 청산되지
-않은 런과 청산 원장을 적지 않은 런은 다른 사실이기 때문입니다.
+**`liquidations`는 강제 청산을 기록합니다.** 청산이 없어도 행 수가 0인 데이터셋을
+남깁니다. 빈 기록이 있으면 청산이 없었음을 확인할 수 있지만, 기록 자체가 없으면 알 수 없습니다.
 
 ## manifest가 기록하는 것
+
+어떤 입력으로 결과를 만들었는지 확인하려면 manifest를 보세요.
 
 ```json
 {
@@ -94,24 +96,20 @@ runs/walkthrough/data/liquidations.jsonl
 }
 ```
 
-**이 지문들이 "왜 결과가 달라졌지?"에 답합니다.** config를 고쳤으면
-`spec_fingerprint`가, 전략 소스를 고쳤으면 `strategy_fingerprints`가, 캔들을
-바꿨으면 `data_fingerprints`가 움직입니다. 관측 funding 정산을 바꾸면
-`funding:8h` 시리즈 지문이 움직입니다.
+**지문(fingerprint)**은 기록한 입력이 바뀌면 달라지는 요약값입니다.
+설정은 `spec_fingerprint`, 전략 소스는 `strategy_fingerprints`, 캔들은
+`data_fingerprints`, 기록된 펀딩 정산은 `funding:8h` 시리즈 지문으로 확인합니다.
 
-`strategy_fingerprints`는 전략 **소스**를 증명합니다 — docstring 한 줄만 고쳐도
-움직입니다. 동작이 같아도 attestation은 달라지며, 그게 의도된 동작입니다.
+전략 지문은 소스 글자 자체를 비교합니다. 설명 문자열만 바꿔도 지문이 달라질 수 있습니다.
+전략 동작이 같아도 마찬가지입니다. manifest에는 난수 seed나 빌드 버전을 기록하지
+않습니다. 실행 루프는 난수를 쓰지 않고, 이 계층은 릴리스 정보를 기록하지 않습니다.
+전체 규칙은 [실행 아티팩트 보고 계약](../run-artifact-reporting.md)을 보세요.
 
-manifest는 seed와 build 버전을 기록하지 **않습니다.** 루프가 난수를 쓰지 않고,
-릴리스 정체성은 이 계층이 아는 것이 아니기 때문입니다.
+## 보고서 — 등록된 지표 묶음
 
-전체 규칙은 [run artifact reporting 계약](../run-artifact-reporting.md)이
-소유합니다.
-
-## 리포트 — 등록된 지표 묶음
-
-요약 격자의 모든 라벨, 비용 부호, drawdown 기준과 등록된 definition 전체 지도는
-[리포트 지표 레퍼런스](../report-metrics.md)를 확인하세요.
+저장된 결과에 아래 보고서 명령을 실행하세요.
+[보고서 지표 설명](../report-metrics.md)에는 요약 항목, 비용의 부호, 낙폭 계산 방식,
+등록된 모든 지표 묶음이 설명되어 있습니다.
 
 ```bash
 ohlryn report --list
@@ -153,20 +151,20 @@ ohlryn report runs/walkthrough --definition generic-summary
 ]
 ```
 
-(지면을 위해 일부 지표만 실었습니다.)
+위 출력 예시는 공간을 줄이기 위해 일부 지표만 보여줍니다.
 
-**definition 이름이 회계 기준을 말합니다.** `trade-quality`는 비용 차감 후
-(`net_pnl`)로, `gross-` 접두 definition은 차감 전(`gross_pnl`)으로 채점합니다.
-수수료가 승패를 뒤집는 거래에서 둘이 갈리므로, 어느 쪽을 보고 있는지 이름으로
-확인하세요. 왜 둘 다 두는지는 [회계 기준](advanced.md#회계-기준--gross와-net)에
-있습니다.
+결과를 비교하기 전에 지표 묶음의 이름을 확인하세요.
+`trade-quality`는 **비용을 뺀 손익**인 `net_pnl`을 씁니다.
+`gross-`로 시작하는 이름은 **비용을 빼기 전 손익**인 `gross_pnl`을 씁니다.
+수수료 때문에 수익 거래가 손실 거래가 될 수 있으므로 두 결과는 다를 수 있습니다.
+[회계 기준](advanced.md#회계-기준--gross와-net)을 참고하세요.
 
-값은 표시용으로 반올림하지 않고 10자리를 유지합니다. 반올림은 읽는 쪽의 일입니다.
+보고서 출력은 표시용으로 반올림하지 않고 열 자리까지 유지합니다.
+필요하면 읽는 쪽에서 반올림하세요.
 
-## `unavailable`이 무슨 뜻인가
+## `unavailable`이 뜻하는 것
 
-모든 지표는 `state`를 함께 답합니다. `present` · `not_applicable` ·
-`unavailable` 셋입니다.
+수치와 함께 `state`를 읽으세요. `present`, `not_applicable`, `unavailable` 중 하나입니다.
 
 ```json
 "annualized_r_multiple": {
@@ -177,13 +175,12 @@ ohlryn report runs/walkthrough --definition generic-summary
 }
 ```
 
-**`unavailable`은 두 가지를 뜻하고, 어느 쪽인지는 `state`가 아니라 `reason`이
-말합니다.** 하나는 "그 데이터셋이 없다", 다른 하나는 "값이 정의되지 않는다"
-(손실 거래 0건의 profit factor, 하루가 안 되는 관측 창의 연환산 등).
+`unavailable`이면 `reason`도 확인하세요. 데이터셋이 없거나, 그 수치를 정의할 수
+없다는 뜻일 수 있습니다. 예를 들어 손실 거래가 없으면 profit factor를 계산할 수 없고,
+하루보다 짧은 구간은 연간 수치로 환산할 수 없습니다.
 
-**이걸 0으로 좁히지 마세요.** 낙폭 지표에서 0은 "손실이 없었다"라서, 결측이
-건강한 수치로 둔갑합니다. 비율의 분모가 비면 `0`이 아니라 `unavailable`입니다.
-반면 개수와 합계는 `present`인 `0`으로 남습니다 — **거래 0건은 측정 부재가
-아니라 사실**이기 때문입니다.
+`unavailable`을 `0`으로 바꾸지 마세요. 낙폭 0은 손실이 없었다는 뜻이지만,
+기록이 없다고 그렇게 말할 수는 없습니다. 분모가 비어 있는 비율은 계산 불가입니다.
+반면 개수와 합계는 `present`이면서 `0`일 수 있습니다. 기록된 거래가 0개인 것은 유효한 결과입니다.
 
 ---

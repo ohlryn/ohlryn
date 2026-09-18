@@ -1,92 +1,81 @@
 # 데이터 준비
 
-캔들은 `data.dir` 아래의 로컬 tabular 파일에서 읽습니다. **암호화폐는 feather,
-주식은 parquet**입니다. 파일 하나가 종목 하나 × timeframe 하나를 담으므로,
-`data.dir`는 파일이 아니라 디렉터리를 가리킵니다.
+백테스트 전에 가격 파일을 `data.dir` 아래에 두세요. 종목과 시간 단위마다 파일 하나를
+사용합니다. 암호화폐는 **feather**, 주식은 **parquet** 형식입니다.
+`data.dir`에는 파일 하나의 경로가 아니라 폴더 경로를 적습니다.
 
-tabular 파일은 행만 저장하므로 자기가 어느 종목인지 말하지 않습니다. **경로가
-그 선언입니다.** 그리고 그 경로는 config가 진술한 값으로 조립됩니다 —
-`data.exchange`가 venue 디렉터리, instrument registry가 종목, 그 종목을 거래하는
-전략이 timeframe.
+Ohlryn은 파일 경로로 어떤 데이터인지 알아냅니다. 행만으로는 종목을 구분할 수 없습니다.
+경로는 `data.exchange`, 등록된 종목 ID, 전략의 시간 단위를 합쳐 만듭니다.
 
-| 종목 | 경로 (`data.dir` 아래) |
+| 종목 | `data.dir` 아래의 경로 |
 |---|---|
-| spot `DEMO/USDT` | `demo-venue/DEMO_USDT-1d.feather` |
-| perpetual `DEMOPERP/USDT:USDT` | `demo-venue/futures/DEMOPERP_USDT_USDT-1d-futures.feather` |
+| 현물 `DEMO/USDT` | `demo-venue/DEMO_USDT-1d.feather` |
+| 무기한 계약 `DEMOPERP/USDT:USDT` | `demo-venue/futures/DEMOPERP_USDT_USDT-1d-futures.feather` |
 | 주식 `AAPL` | `stocks/{exchange}/1d/AAPL.parquet` |
 
-**종목 id는 시장의 표기이지 파일명이 아닙니다.** `/`와 `:`는 각각 `_`가 됩니다.
-반대 방향의 추론은 없습니다 — 선언된 종목이 가리키지 않는 파일은 아예 열리지
-않습니다.
+파일 이름을 만들 때 종목 ID의 `/`와 `:`를 각각 `_`로 바꾸세요.
+Ohlryn은 설정에 등록된 종목과 맞는 파일만 엽니다. 폴더의 다른 파일에서 종목을
+자동으로 찾아 추가하지 않습니다.
 
-## 데이터를 어디서 얻는가
+## 데이터는 어디서 오는가
 
-`ohlryn download`가 공개 거래소 캔들을 **위 경로 그대로** 받아옵니다. 그래서
-받은 것을 런이 읽기 전에 따로 변환할 필요가 없습니다.
+`ohlryn download`로 거래소의 공개 캔들을 필요한 폴더에 저장할 수 있습니다.
+다운로드 후 형식을 바꿀 필요가 없습니다.
 
 ```bash
 uv sync --extra download
 ohlryn download --pair BTC/USDT:USDT --timeframe 1h --start 2024-01-01 --data ./data
 ```
 
-설치할 때 pip 대안을 사용했다면 그 editable checkout에 extra를 설치하세요.
+pip로 설치했다면 해당 저장소에 다운로드용 추가 패키지를 설치하세요.
 
 ```bash
 python -m pip install -e '.[download]'
 ```
 
-페어가 시장을 진술합니다 — `BTC/USDT`는 spot, `BTC/USDT:USDT`는 USD 마진
-선물입니다. `--source`가 거래소를 고르고(`binance`·`bybit`·`okx`·
-`hyperliquid`), 런이 선언할 venue 디렉터리 이름이 됩니다. 공개 엔드포인트만
-쓰며 **API 키를 읽지도, 요구하지도, 받지도 않습니다.**
+종목 표기로 시장을 고릅니다. `BTC/USDT`는 현물, `BTC/USDT:USDT`는 USD 증거금
+선물입니다. `--source`로 `binance`, `bybit`, `okx`, `hyperliquid` 중 거래소를 고릅니다.
+실행 설정에도 그 거래소의 폴더 이름을 쓰세요. 공개 주소만 사용하므로 API 키를
+읽거나 요구하거나 입력받지 않습니다.
 
-의존하기 전에 알아둘 것 셋:
+다운로드한 데이터를 쓰기 전에 다음을 확인하세요.
 
-- **네트워크 클라이언트는 선택 의존성입니다.** 나머지 Ohlryn은 그것 없이
-  돌아가므로 `doctor`도 검사하지 않습니다. 설치 없이 네트워크에 닿으면 무엇을
-  깔아야 하는지 이름을 대며 멈춥니다.
-- **다시 돌리면 이어받습니다.** 마지막으로 저장된 캔들부터 재개하고 덮어쓰지
-  않고 병합하므로, 백필을 다시 실행해도 안전합니다.
-- **답은 종료 코드에 있지, 오류가 없다는 데 있지 않습니다.** `0`은 요청한 구간이
-  전부 있다는 뜻, `1`은 파일은 썼지만 구멍이 남았다는 뜻, `2`는 쓸 만한 것이
-  없었다는 뜻입니다. 구멍은 보고될 뿐 결코 보간되지 않습니다.
+- **네트워크용 추가 패키지를 설치하세요.** Ohlryn의 나머지 기능은 이 패키지 없이도
+  동작하므로 `doctor`는 검사하지 않습니다. 설치하지 않고 다운로드하면 설치할 항목을 알려줍니다.
+- **중단한 다운로드를 이어갈 수 있습니다.** 다시 실행하면 마지막으로 저장한 캔들부터
+  시작하고 기존 데이터에 새 데이터를 합칩니다.
+- **종료 코드로 누락 여부를 확인하세요.** `0`은 요청한 구간이 모두 있다는 뜻입니다.
+  `1`은 파일을 저장했지만 빠진 구간이 있다는 뜻이고, `2`는 쓸 수 있는 데이터를 받지
+  못했다는 뜻입니다. 빠진 캔들을 임의로 채우지 않고 보고합니다.
 
-## 함께 기록되는 것
+## 함께 기록하는 것
 
-캔들과 나란히, 각 페어가 공개한 실행 제약이
-`{venue}/{instrument}-instrument.jsonl`에 기록됩니다 — 주문이 지켜야 할 가격·수량
-increment, 최소값들, 그리고 venue가 선언하는 경우의 settlement 통화입니다. 이것들을
-config에 적지 마십시오. 거래소가 이미 발행하고 있으므로 다운로드가 받아옵니다.
+다운로드는 `{venue}/{instrument}-instrument.jsonl`에 주문 규칙도 저장합니다.
+가격·수량의 증분, 최솟값, 거래소가 공개한 정산 통화가 들어갑니다.
+이 값들을 설정 파일에 직접 적을 필요는 없습니다.
 
-파일은 열어 읽어도 되고, 그것이 무엇을 말하고 무엇을 말하지 않는지는 알아둘
-가치가 있습니다.
+이 부가 정보를 읽을 때는 다음 한계를 기억하세요.
 
-- **언제 봤는지를 말할 뿐, 규칙이 언제 시작됐는지는 말하지 않습니다.** 한 줄은 그
-  내용을 처음 본 순간을 기록합니다. 시행일이 아니므로 그 이전 캔들에 적용할 수
-  없고 — 애초에 백테스트가 아직 이것을 전혀 적용하지 않습니다.
-- **거래소가 같은 말을 하면 다시 돌려도 아무것도 쓰지 않습니다.** 거래소가 무언가를
-  바꾸면 줄이 덧붙고 이전 줄은 그대로 남습니다.
-- **venue가 발행하지 않는 값은 0이 아니라 부재입니다.** Binance spot은 settlement
-  통화를 선언하지 않고, 지원하는 네 시장 중 어느 것도 contract multiplier를
-  선언하지 않습니다. 빈칸마다 왜 비었는지 적혀 있습니다.
+- **시각은 Ohlryn이 그 내용을 처음 본 때입니다.** 거래소가 규칙을 시행한 날짜가
+  아닙니다. 그보다 오래된 캔들에 적용하지 마세요. 현재 백테스트는 이 부가 정보의
+  규칙을 적용하지 않습니다.
+- **규칙이 같으면 새 줄을 쓰지 않습니다.** 바뀌면 한 줄을 추가하고 이전 기록도 남깁니다.
+- **값이 없다는 것은 0이라는 뜻이 아닙니다.** Binance 현물은 정산 통화를 공개하지 않고,
+  지원 시장 중 계약 승수를 공개하는 곳은 없습니다. 빠진 값마다 이유를 기록합니다.
 
-`binance`와 `bybit`에서 수집합니다. 다른 소스는 그렇다고 말하고 넘어갑니다.
-`--no-instrument-metadata`는 이 단계를 건너뜁니다 — 페어당 요청 하나가 듭니다.
-metadata를 읽지 못한 페어가 있으면 캔들은 그대로 쓴 채 `1`로 끝나고, 오류
-스트림에 그 페어 이름을 댑니다.
+부가 정보는 `binance`와 `bybit`에서 수집합니다. 다른 소스는 지원하지 않음을 알리고
+계속합니다. 종목마다 요청 한 번이 필요하며 `--no-instrument-metadata`로 건너뛸 수 있습니다.
+읽기에 실패하면 캔들은 저장하고, stderr에 종목 이름을 남긴 뒤 `1`로 종료합니다.
+거래소별 규칙은 [시장 데이터 수집](../market-data-acquisition.md)을 보세요.
 
-소스마다 무엇이 다른지는 — 그리고 넷 다 무언가가 다릅니다 —
-[시장 데이터 수집](../market-data-acquisition.md)에 있습니다.
-
-파일을 직접 마련해도 됩니다. 아래 컬럼을 가진 feather 파일을 위 표의 경로에
-pandas로 저장하면 됩니다. `examples/guide-walkthrough/make_data.py`가 그 최소
-형태입니다 — 합성 데이터를 쓰지만, **파일을 만들어 두는 방법 자체는 실제
-데이터와 같습니다.**
+pandas로 feather 파일을 직접 만들어도 됩니다. 위 경로와 아래 열을 사용하세요.
+`examples/guide-walkthrough/make_data.py`가 예제입니다. 가격은 합성 데이터지만
+실제 데이터를 저장하는 방식도 같습니다.
 
 ## 컬럼
 
-`date`(tz-aware) + `open`·`high`·`low`·`close`·`volume`. 나머지 컬럼은
-무시됩니다. `examples/guide-walkthrough/make_data.py`가 실제로 쓰는 방법입니다:
+시간대가 있는 `date`와 `open`, `high`, `low`, `close`, `volume`을 넣으세요.
+나머지 열은 무시합니다. 예제에서는 다음과 같이 저장합니다.
 
 ```python
 pd.DataFrame({
@@ -95,40 +84,40 @@ pd.DataFrame({
 }).to_feather(path)
 ```
 
-주식 파일은 `adjusted_close`를 함께 실을 수 있고, 그 경우 OHLC가 분할·배당
-보정됩니다.
+주식 파일에는 `adjusted_close`도 넣을 수 있습니다.
+이 열이 있으면 Ohlryn은 분할과 배당을 반영해 OHLC 가격을 조정합니다.
 
-## 런 구간
+## 실행 구간
 
-`data.start`·`data.end`를 생략하면 **파일이 가진 만큼** 돕니다. 여러 종목이면
-가장 늦은 시작과 가장 이른 끝을 취해, 어떤 종목도 자기 데이터 밖을 걷지
-않습니다.
+일부 날짜만 쓰려면 `data.start`와 `data.end`를 정하세요.
+생략하면 파일에 있는 날짜를 사용합니다. 종목이 여러 개면 가장 늦은 시작일부터
+가장 이른 종료일까지 실행합니다. 모든 종목에 데이터가 있는 공통 구간입니다.
 
 ## 캘린더
 
-`calendar`가 선언한 세션으로 **로드 시점에 한 번** 걸러집니다. 봉의 반열린 구간
-`[open_time, open_time + timeframe)`이 주문 가능한 순간과 겹치면 남습니다.
-세션 밖 캔들은 타임라인에 아예 없으므로 마크도 체결도 청산 평가도 일어나지
-않습니다.
+Ohlryn은 파일을 불러올 때 캔들을 한 번 걸러냅니다.
+캔들의 구간 `[open_time, open_time + timeframe)`에 주문 가능한 시간이 조금이라도
+겹치면 남깁니다. 시작 시각은 포함하고 끝 시각은 제외합니다.
+제외된 캔들에서는 가치 평가, 체결, 청산 검사를 하지 않습니다.
 
-**함정 하나.** 이 판정은 구간 겹침이지 시점 판정이 아닙니다. 일봉의 구간은
-하루 전체라 어떤 세션과도 겹칩니다. 그래서 24시간 데이터에 `nyse_rth`를 걸어도
-**일봉에서는 아무것도 걸러지지 않습니다.** 세션 필터를 의도했다면 데이터가
-세션보다 잔 해상도여야 합니다. 프로필 5종과 정확한 경계는
-[trading calendar 계약](../trading-calendar.md)이 소유합니다.
+시각 하나가 아니라 **시간 구간**을 본다는 점에 주의하세요.
+일봉은 하루 전체를 덮습니다. 따라서 24시간 데이터에 `nyse_rth`를 적용해도
+일봉 단위에서는 걸러지는 것이 없습니다. 장 시간을 거르려면 장 시간보다 짧은
+단위의 데이터를 쓰세요. 다섯 가지 프로필과 정확한 시간 경계는
+[거래 캘린더 계약](../trading-calendar.md)에 있습니다.
 
-## 가격이 아닌 시리즈 (OI · taker volume · 관측 funding)
+## 가격 외 시리즈 (OI · taker volume · 관측 funding)
 
-전략은 캔들 외에 세 가지 시리즈를 읽을 수 있습니다. 캔들과 **같은 venue** 아래
-`futures/`에 두고, 이름은 `{instrument}-{timeframe}-oi`,
-`{instrument}-{timeframe}-taker_volume`, `{instrument}-8h-funding_rate`이며 종목 표기 규칙과
-feather 형식은 같습니다.
-walkthrough의 실제 파일은 `DEMOPERP_USDT_USDT-8h-funding_rate.feather`입니다.
+전략은 미결제약정(OI), 시장가 방향별 거래량(taker volume), 기록된 펀딩 정산도
+읽을 수 있습니다. 캔들과 **같은 거래소**의 `futures/` 폴더에 두세요.
+종목 표기와 feather 형식은 같고, 이름은 `{instrument}-{timeframe}-oi`,
+`{instrument}-{timeframe}-taker_volume`, `{instrument}-8h-funding_rate`입니다.
+예제는 `DEMOPERP_USDT_USDT-8h-funding_rate.feather`를 씁니다.
 
-수집 라이브러리는 이제 `download_binance_funding_rate`,
-`download_binance_open_interest`, `download_binance_taker_volume`,
-`download_bybit_funding_rate`, `download_okx_funding_rate`로 reader가 소유한 이
-파일들을 직접 씁니다. 현재 CLI의 수집 표면은 여전히 캔들만 지원합니다.
+수집 라이브러리의 `download_binance_funding_rate`, `download_binance_open_interest`,
+`download_binance_taker_volume`, `download_bybit_funding_rate`,
+`download_okx_funding_rate`로 이 파일들을 바로 저장할 수 있습니다.
+현재 CLI 다운로드는 캔들만 지원합니다.
 
 ```python
 class OpenInterestCrossoverStrategy(CrossoverStrategy):
@@ -141,22 +130,23 @@ class OpenInterestCrossoverStrategy(CrossoverStrategy):
         return rows
 ```
 
-**시리즈도 런 구간 전체가 한 번에 옵니다.** 캔들 프레임과 같습니다. 그래서
-날짜로 조인해 행 단위로 읽어야 하고, 시리즈 전체를 리듀스하면 자기 미래를
-읽습니다.
+이 호출도 **실행 구간 전체를 한 번에** 반환합니다. 날짜로 결합하고 각 행에서
+알 수 있는 값만 쓰세요. 미래 행까지 포함한 전체 평균이나 최댓값을 이전 행의 판단에
+쓰면 미래 정보를 사용하게 됩니다. 행별 `rolling`·`shift` 계산은 전체 데이터를
+한 번에 처리해도 됩니다.
 
-**파일이 없으면 빈 프레임이 아니라 거부입니다.**
+파일이 없으면 실행을 거부합니다.
 
 ```
 backtest error: oi series for DEMOPERP/USDT:USDT 1d was asked for and this run has
 no file for it: .../data/demo-venue/futures/DEMOPERP_USDT_USDT-1d-oi.feather
 ```
 
-빈 프레임은 "시리즈는 있는데 아직 끝난 구간이 없다"라는 정당한 답이라서,
-없음을 그걸로 답하면 두 경우를 구분할 수 없게 됩니다.
+빈 데이터는 유효할 수 있습니다. 시리즈는 있지만 아직 끝난 구간이 없다는 뜻입니다.
+파일 자체가 없으면 그런 판단을 할 수 없습니다.
 
-> **주의**: `cost_model.funding.enabled`가 회계에서 관측 funding 시리즈를 소비할지
-> 정합니다. 같은 파일을 전략도 읽을 수 있습니다. 존재하는 빈 파일은 그 구간에
-> 정산이 없다는 뜻이고, 파일 부재는 funding이 활성화된 런을 거부합니다.
+> **참고**: `cost_model.funding.enabled`는 회계 계산에 기록된 펀딩 시리즈를 쓸지 정합니다.
+> 전략도 같은 파일을 읽을 수 있습니다. 빈 파일이 있으면 해당 구간에 정산이 없다는 뜻입니다.
+> 파일이 없는데 펀딩비를 활성화하면 실행을 거부합니다.
 
 ---

@@ -1,5 +1,5 @@
 site_name: Ohlryn
-site_description: Research-to-live trading framework for external strategies
+site_description: A trading framework for strategy research and live trading
 repo_url: https://github.com/ohlryn/ohlryn
 docs_dir: docs
 
@@ -57,6 +57,7 @@ plugins:
           nav_translations:
             Home: 홈
             Guide: 가이드
+            Reference guides: 상세·선택 안내
             Contracts: 계약 문서
             Writing a strategy: 전략 작성과 실행
             Configuring a run: 런 설정
@@ -71,14 +72,20 @@ nav:
   - Home: index.md
   - Guide:
       - guide/index.md
+      - guide/market-data.md
+      - guide/backtesting.md
+      - guide/account-and-trading.md
+      - guide/monitoring-and-notifications.md
+  - Reference guides:
       - guide/installation.md
       - guide/configuration.md
       - guide/writing-a-strategy.md
       - guide/data.md
       - guide/reading-results.md
-      - guide/parameter-schedule.md
       - guide/live-trading.md
       - guide/deploying.md
+      - guide/parameter-schedule.md
+      - guide/research-to-live.md
       - guide/mainnet-canary.md
       - guide/troubleshooting.md
       - guide/advanced.md

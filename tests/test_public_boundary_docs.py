@@ -19,10 +19,12 @@ def test_public_strategy_examples_use_the_engine_owned_working_frame():
     korean = (repository / "docs" / "guide" / "writing-a-strategy.ko.md").read_text(
         encoding="utf-8"
     )
+    english = " ".join(english.split())
+    korean = " ".join(korean.split())
     assert "one pandas Copy-on-Write working frame" in english
-    assert "`dataframe.copy()` is unnecessary" in english
-    assert "Copy-on-Write working frame 하나" in korean
-    assert "`dataframe.copy()`는 필요 없습니다" in korean
+    assert "You do not need a defensive `dataframe.copy()`" in english
+    assert "Copy-on-Write 작업용 DataFrame 하나" in korean
+    assert "방어적으로 `dataframe.copy()`를 할 필요는 없습니다" in korean
 
 
 def test_public_entry_docs_keep_rust_strategy_acceleration_private():

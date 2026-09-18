@@ -1,10 +1,45 @@
 # Ohlryn
 
-Ohlryn is a research-to-live trading framework for external strategies.
+Ohlryn is a trading framework for strategy research and live trading.
 
-New here? The [backtest guide](guide/index.md) walks one strategy from install
-to reading its results. The documents below are the contracts that guide links
-to: what is true, stated normatively, for when you need the exact rule.
+Get the market data you want to test, run a backtest, and connect the strategy
+to your account. Watch the running bot on the monitor and receive notifications
+through Telegram or another provider.
+
+## Start here
+
+Follow the [guide](guide/index.md) in four steps. If you have not installed
+Ohlryn yet, start with [installation](guide/installation.md).
+
+| Chapter | What you do |
+|---|---|
+| [1. Get market data](guide/market-data.md) | Choose market, instrument, timeframe and dates |
+| [2. Backtest the strategy](guide/backtesting.md) | Run on those prices and review trades, profit/loss and costs |
+| [3. Connect your account and run](guide/account-and-trading.md) | Use the same strategy with your account and capital settings |
+| [4. Monitor and receive notifications](guide/monitoring-and-notifications.md) | Watch the bot and connect Telegram or another provider |
+
+## Current support
+
+Ohlryn is pre-alpha. Research support and live venue support differ:
+
+| Use | Included support | Boundary |
+|---|---|---|
+| Historical research | Crypto feather and equity parquet inputs; cross/isolated margin | Cash margin is refused by this runtime |
+| Market data download | [Binance, Bybit, OKX and Hyperliquid](guide/market-data.md) sources | Markets and history coverage depend on the source |
+| Built-in live trading | Binance USDⓈ-M and Bybit V5 futures | No built-in spot or equity live connector |
+| Rehearsal | Built-in Binance USDⓈ-M testnet | Bybit testnet needs a custom connector |
+| Offline examples | Synthetic data and a teaching connector | No realistic paper exchange or market-edge evidence |
+| Observation | Read-only monitor, trade/cost records and comparison example | Hosting and deployment automation are deployment-specific |
+
+The strategy's results and acceptable risk remain your decisions.
+`verified_run` checks selected research/live settings; it does not approve an
+investment or prove exact engine-build/account identity.
+See [Trading live](guide/live-trading.md) for the checks and limits.
+
+## Reference documents
+
+The following documents give exact field rules, supported behavior and calculation
+methods. Read them as needed while following the [guide](guide/index.md).
 
 ## Writing and running a strategy
 

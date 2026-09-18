@@ -1,9 +1,10 @@
 # 설치와 첫 실행
 
-Python 3.12 이상이 필요합니다.
+이 장에서는 예제를 실행한 뒤, 저장된 결과가 저장소의 예제 결과와 같은지 확인합니다.
+Python 3.12 이상을 준비하고 [uv](https://docs.astral.sh/uv/getting-started/installation/)를
+설치하세요. Ohlryn은 아직 패키지 인덱스에 없으므로 저장소에서 설치합니다.
 
-먼저 [uv](https://docs.astral.sh/uv/getting-started/installation/)를 설치하세요. Ohlryn은 아직
-패키지 인덱스에 배포되지 않았으므로 체크아웃에서 설치합니다.
+마지막 명령은 설치 상태를 확인합니다. 끝에 `status: ok`가 있는지 보세요.
 
 ```bash
 git clone git@github.com:ohlryn/ohlryn.git
@@ -24,14 +25,12 @@ Python 3.12.6
 status: ok
 ```
 
-`doctor`는 패키지를 import하는 데 그치지 않고 **런이 실제로 여는 것**을 하나씩
-열어봅니다. 하나라도 없으면 `status: error`와 함께 무엇을 설치해야 하는지
-알려줍니다. 여기서 `ok`가 나왔다면 다음 명령이 임포트에서 죽지는 않습니다.
+`doctor`는 실행에 필요한 패키지를 하나씩 불러옵니다. 빠진 것이 있으면
+`status: error`와 함께 설치할 항목을 알려줍니다. `ok`는 필요한 패키지를 불러올 수
+있다는 뜻입니다. 특정 설정 파일도 검사하려면 [막히는 지점 진단](troubleshooting.md)을 보세요.
 
-config를 넘기면 **그 런이 시작될 수 있는지까지** 답합니다 — [막히는 지점 진단](troubleshooting.md)을 보세요.
-
-Windows에서는 `.venv\Scripts\activate`로 환경을 활성화하세요. uv를 설치하고 싶지 않다면
-표준 라이브러리의 가상 환경과 pip를 사용하면 됩니다.
+Windows에서는 `.venv\Scripts\activate`로 환경을 활성화하세요.
+uv 대신 pip를 쓰려면 가상 환경을 만들고 다음과 같이 설치합니다.
 
 ```bash
 python -m venv .venv
@@ -40,8 +39,8 @@ python -m pip install -e .
 ohlryn doctor
 ```
 
-레포를 clone하지 않고 기존 프로젝트 환경에 Ohlryn을 설치하려면 SSH URL을 사용하세요
-(레포는 private입니다).
+저장소를 복제하지 않고 기존 프로젝트에 설치하려면 SSH 주소를 사용하세요.
+비공개 저장소에 접근할 권한이 필요합니다.
 
 ```bash
 uv pip install git+ssh://git@github.com/ohlryn/ohlryn
@@ -49,9 +48,14 @@ uv pip install git+ssh://git@github.com/ohlryn/ohlryn
 
 ## 커밋된 예제 그대로 돌리기
 
+저장소 폴더에서 다음 명령을 실행하세요.
+
 ```bash
 ohlryn backtest --config examples/guide-walkthrough/config.jsonc
 ```
+
+거래 수가 5이고 결과 폴더가 표시되는지 확인하세요.
+**아티팩트(artifact)**는 실행 결과를 저장한 파일 묶음입니다. 예제의 출력은 다음과 같습니다.
 
 ```
 run_id: walkthrough
@@ -74,40 +78,35 @@ Monthly Returns
 ----------------------------------------------------------------------------------------------------------------------------
 ```
 
-이게 전부입니다. config 하나가 런 전체를 진술하므로 명령줄에 다시 적을 것이
-없습니다. 예제는 **어느 디렉터리에서 실행해도** 동작합니다 — config가 선언한
-경로는 config 파일 자신의 위치를 기준으로 풀리기 때문입니다.
+실행에 필요한 설정은 설정 파일에 들어 있습니다. 설정 파일 *안의* 경로는 그 파일이
+있는 폴더를 기준으로 읽습니다. 다른 폴더에서 실행할 때는 `--config`에 설정 파일까지의
+올바른 경로를 넘기면 됩니다.
 
-런이 끝나면 결과를 함께 답합니다. 핵심 수치, 그것을 거래하는 데 든 비용,
-그리고 연×월 수익률 격자입니다. 요약은 여기까지입니다 — 등록된 지표 묶음은
-저마다 수십 개의 수치를 담고 있어서, 전부 찍으면 정작 중요한 몇 개가 묻힙니다.
-요약 아래에 묶음을 더 붙이려면 `--report <이름>`(반복 가능), 아무것도
-출력하지 않으려면 `--no-report`입니다. 이 수치들은 터미널 한 칸에 맞추려고
-소수점 둘째 자리로 반올림한 것이고, 아티팩트가 가진 값은 `ohlryn report`가
-답합니다. 등록된 묶음 전체와 각 수치의 의미는
-[결과 읽기](reading-results.md)에 있습니다.
+먼저 핵심 수치를 보고, 비용과 월별 수익률을 확인하세요.
+요약 아래에 지표 묶음을 추가하려면 `--report <name>`을 쓰세요. 여러 번 쓸 수 있습니다.
+보고서를 숨기려면 `--no-report`를 씁니다. 요약 수치는 소수점 둘째 자리로 반올림됩니다.
+`ohlryn report`로 저장된 값을 읽을 수 있습니다. 지표 묶음과 수치의 뜻은
+[결과 읽기](reading-results.md)를 보세요.
 
-**어떻게** 그리는지는 **무엇을** 그리는지와 별개의 선택입니다. `--renderer`가
-레이아웃을 고르며, 이것을 바꾼다고 측정된 수치가 달라지지는 않습니다 —
-그중 무엇을 어떤 모양으로 보는지만 달라집니다.
+`--renderer`는 보여주는 모양을 고릅니다. 계산된 값은 바뀌지 않습니다.
 
-| `--renderer` | 그리는 것 |
-| --- | --- |
-| `summary-grid` (기본) | 위의 요약 — 핵심 지표 2단 배치 후 연×월 격자 |
-| `plain` | 모든 묶음의 모든 지표를 한 줄에 하나씩, 유도도 생략도 없이 |
+| `--renderer` | 표시 방식 |
+|---|---|
+| `summary-grid` (기본) | 핵심 지표를 두 열로 보여준 뒤 월별 수익률 표시 |
+| `plain` | 모든 묶음의 모든 지표를 한 줄에 하나씩 표시. 값을 추가로 계산하거나 생략하지 않음 |
 
 ```bash
 ohlryn backtest --config examples/guide-walkthrough/config.jsonc --renderer plain
 ```
 
-런이 진행 중에 하는 이야기(자본 부족으로 주문을 줄였다, 강제 청산이 일어났다
-등)는 **stderr**로 갑니다. 그래서 `ohlryn backtest ... | grep artifact` 같은
-파이프가 안전합니다.
+주문 수량을 줄였거나 강제 청산했다는 진행 메시지는 진단 출력인 **stderr**로 갑니다.
+결과는 stdout으로 갑니다. 그래서 `ohlryn backtest ... | grep artifact`를 써도
+진단 메시지가 결과에 섞이지 않습니다.
 
 ## 같은 결과가 나오는지 확인하기
 
-`run_id`와 시각을 명시하면 커밋된 골든과 **바이트 단위로 같은** 산출물이
-나옵니다.
+실행 ID와 생성 시각을 고정한 뒤 저장소의 예상 결과와 비교하세요.
+성공하면 `IDENTICAL`이 표시됩니다.
 
 ```bash
 ohlryn backtest --config examples/guide-walkthrough/config.jsonc \
@@ -116,8 +115,9 @@ ohlryn backtest --config examples/guide-walkthrough/config.jsonc \
 diff -r out/walkthrough examples/guide-walkthrough/expected && echo IDENTICAL
 ```
 
-두 값을 생략하면 매 실행 새 `run_id`와 현재 시각이 붙습니다. 그 둘만 달라지고
-나머지는 동일합니다. 재현이 안 된다면 config·전략 소스·캔들 중 무언가가 달라진
-것이고, [결과 읽기](reading-results.md)의 manifest가 어느 쪽인지 알려줍니다.
+두 값을 고정하면 결과 파일이 **바이트 단위까지 같아야** 합니다.
+생략하면 실행마다 새 `run_id`와 현재 시각이 붙고, 그 두 값만 달라집니다.
+다른 부분도 다르다면 설정, 전략 소스, 캔들이 바뀌었는지 확인하세요.
+[결과 읽기](reading-results.md)의 manifest에는 실행에 사용한 입력이 기록됩니다.
 
 ---

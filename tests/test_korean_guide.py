@@ -24,12 +24,17 @@ _DOCS_ROOT = _REPOSITORY / "docs"
 _WALKTHROUGH = _REPOSITORY / "examples" / "guide-walkthrough"
 # 여정의 순서. 장 하나가 언어마다 파일 하나이고, index가 이 순서를 선언한다.
 _CHAPTERS = (
+    "market-data",
+    "backtesting",
+    "account-and-trading",
+    "monitoring-and-notifications",
     "installation",
     "configuration",
     "writing-a-strategy",
     "data",
     "reading-results",
     "parameter-schedule",
+    "research-to-live",
     "live-trading",
     "deploying",
     "troubleshooting",
@@ -268,6 +273,8 @@ def test_every_chapter_leads_with_its_own_title(name: str, locale: str) -> None:
     """장 하나가 파일 하나다. 제목이 없으면 사이트에서 이름이 파일명이 된다."""
 
     body = _page(name, locale).read_text(encoding="utf-8")
+    # Page metadata controls navigation but is not rendered chapter content.
+    body = re.sub(r"\A---\n.*?\n---\n", "", body, flags=re.S).lstrip()
 
     assert body.startswith("# "), f"{name} ({locale})"
     assert "\n# " not in body, f"{name} ({locale}): 한 파일에 최상위 제목은 하나다"

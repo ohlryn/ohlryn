@@ -1,13 +1,13 @@
 # When a run is refused
 
-If the engine cannot honour what a config states, it **refuses before running**
-rather than ignoring the statement or filling in a default. Everything below is
-real output.
+Start with the error message, then find it below. Ohlryn stops when it cannot
+apply a requested setting. It does not silently ignore the setting or replace
+it with a default. The output blocks below are real examples.
 
 ## First: ask without running
 
-Almost every refusal here is **decided before execution**, so there is no reason
-to walk six months of candles to find out.
+Use `doctor --config` before a full backtest. It catches most of these problems
+without processing months of candles:
 
 ```bash
 ohlryn doctor --config examples/guide-walkthrough/config.jsonc
@@ -24,11 +24,11 @@ config: examples/guide-walkthrough/config.jsonc
 status: ok
 ```
 
-It resolves the config, loads every strategy, runs the capability preflight and
-checks that each candle file is there — then **stops without executing
-anything.** No artifact is written.
+It reads the config, loads the strategies, checks supported capabilities, and
+checks that the candle files exist. It does not run the backtest or write an
+artifact. Strategy imports still execute Python code, so use trusted files.
 
-With the `timeframe` mistyped as `4h`:
+For example, a mistyped `timeframe` of `4h` gives:
 
 ```
   strategy 'crossover-spot' -> CrossoverStrategy @ 1d
@@ -38,100 +38,102 @@ With the `timeframe` mistyped as `4h`:
 status: error
 ```
 
-**It shows the path the engine tried to open**, so you can compare it against
-the assembly rules in [Preparing data](data.md) and see immediately which of the
-venue, the instrument id spelling or the timeframe is off.
+Compare the attempted path with [Preparing data](data.md). Check the exchange
+folder, instrument spelling, and timeframe.
 
-There is one thing `doctor` **cannot** answer for: a series a strategy reads
-inside a callback (OI, taker volume, observed funding) is only known when that
-callback runs. See "A series file is missing" below.
+`doctor` cannot check a series that a strategy requests inside a callback,
+such as OI, taker volume, or observed funding. That request is known only when
+the callback runs. See “A series file is missing” below.
 
 ## What each refusal means
 
-## The config left something out
+### The config left something out
 
 ```
 backtest error: invalid backtest config: profile requires cost_model
 ```
 
-`account`, `instruments`, `cost_model`, `execution_policy`, `mark_policy` and
-`liquidation_policy` are all required.
+Add the missing field. `account`, `instruments`, `cost_model`,
+`execution_policy`, `mark_policy`, and `liquidation_policy` are required.
 
-## The calendar was stated for the run
+### The calendar was stated for the run
 
 ```
 backtest error: invalid backtest config: calendar is stated by each strategy, not by the run
 ```
 
-`calendar` belongs on a `strategies[]` entry. Left out, it is `always_open`.
+Move `calendar` into the relevant `strategies[]` entry. If omitted there,
+it defaults to `always_open`.
 
-## Asking for something this runtime cannot do
+### Asking for something this runtime cannot do
 
 ```
 backtest error: cash margin rejects max_leverage greater than 1
 backtest error: this runtime resolves no cash-account liquidation; state cross or isolated margin
 ```
 
-## Stating a field nothing reads
+Check the named setting's supported values. A value can pass the schema and
+still be unsupported by this execution path.
+
+### Stating a field nothing reads
 
 ```
 backtest error: unknown top-level field: max_open_trades
 backtest error: this runtime does not read data field 'format'; remove it rather than leave it unread
 ```
 
-**A refusal beats stating something and having nothing happen.** Writing a
-setting that is never applied, and believing it was, is what this contract
-exists to prevent.
+Remove or correct the named field. An accepted but unused setting would make
+you think the run applied something it did not.
 
-## The capability preflight refused
+### The capability preflight refused
 
 ```
 backtest error: Capability 'strategy.filters' is unsupported; execution cannot continue
 ```
 
-The capabilities a strategy needs are inferred from the callbacks it overrides,
-and if the manifest does not mark one `supported` the run is refused **before a
-single callback executes**. See [Writing a strategy](writing-a-strategy.md).
+Check the callback named in the message. Ohlryn infers required features from
+the callbacks you override. If a feature is not marked `supported`, it stops
+before executing a callback. See [Writing a strategy](writing-a-strategy.md).
 
-## A parameter the strategy does not declare
+### A parameter the strategy does not declare
 
 ```
 backtest error: strategy 'crossover-spot' sets fast_ma, which CrossoverStrategy does not declare
 ```
 
-This stops a typo from quietly attaching an attribute nothing reads. A value of
-the wrong type is refused the same way.
+Check the parameter spelling and the strategy's class attributes. Unknown
+names and values of the wrong type are refused, so a typo cannot silently
+create an unused attribute.
 
-## No candle file was found
+### No candle file was found
 
 ```
 backtest error: no candle file was found for this run, so its window cannot be read
 from the data; state data start and end, or point data dir elsewhere
 ```
 
-stderr also carries the paths it tried. Compare them against the assembly rules
-in [Preparing data](data.md) — usually one of `data.exchange`, the instrument id
-spelling, or the strategy's `timeframe` disagrees with the directory.
+Read the attempted paths on stderr. Compare them with [Preparing data](data.md).
+Usually `data.exchange`, the instrument ID spelling, or the strategy's
+`timeframe` differs from the file path.
 
-## The session filtered every candle away
+### The session filtered every candle away
 
 ```
 backtest error: cannot attest instrument EXAMPLE/USDT: the run read no candles for it
 ```
 
-The calendar excluded all of this instrument's candles, which happens when the
-data lies outside the declared session.
+Check whether the data dates and times overlap the configured trading session.
+The selected calendar excluded every candle for this instrument.
 
-## A series file is missing
+### A series file is missing
 
 ```
 backtest error: oi series for DEMOPERP/USDT:USDT 1d was asked for and this run has
 no file for it: .../data/demo-venue/futures/DEMOPERP_USDT_USDT-1d-oi.feather
 ```
 
-This is decided when the strategy asks inside a callback, which makes it the one
-class of refusal `doctor` cannot catch ahead of time. See the series path rules
-in [Preparing data](data.md).
+The strategy requested this file inside a callback. `doctor` cannot catch that
+request in advance. Check the series paths in [Preparing data](data.md).
 
 ## Not enough capital — this is not a failure
 
@@ -140,12 +142,12 @@ in [Preparing data](data.md).
 capital. Requested: 500.00, Placed: 10.00
 ```
 
-**The run continues, and the order fills at a size cut down to the capital
-available.** It is not a refusal. The message goes to stderr and leaves no trace
-in the artifact, so do not assume the sizing a strategy asked for is the sizing
-it got — `initial_quantity` in `trades` is what actually went in.
+The run continues. The order fills with a smaller size that fits the available
+capital. Check `trades.initial_quantity` for the actual entry quantity rather
+than assuming the requested size was filled.
 
-In a multi-strategy run using `capital_weight`, the per-strategy ceiling and the
-account-wide ceiling apply separately, and the message says which one was hit.
+The message goes to stderr and is not stored in the artifact. In a
+multi-strategy run with `capital_weight`, strategy and account limits apply
+separately. The message tells you which limit reduced the size.
 
 ---

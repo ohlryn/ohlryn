@@ -1,12 +1,13 @@
 # 막히는 지점 진단
 
-엔진은 진술을 이행할 수 없으면 **돌기 전에 거부합니다.** 조용히 무시하거나
-기본값으로 때우지 않습니다. 아래는 전부 실제 출력입니다.
+오류 메시지를 먼저 읽고 아래에서 같은 메시지를 찾으세요.
+Ohlryn은 요청한 설정을 적용할 수 없으면 멈춥니다. 설정을 몰래 무시하거나
+기본값으로 바꾸지 않습니다. 아래 출력 블록은 실제 예시입니다.
 
 ## 먼저: 돌리지 않고 물어보기
 
-이 절의 거부는 거의 전부 **실행 전에 판정되는 것들**입니다. 그러니 6개월치를
-다 돌린 뒤에 알 필요가 없습니다.
+긴 백테스트 전에 `doctor --config`를 실행하세요.
+몇 달 치 캔들을 처리하지 않고도 아래 문제 대부분을 찾을 수 있습니다.
 
 ```bash
 ohlryn doctor --config examples/guide-walkthrough/config.jsonc
@@ -23,10 +24,11 @@ config: examples/guide-walkthrough/config.jsonc
 status: ok
 ```
 
-config 해석, 전략 로드, capability preflight, 캔들 파일 존재까지 확인하고
-**아무것도 실행하지 않고 멈춥니다.** 아티팩트도 남기지 않습니다.
+설정을 읽고, 전략을 불러오고, 기능 지원 여부와 캔들 파일의 존재를 확인합니다.
+백테스트를 돌리거나 결과 파일을 쓰지는 않습니다. 다만 전략을 불러올 때 Python
+코드는 실행되므로 신뢰하는 파일을 사용하세요.
 
-`timeframe`을 `4h`로 잘못 적었다면:
+예를 들어 `timeframe`을 `4h`로 잘못 적으면 다음과 같이 나옵니다.
 
 ```
   strategy 'crossover-spot' -> CrossoverStrategy @ 1d
@@ -36,96 +38,101 @@ config 해석, 전략 로드, capability preflight, 캔들 파일 존재까지 �
 status: error
 ```
 
-**엔진이 열려고 한 경로를 그대로 보여줍니다.** [데이터 준비](data.md)의 조립 규칙과 눈으로 대조할
-수 있으므로, venue·종목 id 표기·timeframe 중 무엇이 어긋났는지가 바로 보입니다.
+열려고 한 경로를 [데이터 준비](data.md)와 비교하세요.
+거래소 폴더, 종목 표기, 시간 단위를 확인하면 됩니다.
 
-`doctor`가 답할 수 **없는** 것이 하나 있습니다. 전략이 콜백 안에서 읽는 시리즈
-(OI·taker·관측 funding)는 그 콜백이 실행돼야 알 수 있으므로 여기서 확인되지
-않습니다. 아래 "시리즈 파일이 없을 때"를 보세요.
+전략이 콜백 안에서 요청하는 OI, taker volume, 관측 펀딩 시리즈는
+`doctor`로 확인할 수 없습니다. 콜백이 실행되어야 어떤 파일이 필요한지 알 수
+있기 때문입니다. 아래의 “시리즈 파일이 없을 때”를 보세요.
 
 ## 아래는 각 거부가 무엇을 뜻하는지
 
-## config가 무언가를 빠뜨렸을 때
+### config가 무언가를 빠뜨렸을 때
 
 ```
 backtest error: invalid backtest config: profile requires cost_model
 ```
 
-`account`·`instruments`·`cost_model`·`execution_policy`·`mark_policy`·
-`liquidation_policy`는 필수입니다.
+빠진 필드를 추가하세요. `account`, `instruments`, `cost_model`,
+`execution_policy`, `mark_policy`, `liquidation_policy`는 필수입니다.
 
-## calendar를 run에 적었을 때
+### calendar를 run에 적었을 때
 
 ```
 backtest error: invalid backtest config: calendar is stated by each strategy, not by the run
 ```
 
-`calendar`는 `strategies[]` 항목에 씁니다. 생략하면 `always_open`입니다.
+`calendar`를 해당 `strategies[]` 항목 안으로 옮기세요.
+그 안에서 생략하면 `always_open`을 사용합니다.
 
-## 이 런타임이 못 하는 것을 요구했을 때
+### 이 런타임이 못 하는 것을 요구했을 때
 
 ```
 backtest error: cash margin rejects max_leverage greater than 1
 backtest error: this runtime resolves no cash-account liquidation; state cross or isolated margin
 ```
 
-## 읽지 않는 필드를 적었을 때
+메시지에 나온 설정의 지원 값을 확인하세요.
+스키마를 통과한 값이어도 이 실행 경로에서는 지원하지 않을 수 있습니다.
+
+### 읽지 않는 필드를 적었을 때
 
 ```
 backtest error: unknown top-level field: max_open_trades
 backtest error: this runtime does not read data field 'format'; remove it rather than leave it unread
 ```
 
-**적었는데 아무 일도 일어나지 않는 것보다 거부가 낫습니다.** 적용되지 않는
-설정을 적고 적용됐다고 믿는 것이 이 계약이 막으려는 것입니다.
+메시지에 나온 필드를 지우거나 고치세요. 쓰지 않는 설정을 받아들이면
+실행에 적용되지 않은 값이 적용됐다고 믿게 될 수 있습니다.
 
-## capability preflight 거부
+### capability preflight 거부
 
 ```
 backtest error: Capability 'strategy.filters' is unsupported; execution cannot continue
 ```
 
-전략이 오버라이드한 콜백에서 필요한 capability가 추론되고, 매니페스트가
-`supported`가 아니면 **콜백이 한 번도 실행되기 전에** 거부됩니다. [전략 작성](writing-a-strategy.md)을 보세요.
+메시지에 나온 콜백을 확인하세요. Ohlryn은 바꿔 구현한 콜백을 보고 필요한 기능을
+판단합니다. 기능이 `supported`가 아니면 콜백을 실행하기 전에 멈춥니다.
+[전략 작성](writing-a-strategy.md)을 보세요.
 
-## 전략이 선언하지 않은 파라미터
+### 전략이 선언하지 않은 파라미터
 
 ```
 backtest error: strategy 'crossover-spot' sets fast_ma, which CrossoverStrategy does not declare
 ```
 
-오타가 조용히 새 속성을 만들고 아무도 읽지 않는 상황을 막습니다. 타입이 다른
-경우도 같은 방식으로 거부됩니다.
+이름의 철자와 전략 클래스의 속성을 확인하세요.
+없는 이름이나 자료형이 다른 값은 거부합니다. 오타로 사용하지 않는 속성이
+만들어지는 것을 막습니다.
 
-## 캔들 파일을 못 찾을 때
+### 캔들 파일을 못 찾을 때
 
 ```
 backtest error: no candle file was found for this run, so its window cannot be read
 from the data; state data start and end, or point data dir elsewhere
 ```
 
-stderr에 어떤 경로를 열려 했는지 함께 나옵니다. [데이터 준비](data.md)의 경로 조립 규칙과
-대조하세요 — `data.exchange`, 종목 id 표기, 전략의 `timeframe` 중 하나가 어긋난
-경우가 대부분입니다.
+stderr에 나온 경로를 [데이터 준비](data.md)와 비교하세요.
+보통 `data.exchange`, 종목 ID 표기, 전략의 `timeframe` 중 하나가 파일 경로와 다릅니다.
 
-## 세션이 캔들을 전부 걸러냈을 때
+### 세션이 캔들을 전부 걸러냈을 때
 
 ```
 backtest error: cannot attest instrument EXAMPLE/USDT: the run read no candles for it
 ```
 
-캘린더가 이 종목의 캔들을 전부 제외했다는 뜻입니다. 데이터 구간이 선언한 세션
-밖에 있는 경우입니다.
+데이터의 날짜와 시간이 설정한 거래 시간과 겹치는지 확인하세요.
+선택한 캘린더가 이 종목의 캔들을 모두 제외했다는 뜻입니다.
 
-## 시리즈 파일이 없을 때
+### 시리즈 파일이 없을 때
 
 ```
 backtest error: oi series for DEMOPERP/USDT:USDT 1d was asked for and this run has
 no file for it: .../data/demo-venue/futures/DEMOPERP_USDT_USDT-1d-oi.feather
 ```
 
-전략이 콜백 안에서 요청한 시점에 판정되므로 `doctor`가 미리 잡지 못하는 유일한
-부류입니다. [데이터 준비](data.md)의 시리즈 경로 규칙을 보세요.
+전략이 콜백 안에서 요청한 파일입니다. `doctor`로는 이 요청을 미리 알 수 없습니다.
+[데이터 준비](data.md)의 시리즈 경로를 확인하세요.
 
 ## 자본이 모자랄 때 — 이건 실패가 아닙니다
 
@@ -134,12 +141,12 @@ no file for it: .../data/demo-venue/futures/DEMOPERP_USDT_USDT-1d-oi.feather
 capital. Requested: 500.00, Placed: 10.00
 ```
 
-**런은 계속되고, 주문은 남은 자본에 맞춰 줄어들어 체결됩니다.** 거부가
-아닙니다. 이 메시지는 stderr로 가고 아티팩트에는 남지 않으므로, 전략이 요청한
-사이징이 그대로 반영됐다고 가정하지 마세요. `trades`의 `initial_quantity`가
-실제로 들어간 양입니다.
+실행은 계속됩니다. 주문은 남은 자본에 맞춰 더 작은 수량으로 체결됩니다.
+요청한 수량이 그대로 체결됐다고 가정하지 말고,
+`trades`의 `initial_quantity`에서 실제 진입 수량을 확인하세요.
 
-`capital_weight`를 쓰는 다중 전략 런에서는 전략별 한도와 계좌 전체 한도가 각각
-걸리고, 메시지가 어느 쪽인지 구분해 알려줍니다.
+이 메시지는 stderr로 가며 결과 파일에는 저장하지 않습니다.
+`capital_weight`를 쓰는 다중 전략 실행에서는 전략별 한도와 계좌 전체 한도를
+따로 적용합니다. 메시지에서 어느 한도 때문에 수량을 줄였는지 알려줍니다.
 
 ---

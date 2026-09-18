@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "ohlryn"
 version = "0.0.1a0"
-description = "Research-to-live trading framework for external strategies"
+description = "A trading framework for strategy research and live trading"
 readme = "README.md"
 requires-python = ">=3.12"
 authors = [

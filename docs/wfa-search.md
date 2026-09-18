@@ -1,5 +1,10 @@
 # Walk-forward search
 
+For a runnable script that saves candidates, holdout results and a linked bot,
+follow [Research to live](guide/research-to-live.md). A shared bot may state its
+timeframe in `data_requirements.primary_timeframe`; if `timeframe` is also
+present, the two must agree.
+
 [Windows](wfa-windows.md) say when to fit and when to measure. This says what to
 try, how to compare what came back, and how the answer becomes a
 [parameter schedule](guide/parameter-schedule.md) the engine consumes.

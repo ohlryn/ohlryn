@@ -440,3 +440,62 @@ def test_verified_identity_includes_the_strategy_effective_order_policy(tmp_path
 
     with pytest.raises(LiveVerificationError, match="execution order policy"):
         compose_live_run(load_live_run_config(path))
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"calendar": "us_rth"},
+        {"data_requirements": {"primary_timeframe": "4h", "required_history_bars": 200}},
+        {"data_requirements": {"primary_timeframe": "1h", "required_history_bars": 400}},
+        {
+            "data_requirements": {
+                "primary_timeframe": "1h",
+                "informative_timeframes": ["4h"],
+                "required_history_bars": 200,
+            }
+        },
+    ],
+    ids=["calendar", "primary-timeframe", "history", "informative-timeframe"],
+)
+def test_orders_refuse_data_or_calendar_changed_after_backtest(
+    tmp_path: Path, change: dict
+) -> None:
+    from ohlryn.application.live.errors import LiveVerificationError
+
+    composition = _authorized_composition(tmp_path)
+    path = composition.config.config_path
+    document = json.loads(path.read_text())
+    document["strategies"][0].update(change)
+    path.write_text(json.dumps(document))
+
+    with pytest.raises(LiveVerificationError, match="data requirements or calendar"):
+        compose_live_run(load_live_run_config(path))
+
+
+def test_orders_require_a_manifest_with_strategy_settings(tmp_path: Path) -> None:
+    from ohlryn.application.live.errors import LiveVerificationError
+
+    composition = _authorized_composition(tmp_path)
+    path = tmp_path / "runs" / "verified" / "manifest.json"
+    manifest = json.loads(path.read_text())
+    del manifest["spec"]
+    path.write_text(json.dumps(manifest))
+
+    with pytest.raises(LiveVerificationError, match="resolved spec.*back-test"):
+        compose_live_run(composition.config)
+
+
+def test_orders_accept_equivalent_history_and_calendar_defaults(tmp_path: Path) -> None:
+    composition = _authorized_composition(tmp_path)
+    path = composition.config.config_path
+    document = json.loads(path.read_text())
+    strategy = document["strategies"][0]
+    del strategy["calendar"]  # implicit always_open
+    strategy["data_requirements"] = {
+        "primary_timeframe": "1h",
+        "required_history_bars": {"1h": 200},
+    }
+    path.write_text(json.dumps(document))
+
+    assert compose_live_run(load_live_run_config(path)).gate.orders_enabled

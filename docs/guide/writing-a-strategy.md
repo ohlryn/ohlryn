@@ -1,12 +1,13 @@
 # Writing a strategy
 
-A strategy is an ordinary Python file under `workspace/strategies/`. The file is
-treated as trusted code and executes on import, and the class is **selected
-explicitly by name** (`class_name` in the config). Nothing is inferred from a
-filename or from "the first class in the file". See the
-[strategy loader contract](../strategy-loader.md).
+A strategy is Python code that calculates when to enter and exit a trade.
+Start with `examples/guide-walkthrough/workspace/strategies/crossover.py` below.
+Keep strategy files under `workspace/strategies/` and put the class name in the
+config's `class_name` field.
 
-From `examples/guide-walkthrough/workspace/strategies/crossover.py`:
+Ohlryn selects that exact class. It does not select by filename or choose the
+first class it finds. Only load code you trust: importing a Python file runs
+its top-level code. See the [strategy loader contract](../strategy-loader.md).
 
 ```python
 from types import MappingProxyType
@@ -51,29 +52,34 @@ class CrossoverStrategy(IStrategy):
 
 ## What a callback receives, and when
 
-The three signal callbacks run **once per analyzed parameter set** and receive
-the instrument's **entire** executed timeline — not once per candle. Without a
-parameter schedule that means once per run. That is what lets you use vectorised
-`rolling` and `shift` directly.
+A **callback** is a function Ohlryn calls on your strategy. For signal analysis,
+it calls `calculate_indicators`, `calculate_entry_trend`, and
+`calculate_exit_trend` in that order.
 
-The engine owns one pandas Copy-on-Write working frame for that analysis pass
-and sends it through `indicators → entry → exit` in order. Add or update derived
-and signal columns in place and return the same frame; a defensive
-`dataframe.copy()` is unnecessary. Returning a new DataFrame remains supported.
-Parameter-schedule variants get separate shallow working frames that share raw
-OHLCV buffers until pandas-managed writes detach them.
+Each receives the instrument's **whole executed timeline**. The three calls
+happen once per analyzed parameter set, not once per candle. Without a parameter
+schedule, that is once per run. You can use pandas `rolling` and `shift` to
+calculate a value for each row.
 
-The design has one cost. **A signal has to be a function of its own row, not of
-how many rows the callback was handed.** Reading `dataframe.iloc[-1]` or
-`len(dataframe)` is reading your own future. Causality is not enforced by hiding
-rows from the callback; it is held by the comparison in
-`tests/test_indicator_pipeline_causality.py`.
+Add indicator and signal columns to the frame and return it. Ohlryn uses one
+pandas Copy-on-Write working frame through indicators, entry, and exit. You do
+not need a defensive `dataframe.copy()`, though returning a new DataFrame is
+supported. Each parameter-schedule variant gets a separate shallow working
+frame. Raw OHLCV data is shared until a pandas-managed write separates it.
 
-And **a signal on candle N fills at candle N+1's open.** A signal on the last
-candle has no next open to fill at, so it does not fill.
+Before running, check these two rules:
 
-The frame you return must **exactly preserve** the index, row count, row order,
-`date` and OHLCV values. Adding columns is free.
+1. **Use only information available at that row's time.** Do not build a signal
+   from `dataframe.iloc[-1]` or `len(dataframe)` to look at the full run. That
+   would use future information. Ohlryn does not hide future rows from these
+   callbacks; `tests/test_indicator_pipeline_causality.py` checks causality by
+   comparison.
+2. **Keep the input rows unchanged.** Preserve the index, row count, row order,
+   `date`, and all OHLCV values exactly. You may add columns.
+
+A signal on candle N fills at the **open of candle N+1**. A signal on the final
+candle cannot fill because there is no next open. Use that timing when checking
+the example's signals against its trades.
 
 ## Using the indicator library
 
@@ -129,28 +135,56 @@ If an indicator you need is not there, compute it inline. The library is a
 convenience, not a gate — nothing in the engine requires a derived column to
 have come from it.
 
+## What you want to do → which callback
+
+Signal analysis covers most strategies. The rest of the surface below is
+optional: every callback in this table already has a working default, and you
+override only the ones your strategy needs.
+
+| You want to | Override | You also need |
+|---|---|---|
+| Enter or exit a position in steps | `adjust_trade_position` | `position_adjustment_enable = True`; cap the count with `max_position_adjustments` |
+| Place a limit order instead of a market order | `get_entry_order`, `get_exit_order`, `get_adjust_order` | Backtest reads only `order_type`, `price`, and `fallback_to_market` (for when the candle never reaches your level). `time_in_force_seconds` and `max_retries` matter only to the live driver, which actually waits and re-places |
+| Enter on a breakout above or below the current price, not at it | `long_entry_target`, `short_entry_target` | Read `EntryTargetContext` (`time`, `pair`, `market_price`, `candle_open`); return `None` to decline the entry |
+| Move a stop-loss or take-profit off its default | `custom_stop_loss`, `custom_take_profit` | Return `None` to keep the default. The passed `StopLossTakeProfitContext` says why the callback is running: `initial_entry`, `position_adjustment`, or `update` |
+| Exit for a reason the signal columns do not cover | `custom_exit` | Return `False` to stay in, or `(True, "reason")` to leave with a tagged reason |
+| Trade fixed price levels ("grid") | `grid_entries` | Cached per instrument through `get_grid_entries_cache`; override that too only if the cache should invalidate on a different condition |
+| Rank or filter which instrument enters when several qualify at once | `rank_candidates` | Runs across every strategy's `EntryCandidate` for that tick, not just yours |
+| Size an entry, or refuse it outright | `custom_stake_amount`, `confirm_trade_entry` | Default stake is the strategy's whole allotted capital; default confirmation is always `True` |
+
+Everything in this table already runs, whether or not you override it — a
+strategy that overrides none of them places market orders sized to its full
+capital, with no stop, no grid, and no position adjustment. `get_exit_order`
+and `get_adjust_order` show `0` overrides in the
+[strategy contract](../strategy-contract.md)'s migration ledger because
+nothing needed to migrate one from Vector, not because they are unsupported —
+both run in backtest and live exactly like `get_entry_order`.
+
+For each callback's exact signature, return type, and error conditions, see
+the [strategy contract](../strategy-contract.md). That document specifies
+migration compatibility; this page is where you decide what to override.
+
 ## Parameters
 
-A config can only set **attributes the class declares**, and the class default
-is where the required type comes from. A name it does not declare, or a value of
-another type, is refused — see [When a run is refused](troubleshooting.md).
+Declare a parameter as a class attribute before setting it in a config.
+The attribute's default determines its required type. An unknown name or a
+value of the wrong type stops the run; see [When a run is refused](troubleshooting.md).
 
 ## Capabilities — inferred, not declared
 
-This is the part that surprises people first. Ohlryn works out which
-capabilities a strategy needs **by looking at which callbacks it overrides**,
-then holds that against the package's capability manifest. You can add to it
-with `required_capabilities`, but inference is the main path.
+Ohlryn checks which features your strategy needs by looking at the callbacks
+you override. It compares them with the package's capability manifest, a list
+of supported features. You can add requirements with `required_capabilities`.
 
-Defining `apply_filters` — a name the contract has since dropped — for
-instance requires `strategy.filters`, which is currently `unsupported`:
+For example, the old `apply_filters` callback requires `strategy.filters`.
+That capability is currently `unsupported`, so defining the callback produces:
 
 ```
 backtest error: Capability 'strategy.filters' is unsupported; execution cannot continue
 ```
 
-**Defining the callback is enough, even if nothing calls it.** The definition is
-the declaration. The manifest is `ohlryn/strategy/capabilities.json`, and what
-each state means is owned by the [strategy contract](../strategy-contract.md).
+The check happens even if nothing calls that function. Inspect
+`ohlryn/strategy/capabilities.json` for the feature states and the
+[strategy contract](../strategy-contract.md) for their meanings.
 
 ---

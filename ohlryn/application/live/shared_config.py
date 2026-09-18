@@ -16,9 +16,7 @@ is a published artifact rather than a runtime dependency -- nothing here
 imports a validator -- so the checks below are the executable half of the same
 contract, and the test suite holds the two to each other.
 
-``spec/shared-backtest-live-config.md`` still specifies an earlier, multi-
-document shape for the same idea. It is a target contract with its own oracle
-and its own conformance suite; this module no longer reads it.
+The executable user workflow is described in ``docs/guide/live-trading.md``.
 """
 
 from __future__ import annotations
@@ -255,6 +253,12 @@ _ENTRY_FIELDS = frozenset(
     }
 )
 
+#: The same entry shape, read back out of a published run artifact. The
+#: artifact writer resolves ``instruments`` into plain ``instrument_ids``
+#: rather than keeping the authoring field, so a manifest entry states that
+#: instead.
+_MANIFEST_ENTRY_FIELDS = (_ENTRY_FIELDS - {"instruments"}) | {"instrument_ids"}
+
 
 def strategy_settings(
     document: Mapping[str, Any],
@@ -263,6 +267,7 @@ def strategy_settings(
     root: Path,
     config_path: Path,
     execution_policy: LiveOrderPolicy | None = None,
+    manifest: bool = False,
 ) -> SharedStrategyConfig:
     """Read one strategy out of a bot document, defaults and all.
 
@@ -271,16 +276,23 @@ def strategy_settings(
     placements are written once and a strategy says only where it differs. An
     ensemble that genuinely differs states its own, and reads as the exception
     it is.
+
+    ``manifest=True`` reads a resolved run artifact's ``spec.strategies[]``
+    entry instead of an authored bot document. A resolved entry already
+    carries plain instrument ids under ``instrument_ids`` -- the same
+    substitution ``ohlryn.config`` makes when it publishes the run -- rather
+    than the authoring ``instruments`` field a bare or full declaration is
+    still derived from.
     """
 
     strategy_id = _text(entry.get("id"), "bot config strategy id")
     label = f"strategy {strategy_id!r}"
-    if "instrument_ids" in entry:
+    if not manifest and "instrument_ids" in entry:
         raise LiveConfigError(
             f"{label} instrument_ids is no longer supported; declare this strategy's "
             "instruments directly under its own instruments field"
         )
-    _closed(entry, _ENTRY_FIELDS, label)
+    _closed(entry, _MANIFEST_ENTRY_FIELDS if manifest else _ENTRY_FIELDS, label)
     execution = _object(document.get("execution_policy", {}), "bot config execution_policy")
 
     def stated(name: str, fallback: object = None) -> object:
@@ -298,7 +310,11 @@ def strategy_settings(
     calendar = _calendar(entry.get("calendar"), label)
 
     requirements = _entry_requirements(entry, label)
-    instrument_ids = _instruments(entry.get("instruments"), label, required=False)
+    instrument_ids = (
+        _manifest_instrument_ids(entry.get("instrument_ids"), label)
+        if manifest
+        else _instruments(entry.get("instruments"), label, required=False)
+    )
     instrument_universe = _instrument_universe(entry.get("instrument_universe"), label)
     if bool(instrument_ids) == (instrument_universe is not None):
         raise LiveConfigError(
@@ -635,6 +651,23 @@ def _instruments(value: object, label: str, *, required: bool = True) -> tuple[s
     if len(set(ids)) != len(ids):
         raise LiveConfigError(f"{label} repeats an instrument")
     return tuple(ids)
+
+
+def _manifest_instrument_ids(value: object, label: str) -> tuple[str, ...]:
+    """A manifest entry's already-resolved ``instrument_ids``, ids only.
+
+    Unlike ``_instruments``, there is nothing left to derive: the artifact
+    writer already reduced each declaration to its id.
+    """
+
+    if value is None:
+        return ()
+    if not isinstance(value, list) or not value:
+        raise LiveConfigError(f"{label} requires a non-empty instrument_ids list")
+    ids = tuple(_text(item, f"{label} instrument_ids item") for item in value)
+    if len(set(ids)) != len(ids):
+        raise LiveConfigError(f"{label} repeats an instrument")
+    return ids
 
 
 def _timeframe(value: object, label: str) -> str:

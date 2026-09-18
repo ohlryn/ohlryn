@@ -1,6 +1,8 @@
 # Reading results
 
-A run publishes one `manifest.json` and five datasets under `data/`.
+Open the artifact folder printed at the end of the run. It contains
+`manifest.json` and five datasets under `data/`. Start with trades and costs
+when checking what happened; use reports to calculate summary numbers.
 
 ```
 runs/walkthrough/manifest.json
@@ -11,11 +13,12 @@ runs/walkthrough/data/costs.jsonl
 runs/walkthrough/data/liquidations.jsonl
 ```
 
-**A computed report is not part of the artifact.** The artifact is immutable raw
-record; a report is a query over it. It can be rebuilt at any time, so there is
-no reason to store it.
+The artifact keeps the raw records unchanged. A computed report is not saved
+inside it: you can calculate a report from those records whenever you need one.
 
 ## The five datasets
+
+Use this list to choose which file to inspect:
 
 ```json
 {
@@ -36,19 +39,17 @@ no reason to store it.
 }
 ```
 
-The three `initial_*` fields and `entry_execution_price` are **anchored at
-entry** and no exit overwrites them. `quantity` and `gross_pnl`, by contrast,
-describe the whole round trip — `quantity` grows when a position is added to and
-shrinks when it is partly closed. Use `initial_*` when you are valuing the risk
-taken at entry.
+**`trades` describes each round trip.** The three `initial_*` fields and
+`entry_execution_price` keep their entry values even after exit. Use them to
+measure the risk taken at entry. `quantity` and `gross_pnl` describe the round
+trip; quantity increases when you add to a position and decreases on a partial close.
 
-`exit_reason` says why a position closed: `signal`, `stop_loss`, `take_profit`,
-`liquidation`, and **`end_of_data`** — the last one is not a signal the strategy
-gave but **the run flattening a position because the candles ran out**. Counting
-those together attributes to the strategy a close it never decided.
+Check `exit_reason`: it can be `signal`, `stop_loss`, `take_profit`,
+`liquidation`, or `end_of_data`. The last means Ohlryn closed the position
+because it ran out of candles. Keep that separate from exits chosen by the strategy.
 
-`orders` is the **fills that actually happened**. Where `trades` summarises one
-round trip as a row, `orders` unfolds the fills that made it, in time order.
+**`orders` lists actual fills in time order.** It lets you inspect the individual
+fills behind a trade:
 
 ```json
 {
@@ -63,24 +64,25 @@ round trip as a row, `orders` unfolds the fills that made it, in time order.
 }
 ```
 
-The gap between `requested_price` and `fill_price` is **where slippage was
-actually paid**. `trade_id` joins back to `trades`, so on a position that scaled
-in and partly closed you can read "when, and at what price" per fill rather than
-from the round-trip summary. An order that never filled is not published —
-nothing moved.
+Compare `requested_price` with `fill_price` to see slippage. Join `trade_id`
+back to `trades` to inspect when and at what price a position was increased or
+partly closed. Unfilled orders do not appear in this dataset.
 
-An `equity` row carries `equity` plus `min_equity` (against the worst mark
-supplied) and `realized_equity` (the account with every open mark removed).
+**`equity` records account value.** Each row includes `equity`, `min_equity`
+(using the worst supplied mark), and `realized_equity` (excluding all open
+position marks).
 
-`costs` is per-component events: `commission`, `slippage`, `funding`. **Slippage
-is already in the execution price, so it must not be debited again** — the
-slippage entries in `costs` are for reporting.
+**`costs` records commission, slippage, and funding events.** Slippage is already
+included in the execution price. Do not subtract it from cash again; the
+slippage entries here are for reporting.
 
-`liquidations` is forced closes. It is **present even with zero rows**, because
-a run that liquidated nothing and a run that kept no liquidation ledger are
-different facts.
+**`liquidations` records forced closes.** The dataset exists even when it has
+zero rows. An empty recorded list confirms there were no liquidations;
+a missing list cannot confirm that.
 
 ## What the manifest records
+
+Use the manifest to find out which inputs produced the result:
 
 ```json
 {
@@ -97,26 +99,22 @@ different facts.
 }
 ```
 
-**These fingerprints answer "why did the numbers change?"** Edit the config and
-`spec_fingerprint` moves; edit the strategy source and `strategy_fingerprints`
-moves; change the candles and `data_fingerprints` moves; change the observed
-funding settlements and the `funding:8h` series fingerprint moves.
+A **fingerprint** is a digest that changes when the recorded input changes.
+`spec_fingerprint` tracks config changes. `strategy_fingerprints` tracks strategy
+source changes. `data_fingerprints` tracks candle changes. The `funding:8h`
+series fingerprint tracks changes to recorded funding settlements.
 
-`strategy_fingerprints` attests the strategy's **source** — changing one line of
-a docstring moves it. The behaviour can be identical and the attestation still
-differs, which is the intent.
-
-The manifest records **no** seed and no build version. The loop consumes no
-randomness, and release identity is not something this layer knows.
-
-The full rules are owned by the
-[run artifact reporting contract](../run-artifact-reporting.md).
+Strategy fingerprints cover the source text. Even a docstring edit changes
+them, though the strategy may behave exactly the same.
+The manifest records neither a seed nor a build version: the loop uses no
+randomness, and this layer does not record release identity. See the
+[run artifact reporting contract](../run-artifact-reporting.md) for the full rules.
 
 ## Reports — registered metric sets
 
-For the meaning of every summary-grid label, cost signs, drawdown basis, and a
-map of all registered definitions, see the
-[report metric reference](../report-metrics.md).
+Run the report commands below against the saved artifact. The
+[report metric reference](../report-metrics.md) explains summary labels, cost
+signs, drawdown calculations, and all registered metric sets.
 
 ```bash
 ohlryn report --list
@@ -158,21 +156,21 @@ ohlryn report runs/walkthrough --definition generic-summary
 ]
 ```
 
-(Trimmed to a few metrics for space.)
+The displayed examples above show only a few metrics to save space.
 
-**A definition's name states its accounting basis.** `trade-quality` scores on
-net of costs (`net_pnl`); the `gross-` prefixed definitions score before costs
-(`gross_pnl`). The two diverge on any trade where fees flip the outcome, so
-check the name for which one you are reading. Why both exist is in
+Check the metric set's name before comparing results. `trade-quality` uses
+profit **after costs** (`net_pnl`). Names beginning with `gross-` use profit
+**before costs** (`gross_pnl`). Fees can turn a winning trade into a losing one,
+so the two answers can differ. See
 [Accounting basis](advanced.md#accounting-basis--gross-and-net).
 
-Values are not rounded for display; ten digits are kept. Rounding is the
-reader's job.
+Report output keeps ten digits rather than rounding values for display.
+Round them yourself if needed.
 
 ## What `unavailable` means
 
-Every metric answers with a `state` as well: `present`, `not_applicable`, or
-`unavailable`.
+Read the metric's `state` as well as its value. The states are `present`,
+`not_applicable`, and `unavailable`:
 
 ```json
 "annualized_r_multiple": {
@@ -183,15 +181,13 @@ Every metric answers with a `state` as well: `present`, `not_applicable`, or
 }
 ```
 
-**`unavailable` means two different things, and it is `reason` rather than
-`state` that says which.** One is "that dataset is absent"; the other is "the
-value is undefined" — profit factor with no losing trades, an annualisation over
-a window shorter than a day.
+For `unavailable`, read `reason`. It may mean a dataset is missing, or the
+number cannot be defined. Examples include profit factor with no losing trades
+and annualized results over a window shorter than a day.
 
-**Do not narrow this to zero.** In a drawdown metric, zero reads as "there was no
-loss", so a missing measurement arrives disguised as a healthy number. A ratio
-with an empty denominator is `unavailable`, not `0`. Counts and sums, on the
-other hand, stay a `present` `0` — **zero trades is a fact, not a missing
-measurement.**
+Do not replace `unavailable` with `0`. A zero drawdown would say there was no
+loss, which missing evidence cannot tell you. Ratios with an empty denominator
+are unavailable. Counts and sums can still be `present` with value `0`:
+zero recorded trades is a valid result.
 
 ---

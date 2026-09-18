@@ -1,11 +1,12 @@
 # 전략 작성
 
-전략은 `workspace/strategies/` 아래의 평범한 Python 파일입니다. 파일은 신뢰된
-코드로 취급되어 import 시점에 실행되고, 클래스는 **이름으로 명시 선택**됩니다
-(`config`의 `class_name`). 파일명이나 "첫 번째 클래스" 같은 추론은 없습니다.
-[strategy loader 계약](../strategy-loader.md)을 보세요.
+전략은 언제 거래를 시작하고 끝낼지 계산하는 Python 코드입니다.
+먼저 아래의 `examples/guide-walkthrough/workspace/strategies/crossover.py`를 보세요.
+전략 파일은 `workspace/strategies/`에 두고, 설정 파일의 `class_name`에 클래스 이름을 적습니다.
 
-`examples/guide-walkthrough/workspace/strategies/crossover.py`에서:
+Ohlryn은 그 이름과 같은 클래스를 고릅니다. 파일 이름이나 처음 발견한 클래스로
+추측하지 않습니다. 신뢰할 수 있는 코드만 불러오세요. Python 파일을 불러오면
+파일의 최상위 코드가 실행됩니다. 자세한 규칙은 [전략 로더 계약](../strategy-loader.md)에 있습니다.
 
 ```python
 from types import MappingProxyType
@@ -48,29 +49,33 @@ class CrossoverStrategy(IStrategy):
         return self.stake_amount
 ```
 
-## 콜백이 언제 무엇을 받는가
+## 콜백은 언제 무엇을 받는가
 
-세 시그널 콜백은 **분석 parameter set마다 한 번**, 그 종목의 실행된 타임라인
-**전체**를 받습니다. 캔들마다 한 번이 아니며 parameter schedule이 없으면 런당
-한 번입니다. 그래서 `rolling`·`shift` 같은 벡터 연산을 그대로 쓸 수 있습니다.
+**콜백(callback)**은 Ohlryn이 전략에서 호출하는 함수입니다. 신호를 분석할 때는
+`calculate_indicators`, `calculate_entry_trend`, `calculate_exit_trend`를 이 순서로 호출합니다.
 
-엔진은 이 analysis pass를 위해 pandas Copy-on-Write working frame 하나를 소유하고
-`indicators → entry → exit` 순서로 이어서 전달합니다. 파생 컬럼과 시그널 컬럼을
-제자리에서 추가·수정한 뒤 같은 frame을 반환하면 됩니다. 방어적인
-`dataframe.copy()`는 필요 없습니다. 새 DataFrame을 만들어 반환하는 방식도 계속
-지원합니다. parameter schedule variant는 각각 별도 shallow working frame을 가지며,
-pandas가 관리하는 쓰기로 분리되기 전까지 raw OHLCV buffer를 공유합니다.
+각 함수는 해당 종목의 **실행 구간 전체 데이터**를 받습니다. 캔들마다 호출하는 것이 아니라,
+분석할 설정값 묶음마다 한 번씩 호출합니다. 날짜별 설정 변경이 없으면 실행당 한 번입니다.
+pandas의 `rolling`과 `shift`로 각 행의 값을 계산할 수 있습니다.
 
-이 설계에는 대가가 하나 있습니다. **시그널은 자기 행의 함수여야 하며, 받은
-프레임의 길이의 함수여서는 안 됩니다.** `dataframe.iloc[-1]`이나 `len(dataframe)`을
-읽으면 자기 미래를 보게 됩니다. 인과성은 콜백이 못 보게 막아서가 아니라
-`tests/test_indicator_pipeline_causality.py`의 대조로 지켜집니다.
+받은 데이터에 지표·신호 열을 추가한 뒤 반환하세요. Ohlryn은 pandas의
+Copy-on-Write 작업용 DataFrame 하나를 지표→진입→청산 함수에 차례로 넘깁니다.
+방어적으로 `dataframe.copy()`를 할 필요는 없습니다. 새 DataFrame을 반환해도 됩니다.
+날짜별 설정 조합마다 별도의 얕은 복사본을 쓰며, 원본 OHLCV는 pandas를 통해 값을
+쓸 때 분리되기 전까지 공유합니다.
 
-그리고 **캔들 N의 시그널은 캔들 N+1의 시가에 체결됩니다.** 마지막 캔들의
-시그널은 체결될 다음 시가가 없으므로 체결되지 않습니다.
+실행 전에 다음 두 가지를 확인하세요.
 
-반환한 프레임은 인덱스·행 수·행 순서·`date`·OHLCV 값을 **정확히 보존**해야
-합니다. 컬럼을 더하는 것은 자유롭습니다.
+1. **그 행의 시각에 알 수 있는 정보만 쓰세요.** `dataframe.iloc[-1]`이나
+   `len(dataframe)`으로 전체 실행을 보고 신호를 만들면 미래 정보를 쓸 수 있습니다.
+   Ohlryn은 콜백에서 미래 행을 숨기지 않습니다.
+   `tests/test_indicator_pipeline_causality.py`가 비교 검사로 이 문제를 확인합니다.
+2. **입력 행을 바꾸지 마세요.** 인덱스, 행 수, 행 순서, `date`, OHLCV 값은
+   정확히 유지해야 합니다. 새 열을 추가하는 것은 괜찮습니다.
+
+N번째 캔들의 신호는 **N+1번째 캔들의 시가**에 체결됩니다.
+마지막 캔들의 신호는 다음 시가가 없어서 체결되지 않습니다.
+예제의 신호와 거래 결과를 비교할 때 이 시차를 확인하세요.
 
 ## 지표 라이브러리 쓰기
 
@@ -122,28 +127,57 @@ async def calculate_indicators(self, pair, dataframe):
 필요한 지표가 없으면 인라인으로 계산하십시오. 라이브러리는 편의이지 관문이
 아닙니다 — 파생 컬럼이 여기서 나왔을 것을 요구하는 곳은 엔진에 없습니다.
 
+## 하고 싶은 일 → 바꿀 콜백
+
+대부분의 전략은 신호 분석만으로 충분합니다. 아래 표의 나머지 콜백은 모두
+선택입니다 — 표의 콜백은 이미 동작하는 기본값이 있고, 전략에 필요한 것만
+바꿔 구현하면 됩니다.
+
+| 하고 싶은 일 | 바꿀 콜백 | 함께 필요한 것 |
+|---|---|---|
+| 포지션을 나눠서 진입·청산 | `adjust_trade_position` | `position_adjustment_enable = True`; `max_position_adjustments`로 횟수 제한 |
+| 시장가 대신 지정가 주문 | `get_entry_order`, `get_exit_order`, `get_adjust_order` | 백테스트는 `order_type`, `price`, `fallback_to_market`(캔들이 그 가격에 못 미쳤을 때)만 읽습니다. `time_in_force_seconds`와 `max_retries`는 실제로 기다렸다가 재주문하는 라이브 driver에서만 의미가 있습니다 |
+| 현재가보다 위/아래 돌파에서 진입 | `long_entry_target`, `short_entry_target` | `EntryTargetContext`(`time`, `pair`, `market_price`, `candle_open`)를 읽습니다. `None`을 반환하면 진입하지 않습니다 |
+| 손절·익절 가격을 기본값에서 바꾸기 | `custom_stop_loss`, `custom_take_profit` | `None`을 반환하면 기본값을 유지합니다. 전달되는 `StopLossTakeProfitContext`가 호출 이유를 알려줍니다: `initial_entry`, `position_adjustment`, `update` |
+| 신호 열이 다루지 않는 이유로 청산 | `custom_exit` | `False`를 반환하면 유지, `(True, "이유")`를 반환하면 그 이유로 청산합니다 |
+| 정해진 가격대에서 거래("그리드") | `grid_entries` | 종목별로 `get_grid_entries_cache`가 캐시합니다. 캐시를 다른 조건에서 무효화해야 할 때만 이것도 바꿔 구현하세요 |
+| 여러 종목이 동시에 조건을 만족할 때 어느 것을 진입할지 순위 매기기·거르기 | `rank_candidates` | 내 전략뿐 아니라 그 tick의 모든 전략의 `EntryCandidate`를 대상으로 실행됩니다 |
+| 진입 수량을 정하거나 아예 거부하기 | `custom_stake_amount`, `confirm_trade_entry` | 기본 수량은 전략에 배정된 자본 전체, 기본 확인은 항상 `True`입니다 |
+
+표의 콜백은 바꿔 구현하지 않아도 이미 동작합니다 — 아무것도 바꾸지 않은
+전략은 배정된 자본 전체로 시장가 주문을 내고, 손절·그리드·포지션 조정은 전혀
+하지 않습니다. `get_exit_order`와 `get_adjust_order`는
+[전략 계약](../strategy-contract.md)의 이관 원장에 override 0건으로 나오는데,
+이는 Vector에서 옮길 때 아무도 이 콜백을 바꿔 쓸 필요가 없었다는 뜻이지
+지원하지 않는다는 뜻이 아닙니다 — 둘 다 `get_entry_order`와 똑같이 백테스트와
+라이브 모두에서 실행됩니다.
+
+각 콜백의 정확한 시그니처·반환 타입·오류 조건은
+[전략 계약](../strategy-contract.md)을 보세요. 그 문서는 이관 호환성을
+명시하고, 이 페이지는 무엇을 바꿔 구현할지 결정하는 곳입니다.
+
 ## 파라미터
 
-config가 넣을 수 있는 값은 **클래스가 선언한 속성뿐**이고, 클래스 기본값이 그
-타입의 출처입니다. 선언하지 않은 이름이나 타입이 다른 값은 거부됩니다 —
-[막히는 지점 진단](troubleshooting.md)을 보세요.
+설정에서 값을 바꾸려면 먼저 전략 클래스에 속성을 선언하세요.
+이 속성을 **파라미터**, 즉 전략의 조절 가능한 설정값이라고 부릅니다.
+기본값이 필요한 자료형을 정합니다. 없는 이름이나 다른 자료형의 값을 넣으면
+실행을 거부합니다. [막히는 지점 진단](troubleshooting.md)을 보세요.
 
-## capability — 선언이 아니라 추론입니다
+## capability는 선언이 아니라 추론
 
-이 부분이 처음 쓸 때 가장 헷갈립니다. Ohlryn은 전략이 **어떤 콜백을
-오버라이드했는지 보고** 필요한 capability를 스스로 판정한 뒤, 패키지의
-capability 매니페스트와 대조합니다. `required_capabilities`로 직접 추가할 수도
-있지만 주 경로는 추론입니다.
+Ohlryn은 전략에서 바꿔 구현한 콜백을 보고 필요한 기능을 알아냅니다.
+그 기능을 패키지의 지원 목록인 capability manifest와 비교합니다.
+`required_capabilities`로 필요한 기능을 더 적을 수도 있습니다.
 
-예를 들어 계약에서 이미 빠진 이름인 `apply_filters`를 정의하면
-`strategy.filters`가 필요해지는데, 이건 현재 `unsupported`입니다:
+예를 들어 예전 콜백인 `apply_filters`를 정의하면 `strategy.filters`가 필요합니다.
+현재 이 기능은 `unsupported`이므로 다음과 같이 거부됩니다.
 
 ```
 backtest error: Capability 'strategy.filters' is unsupported; execution cannot continue
 ```
 
-**콜백을 정의만 하고 안 써도 거부됩니다.** 정의 자체가 선언이기 때문입니다.
-매니페스트는 `ohlryn/strategy/capabilities.json`에 있고, 상태와 의미는
-[strategy 계약](../strategy-contract.md)이 소유합니다.
+그 함수를 실제로 호출하지 않아도 검사합니다.
+기능별 상태는 `ohlryn/strategy/capabilities.json`에서 확인하고,
+상태의 뜻은 [전략 계약](../strategy-contract.md)을 보세요.
 
 ---

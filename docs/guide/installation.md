@@ -1,9 +1,11 @@
 # Install and first run
 
-Python 3.12 or newer is required.
+By the end of this chapter, you will have run the example and checked its
+saved result against the copy in the repository. Prepare Python 3.12 or newer
+and install [uv](https://docs.astral.sh/uv/getting-started/installation/).
+Ohlryn is not on a package index yet. Install it from the repository:
 
-Install [uv](https://docs.astral.sh/uv/getting-started/installation/) first. Ohlryn is not
-published to a package index yet, so it installs from a checkout.
+The last command checks the installation. Look for `status: ok`:
 
 ```bash
 git clone git@github.com:ohlryn/ohlryn.git
@@ -24,15 +26,12 @@ Python 3.12.6
 status: ok
 ```
 
-`doctor` does more than import the package: it opens **everything a run opens**,
-one by one. If any of them is missing it answers `status: error` and names what
-to install. An `ok` here means the next command will not die on an import.
+`doctor` tries the dependencies that a run loads. If one is missing, it prints
+`status: error` and tells you what to install. `ok` confirms those imports work.
+To check a particular config too, see [When a run is refused](troubleshooting.md).
 
-Given a config it also answers whether **that run can start** — see
-[When a run is refused](troubleshooting.md).
-
-On Windows, activate the environment with `.venv\Scripts\activate` instead. If you do not
-want to install uv, use the standard-library environment and pip:
+On Windows, use `.venv\Scripts\activate` to activate the environment.
+If you prefer pip to uv, create a virtual environment and install with:
 
 ```bash
 python -m venv .venv
@@ -41,8 +40,8 @@ python -m pip install -e .
 ohlryn doctor
 ```
 
-To install Ohlryn into an existing project environment without cloning the repository, use
-the SSH URL (the repository is private):
+To add Ohlryn to an existing project without cloning the repository, use its
+SSH URL. You need access to the private repository:
 
 ```bash
 uv pip install git+ssh://git@github.com/ohlryn/ohlryn
@@ -50,9 +49,14 @@ uv pip install git+ssh://git@github.com/ohlryn/ohlryn
 
 ## Running the committed example
 
+From the repository directory, run:
+
 ```bash
 ohlryn backtest --config examples/guide-walkthrough/config.jsonc
 ```
+
+Check that the output reports five trades and gives the artifact folder.
+An **artifact** is the set of files saved by a run. The example prints:
 
 ```
 run_id: walkthrough
@@ -75,41 +79,36 @@ Monthly Returns
 ----------------------------------------------------------------------------------------------------------------------------
 ```
 
-That is the whole command. One config states the entire run, so nothing has to
-be restated on the command line. The example runs **from any working
-directory**, because the locations it declares resolve against the config file's
-own position.
+The config contains the settings needed for this run. Paths *inside* the config
+are relative to the config file. You can therefore run it from another directory
+by passing the correct path to that config in `--config`.
 
-When the run finishes it answers how it did: the headline numbers, what
-trading them cost, and a year-by-month grid of returns. That is the whole
-summary — the registered metric sets carry dozens of numbers each, and printing
-all of them is how the few that matter get lost. Add one below the summary with
-`--report <name>` (repeatable), or print nothing with `--no-report`. These
-numbers are rounded to two decimals to fit a terminal column; the value the
-artifact holds is what `ohlryn report` answers with. Every registered set, and
-what each number means, is in [Reading results](reading-results.md).
+Read the headline numbers first, then the costs and monthly returns.
+To add a metric set below the summary, use `--report <name>`; you can repeat it.
+Use `--no-report` to hide the report. The summary rounds numbers to two decimal
+places. `ohlryn report` reads the saved values. See [Reading results](reading-results.md)
+for the metric sets and what the numbers mean.
 
-**How** it is drawn is a separate choice from **what** is drawn. `--renderer`
-picks the layout, and swapping it cannot change a measured number — only which
-of them you see and in what shape.
+Use `--renderer` to choose the layout. This changes the display, not the
+calculated values:
 
-| `--renderer` | Draws |
-| --- | --- |
-| `summary-grid` (default) | The summary above: headline metrics in two columns, then the year-by-month grid |
-| `plain` | Every metric of every set, one per line, nothing derived or left out |
+| `--renderer` | Display |
+|---|---|
+| `summary-grid` (default) | Headline metrics in two columns, followed by monthly returns |
+| `plain` | Every metric in every set, one per line, with no derived or omitted metrics |
 
 ```bash
 ohlryn backtest --config examples/guide-walkthrough/config.jsonc --renderer plain
 ```
 
-Whatever the run has to say while it works — a stake reduced to available
-capital, a forced close — goes to **stderr**, which is what makes
-`ohlryn backtest ... | grep artifact` safe.
+Progress messages, such as a reduced order size or a forced close, go to
+**stderr**, the diagnostic output. Results go to stdout. This keeps a command
+such as `ohlryn backtest ... | grep artifact` separate from the diagnostics.
 
 ## Checking that it reproduces
 
-State the run id and the timestamp and the output is **byte-identical** to the
-golden committed beside the example.
+Fix the run ID and creation time, then compare the saved files with the
+repository's expected result. Success prints `IDENTICAL`:
 
 ```bash
 ohlryn backtest --config examples/guide-walkthrough/config.jsonc \
@@ -118,9 +117,10 @@ ohlryn backtest --config examples/guide-walkthrough/config.jsonc \
 diff -r out/walkthrough examples/guide-walkthrough/expected && echo IDENTICAL
 ```
 
-Leave both out and each run gets a fresh `run_id` and the current time. Only
-those two differ; everything else is the same bytes. If it does not reproduce,
-something about the config, the strategy source or the candles has changed, and
-the manifest in [Reading results](reading-results.md) says which.
+With those two values fixed, the files should match **byte for byte**.
+If you omit them, each run gets a fresh `run_id` and the current time; only
+those values change. If other bytes differ, check whether the config, strategy
+source, or candles changed. The manifest described in
+[Reading results](reading-results.md) records which inputs were used.
 
 ---
