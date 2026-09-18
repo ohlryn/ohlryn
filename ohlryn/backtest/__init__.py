@@ -137,12 +137,16 @@ from ohlryn.backtest.spec import (
     MarginSpec,
     MarkPolicy,
     MarkPolicySpec,
+    RunSpec,
+    SpecProvenance,
     SpecValidationError,
     StrategyConfig,
     TradingCalendarSpec,
 )
 
 __all__ = [
+    "RunSpec",
+    "SpecProvenance",
     "CANDLE_SCHEMA_VERSION",
     "CircuitBreakerAction",
     "CircuitBreakerRiskManager",

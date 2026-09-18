@@ -10,7 +10,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Any, ClassVar, cast
+from typing import Any, ClassVar, Protocol, cast, runtime_checkable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from ohlryn.backtest._validation import (
@@ -411,6 +411,49 @@ class StrategyConfig:
         object.__setattr__(self, "payload", _freeze_mapping(payload))
 
 
+@dataclass(frozen=True, slots=True)
+class SpecProvenance:
+    """What a run declares it used, for the manifest to check it covered.
+
+    Two tuples rather than the spec itself, because a run artifact's provenance
+    question is the same for every engine -- "is every strategy and every data
+    input fingerprinted?" -- while what a strategy or a data input *is* differs.
+    A candle run's data ids are its instruments; an allocation run's are its
+    universe.
+    """
+
+    strategy_ids: tuple[Any, ...]
+    """As the spec declared them, before anyone has checked they are usable.
+
+    Not `tuple[str, ...]`, because that would be a claim this type cannot make:
+    a payload may carry no id at all. The manifest checks each one and names
+    the problem, and coercing here would turn a missing id into the string
+    `"None"` -- which passes that check and then fails later as a coverage
+    mismatch, pointing at the wrong thing.
+    """
+
+    data_ids: tuple[str, ...]
+
+
+@runtime_checkable
+class RunSpec(Protocol):
+    """What a run artifact's manifest needs from whatever specified the run.
+
+    Deliberately three answers and not a base class. `BacktestSpec` is a large
+    resolved configuration and an allocation run has nothing like it; what the
+    manifest does with a spec is fingerprint it, snapshot it into the artifact,
+    and ask what it owes provenance for.
+    """
+
+    def fingerprint(self) -> str: ...
+
+    def snapshot(self) -> Mapping[str, Any]: ...
+
+    def copy(self) -> RunSpec: ...
+
+    def provenance(self) -> SpecProvenance: ...
+
+
 @dataclass(frozen=True, eq=False)
 class BacktestSpec:
     """Resolved immutable backtest run specification."""
@@ -520,6 +563,17 @@ class BacktestSpec:
         """Rehydrate an exact detached copy from this spec's owned snapshot schema."""
 
         return BacktestSpec(**self.snapshot())
+
+    def provenance(self) -> SpecProvenance:
+        """The strategies and instruments this run must carry fingerprints for."""
+
+        return SpecProvenance(
+            # Not coerced with `str()` -- see `SpecProvenance.strategy_ids`.
+            strategy_ids=tuple(strategy.payload.get("id") for strategy in self.strategies),
+            data_ids=tuple(
+                instrument.id for instrument in cast(tuple[InstrumentSpec, ...], self.instruments)
+            ),
+        )
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, BacktestSpec):
@@ -1069,6 +1123,10 @@ __all__ = [
     "InstrumentSpec",
     "LiquidationPolicySpec",
     "MarkPolicy",
+    "RunSpec",
+    "SpecProvenance",
+    "freeze_spec_mapping",
+    "plain_spec_mapping",
     "MarkPolicySpec",
     "MarginPolicy",
     "MarginSpec",
@@ -1076,3 +1134,30 @@ __all__ = [
     "StrategyConfig",
     "TradingCalendarSpec",
 ]
+
+
+def freeze_spec_mapping(value: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Deep-freeze a mapping a spec will fingerprint, for specs outside this module.
+
+    `AllocationSpec` owes the same promise `BacktestSpec` does -- that the digest
+    describes a mapping nobody can move afterwards, at any depth -- and it lives
+    in another package, so it gets a name instead of reaching past the
+    underscore. Pair it with `plain_spec_mapping`: what this returns is read-only
+    all the way down, which is what a stored field wants and what `json` refuses.
+    """
+
+    return _freeze_mapping(value)
+
+
+def plain_spec_mapping(value: Mapping[str, Any]) -> dict[str, Any]:
+    """The same mapping as plain JSON types, which is what a snapshot carries.
+
+    `BacktestSpec` keeps the same two forms for the same reason: the frozen one
+    is the field, and this one is what gets digested and written into the
+    artifact.
+    """
+
+    plain = _to_plain(value)
+    if not isinstance(plain, dict):  # A mapping always resolves to an object.
+        raise AssertionError("a spec mapping must resolve to an object")
+    return plain

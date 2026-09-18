@@ -1190,3 +1190,54 @@ def test_orders_require_strictly_increasing_event_ids() -> None:
             _artifact(),
             orders=ArtifactDataset.present([_order_record(1), _order_record(0)]),
         )
+
+
+def test_a_manifest_refuses_a_spec_that_only_has_the_right_method_names() -> None:
+    """The gate is structural, so it has to check more than that four names exist.
+
+    `RunSpec` is `runtime_checkable`, and `isinstance` against such a Protocol
+    asks only whether the attributes are present. On its own that would let a
+    manifest attest an object that answers nothing meaningful -- and store
+    whatever its `copy()` returned as the spec it claims to reproduce.
+    """
+
+    from ohlryn.backtest import RunManifest
+    from ohlryn.backtest._validation import SpecValidationError
+    from ohlryn.backtest.spec import RunSpec, SpecProvenance
+
+    class LooksCloseEnough:
+        def fingerprint(self) -> str:
+            return "f" * 64
+
+        def snapshot(self) -> Mapping[str, object]:
+            return {}
+
+        def provenance(self) -> object:
+            return None
+
+        def copy(self) -> object:
+            return "not a spec at all"
+
+    assert isinstance(LooksCloseEnough(), RunSpec), "the name check alone lets this through"
+
+    with pytest.raises(SpecValidationError, match="declare provenance as SpecProvenance"):
+        RunManifest(
+            run_id="run-001",
+            created_at=datetime(2026, 7, 18, tzinfo=UTC),
+            spec=LooksCloseEnough(),  # type: ignore[arg-type]
+            strategy_fingerprints={"alpha": _FINGERPRINT_A},
+            data_fingerprints={"BTC-USDT": _FINGERPRINT_A},
+        )
+
+    class CopiesIntoSomethingElse(LooksCloseEnough):
+        def provenance(self) -> SpecProvenance:
+            return SpecProvenance(strategy_ids=("alpha",), data_ids=("BTC-USDT",))
+
+    with pytest.raises(SpecValidationError, match="copy must be the same type"):
+        RunManifest(
+            run_id="run-001",
+            created_at=datetime(2026, 7, 18, tzinfo=UTC),
+            spec=CopiesIntoSomethingElse(),  # type: ignore[arg-type]
+            strategy_fingerprints={"alpha": _FINGERPRINT_A},
+            data_fingerprints={"BTC-USDT": _FINGERPRINT_A},
+        )

@@ -91,7 +91,7 @@ def test_public_docs_separate_the_allocation_loop_from_the_read_only_kernel():
         "snaps forward to the next one",
         "without shortening the history",
         "less information than the fill",
-        "pays the spread twice",
+        "pays neither, because it does not trade",
         "dropped rather than filled at an invented price",
         "absence rather than a defect",
         "does not continue on a negative account",

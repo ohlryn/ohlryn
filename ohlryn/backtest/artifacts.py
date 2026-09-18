@@ -28,7 +28,7 @@ from ohlryn.backtest._validation import (
     _require_stable_key,
     require_utc_datetime,
 )
-from ohlryn.backtest.spec import BacktestSpec, InstrumentSpec
+from ohlryn.backtest.spec import RunSpec, SpecProvenance
 
 RUN_ARTIFACT_SCHEMA_VERSION = 1
 _RUN_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
@@ -65,7 +65,7 @@ class RunManifest:
 
     run_id: str
     created_at: datetime
-    spec: BacktestSpec
+    spec: RunSpec
     strategy_fingerprints: Mapping[str, str]
     data_fingerprints: Mapping[str, str]
     # A strategy that runs on a parameter schedule takes its values from a
@@ -336,32 +336,64 @@ def _copy_manifest(value: RunManifest) -> RunManifest:
     )
 
 
-def _copy_spec(value: object) -> BacktestSpec:
-    if type(value) is not BacktestSpec:
-        raise SpecValidationError("run manifest spec must be an exact BacktestSpec")
-    return value.copy()
+def _copy_spec(value: object) -> RunSpec:
+    """Detach whatever spec this manifest attests, whichever engine produced it.
+
+    It used to be `type(value) is not BacktestSpec`, which was true of every
+    run there was. An allocation run is also a run -- it has a strategy, a
+    universe, a period and a result worth attesting -- and it has no
+    `BacktestSpec` to offer. What the manifest actually needs from a spec is
+    the four things `RunSpec` declares, so that is what is asked for.
+
+    **This is structural now, and a name check alone would not be enough.**
+    `isinstance` against a `runtime_checkable` Protocol only asks whether four
+    attributes exist, so on its own it would admit any object carrying those
+    names and store whatever its `copy()` happened to return. Two further
+    checks are what make the gate mean something: the copy has to be the same
+    type as the original, which is the round trip the artifact depends on, and
+    `provenance()` has to answer with the declared record rather than with
+    whatever it likes -- otherwise `_validate_provenance_coverage` fails later
+    on an attribute it cannot find, naming the wrong problem.
+
+    What ultimately attests the run is not this gate but that coverage check:
+    it holds the spec's declared ids against what the engine actually
+    fingerprinted. This function only guarantees it has something to ask.
+    """
+
+    if not isinstance(value, RunSpec):
+        raise SpecValidationError(
+            "run manifest spec must answer fingerprint, snapshot, copy and provenance"
+        )
+    if not isinstance(value.provenance(), SpecProvenance):
+        raise SpecValidationError("run manifest spec must declare provenance as SpecProvenance")
+    copied = value.copy()
+    if type(copied) is not type(value):
+        raise SpecValidationError(
+            f"run manifest spec copy must be the same type as the spec: "
+            f"{type(value).__name__} copied to {type(copied).__name__}"
+        )
+    return copied
 
 
 def _validate_provenance_coverage(
-    spec: BacktestSpec,
+    spec: RunSpec,
     strategy_fingerprints: Mapping[str, str],
     data_fingerprints: Mapping[str, str],
     schedule_fingerprints: Mapping[str, str],
 ) -> None:
+    provenance = spec.provenance()
     strategy_ids: list[str] = []
-    for strategy in spec.strategies:
-        strategy_id = _require_stable_key(strategy.payload.get("id"), "strategy payload id")
-        if strategy_id in strategy_ids:
-            raise SpecValidationError(f"duplicate strategy id: {strategy_id}")
-        strategy_ids.append(strategy_id)
+    for strategy_id in provenance.strategy_ids:
+        checked = _require_stable_key(strategy_id, "strategy payload id")
+        if checked in strategy_ids:
+            raise SpecValidationError(f"duplicate strategy id: {checked}")
+        strategy_ids.append(checked)
     if set(strategy_fingerprints) != set(strategy_ids):
         raise SpecValidationError(
             "run manifest strategy_fingerprints keys must exactly match strategy ids"
         )
 
-    instrument_ids = {
-        instrument.id for instrument in cast(tuple[InstrumentSpec, ...], spec.instruments)
-    }
+    instrument_ids = set(provenance.data_ids)
     if set(data_fingerprints) != instrument_ids:
         raise SpecValidationError(
             "run manifest data_fingerprints keys must exactly match instrument ids"

@@ -74,14 +74,35 @@ open.
 
 ## What a rebalance costs
 
-A rebalance sells the whole book and buys the target, so a period's turnover is
-charged on both sides.
+**Only what changes is traded.** A rebalance that leaves a holding where it
+already is does not sell it and buy it back: a real account would not, and
+neither does the live planner, which reaches the same decision through
+`rebalance_tolerance_pct` in [the allocation kernel](allocation-kernel.md).
+Turning the whole book over every period charges commission and slippage on
+positions that never moved, which makes a strategy look worse than it is and
+makes this engine disagree with the live one about the same rebalance.
 
-- **Commission** — `commission_rate` is charged proportionally on the sale of
-  the existing book and again on the purchase of the new one.
+- **`rebalance_tolerance_pct`** — how far a holding may drift from its target
+  before it is worth trading, as a percent of the portfolio. `0` means match the
+  target exactly, and it is the default because a drift band is a policy this
+  engine will not choose for a run that did not state one. Set it to what the
+  live document sets, so that the two agree.
+
+  At `0`, note that "exactly" is not quite "not at all". Sizing is gross of
+  commission, so a round that pays commission leaves the next round's targets a
+  hair smaller and a book that did not move trades that hair back. It decays by
+  the commission rate each round — on a flat two-symbol book at
+  `commission_rate=0.001`, 0.1001% of the book and then 0.0001%, against 100%
+  every period before rebalances traded differences. Any non-zero tolerance
+  removes it.
+
+What a period's turnover costs is charged on the difference:
+
+- **Commission** — `commission_rate` is charged on each leg of the difference:
+  on what the rebalance sells and on what it buys, not on the book it kept.
 - **Slippage** — `slippage_rate` moves the fill against the run in both
-  directions: buys fill above the quoted price and sells below it, so a full
-  turnover pays the spread twice.
+  directions: buys fill above the quoted price and sells below it. A position
+  carried across a rebalance pays neither, because it does not trade.
 - **An unpriceable target** — a symbol a target names that has no usable price
   on the fill session is dropped rather than filled at an invented price. Its
   weight stays in cash for the period.
@@ -108,8 +129,17 @@ charged on both sides.
 - **`equity_curve`** — a `date`/`equity` frame with one row per session walked,
   always marked at the close.
 - **`rebalances`** — every `RebalanceRecord` in order: both instants, the target
-  weights as decided, the portfolio value it was decided against, and the
-  commission paid.
+  weights as decided, the portfolio value it was decided against, the
+  commission paid, and **`fills`** — what it actually traded, per symbol.
+
+  `fills` carries the sells first and then the buys — what the sells free is
+  what the buys spend — each with its quantity, its fill price (slippage already
+  applied in the costly direction), its notional and its share of the
+  commission. Those shares sum to `commission`.
+
+  This is what lets a run report what it *traded* rather than only what it
+  weighed. A symbol the target leaves where it is produces no fill at all, so a
+  rebalance's `fills` are the difference and not the book.
 - **`final_weights`** — what fraction of the book each holding was on the last
   session walked, empty when nothing was held.
 
