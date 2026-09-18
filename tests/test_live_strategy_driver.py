@@ -22,9 +22,11 @@ from _live_driver_fixtures import (
     VENUE,
     CrossoverStrategy,
     FixedClock,
+    LateCrossStrategy,
     MemoryEventSink,
     MemoryRepository,
     MemoryTradeStore,
+    OneShotBreakoutStrategy,
     ReplayVenue,
     candles,
 )
@@ -253,8 +255,10 @@ async def _drive(
     driver, started = build(), False
     decisions: list[tuple[str, str]] = []
     placed: list = []
+    placed_at: list = []
     for index, opened in enumerate(frame.index):
-        offsets = tick_offsets or tuple(1 + repeat for repeat in range(ticks_per_candle))
+        chosen = tick_offsets(index) if callable(tick_offsets) else tick_offsets
+        offsets = chosen or tuple(1 + repeat for repeat in range(ticks_per_candle))
         for repeat, offset in enumerate(offsets):
             now = opened.to_pydatetime() + timedelta(seconds=offset)
             venue.now = now
@@ -277,6 +281,7 @@ async def _drive(
             for command in await driver.on_tick(context):
                 decisions.append((_kind(command), (opened.to_pydatetime() - STEP).isoformat()))
                 placed.append(command.intent)
+                placed_at.append(now)
                 await coordinator.submit(command.intent)
             if restart_within == index and repeat == 0:
                 await driver.stop()
@@ -308,6 +313,7 @@ async def _drive(
         events=sink.events,
         ledger=ledger,
         placed=tuple(placed),
+        placed_at=tuple(placed_at),
     )
 
 
@@ -326,6 +332,9 @@ class _Run(NamedTuple):
     #: Every intent the driver asked for, in order. What a check about *how* an
     #: order reaches the venue reads, as against what the venue did with it.
     placed: tuple
+    #: The tick each of those intents was asked for at. A lead is a claim about
+    #: *when* an order is placed, so a check about one has to read the clock.
+    placed_at: tuple = ()
 
 
 async def test_the_driver_decides_what_the_backtest_decided() -> None:
@@ -3145,6 +3154,122 @@ async def test_a_tick_outside_the_lead_window_still_waits_for_the_close() -> Non
     assert [intent.client_order_id for intent in leading.placed] == [
         intent.client_order_id for intent in plain.placed
     ]
+
+
+async def test_a_lead_decides_on_the_candle_that_is_still_being_written() -> None:
+    """The bar the signal is read from, not just the bar the decision is filed under.
+
+    A lead exists to place the order before the boundary, which it can only do
+    by reading the candle now forming. Two things used to disagree about which
+    candle that was: the frame was bounded by the lead, so the forming candle
+    was its last row, while the row the decision actually read was bounded by
+    the wall clock, which put it one candle earlier. The decision was therefore
+    filed against a candle it had never looked at.
+
+    A signal standing on several candles cannot see this -- the bar before
+    carries it too -- so this asks with one that stands on a single candle.
+    """
+
+    lead = 10.0
+    inside = 3600.0 - lead + 5.0
+
+    _, led = await _drive(
+        strategy_type=OneShotBreakoutStrategy,
+        history_bars=2,
+        tick_offsets=(1.0, inside),
+        entry_lead_seconds=lead,
+    )
+    _, plain = await _drive(
+        strategy_type=OneShotBreakoutStrategy,
+        history_bars=2,
+        tick_offsets=(1.0,),
+    )
+
+    assert len(plain.placed) == 1
+    assert len(led.placed) == 1
+    # Without a lead the order is asked for just after the candle closed.
+    (plain_at,) = plain.placed_at
+    assert plain_at.second == 1
+    # With one it is asked for before that boundary, not after it and not a
+    # whole candle later.
+    (led_at,) = led.placed_at
+    assert led_at == plain_at - timedelta(seconds=lead + 1 - 5.0)
+    assert led_at < plain_at
+
+
+async def test_a_lead_does_not_shift_the_decision_onto_the_next_candle() -> None:
+    """Which candle's lead window the order goes out in, not just how early.
+
+    A run that reads the bar before the one it is filing under still places an
+    order five seconds before a boundary -- just the wrong boundary. Every
+    decision lands one candle late, which looks fine until a signal stands on
+    a single candle, and then it is either late or gone.
+
+    So this pins the candle: a signal on bar N must reach the venue inside bar
+    N's own lead window.
+    """
+
+    lead = 10.0
+    inside = 3600.0 - lead + 5.0
+    frame = candles()
+    signal_index = OneShotBreakoutStrategy.signal_index
+
+    _, led = await _drive(
+        frame=frame,
+        strategy_type=OneShotBreakoutStrategy,
+        history_bars=2,
+        tick_offsets=(1.0, inside),
+        entry_lead_seconds=lead,
+    )
+
+    (placed_at,) = led.placed_at
+    assert placed_at == frame.index[signal_index].to_pydatetime() + timedelta(seconds=inside)
+
+
+async def test_a_led_candle_that_placed_nothing_is_decided_again_once_it_closes() -> None:
+    """The lead is a look ahead, not the only look.
+
+    Inside the window the candle is still being written, so the signal it will
+    close with may not be there yet -- which is the price the lead declares it
+    is willing to pay. It is only a price if the closed candle is looked at
+    afterwards. Spending the candle's one decision on the early look turns
+    "we might be a few seconds early" into "this candle is never read", and a
+    signal standing on that one bar is gone for good.
+
+    The venue publishes this candle below the level while it forms and at
+    110.0 once it closes, so the early look cannot see what the closed one
+    says.
+    """
+
+    lead = 10.0
+    inside = 3600.0 - lead + 5.0
+    signal_index = 13
+    frame = candles()
+
+    def venue() -> ReplayVenue:
+        return ReplayVenue(frame, provisional_closes={signal_index: 100.0})
+
+    _, led = await _drive(
+        frame=frame,
+        strategy_type=LateCrossStrategy,
+        history_bars=2,
+        venue=venue(),
+        tick_offsets=lambda index: (1.0, inside) if index == signal_index else (1.0,),
+        entry_lead_seconds=lead,
+    )
+    _, plain = await _drive(
+        frame=frame,
+        strategy_type=LateCrossStrategy,
+        history_bars=2,
+        venue=venue(),
+        tick_offsets=(1.0,),
+    )
+
+    # Without a lead the closed candle is read and the entry is asked for.
+    assert len(plain.placed) == 1
+    # With one, the early look finds nothing -- and the closed candle is still
+    # read, so the same entry is asked for rather than lost.
+    assert len(led.placed) == 1
 
 
 async def test_the_provider_retains_more_candles_than_the_strategy_analyses() -> None:

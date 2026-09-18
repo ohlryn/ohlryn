@@ -145,6 +145,7 @@ class ReplayVenue(IExchange):
         reveals: bool = False,
         series: tuple[str, ...] | None = None,
         prices_fail_for: tuple[str, ...] = (),
+        provisional_closes: dict[int, float] | None = None,
     ) -> None:
         self._frame = frame
         self._step = step
@@ -171,6 +172,12 @@ class ReplayVenue(IExchange):
         # time it is.
         self._reveals = reveals
         self._revealed = 0
+        # What the candle still being written reads as before it closes, by
+        # position in the series. A real venue publishes the row in progress
+        # and its close moves until the boundary; without that, every check
+        # sees the finished candle early and cannot tell a run that read the
+        # forming bar from one that read the finished one.
+        self._provisional_closes = dict(provisional_closes or {})
         # Every timeframe this fixture has candles for, each thinned out of the
         # base one so its rows abut rather than overlap. Anything else is a
         # timeframe the venue does not publish, which a run has to refuse.
@@ -244,7 +251,37 @@ class ReplayVenue(IExchange):
         # A venue publishes the candle in progress. Whether that row may reach a
         # decision is the reader's rule, not this one's.
         visible = series[series.index <= pd.Timestamp(self.now)]
+        visible = self._with_provisional_close(visible, timeframe)
         return visible.tail(limit).copy()
+
+    def _with_provisional_close(self, visible: pd.DataFrame, timeframe: str) -> pd.DataFrame:
+        """The last row as it reads before it closes, when a check asked for one."""
+
+        if not self._provisional_closes or visible.empty:
+            return visible
+        if timeframe != _timeframe_label(self._step):
+            return visible
+        opened = visible.index[-1]
+        if pd.Timestamp(self.now) >= opened + self._step:
+            return visible
+        position = int(self._series[timeframe].index.get_loc(opened))
+        provisional = self._provisional_closes.get(position)
+        if provisional is None:
+            return visible
+        visible = visible.copy()
+        last = len(visible) - 1
+        # A forming candle's extremes have only reached as far as its price
+        # has, so they move with the provisional close rather than standing at
+        # the finished candle's range -- which would not be a price envelope
+        # the engine accepts, and would not be true either.
+        visible.iloc[last, visible.columns.get_loc("close")] = provisional
+        visible.iloc[last, visible.columns.get_loc("high")] = max(
+            float(visible.iloc[last]["open"]), provisional
+        )
+        visible.iloc[last, visible.columns.get_loc("low")] = min(
+            float(visible.iloc[last]["open"]), provisional
+        )
+        return visible
 
     async def get_current_price(self, symbol: str) -> float:
         if symbol in self._prices_fail_for:
@@ -485,6 +522,62 @@ def make_replay_connector(**credentials: object) -> ReplayVenue:
     return ReplayVenue(candles(), reveals=True)
 
 
+class LateCrossStrategy(CrossoverStrategy):
+    """Enters only above a level the series reaches on exactly one close.
+
+    Paired with a provisional close, this is the candle whose signal is not
+    there while it is being written and is there once it has closed -- the
+    case the lead declares it is willing to be wrong about, and therefore the
+    case that says whether the closed candle is still looked at.
+    """
+
+    warmup_bars = 2
+    level = 109.5
+
+    async def calculate_indicators(self, pair: str, dataframe: pd.DataFrame) -> pd.DataFrame:
+        return dataframe.copy()
+
+    async def calculate_entry_trend(self, pair: str, dataframe: pd.DataFrame) -> pd.DataFrame:
+        frame = dataframe.copy()
+        frame["enter_long"] = (frame["close"] > self.level).astype(int)
+        return frame
+
+    async def calculate_exit_trend(self, pair: str, dataframe: pd.DataFrame) -> pd.DataFrame:
+        frame = dataframe.copy()
+        frame["exit_long"] = [0] * len(frame)
+        return frame
+
+
+class OneShotBreakoutStrategy(CrossoverStrategy):
+    """A signal that is true on exactly one candle, which is what a cross is.
+
+    ``close.shift(1) <= line.shift(1) & close > line`` holds for one bar and
+    never again while the price stays above the line. A strategy whose signal
+    persists cannot tell a run that read the right bar from one that read the
+    bar before it, because both find the signal still standing -- so the
+    fixture that asks the question has to put it on a single bar.
+    """
+
+    warmup_bars = 2
+    signal_index = 5
+
+    async def calculate_indicators(self, pair: str, dataframe: pd.DataFrame) -> pd.DataFrame:
+        return dataframe.copy()
+
+    async def calculate_entry_trend(self, pair: str, dataframe: pd.DataFrame) -> pd.DataFrame:
+        frame = dataframe.copy()
+        flags = [0] * len(frame)
+        if 0 <= self.signal_index < len(frame):
+            flags[self.signal_index] = 1
+        frame["enter_long"] = flags
+        return frame
+
+    async def calculate_exit_trend(self, pair: str, dataframe: pd.DataFrame) -> pd.DataFrame:
+        frame = dataframe.copy()
+        frame["exit_long"] = [0] * len(frame)
+        return frame
+
+
 __all__ = [
     "CLOSES",
     "EPOCH",
@@ -492,6 +585,8 @@ __all__ = [
     "TIMEFRAME",
     "VENUE",
     "CrossoverStrategy",
+    "LateCrossStrategy",
+    "OneShotBreakoutStrategy",
     "FixedClock",
     "MemoryEventSink",
     "MemoryRepository",

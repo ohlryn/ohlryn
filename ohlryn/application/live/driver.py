@@ -1521,12 +1521,19 @@ class LiveStrategyDriver:
     ) -> None:
         """Publish one closed-candle analysis once for every lifecycle consumer."""
 
-        if self._analyzed_through.get(symbol) != closed_at:
+        forming = self._in_lead_window(self._candle)
+        if forming or self._analyzed_through.get(symbol) != closed_at:
             analyzed = await analyze_signals(self._strategy, symbol, raw)
             view.publish_analyzed(symbol, self._requirements.primary_timeframe, analyzed)
-            # Written here, where the name becomes true. An analysis that raised
-            # did not reach this line, so the next tick runs it again.
-            self._analyzed_through[symbol] = closed_at
+            if not forming:
+                # Written here, where the name becomes true. An analysis that
+                # raised did not reach this line, so the next tick runs it
+                # again -- and a candle still being written is never recorded
+                # at all. Its timestamp is the one the closed candle carries,
+                # so recording it would answer for a last row it does not have
+                # yet. The cursor is left on the previous candle instead, which
+                # is what makes the closed one a cache miss.
+                self._analyzed_through[symbol] = closed_at
 
     async def _manage(
         self,
@@ -1560,7 +1567,7 @@ class LiveStrategyDriver:
         if raw.empty:
             return ()
         closed_at = _as_utc(raw.index[-1])
-        row = view.get_latest_bar(symbol, self._requirements.primary_timeframe, self._now)
+        row = view.get_latest_bar(symbol, self._requirements.primary_timeframe, self._data_as_of())
         if row is None:  # pragma: no cover - a published prefix always has a last row
             return ()
         price = float(await context.market.get_current_price(symbol))
@@ -1626,7 +1633,7 @@ class LiveStrategyDriver:
 
         await self._publish_analysis(symbol, view, raw, closed_at)
 
-        row = view.get_latest_bar(symbol, self._requirements.primary_timeframe, self._now)
+        row = view.get_latest_bar(symbol, self._requirements.primary_timeframe, self._data_as_of())
         if row is None:  # pragma: no cover - a published prefix always has a last row
             return ()
 
@@ -1646,7 +1653,11 @@ class LiveStrategyDriver:
         position = await self._observed_position(context, symbol)
         self._executor.observe(symbol, position)
         commands = await self._decide(context, symbol, row, position, closed_at)
-        if symbol not in self._working:
+        if symbol not in self._working and not self._in_lead_window(self._candle):
+            # A candle decided early was decided on a bar still being written.
+            # Leaving the cursor where it was is what lets the same candle be
+            # decided again once it has actually closed -- the second look the
+            # lead is an optimisation on top of, not a replacement for.
             self._decided_through[symbol] = closed_at
         return commands
 
