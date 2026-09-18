@@ -140,6 +140,32 @@ def test_both_published_checksum_spellings_state_a_digest(published: str) -> Non
         verify_checksum(payload, body, name="BTCUSDT-1d-2025-03.zip")
 
 
+@pytest.mark.parametrize(
+    "body,digest",
+    [
+        (
+            b"a71f8fa2f1fd547ba8cf6d2a64fb57ed009686bccf95883f310ffbbbdef7edfb"
+            b"  \xe9\xbe\x99\xe8\x99\xbeUSDT-1d-2026-09-16.zip\n",
+            "a71f8fa2f1fd547ba8cf6d2a64fb57ed009686bccf95883f310ffbbbdef7edfb",
+        ),
+        (
+            b"8c80fadd094acd35aab8dbb444f9a961f63d928eb71e7fc65a3f509ff9343b4e"
+            b"  \xe5\xb8\x81\xe5\xae\x89\xe4\xba\xba\xe7\x94\x9fUSDT-1d-2026-09-16.zip",
+            "8c80fadd094acd35aab8dbb444f9a961f63d928eb71e7fc65a3f509ff9343b4e",
+        ),
+    ],
+    ids=["futures-trailing-newline-cjk-name", "spot-no-newline-cjk-name"],
+)
+def test_a_non_ascii_filename_does_not_block_the_digest(body: bytes, digest: str) -> None:
+    # Captured from live Binance Vision archives for 龙虾USDT and 币安人生USDT
+    # (2026-09-16): the digest is ASCII, the filename it labels is not. The
+    # parser only reads the digest field, so it makes no claim either way
+    # about the filename's encoding.
+    payload = b"whatever bytes hash to something else"
+    with pytest.raises(AcquisitionError, match=f"expected {digest}"):
+        verify_checksum(payload, body, name="whatever.zip")
+
+
 def test_an_archive_matching_its_published_digest_is_accepted() -> None:
     archive = CAPTURED_ARCHIVES[0]
     payload = archive_payload(archive)

@@ -152,17 +152,21 @@ def _parse_checksum(checksum_body: bytes, *, name: str) -> str:
     """Read the digest out of a ``.CHECKSUM`` body.
 
     The published form is ``<sha256>  <filename>``, with a trailing newline on
-    some files and not on others, so the text is stripped before it is split.
+    some files and not on others, so the body is split on bytes first. Only
+    the digest field is decoded — the filename may be non-ASCII (e.g. CJK
+    symbols) and this function has no claim to make about it.
     """
 
-    try:
-        text = checksum_body.decode("ascii").strip()
-    except UnicodeDecodeError as exc:
-        raise AcquisitionError(f"checksum for {name} is not ASCII text") from exc
-    fields = text.split()
-    if not fields or not _CHECKSUM_DIGEST.fullmatch(fields[0].lower()):
+    fields = checksum_body.split()
+    if not fields:
         raise AcquisitionError(f"checksum for {name} does not state a sha256 digest")
-    return fields[0].lower()
+    try:
+        digest = fields[0].decode("ascii").lower()
+    except UnicodeDecodeError as exc:
+        raise AcquisitionError(f"checksum for {name} does not state a sha256 digest") from exc
+    if not _CHECKSUM_DIGEST.fullmatch(digest):
+        raise AcquisitionError(f"checksum for {name} does not state a sha256 digest")
+    return digest
 
 
 def read_archive_frame(

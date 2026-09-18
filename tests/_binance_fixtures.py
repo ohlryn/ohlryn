@@ -134,7 +134,7 @@ def checksum_body(payload: bytes, name: str, *, trailing_newline: bool = True) -
     """
 
     text = f"{hashlib.sha256(payload).hexdigest()}  {name}"
-    return (f"{text}\n" if trailing_newline else text).encode("ascii")
+    return (f"{text}\n" if trailing_newline else text).encode("utf-8")
 
 
 def captured_klines(market_segment: str) -> list[list[Any]]:
