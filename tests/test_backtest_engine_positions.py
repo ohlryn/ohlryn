@@ -302,3 +302,49 @@ def test_the_reduce_seam_takes_no_strategy_id() -> None:
     switched off for this package -- so it is asserted rather than assumed.
     """
     assert "strategy_id" not in inspect.signature(PositionManager._decrease_position).parameters
+
+
+@pytest.mark.parametrize(
+    ("price", "leverage"),
+    [
+        (60000.0, 1),  # high-price asset, e.g. BTC
+        (0.0009, 1),  # low-price, high-quantity asset, e.g. 1000SATS
+        (60000.0, 3),  # leveraged, high-price asset
+        (0.0009, 3),  # leveraged, low-price, high-quantity asset
+    ],
+)
+def test_partial_reduce_slippage_is_denominated_in_stake_dollars(
+    price: float, leverage: int
+) -> None:
+    """A partial reduce's slippage tracks ``slippage_rate`` of the stake reduced.
+
+    OPEN/ADD/CLOSE all price slippage as ``slippage_rate`` of the dollar stake
+    involved, independent of the unit price or quantity of the underlying
+    asset. Before the fix, REDUCE priced it against the raw, unleveraged
+    quantity instead, so a cheap, high-quantity asset like 1000SATS could book
+    slippage many times its stake while an expensive asset like BTC booked
+    almost none for the same dollar-and-rate inputs.
+    """
+
+    async def exercise() -> None:
+        slippage_rate = 0.01
+        pm = PositionManager(
+            initial_capital=1_000_000.0,
+            commission_rate=0.0,
+            slippage_rate=slippage_rate,
+            market_type=MarketType.CRYPTO,
+            repository=InMemoryRepository(),
+        )
+        await pm.open_position(
+            "PAIR/USDT", PositionSide.LONG, price, TS, 10000.0, leverage=leverage
+        )
+
+        # Reduce well below the held stake so this stays a REDUCE, not a
+        # promoted CLOSE.
+        order = await pm.adjust_position("PAIR/USDT", -1000.0, price, TS)
+
+        assert order is not None
+        assert order.position_effect == PositionEffect.REDUCE
+        assert order.slippage / (order.stake_amount * leverage) == pytest.approx(slippage_rate)
+
+    asyncio.run(exercise())

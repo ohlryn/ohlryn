@@ -841,7 +841,7 @@ class PositionManager:
         amount = requested_amount
         position_value = execution_price * amount * trade.multiplier
         fees = self._calculate_fees(position_value)
-        slippage = abs(execution_price - price) / price * amount * trade.multiplier * trade.leverage
+        slippage = abs(execution_price - price) / price * stake_amount * trade.leverage
 
         order_id = str(next(self._order_id_counter))
         order = Order(
