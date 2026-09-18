@@ -499,3 +499,146 @@ def test_orders_accept_equivalent_history_and_calendar_defaults(tmp_path: Path) 
     path.write_text(json.dumps(document))
 
     assert compose_live_run(load_live_run_config(path)).gate.orders_enabled
+
+
+_MALFORMED_VENUE = '''
+"""A connector whose declaration means nothing, which is a fault in the connector."""
+
+import sys, os
+sys.path.insert(0, os.environ["OHLRYN_TEST_EXAMPLE_WORKSPACE"])
+from demo_venue import DemoVenue
+
+
+class MalformedVenue(DemoVenue):
+    __DECLARATION__ = __VALUE__
+
+
+def make_connector(**credentials):
+    return MalformedVenue(**credentials)
+'''
+
+
+@pytest.mark.parametrize(
+    ("constant", "value"),
+    [
+        # Read by `missing_credentials`, which runs before every other read --
+        # so it wins the race whenever two declarations are wrong, and its raise
+        # sat outside every handler.
+        ("REQUIRED_CREDENTIALS", "app_key"),
+        ("MAX_ACCOUNT_LEVERAGE", "1"),
+        ("MARGIN_SUPPORTED", "yes"),
+    ],
+)
+def test_a_declaration_that_means_nothing_names_the_connector_rather_than_crashing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, constant: str, value: object
+) -> None:
+    """`MAX_ACCOUNT_LEVERAGE = "1"` is truthy, and truthy used to mean a ceiling.
+
+    Refusing it is right. Refusing it as a bare `TypeError` is not: neither the
+    `doctor` nor the `run` boundary catches that, so it reaches an operator as a
+    traceback -- which says Ohlryn is broken rather than that their connector
+    is. This codebase already wraps connector faults in `LivePluginError`.
+    """
+
+    from _bot_configs import BOT
+
+    from ohlryn.application.live.errors import LivePluginError
+    from ohlryn.live.exchange.declarations import VenueDeclarationError
+
+    workspace = tmp_path / "workspace"
+    (workspace / "strategies").mkdir(parents=True, exist_ok=True)
+    example = Path(BOT["workspace"]["path"])
+    (workspace / "demo_venue.py").write_text(
+        (example / "demo_venue.py").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    for strategy in (example / "strategies").glob("*.py"):
+        (workspace / "strategies" / strategy.name).write_text(
+            strategy.read_text(encoding="utf-8"), encoding="utf-8"
+        )
+    # A module per case: `sys.modules` caches by name, so one shared
+    # `malformed_venue` would hand every parameter the first one's declaration
+    # and two of the three would pass on the wrong venue.
+    module = f"malformed_{constant.lower()}"
+    (workspace / f"{module}.py").write_text(
+        _MALFORMED_VENUE.replace("__DECLARATION__", constant).replace("__VALUE__", repr(value)),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("OHLRYN_TEST_EXAMPLE_WORKSPACE", str(example))
+
+    document = with_strategy()
+    document["workspace"] = {"source": "external", "path": str(workspace)}
+    document["venue"] = {**document["venue"], "connector": f"{module}:make_connector"}
+
+    with pytest.raises(LivePluginError) as caught:
+        compose_live_run(load_live_run_config(write_bot(tmp_path, document)))
+
+    assert f"{module}:make_connector" in str(caught.value)
+    assert constant in str(caught.value)
+    # The chain survives. `from None` would leave the sentence and delete every
+    # trace of which read produced it, which matters most for the declaration
+    # read first, since it wins whenever two are wrong.
+    assert isinstance(caught.value.__cause__, VenueDeclarationError), (
+        "the refusal discarded what caused it"
+    )
+
+
+_CRASHING_VENUE = '''
+"""A connector whose own property crashes -- a different fault from a bad declaration."""
+
+import os
+import sys
+
+sys.path.insert(0, os.environ["OHLRYN_TEST_EXAMPLE_WORKSPACE"])
+from demo_venue import DemoVenue
+
+
+class CrashingVenue(DemoVenue):
+    @property
+    def MAX_ACCOUNT_LEVERAGE(self):
+        return None / 1
+
+
+def make_connector(**credentials):
+    return CrashingVenue(**credentials)
+'''
+
+
+def test_a_connectors_own_crash_keeps_its_traceback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Composition catches the refusals this codebase wrote, not every `TypeError`.
+
+    A connector's property raising on its own is a crash whose traceback is the
+    only evidence of where it came from. Spliced into "live connector 'x'
+    declares unsupported operand type(s) for /", that evidence is gone and the
+    sentence blames a declaration the connector never made.
+    """
+
+    from _bot_configs import BOT
+
+    from ohlryn.live.exchange.declarations import VenueDeclarationError
+
+    workspace = tmp_path / "workspace"
+    (workspace / "strategies").mkdir(parents=True, exist_ok=True)
+    example = Path(BOT["workspace"]["path"])
+    (workspace / "demo_venue.py").write_text(
+        (example / "demo_venue.py").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    for strategy in (example / "strategies").glob("*.py"):
+        (workspace / "strategies" / strategy.name).write_text(
+            strategy.read_text(encoding="utf-8"), encoding="utf-8"
+        )
+    (workspace / "crashing_venue.py").write_text(_CRASHING_VENUE, encoding="utf-8")
+    monkeypatch.setenv("OHLRYN_TEST_EXAMPLE_WORKSPACE", str(example))
+
+    document = with_strategy()
+    document["workspace"] = {"source": "external", "path": str(workspace)}
+    document["venue"] = {**document["venue"], "connector": "crashing_venue:make_connector"}
+
+    with pytest.raises(TypeError) as caught:
+        compose_live_run(load_live_run_config(write_bot(tmp_path, document)))
+
+    assert not isinstance(caught.value, VenueDeclarationError)
+    assert "declares" not in str(caught.value), (
+        "a connector's own crash was reported as a declaration it never made"
+    )

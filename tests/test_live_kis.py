@@ -9,7 +9,8 @@ from __future__ import annotations
 import base64
 import copy
 import stat
-from datetime import UTC, datetime
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -18,6 +19,7 @@ from ohlryn.live import (
     BinanceFuturesClient,
     BybitFuturesClient,
     DefinitiveOrderRejection,
+    ExchangeOrder,
     ExchangePositionDirection,
     ExchangePositionSide,
     KisAPIError,
@@ -39,6 +41,7 @@ from ohlryn.live.exchange.kis import _rest, _stream
 from ohlryn.live.exchange.kis._auth import KisAuth, KisAuthError
 from ohlryn.live.exchange.kis._master import EXCHANGE_LONG_CODES
 from ohlryn.live.exchange.kis._stream import KisStreamManager, KisSubscriptionLimitReached
+from ohlryn.live.models import OrderType as VenueOrderType
 from tests._kis_fixtures import (
     WRITE_PATHS,
     FakeKisSession,
@@ -586,25 +589,302 @@ async def test_the_refusal_table_names_four_actions() -> None:
         assert connector._refusal_action(envelope) == expected
 
 
-def test_the_coordinator_refuses_a_venue_that_stores_no_client_order_id() -> None:
-    """주문이 아니라 조립에서 걸린다.
+async def test_the_coordinator_drives_a_venue_that_stores_no_client_order_id() -> None:
+    """이름표가 없는 거래소도 몬다 — 이름표는 로컬 키다.
 
-    `LiveExecutionCoordinator` 는 주문을 자기가 고른 id 로 등록한 *뒤에*
-    거래소를 부르고, 나중에 그 id 로 자기 미체결을 가린다. 그런 id 가 없는
-    거래소를 제출 시점에 발견하면 주문이 종결 이벤트 없이 기록에 남고
-    거래소에는 있을 수도 없을 수도 있다.
+    #180 은 이 자리에서 거절했다. 그때는 제출이 `client_order_id` 를 무조건
+    넘겨서 KIS 가 거절했고, 그 거절이 두 handler 어느 쪽도 안 잡혀 주문이
+    종결 이벤트 없이 남았기 때문이다. 이제 원인을 고쳤으므로 소리를 낼
+    이유가 없다.
     """
 
-    from ohlryn.live.execution import LiveExecutionCoordinator, LiveExecutionError
+    from ohlryn.live.execution import LiveExecutionCoordinator
 
     connector = client()[0]
 
-    with pytest.raises(LiveExecutionError, match="stores no client order id"):
-        LiveExecutionCoordinator(connector, object(), object())  # type: ignore[arg-type]
+    coordinator = LiveExecutionCoordinator(connector, object(), object())  # type: ignore[arg-type]
+
+    # #180 은 여기서 거절했다. 지금은 몰고, 그것이 선언과 일치한다.
+    assert KisUsStockClient.CLIENT_ORDER_ID_SUPPORTED is False
+    assert coordinator._sends_client_order_id is False
+    # 그리고 실제로 이 커넥터가 그 선언대로 거절하는지까지 -- 선언과 동작이
+    # 갈리면 조립은 통과하고 첫 주문에서 깨진다.
+    with pytest.raises(UnsupportedOperation, match="no client order id"):
+        await connector.create_order(
+            "AAPL", "buy", "limit", 1.0, client_order_id="oh1_abc", price=100.0
+        )
+    with pytest.raises(UnsupportedOperation, match="no client order id"):
+        await connector.cancel_order("AAPL", order_id="1", client_order_id="oh1_abc")
 
 
-def test_a_venue_that_carries_one_is_not_refused() -> None:
-    """선언이 KIS 만 막는다 — 다른 커넥터는 그대로 조립된다."""
+# ── Driving a venue that stores no client order id ──────────────────────────
+#
+# A fake shaped like `KisUsStockClient`: it refuses a label on *both* write
+# endpoints, which is what the real one does, and records what it was handed so
+# a test can assert the omission rather than the flag.
+
+
+def _venue_order(symbol: str, amount: float, price: float, status, *, exec_qty: float = 0.0):
+    """One `ExchangeOrder` as a no-label venue answers: its own id, no label."""
+
+    return ExchangeOrder(
+        order_id=ACCEPTED_ORDER_ID,
+        client_order_id="",
+        symbol=symbol,
+        status=status,
+        type=VenueOrderType.LIMIT,
+        side=OrderSide.BUY,
+        position_side=ExchangePositionSide.BOTH,
+        price=price,
+        avg_price=price if exec_qty else 0.0,
+        orig_qty=amount,
+        exec_qty=exec_qty,
+        exec_quote=price * exec_qty,
+        time_in_force=TimeInForce.DAY,
+        updated_at=datetime(2026, 9, 17, 13, 0, tzinfo=UTC),
+    )
+
+
+class _NoLabelVenue:
+    CLIENT_ORDER_ID_SUPPORTED = False
+    # Declared because the real connector declares it. A fake more permissive
+    # than the venue it stands in for lets a defect through green -- which is
+    # how the orphan-wedge above first escaped.
+    SHORT_SELLING_SUPPORTED = False
+
+    def __init__(self) -> None:
+        self.received: list[object] = []
+
+    def _record(self, client_order_id):
+        self.received.append(client_order_id)
+        if client_order_id is not None and not self.CLIENT_ORDER_ID_SUPPORTED:
+            raise UnsupportedOperation("kis carries no client order id")
+
+    async def create_order(
+        self,
+        *,
+        symbol,
+        side,
+        order_type,
+        amount,
+        client_order_id=None,
+        price=None,
+        params=None,
+        reduce_only=False,
+        **kwargs,
+    ):
+        self._record(client_order_id)
+        return _venue_order(symbol, amount, price or 0.0, OrderStatus.PENDING)
+
+    async def cancel_order(self, *, symbol, order_id=None, client_order_id=None):
+        self._record(client_order_id)
+        return {"order_id": order_id}
+
+    async def cancel_algo_order(self, symbol, algo_id):
+        raise UnsupportedOperation("no algo orders here")
+
+    async def get_order(self, *, symbol, order_id=None, client_order_id=None):
+        # `KisUsStockClient.get_order` 그대로. 이 거절이 없으면 이 페이크는
+        # 실물보다 관대해지고, 물어볼 id 가 없는 주문을 reconcile 이 고르는
+        # 결함이 조용히 통과한다.
+        if not order_id:
+            raise ValueError("kis identifies an order by its venue order id")
+        self._record(client_order_id)
+        return None
+
+
+def sent_ids(coordinator) -> list[object]:
+    """Every non-None label the venue was handed, in order."""
+
+    return [value for value in coordinator._exchange.received if value is not None]
+
+
+class _Repo:
+    def __init__(self, checkpoint=None) -> None:
+        self.checkpoint = checkpoint
+
+    async def load_checkpoint(self):
+        return self.checkpoint
+
+    async def save_checkpoint(self, checkpoint):
+        self.checkpoint = checkpoint
+
+
+class _Sink:
+    def __init__(self) -> None:
+        self.events: list[object] = []
+
+    async def emit(self, events, *a, **k):
+        self.events.extend(events if isinstance(events, (list, tuple)) else [events])
+
+
+def _coordinator(venue, repository=None, sink=None):
+    from ohlryn.live.execution import ExecutionPolicy, LiveExecutionCoordinator
+
+    return LiveExecutionCoordinator(
+        venue,  # type: ignore[arg-type]
+        repository or _Repo(),  # type: ignore[arg-type]
+        sink or _Sink(),  # type: ignore[arg-type]
+        policy=ExecutionPolicy(),
+    )
+
+
+def _intent(client_order_id: str = "oh1_local_only"):
+    from ohlryn.live.execution import OrderIntent
+    from ohlryn.models.trade import OrderType as DomainOrderType
+
+    return OrderIntent(
+        client_order_id=client_order_id,
+        symbol="AAPL",
+        side=OrderSide.BUY,
+        order_type=DomainOrderType.LIMIT,
+        amount=3.0,
+        price=234.0,
+        strategy_id="s",
+        time_in_force=TimeInForce.DAY,
+    )
+
+
+async def test_the_id_is_kept_local_rather_than_sent() -> None:
+    """선언이 False 면 거래소로 넘기지 않는다. 장부는 그대로 그 id 로 키잉된다.
+
+    **제출과 취소 둘 다**여야 한다. 한쪽만 빼면 이 coordinator 는 포지션을
+    열 수는 있고 닫을 수는 없는 venue 를 몰게 된다.
+    """
+
+    class Venue(_NoLabelVenue):
+        CLIENT_ORDER_ID_SUPPORTED = False
+
+    coordinator = _coordinator(Venue())
+    assert coordinator._sends_client_order_id is False
+
+    snapshot = await coordinator.submit(_intent())
+    assert sent_ids(coordinator) == []
+
+    await coordinator.cancel(snapshot.client_order_id)
+    assert sent_ids(coordinator) == [], "the cancel handed the venue an id it cannot store"
+    assert coordinator.get_order("oh1_local_only") is not None
+
+    class Carries(_NoLabelVenue):
+        CLIENT_ORDER_ID_SUPPORTED = True
+
+    carrying = _coordinator(Carries())
+    assert carrying._sends_client_order_id is True
+    await carrying.cancel((await carrying.submit(_intent())).client_order_id)
+    # 그리고 이름표를 나르는 venue 는 지금까지처럼 둘 다 받는다.
+    assert sent_ids(carrying) == ["oh1_local_only", "oh1_local_only"]
+
+
+async def test_a_terminal_update_that_beats_its_acknowledgement_is_not_dropped() -> None:
+    """라벨 없는 venue 에서는 버퍼가 유일한 길이다.
+
+    이름표를 나르는 venue 는 `create_order` 를 부르기 *전에* 그 이름표로 장부에
+    등록되므로 비행 중 업데이트가 이름표로 매칭된다. 라벨이 없으면 이름표도
+    `order_id` 도 아직 없어서 `_find_order` 가 비고, 버퍼 게이트가 체결 두 종만
+    받으면 `CANCELED`·`REJECTED`·`EXPIRED` 가 조용히 버려진다. 그러면 이미
+    끝난 주문을 살아 있는 익스포저로 세고, 타임아웃에 없는 것을 취소하려 든다.
+    """
+
+    for status in (
+        OrderStatus.CANCELED,
+        OrderStatus.REJECTED,
+        OrderStatus.EXPIRED,
+        OrderStatus.PARTIALLY_FILLED,
+    ):
+        coordinator = _coordinator(_NoLabelVenue())
+        # 아직 제출 전이라 장부에 해당 주문이 없는 상태에서 관측이 먼저 온다.
+        await coordinator.submit(_intent())
+        resting = coordinator.get_order("oh1_local_only")
+        assert resting is not None
+        coordinator._orders["oh1_local_only"].order_id = None
+        coordinator._client_id_by_order_id.clear()
+
+        applied = await coordinator.on_exchange_update(
+            _venue_order("AAPL", 3.0, 234.0, status, exec_qty=1.0)
+        )
+        assert applied is None, "매칭될 리가 없다 -- 아직 이을 id 가 없다"
+        assert coordinator._unmatched_updates, f"{status} 가 버려졌다"
+
+
+async def test_a_submission_interrupted_before_the_venue_answered_is_loud() -> None:
+    """예외 없이 프로세스가 멈춘 경우에도 고아 주문이 조용하면 안 된다.
+
+    체크포인트는 `create_order` 를 부르기 전에 쓰인다. 거기서 프로세스가 죽으면
+    `order_id` 없이 복원되는데, 라벨 없는 venue 에서는 거래소 스냅샷을 그 주문에
+    붙일 방법이 없다 -- 보낸 이름표도 없고 돌아온 id 도 없다. 예외가 안 났으니
+    `AmbiguousOrderSubmission` 도 안 열렸다. 그래서 여기서 연다.
+    """
+
+    from ohlryn.live.execution import ExecutionEventKind, ExecutionStatus
+
+    venue = _NoLabelVenue()
+    repo = _Repo()
+    sink = _Sink()
+    first = _coordinator(venue, repo, sink)
+
+    venue.create_order = _dies_before_answering  # type: ignore[assignment]
+    with pytest.raises(SystemExit):
+        await first.submit(_intent())
+
+    assert repo.checkpoint is not None
+    stored = repo.checkpoint.orders[0]
+    assert stored.order_id is None and stored.status is ExecutionStatus.SUBMITTING
+
+    revived = _coordinator(_NoLabelVenue(), _Repo(repo.checkpoint), sink := _Sink())
+    await revived.recover([])
+
+    kinds = [getattr(event, "kind", None) for event in sink.events]
+    assert ExecutionEventKind.RECOVERY_REQUIRED in kinds, (
+        "라이브 주문이 주인 없이 남았는데 아무도 모른다"
+    )
+
+    # **그리고 그 다음 tick 이 돌아야 한다.** 소리만 내고 주문을 만기된 채
+    # 장부에 두면 reconcile 이 그것을 고르고, 물어볼 id 가 없는 상태로
+    # `get_order` 를 불러 tick 전체가 깨진다 -- 다른 심볼의 다른 주문까지.
+    # 그리고 그 주문은 장부를 떠날 수 없으므로 매 tick 마다 다시 깨진다.
+    later = datetime(2026, 9, 18, 13, 0, tzinfo=UTC)
+    await revived.tick(later)
+    await revived.tick(later + timedelta(minutes=5))
+    assert revived.get_order("oh1_local_only") is not None, "취소로 위장하지 않는다"
+
+
+async def test_a_labelled_venue_does_not_buffer_other_peoples_orders() -> None:
+    """버퍼를 넓힌 것은 라벨 없는 venue 때문이다. 나머지는 그대로여야 한다.
+
+    이름표를 나르는 venue 에서 매칭 안 되는 업데이트는 남의 주문이다 -- 다른
+    전략, 다른 프로세스, 같은 종목의 수동 주문. 그것을 전부 들고 있으면 남의
+    호가 변동 하나마다 체크포인트를 한 번씩 쓰게 된다.
+    """
+
+    class Carries(_NoLabelVenue):
+        CLIENT_ORDER_ID_SUPPORTED = True
+
+    coordinator = _coordinator(Carries(), repo := _Repo())
+    await coordinator.submit(_intent())
+
+    foreign = _venue_order("AAPL", 1.0, 100.0, OrderStatus.PENDING)
+    for _ in range(20):
+        await coordinator.on_exchange_update(
+            replace(foreign, order_id="someone-else", updated_at=foreign.updated_at)
+        )
+    assert coordinator._unmatched_updates == [], "남의 호가 변동을 들고 있다"
+
+    # 라벨 없는 venue 에서는 같은 업데이트가 버퍼로 들어간다 -- 유일한 길이라서.
+    unlabelled = _coordinator(_NoLabelVenue())
+    await unlabelled.submit(_intent())
+    unlabelled._orders["oh1_local_only"].order_id = None
+    unlabelled._client_id_by_order_id.clear()
+    await unlabelled.on_exchange_update(replace(foreign, order_id="someone-else"))
+    assert unlabelled._unmatched_updates, "라벨 없는 venue 의 유일한 길이 막혔다"
+    assert repo is not None
+
+
+async def _dies_before_answering(**kwargs):
+    raise SystemExit("the process stopped here, without an exception the coordinator sees")
+
+
+def test_a_venue_that_carries_one_is_unaffected() -> None:
+    """선언이 없는 커넥터는 지금까지처럼 이름표를 보낸다."""
 
     from ohlryn.live.execution import LiveExecutionCoordinator
 
@@ -613,8 +893,8 @@ def test_a_venue_that_carries_one_is_not_refused() -> None:
     assert LiveExecutionCoordinator(binance, object(), object()) is not None  # type: ignore[arg-type]
 
 
-def test_reading_the_account_is_not_blocked_by_the_declaration() -> None:
-    """읽기는 막지 않는다. 막는 것은 이 coordinator 가 이 거래소를 모는 것뿐이다."""
+def test_the_declaration_says_what_the_venue_stores() -> None:
+    """선언은 "이 거래소가 이름표를 저장하는가" 이지 "몰 수 있는가" 가 아니다."""
 
     from ohlryn.live.exchange.base import IExchange
 
@@ -622,6 +902,63 @@ def test_reading_the_account_is_not_blocked_by_the_declaration() -> None:
     assert KisUsStockClient.CLIENT_ORDER_ID_SUPPORTED is False
     # 커넥터 자체는 여전히 만들어지고 계좌를 읽는다.
     assert client()[0] is not None
+
+
+async def test_the_coordinator_submits_through_kis_end_to_end() -> None:
+    """#180 이 막았던 그 경로가 실제로 지나간다.
+
+    coordinator 가 자기 장부를 자기 id 로 키잉하고, 거래소에는 그것을 넘기지
+    않고, 돌아온 `ODNO` 로 둘을 잇는다.
+    """
+
+    from ohlryn.live.execution import (
+        ExecutionPolicy,
+        LiveExecutionCoordinator,
+        OrderIntent,
+    )
+    from ohlryn.models.trade import OrderType as DomainOrderType
+
+    connector, fake = await _order_client()
+    fake.queue(ORDER, _accepted())
+
+    class _Repo:
+        async def load_checkpoint(self):
+            return None
+
+        async def save_checkpoint(self, checkpoint):
+            return None
+
+    class _Sink:
+        async def emit(self, *a, **k):
+            return None
+
+    coordinator = LiveExecutionCoordinator(
+        connector,
+        _Repo(),
+        _Sink(),
+        policy=ExecutionPolicy(),  # type: ignore[arg-type]
+    )
+    intent = OrderIntent(
+        client_order_id="oh1_local_only",
+        symbol="AAPL",
+        side=OrderSide.BUY,
+        order_type=DomainOrderType.LIMIT,
+        amount=3.0,
+        price=234.0,
+        strategy_id="s",
+        time_in_force=TimeInForce.DAY,
+    )
+
+    snapshot = await coordinator.submit(intent)
+
+    # 거래소에는 이름표를 안 보냈다.
+    body = fake.requests[-1]["json"]
+    assert "oh1_local_only" not in str(body)
+    # 장부는 여전히 그 id 로 찾는다.
+    assert coordinator.get_order("oh1_local_only") is not None
+    # 그리고 거래소 번호로 되돌아온다.
+    assert snapshot.order_id == ACCEPTED_ORDER_ID
+    assert coordinator._client_id_by_order_id[ACCEPTED_ORDER_ID] == "oh1_local_only"
 
 
 async def test_a_read_only_session_still_refuses_a_write() -> None:
@@ -1918,3 +2255,75 @@ def test_a_connector_that_keeps_no_token_is_not_offered_a_path() -> None:
     assert _accepts_token_cache(KisUsStockClient) is True
     assert _accepts_token_cache(BinanceFuturesClient) is False
     assert _accepts_token_cache(BybitFuturesClient) is False
+
+
+async def test_a_short_is_refused_where_the_venue_declared_it_cannot_hold_one() -> None:
+    """선언이 소비자를 갖는다. Q2 가 "실제 거절은 Q5" 로 미뤄 둔 자리다.
+
+    `SHORT_SELLING_SUPPORTED = False` 는 여기 오기 전까지 **읽는 코드가 하나도
+    없었다.** 현금 계좌라 숏이 원천적으로 불가능한데 SHORT intent 는 그냥
+    `side=SELL` 로 거래소에 나갔고, 거절의 출처가 우리가 아니라 거래소였다 —
+    이 브리프가 Q2 에서 명시적으로 거부한 방식이다.
+    """
+
+    from ohlryn.live import ShortSellingUnsupported
+    from ohlryn.live.execution import StrategyRisk
+
+    coordinator = _coordinator(_NoLabelVenue())
+    opens_a_short = replace(_intent(), side=OrderSide.SELL, logical_risk=StrategyRisk.INCREASE)
+
+    with pytest.raises(ShortSellingUnsupported, match="opens one by selling"):
+        await coordinator.submit(opens_a_short)
+
+    # 거래소를 부르지 않았고, 보내지 않은 주문을 장부에 남기지도 않았다.
+    assert coordinator._exchange.received == []
+    assert coordinator.get_order(opens_a_short.client_order_id) is None
+
+
+async def test_selling_what_the_account_holds_is_not_a_short() -> None:
+    """이 가드가 막으면 안 되는 쪽. 현금 계좌가 하는 일의 절반이 매도다.
+
+    `side is SELL` 만 보면 롱 포지션의 모든 청산이 막힌다. 무엇이 숏인지는
+    **노출을 여는가**이고, driver 가 진입에 `INCREASE`·청산에 `DECREASE` 를
+    직접 단다.
+    """
+
+    from ohlryn.live.execution import StrategyRisk
+
+    coordinator = _coordinator(_NoLabelVenue())
+    closes_a_long = replace(
+        _intent(),
+        side=OrderSide.SELL,
+        reduce_only=True,
+        logical_risk=StrategyRisk.DECREASE,
+    )
+
+    snapshot = await coordinator.submit(closes_a_long)
+
+    assert snapshot.order_id == ACCEPTED_ORDER_ID
+
+
+async def test_a_venue_that_can_short_is_unaffected() -> None:
+    """크립토 venue 의 판정을 바꾸지 않는다 -- 이 항목은 더하기만 한다."""
+
+    from ohlryn.live.execution import StrategyRisk
+
+    class Shortable(_NoLabelVenue):
+        SHORT_SELLING_SUPPORTED = True
+
+    coordinator = _coordinator(Shortable())
+    opens_a_short = replace(_intent(), side=OrderSide.SELL, logical_risk=StrategyRisk.INCREASE)
+
+    assert (await coordinator.submit(opens_a_short)).order_id == ACCEPTED_ORDER_ID
+
+
+def test_the_kis_connector_is_the_one_that_declares_it() -> None:
+    """장난감이 아니라 실제 커넥터가 그 선언을 들고 있는지."""
+
+    from ohlryn.live.execution import LiveExecutionCoordinator
+
+    connector = client()[0]
+    coordinator = LiveExecutionCoordinator(connector, object(), object())  # type: ignore[arg-type]
+
+    assert KisUsStockClient.SHORT_SELLING_SUPPORTED is False
+    assert coordinator._venue_can_short is False

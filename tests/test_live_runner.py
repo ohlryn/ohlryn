@@ -937,6 +937,7 @@ def _enabled_config(
     (workspace / "account_venue.py").write_text(_ACCOUNT_OBSERVATION_VENUE, encoding="utf-8")
     (workspace / "sleeping_venue.py").write_text(_SLEEPING_VENUE, encoding="utf-8")
     (workspace / "sleeping_balance_venue.py").write_text(_SLEEPING_BALANCE_VENUE, encoding="utf-8")
+    (workspace / "naming_venue.py").write_text(_NAMING_VENUE_STANDALONE, encoding="utf-8")
 
     run = tmp_path / "runs" / "verified"
     document = with_strategy(
@@ -3256,3 +3257,192 @@ async def test_a_latch_write_that_cannot_reach_the_ledger_stops_the_run_and_says
 
     assert "NOT recorded" in caplog.text
     assert "will come up armed" in caplog.text
+
+
+_NAMING_VENUE_STANDALONE = '''
+"""The demo venue, plus the one thing that makes it lockable: an account."""
+
+from demo_venue import DemoVenue
+
+
+class NamingVenue(DemoVenue):
+    @property
+    def account_fingerprint(self):
+        return "c" * 64
+
+
+def make_connector(**credentials):
+    return NamingVenue(**credentials)
+'''
+
+
+def test_an_order_enabled_run_will_not_start_while_something_else_holds_the_account(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The runtime-directory lock cannot see this, which is the whole reason.
+
+    The holder here stands in for anything that reaches the same account from
+    its own configuration -- a second live document with its own runtime
+    directory, or an allocation submission. Neither names a path the other
+    could match, so the account is what they collide on.
+
+    The refusal has to read like the directory one: a sentence and an exit code,
+    not a traceback. An operator who started the second process by mistake is
+    the audience.
+    """
+
+    from ohlryn.application.accounts import AccountLock
+
+    config = _enabled_config(tmp_path, connector="naming_venue:make_connector")
+
+    # Held from somewhere this run's document says nothing about.
+    with AccountLock("c" * 64):
+        assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 2
+        assert "already acting on this account" in capsys.readouterr().err
+
+    # And once it is released the same run starts, so the refusal was the lock
+    # and not the fixture being broken.
+    assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
+
+
+def test_a_start_that_fails_after_taking_the_account_lock_releases_it(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A lock held by a process that died is a live account nobody can drive.
+
+    The `AsyncExitStack` makes this correct by construction, which is exactly
+    what was said about two earlier guards in this series that each broke a real
+    path anyway. So it is pinned rather than argued.
+    """
+
+    from ohlryn.application.accounts import AccountLock
+
+    failing = _enabled_config(
+        tmp_path,
+        connector="naming_venue:make_connector",
+        strategy_source=_REFUSING_START,
+    )
+    with pytest.raises(RuntimeError, match="refusing to start"):
+        main(["live", "run", "--config", str(failing), "--max-ticks", "1"])
+
+    # Nothing is holding it, so this succeeds rather than raising.
+    with AccountLock("c" * 64):
+        pass
+
+    healthy = _enabled_config(tmp_path, connector="naming_venue:make_connector")
+    assert main(["live", "run", "--config", str(healthy), "--max-ticks", "1"]) == 0
+    capsys.readouterr()
+
+
+def test_a_subprocess_run_honours_the_redirected_account_lock_root(
+    tmp_path: Path,
+) -> None:
+    """The conftest's redirect has to survive a real process boundary.
+
+    A monkeypatched module constant does not cross `subprocess`. If the root
+    were only patchable that way, a suite that starts the CLI against an
+    account-naming venue would create and hold a lock under the operator's real
+    `~/.ohlryn/accounts` -- and could refuse a live run on this machine.
+    """
+
+    import os
+
+    from ohlryn.application.accounts import ACCOUNT_LOCK_ROOT_ENV
+
+    redirected = Path(os.environ[ACCOUNT_LOCK_ROOT_ENV])
+    config = _enabled_config(tmp_path, connector="naming_venue:make_connector")
+
+    finished = _in_a_separate_process(config, "--max-ticks", "1")
+
+    assert finished.returncode == 0, finished.stderr
+    assert (redirected / ("c" * 64) / "account.lock").exists(), (
+        "the subprocess locked somewhere this test cannot see"
+    )
+    # This fingerprint specifically, not the whole directory: an operator who has
+    # actually run Ohlryn owns `~/.ohlryn/accounts/<their account>`, and a test
+    # that fails on its existence would be a guard blocking a real path.
+    assert not (Path.home() / ".ohlryn" / "accounts" / ("c" * 64)).exists(), (
+        "the subprocess locked under the operator's real home"
+    )
+
+
+def test_a_run_that_cannot_place_an_order_is_not_refused_by_the_account_lock(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A monitoring run beside a live driver stays startable.
+
+    The lock exists because two processes could place orders on one account. A
+    run with orders disabled is outside that set -- every write on it raises --
+    so locking it would refuse the observer, the read-only smoke test against a
+    production config, and the monitor, while buying nothing.
+    """
+
+    from ohlryn.application.accounts import AccountLock
+
+    config = _enabled_config(tmp_path, connector="naming_venue:make_connector", orders=False)
+
+    with AccountLock("c" * 64):
+        assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
+    assert "already acting on this account" not in capsys.readouterr().err
+
+
+_CONSTRAINED_VENUE = '''
+"""A venue carrying a cash account's constraints."""
+
+import os
+import sys
+
+sys.path.insert(0, os.environ["OHLRYN_TEST_EXAMPLE_WORKSPACE"])
+from demo_venue import DemoVenue
+
+
+class ConstrainedVenue(DemoVenue):
+    SHORT_SELLING_SUPPORTED = False
+    CLIENT_ORDER_ID_SUPPORTED = False
+
+
+def make_connector(**credentials):
+    return ConstrainedVenue(**credentials)
+'''
+
+
+def test_a_read_only_run_gives_its_coordinator_the_connectors_declarations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`build_venue` wraps on a read-only run, and the wrapper declares nothing.
+
+    `ReadOnlyExchange` subclasses `IExchange`, so asking it answers the
+    permissive default for all six: a venue that cannot short reads as one that
+    can, inside the coordinator of every run with orders disabled. Nothing is
+    lost while that run cannot write -- but an answer that depends on how the
+    venue was wrapped is the defect reading declarations once exists to remove.
+    """
+
+    from ohlryn.live.execution import LiveExecutionCoordinator
+
+    seen: list[tuple[bool, bool]] = []
+    original = LiveExecutionCoordinator.__init__
+
+    def recording(self, *arguments, **keywords):
+        original(self, *arguments, **keywords)
+        seen.append((self._venue_can_short, self._sends_client_order_id))
+
+    monkeypatch.setattr(LiveExecutionCoordinator, "__init__", recording)
+
+    config = _fixture_config(
+        tmp_path,
+        monkeypatch,
+        strategy=_QUIET_STRATEGY,
+        name="constrained.jsonc",
+        venue={"connector": "constrained_venue:make_connector"},
+    )
+    (tmp_path / "workspace" / "constrained_venue.py").write_text(
+        _CONSTRAINED_VENUE, encoding="utf-8"
+    )
+
+    assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
+
+    assert seen, "the run built no coordinator"
+    assert seen[0] == (False, False), (
+        "the coordinator was told the wrapper's permissive defaults, not the connector's"
+    )

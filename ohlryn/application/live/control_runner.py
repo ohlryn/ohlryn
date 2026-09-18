@@ -26,6 +26,7 @@ from ohlryn.live import (
     LiveExecutionCoordinator,
     OrderIntent,
     OrderSide,
+    ShortSellingUnsupported,
     StrategyRisk,
 )
 from ohlryn.live._order_identity import compact_client_order_id, is_compact_grid_order_id
@@ -215,6 +216,24 @@ class OperatorControl:
                     error={
                         "code": "venue_rejected",
                         "message": "Venue definitively rejected this order.",
+                    },
+                )
+            except ShortSellingUnsupported:
+                # Definitive, and definitively *ours*: the raise happens before
+                # the order is registered and before the venue is called, so
+                # nothing was sent and nothing exists. The blanket arm below
+                # would call that `uncertain`, which is sticky here -- the
+                # resolution flow and the re-submission guard both key on it --
+                # and would tell an operator to inspect canonical state for an
+                # order that was never created.
+                #
+                # Not folded into `DefinitiveOrderRejection`: that one says *the
+                # venue* refused, and the venue never saw this.
+                outcomes[index].update(
+                    status="rejected",
+                    error={
+                        "code": "short_selling_unsupported",
+                        "message": "This venue holds no short position.",
                     },
                 )
             except ControlRejection as error:

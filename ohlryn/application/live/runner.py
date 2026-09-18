@@ -28,6 +28,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Protocol, cast
 
+from ohlryn.application.accounts import AccountLock, account_fingerprint_of
 from ohlryn.application.live.composition import LiveComposition, compose_live_run
 from ohlryn.application.live.config import load_live_run_config
 from ohlryn.application.live.control import ControlStore
@@ -511,6 +512,29 @@ class LiveApplication:
 
             async with AsyncExitStack() as stack:
                 runtime = stack.enter_context(RuntimeDirectory(config.runtime.directory).acquired())
+                # The directory lock above keeps two runs out of one *directory*.
+                # What two runs actually share is the account, and a venue that
+                # can name its own is locked by that instead -- so a second live
+                # document with its own directory, or an allocation submission
+                # beside this run, is refused here rather than discovered when
+                # the exchange has already taken both orders.
+                #
+                # **Only a run that can write.** The danger is two processes
+                # placing orders; a run with orders disabled is structurally
+                # outside that set, every write on it raising instead. Locking
+                # it too would buy nothing and would refuse the monitoring run,
+                # the read-only observer and the `--max-ticks 1` smoke test
+                # against a production config -- paths an operator has reason to
+                # start beside a live driver.
+                #
+                # Before the venue is initialized, for the same reason the
+                # allocation path takes it there: connecting mints tokens and
+                # writes caches that two runs would both do before either
+                # noticed the other.
+                if self._composition.gate.orders_enabled:
+                    account = account_fingerprint_of(self._composition.venue)
+                    if account is not None:
+                        stack.enter_context(AccountLock(account))
                 # Always. Whether an operator can reach this run is decided by
                 # the API's credentials, not here -- and a run that accepted a
                 # command with nothing to consume it would answer "queued" to a
@@ -641,6 +665,10 @@ class LiveApplication:
                 LedgerFedSink(ledger, event_sink, self._leverage_by_strategy()),
                 policy=self._execution_policy(),
                 instrument_symbols=instrument_symbols,
+                # The delegate's, read at composition. `venue` is what
+                # `build_venue` returned, which on a read-only run is a view
+                # carrying none of them.
+                declarations=self._composition.declarations,
             )
             admission = StrategyDecreaseAdmission(
                 coordinator,
@@ -1970,7 +1998,7 @@ class LiveApplication:
 
         if not self._composition.gate.orders_enabled:
             return
-        if not type(venue).MARGIN_SUPPORTED:
+        if not self._composition.declarations.margin_supported:
             # Not a skipped step -- a step this account does not have. The
             # venue says so itself, so the omission is traceable to a
             # declaration rather than to a connector that answered the call

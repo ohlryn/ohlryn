@@ -527,3 +527,56 @@ async def test_pause_is_processed_during_account_reconciliation_failure(tmp_path
         strategy.on_tick.assert_not_called()
     finally:
         store.close()
+
+
+async def test_a_short_on_a_venue_that_holds_none_is_rejected_by_name(tmp_path):
+    """거절이지 불확실이 아니다 — 그리고 이름이 있어야 한다.
+
+    `ShortSellingUnsupported` 는 주문이 장부에 등록되기 전, 거래소를 부르기
+    전에 난다. 아무것도 보내지 않았고 아무것도 존재하지 않는다. 그런데도
+    포괄 `except` 에 걸리면 `uncertain` 이 되는데, 그 상태는 이 시스템에서
+    끈끈하다 — resolution flow 와 재제출 가드가 둘 다 그 값을 본다. 운영자는
+    만들어진 적 없는 주문의 canonical state 를 확인하라는 말을 듣는다.
+    """
+
+    from ohlryn.live import OrderSide
+
+    store, ledger, venue, _, _, context, inbox, control = await setup_control(tmp_path)
+    try:
+        # The fixture holds a long, and `manual_entry` on a held instrument is
+        # refused earlier as `position_already_owned`. Flatten it, so the
+        # command reaches the refusal this test is about.
+        await ledger.apply_fill(
+            pair=PAIR,
+            strategy_id="strategy-a",
+            side=OrderSide.SELL,
+            quantity=1.0,
+            price=100.0,
+            at=NOW,
+            order_id="flatten",
+            client_order_id="flatten",
+        )
+        type(venue).SHORT_SELLING_SUPPORTED = False
+        control.coordinator._venue_can_short = False
+        request = parse_command(
+            {
+                "request_id": "short-on-cash",
+                "action": "manual_entry",
+                "instrument_id": PAIR,
+                "side": "short",
+                "stake_amount": 10,
+            }
+        )
+        inbox.accept(request)
+        await control.consume(context)
+
+        receipt = inbox.get("short-on-cash")
+        assert receipt["status"] == "rejected", receipt
+        # 거절 사유는 요청 단위가 아니라 명령 단위다 -- 한 요청이 여러 주문을
+        # 낼 수 있고, 거절된 것이 어느 것인지가 운영자에게 필요한 정보다.
+        outcome = receipt["result"]["outcomes"][0]
+        assert outcome["status"] == "rejected", outcome
+        assert outcome["error"]["code"] == "short_selling_unsupported", outcome
+    finally:
+        type(venue).SHORT_SELLING_SUPPORTED = True
+        store.close()

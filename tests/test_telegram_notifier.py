@@ -533,6 +533,7 @@ async def test_native_runner_failure_drains_before_teardown_and_closes_after_err
     from ohlryn.application.live.orders import decide_order_gate
     from ohlryn.application.live.runner import LiveApplication, SystemClock
     from ohlryn.application.live.telegram_transport import TelegramTransport
+    from ohlryn.live.exchange.declarations import VenueDeclarations
 
     budgets = []
     original = TelegramTransport.drain
@@ -567,6 +568,10 @@ async def test_native_runner_failure_drains_before_teardown_and_closes_after_err
         venue_reference="fixture",
         strategies=(),
         gate=decide_order_gate(account_id="fixture", config_requested=False, verified=False),
+        # Read from this venue rather than defaulted: a composition holding
+        # declarations that are not its venue's would be a fixture that agrees
+        # with nothing.
+        declarations=VenueDeclarations.of(venue),
         testnet_confirmed=None,
     )
     with pytest.raises(Exception, match="fixture <initialization> refused"):

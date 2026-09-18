@@ -87,6 +87,10 @@ class IExchange(ABC):
     #: connector. Each venue declares its own tuple without teaching the
     #: resolver venue-specific branches.
     REQUIRED_CREDENTIALS: ClassVar[tuple[str, ...]] = ()
+    #: Whether this venue publishes the authoritative instrument catalog a
+    #: dynamic universe is selected from. `False` is not "the catalog is
+    #: elsewhere" -- it is that a strategy declaring a universe has no source
+    #: here, which is refused while the run is still being assembled.
     INSTRUMENT_CATALOG_SUPPORTED: ClassVar[bool] = False
 
     #: What this venue's own rules allow an account to be leveraged to, or
@@ -130,11 +134,35 @@ class IExchange(ABC):
     one refuses a `client_order_id` rather than echoing a value back from the
     call that no subsequent read will ever carry.
 
-    `LiveExecutionCoordinator` needs one: it keys its whole order book by the
-    identifier it chose, registers an order under that key *before* the venue
-    is called, and finds its own resting orders by it afterwards. So declaring
-    `False` here is declaring that this coordinator cannot drive this venue,
-    and it says so when it is built rather than when an order is submitted.
+    It says what the venue *stores*, not what this framework can drive.
+    `LiveExecutionCoordinator` keys its own book by the identifier it chose and
+    registers an order under it *before* the venue is called, which is local
+    and works either way; declaring `False` only stops that identifier from
+    being sent, because a venue that would not store it would hand it back from
+    the call and then carry it on no later read.
+
+    **What a `False` venue costs is real: it removes a backstop, and what is
+    left is narrower than the backstop was.** A venue that stores the caller's
+    id rejects a second order carrying one it has already seen. Ohlryn has its
+    own defences and they cover most of the same ground -- a runtime directory
+    is held by one process (`RuntimeDirectory`), a restart restores the order
+    book from its checkpoint so a re-submission of the same intent is refused
+    in-process, and an allocation run refuses to plan at all while the account
+    shows a resting order.
+
+    What the exchange covered and these do not is **two independently
+    configured processes on one account**: two live documents with their own
+    runtime directories, or an allocation submission running beside a live
+    driver. Each holds a different lock, neither sees the other, and on a
+    `False` venue nothing downstream rejects the second order.
+
+    The rest is narrower. A submission whose acknowledgement never arrived has
+    no venue id either, so after a restart it cannot be attributed to this run
+    -- the coordinator opens a recovery for it rather than letting it vanish,
+    whether or not an `AmbiguousOrderSubmission` was raised. And a fill observed
+    before its acknowledgement lives only in the unmatched-update buffer, which
+    expires; on a venue that carries the id, that update would have matched by
+    label instead.
     """
 
     #: The settlement currency a consumer usually selects from ``get_balance``.

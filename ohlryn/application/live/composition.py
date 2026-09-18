@@ -39,6 +39,7 @@ from ohlryn.application.live.shared_config import SharedStrategyConfig
 from ohlryn.application.live.tick import TickHandler
 from ohlryn.application.live.verified import require_verified
 from ohlryn.live import IExchange, Secret
+from ohlryn.live.exchange.declarations import VenueDeclarationError, VenueDeclarations
 from ohlryn.strategy import IStrategy
 from ohlryn.strategy.loader import (
     DiagnosticStatus,
@@ -64,6 +65,16 @@ class LiveComposition:
     config: LiveRunConfig
     venue: IExchange
     venue_reference: str
+    #: What the connector declares about itself, read once from the delegate
+    #: before it is wrapped. Carried rather than re-read so that every
+    #: assembly decision holds the same answer and a malformed declaration is
+    #: refused here rather than wherever its consumer happens to run.
+    #:
+    #: Replacing ``venue`` with `dataclasses.replace` does not replace this, and
+    #: it cannot be derived from ``venue`` to compensate: the field holds the
+    #: *delegate's* declarations, and ``venue`` may be the read-only view, which
+    #: carries none of them. A replacement venue needs its own read.
+    declarations: VenueDeclarations
     strategies: tuple[TickHandler, ...]
     gate: OrderGateDecision
     #: What the connector said about the endpoint it opened: ``True`` on a
@@ -88,7 +99,20 @@ def compose_live_run(config: LiveRunConfig) -> LiveComposition:
             token_cache_path=_token_cache_path(config),
         )
         _validate_execution_policies(delegate, config.strategies)
-        _validate_dynamic_universe(delegate, config)
+        # Read here, where the venue first exists, so a malformed declaration is
+        # refused while the run is still being assembled rather than when
+        # whichever consumer happens to run first reaches it.
+        #
+        # Translated because a declaration that means nothing is a fault in a
+        # third-party connector, which is what `LivePluginError` is for and what
+        # `_venue` already wraps construction faults in. Left raw it reaches the
+        # command line as a traceback, which tells an operator that Ohlryn is
+        # broken rather than that their connector is.
+        try:
+            declarations = VenueDeclarations.of(delegate)
+        except (VenueDeclarationError, AttributeError) as exc:
+            raise LivePluginError(f"live connector {reference!r} declares {exc}") from exc
+        _validate_dynamic_universe(declarations, delegate, config)
         strategies = tuple(_strategy(declaration, config) for declaration in config.strategies)
         # Held against the run that verified it while the strategies are still
         # importable from the same workspace they were resolved in.
@@ -96,7 +120,7 @@ def compose_live_run(config: LiveRunConfig) -> LiveComposition:
         _validate_account_leverage(
             config.strategies,
             strategies,
-            _account_leverage_ceiling(delegate, config.account.max_leverage),
+            _account_leverage_ceiling(declarations, config.account.max_leverage),
         )
     gate = decide_order_gate(
         account_id=venue_settings.exchange,
@@ -110,6 +134,7 @@ def compose_live_run(config: LiveRunConfig) -> LiveComposition:
         venue_reference=reference,
         strategies=strategies,
         gate=gate,
+        declarations=declarations,
         testnet_confirmed=_testnet_confirmation(delegate),
     )
 
@@ -145,18 +170,22 @@ def _validate_execution_policies(
             )
 
 
-def _validate_dynamic_universe(venue: IExchange, config: LiveRunConfig) -> None:
+def _validate_dynamic_universe(
+    declarations: VenueDeclarations, venue: IExchange, config: LiveRunConfig
+) -> None:
     declared = [
         shared.strategy_id for shared in config.strategies if shared.instrument_universe is not None
     ]
-    if declared and not venue.INSTRUMENT_CATALOG_SUPPORTED:
+    if declared and not declarations.instrument_catalog_supported:
         raise LiveConfigError(
             f"venue {venue.name!r} does not publish the authoritative instrument catalog "
             f"required by dynamic universe strategy {declared[0]!r}"
         )
 
 
-def _account_leverage_ceiling(venue: IExchange, configured: float | None) -> float | None:
+def _account_leverage_ceiling(
+    declarations: VenueDeclarations, configured: float | None
+) -> float | None:
     """The ceiling this run is held to, from the venue first and the config second.
 
     Where the venue states one, that is the limit and the config may only
@@ -171,7 +200,7 @@ def _account_leverage_ceiling(venue: IExchange, configured: float | None) -> flo
     the run proceed with the misunderstanding intact.
     """
 
-    venue_ceiling = type(venue).MAX_ACCOUNT_LEVERAGE
+    venue_ceiling = declarations.max_account_leverage
     if venue_ceiling is None:
         return configured
     if configured is None:
@@ -321,7 +350,14 @@ def _venue(
             f"live connector {reference!r} accepted venue.testnet and reports it is not "
             "on a testnet endpoint"
         )
-    absent = missing_credentials(venue, credentials)
+    try:
+        absent = missing_credentials(venue, credentials)
+    except (VenueDeclarationError, AttributeError) as exc:
+        # The earliest declaration read on this path, and it had no handler:
+        # a connector whose `REQUIRED_CREDENTIALS` means nothing reached the
+        # command line as a traceback. Same translation as the read below,
+        # because it is the same kind of fault.
+        raise LivePluginError(f"live connector {reference!r} declares {exc}") from exc
     if absent:
         raise LiveConfigError(
             f"venue {venue.name!r} requires the credentials {list(absent)}, "

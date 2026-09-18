@@ -222,30 +222,33 @@ async def test_a_resting_order_blocks_the_plan_rather_than_being_ignored() -> No
 
 
 def test_one_account_cannot_be_planned_twice_at_once(tmp_path: Path) -> None:
-    with AllocationAccountLock(tmp_path, _FINGERPRINT):
+    with AllocationAccountLock(_FINGERPRINT, root=tmp_path):
         # 둘을 동시에 돌리면 운영자가 두 계획 중 어느 것이 계좌의 상태인지
         # 가를 수 없다. 기다리게 하지 않고 거절한다.
         with pytest.raises(AllocationRunInProgress):
-            with AllocationAccountLock(tmp_path, _FINGERPRINT):
+            with AllocationAccountLock(_FINGERPRINT, root=tmp_path):
                 pass
 
 
 def test_two_accounts_do_not_wait_for_each_other(tmp_path: Path) -> None:
-    with AllocationAccountLock(tmp_path, "a" * 64), AllocationAccountLock(tmp_path, "b" * 64):
+    with (
+        AllocationAccountLock("a" * 64, root=tmp_path),
+        AllocationAccountLock("b" * 64, root=tmp_path),
+    ):
         pass
 
 
 def test_the_lock_is_released_for_the_next_run(tmp_path: Path) -> None:
-    with AllocationAccountLock(tmp_path, _FINGERPRINT):
+    with AllocationAccountLock(_FINGERPRINT, root=tmp_path):
         pass
-    with AllocationAccountLock(tmp_path, _FINGERPRINT):
+    with AllocationAccountLock(_FINGERPRINT, root=tmp_path):
         pass
 
 
 def test_a_fingerprint_that_is_not_a_directory_name_is_refused(tmp_path: Path) -> None:
     # 상태 루트 밖으로 걸어 나가는 값을 디렉터리 이름으로 쓰지 않는다.
     with pytest.raises(ValueError, match="directory name"):
-        AllocationAccountLock(tmp_path, "../escape")
+        AllocationAccountLock("../escape", root=tmp_path)
 
 
 # ---- 문서와 CLI ---------------------------------------------------------
@@ -528,7 +531,7 @@ async def test_the_lock_is_held_before_the_connection_is_opened(tmp_path: Path) 
     def probe(moment: str):
         def second_run_tries_to_start() -> None:
             try:
-                with AllocationAccountLock(state, _FINGERPRINT):
+                with AllocationAccountLock(_FINGERPRINT):
                     pass
             except AllocationRunInProgress:
                 refused_at.append(moment)

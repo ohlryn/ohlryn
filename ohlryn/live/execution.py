@@ -22,6 +22,7 @@ from ohlryn.live.errors import (
     InvalidClientOrderIdentity,
 )
 from ohlryn.live.exchange.base import IExchange, UnsupportedOperation
+from ohlryn.live.exchange.declarations import VenueDeclarations
 from ohlryn.live.instruments import InstrumentSymbols
 from ohlryn.live.models import (
     ExchangeOrder,
@@ -123,6 +124,10 @@ class LiveExecutionError(Exception):
 
 class DuplicateOrderError(LiveExecutionError):
     """Raised when a client order id is already owned by the coordinator."""
+
+
+class ShortSellingUnsupported(LiveExecutionError):
+    """Raised when an intent would open a short on a venue that cannot hold one."""
 
 
 class UnknownOrderError(LiveExecutionError):
@@ -457,28 +462,53 @@ class LiveExecutionCoordinator:
         clock: Clock | None = None,
         risk_manager: RiskManager | None = None,
         instrument_symbols: InstrumentSymbols | None = None,
+        declarations: VenueDeclarations | None = None,
     ) -> None:
         # `getattr` with the same default `IExchange` declares, because this
         # class is typed against the contract but not every caller subclasses
         # it -- a duck-typed exchange is a venue that carries a client order
         # id, which is every venue but the one that says otherwise.
-        if not getattr(type(exchange), "CLIENT_ORDER_ID_SUPPORTED", True):
-            # Refused here rather than at the first submission. This class
-            # registers an order under the id it chose before calling the
-            # venue, and finds its own resting orders by it afterwards -- so a
-            # venue that stores no such id is not a venue it can drive, and
-            # discovering that mid-submission leaves an order recorded with no
-            # terminal event while the venue may or may not hold one.
-            #
-            # Not refused at assembly: a connector like this is perfectly
-            # usable for reading an account, and for an order path that does
-            # not key by a chosen identifier. What cannot work is this
-            # coordinator over that venue, which is what this says.
-            raise LiveExecutionError(
-                f"{type(exchange).__name__} stores no client order id, and this coordinator "
-                "identifies every order by one; it cannot drive this venue"
-            )
         self._exchange = exchange
+        # A venue that stores no client order id is driven, not refused. The
+        # id this class keys its own book by is *local* -- it is chosen before
+        # the venue is called and it is what a checkpoint, a lock and every
+        # lookup here use. Only sending it is optional, and `_find_order`
+        # already falls back to the venue's own id for an update that carries
+        # no label.
+        #
+        # What is lost is not "this venue cannot be driven", but it is not
+        # nothing either: a venue that stores the id rejects a second order
+        # carrying one it has seen, and that backstop is gone. `DuplicateOrderError`
+        # below is an in-process check against `self._orders`, which a restart
+        # restores from the checkpoint, so re-submitting the same intent is
+        # still refused; and one process at a time holds a runtime directory.
+        # What neither covers is two *independently configured* processes on one
+        # account -- separate runtime directories, or an allocation submission
+        # beside a live driver -- where nothing downstream rejects the second
+        # order. One account, one live process, until that is closed.
+        #
+        # Narrower, and handled: a submission whose acknowledgement never
+        # arrived has no venue id either, so `recover` cannot attribute it and
+        # opens a recovery for it instead of dropping it; and a fill seen
+        # before its acknowledgement rides the unmatched-update buffer, which
+        # expires, where a labelled venue would have matched it outright.
+        # Taken from the caller where there is one, because `exchange` here may
+        # be the read-only view rather than the connector: that view subclasses
+        # `IExchange`, carries none of the delegate's declarations, and so
+        # answers the permissive default for all six. A run with orders disabled
+        # cannot write, so nothing is lost today -- but a coordinator whose
+        # answers depend on how its venue was wrapped is the shape of the defect
+        # this record exists to remove, not one to leave in it.
+        declarations = declarations or VenueDeclarations.of(exchange)
+        self._sends_client_order_id = declarations.client_order_id_supported
+        # Declared by the venue, enforced here, and nowhere earlier. `can_short`
+        # defaults to true on a strategy, so refusing at assembly would turn
+        # every strategy that never shorts into one this venue cannot run --
+        # which is why `ohlryn/backtest/engine/assembly.py` says the account's
+        # short permission is deliberately not checked there. The declaration
+        # has to meet an intent that is actually a short, and this is the only
+        # place that sees both.
+        self._venue_can_short = declarations.short_selling_supported
         self._repository = repository
         self._event_sink = event_sink
         self._policy = policy or ExecutionPolicy()
@@ -601,6 +631,25 @@ class LiveExecutionCoordinator:
                 raise DuplicateOrderError(
                     f"client order id is already managed: {intent.client_order_id}"
                 )
+            # Selling is not shorting. What makes an intent a short is that it
+            # *opens* exposure by selling -- the driver says which, and says it
+            # rather than leaving it to be inferred (`driver.py` builds an entry
+            # with `StrategyRisk.INCREASE` and an exit with `DECREASE`). Reading
+            # `side is SELL` alone would refuse every exit from a long position,
+            # which is most of what a cash account does.
+            #
+            # Refused before the order is registered, so nothing is recorded as
+            # submitting that was never sent, and the caller is told rather than
+            # left to find an empty response.
+            if (
+                not self._venue_can_short
+                and intent.side is OrderSide.SELL
+                and intent.logical_risk is StrategyRisk.INCREASE
+            ):
+                raise ShortSellingUnsupported(
+                    f"{type(self._exchange).__name__} holds no short position, and this intent "
+                    f"opens one by selling {intent.symbol}"
+                )
             now = require_utc_datetime(self._clock.now(), "execution clock now")
             order = _ManagedOrder(
                 intent=intent,
@@ -623,7 +672,12 @@ class LiveExecutionCoordinator:
                     side=intent.side.value,
                     order_type=intent.order_type.value,
                     amount=intent.amount,
-                    client_order_id=intent.client_order_id,
+                    # Omitted for a venue that would not store it. Sending one
+                    # anyway would hand back an identity from this call that no
+                    # later read carries, which is worse than not sending it.
+                    client_order_id=(
+                        intent.client_order_id if self._sends_client_order_id else None
+                    ),
                     price=intent.price,
                     params=(
                         None
@@ -662,13 +716,31 @@ class LiveExecutionCoordinator:
         update = self._canonical_order(update)
         order = self._find_order(update)
         if order is None:
+            # Any status, not only the two fill ones. For a venue that carries
+            # the chosen label this gate barely mattered: an order is registered
+            # under its label *before* the venue is called, so a mid-flight
+            # update matched by label and never reached here. A venue that
+            # stores no label has neither a label nor an `order_id` yet, so an
+            # acknowledgement that loses a race to its own terminal update --
+            # `CANCELED`, `REJECTED`, `EXPIRED` -- used to be dropped here and
+            # the order went on being counted as live exposure.
+            #
+            # Widening cannot mis-attribute: `_replay_unmatched_updates` matches
+            # strictly on `order_id`, and the symbol comparison below is only a
+            # gate on whether to hold the update at all.
+            #
+            # Only widened for a venue that carries no label. On one that does,
+            # an unmatched update is somebody else's order -- another strategy,
+            # another process, a manual order on the same instrument -- and
+            # holding all of it would mean a durable checkpoint write per piece
+            # of foreign chatter. There the narrow gate is right for the reason
+            # above: this coordinator's own orders match by label.
             if (
                 update.order_id
-                and update.status
-                in {
-                    OrderStatus.PARTIALLY_FILLED,
-                    OrderStatus.FILLED,
-                }
+                and (
+                    not self._sends_client_order_id
+                    or update.status in {OrderStatus.PARTIALLY_FILLED, OrderStatus.FILLED}
+                )
                 and any(
                     not pending.status.is_terminal
                     and self._instrument_symbols.correlation_key(pending.intent.symbol)
@@ -748,7 +820,9 @@ class LiveExecutionCoordinator:
         due_client_ids = [
             order.intent.client_order_id
             for order in self._orders.values()
-            if not order.status.is_terminal and order.deadline <= current
+            if not order.status.is_terminal
+            and order.deadline <= current
+            and self._can_ask_the_venue_about(order)
         ]
         for client_order_id in due_client_ids:
             order = self._orders.get(client_order_id)
@@ -882,6 +956,26 @@ class LiveExecutionCoordinator:
             )
             if recovered_order.order_id:
                 self._client_id_by_order_id[recovered_order.order_id] = intent.client_order_id
+            elif (
+                recovered_order.status is ExecutionStatus.SUBMITTING
+                and not self._sends_client_order_id
+            ):
+                # This order was written to the checkpoint and the process
+                # stopped before the venue answered. On a venue that carries the
+                # chosen label the snapshot below still finds it -- the label is
+                # on the order. On one that does not, there is nothing to match
+                # it by: no label was sent and no venue id came back, so the
+                # snapshot cannot be attributed and this coordinator can neither
+                # observe nor cancel it.
+                #
+                # No exception was raised, so no `AmbiguousOrderSubmission`
+                # recovery was opened for it. Open one here. A live order that
+                # nobody owns has to be loud.
+                self._append_event(
+                    recovered_order,
+                    ExecutionEventKind.RECOVERY_REQUIRED,
+                    severity=ExecutionEventSeverity.WARNING,
+                )
 
         if self._pending_events:
             await self._save_and_flush()
@@ -1015,7 +1109,12 @@ class LiveExecutionCoordinator:
         await self._exchange.cancel_order(
             symbol=order.intent.symbol,
             order_id=order.order_id,
-            client_order_id=order.intent.client_order_id,
+            # Omitted for the same reason the submission omits it, and it has to
+            # be omitted in both places or the venue is one this coordinator can
+            # open a position on and never close: a venue that stores no such id
+            # refuses one here too, and this call is the way out of a resting
+            # order.
+            client_order_id=(order.intent.client_order_id if self._sends_client_order_id else None),
         )
 
     def checkpoint(self) -> ExecutionCheckpoint:
@@ -1029,6 +1128,29 @@ class LiveExecutionCoordinator:
             pending_events=tuple(self._pending_events),
             position_event_sequence=self._position_event_sequence,
         )
+
+    def _can_ask_the_venue_about(self, order: _ManagedOrder) -> bool:
+        """Whether this order can be named to the venue at all.
+
+        Reconciliation asks the venue about an order, which needs an identifier
+        the venue answers to. An order that has a venue id always has one; one
+        that does not is still fine on a venue that stores the chosen label,
+        because that label went out with the submission.
+
+        Neither holds for an order checkpointed before a no-label venue
+        answered: no label was sent and no venue id came back. Asking anyway
+        means calling `get_order` with nothing to ask by, and a connector that
+        refuses that aborts the whole tick -- every other order's reconciliation
+        with it, on every symbol, on every tick, because this order can never
+        leave the book.
+
+        This does not make it terminal. `recover` is explicit that absence of
+        evidence never becomes cancellation, and that holds here: the order is
+        unowned, not known to be gone. It was announced as `RECOVERY_REQUIRED`
+        when it was restored, and an operator resolves it against the account.
+        """
+
+        return order.order_id is not None or self._sends_client_order_id
 
     def _find_order(self, update: ExchangeOrder) -> _ManagedOrder | None:
         if update.client_order_id and update.client_order_id in self._orders:

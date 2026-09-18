@@ -47,7 +47,18 @@ account-level wire flag일 뿐입니다. safety admission, 설정 limit, halt co
 `logical_risk`를 사용합니다. 따라서 one-way primary `OPEN`/`ADD`/`REDUCE`/`CLOSE`는
 다른 전략이나 수동 활동이 상쇄한 venue net을 전략 청산이 키우는 경우에도 항상
 `reduce_only=false`인 일반 signed order입니다. 명시적인 account-level protective
-order만 `reduce_only=true`를 씁니다. 선택적 strategy `tag`는 snapshot, checkpoint,
+order만 `reduce_only=true`를 씁니다.
+
+`logical_risk`는 **숏과 매도를 가르는 것**이기도 합니다. `SHORT_SELLING_SUPPORTED
+= False`를 선언한 거래소 — 현금 주식 계좌 — 에서는 `submit()`이 `SELL`이면서
+`INCREASE`인 intent를 `ShortSellingUnsupported`로 거절합니다. 주문이 장부에
+등록되기 전, 거래소를 부르기 전입니다. 계좌가 들고 있는 것을 파는 것은
+`DECREASE`라 영향받지 않습니다 — 그런 계좌가 하는 일의 대부분이 그것이고,
+side만 보면 롱 포지션의 모든 청산이 막힙니다. 이 거절은 확정적이므로(보낸 것도
+존재하는 것도 없습니다) 운영자 명령은 `short_selling_unsupported` 사유와 함께
+`rejected`로 보고합니다. 불확실한 제출이 아닙니다.
+
+선택적 strategy `tag`는 snapshot, checkpoint,
 event, projection된 trade order까지 보존되며 public order observation도 세 필드를
 모두 노출합니다.
 

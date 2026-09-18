@@ -49,6 +49,8 @@ from ohlryn.live import (
     Secret,
     TimeInForce,
 )
+from ohlryn.live.exchange.declarations import VenueDeclarationError
+from ohlryn.live.exchange.declarations import declared as declared_by
 from ohlryn.models.trade import OrderType
 
 # Held by an authorization rather than accepted as an argument, so an
@@ -131,7 +133,15 @@ def missing_credentials(venue: IExchange, credentials: Mapping[str, Secret]) -> 
     what makes it answerable without a network.
     """
 
-    return tuple(sorted(name for name in venue.REQUIRED_CREDENTIALS if name not in credentials))
+    # One declaration, not the whole record. Building the record here would make
+    # a credential check fail on a malformed `MARGIN_SUPPORTED`, and this
+    # function's whole virtue is being answerable on its own.
+    required = declared_by(venue, "REQUIRED_CREDENTIALS", ())
+    if not isinstance(required, tuple) or not all(type(name) is str for name in required):
+        raise VenueDeclarationError(
+            f"{type(venue).__name__}.REQUIRED_CREDENTIALS must be a tuple of strings"
+        )
+    return tuple(sorted(name for name in required if name not in credentials))
 
 
 class ReadOnlyExchange(IExchange):

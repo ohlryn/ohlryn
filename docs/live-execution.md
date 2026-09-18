@@ -107,7 +107,19 @@ limits, and halt convergence use `logical_risk`. A primary one-way
 `OPEN`/`ADD`/`REDUCE`/`CLOSE` is therefore always an ordinary signed order with
 `reduce_only=false`, even when closing one strategy grows the venue's net after
 other strategies or manual activity have offset it. Only an explicit
-account-level protective order uses `reduce_only=true`. The optional strategy
+account-level protective order uses `reduce_only=true`.
+
+`logical_risk` is also what tells a short from a sale. A venue declaring
+`SHORT_SELLING_SUPPORTED = False` — a cash equity account — has `submit()`
+refuse an intent that is `SELL` **and** `INCREASE`, with
+`ShortSellingUnsupported`, before the order is registered and before the venue
+is called. Selling what the account holds is `DECREASE` and is untouched, which
+is most of what such an account does; reading the side alone would refuse every
+exit from a long. The refusal is definitive — nothing was sent and nothing
+exists — so an operator command reports it `rejected` with the reason
+`short_selling_unsupported`, never as an uncertain submission.
+
+The optional strategy
 `tag` is preserved through snapshots, checkpoints, events, and projected
 trade orders; the public order observation exposes all three fields.
 

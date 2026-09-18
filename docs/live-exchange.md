@@ -421,7 +421,43 @@ of them the run halts its own entries.
 the three US markets — NASDAQ, NYSE and AMEX. It is a cash account, and it
 declares what that means rather than absorbing it: `MAX_ACCOUNT_LEVERAGE` is
 `1`, `MARGIN_SUPPORTED` and `SHORT_SELLING_SUPPORTED` are `False`, and Ohlryn
-enforces all three.
+enforces all three — each where it can actually be enforced, which is not one
+place. The leverage ceiling is refused at assembly, because a declared leverage
+sizes every order and discovering it per candle would walk the whole run and
+report a strategy that never traded. Margin mode is refused before the runner
+binds an account, because that call does not exist on a venue with no margin.
+
+**Short selling is refused when an intent is actually a short**, in
+`LiveExecutionCoordinator.submit`, and not at assembly: a strategy's `can_short`
+defaults to true, so refusing on the declaration would reject every strategy
+that never shorts. What makes an intent a short is that it *opens* exposure by
+selling — the driver marks an entry `INCREASE` and an exit `DECREASE` — so
+selling shares the account holds is unaffected, which is most of what a cash
+account does.
+
+### What a venue declares, and where each declaration is enforced
+
+Six declarations, and they are not all constraints. Three forbid something and
+so produce a refusal; two say what the venue offers, which changes what this
+framework does rather than turning anything away; one is what a connector needs
+before it can be built at all. **The enforcement point differs on purpose** — a
+ceiling that sizes every order cannot wait until the first order, and a refusal
+that depends on what an intent actually is cannot happen at assembly. What does not
+differ is how a declaration is *read*: `VenueDeclarations.of(venue)` reads all
+six, from wherever the connector declares them, and refuses a malformed one
+rather than letting it become the permissive default.
+
+| Declaration | Kind | Enforced at | Why there |
+|---|---|---|---|
+| `REQUIRED_CREDENTIALS` | requirement | composition | Answerable without a network, so a missing key is a refusal before the run, not at the first authenticated call |
+| `INSTRUMENT_CATALOG_SUPPORTED` | facility | composition | A dynamic universe has no source on a venue that publishes no catalog |
+| `MAX_ACCOUNT_LEVERAGE` | constraint | assembly | The ceiling sizes every order; discovering it at entry means the whole run was sized against the wrong number |
+| `MARGIN_SUPPORTED` | constraint | before the runner binds margin | A one-time account binding. `False` means the call does not exist here, not that it may be skipped |
+| `SHORT_SELLING_SUPPORTED` | constraint | order submission | `can_short` defaults true on a strategy, so refusing on the declaration would reject every strategy that never shorts |
+| `CLIENT_ORDER_ID_SUPPORTED` | facility | order submission and cancellation | Both, or the coordinator can open a position it cannot close |
+
+A connector declares these as `ClassVar`s, and an instance-level declaration is
+honoured too — the reader does not care where they are, which is the point.
 
 ### Placing an order
 
@@ -442,13 +478,57 @@ That is also why the live candle driver does not run against this venue yet. It
 decides which resting orders are its own by `client_order_id`, and every order
 here would share the same empty one.
 
-The connector declares this: `CLIENT_ORDER_ID_SUPPORTED` is `False`. That is
-not a refusal to read the account — it says which *order machinery* can drive
-this venue. `LiveExecutionCoordinator` keys its whole order book by an
-identifier it chose, registers an order under that key before calling the
-venue, and finds its own resting orders by it afterwards, so it refuses a venue
-that stores no such id when it is built rather than when an order is submitted.
-An order path that identifies orders by the venue's own id is unaffected.
+The connector declares this: `CLIENT_ORDER_ID_SUPPORTED` is `False`, and it
+says what the venue *stores* rather than what can drive it.
+`LiveExecutionCoordinator` drives this venue. The id it keys its own book by is
+local — chosen before the venue is called, and what its checkpoints, locks and
+lookups all use — so the declaration only stops that id from being *sent*, and
+`_find_order` falls back to the venue's own id for an update that carries no
+label.
+
+**What a venue like this costs is real: it removes a backstop.** A venue that
+stores the caller's id rejects a second order carrying one it has already seen.
+
+Ohlryn's own defences cover most of the same ground. A runtime directory is held
+by one process at a time, a restart restores the order book from its checkpoint
+so re-submitting the same intent is refused in-process, and an allocation run
+will not plan at all while the account shows a resting order.
+
+What the exchange covered and these did not was **two independently configured
+processes on one account** — two live documents with their own runtime
+directories, or an allocation submission running beside a live driver. Each held
+a different lock and neither could see the other.
+
+That is now closed on this machine. A venue that can name its account is locked
+by the account rather than by any directory a document names, at
+`~/.ohlryn/accounts/<fingerprint>/account.lock`, which a live run and an
+allocation command both take. **Only a run that can place an order takes it** —
+one with `runtime.orders` disabled cannot write, so locking it would refuse a
+monitoring run or a read-only smoke test beside a live driver and buy nothing. The path comes from the account alone on purpose:
+a lock under a configured directory cannot stop two documents that disagree
+about that directory, which is the accident it exists to prevent. A venue that
+cannot name an account keeps exactly the protection it had.
+
+A run refused by it exits 2 with `another Ohlryn process is already acting on
+this account` — `AccountInUse` from `ohlryn.application.accounts` — the same
+shape as the runtime-directory refusal; an allocation command raises
+`AllocationRunInProgress` over the same file, because "an allocation run is
+already going" is what an operator of *that* command needs to read. Set
+`OHLRYN_ACCOUNT_LOCK_ROOT` to move the lock tree — machine state rather than
+document configuration, because a path a document could name is a path two
+documents could disagree about, which is the accident the lock exists for.
+
+**Two hosts are still two processes.** `flock` is a kernel lock on one machine.
+An account reached from two machines needs a lock those machines share, and this
+is not one. A submission interrupted mid-flight also remains something an
+operator resolves against the account.
+
+The rest is narrower. A submission whose acknowledgement never arrived has no
+venue id either, so after a restart it cannot be attributed to this run; the
+coordinator raises a recovery for it rather than letting it vanish, whether or
+not an `AmbiguousOrderSubmission` was raised. And a fill observed before its
+acknowledgement lives only in the unmatched-update buffer, which expires — on a
+venue that carries the id, that update would have matched by label instead.
 
 **A write is never retried on the network.** A read that times out can be asked
 again for nothing; an order that times out may already be resting, and asking

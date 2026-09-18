@@ -416,12 +416,19 @@ def _print_help(parser: argparse.ArgumentParser) -> int:
 
 
 def _live_boundary_errors() -> tuple[type[BaseException], ...]:
-    """Every refusal a caller can cause while assembling or running live."""
+    """Every refusal a caller can cause while assembling or running live.
 
+    `AccountInUse` is listed rather than made a `LiveApplicationError`: it is
+    raised by `ohlryn.application.accounts`, which the allocation commands share
+    and which therefore must not depend on the live package's error tree. The
+    boundary is the place that already knows about both.
+    """
+
+    from ohlryn.application.accounts import AccountInUse
     from ohlryn.application.live.errors import LiveApplicationError
     from ohlryn.backtest._validation import SpecValidationError
 
-    return (LiveApplicationError, SpecValidationError)
+    return (AccountInUse, LiveApplicationError, SpecValidationError)
 
 
 def _report_manifest(path: Path) -> int:

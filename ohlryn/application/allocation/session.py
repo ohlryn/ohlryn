@@ -103,7 +103,11 @@ async def plan_account[ResultT](
         # Taken before the connection is opened, not merely before the account
         # is read: two runs of one account otherwise both mint a token and both
         # write the same cache file before either discovers the other.
-        with AllocationAccountLock(request.state_directory, connector.account_fingerprint):
+        #
+        # The lock is deliberately *not* under any directory this document
+        # names. Two documents disagreeing about that directory is the accident
+        # it exists to prevent -- see `ohlryn.application.accounts`.
+        with AllocationAccountLock(connector.account_fingerprint):
             await connector.initialize()
             reader = KisAllocationReader(
                 client=connector,
