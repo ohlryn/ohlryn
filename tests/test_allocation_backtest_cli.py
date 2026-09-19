@@ -154,7 +154,16 @@ def test_a_named_metric_set_reaches_the_allocation_engine_too(
 def test_the_axes_an_allocation_run_never_opened_are_declined_not_zeroed(
     tmp_path: Path,
 ) -> None:
-    """리밸런스는 왕복 거래가 아니다. 빈 체결 원장으로 보고하면 '한 번도 거래 안 함'이 된다."""
+    """현금 포트폴리오에 없는 축만 거절한다 — 거래는 이제 그 축이 아니다.
+
+    이 테스트는 2026-09-19 까지 `trades` 도 `NOT_APPLICABLE` 로 고정하고
+    있었고 그 근거가 "리밸런스는 왕복 거래를 닫지 않는다" 였다. 엔진이
+    종목별 체결을 기록하게 되면서 그것이 틀렸음이 드러났다 — 아무것도 없는
+    데서 열려 아무것도 없는 데로 닫힌 보유가 정확히 왕복 거래다.
+
+    남는 둘은 여전히 없다: 레버리지가 없으니 강제 청산이 없고, 세션 가격에
+    비중을 채우니 수락·거절될 주문이 없다.
+    """
 
     from ohlryn.backtest.allocation.report import project_allocation_run
     from ohlryn.backtest.allocation.run import execute, load_strategy, read_request
@@ -167,7 +176,11 @@ def test_the_axes_an_allocation_run_never_opened_are_declined_not_zeroed(
         reporting_currency="USD",
     )
 
-    assert model.trades_availability.state is DatasetState.NOT_APPLICABLE
+    # 열린 축이다. 이 런은 두 종목을 끝까지 들고 있어 닫힌 왕복이 없는데,
+    # **비어 있는 것과 축이 없는 것은 다르다** — 전자는 "이 전략은 아무것도
+    # 청산하지 않았다" 라는 측정값이고 후자는 "여기엔 측정할 것이 없다" 다.
+    assert model.trades_availability.state is DatasetState.PRESENT
+    assert model.trades == ()
     assert model.liquidations_availability.state is DatasetState.NOT_APPLICABLE
     assert model.orders_availability.state is DatasetState.NOT_APPLICABLE
     # 지분은 실제로 있다.
@@ -181,7 +194,14 @@ def test_the_axes_an_allocation_run_never_opened_are_declined_not_zeroed(
 def test_one_report_does_not_answer_the_same_question_two_ways(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """generic-summary 가 '거래 0건' 이라고 하면서 trade-quality 는 '해당 없음' 이면 안 된다."""
+    """한 리포트가 같은 질문에 두 가지로 답하면 안 된다.
+
+    이 테스트는 `trades` 가 축 자체로 없던 시절에 쓰였고, 그때 지킬 것은
+    "요약은 0 건이라고 하고 trade-quality 는 해당 없음이라고 한다" 를 막는
+    것이었다. 이제 축이 열렸으므로 지킬 것이 뒤집힌다 — 어느 쪽도 "해당
+    없음" 이라고 말하면 안 된다. 두 축은 여전히 없고, 그 둘은 그렇게 말해야
+    한다.
+    """
 
     from ohlryn.cli import main
 
@@ -201,10 +221,12 @@ def test_one_report_does_not_answer_the_same_question_two_ways(
     )
     out = capsys.readouterr().out
 
-    # 0 건이 아니라 축 자체가 없다. 같은 리포트의 trade-quality 는 이미
-    # not_applicable 이라고 답하고 있었다.
-    assert "trade_count        not_applicable" in out
-    assert "no round-trip trade" in out
+    # 거래는 측정된다. 0 건이라도 그것은 측정값이다.
+    assert "trade_count" in out
+    assert "trade_count        not_applicable" not in out
+    assert "no round-trip trade" not in out, "없어진 축을 아직 없다고 말한다"
+    # 정말 없는 둘은 여전히 그렇게 말한다.
+    assert "no leverage" in out or "liquidation" in out
 
 
 def test_no_report_keeps_the_answer_and_drops_the_summary(
@@ -242,10 +264,38 @@ def test_an_output_root_is_answered_rather_than_ignored(
     )
 
     out = capsys.readouterr().out
-    # 어디에 쓸지 물은 운영자에게 아무것도 안 쓴다고 답한다. 같은 사실을
-    # 두 문장으로 두 스트림에 말하지 않고 한 번만 말한다.
+    # 어디에 쓸지 물은 운영자는 이제 어디에 썼는지를 답으로 받는다. 이
+    # 테스트는 2026-09-19 까지 그 반대를 고정했고, 그때의 정답은 "아무것도
+    # 안 쓴다고 **말은 한다**" 였다 -- 플래그를 조용히 무시하지 않는 것이
+    # 지킬 것이었기 때문이다. 이제 지킬 것은 실제로 쓰는 것이다.
+    assert "no run artifact was written" not in out
+    assert "--output went unused" not in out
+    assert "run_id: " in out and "artifact: " in out
+
+    published = next((tmp_path / "runs").glob("*/manifest.json")).parent
+    assert (published / "data" / "equity.jsonl").exists()
+
+    # 그리고 쓴 것을 이 레포의 독자가 다시 읽는다. 쓸 수는 있고 읽을 수는
+    # 없는 영수증은 영수증이 아니다.
+    from ohlryn.backtest import ArtifactReader, DatasetState
+
+    model = ArtifactReader().read(published)
+    assert model.equity_availability.state is DatasetState.PRESENT
+    assert model.trades_availability.state is DatasetState.PRESENT
+    assert model.source.reporting_currency == "USD"
+
+
+def test_without_an_output_root_the_run_still_says_it_left_nothing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """어디에 쓸지 묻지 않았어도 남긴 것이 없다는 사실은 그대로다."""
+
+    from ohlryn.cli import main
+
+    assert main(["backtest", "--config", str(_document(tmp_path))]) == 0
+
+    out = capsys.readouterr().out
     assert out.count("no run artifact was written") == 1
-    assert "--output went unused" in out
     assert not (tmp_path / "runs").exists()
 
 

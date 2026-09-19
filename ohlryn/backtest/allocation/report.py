@@ -16,10 +16,12 @@ and reports anyway.
 
 What an allocation run does not have, it declines rather than reports as zero:
 
-- **trades** are `NOT_APPLICABLE`. A rebalance moves weights; it opens and
-  closes no round trip, so there is no win rate and no holding period to
-  measure. Reported as an empty but present dataset it would read as "this
-  strategy traded nothing", which is the opposite of what happened.
+- **trades** are present. This said the opposite until 2026-09-19 -- "a
+  rebalance moves weights; it opens and closes no round trip" -- and that was
+  wrong. The engine prices every symbol it moves and now records the result, so
+  a symbol carried from nothing back to nothing is exactly a round trip, and
+  `ohlryn.backtest.allocation.trades` pairs them. A run can still report fewer
+  trades than it holds: a symbol the target keeps is carried, not closed.
 - **liquidations** are `NOT_APPLICABLE`. This is a cash portfolio with no
   leverage and nothing to force-close.
 - **orders** are `NOT_APPLICABLE`. The engine fills a target weight at a
@@ -32,6 +34,7 @@ operator comparing two frequencies is comparing exactly that.
 from __future__ import annotations
 
 from ohlryn.backtest.allocation.models import AllocationRun
+from ohlryn.backtest.allocation.trades import round_trips
 from ohlryn.backtest.reporting import (
     CanonicalReportModel,
     CostRecord,
@@ -39,9 +42,9 @@ from ohlryn.backtest.reporting import (
     DatasetState,
     EquityPoint,
     ReportSourceIdentity,
+    TradeResult,
 )
 
-_NO_TRADES_REASON = "an allocation run rebalances weights and closes no round-trip trade"
 _NO_LIQUIDATIONS_REASON = "an allocation run holds a cash portfolio that cannot be force-closed"
 _NO_ORDERS_REASON = "an allocation run fills a target weight at a session price, forming no order"
 
@@ -59,6 +62,29 @@ def project_allocation_run(
     """Read a finished allocation run as a report model, writing nothing."""
 
     present = DatasetAvailability(DatasetState.PRESENT)
+    trades = tuple(
+        TradeResult(
+            trade_id=f"{run_id}-trade-{index:06d}",
+            identity_kind="canonical",
+            strategy_id=None,
+            instrument_id=trade.instrument_id,
+            # Long only: this engine has no way to open a short, and the venue
+            # declaration that says so is enforced on the live side.
+            side="long",
+            opened_at=trade.opened_at,
+            closed_at=trade.closed_at,
+            quantity=trade.quantity,
+            gross_pnl=trade.gross_pnl,
+            net_pnl=trade.net_pnl,
+            initial_quantity=trade.initial_quantity,
+            initial_entry_price=trade.initial_entry_price,
+            # Omitted rather than zeroed: this engine declares no stop, and a
+            # zero would read as one placed at zero.
+            initial_stop_loss=None,
+            entry_execution_price=trade.entry_execution_price,
+        )
+        for index, trade in enumerate(round_trips(run.rebalances))
+    )
     equity = tuple(
         EquityPoint(timestamp=record.date.to_pydatetime(), equity=float(record.equity))
         for record in run.equity_curve.itertuples()
@@ -76,8 +102,8 @@ def project_allocation_run(
         source=ReportSourceIdentity.unpublished(run_id, reporting_currency=reporting_currency),
         equity=equity,
         equity_availability=present,
-        trades=(),
-        trades_availability=DatasetAvailability(DatasetState.NOT_APPLICABLE, _NO_TRADES_REASON),
+        trades=trades,
+        trades_availability=present,
         costs=costs,
         costs_availability=present,
         liquidations=(),

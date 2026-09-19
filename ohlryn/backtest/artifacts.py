@@ -81,6 +81,7 @@ class RunManifest:
     schema_version: int = field(init=False, default=RUN_ARTIFACT_SCHEMA_VERSION)
     engine_version: str = field(init=False, default=__version__)
     spec_fingerprint: str = field(init=False)
+    reporting_currency: str = field(init=False)
 
     def __post_init__(self) -> None:
         run_id = _require_run_id(self.run_id)
@@ -118,6 +119,13 @@ class RunManifest:
         object.__setattr__(self, "schedule_fingerprints", schedule_fingerprints)
         object.__setattr__(self, "series_fingerprints", series_fingerprints)
         object.__setattr__(self, "spec_fingerprint", spec.fingerprint())
+        # Asked of the spec once, here, and written into the artifact. The
+        # reader used to reach into `spec.account.settlement_currency` for it,
+        # which is only there on a candle spec -- so it had to revive the spec
+        # as a `BacktestSpec` to reach it, and an allocation run could not be
+        # read at all. Recorded as a fact instead of derived by a reader that
+        # would have to know which engine wrote this.
+        object.__setattr__(self, "reporting_currency", spec.reporting_currency)
 
     @property
     def spec_snapshot(self) -> Mapping[str, Any]:
@@ -233,6 +241,7 @@ class RunArtifact:
             "engine_version": self.manifest.engine_version,
             "spec": _thaw_json(self.manifest.spec_snapshot),
             "spec_fingerprint": self.manifest.spec_fingerprint,
+            "reporting_currency": self.manifest.reporting_currency,
             "strategy_fingerprints": _thaw_json(self.manifest.strategy_fingerprints),
             "data_fingerprints": _thaw_json(self.manifest.data_fingerprints),
             "schedule_fingerprints": _thaw_json(self.manifest.schedule_fingerprints),

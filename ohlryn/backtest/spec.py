@@ -439,10 +439,11 @@ class SpecProvenance:
 class RunSpec(Protocol):
     """What a run artifact's manifest needs from whatever specified the run.
 
-    Deliberately three answers and not a base class. `BacktestSpec` is a large
-    resolved configuration and an allocation run has nothing like it; what the
-    manifest does with a spec is fingerprint it, snapshot it into the artifact,
-    and ask what it owes provenance for.
+    Deliberately a handful of answers and not a base class. `BacktestSpec` is a
+    large resolved configuration and an allocation run has nothing like it;
+    what the manifest does with a spec is fingerprint it, snapshot it into the
+    artifact, ask what it owes provenance for, and ask what currency its numbers
+    are in.
     """
 
     def fingerprint(self) -> str: ...
@@ -450,6 +451,17 @@ class RunSpec(Protocol):
     def snapshot(self) -> Mapping[str, Any]: ...
 
     def copy(self) -> RunSpec: ...
+
+    @property
+    def reporting_currency(self) -> str:
+        """The currency this run's numbers are in.
+
+        A read-only property rather than a bare annotation: one spec carries it
+        as a field and the other derives it, and a Protocol *variable* is taken
+        to be settable, which a derived one is not. Declared this way both
+        satisfy it.
+        """
+        ...
 
     def provenance(self) -> SpecProvenance: ...
 
@@ -547,22 +559,24 @@ class BacktestSpec:
     def canonical_json_bytes(self) -> bytes:
         """Return the exact canonical bytes used by snapshots and fingerprints."""
 
-        try:
-            return json.dumps(
-                self._canonical_snapshot(),
-                sort_keys=True,
-                separators=(",", ":"),
-                allow_nan=False,
-            ).encode()
-        except SpecValidationError:
-            raise
-        except (TypeError, ValueError) as exc:
-            raise SpecValidationError("fingerprint JSON serialization failed") from exc
+        return spec_canonical_json_bytes(self._canonical_snapshot())
 
     def copy(self) -> BacktestSpec:
         """Rehydrate an exact detached copy from this spec's owned snapshot schema."""
 
         return BacktestSpec(**self.snapshot())
+
+    @property
+    def reporting_currency(self) -> str:
+        """The currency this run's numbers are in.
+
+        Asked of the spec rather than read off `account.settlement_currency` by
+        a caller. The reader used to reach through the spec's own data model for
+        it, which only works while every run is a candle run -- the same reach
+        `SpecProvenance` removed from the coverage check.
+        """
+
+        return cast(AccountSpec, self.account).settlement_currency
 
     def provenance(self) -> SpecProvenance:
         """The strategies and instruments this run must carry fingerprints for."""
@@ -1126,6 +1140,7 @@ __all__ = [
     "RunSpec",
     "SpecProvenance",
     "freeze_spec_mapping",
+    "spec_canonical_json_bytes",
     "plain_spec_mapping",
     "MarkPolicySpec",
     "MarginPolicy",
@@ -1134,6 +1149,34 @@ __all__ = [
     "StrategyConfig",
     "TradingCalendarSpec",
 ]
+
+
+def spec_canonical_json_bytes(value: object) -> bytes:
+    """The one byte form a run spec is fingerprinted from.
+
+    One function because a second spelling of "canonical" gives two digests for
+    one document, and there was one: `AllocationSpec` reached for
+    `reporting.canonical_json_bytes`, which appends a newline and passes
+    `ensure_ascii=False`. A spec fingerprinted through that one and verified
+    through this one disagrees by a byte.
+
+    The reader depends on this being a function of the payload alone. That is
+    what lets it check a stored fingerprint against stored bytes without
+    reviving the spec into whichever class wrote it -- and therefore without
+    needing to know which class that was.
+    """
+
+    try:
+        return json.dumps(
+            value,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode()
+    except SpecValidationError:
+        raise
+    except (TypeError, ValueError) as exc:
+        raise SpecValidationError("fingerprint JSON serialization failed") from exc
 
 
 def freeze_spec_mapping(value: Mapping[str, Any]) -> Mapping[str, Any]:

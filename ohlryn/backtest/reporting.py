@@ -18,7 +18,6 @@ from ohlryn.backtest.artifacts import (
     _ORDERING_KEYS,
     ArtifactDataset,
     ArtifactDatasetState,
-    RunManifest,
     _compute_artifact_content_fingerprint,
     _freeze_json,
     _freeze_record_sequence,
@@ -26,7 +25,7 @@ from ohlryn.backtest.artifacts import (
     _thaw_json,
     _validate_dataset_records,
 )
-from ohlryn.backtest.spec import AccountSpec, BacktestSpec, SpecValidationError
+from ohlryn.backtest.spec import SpecValidationError, spec_canonical_json_bytes
 
 GENERIC_REPORT_SCHEMA_VERSION = 1
 # The reader's own vocabulary, deliberately not the writer's: this is the set of
@@ -52,6 +51,7 @@ _V1_MANIFEST_KEYS = {
     "schema_version",
     "spec",
     "spec_fingerprint",
+    "reporting_currency",
     "strategy_fingerprints",
     "datasets",
 }
@@ -475,28 +475,33 @@ def _read_v1(
         raise SpecValidationError("run artifact content fingerprint does not match manifest")
 
     run_id = _require_string(manifest["run_id"], "run artifact run_id")
-    created_at = _parse_utc(manifest["created_at"], "run artifact created_at")
+    _parse_utc(manifest["created_at"], "run artifact created_at")
     engine_version = _require_string(
         manifest["engine_version"],
         "run artifact engine_version",
     )
+    # Checked against the stored bytes rather than against a revived object.
+    #
+    # This used to do `BacktestSpec(**payload)` -- "whatever ran, it was a
+    # candle run" -- and an allocation artifact died on the first key. The
+    # revival existed only to recompute the fingerprint, and the fingerprint is
+    # a function of the payload alone (`spec_canonical_json_bytes`), so the same
+    # check is available without knowing which engine wrote this. No
+    # discriminator, no registry, no builder: the reader stopped needing to know.
+    #
+    # Nothing else is lost. Line 474 already recomputed the content fingerprint
+    # over this whole manifest, so these bytes are proven unchanged since they
+    # were written -- and they were validated then. Re-running write-time
+    # validation over bytes that cannot have moved checks nothing new.
     spec_payload = _require_mapping(manifest["spec"], "run artifact spec")
-    spec = BacktestSpec(**cast(Any, _thaw_json(spec_payload)))
-    validated_manifest = RunManifest(
-        run_id=run_id,
-        created_at=created_at,
-        spec=spec,
-        strategy_fingerprints=_require_mapping(
-            manifest["strategy_fingerprints"],
-            "run artifact strategy_fingerprints",
-        ),
-        data_fingerprints=_require_mapping(
-            manifest["data_fingerprints"],
-            "run artifact data_fingerprints",
-        ),
+    stored_spec_fingerprint = _require_string(
+        manifest["spec_fingerprint"], "run artifact spec_fingerprint"
     )
-    if manifest["spec_fingerprint"] != validated_manifest.spec_fingerprint:
+    recomputed = hashlib.sha256(spec_canonical_json_bytes(_thaw_json(spec_payload))).hexdigest()
+    if stored_spec_fingerprint != recomputed:
         raise SpecValidationError("run artifact spec_fingerprint does not match spec")
+    _require_mapping(manifest["strategy_fingerprints"], "run artifact strategy_fingerprints")
+    _require_mapping(manifest["data_fingerprints"], "run artifact data_fingerprints")
 
     descriptors = _require_mapping(manifest["datasets"], "run artifact datasets")
     # Unknown names are refused for the reason the equity record keys are
@@ -547,7 +552,9 @@ def _read_v1(
         artifact_content_fingerprint=content_fingerprint,
         manifest_fingerprint=hashlib.sha256(manifest_bytes).hexdigest(),
         engine_version=engine_version,
-        reporting_currency=cast(AccountSpec, spec.account).settlement_currency,
+        reporting_currency=_require_string(
+            manifest["reporting_currency"], "run artifact reporting_currency"
+        ),
     )
     equity = _read_v1_equity(payloads["equity"])
     trades = _read_v1_trades(payloads["trades"])

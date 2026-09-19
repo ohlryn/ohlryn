@@ -204,14 +204,25 @@ with nothing to force-close, and orders, for a loop that fills a target weight a
 a session price. Commissions are present, because the engine charges them per
 rebalance and comparing two frequencies is comparing exactly that.
 
-### What it does not write
+### What it writes
 
-**No run artifact yet.** `--output` is answered rather than ignored: the command
-says nothing is published and writes nothing. A report model is built from result
-ledgers, but an artifact additionally attests them, and `RunManifest.spec` is
-typed to the candle `BacktestSpec`. Widening it is a change to the artifact
-contract and to every reader of it. Until then `ohlryn report` has no allocation
-artifact to read, and no second format is invented in the meantime.
+**`--output` publishes a run artifact**, the same one a candle run writes and
+the same one `ohlryn report` opens. Without the flag the command still says it
+left nothing behind, because a run that kept no receipt is a run nothing can be
+pointed at afterwards.
+
+Provenance is read off the engine rather than supplied: the prices it actually
+loaded, one digest per symbol, and the strategy source that decided the weights.
+That is what stops an artifact's datasets and the fingerprints attesting them
+coming from two different runs.
+
+Two datasets say they do not apply rather than reporting zero — this engine
+forms no order to be accepted or rejected, and holds a cash portfolio with
+nothing to force-close. **Trades are not among them.** A symbol carried from
+nothing back to nothing is a round trip, and
+`ohlryn.backtest.allocation.trades` pairs the fills into one. A run can still
+report fewer trades than it holds: a symbol the target keeps is carried, not
+closed, so an allocation run that never drops a name closes nothing.
 
 ## Outside this loop
 

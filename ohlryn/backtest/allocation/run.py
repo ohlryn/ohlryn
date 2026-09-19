@@ -202,8 +202,15 @@ def load_price_data(request: AllocationBacktestRequest) -> dict[str, pd.DataFram
     return frames
 
 
-def execute(request: AllocationBacktestRequest, strategy: IAllocationStrategy) -> AllocationRun:
-    """Walk the history this document names."""
+def build(request: AllocationBacktestRequest, strategy: IAllocationStrategy):
+    """The loop this document configures, before it has walked anything.
+
+    Separate from `execute` because publishing reads provenance off the engine
+    -- the prices it actually loaded, the strategy it actually held -- and an
+    engine that has been discarded cannot be asked. The candle side states the
+    same reason: datasets and provenance must not be able to come from two
+    different runs.
+    """
 
     return AllocationBacktester(
         strategy=strategy,
@@ -214,7 +221,13 @@ def execute(request: AllocationBacktestRequest, strategy: IAllocationStrategy) -
         frequency=request.frequency,
         execution_mode=request.execution_mode,
         params=request.strategy_params,
-    ).run()
+    )
+
+
+def execute(request: AllocationBacktestRequest, strategy: IAllocationStrategy) -> AllocationRun:
+    """Walk the history this document names."""
+
+    return build(request, strategy).run()
 
 
 #: Said once, on one stream, from one place. The fact is the run's own -- it
@@ -264,6 +277,7 @@ def _weights(weights: Mapping[str, float]) -> str:
 
 
 __all__ = [
+    "build",
     "UNPUBLISHED_NOTE",
     "AllocationBacktestError",
     "AllocationBacktestRequest",

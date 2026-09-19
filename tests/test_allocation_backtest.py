@@ -160,11 +160,22 @@ def golden_scenarios() -> dict[str, dict[str, Any]]:
     }
 
 
-def run_scenario(name: str) -> AllocationRun:
+def scenario_engine(name: str) -> AllocationBacktester:
+    """The loop a scenario configures, before it has walked anything.
+
+    Separate from `run_scenario` because publishing reads provenance off the
+    engine -- the prices it loaded, the strategy it held -- and an engine that
+    ran and was discarded cannot be asked.
+    """
+
     scenario = golden_scenarios()[name]
     return AllocationBacktester(
         strategy=Rotation(), price_data=scenario["prices"], **scenario["arguments"]
-    ).run()
+    )
+
+
+def run_scenario(name: str) -> AllocationRun:
+    return scenario_engine(name).run()
 
 
 def observed(run: AllocationRun) -> dict[str, Any]:

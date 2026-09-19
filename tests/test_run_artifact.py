@@ -1206,6 +1206,8 @@ def test_a_manifest_refuses_a_spec_that_only_has_the_right_method_names() -> Non
     from ohlryn.backtest.spec import RunSpec, SpecProvenance
 
     class LooksCloseEnough:
+        reporting_currency = "USDT"
+
         def fingerprint(self) -> str:
             return "f" * 64
 

@@ -899,21 +899,29 @@ def _report_boundary_errors() -> tuple[type[BaseException], ...]:
 def _run_allocation_backtest(args: argparse.Namespace, document: dict) -> int:
     """The other engine: a portfolio walked through rebalances, not a candle loop."""
 
+    from ohlryn.backtest.allocation.artifact import (
+        AllocationArtifactError,
+        publish_allocation_run,
+    )
     from ohlryn.backtest.allocation.report import project_allocation_run
     from ohlryn.backtest.allocation.run import (
         UNPUBLISHED_NOTE,
         AllocationBacktestError,
+        build,
         describe,
-        execute,
         load_strategy,
         read_request,
     )
+    from ohlryn.backtest.allocation.spec import AllocationSpec
     from ohlryn.backtest.report_render import render
 
     try:
         request = read_request(document, data_override=args.data)
         strategy = load_strategy(request)
-        run = execute(request, strategy)
+        # Built rather than executed, because publishing reads provenance off
+        # the engine and an engine that ran and was discarded cannot be asked.
+        engine = build(request, strategy)
+        run = engine.run()
     except AllocationBacktestError as exc:
         print(f"allocation backtest error: {exc}", file=sys.stderr)
         return 2
@@ -935,10 +943,36 @@ def _run_allocation_backtest(args: argparse.Namespace, document: dict) -> int:
         for line in render(args.renderer, model, args.report or []):
             print(line)
     print("")
-    # One sentence for one fact. An operator who passed `--output` is told that
-    # flag went unused in the same breath, rather than reading the same thing
-    # twice in two wordings on two streams.
-    print(UNPUBLISHED_NOTE + (" (--output went unused)" if args.output is not None else ""))
+    if args.output is None:
+        # One sentence for one fact, and it is still true when nothing was
+        # asked for: this run left no receipt, so nothing can be pointed at
+        # afterwards as evidence of it.
+        print(UNPUBLISHED_NOTE)
+        return 0
+    try:
+        published = publish_allocation_run(
+            engine,
+            run,
+            spec=AllocationSpec(
+                strategy=request.strategy_name,
+                universe=tuple(sorted(engine._price_data)),
+                initial_capital=request.initial_capital,
+                commission_rate=request.commission_rate,
+                slippage_rate=request.slippage_rate,
+                frequency=str(request.frequency),
+                execution_mode=str(request.execution_mode),
+                reporting_currency=request.reporting_currency,
+                params=request.strategy_params,
+            ),
+            output_root=args.output,
+            run_id=args.run_id,
+            created_at=args.created_at,
+        )
+    except AllocationArtifactError as exc:
+        print(f"allocation backtest error: {exc}", file=sys.stderr)
+        return 2
+    print(f"run_id: {published.artifact.manifest.run_id}")
+    print(f"artifact: {published.artifact_path}")
     return 0
 
 

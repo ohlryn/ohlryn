@@ -18,8 +18,12 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from ohlryn.backtest.reporting import canonical_json_bytes
-from ohlryn.backtest.spec import SpecProvenance, freeze_spec_mapping, plain_spec_mapping
+from ohlryn.backtest.spec import (
+    SpecProvenance,
+    freeze_spec_mapping,
+    plain_spec_mapping,
+    spec_canonical_json_bytes,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,9 +64,18 @@ class AllocationSpec:
         }
 
     def fingerprint(self) -> str:
-        """A deterministic digest of the snapshot, the same way a candle spec does it."""
+        """A deterministic digest of the snapshot, the same way a candle spec does it.
 
-        return hashlib.sha256(canonical_json_bytes(self.snapshot())).hexdigest()
+        Literally the same way now. This used to reach for
+        `reporting.canonical_json_bytes`, which appends a newline and passes
+        `ensure_ascii=False` -- a second spelling of "canonical", which the
+        reporting module's own docstring warns gives two digests for one
+        document. A spec written through one and verified through the other
+        disagrees by a byte, and the artifact reader verifies through the
+        spec one.
+        """
+
+        return hashlib.sha256(spec_canonical_json_bytes(self.snapshot())).hexdigest()
 
     def copy(self) -> AllocationSpec:
         """A detached copy rehydrated from this spec's own snapshot."""

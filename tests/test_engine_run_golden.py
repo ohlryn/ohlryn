@@ -93,12 +93,18 @@ _CASES: dict[str, dict[str, object]] = {
 # cases above are byte-identical over that change: their registries declare
 # `multiplier: 1`, and a one-unit contract is what the engine assumed before it
 # was told. The new case is the first run on a contract worth more than one unit.
+# 2026-09-19, on the manifest recording `reporting_currency`. Every case moves,
+# and every case moves for the same reason: one key was added to the manifest,
+# so the content fingerprint over it changed. The datasets are byte-identical.
+# The reader used to reach `spec.account.settlement_currency` for this, which
+# meant reviving the stored spec as a `BacktestSpec` -- "whatever ran, it was a
+# candle run" -- and an allocation artifact died on the first key.
 _EXPECTED_DIGESTS: dict[str, str] = {
-    "contract_multiplier": "96edda932f4a8aa25d00abb8d33e75881061ffabb79ed0236b350e48cb80b895",
-    "levered_liquidation": "d74eb0fdf25cc1868d459533fd7c1804a217719c87dddbe284b49cd44f97cf0e",
-    "scale_in": "ff44d8464db38a2d39749536eb442667a355cafbb9f2d2e732fbda1840a40643",
-    "short_round_trip": "89302d1d29b6be0b72764b0e5df45b150254bd04577bf449d69a2d6ce89eb3e4",
-    "signal_entry_and_exit": "7e04b001e5996f19ce3b8515592345685511b4614e28f3117fa134ac2ff5770f",
+    "contract_multiplier": "d58141b05bcb74ba3f81a92524542f993aa0f74cfc1cad768a4b99f4d51112f4",
+    "levered_liquidation": "f8b1c738383a1e3527357a0abee9183f0b1ab601f991cb88992ad18134496e05",
+    "scale_in": "fca42a6e7abfb8199ff0ae50562af59a308cb2262df872487578400e0af9ed5c",
+    "short_round_trip": "8ced84be84560d29ceab7b3bb4bde7a22e1ac9f5c0f6c04d30c8aeaf9e68b721",
+    "signal_entry_and_exit": "c2c666f078e4c88bcf65f2810e13340ab1193720bebabf4527efa52ee7ff4547",
 }
 
 
