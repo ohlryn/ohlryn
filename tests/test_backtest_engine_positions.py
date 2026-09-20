@@ -348,3 +348,32 @@ def test_partial_reduce_slippage_is_denominated_in_stake_dollars(
         assert order.slippage / (order.stake_amount * leverage) == pytest.approx(slippage_rate)
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("ensemble", [False, True])
+@pytest.mark.parametrize("side", [PositionSide.LONG, PositionSide.SHORT])
+def test_exit_notional_above_entry_cost_still_only_reduces_quantity(ensemble, side):
+    async def exercise():
+        manager = (
+            make_epm(strategy_weights={"A": 1.0})
+            if ensemble
+            else PositionManager(1000.0, 0.0, 0.0, MarketType.CRYPTO, InMemoryRepository())
+        )
+        strategy = {"strategy_id": "A"} if ensemble else {}
+        await manager.open_position("BTC/USDT", side, 100.0, TS, 100.0, **strategy)
+        # Exit-value 180 exceeds entry cost 100, but buys/sells only 0.6 of 1.
+        reduced = await manager.adjust_position("BTC/USDT", -180.0, 300.0, TS, **strategy)
+        assert reduced.position_effect is PositionEffect.REDUCE
+        remaining = manager.get_position("BTC/USDT", **strategy)
+        assert remaining.current_amount == pytest.approx(0.4)
+        assert remaining.current_stake_amount == pytest.approx(40.0)
+        assert remaining.pnl == pytest.approx(120.0 * side.value)
+        assert manager.get_used_margin() == pytest.approx(40.0)
+        # At the new price it takes 120 to exhaust the remaining 0.4 quantity.
+        closed = await manager.adjust_position("BTC/USDT", -120.0, 300.0, TS, **strategy)
+        assert closed.position_effect is PositionEffect.CLOSE
+        assert manager.get_position("BTC/USDT", **strategy) is None
+        assert remaining.current_amount == 0
+        assert remaining.current_stake_amount == 0
+
+    asyncio.run(exercise())

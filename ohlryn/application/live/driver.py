@@ -911,6 +911,27 @@ class LiveStrategyDriver:
     # ---- one instrument, one tick ----------------------------------------
 
     @property
+    def price_instrument_ids(self) -> tuple[str, ...]:
+        """Live prices needed before fills; held positions are added by the runner.
+
+        Ranking reads candle prices across its universe and live prices only
+        for chosen entries. Ordinary strategies need their trading instruments
+        even while flat. A universe refresh drops obsolete selections here.
+        """
+
+        if not self._ranks:
+            return self._instrument_ids
+        return tuple(
+            sorted(
+                {
+                    candidate.pair
+                    for candidate in self._selected_candidates
+                    if candidate.pair in self._instrument_ids
+                }
+            )
+        )
+
+    @property
     def instrument_ids(self) -> tuple[str, ...]:
         """The instruments this driver trades, sorted as the backtest sorts pairs."""
 

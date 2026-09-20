@@ -257,8 +257,10 @@ class Trade:
                 order.avg_price * order.amount
             )
             self.current_amount += order.amount
-            self.current_stake_amount += order.stake_amount
             self.current_average_price = total_value / self.current_amount
+            self.current_stake_amount = (
+                self.current_average_price * self.current_amount * self.multiplier / self.leverage
+            )
             self.fees += order.fees
             self.slippage += order.slippage
             if order.is_filled:
@@ -275,7 +277,10 @@ class Trade:
             order.realized_pnl = realized_pnl
             self.pnl += realized_pnl
             self.current_amount -= order.amount
-            self.current_stake_amount -= order.stake_amount
+            # Remaining cost follows the entry basis, independent of exit proceeds.
+            self.current_stake_amount = (
+                avg_price * self.current_amount * self.multiplier / self.leverage
+            )
             self.fees += order.fees
             self.slippage += order.slippage
             if order.is_filled:
@@ -295,7 +300,9 @@ class Trade:
             order.realized_pnl = realized_pnl
             self.pnl += realized_pnl
             self.current_amount -= order.amount
-            self.current_stake_amount -= order.stake_amount
+            self.current_stake_amount = (
+                avg_price * self.current_amount * self.multiplier / self.leverage
+            )
             self.fees += order.fees
             self.slippage += order.slippage
             if order.is_filled:

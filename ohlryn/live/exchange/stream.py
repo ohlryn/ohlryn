@@ -175,10 +175,12 @@ class ConnectionManager:
 
         return self._connection_epoch
 
-    async def disconnect(self) -> None:
-        """Close the socket and settle in ``DISCONNECTED``."""
+    async def disconnect(self, *, expected_epoch: int | None = None) -> None:
+        """Close the socket, optionally only if it is still the observed one."""
 
         async with self._connection_lock:
+            if expected_epoch is not None and self._connection_epoch != expected_epoch:
+                return
             if self.websocket:
                 try:
                     await asyncio.wait_for(self.websocket.close(), timeout=2.0)
@@ -683,7 +685,7 @@ class BaseStreamManager(ABC):
                         logger.warning(
                             "connection lost, reconnecting (failure #%d)", reconnect_failures
                         )
-                        reconnected = await self.connection_manager.reconnect(endpoint)
+                        reconnected = await self._reconnect(endpoint)
                         if reconnected:
                             logger.info("reconnected, restoring subscriptions")
                             if await self._on_reconnect():
@@ -705,6 +707,11 @@ class BaseStreamManager(ABC):
                 logger.error("message loop error (failure #%d): %s", handler_failures, exc)
                 if await self._backoff_or_stop(handler_failures):
                     break
+
+    async def _reconnect(self, endpoint: str) -> bool:
+        """Reconnect, allowing a venue to renew credentials before opening a socket."""
+
+        return await self.connection_manager.reconnect(endpoint)
 
     async def _restore_subscriptions(self) -> None:
         """Re-ask for everything the caller registered."""

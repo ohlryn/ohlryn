@@ -21,6 +21,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from ohlryn.live.credentials import Secret
+from ohlryn.live.errors import ExchangeRateLimited
 from ohlryn.live.exchange.binance._rest import (
     BinanceFuturesClient,
     _algo_order_status,
@@ -28,7 +29,7 @@ from ohlryn.live.exchange.binance._rest import (
     _parse_time_in_force,
 )
 from ohlryn.live.exchange.rate_limit import AsyncRateLimiter
-from ohlryn.live.exchange.stream import BaseStreamManager, _loads
+from ohlryn.live.exchange.stream import MAX_CONSECUTIVE_FAILURES, BaseStreamManager, _loads
 from ohlryn.live.models import (
     ExchangeOrder,
     ExchangePositionSide,
@@ -190,6 +191,7 @@ class BinanceStreamManager(BaseStreamManager):
         # to renew its listen key. The manager owns that client, so stopping
         # the manager closes it.
         self._listen_key_client: BinanceFuturesClient | None = None
+        self._listen_key_throttled = False
 
     async def start(self) -> None:
         """Connect to the stream this manager was built for."""
@@ -203,10 +205,8 @@ class BinanceStreamManager(BaseStreamManager):
         client = BinanceFuturesClient(api_key=self.api_key, secret_key=self.secret_key)
         self._listen_key_client = client
         try:
-            resp = await client._request_async("POST", "/fapi/v1/listenKey", signed=True)
-            listen_key = resp["listenKey"]
-            await self._start(f"{self.base_url}{self.PRIVATE_PATH_PREFIX}/{listen_key}")
-        except Exception:
+            await self._start(await self._private_endpoint())
+        except BaseException:
             # Opening the client already opened a session; a start that fails
             # would otherwise leave it open with nothing left to close it.
             await client.close()
@@ -214,16 +214,56 @@ class BinanceStreamManager(BaseStreamManager):
             raise
         self.keepalive_task = asyncio.create_task(self._keepalive(client))
 
+    async def _private_endpoint(self) -> str:
+        assert self._listen_key_client is not None
+        response = await self._listen_key_client._request_async(
+            "POST", "/fapi/v1/listenKey", retry_rate_limit=False
+        )
+        key = response["listenKey"]
+        if not isinstance(key, str) or not key:
+            raise ValueError("Binance returned no usable listen key")
+        return f"{self.base_url}{self.PRIVATE_PATH_PREFIX}/{key}"
+
+    async def _reconnect(self, endpoint: str) -> bool:
+        if self.stream_type != StreamType.PRIVATE:
+            return await super()._reconnect(endpoint)
+        # POST renews a valid key or creates its replacement. Never reconnect
+        # to the key captured when the manager first started: it may be expired.
+        try:
+            endpoint = await self._private_endpoint()
+        except Exception as exc:
+            self._listen_key_throttled = isinstance(exc, ExchangeRateLimited)
+            logger.warning("could not renew private stream credentials (%s)", type(exc).__name__)
+            return False
+        self._listen_key_throttled = False
+        return await self.connection_manager.reconnect(endpoint)
+
+    async def _backoff_or_stop(self, failures: int) -> bool:
+        if self._listen_key_throttled and failures < MAX_CONSECUTIVE_FAILURES:
+            # The REST client also honors Retry-After / IP-ban expiry. Do not
+            # spin on its local refusals while waiting for that window to end.
+            await asyncio.sleep(60)
+            return False
+        return await super()._backoff_or_stop(failures)
+
     async def _keepalive(self, client: BinanceFuturesClient) -> None:
         """Renew the listen key before the venue expires it."""
 
         while self.running:
             await asyncio.sleep(self.LISTEN_KEY_KEEPALIVE_SEC)
+            if not self.running:
+                return
+            epoch = self.connection_epoch
             try:
-                await client._request_async("PUT", "/fapi/v1/listenKey", signed=True)
+                await client._request_async("PUT", "/fapi/v1/listenKey", retry_rate_limit=False)
                 logger.info("listen key keepalive ok")
             except Exception as exc:
-                logger.error("listen key keepalive failed: %s", exc)
+                logger.warning("listen key keepalive failed (%s)", type(exc).__name__)
+                # A failure makes validity unproven, even if TCP is still up.
+                # The message loop alone owns reconnect/retry; a late PUT
+                # failure must not disconnect a socket already replaced.
+                if self.running:
+                    await self.connection_manager.disconnect(expected_epoch=epoch)
 
     async def stop(self) -> None:
         """Stop reading, end the keepalive, and close what it was using."""
@@ -252,6 +292,11 @@ class BinanceStreamManager(BaseStreamManager):
 
     async def _handle_exchange_message(self, data: dict) -> None:
         """Route a frame: a subscription answer, a market push, or an event."""
+
+        if self.stream_type == StreamType.PRIVATE and data.get("e") == "listenKeyExpired":
+            logger.warning("private stream listen key expired; renewing the session")
+            await self.connection_manager.disconnect()
+            return
 
         if "id" in data and ("result" in data or "error" in data):
             request_id = data.get("id")

@@ -77,7 +77,7 @@ def test_trade_add_order_updates_weighted_position_and_partial_reduce_pnl():
     trade.add_order(reduce_order)
 
     assert trade.current_amount == 2.5
-    assert trade.current_stake_amount == 255.0
+    assert trade.current_stake_amount == pytest.approx(800.0 / 3.0)
     assert trade.current_average_price == 106.66666666666667
     assert trade.max_stake_amount == 320.0
     assert trade.pnl == 11.666666666666664

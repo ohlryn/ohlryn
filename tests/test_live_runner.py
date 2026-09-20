@@ -3446,3 +3446,90 @@ def test_a_read_only_run_gives_its_coordinator_the_connectors_declarations(
     assert seen[0] == (False, False), (
         "the coordinator was told the wrapper's permissive defaults, not the connector's"
     )
+
+
+@pytest.mark.parametrize("exchange", ["binance", "bybit"])
+async def test_flat_run_subscribes_its_trading_instruments(tmp_path, monkeypatch, exchange):
+    from unittest.mock import AsyncMock
+
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.runner import LiveApplication
+    from ohlryn.live import BinanceFuturesClient, BybitFuturesClient, Secret, SystemClock
+
+    config = load_live_run_config(_EXAMPLE / "bot.jsonc", runtime_directory=tmp_path / "runtime")
+    composition = compose_live_run(config)
+    client_type = BinanceFuturesClient if exchange == "binance" else BybitFuturesClient
+    client = client_type(api_key=Secret("k"), secret_key=Secret("s"))
+    binding = client.market_stream(["BTC/USDT:USDT"])
+    manager = binding.manager
+    monkeypatch.setattr(manager, "start", AsyncMock())
+    monkeypatch.setattr(manager, "stop", AsyncMock())
+    monkeypatch.setattr(manager.connection_manager, "send_message", AsyncMock())
+    monkeypatch.setattr("ohlryn.application.live.runner.market_stream_binding", lambda *_: binding)
+    application = LiveApplication(composition, clock=SystemClock())
+    await application.run(max_ticks=1)
+    status = await manager.get_subscription_status()
+    expected = list(binding.mark_price_streams.values())
+    assert status["pending"] == expected
+    manager.start.assert_awaited_once()
+    # Pending is not displayed as active until the venue acknowledges it.
+    snapshot = application.current
+    assert snapshot["streams"]["market"]["expected"] == expected
+    assert snapshot["streams"]["market"]["missing_expected"] == expected
+
+
+@pytest.mark.parametrize("exchange", ["binance", "bybit"])
+async def test_selection_changes_keep_held_prices_and_reconnect_only_current_demand(
+    tmp_path,
+    monkeypatch,
+    exchange,
+):
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.runner import LiveApplication
+    from ohlryn.application.live.streams import MarkPriceCache, StreamedPrices
+    from ohlryn.live import BinanceFuturesClient, BybitFuturesClient, Secret, SystemClock
+
+    pairs = ["BTC/USDT:USDT", "ETH/USDT:USDT", "SOL/USDT:USDT"]
+    handler = SimpleNamespace(price_instrument_ids=(pairs[0],), instrument_ids=tuple(pairs))
+    held = []
+    context = SimpleNamespace(ledger=SimpleNamespace(positions=lambda: held))
+    config = load_live_run_config(_EXAMPLE / "bot.jsonc", runtime_directory=tmp_path / "runtime")
+    app = LiveApplication(
+        replace(compose_live_run(config), strategies=(handler,)), clock=SystemClock()
+    )
+    client_type = BinanceFuturesClient if exchange == "binance" else BybitFuturesClient
+    client = client_type(api_key=Secret("k"), secret_key=Secret("s"))
+    binding = client.market_stream(pairs)
+    manager = binding.manager
+    monkeypatch.setattr(manager, "start", AsyncMock())
+    monkeypatch.setattr(manager.connection_manager, "send_message", AsyncMock())
+    app._streamed_prices = StreamedPrices(binding, MarkPriceCache())
+
+    async def confirm():
+        for request_id in list(manager.subscription_manager.pending_subscriptions):
+            await manager.subscription_manager.confirm_subscription(request_id)
+
+    await app._sync_held_prices(context)
+    await confirm()
+    held.append(SimpleNamespace(pair=pairs[0]))
+    handler.price_instrument_ids = (pairs[1],)
+    await app._sync_held_prices(context)
+    await confirm()
+    expected = {binding.mark_price_streams[p] for p in pairs[:2]}
+    assert set((await manager.get_subscription_status())["active"]) == expected
+    await manager._restore_subscriptions()
+    await confirm()
+    assert set((await manager.get_subscription_status())["active"]) == expected
+    held.clear()
+    await app._sync_held_prices(context)
+    await confirm()
+    assert (await manager.get_subscription_status())["active"] == [
+        binding.mark_price_streams[pairs[1]]
+    ]
+    assert app._streamed_prices.expected_streams == (binding.mark_price_streams[pairs[1]],)

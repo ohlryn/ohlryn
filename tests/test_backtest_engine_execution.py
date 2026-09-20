@@ -328,21 +328,8 @@ class _DollarReducingStrategy(_EnterThenExitStrategy):
         return -self.reduce_stake
 
 
-def test_a_reduce_that_would_carry_stake_below_zero_closes_instead():
-    """Quantity and dollar stake drift apart once price moves, so both must gate.
-
-    A reduce is promoted to a full close when the requested quantity exceeds
-    what remains -- but quantity is tracked at each reduce's own execution
-    price while stake is a flat dollar subtraction, so a strategy repeatedly
-    reducing by the same dollar amount while price rises can drain the
-    position's dollar stake to zero and past it long before the quantity
-    check would ever fire. What remained then read as negative stake, and
-    every cost the next order booked read as negative slippage with it.
-    """
-
-    # Six dollar-sized reduces at a steadily rising price: the position's
-    # stake is exhausted by the sixth (100 - 6*20 == -20), well before its
-    # quantity is, so the pre-fix quantity-only gate never caught it.
+def test_repeated_reductions_keep_entry_cost_until_quantity_is_exhausted():
+    """Rising exit prices must not force an early close by draining entry cost."""
     prices = [100.0, 100.0] + [
         200.0 + 50.0 * i for i in range(_DollarReducingStrategy.reduce_count + 1)
     ]
@@ -353,8 +340,8 @@ def test_a_reduce_that_would_carry_stake_below_zero_closes_instead():
     (trade,) = trades
     assert all(order.slippage >= 0 for order in trade.orders)
     assert all(order.stake_amount >= 0 for order in trade.orders)
-    # The would-be sixth reduce is promoted to a close instead of a reduce
-    # that would have carried the position's stake below zero.
     assert [order.position_effect for order in trade.orders] == (
-        [PositionEffect.OPEN] + [PositionEffect.REDUCE] * 4 + [PositionEffect.CLOSE]
+        [PositionEffect.OPEN] + [PositionEffect.REDUCE] * 6 + [PositionEffect.CLOSE]
     )
+    assert trade.current_amount == 0
+    assert trade.current_stake_amount == 0

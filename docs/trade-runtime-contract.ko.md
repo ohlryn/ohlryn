@@ -22,6 +22,18 @@
 - `Trade.add_order()`는 `OPEN`·`ADD`·`REDUCE`·`CLOSE` 주문에 대해 포지션 뷰를
   변경합니다 — 가중평균 갱신, 실현 손익, 성공한 진입/청산 카운터, custom 태그,
   청산 상태 전이를 포함합니다.
+- `ADD`·`REDUCE`·`CLOSE` 이후 `current_stake_amount`는 잔여 진입 원가인
+  `current_average_price * current_amount * multiplier / leverage`입니다.
+  청산 시 저장된 평균가가 양수가 아니면 실현 손익과 동일하게 진입가를 사용합니다.
+  청산 대금은 이 원가에서 차감하지 않으며, 수량이 소진되면 원가는 0입니다.
+  `max_stake_amount`는 보유했던 진입 원가의 최댓값이고 실현 손익·수수료는 별개입니다.
+- `Order.stake_amount`는 기존 생성 경로별 의미를 유지합니다. live 체결과 backtest
+  부분 축소는 체결 명목 금액을 레버리지로 나눈 값이고, backtest 전량 종료는
+  반환되는 진입 원가입니다. 공통 원가 증감량으로 해석하지 않습니다. backtest 축소
+  요청은 체결가 기준 요청 수량이 보유 수량에 도달할 때만 전량 종료로 승격합니다.
+- 기존 거래를 읽을 때는 불일치하는 과거 값도 포함해 저장된 원가를 보존합니다.
+  이 체결 규칙은 저장된 거래를 이관하지 않습니다. 기존 포지션도 이후 추가 진입·축소·
+  종료 체결을 적용할 때만 재계산되며, 기존 저장 데이터 정정은 별도 작업입니다.
 - `Trade.to_dict()` / `Trade.from_dict()`는 legacy 코덱 필드를 보존하고,
   `take_profit_request`가 없을 때 스칼라 `take_profit` 읽기 fallback을
   받아들입니다.

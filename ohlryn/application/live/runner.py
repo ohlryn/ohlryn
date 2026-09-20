@@ -1335,11 +1335,16 @@ class LiveApplication:
         if quotes is None:
             return
         try:
-            await quotes.sync(tuple(trade.pair for trade in context.ledger.positions()))
+            symbols = {trade.pair for trade in context.ledger.positions()}
+            for strategy in self._composition.strategies:
+                symbols.update(
+                    getattr(
+                        strategy, "price_instrument_ids", getattr(strategy, "instrument_ids", ())
+                    )
+                )
+            await quotes.sync(tuple(sorted(symbols)))
         except Exception:
-            logger.exception(
-                "could not update held-position price subscriptions; prices are fetched"
-            )
+            logger.exception("could not update strategy price subscriptions; prices are fetched")
 
     async def _observe_account_if_due(
         self,

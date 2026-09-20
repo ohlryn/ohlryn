@@ -60,7 +60,7 @@ class MarkPriceCache:
         self._allowed: set[str] | None = None
 
     def restrict_to(self, symbols: set[str]) -> None:
-        """Keep pushed prices only for positions using the feed now."""
+        """Keep pushed prices only for instruments using the feed now."""
 
         self._allowed = symbols
         self._prices = {
@@ -120,12 +120,12 @@ class StreamedPrices:
         self._streams.update(binding.mark_price_streams)
 
     async def open(self) -> None:
-        """Leave the socket idle until the account actually holds a position."""
+        """Wait for the runner to supply strategy and held-position demand."""
 
         await self.sync(())
 
     async def sync(self, symbols: Sequence[str]) -> None:
-        """Subscribe to held positions and release streams no longer needed."""
+        """Subscribe to demanded instruments and release streams no longer needed."""
 
         desired = {self._streams[symbol] for symbol in symbols if symbol in self._streams}
         if self._clean_symbol is not None:
@@ -155,7 +155,7 @@ class StreamedPrices:
             manager.add_stream_data_handler(stream, self._on_price)
             await manager.subscribe(stream)
             self._requested.add(stream)
-            logger.info("reading held-position prices from %s", stream)
+            logger.info("reading strategy prices from %s", stream)
 
     async def close(self) -> None:
         if self._started:

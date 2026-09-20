@@ -4160,3 +4160,32 @@ async def test_an_exit_already_working_is_not_asked_for_twice() -> None:
     assert [
         command.intent.logical_risk for command in out if isinstance(command, SubmitOrder)
     ] == []
+
+
+async def test_ordinary_strategy_requests_prices_even_before_it_holds_positions() -> None:
+    frame = candles()
+    driver = await _started(
+        ReplayVenue(frame),
+        frame,
+        _AlwaysEmpty(),
+        instruments=("AAA/USDT:USDT", "ZZZ/USDT:USDT"),
+    )
+    assert driver.price_instrument_ids == ("AAA/USDT:USDT", "ZZZ/USDT:USDT")
+
+
+async def test_ranking_price_demand_tracks_selection_without_subscribing_the_universe() -> None:
+    frame = candles()
+    venue = ReplayVenue(frame)
+    book = _AlwaysEmpty()
+    strategy = type("_OneSelected", (_RankingStrategy,), {"max_open_trades": 1})
+    driver = await _started(
+        venue,
+        frame,
+        book,
+        instruments=("AAA/USDT:USDT", "ZZZ/USDT:USDT"),
+        strategy_type=strategy,
+    )
+    assert driver.price_instrument_ids == ()
+    now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
+    await driver.on_tick(_context(venue, book, now))
+    assert driver.price_instrument_ids == ("ZZZ/USDT:USDT",)

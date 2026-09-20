@@ -819,16 +819,9 @@ class PositionManager:
 
         requested_amount = (stake_amount / execution_price) * trade.leverage / trade.multiplier
 
-        # A reduce larger than the position becomes a full close. Quantity and
-        # stake are tracked independently -- quantity by this reduce's own
-        # execution price, stake by the dollar amount requested -- so they do
-        # not stay proportional once price has moved since entry. Checking
-        # only quantity let a sequence of dollar-sized reduces at a rising
-        # price outrun current_stake_amount before current_amount ever
-        # reached zero, leaving the position's remaining stake negative and
-        # every cost this trade booked afterward signed by that negative
-        # number instead of the executed price gap alone.
-        if requested_amount >= trade.current_amount or stake_amount >= trade.current_stake_amount:
+        # Requested stake is valued at the exit price; remaining cost is valued
+        # at the entry average. Only quantity determines whether this is a close.
+        if requested_amount >= trade.current_amount:
             closed_trade = await self.close_position(
                 trade.pair, price, timestamp, strategy_id=trade.strategy_id
             )

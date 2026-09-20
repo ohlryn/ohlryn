@@ -640,3 +640,23 @@ async def test_two_strategies_may_share_an_instrument_in_one_run(tmp_path: Path)
 
     assert [shared.strategy_id for shared in config.strategies] == ["momentum", "reversion"]
     assert all(shared.instrument_ids == (_PAIR,) for shared in config.strategies)
+
+
+async def test_profitable_partial_exit_keeps_the_remaining_entry_cost(store) -> None:
+    ledger = LivePositionLedger(store)
+    await _fill(ledger, "momentum", quantity=1.0, price=100.0)
+    reduced = await _fill(
+        ledger,
+        "momentum",
+        side=OrderSide.SELL,
+        quantity=0.6,
+        price=300.0,
+        client_order_id="reduce",
+        order_id="reduce",
+    )
+    assert reduced.current_amount == pytest.approx(0.4)
+    assert reduced.current_stake_amount == pytest.approx(40.0)
+    assert reduced.pnl == pytest.approx(120.0)
+    restored = LivePositionLedger(store)
+    await restored.restore()
+    assert restored.position(_PAIR, "momentum").current_stake_amount == pytest.approx(40.0)

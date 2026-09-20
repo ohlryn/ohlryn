@@ -24,6 +24,21 @@ how they behave.
 - `Trade.add_order()` mutates the position view for `OPEN`, `ADD`, `REDUCE`,
   and `CLOSE` orders, including weighted-average updates, realized PnL,
   successful entry/exit counters, custom tags, and exit state transitions.
+- After `ADD`, `REDUCE`, or `CLOSE`, `current_stake_amount` is the remaining
+  entry cost: `current_average_price * current_amount * multiplier / leverage`.
+  An exit uses the entry-price fallback when the stored average is nonpositive,
+  just as realized PnL does. Exit proceeds do not subtract from this cost;
+  exhausting the quantity leaves zero cost. `max_stake_amount` records the
+  highest entry cost held, while realized PnL and fees remain separate.
+- `Order.stake_amount` retains its existing producer-specific meaning: live
+  fills and backtest reductions record executed notional divided by leverage;
+  a backtest full close records released entry cost. It is not a universal
+  cost delta. Backtest reduction requests promote to a full close only when
+  their execution-price quantity reaches the held quantity.
+- Loading an existing trade preserves its serialized cost, including a legacy
+  inconsistent value. These fill rules do not migrate stored trades; an
+  existing position is recalculated only when a subsequent adjustment or
+  close is applied. Correcting existing stored data is a separate operation.
 - `Trade.to_dict()` / `Trade.from_dict()` preserve the legacy codec fields and
   accept the scalar `take_profit` read fallback when `take_profit_request` is
   absent.
