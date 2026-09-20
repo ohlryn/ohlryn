@@ -8,6 +8,8 @@ from dataclasses import dataclass
 class ObservedCosts:
     commission: float | None
     funding: float | None
+    confirmed_commission: float
+    confirmed_funding: float
 
 
 def trade_order(order, costs_known):
@@ -101,18 +103,11 @@ def stats(rows):
     for pnl in pnls:
         streak = streak + 1 if pnl <= 0 else 0
         longest = max(longest, streak)
-    fees = (
-        sum(cost.commission for _, cost in rows)
-        if all(cost.commission is not None for _, cost in rows)
-        else None
-    )
-    funding = (
-        sum(cost.funding for _, cost in rows)
-        if all(cost.funding is not None for _, cost in rows)
-        else None
-    )
-    known = fees is not None and funding is not None
-    total_costs = fees + funding if known else None
+    fees = sum(cost.confirmed_commission for _, cost in rows)
+    funding = sum(cost.confirmed_funding for _, cost in rows)
+    unconfirmed_count = sum(cost.commission is None or cost.funding is None for _, cost in rows)
+    known = unconfirmed_count == 0
+    total_costs = fees + funding
     wins = sum(p > 0 for p in pnls)
     durations = [(t.exit_date - t.entry_date).total_seconds() / 60 for t in trades if t.exit_date]
     count = len(trades)
@@ -123,6 +118,7 @@ def stats(rows):
         "total_costs": total_costs,
         "net_pnl": sum(pnls) - total_costs if known else None,
         "cost_availability": "available" if known else "unavailable",
+        "unconfirmed_cost_trade_count": unconfirmed_count,
         "trade_count": count,
         "win_count": wins,
         "loss_count": count - wins,
@@ -155,6 +151,7 @@ def periods(rows, fmt):
                 "total_costs": values["total_costs"],
                 "net_pnl": values["net_pnl"],
                 "cost_availability": values["cost_availability"],
+                "unconfirmed_cost_trade_count": values["unconfirmed_cost_trade_count"],
                 "trade_count": values["trade_count"],
                 "win_rate": values["win_rate"],
             }
@@ -173,7 +170,7 @@ def performance(rows, all_rows, positions, account, pairs, strategies):
     net = gross = 0
     for trade, cost in rows:
         if known:
-            net += trade.pnl - cost.commission - cost.funding
+            net += trade.pnl - cost.confirmed_commission - cost.confirmed_funding
         gross += trade.pnl
         at = int((trade.exit_date or trade.entry_date).timestamp())
         cumulative[at] = (net, gross)  # combine simultaneous closes; never invent timestamps

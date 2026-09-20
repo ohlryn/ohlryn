@@ -58,6 +58,8 @@ const formatDuration = (minutes: number | null | undefined) => {
 
 const pnlColor = (value: number | null | undefined) => value == null ? 'text-gray-500' : value >= 0 ? 'text-green-400' : 'text-red-400';
 const safeFixed = (value: number | null | undefined, digits = 2) => value == null ? 'Unavailable' : value.toFixed(digits);
+const partialCostScope = (unconfirmed: number | undefined, total: number) =>
+    unconfirmed && unconfirmed > 0 ? `${unconfirmed} of ${total} trades unconfirmed` : null;
 
 export const Performance = () => {
     const { connectionId } = useParams<{ connectionId: string }>();
@@ -437,7 +439,11 @@ export const Performance = () => {
                         <p className="text-sm text-gray-500 mt-0.5">{connection.name} &middot; {connection.url}</p>
                     </div>
                     <div className="flex items-center gap-3">
-                        {costsUnavailable && <p role="status" className="text-sm text-amber-400">Historical costs are unavailable. Showing gross PnL.</p>}
+                        {costsUnavailable && <p role="status" className="text-sm text-amber-400">
+                            {partialCostScope(data?.unconfirmed_cost_trade_count, data?.trade_count ?? 0)
+                                ? `${data?.unconfirmed_cost_trade_count} of ${data?.trade_count} trades have unconfirmed costs. Showing gross PnL.`
+                                : 'Historical costs are unavailable. Showing gross PnL.'}
+                        </p>}
                         <div className="flex gap-1">
                             {(['net', 'gross'] as PnlMode[]).map(mode => (
                                 <button
@@ -701,7 +707,9 @@ export const Performance = () => {
                                             value={safeFixed(totalCosts)}
                                             valueClass={costColorClass(totalCosts)}
                                             icon={<Wallet className="w-4 h-4" />}
-                                            sub={`Comm ${safeFixed(data.total_fees)} / Fund ${safeFixed(totalFundingFee)}`}
+                                            sub={partialCostScope(data.unconfirmed_cost_trade_count, data.trade_count)
+                                                ? `Comm ${safeFixed(data.total_fees)} / Fund ${safeFixed(totalFundingFee)} · Confirmed subtotal · ${partialCostScope(data.unconfirmed_cost_trade_count, data.trade_count)}`
+                                                : `Comm ${safeFixed(data.total_fees)} / Fund ${safeFixed(totalFundingFee)}`}
                                         />
                                     </>
                                 );
@@ -839,6 +847,8 @@ export const Performance = () => {
                                                         <td className="px-4 py-2.5 text-right font-mono text-gray-500">
                                                             {safeFixed(totalCosts)}
                                                             <span className="block text-[10px] text-gray-600">F {safeFixed(totalFundingFee)}</span>
+                                                            {partialCostScope(p.unconfirmed_cost_trade_count, p.trade_count) &&
+                                                                <span className="block text-[10px] text-amber-400">Confirmed subtotal · {partialCostScope(p.unconfirmed_cost_trade_count, p.trade_count)}</span>}
                                                         </td>
                                                     </>);
                                                 })()}
@@ -903,7 +913,10 @@ export const Performance = () => {
                                                     const pnl = displayedPeriodPnl(p, pnlMode);
                                                     const returnPct = periodReturnMap.get(p.period) ?? null;
                                                     return (<>
-                                                        <td className="px-4 py-2 text-gray-300 font-mono">{p.period}</td>
+                                                        <td className="px-4 py-2 text-gray-300 font-mono">{p.period}
+                                                            {partialCostScope(p.unconfirmed_cost_trade_count, p.trade_count) &&
+                                                                <span className="block text-[10px] text-amber-400">Confirmed costs · {partialCostScope(p.unconfirmed_cost_trade_count, p.trade_count)}</span>}
+                                                        </td>
                                                         <td className={`px-4 py-2 text-right font-mono ${pnlColor(pnl)}`}>{formatPnl(pnl)}</td>
                                                         <td className={`px-4 py-2 text-right font-mono ${pnlColor(returnPct)}`}>
                                                             {returnPct == null ? '-' : `${returnPct >= 0 ? '+' : ''}${returnPct.toFixed(2)}%`}

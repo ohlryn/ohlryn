@@ -447,6 +447,50 @@ it('keeps gross PnL visible when historical costs and capital are unavailable', 
 });
 
 
+it('labels a confirmed cost subtotal and its unconfirmed trade scope without inventing net PnL', async () => {
+    mockGetPerformance.mockResolvedValue({
+        ...basePerformanceData,
+        trade_count: 10,
+        total_fees: 7,
+        total_funding_fee: -2,
+        total_costs: 5,
+        net_pnl: null,
+        cost_availability: 'unavailable',
+        unconfirmed_cost_trade_count: 2,
+    });
+    renderPerformance();
+    expect(await screen.findByRole('status')).toHaveTextContent('2 of 10 trades have unconfirmed costs');
+    expect(screen.getByRole('button', { name: 'Net (- Costs)' })).toBeDisabled();
+    expect(screen.getByText('+1000.00')).toBeInTheDocument();
+    expect(screen.getByText('5.00')).toBeInTheDocument();
+    expect(screen.getByText(/Confirmed subtotal · 2 of 10 trades unconfirmed/)).toBeInTheDocument();
+    expect(screen.queryByText('+995.00')).not.toBeInTheDocument();
+});
+
+
+it('marks partial cost coverage in pair and period rows', async () => {
+    mockGetPerformance.mockResolvedValue({
+        ...basePerformanceData,
+        cost_availability: 'unavailable', net_pnl: null,
+        unconfirmed_cost_trade_count: 1,
+        per_pair: [{
+            ...basePerformanceData, pair: 'BTC/USDT:USDT',
+            total_costs: 5, net_pnl: null, unconfirmed_cost_trade_count: 1,
+            long_count: 6, short_count: 4,
+        }],
+        monthly_returns: [{
+            period: '2026-09', pnl: 1000, fees: 7, funding_fee: -2,
+            total_costs: 5, net_pnl: null, trade_count: 10, win_rate: 60,
+            unconfirmed_cost_trade_count: 1,
+        }],
+    });
+    renderPerformance();
+    expect(await screen.findByText('BTC/USDT:USDT')).toBeInTheDocument();
+    expect(screen.getByText('Confirmed subtotal · 1 of 10 trades unconfirmed')).toBeInTheDocument();
+    expect(screen.getByText('Confirmed costs · 1 of 10 trades unconfirmed')).toBeInTheDocument();
+});
+
+
 it('renders reference data without inventing unavailable runtime risk state', async () => {
     mockGetPerformance.mockResolvedValue(basePerformanceData);
     mockGetRiskStatus.mockResolvedValue([makeRiskStatus({

@@ -311,6 +311,8 @@ class TradeCostSnapshot:
     commission: float | None
     commission_status: str
     funding: float
+    confirmed_commission: float
+    confirmed_funding: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -1634,6 +1636,17 @@ def _read_live_trade_snapshot(path: Path) -> tuple[tuple[Trade, TradeCostSnapsho
             )
         rows = connection.execute("SELECT * FROM trades ORDER BY entry_date, id").fetchall()
         trades = [_trade_of(row) for row in rows]
+        owned_costs: dict[int, dict[str, float]] = {}
+        if version >= 3:
+            for row in connection.execute(
+                "SELECT trade_id, event_type, SUM(amount) AS total FROM cost_ledger "
+                "WHERE trade_id IS NOT NULL AND attribution_status = 'owned' "
+                "AND event_type IN ('commission', 'funding_fee') "
+                "GROUP BY trade_id, event_type"
+            ):
+                owned_costs.setdefault(int(row["trade_id"]), {})[str(row["event_type"])] = float(
+                    row["total"]
+                )
         for trade in trades:
             trade.orders = [
                 _order_of(row)
@@ -1649,8 +1662,13 @@ def _read_live_trade_snapshot(path: Path) -> tuple[tuple[Trade, TradeCostSnapsho
                     commission=None,
                     commission_status="not-recorded",
                     funding=float(trade.funding_fee),
+                    confirmed_commission=0.0,
+                    confirmed_funding=0.0,
                 )
             else:
+                confirmed = owned_costs.get(trade.id, {})
+                confirmed_commission = confirmed.get("commission", 0.0)
+                confirmed_funding = confirmed.get("funding_fee", 0.0)
                 jobs = connection.execute(
                     "SELECT status FROM commission_reconcile_jobs WHERE trade_id = ?",
                     (trade.id,),
@@ -1683,6 +1701,8 @@ def _read_live_trade_snapshot(path: Path) -> tuple[tuple[Trade, TradeCostSnapsho
                     commission=commission,
                     commission_status=commission_status,
                     funding=float(trade.funding_fee),
+                    confirmed_commission=confirmed_commission,
+                    confirmed_funding=confirmed_funding,
                 )
             snapshots.append((trade, cost))
         return tuple(snapshots)

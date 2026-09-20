@@ -569,11 +569,10 @@ async def test_unknown_costs_leave_gross_history_and_performance_visible(runtime
         assert response.status_code == 200, response.text
         report = response.json()
         assert report["total_pnl"] == 20 and report["trade_count"] == 1
-        assert (
-            report["total_fees"] is None
-            and report["total_costs"] is None
-            and report["net_pnl"] is None
-        )
+        assert report["total_fees"] == 0
+        assert report["total_costs"] == 0
+        assert report["unconfirmed_cost_trade_count"] == 1
+        assert report["net_pnl"] is None
         assert report["per_pair"][0]["net_pnl"] is None
         assert report["monthly_returns"][0]["net_pnl"] is None
         assert report["cumulative_pnl"] == []
@@ -582,6 +581,69 @@ async def test_unknown_costs_leave_gross_history_and_performance_visible(runtime
         assert report["capital_basis"] == "unavailable"
         assert report["cost_availability"] == "unavailable"
         assert report["availability"]["net_pnl"] == "unavailable"
+
+
+@pytest.mark.asyncio
+async def test_performance_reports_only_owned_cost_events_as_partial_subtotal(runtime):
+    from ohlryn.live import ObservedCostEvent
+
+    path, root, now = runtime
+    await publish_market(root, now)
+    await fill_trade(root, now, close=True, reconcile=False)
+    store = SqliteTradeStore(root / "trades.db")
+    try:
+        jobs = await store.claim_due_commission_jobs(
+            now=now, scheduled_before=now, limit=10, lease=timedelta(minutes=1)
+        )
+        assert len(jobs) == 2
+        confirmed_fill = ObservedCostEvent(
+            exchange="fixture",
+            symbol=jobs[0].symbol,
+            event_type="commission",
+            event_id="one-confirmed-fill",
+            amount=0.4,
+            asset="USDT",
+            event_time=now,
+            order_id=jobs[0].venue_order_id,
+        )
+        await store.complete_commission_reconcile(
+            jobs[0],
+            exchange="fixture",
+            events=[confirmed_fill, confirmed_fill],
+            observed_at=now,
+        )
+        # This legacy scalar is not an exchange-ledger event and cannot enter the subtotal.
+        store._connection.execute("UPDATE trades SET fees = 9")
+        store._connection.commit()
+    finally:
+        store.close()
+
+    async with client_for(path) as client:
+        report = (await client.get("/api/v1/console/performance")).json()
+        assert report["total_fees"] == pytest.approx(0.4)
+        assert report["total_costs"] == pytest.approx(0.4)
+        assert report["unconfirmed_cost_trade_count"] == 1
+        assert report["cost_availability"] == "unavailable"
+        assert report["net_pnl"] is None
+        assert report["per_pair"][0]["total_costs"] == pytest.approx(0.4)
+        assert report["per_pair"][0]["unconfirmed_cost_trade_count"] == 1
+        assert report["monthly_returns"][0]["total_costs"] == pytest.approx(0.4)
+        assert report["monthly_returns"][0]["unconfirmed_cost_trade_count"] == 1
+
+    store = SqliteTradeStore(root / "trades.db")
+    try:
+        await store.complete_commission_reconcile(
+            jobs[1], exchange="fixture", events=[], observed_at=now
+        )
+    finally:
+        store.close()
+    async with client_for(path) as client:
+        complete = (await client.get("/api/v1/console/performance")).json()
+        assert complete["total_costs"] == pytest.approx(0.4)
+        assert complete["unconfirmed_cost_trade_count"] == 0
+        assert complete["cost_availability"] == "available"
+        assert complete["net_pnl"] == pytest.approx(19.6)
+        assert complete["cumulative_pnl"][-1]["pnl"] == pytest.approx(19.6)
 
 
 @pytest.mark.asyncio
@@ -735,26 +797,64 @@ async def test_performance_selection_does_not_depend_on_unrelated_unknown_costs(
                 pnl=-10,
             )
         )
+        confirmed_trade_id = store._connection.execute(
+            "SELECT id FROM trades WHERE pair = 'BTC/USDT:USDT'"
+        ).fetchone()[0]
+        store._connection.executemany(
+            "INSERT INTO cost_ledger (exchange,event_type,event_id,symbol,amount,asset,"
+            "event_time,venue_order_id,trade_id,attribution_status,observed_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            [
+                (
+                    "fixture",
+                    event_type,
+                    event_id,
+                    "BTC/USDT:USDT",
+                    amount,
+                    "USDT",
+                    now.isoformat(),
+                    None,
+                    confirmed_trade_id,
+                    "owned",
+                    now.isoformat(),
+                )
+                for event_type, event_id, amount in (
+                    ("commission", "confirmed-commission", 0.4),
+                    ("funding_fee", "confirmed-funding", -0.1),
+                )
+            ],
+        )
+        store._connection.commit()
     finally:
         store.close()
     async with client_for(path) as client:
         selected = await client.get("/api/v1/console/performance?strategy_id=fixture")
         assert selected.status_code == 200, selected.text
-        assert selected.json()["net_pnl"] == 20
+        assert selected.json()["total_costs"] == pytest.approx(0.3)
+        assert selected.json()["net_pnl"] == pytest.approx(19.7)
         assert selected.json()["available_strategies"] == ["fixture", "other"]
         overall = await client.get("/api/v1/console/performance")
         assert overall.status_code == 200, overall.text
         assert overall.json()["total_pnl"] == 10
+        assert overall.json()["total_costs"] == pytest.approx(0.3)
+        assert overall.json()["unconfirmed_cost_trade_count"] == 1
         assert overall.json()["net_pnl"] is None
-        assert [p["net_pnl"] for p in overall.json()["per_pair"]] == [20, None]
+        assert [p["net_pnl"] for p in overall.json()["per_pair"]] == pytest.approx([19.7, None])
+        assert [p["total_costs"] for p in overall.json()["per_pair"]] == pytest.approx([0.3, 0])
         assert [p["cost_availability"] for p in overall.json()["per_pair"]] == [
             "available",
             "unavailable",
         ]
-        assert [p["net_pnl"] for p in overall.json()["daily_returns"]] == [None, 20]
+        assert [p["net_pnl"] for p in overall.json()["daily_returns"]] == [
+            None,
+            pytest.approx(19.7),
+        ]
+        assert [p["total_costs"] for p in overall.json()["daily_returns"]] == pytest.approx(
+            [0, 0.3]
+        )
         by_pair = await client.get("/api/v1/console/performance?pair=BTC%2FUSDT%3AUSDT")
         assert by_pair.status_code == 200, by_pair.text
-        assert by_pair.json()["net_pnl"] == 20
+        assert by_pair.json()["net_pnl"] == pytest.approx(19.7)
 
 
 @pytest.mark.asyncio
@@ -1268,13 +1368,40 @@ async def test_funding_without_reconciliation_provenance_is_unknown_not_zero(run
     path, root, now = runtime
     await publish_market(root, now)
     await fill_trade(root, now, close=True, reconcile=True, reconcile_funding=False)
+    store = SqliteTradeStore(root / "trades.db")
+    try:
+        trade_id = store._connection.execute("SELECT id FROM trades").fetchone()[0]
+        store._connection.execute(
+            "INSERT INTO cost_ledger (exchange,event_type,event_id,symbol,amount,asset,"
+            "event_time,venue_order_id,trade_id,attribution_status,observed_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                "fixture",
+                "funding_fee",
+                "confirmed-credit",
+                "BTC/USDT:USDT",
+                -0.25,
+                "USDT",
+                now.isoformat(),
+                None,
+                trade_id,
+                "owned",
+                now.isoformat(),
+            ),
+        )
+        store._connection.execute("UPDATE trades SET funding_fee = 9")
+        store._connection.commit()
+    finally:
+        store.close()
     async with client_for(path) as client:
         trade = (await client.get("/api/v1/console/trades")).json()[0]
         assert trade["fees"] == 0
         assert trade["funding_fee"] is None
         assert trade["total_costs"] is None
         report = (await client.get("/api/v1/console/performance")).json()
-        assert report["total_funding_fee"] is None
+        assert report["total_funding_fee"] == pytest.approx(-0.25)
+        assert report["total_costs"] == pytest.approx(-0.25)
+        assert report["unconfirmed_cost_trade_count"] == 1
         assert report["net_pnl"] is None
         assert report["total_pnl"] == 20
 

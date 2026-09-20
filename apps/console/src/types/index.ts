@@ -138,6 +138,7 @@ export interface TradeHistory {
 
 export interface PairPerformance {
     cost_availability?: "available" | "unavailable";
+    unconfirmed_cost_trade_count?: number;
     pair: string;
     total_pnl: number;
     total_fees: number | null;
@@ -161,6 +162,7 @@ export interface PairPerformance {
 
 export interface PeriodReturn {
     cost_availability?: "available" | "unavailable";
+    unconfirmed_cost_trade_count?: number;
     period: string;
     pnl: number;
     fees: number | null;
@@ -213,6 +215,7 @@ export interface AccountCapital {
 export interface PerformanceData {
     account_capital?: AccountCapital;
     cost_availability?: "available" | "unavailable";
+    unconfirmed_cost_trade_count?: number;
     total_pnl: number;
     total_unrealized_pnl: number;
     total_fees: number | null;
@@ -332,4 +335,3 @@ export interface RiskStatus {
     reconcile_status?: 'ok' | 'residual' | 'halted' | null;
     ensemble_residual?: number | null;
 }
-

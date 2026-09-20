@@ -266,8 +266,12 @@ class _Runtime:
                 (
                     trade,
                     ObservedCosts(
-                        cost.commission,
-                        cost.funding if funding.availability is Availability.AVAILABLE else None,
+                        cost.confirmed_commission if cost.commission is not None else None,
+                        cost.confirmed_funding
+                        if funding.availability is Availability.AVAILABLE
+                        else None,
+                        cost.confirmed_commission,
+                        cost.confirmed_funding,
                     ),
                 )
                 for trade, cost in snapshots
