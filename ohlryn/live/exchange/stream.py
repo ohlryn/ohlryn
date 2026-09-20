@@ -325,10 +325,16 @@ class SubscriptionManager:
             return request_id
 
     async def unsubscribe(self, stream: str) -> int:
-        """Record an unsubscribe request. ``-1`` when it is not active."""
+        """Stop an active or pending subscribe; ``-1`` if neither exists."""
 
         async with self._lock:
-            if stream not in self.active_subscriptions:
+            pending_subscribe = any(
+                req.stream == stream and req.method == "SUBSCRIBE"
+                for req in self.pending_subscriptions.values()
+            )
+            if stream not in self.active_subscriptions and not pending_subscribe:
+                self.failed_subscriptions.pop(stream, None)
+                self.registered_streams.discard(stream)
                 logger.warning("stream not active: %s", stream)
                 return -1
 

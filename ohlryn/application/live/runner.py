@@ -368,6 +368,7 @@ class LiveApplication:
         )
         self._market = _RunMarketSource(lambda: self._monitor)
         self._market_binding: Any = None
+        self._streamed_prices: StreamedPrices | None = None
         self._order_binding: Any = None
         self._control_store: ControlStore | None = None
         self._operator_control: OperatorControl | None = None
@@ -686,10 +687,13 @@ class LiveApplication:
             # pushes none: every read finds nothing there and fetches, which is
             # what every read did before there was a cache.
             prices = MarkPriceCache()
-            market = market_stream_binding(venue, instruments)
+            market = market_stream_binding(
+                venue, sorted({*instruments, *(trade.pair for trade in ledger.positions())})
+            )
             self._market_binding = market
             if market is not None:
-                quotes = StreamedPrices(market, prices)
+                quotes = StreamedPrices(market, prices, clean_symbol=venue.clean_symbol)
+                self._streamed_prices = quotes
                 stack.push_async_callback(_bounded, quotes.close, "the venue price stream")
                 try:
                     await quotes.open()
@@ -774,6 +778,7 @@ class LiveApplication:
                 ledger=ledger,
             )
             self._live_context = context
+            await self._sync_held_prices(context)
             for strategy in self._composition.strategies:
                 stack.push_async_callback(
                     _bounded, strategy.stop, f"strategy {strategy.strategy_id}"
@@ -1138,12 +1143,15 @@ class LiveApplication:
             started = loop.time()
             await self._record(lambda: recorder.tick_started(at=self._clock.now()))
             await self._refresh_dynamic_universes(venue, costs, context, self._clock.now())
+            await self._sync_held_prices(context)
             await self._tick(coordinator, safety, context, self._clock.now())
+            await self._sync_held_prices(context)
             await self._record(
                 lambda: monitor.capture(
                     at=self._clock.now(),
                     market=context.market,
                     strategies=cast(Sequence[MonitorStrategy], self._composition.strategies),
+                    live_symbols=tuple(trade.pair for trade in context.ledger.positions()),
                 )
             )
             await self._record(lambda: self._publish_operator(context))
@@ -1220,9 +1228,7 @@ class LiveApplication:
         monitoring = await self._market.read()
         account = None if monitoring.value is None else monitoring.value.account
         market_expected = (
-            []
-            if self._market_binding is None
-            else list(self._market_binding.mark_price_streams.values())
+            [] if self._streamed_prices is None else list(self._streamed_prices.expected_streams)
         )
         order_expected = (
             [] if self._order_binding is None else list(self._order_binding.subscriptions)
@@ -1317,8 +1323,23 @@ class LiveApplication:
             except ValueError as exc:
                 raise LiveConfigError(str(exc)) from exc
             costs.add_symbols(added)
+            if self._streamed_prices is not None:
+                extra = market_stream_binding(venue, added)
+                if extra is not None:
+                    self._streamed_prices.add_symbols(extra)
             async with _venue_phase("setting newly selected instruments' margin and leverage"):
                 await self._bind_margin(venue)
+
+    async def _sync_held_prices(self, context: LiveContext) -> None:
+        quotes = self._streamed_prices
+        if quotes is None:
+            return
+        try:
+            await quotes.sync(tuple(trade.pair for trade in context.ledger.positions()))
+        except Exception:
+            logger.exception(
+                "could not update held-position price subscriptions; prices are fetched"
+            )
 
     async def _observe_account_if_due(
         self,

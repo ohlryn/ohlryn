@@ -2832,6 +2832,45 @@ async def test_ranking_chooses_between_the_instruments_that_signalled_together()
     assert [command.intent.symbol for command in submitted] == ["ZZZ/USDT:USDT"]
 
 
+async def test_ranking_reads_live_price_only_for_the_selected_entry() -> None:
+    frame = candles()
+
+    class _CountingVenue(ReplayVenue):
+        asked: list[str]
+
+        def __init__(self):
+            super().__init__(frame)
+            self.asked = []
+            self.price_override = 200.0
+
+        async def get_current_price(self, symbol):
+            self.asked.append(symbol)
+            return await super().get_current_price(symbol)
+
+    seen_prices: list[float] = []
+
+    class _RecordingStrategy(_RankingStrategy):
+        async def rank_candidates(self, current_time, candidates):
+            seen_prices.extend(candidate.entry_price for candidate in candidates)
+            return await super().rank_candidates(current_time, candidates)
+
+    venue = _CountingVenue()
+    book = _AlwaysEmpty()
+    driver = await _started(
+        venue,
+        frame,
+        book,
+        instruments=("AAA/USDT:USDT", "ZZZ/USDT:USDT"),
+        strategy_type=_RecordingStrategy,
+    )
+    now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
+    submitted = await driver.on_tick(_context(venue, book, now))
+
+    assert seen_prices == [float(frame.iloc[_EXIT_CANDLE - 1]["close"])] * 2
+    assert venue.asked == ["ZZZ/USDT:USDT"]
+    assert [command.intent.symbol for command in submitted] == ["ZZZ/USDT:USDT"]
+
+
 async def test_the_open_position_cap_counts_what_the_strategy_already_holds() -> None:
     """A cap is across instruments, which is the one thing a venue cannot answer."""
 

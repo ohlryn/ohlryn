@@ -27,6 +27,7 @@ from ohlryn.live.exchange.binance._rest import (
     _float_field,
     _parse_time_in_force,
 )
+from ohlryn.live.exchange.rate_limit import AsyncRateLimiter
 from ohlryn.live.exchange.stream import BaseStreamManager, _loads
 from ohlryn.live.models import (
     ExchangeOrder,
@@ -180,6 +181,10 @@ class BinanceStreamManager(BaseStreamManager):
             ),
         )
         self.base_url = self.BASE_URL
+        # Binance counts each JSON control frame against its 10/s socket limit.
+        # Leave room for ping/pong frames while a large universe is registered
+        # or restored after reconnecting.
+        self._control_rate_limiter = AsyncRateLimiter(max_calls=8, period=1.0)
         self.keepalive_task: asyncio.Task[None] | None = None
         # A private stream needs a REST client for the whole time it is open,
         # to renew its listen key. The manager owns that client, so stopping
@@ -280,6 +285,7 @@ class BinanceStreamManager(BaseStreamManager):
     async def subscribe(self, stream: str) -> int:
         """Ask for a stream. ``-1`` when it is already subscribed."""
 
+        await self._control_rate_limiter.acquire()
         request_id = await self.subscription_manager.subscribe(stream)
         if request_id == -1:
             return -1
@@ -291,6 +297,7 @@ class BinanceStreamManager(BaseStreamManager):
     async def unsubscribe(self, stream: str) -> int:
         """Stop a stream. ``-1`` when it is not subscribed."""
 
+        await self._control_rate_limiter.acquire()
         request_id = await self.subscription_manager.unsubscribe(stream)
         if request_id == -1:
             return -1

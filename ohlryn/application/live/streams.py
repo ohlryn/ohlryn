@@ -57,8 +57,19 @@ class MarkPriceCache:
     def __init__(self, *, stale_after: timedelta = PRICE_STALE_AFTER) -> None:
         self._stale_after = stale_after
         self._prices: dict[str, MarkPrice] = {}
+        self._allowed: set[str] | None = None
+
+    def restrict_to(self, symbols: set[str]) -> None:
+        """Keep pushed prices only for positions using the feed now."""
+
+        self._allowed = symbols
+        self._prices = {
+            symbol: price for symbol, price in self._prices.items() if symbol in symbols
+        }
 
     def record(self, price: MarkPrice) -> None:
+        if self._allowed is not None and price.symbol not in self._allowed:
+            return
         self._prices[price.symbol] = price
 
     def fresh(self, symbol: str, now: datetime) -> float | None:
@@ -83,27 +94,76 @@ class MarkPriceCache:
 class StreamedPrices:
     """One venue's market stream, keeping a price cache warm."""
 
-    def __init__(self, binding: MarketStreamBinding, cache: MarkPriceCache) -> None:
+    def __init__(
+        self,
+        binding: MarketStreamBinding,
+        cache: MarkPriceCache,
+        *,
+        clean_symbol: Callable[[str], str] | None = None,
+    ) -> None:
         self._binding = binding
         self._cache = cache
+        self._clean_symbol = clean_symbol
+        self._streams = dict(binding.mark_price_streams)
+        self._started = False
+        self._requested: set[str] = set()
+        self._unsubscribing: set[str] = set()
+        self._expected: set[str] = set()
+
+    @property
+    def expected_streams(self) -> tuple[str, ...]:
+        return tuple(sorted(self._expected))
+
+    def add_symbols(self, binding: MarketStreamBinding) -> None:
+        """Add names discovered by a refreshed instrument universe."""
+
+        self._streams.update(binding.mark_price_streams)
 
     async def open(self) -> None:
+        """Leave the socket idle until the account actually holds a position."""
+
+        await self.sync(())
+
+    async def sync(self, symbols: Sequence[str]) -> None:
+        """Subscribe to held positions and release streams no longer needed."""
+
+        desired = {self._streams[symbol] for symbol in symbols if symbol in self._streams}
+        if self._clean_symbol is not None:
+            self._cache.restrict_to({self._clean_symbol(symbol) for symbol in symbols})
+        self._expected = desired
+        if not desired and not self._started:
+            return
         manager = self._binding.manager
-        for stream in self._binding.mark_price_streams.values():
+        if not self._started:
+            await manager.start()
+            self._started = True
+        status = getattr(manager, "get_subscription_status", None)
+        if callable(status):
+            snapshot = await status()
+            present = set(snapshot.get("registered", ()))
+            present.update(snapshot.get("active", ()))
+            present.update(snapshot.get("pending", ()))
+            present.update(snapshot.get("failed", ()))
+            self._requested.intersection_update(present)
+            self._unsubscribing.intersection_update(snapshot.get("pending", ()))
+            self._requested.update(present - desired - self._unsubscribing)
+        for stream in sorted(self._requested - desired):
+            if await manager.unsubscribe(stream) != -1:
+                self._requested.remove(stream)
+                self._unsubscribing.add(stream)
+        for stream in sorted(desired - self._requested):
             manager.add_stream_data_handler(stream, self._on_price)
-        await manager.start()
-        for stream in self._binding.mark_price_streams.values():
             await manager.subscribe(stream)
-        logger.info(
-            "reading prices from the venue's %s stream; a price older than %gs is fetched instead",
-            ", ".join(sorted(self._binding.mark_price_streams.values())),
-            PRICE_STALE_AFTER.total_seconds(),
-        )
+            self._requested.add(stream)
+            logger.info("reading held-position prices from %s", stream)
 
     async def close(self) -> None:
-        await self._binding.manager.stop()
+        if self._started:
+            await self._binding.manager.stop()
 
     async def _on_price(self, event: StreamData) -> None:
+        if event.stream not in self._expected:
+            return
         try:
             price = self._binding.manager.parse_mark_price_stream(event)
         except Exception:

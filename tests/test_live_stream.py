@@ -12,7 +12,7 @@ import asyncio
 
 import pytest
 
-from ohlryn.live import ConnectionState, Secret, StreamData, StreamType
+from ohlryn.live import AsyncRateLimiter, ConnectionState, Secret, StreamData, StreamType
 from ohlryn.live.exchange.binance import BinanceStreamManager
 from ohlryn.live.exchange.stream import (
     MAX_CONSECUTIVE_FAILURES,
@@ -114,6 +114,18 @@ async def test_an_unsubscribed_stream_is_not_replayed_on_reconnect() -> None:
     await _confirm_all(manager)
     await manager.unsubscribe("a@stream")
     await _confirm_all(manager)
+
+    assert await manager.subscription_manager.get_registered_streams() == []
+
+
+async def test_a_pending_subscription_can_be_cancelled_before_its_ack() -> None:
+    manager = RecordingStreamManager()
+    subscribe_id = await manager.subscribe("a@stream")
+    unsubscribe_id = await manager.unsubscribe("a@stream")
+
+    assert unsubscribe_id != -1
+    await manager.subscription_manager.confirm_subscription(subscribe_id)
+    await manager.subscription_manager.confirm_subscription(unsubscribe_id)
 
     assert await manager.subscription_manager.get_registered_streams() == []
 
@@ -546,6 +558,21 @@ async def test_subscribing_sends_the_venues_own_request_shape() -> None:
 
     assert '"method":"SUBSCRIBE"' in socket.sent[0].replace(" ", "")
     assert str(request_id) in socket.sent[0]
+
+
+async def test_binance_subscriptions_do_not_burst_past_its_message_budget() -> None:
+    manager = BinanceStreamManager(stream_type=StreamType.FUTURES)
+    manager._control_rate_limiter = AsyncRateLimiter(max_calls=2, period=0.1)
+    socket = FakeWebSocket()
+    manager.connection_manager.websocket = socket
+    manager.connection_manager.state = ConnectionState.CONNECTED
+
+    started = asyncio.get_running_loop().time()
+    for symbol in ("btc", "eth", "sol"):
+        await manager.subscribe(f"{symbol}usdt@markPrice@1s")
+
+    assert len(socket.sent) == 3
+    assert asyncio.get_running_loop().time() - started >= 0.08
 
 
 async def test_a_subscription_manager_starts_with_nothing_registered() -> None:

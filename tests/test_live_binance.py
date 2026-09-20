@@ -13,6 +13,8 @@ import hashlib
 import hmac
 import itertools
 import json
+import time
+from asyncio import sleep as real_sleep
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -464,9 +466,9 @@ async def test_signed_query_matches_the_raw_query_sent_by_aiohttp() -> None:
     assert result["signature_matches"] is True
 
 
-@pytest.mark.parametrize("code", [-1003, -1015, -1008])
+@pytest.mark.parametrize("code", [-1015, -1008])
 async def test_a_rate_limit_refusal_is_retried(code: int) -> None:
-    """These three mean "later", so the request is made again."""
+    """Order and server throttling mean "later", so the request is made again."""
 
     client, session = client_with(error(code), [position_row()])
 
@@ -474,6 +476,50 @@ async def test_a_rate_limit_refusal_is_retried(code: int) -> None:
 
     assert position.symbol == "BTCUSDT"
     assert len(session.requests) == 2
+
+
+async def test_an_ip_ban_is_not_retried_or_queried_again_before_expiry() -> None:
+    banned_until = int((time.time() + 60) * 1000)
+    client, session = client_with(
+        error(-1003, f"Way too many requests; IP banned until {banned_until}.", status=418)
+    )
+
+    for _ in range(2):
+        with pytest.raises(ExchangeRateLimited):
+            await client.get_positions()
+
+    assert len(session.requests) == 1
+
+
+async def test_a_request_weight_refusal_respects_retry_after_without_more_calls() -> None:
+    client, session = client_with(
+        FakeResponse(
+            {"code": -1003, "msg": "Too many requests."},
+            status=429,
+            headers={"Retry-After": "30"},
+        )
+    )
+
+    for _ in range(2):
+        with pytest.raises(ExchangeRateLimited):
+            await client.get_positions()
+
+    assert len(session.requests) == 1
+
+
+async def test_candle_reads_are_paced_even_before_the_venue_refuses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("ohlryn.live.exchange.binance._rest.asyncio.sleep", real_sleep)
+    client, session = client_with([], [], [])
+    client._candle_rate_limiter = AsyncRateLimiter(max_calls=2, period=0.1)
+
+    started = asyncio.get_running_loop().time()
+    for _ in range(3):
+        await client.fetch_ohlcv("BTC/USDT:USDT", "1d", limit=1000)
+
+    assert len(session.requests) == 3
+    assert asyncio.get_running_loop().time() - started >= 0.08
 
 
 async def test_a_refusal_that_retrying_cannot_fix_is_raised_immediately() -> None:
@@ -568,7 +614,7 @@ async def test_every_attempt_is_signed_over_its_own_parameters() -> None:
     a retry happens.
     """
 
-    client, session = client_with(error(-1003), [position_row()])
+    client, session = client_with(error(-1008), [position_row()])
 
     await client.get_positions()
 
@@ -825,7 +871,7 @@ async def test_timestamp_recovery_uses_the_generation_of_the_rejected_attempt(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client, session = client_with(
-        error(-1003, "rate limited"),
+        error(-1008, "server throttled"),
         error(-1021, "timestamp outside recvWindow"),
         {"serverTime": 1_006_200},
         [position_row()],
@@ -1754,12 +1800,12 @@ async def test_a_refusal_that_never_clears_eventually_gives_up() -> None:
     Six attempts: the first, plus five retries.
     """
 
-    client, session = client_with(*[error(-1003) for _ in range(6)])
+    client, session = client_with(*[error(-1008) for _ in range(6)])
 
     with pytest.raises(BinanceAPIError) as caught:
         await client.get_positions()
 
-    assert caught.value.code == -1003
+    assert caught.value.code == -1008
     assert len(session.requests) == 6
 
 

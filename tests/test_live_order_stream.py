@@ -36,6 +36,7 @@ from ohlryn.live import (
     TimeInForce,
 )
 from ohlryn.live.exchange.base import UnsupportedOperation
+from ohlryn.live.exchange.stream import SubscriptionManager
 from ohlryn.models.trade import OrderType
 
 _SYMBOL = "EXAMPLE/USDT:USDT"
@@ -723,12 +724,167 @@ async def test_a_pushed_price_reaches_the_cache() -> None:
     )
 
     await prices.open()
+    await prices.sync(("BTC/USDT:USDT",))
     await manager.stream_handlers["btcusdt@markPrice@1s"](
         StreamData(stream="btcusdt@markPrice@1s", timestamp=0, data={})
     )
 
     assert manager.subscribed == ["btcusdt@markPrice@1s"]
     assert cache.fresh("BTCUSDT", _NOW) == pytest.approx(60000.0)
+
+
+async def test_a_shared_price_stream_is_subscribed_once() -> None:
+    class _PriceManager(_Manager):
+        def __init__(self) -> None:
+            super().__init__()
+            self.stream_handlers: dict[str, object] = {}
+
+        def add_stream_data_handler(self, stream: str, callback) -> None:
+            self.stream_handlers[stream] = callback
+
+    manager = _PriceManager()
+    binding = MarketStreamBinding(
+        manager=manager,
+        mark_price_streams={
+            "BTC/USDT:USDT": "shared@price",
+            "ETH/USDT:USDT": "shared@price",
+        },
+    )
+
+    prices = StreamedPrices(binding, MarkPriceCache())
+    await prices.open()
+    await prices.sync(("BTC/USDT:USDT", "ETH/USDT:USDT"))
+
+    assert manager.subscribed == ["shared@price"]
+    assert list(manager.stream_handlers) == ["shared@price"]
+
+
+async def test_price_stream_follows_held_positions_only() -> None:
+    class _PriceManager(_Manager):
+        def __init__(self) -> None:
+            super().__init__()
+            self.stream_handlers: dict[str, object] = {}
+            self.unsubscribed: list[str] = []
+
+        def add_stream_data_handler(self, stream: str, callback) -> None:
+            self.stream_handlers[stream] = callback
+
+        async def unsubscribe(self, stream: str) -> int:
+            self.unsubscribed.append(stream)
+            return 2
+
+    manager = _PriceManager()
+    prices = StreamedPrices(
+        MarketStreamBinding(
+            manager=manager,
+            mark_price_streams={
+                "AAA/USDT:USDT": "aaa@markPrice@1s",
+                "ZZZ/USDT:USDT": "zzz@markPrice@1s",
+            },
+        ),
+        MarkPriceCache(),
+    )
+
+    await prices.open()
+    assert not manager.started
+    assert manager.subscribed == []
+
+    await prices.sync(("AAA/USDT:USDT",))
+    await prices.sync(("AAA/USDT:USDT",))
+    assert manager.started
+    assert manager.subscribed == ["aaa@markPrice@1s"]
+
+    await prices.sync(("ZZZ/USDT:USDT",))
+    assert manager.unsubscribed == ["aaa@markPrice@1s"]
+    assert manager.subscribed == ["aaa@markPrice@1s", "zzz@markPrice@1s"]
+    assert prices.expected_streams == ("zzz@markPrice@1s",)
+
+
+async def test_a_flat_pair_cannot_use_a_cached_price_from_an_old_subscription() -> None:
+    class _PriceManager(_Manager):
+        def add_stream_data_handler(self, stream: str, callback) -> None:
+            pass
+
+        async def unsubscribe(self, stream: str) -> int:
+            return 2
+
+    cache = MarkPriceCache()
+    manager = _PriceManager()
+    prices = StreamedPrices(
+        MarketStreamBinding(
+            manager=manager,
+            mark_price_streams={"BTC/USDT:USDT": "btc@price"},
+        ),
+        cache,
+        clean_symbol=lambda symbol: "BTCUSDT",
+    )
+    await prices.sync(("BTC/USDT:USDT",))
+    cache.record(_mark(60000.0, _NOW, symbol="BTCUSDT"))
+
+    await prices.sync(())
+
+    assert cache.fresh("BTCUSDT", _NOW) is None
+    cache.record(_mark(60001.0, _NOW, symbol="BTCUSDT"))
+    assert cache.fresh("BTCUSDT", _NOW) is None
+
+
+async def test_a_returning_position_resubscribes_after_an_unsubscribe_ack() -> None:
+    class _PriceManager(_Manager):
+        def __init__(self) -> None:
+            super().__init__()
+            self.subscriptions = SubscriptionManager()
+            self.request_ids: list[int] = []
+
+        def add_stream_data_handler(self, stream: str, callback) -> None:
+            pass
+
+        async def subscribe(self, stream: str) -> int:
+            self.subscribed.append(stream)
+            request_id = await self.subscriptions.subscribe(stream)
+            self.request_ids.append(request_id)
+            return request_id
+
+        async def unsubscribe(self, stream: str) -> int:
+            request_id = await self.subscriptions.unsubscribe(stream)
+            self.request_ids.append(request_id)
+            return request_id
+
+        async def get_subscription_status(self):
+            return {
+                **(await self.subscriptions.get_subscription_status()),
+                "registered": await self.subscriptions.get_registered_streams(),
+            }
+
+    manager = _PriceManager()
+    prices = StreamedPrices(
+        MarketStreamBinding(
+            manager=manager,
+            mark_price_streams={"BTC/USDT:USDT": "btc@price"},
+        ),
+        MarkPriceCache(),
+    )
+
+    await prices.sync(("BTC/USDT:USDT",))
+    await manager.subscriptions.confirm_subscription(manager.request_ids[-1])
+    await prices.sync(())
+    unsubscribe_id = manager.request_ids[-1]
+    await prices.sync(("BTC/USDT:USDT",))
+    await manager.subscriptions.confirm_subscription(unsubscribe_id)
+    await prices.sync(("BTC/USDT:USDT",))
+
+    assert manager.subscribed == ["btc@price", "btc@price", "btc@price"]
+    assert manager.request_ids[-1] != -1
+
+    late_subscribe_id = manager.request_ids[-1]
+    await prices.sync(())
+    early_unsubscribe_id = manager.request_ids[-1]
+    await manager.subscriptions.confirm_subscription(early_unsubscribe_id)
+    await manager.subscriptions.confirm_subscription(late_subscribe_id)
+    await prices.sync(())
+    assert manager.request_ids[-1] != early_unsubscribe_id
+    await manager.subscriptions.confirm_subscription(manager.request_ids[-1])
+
+    assert await manager.subscriptions.get_registered_streams() == []
 
 
 class _CountingVenue(ReplayVenue):
@@ -829,3 +985,34 @@ def test_a_price_stream_is_asked_for_every_instrument_the_run_names() -> None:
     binding = BinanceFuturesClient(api_key=Secret("k"), secret_key=Secret("s")).market_stream(pairs)
 
     assert sorted(binding.mark_price_streams) == sorted(pairs)
+
+
+def test_a_large_binance_universe_keeps_pair_specific_price_stream_names() -> None:
+    from ohlryn.live import BinanceFuturesClient, Secret
+
+    pairs = [f"COIN{i}/USDT:USDT" for i in range(528)]
+    binding = BinanceFuturesClient(api_key=Secret("k"), secret_key=Secret("s")).market_stream(pairs)
+
+    assert set(binding.mark_price_streams) == set(pairs)
+    assert len(set(binding.mark_price_streams.values())) == len(pairs)
+
+
+async def test_a_528_pair_universe_subscribes_only_ten_held_pairs() -> None:
+    from ohlryn.live import BinanceFuturesClient, Secret
+
+    class _PriceManager(_Manager):
+        def add_stream_data_handler(self, stream: str, callback) -> None:
+            pass
+
+    pairs = [f"COIN{i}/USDT:USDT" for i in range(528)]
+    names = BinanceFuturesClient(api_key=Secret("k"), secret_key=Secret("s")).market_stream(pairs)
+    manager = _PriceManager()
+    prices = StreamedPrices(
+        MarketStreamBinding(manager=manager, mark_price_streams=names.mark_price_streams),
+        MarkPriceCache(),
+    )
+
+    await prices.sync(pairs[:10])
+
+    assert set(manager.subscribed) == {names.mark_price_streams[pair] for pair in pairs[:10]}
+    assert len(manager.subscribed) == 10

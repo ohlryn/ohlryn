@@ -124,6 +124,26 @@ async def test_monitor_holds_balance_and_deduplicated_prices_without_private_fie
 
 
 @pytest.mark.asyncio
+async def test_monitor_uses_closed_candle_for_flat_candidate_without_price_request(
+    store: SqliteTradeStore,
+) -> None:
+    market = _Market()
+    recorder = RuntimeMonitorRecorder(store)
+
+    await recorder.capture(
+        at=_NOW,
+        market=market,  # type: ignore[arg-type]
+        strategies=(_Strategy("ranking"),),
+        live_symbols=(),
+    )
+
+    result = (await recorder.read()).value
+    assert result is not None
+    assert result.strategies.value[0].instruments[0].current_price.value == 60_000
+    assert market.price_calls == []
+
+
+@pytest.mark.asyncio
 async def test_account_failure_is_unknown_without_hiding_market_data(
     store: SqliteTradeStore,
 ) -> None:

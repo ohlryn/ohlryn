@@ -94,9 +94,10 @@ MAX_QUERY_WINDOW_MS: Final = int(
     (timedelta(days=7) - timedelta(milliseconds=1)).total_seconds() * 1000
 )
 
-# Retryable refusals and the wait each one starts at. -1003 is an IP-level rate
-# limit, -1015 is too many new orders, -1008 is server-side throttling.
+# -1003 is an IP-level limit that must cool down without retrying. -1015 is
+# too many new orders, and -1008 is server-side throttling; those can retry.
 _RATE_LIMITED: Final = -1003
+_IP_BAN_UNTIL: Final = re.compile(r"\bbanned until (\d{13})\b", re.IGNORECASE)
 _TOO_MANY_ORDERS: Final = -1015
 _THROTTLED: Final = -1008
 _TIMESTAMP_OUTSIDE_WINDOW: Final = -1021
@@ -309,6 +310,11 @@ class BinanceFuturesClient(IExchange):
         # fetched"; a failed fetch is not cached, so it is retried.
         self._max_leverage_cache: dict[str, int] | None = None
         self.rate_limiter: AsyncRateLimiter | None = None
+        # A 1,000-row kline costs five IP-weight units. Four such requests a
+        # second use at most half of Binance's 2,400/minute IP budget, leaving
+        # room for this account's other reads and the other bots on the host.
+        self._candle_rate_limiter = AsyncRateLimiter(max_calls=4, period=1.0)
+        self._rate_limit_until_ms = 0
         self._request_admission = AsyncRequestAdmission()
         self._all_orders_fallback_alerted_symbols: set[str] = set()
         self.last_rate_limit_headers: dict[str, str] = {}
@@ -429,7 +435,6 @@ class BinanceFuturesClient(IExchange):
         url = f"{self.base_url}{endpoint}"
         params = params or {}
 
-        retry_delay_rate_limited = 5.0
         retry_delay_too_many_orders = 1.0
         timestamp_retry_used = False
         max_retries = 0 if endpoint == _SERVER_TIME_ENDPOINT and not signed else _MAX_RETRIES
@@ -439,6 +444,22 @@ class BinanceFuturesClient(IExchange):
         }
 
         for attempt in range(max_retries + 1):
+            if int(time.time() * 1000) < self._rate_limit_until_ms:
+                raise BinanceRateLimited(
+                    _RATE_LIMITED,
+                    f"Binance IP request limit active until {self._rate_limit_until_ms}",
+                    status=429,
+                    endpoint=endpoint,
+                )
+            if endpoint == "/fapi/v1/klines":
+                await self._candle_rate_limiter.acquire()
+                if int(time.time() * 1000) < self._rate_limit_until_ms:
+                    raise BinanceRateLimited(
+                        _RATE_LIMITED,
+                        f"Binance IP request limit active until {self._rate_limit_until_ms}",
+                        status=429,
+                        endpoint=endpoint,
+                    )
             # Capture the generation atomically with signing: an earlier attempt
             # may have waited while another caller completed a clock refresh.
             attempt_time_sync_generation = self._time_sync_generation
@@ -490,6 +511,20 @@ class BinanceFuturesClient(IExchange):
                         status=response.status,
                         endpoint=endpoint,
                     )
+                    if error_code == _RATE_LIMITED or response.status in _RATE_LIMIT_STATUSES:
+                        expiry = _IP_BAN_UNTIL.search(str(error_msg))
+                        if expiry is not None:
+                            self._rate_limit_until_ms = max(
+                                self._rate_limit_until_ms, int(expiry.group(1))
+                            )
+                        else:
+                            retry_after = response.headers.get("Retry-After", "")
+                            seconds = int(retry_after) if str(retry_after).isdigit() else 60
+                            self._rate_limit_until_ms = max(
+                                self._rate_limit_until_ms,
+                                int(time.time() * 1000) + seconds * 1000,
+                            )
+                        raise error
 
                     # The request immediately following timestamp recovery is the
                     # one bounded semantic replay. Never feed its result back into
@@ -513,10 +548,7 @@ class BinanceFuturesClient(IExchange):
                         and attempt < max_retries
                     ):
                         delay = None
-                        if error_code == _RATE_LIMITED and retry_rate_limit:
-                            delay = retry_delay_rate_limited
-                            retry_delay_rate_limited *= 2
-                        elif error_code == _TOO_MANY_ORDERS:
+                        if error_code == _TOO_MANY_ORDERS:
                             delay = retry_delay_too_many_orders
                             retry_delay_too_many_orders *= 2
                         elif error_code == _THROTTLED and retry_rate_limit:
@@ -1346,7 +1378,7 @@ class BinanceFuturesClient(IExchange):
         return {"id": str(response.get("algoId", algo_id)), "status": "CANCELED"}
 
     def market_stream(self, symbols: Sequence[str]) -> MarketStreamBinding:
-        """Mark price at one-second cadence, one stream per instrument."""
+        """The one-second mark-price stream name for each instrument."""
 
         from ohlryn.live.exchange.binance._stream import BinanceStreamManager
 

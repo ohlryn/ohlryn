@@ -859,13 +859,22 @@ class LiveStrategyDriver:
                 current_time=self._now, pair=candidate.pair, side=candidate.side
             ):
                 continue
+            try:
+                entry_price = float(await context.market.get_current_price(candidate.pair))
+            except Exception:
+                logger.exception(
+                    "strategy %s could not read the selected entry price for %s",
+                    self.strategy_id,
+                    candidate.pair,
+                )
+                continue
             stake = await self._strategy.custom_stake_amount(
                 current_time=self._now,
                 pair=candidate.pair,
-                current_rate=candidate.entry_price,
+                current_rate=entry_price,
                 side=candidate.side,
             )
-            amount = _entry_amount(stake, candidate.entry_price, self._sizing_leverage())
+            amount = _entry_amount(stake, entry_price, self._sizing_leverage())
             if amount is None:
                 continue
             placed = self._submit(
@@ -2033,11 +2042,19 @@ class LiveStrategyDriver:
         on where in the candle that one ask happened to land.
         """
 
-        price = float(await context.market.get_current_price(symbol))
+        # Ranking compares all instruments on the closed candle. Only an
+        # actual entry or an existing position needs a live quote.
+        price = (
+            float(row["close"])
+            if self._ranks
+            else float(await context.market.get_current_price(symbol))
+        )
         if position is None or self._ranks:
             entry_commands = await self._entry(context, symbol, row, price, closed_at)
         if position is None:
             return entry_commands
+        if self._ranks:
+            price = float(await context.market.get_current_price(symbol))
         return await self._exit(
             context, symbol, row, position, price, closed_at, stages=("signal",)
         )

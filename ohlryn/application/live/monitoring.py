@@ -43,6 +43,7 @@ class MonitorCandle:
 @dataclass(frozen=True, slots=True)
 class InstrumentMonitorObservation:
     instrument_id: str
+    #: Held pairs use a live quote; flat candidates use their last closed candle.
     current_price: ObservationValue[float]
     candles: tuple[MonitorCandle, ...]
     #: Decimal places this venue's price tick allows for this instrument, or
@@ -191,21 +192,26 @@ class RuntimeMonitorRecorder:
         at: datetime,
         market: _MonitorMarket,
         strategies: Sequence[MonitorStrategy],
+        live_symbols: Sequence[str] | None = None,
     ) -> None:
+        """Quote held pairs; show the last closed candle for flat candidates."""
+
         states = tuple(strategy.monitor_market_state() for strategy in strategies)
         symbols = tuple(
             sorted({frame.instrument_id for state in states for frame in state.candles})
         )
+        held = None if live_symbols is None else set(live_symbols)
+        quoted_symbols = symbols if held is None else tuple(s for s in symbols if s in held)
         captured_at = _utc(at)
         account_result, cash_flow_result, *price_results = await asyncio.gather(
             self._observe_account(captured_at, market),
             self._observe_cash_flows(captured_at, market),
-            *(market.get_current_price(symbol) for symbol in symbols),
+            *(market.get_current_price(symbol) for symbol in quoted_symbols),
             return_exceptions=True,
         )
         prices = cast(
             dict[str, float | BaseException],
-            dict(zip(symbols, price_results, strict=True)),
+            dict(zip(quoted_symbols, price_results, strict=True)),
         )
         # Read here, not awaited: the connectors answer this out of the
         # instrument catalogue they already hold, so it costs no venue call.
@@ -402,17 +408,28 @@ def _strategy(
 ) -> StrategyMonitorObservation:
     instruments = []
     for frame in state.candles:
-        price = prices[frame.instrument_id]
-        current = (
-            ObservationValue(
-                Availability.UNKNOWN,
-                None,
-                AvailabilityReason.MARKET_OBSERVATION_FAILED,
-            )
-            if isinstance(price, BaseException)
-            else ObservationValue(Availability.AVAILABLE, _finite(price))
-        )
         rows = cast(tuple[Candle, ...], frame.candles)[-_CANDLE_LIMIT:]
+        if frame.instrument_id not in prices:
+            current = (
+                ObservationValue(Availability.AVAILABLE, _finite(float(rows[-1].close)))
+                if rows
+                else ObservationValue(
+                    Availability.UNKNOWN,
+                    None,
+                    AvailabilityReason.OBSERVATION_NOT_RECORDED,
+                )
+            )
+        else:
+            price = prices[frame.instrument_id]
+            current = (
+                ObservationValue(
+                    Availability.UNKNOWN,
+                    None,
+                    AvailabilityReason.MARKET_OBSERVATION_FAILED,
+                )
+                if isinstance(price, BaseException)
+                else ObservationValue(Availability.AVAILABLE, _finite(price))
+            )
         instruments.append(
             InstrumentMonitorObservation(
                 instrument_id=frame.instrument_id,
