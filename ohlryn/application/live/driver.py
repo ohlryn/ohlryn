@@ -99,6 +99,8 @@ from ohlryn.live._order_identity import (
     compact_client_order_id,
     compact_grid_order_id,
     is_compact_grid_order_id,
+    new_grid_order_id,
+    new_position_order_id,
 )
 from ohlryn.models.trade import (
     EntryCandidate,
@@ -1435,6 +1437,9 @@ class LiveStrategyDriver:
             for order in (() if held is None else held.orders)
             if order.is_filled
         }
+        filled_grid_tags = {
+            order.tag for order in (() if held is None else held.orders) if order.is_filled
+        }
         for key, entry in wanted.items():
             base_client_order_id = compact_grid_order_id(self.strategy_id, symbol, grid_cycle, key)
             legacy_client_order_id = f"{self.strategy_id}:{_symbol_key(symbol)}:{_GRID}:{key}"
@@ -1454,6 +1459,7 @@ class LiveStrategyDriver:
             if (
                 base_client_order_id in durable_client_ids
                 or legacy_client_order_id in durable_client_ids
+                or key in filled_grid_tags
                 or any(
                     order.client_order_id in durable_client_ids
                     or order.cumulative_filled_quantity > 0
@@ -1464,26 +1470,14 @@ class LiveStrategyDriver:
                 continue
             if any(order.client_order_id in resting for order in level_orders):
                 continue
-            zero_fill_terminals = sum(
-                order.status.is_terminal and order.cumulative_filled_quantity <= 0
-                for order in level_orders
-            )
-            client_order_id = (
-                base_client_order_id
-                if zero_fill_terminals == 0
-                else compact_grid_order_id(
-                    self.strategy_id,
-                    symbol,
-                    grid_cycle,
-                    key,
-                    "rearm",
-                    zero_fill_terminals,
-                )
-            )
-            wanted_client_ids.add(client_order_id)
             amount = _entry_amount(entry.stake_amount, entry.price, self._sizing_leverage())
             if amount is None:
                 continue
+            # Once this attempt reaches the coordinator it is checkpointed before
+            # transport. A restored pending attempt is found above by its tag;
+            # cancellation/retirement leaves a new attempt free to use a fresh ID.
+            client_order_id = new_grid_order_id()
+            wanted_client_ids.add(client_order_id)
             commands.extend(
                 self._submit(
                     context,
@@ -1706,7 +1700,7 @@ class LiveStrategyDriver:
             commands.extend(
                 self._withdraw(context, symbol, _VENUE_STOP)
                 if stop is None or stop <= 0
-                else self._venue_protective(
+                else await self._venue_protective(
                     context,
                     symbol,
                     position,
@@ -1737,23 +1731,82 @@ class LiveStrategyDriver:
         # be redundant, and a stop left behind a closed position is the one
         # that opens the next one.
         commands = list(self._withdraw(context, symbol, _VENUE_STOP))
-        commands.extend(
-            self._submit(
-                context,
-                symbol=symbol,
-                decision=_STOP_LOSS,
-                closed_at=position.entry_date,
-                side=(OrderSide.SELL if position.side is PositionSide.LONG else OrderSide.BUY),
-                amount=position.current_amount,
-                logical_risk=StrategyRisk.DECREASE,
-                tag="stop_loss",
-                stop_key=f"{stop:.10g}",
-                compact_key=_position_protection_key(position, stop, position.current_amount),
-            )
+        identity = await self._position_order_identity(
+            context, symbol, position, _STOP_LOSS, float(stop), position.current_amount
         )
+        if identity is not None:
+            commands.extend(
+                self._submit(
+                    context,
+                    symbol=symbol,
+                    decision=_STOP_LOSS,
+                    closed_at=position.entry_date,
+                    side=(OrderSide.SELL if position.side is PositionSide.LONG else OrderSide.BUY),
+                    amount=position.current_amount,
+                    logical_risk=StrategyRisk.DECREASE,
+                    tag="stop_loss",
+                    stop_key=f"{stop:.10g}",
+                    compact_key=_position_protection_key(position, stop, position.current_amount),
+                    identity=identity,
+                )
+            )
         return tuple(commands)
 
-    def _venue_protective(
+    async def _position_order_identity(
+        self,
+        context: LiveContext,
+        symbol: str,
+        position: Trade,
+        decision: str,
+        level: float,
+        amount: float,
+        *,
+        replace_resting: bool = False,
+    ) -> str | None:
+        """Reserve one fresh ID on the position before an order reaches the runner.
+
+        The coordinator checkpoints a submitted intent before transport. If a
+        process dies before that registration, a later tick sees no order and
+        may safely reserve another ID. A registered pending intent keeps its
+        original ID, including after a restart. A definitive terminal outcome
+        permits a new ID once any fill has reached the position ledger.
+        """
+
+        if amount <= 0:
+            return None
+        for order in context.order_book.all(symbol):
+            if (
+                order.strategy_id == self.strategy_id
+                and context.order_book.has_pending_fill_projection(order.client_order_id)
+            ):
+                return None
+
+        state_key = f"live_position_order_id:{decision}"
+        previous_id = position.get_custom_data(state_key)
+        if isinstance(previous_id, str):
+            previous = context.order_book.get(previous_id)
+            if previous is not None and not previous.status.is_terminal:
+                if not replace_resting or previous.price == level:
+                    return None
+
+        # A pre-UUID order restored from an existing checkpoint still owns the
+        # same position/level decision until the coordinator retires it.
+        stop_key = f"{level:.10g}"
+        compact_key = _position_protection_key(position, level, amount)
+        for legacy_id in (
+            self._identity(symbol, decision, position.entry_date, compact_key),
+            self._legacy_identity(symbol, decision, position.entry_date, stop_key),
+        ):
+            legacy = context.order_book.get(legacy_id)
+            if legacy is not None and not legacy.status.is_terminal:
+                return None
+
+        identity = new_position_order_id()
+        position.set_custom_data(state_key, identity)
+        await context.store.save_trade(position)
+        return identity
+
+    async def _venue_protective(
         self,
         context: LiveContext,
         symbol: str,
@@ -1790,6 +1843,11 @@ class LiveStrategyDriver:
         if not at_wanted:
             # Nothing rests at the level yet. Place it, and leave what is there
             # until a later tick can see this one arrive.
+            identity = await self._position_order_identity(
+                context, symbol, position, decision, level, amount, replace_resting=True
+            )
+            if identity is None:
+                return ()
             return self._submit(
                 context,
                 symbol=symbol,
@@ -1806,6 +1864,7 @@ class LiveStrategyDriver:
                 compact_key=_position_protection_key(position, level, amount),
                 rests=True,
                 tag=decision,
+                identity=identity,
             )
         # The level is covered. Anything else resting of this kind is the one
         # it replaced, or one for a position that has since ended.
@@ -1867,7 +1926,7 @@ class LiveStrategyDriver:
         commands: list[OrderCommand] = []
         if self._take_profit_placement in ("venue", "both"):
             commands.extend(
-                self._venue_protective(
+                await self._venue_protective(
                     context,
                     symbol,
                     position,
@@ -1891,20 +1950,25 @@ class LiveStrategyDriver:
             return tuple(commands)
         amount = _take_profit_amount(request, position)
         commands = list(self._withdraw(context, symbol, _VENUE_TAKE_PROFIT))
-        commands.extend(
-            self._submit(
-                context,
-                symbol=symbol,
-                decision=_TAKE_PROFIT,
-                closed_at=position.entry_date,
-                side=OrderSide.SELL if position.side is PositionSide.LONG else OrderSide.BUY,
-                amount=amount,
-                logical_risk=StrategyRisk.DECREASE,
-                tag=request.tag or "take_profit",
-                stop_key=f"{request.price:.10g}",
-                compact_key=_position_protection_key(position, request.price, amount),
-            )
+        identity = await self._position_order_identity(
+            context, symbol, position, _TAKE_PROFIT, request.price, amount
         )
+        if identity is not None:
+            commands.extend(
+                self._submit(
+                    context,
+                    symbol=symbol,
+                    decision=_TAKE_PROFIT,
+                    closed_at=position.entry_date,
+                    side=OrderSide.SELL if position.side is PositionSide.LONG else OrderSide.BUY,
+                    amount=amount,
+                    logical_risk=StrategyRisk.DECREASE,
+                    tag=request.tag or "take_profit",
+                    stop_key=f"{request.price:.10g}",
+                    compact_key=_position_protection_key(position, request.price, amount),
+                    identity=identity,
+                )
+            )
         return tuple(commands)
 
     def _withdraw(

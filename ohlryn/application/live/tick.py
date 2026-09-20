@@ -37,9 +37,8 @@ class SubmitOrder:
     """Ask for one order to be registered and sent.
 
     ``intent`` carries its own ``client_order_id`` because the coordinator
-    registers that id durably before any transport is used: an id a strategy
-    can reproduce after a restart is what keeps a retry from becoming a second
-    position.
+    registers that id durably before any transport is used. Recovery reads
+    the registered id from the checkpoint; a new grid attempt gets a new id.
     """
 
     intent: OrderIntent
@@ -98,6 +97,11 @@ class LiveOrderBook:
         return self.__coordinator.has_pending_order(
             symbol, strategy_id=strategy_id, include_protective=include_protective
         )
+
+    def has_pending_fill_projection(self, client_order_id: str) -> bool:
+        """Whether a managed fill is still waiting to reach the position ledger."""
+
+        return self.__coordinator.has_pending_fill_projection(client_order_id)
 
 
 @dataclass(frozen=True, slots=True)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import uuid
 
 _PERSONALIZATION = b"ohlryn-order-v1"
 _PREFIX = "oh1_"
@@ -27,9 +28,21 @@ def compact_client_order_id(*components: object) -> str:
 
 
 def compact_grid_order_id(*components: object) -> str:
-    """Name a grid order without making its variable identity parseable."""
+    """Reproduce an older grid identity while restoring existing orders."""
 
     return _compact(_GRID_PREFIX, components)
+
+
+def new_grid_order_id() -> str:
+    """Give a new grid submission its own venue-safe, 36-character identity."""
+
+    return f"{_GRID_PREFIX}{uuid.uuid4().hex}"
+
+
+def new_position_order_id() -> str:
+    """Give a new position exit or protection attempt its own wire identity."""
+
+    return f"{_PREFIX}{uuid.uuid4().hex}"
 
 
 def is_compact_grid_order_id(value: str) -> bool:
@@ -38,4 +51,10 @@ def is_compact_grid_order_id(value: str) -> bool:
     return value.startswith(_GRID_PREFIX) and len(value) == 36
 
 
-__all__ = ["compact_client_order_id", "compact_grid_order_id", "is_compact_grid_order_id"]
+__all__ = [
+    "compact_client_order_id",
+    "compact_grid_order_id",
+    "is_compact_grid_order_id",
+    "new_grid_order_id",
+    "new_position_order_id",
+]
