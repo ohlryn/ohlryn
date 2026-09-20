@@ -183,6 +183,19 @@ class VenueCandleSource:
             ),
         )
 
+    def forget(self, instrument_id: str) -> None:
+        """Drop the refresh cursor for an instrument this run no longer follows.
+
+        Left in place, ``_loaded_through`` would outlive the rotation that
+        dropped this instrument. Its return would then be read as a small
+        incremental window measured against a stale cursor instead of the
+        seeded or whole window a cold instrument gets, and any gap between
+        the two is exactly the span a caller merging by open_time never
+        revisits.
+        """
+        for key in [key for key in self._loaded_through if key[0] == instrument_id]:
+            del self._loaded_through[key]
+
     def _seed(
         self,
         instrument_id: str,

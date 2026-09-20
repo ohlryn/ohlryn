@@ -1152,10 +1152,11 @@ class LiveStrategyDriver:
         universe = self._instrument_universe
         if universe is None:
             return self._instrument_ids
+        previous_instrument_ids = self._instrument_ids
         resolved = universe.resolve(snapshot)
         selected = set(resolved.instrument_ids)
         if context is not None:
-            for instrument_id in self._instrument_ids:
+            for instrument_id in previous_instrument_ids:
                 if context.ledger.position(
                     instrument_id, self.strategy_id
                 ) is not None or context.order_book.has_pending(
@@ -1167,6 +1168,13 @@ class LiveStrategyDriver:
             instrument_id: self._override_strategies.get(instrument_id, self._default_strategy)
             for instrument_id in self._instrument_ids
         }
+        # A dropped instrument stops being refreshed but its cached frame and
+        # source cursor were never told to leave. Left alone, a return past
+        # one venue page later would merge onto that stale frame and leave the
+        # span between them a permanent hole no downstream check looks for.
+        if self._provider is not None:
+            for instrument_id in sorted(set(previous_instrument_ids) - selected):
+                self._provider.forget(instrument_id)
         self._universe_snapshot_identity = resolved.snapshot_identity
         self._universe_refresh_at = now + timedelta(seconds=universe.refresh_interval_seconds)
         logger.info(

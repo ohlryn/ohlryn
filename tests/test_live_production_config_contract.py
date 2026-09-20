@@ -910,6 +910,59 @@ async def test_a_refresh_after_a_long_gap_reaches_back_past_the_declared_budget(
     assert _open_times(held) == list(opened[551:701])
 
 
+@pytest.mark.asyncio
+async def test_a_forgotten_instrument_reloads_without_the_stale_frame_it_left() -> None:
+    """A universe rotation's forget keeps a returning instrument's frame whole.
+
+    Reproduces the review-session numbers directly: a 15m series with a 500
+    declared budget and 800 retained, and a gap of 1100 intervals -- wider
+    than one venue page -- between the instrument's last hold and its next
+    read. Left cached, that gap is exactly the one the source cannot ask an
+    incremental window across, so the merge below would union the stale
+    frame with a fresh declared-window read and leave the span between them
+    a hole nothing downstream looks for. ``forget`` empties the frame and
+    the source's cursor first, so the merge has no stale frame to union with
+    and the instrument reloads cold instead.
+    """
+
+    step = timedelta(minutes=15)
+    opened = pd.date_range("2026-03-01", periods=2000, freq=step, tz="UTC")
+    published = _bars(opened)
+    clock = {"now": opened[600].to_pydatetime() + timedelta(minutes=7)}
+    venue = _RecordingVenue(lambda: published, step=step, clock=lambda: clock["now"])
+    source = _source(
+        venue,
+        step=step,
+        label="15m",
+        budget=500,
+        calendar_id="always_open",
+        clock=lambda: clock["now"],
+    )
+    provider = LiveCandleProvider(
+        source,
+        max_candles={step: 800},
+        clock=lambda: clock["now"],
+    )
+
+    held = await provider.refresh("BTC/USDT:USDT", step)
+    assert held is not None and len(held.candles) == 500
+
+    provider.forget("BTC/USDT:USDT")
+    assert provider._frames == {}
+    assert source._loaded_through == {}
+
+    clock["now"] += 1100 * step
+    reloaded = await provider.refresh("BTC/USDT:USDT", step)
+
+    assert venue.asked_for == [500, 500]
+    assert reloaded is not None
+    opens = _open_times(reloaded)
+    # Contiguous: every interval between the frame's oldest and newest bar is
+    # present, which a hole -- old bars on one side, new ones on the other,
+    # with the 1100-interval gap between them -- would not be.
+    assert opens == list(pd.date_range(opens[0], opens[-1], freq=step, tz="UTC"))
+
+
 def _open_times(frame: object) -> list[datetime]:
     candles = frame.candles  # type: ignore[attr-defined]
     return [candle.open_time for candle in candles]
@@ -1102,6 +1155,63 @@ async def test_without_a_store_the_first_read_is_still_the_declared_window(tmp_p
 
     assert loaded is not None and len(loaded.candles) == 30
     assert requests == [30]
+
+
+async def test_a_forgotten_instrument_returning_seeds_from_the_store_not_the_venue(
+    tmp_path,
+) -> None:
+    """A rotation's forget makes a return cheap when the feather stays fresh.
+
+    The design brief's cost claim for axis B is that a frequently-rotating
+    universe does not pay the venue's full window on every return, because
+    the shared refresh cron keeps each instrument's feather snapshot within
+    about an hour of the present the whole time it is out. Checked here at
+    the code level: forget the instrument the way the rotation point does,
+    let a fresh store stand in for that cron-refreshed snapshot, and confirm
+    the venue is asked for only the handful of bars the snapshot does not
+    already have -- not the declared budget again.
+    """
+
+    from ohlryn.application.live.stored_candles import LocalCandleStore
+    from ohlryn.backtest.engine.market import MarketType
+
+    step = timedelta(minutes=15)
+    opened = pd.date_range("2026-03-01", periods=2000, freq=step, tz="UTC")
+    published = _bars(opened)
+    clock = {"now": opened[600].to_pydatetime() + timedelta(minutes=7)}
+    venue = _RecordingVenue(lambda: published, step=step, clock=lambda: clock["now"])
+    source = VenueCandleSource(
+        venue,
+        limits={step: 500},
+        labels={step: "15m"},
+        calendar=get_calendar("always_open"),
+        clock=lambda: clock["now"],
+        store=LocalCandleStore(
+            directory=tmp_path / "data",
+            exchange="binance",
+            market_type=MarketType.CRYPTO,
+        ),
+    )
+    provider = LiveCandleProvider(
+        source,
+        max_candles={step: 800},
+        clock=lambda: clock["now"],
+    )
+
+    await provider.refresh("BTC/USDT:USDT", step)
+    provider.forget("BTC/USDT:USDT")
+    clock["now"] += 1100 * step
+    # The cron kept writing through the whole time the instrument was out;
+    # the snapshot it leaves behind is missing only the last couple of bars.
+    _stored_feather(tmp_path, "BTC/USDT:USDT", "15m", opened[:1699], [100.0] * 1699)
+
+    reloaded = await provider.refresh("BTC/USDT:USDT", step)
+
+    assert venue.asked_for[-1] < 10, f"expected a small incremental ask, got {venue.asked_for}"
+    assert reloaded is not None
+    opens = _open_times(reloaded)
+    assert opens == list(pd.date_range(opens[0], opens[-1], freq=step, tz="UTC"))
+    assert opens[-1] >= opened[1699].to_pydatetime()
 
 
 def test_a_document_without_a_data_block_declares_no_store(tmp_path) -> None:

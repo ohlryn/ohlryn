@@ -3556,6 +3556,123 @@ def test_dynamic_universe_refresh_uses_catalog_content_and_declared_cadence() ->
     assert driver.universe_snapshot_identity == third.identity
 
 
+def test_universe_rotation_forgets_the_candle_cache_of_a_dropped_instrument() -> None:
+    """A rotated-out instrument's cache leaves with it, not after it returns.
+
+    Left behind, its frame and refresh cursor would sit unread until the
+    instrument rotates back in, and a return past one venue page would then
+    merge onto that stale frame and leave the span between them a permanent
+    hole. The provider is told to forget the instrument at the same moment
+    it drops out of the universe, not when it is next asked to refresh one.
+    """
+
+    from ohlryn.application.live import LiveStrategyDriver, StrategyDataRequirements
+    from ohlryn.application.live.shared_config import InstrumentUniverse
+    from ohlryn.live import InstrumentCatalogEntry, InstrumentCatalogSnapshot
+
+    class _RecordingProvider:
+        def __init__(self) -> None:
+            self.forgotten: list[str] = []
+
+        def forget(self, instrument_id: str) -> None:
+            self.forgotten.append(instrument_id)
+
+    now = datetime(2026, 9, 1, tzinfo=UTC)
+    driver = LiveStrategyDriver(
+        strategy_id=STRATEGY_ID,
+        strategy_type=CrossoverStrategy,
+        params={"fast": 2, "slow": 4},
+        instrument_ids=(),
+        instrument_universe=InstrumentUniverse(
+            source="exchange",
+            quote="USDT",
+            contract="perpetual",
+            status="trading",
+            refresh_interval_seconds=300,
+        ),
+        requirements=StrategyDataRequirements(
+            primary_timeframe=TIMEFRAME,
+            required_history_bars=8,
+        ),
+        capital_weight=1.0,
+    )
+    provider = _RecordingProvider()
+    driver._provider = provider  # type: ignore[assignment]
+    both = InstrumentCatalogSnapshot.from_entries(
+        [
+            InstrumentCatalogEntry("BTC/USDT:USDT", "BTCUSDT", "USDT", "perpetual", "trading"),
+            InstrumentCatalogEntry("ETH/USDT:USDT", "ETHUSDT", "USDT", "perpetual", "trading"),
+        ],
+        observed_at=now,
+    )
+    btc_only = InstrumentCatalogSnapshot.from_entries(
+        [InstrumentCatalogEntry("BTC/USDT:USDT", "BTCUSDT", "USDT", "perpetual", "trading")],
+        observed_at=now + timedelta(minutes=5),
+    )
+
+    assert driver.resolve_instrument_universe(both, now=now) == (
+        "BTC/USDT:USDT",
+        "ETH/USDT:USDT",
+    )
+    assert provider.forgotten == []
+
+    driver.resolve_instrument_universe(btc_only, now=now + timedelta(minutes=5))
+
+    assert provider.forgotten == ["ETH/USDT:USDT"]
+    assert driver.instrument_ids == ("BTC/USDT:USDT",)
+
+    driver.resolve_instrument_universe(both, now=now + timedelta(minutes=10))
+
+    # Returning does not ask the provider to forget anything -- only a drop
+    # does, and the second catalog reintroduces ETH rather than removing it.
+    assert provider.forgotten == ["ETH/USDT:USDT"]
+
+
+def test_universe_rotation_without_a_started_provider_does_not_raise() -> None:
+    """A driver resolved before ``start`` has no provider yet to tell."""
+
+    from ohlryn.application.live import LiveStrategyDriver, StrategyDataRequirements
+    from ohlryn.application.live.shared_config import InstrumentUniverse
+    from ohlryn.live import InstrumentCatalogEntry, InstrumentCatalogSnapshot
+
+    now = datetime(2026, 9, 1, tzinfo=UTC)
+    driver = LiveStrategyDriver(
+        strategy_id=STRATEGY_ID,
+        strategy_type=CrossoverStrategy,
+        params={"fast": 2, "slow": 4},
+        instrument_ids=(),
+        instrument_universe=InstrumentUniverse(
+            source="exchange",
+            quote="USDT",
+            contract="perpetual",
+            status="trading",
+            refresh_interval_seconds=300,
+        ),
+        requirements=StrategyDataRequirements(
+            primary_timeframe=TIMEFRAME,
+            required_history_bars=8,
+        ),
+        capital_weight=1.0,
+    )
+    assert driver._provider is None
+    both = InstrumentCatalogSnapshot.from_entries(
+        [
+            InstrumentCatalogEntry("BTC/USDT:USDT", "BTCUSDT", "USDT", "perpetual", "trading"),
+            InstrumentCatalogEntry("ETH/USDT:USDT", "ETHUSDT", "USDT", "perpetual", "trading"),
+        ],
+        observed_at=now,
+    )
+    btc_only = InstrumentCatalogSnapshot.from_entries(
+        [InstrumentCatalogEntry("BTC/USDT:USDT", "BTCUSDT", "USDT", "perpetual", "trading")],
+        observed_at=now + timedelta(minutes=5),
+    )
+
+    driver.resolve_instrument_universe(both, now=now)
+    driver.resolve_instrument_universe(btc_only, now=now + timedelta(minutes=5))
+
+    assert driver.instrument_ids == ("BTC/USDT:USDT",)
+
+
 def test_a_scheduled_key_affects_analysis_unless_the_strategy_says_otherwise() -> None:
     """The default direction, which is the backtest's and not the schedule's.
 

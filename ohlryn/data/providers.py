@@ -138,6 +138,22 @@ class LiveCandleProvider:
         self._frames[key] = result
         return result
 
+    def forget(self, instrument_id: str) -> None:
+        """Drop cached frames and the source's cursor for a retired instrument.
+
+        A universe rotation stops refreshing an instrument but was never told
+        to drop it, so its frame and the source's ``_loaded_through`` cursor
+        would sit here for the run's life. If the instrument returns, the
+        source would merge a fresh incremental read onto that stale frame by
+        open_time and leave the span between them a permanent hole. Dropping
+        both here lets a returning instrument start cold instead.
+        """
+        for key in [key for key in self._frames if key[0] == instrument_id]:
+            del self._frames[key]
+        forget_source = getattr(self._source, "forget", None)
+        if forget_source is not None:
+            forget_source(instrument_id)
+
     def _retention_for(self, timeframe: timedelta) -> int | None:
         if isinstance(self._max_candles, Mapping):
             try:
