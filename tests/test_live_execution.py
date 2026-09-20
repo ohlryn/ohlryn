@@ -776,6 +776,135 @@ async def test_cancel_ack_waits_for_a_terminal_exchange_observation() -> None:
 
 
 @pytest.mark.asyncio
+async def test_repeated_cancel_waits_for_confirmation_without_moving_its_deadline() -> None:
+    exchange = RecordingExchange()
+    clock = MutableClock()
+    coordinator = LiveExecutionCoordinator(
+        exchange=exchange,  # type: ignore[arg-type]
+        repository=InMemoryExecutionRepository(),
+        event_sink=RecordingEventSink(),
+        clock=clock,
+    )
+    await coordinator.submit(
+        OrderIntent(
+            client_order_id="client-1",
+            symbol="BTC/USDT:USDT",
+            side=OrderSide.BUY,
+            order_type=OrderType.LIMIT,
+            amount=10.0,
+            price=100.0,
+            rests=True,
+        )
+    )
+    first = await coordinator.cancel("client-1")
+    clock.current += timedelta(seconds=5)
+
+    repeated = await coordinator.cancel("client-1")
+
+    assert repeated.status is ExecutionStatus.CANCEL_PENDING
+    assert repeated.deadline == first.deadline
+    assert len(exchange.cancelled) == 1
+    exchange.observations.append(exchange_order(status=OrderStatus.CANCELED, executed_quantity=0.0))
+    clock.current = first.deadline
+    await coordinator.tick(clock.current)
+    assert coordinator.get_order("client-1").status is ExecutionStatus.CANCELED
+    assert len(exchange.order_reads) == 1
+    assert len(exchange.cancelled) == 1
+
+
+@pytest.mark.asyncio
+async def test_unconfirmed_resting_cancel_retries_after_observing_an_open_order() -> None:
+    exchange = RecordingExchange()
+    clock = MutableClock()
+    coordinator = LiveExecutionCoordinator(
+        exchange=exchange,  # type: ignore[arg-type]
+        repository=InMemoryExecutionRepository(),
+        event_sink=RecordingEventSink(),
+        clock=clock,
+    )
+    await coordinator.submit(
+        OrderIntent(
+            client_order_id="client-1",
+            symbol="BTC/USDT:USDT",
+            side=OrderSide.BUY,
+            order_type=OrderType.LIMIT,
+            amount=10.0,
+            price=100.0,
+            rests=True,
+        )
+    )
+    first = await coordinator.cancel("client-1")
+    exchange.observations.append(exchange_order(status=OrderStatus.PENDING, executed_quantity=0.0))
+    clock.current = first.deadline
+
+    await coordinator.tick(clock.current)
+
+    retry = coordinator.get_order("client-1")
+    assert retry is not None
+    assert retry.status is ExecutionStatus.CANCEL_PENDING
+    assert len(exchange.order_reads) == 1
+    assert len(exchange.cancelled) == 2
+    assert retry.deadline == clock.current + timedelta(seconds=10)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("terminal_status", "filled_quantity", "expected_status"),
+    [
+        (OrderStatus.CANCELED, 0.0, ExecutionStatus.CANCELED),
+        (OrderStatus.FILLED, 10.0, ExecutionStatus.FILLED),
+    ],
+)
+async def test_recovered_cancel_ack_is_confirmed_before_another_cancel_request(
+    terminal_status: OrderStatus, filled_quantity: float, expected_status: ExecutionStatus
+) -> None:
+    repository = InMemoryExecutionRepository()
+    clock = MutableClock()
+    first_exchange = RecordingExchange()
+    first = LiveExecutionCoordinator(
+        exchange=first_exchange,  # type: ignore[arg-type]
+        repository=repository,
+        event_sink=RecordingEventSink(),
+        clock=clock,
+    )
+    await first.submit(
+        OrderIntent(
+            client_order_id="client-1",
+            symbol="BTC/USDT:USDT",
+            side=OrderSide.BUY,
+            order_type=OrderType.LIMIT,
+            amount=10.0,
+            price=100.0,
+            rests=True,
+        )
+    )
+    first_cancel = await first.cancel("client-1")
+
+    recovered_exchange = RecordingExchange()
+    recovered_exchange.observations.append(
+        exchange_order(status=terminal_status, executed_quantity=filled_quantity)
+    )
+    recovered = LiveExecutionCoordinator(
+        exchange=recovered_exchange,  # type: ignore[arg-type]
+        repository=repository,
+        event_sink=RecordingEventSink(),
+        clock=clock,
+    )
+    await recovered.recover([])
+    clock.current += timedelta(seconds=5)
+    await recovered.cancel("client-1")
+    assert recovered.get_order("client-1").deadline == first_cancel.deadline
+    assert recovered_exchange.cancelled == []
+
+    clock.current = first_cancel.deadline
+    await recovered.tick(clock.current)
+
+    assert recovered.get_order("client-1").status is expected_status
+    assert len(recovered_exchange.order_reads) == 1
+    assert recovered_exchange.cancelled == []
+
+
+@pytest.mark.asyncio
 async def test_timeout_cancels_once_and_never_creates_a_semantic_retry() -> None:
     exchange = RecordingExchange()
     clock = MutableClock()
@@ -1379,6 +1508,7 @@ async def test_recovery_reissues_an_unconfirmed_cancel_transport_command() -> No
             order_type=OrderType.LIMIT,
             amount=10.0,
             price=100.0,
+            rests=True,
         )
     )
     with pytest.raises(RuntimeError, match="cancel transport unavailable"):

@@ -90,6 +90,7 @@ from ohlryn.live import (
     CONDITIONAL_ORDER_TYPES,
     ExecutionOrderRole,
     ExecutionOrderSnapshot,
+    ExecutionStatus,
     IExchange,
     InstrumentCatalogSnapshot,
     OrderIntent,
@@ -1514,8 +1515,9 @@ class LiveStrategyDriver:
             )
         commands.extend(
             CancelOrder(client_order_id)
-            for client_order_id in resting
+            for client_order_id, order in resting.items()
             if client_order_id not in wanted_client_ids
+            and order.status is not ExecutionStatus.CANCEL_PENDING
         )
         return tuple(commands)
 
@@ -1882,7 +1884,9 @@ class LiveStrategyDriver:
         # The level is covered. Anything else resting of this kind is the one
         # it replaced, or one for a position that has since ended.
         return tuple(
-            CancelOrder(order.client_order_id) for order in resting if order not in at_wanted
+            CancelOrder(order.client_order_id)
+            for order in resting
+            if order not in at_wanted and order.status is not ExecutionStatus.CANCEL_PENDING
         )
 
     async def _take_profit(
@@ -1992,6 +1996,7 @@ class LiveStrategyDriver:
         return tuple(
             CancelOrder(order.client_order_id)
             for order in self._resting_protective(context, symbol, decision)
+            if order.status is not ExecutionStatus.CANCEL_PENDING
         )
 
     def _resting_protective(

@@ -32,7 +32,7 @@ from _live_driver_fixtures import (
     candles,
 )
 
-from ohlryn.application.live import LiveContext, LiveOrderBook, SubmitOrder
+from ohlryn.application.live import CancelOrder, LiveContext, LiveOrderBook, SubmitOrder
 from ohlryn.application.live.driver import decision_id
 from ohlryn.application.live.position_ledger import LivePositionLedger
 from ohlryn.backtest.engine import Backtester, StrategyRun
@@ -1378,6 +1378,13 @@ async def test_a_moved_stop_is_placed_before_the_one_it_replaces_is_withdrawn() 
     # Only now, with the new level resting, is the old one withdrawn.
     assert [type(command).__name__ for command in settled] == ["CancelOrder"]
     assert settled[0].client_order_id == old_stop_id
+    book.cancel_pending(old_stop_id)
+
+    waiting = await driver.on_tick(_context(venue, book, now + timedelta(seconds=3), ledger=ledger))
+    assert not any(
+        isinstance(command, CancelOrder) and command.client_order_id == old_stop_id
+        for command in waiting
+    )
 
 
 async def test_a_stop_left_by_a_position_that_ended_is_withdrawn() -> None:
@@ -1407,6 +1414,10 @@ async def test_a_stop_left_by_a_position_that_ended_is_withdrawn() -> None:
 
     assert [type(command).__name__ for command in withdrawn] == ["CancelOrder"]
     assert withdrawn[0].client_order_id == placed.intent.client_order_id
+    book.cancel_pending(placed.intent.client_order_id)
+
+    waiting = await driver.on_tick(_context(venue, book, now + timedelta(seconds=2), ledger=flat))
+    assert waiting == ()
 
 
 async def test_a_conditional_order_this_run_did_not_place_is_left_alone() -> None:
@@ -1596,6 +1607,9 @@ class _RestingBook(_AlwaysEmpty):
 
     def submitting(self, client_order_id: str) -> None:
         self._states[client_order_id] = (ExecutionStatus.SUBMITTING, 0.0)
+
+    def cancel_pending(self, client_order_id: str) -> None:
+        self._states[client_order_id] = (ExecutionStatus.CANCEL_PENDING, 0.0)
 
     def pending_fill_projection(self, client_order_id: str) -> None:
         self._pending_fill_projections.add(client_order_id)
@@ -2495,6 +2509,19 @@ async def test_a_level_that_left_the_ladder_is_withdrawn() -> None:
 
     assert [type(command).__name__ for command in withdrawn] == ["CancelOrder"]
     assert withdrawn[0].client_order_id == removed_id
+
+
+async def test_a_grid_level_waiting_for_cancel_confirmation_is_not_withdrawn_again() -> None:
+    first, book = await _tick_ladder([_level(1, 90.0)])
+    client_id = first[0].intent.client_order_id
+    book.rest(first)
+    withdrawn, _ = await _tick_ladder([], book=book)
+    assert [command.client_order_id for command in withdrawn] == [client_id]
+    book.cancel_pending(client_id)
+
+    repeated, _ = await _tick_ladder([], book=book)
+
+    assert repeated == ()
 
 
 async def test_a_moved_level_is_a_different_order() -> None:

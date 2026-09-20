@@ -778,7 +778,10 @@ class LiveExecutionCoordinator:
             order = self._orders.get(client_order_id)
             if order is None:
                 raise UnknownOrderError(f"managed order not found: {client_order_id}")
-            if order.status.is_terminal:
+            if order.status.is_terminal or order.status is ExecutionStatus.CANCEL_PENDING:
+                # The first request is checkpointed and the due tick confirms
+                # its result. Repeating it here would keep moving that check
+                # into the future while sending another DELETE every tick.
                 return order.snapshot()
             now = require_utc_datetime(self._clock.now(), "execution clock now")
             await self._request_cancel_unlocked(order, now)
@@ -872,6 +875,13 @@ class LiveExecutionCoordinator:
                 self._replay_unmatched_updates(order)
                 await self._save_and_flush()
                 if order.status.is_terminal:
+                    changed[client_order_id] = order.snapshot()
+                    continue
+                if order.status is ExecutionStatus.CANCEL_PENDING:
+                    # A resting order may still be open after its cancel ACK
+                    # or a failed transport. The coordinator, not the driver,
+                    # retries only after this due observation confirms that.
+                    await self._request_cancel_unlocked(order, current)
                     changed[client_order_id] = order.snapshot()
                     continue
                 if order.intent.rests:
