@@ -272,6 +272,15 @@ class _Runtime:
                         else None,
                         cost.confirmed_commission,
                         cost.confirmed_funding,
+                        cost.confirmed_commission
+                        if cost.commission is not None and not cost.matched_commission
+                        else float(trade.fees),
+                        cost.confirmed_funding
+                        if funding.availability is Availability.AVAILABLE
+                        and not cost.matched_funding
+                        else float(cost.funding),
+                        cost.commission is None or cost.matched_commission,
+                        funding.availability is not Availability.AVAILABLE or cost.matched_funding,
                     ),
                 )
                 for trade, cost in snapshots

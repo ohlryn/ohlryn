@@ -21,7 +21,7 @@ function displayedPeriodPnl(p: PeriodReturn, mode: PnlMode): number | null {
     const { netPnl } = deriveCostSummary({
         pnl: p.pnl, fees: p.fees, funding: p.funding_fee, totalCosts: p.total_costs, netPnl: p.net_pnl,
     });
-    return mode === 'net' ? netPnl : p.pnl;
+    return mode === 'net' ? p.provisional_net_pnl ?? netPnl : p.pnl;
 }
 type SortField = keyof PairPerformance;
 type SortDir = 'asc' | 'desc';
@@ -73,7 +73,8 @@ export const Performance = () => {
     const [sortField, setSortField] = useState<SortField>('total_pnl');
     const [sortDir, setSortDir] = useState<SortDir>('desc');
     const [requestedPnlMode, setPnlMode] = useState<PnlMode>('net');
-    const costsUnavailable = data?.cost_availability === 'unavailable' || data?.total_fees === null;
+    const costsUnavailable = data?.provisional_net_pnl == null &&
+        (data?.cost_availability === 'unavailable' || data?.total_fees === null);
     const pnlMode: PnlMode = costsUnavailable ? 'gross' : requestedPnlMode;
     const [riskStatuses, setRiskStatuses] = useState<RiskStatus[]>([]);
     const [selectedPairs, setSelectedPairs] = useState<string[]>([]);
@@ -128,7 +129,7 @@ export const Performance = () => {
 
     const activePnlSeries = useMemo(() => {
         if (!data) return [];
-        return pnlMode === 'net' ? data.cumulative_pnl : data.cumulative_pnl_gross;
+        return pnlMode === 'net' ? (data.cumulative_pnl_provisional ?? data.cumulative_pnl) : data.cumulative_pnl_gross;
     }, [data, pnlMode]);
 
     // Cumulative PnL chart
@@ -414,7 +415,7 @@ export const Performance = () => {
 
     // 기간별 수익률(%) 정규화 기준 자본 — ROI 카드와 동일 산식 (미설정 시 current - net_pnl 추정)
     const periodEffectiveInitial = data
-        ? (data.initial_capital === null ? null : data.initial_capital > 0 ? data.initial_capital : data.current_capital - (data.net_pnl ?? 0))
+        ? (data.initial_capital === null ? null : data.initial_capital > 0 ? data.initial_capital : data.current_capital - (data.provisional_net_pnl ?? data.net_pnl ?? 0))
         : 0;
 
     // 기간별 Return%는 "기간초 자본"(초기자본 + 직전 기간까지 누적 실현 PnL) 대비로 정규화한다.
@@ -439,6 +440,11 @@ export const Performance = () => {
                         <p className="text-sm text-gray-500 mt-0.5">{connection.name} &middot; {connection.url}</p>
                     </div>
                     <div className="flex items-center gap-3">
+                        {data?.provisional_cost_source === 'stored_trade_and_confirmed_ledger' && data.provisional_net_pnl != null &&
+                            <p role="status" className="text-sm text-amber-400">
+                                Provisional Net · {data.unconfirmed_cost_trade_count ?? 0} of {data.trade_count} trades have unconfirmed reconciliation.
+                                {data.stored_cost_trade_count != null ? ` ${data.stored_cost_trade_count} use stored trade fees/funding;` : ' Stored trade fees/funding for unconfirmed costs;'} confirmed ledger where available.
+                            </p>}
                         {costsUnavailable && <p role="status" className="text-sm text-amber-400">
                             {partialCostScope(data?.unconfirmed_cost_trade_count, data?.trade_count ?? 0)
                                 ? `${data?.unconfirmed_cost_trade_count} of ${data?.trade_count} trades have unconfirmed costs. Showing gross PnL.`
@@ -692,7 +698,8 @@ export const Performance = () => {
                                     totalCosts: data.total_costs,
                                     netPnl: data.net_pnl,
                                 });
-                                const displayPnl = pnlMode === 'net' ? netPnl : data.total_pnl;
+                                const displayPnl = pnlMode === 'net' ? data.provisional_net_pnl ?? netPnl : data.total_pnl;
+                                const shownCosts = data.provisional_total_costs ?? totalCosts;
                                 return (
                                     <>
                                         <SummaryCard
@@ -700,15 +707,17 @@ export const Performance = () => {
                                             value={formatPnl(displayPnl)}
                                             valueClass={pnlColor(displayPnl)}
                                             icon={(displayPnl ?? 0) >= 0 ? <TrendingUp className="w-4 h-4" /> : <TrendingDown className="w-4 h-4" />}
-                                            sub={pnlMode === 'net' ? `Costs: ${safeFixed(totalCosts)}` : `Net: ${formatPnl(netPnl)}`}
+                                            sub={pnlMode === 'net' ? `Costs: ${safeFixed(shownCosts)}` : `Net: ${formatPnl(data.provisional_net_pnl ?? netPnl)}`}
                                         />
                                         <SummaryCard
                                             label="Costs"
-                                            value={safeFixed(totalCosts)}
-                                            valueClass={costColorClass(totalCosts)}
+                                            value={safeFixed(shownCosts)}
+                                            valueClass={costColorClass(shownCosts)}
                                             icon={<Wallet className="w-4 h-4" />}
-                                            sub={partialCostScope(data.unconfirmed_cost_trade_count, data.trade_count)
-                                                ? `Comm ${safeFixed(data.total_fees)} / Fund ${safeFixed(totalFundingFee)} · Confirmed subtotal · ${partialCostScope(data.unconfirmed_cost_trade_count, data.trade_count)}`
+                                            sub={data.provisional_cost_source === 'stored_trade_and_confirmed_ledger' || partialCostScope(data.unconfirmed_cost_trade_count, data.trade_count)
+                                                ? data.provisional_total_costs !== undefined
+                                                    ? `Comm ${safeFixed(data.provisional_total_fees)} / Fund ${safeFixed(data.provisional_total_funding_fee)} · Confirmed subtotal ${safeFixed(totalCosts)}${partialCostScope(data.unconfirmed_cost_trade_count, data.trade_count) ? ` · ${partialCostScope(data.unconfirmed_cost_trade_count, data.trade_count)}` : ''}`
+                                                    : `Comm ${safeFixed(data.total_fees)} / Fund ${safeFixed(totalFundingFee)} · Confirmed subtotal · ${partialCostScope(data.unconfirmed_cost_trade_count, data.trade_count)}`
                                                 : `Comm ${safeFixed(data.total_fees)} / Fund ${safeFixed(totalFundingFee)}`}
                                         />
                                     </>
@@ -728,9 +737,10 @@ export const Performance = () => {
                                     totalCosts: data.total_costs,
                                     netPnl: data.net_pnl,
                                 });
-                                const effectiveInitial = data.initial_capital === null ? null : data.initial_capital > 0 ? data.initial_capital : netPnl === null ? null : (data.current_capital - netPnl);
+                                const displayNet = data.provisional_net_pnl ?? netPnl;
+                                const effectiveInitial = data.initial_capital === null ? null : data.initial_capital > 0 ? data.initial_capital : displayNet === null ? null : (data.current_capital - displayNet);
                                 const roiValue = pnlMode === 'net'
-                                    ? data.roi_pct
+                                    ? (data.provisional_net_pnl != null && effectiveInitial != null && effectiveInitial > 0 ? data.provisional_net_pnl / effectiveInitial * 100 : data.roi_pct)
                                     : (effectiveInitial !== null && effectiveInitial > 0 ? (data.total_pnl / effectiveInitial * 100) : null);
                                 const roiRounded = roiValue != null ? Math.round(roiValue * 100) / 100 : null;
                                 return (
@@ -781,7 +791,7 @@ export const Performance = () => {
                         </div>
 
                         {/* Cumulative PnL Chart */}
-                        {data.cumulative_pnl.length > 0 && (
+                        {activePnlSeries.length > 0 && (
                             <div className="bg-surface border border-border-subtle rounded-xl overflow-hidden shadow-card">
                                 <div className="px-5 py-3 border-b border-border-subtle">
                                     <h2 className="text-sm font-semibold text-gray-300">Cumulative PnL</h2>
@@ -840,15 +850,16 @@ export const Performance = () => {
                                                         totalCosts: p.total_costs,
                                                         netPnl: p.net_pnl,
                                                     });
-                                                    const pnl = pnlMode === 'net' ? netPnl : p.total_pnl;
+                                                    const pnl = pnlMode === 'net' ? p.provisional_net_pnl ?? netPnl : p.total_pnl;
+                                                    const shownCosts = p.provisional_total_costs ?? totalCosts;
                                                     return (<>
                                                         <td className="px-4 py-2.5 font-medium text-gray-200">{p.pair}</td>
                                                         <td className={`px-4 py-2.5 text-right font-mono ${pnlColor(pnl)}`}>{formatPnl(pnl)}</td>
                                                         <td className="px-4 py-2.5 text-right font-mono text-gray-500">
-                                                            {safeFixed(totalCosts)}
-                                                            <span className="block text-[10px] text-gray-600">F {safeFixed(totalFundingFee)}</span>
-                                                            {partialCostScope(p.unconfirmed_cost_trade_count, p.trade_count) &&
-                                                                <span className="block text-[10px] text-amber-400">Confirmed subtotal · {partialCostScope(p.unconfirmed_cost_trade_count, p.trade_count)}</span>}
+                                                            {safeFixed(shownCosts)}
+                                                            <span className="block text-[10px] text-gray-600">F {safeFixed(p.provisional_total_funding_fee ?? totalFundingFee)}</span>
+                                                            {(p.provisional_cost_source === 'stored_trade_and_confirmed_ledger' || partialCostScope(p.unconfirmed_cost_trade_count, p.trade_count)) &&
+                                                                <span className="block text-[10px] text-amber-400">{p.provisional_total_costs !== undefined ? `Confirmed subtotal ${safeFixed(totalCosts)}` : 'Confirmed subtotal'}{partialCostScope(p.unconfirmed_cost_trade_count, p.trade_count) ? ` · ${partialCostScope(p.unconfirmed_cost_trade_count, p.trade_count)}` : ''}</span>}
                                                         </td>
                                                     </>);
                                                 })()}
@@ -914,8 +925,8 @@ export const Performance = () => {
                                                     const returnPct = periodReturnMap.get(p.period) ?? null;
                                                     return (<>
                                                         <td className="px-4 py-2 text-gray-300 font-mono">{p.period}
-                                                            {partialCostScope(p.unconfirmed_cost_trade_count, p.trade_count) &&
-                                                                <span className="block text-[10px] text-amber-400">Confirmed costs · {partialCostScope(p.unconfirmed_cost_trade_count, p.trade_count)}</span>}
+                                                            {(p.provisional_cost_source === 'stored_trade_and_confirmed_ledger' || partialCostScope(p.unconfirmed_cost_trade_count, p.trade_count)) &&
+                                                                <span className="block text-[10px] text-amber-400">{p.provisional_net_pnl !== undefined ? 'Provisional Net' : 'Confirmed costs'}{partialCostScope(p.unconfirmed_cost_trade_count, p.trade_count) ? ` · ${partialCostScope(p.unconfirmed_cost_trade_count, p.trade_count)}` : ''}</span>}
                                                         </td>
                                                         <td className={`px-4 py-2 text-right font-mono ${pnlColor(pnl)}`}>{formatPnl(pnl)}</td>
                                                         <td className={`px-4 py-2 text-right font-mono ${pnlColor(returnPct)}`}>
@@ -923,8 +934,8 @@ export const Performance = () => {
                                                         </td>
                                                     </>);
                                                 })()}
-                                                <td className="px-4 py-2 text-right font-mono text-gray-500">{safeFixed(p.fees)}</td>
-                                                <td className="px-4 py-2 text-right font-mono text-gray-500">{safeFixed(p.funding_fee)}</td>
+                                                <td className="px-4 py-2 text-right font-mono text-gray-500">{safeFixed(p.provisional_total_fees ?? p.fees)}</td>
+                                                <td className="px-4 py-2 text-right font-mono text-gray-500">{safeFixed(p.provisional_total_funding_fee ?? p.funding_fee)}</td>
                                                 <td className="px-4 py-2 text-right text-gray-400">{p.trade_count}</td>
                                                 <td className={`px-4 py-2 text-right ${(p.win_rate ?? 0) >= 50 ? 'text-green-400' : 'text-yellow-400'}`}>{safeFixed(p.win_rate, 1)}%</td>
                                             </tr>

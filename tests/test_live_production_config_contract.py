@@ -432,15 +432,11 @@ async def test_runtime_loads_each_timeframe_at_its_declared_history_budget(
 
     # The first read of each series is the declared one, and the two are not
     # the same number -- which is the whole point of carrying a map this far.
-    # Every read after that is a refresh, sized by what has closed since rather
-    # than by the budget, so it says nothing about the map and is small for the
-    # same reason at both timeframes: this clock has not moved.
+    # Startup prefetch is reused by both ticks in the same candle. Refreshes
+    # resume when each timeframe advances, as the cadence tests verify.
     assert venue.requests == [
         ("BTC/USDT:USDT", "1h", 3),
         ("BTC/USDT:USDT", "4h", 9),
-        ("BTC/USDT:USDT", "1h", 2),
-        ("BTC/USDT:USDT", "4h", 2),
-        ("BTC/USDT:USDT", "4h", 2),
     ]
 
 

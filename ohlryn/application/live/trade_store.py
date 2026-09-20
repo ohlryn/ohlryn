@@ -313,6 +313,8 @@ class TradeCostSnapshot:
     funding: float
     confirmed_commission: float
     confirmed_funding: float
+    matched_commission: bool
+    matched_funding: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -1637,6 +1639,7 @@ def _read_live_trade_snapshot(path: Path) -> tuple[tuple[Trade, TradeCostSnapsho
         rows = connection.execute("SELECT * FROM trades ORDER BY entry_date, id").fetchall()
         trades = [_trade_of(row) for row in rows]
         owned_costs: dict[int, dict[str, float]] = {}
+        matched_costs: dict[int, set[str]] = {}
         if version >= 3:
             for row in connection.execute(
                 "SELECT trade_id, event_type, SUM(amount) AS total FROM cost_ledger "
@@ -1647,6 +1650,12 @@ def _read_live_trade_snapshot(path: Path) -> tuple[tuple[Trade, TradeCostSnapsho
                 owned_costs.setdefault(int(row["trade_id"]), {})[str(row["event_type"])] = float(
                     row["total"]
                 )
+            for row in connection.execute(
+                "SELECT DISTINCT trade_id, event_type FROM cost_ledger "
+                "WHERE trade_id IS NOT NULL AND attribution_status = 'matched' "
+                "AND event_type IN ('commission', 'funding_fee')"
+            ):
+                matched_costs.setdefault(int(row["trade_id"]), set()).add(str(row["event_type"]))
         for trade in trades:
             trade.orders = [
                 _order_of(row)
@@ -1664,6 +1673,8 @@ def _read_live_trade_snapshot(path: Path) -> tuple[tuple[Trade, TradeCostSnapsho
                     funding=float(trade.funding_fee),
                     confirmed_commission=0.0,
                     confirmed_funding=0.0,
+                    matched_commission=False,
+                    matched_funding=False,
                 )
             else:
                 confirmed = owned_costs.get(trade.id, {})
@@ -1703,6 +1714,8 @@ def _read_live_trade_snapshot(path: Path) -> tuple[tuple[Trade, TradeCostSnapsho
                     funding=float(trade.funding_fee),
                     confirmed_commission=confirmed_commission,
                     confirmed_funding=confirmed_funding,
+                    matched_commission="commission" in matched_costs.get(trade.id, set()),
+                    matched_funding="funding_fee" in matched_costs.get(trade.id, set()),
                 )
             snapshots.append((trade, cost))
         return tuple(snapshots)

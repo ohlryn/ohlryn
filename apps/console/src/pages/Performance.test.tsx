@@ -6,8 +6,9 @@ import { Performance } from './Performance';
 import type { PerformanceData, RiskStatus } from '../types';
 
 const chartMocks = vi.hoisted(() => ({
+    setData: vi.fn(),
     addSeries: vi.fn(() => ({
-        setData: vi.fn(),
+        setData: chartMocks.setData,
         createPriceLine: vi.fn(),
     })),
 }));
@@ -465,6 +466,67 @@ it('labels a confirmed cost subtotal and its unconfirmed trade scope without inv
     expect(screen.getByText('5.00')).toBeInTheDocument();
     expect(screen.getByText(/Confirmed subtotal · 2 of 10 trades unconfirmed/)).toBeInTheDocument();
     expect(screen.queryByText('+995.00')).not.toBeInTheDocument();
+});
+
+it('shows stored provisional costs and net by default while keeping confirmed subtotal distinct', async () => {
+    vi.clearAllMocks();
+    mockGetRiskStatus.mockResolvedValue([]);
+    mockGetPerformance.mockResolvedValue({
+        ...basePerformanceData,
+        trade_count: 10,
+        total_fees: 7, total_funding_fee: -2, total_costs: 5, net_pnl: null,
+        provisional_total_fees: 50, provisional_total_funding_fee: -12,
+        provisional_total_costs: 38, provisional_net_pnl: 962,
+        provisional_cost_source: 'stored_trade_and_confirmed_ledger',
+        stored_cost_trade_count: 10,
+        cost_availability: 'unavailable', unconfirmed_cost_trade_count: 2,
+        cumulative_pnl: [], cumulative_pnl_gross: [{ time: 100, pnl: 1000 }],
+        cumulative_pnl_provisional: [{ time: 100, pnl: 962 }],
+        per_pair: [{
+            ...basePerformanceData, pair: 'BTC/USDT:USDT',
+            total_fees: 7, total_funding_fee: -2, total_costs: 5, net_pnl: null,
+            provisional_total_fees: 50, provisional_total_funding_fee: -12,
+            provisional_total_costs: 38, provisional_net_pnl: 962,
+            provisional_cost_source: 'stored_trade_and_confirmed_ledger',
+            unconfirmed_cost_trade_count: 2, long_count: 5, short_count: 5,
+        }],
+        monthly_returns: [{
+            period: '2026-09', pnl: 1000, fees: 7, funding_fee: -2,
+            total_costs: 5, net_pnl: null,
+            provisional_total_fees: 50, provisional_total_funding_fee: -12,
+            provisional_total_costs: 38, provisional_net_pnl: 962,
+            provisional_cost_source: 'stored_trade_and_confirmed_ledger',
+            unconfirmed_cost_trade_count: 2, trade_count: 10, win_rate: 60,
+        }],
+    });
+    renderPerformance();
+    expect(await screen.findByRole('status')).toHaveTextContent('2 of 10 trades');
+    expect(screen.getByRole('status')).toHaveTextContent('stored trade fees');
+    expect(screen.getByRole('button', { name: 'Net (- Costs)' })).toBeEnabled();
+    expect(screen.getAllByText('+962.00')).toHaveLength(3);
+    expect(screen.getByText('2026-09')).toBeInTheDocument();
+    expect(screen.getByText(/Comm 50.00 \/ Fund -12.00 · Confirmed subtotal 5.00/)).toBeInTheDocument();
+    await waitFor(() => expect(chartMocks.setData).toHaveBeenCalledWith([{ time: 100, value: 962 }]));
+    await userEvent.click(screen.getByRole('button', { name: 'Gross' }));
+    expect(screen.getAllByText('+1000.00')).toHaveLength(3);
+});
+
+it('labels migrated stored costs provisional even when reconciliation is marked available', async () => {
+    vi.clearAllMocks();
+    mockGetRiskStatus.mockResolvedValue([]);
+    mockGetPerformance.mockResolvedValue({
+        ...basePerformanceData,
+        total_fees: 0.4, total_costs: 0.4, net_pnl: 999.6,
+        provisional_total_fees: 9, provisional_total_funding_fee: 0,
+        provisional_total_costs: 9, provisional_net_pnl: 991,
+        provisional_cost_source: 'stored_trade_and_confirmed_ledger',
+        stored_cost_trade_count: 1, unconfirmed_cost_trade_count: 0,
+        cost_availability: 'available',
+    });
+    renderPerformance();
+    expect(await screen.findByRole('status')).toHaveTextContent('1 use stored trade fees/funding');
+    expect(screen.getByText('+991.00')).toBeInTheDocument();
+    expect(screen.getByText(/Confirmed subtotal 0.40/)).toBeInTheDocument();
 });
 
 

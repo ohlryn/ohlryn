@@ -547,6 +547,9 @@ async def test_performance_closed_trades_and_unconfirmed_costs_are_not_fabricate
         assert report["per_pair"][0]["pair"] == "BTC/USDT:USDT"
         assert report["monthly_returns"][0]["net_pnl"] == 20
         assert report["cumulative_pnl"][0]["pnl"] == 20
+        assert report["provisional_net_pnl"] == report["net_pnl"]
+        assert report["cumulative_pnl_provisional"] == report["cumulative_pnl"]
+        assert report["provisional_cost_source"] == "confirmed_ledger"
         assert report["cost_availability"] == "available"
         assert report["initial_capital"] is None and report["roi_pct"] is None
         assert report["capital_basis"] == "unavailable"
@@ -573,6 +576,9 @@ async def test_unknown_costs_leave_gross_history_and_performance_visible(runtime
         assert report["total_costs"] == 0
         assert report["unconfirmed_cost_trade_count"] == 1
         assert report["net_pnl"] is None
+        assert report["provisional_net_pnl"] == pytest.approx(20)
+        assert report["provisional_total_costs"] == pytest.approx(0)
+        assert report["cumulative_pnl_provisional"][-1]["pnl"] == pytest.approx(20)
         assert report["per_pair"][0]["net_pnl"] is None
         assert report["monthly_returns"][0]["net_pnl"] is None
         assert report["cumulative_pnl"] == []
@@ -614,6 +620,25 @@ async def test_performance_reports_only_owned_cost_events_as_partial_subtotal(ru
         )
         # This legacy scalar is not an exchange-ledger event and cannot enter the subtotal.
         store._connection.execute("UPDATE trades SET fees = 9")
+        trade_id = store._connection.execute("SELECT id FROM trades").fetchone()[0]
+        store._connection.execute(
+            "INSERT INTO cost_ledger (exchange,event_type,event_id,symbol,amount,asset,"
+            "event_time,venue_order_id,trade_id,attribution_status,observed_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                "fixture",
+                "commission",
+                "legacy-matched",
+                "BTC/USDT:USDT",
+                8.6,
+                "USDT",
+                now.isoformat(),
+                None,
+                trade_id,
+                "matched",
+                now.isoformat(),
+            ),
+        )
         store._connection.commit()
     finally:
         store.close()
@@ -625,6 +650,11 @@ async def test_performance_reports_only_owned_cost_events_as_partial_subtotal(ru
         assert report["unconfirmed_cost_trade_count"] == 1
         assert report["cost_availability"] == "unavailable"
         assert report["net_pnl"] is None
+        assert report["provisional_total_fees"] == pytest.approx(9)
+        assert report["provisional_total_costs"] == pytest.approx(9)
+        assert report["provisional_net_pnl"] == pytest.approx(11)
+        assert report["per_pair"][0]["provisional_net_pnl"] == pytest.approx(11)
+        assert report["monthly_returns"][0]["provisional_net_pnl"] == pytest.approx(11)
         assert report["per_pair"][0]["total_costs"] == pytest.approx(0.4)
         assert report["per_pair"][0]["unconfirmed_cost_trade_count"] == 1
         assert report["monthly_returns"][0]["total_costs"] == pytest.approx(0.4)
@@ -643,7 +673,41 @@ async def test_performance_reports_only_owned_cost_events_as_partial_subtotal(ru
         assert complete["unconfirmed_cost_trade_count"] == 0
         assert complete["cost_availability"] == "available"
         assert complete["net_pnl"] == pytest.approx(19.6)
+        assert complete["provisional_net_pnl"] == pytest.approx(11)
+        assert complete["provisional_cost_source"] == "stored_trade_and_confirmed_ledger"
+        assert complete["stored_cost_trade_count"] == 1
         assert complete["cumulative_pnl"][-1]["pnl"] == pytest.approx(19.6)
+
+    store = SqliteTradeStore(root / "trades.db")
+    try:
+        store._connection.execute("UPDATE trades SET funding_fee = -2")
+        store._connection.execute(
+            "INSERT INTO cost_ledger (exchange,event_type,event_id,symbol,amount,asset,"
+            "event_time,venue_order_id,trade_id,attribution_status,observed_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                "fixture",
+                "funding_fee",
+                "legacy-funding",
+                "BTC/USDT:USDT",
+                -2,
+                "USDT",
+                now.isoformat(),
+                None,
+                trade_id,
+                "matched",
+                now.isoformat(),
+            ),
+        )
+        store._connection.commit()
+    finally:
+        store.close()
+    async with client_for(path) as client:
+        with_funding = (await client.get("/api/v1/console/performance")).json()
+        assert with_funding["total_funding_fee"] == 0
+        assert with_funding["provisional_total_funding_fee"] == pytest.approx(-2)
+        assert with_funding["provisional_total_costs"] == pytest.approx(7)
+        assert with_funding["provisional_net_pnl"] == pytest.approx(13)
 
 
 @pytest.mark.asyncio
@@ -839,6 +903,8 @@ async def test_performance_selection_does_not_depend_on_unrelated_unknown_costs(
         assert overall.json()["total_costs"] == pytest.approx(0.3)
         assert overall.json()["unconfirmed_cost_trade_count"] == 1
         assert overall.json()["net_pnl"] is None
+        assert overall.json()["provisional_net_pnl"] == pytest.approx(9.7)
+        assert overall.json()["cumulative_pnl_provisional"][-1]["pnl"] == pytest.approx(9.7)
         assert [p["net_pnl"] for p in overall.json()["per_pair"]] == pytest.approx([19.7, None])
         assert [p["total_costs"] for p in overall.json()["per_pair"]] == pytest.approx([0.3, 0])
         assert [p["cost_availability"] for p in overall.json()["per_pair"]] == [
@@ -855,6 +921,55 @@ async def test_performance_selection_does_not_depend_on_unrelated_unknown_costs(
         by_pair = await client.get("/api/v1/console/performance?pair=BTC%2FUSDT%3AUSDT")
         assert by_pair.status_code == 200, by_pair.text
         assert by_pair.json()["net_pnl"] == pytest.approx(19.7)
+
+
+@pytest.mark.asyncio
+async def test_provisional_performance_groups_simultaneous_closes_and_signed_funding(runtime):
+    from ohlryn.models.trade import PositionSide, Trade
+
+    path, root, now = runtime
+    await publish_market(root, now)
+    store = SqliteTradeStore(root / "trades.db")
+    try:
+        for pair, pnl, fees, funding in (
+            ("BTC/USDT:USDT", 20, 3, -2),
+            ("ETH/USDT:USDT", -5, 0, 0),
+        ):
+            await store.save_trade(
+                Trade(
+                    pair=pair,
+                    strategy_id="fixture",
+                    side=PositionSide.LONG,
+                    entry_date=now - timedelta(hours=1),
+                    entry_price=100,
+                    stake_amount=100,
+                    amount=1,
+                    leverage=1,
+                    is_open=False,
+                    exit_date=now,
+                    exit_price=100 + pnl,
+                    pnl=pnl,
+                    fees=fees,
+                    funding_fee=funding,
+                )
+            )
+    finally:
+        store.close()
+
+    async with client_for(path) as client:
+        report = (await client.get("/api/v1/console/performance")).json()
+        assert report["provisional_total_fees"] == pytest.approx(3)
+        assert report["provisional_total_funding_fee"] == pytest.approx(-2)
+        assert report["provisional_net_pnl"] == pytest.approx(14)
+        assert report["net_pnl"] is None
+        assert report["cumulative_pnl_provisional"] == [
+            {"time": int(now.timestamp()), "pnl": pytest.approx(14)}
+        ]
+        assert [p["provisional_net_pnl"] for p in report["per_pair"]] == pytest.approx([19, -5])
+        assert report["daily_returns"][0]["provisional_net_pnl"] == pytest.approx(14)
+        selected = (await client.get("/api/v1/console/performance?pair=BTC%2FUSDT%3AUSDT")).json()
+        assert selected["provisional_net_pnl"] == pytest.approx(19)
+        assert selected["cumulative_pnl_provisional"][-1]["pnl"] == pytest.approx(19)
 
 
 @pytest.mark.asyncio
@@ -1403,6 +1518,8 @@ async def test_funding_without_reconciliation_provenance_is_unknown_not_zero(run
         assert report["total_costs"] == pytest.approx(-0.25)
         assert report["unconfirmed_cost_trade_count"] == 1
         assert report["net_pnl"] is None
+        assert report["provisional_total_funding_fee"] == pytest.approx(9)
+        assert report["provisional_net_pnl"] == pytest.approx(11)
         assert report["total_pnl"] == 20
 
 

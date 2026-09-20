@@ -10,6 +10,10 @@ class ObservedCosts:
     funding: float | None
     confirmed_commission: float
     confirmed_funding: float
+    provisional_commission: float
+    provisional_funding: float
+    uses_stored_commission: bool
+    uses_stored_funding: bool
 
 
 def trade_order(order, costs_known):
@@ -108,6 +112,10 @@ def stats(rows):
     unconfirmed_count = sum(cost.commission is None or cost.funding is None for _, cost in rows)
     known = unconfirmed_count == 0
     total_costs = fees + funding
+    provisional_fees = sum(cost.provisional_commission for _, cost in rows)
+    provisional_funding = sum(cost.provisional_funding for _, cost in rows)
+    provisional_costs = provisional_fees + provisional_funding
+    stored_count = sum(cost.uses_stored_commission or cost.uses_stored_funding for _, cost in rows)
     wins = sum(p > 0 for p in pnls)
     durations = [(t.exit_date - t.entry_date).total_seconds() / 60 for t in trades if t.exit_date]
     count = len(trades)
@@ -117,6 +125,14 @@ def stats(rows):
         "total_funding_fee": funding,
         "total_costs": total_costs,
         "net_pnl": sum(pnls) - total_costs if known else None,
+        "provisional_total_fees": provisional_fees,
+        "provisional_total_funding_fee": provisional_funding,
+        "provisional_total_costs": provisional_costs,
+        "provisional_net_pnl": sum(pnls) - provisional_costs,
+        "provisional_cost_source": (
+            "confirmed_ledger" if stored_count == 0 else "stored_trade_and_confirmed_ledger"
+        ),
+        "stored_cost_trade_count": stored_count,
         "cost_availability": "available" if known else "unavailable",
         "unconfirmed_cost_trade_count": unconfirmed_count,
         "trade_count": count,
@@ -150,6 +166,12 @@ def periods(rows, fmt):
                 "funding_fee": values["total_funding_fee"],
                 "total_costs": values["total_costs"],
                 "net_pnl": values["net_pnl"],
+                "provisional_total_fees": values["provisional_total_fees"],
+                "provisional_total_funding_fee": values["provisional_total_funding_fee"],
+                "provisional_total_costs": values["provisional_total_costs"],
+                "provisional_net_pnl": values["provisional_net_pnl"],
+                "provisional_cost_source": values["provisional_cost_source"],
+                "stored_cost_trade_count": values["stored_cost_trade_count"],
                 "cost_availability": values["cost_availability"],
                 "unconfirmed_cost_trade_count": values["unconfirmed_cost_trade_count"],
                 "trade_count": values["trade_count"],
@@ -167,13 +189,14 @@ def performance(rows, all_rows, positions, account, pairs, strategies):
     for trade, cost in rows:
         by_pair[trade.pair].append((trade, cost))
     cumulative = {}
-    net = gross = 0
+    net = gross = provisional_net = 0
     for trade, cost in rows:
         if known:
             net += trade.pnl - cost.confirmed_commission - cost.confirmed_funding
+        provisional_net += trade.pnl - cost.provisional_commission - cost.provisional_funding
         gross += trade.pnl
         at = int((trade.exit_date or trade.entry_date).timestamp())
-        cumulative[at] = (net, gross)  # combine simultaneous closes; never invent timestamps
+        cumulative[at] = (net, gross, provisional_net)  # combine simultaneous closes
     return {
         **totals,
         "total_unrealized_pnl": sum(p["unrealized_pnl"] for p in positions),
@@ -197,6 +220,9 @@ def performance(rows, all_rows, positions, account, pairs, strategies):
         else [],
         "cumulative_pnl_gross": [
             {"time": at, "pnl": value[1]} for at, value in sorted(cumulative.items())
+        ],
+        "cumulative_pnl_provisional": [
+            {"time": at, "pnl": value[2]} for at, value in sorted(cumulative.items())
         ],
         "available_pairs": sorted({t.pair for t, _ in all_rows}),
         "available_strategies": sorted({t.strategy_id for t, _ in all_rows if t.strategy_id}),

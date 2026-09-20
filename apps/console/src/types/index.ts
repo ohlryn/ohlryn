@@ -137,6 +137,12 @@ export interface TradeHistory {
 }
 
 export interface PairPerformance {
+    provisional_total_fees?: number;
+    provisional_total_funding_fee?: number;
+    provisional_total_costs?: number;
+    provisional_net_pnl?: number;
+    provisional_cost_source?: 'confirmed_ledger' | 'stored_trade_and_confirmed_ledger';
+    stored_cost_trade_count?: number;
     cost_availability?: "available" | "unavailable";
     unconfirmed_cost_trade_count?: number;
     pair: string;
@@ -161,6 +167,12 @@ export interface PairPerformance {
 }
 
 export interface PeriodReturn {
+    provisional_total_fees?: number;
+    provisional_total_funding_fee?: number;
+    provisional_total_costs?: number;
+    provisional_net_pnl?: number;
+    provisional_cost_source?: 'confirmed_ledger' | 'stored_trade_and_confirmed_ledger';
+    stored_cost_trade_count?: number;
     cost_availability?: "available" | "unavailable";
     unconfirmed_cost_trade_count?: number;
     period: string;
@@ -213,6 +225,12 @@ export interface AccountCapital {
 }
 
 export interface PerformanceData {
+    provisional_total_fees?: number;
+    provisional_total_funding_fee?: number;
+    provisional_total_costs?: number;
+    provisional_net_pnl?: number;
+    provisional_cost_source?: 'confirmed_ledger' | 'stored_trade_and_confirmed_ledger';
+    stored_cost_trade_count?: number;
     account_capital?: AccountCapital;
     cost_availability?: "available" | "unavailable";
     unconfirmed_cost_trade_count?: number;
@@ -249,6 +267,7 @@ export interface PerformanceData {
     yearly_returns: PeriodReturn[];
     cumulative_pnl: CumulativePnlPoint[];
     cumulative_pnl_gross: CumulativePnlPoint[];
+    cumulative_pnl_provisional?: CumulativePnlPoint[];
     available_pairs?: string[];
     available_strategies?: string[];
     scope?: {
