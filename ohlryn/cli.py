@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import importlib
 import logging
+import os
 import shlex
 import sys
 from dataclasses import dataclass, replace
@@ -406,6 +407,57 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     download.set_defaults(func=run_download_command)
+
+    macro = subcommands.add_parser(
+        "download-macro",
+        help="Acquire published macro series from FRED into the macro layout.",
+        description=(
+            "Acquire published macro series. Unlike the exchange sources this "
+            "one needs a credential, and the variable holding it is named by "
+            "the operator rather than by Ohlryn. There is no flag that takes "
+            "the key itself: a secret in argv is in every process listing on "
+            "the machine."
+        ),
+    )
+    macro.add_argument(
+        "--series",
+        nargs="+",
+        required=True,
+        metavar="ID:CADENCE",
+        help=(
+            "Series to acquire, by FRED code or by a name this engine knows, "
+            "such as UNRATE or unemployment. The cadence labelling each file is "
+            "asked of FRED unless it is stated as CODE:CADENCE. It names the "
+            "file and says how the source describes itself; nothing computes "
+            "with it, which is why a monthly series can be spelled at all."
+        ),
+    )
+    macro.add_argument(
+        "--start",
+        required=True,
+        help="First observation date to acquire, as YYYY-MM-DD or an ISO-8601 UTC timestamp.",
+    )
+    macro.add_argument("--end", help="Last observation date to acquire. Defaults to unbounded.")
+    macro.add_argument(
+        "--api-key-env",
+        required=True,
+        help="Name of the environment variable holding the FRED API key.",
+    )
+    macro.add_argument(
+        "--data",
+        type=Path,
+        default=Path("data"),
+        help="Data directory to write into. Defaults to ./data.",
+    )
+    macro.add_argument(
+        "--backfill",
+        action="store_true",
+        help=(
+            "Honour a start earlier than the stored history instead of "
+            "resuming at the newest stored observation."
+        ),
+    )
+    macro.set_defaults(func=run_download_macro_command)
 
     return parser
 
@@ -1186,6 +1238,94 @@ def run_deploy_command(args: argparse.Namespace) -> int:
             )
             return 1
     print("deployed")
+    return 0
+
+
+def run_download_macro_command(args: argparse.Namespace) -> int:
+    """Acquire every requested macro series, reporting what each one wrote."""
+
+    import ohlryn.acquisition.fred as fred
+
+    key = os.environ.get(args.api_key_env)
+    if not key:
+        print(
+            f"download-macro error: environment variable {args.api_key_env} is unset or empty",
+            file=sys.stderr,
+        )
+        return 2
+
+    from ohlryn.acquisition.transfer import TransferPolicy, open_client
+
+    policy = TransferPolicy()
+    # One client for the whole command: resolving a cadence and reading the
+    # observations talk to the same host.
+    client = open_client(policy)
+    try:
+        return _run_download_macro(args, key=key, client=client, policy=policy, fred=fred)
+    finally:
+        client.close()
+
+
+def _run_download_macro(
+    args: argparse.Namespace,
+    *,
+    key: str,
+    client: object,
+    policy: object,
+    fred: ModuleType,
+) -> int:
+    from ohlryn.acquisition import AcquisitionError
+
+    requested = []
+    for entry in args.series:
+        code, separator, cadence = entry.partition(":")
+        try:
+            # A known series states its own cadence and an explicit one is
+            # taken at its word; otherwise FRED is asked, because it already
+            # knows and a cadence nobody types cannot disagree with its code.
+            requested.append(
+                fred.resolve_fred_series(
+                    code,
+                    cadence=cadence if separator else None,
+                    api_key=key,
+                    client=client,
+                    policy=policy,
+                )
+            )
+        except AcquisitionError as exc:
+            print(f"download-macro error: {entry}: {exc}", file=sys.stderr)
+            return 2
+
+    try:
+        start = _parse_utc_moment(args.start, label="start")
+        end = None if args.end is None else _parse_utc_moment(args.end, label="end")
+    except ValueError as exc:
+        print(f"download-macro error: {exc}", file=sys.stderr)
+        return 2
+
+    for series in requested:
+        try:
+            result = fred.download_fred_macro_series(
+                series=series,
+                api_key=key,
+                start=start,
+                end=end,
+                data_dir=args.data,
+                incremental=not args.backfill,
+                client=client,
+                policy=policy,
+            )
+        except AcquisitionError as exc:
+            # The key never reaches this line: it travels as a request
+            # parameter, and the transfer layer reports only the url.
+            print(
+                f"download-macro error: {series.series_id} {series.cadence}: {exc}",
+                file=sys.stderr,
+            )
+            return 2
+        print(
+            f"{series.series_id} {series.cadence}: {result.row_count} observations -> {result.path}"
+        )
     return 0
 
 

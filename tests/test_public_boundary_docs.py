@@ -276,7 +276,23 @@ def test_public_docs_include_the_market_data_acquisition_contract():
         # The optional dependency and what says so.
         "uv sync --extra download",
         "AcquisitionDependencyError",
-        "No API key is read, required, or accepted",
+        "Every exchange source uses public, unauthenticated endpoints and reads no API key",
+        # FRED is the one credentialed source, and how the key travels is a boundary.
+        "There is no flag that takes the key itself",
+        "`--api-key-env` names the environment variable",
+        # Macro series keep a second time axis; losing it would import lookahead.
+        "`released_date` is a required column",
+        "`output_type=4` (Initial Release Only)",
+        "A row becomes public when its release day ends, not when it starts",
+        "The realtime window is ALFRED's, not the calendar's",
+        "the series does not exist in ALFRED",
+        "more than 2000 vintage dates is rejected as too wide",
+        "Most rows only state a floor",
+        "`release_attested` is false",
+        "withholds unattested rows unless the caller asks",
+        "The cadence is a label",
+        "for everything else FRED is asked",
+        "neither a gate nor the source of cadences",
         # The two undeclared archive properties, and that neither follows the market.
         "Neither is a function of the market",
         "checking rather than thresholding",
@@ -334,6 +350,27 @@ def test_public_docs_include_the_market_data_acquisition_contract():
         "Missing, malformed or unreachable evidence supplies no boundary",
     ):
         assert statement in acquisition_doc
+
+
+def test_korean_acquisition_contract_states_the_macro_release_rules():
+    """매크로 계약의 핵심 서술이 한국어 문서에도 있어야 한다.
+
+    영문만 고정하면 번역이 뒤처져도 아무도 모른다. 두 문서는 같은 계약을
+    진술하며, lookahead 를 막는 규칙은 둘 중 하나에만 있으면 안 된다.
+    """
+
+    repository = Path(__file__).parents[1]
+    korean = " ".join(
+        (repository / "docs" / "market-data-acquisition.ko.md").read_text(encoding="utf-8").split()
+    )
+    for statement in (
+        "행은 발표일이 시작될 때가 아니라 끝날 때 공개됩니다",
+        "대부분의 행은 하한만 진술합니다",
+        "`release_attested` 가 false 입니다",
+        "realtime 창은 달력이 아니라 ALFRED 의 것입니다",
+        "키 자체를 받는 플래그는 없습니다",
+    ):
+        assert statement in korean
 
 
 def test_public_docs_describe_the_maintenance_margin_primitive():

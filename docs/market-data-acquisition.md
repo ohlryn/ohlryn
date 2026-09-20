@@ -27,8 +27,121 @@ the network raise `AcquisitionDependencyError` naming what to install. `doctor`
 does not check for it, because a run that only reads local candles never needs
 it.
 
-Only public, unauthenticated endpoints are used. No API key is read, required,
-or accepted.
+Every exchange source uses public, unauthenticated endpoints and reads no API
+key. FRED is the one exception, and it is a source of published macro series
+rather than of market data; what it needs and why is
+[below](#published-macro-series-come-from-outside-every-venue).
+
+## Published macro series come from outside every venue
+
+A yield spread has no pair and no exchange, so it is not written where market
+series are. `resolve_macro_series_file` answers with
+`data/macro/<series>-<cadence>.feather`, a sibling of `resolve_series_file`
+rather than a mode of it: neither resolver has to ask what sort of series it
+was handed, and the market layout is reached by exactly the code that reached
+it before.
+
+```bash
+export FRED_KEY=...
+ohlryn download-macro --series unemployment T10Y2Y ECBASSETSW \
+  --start 2000-01-01 --api-key-env FRED_KEY --data ./data
+```
+
+**The cadence is a label.** It names the file and says how the source describes
+itself. Nothing computes with it, which is what lets `1mo` exist at all — a
+month is not a fixed duration, and the spacing rule that market series are held
+to would reject a published calendar for skipping a weekend.
+
+**A series is one value, not two.** `MacroSeries` binds the code to that
+cadence for the reason a pair states its own market: they are not independent
+facts, and a monthly series filed under a daily label reads back as a different
+series that nothing downstream can question.
+
+Nobody normally types one. `FRED_SERIES` answers for the handful this engine
+names — `T10Y2Y`, `T10Y3M`, `UNRATE`, each also under the readable name its
+callers used — an explicit `CODE:CADENCE` answers for a caller who has a reason
+to pin it, and for everything else FRED is asked, because it already states the
+answer. The seven frequencies it labels a series with map to cadences `1d`,
+`1w`, `2w`, `1mo`, `1q`, `6mo` and `1y`; all seven were confirmed against real
+series on 2026-09-20 rather than read off documentation that does not enumerate
+them. The variant text — "Weekly, Ending Thursday", "Monthly, End of Period" —
+stays out of the label, which identifies a file and promises nothing about
+which day a row lands on.
+
+So the registry is neither a gate nor the source of cadences. It is a naming
+convenience for series whose readable names FRED does not know, and a cadence
+nobody types is one that cannot disagree with the code beside it.
+
+**A row carries the day it became public.** Market series answer "when could
+this be known?" from the timestamp: an interval row once its interval closes, a
+funding event at its own timestamp. Neither works for a figure stamped January
+and released in February with a lag that is not constant — `UNRATE`'s median
+lag is 34 days and its longest is 80. So `released_date` is a required column,
+`visible_through` reads it rather than the index, and `fingerprint` covers it:
+a run whose inputs differ only in when a number became public read different
+inputs.
+
+**A row becomes public when its release day ends, not when it starts.** The
+source dates a release; it does not time one. The BLS prints at 08:30 New York,
+so a row stamped 2 February is not public until roughly 13:30 UTC that day, and
+admitting it at 00:00 would hand thirteen and a half hours of an unpublished
+number to any run whose clock is intraday. Waiting for the day to close costs
+at most a day of freshness on a same-day series and is never early.
+
+**The realtime window is ALFRED's, not the calendar's.** Release dates come
+from `output_type=4` (Initial Release Only), which reports each observation's
+first vintage *within the realtime period asked for*. Two refusals shape how
+that period is chosen, both measured 2026-09-19:
+
+- A period outside ALFRED's coverage is rejected outright. `T10Y2Y` has
+  observations from 1976 and vintages only from 2014-01-27, so asking about
+  1976 answers "the series does not exist in ALFRED".
+- A period spanning more than 2000 vintage dates is rejected as too wide, and
+  `T10Y2Y` has 3124.
+
+So `fred/series/vintagedates` is read first and the period is cut from that
+list, in chunks well under the cap. The chunks partition the history rather
+than overlapping it: asked over a period beginning after an observation's first
+release, FRED omits that observation rather than reporting a later vintage as
+its first, so each observation surfaces in exactly one chunk carrying its true
+release date. A series ALFRED never versioned is read entirely
+unattested rather than refused.
+
+**Most rows only state a floor.** ALFRED versions less than FRED publishes, and
+not by a little: of the thirteen series this engine has been pointed at, twelve
+have observations older than their first vintage — `MMMFFAQ027S` by 68 years,
+`ECBASSETSW` by 21, `T10Y2Y` by 38. Keeping only what a release date is
+attested for would throw away most of every history, so the values are kept and
+the difference is recorded. An attested row carries the day the figure was
+published. An unattested one carries its own observation date, which is a
+genuine lower bound rather than a measurement, and `release_attested` is false
+against it.
+
+That row is weaker twice over: its release date is a floor, and its value is
+whatever vintage is current rather than the one first published. So
+`visible_through` withholds unattested rows unless the caller asks for them, and
+`fingerprint` covers the flag — a run that leaned on them says so in its
+receipt. A consumer that does not judge by publication, such as a feed building
+long z-scores, asks; the floor still applies to what it gets.
+
+Acquiring a series therefore takes two reads. `output_type=4` over ALFRED's
+windows gives the attested rows, and a plain read gives the whole history at
+the current vintage. The plain read stamps every row with the day it was
+fetched, which is discarded: read as a release date it would say the entire
+history became public this morning, which passes every shape check and makes
+any earlier as-of read return nothing.
+
+**The key is a credential.** `--api-key-env` names the environment variable
+holding it, because Ohlryn does not get to decide what an operator calls their
+secrets. There is no flag that takes the key itself: a secret in `argv` is in
+every process listing on the machine. It travels as a request parameter rather
+than in the URL, so it stays out of the error the transfer layer raises.
+
+**Revisions win, gaps are not inferred.** A restated observation arrives with
+the same date and a later release date and replaces the stored row, both
+columns together. Nothing reports a shortfall from spacing: weekends, holidays
+and irregular revision schedules make a published calendar irregular by nature,
+and an observation the source spells `.` is left out rather than filled.
 
 ## The pair states the market
 

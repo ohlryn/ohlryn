@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-import os
 from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from uuid import uuid4
 
 import numpy as np
 import pandas as pd
 
+from ohlryn.acquisition._publish import as_utc as _as_utc
+from ohlryn.acquisition._publish import atomic_write_frame, resume_point
 from ohlryn.acquisition.availability import AvailabilityBoundary
 from ohlryn.acquisition.errors import AcquisitionError
 from ohlryn.acquisition.result import SeriesAcquisitionResult, UnavailableSegment
@@ -152,24 +152,9 @@ def series_resume_point(
     *,
     incremental: bool,
 ) -> datetime:
-    """Choose between an explicit backfill and a cheap periodic refresh.
+    """Where an acquisition of this series resumes. See ``resume_point``."""
 
-    A requested start before the first stored observation is ambiguous: it can
-    mean "backfill this older window", or it can be the stable lower bound a
-    scheduler supplies on every refresh.  The caller must state which operation
-    it is performing.  Incremental acquisition trusts the already-published
-    prefix and resumes at the latest observation; a backfill honours the older
-    start and merges the overlap away.
-    """
-
-    start = _as_utc(requested_start)
-    if stored.empty:
-        return start
-    first = stored["date"].min().to_pydatetime()
-    latest = stored["date"].max().to_pydatetime()
-    if not incremental and start < first:
-        return start
-    return max(start, latest)
+    return resume_point(stored, requested_start, incremental=incremental)
 
 
 def merge_series(
@@ -193,19 +178,7 @@ def merge_series(
 def write_series(frame: pd.DataFrame, path: Path, *, kind: str, timeframe: str) -> None:
     """Validate and atomically publish a derivative series, including empties."""
 
-    canonical = canonical_series_frame(frame, kind=kind, timeframe=timeframe)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    partial = path.with_name(f"{path.name}.{os.getpid()}.{uuid4().hex}.partial")
-    try:
-        canonical.to_feather(partial)
-        partial.replace(path)
-    except BaseException:
-        partial.unlink(missing_ok=True)
-        raise
-
-
-def _as_utc(value: datetime) -> datetime:
-    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+    atomic_write_frame(canonical_series_frame(frame, kind=kind, timeframe=timeframe), path)
 
 
 def _visible_fetched(

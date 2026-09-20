@@ -13,7 +13,7 @@ import weakref
 from collections.abc import Iterator, Mapping, MutableMapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Literal, Protocol, cast
+from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
 import numpy as np
 import pandas as pd
@@ -489,6 +489,65 @@ def resolve_series_file(
     )
 
 
+_MACRO_SERIES_DIR = "macro"
+
+if TYPE_CHECKING:  # pragma: no cover - typing only
+    from ohlryn.data.macro import MacroSeries, MacroSeriesFrame
+
+
+def resolve_macro_series_file(series: MacroSeries, *, data_dir: Path) -> Path:
+    """Where one published macro series lives, outside every venue.
+
+    The sibling of ``resolve_series_file`` rather than a mode of it. A market
+    series is identified by the pair and the venue a run declares; a published
+    spread is identified by itself, and there is no exchange whose directory it
+    could honestly sit in. Keeping the two resolvers separate means neither has
+    to ask which sort of series it was handed, and the market layout is
+    reached by exactly the same code as before.
+    """
+
+    name = f"{_pair_to_filename(series.series_id)}-{series.cadence}.feather"
+    return data_dir / _MACRO_SERIES_DIR / name
+
+
+def load_macro_series(
+    series: MacroSeries,
+    start_date: datetime,
+    end_date: datetime,
+    *,
+    data_dir: Path,
+) -> MacroSeriesFrame:
+    """Read one macro series bounded to the run window, or fail loudly.
+
+    Answers with the frame rather than its rows. The window bounds observation
+    dates; it does not decide what was knowable, and a loader handing back a
+    DataFrame would make the reading that skips that question the shortest one
+    to write. Asking ``MacroSeriesFrame`` for rows means naming an ``as_of``,
+    so the gated read is the one that falls out of the type.
+
+    It is the default, not a wall: ``observations`` is public, and a caller
+    that reaches for it gets every row including the unattested
+    current-vintage ones floored at their observation date. Bypassing the gate
+    has to be written on purpose, which is the whole of what this buys.
+    """
+
+    from ohlryn._validation import require_utc_datetime
+    from ohlryn.data.macro import MacroSeriesFrame
+
+    start = require_utc_datetime(start_date, "macro series window start")
+    end = require_utc_datetime(end_date, "macro series window end")
+    file_path = resolve_macro_series_file(series, data_dir=data_dir)
+    if not file_path.exists():
+        raise MissingSeriesError(
+            f"macro series {series.series_id} at {series.cadence} was asked for and "
+            f"this run has no file for it: {file_path}"
+        )
+
+    df = pd.read_feather(file_path)
+    windowed = df[(df["date"] >= start) & (df["date"] <= end)].reset_index(drop=True)
+    return MacroSeriesFrame(series, windowed)
+
+
 def resolve_instrument_file(pair: str, *, data_dir: Path, exchange: str) -> Path:
     """Where the observed execution constraints for a pair are recorded.
 
@@ -853,5 +912,7 @@ __all__ = [
     "get_data_start_date",
     "normalize_ohlcv_dates_for_calendar",
     "resolve_data_file",
+    "load_macro_series",
+    "resolve_macro_series_file",
     "resolve_series_file",
 ]

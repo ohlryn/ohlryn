@@ -1,0 +1,148 @@
+{
+ "realtime_start": "2026-09-19",
+ "realtime_end": "2026-09-19",
+ "observation_start": "1976-06-01",
+ "observation_end": "1976-06-30",
+ "units": "lin",
+ "output_type": 1,
+ "file_type": "json",
+ "order_by": "observation_date",
+ "sort_order": "asc",
+ "count": 22,
+ "offset": 0,
+ "limit": 100000,
+ "observations": [
+  {
+   "realtime_start": "2026-09-19",
+   "realtime_end": "2026-09-19",
+   "date": "1976-06-01",
+   "value": "0.68"
+  },
+  {
+   "realtime_start": "2026-09-19",
+   "realtime_end": "2026-09-19",
+   "date": "1976-06-02",
+   "value": "0.71"
+  },
+  {
+   "realtime_start": "2026-09-19",
+   "realtime_end": "2026-09-19",
+   "date": "1976-06-03",
+   "value": "0.70"
+  },
+  {
+   "realtime_start": "2026-09-19",
+   "realtime_end": "2026-09-19",
+   "date": "1976-06-04",
+   "value": "0.77"
+  },
+  {
+   "realtime_start": "2026-09-19",
+   "realtime_end": "2026-09-19",
+   "date": "1976-06-07",
+   "value": "0.79"
+  },
+  {
+   "realtime_start": "2026-09-19",
+   "realtime_end": "2026-09-19",
+   "date": "1976-06-08",
+   "value": "0.79"
+  },
+  {
+   "realtime_start": "2026-09-19",
+   "realtime_end": "2026-09-19",
+   "date": "1976-06-09",
+   "value": "0.82"
+  },
+  {
+   "realtime_start": "2026-09-19",
+   "realtime_end": "2026-09-19",
+   "date": "1976-06-10",
+   "value": "0.86"
+  },
+  {
+   "realtime_start": "2026-09-19",
+   "realtime_end": "2026-09-19",
+   "date": "1976-06-11",
+   "value": "0.83"
+  },
+  {
+   "realtime_start": "2026-09-19",
+   "realtime_end": "2026-09-19",
+   "date": "1976-06-14",
+   "value": "0.83"
+  },
+  {
+   "realtime_start": "2026-09-19",
+   "realtime_end": "2026-09-19",
+   "date": "1976-06-15",
+   "value": "0.83"
+  },
+  {
+   "realtime_start": "2026-09-19",
+   "realtime_end": "2026-09-19",
+   "date": "1976-06-16",
+   "value": "0.81"
+  },
+  {
+   "realtime_start": "2026-09-19",
+   "realtime_end": "2026-09-19",
+   "date": "1976-06-17",
+   "value": "0.79"
+  },
+  {
+   "realtime_start": "2026-09-19",
+   "realtime_end": "2026-09-19",
+   "date": "1976-06-18",
+   "value": "0.82"
+  },
+  {
+   "realtime_start": "2026-09-19",
+   "realtime_end": "2026-09-19",
+   "date": "1976-06-21",
+   "value": "0.85"
+  },
+  {
+   "realtime_start": "2026-09-19",
+   "realtime_end": "2026-09-19",
+   "date": "1976-06-22",
+   "value": "0.80"
+  },
+  {
+   "realtime_start": "2026-09-19",
+   "realtime_end": "2026-09-19",
+   "date": "1976-06-23",
+   "value": "0.80"
+  },
+  {
+   "realtime_start": "2026-09-19",
+   "realtime_end": "2026-09-19",
+   "date": "1976-06-24",
+   "value": "0.82"
+  },
+  {
+   "realtime_start": "2026-09-19",
+   "realtime_end": "2026-09-19",
+   "date": "1976-06-25",
+   "value": "0.81"
+  },
+  {
+   "realtime_start": "2026-09-19",
+   "realtime_end": "2026-09-19",
+   "date": "1976-06-28",
+   "value": "0.84"
+  },
+  {
+   "realtime_start": "2026-09-19",
+   "realtime_end": "2026-09-19",
+   "date": "1976-06-29",
+   "value": "0.84"
+  },
+  {
+   "realtime_start": "2026-09-19",
+   "realtime_end": "2026-09-19",
+   "date": "1976-06-30",
+   "value": "0.84"
+  }
+ ]
+}
