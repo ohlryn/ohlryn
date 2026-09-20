@@ -292,3 +292,38 @@ place.
 
 Nothing prunes old releases. They are small (documents and strategy source), and
 the one you would want is the one an automatic cleanup would have taken.
+
+### Moving an already running Ohlryn bot to this deploy command
+
+An older Ohlryn bot may already run under `ohlryn-bot-<name>.service`. State that
+exact unit in its manifest so the first deploy replaces that service instead of
+starting a second process for the same account:
+
+```jsonc
+"unit_name": "ohlryn-bot-bot-a.service"
+```
+
+Only `ohlryn-<name>.service` and `ohlryn-bot-<name>.service` are accepted. The
+plan first refuses an active or enabled competing unit. It ships the new bundle
+and runs `live doctor` with the selected server executable before replacing the
+unit, saves the previous unit as `<unit>.before-<bundle-digest>`, then restarts
+that same unit. Keep the existing `runtime.directory`,
+account credentials, serving port, and environment files in the new documents.
+Moving a legacy writer and its database remains a separate cutover.
+
+If a strategy imports sibling Python packages beside its workspace, name their
+files or directories in `bots.<name>.sources`. They are included in the same
+bundle digest and placed on the deployed process's import path:
+
+```jsonc
+"sources": ["consumer_package"]
+```
+
+An explicit file list is useful when a source directory also contains local
+caches or other files that must not enter a release.
+
+Prepare the server executable and its dependencies at the exact version chosen
+for the release. `ohlryn deploy` ships documents and source; it does not install
+Python dependencies. Review the dry-run plan, retain the previous executable
+path for a manual rollback, and switch one bot at a time. Check live
+positions and open orders against the venue after the restart.

@@ -277,3 +277,35 @@ ohlryn live doctor --deploy ohlryn-deploy.jsonc
 
 옛 릴리스를 지우는 것은 아무도 하지 않는다. 작고(문서와 전략 소스), 자동 청소가
 가져갔을 것이 바로 당신이 원할 그것이다.
+
+### 이미 Ohlryn으로 실행 중인 봇을 이 배포 명령으로 옮기기
+
+기존 Ohlryn 봇이 `ohlryn-bot-<name>.service`로 실행 중이라면 매니페스트에 그
+유닛을 정확히 적는다. 첫 배포가 같은 계좌의 두 번째 프로세스를 시작하는 대신 기존
+서비스를 교체한다.
+
+```jsonc
+"unit_name": "ohlryn-bot-bot-a.service"
+```
+
+`ohlryn-<name>.service`와 `ohlryn-bot-<name>.service`만 허용한다. 계획은 경쟁
+유닛이 실행 중이거나 부팅 시 켜지도록 설정되어 있으면 먼저 거절한다. 새 번들을 싣고
+선택한 서버 실행 파일로 `live doctor`를 수행한 뒤 이전 유닛을
+`<unit>.before-<bundle-digest>`로 보관하고 그 유닛 하나만 재시작한다. 새 문서에서도
+기존 `runtime.directory`, 계좌 자격 증명, 모니터 포트,
+환경 파일을 보존한다. 레거시 writer와 DB를 옮기는 일은 별도 컷오버다.
+
+전략이 workspace 옆의 Python 패키지를 import한다면 `bots.<name>.sources`에
+파일이나 디렉터리를 적는다. 같은 번들 digest에 포함되고 배포된 프로세스의 import 경로에
+놓인다.
+
+```jsonc
+"sources": ["consumer_package"]
+```
+
+소스 디렉터리에 로컬 캐시 같은 배포 제외 파일이 있다면 포함할 파일을 명시한다.
+
+서버 실행 파일과 의존성은 선택한 정확한 릴리스 버전으로 미리 준비한다. `ohlryn
+deploy`는 문서와 소스를 싣지만 Python 의존성은 설치하지 않는다. 실행 전 계획과
+기존 실행 파일 경로를 확인해 수동 복귀 수단을 남기고, 봇을 하나씩 전환한다.
+재시작 뒤에는 실제 거래소 포지션과 미체결 주문을 대조한다.

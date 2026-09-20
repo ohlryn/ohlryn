@@ -10,6 +10,9 @@ becomes a stopped bot.
 from __future__ import annotations
 
 import json
+import shlex
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -17,7 +20,7 @@ from _bot_configs import SERVING, bot, write_manifest, write_split_bot
 
 from ohlryn.application.live.deploy import load_deploy_manifest
 from ohlryn.application.live.errors import LiveConfigError
-from ohlryn.application.live.rollout import build_bundle, build_deploy_plan
+from ohlryn.application.live.rollout import _verify_bundle, build_bundle, build_deploy_plan
 
 _SERVERS = {
     "server1": {
@@ -75,6 +78,44 @@ def test_the_bundle_is_the_manifest_its_documents_and_the_workspace(tmp_path: Pa
         "live.jsonc",
         "workspace/strategies/demo.py",
     }
+
+
+def test_package_sources_are_shipped_with_the_strategy_workspace(tmp_path: Path) -> None:
+    package = tmp_path / "consumer_package"
+    package.mkdir()
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    (package / "helper.py").write_text("VALUE = 1\n", encoding="utf-8")
+
+    plan = _plan(tmp_path, sources=["consumer_package"])
+
+    shipped = {entry.relative.as_posix() for entry in plan.bundle.files}
+    assert "consumer_package/__init__.py" in shipped
+    assert "consumer_package/helper.py" in shipped
+
+
+def test_explicit_source_files_do_not_ship_local_cache_files(tmp_path: Path) -> None:
+    package = tmp_path / "consumer_package"
+    package.mkdir()
+    (package / "helper.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (package / ".mypy_cache").mkdir()
+    (package / ".mypy_cache" / "local.json").write_text("{}", encoding="utf-8")
+
+    plan = _plan(tmp_path, sources=["consumer_package/helper.py"])
+
+    shipped = {entry.relative.as_posix() for entry in plan.bundle.files}
+    assert "consumer_package/helper.py" in shipped
+    assert "consumer_package/.mypy_cache/local.json" not in shipped
+
+
+def test_package_sources_cannot_escape_the_bundle(tmp_path: Path) -> None:
+    outside = tmp_path.parent / f"outside-{tmp_path.name}.py"
+    outside.write_text("SECRET = 1\n", encoding="utf-8")
+    package = tmp_path / "consumer_package"
+    package.mkdir()
+    (package / "outside.py").symlink_to(outside)
+
+    with pytest.raises(LiveConfigError, match="outside"):
+        _plan(tmp_path, sources=["consumer_package"])
 
 
 def test_pycache_is_not_shipped(tmp_path: Path) -> None:
@@ -158,6 +199,40 @@ def test_the_release_is_published_only_after_every_file_arrives(tmp_path: Path) 
     assert any("test -d" in " ".join(step.argv) for step in plan.steps)
 
 
+def test_transferred_bytes_are_checked_before_the_release_can_run(tmp_path: Path) -> None:
+    plan = _plan(tmp_path)
+    labels = _labels(plan)
+
+    assert (
+        labels.index("verify transferred bundle bytes")
+        < labels.index("publish the release under its digest")
+        < labels.index("verify published bundle bytes")
+        < labels.index("assemble the new release without running it")
+    )
+    source = next(
+        entry for entry in plan.bundle.files if entry.relative.as_posix() == "strategy.jsonc"
+    )
+    transfer_check = next(
+        step for step in plan.steps if step.label == "verify transferred bundle bytes"
+    )
+    assert source.sha256 in transfer_check.argv[-1]
+
+
+def test_transferred_byte_check_rejects_a_changed_file(tmp_path: Path) -> None:
+    manifest = load_deploy_manifest(_manifest(tmp_path))
+    bundle = build_bundle(manifest, "bot-a")
+    copied = tmp_path / "copied"
+    for entry in bundle.files:
+        target = copied / entry.relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(entry.source, target)
+    command = _verify_bundle(manifest.servers["server1"], copied, bundle, "verify").argv[-1]
+
+    assert subprocess.run(["sh", "-c", command], check=False, capture_output=True).returncode == 0
+    (copied / "strategy.jsonc").write_text("changed", encoding="utf-8")
+    assert subprocess.run(["sh", "-c", command], check=False, capture_output=True).returncode != 0
+
+
 def test_the_new_release_is_checked_before_anything_is_restarted(tmp_path: Path) -> None:
     """이 순서가 이 명령의 핵심이다.
 
@@ -188,11 +263,76 @@ def test_the_unit_runs_the_release_and_nothing_else(tmp_path: Path) -> None:
     plan = _plan(tmp_path)
 
     assert (
-        f"ExecStart=/srv/ohlryn/venv/bin/ohlryn live run "
+        f"ExecStart=/usr/bin/env PYTHONPATH={plan.release} /srv/ohlryn/venv/bin/ohlryn live run "
         f"--deploy {plan.release}/ohlryn-deploy.jsonc --bot bot-a" in plan.unit_text
     )
     assert "User=ohlryn" in plan.unit_text
     assert f"WorkingDirectory={plan.release}" in plan.unit_text
+
+
+def test_an_existing_ohlryn_bot_unit_is_the_one_deployed(tmp_path: Path) -> None:
+    plan = _plan(tmp_path, unit_name="ohlryn-bot-bot-a.service")
+
+    assert plan.unit_name == "ohlryn-bot-bot-a.service"
+    assert any(
+        "systemctl restart ohlryn-bot-bot-a.service" in " ".join(step.argv) for step in plan.steps
+    )
+    assert not any(
+        "systemctl restart ohlryn-bot-a.service" in " ".join(step.argv) for step in plan.steps
+    )
+    assert _labels(plan)[0] == "refuse a competing Ohlryn unit"
+
+
+def test_new_release_is_checked_before_the_live_unit_is_replaced(tmp_path: Path) -> None:
+    labels = _labels(_plan(tmp_path, unit_name="ohlryn-bot-bot-a.service"))
+
+    assert labels.index("assemble the new release without running it") < labels.index(
+        "install the unit"
+    )
+
+
+def test_replaced_unit_is_saved_for_manual_rollback(tmp_path: Path) -> None:
+    plan = _plan(tmp_path, unit_name="ohlryn-bot-bot-a.service")
+    backup = next(step for step in plan.steps if step.label == "preserve the previous unit")
+    labels = _labels(plan)
+
+    assert (
+        labels.index("assemble the new release without running it")
+        < labels.index("preserve the previous unit")
+        < labels.index("install the unit")
+    )
+    assert "/etc/systemd/system/ohlryn-bot-bot-a.service" in " ".join(backup.argv)
+    assert f"ohlryn-bot-bot-a.service.before-{plan.bundle.digest}" in " ".join(backup.argv)
+
+
+def test_redeploying_an_old_bundle_saves_the_unit_it_actually_replaces(tmp_path: Path) -> None:
+    plan = _plan(tmp_path, unit_name="ohlryn-bot-bot-a.service")
+    backup = next(step for step in plan.steps if step.label == "preserve the previous unit")
+    command = shlex.split(backup.argv[-1])[-1].replace("/etc/systemd/system", str(tmp_path))
+    current = tmp_path / plan.unit_name
+    saved = tmp_path / f"{plan.unit_name}.before-{plan.bundle.digest}"
+    current.write_text("first unit", encoding="utf-8")
+
+    subprocess.run(["sh", "-c", command], check=True)
+    assert saved.read_text(encoding="utf-8") == "first unit"
+    current.write_text("later unit", encoding="utf-8")
+    subprocess.run(["sh", "-c", command], check=True)
+    assert saved.read_text(encoding="utf-8") == "later unit"
+
+
+def test_bundle_root_is_on_the_new_process_and_doctor_import_path(tmp_path: Path) -> None:
+    plan = _plan(tmp_path)
+    doctor = next(
+        step for step in plan.steps if step.label == "assemble the new release without running it"
+    )
+
+    assert f"ExecStart=/usr/bin/env PYTHONPATH={plan.release}" in plan.unit_text
+    assert f"PYTHONPATH={plan.release}" in doctor.argv[2]
+
+
+def test_an_unrelated_unit_name_cannot_be_taken_over(tmp_path: Path) -> None:
+    with pytest.raises(LiveConfigError, match="unit_name"):
+        _plan(tmp_path, unit_name="important.service")
 
 
 def test_the_unit_stops_the_run_with_the_signal_it_handles(tmp_path: Path) -> None:

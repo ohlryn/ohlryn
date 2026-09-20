@@ -26,6 +26,7 @@ does those, and `live doctor` is where they are asked.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -44,7 +45,19 @@ from ohlryn.config import parse_jsonc
 
 _TOP_LEVEL_FIELDS = frozenset({"schema_version", "servers", "bots"})
 _SERVER_FIELDS = frozenset({"host", "release_root", "service_user", "ohlryn"})
-_BOT_FIELDS = frozenset({"config", "live", "server", "serving", "logging", "enabled", "env_files"})
+_BOT_FIELDS = frozenset(
+    {
+        "config",
+        "live",
+        "server",
+        "serving",
+        "logging",
+        "enabled",
+        "env_files",
+        "unit_name",
+        "sources",
+    }
+)
 _SERVING_FIELDS = frozenset(
     {"id", "host", "port", "allow_origins", "auth", "operator_writes", "reference_directory"}
 )
@@ -107,6 +120,8 @@ class BotDeployment:
     #: systemd reads them, so the process itself never sees the file and there is
     #: no ordering problem in naming it here.
     env_files: tuple[Path, ...]
+    unit_name: str
+    sources: tuple[Path, ...]
 
     @property
     def is_local(self) -> bool:
@@ -260,6 +275,8 @@ def _read_bot(
     name: str, value: object, root: Path, servers: dict[str, ServerSettings]
 ) -> BotDeployment:
     label = f"deploy manifest bots.{name}"
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", name) is None:
+        raise LiveConfigError(f"{label} name must be a systemd-safe bot name")
     bot = _object(value, label)
     _closed(bot, _BOT_FIELDS, label)
     server = bot.get("server")
@@ -271,6 +288,12 @@ def _read_bot(
     enabled = bot.get("enabled", True)
     if type(enabled) is not bool:
         raise LiveConfigError(f"{label}.enabled must be true or false")
+    unit_name = bot.get("unit_name", f"ohlryn-{name}.service")
+    allowed_units = {f"ohlryn-{name}.service", f"ohlryn-bot-{name}.service"}
+    if unit_name not in allowed_units:
+        raise LiveConfigError(
+            f"{label}.unit_name must be one of {', '.join(sorted(allowed_units))}"
+        )
     return BotDeployment(
         name=name,
         config=_resolve(root, _text(bot.get("config"), f"{label}.config")),
@@ -282,6 +305,16 @@ def _read_bot(
         log_level=_read_log_level(bot.get("logging"), f"{label}.logging"),
         enabled=enabled,
         env_files=_read_env_files(bot.get("env_files", ()), f"{label}.env_files"),
+        unit_name=unit_name,
+        sources=_read_sources(bot.get("sources", ()), root, f"{label}.sources"),
+    )
+
+
+def _read_sources(value: object, root: Path, label: str) -> tuple[Path, ...]:
+    if not isinstance(value, (list, tuple)):
+        raise LiveConfigError(f"{label} must be an array of files or directories")
+    return tuple(
+        _resolve(root, _text(entry, f"{label}[{index}]")) for index, entry in enumerate(value)
     )
 
 

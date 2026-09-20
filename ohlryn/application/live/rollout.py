@@ -27,6 +27,7 @@ every ordinary release.
 from __future__ import annotations
 
 import hashlib
+import json
 import shlex
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
@@ -55,7 +56,7 @@ StartLimitBurst=5
 # nothing else.
 Type=simple
 {user}WorkingDirectory={release}
-{environment}ExecStart={executable} live run --deploy {manifest} --bot {bot}
+{environment}ExecStart={command}
 Restart=on-failure
 RestartSec=10
 StandardOutput=journal
@@ -78,6 +79,7 @@ class BundleFile:
 
     source: Path
     relative: PurePosixPath
+    sha256: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,18 +122,27 @@ def build_bundle(manifest: DeployManifest, bot_name: str) -> Bundle:
 
     bot = manifest.bot(bot_name)
     root = manifest.path.parent
-    files = [BundleFile(manifest.path, PurePosixPath(manifest.path.name))]
+    files = [_bundle_file(manifest.path, PurePosixPath(manifest.path.name))]
     for named in (bot.config, bot.live):
         if named is not None:
-            files.append(BundleFile(named, _inside(root, named, "document")))
+            files.append(_bundle_file(named, _inside(root, named, "document")))
     workspace = _workspace_directory(bot)
-    if workspace is not None:
-        base = _inside(root, workspace, "workspace")
-        files.extend(
-            BundleFile(path, base / PurePosixPath(*path.relative_to(workspace).parts))
-            for path in sorted(_files_under(workspace))
-        )
-    ordered = tuple(sorted(files, key=lambda entry: entry.relative.as_posix()))
+    entries = {entry.relative: entry for entry in files}
+    for source in (*bot.sources, *((workspace,) if workspace is not None else ())):
+        paths: tuple[Path, ...]
+        if source.is_file():
+            paths = (source,)
+        elif source.is_dir():
+            paths = tuple(sorted(_files_under(source)))
+        else:
+            raise LiveConfigError(f"bots.{bot.name} names a source that is not a file: {source}")
+        for path in paths:
+            if not path.resolve().is_relative_to(root):
+                raise LiveConfigError(f"a bundle source points outside its root: {path}")
+            relative = _inside(root, path, "source")
+            if relative not in entries:
+                entries[relative] = _bundle_file(path, relative)
+    ordered = tuple(sorted(entries.values(), key=lambda entry: entry.relative.as_posix()))
     return Bundle(digest=_digest(ordered), files=ordered)
 
 
@@ -155,12 +166,28 @@ def build_deploy_plan(manifest: DeployManifest, bot_name: str) -> DeployPlan:
     _outlives_the_release(manifest, bot)
     release = PurePosixPath(release_root.as_posix()) / bot.name / bundle.digest
     incoming = release.with_name(f"{bundle.digest}.incoming")
-    unit_name = f"ohlryn-{bot.name}.service"
+    unit_name = bot.unit_name
+    competing_unit = (
+        f"ohlryn-bot-{bot.name}.service"
+        if unit_name == f"ohlryn-{bot.name}.service"
+        else f"ohlryn-{bot.name}.service"
+    )
     unit_text = render_unit(server, bot, release=release, manifest_name=manifest.path.name)
     steps = (
+        Step(
+            "refuse a competing Ohlryn unit",
+            _remote(
+                server,
+                "sh",
+                "-c",
+                f"active=$(systemctl is-active {shlex.quote(competing_unit)} 2>/dev/null || true); "
+                "enabled=$(systemctl is-enabled "
+                f"{shlex.quote(competing_unit)} 2>/dev/null || true); "
+                'test "$active" != active && '
+                'case "$enabled" in disabled|masked|not-found) exit 0;; *) exit 1;; esac',
+            ),
+        ),
         *_ship(server, bundle, incoming=incoming, release=release),
-        *_install_unit(server, unit_name),
-        Step("reload the service manager", _sudo(server, "systemctl", "daemon-reload")),
         # Before the restart, deliberately. `doctor` does not acquire the runtime
         # directory, so it can answer for the new release while the old process
         # still holds it -- which is the only moment where finding a broken
@@ -169,6 +196,8 @@ def build_deploy_plan(manifest: DeployManifest, bot_name: str) -> DeployPlan:
             "assemble the new release without running it",
             _remote(
                 server,
+                "env",
+                f"PYTHONPATH={release}",
                 server.executable,
                 "live",
                 "doctor",
@@ -179,6 +208,9 @@ def build_deploy_plan(manifest: DeployManifest, bot_name: str) -> DeployPlan:
                 run_as=server.service_user,
             ),
         ),
+        _preserve_unit(server, unit_name, bundle.digest),
+        *_install_unit(server, unit_name),
+        Step("reload the service manager", _sudo(server, "systemctl", "daemon-reload")),
         Step(
             "enable at boot" if bot.enabled else "disable at boot",
             _sudo(server, "systemctl", "enable" if bot.enabled else "disable", unit_name),
@@ -265,13 +297,17 @@ def render_unit(
     """One unit for one bot. Every setting it reads is in the release it names."""
 
     environment = "".join(f"EnvironmentFile={path.as_posix()}\n" for path in bot.env_files)
+    manifest = release / manifest_name
+    command = (
+        f"/usr/bin/env PYTHONPATH={release} {server.executable} live run "
+        f"--deploy {manifest} --bot {bot.name}"
+    )
     return _UNIT_TEMPLATE.format(
         bot=bot.name,
         user="" if server.service_user is None else f"User={server.service_user}\n",
         release=release.as_posix(),
         environment=environment,
-        executable=server.executable,
-        manifest=(release / manifest_name).as_posix(),
+        command=command,
     )
 
 
@@ -309,6 +345,7 @@ def _ship(
                 f"{server.host}:{(incoming / entry.relative).as_posix()}",
             ),
         )
+    yield _verify_bundle(server, incoming, bundle, "verify transferred bundle bytes")
     yield Step(
         "publish the release under its digest",
         _remote(
@@ -322,6 +359,27 @@ def _ship(
             f"|| mv -- {shlex.quote(incoming.as_posix())} {shlex.quote(release.as_posix())}",
         ),
     )
+    yield _verify_bundle(server, release, bundle, "verify published bundle bytes")
+    yield Step(
+        "remove unused staging directory", _remote(server, "rm", "-rf", "--", incoming.as_posix())
+    )
+
+
+def _verify_bundle(server: ServerSettings, root: PurePosixPath, bundle: Bundle, label: str) -> Step:
+    """Check the copied bytes against the hashes used to name this plan."""
+
+    expected = json.dumps(
+        [(entry.relative.as_posix(), entry.sha256) for entry in bundle.files], separators=(",", ":")
+    )
+    script = (
+        "import hashlib,json,pathlib,sys;"
+        "root=pathlib.Path(sys.argv[1]);expected=json.loads(sys.argv[2]);"
+        "bad=[name for name,digest in expected "
+        "if (root/name).is_symlink() or not (root/name).is_file() "
+        "or hashlib.sha256((root/name).read_bytes()).hexdigest()!=digest];"
+        "sys.exit('bundle bytes differ: '+', '.join(bad)) if bad else None"
+    )
+    return Step(label, _remote(server, "python3", "-c", script, root.as_posix(), expected))
 
 
 def _install_unit(server: ServerSettings, unit_name: str) -> Iterator[Step]:
@@ -340,6 +398,32 @@ def _install_unit(server: ServerSettings, unit_name: str) -> Iterator[Step]:
             "--",
             staged.as_posix(),
             (UNIT_DIRECTORY / unit_name).as_posix(),
+        ),
+    )
+
+
+def _preserve_unit(server: ServerSettings, unit_name: str, digest: str) -> Step:
+    """Leave the exact overwritten unit available for a manual revert."""
+
+    target = UNIT_DIRECTORY / unit_name
+    backup = UNIT_DIRECTORY / f"{unit_name}.before-{digest}"
+    source = shlex.quote(target.as_posix())
+    saved = shlex.quote(backup.as_posix())
+    required = (
+        "echo 'existing Ohlryn unit is missing' >&2; exit 1"
+        if unit_name.startswith("ohlryn-bot-")
+        else ":"
+    )
+    return Step(
+        "preserve the previous unit",
+        _sudo(
+            server,
+            "sh",
+            "-c",
+            f"if [ -e {source} ]; then test -f {source} && test ! -L {source} && "
+            f"if [ -e {saved} ]; then test -f {saved} && test ! -L {saved}; fi && "
+            f"install -m 0644 -- {source} {saved}; "
+            f"else {required}; fi",
         ),
     )
 
@@ -398,8 +482,12 @@ def _digest(files: Sequence[BundleFile]) -> str:
     for entry in files:
         running.update(entry.relative.as_posix().encode("utf-8"))
         running.update(b"\0")
-        running.update(hashlib.sha256(entry.source.read_bytes()).digest())
+        running.update(bytes.fromhex(entry.sha256))
     return running.hexdigest()[:16]
+
+
+def _bundle_file(source: Path, relative: PurePosixPath) -> BundleFile:
+    return BundleFile(source, relative, hashlib.sha256(source.read_bytes()).hexdigest())
 
 
 __all__ = [
