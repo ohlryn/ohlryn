@@ -302,6 +302,10 @@ class LiveStrategyDriver:
         # has actually been reached.
         self._analyzed_through: dict[str, datetime] = {}
         self._decided_through: dict[str, datetime] = {}
+        # A resting grid is reconciled once per completed primary candle.
+        # Keep this separate from signal decisions, which may be deferred by
+        # an outstanding order while the grid can still be reconciled.
+        self._grid_checked_through: dict[str, datetime] = {}
         # Decisions whose order is placed and not yet answered, so a later tick
         # can place the next attempt without asking the strategy again. Only a
         # strategy that asked for retries or a market fallback puts anything
@@ -1344,9 +1348,20 @@ class LiveStrategyDriver:
             return decided
 
         held = context.ledger.position(symbol, self.strategy_id)
-        laddered = await self._grid(context, symbol, held)
-        if laddered:
-            return laddered
+        if _declares_grid(type(self._strategy)):
+            # The strategy view can expose the forming candle inside the entry
+            # lead window. A ladder follows completed candles only, so read
+            # the provider at the real tick time.
+            completed = provider.read_candles(symbol, self._candle, as_of=self._now)
+            if completed is not None and completed.candles:
+                newest = completed.candles[-1]
+                opened = newest["open_time"] if isinstance(newest, Mapping) else newest.open_time
+                closed_at = _as_utc(opened)
+                if self._grid_checked_through.get(symbol) != closed_at:
+                    laddered = await self._grid(context, symbol, held)
+                    self._grid_checked_through[symbol] = closed_at
+                    if laddered:
+                        return laddered
 
         # Last, and only for a position that survived everything above it.
         if held is None:

@@ -664,6 +664,7 @@ async def _started(
     calendar=None,
     stop_loss_placement="local",
     take_profit_placement="local",
+    entry_lead_seconds=0.0,
 ):
     """A driver bound to one venue and walked up to the entry candle."""
 
@@ -682,6 +683,7 @@ async def _started(
         calendar=calendar,
         stop_loss_placement=stop_loss_placement,
         take_profit_placement=take_profit_placement,
+        entry_lead_seconds=entry_lead_seconds,
     )
     venue.now = frame.index[-1].to_pydatetime()
     await driver.start(_context(venue, book, venue.now))
@@ -2487,7 +2489,7 @@ async def test_a_ladder_becomes_resting_limit_orders_at_its_levels() -> None:
 
 
 async def test_a_level_already_resting_is_not_placed_again() -> None:
-    """The ladder is asked for every tick, and a level was placed once."""
+    """A resting level is reused when a driver starts again."""
 
     ladder = [_level(1, 90.0), _level(2, 80.0)]
     first, book = await _tick_ladder(ladder)
@@ -2495,6 +2497,114 @@ async def test_a_level_already_resting_is_not_placed_again() -> None:
     again = await _tick_ladder(ladder, book=book)
 
     assert again[0] == ()
+
+
+async def test_grid_ladder_changes_only_after_the_next_primary_candle_closes() -> None:
+    frame = candles()
+    venue = ReplayVenue(frame)
+    venue.price_override = 100.0
+    book = _RestingBook()
+    _LadderStrategy.levels = [_level(1, 90.0)]
+    driver = await _started(venue, frame, book, strategy_type=_LadderStrategy)
+
+    first_at = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
+    venue.now = first_at
+    first = await driver.on_tick(_context(venue, book, first_at))
+    assert [type(command) for command in first] == [SubmitOrder]
+    book.rest(first)
+
+    _LadderStrategy.levels = []
+    same_candle = first_at + timedelta(seconds=5)
+    venue.now = same_candle
+    assert await driver.on_tick(_context(venue, book, same_candle)) == ()
+
+    next_candle = frame.index[_EXIT_CANDLE + 1].to_pydatetime() + timedelta(seconds=1)
+    venue.now = next_candle
+    changed = await driver.on_tick(_context(venue, book, next_candle))
+    assert changed == (CancelOrder(first[0].intent.client_order_id),)
+
+
+async def test_grid_waits_for_next_candle_before_replacing_a_retired_order() -> None:
+    frame = candles()
+    venue = ReplayVenue(frame)
+    venue.price_override = 100.0
+    book = _RestingBook()
+    _LadderStrategy.levels = [_level(1, 90.0)]
+    driver = await _started(venue, frame, book, strategy_type=_LadderStrategy)
+
+    first_at = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
+    venue.now = first_at
+    first = await driver.on_tick(_context(venue, book, first_at))
+    book.rest(first)
+    book.terminal(first[0].intent.client_order_id, ExecutionStatus.CANCELED)
+    book.retire(first[0].intent.client_order_id)
+
+    same_candle = first_at + timedelta(seconds=5)
+    venue.now = same_candle
+    assert await driver.on_tick(_context(venue, book, same_candle)) == ()
+
+    next_candle = frame.index[_EXIT_CANDLE + 1].to_pydatetime() + timedelta(seconds=1)
+    venue.now = next_candle
+    replaced = await driver.on_tick(_context(venue, book, next_candle))
+    assert [type(command) for command in replaced] == [SubmitOrder]
+    assert replaced[0].intent.client_order_id != first[0].intent.client_order_id
+
+
+async def test_grid_retries_a_failed_decision_within_the_same_candle() -> None:
+    class _FailOnceLadder(_LadderStrategy):
+        calls = 0
+
+        async def grid_entries(self, current_time, pair):
+            type(self).calls += 1
+            if type(self).calls == 1:
+                raise TimeoutError("temporary strategy failure")
+            return [_level(1, 90.0)]
+
+    frame = candles()
+    venue = ReplayVenue(frame)
+    venue.price_override = 100.0
+    book = _RestingBook()
+    driver = await _started(venue, frame, book, strategy_type=_FailOnceLadder)
+    first_at = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
+    venue.now = first_at
+    assert await driver.on_tick(_context(venue, book, first_at)) == ()
+
+    retry_at = first_at + timedelta(seconds=5)
+    venue.now = retry_at
+    retried = await driver.on_tick(_context(venue, book, retry_at))
+    assert [type(command) for command in retried] == [SubmitOrder]
+    assert _FailOnceLadder.calls == 2
+
+
+async def test_grid_does_not_follow_the_signal_lead_window() -> None:
+    frame = candles()
+    venue = ReplayVenue(frame)
+    venue.price_override = 100.0
+    book = _RestingBook()
+    _LadderStrategy.levels = [_level(1, 90.0)]
+    driver = await _started(
+        venue,
+        frame,
+        book,
+        strategy_type=_LadderStrategy,
+        entry_lead_seconds=10.0,
+    )
+    first_at = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
+    venue.now = first_at
+    first = await driver.on_tick(_context(venue, book, first_at))
+    book.rest(first)
+
+    _LadderStrategy.levels = []
+    next_boundary = frame.index[_EXIT_CANDLE + 1].to_pydatetime()
+    before_close = next_boundary - timedelta(seconds=5)
+    venue.now = before_close
+    assert await driver.on_tick(_context(venue, book, before_close)) == ()
+
+    after_close = next_boundary + timedelta(seconds=1)
+    venue.now = after_close
+    assert await driver.on_tick(_context(venue, book, after_close)) == (
+        CancelOrder(first[0].intent.client_order_id),
+    )
 
 
 async def test_a_level_that_left_the_ladder_is_withdrawn() -> None:
