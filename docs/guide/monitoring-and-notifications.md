@@ -67,8 +67,9 @@ or duplicated, so keep the monitor and saved records available as well.
 
 Supply a notifier plugin for the channel you use. Set
 `runtime.plugins.notifier` to its `module:factory`, and remove `runtime.notifier`
-when selecting that plugin. The plugin supplies `notify(level, message)` and
-`drain(timeout)`; event-specific notifications can also use the event integration.
+when selecting that plugin. The factory is called with one keyword,
+`runtime_directory`, and must accept it. The plugin supplies
+`notify(level, message)` and `drain(timeout)`; event-specific notifications can also use the event integration.
 [Live execution details](live-trading.md) describe provider selection and delivery.
 Telegram is built in; other channels need a provider implementation.
 

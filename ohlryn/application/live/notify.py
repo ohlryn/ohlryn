@@ -58,6 +58,14 @@ class SilentNotifier:
 
     Not a no-op: it logs. A run with nowhere to send news still has news, and
     the log is where it goes when nobody has said where else.
+
+    Not for `runtime.plugins.notifier`. That field is for an implementation
+    this package does not have, and the factory it names is called with
+    `runtime_directory` -- which this one does not take, because a run that
+    reaches it has already decided the log is where news goes. Naming it there
+    is the same request as leaving the field out, and only one of the two
+    starts: leave it out. The portable repository and event sink are the same
+    shape, bound to their paths by the run rather than by a reference.
     """
 
     async def start(self) -> None:

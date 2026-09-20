@@ -66,7 +66,8 @@ npm run dev -- --host 127.0.0.1 --port 5173
 ## 다른 알림 채널 사용하기
 
 사용할 채널의 notifier 플러그인을 연결합니다.
-`runtime.plugins.notifier`에 `module:factory`를 적고,
+`runtime.plugins.notifier`에 `module:factory`를 적고(그 factory 는 키워드 하나
+`runtime_directory` 로 불리므로 그것을 받아야 한다),
 플러그인을 선택할 때는 `runtime.notifier`를 제거하세요.
 플러그인은 `notify(level, message)`와 `drain(timeout)`을 제공하며,
 거래 이벤트별 알림에는 이벤트 연동도 사용할 수 있습니다.

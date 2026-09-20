@@ -70,6 +70,13 @@ def call_plugin(reference: str, *, label: str, **keywords: Any) -> Any:
     A plugin that raises while being built is a caller's problem to fix, so the
     reference that produced it is named. The original exception stays chained
     for whoever needs the detail.
+
+    The keywords are named in the refusal as well, because the usual way to get
+    here is a factory whose signature does not match the one this call site
+    passes -- and the exception a wrong signature raises says what was *not*
+    accepted without saying what was offered. "takes no arguments" is a
+    complete sentence and a useless one; the reader needs to know the call was
+    made with `runtime_directory`.
     """
 
     factory = load_plugin(reference, label=label)
@@ -78,7 +85,10 @@ def call_plugin(reference: str, *, label: str, **keywords: Any) -> Any:
     try:
         return factory(**keywords)
     except Exception as exc:  # noqa: BLE001 - the reference is the useful context
-        raise LivePluginError(f"{label} {reference!r} failed to build: {exc}") from exc
+        offered = ", ".join(sorted(keywords)) or "no keywords"
+        raise LivePluginError(
+            f"{label} {reference!r} failed to build, called with {offered}: {exc}"
+        ) from exc
 
 
 __all__ = ["call_plugin", "load_plugin", "plugin_path"]

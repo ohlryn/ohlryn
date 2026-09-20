@@ -691,3 +691,26 @@ def test_telegram_selection_schema_and_runtime_agree(tmp_path, settings, custom,
     else:
         with pytest.raises(LiveApplicationError):
             read_runtime(document, tmp_path)
+
+
+def test_a_plugin_refusal_names_what_the_factory_was_called_with() -> None:
+    """무엇을 안 받았는지 말하는 대신 무엇으로 불렀는지도 말한다.
+
+    잘못된 signature 가 내는 예외는 완결된 문장이면서 쓸모가 없다 --
+    "takes no arguments" 는 받지 *못한* 것만 말하고 건넨 것은 말하지 않는다.
+    이 계약에서 건네는 것은 `runtime_directory` 하나이고, 그것을 읽는 사람이
+    고칠 수 있는 정보다. 실제로 이 메시지가 없어서 `SilentNotifier` 를
+    `runtime.plugins.notifier` 에 적은 문서가 왜 기동에서 죽는지 찾는 데
+    시간이 들었다.
+    """
+    from ohlryn.application.live.errors import LivePluginError
+    from ohlryn.application.live.notify import SilentNotifier
+    from ohlryn.application.live.plugins import call_plugin
+
+    reference = f"{SilentNotifier.__module__}:{SilentNotifier.__qualname__}"
+    with pytest.raises(LivePluginError) as refusal:
+        call_plugin(reference, label="live notifier", runtime_directory=Path("/tmp"))
+
+    message = str(refusal.value)
+    assert reference in message
+    assert "called with runtime_directory" in message

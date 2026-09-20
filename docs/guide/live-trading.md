@@ -200,6 +200,15 @@ example directory. Its demo connector is offline and orders stay disabled:
 | `runtime.safety.order_command_refusal_threshold` | Optional consecutive routed order-command refusals before an automatic entry halt. Omit it to disable this trigger |
 | `runtime.plugins.repository` | Your own `ExecutionRepository`, instead of the portable file one |
 | `runtime.plugins.event_sink` | Your own `EventSink`, instead of the portable JSONL log |
+| `runtime.plugins.notifier` | Your own notifier, instead of the log |
+
+Each `runtime.plugins.*` value is a `module:factory` reference, and the factory
+is called with one keyword: `runtime_directory`, the run's own directory. A
+factory that does not take it is refused at startup, naming both the reference
+and what it was called with. The portable adapters this package ships are not
+meant to be named here -- the run binds them to their paths itself, so they take
+a path rather than a directory. Leaving a plugin field out is how you ask for
+the portable one.
 
 Every path resolves against the config file, so the same config is the same run
 wherever it is checked out. A field this runtime does not read is refused rather

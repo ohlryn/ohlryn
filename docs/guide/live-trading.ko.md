@@ -195,6 +195,14 @@ bot 문서 하나가 프로세스와 inline `strategies[]`를 서술한다. 아�
 | `runtime.safety.order_command_refusal_threshold` | 자동 진입 halt까지 허용할 연속 routed order-command 거부 횟수. 생략하면 이 trigger는 꺼진다 |
 | `runtime.plugins.repository` | 휴대용 파일 저장소 대신 쓸 당신의 `ExecutionRepository` |
 | `runtime.plugins.event_sink` | 휴대용 JSONL 로그 대신 쓸 당신의 `EventSink` |
+| `runtime.plugins.notifier` | 로그 대신 쓸 당신의 notifier |
+
+`runtime.plugins.*` 의 값은 `module:factory` 참조이고, 그 factory 는 키워드
+하나로 불린다 — `runtime_directory`, 그 실행의 런타임 디렉터리다. 그것을 받지
+않는 factory 는 기동에서 거부되며, 거부는 참조와 **무엇으로 불렀는지**를 함께
+말한다. 이 패키지가 함께 내놓는 휴대용 어댑터들은 여기에 이름 지을 대상이
+아니다 — 실행이 그것들을 경로에 직접 묶으므로 디렉터리가 아니라 경로를 받는다.
+휴대용 쪽을 쓰겠다는 요청은 그 필드를 **비워두는 것**이다.
 
 모든 경로는 설정 파일을 기준으로 풀린다. 그래서 어디에 체크아웃하든 같은
 설정이 같은 실행이다. 이 런타임이 읽지 않는 필드는 무시되지 않고 거부된다.
