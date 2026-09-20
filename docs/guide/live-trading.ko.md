@@ -1154,7 +1154,10 @@ log 2년으로 다루며, 그보다 오래된 range는 추정하지 않고 unava
   driver는 각 series를 독립적으로 fetch·retain하고 한 요청보다 큰 budget은 venue-safe
   page로 나눠 읽어 선언된 closed candle
   수를 유지하고(전략의 `warmup_bars`가 더 크면 그쪽), 거래소 경계의 진행 중 candle
-  하나만 추가로 허용한다. 백테스트는 그와 무관하게 실행 창 전체를 걷는다. 그래서
+  하나만 추가로 허용한다. 이 budget은 series의 **첫** 읽기가 치르는 값이다.
+  그 뒤의 모든 읽기는 마감된 구간만 요청하므로, 오래 사는 실행은 선언한 창을
+  series마다 한 번 치르지 tick마다 치르지 않는다.
+  백테스트는 그와 무관하게 실행 창 전체를 걷는다. 그래서
   전략의 실제 lookback보다 작게 선언된 깊이는 라이브에서만 지표를 비워 둘 수 있다.
   `live doctor`가 해석된 모든 budget을 찍으므로 series별 가장 긴 창과 대조하라.
 - **calendar를 적용하며, 전략 설정 자신의 것이다.** 백테스트가 쓰는 것과 같은

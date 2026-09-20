@@ -1239,7 +1239,10 @@ Being honest about the edge of the evidence is part of the contract:
   and retains each series independently, paging history in venue-safe batches when a budget
   exceeds one request, and keeps the declared number of closed
   candles (or `warmup_bars` when larger) while allowing one extra in-progress
-  candle at the venue boundary. A backtest walks its whole run window
+  candle at the venue boundary. That budget is what the *first* read of a
+  series costs; every read after it asks only for the intervals that have
+  closed since, so a long-lived run pays the declared window once per series
+  rather than once per tick. A backtest walks its whole run window
   regardless, so a depth declared smaller than a strategy's real lookback can
   leave an indicator empty only in live. `live doctor` prints every resolved
   budget; check each against the longest window that series serves.

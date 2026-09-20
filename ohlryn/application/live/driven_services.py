@@ -26,6 +26,18 @@ from ohlryn.models.trade import Trade
 
 _OHLCV_PAGE_SIZE = 1000
 
+#: Intervals a refresh re-reads behind the oldest bar it is missing. The newest
+#: bar the previous read returned may have been the one still forming, and a
+#: venue may restate a bar shortly after it closes, so a refresh reaches back
+#: past what the arithmetic alone would ask for. Two is the least that covers
+#: both -- the first unit re-reads the bar the cursor sits on, the second
+#: reaches one behind it -- and it still leaves a steady-state refresh at the
+#: venue's cheapest page. It also bounds which restatements are caught at all:
+#: only the ones landing within about two intervals of close. A venue that
+#: revises a bar long after it closed wants a periodic re-read of the declared
+#: window, or the venue's own revision signal, and not a larger constant here.
+_INCREMENTAL_OVERLAP = 2
+
 
 class VenueCandleSource:
     """Reads one instrument's candles off the venue this run already opened.
@@ -67,19 +79,46 @@ class VenueCandleSource:
         key = (instrument_id, timeframe)
         current_open = _interval_start(self._clock(), timeframe)
         loaded_through = self._loaded_through.get(key)
-        incremental = loaded_through is not None and (
-            current_open - loaded_through <= timeframe * _OHLCV_PAGE_SIZE
+        refresh_limit = (
+            None
+            if loaded_through is None
+            else _incremental_window(current_open, loaded_through, timeframe)
         )
-        request_limit = (
-            min(limit, _OHLCV_PAGE_SIZE)
-            if incremental
-            else _source_history_budget(current_open, timeframe, limit, self._calendar)
-        )
+        # A refresh that no longer fits one venue page is not a refresh, so the
+        # declared window is read again instead. Be clear about what that does
+        # not do: the window it returns does not reach back to whatever stale
+        # bars a holder is still retaining behind it, and a holder that merges
+        # by open time keeps both with the intervals between them missing.
+        # Saying "this frame replaces what you hold" would need a contract this
+        # function does not have, so a gap this wide leaves stale history for
+        # its owner to drop.
+        if refresh_limit is not None and refresh_limit <= _OHLCV_PAGE_SIZE:
+            incremental = True
+            request_limit = refresh_limit
+        else:
+            incremental = False
+            request_limit = _source_history_budget(current_open, timeframe, limit, self._calendar)
         frame = await self._fetch_window(instrument_id, label, timeframe, request_limit)
         if frame is None or frame.empty:
             return None
         frame = frame.drop_duplicates(subset=["date"], keep="last").sort_values("date")
         newest = _as_utc(frame["date"].max())
+        if loaded_through is not None and incremental:
+            oldest = _as_utc(frame["date"].min())
+            if _gap_overlaps_open(loaded_through, oldest, timeframe, self._calendar):
+                # A refresh that does not reach back to what this run holds is
+                # not a refresh of it. Handing it over would put the intervals
+                # between the two into the holder's frame as a hole, and a hole
+                # left by a merge is the one thing nothing downstream looks
+                # for: the contiguity check below reads only the frame that
+                # came back. The cursor goes with the error rather than
+                # surviving it, so the next read starts from the declared
+                # window instead of trying the same short reach again.
+                self._loaded_through.pop(key, None)
+                raise LiveConfigError(
+                    f"{instrument_id} {label} refresh does not reach the history this run "
+                    f"holds: it starts at {oldest.isoformat()}, after {loaded_through.isoformat()}"
+                )
         # The same filter the backtest applies at load, through the same
         # function: a bar is kept when its interval overlaps an open instant at
         # all. Doing it here rather than at the decision means retention and the
@@ -91,8 +130,6 @@ class VenueCandleSource:
             return None
         if not incremental:
             frame = frame.iloc[-limit:].reset_index(drop=True)
-        if incremental or len(frame) >= limit:
-            self._loaded_through[key] = newest
         _assert_contiguous_history(
             frame,
             instrument_id=instrument_id,
@@ -100,6 +137,16 @@ class VenueCandleSource:
             timeframe=timeframe,
             calendar=self._calendar,
         )
+        # Reaching the venue's present is what lets the next read be a refresh,
+        # not counting to the declared budget. A venue that has published fewer
+        # bars than the strategy declared has still told this run everything it
+        # has, and reading that as an unfinished read re-requests the whole
+        # window on every refresh for the life of the run -- which is exactly
+        # the case a young instrument is in. A read cut short before the
+        # present is a different fact, and still does not count; neither does
+        # one this run just rejected as full of holes.
+        if _reached_the_present(newest, current_open, timeframe, self._calendar):
+            self._loaded_through[key] = newest
         return CandleFrame(
             instrument_id,
             timeframe,
@@ -155,6 +202,64 @@ class VenueCandleSource:
         combined = pd.concat(frames, ignore_index=True)
         combined = combined.drop_duplicates(subset=["date"], keep="last").sort_values("date")
         return combined.iloc[-limit:].reset_index(drop=True)
+
+
+def _incremental_window(
+    current_open: datetime,
+    loaded_through: datetime,
+    timeframe: timedelta,
+) -> int:
+    """How many bars a refresh needs when the last read's bars are still held.
+
+    A closed bar never changes, so a run that already holds history through
+    ``loaded_through`` needs the bars that have closed since -- not the whole
+    declared window again. Asking for the window every time is what makes a
+    steady-state refresh cost the venue's most expensive page rather than its
+    cheapest, and the cost is paid per instrument, per timeframe, for as long
+    as the run lives.
+
+    The count is not clipped to the declared budget. The caller merges what
+    comes back into a history it retains well past that budget, so answering a
+    long gap with the budget would close the near end of it and leave the rest
+    as a hole. What the strategy reads is bounded where it always was -- by
+    retention -- not by how few bars a refresh could get away with asking for.
+    """
+
+    # A cursor ahead of this run's present is not a negative gap. A venue
+    # clock that runs ahead of the tick clock puts it there, and a refresh that
+    # subtracted its way down to nothing would ask the venue for no bars at all.
+    elapsed = max(0, (current_open - loaded_through) // timeframe)
+    return elapsed + _INCREMENTAL_OVERLAP
+
+
+def _reached_the_present(
+    newest: datetime,
+    current_open: datetime,
+    timeframe: timedelta,
+    calendar: TradingCalendar,
+) -> bool:
+    """Whether a read came back holding every bar the venue could have closed.
+
+    Asked of the newest bar the venue returned, against the intervals that have
+    closed since. ``always_open`` makes this the plain question of whether the
+    read reached the last closed interval; a calendar with sessions makes it
+    the narrower one, so an instrument whose venue is silent through a weekend
+    is not mistaken for a read that stopped early.
+
+    The interval now forming is not asked about. It is the one bar a venue is
+    allowed not to have published yet, and a read that stops just short of it
+    has missed nothing.
+    """
+
+    missing = int((current_open - timeframe - newest) // timeframe)
+    if missing <= 0:
+        # Nothing could have closed since. The calendar would answer the same,
+        # and this is the steady-state answer -- every refresh of every
+        # instrument at every timeframe, for the life of the run -- so it is
+        # answered without building an index to ask about.
+        return True
+    closed = pd.date_range(end=current_open - timeframe, periods=missing, freq=timeframe)
+    return not bool(intervals_overlap_open(calendar, closed, timeframe).any())
 
 
 def _source_history_budget(
@@ -219,7 +324,13 @@ def _gap_overlaps_open(
     cursor = previous + timeframe
     while cursor < current:
         remaining = (current - cursor) // timeframe
-        chunk_size = min(remaining, _OHLCV_PAGE_SIZE)
+        # At least one interval per pass. Both ends are bar opens a venue
+        # stamped, and two of them less than a timeframe apart -- one bar off
+        # the grid is enough -- floor `remaining` to zero. A chunk of zero
+        # examines nothing and advances nothing, and this runs inside a live
+        # tick, so what that costs is not a wrong answer but a process that
+        # stops responding with no exception to say why.
+        chunk_size = max(1, min(remaining, _OHLCV_PAGE_SIZE))
         starts = pd.date_range(start=cursor, periods=chunk_size, freq=timeframe)
         if intervals_overlap_open(calendar, starts, timeframe).any():
             return True

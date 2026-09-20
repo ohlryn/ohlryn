@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import threading
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -18,9 +20,10 @@ from ohlryn.application.live import (
     compose_live_run,
     load_live_run_config,
 )
-from ohlryn.application.live.driven_services import VenueCandleSource
+from ohlryn.application.live.driven_services import VenueCandleSource, _gap_overlaps_open
 from ohlryn.application.live.position_ledger import LivePositionLedger
-from ohlryn.calendar import get_calendar
+from ohlryn.calendar import get_calendar, intervals_overlap_open
+from ohlryn.data import LiveCandleProvider
 from ohlryn.live import (
     InstrumentCatalogEntry,
     InstrumentCatalogSnapshot,
@@ -427,12 +430,17 @@ async def test_runtime_loads_each_timeframe_at_its_declared_history_budget(
     await driver.on_tick(context)
     await driver.on_tick(context)
 
+    # The first read of each series is the declared one, and the two are not
+    # the same number -- which is the whole point of carrying a map this far.
+    # Every read after that is a refresh, sized by what has closed since rather
+    # than by the budget, so it says nothing about the map and is small for the
+    # same reason at both timeframes: this clock has not moved.
     assert venue.requests == [
         ("BTC/USDT:USDT", "1h", 3),
         ("BTC/USDT:USDT", "4h", 9),
-        ("BTC/USDT:USDT", "1h", 3),
-        ("BTC/USDT:USDT", "4h", 9),
-        ("BTC/USDT:USDT", "4h", 9),
+        ("BTC/USDT:USDT", "1h", 2),
+        ("BTC/USDT:USDT", "4h", 2),
+        ("BTC/USDT:USDT", "4h", 2),
     ]
 
 
@@ -478,8 +486,12 @@ async def test_runtime_pages_a_history_budget_larger_than_a_venue_request() -> N
     refreshed = await source.fetch_candles("PAXG/USDT:USDT", step)
 
     assert loaded is not None and len(loaded.candles) == 2001
-    assert refreshed is not None and len(refreshed.candles) == 1000
-    assert [limit for limit, _since in requests] == [1000, 1000, 1, 1000]
+    # The paged read is the subject here: three requests, none over a page,
+    # each picking up where the last left off. The fourth is the refresh that
+    # follows it, and it asks for what has closed since -- nothing, on a clock
+    # that has not moved -- plus the overlap.
+    assert refreshed is not None and len(refreshed.candles) == 2
+    assert [limit for limit, _since in requests] == [1000, 1000, 1, 2]
     assert [since for _limit, since in requests[:3]] == [
         opened[0].to_pydatetime(),
         opened[1000].to_pydatetime(),
@@ -589,3 +601,376 @@ async def test_runtime_rejects_an_internal_gap_in_a_single_history_page() -> Non
 
     with pytest.raises(LiveConfigError, match="history is not contiguous"):
         await source.fetch_candles("PAXG/USDT:USDT", step)
+
+
+def _bars(opened: pd.DatetimeIndex) -> pd.DataFrame:
+    """One flat candle per interval, shaped the way a venue answers."""
+
+    return pd.DataFrame(
+        {
+            "date": opened,
+            "open": [100.0] * len(opened),
+            "high": [101.0] * len(opened),
+            "low": [99.0] * len(opened),
+            "close": [100.0] * len(opened),
+            "volume": [1.0] * len(opened),
+        },
+        index=opened,
+    )
+
+
+class _RecordingVenue(ReplayVenue):
+    """A venue that publishes up to its own clock and remembers every request.
+
+    Its clock is its own on purpose. A venue that is a few intervals behind the
+    run reading it, or a few ahead, is not a venue that has stopped publishing,
+    and the two are told apart here by moving one clock and not the other.
+    """
+
+    def __init__(
+        self,
+        published: Callable[[], pd.DataFrame],
+        *,
+        step: timedelta,
+        clock: Callable[[], datetime],
+    ) -> None:
+        super().__init__(published(), step=step)
+        self._published = published
+        self._clock = clock
+        self.requests: list[tuple[int, datetime | None]] = []
+
+    async def fetch_ohlcv(self, symbol, timeframe, limit=1000, since=None):  # type: ignore[no-untyped-def]
+        self.requests.append((limit, since))
+        visible = self._published()
+        visible = visible[visible.index <= pd.Timestamp(self._clock())]
+        if since is not None:
+            return visible[visible.index >= pd.Timestamp(since)].head(limit).copy()
+        return visible.tail(limit).copy()
+
+    @property
+    def asked_for(self) -> list[int]:
+        return [limit for limit, _since in self.requests]
+
+
+def _source(
+    venue: ReplayVenue,
+    *,
+    step: timedelta,
+    label: str,
+    budget: int,
+    calendar_id: str,
+    clock: Callable[[], datetime],
+) -> VenueCandleSource:
+    return VenueCandleSource(
+        venue,
+        limits={step: budget},
+        labels={step: label},
+        calendar=get_calendar(calendar_id),
+        clock=clock,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_refresh_asks_only_for_the_intervals_that_closed_since_the_last_read() -> None:
+    """A run that already holds history pays for the gap, not for the window."""
+
+    step = timedelta(minutes=15)
+    opened = pd.date_range("2026-03-01", periods=900, freq=step, tz="UTC")
+    published = _bars(opened)
+    clock = {"now": opened[600].to_pydatetime() + timedelta(minutes=7)}
+    venue = _RecordingVenue(lambda: published, step=step, clock=lambda: clock["now"])
+    source = _source(
+        venue,
+        step=step,
+        label="15m",
+        budget=500,
+        calendar_id="always_open",
+        clock=lambda: clock["now"],
+    )
+
+    await source.fetch_candles("BTC/USDT:USDT", step)
+    clock["now"] += 4 * step
+    refreshed = await source.fetch_candles("BTC/USDT:USDT", step)
+
+    assert venue.asked_for == [500, 6]
+    # A trailing read, not a paged one: the bars a refresh wants are the newest
+    # ones, which is what a venue answers when nothing says where to start.
+    assert venue.requests[1][1] is None
+    assert refreshed is not None and len(refreshed.candles) == 6
+
+
+@pytest.mark.asyncio
+async def test_a_series_the_venue_publishes_less_of_than_declared_still_refreshes() -> None:
+    """Fewer bars than declared is an answer, not an unfinished read."""
+
+    step = timedelta(hours=4)
+    opened = pd.date_range("2026-03-01", periods=40, freq=step, tz="UTC")
+    published = _bars(opened)
+    clock = {"now": opened[-1].to_pydatetime() + timedelta(minutes=7)}
+    venue = _RecordingVenue(lambda: published, step=step, clock=lambda: clock["now"])
+    source = _source(
+        venue,
+        step=step,
+        label="4h",
+        budget=500,
+        calendar_id="always_open",
+        clock=lambda: clock["now"],
+    )
+
+    loaded = await source.fetch_candles("BTC/USDT:USDT", step)
+    refreshed = await source.fetch_candles("BTC/USDT:USDT", step)
+
+    assert loaded is not None and len(loaded.candles) == 40
+    assert refreshed is not None and len(refreshed.candles) == 2
+    # Without the second read being a refresh this is [500, 500], for the life
+    # of the run, on every instrument a venue has not been listing for long.
+    assert venue.asked_for == [500, 2]
+
+
+@pytest.mark.asyncio
+async def test_a_read_that_stopped_short_of_the_present_is_not_a_cursor() -> None:
+    """A venue that has not caught up leaves the declared window to read again."""
+
+    step = timedelta(minutes=15)
+    opened = pd.date_range("2026-03-01", periods=900, freq=step, tz="UTC")
+    published = _bars(opened)
+    clock = {"now": opened[600].to_pydatetime() + timedelta(minutes=7)}
+    venue = _RecordingVenue(
+        lambda: published,
+        step=step,
+        clock=lambda: clock["now"] - 5 * step,
+    )
+    source = _source(
+        venue,
+        step=step,
+        label="15m",
+        budget=500,
+        calendar_id="always_open",
+        clock=lambda: clock["now"],
+    )
+
+    await source.fetch_candles("BTC/USDT:USDT", step)
+    await source.fetch_candles("BTC/USDT:USDT", step)
+
+    assert venue.asked_for == [500, 500]
+
+
+@pytest.mark.asyncio
+async def test_a_venue_clock_ahead_of_the_run_still_leaves_a_refresh_to_ask_for() -> None:
+    """A cursor past this run's present is not a gap it can subtract against."""
+
+    step = timedelta(minutes=15)
+    opened = pd.date_range("2026-03-01", periods=900, freq=step, tz="UTC")
+    published = _bars(opened)
+    clock = {"now": opened[600].to_pydatetime() + timedelta(minutes=7)}
+    venue = _RecordingVenue(
+        lambda: published,
+        step=step,
+        clock=lambda: clock["now"] + 2 * step,
+    )
+    source = _source(
+        venue,
+        step=step,
+        label="15m",
+        budget=500,
+        calendar_id="always_open",
+        clock=lambda: clock["now"],
+    )
+
+    await source.fetch_candles("BTC/USDT:USDT", step)
+    refreshed = await source.fetch_candles("BTC/USDT:USDT", step)
+
+    assert venue.asked_for == [500, 2]
+    assert refreshed is not None and len(refreshed.candles) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_history_this_run_rejected_is_not_recorded_as_read() -> None:
+    """A frame refused for its holes leaves nothing behind to refresh from."""
+
+    step = timedelta(minutes=15)
+    opened = pd.date_range("2026-03-01", periods=900, freq=step, tz="UTC")
+    whole = _bars(opened)
+    published = {"frame": whole.drop(index=opened[-3])}
+    clock = {"now": opened[-1].to_pydatetime() + timedelta(minutes=7)}
+    venue = _RecordingVenue(
+        lambda: published["frame"],
+        step=step,
+        clock=lambda: clock["now"],
+    )
+    source = _source(
+        venue,
+        step=step,
+        label="15m",
+        budget=500,
+        calendar_id="always_open",
+        clock=lambda: clock["now"],
+    )
+
+    with pytest.raises(LiveConfigError, match="history is not contiguous"):
+        await source.fetch_candles("BTC/USDT:USDT", step)
+    published["frame"] = whole
+    loaded = await source.fetch_candles("BTC/USDT:USDT", step)
+
+    assert venue.asked_for == [500, 500]
+    assert loaded is not None and len(loaded.candles) == 500
+
+
+@pytest.mark.asyncio
+async def test_a_venue_silent_through_a_closed_session_still_refreshes() -> None:
+    """A weekend is not a read that stopped early, and the calendar says so."""
+
+    step = timedelta(hours=1)
+    grid = pd.date_range("2026-06-01", "2026-06-12 23:00", freq=step, tz="UTC")
+    calendar = get_calendar("us_rth")
+    opened = grid[intervals_overlap_open(calendar, grid, step)]
+    published = _bars(opened)
+    # A Saturday, twenty intervals after the last bar Friday's session closed.
+    clock = {"now": opened[-1].to_pydatetime() + 20 * step + timedelta(minutes=7)}
+    venue = _RecordingVenue(lambda: published, step=step, clock=lambda: clock["now"])
+    source = _source(
+        venue,
+        step=step,
+        label="1h",
+        budget=20,
+        calendar_id="us_rth",
+        clock=lambda: clock["now"],
+    )
+
+    loaded = await source.fetch_candles("SPY", step)
+    refreshed = await source.fetch_candles("SPY", step)
+
+    assert loaded is not None and len(loaded.candles) == 20
+    # Twenty intervals have passed since the newest bar and not one of them
+    # could have closed, so the read that ended there ended at the present.
+    assert refreshed is not None and len(refreshed.candles) == 22
+    assert venue.asked_for[1] == 22
+    assert venue.asked_for[0] > 22
+
+
+@pytest.mark.asyncio
+async def test_a_refresh_completes_the_history_the_provider_holds() -> None:
+    """What a refresh returns is merged into the window, not put in its place."""
+
+    step = timedelta(minutes=15)
+    opened = pd.date_range("2026-03-01", periods=900, freq=step, tz="UTC")
+    published = _bars(opened)
+    clock = {"now": opened[600].to_pydatetime() + timedelta(minutes=7)}
+    venue = _RecordingVenue(lambda: published, step=step, clock=lambda: clock["now"])
+    provider = LiveCandleProvider(
+        _source(
+            venue,
+            step=step,
+            label="15m",
+            budget=500,
+            calendar_id="always_open",
+            clock=lambda: clock["now"],
+        ),
+        max_candles={step: 800},
+        clock=lambda: clock["now"],
+    )
+
+    await provider.refresh("BTC/USDT:USDT", step)
+    clock["now"] += 3 * step
+    held = await provider.refresh("BTC/USDT:USDT", step)
+
+    assert venue.asked_for == [500, 5]
+    assert held is not None
+    assert _open_times(held) == list(opened[101:604])
+
+
+@pytest.mark.asyncio
+async def test_a_refresh_after_a_long_gap_reaches_back_past_the_declared_budget() -> None:
+    """A gap wider than the window is still closed, because retention is wider."""
+
+    step = timedelta(minutes=15)
+    opened = pd.date_range("2026-03-01", periods=900, freq=step, tz="UTC")
+    published = _bars(opened)
+    clock = {"now": opened[600].to_pydatetime() + timedelta(minutes=7)}
+    venue = _RecordingVenue(lambda: published, step=step, clock=lambda: clock["now"])
+    provider = LiveCandleProvider(
+        _source(
+            venue,
+            step=step,
+            label="15m",
+            budget=50,
+            calendar_id="always_open",
+            clock=lambda: clock["now"],
+        ),
+        max_candles={step: 800},
+        clock=lambda: clock["now"],
+    )
+
+    await provider.refresh("BTC/USDT:USDT", step)
+    clock["now"] += 100 * step
+    held = await provider.refresh("BTC/USDT:USDT", step)
+
+    # Fifty would have closed the near end of the gap and left the rest of it
+    # as a hole in the middle of what the provider holds -- which nothing
+    # downstream looks for, because the contiguity check reads only the frame
+    # that came back.
+    assert venue.asked_for == [50, 102]
+    assert held is not None
+    assert _open_times(held) == list(opened[551:701])
+
+
+def _open_times(frame: object) -> list[datetime]:
+    candles = frame.candles  # type: ignore[attr-defined]
+    return [candle.open_time for candle in candles]
+
+
+@pytest.mark.asyncio
+async def test_a_refresh_that_does_not_reach_the_held_history_is_refused() -> None:
+    """A short read that lands past the cursor takes the cursor down with it."""
+
+    step = timedelta(minutes=15)
+    opened = pd.date_range("2026-03-01", periods=900, freq=step, tz="UTC")
+    published = _bars(opened)
+    clock = {"now": opened[600].to_pydatetime() + timedelta(minutes=7), "skew": step * 0}
+    venue = _RecordingVenue(
+        lambda: published,
+        step=step,
+        clock=lambda: clock["now"] + clock["skew"],
+    )
+    source = _source(
+        venue,
+        step=step,
+        label="15m",
+        budget=500,
+        calendar_id="always_open",
+        clock=lambda: clock["now"],
+    )
+
+    await source.fetch_candles("BTC/USDT:USDT", step)
+    # The venue's clock runs away from this run's by more than the overlap, so
+    # the two bars a refresh asks for are two the held history does not touch.
+    clock["skew"] = 5 * step
+    with pytest.raises(LiveConfigError, match="does not reach the history this run holds"):
+        await source.fetch_candles("BTC/USDT:USDT", step)
+    loaded = await source.fetch_candles("BTC/USDT:USDT", step)
+
+    # Refused, and then recovered without help: the third read is a cold one.
+    assert venue.asked_for == [500, 2, 500]
+    assert loaded is not None and len(loaded.candles) == 500
+
+
+def test_a_bar_open_off_the_grid_does_not_spin_the_calendar_walk() -> None:
+    """The gap walk makes progress on any two instants, or a live tick hangs."""
+
+    step = timedelta(minutes=15)
+    start = datetime(2026, 3, 1, tzinfo=UTC)
+    # Two bar opens less than one timeframe apart once the walk has stepped off
+    # the first: a venue only has to stamp one bar off the grid to produce it.
+    previous, current = start, start + step + timedelta(minutes=7)
+    answered: list[bool] = []
+    walk = threading.Thread(
+        target=lambda: answered.append(
+            _gap_overlaps_open(previous, current, step, get_calendar("always_open"))
+        ),
+        daemon=True,
+    )
+    walk.start()
+    walk.join(timeout=10)
+
+    assert not walk.is_alive(), "the calendar gap walk did not terminate"
+    assert answered == [True]

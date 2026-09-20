@@ -31,6 +31,13 @@ from ohlryn.models.trade import OrderType
 
 PRICE = 100.0
 
+#: What this fixture's price gains per candle. A bar's price is a function of
+#: the bar, never of how many bars were asked for: a venue that answered the
+#: same candle differently in a short request than in a long one would let a
+#: refresh rewrite the history it is there to extend, and this fixture used to.
+#: Small enough that a full page of history stays well above zero.
+_DRIFT = 0.05
+
 #: The timeframes this fixture answers about. A real connector spells a venue's
 #: own vocabulary; this one only has to serve the example.
 _STEP = {"1h": timedelta(hours=1), "1d": timedelta(days=1), "1m": timedelta(minutes=1)}
@@ -93,14 +100,16 @@ class DemoVenue(IExchange):
 
         Anchored to the clock rather than to a fixed date so the candles a
         reader gets are always ones a live run can have closed. The prices are
-        a formula, not a market: they rise, so the strategy this example ships
-        always wants to be long and the chapter has an order to talk about.
+        a formula, not a market: they rise toward ``PRICE`` at the candle in
+        progress, so the strategy this example ships always wants to be long
+        and the chapter has an order to talk about.
         """
 
         step = _STEP[timeframe]
         opened = datetime.now(tz=UTC).replace(minute=0, second=0, microsecond=0)
-        opens = [opened - step * offset for offset in reversed(range(limit))]
-        closes = [PRICE + index for index in range(limit)]
+        offsets = list(reversed(range(limit)))
+        opens = [opened - step * offset for offset in offsets]
+        closes = [PRICE - _DRIFT * offset for offset in offsets]
         return pd.DataFrame(
             {
                 "date": pd.DatetimeIndex(opens),
