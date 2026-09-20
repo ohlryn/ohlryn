@@ -1,0 +1,169 @@
+"""Identity shared by reference producers and the Console consumer.
+
+References are historical simulations. Live risk policy and physical deployment
+paths are deliberately outside their identity; simulation settings are not.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from copy import deepcopy
+from typing import Any
+
+_COMPONENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z")
+_PROFILE = ("account", "cost_model", "execution_policy", "mark_policy", "liquidation_policy")
+
+
+def build_reference_identity(
+    bot_document: dict[str, Any], runtime_id: str, strategy_id: str
+) -> dict[str, Any]:
+    """Bind a reference to a runtime and its simulation-relevant bot settings."""
+    if not _COMPONENT.fullmatch(runtime_id) or not _COMPONENT.fullmatch(strategy_id):
+        raise ValueError("invalid-reference-identity-component")
+    matches = [s for s in bot_document["strategies"] if s["id"] == strategy_id]
+    if len(matches) != 1:
+        raise ValueError("reference-strategy-not-unique")
+    strategy = deepcopy(matches[0])
+    for key in ("verified_run", "risk_manager"):
+        strategy.pop(key, None)
+    if "instruments" in strategy:
+        strategy["instruments"] = sorted(
+            strategy["instruments"], key=lambda value: json.dumps(value, sort_keys=True)
+        )
+    venue = bot_document["venue"]
+    settings = {
+        "venue": {
+            key: venue.get(key) for key in ("exchange", "market", "position_mode", "testnet")
+        },
+        "strategy": strategy,
+        **{key: deepcopy(bot_document[key]) for key in _PROFILE if key in bot_document},
+    }
+    # An explicit instrument's multiplier/type affects the run. The current
+    # dynamic registry does not define the historical candidate cohort.
+    if "instrument_universe" not in strategy and "instruments" in bot_document:
+        ids = {v if isinstance(v, str) else v["id"] for v in strategy.get("instruments", [])}
+        settings["instruments"] = sorted(
+            [deepcopy(v) for v in bot_document["instruments"] if v["id"] in ids],
+            key=lambda v: v["id"],
+        )
+    encoded = json.dumps(settings, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return {
+        "runtime_id": runtime_id,
+        "strategy_id": strategy_id,
+        "exchange": venue["exchange"],
+        "market": venue["market"],
+        "settings": settings,
+        "fingerprint": hashlib.sha256(encoded.encode()).hexdigest(),
+    }
+
+
+def assess_reference(document, expected_identity, *, now=None):
+    """Return availability and reason without publishing rejected performance.
+
+    Artifact metadata is an external boundary. A malformed producer output must
+    not take down a response containing other configured strategies.
+    """
+    try:
+        return _assess_reference(document, expected_identity, now=now)
+    except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+        return "unavailable", "reference-metadata-invalid"
+
+
+def _assess_reference(document, expected_identity, *, now=None):
+    from datetime import UTC, datetime, timedelta
+
+    from ohlryn.data import parse_timeframe
+
+    moment = datetime.now(UTC) if now is None else now.astimezone(UTC)
+    if document.get("schema_version") != 2 or "identity" not in document:
+        return "unverified", "reference-provenance-missing"
+    if document["identity"] != expected_identity:
+        return "mismatch", "reference-identity-mismatch"
+    coverage = document.get("coverage")
+    if not isinstance(coverage, dict) or coverage.get("complete") is not True:
+        return "unavailable", "reference-data-incomplete"
+    strategy = expected_identity["settings"]["strategy"]
+    requirements = strategy["data_requirements"]
+    primary = requirements["primary_timeframe"]
+    timeframes = {primary, *requirements.get("informative_timeframes", [])}
+    pairs = {v if isinstance(v, str) else v["id"] for v in strategy.get("instruments", [])}
+    universe = coverage.get("universe")
+    if "instrument_universe" in strategy:
+        if not isinstance(universe, dict) or universe.get("basis") != "historical-candle-cohort-v1":
+            return "unverified", "reference-historical-universe-missing"
+        pairs = set(universe.get("active", [])) | set(universe.get("delisted", []))
+        if not pairs or not universe.get("source"):
+            return "unverified", "reference-historical-universe-missing"
+        active, delisted = set(universe.get("active", [])), set(universe.get("delisted", []))
+        digest = hashlib.sha256(
+            json.dumps(sorted(pairs), separators=(",", ":")).encode()
+        ).hexdigest()
+        if not active or active & delisted or universe.get("cohort_sha256") != digest:
+            return "unverified", "reference-historical-universe-invalid"
+        if any(
+            not universe["source"].get(kind, {}).get("sha256") for kind in ("active", "delisted")
+        ):
+            return "unverified", "reference-historical-universe-invalid"
+    expected_series = {(pair, tf) for pair in pairs for tf in timeframes}
+    rows = coverage.get("series", [])
+    actual_series = {(r["pair"], r["timeframe"]) for r in rows}
+    if not expected_series or actual_series != expected_series or len(rows) != len(actual_series):
+        return "unavailable", "reference-coverage-missing"
+    if any(r.get("complete") is not True for r in rows):
+        return "unavailable", "reference-data-incomplete"
+
+    def timestamp(value):
+        result = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if result.tzinfo is None:
+            raise ValueError("reference-timezone-required")
+        return result.astimezone(UTC)
+
+    data_end = timestamp(document["data_end"])
+    if timestamp(document["data_start"]) >= data_end:
+        return "unavailable", "reference-data-window-invalid"
+    if timestamp(document["generated_at"]) > moment or data_end > moment:
+        return "unavailable", "reference-future-data"
+    stale = False
+    for row in rows:
+        step = parse_timeframe(row["timeframe"])
+        opened, closed = timestamp(row["last_open"]), timestamp(row["last_close"])
+        if closed != opened + step or closed > moment:
+            return "unavailable", "reference-candle-boundary-invalid"
+        # Historical retired members are checked against their explicitly
+        # recorded end, not required to trade after leaving the cohort.
+        if universe and row["pair"] in universe.get("delisted", []):
+            if closed != timestamp(row.get("historical_end", "")):
+                return "unavailable", "reference-historical-end-missing"
+            continue
+        required = (moment - timedelta(minutes=75)).timestamp()
+        required_close = datetime.fromtimestamp(
+            required // step.total_seconds() * step.total_seconds(), UTC
+        )
+        stale |= closed < required_close
+    active_closes = [
+        timestamp(r["last_close"])
+        for r in rows
+        if r["timeframe"] == primary
+        and not (universe and r["pair"] in universe.get("delisted", []))
+    ]
+    if not active_closes or data_end != min(active_closes):
+        return "unavailable", "reference-data-end-inconsistent"
+    funding_config = expected_identity["settings"].get("cost_model", {}).get("funding", False)
+    funding_enabled = (
+        funding_config if isinstance(funding_config, bool) else funding_config.get("enabled", False)
+    )
+    if funding_enabled:
+        funding = coverage.get("funding", [])
+        perpetuals = {pair for pair in pairs if ":" in pair}
+        if {row["pair"] for row in funding} != perpetuals or len(funding) != len(perpetuals):
+            return "unavailable", "reference-funding-coverage-missing"
+        closes = {r["pair"]: timestamp(r["last_close"]) for r in rows if r["timeframe"] == primary}
+        for row in funding:
+            if row.get("complete") is not True:
+                return "unavailable", "reference-funding-incomplete"
+            observed = timestamp(row["observed_through"])
+            if observed < closes[row["pair"]] or observed > moment:
+                return "unavailable", "reference-funding-incomplete"
+    return ("stale", "reference-data-stale") if stale else ("available", None)

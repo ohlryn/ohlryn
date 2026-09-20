@@ -145,6 +145,7 @@ const makeReferenceTrade = (flag: string): RiskReferenceTrade => ({
 });
 
 const makeRiskStatus = (strategyId: string): RiskStatus => ({
+    availability: { runtime: 'available', reference: 'available' },
     strategy_id: strategyId,
     enabled: true,
     state: 'normal',
@@ -402,4 +403,31 @@ describe('BotDetail trade history', () => {
         expect(screen.getByRole('button', { name: 'Trades' })).toHaveClass('bg-gray-600');
         expect(screen.getByTestId('chart-reference-trades')).toBeEmptyDOMElement();
     });
+    it('rejects mismatched reference trades even if the response contains them', async () => {
+        mockStore.getRiskStatus.mockResolvedValue([makeRiskStatus('btc_breakout')]);
+        mockStore.getRiskStatusByConfig.mockResolvedValue({ ...makeRiskStatus('btc_breakout'),
+            availability: { runtime: 'available', reference: 'mismatch' },
+            vanilla_trades: [makeReferenceTrade('wrong-venue')],
+        });
+        renderBotDetail();
+        await userEvent.click(await screen.findByRole('button', { name: 'vs Original' }));
+        await waitFor(() => expect(mockStore.getRiskStatusByConfig).toHaveBeenCalled());
+        expect(screen.getByTestId('chart-reference-trades')).toBeEmptyDOMElement();
+    });
+
+    it('clears an accepted overlay when a later status says stale', async () => {
+        const ready = makeRiskStatus('btc_breakout');
+        mockStore.getRiskStatus.mockResolvedValue([ready]);
+        mockStore.getRiskStatusByConfig.mockResolvedValue({ ...ready, vanilla_trades: [makeReferenceTrade('old')] });
+        renderBotDetail();
+        await userEvent.click(await screen.findByRole('button', { name: 'vs Original' }));
+        await waitFor(() => expect(screen.getByTestId('chart-reference-trades')).toHaveTextContent('old'));
+        mockStore.getRiskStatus.mockResolvedValue([{ ...ready, availability: { runtime: 'available', reference: 'stale' }, reference_reason: 'reference-data-stale' }]);
+        const riskPoll = pollingCalls.filter(call => call.intervalMs === 10000).at(-1);
+        await act(async () => { await riskPoll?.callback(); });
+        expect(screen.getByTestId('chart-reference-trades')).toBeEmptyDOMElement();
+        expect(screen.queryByRole('button', { name: 'vs Original' })).not.toBeInTheDocument();
+        expect(screen.getByText(/reference-data-stale/)).toBeInTheDocument();
+    });
+
 });

@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
@@ -38,13 +38,10 @@ vi.mock('lightweight-charts', () => ({
 }));
 
 // store mock
-vi.mock('../store/connectionStore', () => ({
-    useConnectionStore: () => ({
-        connections: [
-            { id: 'conn-1', name: 'Test Bot', url: 'http://localhost:8000' },
-        ],
-    }),
-}));
+vi.mock('../store/connectionStore', () => {
+    const connections = [{ id: 'conn-1', name: 'Test Bot', url: 'http://localhost:8000' }];
+    return { useConnectionStore: () => ({ connections }) };
+});
 
 // api mock
 const mockGetPerformance = vi.fn<(...args: unknown[]) => Promise<PerformanceData>>();
@@ -346,7 +343,7 @@ describe('Performance — Risk Status (Circuit Breaker)', () => {
         })]);
         renderPerformance();
         await screen.findByText('Circuit Breaker');
-        expect(screen.getByText('redacted_24b2dafb1dd03ed4')).toBeInTheDocument();
+        expect(screen.getAllByText('redacted_24b2dafb1dd03ed4')[0]).toBeInTheDocument();
     });
 
     it('drawdown_pct가 이미 % 단위로 오므로 추가 곱셈 없이 표시된다', async () => {
@@ -429,8 +426,8 @@ describe('Performance — Risk Status (Circuit Breaker)', () => {
         ]);
         renderPerformance();
         await screen.findByText('Circuit Breaker');
-        expect(screen.getByText('strategy_a')).toBeInTheDocument();
-        expect(screen.getByText('strategy_b')).toBeInTheDocument();
+        expect(screen.getAllByText('strategy_a')[0]).toBeInTheDocument();
+        expect(screen.getAllByText('strategy_b')[0]).toBeInTheDocument();
     });
 });
 
@@ -563,8 +560,8 @@ it('renders reference data without inventing unavailable runtime risk state', as
     render(<MemoryRouter initialEntries={['/performance/conn-1']}>
         <Routes><Route path="/performance/:connectionId" element={<Performance />} /></Routes>
     </MemoryRouter>);
-    expect(await screen.findByText('Circuit Breaker')).toBeInTheDocument();
-    expect(screen.getByText('Unavailable')).toBeInTheDocument();
+    expect(await screen.findByText('Reference Backtests')).toBeInTheDocument();
+    expect(screen.getByText(/Reference unavailable:/)).toBeInTheDocument();
     expect(screen.queryByText('Normal')).not.toBeInTheDocument();
 });
 
@@ -584,4 +581,39 @@ it('separates the observed account return window from unavailable lifetime trade
     expect(screen.getByText('4.50%')).toBeInTheDocument();
     expect(screen.getByText(/Account since 2026-09-01/)).toBeInTheDocument();
     expect(screen.getByText('3.20%')).toBeInTheDocument();
+});
+
+it('separates historical backtest drawdown from disabled runtime risk', async () => {
+    mockGetPerformance.mockResolvedValue(basePerformanceData);
+    mockGetRiskStatus.mockResolvedValue([makeRiskStatus({ enabled: false, state: 'disabled',
+        drawdown_pct: null, reference_drawdown_pct: -3.25, reference_trade_count: 12,
+        availability: { runtime: 'available', reference: 'available' },
+    })]);
+    render(<MemoryRouter initialEntries={['/performance/conn-1']}><Routes><Route path="/performance/:connectionId" element={<Performance />} /></Routes></MemoryRouter>);
+    expect(await screen.findByText('Backtest MDD: -3.25%')).toBeInTheDocument();
+    expect(screen.getByText('Trades: 12')).toBeInTheDocument();
+});
+
+
+it('refreshes reference freshness while open and hides metrics when refresh fails', async () => {
+    vi.useFakeTimers();
+    const accepted = makeRiskStatus({ enabled: false, reference_drawdown_pct: -3.25,
+        availability: { runtime: 'available', reference: 'available' } });
+    mockGetPerformance.mockResolvedValue(basePerformanceData);
+    mockGetRiskStatus.mockResolvedValueOnce([accepted])
+        .mockResolvedValueOnce([{ ...accepted, availability: { runtime: 'available', reference: 'stale' }, reference_reason: 'coverage-behind' }])
+        .mockRejectedValueOnce(new Error('offline'));
+    let view: ReturnType<typeof render> | undefined;
+    try {
+        await act(async () => { view = renderPerformance(); });
+        expect(screen.getByText('Backtest MDD: -3.25%')).toBeInTheDocument();
+        await act(async () => { await vi.advanceTimersByTimeAsync(30000); });
+        expect(screen.getByText(/Reference stale:/)).toBeInTheDocument();
+        expect(screen.queryByText('Backtest MDD: -3.25%')).not.toBeInTheDocument();
+        await act(async () => { await vi.advanceTimersByTimeAsync(30000); });
+        expect(screen.getByText(/reference-status-fetch-failed/)).toBeInTheDocument();
+    } finally {
+        view?.unmount();
+        vi.useRealTimers();
+    }
 });

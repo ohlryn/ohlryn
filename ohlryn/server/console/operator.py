@@ -111,7 +111,7 @@ def merge_risk(reference, snapshot):
             continue
         enabled = state.get("enabled", risk.get("enabled"))
         metadata = {
-            key: state[key]
+            ("runtime_" + key if key.startswith("ref_") else key): state[key]
             for key in (
                 "defensive_trigger_pct",
                 "cb_trigger_pct",

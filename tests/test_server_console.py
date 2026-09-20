@@ -1046,6 +1046,36 @@ async def test_the_installed_reader_reads_pause_state_without_writing_to_the_led
         assert (await client.get("/api/v1/console/bots")).json()["bots"][0]["is_running"] is True
 
 
+def reference_metadata(path, now, strategy_id="fixture"):
+    from ohlryn.reference import build_reference_identity
+
+    end = now.replace(minute=0, second=0, microsecond=0)
+    return {
+        "schema_version": 2,
+        "identity": build_reference_identity(
+            json.loads(path.read_text()), "fixture-runtime", strategy_id
+        ),
+        "generated_at": now.isoformat(),
+        "data_start": (end - timedelta(days=3)).isoformat(),
+        "data_end": end.isoformat(),
+        "coverage": {
+            "complete": True,
+            "series": [
+                {
+                    "pair": "BTC/USDT:USDT",
+                    "timeframe": "1h",
+                    "complete": True,
+                    "last_open": (end - timedelta(hours=1)).isoformat(),
+                    "last_close": end.isoformat(),
+                }
+            ],
+            "funding": [
+                {"pair": "BTC/USDT:USDT", "complete": True, "observed_through": end.isoformat()}
+            ],
+        },
+    }
+
+
 @pytest.mark.asyncio
 async def test_risk_references_preserve_metadata_and_trade_filters_without_claiming_runtime_state(
     runtime,
@@ -1072,8 +1102,7 @@ async def test_risk_references_preserve_metadata_and_trade_filters_without_claim
     managed = Trade.from_dict(trade.to_dict())
     managed.set_custom_data("risk_scale", 0.5)
     document = {
-        "generated_at": now.isoformat(),
-        "data_end": (now - timedelta(days=1)).isoformat(),
+        **reference_metadata(path, now),
         "trades": [trade.to_dict()],
         "risk_managed_trades": [managed.to_dict()],
         "trade_mdd": -3.25,
@@ -1149,14 +1178,18 @@ async def test_risk_reference_absence_corruption_and_escape_are_explicit(runtime
             response = await client.get(
                 "/api/v1/console/risk_status?config=fixture&include_trades=both"
             )
-            assert response.status_code == 503, response.text
+            assert response.status_code == 200, response.text
+            assert response.json()["availability"]["reference"] != "available"
         reference.unlink()
         outside = root.parent / "outside.json"
         outside.write_text('{"trades": []}')
         reference.symlink_to(outside)
-        assert (await client.get("/api/v1/console/risk_status?config=fixture")).status_code == 503
+        escaped = (await client.get("/api/v1/console/risk_status?config=fixture")).json()
+        assert escaped["reference_reason"] == "reference-artifact-unreadable-or-invalid"
         reference.unlink()
-        reference.write_text('{"trades": []}')
+        reference.write_text(
+            json.dumps({**reference_metadata(path, datetime.now(UTC)), "trades": []})
+        )
         empty = (
             await client.get("/api/v1/console/risk_status?config=fixture&include_trades=both")
         ).json()
@@ -1475,7 +1508,7 @@ async def test_risk_projection_uses_each_strategy_enabled_state_and_actual_polic
         assert enabled["state"] == "blocked" and enabled["scale"] == 0
         assert enabled["drawdown_pct"] == -30 and enabled["drawdown_unit"] == "percentage_points"
         assert enabled["cb_trigger_pct"] == 20 and enabled["defensive_trigger_pct"] == 10
-        assert enabled["ref_generated_at"] == row["ref_generated_at"]
+        assert enabled["runtime_ref_generated_at"] == row["ref_generated_at"]
 
 
 @pytest.mark.asyncio
@@ -1555,7 +1588,7 @@ async def test_active_native_risk_remains_visible_when_reference_reload_is_rejec
     assert response.status_code == 200, response.text
     row = response.json()
     assert row["state"] == "blocked" and row["scale"] == 0
-    assert row["cb_trigger_pct"] == 20 and row["ref_generated_at"] == "last-good"
+    assert row["cb_trigger_pct"] == 20 and row["runtime_ref_generated_at"] == "last-good"
     assert row["availability"] == {"runtime": "available", "reference": "unavailable"}
     assert row["reference_reason"] == "reference-artifact-unreadable-or-invalid"
     assert row["vanilla_trades"] is None and row["simulated_trades"] is None
@@ -2239,3 +2272,75 @@ async def test_the_app_hands_the_console_the_whole_run(runtime):
     assert registered.market is _SOURCES["market"]
     assert registered.analyzed_rows is accessor
     assert registered.current is not None and registered.current() is _CURRENT["document"]
+
+
+async def test_reference_legacy_file_is_unverified_and_keeps_last_data_time(runtime):
+    path, root, now = runtime
+    refs = root.parent / "references"
+    refs.mkdir()
+    (refs / "fixture.ref.json").write_text(
+        json.dumps(
+            {
+                "trades": [],
+                "trade_mdd": -3.25,
+                "data_end": "2026-08-04T17:00:00+00:00",
+                "generated_at": now.isoformat(),
+            }
+        )
+    )
+    async with client_for(path, reference_directory=refs) as client:
+        response = await client.get(
+            "/api/v1/console/risk_status?config=fixture&include_trades=both"
+        )
+    assert response.status_code == 200
+    status = response.json()
+    assert status["availability"]["reference"] == "unverified"
+    assert status["reference_reason"] == "reference-provenance-missing"
+    assert status["ref_data_end"] == "2026-08-04T17:00:00+00:00"
+    assert status["reference_drawdown_pct"] is None
+    assert status["vanilla_trades"] is None
+
+
+async def test_reference_identity_staleness_and_refresh_failure_hide_performance(runtime):
+    path, root, now = runtime
+    refs = root.parent / "references"
+    refs.mkdir()
+    artifact = {
+        **reference_metadata(path, now - timedelta(minutes=5)),
+        "trades": [],
+        "trade_mdd": -3.25,
+    }
+    file = refs / "fixture.ref.json"
+    async with client_for(path, reference_directory=refs) as client:
+        wrong = json.loads(json.dumps(artifact))
+        wrong["identity"]["exchange"] = "bybit"
+        file.write_text(json.dumps(wrong))
+        status = (await client.get("/api/v1/console/risk_status?config=fixture")).json()
+        assert status["availability"]["reference"] == "mismatch"
+        assert status["reference_drawdown_pct"] is None
+        stale = json.loads(json.dumps(artifact))
+        old = now.replace(minute=0, second=0, microsecond=0) - timedelta(days=7)
+        stale["data_start"] = (old - timedelta(days=1)).isoformat()
+        stale["data_end"] = old.isoformat()
+        stale["coverage"]["series"][0].update(
+            last_open=(old - timedelta(hours=1)).isoformat(), last_close=old.isoformat()
+        )
+        file.write_text(json.dumps(stale))
+        status = (await client.get("/api/v1/console/risk_status?config=fixture")).json()
+        assert status["availability"]["reference"] == "stale"
+        assert status["ref_data_end"] == old.isoformat()
+        file.write_text(json.dumps(artifact))
+        (refs / "fixture.failure.json").write_text(
+            json.dumps(
+                {
+                    "identity": artifact["identity"],
+                    "attempted_at": now.isoformat(),
+                    "complete": False,
+                    "reason": "HTTP 403 funding",
+                }
+            )
+        )
+        status = (await client.get("/api/v1/console/risk_status?config=fixture")).json()
+        assert status["reference_reason"] == "reference-refresh-failed"
+        assert status["reference_drawdown_pct"] is None
+        assert status["reference_failure"]["reason"] == "HTTP 403 funding"

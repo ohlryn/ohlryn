@@ -2,10 +2,12 @@
 
 import json
 import math
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from ohlryn.models.trade import Trade
+from ohlryn.reference import assess_reference
 
 
 def _number(value):
@@ -70,7 +72,12 @@ def _invalid_constant(value):
 
 
 def read_reference_status(
-    strategy_id: str, directory: Path | None, *, pair=None, include_trades=None
+    strategy_id: str,
+    directory: Path | None,
+    *,
+    pair=None,
+    include_trades=None,
+    expected_identity=None,
 ):
     """Keep historical reference facts separate from unpublished decision state."""
     result: dict[str, Any] = {
@@ -109,17 +116,53 @@ def read_reference_status(
     path = (root / f"{strategy_id}.ref.json").resolve()
     if path.parent != root:
         raise ValueError("reference-path-outside-configured-directory")
+    failure_path = (root / f"{strategy_id}.failure.json").resolve()
+    if failure_path.parent != root:
+        raise ValueError("reference-path-outside-configured-directory")
+    failure = None
+    try:
+        with failure_path.open("rb") as source:
+            failure_raw = source.read(1024 * 1024 + 1)
+        if len(failure_raw) > 1024 * 1024:
+            raise ValueError("reference-failure-too-large")
+        candidate = json.loads(failure_raw, parse_constant=_invalid_constant)
+        if not isinstance(candidate, dict):
+            raise ValueError("invalid-reference-failure")
+        if candidate.get("identity") == expected_identity and candidate.get("complete") is False:
+            failure = {"attempted_at": candidate["attempted_at"], "reason": candidate["reason"]}
+    except FileNotFoundError:
+        pass
     try:
         with path.open("rb") as source:
             raw = source.read(64 * 1024 * 1024 + 1)
     except FileNotFoundError:
         result.update(has_reference=False, reference_reason="reference-not-found")
+        if failure:
+            result.update(reference_reason="reference-refresh-failed", reference_failure=failure)
         return result
     if len(raw) > 64 * 1024 * 1024:
         raise ValueError("reference-artifact-too-large")
     document = json.loads(raw, parse_constant=_invalid_constant)
     if not isinstance(document, dict) or not isinstance(document.get("trades"), list):
         raise ValueError("invalid-reference-document")
+    result.update(
+        has_reference=False,
+        ref_data_end=document.get("data_end"),
+        ref_generated_at=document.get("generated_at"),
+        reference_identity=document.get("identity"),
+    )
+    state, reason = assess_reference(document, expected_identity)
+    if failure:
+        generated = document.get("generated_at")
+        if generated is None or datetime.fromisoformat(
+            failure["attempted_at"]
+        ) >= datetime.fromisoformat(generated):
+            result.update(reference_reason="reference-refresh-failed", reference_failure=failure)
+            return result
+    result["availability"]["reference"] = state
+    result["reference_reason"] = reason
+    if state != "available":
+        return result
     trades = _read_trades(document["trades"])
     managed = _read_trades(document.get("risk_managed_trades", []))
 

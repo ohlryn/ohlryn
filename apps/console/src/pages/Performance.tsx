@@ -1,3 +1,4 @@
+import { ReferenceSummary } from '../components/ReferenceSummary';
 import { useState, useEffect, useRef, useCallback, useMemo, type ReactNode } from 'react';
 import { useParams } from 'react-router-dom';
 import { useConnectionStore } from '../store/connectionStore';
@@ -8,7 +9,7 @@ import { AreaSeries, createChart, ColorType, CrosshairMode, LineSeries } from 'l
 import type { IChartApi, ISeriesApi, SeriesType, UTCTimestamp } from 'lightweight-charts';
 import { RiskBadge } from '../components/RiskBadge';
 import { MddGauge } from '../components/MddGauge';
-import { formatRefAge, mddColorClass } from '../utils/riskFormat';
+import { mddColorClass } from '../utils/riskFormat';
 import { costColorClass, deriveCostSummary } from '../utils/cost';
 import { periodReturnPcts } from '../utils/periodReturns';
 import { getErrorMessage, isAbortError } from '../utils/errors';
@@ -119,12 +120,26 @@ export const Performance = () => {
     useEffect(() => {
         if (!connection) return;
         const controller = new AbortController();
-        getRiskStatus(connection, controller.signal)
-            .then(statuses => {
-                setRiskStatuses(statuses);
-            })
-            .catch(() => { /* non-critical — silently ignore */ });
-        return () => controller.abort();
+        let timeout: ReturnType<typeof setTimeout>;
+        setRiskStatuses([]);
+        const refresh = async () => {
+            try {
+                const statuses = await getRiskStatus(connection, controller.signal);
+                if (!controller.signal.aborted) setRiskStatuses(statuses);
+            } catch {
+                if (!controller.signal.aborted) {
+                    setRiskStatuses(previous => previous.map(status => ({
+                        ...status, has_reference: false,
+                        availability: { runtime: 'unavailable', reference: 'unavailable' },
+                        reference_reason: 'reference-status-fetch-failed',
+                    })));
+                }
+            } finally {
+                if (!controller.signal.aborted) timeout = setTimeout(refresh, 30000);
+            }
+        };
+        void refresh();
+        return () => { controller.abort(); clearTimeout(timeout); };
     }, [connection]);
 
     const activePnlSeries = useMemo(() => {
@@ -621,7 +636,13 @@ export const Performance = () => {
                         )}
 
                         {/* Risk Status — 하나의 섹션에 전략별 컴팩트 나열 */}
-                        {riskStatuses.filter(rs => rs.has_reference).length > 0 && (
+                        {riskStatuses.length > 0 && (
+                            <section className="bg-surface border border-border-subtle rounded-xl p-4 space-y-3">
+                                <h2 className="text-xs font-semibold text-gray-400 uppercase tracking-wider">Reference Backtests</h2>
+                                {riskStatuses.map(status => <ReferenceSummary key={status.strategy_id} status={status} />)}
+                            </section>
+                        )}
+                        {riskStatuses.some(rs => rs.enabled === true) && (
                             <div className="bg-surface border border-border-subtle rounded-xl p-4 shadow-card">
                                 <div className="flex items-center gap-2 mb-3">
                                     <ShieldAlert className="w-4 h-4 text-blue-400" />
@@ -629,8 +650,7 @@ export const Performance = () => {
                                     <span className="text-[10px] text-blue-400/80 ml-auto">Account-wide · unaffected by filters</span>
                                 </div>
                                 <div className="space-y-3">
-                                    {riskStatuses.filter(rs => rs.has_reference).map(rs => {
-                                        const refAge = formatRefAge(rs.ref_generated_at);
+                                    {riskStatuses.filter(rs => rs.enabled === true).map(rs => {
                                         const missedPnl = rs.missed_trades?.reduce((sum, t) => sum + t.pnl, 0) ?? null;
                                         return (
                                             <div key={rs.strategy_id}>
@@ -641,11 +661,7 @@ export const Performance = () => {
                                                     <span className={`text-sm font-bold font-mono ${mddColorClass(rs.state)}`}>
                                                         {rs.drawdown_pct === null ? 'Unavailable' : `${rs.drawdown_pct.toFixed(1)}%`}
                                                     </span>
-                                                    {refAge && (
-                                                        <span className={`text-[10px] ml-auto ${refAge.colorClass}`}>
-                                                            <span className="text-gray-600">ref: </span>{refAge.text}
-                                                        </span>
-                                                    )}
+
                                                 </div>
                                                 {/* Compact gauge */}
                                                 <MddGauge

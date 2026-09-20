@@ -1,3 +1,4 @@
+import { ReferenceSummary } from '../components/ReferenceSummary';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom';
 import { useBotStore } from '../store/botStore';
@@ -70,8 +71,6 @@ export const BotDetail = () => {
         mode: ReferenceMode;
         trades: RiskReferenceTrade[];
     }>({ key: selectionKey, mode: 'none', trades: [] });
-    const referenceMode = referenceState.key === selectionKey ? referenceState.mode : 'none';
-    const referenceTrades = referenceState.key === selectionKey ? referenceState.trades : [];
     const [diffOnly, setDiffOnly] = useState(false);
 
     // Lazy-loaded reference trade cache, scoped to the selected connection/pair/config.
@@ -275,6 +274,11 @@ export const BotDetail = () => {
         [allRiskStatuses, configName],
     );
 
+    const referenceKey = `${selectionKey}:${riskStatus?.ref_generated_at ?? ''}:${riskStatus?.availability?.reference ?? ''}`;
+    const referenceAvailable = riskStatus?.availability?.reference === 'available';
+    const referenceMode = referenceAvailable && referenceState.key === referenceKey ? referenceState.mode : 'none';
+    const referenceTrades = referenceAvailable && referenceState.key === referenceKey ? referenceState.trades : [];
+
     // config_name → risk state 매핑 (사이드바 dot용)
     const riskStateByConfig = useMemo(() => {
         const map = new Map<string, RiskStatus>();
@@ -282,34 +286,37 @@ export const BotDetail = () => {
         return map;
     }, [allRiskStatuses]);
 
-    // Handle segmented control mode change with lazy load
+    // Scope cached overlays to the accepted artifact, including its generation time.
     const handleReferenceModeChange = useCallback(async (mode: ReferenceMode) => {
         const requestId = ++referenceRequestId.current;
         if (mode === 'none') {
-            setReferenceState({ key: selectionKey, mode, trades: [] });
+            setReferenceState({ key: referenceKey, mode, trades: [] });
             return;
         }
         const step = mode === 'fullbt' ? 'step1' : 'step2';
-        if (refTradeCache.current.key !== selectionKey) {
-            refTradeCache.current = { key: selectionKey, trades: {} };
+        if (refTradeCache.current.key !== referenceKey) {
+            refTradeCache.current = { key: referenceKey, trades: {} };
         }
         const cached = refTradeCache.current.trades[step];
         if (cached) {
-            setReferenceState({ key: selectionKey, mode, trades: cached });
+            setReferenceState({ key: referenceKey, mode, trades: cached });
             return;
         }
         if (!connection || !configName) return;
         try {
             const rs = await getRiskStatusByConfig(connection, configName, pair, step);
-            const trades = step === 'step1' ? (rs.vanilla_trades ?? []) : (rs.simulated_trades ?? []);
-            if (refTradeCache.current.key === selectionKey) {
-                refTradeCache.current.trades[step] = trades;
-                if (referenceRequestId.current === requestId) {
-                    setReferenceState({ key: selectionKey, mode, trades });
-                }
+            if (refTradeCache.current.key !== referenceKey || referenceRequestId.current !== requestId) return;
+            setAllRiskStatuses(previous => previous.map(status => status.strategy_id === configName ? rs : status));
+            const key = `${selectionKey}:${rs.ref_generated_at ?? ''}:${rs.availability?.reference ?? ''}`;
+            if (rs.availability?.reference !== 'available') {
+                setReferenceState({ key, mode: 'none', trades: [] });
+                return;
             }
+            const trades = step === 'step1' ? (rs.vanilla_trades ?? []) : (rs.simulated_trades ?? []);
+            refTradeCache.current = { key, trades: { ...(refTradeCache.current.key === key ? refTradeCache.current.trades : {}), [step]: trades } };
+            setReferenceState({ key, mode, trades });
         } catch { /* non-critical: leave referenceTrades empty */ }
-    }, [connection, configName, pair, selectionKey]);
+    }, [connection, configName, pair, selectionKey, referenceKey]);
 
     if (!selectedBotDetail) {
         return <div className="p-8 text-white">{isLoading ? 'Loading...' : 'Bot not found'}</div>;
@@ -565,6 +572,11 @@ export const BotDetail = () => {
                     </div>
                 )}
 
+                {riskStatus && <section className="px-5 py-2 border-b border-border-subtle shrink-0 bg-surface">
+                    <h2 className="text-xs text-gray-400 mb-1">Reference Backtest</h2>
+                    <ReferenceSummary status={riskStatus} trades={referenceMode === 'none' ? undefined : referenceTrades} />
+                </section>}
+
                 {/* Top: Chart */}
                 <div className="flex-1 min-h-0 relative border-b border-border-subtle bg-surface-base">
                     {/* Header Bar */}
@@ -575,8 +587,9 @@ export const BotDetail = () => {
                         </div>
                         <div className="flex items-center gap-4">
                             {/* Risk badge + MDD% */}
-                            {riskStatus?.has_reference && (
+                            {riskStatus?.enabled === true && (
                                 <div className="flex items-center gap-1.5">
+                                    <span className="text-xs text-gray-400">Live risk</span>
                                     {riskStatus.state !== 'normal' && <RiskBadge status={riskStatus} size="sm" />}
                                     <span className={`font-mono text-xs font-medium ${
                                         riskStatus.state === 'blocked' ? 'text-red-400' :
@@ -586,7 +599,7 @@ export const BotDetail = () => {
                                     </span>
                                 </div>
                             )}
-                            {riskStatus?.has_reference && (
+                            {referenceAvailable && riskStatus && (
                                 <div className="flex items-center bg-gray-800 rounded-lg p-0.5 text-sm">
                                     {([
                                         { mode: 'none' as ReferenceMode, label: 'Trades', show: true },

@@ -1,0 +1,212 @@
+from datetime import UTC, datetime
+
+import pandas as pd
+
+from ohlryn.acquisition import resolve_candle_destination
+from ohlryn.acquisition.coverage import ensure_candle_coverage
+from ohlryn.acquisition.store import write_candles
+
+NOW = datetime(2026, 9, 21, 3, 15, tzinfo=UTC)
+PAIR = "XRP/USDT:USDT"
+
+
+def candles(dates):
+    return pd.DataFrame(
+        {
+            "date": pd.to_datetime(dates, utc=True),
+            "open": 1.0,
+            "high": 2.0,
+            "low": 0.5,
+            "close": 1.0,
+            "volume": 1.0,
+        }
+    )
+
+
+def test_already_complete_closed_candles_make_zero_download_requests(tmp_path):
+    path = resolve_candle_destination(PAIR, "1h", data_dir=tmp_path, venue="bybit")
+    write_candles(candles(["2026-09-21T00:00Z", "2026-09-21T01:00Z", "2026-09-21T02:00Z"]), path)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("complete data must not touch the network")
+
+    result = ensure_candle_coverage(
+        PAIR, "1h", data_dir=tmp_path, venue="bybit", as_of=NOW, download=forbidden
+    )
+    assert result.complete
+    assert result.frame["date"].iloc[-1] == pd.Timestamp("2026-09-21T02:00Z")
+
+
+def test_only_missing_tail_and_interior_ranges_are_requested(tmp_path):
+    from ohlryn.acquisition.result import CandleAcquisitionResult
+    from ohlryn.acquisition.store import merge_candles, read_stored_candles
+
+    path = resolve_candle_destination(PAIR, "1h", data_dir=tmp_path, venue="bybit")
+    write_candles(candles(["2026-09-20T23:00Z", "2026-09-21T01:00Z"]), path)
+    calls = []
+
+    def download(*args, **kwargs):
+        calls.append((kwargs["start"], kwargs["end"]))
+        frame = merge_candles(
+            [
+                read_stored_candles(path),
+                candles(pd.date_range(kwargs["start"], kwargs["end"], freq="h")),
+            ]
+        )
+        write_candles(frame, path)
+        return CandleAcquisitionResult(path, frame, True)
+
+    result = ensure_candle_coverage(
+        PAIR, "1h", data_dir=tmp_path, venue="bybit", as_of=NOW, download=download
+    )
+    assert result.complete
+    assert calls == [
+        (datetime(2026, 9, 21, 0, tzinfo=UTC), datetime(2026, 9, 21, 0, tzinfo=UTC)),
+        (datetime(2026, 9, 21, 2, tzinfo=UTC), datetime(2026, 9, 21, 2, tzinfo=UTC)),
+    ]
+
+
+def test_source_failure_is_not_success_even_if_disk_has_data(tmp_path):
+    import pytest
+
+    from ohlryn.acquisition import AcquisitionError
+
+    path = resolve_candle_destination(PAIR, "1h", data_dir=tmp_path, venue="bybit")
+    write_candles(candles(["2026-09-21T00:00Z"]), path)
+
+    def failure(*args, **kwargs):
+        raise AcquisitionError("HTTP 403")
+
+    with pytest.raises(AcquisitionError, match="HTTP 403"):
+        ensure_candle_coverage(
+            PAIR, "1h", data_dir=tmp_path, venue="bybit", as_of=NOW, download=failure
+        )
+
+
+def test_empty_success_response_leaves_missing_data_incomplete(tmp_path):
+    from ohlryn.acquisition.result import CandleAcquisitionResult
+    from ohlryn.acquisition.store import read_stored_candles
+
+    path = resolve_candle_destination(PAIR, "1h", data_dir=tmp_path, venue="bybit")
+    write_candles(candles(["2026-09-21T00:00Z"]), path)
+
+    def empty(*args, **kwargs):
+        return CandleAcquisitionResult(path, read_stored_candles(path), False)
+
+    result = ensure_candle_coverage(
+        PAIR, "1h", data_dir=tmp_path, venue="bybit", as_of=NOW, download=empty
+    )
+    assert not result.complete
+    assert result.remaining_gaps
+
+
+def test_forming_candle_is_not_returned_as_coverage(tmp_path):
+    path = resolve_candle_destination(PAIR, "1h", data_dir=tmp_path, venue="bybit")
+    write_candles(candles(["2026-09-21T01:00Z", "2026-09-21T02:00Z", "2026-09-21T03:00Z"]), path)
+    result = ensure_candle_coverage(PAIR, "1h", data_dir=tmp_path, venue="bybit", as_of=NOW)
+    assert result.complete
+    assert result.frame.date.max() == pd.Timestamp("2026-09-21T02:00Z")
+
+
+def test_newly_listed_source_boundary_does_not_create_prelisting_gap(tmp_path):
+    from ohlryn.acquisition import AvailabilityBoundary
+    from ohlryn.acquisition.result import CandleAcquisitionResult
+
+    path = resolve_candle_destination(PAIR, "1h", data_dir=tmp_path, venue="bybit")
+
+    def listed(*args, **kwargs):
+        frame = candles(["2026-09-21T01:00Z", "2026-09-21T02:00Z"])
+        write_candles(frame, path)
+        return CandleAcquisitionResult(
+            path,
+            frame,
+            True,
+            availability=AvailabilityBoundary(
+                datetime(2026, 9, 21, 1, tzinfo=UTC), "bybit.launchTime"
+            ),
+        )
+
+    result = ensure_candle_coverage(
+        PAIR, "1h", data_dir=tmp_path, venue="bybit", as_of=NOW, download=listed
+    )
+    assert result.complete
+    assert result.availability.evidence == "bybit.launchTime"
+
+
+def test_incremental_ranges_reach_real_bybit_pagination_and_repeat_is_offline(tmp_path):
+    from functools import partial
+
+    import httpx
+
+    from ohlryn.acquisition import TransferPolicy, download_bybit_candles
+
+    path = resolve_candle_destination(PAIR, "1h", data_dir=tmp_path, venue="bybit")
+    write_candles(candles(["2026-09-20T23:00Z", "2026-09-21T01:00Z"]), path)
+    requests = []
+
+    def response(request):
+        requests.append(request)
+        if request.url.path.endswith("instruments-info"):
+            return httpx.Response(
+                200,
+                json={
+                    "retCode": 0,
+                    "result": {"list": [{"symbol": "XRPUSDT", "launchTime": "1577836800000"}]},
+                },
+            )
+        start, end = int(request.url.params["start"]), int(request.url.params["end"])
+        values = [
+            [str(ts), "1", "2", "0.5", "1", "1", "1"] for ts in range(start, end + 1, 3600000)
+        ]
+        return httpx.Response(200, json={"retCode": 0, "result": {"list": list(reversed(values))}})
+
+    with httpx.Client(transport=httpx.MockTransport(response)) as client:
+        download = partial(
+            download_bybit_candles,
+            client=client,
+            policy=TransferPolicy(initial_backoff=0, max_backoff=0),
+        )
+        result = ensure_candle_coverage(
+            PAIR, "1h", data_dir=tmp_path, venue="bybit", as_of=NOW, download=download
+        )
+        assert result.complete
+        kline = [r for r in requests if r.url.path.endswith("/kline")]
+        assert len(kline) == 2
+        assert [(r.url.params["start"], r.url.params["end"]) for r in kline] == [
+            ("1789948800000", "1789948800000"),
+            ("1789956000000", "1789956000000"),
+        ]
+        requests.clear()
+        assert ensure_candle_coverage(
+            PAIR, "1h", data_dir=tmp_path, venue="bybit", as_of=NOW, download=download
+        ).complete
+        assert requests == []
+
+
+def test_source_confirmed_prefix_after_launch_is_preserved_as_evidence(tmp_path):
+    from ohlryn.acquisition import AvailabilityBoundary
+    from ohlryn.acquisition.result import CandleAcquisitionResult
+
+    path = resolve_candle_destination(PAIR, "1h", data_dir=tmp_path, venue="bybit")
+
+    def listed(*args, **kwargs):
+        frame = candles(["2026-09-21T02:00Z"])
+        write_candles(frame, path)
+        return CandleAcquisitionResult(
+            path,
+            frame,
+            True,
+            availability=AvailabilityBoundary(
+                datetime(2026, 9, 21, tzinfo=UTC), "bybit.launchTime"
+            ),
+            leading_shortfall=(
+                datetime(2026, 9, 21, tzinfo=UTC),
+                datetime(2026, 9, 21, 1, tzinfo=UTC),
+            ),
+        )
+
+    result = ensure_candle_coverage(
+        PAIR, "1h", data_dir=tmp_path, venue="bybit", as_of=NOW, download=listed
+    )
+    assert result.complete
+    assert result.leading_shortfall is not None

@@ -32,6 +32,7 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query
 
+from ohlryn.application.live.bot_config import load_bot_document, load_live_document
 from ohlryn.application.live.capital import read_account_capital
 from ohlryn.application.live.config import load_live_run_config
 from ohlryn.application.live.observation import Availability, ObservationValue, ProcessStatus
@@ -39,6 +40,7 @@ from ohlryn.application.live.performance import read_funding_availability
 from ohlryn.application.live.runtime_logs import RUNTIME_LOG_NAME
 from ohlryn.application.live.trade_store import read_live_trade_snapshot
 from ohlryn.live import is_compact_grid_order_id
+from ohlryn.reference import build_reference_identity
 from ohlryn.server.console.capital import with_capital
 from ohlryn.server.console.files import event_logs, runtime_logs, strategy_sources
 from ohlryn.server.console.operator import (
@@ -633,6 +635,10 @@ def create_router(
             raise _unavailable("streams", "stream-state-not-recorded")
         return operator_streams(snapshot)
 
+    reference_document = load_bot_document(Path(config_path))
+    if live_path is not None:
+        reference_document = {**reference_document, **load_live_document(Path(live_path))}
+
     @router.get("/risk_status")
     async def risk(
         config: str | None = None,
@@ -654,12 +660,11 @@ def create_router(
                     reference_directory,
                     pair=pair,
                     include_trades=include_trades,
+                    expected_identity=build_reference_identity(
+                        reference_document, registered.id, strategy.strategy_id
+                    ),
                 )
             except (OSError, ValueError, TypeError, KeyError, OverflowError):
-                if snapshot is None:
-                    raise _unavailable(
-                        "risk_status", "reference-artifact-unreadable-or-invalid"
-                    ) from None
                 # The live policy may still use its last valid reference after rejecting an update.
                 status = read_reference_status(strategy.strategy_id, None)
                 status["reference_reason"] = "reference-artifact-unreadable-or-invalid"

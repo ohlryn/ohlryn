@@ -331,6 +331,14 @@ export interface RiskReferenceTrade {
 }
 
 export interface RiskStatus {
+    availability?: { runtime: string; reference: 'available' | 'unavailable' | 'unverified' | 'mismatch' | 'stale' };
+    reference_reason?: string | null;
+    reference_drawdown_pct?: number | null;
+    reference_drawdown_basis?: string;
+    reference_equity?: number | null;
+    reference_peak?: number | null;
+    reference_identity?: { runtime_id: string; strategy_id: string; exchange: string; fingerprint: string } | null;
+    reference_failure?: { attempted_at: string; reason: string } | null;
     strategy_id: string;
     enabled: boolean | null;
     state: 'normal' | 'defensive' | 'blocked' | 'disabled' | 'unavailable';
