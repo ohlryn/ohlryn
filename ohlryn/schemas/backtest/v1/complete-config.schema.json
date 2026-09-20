@@ -18,6 +18,9 @@
           "items": {
             "$ref": "common.schema.json#/$defs/strategyPayload"
           }
+        },
+        "instruments": {
+          "$ref": "common.schema.json#/$defs/instrumentRegistry"
         }
       }
     }

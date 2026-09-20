@@ -421,9 +421,40 @@ Dynamic universe는 초기화된 exchange connector가 발행한 catalog에서 �
 포지션과 주문은 관찰만 하며 adopt·cancel·flatten하거나 전역 거래 중단 근거로 쓰지
 않는다.
 
-Backtest는 같은 selector를 run의 전략들에 선언된 모든 instrument 위에서 해석하고,
-그 합집합을 재현 가능한 historical catalog snapshot으로 취급한다. 원본 selector도
-resolved run manifest에 그대로 보존한다.
+Backtest는 같은 selector를 선언된 historical registry — run의 전략들에 선언된 모든
+instrument에 문서 최상위 `instruments`를 더한 것 — 위에서 해석하고, 이를 재현 가능한
+historical catalog snapshot으로 취급한다. 원본 selector도 resolved run manifest에
+그대로 보존한다. 모든 전략이 dynamic이면 자기 instrument를 하나도 진술하지 않으므로,
+레지스트리를 채울 고정 전략이 없는 문서는 이를 직접 선언한다:
+
+```jsonc
+{
+  "instruments": [
+    {
+      "id": "BTC/USDT:USDT",
+      "currency": "BTC",
+      "settlement_currency": "USDT",
+      "type": "perpetual"
+    }
+  ],
+  "strategies": [{
+    "id": "momentum",
+    "class_name": "MomentumStrategy",
+    "instrument_universe": {
+      "source": "exchange",
+      "quote": "USDT",
+      "contract": "perpetual",
+      "status": "trading",
+      "refresh_interval_seconds": 300
+    }
+  }]
+}
+```
+
+`instruments`는 backtest 전용이다. live run은 매 refresh마다 venue 자체 catalog에서
+universe를 다시 해석하므로 이 필드를 읽지 않는다. 선언해도 live가 거래하는 대상은
+바뀌지 않는다 — 전략이 전부 dynamic인 문서에 backtest 쪽이 selector를 풀 대상을
+줄 뿐이다.
 
 선언형 `LIMIT`에는 `time_in_force`가 필수이고 intent·checkpoint·connector request까지
 보존된다. `live doctor`는 venue가 요청된 조합을 선언하지 않으면 초기화나 주문 전에

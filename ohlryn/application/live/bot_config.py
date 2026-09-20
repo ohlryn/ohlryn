@@ -44,9 +44,14 @@ EVENT_ORDER = "candle_event_order_v1"
 #: fingerprints still match what is about to trade.
 ORDER_MODES = ("disabled", "enabled")
 
-#: ``instruments`` is deliberately absent: it is no longer a top-level document
-#: field. Each strategy states the instruments it trades under its own
-#: ``instruments`` key, read by ``shared_config.strategy_settings``.
+#: Each strategy still states the instruments it trades under its own
+#: ``instruments`` key, read by ``shared_config.strategy_settings``. The
+#: top-level ``instruments`` is a different field: the run-level historical
+#: registry a dynamic (``instrument_universe``) strategy resolves against in
+#: backtest (see ``ohlryn.config._resolve_strategy_instruments``). Live never
+#: reads it -- a live run re-resolves its universe from the venue's catalog on
+#: every refresh -- but the field lives in the same document, so a live loader
+#: that refused it would refuse the document its own backtest half requires.
 _TOP_LEVEL_FIELDS = frozenset(
     {
         "schema_version",
@@ -60,6 +65,7 @@ _TOP_LEVEL_FIELDS = frozenset(
         "data",
         "runtime",
         "strategies",
+        "instruments",
     }
 )
 #: What a live document may state. It is the live half of ``_TOP_LEVEL_FIELDS``

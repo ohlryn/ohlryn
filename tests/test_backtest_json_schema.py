@@ -99,7 +99,7 @@ def test_the_schema_root_matches_the_one_config_authoring_surface() -> None:
     complete = _load_schema("complete-config.schema.json")
     assert complete["unevaluatedProperties"] is False
     assert complete["allOf"][1]["required"] == ["strategies"]
-    assert set(complete["allOf"][1]["properties"]) == {"strategies"}
+    assert set(complete["allOf"][1]["properties"]) == {"strategies", "instruments"}
 
     for definition in (
         "margin",

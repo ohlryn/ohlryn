@@ -44,6 +44,20 @@
       "reason": "Two strategies declaring the same instrument id must agree on its metadata; that cross-strategy agreement is runtime-only."
     },
     {
+      "file": "valid/dynamic-universe-registry-complete.json",
+      "surface": "complete",
+      "schema_valid": true,
+      "runtime_valid": true,
+      "reason": "A document whose only strategy declares instrument_universe has no strategy-level instruments; the run-level instruments field seeds the registry that selector resolves against."
+    },
+    {
+      "file": "boundary/document-registry-conflicts-strategy-instrument-complete.json",
+      "surface": "complete",
+      "schema_valid": true,
+      "runtime_valid": false,
+      "reason": "The run-level registry and a strategy's own instrument must agree on metadata for a shared id; that agreement is runtime-only."
+    },
+    {
       "file": "invalid/complete-unknown-root.json",
       "surface": "complete",
       "schema_valid": false,

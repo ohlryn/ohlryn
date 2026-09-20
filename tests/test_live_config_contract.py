@@ -123,6 +123,38 @@ def test_the_production_contract_fixture_satisfies_schema_and_runtime_parser() -
     assert resolved.execution_policy is not None
 
 
+def test_a_run_level_instrument_registry_loads_beside_a_dynamic_strategy(
+    tmp_path: Path,
+) -> None:
+    """The backtest-only registry travels in the same document without tripping live.
+
+    A lone ``instrument_universe`` strategy needs a run-level ``instruments``
+    registry for the backtest half to resolve against (``ohlryn.config``); the
+    live half never reads it, since a live run re-resolves its universe from
+    the venue's own catalog on every refresh. Both surfaces still have to admit
+    the field, because splitting it into a second document would restate the
+    strategy this document already states once.
+    """
+
+    path = _REPOSITORY / "tests" / "fixtures" / "live" / "production-config-contract.json"
+    document = json.loads(path.read_text(encoding="utf-8"))
+    document["instruments"] = [
+        {
+            "id": "BTC/USDT:USDT",
+            "currency": "BTC",
+            "settlement_currency": "USDT",
+            "type": "perpetual",
+        }
+    ]
+    config_path = tmp_path / "bot.json"
+    config_path.write_text(json.dumps(document), encoding="utf-8")
+
+    _validator("live", "v1", "bot-config.schema.json").validate(document)
+    resolved = load_live_run_config(config_path)
+
+    assert resolved.strategies[0].instrument_universe is not None
+
+
 def test_a_strategy_override_resolves_before_the_bot_default() -> None:
     """The override keeps its own policy while the sibling inherits the bot policy."""
 

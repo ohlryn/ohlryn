@@ -15,6 +15,21 @@
       "type": "string",
       "pattern": "^[^/:\\s]+/[A-Z0-9]+(:[A-Z0-9]+)?$"
     },
+    "instrumentRegistry": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/instrumentId"
+          },
+          {
+            "$ref": "#/$defs/instrument"
+          }
+        ]
+      },
+      "uniqueItems": true
+    },
     "strategyPayload": {
       "type": "object",
       "properties": {
@@ -22,19 +37,7 @@
           "$ref": "#/$defs/calendar"
         },
         "instruments": {
-          "type": "array",
-          "minItems": 1,
-          "items": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/instrumentId"
-              },
-              {
-                "$ref": "#/$defs/instrument"
-              }
-            ]
-          },
-          "uniqueItems": true
+          "$ref": "#/$defs/instrumentRegistry"
         }
       },
       "additionalProperties": true

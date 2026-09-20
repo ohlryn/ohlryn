@@ -215,6 +215,61 @@ def test_dynamic_universe_uses_the_declared_registry_as_backtest_snapshot(
     assert spec.snapshot()["strategies"][0]["instrument_universe"]["source"] == "exchange"
 
 
+def test_a_lone_dynamic_strategy_resolves_against_the_documents_own_registry(
+    workspace: Path,
+) -> None:
+    """No sibling states a fixed instrument, so the document has to.
+
+    This is the shape a document with exactly one strategy takes once that
+    strategy is dynamic: nothing else in the file declares an ``instruments``
+    list for the registry to build from. Before the run-level ``instruments``
+    field existed, this document had no way to state what it backtested at
+    all -- the selector had nothing to resolve against.
+    """
+
+    pair = "EXAMPLE/USDT:USDT"
+    source = workspace / "data" / "example-venue" / "EXAMPLE_USDT-1h.feather"
+    futures = source.parent / "futures"
+    futures.mkdir()
+    (futures / "EXAMPLE_USDT_USDT-1h-futures.feather").write_bytes(source.read_bytes())
+    document = _spec_document()
+    strategy = document["strategies"][0]
+    seed_instrument = dict(strategy.pop("instruments")[0], id=pair, type="perpetual")
+    strategy["instrument_universe"] = {
+        "source": "exchange",
+        "quote": "USDT",
+        "contract": "perpetual",
+        "status": "trading",
+        "refresh_interval_seconds": 300,
+    }
+    document["instruments"] = [seed_instrument]
+
+    spec = load_backtest_spec(json.dumps(document))
+    engine = build_engine(spec, config_root=workspace)
+
+    assert (pair, "example") in engine.strategy_map
+
+
+def test_a_lone_dynamic_strategy_without_a_registry_is_refused(workspace: Path) -> None:
+    """The document-level field is what closes the gap; without it, nothing does."""
+
+    document = _spec_document()
+    strategy = document["strategies"][0]
+    strategy.pop("instruments")
+    strategy["instrument_universe"] = {
+        "source": "exchange",
+        "quote": "USDT",
+        "contract": "perpetual",
+        "status": "trading",
+        "refresh_interval_seconds": 300,
+    }
+
+    with pytest.raises(
+        SpecValidationError, match="instruments must contain at least one instrument"
+    ):
+        load_backtest_spec(json.dumps(document))
+
+
 def test_duplicate_strategy_ids_fail_before_strategy_or_candle_io(tmp_path: Path) -> None:
     document = _spec_document()
     document["strategies"] = [document["strategies"][0], dict(document["strategies"][0])]

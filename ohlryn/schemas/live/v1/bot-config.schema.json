@@ -15,7 +15,8 @@
           "type": "array",
           "minItems": 1,
           "items": {"$ref": "#/$defs/strategy"}
-        }
+        },
+        "instruments": {"$ref": "../../backtest/v1/common.schema.json#/$defs/instrumentRegistry"}
       }
     }
   ],

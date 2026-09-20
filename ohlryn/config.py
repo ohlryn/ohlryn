@@ -63,10 +63,6 @@ __all__ = [
     "parse_jsonc",
 ]
 
-#: ``instruments`` is deliberately absent: an instrument is stated once, by
-#: whichever strategy trades it, rather than in a run-wide registry a strategy
-#: then references by id -- the same duplication removed here that
-#: ``_agreed_calendar`` already refuses for the calendar.
 _PROFILE_FIELDS = frozenset(
     {
         "account",
@@ -95,11 +91,27 @@ _OPAQUE_PROFILE_FIELDS = _PROFILE_FIELDS - _REQUIRED_PROFILE_FIELDS
 #: anything to a simulation -- but both belong in the same document, because a
 #: strategy stated twice is a strategy that can be stated differently.
 _LIVE_ONLY_FIELDS = frozenset({"venue", "runtime"})
+#: A run-level historical snapshot, declared once for the whole document rather
+#: than per strategy. A fixed strategy still states its own ``instruments`` --
+#: this field exists for the strategy that cannot: one declaring
+#: ``instrument_universe`` resolves its selector over the backtest's declared
+#: registry (``assembly._resolve_historical_universe``), and a document whose
+#: only strategy is dynamic would otherwise have no registry to resolve against.
+#: Optional, because a document made entirely of fixed strategies already
+#: builds its registry from them.
+_TOP_LEVEL_INSTRUMENT_FIELDS = frozenset({"instruments"})
 #: ``calendar`` is recognised here and refused in :func:`_agreed_calendar`, so a
 #: document written against the older contract is told where the field moved
 #: instead of being handed an anonymous unknown-field refusal.
 _COMPLETE_FIELDS = frozenset(
-    {"schema_version", "strategies", "calendar", *_PROFILE_FIELDS, *_LIVE_ONLY_FIELDS}
+    {
+        "schema_version",
+        "strategies",
+        "calendar",
+        *_PROFILE_FIELDS,
+        *_LIVE_ONLY_FIELDS,
+        *_TOP_LEVEL_INSTRUMENT_FIELDS,
+    }
 )
 
 
@@ -137,7 +149,9 @@ def load_backtest_spec(text: str) -> BacktestSpec:
     if not isinstance(strategies, list):
         raise SpecValidationError("strategies must be an array")
 
-    resolved_strategies, instruments = _resolve_strategy_instruments(strategies)
+    resolved_strategies, instruments = _resolve_strategy_instruments(
+        strategies, config.get("instruments")
+    )
     payload = _profile_payload(config)
     payload["instruments"] = instruments
     payload["calendar"] = _agreed_calendar(resolved_strategies, config)
@@ -329,14 +343,22 @@ def _profile_payload(config: Mapping[str, object]) -> dict[str, object]:
 
 def _resolve_strategy_instruments(
     strategies: Sequence[Any],
+    declared_instruments: object,
 ) -> tuple[list[Any], list[InstrumentSpec]]:
-    """Fold each strategy's own ``instruments`` into one deduplicated registry.
+    """Fold the document's own ``instruments`` and each strategy's into one registry.
 
-    An instrument is declared where it is traded, not in a run-wide section a
-    strategy references by id. Two strategies may declare the same id -- that is
-    sharing, not duplication -- but only when every declaration resolves to the
-    same metadata; a mismatch is a document contradicting itself, refused before
-    either declaration is trusted.
+    An instrument traded by a fixed strategy is declared where it is traded, not
+    in a run-wide section that strategy references by id. Two strategies may
+    declare the same id -- that is sharing, not duplication -- but only when
+    every declaration resolves to the same metadata; a mismatch is a document
+    contradicting itself, refused before either declaration is trusted.
+
+    The document-level ``instruments`` seeds the same registry for the opposite
+    reason: a strategy declaring ``instrument_universe`` states no instrument of
+    its own, so a document whose strategies are all dynamic would otherwise
+    build an empty registry to resolve those selectors against. It is seeded
+    first and checked against the same conflict rule, so a fixed strategy and
+    the document cannot declare the same id differently either.
 
     ``instrument_ids`` is no longer an authoring key: it was a reference into the
     registry this function replaces, so a document that still writes it is
@@ -345,6 +367,14 @@ def _resolve_strategy_instruments(
     """
 
     registry: dict[str, InstrumentSpec] = {}
+    if declared_instruments is not None:
+        declared_seen: set[str] = set()
+        for item in _require_sequence(declared_instruments, "instruments"):
+            instrument = _coerce_instrument(item, "instruments item")
+            if instrument.id in declared_seen:
+                raise SpecValidationError(f"duplicate instrument id: {instrument.id}")
+            declared_seen.add(instrument.id)
+            registry[instrument.id] = instrument
     resolved: list[Any] = []
     for index, strategy in enumerate(strategies):
         if not isinstance(strategy, Mapping):

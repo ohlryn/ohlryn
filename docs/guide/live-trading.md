@@ -436,10 +436,43 @@ leave the selector are retained only while this strategy still owns a position
 or pending order. External/manual positions and orders are observed but never
 adopted, cancelled, flattened, or used to halt all trading.
 
-Backtest resolves the same selector over every instrument declared across the
-run's strategies, treating that combined set as the reproducible historical
-catalog snapshot while preserving the selector itself in the resolved run
-manifest.
+Backtest resolves the same selector over a declared historical registry: every
+instrument stated across the run's strategies, plus the document's own
+top-level `instruments`, treated together as the reproducible historical
+catalog snapshot while the selector itself is preserved in the resolved run
+manifest. A run whose strategies are all dynamic states none of its own, so a
+document with no fixed strategy to seed the registry declares it directly:
+
+```jsonc
+{
+  "instruments": [
+    {
+      "id": "BTC/USDT:USDT",
+      "currency": "BTC",
+      "settlement_currency": "USDT",
+      "type": "perpetual"
+    }
+  ],
+  "strategies": [{
+    "id": "momentum",
+    "class_name": "MomentumStrategy",
+    "instrument_universe": {
+      "source": "exchange",
+      "quote": "USDT",
+      "contract": "perpetual",
+      "status": "trading",
+      "refresh_interval_seconds": 300
+    }
+  }]
+}
+```
+
+`instruments` is backtest-only: a live run never reads it, because it
+re-resolves its universe from the venue's own catalog on every refresh rather
+than from a snapshot the document pinned. Declaring it does not change what a
+live run trades -- it only gives a document made entirely of dynamic
+strategies something for the backtest half to resolve their selectors
+against.
 
 For declarative `LIMIT`, `time_in_force` is required and is preserved through
 the intent, checkpoint, and connector request. `live doctor` rejects a venue
