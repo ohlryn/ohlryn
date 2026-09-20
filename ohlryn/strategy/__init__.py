@@ -2,6 +2,7 @@
 
 from .base import IStrategy, ParameterContract
 from .data import StrategyDataView
+from .frame import merge_informative_pair, timeframe_to_minutes
 from .loader import (
     DiagnosticStatus,
     DuplicateStrategyNameError,
@@ -49,5 +50,7 @@ __all__ = [
     "WorkspaceStrategySource",
     "analyze_signals",
     "entry_signals",
+    "merge_informative_pair",
+    "timeframe_to_minutes",
     "wants_signal_exit",
 ]
