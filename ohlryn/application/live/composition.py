@@ -516,6 +516,7 @@ def _strategy(shared: SharedStrategyConfig, config: LiveRunConfig) -> LiveStrate
         entry_lead_seconds=shared.entry_lead_seconds,
         parameter_schedule=shared.parameter_schedule,
         order_policy=shared.execution_policy,
+        candle_store=config.candle_store,
     )
 
 

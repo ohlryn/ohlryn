@@ -45,6 +45,8 @@ from ohlryn.application.live.bot_config import (
 )
 from ohlryn.application.live.errors import LiveConfigError
 from ohlryn.application.live.shared_config import SharedStrategyConfig, strategy_settings
+from ohlryn.application.live.stored_candles import LocalCandleStore
+from ohlryn.backtest.engine.market import MarketType
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,6 +63,10 @@ class LiveRunConfig:
     runtime: RuntimeSettings
     venue: VenueSettings
     execution_policy: LiveOrderPolicy | None
+    #: Where this run reads history it already has. Declared by the same
+    #: ``data`` block the backtest half of the document declares, so one
+    #: document cannot point its two halves at different candles.
+    candle_store: LocalCandleStore | None
     strategies: tuple[SharedStrategyConfig, ...]
 
     @property
@@ -111,12 +117,49 @@ def load_live_run_config(
         runtime=read_runtime(live_document, live_root, runtime_directory),
         venue=read_venue(live_document),
         execution_policy=execution_policy,
+        candle_store=_candle_store(document.get("data"), root),
         strategies=_strategies(
             document,
             root=root,
             config_path=path.resolve(),
             default_execution_policy=execution_policy,
         ),
+    )
+
+
+def _candle_store(declared: object, root: Path) -> LocalCandleStore | None:
+    """The store the document declares, or ``None`` when it declares none.
+
+    The backtest half reads this block too, and refuses a field it does not
+    know. This reads the subset that says *where*, leaves the window to the
+    half that walks one, and resolves a relative directory against the document
+    for the same reason every other declared path resolves against it.
+    """
+
+    if declared is None:
+        return None
+    if not isinstance(declared, dict):
+        raise LiveConfigError("bot config data must be an object")
+    stated = declared.get("dir")
+    if stated is None:
+        return None
+    if type(stated) is not str or not stated.strip():
+        raise LiveConfigError("bot config data dir must be a non-empty string")
+    exchange = declared.get("exchange")
+    if type(exchange) is not str or not exchange.strip():
+        raise LiveConfigError("bot config data requires an exchange to read a store")
+    try:
+        market_type = MarketType(declared.get("market_type", MarketType.CRYPTO))
+    except ValueError as exc:
+        raise LiveConfigError(
+            f"bot config data market_type is not one this engine reads: {exc}"
+        ) from exc
+    candidate = Path(stated)
+    directory = candidate.resolve() if candidate.is_absolute() else (root / candidate).resolve()
+    return LocalCandleStore(
+        directory=directory,
+        exchange=exchange.strip(),
+        market_type=market_type,
     )
 
 

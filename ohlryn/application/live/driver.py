@@ -61,6 +61,7 @@ from ohlryn.application.live.shared_config import (
     InstrumentUniverse,
     StrategyDataRequirements,
 )
+from ohlryn.application.live.stored_candles import LocalCandleStore
 from ohlryn.application.live.tick import CancelOrder, LiveContext, OrderCommand, SubmitOrder
 from ohlryn.backtest._validation import SpecValidationError
 from ohlryn.backtest.engine.numbers import exact_number
@@ -228,6 +229,7 @@ class LiveStrategyDriver:
         entry_lead_seconds: float = 0.0,
         parameter_schedule: Sequence[Mapping[str, Any]] | None = None,
         order_policy: LiveOrderPolicy | None = None,
+        candle_store: LocalCandleStore | None = None,
     ) -> None:
         if not isinstance(strategy_type, type) or not issubclass(strategy_type, IStrategy):
             raise LivePluginError(
@@ -327,6 +329,7 @@ class LiveStrategyDriver:
             else tuple(dict(entry) for entry in parameter_schedule)
         )
         self._order_policy = order_policy
+        self._candle_store = candle_store
         overrides = pair_params or {}
         try:
             validate_strategy_parameters(strategy_type, params, label=f"strategy {strategy_id!r}")
@@ -428,6 +431,7 @@ class LiveStrategyDriver:
                 calendar=self._calendar,
                 labels=self._timeframe_labels,
                 clock=lambda: self._now,
+                store=self._candle_store,
             ),
             max_candles={
                 duration: _retained_history(budget) for duration, budget in history.items()

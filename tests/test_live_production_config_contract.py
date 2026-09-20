@@ -974,3 +974,152 @@ def test_a_bar_open_off_the_grid_does_not_spin_the_calendar_walk() -> None:
 
     assert not walk.is_alive(), "the calendar gap walk did not terminate"
     assert answered == [True]
+
+
+# --- 로컬 저장소 시드 ---
+
+
+def _stored_feather(tmp_path, instrument_id, label, opened, closes):
+    """백테스트가 읽는 그 레이아웃에 캔들 파일 하나를 쓴다."""
+
+    from ohlryn.backtest.engine.data import resolve_data_file
+    from ohlryn.backtest.engine.market import MarketType
+
+    path = resolve_data_file(
+        instrument_id,
+        label,
+        data_dir=tmp_path / "data",
+        exchange="binance",
+        market_type=MarketType.CRYPTO,
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(
+        {
+            "date": opened,
+            "open": closes,
+            "high": closes,
+            "low": closes,
+            "close": closes,
+            "volume": [1.0] * len(closes),
+        }
+    ).to_feather(path)
+    return path
+
+
+async def test_a_stored_history_makes_the_first_venue_read_a_refresh(tmp_path) -> None:
+    """저장소가 있으면 기동이 창 전체를 거래소에 묻지 않는다.
+
+    한 주소를 여러 봇이 공유하면 기동마다 전 종목의 창을 다시 받는 것이
+    거래소 예산을 넘긴다. 저장소는 그 창을 이미 갖고 있으므로, 첫 읽기는
+    파일이 쓰인 뒤 마감된 봉만 물으면 된다.
+    """
+
+    from ohlryn.application.live.stored_candles import LocalCandleStore
+    from ohlryn.backtest.engine.market import MarketType
+
+    step = timedelta(days=1)
+    opened = pd.date_range("2024-01-01", periods=30, freq=step, tz="UTC")
+    closes = [float(100 + i) for i in range(len(opened))]
+    frame = pd.DataFrame(
+        {
+            "date": opened,
+            "open": closes,
+            "high": closes,
+            "low": closes,
+            "close": closes,
+            "volume": [1.0] * len(opened),
+        },
+        index=opened,
+    )
+    # 저장소는 마지막 두 봉을 모른다 — 다운로드 이후 마감된 봉이다.
+    _stored_feather(tmp_path, "BTC/USDT:USDT", "1d", opened[:-2], closes[:-2])
+
+    requests: list[tuple[int, object]] = []
+
+    class RecordingVenue(ReplayVenue):
+        async def fetch_ohlcv(self, symbol, timeframe, limit=1000, since=None):
+            requests.append((limit, since))
+            visible = frame
+            if since is not None:
+                visible = visible[visible.index >= pd.Timestamp(since)]
+                return visible.head(limit).copy()
+            return visible.tail(limit).copy()
+
+    source = VenueCandleSource(
+        RecordingVenue(frame, step=step),
+        limits={step: 30},
+        labels={step: "1d"},
+        calendar=get_calendar("always_open"),
+        clock=lambda: opened[-1].to_pydatetime() + timedelta(hours=1),
+        store=LocalCandleStore(
+            directory=tmp_path / "data",
+            exchange="binance",
+            market_type=MarketType.CRYPTO,
+        ),
+    )
+
+    loaded = await source.fetch_candles("BTC/USDT:USDT", step)
+
+    assert loaded is not None
+    # 저장된 28봉 + 거래소가 채운 2봉 = 선언한 30봉을 다 갖는다.
+    assert len(loaded.candles) == 30
+    assert loaded.candles[-1].open_time == opened[-1].to_pydatetime()
+    # 그리고 거래소에는 창 전체가 아니라 증분만 물었다.
+    assert len(requests) == 1
+    asked_limit, _asked_since = requests[0]
+    assert asked_limit < 30, f"증분이어야 한다, 받은 limit={asked_limit}"
+
+
+async def test_without_a_store_the_first_read_is_still_the_declared_window(tmp_path) -> None:
+    """저장소를 선언하지 않은 문서의 동작은 그대로다."""
+
+    step = timedelta(days=1)
+    opened = pd.date_range("2024-01-01", periods=30, freq=step, tz="UTC")
+    closes = [float(100 + i) for i in range(len(opened))]
+    frame = pd.DataFrame(
+        {
+            "date": opened,
+            "open": closes,
+            "high": closes,
+            "low": closes,
+            "close": closes,
+            "volume": [1.0] * len(opened),
+        },
+        index=opened,
+    )
+    requests: list[int] = []
+
+    class RecordingVenue(ReplayVenue):
+        async def fetch_ohlcv(self, symbol, timeframe, limit=1000, since=None):
+            requests.append(limit)
+            return frame.tail(limit).copy()
+
+    source = VenueCandleSource(
+        RecordingVenue(frame, step=step),
+        limits={step: 30},
+        labels={step: "1d"},
+        calendar=get_calendar("always_open"),
+        clock=lambda: opened[-1].to_pydatetime() + timedelta(hours=1),
+    )
+
+    loaded = await source.fetch_candles("BTC/USDT:USDT", step)
+
+    assert loaded is not None and len(loaded.candles) == 30
+    assert requests == [30]
+
+
+def test_a_document_without_a_data_block_declares_no_store(tmp_path) -> None:
+    from ohlryn.application.live.config import _candle_store
+
+    assert _candle_store(None, tmp_path) is None
+    assert _candle_store({"exchange": "binance"}, tmp_path) is None
+
+
+def test_a_declared_store_resolves_beside_the_document(tmp_path) -> None:
+    from ohlryn.application.live.config import _candle_store
+
+    store = _candle_store({"dir": "data", "exchange": "binance"}, tmp_path)
+
+    assert store is not None
+    assert store.directory == (tmp_path / "data").resolve()
+    assert store.exchange == "binance"

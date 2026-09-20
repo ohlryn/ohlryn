@@ -340,6 +340,33 @@ Both modes read it. The following is one entry, not a standalone config:
 | `stop_loss` | Where this strategy's stop is enforced: `local`, `venue` or `both`. Defaults to `local` |
 | `take_profit` | The same, for its target |
 
+## History the venue does not have to publish twice
+
+A live run's history is the same history its research ran on. When the document
+declares a `data` block, the run reads that store before it asks the venue, and
+then asks the venue only for what closed since the files were written.
+
+```json
+  "data": {"dir": "data", "exchange": "binance", "market_type": "crypto"}
+```
+
+`dir` resolves against the document, the way every other declared path does.
+The layout is the one the backtest reads, so a store written by acquisition and
+a store seeded into a live run cannot drift apart.
+
+This matters most where it is least visible. A strategy that resolves a large
+dynamic universe asks for every instrument's declared window at start-up, and
+several bots sharing one address share the venue's per-address budget: a
+start-up that re-fetches history everything already has is what pushes the
+address over that budget, and the venue answers the rest of the fleet with
+refusals. Seeding from the store turns those reads into the bars that closed
+since the files were written.
+
+The store is a head start, not a requirement. An instrument it has never seen
+-- one listed after the files were written -- is answered by the venue exactly
+as it would have been without a store, and a document that declares no `data`
+block behaves exactly as before.
+
 !!! warning "Account writes happen only after the order gate opens"
 
     A read-only run calculates diagnostic sizes but does not change the account.

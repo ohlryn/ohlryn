@@ -18,9 +18,11 @@ from typing import Any
 import pandas as pd
 
 from ohlryn.application.live.errors import LiveConfigError
+from ohlryn.application.live.stored_candles import LocalCandleStore
 from ohlryn.backtest.candle_adapter import filter_calendar_overlaps
 from ohlryn.calendar import CalendarId, TradingCalendar, intervals_overlap_open
 from ohlryn.data import CandleFrame
+from ohlryn.data.candles import Candle
 from ohlryn.live import IExchange
 from ohlryn.models.trade import Trade
 
@@ -57,12 +59,14 @@ class VenueCandleSource:
         labels: Mapping[timedelta, str],
         calendar: TradingCalendar,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        store: LocalCandleStore | None = None,
     ) -> None:
         self._venue = venue
         self._limits = limits
         self._labels = labels
         self._calendar = calendar
         self._clock = clock
+        self._store = store
         self._loaded_through: dict[tuple[str, timedelta], datetime] = {}
 
     async def fetch_candles(
@@ -79,6 +83,17 @@ class VenueCandleSource:
         key = (instrument_id, timeframe)
         current_open = _interval_start(self._clock(), timeframe)
         loaded_through = self._loaded_through.get(key)
+        # A store answers the first read the way a previous read would have:
+        # with history, and with the cursor that makes the next request a
+        # refresh rather than the whole window. Everything after this point
+        # cannot tell the two apart, which is the point -- the gap check, the
+        # contiguity check and the cursor all apply to the seeded history
+        # exactly as they apply to history this run fetched itself.
+        seeded: pd.DataFrame | None = None
+        if loaded_through is None and self._store is not None:
+            seeded = self._seed(instrument_id, label, timeframe, limit)
+            if seeded is not None:
+                loaded_through = _as_utc(seeded["date"].max())
         refresh_limit = (
             None
             if loaded_through is None
@@ -99,6 +114,11 @@ class VenueCandleSource:
             incremental = False
             request_limit = _source_history_budget(current_open, timeframe, limit, self._calendar)
         frame = await self._fetch_window(instrument_id, label, timeframe, request_limit)
+        if seeded is not None and incremental:
+            # The seed is history this read is handing over, so it goes in
+            # front of what the venue returned rather than beside it. A full
+            # window supersedes the seed outright and is left alone.
+            frame = seeded if frame is None or frame.empty else pd.concat([seeded, frame])
         if frame is None or frame.empty:
             return None
         frame = frame.drop_duplicates(subset=["date"], keep="last").sort_values("date")
@@ -163,6 +183,38 @@ class VenueCandleSource:
             ),
         )
 
+    def _seed(
+        self,
+        instrument_id: str,
+        label: str,
+        timeframe: timedelta,
+        limit: int,
+    ) -> pd.DataFrame | None:
+        """This instrument's stored history, in the shape a venue read returns.
+
+        Trimmed to the declared budget for the same reason a full venue read
+        is: a store that holds more than the strategy asked for would otherwise
+        hand a live run a longer history than its research ran on.
+        """
+
+        assert self._store is not None  # noqa: S101 - narrowed by the caller
+        stored = self._store.read(instrument_id, label, timeframe)
+        if stored is None:
+            return None
+        # A frame holds either shape, and a store loaded through the canonical
+        # reader can hand over both, so this reads them the same way the rest
+        # of this package does rather than assuming one.
+        frame = pd.DataFrame(
+            [
+                {name: _candle_field(candle, name) for name in _CANDLE_COLUMNS}
+                for candle in stored.candles
+            ]
+        ).rename(columns={"open_time": "date"})
+        if frame.empty:
+            return None
+        frame["date"] = pd.to_datetime(frame["date"], utc=True)
+        return frame.sort_values("date").iloc[-limit:].reset_index(drop=True)
+
     async def _fetch_window(
         self,
         instrument_id: str,
@@ -202,6 +254,16 @@ class VenueCandleSource:
         combined = pd.concat(frames, ignore_index=True)
         combined = combined.drop_duplicates(subset=["date"], keep="last").sort_values("date")
         return combined.iloc[-limit:].reset_index(drop=True)
+
+
+#: The fields a venue read returns, in the spelling a stored frame uses.
+_CANDLE_COLUMNS = ("open_time", "open", "high", "low", "close", "volume")
+
+
+def _candle_field(candle: Candle | Mapping[str, Any], name: str) -> Any:
+    """One field off either candle shape a frame is allowed to hold."""
+
+    return candle[name] if isinstance(candle, Mapping) else getattr(candle, name)
 
 
 def _incremental_window(
