@@ -680,14 +680,13 @@ class LiveStrategyDriver:
         timeframe: str,
         duration: timedelta,
     ) -> None:
-        """Say so when a run cannot decide yet, rather than ticking in silence.
+        """Report when the venue has fewer closed bars than the declared depth.
 
         A venue that publishes the series but has closed fewer candles than the
-        strategy declared is not broken -- a cold start looks exactly like this,
-        and it resolves itself. What is worth avoiding is the operator watching
-        a run tick quietly for an hour with no way to tell that from a strategy
-        that simply has nothing to say. So this is said once, at startup, with
-        the two numbers that explain the wait.
+        strategy declared is not broken -- a young instrument looks exactly
+        like this. More history arrives only as new candles close, not because
+        the same interval is requested again. Report the shortfall once at
+        startup without promising whether a strategy can already decide.
         """
 
         readable = provider.read_candles(symbol, duration, as_of=self._now)
@@ -697,7 +696,7 @@ class LiveStrategyDriver:
             return
         logger.warning(
             "%s: this venue has published %d closed %s candle(s) for %s and this strategy "
-            "declared %d; it will tick without deciding until it has them",
+            "declared %d; indicators requiring more history may remain incomplete",
             self.strategy_id,
             closed,
             timeframe,
@@ -769,6 +768,7 @@ class LiveStrategyDriver:
                         f"{symbol}, and this venue published none; a declared series that "
                         "is absent is not the same as one that is empty"
                     )
+                self._asked_during[(symbol, duration)] = _candle_start(self._now, duration)
                 self._report_shortfall(provider, symbol, timeframe, duration)
 
     async def on_tick(self, context: LiveContext) -> Sequence[OrderCommand]:
@@ -1274,12 +1274,6 @@ class LiveStrategyDriver:
             return False
         held = provider.read_candles(symbol, step, as_of=self._now)
         if held is None or not held.candles:
-            return False
-        timeframe = self._timeframe_labels[step]
-        if len(held.candles) < self._history_budget(timeframe) - 1:
-            # Still catching up on the history the strategy declared. A run
-            # that has not got its bars has to keep asking, and this must never
-            # be the reason it stops.
             return False
         newest = held.candles[-1]
         opened = newest["open_time"] if isinstance(newest, Mapping) else newest.open_time

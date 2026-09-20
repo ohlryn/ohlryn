@@ -3593,34 +3593,120 @@ async def test_a_closed_candle_is_fetched_once_however_often_it_is_ticked() -> N
     A closed candle never changes. Once this candle has been asked about and
     the answer held the one that closed before it, every later tick of the same
     candle was paying for the same bytes -- 719 requests an hour, per
-    instrument, per timeframe, against a budget the venue counts.
-
-    Measured as what an *extra* tick costs, because that is the claim: after a
-    strategy has the history it declared, extra ticks are free. Before it does,
-    they are not, and must not be -- a run still catching up has to keep
-    asking.
+    instrument, per timeframe, against a budget the venue counts. A venue that
+    has not published the latest closed candle still needs another attempt.
     """
 
-    # A history the venue satisfies part-way through, so the run has both a
-    # catching-up stretch and a caught-up one to tell apart.
     six, sparse = await _drive(history_bars=4, ticks_per_candle=6)
     twelve, dense = await _drive(history_bars=4, ticks_per_candle=12)
 
     assert twelve == six
-    # Six more ticks a candle cost six more requests per *warm-up* candle and
-    # nothing at all after it. Fetching every tick would have cost six more per
-    # candle in the whole run, which is this number times the series length.
-    warmup = CrossoverStrategy.warmup_bars
-    assert dense.venue.ohlcv_calls - sparse.venue.ohlcv_calls == warmup * 6
+    # The first candle has no closed predecessor. After one has closed, more
+    # ticks in the same candle cost no additional venue reads, even before the
+    # strategy has accumulated its declared warm-up history.
+    assert dense.venue.ohlcv_calls - sparse.venue.ohlcv_calls == 6
 
 
-async def test_a_run_still_short_of_its_history_keeps_asking() -> None:
-    """The skip must never be the reason a run stops catching up.
+async def _start_cadence_driver(venue, *, now, history_bars=4):
+    from ohlryn.application.live import LiveStrategyDriver, StrategyDataRequirements
 
-    A venue that has not published the bars a strategy declared is one this run
-    has to keep asking, and a check that only looked at *the newest* candle
-    would read a short history as up to date and wait for ever.
-    """
+    venue.now = now
+    book = _AlwaysEmpty()
+    driver = LiveStrategyDriver(
+        strategy_id=STRATEGY_ID,
+        strategy_type=CrossoverStrategy,
+        params={},
+        instrument_ids=(PAIR,),
+        requirements=StrategyDataRequirements(
+            primary_timeframe=TIMEFRAME,
+            required_history_bars=history_bars,
+        ),
+        capital_weight=1_000.0,
+    )
+    context = _context(venue, book, now)
+    await driver.start(context)
+    return driver, book, context
+
+
+async def test_startup_prefetch_is_reused_by_the_first_tick_in_the_same_candle() -> None:
+    frame = candles()
+    venue = ReplayVenue(frame)
+    now = frame.index[-1].to_pydatetime() + timedelta(seconds=1)
+    driver, _, context = await _start_cadence_driver(venue, now=now)
+
+    assert venue.ohlcv_calls == 1
+    await driver.on_tick(context)
+    assert venue.ohlcv_calls == 1
+    await driver.stop()
+
+
+async def test_first_tick_fetches_when_a_candle_closed_since_startup_prefetch() -> None:
+    frame = candles()
+    venue = ReplayVenue(frame)
+    started_at = frame.index[-2].to_pydatetime() + timedelta(seconds=1)
+    driver, book, _ = await _start_cadence_driver(venue, now=started_at)
+
+    assert venue.ohlcv_calls == 1
+    first_tick = started_at + STEP
+    venue.now = first_tick
+    await driver.on_tick(_context(venue, book, first_tick))
+    assert venue.ohlcv_calls == 2
+    await driver.stop()
+
+
+async def test_failed_new_candle_refresh_is_retried_on_the_next_tick() -> None:
+    class _FailOnceVenue(ReplayVenue):
+        fail_next = False
+
+        async def fetch_ohlcv(self, symbol, timeframe, limit=1000, since=None):
+            if self.fail_next:
+                self.fail_next = False
+                self.ohlcv_calls += 1
+                raise TimeoutError("candle endpoint did not answer")
+            return await super().fetch_ohlcv(symbol, timeframe, limit=limit, since=since)
+
+    frame = candles()
+    venue = _FailOnceVenue(frame)
+    started_at = frame.index[-2].to_pydatetime() + timedelta(seconds=1)
+    driver, book, context = await _start_cadence_driver(venue, now=started_at)
+    assert venue.ohlcv_calls == 1
+
+    next_candle = started_at + STEP
+    venue.now = next_candle
+    venue.fail_next = True
+    tick = _context(venue, book, next_candle, context.ledger, context.store)
+    await driver.on_tick(tick)
+    assert venue.ohlcv_calls == 2
+
+    await driver.on_tick(tick)
+    assert venue.ohlcv_calls == 3
+    await driver.on_tick(tick)
+    assert venue.ohlcv_calls == 3
+    await driver.stop()
+
+
+async def test_young_instrument_waits_for_next_candle_instead_of_refetching_each_tick() -> None:
+    frame = candles([100.0 + index for index in range(41)])
+    venue = ReplayVenue(frame)
+    now = frame.index[-1].to_pydatetime() + timedelta(seconds=1)
+    driver, book, context = await _start_cadence_driver(venue, now=now, history_bars=1_000)
+
+    assert venue.ohlcv_calls == 1
+    await driver.on_tick(context)
+    await driver.on_tick(
+        _context(venue, book, now + timedelta(seconds=2), context.ledger, context.store)
+    )
+    assert venue.ohlcv_calls == 1
+
+    next_candle = now + STEP
+    venue.now = next_candle
+    await driver.on_tick(_context(venue, book, next_candle, context.ledger, context.store))
+    assert venue.ohlcv_calls == 2
+    await driver.stop()
+
+
+async def test_a_venue_revealing_candles_late_keeps_getting_asked() -> None:
+    """A short frame whose newest candle lags the clock is still refreshed."""
 
     frame = candles()
     venue = ReplayVenue(frame, reveals=True)
@@ -3629,6 +3715,22 @@ async def test_a_run_still_short_of_its_history_keeps_asking() -> None:
     # It kept fetching while the venue was revealing its series one candle at a
     # time, rather than settling on the first frame it was handed.
     assert run.venue.ohlcv_calls > len(frame)
+
+
+async def test_refresh_retries_until_the_latest_closed_candle_is_published() -> None:
+    frame = candles()
+    venue = ReplayVenue(frame, reveals=True)
+    now = frame.index[3].to_pydatetime() + timedelta(seconds=1)
+    driver, _, context = await _start_cadence_driver(venue, now=now)
+
+    assert venue.ohlcv_calls == 1
+    await driver.on_tick(context)
+    await driver.on_tick(context)
+    assert venue.ohlcv_calls == 3
+
+    await driver.on_tick(context)
+    assert venue.ohlcv_calls == 3
+    await driver.stop()
 
 
 #: A tick a second into a candle, one in the middle, and one ten seconds before
