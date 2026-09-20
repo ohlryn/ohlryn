@@ -1193,6 +1193,33 @@ def test_exchange_info_is_exposed_as_a_canonical_catalog_snapshot() -> None:
     assert snapshot.entries[0].time_in_force == frozenset({TimeInForce.GTC, TimeInForce.IOC})
 
 
+def test_a_dated_contract_does_not_claim_the_perpetual_identity() -> None:
+    """Binance lists quarterlies beside the perpetual on the same pair.
+
+    ``BTCUSDT`` and ``BTCUSDT_260925`` report the same base and quote, so an
+    identity spelled from those alone puts two instruments under
+    ``BTC/USDT:USDT`` and the snapshot refuses the whole catalog -- every
+    unrelated instrument with it, which is how a bot resolving a dynamic
+    universe loses its venue over a contract it never trades.
+    """
+
+    client, _ = client_with()
+    payload = exchange_info()
+    payload["symbols"][0].update({"baseAsset": "BTC", "quoteAsset": "USDT"})
+    quarterly = exchange_info(symbol="BTCUSDT_260925", contract_type="CURRENT_QUARTER")
+    quarterly["symbols"][0].update({"baseAsset": "BTC", "quoteAsset": "USDT"})
+    payload["symbols"].extend(quarterly["symbols"])
+    with_instruments(client, payload)
+
+    snapshot = client.get_instrument_catalog()
+
+    assert [entry.instrument_id for entry in snapshot.entries] == [
+        "BTC/USDT:USDT",
+        "BTC/USDT:USDT-260925",
+    ]
+    assert [entry.contract for entry in snapshot.entries] == ["perpetual", "current_quarter"]
+
+
 async def test_orders_missing_their_fill_figures_are_completed_in_one_extra_call() -> None:
     """``allOrders`` can report filled orders with no average price.
 

@@ -571,6 +571,42 @@ def test_instrument_info_pages_by_opaque_cursor_and_preserves_rounding() -> None
     ]
 
 
+def test_a_dated_contract_does_not_claim_the_perpetual_identity() -> None:
+    """Bybit lists dated futures beside the perpetual on the same pair.
+
+    ``BTCUSDT`` and ``BTCUSDT-25SEP26`` report the same base and quote, so an
+    identity spelled from those alone puts two instruments under
+    ``BTC/USDT:USDT`` and the snapshot refuses the whole catalog.
+    """
+
+    api_key, secret_key = secret_pair()
+    client = BybitFuturesClient(api_key=api_key, secret_key=secret_key)
+    client.instrument_info = {
+        "BTCUSDT": {
+            "symbol": "BTCUSDT",
+            "baseCoin": "BTC",
+            "quoteCoin": "USDT",
+            "contractType": "LinearPerpetual",
+            "status": "Trading",
+        },
+        "BTCUSDT-25SEP26": {
+            "symbol": "BTCUSDT-25SEP26",
+            "baseCoin": "BTC",
+            "quoteCoin": "USDT",
+            "contractType": "LinearFutures",
+            "status": "Trading",
+        },
+    }
+
+    snapshot = client.get_instrument_catalog()
+
+    assert [entry.instrument_id for entry in snapshot.entries] == [
+        "BTC/USDT:USDT",
+        "BTC/USDT:USDT-25SEP26",
+    ]
+    assert [entry.contract for entry in snapshot.entries] == ["perpetual", "linearfutures"]
+
+
 async def test_symbol_scoped_margin_mode_is_loudly_unsupported() -> None:
     api_key, secret_key = secret_pair()
     client = BybitFuturesClient(api_key=api_key, secret_key=secret_key)

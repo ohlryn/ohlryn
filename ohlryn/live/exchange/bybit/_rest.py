@@ -26,7 +26,11 @@ from urllib.parse import urlencode
 import pandas as pd
 
 from ohlryn.data.timeframes import parse_timeframe
-from ohlryn.live.catalog import InstrumentCatalogEntry, InstrumentCatalogSnapshot
+from ohlryn.live.catalog import (
+    InstrumentCatalogEntry,
+    InstrumentCatalogSnapshot,
+    instrument_id,
+)
 from ohlryn.live.credentials import Secret
 from ohlryn.live.errors import (
     AmbiguousOrderSubmission,
@@ -568,9 +572,12 @@ class BybitFuturesClient(IExchange):
             quote = str(row.get("quoteCoin") or "USDT")
             base = str(row.get("baseCoin") or symbol.removesuffix(quote))
             contract_type = str(row.get("contractType", ""))
+            # Bybit spells a dated contract as ``BTCUSDT-25SEP26``; only the
+            # suffix separates it from the perpetual on the same pair.
+            _, _, expiry = symbol.partition("-")
             entries.append(
                 InstrumentCatalogEntry(
-                    instrument_id=f"{base}/{quote}:{quote}",
+                    instrument_id=instrument_id(base, quote, expiry),
                     venue_symbol=symbol,
                     quote=quote,
                     contract=(

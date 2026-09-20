@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -39,8 +40,10 @@ class InstrumentCatalogSnapshot:
             "entries",
             tuple(sorted(self.entries, key=lambda entry: entry.instrument_id)),
         )
-        if len({entry.instrument_id for entry in self.entries}) != len(self.entries):
-            raise ValueError("instrument catalog repeats an instrument_id")
+        seen = Counter(entry.instrument_id for entry in self.entries)
+        repeated = sorted(name for name, count in seen.items() if count > 1)
+        if repeated:
+            raise ValueError(f"instrument catalog repeats an instrument_id: {', '.join(repeated)}")
 
     @classmethod
     def from_entries(
@@ -74,4 +77,18 @@ class InstrumentCatalogSnapshot:
         return f"sha256:{hashlib.sha256(encoded).hexdigest()}"
 
 
-__all__ = ["InstrumentCatalogEntry", "InstrumentCatalogSnapshot"]
+def instrument_id(base: str, quote: str, expiry: str | None = None) -> str:
+    """Spell one venue instrument's canonical identity.
+
+    A perpetual is ``BASE/QUOTE:QUOTE``. A dated contract on the same pair is a
+    different instrument that would otherwise claim the same spelling, so its
+    expiry is part of its identity; a venue listing quarterlies beside its
+    perpetual would publish two instruments under one id and
+    ``InstrumentCatalogSnapshot`` would refuse the whole catalog.
+    """
+
+    pair = f"{base}/{quote}:{quote}"
+    return pair if not expiry else f"{pair}-{expiry}"
+
+
+__all__ = ["InstrumentCatalogEntry", "InstrumentCatalogSnapshot", "instrument_id"]
