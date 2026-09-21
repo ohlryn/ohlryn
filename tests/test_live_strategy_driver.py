@@ -665,6 +665,7 @@ async def _started(
     stop_loss_placement="local",
     take_profit_placement="local",
     entry_lead_seconds=0.0,
+    store=None,
 ):
     """A driver bound to one venue and walked up to the entry candle."""
 
@@ -686,7 +687,7 @@ async def _started(
         entry_lead_seconds=entry_lead_seconds,
     )
     venue.now = frame.index[-1].to_pydatetime()
-    await driver.start(_context(venue, book, venue.now))
+    await driver.start(_context(venue, book, venue.now, store=store))
     return driver
 
 
@@ -3083,6 +3084,165 @@ async def test_without_a_cap_every_ranked_candidate_is_taken_in_order() -> None:
         "ZZZ/USDT:USDT",
         "AAA/USDT:USDT",
     ]
+
+
+async def test_the_last_selection_is_observable_after_a_restart(tmp_path) -> None:
+    """A process restart must not erase the last cross-sectional decision.
+
+    Restoring this observation cannot itself rank or submit anything: the new
+    driver has only been started when its document is read.
+    """
+
+    class _RestartRankingStrategy(_RankingStrategy):
+        max_open_trades = 1
+
+    from ohlryn.application.live.trade_store import SqliteTradeStore
+
+    instruments = ("AAA/USDT:USDT", "ZZZ/USDT:USDT")
+    frame = candles()
+    path = tmp_path / "trades.db"
+    store = SqliteTradeStore(path)
+    ledger = LivePositionLedger(store)
+    venue = ReplayVenue(frame)
+    venue.price_override = 100.0
+    book = _AlwaysEmpty()
+    first = await _started(
+        venue,
+        frame,
+        book,
+        instruments=instruments,
+        strategy_type=_RestartRankingStrategy,
+        store=store,
+    )
+    now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
+
+    submitted = await first.on_tick(_context(venue, book, now, ledger=ledger, store=store))
+    before = first.operator_observation(_context(venue, book, now, ledger=ledger, store=store))[
+        "selection"
+    ]
+    await ledger.apply_fill(
+        pair="AAA/USDT:USDT",
+        strategy_id=STRATEGY_ID,
+        side=OrderSide.BUY,
+        quantity=2.0,
+        price=90.0,
+        at=now,
+        order_id="filled-after-selection",
+        client_order_id="filled-after-selection",
+    )
+    store.close()
+
+    reopened_store = SqliteTradeStore(path)
+    reopened_ledger = LivePositionLedger(reopened_store)
+    await reopened_ledger.restore()
+
+    restarted = await _started(
+        venue,
+        frame,
+        book,
+        instruments=instruments,
+        strategy_type=_RestartRankingStrategy,
+        store=reopened_store,
+    )
+    after = restarted.operator_observation(
+        _context(venue, book, now, ledger=reopened_ledger, store=reopened_store)
+    )["selection"]
+
+    assert [command.intent.symbol for command in submitted] == ["ZZZ/USDT:USDT"]
+    assert after["captured_at"] == before["captured_at"]
+    assert after["candidates"] == before["candidates"]
+    assert after["selected"] == before["selected"]
+    assert after["held"] == [{"instrument_id": "AAA/USDT:USDT", "side": "long", "amount": 2.0}]
+    assert restarted.price_instrument_ids == ()
+    reopened_store.close()
+
+
+async def test_selection_preserves_every_scored_candidate_when_ranking_returns_a_subset() -> None:
+    """A strategy's entry shortlist is smaller than its reviewed universe."""
+
+    class _ShortlistingStrategy(_RankingStrategy):
+        max_open_trades = 1
+
+        async def rank_candidates(self, current_time, candidates):
+            scores = {
+                "AAA/USDT:USDT": 0.9,
+                "BBB/USDT:USDT": 0.6,
+                "CCC/USDT:USDT": 0.3,
+            }
+            for candidate in candidates:
+                candidate.ranking_data = {"_sampletrend": scores[candidate.pair]}
+            return sorted(
+                candidates,
+                key=lambda candidate: candidate.ranking_data["_sampletrend"],
+                reverse=True,
+            )[:1]
+
+    instruments = ("AAA/USDT:USDT", "BBB/USDT:USDT", "CCC/USDT:USDT")
+    frame = candles()
+    store = MemoryTradeStore()
+    ledger = LivePositionLedger(store)
+    venue = ReplayVenue(frame)
+    venue.price_override = 100.0
+    book = _AlwaysEmpty()
+    first = await _started(
+        venue,
+        frame,
+        book,
+        instruments=instruments,
+        strategy_type=_ShortlistingStrategy,
+        store=store,
+    )
+    now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
+
+    await first.on_tick(_context(venue, book, now, ledger=ledger, store=store))
+
+    restarted = await _started(
+        venue,
+        frame,
+        book,
+        instruments=instruments,
+        strategy_type=_ShortlistingStrategy,
+        store=store,
+    )
+    selection = restarted.operator_observation(
+        _context(venue, book, now, ledger=ledger, store=store)
+    )["selection"]
+
+    assert [row["instrument_id"] for row in selection["candidates"]] == list(instruments)
+    assert [row["ranking_data"]["_sampletrend"] for row in selection["candidates"]] == [
+        0.9,
+        0.6,
+        0.3,
+    ]
+    assert [row["instrument_id"] for row in selection["selected"]] == ["AAA/USDT:USDT"]
+
+
+async def test_an_unreadable_saved_selection_does_not_block_start(caplog) -> None:
+    from ohlryn.application.live.selection_state import selection_state_key
+
+    frame = candles()
+    venue = ReplayVenue(frame)
+    store = MemoryTradeStore()
+    await store.set_kv(
+        selection_state_key(STRATEGY_ID),
+        {"version": 999, "strategy_id": STRATEGY_ID},
+    )
+
+    driver = await _started(
+        venue,
+        frame,
+        _AlwaysEmpty(),
+        instruments=("AAA/USDT:USDT", "ZZZ/USDT:USDT"),
+        strategy_type=_RankingStrategy,
+        store=store,
+    )
+    selection = driver.operator_observation(
+        _context(venue, _AlwaysEmpty(), venue.now, store=store)
+    )["selection"]
+
+    assert selection["captured_at"] is None
+    assert selection["candidates"] == []
+    assert "ignored unreadable saved selection state" in caplog.text
 
 
 async def _tick_ranking(*, instruments: tuple, cap: int | None = 1, ledger=None):

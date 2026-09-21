@@ -27,7 +27,16 @@ def universe(strategy):
     held = {row["instrument_id"] for row in selection["held"]}
     selected = {row["instrument_id"]: row for row in selection["selected"]}
     entries = []
-    for row in selection["candidates"]:
+    candidates = selection["candidates"]
+    scored = [
+        row
+        for row in candidates
+        if isinstance(row.get("ranking_data"), dict) and "_sampletrend" in row["ranking_data"]
+    ]
+    # sampletrend annotates the whole analyzed pool, then assigns `_sampletrend` only to
+    # the policy universe. Once that distinction is present, this sampletrend-shaped
+    # endpoint should not turn every analyzed instrument into a universe row.
+    for row in scored or candidates:
         instrument = row["instrument_id"]
         ranking = row.get("ranking_data") or {}
         entries.append(
@@ -41,11 +50,9 @@ def universe(strategy):
                 "avg_dollar_volume": ranking.get("_avg_dollar_volume"),
             }
         )
-    # The driver fills ranked candidates only on a tick where instruments actually
-    # signalled, and does not restore them across a restart. Between a restart and
-    # the next rebalancing day that record is simply absent -- which is not the same
-    # answer as "the universe is empty", and must not erase instruments the ledger
-    # confirms are held.
+    # Before the first recorded selection there is no candidate evidence. That is
+    # not the same answer as "the universe is empty", and must not erase instruments
+    # the ledger confirms are held.
     recorded = selection.get("captured_at") is not None
     for instrument in sorted(held - {row["pair"] for row in entries}):
         entries.append(

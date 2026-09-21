@@ -133,7 +133,9 @@ def _driver(frame):
     driver._ranks = None
     driver._ranked_candidates = []
     driver._selected_candidates = []
+    driver._selection_selected_candidates = []
     driver._selection_at = None
+    driver._selection_universe_snapshot_identity = None
     driver.strategy_id = "example"
     driver._default_strategy = SimpleNamespace(charts={})
     driver._executor = SimpleNamespace(current_capital=1000.0)

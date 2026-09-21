@@ -56,6 +56,7 @@ from ohlryn.application.live.driven_services import (
 )
 from ohlryn.application.live.errors import LiveConfigError, LivePluginError
 from ohlryn.application.live.monitoring import StrategyMarketState
+from ohlryn.application.live.selection_state import load_selection, save_selection
 from ohlryn.application.live.shared_config import (
     PROTECTIVE_PLACEMENTS,
     InstrumentUniverse,
@@ -403,6 +404,8 @@ class LiveStrategyDriver:
         self._selection_at: datetime | None = None
         self._ranked_candidates: list[Any] = []
         self._selected_candidates: list[Any] = []
+        self._selection_selected_candidates: list[Any] = []
+        self._selection_universe_snapshot_identity: str | None = None
         self._bind_schedule()
 
     @property
@@ -451,12 +454,34 @@ class LiveStrategyDriver:
         # it will read from does not exist until the run owns its directory.
         for strategy in self._strategies:
             strategy.repository = context.store
+        await self._restore_selection(context)
         await self._bind_capital(context)
         await self._prefetch()
         await self._report_stray_conditionals(context)
         await self._report_open_positions(context)
         for strategy in self._strategies:
             await strategy.bot_start()
+
+    async def _restore_selection(self, context: LiveContext) -> None:
+        """Restore operator evidence without replaying a strategy decision."""
+
+        if not self._ranks:
+            return
+        try:
+            snapshot = await load_selection(context.store, strategy_id=self.strategy_id)
+        except Exception:
+            logger.warning(
+                "strategy %s ignored unreadable saved selection state",
+                self.strategy_id,
+                exc_info=True,
+            )
+            return
+        if snapshot is None:
+            return
+        self._selection_at = snapshot.captured_at
+        self._ranked_candidates = list(snapshot.candidates)
+        self._selection_selected_candidates = list(snapshot.selected)
+        self._selection_universe_snapshot_identity = snapshot.universe_snapshot_identity
 
     async def _bind_capital(self, context: LiveContext) -> None:
         """Give this strategy its share of what the account actually holds.
@@ -853,8 +878,21 @@ class LiveStrategyDriver:
         )
         ranked = list(ranked)
         self._selection_at = self._now
-        self._ranked_candidates = ranked
+        # A ranking callback may return only the entries it wants the engine to
+        # consider while annotating a wider candidate set for operator review.
+        # Preserve its returned order, then retain every other annotated input.
+        ranked_ids = {id(candidate) for candidate in ranked}
+        self._ranked_candidates = [
+            *ranked,
+            *(
+                candidate
+                for candidate in self._candidates
+                if id(candidate) not in ranked_ids and candidate.ranking_data is not None
+            ),
+        ]
         self._selected_candidates = []
+        self._selection_selected_candidates = []
+        self._selection_universe_snapshot_identity = self._universe_snapshot_identity
         cap = self._strategy.max_open_trades
         open_count = len(context.ledger.positions_of(self.strategy_id))
         commands: list[OrderCommand] = []
@@ -898,8 +936,24 @@ class LiveStrategyDriver:
             )
             if placed:
                 self._selected_candidates.append(candidate)
+                self._selection_selected_candidates.append(candidate)
                 open_count += 1
             commands.extend(placed)
+        try:
+            await save_selection(
+                context.store,
+                strategy_id=self.strategy_id,
+                captured_at=self._selection_at,
+                candidates=self._ranked_candidates,
+                selected=self._selection_selected_candidates,
+                universe_snapshot_identity=self._selection_universe_snapshot_identity,
+            )
+        except Exception:
+            logger.warning(
+                "strategy %s could not save selection state",
+                self.strategy_id,
+                exc_info=True,
+            )
         return tuple(commands)
 
     async def stop(self) -> None:
@@ -985,7 +1039,7 @@ class LiveStrategyDriver:
                     "charts": json_value(getattr(strategy, "charts", {})),
                 }
             )
-        selected = {id(candidate) for candidate in self._selected_candidates}
+        selected = {id(candidate) for candidate in self._selection_selected_candidates}
         candidates = [
             {
                 "instrument_id": candidate.pair,
@@ -1006,7 +1060,11 @@ class LiveStrategyDriver:
                 "capability": "cross_sectional" if self._ranks else "candle",
                 "dynamic_universe": self._instrument_universe is not None,
                 "instruments": list(self._instrument_ids),
-                "universe_snapshot_identity": self._universe_snapshot_identity,
+                "universe_snapshot_identity": (
+                    self._selection_universe_snapshot_identity
+                    if self._selection_at is not None
+                    else self._universe_snapshot_identity
+                ),
                 "captured_at": json_value(self._selection_at),
                 "candidates": candidates,
                 "selected": [candidate for candidate in candidates if candidate["selected"]],

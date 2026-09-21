@@ -1378,13 +1378,21 @@ async def test_native_universe_keeps_policy_selection_and_held_instruments_witho
         "ranking_data": {"_sampletrend": -0.1},
         "selected": False,
     }
+    analyzed_only = {
+        "instrument_id": "XRP/USDT:USDT",
+        "side": "long",
+        "entry_price": 1,
+        "tag": None,
+        "ranking_data": {"_avg_dollar_volume": 500000},
+        "selected": False,
+    }
     strategy["selection"] = {
         "capability": "cross_sectional",
         "dynamic_universe": True,
         "instruments": ["BTC/USDT:USDT", "ETH/USDT:USDT"],
         "captured_at": now.isoformat(),
         "universe_snapshot_identity": "selection-1",
-        "candidates": [selected, excluded],
+        "candidates": [selected, excluded, analyzed_only],
         "selected": [selected],
         "held": [{"instrument_id": "ETH/USDT:USDT", "side": "short", "amount": 1}],
         "last_rebalance": None,
@@ -1403,6 +1411,10 @@ async def test_native_universe_keeps_policy_selection_and_held_instruments_witho
         assert result["entries"][0]["sl_exited"] is None
         assert result["entries"][1]["is_position"] is True and result["entries"][1]["side"] is None
         assert result["entries"][1]["avg_dollar_volume"] is None
+        assert [row["pair"] for row in result["entries"]] == [
+            "BTC/USDT:USDT",
+            "ETH/USDT:USDT",
+        ]
         assert result["last_rebalance"] is None and result["rebalanced_today"] is None
         dashboard = (await client.get("/api/v1/console/bots")).json()
         assert [b["pair"] for b in dashboard["bots"]] == ["BTC/USDT:USDT", "ETH/USDT:USDT"]
@@ -1598,10 +1610,10 @@ async def test_active_native_risk_remains_visible_when_reference_reload_is_rejec
 async def test_unrecorded_selection_is_unavailable_and_still_shows_held_instruments(
     runtime, operator_reader
 ):
-    """재시작 직후부터 다음 리밸런싱까지 선정 기록이 없다 — 그건 빈 유니버스가 아니다.
+    """아직 한 번도 선정하지 않은 상태는 빈 유니버스가 아니다.
 
-    driver는 후보가 실제로 signal한 tick에만 ranked candidates를 채우고 durable하게
-    복원하지 않는다. 그 창에서 candidates만 보고 화면을 그리면 보유 종목까지 사라진다.
+    저장된 선정 기록이 없는 첫 실행에서 candidates만 보고 화면을 그리면 원장이
+    확인한 보유 종목까지 사라진다.
     """
     path, _, now = runtime
     strategy = operator_reader["strategies"][0]
