@@ -10,6 +10,7 @@ import pandas as pd
 import pytest
 
 from ohlryn.acquisition import (
+    AcquisitionError,
     TransferPolicy,
     download_binance_funding_rate,
     download_bybit_candles,
@@ -34,6 +35,152 @@ def _bybit_kline(open_time: datetime) -> list[str]:
         "10",
         "1000",
     ]
+
+
+@pytest.mark.parametrize("bad_offset", [0, 1, 2])
+def test_bybit_keeps_valid_candles_when_one_published_ohlc_row_is_invalid(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, bad_offset: int
+) -> None:
+    first = datetime(2021, 6, 10, 23, 15, tzinfo=UTC)
+    last = first + timedelta(minutes=30)
+    bad_time = first + timedelta(minutes=15 * bad_offset)
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v5/market/instruments-info":
+            return httpx.Response(
+                200,
+                json={
+                    "retCode": 0,
+                    "retMsg": "OK",
+                    "result": {
+                        "list": [
+                            {"symbol": "XRPUSDT", "launchTime": str(int(first.timestamp() * 1000))}
+                        ]
+                    },
+                },
+            )
+        start = datetime.fromtimestamp(int(request.url.params["start"]) / 1000, tz=UTC)
+        end = datetime.fromtimestamp(int(request.url.params["end"]) / 1000, tz=UTC)
+        rows = [
+            _bybit_kline(moment)
+            for moment in (first, first + timedelta(minutes=15), last)
+            if start <= moment <= end
+        ]
+        for row in rows:
+            if row[0] == str(int(bad_time.timestamp() * 1000)):
+                row[1:5] = ["0.8761", "0.8798", "0.8762", "0.8783"]
+        return httpx.Response(
+            200, json={"retCode": 0, "retMsg": "OK", "result": {"list": list(reversed(rows))}}
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        result = download_bybit_candles(
+            "XRP/USDT:USDT",
+            "15m",
+            start=first,
+            end=last,
+            data_dir=tmp_path,
+            policy=_NO_WAIT,
+            as_of=last + timedelta(minutes=15),
+            client=client,
+        )
+
+    assert result.written
+    assert list(result.frame["date"]) == [
+        moment for moment in (first, first + timedelta(minutes=15), last) if moment != bad_time
+    ]
+    assert result.remaining_gaps == ((bad_time, bad_time),)
+    assert not result.complete
+    assert result.path.is_file()
+    assert caplog.text.count(f"skipped open times: {bad_time.isoformat()}") == 1
+
+
+def test_bybit_marks_a_rejected_row_recovered_when_the_source_corrects_it(tmp_path: Path) -> None:
+    first = datetime(2021, 6, 10, 23, 15, tzinfo=UTC)
+    middle = first + timedelta(minutes=15)
+    last = middle + timedelta(minutes=15)
+    requests = 0
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal requests
+        if request.url.path == "/v5/market/instruments-info":
+            return httpx.Response(
+                200,
+                json={
+                    "retCode": 0,
+                    "result": {
+                        "list": [
+                            {"symbol": "XRPUSDT", "launchTime": str(int(first.timestamp() * 1000))}
+                        ]
+                    },
+                },
+            )
+        requests += 1
+        start = datetime.fromtimestamp(int(request.url.params["start"]) / 1000, tz=UTC)
+        end = datetime.fromtimestamp(int(request.url.params["end"]) / 1000, tz=UTC)
+        rows = [_bybit_kline(moment) for moment in (first, middle, last) if start <= moment <= end]
+        if requests == 1:
+            next(row for row in rows if row[0] == str(int(middle.timestamp() * 1000)))[1:5] = [
+                "0.8761",
+                "0.8798",
+                "0.8762",
+                "0.8783",
+            ]
+        return httpx.Response(200, json={"retCode": 0, "result": {"list": list(reversed(rows))}})
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        result = download_bybit_candles(
+            "XRP/USDT:USDT",
+            "15m",
+            start=first,
+            end=last,
+            data_dir=tmp_path,
+            policy=_NO_WAIT,
+            as_of=last + timedelta(minutes=15),
+            client=client,
+        )
+
+    assert requests >= 2
+    assert result.candle_count == 3
+    assert result.remaining_gaps == ()
+    assert result.complete
+
+
+def test_bybit_does_not_skip_a_row_with_a_malformed_price(tmp_path: Path) -> None:
+    instant = datetime(2021, 6, 10, 23, 30, tzinfo=UTC)
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v5/market/instruments-info":
+            return httpx.Response(
+                200,
+                json={
+                    "retCode": 0,
+                    "result": {
+                        "list": [
+                            {
+                                "symbol": "XRPUSDT",
+                                "launchTime": str(int(instant.timestamp() * 1000)),
+                            }
+                        ]
+                    },
+                },
+            )
+        row = _bybit_kline(instant)
+        row[1:5] = ["invalid", "0.9", "0.8", "1.0"]
+        return httpx.Response(200, json={"retCode": 0, "result": {"list": [row]}})
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        with pytest.raises(AcquisitionError, match="finite numbers"):
+            download_bybit_candles(
+                "XRP/USDT:USDT",
+                "15m",
+                start=instant,
+                end=instant,
+                data_dir=tmp_path,
+                policy=_NO_WAIT,
+                as_of=instant + timedelta(minutes=15),
+                client=client,
+            )
 
 
 def _okx_kline(open_time: datetime) -> list[str]:

@@ -24,12 +24,14 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Mapping
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from functools import partial
 from pathlib import Path
 from typing import Any, Final
 
+import numpy as np
 import pandas as pd
 
 from ohlryn.acquisition.availability import AvailabilityBoundary
@@ -41,7 +43,7 @@ from ohlryn.acquisition.instruments import (
     build_snapshot,
     require_pairs,
 )
-from ohlryn.acquisition.pipeline import acquire_candles
+from ohlryn.acquisition.pipeline import acquire_candles, as_utc
 from ohlryn.acquisition.result import (
     CandleAcquisitionResult,
     SeriesAcquisitionResult,
@@ -152,7 +154,7 @@ def download_bybit_candles(
     as_of: datetime | None = None,
     client: Any | None = None,
 ) -> CandleAcquisitionResult:
-    """Acquire ``pair`` candles into the file the backtest loader will open."""
+    """Acquire valid candles and report rejected source rows as missing times."""
 
     transfer = TransferPolicy() if policy is None else policy
     category = category_for_pair(pair)
@@ -161,6 +163,7 @@ def download_bybit_candles(
 
     session: Any = open_client(transfer) if client is None else client
     owns_client = client is None
+    rejected_at: set[datetime] = set()
     try:
         availability = _read_bybit_availability(
             session,
@@ -178,9 +181,10 @@ def download_bybit_candles(
                 start=window_start,
                 end=window_end,
                 policy=transfer,
+                rejected_at=rejected_at,
             )
 
-        return acquire_candles(
+        result = acquire_candles(
             pair=pair,
             timeframe=timeframe,
             start=start,
@@ -192,6 +196,19 @@ def download_bybit_candles(
             availability=availability,
             as_of=as_of,
         )
+        if not rejected_at:
+            return result
+        present = set(result.frame["date"])
+        gaps = list(result.remaining_gaps)
+        requested_start, requested_end = as_utc(start), as_utc(end)
+        # The pipeline finds interior gaps; a rejected first or last row also
+        # needs an explicit gap so the partial download cannot appear complete.
+        for missing in sorted(rejected_at):
+            if not requested_start <= missing <= requested_end or missing in present:
+                continue
+            if not any(first <= missing <= last for first, last in gaps):
+                gaps.append((missing, missing))
+        return replace(result, remaining_gaps=tuple(sorted(gaps)))
     finally:
         if owns_client:
             session.close()
@@ -515,6 +532,7 @@ def read_klines(
     start: datetime,
     end: datetime,
     policy: TransferPolicy,
+    rejected_at: set[datetime] | None = None,
 ) -> pd.DataFrame:
     """Read one bounded window of candles."""
 
@@ -539,7 +557,7 @@ def read_klines(
     )
     if body is None:  # pragma: no cover - unreachable while absent_statuses is empty
         return empty_candle_frame()
-    return _parse_klines(body, symbol=symbol)
+    return _parse_klines(body, symbol=symbol, rejected_at=rejected_at)
 
 
 def _is_rate_limited(body: bytes) -> bool:
@@ -552,7 +570,9 @@ def _is_rate_limited(body: bytes) -> bool:
     return isinstance(payload, dict) and payload.get("retCode") in _RETRYABLE_CODES
 
 
-def _parse_klines(body: bytes, *, symbol: str) -> pd.DataFrame:
+def _parse_klines(
+    body: bytes, *, symbol: str, rejected_at: set[datetime] | None = None
+) -> pd.DataFrame:
     payload = _decode_envelope(body, symbol=symbol)
     rows = payload.get("result", {}).get("list", [])
     if not isinstance(rows, list):
@@ -571,6 +591,25 @@ def _parse_klines(body: bytes, *, symbol: str) -> pd.DataFrame:
         unit="ms",
         utc=True,
     )
+    prices = frame[["open", "high", "low", "close"]].apply(pd.to_numeric, errors="coerce")
+    invalid = np.isfinite(prices.to_numpy()).all(axis=1) & (
+        (prices["high"] < prices["low"])
+        | (prices["low"] > prices[["open", "close"]].min(axis=1))
+        | (prices["high"] < prices[["open", "close"]].max(axis=1))
+    )
+    if invalid.any():
+        skipped = {moment.to_pydatetime() for moment in frame.loc[invalid, "date"]}
+        new = skipped if rejected_at is None else skipped - rejected_at
+        if rejected_at is not None:
+            rejected_at.update(skipped)
+        if new:
+            logger.warning(
+                "Bybit %s returned %d invalid OHLC candle(s); skipped open times: %s",
+                symbol,
+                len(new),
+                ", ".join(moment.isoformat() for moment in sorted(new)[:3]),
+            )
+        frame = frame.loc[~invalid]
     return canonical_candle_frame(frame)
 
 
