@@ -454,19 +454,21 @@ class LiveStrategyDriver:
         # it will read from does not exist until the run owns its directory.
         for strategy in self._strategies:
             strategy.repository = context.store
-        await self._restore_selection(context)
+        selection_known = await self._restore_selection(context)
         await self._bind_capital(context)
         await self._prefetch()
         await self._report_stray_conditionals(context)
         await self._report_open_positions(context)
         for strategy in self._strategies:
             await strategy.bot_start()
+        if not selection_known:
+            await self._recover_selection(context)
 
-    async def _restore_selection(self, context: LiveContext) -> None:
+    async def _restore_selection(self, context: LiveContext) -> bool:
         """Restore operator evidence without replaying a strategy decision."""
 
         if not self._ranks:
-            return
+            return True
         try:
             snapshot = await load_selection(context.store, strategy_id=self.strategy_id)
         except Exception:
@@ -475,13 +477,143 @@ class LiveStrategyDriver:
                 self.strategy_id,
                 exc_info=True,
             )
-            return
+            return True
         if snapshot is None:
-            return
+            return False
         self._selection_at = snapshot.captured_at
         self._ranked_candidates = list(snapshot.candidates)
         self._selection_selected_candidates = list(snapshot.selected)
         self._selection_universe_snapshot_identity = snapshot.universe_snapshot_identity
+        return True
+
+    async def _recover_selection(self, context: LiveContext) -> None:
+        """Rebuild the last completed ranking pass for operator observation only.
+
+        A release that predates durable selection snapshots can still have a
+        position and a persisted rebalance date while carrying no candidate
+        rows.  The analyzed candles retain the decision that produced that
+        cycle, so replay only its ranking and save the result.  No confirmation,
+        sizing, or order callback is asked here.
+        """
+
+        view = self._view
+        if view is None:  # pragma: no cover - start binds it before recovery
+            return
+        try:
+            frames: dict[str, pd.DataFrame] = {}
+            latest_closed: datetime | None = None
+            signal_at: datetime | None = None
+            current_strategy = self._strategy
+            try:
+                for symbol in self._instrument_ids:
+                    self._strategy = self._strategy_by_instrument[symbol]
+                    raw = view.load_ohlcv_data(symbol, self._requirements.primary_timeframe)
+                    if raw.empty:
+                        continue
+                    closed_at = _as_utc(raw.index[-1])
+                    await self._publish_analysis(symbol, view, raw, closed_at)
+                    analyzed = self._analyzed_frame(symbol)
+                    if analyzed is None or analyzed.empty:
+                        continue
+                    frames[symbol] = analyzed
+                    latest_closed = (
+                        closed_at if latest_closed is None else max(latest_closed, closed_at)
+                    )
+                    signals = analyzed["enter_long"].fillna(0).astype(bool)
+                    if self._strategy.can_short:
+                        signals |= analyzed["enter_short"].fillna(0).astype(bool)
+                    signalled = analyzed.index[signals]
+                    if len(signalled):
+                        instant = _as_utc(signalled[-1])
+                        signal_at = instant if signal_at is None else max(signal_at, instant)
+            finally:
+                self._strategy = current_strategy
+
+            # A signal on the newest closed candle belongs to the normal live
+            # tick.  Let that path rank and place together instead of ranking
+            # it once here and again a moment later.
+            if signal_at is None or latest_closed is None or signal_at >= latest_closed:
+                return
+
+            selected_at = signal_at + self._candle
+            candidates: list[EntryCandidate] = []
+            current_strategy = self._strategy
+            try:
+                for symbol in self._instrument_ids:
+                    analyzed = frames.get(symbol)
+                    if analyzed is None or pd.Timestamp(signal_at) not in analyzed.index:
+                        continue
+                    self._strategy = self._strategy_by_instrument[symbol]
+                    row = analyzed.loc[pd.Timestamp(signal_at)]
+                    price = float(row["close"])
+                    for side in entry_signals(
+                        enter_long=_flag(row, "enter_long"),
+                        enter_short=_flag(row, "enter_short"),
+                        can_short=self._strategy.can_short,
+                    ):
+                        target = await self._entry_target(
+                            context,
+                            symbol,
+                            side,
+                            price,
+                            row,
+                            at=selected_at,
+                        )
+                        if target is not None and target.trigger is None:
+                            candidates.append(
+                                EntryCandidate(
+                                    pair=symbol,
+                                    strategy_id=self.strategy_id,
+                                    side=side,
+                                    entry_price=target.entry_price,
+                                    tag=_tag(row),
+                                )
+                            )
+                if not candidates:
+                    return
+                self._strategy = self._strategy_by_instrument[candidates[0].pair]
+                ranked = list(
+                    await self._strategy.rank_candidates(
+                        current_time=selected_at,
+                        candidates=list(candidates),
+                    )
+                )
+            finally:
+                self._strategy = current_strategy
+
+            ranked_ids = {id(candidate) for candidate in ranked}
+            self._ranked_candidates = [
+                *ranked,
+                *(
+                    candidate
+                    for candidate in candidates
+                    if id(candidate) not in ranked_ids and candidate.ranking_data is not None
+                ),
+            ]
+            cap = self._default_strategy.max_open_trades
+            self._selection_selected_candidates = ranked if cap is None else ranked[:cap]
+            self._selection_at = selected_at
+            self._selection_universe_snapshot_identity = self._universe_snapshot_identity
+            await save_selection(
+                context.store,
+                strategy_id=self.strategy_id,
+                captured_at=selected_at,
+                candidates=self._ranked_candidates,
+                selected=self._selection_selected_candidates,
+                universe_snapshot_identity=self._selection_universe_snapshot_identity,
+            )
+            logger.info(
+                "strategy %s recovered %d candidates from the selection at %s",
+                self.strategy_id,
+                len(self._ranked_candidates),
+                selected_at.isoformat(),
+            )
+        except Exception:
+            logger.warning(
+                "strategy %s could not recover its last selection state",
+                self.strategy_id,
+                exc_info=True,
+            )
 
     async def _bind_capital(self, context: LiveContext) -> None:
         """Give this strategy its share of what the account actually holds.
@@ -2364,6 +2496,8 @@ class LiveStrategyDriver:
         side: PositionSide,
         price: float,
         row: Mapping[str, Any],
+        *,
+        at: datetime | None = None,
     ) -> _EntryTarget | None:
         """Where this side wants in, and whether the market is already there.
 
@@ -2379,7 +2513,12 @@ class LiveStrategyDriver:
             if side is PositionSide.LONG
             else self._strategy.short_entry_target
         )(
-            EntryTargetContext(time=self._now, pair=symbol, market_price=price, candle_open=None),
+            EntryTargetContext(
+                time=self._now if at is None else at,
+                pair=symbol,
+                market_price=price,
+                candle_open=None,
+            ),
             _tag(row),
         )
         target = EntryTarget.from_result(answered, default_tag=_tag(row))

@@ -94,31 +94,42 @@ class VenueCandleSource:
             seeded = self._seed(instrument_id, label, timeframe, limit)
             if seeded is not None:
                 loaded_through = _as_utc(seeded["date"].max())
-        refresh_limit = (
-            None
-            if loaded_through is None
-            else _incremental_window(current_open, loaded_through, timeframe)
+        seed_is_current = (
+            seeded is not None
+            and loaded_through is not None
+            and _reached_the_present(loaded_through, current_open, timeframe, self._calendar)
         )
-        # A refresh that no longer fits one venue page is not a refresh, so the
-        # declared window is read again instead. Be clear about what that does
-        # not do: the window it returns does not reach back to whatever stale
-        # bars a holder is still retaining behind it, and a holder that merges
-        # by open time keeps both with the intervals between them missing.
-        # Saying "this frame replaces what you hold" would need a contract this
-        # function does not have, so a gap this wide leaves stale history for
-        # its owner to drop.
-        if refresh_limit is not None and refresh_limit <= _OHLCV_PAGE_SIZE:
+        if seed_is_current:
             incremental = True
-            request_limit = refresh_limit
+            frame = seeded
         else:
-            incremental = False
-            request_limit = _source_history_budget(current_open, timeframe, limit, self._calendar)
-        frame = await self._fetch_window(instrument_id, label, timeframe, request_limit)
-        if seeded is not None and incremental:
-            # The seed is history this read is handing over, so it goes in
-            # front of what the venue returned rather than beside it. A full
-            # window supersedes the seed outright and is left alone.
-            frame = seeded if frame is None or frame.empty else pd.concat([seeded, frame])
+            refresh_limit = (
+                None
+                if loaded_through is None
+                else _incremental_window(current_open, loaded_through, timeframe)
+            )
+            # A refresh that no longer fits one venue page is not a refresh, so the
+            # declared window is read again instead. Be clear about what that does
+            # not do: the window it returns does not reach back to whatever stale
+            # bars a holder is still retaining behind it, and a holder that merges
+            # by open time keeps both with the intervals between them missing.
+            # Saying "this frame replaces what you hold" would need a contract this
+            # function does not have, so a gap this wide leaves stale history for
+            # its owner to drop.
+            if refresh_limit is not None and refresh_limit <= _OHLCV_PAGE_SIZE:
+                incremental = True
+                request_limit = refresh_limit
+            else:
+                incremental = False
+                request_limit = _source_history_budget(
+                    current_open, timeframe, limit, self._calendar
+                )
+            frame = await self._fetch_window(instrument_id, label, timeframe, request_limit)
+            if seeded is not None and incremental:
+                # The seed is history this read is handing over, so it goes in
+                # front of what the venue returned rather than beside it. A full
+                # window supersedes the seed outright and is left alone.
+                frame = seeded if frame is None or frame.empty else pd.concat([seeded, frame])
         if frame is None or frame.empty:
             return None
         frame = frame.drop_duplicates(subset=["date"], keep="last").sort_values("date")

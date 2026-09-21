@@ -2957,6 +2957,58 @@ class _RankingStrategy(_TargetedStrategy):
         return sorted(candidates, key=lambda candidate: candidate.pair, reverse=True)
 
 
+async def test_start_recovers_the_last_ranking_for_operator_observation() -> None:
+    """An upgrade can reconstruct the current cycle before it has saved one."""
+
+    frame = candles()
+    signal_at = frame.index[-3]
+    ranked_at: list[datetime] = []
+
+    class _HistoricalRanking(_RankingStrategy):
+        async def calculate_entry_trend(self, pair, dataframe):
+            result = dataframe.copy()
+            result["enter_long"] = 0
+            result.loc[signal_at, "enter_long"] = 1
+            return result
+
+        async def rank_candidates(self, current_time, candidates):
+            ranked_at.append(current_time)
+            for candidate in candidates:
+                candidate.ranking_data = {
+                    "_sampletrend": 1.0 if candidate.pair.startswith("ZZZ") else 0.5
+                }
+            return sorted(
+                candidates,
+                key=lambda candidate: candidate.ranking_data["_sampletrend"],
+                reverse=True,
+            )
+
+    venue = ReplayVenue(frame)
+    store = MemoryTradeStore()
+    driver = await _started(
+        venue,
+        frame,
+        _AlwaysEmpty(),
+        instruments=("AAA/USDT:USDT", "ZZZ/USDT:USDT"),
+        strategy_type=_HistoricalRanking,
+        store=store,
+    )
+
+    selection = driver.operator_observation(
+        _context(venue, _AlwaysEmpty(), venue.now, store=store)
+    )["selection"]
+
+    assert ranked_at == [signal_at.to_pydatetime() + STEP]
+    assert selection["captured_at"] == (signal_at.to_pydatetime() + STEP).isoformat(
+        timespec="microseconds"
+    )
+    assert [row["instrument_id"] for row in selection["candidates"]] == [
+        "ZZZ/USDT:USDT",
+        "AAA/USDT:USDT",
+    ]
+    assert [row["instrument_id"] for row in selection["selected"]] == ["ZZZ/USDT:USDT"]
+
+
 async def test_ranking_chooses_between_the_instruments_that_signalled_together() -> None:
     """A choice cannot be made while the instruments are still being walked.
 
