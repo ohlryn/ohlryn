@@ -29,6 +29,7 @@ from __future__ import annotations
 import hashlib
 import json
 import shlex
+import stat
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -91,6 +92,15 @@ class Bundle:
 
 
 @dataclass(frozen=True, slots=True)
+class ManagedEnvironmentFile:
+    """One local secret file and the immutable server path it becomes."""
+
+    source: Path
+    target: PurePosixPath
+    sha256: str
+
+
+@dataclass(frozen=True, slots=True)
 class Step:
     """One command, with the sentence a reviewer reads instead of the command."""
 
@@ -109,6 +119,7 @@ class DeployPlan:
     unit_text: str
     bundle: Bundle
     steps: tuple[Step, ...]
+    environment_files: tuple[ManagedEnvironmentFile, ...] = ()
 
 
 def build_bundle(manifest: DeployManifest, bot_name: str) -> Bundle:
@@ -146,7 +157,12 @@ def build_bundle(manifest: DeployManifest, bot_name: str) -> Bundle:
     return Bundle(digest=_digest(ordered), files=ordered)
 
 
-def build_deploy_plan(manifest: DeployManifest, bot_name: str) -> DeployPlan:
+def build_deploy_plan(
+    manifest: DeployManifest,
+    bot_name: str,
+    *,
+    environment_files: Sequence[Path] = (),
+) -> DeployPlan:
     """Every command that puts one bot on its machine, in order.
 
     Ship, then check, then restart. The check reads the new bundle while the old
@@ -161,6 +177,7 @@ def build_deploy_plan(manifest: DeployManifest, bot_name: str) -> DeployPlan:
             f"run it here with: ohlryn live run --deploy {manifest.path} --bot {bot_name}"
         )
     server = manifest.servers[bot.server or ""]
+    managed_environment = _managed_environment_files(bot, environment_files)
     release_root = _release_root(server)
     bundle = build_bundle(manifest, bot.name)
     _outlives_the_release(manifest, bot)
@@ -188,26 +205,12 @@ def build_deploy_plan(manifest: DeployManifest, bot_name: str) -> DeployPlan:
             ),
         ),
         *_ship(server, bundle, incoming=incoming, release=release),
+        *_ship_environment(server, bot, managed_environment),
         # Before the restart, deliberately. `doctor` does not acquire the runtime
         # directory, so it can answer for the new release while the old process
         # still holds it -- which is the only moment where finding a broken
         # bundle costs nothing.
-        Step(
-            "assemble the new release without running it",
-            _remote(
-                server,
-                "env",
-                f"PYTHONPATH={release}",
-                server.executable,
-                "live",
-                "doctor",
-                "--deploy",
-                (release / manifest.path.name).as_posix(),
-                "--bot",
-                bot.name,
-                run_as=server.service_user,
-            ),
-        ),
+        _doctor(server, bot, release=release, manifest_name=manifest.path.name),
         _preserve_unit(server, unit_name, bundle.digest),
         *_install_unit(server, unit_name),
         Step("reload the service manager", _sudo(server, "systemctl", "daemon-reload")),
@@ -229,7 +232,40 @@ def build_deploy_plan(manifest: DeployManifest, bot_name: str) -> DeployPlan:
         unit_text=unit_text,
         bundle=bundle,
         steps=steps,
+        environment_files=managed_environment,
     )
+
+
+def _managed_environment_files(
+    bot: BotDeployment, sources: Sequence[Path]
+) -> tuple[ManagedEnvironmentFile, ...]:
+    if not sources:
+        return ()
+    if len(sources) != len(bot.env_files):
+        raise LiveConfigError(
+            f"bots.{bot.name} names {len(bot.env_files)} remote environment files but "
+            f"{len(sources)} local environment files were supplied"
+        )
+    managed = []
+    for index, (source, target_path) in enumerate(zip(sources, bot.env_files, strict=True)):
+        if source.is_symlink() or not source.is_file():
+            raise LiveConfigError(
+                f"environment file {index + 1} for bots.{bot.name} must be a regular file, "
+                f"not {source}"
+            )
+        mode = stat.S_IMODE(source.stat().st_mode)
+        if mode != 0o600:
+            raise LiveConfigError(f"environment file {source} must have mode 0600, not {mode:04o}")
+        source = source.resolve()
+        digest = hashlib.sha256(source.read_bytes()).hexdigest()
+        target = PurePosixPath(target_path.as_posix())
+        if digest not in target.name:
+            raise LiveConfigError(
+                f"managed environment target {target} must include its SHA-256 {digest}; "
+                "a versioned path keeps rollback bound to the previous values"
+            )
+        managed.append(ManagedEnvironmentFile(source=source, target=target, sha256=digest))
+    return tuple(managed)
 
 
 def _release_root(server: ServerSettings) -> Path:
@@ -365,6 +401,87 @@ def _ship(
     )
 
 
+def _ship_environment(
+    server: ServerSettings,
+    bot: BotDeployment,
+    files: Sequence[ManagedEnvironmentFile],
+) -> Iterator[Step]:
+    """Install secret bytes outside the release before doctor reads them."""
+
+    owner = server.service_user or "root"
+    for index, entry in enumerate(files, start=1):
+        suffix = "" if len(files) == 1 else f" {index}"
+        staged = PurePosixPath("/tmp") / f".ohlryn-{bot.name}-{entry.sha256}.env"
+        staged_q = shlex.quote(staged.as_posix())
+        target_q = shlex.quote(entry.target.as_posix())
+        parent_q = shlex.quote(entry.target.parent.as_posix())
+        owner_q = shlex.quote(owner)
+        expected = shlex.quote(entry.sha256)
+        yield Step(
+            f"prepare managed environment staging{suffix}",
+            _remote(
+                server,
+                "sh",
+                "-c",
+                f"if [ -e {staged_q} ]; then "
+                f"test -f {staged_q} && test ! -L {staged_q} && rm -f -- {staged_q}; fi",
+            ),
+        )
+        yield Step(
+            f"copy managed environment{suffix}",
+            (
+                "scp",
+                "-p",
+                "-q",
+                "--",
+                str(entry.source),
+                f"{server.host}:{staged.as_posix()}",
+            ),
+        )
+        yield Step(
+            f"verify staged managed environment{suffix}",
+            _remote(
+                server,
+                "sh",
+                "-c",
+                f"test -f {staged_q} && test ! -L {staged_q} && "
+                f'test "$(stat -c %a {staged_q})" = 600 && '
+                f"test \"$(sha256sum {staged_q} | cut -d ' ' -f 1)\" = {expected}",
+            ),
+        )
+        yield Step(
+            f"install managed environment{suffix}",
+            _sudo(
+                server,
+                "sh",
+                "-c",
+                f"if [ -e {parent_q} ]; then "
+                f"test -d {parent_q} && test ! -L {parent_q} && "
+                f'test "$(stat -c %a {parent_q})" = 700 && '
+                f'test "$(stat -c %U:%G {parent_q})" = {owner_q}:{owner_q}; '
+                f"else install -d -m 0700 -o {owner_q} -g {owner_q} {parent_q}; fi && "
+                f"if [ -e {target_q} ]; then test -f {target_q} && test ! -L {target_q}; "
+                f"else install -m 0600 -o {owner_q} -g {owner_q} {staged_q} {target_q}; fi",
+            ),
+        )
+        yield Step(
+            f"verify managed environment{suffix}",
+            _sudo(
+                server,
+                "sh",
+                "-c",
+                f"test -f {target_q} && test ! -L {target_q} && "
+                f'test "$(stat -c %a {target_q})" = 600 && '
+                f'test "$(stat -c %U:%G {target_q})" = {owner_q}:{owner_q} && '
+                f"test \"$(sha256sum {target_q} | cut -d ' ' -f 1)\" = {expected}",
+            ),
+        )
+        yield Step(
+            f"remove managed environment staging{suffix}",
+            _remote(server, "rm", "-f", "--", staged.as_posix()),
+        )
+
+
 def _verify_bundle(server: ServerSettings, root: PurePosixPath, bundle: Bundle, label: str) -> Step:
     """Check the copied bytes against the hashes used to name this plan."""
 
@@ -439,6 +556,42 @@ def _sudo(server: ServerSettings, *argv: str) -> tuple[str, ...]:
     return ("ssh", server.host, f"sudo -n {shlex.join(argv)}")
 
 
+def _doctor(
+    server: ServerSettings,
+    bot: BotDeployment,
+    *,
+    release: PurePosixPath,
+    manifest_name: str,
+) -> Step:
+    """Assemble the release with the environment its systemd unit will receive."""
+
+    command = [
+        "systemd-run",
+        "--quiet",
+        "--wait",
+        "--pipe",
+        "--collect",
+        "--service-type=exec",
+    ]
+    if server.service_user is not None:
+        command.append(f"--uid={server.service_user}")
+    command.extend(f"--property=EnvironmentFile={path.as_posix()}" for path in bot.env_files)
+    command.extend(
+        (
+            "env",
+            f"PYTHONPATH={release}",
+            server.executable,
+            "live",
+            "doctor",
+            "--deploy",
+            (release / manifest_name).as_posix(),
+            "--bot",
+            bot.name,
+        )
+    )
+    return Step("assemble the new release without running it", _sudo(server, *command))
+
+
 def _workspace_directory(bot: BotDeployment) -> Path | None:
     """The strategy source this bot drives, read the way the run reads it."""
 
@@ -495,6 +648,7 @@ __all__ = [
     "Bundle",
     "BundleFile",
     "DeployPlan",
+    "ManagedEnvironmentFile",
     "Step",
     "build_bundle",
     "build_deploy_plan",

@@ -9,6 +9,7 @@ becomes a stopped bot.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shlex
 import shutil
@@ -218,6 +219,88 @@ def test_transferred_bytes_are_checked_before_the_release_can_run(tmp_path: Path
     assert source.sha256 in transfer_check.argv[-1]
 
 
+def test_managed_environment_is_installed_and_verified_before_doctor(tmp_path: Path) -> None:
+    source = tmp_path.parent / f"{tmp_path.name}-bot.env"
+    source.write_text('API_KEY="secret-value"\n', encoding="utf-8")
+    source.chmod(0o600)
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    target = f"/etc/ohlryn-bots/secrets/bot-a/{digest}.env"
+    manifest = load_deploy_manifest(_manifest(tmp_path, env_files=[target]))
+
+    plan = build_deploy_plan(manifest, "bot-a", environment_files=[source])
+
+    labels = _labels(plan)
+    assert labels.index("install managed environment") < labels.index(
+        "assemble the new release without running it"
+    )
+    assert labels.index("verify managed environment") < labels.index(
+        "assemble the new release without running it"
+    )
+    managed = plan.environment_files[0]
+    assert managed.source == source
+    assert managed.target.as_posix() == target
+    assert managed.sha256 == digest
+    assert all(entry.source != source for entry in plan.bundle.files)
+    assert f"EnvironmentFile={target}" in plan.unit_text
+    doctor = next(
+        step for step in plan.steps if step.label == "assemble the new release without running it"
+    )
+    assert f"--property=EnvironmentFile={target}" in doctor.argv[2]
+    assert "secret-value" not in "\n".join(
+        argument for step in plan.steps for argument in step.argv
+    )
+    install = next(step for step in plan.steps if step.label == "install managed environment")
+    assert 'stat -c %a /etc/ohlryn-bots/secrets/bot-a)" = 700' in install.argv[-1]
+    assert 'stat -c %U:%G /etc/ohlryn-bots/secrets/bot-a)" = ohlryn:ohlryn' in install.argv[-1]
+
+
+def test_managed_environment_refuses_a_locally_readable_secret_file(tmp_path: Path) -> None:
+    source = tmp_path.parent / f"{tmp_path.name}-bot.env"
+    source.write_text('API_KEY="secret-value"\n', encoding="utf-8")
+    source.chmod(0o644)
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    manifest = load_deploy_manifest(
+        _manifest(
+            tmp_path,
+            env_files=[f"/etc/ohlryn-bots/secrets/bot-a/{digest}.env"],
+        )
+    )
+
+    with pytest.raises(LiveConfigError, match="mode 0600"):
+        build_deploy_plan(manifest, "bot-a", environment_files=[source])
+
+
+def test_managed_environment_requires_a_content_addressed_remote_path(tmp_path: Path) -> None:
+    source = tmp_path.parent / f"{tmp_path.name}-bot.env"
+    source.write_text('API_KEY="secret-value"\n', encoding="utf-8")
+    source.chmod(0o600)
+    manifest = load_deploy_manifest(
+        _manifest(tmp_path, env_files=["/etc/ohlryn-bots/secrets/bot-a/current.env"])
+    )
+
+    with pytest.raises(LiveConfigError, match="must include its SHA-256"):
+        build_deploy_plan(manifest, "bot-a", environment_files=[source])
+
+
+def test_managed_environment_requires_one_source_for_each_remote_file(tmp_path: Path) -> None:
+    source = tmp_path.parent / f"{tmp_path.name}-bot.env"
+    source.write_text('API_KEY="secret-value"\n', encoding="utf-8")
+    source.chmod(0o600)
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    manifest = load_deploy_manifest(
+        _manifest(
+            tmp_path,
+            env_files=[
+                f"/etc/ohlryn-bots/secrets/bot-a/{digest}.env",
+                f"/etc/ohlryn-bots/secrets/bot-a/{digest}-console.env",
+            ],
+        )
+    )
+
+    with pytest.raises(LiveConfigError, match="2 remote environment files but 1 local"):
+        build_deploy_plan(manifest, "bot-a", environment_files=[source])
+
+
 def test_transferred_byte_check_rejects_a_changed_file(tmp_path: Path) -> None:
     manifest = load_deploy_manifest(_manifest(tmp_path))
     bundle = build_bundle(manifest, "bot-a")
@@ -248,12 +331,22 @@ def test_the_new_release_is_checked_before_anything_is_restarted(tmp_path: Path)
     )
 
 
-def test_the_check_runs_as_the_service_user(tmp_path: Path) -> None:
-    """봇이 쓸 권한으로 확인해야 확인이 된다 -- 운영자 권한으로는 읽히는 것이 다르다."""
+def test_the_check_uses_the_unit_user_and_environment_files(tmp_path: Path) -> None:
+    """재시작 전 검사도 실제 unit과 같은 사용자와 환경을 받아야 한다."""
 
-    step = next(step for step in _plan(tmp_path).steps if step.label.startswith("assemble the new"))
+    step = next(
+        step
+        for step in _plan(
+            tmp_path,
+            env_files=["/etc/ohlryn/bot-a.env", "/etc/ohlryn/bot-a-console.env"],
+        ).steps
+        if step.label.startswith("assemble the new")
+    )
 
-    assert "sudo -n -u ohlryn" in step.argv[2]
+    assert "sudo -n systemd-run" in step.argv[2]
+    assert "--uid=ohlryn" in step.argv[2]
+    assert "--property=EnvironmentFile=/etc/ohlryn/bot-a.env" in step.argv[2]
+    assert "--property=EnvironmentFile=/etc/ohlryn/bot-a-console.env" in step.argv[2]
     assert "/srv/ohlryn/venv/bin/ohlryn live doctor" in step.argv[2]
 
 
@@ -505,6 +598,44 @@ def test_deploy_preview_is_concise_and_records_its_plan(tmp_path: Path, recorded
     assert receipt["completed_steps"] == []
     assert receipt["planned_steps"][-1] == "verify it is running"
     assert receipt["rollback_unit"] in output
+
+
+def test_deploy_preview_records_a_managed_environment_without_its_values(
+    tmp_path: Path, recorded, capsys
+) -> None:
+    from ohlryn.cli import main
+
+    source = tmp_path.parent / f"{tmp_path.name}-bot.env"
+    source.write_text('API_KEY="secret-value"\n', encoding="utf-8")
+    source.chmod(0o600)
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    target = f"/etc/ohlryn-bots/secrets/bot-a/{digest}.env"
+    manifest = _manifest(tmp_path, env_files=[target])
+    receipts = tmp_path / "receipts"
+
+    assert (
+        main(
+            [
+                "deploy",
+                "--deploy",
+                str(manifest),
+                "--bot",
+                "bot-a",
+                "--environment-file",
+                str(source),
+                "--receipt-dir",
+                str(receipts),
+            ]
+        )
+        == 0
+    )
+
+    output = capsys.readouterr().out
+    receipt = json.loads(next(receipts.glob("*.json")).read_text())
+    assert f"environment {digest[:12]} -> {target}" in output
+    assert receipt["environment_files"] == {target: digest}
+    assert "secret-value" not in output
+    assert "secret-value" not in json.dumps(receipt)
 
 
 def test_deploy_receipt_names_the_verified_run(tmp_path: Path, recorded) -> None:

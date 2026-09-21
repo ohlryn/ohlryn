@@ -136,7 +136,7 @@ Where the process runs, and who may watch it:
         "auth": { "username_env": "BOT_A_CONSOLE_USER", "password_env": "BOT_A_CONSOLE_PASSWORD" }
       },
       "logging": { "level": "INFO" },
-      "env_files": ["/etc/ohlryn/bot-a.env", "/etc/ohlryn/bot-a-console.env"]
+      "env_files": ["/etc/ohlryn-bots/secrets/bot-a/0123...full-sha256....env"]
     },
     "here": {
       "config": "strategy-run.jsonc",
@@ -161,23 +161,33 @@ The documents name variables; something has to hold the values. On the server
 that is the service manager, which reads `env_files` **before** the process
 starts — so the process never opens them.
 
-`/etc/ohlryn/bot-a.env` reaches the live account:
+Keep one local file for one bot, outside the bundle:
 
 ```bash
 BOT_A_API_KEY=...
 BOT_A_SECRET_KEY=...
-```
-
-`/etc/ohlryn/bot-a-console.env` only lets somebody look:
-
-```bash
 BOT_A_CONSOLE_USER=...
 BOT_A_CONSOLE_PASSWORD=...
 ```
 
-Two files, because they are worth different amounts. Keeping the console
-credentials apart is what lets an account that may read them be unable to read
-the venue keys. Give each `0600` and the owner that reads it.
+Give it mode `0600`. A managed deploy copies only the selected bot's file. The
+remote path in `env_files` includes the local file's full SHA-256, so changing a
+value creates a new immutable path. The previous unit still names the previous
+path and can therefore restore the exact code-and-environment pair.
+
+Calculate the digest, then put that complete value in the remote filename:
+
+```bash
+chmod 0600 ~/.config/ohlryn/env/bot-a.env
+sha256sum ~/.config/ohlryn/env/bot-a.env
+```
+
+Use a dedicated parent such as `/etc/ohlryn-bots/secrets/bot-a`. Ohlryn creates
+it with mode `0700`, owned by the service user, or refuses an existing parent
+whose mode or owner differs.
+
+The local file is not part of the release bundle. Its values do not enter the
+manifest, unit, command line, plan output, or receipt.
 
 Locally, export them in the shell instead.
 
@@ -230,7 +240,8 @@ nothing.
 ## Then put it on the server
 
 ```bash
-ohlryn deploy --deploy ohlryn-deploy.jsonc --bot bot-a
+ohlryn deploy --deploy ohlryn-deploy.jsonc --bot bot-a \
+  --environment-file ~/.config/ohlryn/env/bot-a.env
 ```
 
 That prints a short plan and does not contact the server. Read the bot, unit,
@@ -239,13 +250,15 @@ release, bundle digest, verified run paths, and step order. A JSON receipt in
 hashes. Add `--show-commands` when you need every command. When it looks right:
 
 ```bash
-ohlryn deploy --deploy ohlryn-deploy.jsonc --bot bot-a --yes
+ohlryn deploy --deploy ohlryn-deploy.jsonc --bot bot-a \
+  --environment-file ~/.config/ohlryn/env/bot-a.env --yes
 ```
 
 This command makes a new receipt with its completed steps and final status.
 Keep the receipt path printed by the command when investigating a failed or
 completed deploy. The plan ID changes if the bundle, unit, destination, or
-underlying commands change. `--receipt-dir` selects another local history
+underlying commands change. A managed environment's target path and SHA-256 are
+recorded, while its values are not. `--receipt-dir` selects another local history
 directory. The receipt records run paths named in the bot documents; the
 server-side `live doctor` checks those artifacts before restart. When a
 strategy or its settings change, generate and review a matching verified run

@@ -50,6 +50,9 @@ def create_deploy_receipt(
         "bundle_digest": plan.bundle.digest,
         "server_executable": manifest.servers[plan.server].executable,
         "unit_sha256": hashlib.sha256(plan.unit_text.encode()).hexdigest(),
+        "environment_files": {
+            entry.target.as_posix(): entry.sha256 for entry in plan.environment_files
+        },
         "commands": [list(step.argv) for step in plan.steps],
     }
     plan_id = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
@@ -64,6 +67,9 @@ def create_deploy_receipt(
         "bundle_digest": plan.bundle.digest,
         "server_executable": manifest.servers[plan.server].executable,
         "bundle_files": {entry.relative.as_posix(): entry.sha256 for entry in plan.bundle.files},
+        "environment_files": {
+            entry.target.as_posix(): entry.sha256 for entry in plan.environment_files
+        },
         "verified_runs": _verified_runs(manifest, plan.bot),
         "rollback_unit": f"/etc/systemd/system/{plan.unit_name}.before-{plan.bundle.digest}",
         "planned_steps": [step.label for step in plan.steps],

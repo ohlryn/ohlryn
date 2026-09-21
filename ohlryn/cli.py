@@ -324,6 +324,16 @@ def build_parser() -> argparse.ArgumentParser:
     deploy.add_argument("--deploy", dest="manifest", type=Path, required=True)
     deploy.add_argument("--bot", required=True)
     deploy.add_argument(
+        "--environment-file",
+        action="append",
+        type=Path,
+        default=[],
+        help=(
+            "Local 0600 environment file to install at the corresponding env_files path "
+            "in the selected bot manifest. Repeat in manifest order."
+        ),
+    )
+    deploy.add_argument(
         "--show-commands", action="store_true", help="Show every command in the plan."
     )
     deploy.add_argument(
@@ -1210,7 +1220,11 @@ def run_deploy_command(args: argparse.Namespace) -> int:
     _route_diagnostics_to_stderr()
     try:
         manifest = load_deploy_manifest(args.manifest)
-        plan = build_deploy_plan(manifest, args.bot)
+        plan = build_deploy_plan(
+            manifest,
+            args.bot,
+            environment_files=args.environment_file,
+        )
     except _live_boundary_errors() as exc:
         print(f"deploy error: {exc}", file=sys.stderr)
         return 2
@@ -1224,6 +1238,8 @@ def run_deploy_command(args: argparse.Namespace) -> int:
     print(f"bot {plan.bot} -> server {plan.server}; unit {plan.unit_name}")
     print(f"plan {receipt['plan_id'][:12]}; bundle {plan.bundle.digest}")
     print(f"files {len(plan.bundle.files)}")
+    for entry in plan.environment_files:
+        print(f"environment {entry.sha256[:12]} -> {entry.target}")
     print(f"release {plan.release}")
     print(f"rollback unit {receipt['rollback_unit']}")
     print(
