@@ -31,41 +31,42 @@ def test_a_declared_warmup_hands_the_strategy_history_from_before_the_run():
     engine, strategy, equity = _warmed_run(_WarmedStrategy)
 
     assert engine.start_date == _EPOCH
-    assert min(strategy.seen_first) == _EPOCH - timedelta(hours=5)
+    assert min(strategy.seen_first) == _EPOCH - timedelta(hours=12)
     # The extra history is for computing on, not for trading over: the recorded
     # timeline still opens at the run's own start.
     assert equity.index[0].to_pydatetime() == _EPOCH
 
 
-def test_no_declared_warmup_hands_the_strategy_the_run_window_only():
+def test_default_warmup_accepts_a_normal_leading_shortfall():
     _engine, strategy, _equity = _warmed_run(_RecordingStrategy)
 
-    assert min(strategy.seen_first) == _EPOCH
+    assert min(strategy.seen_first) == _EPOCH - timedelta(hours=12)
 
 
 def test_a_warmup_is_counted_in_bars_of_the_timeframe_it_runs_on():
-    # Five bars is five of whatever the run's candles are. Reading the count as
+    # A thousand bars is a thousand of the declared timeframe. Reading it as
     # a fixed duration would starve every timeframe but one.
     # Enough candles that the frame reaches past the run start at either step.
-    hourly = _build(_WarmedStrategy, [100.0] * 32, frame_start_offset=-24)
-    four_hourly = _build(_WarmedStrategy, [100.0] * 32, frame_start_offset=-24, timeframe="4h")
+    hourly = _build(_WarmedStrategy, [100.0] * 4010, frame_start_offset=-4004)
+    four_hourly = _build(_WarmedStrategy, [100.0] * 1010, frame_start_offset=-4004, timeframe="4h")
     hourly.run()
     four_hourly.run()
 
     def earliest(engine):
         return min(engine.strategy_map[(_PAIR, "example")].seen_first)
 
-    assert earliest(hourly) == _EPOCH - timedelta(hours=5)
-    assert earliest(four_hourly) == _EPOCH - timedelta(hours=20)
+    assert earliest(hourly) == _EPOCH - timedelta(hours=1000)
+    assert earliest(four_hourly) == _EPOCH - timedelta(hours=4000)
 
 
-def test_the_longest_warmup_in_a_run_governs_the_window():
+def test_the_longest_warmup_in_a_run_governs_the_window(monkeypatch):
+    monkeypatch.setattr(_LongerWarmedStrategy, "warmup_bars", 2500)
     # One shared source serves every strategy, so the window has to satisfy the
     # hungriest of them; taking the last or the smallest starves the others.
     engine = _build(
         _LongerWarmedStrategy,
-        [100.0] * 32,
-        frame_start_offset=-24,
+        [100.0] * 2604,
+        frame_start_offset=-2600,
         strategy_runs=[
             StrategyRun(
                 timeframe=_TIMEFRAME,
@@ -88,4 +89,4 @@ def test_the_longest_warmup_in_a_run_governs_the_window():
     modest = engine.strategy_map[("BBB/USDT", "modest")]
     # The strategy that asked for less is served the longer history too, which
     # is the consequence of one window rather than one per strategy.
-    assert min(modest.seen_first) == _EPOCH - timedelta(hours=12)
+    assert min(modest.seen_first) == _EPOCH - timedelta(hours=2500)

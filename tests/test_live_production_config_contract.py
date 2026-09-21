@@ -430,13 +430,13 @@ async def test_runtime_loads_each_timeframe_at_its_declared_history_budget(
     await driver.on_tick(context)
     await driver.on_tick(context)
 
-    # The first read of each series is the declared one, and the two are not
-    # the same number -- which is the whole point of carrying a map this far.
+    # Both legacy declarations are below the common 1000-bar target. The
+    # venue page limit is 1000; a leading shortfall is reported, not refused.
     # Startup prefetch is reused by both ticks in the same candle. Refreshes
     # resume when each timeframe advances, as the cadence tests verify.
     assert venue.requests == [
-        ("BTC/USDT:USDT", "1h", 3),
-        ("BTC/USDT:USDT", "4h", 9),
+        ("BTC/USDT:USDT", "1h", 1000),
+        ("BTC/USDT:USDT", "4h", 1000),
     ]
 
 

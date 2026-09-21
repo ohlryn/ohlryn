@@ -10,6 +10,7 @@ a canonical function narrows it here first.
 from __future__ import annotations
 
 import numbers
+from dataclasses import dataclass
 from typing import Any
 
 
@@ -35,3 +36,16 @@ def exact_number(value: Any) -> Any:
 
 
 __all__ = ["exact_number"]
+
+
+# A resumable next ID, unlike itertools.count's interpreter-specific pickle state.
+
+
+@dataclass
+class EventSequence:
+    value: int = 1
+
+    def __next__(self) -> int:
+        value = self.value
+        self.value += 1
+        return value

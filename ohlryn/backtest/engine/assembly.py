@@ -602,6 +602,12 @@ def _strategy_run(
         timeframe=payload["timeframe"],
         pairs=list(payload["instrument_ids"]),
         strategy_cls=strategy_types[payload["class_name"]],
+        informative_timeframes=tuple(
+            (payload.get("data_requirements") or {}).get("informative_timeframes", ())
+        ),
+        required_history_bars=_plain(
+            (payload.get("data_requirements") or {}).get("required_history_bars", 0)
+        ),
         strategy_params=parameters or None,
         pair_params=_plain(payload.get("pair_params") or {}) or None,
         capital_weight=float(payload.get("capital_weight", 1.0)),

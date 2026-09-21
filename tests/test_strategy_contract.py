@@ -76,6 +76,8 @@ def test_public_callback_and_class_attribute_surface_is_complete():
         if not name.startswith("_")
     }
     assert callbacks == {
+        "export_backtest_state",
+        "restore_backtest_state",
         "adjust_trade_position",
         "after_close_position",
         "bot_end",
@@ -120,7 +122,7 @@ def test_public_callback_and_class_attribute_surface_is_complete():
         "max_position_adjustments": None,
         "exit_profit_only": False,
         "max_open_trades": None,
-        "warmup_bars": 0,
+        "warmup_bars": 1000,
         "param_schedule": [],
         "parameter_contracts": {},
         "indicator_param_keys": [],

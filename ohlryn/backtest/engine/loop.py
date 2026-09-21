@@ -12,7 +12,7 @@ import logging
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Any
 
 import numpy as np
@@ -28,7 +28,7 @@ from ohlryn.backtest.engine.parameters import auto_convert_strategy_params
 from ohlryn.backtest.engine.positions import EnsemblePositionManager, PositionManager
 from ohlryn.backtest.engine.repository import InMemoryRepository
 from ohlryn.backtest.engine.schedule_params import build_parameter_schedule
-from ohlryn.backtest.engine.sessions import normalize_session_name
+from ohlryn.backtest.engine.sessions import normalize_session_name, warmup_start
 from ohlryn.backtest.execution import (
     resolve_grid_entry_fill_price,
     resolve_limit_order_fill_price,
@@ -41,7 +41,6 @@ from ohlryn.backtest.execution import (
 from ohlryn.backtest.risk import resolve_isolated_liquidation_price
 from ohlryn.backtest.schedule import ParameterSchedule, ParameterScheduleCursor
 from ohlryn.backtest.spec import InstrumentSpec, MarginPolicy, MarginSpec
-from ohlryn.data import parse_timeframe
 from ohlryn.models.trade import (
     EntryCandidate,
     EntryTargetContext,
@@ -54,6 +53,7 @@ from ohlryn.models.trade import (
 from ohlryn.strategy import IStrategy, analyze_signals, entry_signals, wants_signal_exit
 from ohlryn.strategy.capabilities import preflight_strategy
 from ohlryn.strategy.services import RiskManager
+from ohlryn.warmup import resolve_warmup_budget
 
 logger = logging.getLogger(__name__)
 
@@ -160,6 +160,8 @@ class StrategyRun:
     # market's regular hours while another works what is left of the same
     # instrument's day. Left unset, the pair's own profile applies unchanged.
     calendar: str | None = None
+    informative_timeframes: tuple[str, ...] = ()
+    required_history_bars: int | dict[str, int] = 0
 
 
 def _stake_for_quantity(quantity: float, position: Trade, price: float) -> float:
@@ -201,6 +203,11 @@ class Backtester:
         risk_manager: RiskManager | None = None,
         pair_market_map: dict[str, tuple[MarketType, str]] | None = None,
     ):
+        self._constructor_arguments = {
+            key: value for key, value in locals().items() if key != "self"
+        }
+        self.strategy_runs = strategy_runs
+        self.end_date = end_date
         self.start_date = start_date
         self.risk_manager = risk_manager
         margin_mode = MarginPolicy(margin_mode)
@@ -1131,29 +1138,49 @@ class Backtester:
 
         return liquidated
 
+    def run_checkpointed(self, **kwargs):
+        """Run with an optional versioned checkpoint; see CheckpointRunResult."""
+        from ohlryn.backtest.engine.checkpoint import run_checkpointed_async
+
+        return asyncio.run(run_checkpointed_async(self, **kwargs))
+
+    async def run_checkpointed_async(self, **kwargs):
+        from ohlryn.backtest.engine.checkpoint import run_checkpointed_async
+
+        return await run_checkpointed_async(self, **kwargs)
+
     @elapsed_time
     def run(self, progress_callback=None, status_callback=None) -> tuple[list[Trade], pd.DataFrame]:
         return asyncio.run(self.run_async(progress_callback, status_callback))
 
     async def run_async(
-        self, progress_callback=None, status_callback=None
+        self, progress_callback=None, status_callback=None, *, _checkpoint_session=None
     ) -> tuple[list[Trade], pd.DataFrame]:
-        for strategy in self.strategies:
-            await strategy.bot_start()
+        self._has_run = True
+        session = _checkpoint_session
+        if session is None or not session.saved:
+            for strategy in self.strategies:
+                await strategy.bot_start()
 
         # Warm-up: the deepest indicator lookback across strategies decides how
         # far before the run start candles have to be loaded.
-        max_warmup_seconds = 0.0
-        for strategy in self.strategies:
-            if strategy.warmup_bars > 0:
-                tf_seconds = parse_timeframe(strategy.timeframe).total_seconds()
-                warmup_seconds = strategy.warmup_bars * tf_seconds
-                max_warmup_seconds = max(max_warmup_seconds, warmup_seconds)
-
-        if max_warmup_seconds > 0:
-            self.data_provider.start_date = _as_utc(
-                self.start_date - timedelta(seconds=max_warmup_seconds)
+        history_start = _as_utc(self.start_date)
+        for index, run in enumerate(self.strategy_runs):
+            sid = run.strategy_id or f"strategy_{index}"
+            lookback = max(self.strategy_map[(pair, sid)].warmup_bars for pair in run.pairs)
+            budget = resolve_warmup_budget(
+                run.timeframe, run.informative_timeframes, run.required_history_bars, lookback
             )
+            calendars = {self.strategy_session_map[(pair, sid)] for pair in run.pairs}
+            for timeframe, bars in budget.items():
+                for calendar in calendars:
+                    history_start = min(
+                        history_start, warmup_start(self.start_date, timeframe, bars, calendar)
+                    )
+        self.data_provider.start_date = history_start
+
+        if session:
+            session.prepare_frames()
 
         if status_callback:
             status_callback("Loading data and calculating indicators...")
@@ -1202,20 +1229,32 @@ class Backtester:
                         continue
                     for key, value in values.items():
                         setattr(strategy, key, value)
-                    _indicator_dfs[(strategy_id, pair, set_key)] = await analyze_signals(
-                        strategy, pair, raw_dataframe
+                    _indicator_dfs[(strategy_id, pair, set_key)] = await (
+                        session.analyze(strategy, pair, raw_dataframe)
+                        if session
+                        else analyze_signals(strategy, pair, raw_dataframe)
                     )
                 for key, value in original_values.items():
                     setattr(strategy, key, value)
 
                 dataframe = _indicator_dfs[(strategy_id, pair, original_set_key)]
             else:
-                dataframe = await analyze_signals(strategy, pair, raw_dataframe)
+                dataframe = await (
+                    session.analyze(strategy, pair, raw_dataframe)
+                    if session
+                    else analyze_signals(strategy, pair, raw_dataframe)
+                )
 
             strategy.dp.dataframes[(pair, strategy.timeframe)] = dataframe
             dataframes[(pair, strategy_id)] = dataframe
             if progress_callback:
                 progress_callback(i + 1, len(keys), "Loading data and calculating indicators...")
+
+        if session:
+            session.analyzed_frames = {
+                **{str(key): frame for key, frame in dataframes.items()},
+                **{str(key): frame for key, frame in _indicator_dfs.items()},
+            }
 
         # The run timeline is the union of the instants that actually have data.
         all_timestamps: set[datetime] = set()
@@ -1236,9 +1275,14 @@ class Backtester:
             common_timestamps = frame_timestamps
 
         if not common_timestamps:
+            if session:
+                from ohlryn.backtest.engine.checkpoint import CheckpointDataError
+
+                raise CheckpointDataError("no_active_candles")
             return [], pd.DataFrame()
 
-        self.executor.add_initial_equity(timestamp=common_timestamps[0])
+        if session is None or not session.saved:
+            self.executor.add_initial_equity(timestamp=common_timestamps[0])
 
         if status_callback:
             status_callback("Optimizing data structures (Caching)...")
@@ -1342,9 +1386,26 @@ class Backtester:
                         strat.dp.dataframes[(pair, strat.timeframe)] = _indicator_dfs[ind_key]
                         cache.swap_key((pair, sid), ind_key)
 
+        resume_index = None
+        if session and session.saved:
+            from ohlryn.backtest.engine.checkpoint import CheckpointError
+
+            try:
+                # Selection is pure, and precedes strategy-owned state restoration.
+                resume_index = session.restore(
+                    common_timestamps, _apply_param_schedule if _schedule_map else None
+                )
+                prices = dict(self.executor._current_prices)
+            except Exception as exc:
+                raise CheckpointError(f"restore_failed:{exc}") from exc
+
         for step, (prev_time, current_time) in enumerate(
             zip(common_timestamps[:-1], common_timestamps[1:], strict=True)
         ):
+            if resume_index is not None and step + 1 <= resume_index:
+                continue
+            if session:
+                session.active_events += 1
             if progress_callback and step % update_interval == 0:
                 progress_callback(step + 1, total_steps, "Running backtest simulation...")
 
@@ -1952,23 +2013,42 @@ class Backtester:
                         strategy_id=strategy_id,
                     )
 
-            # Flatten everything still open on the final candle. The close is
-            # named, because the data running out is not a decision the strategy
-            # made: left untagged it is published as an ordinary signal exit,
-            # and nothing downstream can tell the two apart.
-            if current_time == common_timestamps[-1]:
-                for pair, strategy_id in list(self.strategy_map.keys()):
-                    if pair not in prices:
-                        continue
-                    if self.executor.get_position(pair, strategy_id=strategy_id) is not None:
-                        await self.close_position(
-                            pair=pair,
-                            price=prices[pair],
-                            current_time=current_time,
-                            strategy_id=strategy_id,
-                            tag=END_OF_DATA_EXIT,
-                        )
+            self.executor.update_equity(
+                current_time=current_time,
+                prices=prices,
+                low_prices=low_prices,
+                high_prices=high_prices,
+                portfolio_margin=self.portfolio_margin,
+            )
 
+        if session:
+            session.capture(common_timestamps)
+
+        # Terminal valuation belongs to the returned result, never continuation
+        # state. Capturing above detaches all strategy/account/trade state first.
+        # Replace the final live mark with the historical terminal valuation.
+        if len(common_timestamps) > 1:
+            current_time = common_timestamps[-1]
+            self.executor.equity_curve.pop()
+            ci = len(common_timestamps) - 1
+            low_prices = {}
+            high_prices = {}
+            for pair in self.pairs:
+                for sid in self.pair_strategies.get(pair, []):
+                    key = (pair, sid)
+                    if key in cache.valid and cache.valid[key][ci]:
+                        low_prices[pair] = float(cache.low[key][ci])
+                        high_prices[pair] = float(cache.high[key][ci])
+                        break
+            for pair, sid in self.strategy_map:
+                if pair in prices and self.executor.get_position(pair, strategy_id=sid) is not None:
+                    await self.close_position(
+                        pair=pair,
+                        price=prices[pair],
+                        current_time=current_time,
+                        strategy_id=sid,
+                        tag=END_OF_DATA_EXIT,
+                    )
             self.executor.update_equity(
                 current_time=current_time,
                 prices=prices,

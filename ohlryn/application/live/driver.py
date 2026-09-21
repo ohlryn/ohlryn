@@ -125,6 +125,7 @@ from ohlryn.strategy import (
     wants_signal_exit,
 )
 from ohlryn.strategy.capabilities import preflight_strategy, require_capabilities
+from ohlryn.warmup import resolve_warmup_budget
 
 logger = logging.getLogger("ohlryn.live")
 
@@ -853,7 +854,7 @@ class LiveStrategyDriver:
             return
         logger.warning(
             "%s: this venue has published %d closed %s candle(s) for %s and this strategy "
-            "declared %d; indicators requiring more history may remain incomplete",
+            "targets %d; indicators requiring more history may remain incomplete",
             self.strategy_id,
             closed,
             timeframe,
@@ -895,11 +896,12 @@ class LiveStrategyDriver:
         signal nothing, on a run that reports success.
         """
 
-        declared = max(
-            self._requirements.history_bars_for(timeframe),
-            *(strategy.warmup_bars for strategy in self._strategies),
-            1,
-        )
+        declared = resolve_warmup_budget(
+            self._requirements.primary_timeframe,
+            self._requirements.informative_timeframes,
+            self._requirements.required_history_bars,
+            max((strategy.warmup_bars for strategy in self._strategies), default=0),
+        )[timeframe]
         return declared + 1
 
     async def _prefetch(self) -> None:

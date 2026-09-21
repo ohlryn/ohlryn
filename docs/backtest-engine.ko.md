@@ -226,3 +226,65 @@ live/paper/deploy 실행은 이 경로 밖이며 해당되는 곳에서 fail-clo
 퇴역한 필터 콜백을 여전히 지닌 전략에서, 나머지는 그 capability를 대놓고 진술한
 전략에서 판정됩니다. 현금 마진 계좌는 청산 규칙 없이 도는 대신 생성 시점에
 거부됩니다.
+
+## Checkpoint 재개 (Python 엔진)
+
+`engine.run_checkpointed(...)`와 비동기 `run_checkpointed_async(...)`는 완전한
+`trades`·`equity`, 선택적 `BacktestCheckpoint`, `mode`(`full`, `resume`,
+`fallback_full`), 사유, active/Warmup event 수, series별 Warmup 증거와 실행 시간을 반환한다.
+매번 새 engine을 만들고 동일한 시작·설정·과거 데이터에서 end/as-of만 연장한다.
+
+```python
+result = engine.run_checkpointed(
+    producer_fingerprint=producer_fingerprint,
+    generation_id=new_generation,
+    checkpoint=previous_checkpoint,       # None for the first full run
+    expected_generation_id=published_generation,
+)
+checkpoint_document = result.checkpoint.to_dict() if result.checkpoint else None
+```
+
+`BacktestCheckpoint.to_dict()` / `from_dict()`로 JSON을 저장·복원한다. runner에 raw
+mapping을 전달할 수도 있다. schema v1과 `ENGINE_COMPATIBILITY_VERSION`은 Python
+백테스트 전용이며 live checkpoint나 다른 엔진 state와 교환하지 않는다. cursor는
+union timeline의 ordinal·timestamp·정렬된 `(pair, strategy_id, timeframe)` 목록과
+`after_equity_before_terminal_valuation` phase를 기록한다. 같은 봉의 funding·risk·주문·
+equity 단계가 모두 끝나야 저장하며, 봉 내부의 부분 단계 재개는 지원하지 않는다.
+
+Checkpoint는 **결과용 가상 청산 전 열린 상태**다. 반환 결과는 기존 `run()`과 같이
+`end_of_data` 청산 거래·비용으로 종료 시점을 평가한다. 이 가상 청산의 callback 변화,
+거래·비용과 최종 equity 교체는 checkpoint에 섞이지 않는다. 동일 target 재개는 active
+simulation을 0회 수행하고, 연장된 target은 cursor 다음 event부터 실행한다. 같은
+`generation_id`로 묶인 checkpoint와 결과는 이 종료 평가 때문에 상태가 의도적으로 다르다.
+
+전략은 양의 정수 `checkpoint_state_version`과 동기식 `export_backtest_state()` /
+`restore_backtest_state(state)`를 구현해 지원을 선언한다. 재시작 후 필요한 전략의
+mutable state를 빠짐없이 export하며 유한 숫자·문자열·bool·null·list·문자열 key object만
+허용한다. indicator/trend 계산은 결정적이며 미래 데이터·외부 부작용에 의존하지 않아야
+한다. resume 준비 중 executor/repository/risk 접근은 막으며, 지표 준비 뒤 state를 복원한다.
+`bot_start()`는 다시 호출하지 않는다. engine 소유 grid, data-view clock, repository,
+position, trade/order sequence, ledger, equity는 별도로 복원한다. 지원 미선언·직렬화
+불가능 상태·custom risk service는 full을 실행하고 재사용 가능한 checkpoint를 만들지
+않는다. 선언 밖 candle 입력이나 OI/taker-volume 같은 보조 series를 읽는 전략도 v1에서는
+checkpoint를 만들지 않는다. WFA는 사전 계산 `parameter_schedule`만 지원하며 cursor에서 선택을 다시 계산한다.
+과거 trading callback을 재실행하지 않고 online WFA와 live state 복원은 지원하지 않는다.
+
+`ohlryn.warmup.DEFAULT_WARMUP_BARS = 1000`과 `resolve_warmup_budget()`를 full/live/resume이
+공유한다. 목표는 timeframe별 `max(1000, required_history_bars, primary에만 적용하는
+strategy.warmup_bars)`이며 scalar 요구량은 모든 선언 timeframe에 적용한다. live는 미완료
+봉 슬롯을 하나 더 유지한다. 세션 기반 backtest는 휴장 구간을 넘어 실제 거래 봉을 요청한다.
+정상적인 series 시작점의 부족은 허용하고 target/available·첫/마지막 봉·`leading_shortfall`을
+증거로 남긴다.
+
+v1은 재귀 지표의 정확한 복원을 위해 원래 전체 지표 prefix를 다시 계산한다. 로드한
+candle/funding과 analyzed prefix의 hash로 과거 수정과 지표 변화도 검사한다. 줄어드는 것은
+active simulation이며 데이터 로드·지표 계산 전체가 아니다. acquisition partition revision
+catalog 최적화는 아직 없다. 중간 봉 누락은 completeness 실패이며, cursor 전에 종료된
+series가 다시 나타나면 과거 `pair_inactive` 판단이 달라질 수 있어 full로 되돌린다.
+
+identity·producer·schema·compatibility·checksum·generation·cursor·과거 데이터·복원 검증
+실패는 시도한 상태를 버리고 새 엔진에서 full로 fallback한다. full도 completeness나 실행에
+실패하면 예외를 전달한다. checksum은 우발적 손상 검사이며 서명이 아니다. caller가 producer와
+발행 generation을 제공하고, 실패 시 이전 성공 reference 보존·원자적 발행을 책임진다.
+스케줄·composite fingerprint·reference 발행·알림은 이 API 밖의 책임이다. 엔진은 파일을
+발행하거나 외부 메시지를 보내지 않는다.

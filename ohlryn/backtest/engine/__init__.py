@@ -14,6 +14,14 @@ from ohlryn.backtest.engine.artifact import (
     publish_engine_run,
 )
 from ohlryn.backtest.engine.candle_cache import CandleCache, build_candle_cache
+from ohlryn.backtest.engine.checkpoint import (
+    ENGINE_COMPATIBILITY_VERSION,
+    BacktestCheckpoint,
+    CheckpointDataError,
+    CheckpointError,
+    CheckpointRunResult,
+    ProcessedEventCursor,
+)
 from ohlryn.backtest.engine.data import (
     HistoricalDataSource,
     StrategyDataProvider,
@@ -35,6 +43,12 @@ from ohlryn.backtest.engine.schedule_params import (
 from ohlryn.backtest.engine.sessions import normalize_session_name
 
 __all__ = [
+    "BacktestCheckpoint",
+    "CheckpointDataError",
+    "CheckpointError",
+    "CheckpointRunResult",
+    "ProcessedEventCursor",
+    "ENGINE_COMPATIBILITY_VERSION",
     "Backtester",
     "CandleCache",
     "EngineArtifactError",

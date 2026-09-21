@@ -4048,17 +4048,30 @@ async def test_a_venue_revealing_candles_late_keeps_getting_asked() -> None:
 
 async def test_refresh_retries_until_the_latest_closed_candle_is_published() -> None:
     frame = candles()
-    venue = ReplayVenue(frame, reveals=True)
+
+    class LaggingVenue(ReplayVenue):
+        published = 2
+
+        async def fetch_ohlcv(self, symbol, timeframe, limit=1000, since=None):
+            self.ohlcv_calls += 1
+            visible = frame.iloc[: self.published]
+            if since is not None:
+                visible = visible[visible.index >= since]
+            return visible.head(limit).copy()
+
+    venue = LaggingVenue(frame)
     now = frame.index[3].to_pydatetime() + timedelta(seconds=1)
     driver, _, context = await _start_cadence_driver(venue, now=now)
 
-    assert venue.ohlcv_calls == 1
+    initial_calls = venue.ohlcv_calls
     await driver.on_tick(context)
+    assert venue.ohlcv_calls > initial_calls
+    # Publication changes between ticks, not between pages of one history load.
+    venue.published = 4
     await driver.on_tick(context)
-    assert venue.ohlcv_calls == 3
-
+    caught_up_calls = venue.ohlcv_calls
     await driver.on_tick(context)
-    assert venue.ohlcv_calls == 3
+    assert venue.ohlcv_calls == caught_up_calls
     await driver.stop()
 
 
@@ -4275,10 +4288,18 @@ async def test_the_provider_retains_more_candles_than_the_strategy_analyses() ->
 
     from ohlryn.application.live import LiveStrategyDriver, StrategyDataRequirements
 
-    frame = candles(closes=[100.0 + step for step in range(40)])
-    venue = ReplayVenue(frame)
+    frame = candles(closes=[100.0 + step for step in range(1040)])
+
+    class PagedVenue(ReplayVenue):
+        async def fetch_ohlcv(self, symbol, timeframe, limit=1000, since=None):
+            visible = frame[frame.index <= self.now]
+            if since is None:
+                return visible.tail(limit).copy()
+            return visible[visible.index >= since].head(limit).copy()
+
+    venue = PagedVenue(frame)
     book = _AlwaysEmpty()
-    declared = 8
+    declared = 1000
     driver = LiveStrategyDriver(
         strategy_id="alpha",
         strategy_type=_ShortStrategy,
@@ -4290,7 +4311,7 @@ async def test_the_provider_retains_more_candles_than_the_strategy_analyses() ->
         ),
         capital_weight=1_000.0,
     )
-    opened_at = 10
+    opened_at = 1010
     venue.now = frame.index[opened_at].to_pydatetime()
     await driver.start(_context(venue, book, venue.now))
 
@@ -4304,11 +4325,18 @@ async def test_the_provider_retains_more_candles_than_the_strategy_analyses() ->
     # and only the row still in progress is missing from the closed end.
     oldest = opened_at - declared
     expected = len(frame) - 1 - oldest
-    retained = len(driver.monitor_market_state().candles[0].candles)
+    # The monitor caps its rendered view at 500; ask the real provider for its
+    # complete retained frame to distinguish retention from presentation.
+    assert driver._provider is not None
+    stored = driver._provider.read_candles(PAIR, STEP, as_of=venue.now)
+    assert stored is not None
+    retained = len(stored.candles)
     assert retained == expected, (
         f"the provider kept {retained} of the {expected} candles it has seen; "
         f"fetching {declared + 1} must not cap what it keeps"
     )
+
+    assert retained > declared
 
 
 class _MinuteExitStrategy(CrossoverStrategy):

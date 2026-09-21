@@ -1,0 +1,599 @@
+import json
+
+import pandas as pd
+from _engine_backtest import _build, _BuyingStrategy
+from test_engine_assembly import workspace as workspace
+
+from ohlryn.backtest.engine import BacktestCheckpoint
+
+
+class ResumableBuyer(_BuyingStrategy):
+    checkpoint_state_version = 1
+
+    def export_backtest_state(self):
+        return {}
+
+    def restore_backtest_state(self, state):
+        assert state == {}
+
+
+def test_serialized_resume_keeps_open_position_before_virtual_close_and_matches_full():
+    prefix = _build(ResumableBuyer, [100.0, 101.0, 102.0, 103.0], commission_rate=0.001)
+    first = prefix.run_checkpointed(producer_fingerprint="engine-strategy-v1", generation_id="g1")
+    checkpoint = BacktestCheckpoint.from_dict(json.loads(json.dumps(first.checkpoint.to_dict())))
+    extended = _build(
+        ResumableBuyer, [100.0, 101.0, 102.0, 103.0, 104.0, 105.0], commission_rate=0.001
+    )
+    resumed = extended.run_checkpointed(
+        producer_fingerprint="engine-strategy-v1",
+        generation_id="g2",
+        checkpoint=checkpoint,
+        expected_generation_id="g1",
+    )
+    full_engine = _build(
+        ResumableBuyer, [100.0, 101.0, 102.0, 103.0, 104.0, 105.0], commission_rate=0.001
+    )
+    full = full_engine.run_checkpointed(
+        producer_fingerprint="engine-strategy-v1", generation_id="g2"
+    )
+    assert resumed.mode == "resume"
+    assert resumed.active_events == 2
+    assert [t.to_dict() for t in resumed.trades] == [t.to_dict() for t in full.trades]
+    pd.testing.assert_frame_equal(resumed.equity, full.equity)
+    assert extended.executor._ledger.snapshot() == full_engine.executor._ledger.snapshot()
+    assert resumed.checkpoint.to_dict()["state"] == full.checkpoint.to_dict()["state"]
+
+
+def test_invalid_checkpoint_falls_back_to_clean_full():
+    first = _build(ResumableBuyer, [100.0, 101.0, 102.0, 103.0]).run_checkpointed(
+        producer_fingerprint="p1",
+        generation_id="g1",
+    )
+    for field, value, reason in [
+        ("schema_version", 2, "schema_mismatch"),
+        ("producer_fingerprint", "other", "producer_mismatch"),
+        ("generation_id", "other", "generation_mismatch"),
+        ("checksum", "broken", "checkpoint_corrupt"),
+    ]:
+        payload = first.checkpoint.to_dict()
+        payload[field] = value
+        engine = _build(ResumableBuyer, [100.0, 101.0, 102.0, 103.0, 104.0])
+        result = engine.run_checkpointed(
+            producer_fingerprint="p1",
+            generation_id="g2",
+            checkpoint=payload,
+            expected_generation_id="g1",
+        )
+        assert result.mode == "fallback_full"
+        assert result.reason == reason
+        assert result.active_events == 4
+        assert len(result.trades) == 1
+
+
+def test_prior_candle_revision_falls_back_but_leading_shortfall_resumes():
+    first = _build(ResumableBuyer, [100.0, 101.0, 102.0, 103.0]).run_checkpointed(
+        producer_fingerprint="p1",
+        generation_id="g1",
+    )
+    result = _build(ResumableBuyer, [100.0, 101.0, 102.5, 103.0, 104.0]).run_checkpointed(
+        producer_fingerprint="p1",
+        generation_id="g2",
+        checkpoint=first.checkpoint,
+        expected_generation_id="g1",
+    )
+    assert result.mode == "fallback_full"
+    assert "data_or_indicator_revision" in result.reason
+    assert result.warmup[0]["shortfall_reason"] == "leading_shortfall"
+
+
+def test_repeated_resume_and_unchanged_target_do_not_repeat_terminal_costs():
+    values = [100.0, 101.0, 102.0, 103.0, 104.0, 105.0, 106.0]
+    first = _build(ResumableBuyer, values[:4], slippage_rate=0.002).run_checkpointed(
+        producer_fingerprint="p",
+        generation_id="a",
+    )
+    same = _build(ResumableBuyer, values[:4], slippage_rate=0.002).run_checkpointed(
+        producer_fingerprint="p",
+        generation_id="b",
+        checkpoint=first.checkpoint,
+        expected_generation_id="a",
+    )
+    assert same.mode == "resume"
+    assert same.active_events == 0
+    assert same.checkpoint.to_dict()["state"] == first.checkpoint.to_dict()["state"]
+    pd.testing.assert_frame_equal(first.equity, same.equity)
+    for end in (5, 7):
+        next_result = _build(ResumableBuyer, values[:end], slippage_rate=0.002).run_checkpointed(
+            producer_fingerprint="p",
+            generation_id=str(end),
+            checkpoint=same.checkpoint,
+            expected_generation_id=same.checkpoint.to_dict()["generation_id"],
+        )
+        full_trades, full_equity = _build(ResumableBuyer, values[:end], slippage_rate=0.002).run()
+        assert next_result.mode == "resume"
+        assert [t.to_dict() for t in next_result.trades] == [t.to_dict() for t in full_trades]
+        pd.testing.assert_frame_equal(next_result.equity, full_equity)
+        same = next_result
+
+
+class StatefulBuyer(ResumableBuyer):
+    threshold = 1
+    parameter_contracts = {
+        "threshold": {"kind": "number", "schedulable": True, "effect": "recompute-indicators"},
+    }
+    param_schedule = [
+        {
+            "start": "2026-01-01T03:00:00Z",
+            "end": "2026-01-01T05:00:00Z",
+            "params": {"threshold": 2},
+        },
+        {
+            "start": "2026-01-01T07:00:00Z",
+            "end": "2026-01-01T09:00:00Z",
+            "params": {"threshold": 3},
+        },
+    ]
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.starts = 0
+        self.closes = 0
+        self.active_calls = []
+
+    async def bot_start(self):
+        self.starts += 1
+        await self.repository.set_kv("starts", self.starts)
+
+    async def calculate_indicators(self, pair, dataframe):
+        result = dataframe.copy()
+        result["ema"] = result["close"].ewm(span=3, adjust=False).mean() * self.threshold
+        return result
+
+    async def custom_stop_loss(self, current_time, trade, current_rate, side, context):
+        self.active_calls.append([current_time.isoformat(), self.threshold, str(context)])
+        return None
+
+    async def after_close_position(self, current_time, pair, trade):
+        self.closes += 1
+        await self.repository.set_kv("closes", self.closes)
+
+    def export_backtest_state(self):
+        return {"starts": self.starts, "closes": self.closes, "active_calls": self.active_calls}
+
+    def restore_backtest_state(self, state):
+        self.starts = state["starts"]
+        self.closes = state["closes"]
+        self.active_calls = state["active_calls"]
+
+
+def _rich_engine(end):
+    from datetime import timedelta
+
+    from _engine_backtest import _EPOCH, Backtester, StrategyRun, _frame, _FrameDataSource
+
+    from ohlryn.backtest.engine import MarketType
+
+    class FundedSource(_FrameDataSource):
+        def load_funding_rate(self, pair):
+            return pd.DataFrame(
+                {
+                    "date": pd.to_datetime(
+                        [_EPOCH + timedelta(hours=h) for h in (3, 4, 8, 10)], utc=True
+                    ),
+                    "funding_rate": [0.001, -0.0003, 0.002, 0.0004],
+                }
+            )
+
+        def get_funding_rate(self, pair, prev_time, current_time):
+            frame = self.load_funding_rate(pair)
+            return float(
+                frame.loc[
+                    (frame.date > prev_time) & (frame.date <= current_time), "funding_rate"
+                ].sum()
+            )
+
+    prices = [100.0, 102.0, 99.0, 105.0, 95.0, 107.0, 91.0, 110.0, 94.0, 108.0, 97.0, 112.0, 109.0]
+    pairs = ["AAA/USDT:USDT", "BBB/USDT:USDT"]
+    frames = {
+        pairs[0]: _frame(prices[:end]),
+        pairs[1]: _frame([80.0, 82.0, 77.0, 85.0][: ((end - 1) // 4 + 1)], step_hours=4),
+    }
+    source = FundedSource(
+        frames[pairs[0]],
+        pair_frames=frames,
+        start_date=_EPOCH,
+        end_date=_EPOCH + timedelta(hours=end),
+        data_dir="/nonexistent",
+        market_type=MarketType.CRYPTO,
+        exchange="fixture",
+        pair_session_map=dict.fromkeys(pairs, "always_open"),
+    )
+    return Backtester(
+        _EPOCH,
+        _EPOCH + timedelta(hours=end),
+        [
+            StrategyRun("1h", [pairs[0]], StatefulBuyer, strategy_id="hourly"),
+            StrategyRun("4h", [pairs[1]], StatefulBuyer, strategy_id="coarse"),
+        ],
+        data_dir="/nonexistent",
+        market_type="crypto",
+        exchange="fixture",
+        initial_capital=1000.0,
+        commission_rate=0.001,
+        slippage_rate=0.002,
+        margin_mode="cross",
+        maintenance_margin_rate=0.01,
+        apply_funding_fee=True,
+        pair_session_map=dict.fromkeys(pairs, "always_open"),
+        data_provider=source,
+    )
+
+
+def _golden(engine, result):
+    from dataclasses import asdict
+
+    from ohlryn.backtest.engine.checkpoint import _encode
+
+    return {
+        "trades": [t.to_dict() for t in result.trades],
+        "equity": json.loads(
+            result.equity.to_json(orient="split", date_format="iso", double_precision=15)
+        ),
+        "ledger": _encode(asdict(engine.executor._ledger.snapshot())),
+        "mdd": float(((result.equity.equity / result.equity.equity.cummax()) - 1).min()),
+        "strategies": [s.export_backtest_state() for s in engine.strategies],
+        "continuation_digest": __import__("hashlib")
+        .sha256(json.dumps(result.checkpoint.to_dict()["state"], sort_keys=True).encode())
+        .hexdigest(),
+    }
+
+
+def test_golden_mixed_timeframes_funding_costs_schedule_and_strategy_state():
+    from pathlib import Path
+
+    full_engine = _rich_engine(13)
+    full = full_engine.run_checkpointed(producer_fingerprint="rich-v1", generation_id="golden")
+    expected = json.loads(
+        (Path(__file__).parent / "fixtures/backtest-checkpoint-golden.json").read_text()
+    )
+    assert _golden(full_engine, full) == expected
+    first = _rich_engine(5).run_checkpointed(producer_fingerprint="rich-v1", generation_id="prefix")
+    assert first.checkpoint.to_dict()["state"]["strategies"][0]["durable"]["closes"] == 0
+    next_engine = _rich_engine(13)
+    resumed = next_engine.run_checkpointed(
+        producer_fingerprint="rich-v1",
+        generation_id="golden",
+        checkpoint=BacktestCheckpoint.from_dict(first.checkpoint.to_dict()),
+        expected_generation_id="prefix",
+    )
+    assert resumed.mode == "resume"
+    assert resumed.active_events == 8
+    assert _golden(next_engine, resumed) == expected
+    pd.testing.assert_frame_equal(resumed.equity, full.equity)
+    assert all(s.starts == 1 for s in next_engine.strategies)
+
+
+def test_restore_failure_discards_partial_mutation_before_full_fallback():
+    class BrokenRestore(StatefulBuyer):
+        def restore_backtest_state(self, state):
+            self.starts = 99
+            self.executor.current_capital = 1
+            raise ValueError("broken restore")
+
+    first = _build(BrokenRestore, [100.0, 101.0, 102.0, 103.0]).run_checkpointed(
+        producer_fingerprint="p",
+        generation_id="a",
+    )
+    engine = _build(BrokenRestore, [100.0, 101.0, 102.0, 103.0, 104.0])
+    result = engine.run_checkpointed(
+        producer_fingerprint="p",
+        generation_id="b",
+        checkpoint=first.checkpoint,
+        expected_generation_id="a",
+    )
+    baseline, equity = _build(BrokenRestore, [100.0, 101.0, 102.0, 103.0, 104.0]).run()
+    assert result.mode == "fallback_full"
+    assert "broken restore" in result.reason
+    assert engine.strategies[0].starts == 1
+    assert [t.to_dict() for t in result.trades] == [t.to_dict() for t in baseline]
+    pd.testing.assert_frame_equal(result.equity, equity)
+
+
+def test_internal_gap_fails_without_mutating_the_input_checkpoint():
+    import pytest
+
+    from ohlryn.backtest.engine import CheckpointDataError
+
+    first = _build(ResumableBuyer, [100.0, 101.0, 102.0, 103.0]).run_checkpointed(
+        producer_fingerprint="p",
+        generation_id="a",
+    )
+    before = first.checkpoint.to_dict()
+    engine = _build(ResumableBuyer, [100.0, 101.0, 102.0, 103.0, 104.0])
+    engine.data_provider._frame = engine.data_provider._frame.drop(
+        engine.data_provider._frame.index[2]
+    )
+    with pytest.raises(CheckpointDataError, match="internal_candle_gap"):
+        engine.run_checkpointed(
+            producer_fingerprint="p",
+            generation_id="b",
+            checkpoint=first.checkpoint,
+            expected_generation_id="a",
+        )
+    assert first.checkpoint.to_dict() == before
+
+
+def test_strategy_without_state_contract_runs_full_without_checkpoint():
+    result = _build(_BuyingStrategy, [100.0, 101.0, 102.0]).run_checkpointed(
+        producer_fingerprint="p",
+        generation_id="a",
+    )
+    assert result.mode == "full"
+    assert result.checkpoint is None
+    assert result.reason == "strategy_or_risk_state_unsupported"
+
+
+def test_warmup_execution_services_are_blocked_and_cause_full_fallback():
+    class SideEffectStrategy(ResumableBuyer):
+        async def calculate_indicators(self, pair, dataframe):
+            await self.repository.set_kv("analysis", "must not mutate restored state")
+            return dataframe
+
+    first = _build(SideEffectStrategy, [100.0, 101.0, 102.0]).run_checkpointed(
+        producer_fingerprint="p",
+        generation_id="a",
+    )
+    result = _build(SideEffectStrategy, [100.0, 101.0, 102.0, 103.0]).run_checkpointed(
+        producer_fingerprint="p",
+        generation_id="b",
+        checkpoint=first.checkpoint,
+        expected_generation_id="a",
+    )
+    assert result.mode == "fallback_full"
+    assert "warmup_side_effect" in result.reason
+
+
+def test_noncausal_analyzed_prefix_is_not_silently_resumed():
+    class FutureAware(ResumableBuyer):
+        async def calculate_indicators(self, pair, dataframe):
+            result = dataframe.copy()
+            result["future"] = result.close.iloc[-1]
+            return result
+
+    first = _build(FutureAware, [100.0, 101.0, 102.0]).run_checkpointed(
+        producer_fingerprint="p",
+        generation_id="a",
+    )
+    result = _build(FutureAware, [100.0, 101.0, 102.0, 103.0]).run_checkpointed(
+        producer_fingerprint="p",
+        generation_id="b",
+        checkpoint=first.checkpoint,
+        expected_generation_id="a",
+    )
+    assert result.mode == "fallback_full"
+    assert "data_or_indicator_revision" in result.reason
+
+
+def test_disappearing_active_series_cannot_return_successful_empty_resume():
+    from datetime import timedelta
+
+    import pytest
+
+    from ohlryn.backtest.engine import CheckpointDataError
+
+    first = _build(ResumableBuyer, [100.0, 101.0, 102.0, 103.0]).run_checkpointed(
+        producer_fingerprint="p",
+        generation_id="a",
+    )
+    engine = _build(ResumableBuyer, [100.0, 101.0, 102.0, 103.0])
+    engine.data_provider._frame.index -= timedelta(days=1)
+    engine.data_provider._frame["date"] -= timedelta(days=1)
+    with pytest.raises(CheckpointDataError, match="no_active_candles"):
+        engine.run_checkpointed(
+            producer_fingerprint="p",
+            generation_id="b",
+            checkpoint=first.checkpoint,
+            expected_generation_id="a",
+        )
+
+
+def test_pending_grid_levels_and_partial_adjustment_survive_checkpoint():
+    from _engine_backtest import _AdjustingStrategy, _SampleLadderStrategy
+
+    from ohlryn.models.trade import GridEntry, PositionSide
+
+    class SampleLadder(_SampleLadderStrategy):
+        async def grid_entries(self, current_time, pair):
+            return [
+                GridEntry(1, 95.0, PositionSide.LONG, 100.0),
+                GridEntry(2, 90.0, PositionSide.LONG, 80.0),
+            ]
+
+    class Partial(_AdjustingStrategy):
+        async def adjust_trade_position(self, current_time, trade, **kwargs):
+            if trade.nr_of_successful_entries < 2:
+                return 60.0
+            if trade.nr_of_successful_exits < 1:
+                return -30.0
+            return None
+
+    class Protective(ResumableBuyer):
+        async def custom_stop_loss(self, current_time, trade, current_rate, side, context):
+            return 92.0
+
+        async def custom_take_profit(self, current_time, trade, current_rate, side, context):
+            return 108.0
+
+    for base in (SampleLadder, Partial, Protective):
+        strategy = type(
+            "Checkpoint" + base.__name__,
+            (base,),
+            {
+                "checkpoint_state_version": 1,
+                "export_backtest_state": lambda self: {},
+                "restore_backtest_state": lambda self, state: None,
+            },
+        )
+        values = [100.0, 100.0, 95.0, 96.0, 89.0, 105.0, 110.0]
+        first = _build(strategy, values[:3], commission_rate=0.001).run_checkpointed(
+            producer_fingerprint="p",
+            generation_id="a",
+        )
+        assert first.checkpoint is not None
+        resumed_engine = _build(strategy, values, commission_rate=0.001)
+        resumed = resumed_engine.run_checkpointed(
+            producer_fingerprint="p",
+            generation_id="b",
+            checkpoint=first.checkpoint,
+            expected_generation_id="a",
+        )
+        full_engine = _build(strategy, values, commission_rate=0.001)
+        full = full_engine.run_checkpointed(producer_fingerprint="p", generation_id="b")
+        assert resumed.mode == "resume"
+        assert full.trades
+        assert [t.to_dict() for t in resumed.trades] == [t.to_dict() for t in full.trades]
+        pd.testing.assert_frame_equal(resumed.equity, full.equity)
+        assert resumed_engine.executor._ledger.snapshot() == full_engine.executor._ledger.snapshot()
+        assert resumed.checkpoint.to_dict()["state"] == full.checkpoint.to_dict()["state"]
+
+
+def test_actual_spec_assembly_supports_serialized_checkpoint(request):
+    workspace_root = request.getfixturevalue("workspace")
+    from test_engine_assembly import _build as assemble
+    from test_engine_assembly import _spec_document
+
+    path = workspace_root / "workspace" / "strategies" / "example.py"
+    path.write_text(
+        path.read_text()
+        + """
+
+class CheckpointStrategy(ShortingStrategy):
+    checkpoint_state_version = 1
+
+    def export_backtest_state(self):
+        return {}
+
+    def restore_backtest_state(self, state):
+        pass
+"""
+    )
+    document = _spec_document()
+    document["strategies"][0]["class_name"] = "CheckpointStrategy"
+    document["account"]["margin"]["short_enabled"] = True
+    document["data"]["end"] = "2026-01-01T03:00:00Z"
+    first = assemble(workspace_root, document).run_checkpointed(
+        producer_fingerprint="p", generation_id="a"
+    )
+    assert first.checkpoint is not None
+    document["data"]["end"] = "2026-01-01T05:00:00Z"
+    full = assemble(workspace_root, document).run_checkpointed(
+        producer_fingerprint="p", generation_id="b"
+    )
+    resumed = assemble(workspace_root, document).run_checkpointed(
+        producer_fingerprint="p",
+        generation_id="b",
+        checkpoint=first.checkpoint,
+        expected_generation_id="a",
+    )
+    assert resumed.mode == "resume"
+    assert [t.to_dict() for t in resumed.trades] == [t.to_dict() for t in full.trades]
+    pd.testing.assert_frame_equal(resumed.equity, full.equity)
+    assert resumed.checkpoint.to_dict()["state"] == full.checkpoint.to_dict()["state"]
+
+
+def test_funding_revision_and_schedule_change_force_full():
+    first = _rich_engine(5).run_checkpointed(producer_fingerprint="p", generation_id="a")
+    revised = _rich_engine(13)
+    original = revised.data_provider.load_funding_rate
+
+    def changed_funding(pair):
+        frame = original(pair).copy()
+        frame.loc[0, "funding_rate"] = 0.01
+        return frame
+
+    revised.data_provider.load_funding_rate = changed_funding
+    result = revised.run_checkpointed(
+        producer_fingerprint="p",
+        generation_id="b",
+        checkpoint=first.checkpoint,
+        expected_generation_id="a",
+    )
+    assert result.mode == "fallback_full"
+    assert "data_or_indicator_revision" in result.reason
+
+    revised_schedule = _rich_engine(13)
+    revised_schedule.strategies[0].param_schedule[1]["params"]["threshold"] = 8
+    result = revised_schedule.run_checkpointed(
+        producer_fingerprint="p",
+        generation_id="b",
+        checkpoint=first.checkpoint,
+        expected_generation_id="a",
+    )
+    assert result.mode == "fallback_full"
+    assert "identity_mismatch" in result.reason
+
+
+def test_schedule_selection_does_not_overwrite_strategy_owned_runtime_state():
+    class MutatingSchedule(ResumableBuyer):
+        threshold = 1
+        parameter_contracts = {
+            "threshold": {"kind": "number", "schedulable": True, "effect": "runtime-only"},
+        }
+        runtime_only_param_keys = ["threshold"]
+        param_schedule = [
+            {
+                "start": "2026-01-01T00:00:00Z",
+                "end": "2026-01-02T00:00:00Z",
+                "params": {"threshold": 2},
+            },
+        ]
+
+        async def custom_stake_amount(self, **kwargs):
+            self.threshold = 9
+            return 100.0
+
+        def export_backtest_state(self):
+            return {"threshold": self.threshold}
+
+        def restore_backtest_state(self, state):
+            self.threshold = state["threshold"]
+
+    for size in (1, 4):
+        first_engine = _build(MutatingSchedule, [100.0] * size)
+        first = first_engine.run_checkpointed(producer_fingerprint="p", generation_id="a")
+        next_engine = _build(MutatingSchedule, [100.0] * size)
+        same = next_engine.run_checkpointed(
+            producer_fingerprint="p",
+            generation_id="b",
+            checkpoint=first.checkpoint,
+            expected_generation_id="a",
+        )
+        assert same.mode == "resume"
+        assert next_engine.strategies[0].threshold == first_engine.strategies[0].threshold
+        assert same.checkpoint.to_dict()["state"] == first.checkpoint.to_dict()["state"]
+
+
+def test_unsupported_risk_service_does_not_require_copying_it_for_full():
+    from _engine_backtest import _StubRiskService
+
+    class NonCopyableRisk(_StubRiskService):
+        def __deepcopy__(self, memo):
+            raise TypeError("external resource")
+
+    first = _build(ResumableBuyer, [100.0, 101.0, 102.0]).run_checkpointed(
+        producer_fingerprint="p",
+        generation_id="a",
+    )
+    for checkpoint in (None, first.checkpoint):
+        engine = _build(
+            ResumableBuyer, [100.0, 101.0, 102.0, 103.0], risk_manager=NonCopyableRisk()
+        )
+        result = engine.run_checkpointed(
+            producer_fingerprint="p",
+            generation_id="b",
+            checkpoint=checkpoint,
+            expected_generation_id="a",
+        )
+        assert result.mode == ("full" if checkpoint is None else "fallback_full")
+        assert result.checkpoint is None
+        assert result.trades

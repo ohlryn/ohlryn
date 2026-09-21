@@ -13,11 +13,10 @@ import logging
 import math
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
-from itertools import count
 
 from ohlryn.backtest.accounting import CostEvent, calculate_fill_cost, calculate_funding_cost
 from ohlryn.backtest.engine.market import MarketType
-from ohlryn.backtest.engine.numbers import exact_number
+from ohlryn.backtest.engine.numbers import EventSequence, exact_number
 from ohlryn.backtest.ledger import AccountLedger
 from ohlryn.backtest.spec import (
     AccountSpec,
@@ -203,7 +202,7 @@ class PositionManager:
         # The instrument metadata every registered pair trades on, declared
         # or derived. Doubles as the record of what the ledger already knows.
         self._instrument_specs: dict[str, InstrumentSpec] = {}
-        self._ledger_seq = count(1)
+        self._ledger_seq = EventSequence()
         # Cash movement settled outside the ledger. Only a position the ledger
         # does not hold reaches this path.
         self._external_cash_delta = 0.0
@@ -215,7 +214,7 @@ class PositionManager:
         self.repository = repository
         self.equity_curve: list[dict] = []
         self.market_type = market_type
-        self._order_id_counter = count(1)
+        self._order_id_counter = EventSequence()
         # A declared instrument registers up front rather than on its first
         # fill: settling in a currency the account does not hold is a property
         # of the document, and it should be refused before a run walks candles

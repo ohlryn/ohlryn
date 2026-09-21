@@ -250,3 +250,80 @@ list or a strategy still carrying the retired filter callback, and the rest from
 a strategy declaring the capability outright. A cash
 margin account is refused at construction rather than run without a liquidation
 rule.
+
+## Checkpoint continuation (Python engine)
+
+`engine.run_checkpointed(...)` returns a `CheckpointRunResult`: complete `trades`
+and `equity`, an optional `BacktestCheckpoint`, `mode` (`full`, `resume`, or
+`fallback_full`), `reason`, `active_events`, `warmup_events`, per-series `warmup` evidence, and
+`elapsed_seconds`. `run_checkpointed_async` is the asynchronous equivalent. Use a
+fresh engine for each invocation, with the same start, configuration and source
+history and an extended end/as-of boundary.
+
+```python
+result = engine.run_checkpointed(
+    producer_fingerprint=producer_fingerprint,
+    generation_id=new_generation,
+    checkpoint=previous_checkpoint,       # None for the first full run
+    expected_generation_id=published_generation,
+)
+checkpoint_document = result.checkpoint.to_dict() if result.checkpoint else None
+```
+
+Persist checkpoint JSON with `BacktestCheckpoint.to_dict()` and read it with
+`BacktestCheckpoint.from_dict()`. A raw checkpoint mapping can also be passed to
+the runner. Schema v1 and `ENGINE_COMPATIBILITY_VERSION` distinguish this Python
+contract from live and other engine state. The cursor names the union-timeline
+ordinal, timestamp, ordered `(pair, strategy_id, timeframe)` participants and the
+`after_equity_before_terminal_valuation` phase. The entire candle's funding,
+risk, order and equity stages are atomic: partial-stage checkpoints are unsupported.
+
+The checkpoint holds **open continuation state before terminal valuation**.
+The returned results retain the existing `end_of_data` virtual closing trades and
+costs used to value a finished run. Those closes, their callback mutations and the
+terminal equity replacement never enter the checkpoint. Resuming the same target
+runs zero active events and values the restored state again; extending the target
+starts strictly after the stored cursor. A generation links the checkpoint to its
+published result; their account/trade states intentionally differ at terminal
+valuation.
+
+Strategies opt in with a positive integer `checkpoint_state_version` and synchronous
+`export_backtest_state()` / `restore_backtest_state(state)` methods. Export all
+mutable strategy-owned state needed after a process restart, using only finite
+JSON numbers, strings, booleans, null, lists and objects with string keys. Indicator
+and trend computation must be deterministic, causal and free of external side
+effects; execution/repository/risk services are blocked during resume preparation.
+Restore runs after analyzed frames have been prepared. `bot_start()` is not called
+on resume. Framework-owned grid state, data-view clock, repository state, open
+positions, trade/order sequences, ledger and equity history are restored separately.
+Strategies without this contract, unsupported state values, and custom risk services
+continue to run full and return no reusable checkpoint. This is not live-state
+recovery. V1 also declines checkpoints for undeclared candle inputs or auxiliary
+series such as open interest and taker volume. WFA supports only the existing precomputed `parameter_schedule`; its
+selection is recomputed at the cursor without replaying trading callbacks.
+
+`ohlryn.warmup.DEFAULT_WARMUP_BARS` is 1000. `resolve_warmup_budget()` returns
+`max(1000, required_history_bars[timeframe], strategy.warmup_bars on primary only)`.
+Scalar requirements apply to all declared timeframes. Full, live and resume use
+this resolver; live retains its extra slot for an unfinished candle. Session-bound
+backtests request trading bars across closures. A young series with fewer bars is
+valid; evidence reports target/available counts, first/last timestamps and
+`leading_shortfall` rather than refusing the run.
+
+V1 rebuilds analyzed frames from the original full indicator prefix to preserve
+recursive indicators exactly. It hashes the loaded candle/funding and analyzed
+prefix to reject revision or noncausal indicator changes. It reduces **active
+simulation**, not all data loading or indicator computation; it does not yet use
+an acquisition partition-revision catalog. Missing internal candles fail
+completeness checks. An ended series that reappears beyond the cursor forces full
+because the previous `pair_inactive` transition may no longer be valid.
+
+Identity, producer, schema, compatibility, checksum, generation, cursor, data and
+restore mismatches discard the attempted continuation and rebuild a fresh engine
+for full execution. If full input completeness or active execution fails, the
+exception propagates and no result is published. The checksum detects accidental
+corruption; it is not a signature. Callers supply the producer fingerprint and
+published generation and remain responsible for atomic publication and preserving
+the previous successful reference on failure. Scheduling, composite fingerprints,
+reference publishing and notifications are outside this engine API. No files or
+external messages are written by checkpoint execution.
