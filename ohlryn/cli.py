@@ -324,6 +324,16 @@ def build_parser() -> argparse.ArgumentParser:
     deploy.add_argument("--deploy", dest="manifest", type=Path, required=True)
     deploy.add_argument("--bot", required=True)
     deploy.add_argument(
+        "--show-commands", action="store_true", help="Show every command in the plan."
+    )
+    deploy.add_argument(
+        "--receipt-dir",
+        type=Path,
+        default=Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state"))
+        / "ohlryn/deployments",
+        help="Directory for JSON plan and deployment receipts.",
+    )
+    deploy.add_argument(
         "--yes",
         action="store_true",
         help="Run the plan. Without this the plan is printed and nothing happens.",
@@ -1187,15 +1197,14 @@ def _route_diagnostics_to_stderr() -> None:
 def run_deploy_command(args: argparse.Namespace) -> int:
     """Print what deploying one bot will do, and do it only when asked.
 
-    The plan is printed either way. A command that stops a process holding a live
-    account is one where the saying is worth as much as the doing, and printing
-    it afterwards as well means the record of what ran is in the same output as
-    the result.
+    A compact plan is printed either way. Full commands are available on request,
+    and a local receipt records the plan and each completed step.
     """
 
     import subprocess
 
     from ohlryn.application.live.deploy import load_deploy_manifest
+    from ohlryn.application.live.deploy_receipt import create_deploy_receipt, save_deploy_receipt
     from ohlryn.application.live.rollout import build_deploy_plan
 
     _route_diagnostics_to_stderr()
@@ -1206,37 +1215,82 @@ def run_deploy_command(args: argparse.Namespace) -> int:
         print(f"deploy error: {exc}", file=sys.stderr)
         return 2
 
-    print(f"bot {plan.bot} -> server {plan.server}")
+    try:
+        receipt_path, receipt = create_deploy_receipt(args.receipt_dir, manifest, plan)
+    except (OSError, ValueError, UnicodeError) as exc:
+        print(f"deploy error: cannot write plan receipt: {exc}", file=sys.stderr)
+        return 2
+
+    print(f"bot {plan.bot} -> server {plan.server}; unit {plan.unit_name}")
+    print(f"plan {receipt['plan_id'][:12]}; bundle {plan.bundle.digest}")
+    print(f"files {len(plan.bundle.files)}")
     print(f"release {plan.release}")
-    print(f"bundle {plan.bundle.digest}, {len(plan.bundle.files)} files")
-    for entry in plan.bundle.files:
-        print(f"  {entry.relative}")
-    print(f"unit {plan.unit_name}")
-    for index, step in enumerate(plan.steps, start=1):
-        print(f"{index:2}. {step.label}")
-        print(f"    {shlex.join(step.argv)}")
+    print(f"rollback unit {receipt['rollback_unit']}")
+    print(
+        "steps: check writer -> ship and verify bytes -> "
+        "assemble the new release without running it "
+        "-> save/install unit -> restart -> verify active"
+    )
+    for name, path in receipt["verified_runs"].items():
+        print(f"verified run {name}: {path}")
+    if args.show_commands:
+        for index, step in enumerate(plan.steps, start=1):
+            print(f"{index:2}. {step.label}")
+            print(f"    {shlex.join(step.argv)}")
+    print(f"receipt {receipt_path}")
     if not args.yes:
-        print("nothing done: pass --yes to run this plan")
+        print("server unchanged: pass --yes to run this plan")
         return 0
 
+    receipt["status"] = "running"
+    try:
+        save_deploy_receipt(receipt_path, receipt)
+    except OSError as exc:
+        print(f"deploy error: cannot start receipt: {exc}", file=sys.stderr)
+        return 2
     for index, step in enumerate(plan.steps, start=1):
         print(f"running {index}: {step.label}", file=sys.stderr)
         # The unit is the one step whose input is text rather than a file, so it
         # is fed on stdin. Writing it to a local temporary first would leave a
         # rendered unit on the operator's disk for no reason.
         stdin = plan.unit_text if step.label == "stage the unit" else None
-        completed = subprocess.run(
-            step.argv,
-            input=stdin,
-            text=True,
-            check=False,
-        )
-        if completed.returncode != 0:
+        try:
+            completed = subprocess.run(step.argv, input=stdin, text=True, check=False)
+            returncode = completed.returncode
+        except OSError as exc:
+            returncode = None
+            print(f"deploy step error: {exc}", file=sys.stderr)
+        if returncode != 0:
+            receipt["status"] = "failed"
+            receipt["failed_step"] = {"index": index, "label": step.label, "exit_code": returncode}
+            try:
+                save_deploy_receipt(receipt_path, receipt)
+            except OSError as exc:
+                print(
+                    f"deploy receipt update failed after step {index}: {exc}; inspect server state",
+                    file=sys.stderr,
+                )
+                return 2
             print(
-                f"deploy stopped at step {index} ({step.label}): exit {completed.returncode}",
+                f"deploy stopped at step {index} ({step.label}): exit {returncode}",
                 file=sys.stderr,
             )
             return 1
+        receipt["completed_steps"].append({"index": index, "label": step.label})
+        try:
+            save_deploy_receipt(receipt_path, receipt)
+        except OSError as exc:
+            print(
+                f"deploy receipt update failed after step {index}: {exc}; inspect server state",
+                file=sys.stderr,
+            )
+            return 2
+    receipt["status"] = "deployed"
+    try:
+        save_deploy_receipt(receipt_path, receipt)
+    except OSError as exc:
+        print(f"deployed, but receipt update failed: {exc}; inspect server state", file=sys.stderr)
+        return 2
     print("deployed")
     return 0
 

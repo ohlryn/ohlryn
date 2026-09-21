@@ -443,7 +443,7 @@ def test_every_remote_argument_is_quoted(tmp_path: Path) -> None:
 
 
 @pytest.fixture
-def recorded(monkeypatch):
+def recorded(monkeypatch, tmp_path):
     """Every command the deploy would run, without running one."""
 
     calls: list[tuple[tuple[str, ...], str | None]] = []
@@ -460,6 +460,7 @@ def recorded(monkeypatch):
         return _Completed(0)
 
     monkeypatch.setattr("subprocess.run", _run)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     return calls, exits
 
 
@@ -477,7 +478,128 @@ def test_the_plan_is_printed_and_nothing_runs_without_yes(tmp_path: Path, record
     out = capsys.readouterr().out
     assert "bot bot-a -> server server1" in out
     assert "assemble the new release without running it" in out
-    assert "nothing done: pass --yes to run this plan" in out
+    assert "server unchanged: pass --yes to run this plan" in out
+
+
+def test_deploy_preview_is_concise_and_records_its_plan(tmp_path: Path, recorded, capsys) -> None:
+    from ohlryn.cli import main
+
+    manifest = _manifest(tmp_path)
+    receipts = tmp_path / "receipts"
+    assert (
+        main(
+            ["deploy", "--deploy", str(manifest), "--bot", "bot-a", "--receipt-dir", str(receipts)]
+        )
+        == 0
+    )
+
+    output = capsys.readouterr().out
+    assert "assemble the new release without running it" in output
+    assert "ssh " not in output
+    assert "plan " in output
+    receipt_path = next(receipts.glob("*.json"))
+    receipt = json.loads(receipt_path.read_text())
+    assert receipt["status"] == "planned"
+    assert receipt["bundle_digest"] in output
+    assert receipt["unit"] == "ohlryn-bot-a.service"
+    assert receipt["completed_steps"] == []
+    assert receipt["planned_steps"][-1] == "verify it is running"
+    assert receipt["rollback_unit"] in output
+
+
+def test_deploy_receipt_names_the_verified_run(tmp_path: Path, recorded) -> None:
+    from ohlryn.cli import main
+
+    manifest = _manifest(tmp_path)
+    config = tmp_path / "strategy.jsonc"
+    document = json.loads(config.read_text())
+    document["strategies"][0]["verified_run"] = "/var/lib/ohlryn/verified/bot-a/reviewed"
+    config.write_text(json.dumps(document))
+    receipts = tmp_path / "receipts"
+
+    assert (
+        main(
+            ["deploy", "--deploy", str(manifest), "--bot", "bot-a", "--receipt-dir", str(receipts)]
+        )
+        == 0
+    )
+
+    receipt = json.loads(next(receipts.glob("*.json")).read_text())
+    assert receipt["verified_runs"] == {"demo-momentum": "/var/lib/ohlryn/verified/bot-a/reviewed"}
+
+
+def test_deploy_shows_commands_only_when_requested(tmp_path: Path, recorded, capsys) -> None:
+    from ohlryn.cli import main
+
+    manifest = _manifest(tmp_path)
+    assert (
+        main(
+            [
+                "deploy",
+                "--deploy",
+                str(manifest),
+                "--bot",
+                "bot-a",
+                "--show-commands",
+                "--receipt-dir",
+                str(tmp_path / "receipts"),
+            ]
+        )
+        == 0
+    )
+    assert "ssh " in capsys.readouterr().out
+
+
+def test_receipt_failure_prevents_remote_deploy(
+    tmp_path: Path, recorded, monkeypatch, capsys
+) -> None:
+    from ohlryn.cli import main
+
+    manifest = _manifest(tmp_path)
+    calls, _ = recorded
+    monkeypatch.setattr(
+        "ohlryn.application.live.deploy_receipt.create_deploy_receipt",
+        lambda *args: (_ for _ in ()).throw(OSError("disk full")),
+    )
+
+    assert main(["deploy", "--deploy", str(manifest), "--bot", "bot-a", "--yes"]) == 2
+    assert calls == []
+    assert "cannot write plan receipt" in capsys.readouterr().err
+
+
+def test_deploy_receipt_records_success_and_failure(tmp_path: Path, recorded) -> None:
+    from ohlryn.cli import main
+
+    manifest = _manifest(tmp_path)
+    calls, exits = recorded
+    receipts = tmp_path / "receipts"
+    args = [
+        "deploy",
+        "--deploy",
+        str(manifest),
+        "--bot",
+        "bot-a",
+        "--yes",
+        "--receipt-dir",
+        str(receipts),
+    ]
+
+    exits["fail_at"] = 3
+    assert main(args) == 1
+    failed = json.loads(next(receipts.glob("*.json")).read_text())
+    assert failed["status"] == "failed"
+    assert len(failed["completed_steps"]) == 2
+    assert failed["failed_step"]["index"] == 3
+    assert failed["failed_step"]["exit_code"] == 1
+
+    calls.clear()
+    exits["fail_at"] = None
+    assert main(args) == 0
+    all_receipts = [json.loads(path.read_text()) for path in receipts.glob("*.json")]
+    deployed = next(row for row in all_receipts if row["status"] == "deployed")
+    assert len(deployed["completed_steps"]) == len(
+        build_deploy_plan(load_deploy_manifest(manifest), "bot-a").steps
+    )
 
 
 def test_yes_runs_every_step_in_order(tmp_path: Path, recorded, capsys) -> None:

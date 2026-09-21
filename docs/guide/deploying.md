@@ -233,12 +233,23 @@ nothing.
 ohlryn deploy --deploy ohlryn-deploy.jsonc --bot bot-a
 ```
 
-That prints the plan and does nothing. Read it: the bundle it will ship, the unit
-it will install, and every command in order. When it looks right:
+That prints a short plan and does not contact the server. Read the bot, unit,
+release, bundle digest, verified run paths, and step order. A JSON receipt in
+`~/.local/state/ohlryn/deployments/` records the plan ID and exact bundle file
+hashes. Add `--show-commands` when you need every command. When it looks right:
 
 ```bash
 ohlryn deploy --deploy ohlryn-deploy.jsonc --bot bot-a --yes
 ```
+
+This command makes a new receipt with its completed steps and final status.
+Keep the receipt path printed by the command when investigating a failed or
+completed deploy. The plan ID changes if the bundle, unit, destination, or
+underlying commands change. `--receipt-dir` selects another local history
+directory. The receipt records run paths named in the bot documents; the
+server-side `live doctor` checks those artifacts before restart. When a
+strategy or its settings change, generate and review a matching verified run
+before using this generic deploy command. It does not download market data.
 
 The order is ship, check, then restart — the new release is assembled by
 `live doctor` while the old process is still running, so a bundle that does not
