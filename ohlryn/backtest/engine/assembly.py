@@ -655,10 +655,12 @@ def _run_window(
             raise EngineAssemblyError("data start must be before data end")
         return stated_start, stated_end
 
-    pairs = sorted({pair for run in strategy_runs for pair in run.pairs})
-    timeframes = sorted({run.timeframe for run in strategy_runs})
+    pairs_by_timeframe: dict[str, set[str]] = {}
+    for run in strategy_runs:
+        pairs_by_timeframe.setdefault(run.timeframe, set()).update(run.pairs)
     starts, ends = [], []
-    for timeframe in timeframes:
+    for timeframe, used_pairs in sorted(pairs_by_timeframe.items()):
+        pairs = sorted(used_pairs)
         located = {
             "data_dir": data_dir,
             "exchange": exchange,

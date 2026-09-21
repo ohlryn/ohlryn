@@ -690,6 +690,50 @@ def test_an_unstated_window_takes_the_narrowest_bound_each_side(workspace: Path)
     assert engine.data_provider.end_date == pd.Timestamp("2026-01-01T05:00", tz="UTC")
 
 
+def test_an_unstated_window_ignores_pair_timeframes_no_strategy_reads(workspace: Path) -> None:
+    candles = workspace / "data" / "example-venue"
+    hourly = pd.DataFrame(
+        {
+            "date": pd.date_range("2026-01-01T02:00", periods=2, freq="1h", tz="UTC"),
+            "open": [100.0] * 2,
+            "high": [101.0] * 2,
+            "low": [99.0] * 2,
+            "close": [100.0] * 2,
+            "volume": [10.0] * 2,
+        }
+    )
+    four_hourly = hourly.iloc[:1].copy()
+    four_hourly["date"] = pd.date_range("2026-01-01T01:00", periods=1, freq="4h", tz="UTC")
+    four_hourly.to_feather(candles / "EXAMPLE_USDT-4h.feather")
+    hourly.to_feather(candles / "SECOND_USDT-1h.feather")
+    second_four_hourly = pd.concat([four_hourly] * 3, ignore_index=True)
+    second_four_hourly["date"] = pd.date_range("2026-01-01T01:00", periods=3, freq="4h", tz="UTC")
+    second_four_hourly.to_feather(candles / "SECOND_USDT-4h.feather")
+
+    document = _spec_document()
+    document["strategies"].append(
+        {
+            "id": "coarse",
+            "class_name": "ExampleStrategy",
+            "instruments": [
+                {
+                    "id": "SECOND/USDT",
+                    "currency": "SECOND",
+                    "settlement_currency": "USDT",
+                    "type": "spot",
+                    "multiplier": 1,
+                }
+            ],
+            "timeframe": "4h",
+        }
+    )
+
+    engine = _build(workspace, document)
+
+    assert engine.start_date == pd.Timestamp("2026-01-01T01:00", tz="UTC").to_pydatetime()
+    assert engine.data_provider.end_date == pd.Timestamp("2026-01-01T05:00", tz="UTC")
+
+
 def test_a_schedule_window_is_held_to_the_permitted_leverage(workspace: Path) -> None:
     # A schedule replaces parameters part-way through a run, so a window that
     # lifts leverage past the ceiling would otherwise pass a check that only
