@@ -4,6 +4,9 @@
 executable backtest path: the configuration states what the run is, the engine
 executes it, and a canonical run artifact is published from what it did.
 
+The default runtime is Python. Use `--engine NAME` to select an installed
+[execution provider](backtest-backends.md) without changing the config.
+
 The loop walks the union timeline of every instrument's candles. Per candle it
 resolves, in a fixed order, funding accrual, liquidation, stop losses, entries,
 position adjustments, exit signals, grid levels and take profits, so an

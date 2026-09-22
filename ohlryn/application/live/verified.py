@@ -73,6 +73,13 @@ def _require_match(
 ) -> None:
     assert shared.verified_run is not None  # noqa: S101 - narrowed by the caller
     manifest = _manifest(shared.verified_run)
+    # A native research result does not verify this Python live implementation.
+    # Built-in Python artifacts retain the field-absent v1 representation.
+    if "backend" in manifest:
+        raise LiveVerificationError(
+            f"strategy {shared.strategy_id!r} names a run with an external backend; "
+            "verify this Python live strategy with the built-in Python backtest"
+        )
     ran_on = _text(manifest, "engine_version", shared)
     if ran_on != __version__:
         raise LiveVerificationError(

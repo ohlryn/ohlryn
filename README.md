@@ -81,7 +81,9 @@ This optional example uses synthetic prices and keeps orders disabled.
 - Production deployment scripts
 - Allocation, refresh, or rejudge decision rules
 - Private risk thresholds or live operations runbooks
-- Rust strategy acceleration remains in `vector-backtester` as a private extension
+- Rust strategy acceleration remains in `vector-backtester` as a private extension;
+  the [backtest provider contract](docs/backtest-backends.md) lets installed adapters
+  share the canonical CLI and artifact path
 
 ## Development Status
 

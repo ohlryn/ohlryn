@@ -131,7 +131,7 @@ ohlryn backtest --config strategy-run.jsonc
         "auth": { "username_env": "BOT_A_CONSOLE_USER", "password_env": "BOT_A_CONSOLE_PASSWORD" }
       },
       "logging": { "level": "INFO" },
-      "env_files": ["/etc/ohlryn/bot-a.env", "/etc/ohlryn/bot-a-console.env"]
+      "env_files": ["/etc/ohlryn-bots/secrets/bot-a/0123...full-sha256....env"]
     },
     "here": {
       "config": "strategy-run.jsonc",
@@ -155,23 +155,32 @@ ohlryn backtest --config strategy-run.jsonc
 매니저이고, `env_files` 를 프로세스가 뜨기 **전에** 읽는다 — 그래서 프로세스는 그
 파일을 열지 않는다.
 
-`/etc/ohlryn/bot-a.env` 는 라이브 계좌에 닿는다:
+봇마다 로컬 파일 하나를 번들 밖에 둔다:
 
 ```bash
 BOT_A_API_KEY=...
 BOT_A_SECRET_KEY=...
-```
-
-`/etc/ohlryn/bot-a-console.env` 는 들여다보는 것까지만 허락한다:
-
-```bash
 BOT_A_CONSOLE_USER=...
 BOT_A_CONSOLE_PASSWORD=...
 ```
 
-두 파일인 것은 값어치가 다르기 때문이다. 콘솔 자격 증명을 떼어 두는 것이, 그것을
-읽어도 되는 계정이 거래소 키는 읽을 수 없게 하는 방법이다. 각각 `0600` 과 그것을
-읽을 소유자를 준다.
+권한은 `0600` 으로 둔다. 관리형 배포는 선택한 봇의 파일만 복사한다. `env_files` 의
+원격 경로에는 로컬 파일의 전체 SHA-256이 들어가므로 값을 바꾸면 새 불변 경로가
+생긴다. 이전 유닛은 이전 경로를 그대로 가리켜 정확한 코드·환경 조합으로 복구할 수 있다.
+
+지문을 계산한 뒤 그 전체 값을 원격 파일명에 넣는다:
+
+```bash
+chmod 0600 ~/.config/ohlryn/env/bot-a.env
+sha256sum ~/.config/ohlryn/env/bot-a.env
+```
+
+`/etc/ohlryn-bots/secrets/bot-a` 같은 전용 상위 디렉터리를 사용한다. Ohlryn은
+서비스 사용자 소유의 `0700` 디렉터리로 만들거나, 기존 디렉터리의 권한이나 소유자가
+다르면 거부한다.
+
+로컬 파일은 릴리스 번들에 들어가지 않는다. 값은 매니페스트, 유닛, 명령행, 계획 출력,
+실행 영수증에도 들어가지 않는다.
 
 로컬에서는 대신 셸에 export 한다.
 
@@ -222,15 +231,27 @@ Vite 개발 서버는 `http://localhost:5173` 이므로 로컬 항목이 허용�
 ## 그다음 서버에 올린다
 
 ```bash
-ohlryn deploy --deploy ohlryn-deploy.jsonc --bot bot-a
+ohlryn deploy --deploy ohlryn-deploy.jsonc --bot bot-a \
+  --environment-file ~/.config/ohlryn/env/bot-a.env
 ```
 
-계획을 찍고 아무것도 하지 않는다. 읽어 본다 — 실을 번들, 설치할 유닛, 그리고 모든
-명령을 순서대로. 맞아 보이면:
+짧은 계획을 찍고 서버에 접속하지 않는다. 봇, 유닛, 릴리스, 번들 지문, verified run
+경로와 단계 순서를 읽는다. `~/.local/state/ohlryn/deployments/` 의 JSON 영수증에는
+계획 ID와 정확한 번들 파일 지문이 기록된다. 모든 명령이 필요하면 `--show-commands`
+를 추가한다. 맞아 보이면:
 
 ```bash
-ohlryn deploy --deploy ohlryn-deploy.jsonc --bot bot-a --yes
+ohlryn deploy --deploy ohlryn-deploy.jsonc --bot bot-a \
+  --environment-file ~/.config/ohlryn/env/bot-a.env --yes
 ```
+
+이 명령은 완료 단계와 최종 상태를 담은 새 영수증을 만든다. 배포 성공이나 실패를
+조사할 때 명령이 출력한 영수증 경로를 보관한다. 번들, 유닛, 목적지나 실제 명령이
+바뀌면 계획 ID도 바뀐다. 관리형 환경 파일의 대상 경로와 SHA-256은 기록되지만 값은
+기록되지 않는다. `--receipt-dir` 로 다른 로컬 이력 디렉터리를 선택할 수 있다.
+영수증은 봇 문서의 run 경로를 기록하며, 서버의 `live doctor` 가 재시작 전에 그
+artifact를 검사한다. 전략이나 설정이 바뀌면 이 일반 배포 명령을 쓰기 전에 일치하는
+verified run을 생성하고 검토한다. 이 명령은 시장 데이터를 내려받지 않는다.
 
 순서는 싣고, 확인하고, 재시작이다 — 옛 프로세스가 아직 도는 동안 `live doctor` 가 새
 릴리스를 조립하므로, 버티지 못하는 번들이 멈춰 있는 봇이 되는 일이 없다. 각 단계가

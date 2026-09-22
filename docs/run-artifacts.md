@@ -2,6 +2,11 @@
 
 What a published run attests, how it is stored, and where a seed does and does not belong.
 
+External execution providers add an optional, content-hashed `backend` object
+with `name` and `version`. Its absence retains the built-in Python meaning.
+See [backtest providers](backtest-backends.md) for compatibility and source
+fingerprint responsibilities.
+
 `ohlryn.backtest.RunManifest` records artifact schema version `1`, one safe
 run ID, an exact UTC creation timestamp, the Ohlryn package version, a detached
 canonical `BacktestSpec` snapshot and its SHA-256 fingerprint, and sorted

@@ -137,6 +137,31 @@ def publish_engine_run(
         EngineArtifactError: for every reason the run could not be published.
     """
 
+    artifact = build_engine_artifact(
+        engine,
+        spec=spec,
+        run_id=run_id,
+        created_at=created_at,
+    )
+    try:
+        artifact_path = LocalRunArtifactStore(output_root).write(artifact)
+    except (OSError, SpecValidationError, RuntimeError) as exc:
+        raise EngineArtifactError(f"could not publish run artifact: {exc}") from exc
+    return EngineRunPublication(
+        artifact,
+        artifact_path,
+        _report(artifact.manifest, engine, engine.repository.trades),
+    )
+
+
+def build_engine_artifact(
+    engine: Backtester,
+    *,
+    spec: BacktestSpec,
+    run_id: str | None = None,
+    created_at: datetime | None = None,
+) -> RunArtifact:
+    """Project a finished Python run without writing; publication owns the sink."""
     if not isinstance(engine, Backtester):
         raise EngineArtifactError("a run artifact is published from a Backtester")
     if not isinstance(spec, BacktestSpec):
@@ -167,11 +192,7 @@ def publish_engine_run(
         # run can produce observations it refuses. That is a publishing failure
         # rather than a foreign error escaping this call.
         raise EngineArtifactError(f"the run cannot be recorded canonically: {exc}") from exc
-    try:
-        artifact_path = LocalRunArtifactStore(output_root).write(artifact)
-    except (OSError, SpecValidationError, RuntimeError) as exc:
-        raise EngineArtifactError(f"could not publish run artifact: {exc}") from exc
-    return EngineRunPublication(artifact, artifact_path, _report(manifest, engine, trades))
+    return artifact
 
 
 def project_engine_run(

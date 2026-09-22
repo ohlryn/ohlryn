@@ -99,12 +99,15 @@ _CASES: dict[str, dict[str, object]] = {
 # The reader used to reach `spec.account.settlement_currency` for this, which
 # meant reviving the stored spec as a `BacktestSpec` -- "whatever ran, it was a
 # candle run" -- and an allocation artifact died on the first key.
+# 2026-09-22: IStrategy source changed in b9a47bd (checkpoint callbacks).
+# Restoring only the parent contract source reproduces every previous digest.
+# Every data/*.jsonl byte is unchanged; only source/content fingerprints move.
 _EXPECTED_DIGESTS: dict[str, str] = {
-    "contract_multiplier": "d58141b05bcb74ba3f81a92524542f993aa0f74cfc1cad768a4b99f4d51112f4",
-    "levered_liquidation": "f8b1c738383a1e3527357a0abee9183f0b1ab601f991cb88992ad18134496e05",
-    "scale_in": "fca42a6e7abfb8199ff0ae50562af59a308cb2262df872487578400e0af9ed5c",
-    "short_round_trip": "8ced84be84560d29ceab7b3bb4bde7a22e1ac9f5c0f6c04d30c8aeaf9e68b721",
-    "signal_entry_and_exit": "c2c666f078e4c88bcf65f2810e13340ab1193720bebabf4527efa52ee7ff4547",
+    "contract_multiplier": "4cd6c19caf507c140c69fd2cbe47e738e6de05a3c55df14e677275c104256d23",
+    "levered_liquidation": "201da68325acfdd099b668cc6794f1cb3a94a8061982e40ba33b05afd8dbd2ba",
+    "scale_in": "911e065f16197af1a0ae1f30745c559294bd2af76c0ead6e5335015621b9f97d",
+    "short_round_trip": "042f1ea17eab2aee17313a670693b0dd771400c203c30a3400668d789db797eb",
+    "signal_entry_and_exit": "56984c7d5ec3a81a355f6e8b4cfb43d3e93f2abed5d524f733677db9318168f3",
 }
 
 

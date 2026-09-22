@@ -2,6 +2,10 @@
 
 발행된 런이 무엇을 증명하는지, 어떻게 저장되는지, 그리고 seed가 어디에 속하고 어디에 속하지 않는지.
 
+외부 실행 provider는 `name`과 `version`을 담은 선택적 `backend` 객체를 추가하며
+content hash에 포함합니다. 생략은 기존 Python 의미를 유지합니다. 호환성과
+source fingerprint 책임은 [백테스트 provider](backtest-backends.md)를 참고하세요.
+
 `ohlryn.backtest.RunManifest`는 아티팩트 스키마 버전 `1`, 안전한 run ID 하나,
 정확한 UTC 생성 시각, Ohlryn 패키지 버전, 분리된 canonical `BacktestSpec`
 스냅샷과 그 SHA-256 지문, 그리고 정렬된 strategy·data·schedule·series 지문

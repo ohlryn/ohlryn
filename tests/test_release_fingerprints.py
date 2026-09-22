@@ -269,10 +269,13 @@ def test_the_documents_schedule_is_attested_instead_of_a_class_default(tmp_path:
 #: key name, what a component covers, the serialization -- changes these, and
 #: every lock ever generated stops matching the release it was generated for.
 #: So this is the test that says such a change is a breaking one.
+#: 2026-09-22: refresh after b9a47bd changed the attested IStrategy source.
+#: The parent source reproduces the old values; hashing rules, config, schedule,
+#: data and execution fingerprints are unchanged.
 _GOLDEN = {
-    "semantic_fingerprint": "ad1434a9ef94b4e5018274d28218dc2c665a10e013cf24d9902b0e1ed2fbe617",
+    "semantic_fingerprint": "fa5cdae1dcabfcb4e799cf616f6b6497f45f442169d6b1c8b8c2eeed16c36cde",
     "strategy_source_fingerprint": (
-        "e5eadbc86a063571d3b0621591085f5c045351350dc3fa6631969654f4f0d202"
+        "b2d251f9475b17998ba12c8e8fddf3024ef22ed801e3eeacb10c22678cb74e6a"
     ),
     "strategy_config_fingerprint": (
         "f9ada28c9792822c0d2066338deff0f4dfa8ec7f5d9e107e5a6242a2e6eed5ff"

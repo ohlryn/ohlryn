@@ -60,6 +60,18 @@ except ImportError:  # pragma: no cover - exercised only on unsupported platform
 
 
 @dataclass(frozen=True)
+class BackendIdentity:
+    """Implementation that executed a run, separate from Ohlryn's format version."""
+
+    name: str
+    version: str
+
+    def __post_init__(self) -> None:
+        _require_nonempty_exact_string(self.name, "backend name")
+        _require_nonempty_exact_string(self.version, "backend version")
+
+
+@dataclass(frozen=True)
 class RunManifest:
     """Complete immutable provenance required to reproduce one backtest run."""
 
@@ -78,12 +90,17 @@ class RunManifest:
     # entirely when this is empty, which is what keeps a run that never opened
     # the axis byte-identical to the same run before the axis existed.
     series_fingerprints: Mapping[str, str] = field(default_factory=dict)
+    # Absence preserves the v1 built-in Python representation byte for byte.
+    # External producers must name themselves; this field is content-hashed.
+    backend: BackendIdentity | None = None
     schema_version: int = field(init=False, default=RUN_ARTIFACT_SCHEMA_VERSION)
     engine_version: str = field(init=False, default=__version__)
     spec_fingerprint: str = field(init=False)
     reporting_currency: str = field(init=False)
 
     def __post_init__(self) -> None:
+        if self.backend is not None and type(self.backend) is not BackendIdentity:
+            raise SpecValidationError("run manifest backend must be a BackendIdentity")
         run_id = _require_run_id(self.run_id)
         created_at = require_utc_datetime(self.created_at, "run manifest created_at")
         spec = _copy_spec(self.spec)
@@ -246,6 +263,16 @@ class RunArtifact:
             "data_fingerprints": _thaw_json(self.manifest.data_fingerprints),
             "schedule_fingerprints": _thaw_json(self.manifest.schedule_fingerprints),
             **(
+                {
+                    "backend": {
+                        "name": self.manifest.backend.name,
+                        "version": self.manifest.backend.version,
+                    }
+                }
+                if self.manifest.backend is not None
+                else {}
+            ),
+            **(
                 {"series_fingerprints": _thaw_json(self.manifest.series_fingerprints)}
                 if self.manifest.series_fingerprints
                 else {}
@@ -342,6 +369,7 @@ def _copy_manifest(value: RunManifest) -> RunManifest:
         data_fingerprints=value.data_fingerprints,
         schedule_fingerprints=value.schedule_fingerprints,
         series_fingerprints=value.series_fingerprints,
+        backend=value.backend,
     )
 
 

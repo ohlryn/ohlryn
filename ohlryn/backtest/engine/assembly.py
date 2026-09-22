@@ -46,6 +46,7 @@ from ohlryn.backtest.engine.parameters import (
     StrategyParameterError,
     validate_strategy_parameters,
 )
+from ohlryn.backtest.inputs import resolve_location
 from ohlryn.backtest.spec import (
     BacktestSpec,
     InstrumentSpec,
@@ -291,10 +292,10 @@ def _located(config_root: Path, declared: object, label: str) -> Path:
     self-contained example stays self-contained wherever it is copied.
     """
 
-    if type(declared) is not str or not declared.strip():
-        raise EngineAssemblyError(f"{label} must be a non-blank string")
-    path = Path(declared)
-    return path if path.is_absolute() else (config_root / path).resolve()
+    try:
+        return resolve_location(config_root, declared, None, label)
+    except ValueError as exc:
+        raise EngineAssemblyError(str(exc)) from exc
 
 
 def _declared_timeframe(declared: Mapping[str, Any]) -> Any:

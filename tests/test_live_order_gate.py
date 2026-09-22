@@ -642,3 +642,19 @@ def test_a_connectors_own_crash_keeps_its_traceback(
     assert "declares" not in str(caught.value), (
         "a connector's own crash was reported as a declaration it never made"
     )
+
+
+def test_external_backend_artifact_cannot_verify_a_python_live_strategy(tmp_path: Path) -> None:
+    from ohlryn.application.live.errors import LiveVerificationError
+    from ohlryn.application.live.verified import require_verified
+
+    composition = _authorized_composition(tmp_path)
+    assert composition.gate.orders_enabled
+    path = tmp_path / "runs" / "verified" / "manifest.json"
+    manifest = json.loads(path.read_text())
+    manifest["backend"] = {"name": "test.native", "version": "1"}
+    path.write_text(json.dumps(manifest))
+    # Keep every source/settings fingerprint identical: backend alone must close it.
+    config = load_live_run_config(tmp_path / "bot.jsonc")
+    with pytest.raises(LiveVerificationError, match="backend"):
+        require_verified(config.strategies, config.workspace)

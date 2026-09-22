@@ -18,6 +18,7 @@ from ohlryn.backtest.artifacts import (
     _ORDERING_KEYS,
     ArtifactDataset,
     ArtifactDatasetState,
+    BackendIdentity,
     _compute_artifact_content_fingerprint,
     _freeze_json,
     _freeze_record_sequence,
@@ -59,7 +60,7 @@ _V1_MANIFEST_KEYS = {
 # than emitting it empty. That is what keeps a run which never opened the axis
 # byte-identical to the same run before it existed, and it is why this key is
 # optional here instead of joining the closed set above.
-_V1_OPTIONAL_MANIFEST_KEYS = {"series_fingerprints"}
+_V1_OPTIONAL_MANIFEST_KEYS = {"series_fingerprints", "backend"}
 
 
 class DatasetState(StrEnum):
@@ -88,6 +89,7 @@ class ReportSourceIdentity:
     manifest_fingerprint: str
     engine_version: str
     reporting_currency: str
+    backend: BackendIdentity | None = None
 
     @classmethod
     def unpublished(cls, run_id: str, *, reporting_currency: str) -> ReportSourceIdentity:
@@ -336,6 +338,16 @@ class GenericReport:
                     "manifest_fingerprint": self.source.manifest_fingerprint,
                     "engine_version": self.source.engine_version,
                     "reporting_currency": self.source.reporting_currency,
+                    **(
+                        {
+                            "backend": {
+                                "name": self.source.backend.name,
+                                "version": self.source.backend.version,
+                            }
+                        }
+                        if self.source.backend is not None
+                        else {}
+                    ),
                 },
                 "metrics": metrics,
             }
@@ -480,6 +492,12 @@ def _read_v1(
         manifest["engine_version"],
         "run artifact engine_version",
     )
+    backend_identity = None
+    if "backend" in manifest:
+        backend = _require_mapping(manifest["backend"], "run artifact backend")
+        if set(backend) != {"name", "version"}:
+            raise SpecValidationError("run artifact backend must contain name and version")
+        backend_identity = BackendIdentity(backend["name"], backend["version"])
     # Checked against the stored bytes rather than against a revived object.
     #
     # This used to do `BacktestSpec(**payload)` -- "whatever ran, it was a
@@ -552,6 +570,7 @@ def _read_v1(
         artifact_content_fingerprint=content_fingerprint,
         manifest_fingerprint=hashlib.sha256(manifest_bytes).hexdigest(),
         engine_version=engine_version,
+        backend=backend_identity,
         reporting_currency=_require_string(
             manifest["reporting_currency"], "run artifact reporting_currency"
         ),

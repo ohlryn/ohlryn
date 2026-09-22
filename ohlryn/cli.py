@@ -79,6 +79,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     backtest.add_argument("--config", type=Path, required=True)
     backtest.add_argument(
+        "--engine",
+        default="python",
+        help="Execution backend: python (default) or an installed provider name.",
+    )
+    backtest.add_argument(
         "--data", type=Path, help="Override the candle directory the config declares."
     )
     backtest.add_argument(
@@ -940,6 +945,7 @@ def _boundary_errors() -> tuple[type[BaseException], ...]:
     """
 
     from ohlryn.backtest._validation import SpecValidationError
+    from ohlryn.backtest.backends import BackendError
     from ohlryn.backtest.engine import EngineArtifactError
     from ohlryn.backtest.engine.assembly import EngineAssemblyError
     from ohlryn.backtest.engine.data import MissingSeriesError
@@ -951,6 +957,7 @@ def _boundary_errors() -> tuple[type[BaseException], ...]:
     )
 
     return (
+        BackendError,
         EngineAssemblyError,
         EngineArtifactError,
         ManifestValidationError,
@@ -1050,8 +1057,7 @@ def _run_allocation_backtest(args: argparse.Namespace, document: dict) -> int:
 
 def run_backtest_command(args: argparse.Namespace) -> int:
     from ohlryn.backtest.allocation.run import is_allocation_document
-    from ohlryn.backtest.engine import publish_engine_run
-    from ohlryn.backtest.engine.assembly import build_engine
+    from ohlryn.backtest.backends import run_backtest
     from ohlryn.config import parse_jsonc
 
     _route_diagnostics_to_stderr()
@@ -1073,20 +1079,19 @@ def run_backtest_command(args: argparse.Namespace) -> int:
         # place to report a syntax error.
         document = None
     if is_allocation_document(document):
+        if args.engine != "python":
+            print("backtest error: unsupported_spec: allocation requires python", file=sys.stderr)
+            return 2
         return _run_allocation_backtest(args, document)
     try:
         spec = _load_spec(args.config)
         created_at = None if args.created_at is None else _parse_utc_timestamp(args.created_at)
-        engine = build_engine(
+        publication = run_backtest(
             spec,
             config_root=args.config.parent.resolve(),
             data_dir=args.data,
             workspace_path=args.workspace,
-        )
-        engine.run()
-        publication = publish_engine_run(
-            engine,
-            spec=spec,
+            engine=args.engine,
             output_root=args.output if args.output is not None else Path("runs"),
             run_id=args.run_id,
             created_at=created_at,
@@ -1094,9 +1099,8 @@ def run_backtest_command(args: argparse.Namespace) -> int:
     except _boundary_errors() as exc:
         print(f"backtest error: {exc}", file=sys.stderr)
         return 2
-    report = publication.report
     print(f"run_id: {publication.artifact.manifest.run_id}")
-    print(f"trades: {report['trade_count']}")
+    print(f"trades: {len(publication.artifact.trades.records)}")
     print(f"artifact: {publication.artifact_path}")
     if args.no_report:
         return 0
