@@ -131,6 +131,7 @@ def _driver(frame):
     driver._view = SimpleNamespace(get_analyzed_dataframe=lambda *a, **k: frame)
     driver._now = NOW
     driver._ranks = None
+    driver._portfolio = SimpleNamespace(state=None)
     driver._ranked_candidates = []
     driver._selected_candidates = []
     driver._selection_selected_candidates = []

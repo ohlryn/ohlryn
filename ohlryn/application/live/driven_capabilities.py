@@ -36,6 +36,7 @@ DRIVEN_ATTRIBUTES: tuple[str, ...] = (
     "max_position_adjustments",
     "max_open_trades",
     "param_schedule",
+    "portfolio_rebalance_enable",
 )
 
 #: Everything this driver asks a strategy, in the order one tick asks it. Held
@@ -58,6 +59,8 @@ DRIVEN_CALLBACKS: tuple[str, ...] = (
     "short_entry_target",
     "grid_entries",
     "rank_candidates",
+    "portfolio_request",
+    "portfolio_weights",
     "get_entry_order",
     "get_exit_order",
     "get_adjust_order",

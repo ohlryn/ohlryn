@@ -1,0 +1,106 @@
+from datetime import timedelta
+from types import SimpleNamespace
+
+import pytest
+
+from ohlryn.backtest.engine import Backtester, StrategyRun
+from ohlryn.backtest.engine.data import HistoricalDataSource
+from ohlryn.models.trade import PositionSide
+from ohlryn.strategy.portfolio import PortfolioRequest, PortfolioWeight
+from tests._live_driver_fixtures import EPOCH, CrossoverStrategy, candles
+
+PAIRS = ("AAA/USDT:USDT", "BBB/USDT:USDT", "CCC/USDT:USDT")
+
+
+class RotatingPortfolio(CrossoverStrategy):
+    portfolio_rebalance_enable = True
+    can_short = True
+    retain = False
+
+    def portfolio_request(self, current_time, instrument_ids):
+        second = current_time >= EPOCH + timedelta(hours=3)
+        signal = EPOCH + timedelta(hours=2 if second else 0)
+        return PortfolioRequest(signal, "v1", "data-v1", signal + timedelta(hours=1), 1, 1, 0.05)
+
+    async def portfolio_weights(self, request, instrument_ids):
+        if request.signal_at == EPOCH or self.retain:
+            return (
+                PortfolioWeight(PAIRS[0], PositionSide.LONG, 0.5),
+                PortfolioWeight(PAIRS[1], PositionSide.SHORT, 0.5),
+            )
+        return (
+            PortfolioWeight(PAIRS[0], PositionSide.SHORT, 0.5),
+            PortfolioWeight(PAIRS[2], PositionSide.LONG, 0.5),
+        )
+
+
+class Frames(HistoricalDataSource):
+    def load_ohlcv_data(self, pair, timeframe):
+        level = 110 if pair == PAIRS[0] else 90 if pair == PAIRS[1] else 100
+        frame = candles([100, 100, 100, level, level, level])
+        # Point candles isolate portfolio ordering from intrabar risk moves.
+        for column in ("open", "high", "low", "close"):
+            frame[column] = [100, 100, 100, level, level, level]
+        return frame
+
+
+@pytest.mark.parametrize("risk_scale", [1.0, 0.5])
+@pytest.mark.parametrize("retain", [False, True])
+async def test_second_cycle_closes_exclusions_and_flips_before_reusing_profit(risk_scale, retain):
+    sessions = dict.fromkeys(PAIRS, "always_open")
+    source = Frames(
+        start_date=EPOCH,
+        end_date=EPOCH + timedelta(hours=6),
+        data_dir="/nonexistent",
+        market_type="crypto",
+        exchange="fixture",
+        pair_session_map=sessions,
+    )
+    engine = Backtester(
+        EPOCH,
+        EPOCH + timedelta(hours=6),
+        [
+            StrategyRun(
+                "1h",
+                list(PAIRS),
+                RotatingPortfolio,
+                strategy_id="portfolio",
+                capital_weight=0.9,
+                strategy_params={"retain": retain},
+            )
+        ],
+        data_dir="/nonexistent",
+        market_type="crypto",
+        exchange="fixture",
+        initial_capital=1000,
+        commission_rate=0,
+        slippage_rate=0,
+        margin_mode="isolated",
+        maintenance_margin_rate=0.01,
+        apply_funding_fee=False,
+        pair_session_map=sessions,
+        data_provider=source,
+        risk_manager=SimpleNamespace(
+            get_entry_scale=lambda *args: risk_scale, should_close_positions=lambda *args: False
+        ),
+    )
+    trades, _ = await engine.run_async()
+    if retain:
+        state = await engine.repository.get_kv("portfolio.backtest.v1:portfolio")
+        assert state["status"] == "COMPLETE"
+        assert len(trades) == 2
+        return
+    assert len(trades) == 4
+    old = [t for t in trades if t.entry_date < EPOCH + timedelta(hours=3)]
+    assert len(old) == 2
+    assert all(t.exit_date == EPOCH + timedelta(hours=3) for t in old)
+    assert all(t.orders[-1].tag == "portfolio_rebalance" for t in old)
+    new = [t for t in trades if t.entry_date == EPOCH + timedelta(hours=3)]
+    assert {(t.pair, t.side) for t in new} == {
+        (PAIRS[0], PositionSide.SHORT),
+        (PAIRS[2], PositionSide.LONG),
+    }
+    state = await engine.repository.get_kv("portfolio.backtest.v1:portfolio")
+    assert state["status"] == "COMPLETE"
+    assert state["budget"] == pytest.approx((1000 + 90 * risk_scale) * 0.9)
+    assert state["scale"] == risk_scale

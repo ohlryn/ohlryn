@@ -320,6 +320,8 @@ class Backtester:
                     setattr(strategy_instance, key, value)
 
             pair_params = strategy_run.pair_params or {}
+            if pair_params and strategy_instance.portfolio_rebalance_enable:
+                raise ValueError("portfolio targets require one strategy configuration")
             base_used = False
             for pair in strategy_run.pairs:
                 if pair in pair_params:
@@ -655,15 +657,17 @@ class Backtester:
         strategy_id: str | None = None,
         tag: str | None = None,
         risk_scale: float = 1.0,
+        stake_amount: float | None = None,
     ) -> Trade | None:
         strategy_id = self._resolve_strategy_id(pair, strategy_id)
         strategy = self._get_strategy(pair, strategy_id)
-        stake_amount = await strategy.custom_stake_amount(
-            current_time=current_time,
-            pair=pair,
-            side=side,
-            current_rate=price,
-        )
+        if stake_amount is None:
+            stake_amount = await strategy.custom_stake_amount(
+                current_time=current_time,
+                pair=pair,
+                side=side,
+                current_rate=price,
+            )
         if stake_amount is None or pd.isna(stake_amount) or np.isinf(stake_amount):
             logger.info("%s: %s stake_amount is None or nan: %s", current_time, pair, stake_amount)
             return None
@@ -1500,6 +1504,14 @@ class Backtester:
                         )
 
             # Candidates collected for ranking strategies this candle.
+            from ohlryn.backtest.engine.portfolio import rebalance_portfolios
+
+            portfolio_owned = await rebalance_portfolios(
+                self, current_time, prices, low_prices, high_prices, liquidated_this_candle
+            )
+            account_liquidated = self.margin_mode == MarginPolicy.CROSS and bool(
+                liquidated_this_candle
+            )
             ranking_candidates: dict[str, list[EntryCandidate]] = {}
             candle_inputs: dict[tuple[str, str], tuple[float, float, float]] = {}
 
@@ -1541,6 +1553,8 @@ class Backtester:
                     low_price = float(cache.low[key][ci])
                     high_price = float(cache.high[key][ci])
                     candle_inputs[key] = (target_price, low_price, high_price)
+                    if strategy_id in portfolio_owned:
+                        continue
 
                     # Signals come from the previous valid candle.
                     prev_enter_long = int(cache.enter_long[key][pi])

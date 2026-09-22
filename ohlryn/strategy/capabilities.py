@@ -42,6 +42,7 @@ KNOWN_CAPABILITY_IDS = frozenset(
         "strategy.callback.lifecycle",
         "strategy.callback.orders",
         "strategy.callback.position_adjustment",
+        "strategy.callback.portfolio",
         "strategy.callback.ranking",
         "strategy.callback.risk_exit",
         "strategy.callback.signals",
@@ -76,6 +77,7 @@ _STRATEGY_CALLBACK_GROUPS = {
     ),
     "strategy.callback.grid": ("grid_entries",),
     "strategy.callback.ranking": ("rank_candidates",),
+    "strategy.callback.portfolio": ("portfolio_request", "portfolio_weights"),
 }
 
 

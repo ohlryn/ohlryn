@@ -1617,6 +1617,19 @@ class LiveApplication:
         await self._refresh_risk(tick_context)
         if risk_convergence_ready:
             await self._converge_risk(coordinator, safety, tick_context)
+        if self._risk_service is not None:
+            tick_context = replace(
+                tick_context,
+                entry_scales={
+                    sid: (
+                        0.0
+                        if row.should_close or self._risk_closures.blocks_increase(sid)
+                        else row.entry_scale
+                    )
+                    for sid, row in self._risk_decisions.items()
+                },
+            )
+            self._live_context = tick_context
         if self._operator_control is not None:
             await self._operator_control.consume(
                 tick_context, reconciliation_ready=reconciliation_ready

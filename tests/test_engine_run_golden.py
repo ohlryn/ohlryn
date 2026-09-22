@@ -102,12 +102,14 @@ _CASES: dict[str, dict[str, object]] = {
 # 2026-09-22: IStrategy source changed in b9a47bd (checkpoint callbacks).
 # Restoring only the parent contract source reproduces every previous digest.
 # Every data/*.jsonl byte is unchanged; only source/content fingerprints move.
+# Q15 portfolio callbacks change inherited source identity only. Baseline archive
+# comparison confirms all five cases retain byte-identical data/*.jsonl.
 _EXPECTED_DIGESTS: dict[str, str] = {
-    "contract_multiplier": "4cd6c19caf507c140c69fd2cbe47e738e6de05a3c55df14e677275c104256d23",
-    "levered_liquidation": "201da68325acfdd099b668cc6794f1cb3a94a8061982e40ba33b05afd8dbd2ba",
-    "scale_in": "911e065f16197af1a0ae1f30745c559294bd2af76c0ead6e5335015621b9f97d",
-    "short_round_trip": "042f1ea17eab2aee17313a670693b0dd771400c203c30a3400668d789db797eb",
-    "signal_entry_and_exit": "56984c7d5ec3a81a355f6e8b4cfb43d3e93f2abed5d524f733677db9318168f3",
+    "contract_multiplier": "b8090dfe6b9b2a46d2ec94db5efac30ea8b9695b20d5cfd0e05bf9ef6bb3a408",
+    "levered_liquidation": "0f7b055067f96cc793aeb5a78ed55dd867c62e928f78d0d9452d482d676c233b",
+    "scale_in": "5f79a5af26846ace848ceda26d37d36d1f6b523890ef61dc51406cca3ae1bd8d",
+    "short_round_trip": "590ab52b1df45c07314deab7fcacd8d49ec9bda6e60dd39f2c359ecf111d7ea0",
+    "signal_entry_and_exit": "3700f5225e555075ced3232bcd0c4f1f3f2e41469fcc77a6508fbd0fdecba8da",
 }
 
 

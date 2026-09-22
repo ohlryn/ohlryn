@@ -98,6 +98,8 @@ def test_public_callback_and_class_attribute_surface_is_complete():
         "grid_entries",
         "long_entry_target",
         "rank_candidates",
+        "portfolio_request",
+        "portfolio_weights",
         "short_entry_target",
     }
     assert {
@@ -106,6 +108,8 @@ def test_public_callback_and_class_attribute_surface_is_complete():
             "custom_leverage",
             "can_short",
             "position_adjustment_enable",
+            "portfolio_rebalance_enable",
+            "portfolio_snapshot",
             "max_position_adjustments",
             "exit_profit_only",
             "max_open_trades",
@@ -119,6 +123,8 @@ def test_public_callback_and_class_attribute_surface_is_complete():
         "custom_leverage": 1,
         "can_short": True,
         "position_adjustment_enable": False,
+        "portfolio_rebalance_enable": False,
+        "portfolio_snapshot": None,
         "max_position_adjustments": None,
         "exit_profit_only": False,
         "max_open_trades": None,

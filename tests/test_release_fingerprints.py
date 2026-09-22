@@ -272,10 +272,11 @@ def test_the_documents_schedule_is_attested_instead_of_a_class_default(tmp_path:
 #: 2026-09-22: refresh after b9a47bd changed the attested IStrategy source.
 #: The parent source reproduces the old values; hashing rules, config, schedule,
 #: data and execution fingerprints are unchanged.
+#: Q15 portfolio callbacks change inherited source/semantic identity only.
 _GOLDEN = {
-    "semantic_fingerprint": "fa5cdae1dcabfcb4e799cf616f6b6497f45f442169d6b1c8b8c2eeed16c36cde",
+    "semantic_fingerprint": "8e61903ee92736c2564948ecd54397aadcf1b69bbd2afc0dec39f1200ec4ab34",
     "strategy_source_fingerprint": (
-        "b2d251f9475b17998ba12c8e8fddf3024ef22ed801e3eeacb10c22678cb74e6a"
+        "869a1e9279fc1d6cadef7104cc5faf833a835c33adcac43c9ee4a6643fb87975"
     ),
     "strategy_config_fingerprint": (
         "f9ada28c9792822c0d2066338deff0f4dfa8ec7f5d9e107e5a6242a2e6eed5ff"

@@ -24,6 +24,7 @@ from ohlryn.models.trade import (
 )
 from ohlryn.warmup import DEFAULT_WARMUP_BARS
 
+from .portfolio import PortfolioRequest, PortfolioTarget, PortfolioWeight
 from .services import DataProvider, Repository, RiskManager, TradeExecutor
 
 
@@ -53,6 +54,20 @@ class IStrategy(ABC):
     indicator_param_keys: list[str] = []
     charts: dict[str, dict[str, Any]] = {}
     required_capabilities: frozenset[str] = frozenset()
+    portfolio_rebalance_enable: bool = False
+    portfolio_snapshot: PortfolioTarget | None = None
+
+    def portfolio_request(
+        self, current_time: datetime, instrument_ids: tuple[str, ...]
+    ) -> PortfolioRequest | None:
+        """Identify a closed signal cycle after the full universe is analyzed."""
+        return None
+
+    async def portfolio_weights(
+        self, request: PortfolioRequest, instrument_ids: tuple[str, ...]
+    ) -> tuple[PortfolioWeight, ...]:
+        """Rank once for a new request; every execution phase uses this target."""
+        raise NotImplementedError("portfolio strategy must supply weights")
 
     def __init__(
         self,

@@ -15,6 +15,7 @@ from .loader import (
     StrategySourceError,
     WorkspaceStrategySource,
 )
+from .portfolio import PortfolioRequest, PortfolioTarget, PortfolioTargetError, PortfolioWeight
 from .services import (
     DataProvider,
     FundingRateProvider,
@@ -35,6 +36,10 @@ __all__ = [
     "InvalidStrategyError",
     "OpenInterestProvider",
     "ParameterContract",
+    "PortfolioRequest",
+    "PortfolioTarget",
+    "PortfolioTargetError",
+    "PortfolioWeight",
     "Repository",
     "RiskManager",
     "SIGNAL_COLUMNS",

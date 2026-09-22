@@ -2957,6 +2957,59 @@ class _RankingStrategy(_TargetedStrategy):
         return sorted(candidates, key=lambda candidate: candidate.pair, reverse=True)
 
 
+async def test_ranking_lifecycle_waits_for_full_universe_analysis() -> None:
+    from ohlryn.application.live.selection_state import save_selection
+
+    pairs = ("AAA/USDT:USDT", "ZZZ/USDT:USDT")
+    seen = []
+
+    class CrossSectional(_RankingStrategy):
+        async def custom_exit(self, current_time, pair, trade, current_rate):
+            seen.append(
+                tuple(
+                    p
+                    for p in pairs
+                    if not self.dp.get_analyzed_dataframe(p, self.timeframe, current_time).empty
+                )
+            )
+            return False
+
+    frame = candles()
+    venue = ReplayVenue(frame)
+    book = _AlwaysEmpty()
+    store = MemoryTradeStore()
+    await save_selection(
+        store,
+        strategy_id=STRATEGY_ID,
+        captured_at=venue.now,
+        candidates=[],
+        selected=[],
+        universe_snapshot_identity=None,
+    )
+    ledger = LivePositionLedger(store)
+    await ledger.apply_fill(
+        pair=pairs[0],
+        strategy_id=STRATEGY_ID,
+        side=OrderSide.BUY,
+        quantity=1,
+        price=100,
+        at=frame.index[0].to_pydatetime(),
+        order_id="seed",
+        client_order_id="seed",
+    )
+    driver = await _started(
+        venue,
+        frame,
+        book,
+        instruments=pairs,
+        strategy_type=CrossSectional,
+        store=store,
+    )
+    now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
+    await driver.on_tick(_context(venue, book, now, ledger=ledger, store=store))
+    assert seen == [pairs]
+
+
 async def test_start_recovers_the_last_ranking_for_operator_observation() -> None:
     """An upgrade can reconstruct the current cycle before it has saved one."""
 

@@ -341,3 +341,5 @@ ESS, neighbor selection, legacy migration adapters, production strategy catalogs
 and Rust strategy acceleration remain private extensions. See
 [Backtest engine](backtest-engine.md), [Walk-forward search](wfa-search.md) and
 [Trading live](guide/live-trading.md) for mode-specific limits.
+
+Portfolio-wide strategies can opt into [durable portfolio targets](portfolio-rebalance.md).

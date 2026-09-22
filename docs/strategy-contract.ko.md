@@ -319,3 +319,5 @@ cross/isolated margin의 다중 전략·종목 backtest, 공개
 ESS·neighbor selection·legacy migration adapter·production strategy catalog·Rust
 전략 가속은 private extension입니다. 모드별 한계는 [백테스트 엔진](backtest-engine.md),
 [Walk-forward search](wfa-search.md), [라이브 거래](guide/live-trading.md)를 참조하세요.
+
+전체 포트폴리오를 리밸런싱하는 전략은 [영속 target 계약](portfolio-rebalance.md)을 사용한다.

@@ -241,6 +241,9 @@ def test_every_callback_the_contract_has_is_either_driven_or_refused() -> None:
         for name, member in inspect.getmembers(IStrategy, inspect.iscoroutinefunction)
         if not name.startswith("_")
     }
+    # The identity request is synchronous; weight generation may use services.
+    assert inspect.isfunction(IStrategy.portfolio_request)
+    callbacks.add("portfolio_request")
     accounted = set(DRIVEN_CALLBACKS) | set(UNDRIVEN_DECLARATIONS) | plumbing
 
     assert callbacks - accounted == set()

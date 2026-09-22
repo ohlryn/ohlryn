@@ -408,6 +408,11 @@ class LiveStrategyDriver:
         self._selection_selected_candidates: list[Any] = []
         self._selection_universe_snapshot_identity: str | None = None
         self._bind_schedule()
+        from ohlryn.application.live.portfolio import PortfolioRebalancer
+
+        self._portfolio = PortfolioRebalancer(
+            self.strategy_id, self._capital_weight, self.sizing_leverage_for
+        )
 
     @property
     def decision_retention(self) -> timedelta:
@@ -462,7 +467,18 @@ class LiveStrategyDriver:
         await self._report_open_positions(context)
         for strategy in self._strategies:
             await strategy.bot_start()
-        if not selection_known:
+        if self._default_strategy.portfolio_rebalance_enable:
+            if self._override_strategies:
+                raise LiveConfigError("portfolio targets require one strategy configuration")
+            if (
+                self._order_policy is not None
+                and self._order_policy.order_type is not OrderType.MARKET
+            ):
+                raise LiveConfigError("portfolio rebalance requires market execution")
+            if self._stop_loss_placement != "local" or self._take_profit_placement != "local":
+                raise LiveConfigError("portfolio rebalance requires local protective orders")
+            await self._portfolio.restore(context)
+        elif not selection_known:
             await self._recover_selection(context)
 
     async def _restore_selection(self, context: LiveContext) -> bool:
@@ -949,7 +965,25 @@ class LiveStrategyDriver:
         # under the same parameters -- which is the order the backtest applies
         # a schedule in too.
         self._apply_schedule()
+        if self._ranks or self._default_strategy.portfolio_rebalance_enable:
+            # Cross-sectional lifecycle callbacks consume the same universe as
+            # ranking. Never expose a partially published prefix to either.
+            for symbol in self._instrument_ids:
+                self._strategy = self._strategy_by_instrument[symbol]
+                try:
+                    await self._prepare_analysis(symbol)
+                except SpecValidationError:
+                    raise
+                except Exception:
+                    logger.exception("strategy %s universe analysis incomplete", self.strategy_id)
+                    if self._default_strategy.portfolio_rebalance_enable:
+                        return await self._portfolio.incomplete(
+                            context, "universe analysis incomplete"
+                        )
+                    return ()
         await self._mark_open_positions(context)
+        if self._default_strategy.portfolio_rebalance_enable:
+            return await self._portfolio_tick(context)
         commands: list[OrderCommand] = []
         for symbol in self._instrument_ids:
             self._strategy = self._strategy_by_instrument[symbol]
@@ -972,6 +1006,58 @@ class LiveStrategyDriver:
         if self._candidates:
             commands.extend(await self._rank_and_enter(context))
         return tuple(commands)
+
+    async def _portfolio_tick(self, context: LiveContext) -> Sequence[OrderCommand]:
+        from ohlryn.strategy.portfolio import PortfolioTargetError, prepare_portfolio_target
+
+        if not is_order_eligible(self._calendar, self._now):
+            return ()
+        try:
+            target = await prepare_portfolio_target(
+                self._default_strategy,
+                self._now,
+                self._instrument_ids,
+                capital_weight=self._capital_weight,
+            )
+        except PortfolioTargetError as exc:
+            return await self._portfolio.incomplete(context, str(exc))
+        if target is None:
+            return ()
+        self._selection_at = target.request.data_through
+        self._ranked_candidates = [
+            EntryCandidate(
+                pair=w.instrument_id,
+                strategy_id=self.strategy_id,
+                side=w.side,
+                entry_price=0,
+                ranking_data={"weight": w.weight},
+            )
+            for w in target.weights
+        ]
+        self._selection_selected_candidates = list(self._ranked_candidates)
+        for symbol in self._instrument_ids:
+            self._strategy = self._strategy_by_instrument[symbol]
+            self._strategy.portfolio_snapshot = target
+            for closed in context.ledger.take_closed(symbol, self.strategy_id):
+                await self._strategy.after_close_position(
+                    current_time=self._now, pair=symbol, trade=closed
+                )
+            held = context.ledger.position(symbol, self.strategy_id)
+            self._executor.observe(symbol, held)
+            if held is not None:
+                stopped = await self._stop_loss(context, symbol, held)
+                if stopped:
+                    await self._portfolio.halt(
+                        context, target, "protective stop interrupted target"
+                    )
+                    return stopped
+                taken = await self._take_profit(context, symbol, held)
+                if taken:
+                    await self._portfolio.halt(
+                        context, target, "protective profit interrupted target"
+                    )
+                    return taken
+        return await self._portfolio.tick(context, target)
 
     async def _mark_open_positions(self, context: LiveContext) -> None:
         """Snapshot this tick's price for every pair this strategy holds.
@@ -1210,7 +1296,7 @@ class LiveStrategyDriver:
                     }
                     for position in context.ledger.positions_of(self.strategy_id)
                 ],
-                "last_rebalance": None,
+                "last_rebalance": self._portfolio.state,
             },
         }
 
@@ -1499,6 +1585,24 @@ class LiveStrategyDriver:
         newest = held.candles[-1]
         opened = newest["open_time"] if isinstance(newest, Mapping) else newest.open_time
         return _as_utc(opened) >= forming - step
+
+    async def _prepare_analysis(self, symbol: str) -> None:
+        provider, view = self._provider, self._view
+        if provider is None or view is None:
+            raise LiveConfigError("the live driver was ticked before it was started")
+        for timeframe in self._requirements.timeframes:
+            step = parse_timeframe(timeframe)
+            if not self._is_current(symbol, step):
+                await provider.refresh(symbol, step)
+                self._asked_during[(symbol, step)] = _candle_start(self._now, step)
+        raw = view.load_ohlcv_data(symbol, self._requirements.primary_timeframe)
+        if raw.empty:
+            raise LiveConfigError(f"universe analysis missing for {symbol}")
+        if self._default_strategy.portfolio_rebalance_enable and _as_utc(raw.index[-1]) < (
+            _candle_start(self._now, self._candle) - self._candle
+        ):
+            raise LiveConfigError(f"portfolio universe has stale candles for {symbol}")
+        await self._publish_analysis(symbol, view, raw, _as_utc(raw.index[-1]))
 
     async def _instrument_tick(
         self,
