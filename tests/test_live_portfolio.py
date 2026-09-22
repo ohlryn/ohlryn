@@ -739,3 +739,132 @@ async def test_corrupt_execution_checkpoint_refuses_start():
     with pytest.raises(PortfolioTargetError, match="checkpoint"):
         await run.start()
     assert run.commands == []
+
+
+async def test_off_schedule_start_exposes_target_but_does_not_trade(monkeypatch):
+    monkeypatch.setattr(
+        PortfolioStrategy, "portfolio_rebalance_due", lambda self, now: False, raising=False
+    )
+    run = Run()
+    await run.seed("OLD/USDT:USDT", 2)
+    await run.seed(PAIRS[0], 3)
+    await run.start()
+    for _ in range(20):
+        await run.tick()
+    observation = run.driver.operator_observation(run.context())["selection"]
+    assert len(observation["selected"]) == 10
+    assert not run.commands
+    assert run.driver._portfolio.state is None
+    await run.start()
+    for _ in range(3):
+        await run.tick()
+    assert not run.commands
+
+
+async def test_running_transaction_resumes_off_schedule_and_complete_does_not_reopen(monkeypatch):
+    run = Run()
+    await run.start()
+    await run.tick()
+    await run.tick()
+    assert len(run.commands) == 1
+    monkeypatch.setattr(PortfolioStrategy, "portfolio_rebalance_due", lambda self, now: False)
+    await run.start()
+    for _ in range(20):
+        await run.tick()
+    assert run.driver._portfolio.state["status"] == "COMPLETE"
+    assert len(run.commands) == 10
+    await run.start()
+    for _ in range(3):
+        await run.tick()
+    assert len(run.commands) == 10
+
+
+async def test_off_schedule_preview_becomes_executable_when_rebalance_is_due(monkeypatch):
+    monkeypatch.setattr(PortfolioStrategy, "portfolio_rebalance_due", lambda self, now: False)
+    run = Run()
+    await run.start()
+    await run.tick()
+    preview = run.driver._default_strategy.portfolio_snapshot
+    assert not run.commands
+    monkeypatch.setattr(PortfolioStrategy, "portfolio_rebalance_due", lambda self, now: True)
+    for _ in range(20):
+        await run.tick()
+    assert run.driver._portfolio.state["status"] == "COMPLETE"
+    assert run.driver._portfolio.state["target_id"] == preview.identity
+    assert len(run.commands) == 10
+
+
+@pytest.mark.parametrize("protection", ["stop", "profit"])
+async def test_completed_cycle_keeps_protection_without_refilling_after_restart(
+    monkeypatch, protection
+):
+    from ohlryn.models.trade import TakeProfitRequest
+
+    run = Run()
+    await run.start()
+    for _ in range(20):
+        await run.tick()
+    target_id = run.driver._portfolio.state["target_id"]
+    assert len(run.commands) == 10
+
+    async def protect(self, **kwargs):
+        if kwargs["trade"].pair != PAIRS[0]:
+            return None
+        return 101.0 if protection == "stop" else TakeProfitRequest(price=99.0)
+
+    monkeypatch.setattr(
+        PortfolioStrategy,
+        "custom_stop_loss" if protection == "stop" else "custom_take_profit",
+        protect,
+    )
+    monkeypatch.setattr(PortfolioStrategy, "portfolio_rebalance_due", lambda self, now: False)
+    await run.tick()
+    assert run.commands[-1].tag == ("stop_loss" if protection == "stop" else "take_profit")
+    assert run.ledger.position(PAIRS[0], "portfolio") is None
+    await run.start()
+    for _ in range(20):
+        await run.tick()
+    assert len(run.commands) == 11
+    assert run.driver._portfolio.state["target_id"] == target_id
+
+
+async def test_restart_target_validation_failure_does_not_disable_protection(monkeypatch):
+    run = Run()
+    await run.start()
+    for _ in range(20):
+        await run.tick()
+    original = PortfolioStrategy.portfolio_request
+    monkeypatch.setattr(
+        PortfolioStrategy,
+        "portfolio_request",
+        lambda self, *args: replace(original(self, *args), data_fingerprint="corrected"),
+    )
+
+    async def stop(self, **kwargs):
+        return 101.0 if kwargs["trade"].pair == PAIRS[0] else None
+
+    monkeypatch.setattr(PortfolioStrategy, "custom_stop_loss", stop)
+    await run.start()
+    await run.tick()
+    assert run.commands[-1].tag == "stop_loss"
+    assert run.ledger.position(PAIRS[0], "portfolio") is None
+    assert len(run.commands) == 11
+
+
+async def test_universe_analysis_failure_keeps_owned_position_protection(monkeypatch):
+    run = Run()
+    await run.start()
+    for _ in range(20):
+        await run.tick()
+
+    async def broken(*args):
+        raise RuntimeError("candle refresh failed")
+
+    async def stop(self, **kwargs):
+        return 101.0 if kwargs["trade"].pair == PAIRS[0] else None
+
+    monkeypatch.setattr(run.driver, "_prepare_analysis", broken)
+    monkeypatch.setattr(PortfolioStrategy, "custom_stop_loss", stop)
+    await run.tick()
+    assert run.commands[-1].tag == "stop_loss"
+    assert run.ledger.position(PAIRS[0], "portfolio") is None

@@ -32,6 +32,7 @@ class PortfolioRequest:
     long_count: int
     short_count: int
     deadband: float
+    next_rebalance_at: datetime | None = None
 
     def __post_init__(self) -> None:
         for instant in (self.signal_at, self.data_through):
@@ -41,6 +42,15 @@ class PortfolioRequest:
                 or instant.utcoffset() is None
             ):
                 raise PortfolioTargetError("portfolio timestamps must be timezone aware")
+        if self.next_rebalance_at is not None and (
+            not isinstance(self.next_rebalance_at, datetime)
+            or self.next_rebalance_at.tzinfo is None
+            or self.next_rebalance_at.utcoffset() is None
+            or self.next_rebalance_at <= self.data_through
+        ):
+            raise PortfolioTargetError(
+                "next rebalance must be timezone aware and after signal availability"
+            )
         if self.data_through <= self.signal_at:
             raise PortfolioTargetError("portfolio data must include the closed signal bar")
         if not self.revision or not self.data_fingerprint:
@@ -56,11 +66,17 @@ class PortfolioRequest:
             raise PortfolioTargetError("portfolio deadband must be in [0, 1)")
 
     def document(self) -> dict[str, Any]:
-        return {
+        document = {
             **asdict(self),
             "signal_at": self.signal_at.isoformat(),
             "data_through": self.data_through.isoformat(),
         }
+        # Keep existing v1 targets readable with their original identity.
+        if self.next_rebalance_at is None:
+            document.pop("next_rebalance_at")
+        else:
+            document["next_rebalance_at"] = self.next_rebalance_at.isoformat()
+        return document
 
 
 @dataclass(frozen=True)
@@ -122,6 +138,8 @@ class PortfolioTarget:
             request = dict(document["request"])
             for key in ("signal_at", "data_through"):
                 request[key] = datetime.fromisoformat(request[key])
+            if request.get("next_rebalance_at") is not None:
+                request["next_rebalance_at"] = datetime.fromisoformat(request["next_rebalance_at"])
             return cls(
                 document["strategy_id"],
                 PortfolioRequest(**request),
@@ -158,6 +176,7 @@ async def prepare_portfolio_target(
             {
                 "strategy_revision": request.revision,
                 "capital_weight": float(capital_weight),
+                "instrument_ids": sorted(instrument_ids),
             }
         ),
     )
@@ -171,6 +190,18 @@ async def prepare_portfolio_target(
             current = PortfolioTarget.parse(stored)
             if current.strategy_id != strategy.strategy_id:
                 raise PortfolioTargetError("saved portfolio belongs to a different strategy")
+    if (
+        current is not None
+        and (
+            current.request.signal_at == request.signal_at
+            or (
+                current.request.next_rebalance_at is not None
+                and current_time < current.request.next_rebalance_at
+            )
+        )
+        and current.request != request
+    ):
+        raise PortfolioTargetError("input or contract changed during an established cycle")
     if current is None or current.request != request:
         weights = tuple(await strategy.portfolio_weights(request, instrument_ids))
         current = PortfolioTarget(str(strategy.strategy_id), request, weights)

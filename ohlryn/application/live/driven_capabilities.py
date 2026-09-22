@@ -61,6 +61,7 @@ DRIVEN_CALLBACKS: tuple[str, ...] = (
     "rank_candidates",
     "portfolio_request",
     "portfolio_weights",
+    "portfolio_rebalance_due",
     "get_entry_order",
     "get_exit_order",
     "get_adjust_order",

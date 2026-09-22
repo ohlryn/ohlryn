@@ -10,13 +10,24 @@ Request는 닫힌 signal bar, code/config revision, data fingerprint와 data-thr
 필요한 long/short 개수, 상대 수량 deadband를 식별한다. 첫 signal 전에는 `None`을
 반환한다. 양수 weight의 합은 1이며 중복 없이 정확한 슬롯 수를 채워야 한다.
 전체 유니버스를 분석한 뒤 request를 계산하고, signal 이후 데이터는 identity에서
-제외한다. 엔진은 capital allocation도 revision에 포함한다.
+제외한다. 엔진은 capital allocation과 instrument universe도 revision에 포함한다.
+일정 변경에도 cycle 경계를 보존하려면 선택적 `next_rebalance_at`을 지정한다.
 
 `portfolio.target.v1:{strategy_id}`에 주문 전 불변 목표를 저장한다. 같은 request는
-재랭킹하지 않고 저장된 weight를 복구한다. signal/revision/data가 바뀌면 새 목표다.
+재랭킹하지 않고 저장된 weight를 복구한다. 같은 signal이거나 저장된
+`next_rebalance_at` 이전에 request가 바뀌면 목표를 교체하지 않고 거부한다.
+재기동에서는 code/config/universe/닫힌 signal 데이터를 다시 검증한다.
+다음 cycle에서는 새 목표를 만들 수 있다.
 `portfolio_snapshot`이 전략에 바인딩된다. 이 모드에서는 개별 signal entry/exit,
 `rank_candidates`, `custom_exit`, `adjust_trade_position` 대신 portfolio가 diff를
-실행한다. 손절, 익절, 강제 청산, 계좌 risk 정책은 계속 적용한다.
+실행한다. 손절, 익절, 강제 청산, 계좌 risk 정책은 계속 적용한다. target 검증이나
+유니버스 분석 실패도 기존 포지션의 손절·익절을 중단하지 않는다.
+
+`portfolio_rebalance_due(current_time)`를 구현해 새 transaction 시작일을 제한한다.
+기본값은 기존 전략과 호환되는 `True`다. `False`이면 관측용 target은 준비하지만
+새 청산·축소·진입·증액 transaction은 시작하지 않는다. 이미 시작된 같은 target의
+transaction은 복구할 수 있고, 완료·보호 중단 target은 자동 보충하지 않는다.
+수동 진입은 이 일정 판정과 별개로 기존 명시적 운영 제어를 사용한다.
 
 라이브 예산은 `account.total_equity * capital_weight`를 한 번 계산한다. 이미 포함된
 미실현손익을 다시 더하지 않는다. 가용 증거금과 risk entry scale에 맞춰 모든 슬롯을

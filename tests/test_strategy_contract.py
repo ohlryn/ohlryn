@@ -99,6 +99,7 @@ def test_public_callback_and_class_attribute_surface_is_complete():
         "long_entry_target",
         "rank_candidates",
         "portfolio_request",
+        "portfolio_rebalance_due",
         "portfolio_weights",
         "short_entry_target",
     }

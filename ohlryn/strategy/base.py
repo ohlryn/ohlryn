@@ -63,6 +63,10 @@ class IStrategy(ABC):
         """Identify a closed signal cycle after the full universe is analyzed."""
         return None
 
+    def portfolio_rebalance_due(self, current_time: datetime) -> bool:
+        """Whether a new portfolio transaction may start; existing ones can resume."""
+        return True
+
     async def portfolio_weights(
         self, request: PortfolioRequest, instrument_ids: tuple[str, ...]
     ) -> tuple[PortfolioWeight, ...]:

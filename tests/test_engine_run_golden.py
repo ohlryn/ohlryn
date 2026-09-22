@@ -104,12 +104,14 @@ _CASES: dict[str, dict[str, object]] = {
 # Every data/*.jsonl byte is unchanged; only source/content fingerprints move.
 # Q15 portfolio callbacks change inherited source identity only. Baseline archive
 # comparison confirms all five cases retain byte-identical data/*.jsonl.
+# Q15 cycle admission callback: baseline 1994f684 archive comparison again
+# confirms byte-identical datasets for every case; manifest identity alone moves.
 _EXPECTED_DIGESTS: dict[str, str] = {
-    "contract_multiplier": "b8090dfe6b9b2a46d2ec94db5efac30ea8b9695b20d5cfd0e05bf9ef6bb3a408",
-    "levered_liquidation": "0f7b055067f96cc793aeb5a78ed55dd867c62e928f78d0d9452d482d676c233b",
-    "scale_in": "5f79a5af26846ace848ceda26d37d36d1f6b523890ef61dc51406cca3ae1bd8d",
-    "short_round_trip": "590ab52b1df45c07314deab7fcacd8d49ec9bda6e60dd39f2c359ecf111d7ea0",
-    "signal_entry_and_exit": "3700f5225e555075ced3232bcd0c4f1f3f2e41469fcc77a6508fbd0fdecba8da",
+    "contract_multiplier": "19898e2480ef203013e5a5d219546ddd8b0bfb81617295b42abe4b05878bee75",
+    "levered_liquidation": "52a52aaf730df8a1e22281f724a30686a16f0b3d8943be06d075af8f87770170",
+    "scale_in": "294fff6678d2c96e4d7da36907fc24212f3ab1e5831c2a834fe167430724b8eb",
+    "short_round_trip": "f38157c57a785e10d3f052381169c9972339a92c4e4862e0accd59422223063c",
+    "signal_entry_and_exit": "c5daf85ef4809b0616dc22a67072e4fd1f6c66979d0a9fe2fda2813d006fae7b",
 }
 
 

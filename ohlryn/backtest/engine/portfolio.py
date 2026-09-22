@@ -129,6 +129,10 @@ async def rebalance_portfolios(
                     state.update(status="INCOMPLETE", halted=True)
                     await engine.repository.set_kv(key, state)
             continue
+        if (
+            state is None or state["target_id"] != target.identity
+        ) and not strategy.portfolio_rebalance_due(now):
+            continue
         risk_scale = engine.risk_manager.get_entry_scale(sid, now) if engine.risk_manager else 1.0
         if (
             risk_scale <= 0

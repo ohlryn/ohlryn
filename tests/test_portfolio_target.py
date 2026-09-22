@@ -25,6 +25,7 @@ async def test_a_restart_reuses_the_durable_target_without_ranking_again():
         long_count=5,
         short_count=5,
         deadband=0.05,
+        next_rebalance_at=datetime(2026, 10, 6, tzinfo=UTC),
     )
 
     class Strategy:
@@ -47,16 +48,38 @@ async def test_a_restart_reuses_the_durable_target_without_ranking_again():
     assert restored == first
     assert len(restored.weights) == 10
     assert calls == [pairs]
-    for change in ({"revision": "v2"}, {"data_fingerprint": "corrected-data"}):
+    for change in (
+        {"revision": "v2"},
+        {"data_fingerprint": "corrected-data"},
+        {
+            "signal_at": datetime(2026, 9, 22, tzinfo=UTC),
+            "data_through": datetime(2026, 9, 23, tzinfo=UTC),
+        },
+    ):
         request = replace(request, **change)
-        changed = await prepare_portfolio_target(Strategy(), request.data_through, pairs)
-        assert changed.identity != restored.identity
-        restored = changed
-    assert len(calls) == 3
-    with pytest.raises(PortfolioTargetError, match="fewer or different slots"):
+        with pytest.raises(PortfolioTargetError, match="established cycle"):
+            await prepare_portfolio_target(Strategy(), request.data_through, pairs)
+        assert await store.get_kv("portfolio.target.v1:portfolio") == first.document()
+    assert len(calls) == 1
+    with pytest.raises(PortfolioTargetError, match="established cycle"):
         await prepare_portfolio_target(
             Strategy(), request.data_through, pairs[:-1], capital_weight=0.9
         )
     await store.set_kv("portfolio.target.v1:portfolio", {"version": 7})
     with pytest.raises(PortfolioTargetError, match="invalid saved"):
         await prepare_portfolio_target(Strategy(), request.data_through, pairs)
+
+
+@pytest.mark.parametrize("next_at", [datetime(2026, 9, 22), datetime(2026, 9, 22, tzinfo=UTC)])
+def test_next_rebalance_boundary_must_follow_signal_availability(next_at):
+    with pytest.raises(PortfolioTargetError, match="next rebalance"):
+        PortfolioRequest(
+            datetime(2026, 9, 21, tzinfo=UTC),
+            "v1",
+            "data",
+            datetime(2026, 9, 22, tzinfo=UTC),
+            5,
+            5,
+            0.05,
+            next_rebalance_at=next_at,
+        )

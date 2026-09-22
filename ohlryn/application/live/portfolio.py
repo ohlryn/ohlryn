@@ -172,15 +172,21 @@ class PortfolioRebalancer:
             raise PortfolioTargetError(f"target/order below exchange minimum for {symbol}")
         return rounded
 
-    async def tick(self, context: LiveContext, target: PortfolioTarget) -> tuple[SubmitOrder, ...]:
+    async def tick(
+        self, context: LiveContext, target: PortfolioTarget, *, allow_start: bool = True
+    ) -> tuple[SubmitOrder, ...]:
         try:
-            return await self._tick(context, target)
+            return await self._tick(context, target, allow_start=allow_start)
         except (PortfolioTargetError, LiveError, OSError, TimeoutError) as exc:
             return await self.incomplete(context, str(exc))
 
-    async def _tick(self, context: LiveContext, target: PortfolioTarget) -> tuple[SubmitOrder, ...]:
+    async def _tick(
+        self, context: LiveContext, target: PortfolioTarget, *, allow_start: bool
+    ) -> tuple[SubmitOrder, ...]:
         await self.restore(context)
         state = self.state
+        if not allow_start and (state is None or state.get("target_id") != target.identity):
+            return ()
         risk_scale = (
             1.0 if context.entry_scales is None else context.entry_scales.get(self.strategy_id, 0.0)
         )

@@ -104,3 +104,39 @@ async def test_second_cycle_closes_exclusions_and_flips_before_reusing_profit(ri
     assert state["status"] == "COMPLETE"
     assert state["budget"] == pytest.approx((1000 + 90 * risk_scale) * 0.9)
     assert state["scale"] == risk_scale
+
+
+async def test_off_schedule_backtest_prepares_selection_without_opening(monkeypatch):
+    monkeypatch.setattr(RotatingPortfolio, "portfolio_rebalance_due", lambda self, now: False)
+    sessions = dict.fromkeys(PAIRS, "always_open")
+    source = Frames(
+        start_date=EPOCH,
+        end_date=EPOCH + timedelta(hours=6),
+        data_dir="/nonexistent",
+        market_type="crypto",
+        exchange="fixture",
+        pair_session_map=sessions,
+    )
+    engine = Backtester(
+        EPOCH,
+        EPOCH + timedelta(hours=6),
+        [
+            StrategyRun(
+                "1h", list(PAIRS), RotatingPortfolio, strategy_id="portfolio", capital_weight=0.9
+            )
+        ],
+        data_dir="/nonexistent",
+        market_type="crypto",
+        exchange="fixture",
+        initial_capital=1000,
+        commission_rate=0,
+        slippage_rate=0,
+        margin_mode="isolated",
+        maintenance_margin_rate=0.01,
+        apply_funding_fee=False,
+        pair_session_map=sessions,
+        data_provider=source,
+    )
+    trades, _ = await engine.run_async()
+    assert engine.strategy_map[(PAIRS[0], "portfolio")].portfolio_snapshot is not None
+    assert trades == []

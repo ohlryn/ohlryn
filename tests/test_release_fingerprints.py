@@ -273,10 +273,11 @@ def test_the_documents_schedule_is_attested_instead_of_a_class_default(tmp_path:
 #: The parent source reproduces the old values; hashing rules, config, schedule,
 #: data and execution fingerprints are unchanged.
 #: Q15 portfolio callbacks change inherited source/semantic identity only.
+#: Q15 cycle admission callback: source/semantic change; all other fields match 1994f684.
 _GOLDEN = {
-    "semantic_fingerprint": "8e61903ee92736c2564948ecd54397aadcf1b69bbd2afc0dec39f1200ec4ab34",
+    "semantic_fingerprint": "78a7b2d733dc0cb609b814b90661160ab01002353132e89d06c7d9d131b4406b",
     "strategy_source_fingerprint": (
-        "869a1e9279fc1d6cadef7104cc5faf833a835c33adcac43c9ee4a6643fb87975"
+        "c6493aacb99e2828d3304b54f0dff3d06eea7d5a0b9c4b5911924d5651bb8fcb"
     ),
     "strategy_config_fingerprint": (
         "f9ada28c9792822c0d2066338deff0f4dfa8ec7f5d9e107e5a6242a2e6eed5ff"

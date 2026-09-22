@@ -77,7 +77,11 @@ _STRATEGY_CALLBACK_GROUPS = {
     ),
     "strategy.callback.grid": ("grid_entries",),
     "strategy.callback.ranking": ("rank_candidates",),
-    "strategy.callback.portfolio": ("portfolio_request", "portfolio_weights"),
+    "strategy.callback.portfolio": (
+        "portfolio_request",
+        "portfolio_weights",
+        "portfolio_rebalance_due",
+    ),
 }
 
 

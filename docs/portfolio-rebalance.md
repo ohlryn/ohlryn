@@ -12,15 +12,27 @@ Return `None` before the first eligible signal. Weights must be positive, sum to
 one, cover exactly those counts, and name distinct analyzed instruments. Publish
 the entire universe before computing this request. Include every effective
 strategy parameter and every ranking input in the identity; do not include data
-after the signal bar. The engine also includes capital allocation in the revision.
+after the signal bar. The engine also includes capital allocation and the instrument
+universe in the revision. Set optional `next_rebalance_at` to the next cycle boundary
+when a cycle must remain fixed even if its schedule changes.
 
 `portfolio.target.v1:{strategy_id}` stores the immutable target before any order.
 The same request restores the saved weights without calling `portfolio_weights`.
-A new signal, revision, or data fingerprint creates a new target. The strategy's
-`portfolio_snapshot` exposes the bound target to its callbacks. Independent signal
+A changed request for the same signal, or before the saved `next_rebalance_at`,
+is rejected without replacing the target. Validate code, configuration, universe
+and closed signal data again on restart. A later cycle can admit a new target.
+The strategy's `portfolio_snapshot` exposes the bound target to its callbacks. Independent signal
 entries/exits, `rank_candidates`, `custom_exit`, and `adjust_trade_position` do not
 drive execution in this mode; the portfolio owns their diff. Stop loss, take
-profit, liquidation, and account risk controls still apply.
+profit, liquidation, and account risk controls still apply, including when target
+validation or universe analysis fails.
+
+Override `portfolio_rebalance_due(current_time)` to restrict when a new transaction
+may start; its default is `True` for existing strategies. A false result still
+prepares the target for observation, but creates no new close/reduce/open/increase
+transaction. An existing transaction for that target can resume, and completed or
+halted targets remain protected from automatic refills. The schedule gate does
+not authorize an operator order; manual entry uses the existing explicit controls.
 
 Live snapshots `account.total_equity * capital_weight` once, then uniformly
 scales all slots to available margin and the risk entry scale. Unrealized PnL is

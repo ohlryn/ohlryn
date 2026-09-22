@@ -977,9 +977,9 @@ class LiveStrategyDriver:
                 except Exception:
                     logger.exception("strategy %s universe analysis incomplete", self.strategy_id)
                     if self._default_strategy.portfolio_rebalance_enable:
-                        return await self._portfolio.incomplete(
-                            context, "universe analysis incomplete"
-                        )
+                        await self._portfolio.incomplete(context, "universe analysis incomplete")
+                        await self._mark_open_positions(context)
+                        return await self._portfolio_protection(context)
                     return ()
         await self._mark_open_positions(context)
         if self._default_strategy.portfolio_rebalance_enable:
@@ -1020,9 +1020,10 @@ class LiveStrategyDriver:
                 capital_weight=self._capital_weight,
             )
         except PortfolioTargetError as exc:
-            return await self._portfolio.incomplete(context, str(exc))
+            await self._portfolio.incomplete(context, str(exc))
+            return await self._portfolio_protection(context)
         if target is None:
-            return ()
+            return await self._portfolio_protection(context)
         self._selection_at = target.request.data_through
         self._ranked_candidates = [
             EntryCandidate(
@@ -1035,9 +1036,25 @@ class LiveStrategyDriver:
             for w in target.weights
         ]
         self._selection_selected_candidates = list(self._ranked_candidates)
+        for strategy in self._strategy_by_instrument.values():
+            strategy.portfolio_snapshot = target
+        protection = await self._portfolio_protection(context, target)
+        if protection:
+            return protection
+        return await self._portfolio.tick(
+            context, target, allow_start=self._default_strategy.portfolio_rebalance_due(self._now)
+        )
+
+    async def _portfolio_protection(
+        self, context: LiveContext, target=None
+    ) -> Sequence[OrderCommand]:
+        # Target admission must never disable protection of existing exposure.
+        if target is None and self._portfolio.state and self._portfolio.state.get("target"):
+            from ohlryn.strategy.portfolio import PortfolioTarget
+
+            target = PortfolioTarget.parse(self._portfolio.state["target"])
         for symbol in self._instrument_ids:
             self._strategy = self._strategy_by_instrument[symbol]
-            self._strategy.portfolio_snapshot = target
             for closed in context.ledger.take_closed(symbol, self.strategy_id):
                 await self._strategy.after_close_position(
                     current_time=self._now, pair=symbol, trade=closed
@@ -1047,17 +1064,19 @@ class LiveStrategyDriver:
             if held is not None:
                 stopped = await self._stop_loss(context, symbol, held)
                 if stopped:
-                    await self._portfolio.halt(
-                        context, target, "protective stop interrupted target"
-                    )
+                    if target is not None:
+                        await self._portfolio.halt(
+                            context, target, "protective stop interrupted target"
+                        )
                     return stopped
                 taken = await self._take_profit(context, symbol, held)
                 if taken:
-                    await self._portfolio.halt(
-                        context, target, "protective profit interrupted target"
-                    )
+                    if target is not None:
+                        await self._portfolio.halt(
+                            context, target, "protective profit interrupted target"
+                        )
                     return taken
-        return await self._portfolio.tick(context, target)
+        return ()
 
     async def _mark_open_positions(self, context: LiveContext) -> None:
         """Snapshot this tick's price for every pair this strategy holds.

@@ -95,7 +95,7 @@ strategy 'demo-momentum' -> MomentumStrategy
   calendar always_open
   decides on closed candles only
   effective primary orders follow the strategy OrderSpec (existing driver default)
-  driver runs calculate_indicators, calculate_entry_trend, calculate_exit_trend, bot_start, bot_end, confirm_trade_entry, custom_stake_amount, custom_exit, custom_stop_loss, custom_take_profit, after_close_position, adjust_trade_position, long_entry_target, short_entry_target, grid_entries, rank_candidates, portfolio_request, portfolio_weights, get_entry_order, get_exit_order, get_adjust_order
+  driver runs calculate_indicators, calculate_entry_trend, calculate_exit_trend, bot_start, bot_end, confirm_trade_entry, custom_stake_amount, custom_exit, custom_stop_loss, custom_take_profit, after_close_position, adjust_trade_position, long_entry_target, short_entry_target, grid_entries, rank_candidates, portfolio_request, portfolio_weights, portfolio_rebalance_due, get_entry_order, get_exit_order, get_adjust_order
   driver refuses nothing it is asked
 strategy 'demo-momentum': no verified run named; cannot open orders
 orders: disabled
