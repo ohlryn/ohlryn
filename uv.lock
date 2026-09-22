@@ -1375,7 +1375,9 @@ name = "ohlryn"
 version = "0.0.1a0"
 source = { editable = "." }
 dependencies = [
+    { name = "jsonschema" },
     { name = "numpy" },
+    { name = "packaging" },
     { name = "pandas" },
     { name = "pandas-market-calendars" },
     { name = "pyarrow" },
@@ -1431,6 +1433,7 @@ requires-dist = [
     { name = "httpx", marker = "extra == 'download'", specifier = ">=0.28,<1" },
     { name = "httpx", marker = "extra == 'test'", specifier = ">=0.28,<1" },
     { name = "httpx2", marker = "extra == 'test'", specifier = ">=2,<3" },
+    { name = "jsonschema", specifier = ">=4.22,<5" },
     { name = "jsonschema", marker = "extra == 'test'", specifier = ">=4.22,<5" },
     { name = "mkdocs", marker = "extra == 'docs'", specifier = ">=1.6,<2" },
     { name = "mkdocs-material", marker = "extra == 'docs'", specifier = ">=9,<10" },
@@ -1439,6 +1442,7 @@ requires-dist = [
     { name = "numpy", specifier = ">=2,<3" },
     { name = "orjson", marker = "extra == 'live'", specifier = ">=3.11,<4" },
     { name = "orjson", marker = "extra == 'test'", specifier = ">=3.11,<4" },
+    { name = "packaging", specifier = ">=24,<27" },
     { name = "pandas", specifier = ">=3,!=3.0.4,<4" },
     { name = "pandas-market-calendars", specifier = ">=5,<6" },
     { name = "pip", marker = "extra == 'test'", specifier = ">=25,<26" },

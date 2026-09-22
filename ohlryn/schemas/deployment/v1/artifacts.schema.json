@@ -1,0 +1,463 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ohlryn.dev/schemas/deployment/v1/artifacts.schema.json",
+  "$defs": {
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "target": {
+      "type": "object",
+      "properties": {
+        "implementation_name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "implementation_version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "os_name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "platform_machine": {
+          "type": "string",
+          "minLength": 1
+        },
+        "platform_release": {
+          "type": "string",
+          "minLength": 1
+        },
+        "platform_system": {
+          "type": "string",
+          "minLength": 1
+        },
+        "platform_version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "python_full_version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "platform_python_implementation": {
+          "type": "string",
+          "minLength": 1
+        },
+        "python_version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sys_platform": {
+          "type": "string",
+          "minLength": 1
+        },
+        "abi": {
+          "type": "string",
+          "minLength": 1
+        },
+        "platform": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "implementation_name",
+        "implementation_version",
+        "os_name",
+        "platform_machine",
+        "platform_release",
+        "platform_system",
+        "platform_version",
+        "python_full_version",
+        "platform_python_implementation",
+        "python_version",
+        "sys_platform",
+        "abi",
+        "platform"
+      ],
+      "additionalProperties": false
+    },
+    "file": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      },
+      "required": [
+        "path",
+        "sha256"
+      ],
+      "additionalProperties": false
+    },
+    "engine": {
+      "type": "object",
+      "properties": {
+        "git_ref": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "wheel": {
+          "$ref": "#/$defs/file"
+        }
+      },
+      "required": [
+        "git_ref",
+        "wheel"
+      ],
+      "additionalProperties": false
+    },
+    "package": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+        },
+        "version": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "name",
+        "version",
+        "source"
+      ],
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "properties": {
+            "source": {
+              "const": "https://pypi.org/simple"
+            },
+            "version": {
+              "pattern": "^==[^*\\s]+$"
+            }
+          }
+        },
+        {
+          "properties": {
+            "source": {
+              "pattern": "^git\\+(https|ssh)://[^\\s]+@[0-9a-f]{40}$"
+            },
+            "version": {
+              "const": ""
+            }
+          }
+        }
+      ]
+    },
+    "materialization-receipt": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "materialization-receipt"
+        },
+        "schema_version": {
+          "const": 1
+        },
+        "capsule_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "dependency_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "engine": {
+          "$ref": "#/$defs/engine"
+        },
+        "target": {
+          "$ref": "#/$defs/target"
+        },
+        "installed": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/package"
+          }
+        },
+        "launcher_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      },
+      "required": [
+        "kind",
+        "schema_version",
+        "capsule_digest",
+        "dependency_digest",
+        "engine",
+        "target",
+        "installed",
+        "launcher_sha256",
+        "digest"
+      ],
+      "additionalProperties": false
+    },
+    "files": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {
+        "$ref": "#/$defs/sha256"
+      },
+      "propertyNames": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "dependencies": {
+      "type": "object",
+      "properties": {
+        "schema_version": {
+          "const": 1
+        },
+        "target": {
+          "$ref": "#/$defs/target"
+        },
+        "extras": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+          },
+          "minItems": 0,
+          "uniqueItems": true
+        },
+        "packages": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/package"
+          },
+          "minItems": 0,
+          "uniqueItems": true
+        },
+        "dependency_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "uv_version": {
+          "type": "string",
+          "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+        },
+        "lock": {
+          "$ref": "#/$defs/file"
+        },
+        "export": {
+          "$ref": "#/$defs/file"
+        }
+      },
+      "required": [
+        "schema_version",
+        "target",
+        "extras",
+        "packages",
+        "dependency_digest",
+        "uv_version",
+        "lock",
+        "export"
+      ],
+      "additionalProperties": false
+    },
+    "source": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "git"
+            },
+            "git_ref": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$"
+            },
+            "roots": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "minItems": 1,
+              "uniqueItems": true
+            },
+            "files": {
+              "$ref": "#/$defs/files"
+            }
+          },
+          "required": [
+            "kind",
+            "git_ref",
+            "roots",
+            "files"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "wheel"
+            },
+            "wheel": {
+              "$ref": "#/$defs/file"
+            }
+          },
+          "required": [
+            "kind",
+            "wheel"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "runtime-capsule": {
+      "type": "object",
+      "properties": {
+        "schema_version": {
+          "const": 1
+        },
+        "digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "kind": {
+          "const": "runtime-capsule"
+        },
+        "engine": {
+          "$ref": "#/$defs/engine"
+        },
+        "dependencies": {
+          "$ref": "#/$defs/dependencies"
+        },
+        "source": {
+          "$ref": "#/$defs/source"
+        },
+        "documents": {
+          "$ref": "#/$defs/files"
+        },
+        "bootstrap": {
+          "$ref": "#/$defs/files"
+        }
+      },
+      "required": [
+        "schema_version",
+        "digest",
+        "kind",
+        "engine",
+        "dependencies",
+        "source",
+        "documents",
+        "bootstrap"
+      ],
+      "additionalProperties": false
+    },
+    "verified-run-attestation": {
+      "type": "object",
+      "properties": {
+        "schema_version": {
+          "const": 1
+        },
+        "digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "kind": {
+          "const": "verified-run-attestation"
+        },
+        "capsule_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "engine": {
+          "$ref": "#/$defs/engine"
+        },
+        "source_fingerprint": {
+          "$ref": "#/$defs/sha256"
+        },
+        "resolved_spec_fingerprint": {
+          "$ref": "#/$defs/sha256"
+        },
+        "run_files": {
+          "$ref": "#/$defs/files"
+        },
+        "run_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "verified_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+        },
+        "verification_schema_version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "schema_version",
+        "digest",
+        "kind",
+        "capsule_digest",
+        "engine",
+        "source_fingerprint",
+        "resolved_spec_fingerprint",
+        "run_files",
+        "run_digest",
+        "verified_at",
+        "verification_schema_version"
+      ],
+      "additionalProperties": false
+    },
+    "deployment-candidate": {
+      "type": "object",
+      "properties": {
+        "schema_version": {
+          "const": 1
+        },
+        "digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "kind": {
+          "const": "deployment-candidate"
+        },
+        "capsule": {
+          "$ref": "#/$defs/runtime-capsule"
+        },
+        "attestation": {
+          "$ref": "#/$defs/verified-run-attestation"
+        }
+      },
+      "required": [
+        "schema_version",
+        "digest",
+        "kind",
+        "capsule",
+        "attestation"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "oneOf": [
+    {
+      "$ref": "#/$defs/runtime-capsule"
+    },
+    {
+      "$ref": "#/$defs/verified-run-attestation"
+    },
+    {
+      "$ref": "#/$defs/deployment-candidate"
+    },
+    {
+      "$ref": "#/$defs/materialization-receipt"
+    }
+  ]
+}

@@ -18,6 +18,8 @@ classifiers = [
   "Topic :: Office/Business :: Financial :: Investment",
 ]
 dependencies = [
+  "jsonschema>=4.22,<5",
+  "packaging>=24,<27",
   "numpy>=2,<3",
   "pandas>=3,<4,!=3.0.4",
   "pandas_market_calendars>=5,<6",

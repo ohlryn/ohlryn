@@ -1,0 +1,5 @@
+{
+  "prototype_only": true,
+  "strategy": "StandaloneSample",
+  "purpose": "Q0 exact-import fixture; not a deployable trading configuration"
+}
