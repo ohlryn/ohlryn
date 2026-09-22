@@ -761,9 +761,16 @@ class PositionManager:
         price: float,
         timestamp: datetime,
         tag: str | None = None,
+        quantity: float | None = None,
     ) -> Order | None:
         execution_price = self._apply_slippage(price, trade.side)
-        amount = (stake_amount / execution_price) * trade.leverage / trade.multiplier
+        amount = (
+            quantity
+            if quantity is not None
+            else (stake_amount / execution_price) * trade.leverage / trade.multiplier
+        )
+        if quantity is not None:
+            stake_amount = amount * execution_price * trade.multiplier / trade.leverage
         position_value = execution_price * amount * trade.multiplier
         fees = self._calculate_fees(position_value)
         slippage = abs(execution_price - price) / price * stake_amount * trade.leverage
@@ -793,7 +800,12 @@ class PositionManager:
         order.amount = final_amount
         order.stake_amount = (final_amount / trade.leverage) * order.avg_price * trade.multiplier
 
+        previous = trade.current_amount
         trade.add_order(order)
+        if quantity is not None:
+            from ohlryn.strategy.quantity import quantity_delta
+
+            trade.current_amount = quantity_delta(previous, -order.amount)
 
         return order
 
@@ -804,6 +816,7 @@ class PositionManager:
         price: float,
         timestamp: datetime,
         tag: str | None = None,
+        quantity: float | None = None,
     ) -> Order | None:
         """Reduce an open position, promoting an oversized reduce to a full close.
 
@@ -816,7 +829,13 @@ class PositionManager:
             price, PositionSide.SHORT if trade.side == PositionSide.LONG else PositionSide.LONG
         )
 
-        requested_amount = (stake_amount / execution_price) * trade.leverage / trade.multiplier
+        requested_amount = (
+            quantity
+            if quantity is not None
+            else (stake_amount / execution_price) * trade.leverage / trade.multiplier
+        )
+        if quantity is not None:
+            stake_amount = requested_amount * execution_price * trade.multiplier / trade.leverage
 
         # Requested stake is valued at the exit price; remaining cost is valued
         # at the entry average. Only quantity determines whether this is a close.
@@ -857,7 +876,12 @@ class PositionManager:
         if self._ledger_reduce(self._trade_key(trade), order.amount, price, timestamp) is None:
             return None
 
+        previous = trade.current_amount
         trade.add_order(order)
+        if quantity is not None:
+            from ohlryn.strategy.quantity import quantity_delta
+
+            trade.current_amount = quantity_delta(previous, order.amount)
 
         return order
 
@@ -1049,6 +1073,7 @@ class EnsemblePositionManager(PositionManager):
         take_profit: float | None = None,
         tag: str | None = None,
         strategy_id: str | None = None,
+        quantity: float | None = None,
     ) -> Trade | None:
         """Open a position on behalf of one strategy, within its weighted share."""
         sid = strategy_id
@@ -1058,6 +1083,16 @@ class EnsemblePositionManager(PositionManager):
         if self.current_trades[key] is not None:
             logger.info("pair %s (strategy %s) already has a position", pair, sid)
             return None
+
+        if quantity is not None:
+            stake_amount = (
+                quantity
+                * self._apply_slippage(price, side)
+                * self.instrument(pair).contract_size
+                / leverage
+            )
+            if stake_amount > self.current_capital - self.get_used_margin():
+                return None
 
         # The stake already comes from weighted capital, so the strategy's own
         # headroom is measured unweighted here; that absorbs the shortfall a
@@ -1119,7 +1154,11 @@ class EnsemblePositionManager(PositionManager):
         entry_slippage = abs(execution_price - price) / price * stake_amount * leverage
 
         multiplier = self.instrument(pair).contract_size
-        amount = (stake_amount / execution_price) * leverage / multiplier
+        amount = (
+            quantity
+            if quantity is not None
+            else (stake_amount / execution_price) * leverage / multiplier
+        )
         final_amount = self._ledger_open(key, pair, side, amount, price, timestamp, leverage)
         if final_amount is None:
             return None
@@ -1225,6 +1264,8 @@ class EnsemblePositionManager(PositionManager):
         timestamp: datetime,
         tag: str | None = None,
         strategy_id: str | None = None,
+        target_budget: float | None = None,
+        quantity: float | None = None,
     ) -> Order | None:
         """Increase or reduce one strategy's position on a pair."""
         sid = strategy_id
@@ -1232,6 +1273,19 @@ class EnsemblePositionManager(PositionManager):
         if trade is None or not trade.is_open:
             return None
 
+        if quantity is not None:
+            order_side = (
+                trade.side
+                if stake_amount > 0
+                else (PositionSide.SHORT if trade.side is PositionSide.LONG else PositionSide.LONG)
+            )
+            value = (
+                quantity
+                * self._apply_slippage(price, order_side)
+                * trade.multiplier
+                / trade.leverage
+            )
+            stake_amount = value if stake_amount > 0 else -value
         if stake_amount > 0:
             used_margin = self.get_used_margin()
             available = self.current_capital - used_margin
@@ -1241,11 +1295,27 @@ class EnsemblePositionManager(PositionManager):
             weight = self.strategy_weights[sid]
             strategy_margin = self._get_strategy_used_margin(sid)
             strategy_available = self.current_capital * weight - strategy_margin
-            if stake_amount > strategy_available:
+            if target_budget is not None:
+                # A portfolio transaction already fixes its equity budget. Mark
+                # retained slots instead of applying the realized-capital cap twice.
+                marked_margin = sum(
+                    p.current_amount
+                    * self._current_prices.get(p.pair, p.entry_price)
+                    * p.multiplier
+                    / p.leverage
+                    for _, owner, p in self.get_all_positions()
+                    if owner == sid
+                )
+                strategy_available = target_budget - marked_margin
+            if stake_amount > strategy_available + 1e-10:
                 return None
-            return await self._increase_position(trade, stake_amount, price, timestamp, tag)
+            return await self._increase_position(
+                trade, stake_amount, price, timestamp, tag, quantity=quantity
+            )
         elif stake_amount < 0:
-            return await self._decrease_position(trade, abs(stake_amount), price, timestamp, tag)
+            return await self._decrease_position(
+                trade, abs(stake_amount), price, timestamp, tag, quantity=quantity
+            )
         return None
 
     def get_used_margin(self) -> float:

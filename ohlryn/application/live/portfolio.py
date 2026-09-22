@@ -21,6 +21,7 @@ from ohlryn.live import ExecutionStatus, OrderIntent, OrderSide, OrderStatus, St
 from ohlryn.live.errors import LiveError
 from ohlryn.models.trade import OrderType, PositionEffect, PositionSide, Trade
 from ohlryn.strategy.portfolio import PortfolioTarget, PortfolioTargetError
+from ohlryn.strategy.quantity import admit_quantity, dust_record, quantity_delta, slot_quantity
 
 logger = logging.getLogger("ohlryn.live")
 
@@ -160,17 +161,10 @@ class PortfolioRebalancer:
         rounded = float(context.market.round_amount_down(symbol, amount))
         minimum = context.market.get_min_order_quantity(symbol)
         notional = context.market.get_min_notional_value(symbol)
-        if not math.isfinite(rounded) or rounded < 0 or rounded > amount:
-            raise PortfolioTargetError(f"invalid normalized quantity for {symbol}")
-        if (
-            rounded == 0
-            or (minimum is not None and rounded < minimum)
-            or (notional is not None and rounded * price < notional)
-        ):
-            if allow_dust:
-                return 0.0
-            raise PortfolioTargetError(f"target/order below exchange minimum for {symbol}")
-        return rounded
+        try:
+            return admit_quantity(amount, rounded, price, minimum, notional, allow_dust=allow_dust)
+        except PortfolioTargetError as exc:
+            raise PortfolioTargetError(f"{exc} for {symbol}") from exc
 
     async def tick(
         self, context: LiveContext, target: PortfolioTarget, *, allow_start: bool = True
@@ -190,6 +184,8 @@ class PortfolioRebalancer:
         risk_scale = (
             1.0 if context.entry_scales is None else context.entry_scales.get(self.strategy_id, 0.0)
         )
+        if not target.weights:
+            risk_scale = 1.0  # Cash-only decisions only remove exposure.
         if (
             state
             and state.get("target_id") == target.identity
@@ -308,8 +304,12 @@ class PortfolioRebalancer:
                     released += credit * min(
                         1.0, self._held_amount(owned_position) / observed.position_amount
                     )
-                spendable = min(budget * risk_scale, max(0.0, balance.free + released))
-                if not math.isfinite(budget) or budget <= 0 or spendable <= 0:
+                investment = sum(w.weight for w in target.weights)
+                spendable = min(
+                    budget * risk_scale,
+                    max(0.0, balance.free + released) / investment if investment else budget,
+                )
+                if not math.isfinite(budget) or budget <= 0 or (target.weights and spendable <= 0):
                     raise PortfolioTargetError("no portfolio budget available")
                 amounts = {}
                 allocated = Decimal(0)
@@ -319,10 +319,7 @@ class PortfolioRebalancer:
                     if not math.isfinite(price) or price <= 0 or leverage < 1:
                         raise PortfolioTargetError("invalid portfolio price/leverage")
                     slot_budget = Decimal(str(spendable)) * Decimal(str(w.weight))
-                    raw = slot_budget * Decimal(str(leverage)) / Decimal(str(price))
-                    amount = float(raw)
-                    if Decimal(str(amount)) > raw:
-                        amount = math.nextafter(amount, 0.0)
+                    amount = slot_quantity(spendable, w.weight, leverage, price)
                     quantity = self._quantity(context, w.instrument_id, amount, price)
                     cost = Decimal(str(quantity)) * Decimal(str(price)) / Decimal(str(leverage))
                     if cost > slot_budget:
@@ -460,7 +457,7 @@ class PortfolioRebalancer:
     def _delta(left: float, right: float) -> float:
         # Lot-aligned decimal quantities must not lose one lot when a binary
         # subtraction such as 1.2 - 1.0 is subsequently rounded down.
-        return float(Decimal(str(left)) - Decimal(str(right)))
+        return quantity_delta(left, right)
 
     @staticmethod
     def _held_amount(position: Trade) -> float:
@@ -499,6 +496,17 @@ class PortfolioRebalancer:
         if not context.orders_enabled:
             return ()
         price = float(await context.market.get_current_price(pair))
+        if adding:
+            marked = Decimal(0)
+            for p in context.ledger.positions_of(self.strategy_id):
+                mark = await context.market.get_current_price(p.pair)
+                marked += (
+                    Decimal(str(self._held_amount(p)))
+                    * Decimal(str(mark))
+                    / Decimal(str(self.leverage_for(p.pair)))
+                )
+            headroom = max(Decimal(0), Decimal(str(self.state["budget"])) - marked)
+            amount = min(amount, slot_quantity(float(headroom), 1, self.leverage_for(pair), price))
         amount = self._quantity(context, pair, amount, price)
         leverage = self.leverage_for(pair)
         if free is not None and amount * price / leverage > free + 1e-9:
@@ -529,6 +537,17 @@ class PortfolioRebalancer:
         amounts = self.state["amounts"]
         if set(held) != set(amounts):
             return False
+        if not self.state.get("completed_at"):
+            marked = Decimal(0)
+            for p in held.values():
+                mark = await context.market.get_current_price(p.pair)
+                marked += (
+                    Decimal(str(self._held_amount(p)))
+                    * Decimal(str(mark))
+                    / Decimal(str(self.leverage_for(p.pair)))
+                )
+            if marked > Decimal(str(self.state["budget"])):
+                return False
         dust = {}
         equity = self.state.get("equity", self.state["budget"] / self.capital_weight)
         for w in target.weights:
@@ -541,14 +560,7 @@ class PortfolioRebalancer:
             price = float(await context.market.get_current_price(p.pair))
             if self._quantity(context, p.pair, abs(delta), price, allow_dust=True):
                 return False
-            notional = abs(delta) * price
-            dust[p.pair] = {
-                "direction": "under" if delta > 0 else "over",
-                "quantity": abs(delta),
-                "notional": notional,
-                "equity_fraction": notional / equity,
-                "reason": "below exchange quantity/step or notional minimum",
-            }
+            dust[p.pair] = dust_record(delta, price, equity)
         if self.state.get("dust") != dust:
             self.state["dust"] = dust
             await self._save(context)

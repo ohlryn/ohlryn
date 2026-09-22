@@ -16,6 +16,20 @@ after the signal bar. The engine also includes capital allocation and the instru
 universe in the revision. Set optional `next_rebalance_at` to the next cycle boundary
 when a cycle must remain fixed even if its schedule changes.
 
+Candle strategies can return `candle_portfolio_request(self, current_time,
+instrument_ids, ...)` from their existing request callback. Declare `signal_at`,
+`data_through`, `next_rebalance_at`, `history_bars`, `min_history_bars`, the slot
+counts and deadband. The helper owns source/public-parameter identity, numeric
+candle normalization and request caching; strategies still own their ranking and
+must declare a window covering every ranking input. History lengths are positive
+integers. Successful admission enables reuse until the next boundary; failed
+admission retries the data, and a fresh strategy instance validates it on restart.
+Automatic parameter identity covers class-declared `str`, `bool`, `int`, `float`,
+`list` and `dict` defaults and their current instance values. Strategies with
+instance-only settings or other default types must provide their own complete
+revision through `PortfolioRequest`. Custom non-candle identities can also
+continue returning `PortfolioRequest` directly.
+
 `portfolio.target.v1:{strategy_id}` stores the immutable target before any order.
 The same request restores the saved weights without calling `portfolio_weights`.
 A changed request for the same signal, or before the saved `next_rebalance_at`,
@@ -106,3 +120,85 @@ and coordinator. A dry run prepares/validates the target but cannot prove fill
 completion. Validate the exact production universe, configuration and closed
 data prefix before a separately authorized canary; synthetic parity tests do not
 establish production parity.
+
+## Target-oriented strategy interface
+
+`PortfolioStrategy` adds declarations (`data: PortfolioData`, `schedule`) and one
+`async compute_target(PortfolioContext) -> TargetDecision` investment callback.
+Existing `IStrategy` and the long-only allocation `compute_weights` protocol remain
+compatible. `PortfolioContext` extends `AllocationContext`; ranking, selection,
+dynamic investment and unequal instrument weights remain ordinary strategy code.
+
+Weights are positive fractions of **allocated strategy capital**, with direction
+specified separately and leverage retained in execution configuration. Weights plus
+cash sum to one. An 80% investment of a 95% account allocation targets 76% of equity.
+`allocate`, `keep`, `cash` and `unavailable(reason)` distinguish replacement,
+preservation, liquidation and failure. Cash-only liquidation does not require an
+entry risk allowance. Optional long/short counts constrain strategies such as sampletrend;
+they are not global constants.
+
+Schedules include anchored `IntervalSchedule`, calendar `MonthEndSchedule` (with
+timezone) and `DateSchedule`. Scheduling boundaries are distinct from the last
+completed UTC candle boundary. Exchange calendar admission remains separate; month
+end does not silently mean business month end. Off-cycle startup previews the last
+decision without opening a new transaction; existing transactions can resume.
+Completed or risk-halted targets are not automatically refilled. This version uses
+cycle preservation, not continuous target tracking.
+
+Frames are detached point-in-time copies. Nested params, holdings and business state
+are read-only. `PortfolioData(include_holdings=True)` exposes side, amount, entry
+price and stake, frozen as decision inputs before execution. Subsequent fills do not
+invalidate the original decision. `additional_data=((instrument, timeframe), ...)`
+exposes declared auxiliary candles in `context.additional_data` and fingerprints
+them too. The runtime provider must supply these inputs; missing auxiliary data fails
+admission. The interface does not silently acquire undeclared external sources.
+Return optional diagnostics and business state as finite JSON values; the engine
+owns hashing, caching, persistence and recovery. For example, a variable-count,
+unequal-weight momentum strategy can be written as follows:
+
+```python
+from datetime import UTC, datetime, timedelta
+from ohlryn.models.trade import PositionSide
+from ohlryn.strategy import (
+    PortfolioStrategy, PortfolioData, IntervalSchedule,
+    PortfolioWeight, TargetDecision,
+)
+
+class MomentumPortfolio(PortfolioStrategy):
+    investment = 0.8
+    data = PortfolioData(history_bars=61, min_history_bars=61)
+    schedule = IntervalSchedule(datetime(2026, 1, 6, tzinfo=UTC), timedelta(days=14))
+
+    async def compute_target(self, context):
+        scores = {
+            pair: float(frame.close.iloc[-1] / frame.close.iloc[0] - 1)
+            for pair, frame in context.price_data.items()
+            if len(frame) >= 61
+        }
+        positive = sorted((p for p in scores if scores[p] > 0),
+                          key=scores.get, reverse=True)[:5]
+        if not positive:
+            return TargetDecision.cash()
+        total = sum(scores[p] for p in positive)
+        invested = context.params['investment']
+        return TargetDecision.allocate(
+            tuple(PortfolioWeight(p, PositionSide.LONG, invested * scores[p] / total)
+                  for p in positive),
+            cash_weight=1 - invested,
+            diagnostics={'scores': scores},
+        )
+```
+
+Extended targets use document v2; v1 targets remain readable. A rollback must not
+assume old binaries understand newly persisted target/transaction metadata.
+Portfolio simulation no longer treats percentage deadbands as completion. Normalized
+quantities survive the slippage execution seam; prices and costs change expenditure,
+not lot quantities. Completion and restart share minimum-order dust policy, recording
+residual notional and equity fraction.
+
+Simulation lot constraints are optional `InstrumentSpec.quantity_step`,
+`min_quantity` and `min_notional` fields (also accepted in instrument JSON). They
+are enforced by portfolio execution and included in canonical spec/artifact and
+checkpoint identity. Omission preserves continuous-unit simulation; it is not proof
+of exchange-minimum parity. The live adapter uses venue metadata. Price tick
+rounding and existing stake-driven signal strategies are unchanged.

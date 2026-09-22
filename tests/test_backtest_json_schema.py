@@ -133,7 +133,12 @@ def test_the_schema_root_matches_the_one_config_authoring_surface() -> None:
     # supported venue publishes it, so requiring it would make every document
     # assert a contract convention it was never told about.
     assert instrument["properties"]["multiplier"]["type"] == ["number", "null"]
-    assert set(instrument["properties"]) == set(instrument["required"]) | {"multiplier"}
+    assert set(instrument["properties"]) == set(instrument["required"]) | {
+        "multiplier",
+        "quantity_step",
+        "min_quantity",
+        "min_notional",
+    }
     assert common["$defs"]["calendar"] == {
         "enum": ["always_open", "us_rth", "nyse_rth", "cme_globex", "off_us_rth"]
     }

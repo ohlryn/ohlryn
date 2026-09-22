@@ -338,6 +338,9 @@ def test_complete_config_accepts_only_consumed_instrument_fields_and_calendar_id
         "settlement_currency": "USDT",
         "instrument_type": "perpetual",
         "multiplier": 1,
+        "quantity_step": None,
+        "min_quantity": None,
+        "min_notional": None,
     }
 
 
@@ -380,7 +383,7 @@ def test_complete_config_rejects_calendar_object_with_id_string_guidance():
         load_backtest_spec(json.dumps(payload))
 
 
-@pytest.mark.parametrize(("field", "value"), [("tick_size", 0.1), ("quantity_step", 0.001)])
+@pytest.mark.parametrize(("field", "value"), [("tick_size", 0.1)])
 def test_complete_config_rejects_removed_instrument_precision_fields(field, value):
     from ohlryn.config import SpecValidationError, load_backtest_spec, parse_jsonc
 
@@ -691,3 +694,16 @@ def test_domain_numeric_validation_accepts_large_integers_within_resource_bound(
 
     assert account.initial_cash == huge
     assert instrument.multiplier == huge
+
+
+def test_complete_config_accepts_portfolio_lot_constraints():
+    from ohlryn.config import load_backtest_spec, parse_jsonc
+
+    payload = parse_jsonc(_complete_config())
+    payload["strategies"][0]["instruments"][0].update(
+        quantity_step=0.001, min_quantity=0.002, min_notional=5
+    )
+    spec = load_backtest_spec(json.dumps(payload))
+    assert spec.instruments[0].quantity_step == 0.001
+    assert spec.instruments[0].min_quantity == 0.002
+    assert spec.instruments[0].min_notional == 5

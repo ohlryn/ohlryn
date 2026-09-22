@@ -185,6 +185,18 @@
         "multiplier": {
           "type": ["number", "null"],
           "exclusiveMinimum": 0
+        },
+        "quantity_step": {
+          "type": ["number", "null"],
+          "exclusiveMinimum": 0
+        },
+        "min_quantity": {
+          "type": ["number", "null"],
+          "exclusiveMinimum": 0
+        },
+        "min_notional": {
+          "type": ["number", "null"],
+          "exclusiveMinimum": 0
         }
       },
       "additionalProperties": false

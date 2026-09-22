@@ -868,3 +868,54 @@ async def test_universe_analysis_failure_keeps_owned_position_protection(monkeyp
     await run.tick()
     assert run.commands[-1].tag == "stop_loss"
     assert run.ledger.position(PAIRS[0], "portfolio") is None
+
+
+@pytest.mark.parametrize("available, expected", [(1600, 1600), (1200, 1200)])
+async def test_partial_investment_scales_requested_investment_not_cash(available, expected):
+    from ohlryn.application.live.portfolio import PortfolioRebalancer
+    from ohlryn.strategy.portfolio import PortfolioTarget
+
+    run = Run()
+    run.venue.margin_ceiling = available
+    request = PortfolioRequest(run.now - timedelta(hours=1), "partial", "data", run.now, 1, 1, 0)
+    target = PortfolioTarget(
+        "portfolio",
+        request,
+        (
+            PortfolioWeight(PAIRS[0], PositionSide.LONG, 0.6),
+            PortfolioWeight(PAIRS[1], PositionSide.SHORT, 0.2),
+        ),
+        cash_weight=0.2,
+    )
+    handler = PortfolioRebalancer("portfolio", 1, lambda pair: 1)
+    await handler.tick(run.context(), target)
+    assert sum(handler.state["amounts"].values()) * 100 == pytest.approx(expected)
+    assert handler.state["amounts"][PAIRS[0]] / handler.state["amounts"][PAIRS[1]] == pytest.approx(
+        3
+    )
+
+
+async def test_cash_only_closes_when_entry_risk_and_free_margin_are_zero():
+    from ohlryn.application.live.portfolio import PortfolioRebalancer
+    from ohlryn.strategy.portfolio import PortfolioTarget
+
+    run = Run()
+    await run.seed(PAIRS[0], 2)
+    run.venue.margin_ceiling = 0
+    run.entry_scales = {"portfolio": 0}
+    target = PortfolioTarget(
+        "portfolio",
+        PortfolioRequest(run.now - timedelta(hours=1), "cash", "data", run.now, 0, 0, 0),
+        (),
+        cash_weight=1,
+    )
+    handler = PortfolioRebalancer("portfolio", 1, lambda pair: 1)
+    commands = await handler.tick(run.context(), target)
+    assert len(commands) == 1 and commands[0].intent.amount == 2
+    await run.coordinator.submit(commands[0].intent)
+    for _ in range(4):
+        run.now += timedelta(seconds=5)
+        await handler.tick(run.context(), target)
+    assert handler.state["status"] == "COMPLETE"
+    restarted = PortfolioRebalancer("portfolio", 1, lambda pair: 1)
+    assert await restarted.tick(run.context(), target) == ()

@@ -597,3 +597,21 @@ def test_unsupported_risk_service_does_not_require_copying_it_for_full():
         assert result.mode == ("full" if checkpoint is None else "fallback_full")
         assert result.checkpoint is None
         assert result.trades
+
+
+def test_instrument_quantity_constraints_survive_serialized_checkpoint():
+    from dataclasses import replace
+
+    from ohlryn.backtest.engine.loop import Backtester
+
+    original = _build(ResumableBuyer, [100.0, 101.0, 102.0, 103.0])
+    args = dict(original._constructor_arguments)
+    pair = original.strategy_runs[0].pairs[0]
+    args["instruments"] = [
+        replace(original.executor.instrument(pair), quantity_step=0.01, min_notional=5)
+    ]
+    engine = Backtester(**args)
+    result = engine.run_checkpointed(producer_fingerprint="lots-v1", generation_id="g1")
+    assert result.checkpoint is not None
+    serialized = BacktestCheckpoint.from_dict(json.loads(json.dumps(result.checkpoint.to_dict())))
+    assert serialized.to_dict() == result.checkpoint.to_dict()

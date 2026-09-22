@@ -364,6 +364,7 @@ class LiveStrategyDriver:
                         f"declare: {key!r}"
                     )
                 setattr(strategy, key, value)
+            vars(strategy)["_configured_parameter_keys"] = tuple(converted)
             strategy.strategy_id = strategy_id
             preflight_strategy(strategy)
             preflight_driven_strategy(strategy)
@@ -1009,6 +1010,7 @@ class LiveStrategyDriver:
 
     async def _portfolio_tick(self, context: LiveContext) -> Sequence[OrderCommand]:
         from ohlryn.strategy.portfolio import PortfolioTargetError, prepare_portfolio_target
+        from ohlryn.strategy.target import holding_inputs
 
         if not is_order_eligible(self._calendar, self._now):
             return ()
@@ -1018,10 +1020,14 @@ class LiveStrategyDriver:
                 self._now,
                 self._instrument_ids,
                 capital_weight=self._capital_weight,
+                holdings=holding_inputs(context.ledger.positions_of(self.strategy_id)),
             )
         except PortfolioTargetError as exc:
             await self._portfolio.incomplete(context, str(exc))
             return await self._portfolio_protection(context)
+        kept = target is None and bool(getattr(self._default_strategy, "_portfolio_kept", False))
+        if kept:
+            target = self._default_strategy.portfolio_snapshot
         if target is None:
             return await self._portfolio_protection(context)
         self._selection_at = target.request.data_through
@@ -1042,7 +1048,9 @@ class LiveStrategyDriver:
         if protection:
             return protection
         return await self._portfolio.tick(
-            context, target, allow_start=self._default_strategy.portfolio_rebalance_due(self._now)
+            context,
+            target,
+            allow_start=not kept and self._default_strategy.portfolio_rebalance_due(self._now),
         )
 
     async def _portfolio_protection(

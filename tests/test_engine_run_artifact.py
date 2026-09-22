@@ -1480,3 +1480,16 @@ def test_a_published_run_still_says_it_attests_something(tmp_path: Path) -> None
     model = ArtifactReader().read(_publish(engine, tmp_path).artifact_path)
 
     assert model.source.published
+
+
+def test_artifact_rejects_quantity_constraints_different_from_executed_registry():
+    from dataclasses import replace
+
+    from ohlryn.backtest.engine.artifact import EngineArtifactError, _require_same_configuration
+
+    spec = _spec()
+    engine = _build(_EnterThenExitStrategy, [100, 100, 100])
+    instrument = replace(spec.instruments[0], quantity_step=0.001, min_notional=5)
+    changed = replace(spec, instruments=(instrument,))
+    with pytest.raises(EngineArtifactError, match="quantity_step"):
+        _require_same_configuration(changed, engine)

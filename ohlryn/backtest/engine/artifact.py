@@ -318,6 +318,14 @@ def _require_same_configuration(spec: BacktestSpec, engine: Backtester) -> None:
     whether collateral was netted across instruments.
     """
 
+    for instrument in spec.instruments:
+        actual = engine.executor.instrument(instrument.id)
+        for field in ("quantity_step", "min_quantity", "min_notional"):
+            if getattr(instrument, field) != getattr(actual, field):
+                raise EngineArtifactError(
+                    f"instrument {instrument.id} {field} differs from the run"
+                )
+
     for label, stated, executed in (
         ("account initial_cash", spec.account.initial_cash, engine.executor.initial_capital),
         # A disabled cost component is already pinned to a zero rate by the

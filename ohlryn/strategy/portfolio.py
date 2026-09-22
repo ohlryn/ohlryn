@@ -1,7 +1,8 @@
 """One immutable, durable target shared by research and live execution.
 
-Strategies own signal time, revision, data identity and weights. Engines call
-this only after publishing the whole universe, before any lifecycle callback.
+Strategies own signal time, input windows and weights. Candle strategies may
+delegate request identity to this module. Engines admit targets only after
+publishing the whole universe, before any lifecycle callback.
 """
 
 from __future__ import annotations
@@ -9,8 +10,10 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 from ohlryn.models.trade import PositionSide
@@ -29,8 +32,8 @@ class PortfolioRequest:
     revision: str
     data_fingerprint: str
     data_through: datetime
-    long_count: int
-    short_count: int
+    long_count: int | None
+    short_count: int | None
     deadband: float
     next_rebalance_at: datetime | None = None
 
@@ -55,13 +58,11 @@ class PortfolioRequest:
             raise PortfolioTargetError("portfolio data must include the closed signal bar")
         if not self.revision or not self.data_fingerprint:
             raise PortfolioTargetError("portfolio needs code/config and data identities")
-        if (
-            type(self.long_count) is not int
-            or type(self.short_count) is not int
-            or min(self.long_count, self.short_count) < 0
-            or self.long_count + self.short_count == 0
+        if any(
+            value is not None and (type(value) is not int or value < 0)
+            for value in (self.long_count, self.short_count)
         ):
-            raise PortfolioTargetError("portfolio requires a positive slot count")
+            raise PortfolioTargetError("portfolio slot counts must be nonnegative integers")
         if not math.isfinite(self.deadband) or not 0 <= self.deadband < 1:
             raise PortfolioTargetError("portfolio deadband must be in [0, 1)")
 
@@ -91,6 +92,10 @@ class PortfolioTarget:
     strategy_id: str
     request: PortfolioRequest
     weights: tuple[PortfolioWeight, ...]
+    cash_weight: float = 0.0
+    decision_inputs: Mapping[str, Any] | None = None
+    diagnostics: Mapping[str, Any] | None = None
+    strategy_state: Mapping[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if not self.strategy_id or not isinstance(self.weights, tuple):
@@ -106,14 +111,29 @@ class PortfolioTarget:
             ):
                 raise PortfolioTargetError("portfolio weights must be positive finite values")
         if (
-            sum(w.side is PositionSide.LONG for w in self.weights) != self.request.long_count
-            or sum(w.side is PositionSide.SHORT for w in self.weights) != self.request.short_count
+            self.request.long_count is not None
+            and sum(w.side is PositionSide.LONG for w in self.weights) != self.request.long_count
+            or self.request.short_count is not None
+            and sum(w.side is PositionSide.SHORT for w in self.weights) != self.request.short_count
         ):
             raise PortfolioTargetError(
                 "portfolio target has fewer or different slots than required"
             )
-        if not math.isclose(sum(w.weight for w in self.weights), 1.0, abs_tol=1e-9):
+        if not math.isfinite(self.cash_weight) or not 0 <= self.cash_weight <= 1:
+            raise PortfolioTargetError("cash weight must be in [0, 1]")
+        if not math.isclose(
+            sum(w.weight for w in self.weights) + self.cash_weight, 1.0, abs_tol=1e-9
+        ):
             raise PortfolioTargetError("portfolio weights must sum to one")
+
+        for name in ("decision_inputs", "diagnostics", "strategy_state"):
+            value = getattr(self, name)
+            if value is not None:
+                try:
+                    canonical = json.loads(json.dumps(thaw_document(value), allow_nan=False))
+                except (TypeError, ValueError) as exc:
+                    raise PortfolioTargetError(f"{name} must contain finite JSON values") from exc
+                object.__setattr__(self, name, freeze_document(canonical))
 
     @property
     def identity(self) -> str:
@@ -121,7 +141,23 @@ class PortfolioTarget:
 
     def document(self) -> dict[str, Any]:
         return {
-            "version": 1,
+            "version": 2 if self.decision_inputs is not None or self.cash_weight else 1,
+            **({"cash_weight": self.cash_weight} if self.cash_weight else {}),
+            **(
+                {"decision_inputs": thaw_document(self.decision_inputs)}
+                if self.decision_inputs is not None
+                else {}
+            ),
+            **(
+                {"diagnostics": thaw_document(self.diagnostics)}
+                if self.diagnostics is not None
+                else {}
+            ),
+            **(
+                {"strategy_state": thaw_document(self.strategy_state)}
+                if self.strategy_state is not None
+                else {}
+            ),
             "strategy_id": self.strategy_id,
             "request": self.request.document(),
             "weights": [
@@ -133,7 +169,7 @@ class PortfolioTarget:
     @classmethod
     def parse(cls, document: Any) -> PortfolioTarget:
         try:
-            if document["version"] != 1:
+            if document["version"] not in (1, 2):
                 raise ValueError("unknown version")
             request = dict(document["request"])
             for key in ("signal_at", "data_through"):
@@ -147,6 +183,10 @@ class PortfolioTarget:
                     PortfolioWeight(w["instrument_id"], PositionSide(w["side"]), w["weight"])
                     for w in document["weights"]
                 ),
+                cash_weight=document.get("cash_weight", 0.0),
+                decision_inputs=document.get("decision_inputs"),
+                diagnostics=document.get("diagnostics"),
+                strategy_state=document.get("strategy_state"),
             )
         except (KeyError, TypeError, ValueError) as exc:
             raise PortfolioTargetError(f"invalid saved portfolio target: {exc}") from exc
@@ -158,13 +198,143 @@ def _digest(document: Any) -> str:
     ).hexdigest()
 
 
+@dataclass
+class _CandleRequestCache:
+    source_revision: str
+    request: PortfolioRequest | None = None
+    contract: tuple[Any, ...] = ()
+
+
+def candle_portfolio_request(
+    strategy: IStrategy,
+    current_time: datetime,
+    instrument_ids: tuple[str, ...],
+    *,
+    signal_at: datetime,
+    data_through: datetime,
+    next_rebalance_at: datetime,
+    history_bars: int,
+    min_history_bars: int,
+    long_count: int | None,
+    short_count: int | None,
+    deadband: float,
+    parameters: dict[str, Any] | None = None,
+    additional_data: tuple[tuple[str, str], ...] = (),
+) -> PortfolioRequest | None:
+    """Identify a closed candle window; reuse it only after durable target admission.
+
+    Strategies declare the window and slot counts. This module owns source/config
+    identity, canonical candle hashing and the process-local cache. A new strategy
+    instance rechecks the data before prepare_portfolio_target restores its target.
+    """
+    from ohlryn.backtest.engine.artifact import strategy_source_fingerprint
+
+    if any(type(value) is not int or value <= 0 for value in (history_bars, min_history_bars)):
+        raise PortfolioTargetError("candle history lengths must be positive integers")
+    cache = getattr(strategy, "_candle_portfolio_cache", None)
+    if cache is None:
+        cache = _CandleRequestCache(strategy_source_fingerprint(type(strategy)))
+        vars(strategy)["_candle_portfolio_cache"] = cache
+    parameters = (
+        parameters
+        if parameters is not None
+        else {
+            key: getattr(strategy, key)
+            for cls in reversed(type(strategy).__mro__)
+            for key, default in vars(cls).items()
+            if not key.startswith("_") and isinstance(default, (str, bool, int, float, list, dict))
+        }
+    )
+    revision = _digest(
+        {
+            "source": cache.source_revision,
+            "params": parameters,
+            "timeframe": strategy.timeframe,
+            "history_bars": history_bars,
+            "min_history_bars": min_history_bars,
+            **({"additional_data": additional_data} if additional_data else {}),
+        }
+    )
+    contract = (
+        revision,
+        tuple(sorted(instrument_ids)),
+        signal_at,
+        data_through,
+        next_rebalance_at,
+        history_bars,
+        min_history_bars,
+        long_count,
+        short_count,
+        deadband,
+    )
+    if (
+        cache.request is not None
+        and (
+            (
+                strategy.portfolio_snapshot is not None
+                and strategy.portfolio_snapshot.request.signal_at == cache.request.signal_at
+            )
+            or getattr(strategy, "_portfolio_keep_signal", None) == cache.request.signal_at
+        )
+        and cache.request.next_rebalance_at is not None
+        and current_time < cache.request.next_rebalance_at
+    ):
+        if cache.contract != contract:
+            raise PortfolioTargetError("portfolio contract changed during an established cycle")
+        return cache.request
+    digest = hashlib.sha256()
+    eligible = False
+    from datetime import timedelta
+
+    from ohlryn.strategy.frame import timeframe_to_minutes
+
+    inputs = [(pair, strategy.timeframe) for pair in sorted(instrument_ids)] + sorted(
+        additional_data
+    )
+    for pair, timeframe in inputs:
+        frame = strategy.dp.get_analyzed_dataframe(pair, timeframe, data_through)
+        frame = frame.loc[
+            frame.index + timedelta(minutes=timeframe_to_minutes(timeframe)) <= data_through
+        ]
+        if (pair, timeframe) in additional_data and frame.empty:
+            raise PortfolioTargetError(f"missing declared auxiliary data: {pair}/{timeframe}")
+        visible = frame.tail(history_bars).sort_index(axis=1).copy()
+        numeric = visible.select_dtypes(include="number").columns
+        visible[numeric] = visible[numeric].astype(float)
+        digest.update(pair.encode())
+        if (pair, timeframe) in additional_data:
+            digest.update(timeframe.encode())
+        digest.update(
+            visible.to_json(orient="split", date_format="iso", double_precision=15).encode()
+        )
+        eligible |= not frame.empty and signal_at in frame.index and len(frame) >= min_history_bars
+    if not eligible:
+        return None
+    request = PortfolioRequest(
+        signal_at,
+        revision,
+        digest.hexdigest(),
+        data_through,
+        long_count,
+        short_count,
+        deadband,
+        next_rebalance_at=next_rebalance_at,
+    )
+    cache.request, cache.contract = request, contract
+    return request
+
+
 async def prepare_portfolio_target(
     strategy: IStrategy,
     current_time: datetime,
     instrument_ids: tuple[str, ...],
     *,
     capital_weight: float = 1.0,
+    holdings: dict[str, Any] | None = None,
 ) -> PortfolioTarget | None:
+    from ohlryn.strategy.target import PortfolioStrategy, decision_context, effective_parameters
+
+    vars(strategy)["_portfolio_kept"] = False
     request = strategy.portfolio_request(current_time, instrument_ids)
     if request is None:
         return None
@@ -190,6 +360,23 @@ async def prepare_portfolio_target(
             current = PortfolioTarget.parse(stored)
             if current.strategy_id != strategy.strategy_id:
                 raise PortfolioTargetError("saved portfolio belongs to a different strategy")
+    keep_key = f"portfolio.keep.v1:{strategy.strategy_id}"
+    if isinstance(strategy, PortfolioStrategy):
+        kept = await strategy.repository.get_kv(keep_key)
+        if kept is not None:
+            same_cycle = kept["signal_at"] == request.signal_at.isoformat() or (
+                kept.get("next_rebalance_at") is not None
+                and current_time < datetime.fromisoformat(kept["next_rebalance_at"])
+            )
+            if same_cycle:
+                if kept != request.document():
+                    raise PortfolioTargetError(
+                        "input or contract changed during an established cycle"
+                    )
+                vars(strategy)["_portfolio_kept"] = True
+                vars(strategy)["_portfolio_keep_signal"] = request.signal_at
+                strategy.portfolio_snapshot = current
+                return None
     if (
         current is not None
         and (
@@ -203,8 +390,43 @@ async def prepare_portfolio_target(
     ):
         raise PortfolioTargetError("input or contract changed during an established cycle")
     if current is None or current.request != request:
-        weights = tuple(await strategy.portfolio_weights(request, instrument_ids))
-        current = PortfolioTarget(str(strategy.strategy_id), request, weights)
+        if isinstance(strategy, PortfolioStrategy):
+            holdings = holdings if strategy.data.include_holdings else {}
+            context = decision_context(
+                strategy,
+                request,
+                instrument_ids,
+                holdings=holdings,
+                state=current.strategy_state if current else None,
+            )
+            decision = await strategy.compute_target(context)
+            if decision.action == "unavailable":
+                raise PortfolioTargetError(
+                    str(decision.diagnostics.get("reason", "target unavailable"))
+                )
+            if decision.action == "keep":
+                await strategy.repository.set_kv(keep_key, request.document())
+                vars(strategy)["_portfolio_kept"] = True
+                vars(strategy)["_portfolio_keep_signal"] = request.signal_at
+                return None
+            if decision.action != "allocate":
+                raise PortfolioTargetError("invalid target decision")
+            weights = decision.weights
+            current = PortfolioTarget(
+                str(strategy.strategy_id),
+                request,
+                weights,
+                decision.cash_weight,
+                decision_inputs={
+                    "holdings": holdings or {},
+                    "params": effective_parameters(strategy),
+                },
+                diagnostics=dict(decision.diagnostics),
+                strategy_state=dict(decision.state),
+            )
+        else:
+            weights = tuple(await strategy.portfolio_weights(request, instrument_ids))
+            current = PortfolioTarget(str(strategy.strategy_id), request, weights)
         if not {w.instrument_id for w in weights} <= set(instrument_ids):
             raise PortfolioTargetError(
                 "target contains an instrument outside the analyzed universe"
@@ -216,3 +438,19 @@ async def prepare_portfolio_target(
         raise PortfolioTargetError("target contains an instrument outside the analyzed universe")
     strategy.portfolio_snapshot = current
     return current
+
+
+def freeze_document(value):
+    if isinstance(value, Mapping):
+        return MappingProxyType({key: freeze_document(item) for key, item in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(freeze_document(item) for item in value)
+    return value
+
+
+def thaw_document(value):
+    if isinstance(value, Mapping):
+        return {key: thaw_document(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [thaw_document(item) for item in value]
+    return value

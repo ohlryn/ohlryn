@@ -140,3 +140,162 @@ async def test_off_schedule_backtest_prepares_selection_without_opening(monkeypa
     trades, _ = await engine.run_async()
     assert engine.strategy_map[(PAIRS[0], "portfolio")].portfolio_snapshot is not None
     assert trades == []
+
+
+@pytest.mark.parametrize("cost", [0, 0.001])
+@pytest.mark.parametrize("lot_step", [None, 0.1])
+async def test_tradable_reduction_below_five_percent_is_not_complete(lot_step, cost):
+    from ohlryn.backtest.spec import InstrumentSpec, InstrumentType
+    from ohlryn.models.trade import PositionEffect
+
+    class SmallMoves(Frames):
+        def load_ohlcv_data(self, pair, timeframe):
+            frame = super().load_ohlcv_data(pair, timeframe)
+            level = 103 if pair == PAIRS[0] else 97
+            for col in ("open", "high", "low", "close"):
+                frame[col] = [100, 100, 100, level, level, level]
+            return frame
+
+    sessions = dict.fromkeys(PAIRS, "always_open")
+    source = SmallMoves(
+        start_date=EPOCH,
+        end_date=EPOCH + timedelta(hours=6),
+        data_dir="/nonexistent",
+        market_type="crypto",
+        exchange="fixture",
+        pair_session_map=sessions,
+    )
+    engine = Backtester(
+        EPOCH,
+        EPOCH + timedelta(hours=6),
+        [
+            StrategyRun(
+                "1h",
+                list(PAIRS),
+                RotatingPortfolio,
+                strategy_id="portfolio",
+                capital_weight=0.9,
+                strategy_params={"retain": True},
+            )
+        ],
+        data_dir="/nonexistent",
+        market_type="crypto",
+        exchange="fixture",
+        initial_capital=1000,
+        settlement_currency="USDT",
+        commission_rate=cost,
+        slippage_rate=cost,
+        margin_mode="isolated",
+        maintenance_margin_rate=0.01,
+        apply_funding_fee=False,
+        pair_session_map=sessions,
+        data_provider=source,
+        instruments=[
+            InstrumentSpec(
+                p,
+                p.split("/")[0],
+                "USDT",
+                InstrumentType.PERPETUAL,
+                quantity_step=lot_step,
+                min_notional=5,
+            )
+            for p in PAIRS
+        ],
+    )
+    trades, _ = await engine.run_async()
+    trade = next(t for t in trades if t.pair == PAIRS[0])
+    state = await engine.repository.get_kv("portfolio.backtest.v1:portfolio")
+    assert state["scale"] == pytest.approx(1)
+    if lot_step:
+        from decimal import Decimal
+
+        for t in trades:
+            assert all(Decimal(str(o.amount)) % Decimal("0.1") == 0 for o in t.orders)
+        assert state["amounts"][PAIRS[0]] == pytest.approx(4.4, abs=0.11)
+        if cost == 0:
+            assert any(o.position_effect is PositionEffect.REDUCE for o in trade.orders)
+        assert all(t.amount * t.entry_price * t.multiplier / t.leverage <= 450 for t in trades)
+    else:
+        assert state["status"] == "COMPLETE"
+        assert state["dust"][PAIRS[0]]["notional"] < 5
+
+
+async def test_retained_over_dust_cannot_make_a_new_slot_exceed_portfolio_budget():
+    from ohlryn.backtest.spec import InstrumentSpec, InstrumentType
+    from ohlryn.models.trade import PositionEffect
+
+    class Mixed(RotatingPortfolio):
+        async def portfolio_weights(self, request, instrument_ids):
+            return (
+                PortfolioWeight(PAIRS[0], PositionSide.LONG, 0.5),
+                PortfolioWeight(
+                    PAIRS[1] if request.signal_at == EPOCH else PAIRS[2], PositionSide.SHORT, 0.5
+                ),
+            )
+
+    class Prices(Frames):
+        def load_ohlcv_data(self, pair, timeframe):
+            frame = super().load_ohlcv_data(pair, timeframe)
+            level = 103 if pair == PAIRS[0] else 100
+            for col in ("open", "high", "low", "close"):
+                frame[col] = [100, 100, 100, level, level, level]
+            return frame
+
+    sessions = dict.fromkeys(PAIRS, "always_open")
+    source = Prices(
+        start_date=EPOCH,
+        end_date=EPOCH + timedelta(hours=6),
+        data_dir="/nonexistent",
+        market_type="crypto",
+        exchange="fixture",
+        pair_session_map=sessions,
+    )
+    engine = Backtester(
+        EPOCH,
+        EPOCH + timedelta(hours=6),
+        [StrategyRun("1h", list(PAIRS), Mixed, strategy_id="portfolio", capital_weight=0.95)],
+        data_dir="/nonexistent",
+        market_type="crypto",
+        exchange="fixture",
+        initial_capital=1000,
+        settlement_currency="USDT",
+        commission_rate=0,
+        slippage_rate=0,
+        margin_mode="isolated",
+        maintenance_margin_rate=0.01,
+        apply_funding_fee=False,
+        pair_session_map=sessions,
+        data_provider=source,
+        instruments=[
+            InstrumentSpec(
+                p,
+                p.split("/")[0],
+                "USDT",
+                InstrumentType.PERPETUAL,
+                quantity_step=0.1 if p == PAIRS[0] else 0.001,
+                min_notional=20 if p == PAIRS[0] else None,
+            )
+            for p in PAIRS
+        ],
+    )
+    trades, _ = await engine.run_async()
+    state = await engine.repository.get_kv("portfolio.backtest.v1:portfolio")
+    actual = sum(
+        (
+            t.amount
+            + sum(
+                o.amount
+                if o.position_effect is PositionEffect.ADD
+                else -o.amount
+                if o.position_effect is PositionEffect.REDUCE
+                else 0
+                for o in t.orders
+            )
+        )
+        * (103 if t.pair == PAIRS[0] else 100)
+        for t in trades
+        if t.pair != PAIRS[1]
+    )
+    assert actual <= state["budget"]
+    # C's remaining delta is tradable, so margin exhaustion cannot be called dust.
+    assert state["status"] == "INCOMPLETE"

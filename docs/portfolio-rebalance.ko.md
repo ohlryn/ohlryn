@@ -13,6 +13,18 @@ Request는 닫힌 signal bar, code/config revision, data fingerprint와 data-thr
 제외한다. 엔진은 capital allocation과 instrument universe도 revision에 포함한다.
 일정 변경에도 cycle 경계를 보존하려면 선택적 `next_rebalance_at`을 지정한다.
 
+캔들 전략은 기존 request 콜백에서 `candle_portfolio_request(self, current_time,
+instrument_ids, ...)`를 반환할 수 있다. `signal_at`, `data_through`,
+`next_rebalance_at`, `history_bars`, `min_history_bars`, 슬롯 수와 deadband를
+선언한다. source/공개 파라미터 지문·캔들 수치 정규화·요청 캐시는 공통 생성기가
+맡는다. 전략은 랭킹과 그 계산에 필요한 입력 창을 선언하며 데이터 길이는 양의
+정수다. 성공적으로 저장된 목표만 다음 경계까지 재사용하고, 실패하면 입력을 다시
+읽는다. 재기동 시 새 전략 인스턴스는 입력을 다시 검증한다. 캔들 외의 별도 identity는
+기존처럼 `PortfolioRequest`를 직접 반환할 수 있다. 자동 설정 지문은 클래스에
+`str`·`bool`·`int`·`float`·`list`·`dict` 기본값으로 선언한 설정의 현재 값을 포함한다.
+인스턴스에만 선언했거나 그 외 기본값 타입을 쓰는 전략은 직접 `PortfolioRequest`에
+완전한 revision을 제공해야 한다.
+
 `portfolio.target.v1:{strategy_id}`에 주문 전 불변 목표를 저장한다. 같은 request는
 재랭킹하지 않고 저장된 weight를 복구한다. 같은 signal이거나 저장된
 `next_rebalance_at` 이전에 request가 바뀌면 목표를 교체하지 않고 거부한다.
@@ -88,3 +100,76 @@ MARKET 실행과 local 손절/익절만 지원한다. 모든 주문은 runner ad
 통과한다. Dry run은 목표 생성·사전 검사만 증명하고 체결 완료를 증명하지 않는다.
 실제 운영 유니버스·설정·닫힌 데이터 구간을 검증한 뒤 별도 승인된 canary를 실행한다.
 합성 fixture 동등성만으로 운영 동등성을 선언하지 않는다.
+
+## 목표 중심 전략 작성
+
+새 전략은 `PortfolioStrategy`를 상속하고 `data`, `schedule`,
+`async compute_target(context)`를 구현한다. 기존 `IStrategy`와
+`IAllocationStrategy.compute_weights(AllocationContext)`는 그대로 사용할 수 있다.
+새 context는 AllocationContext의 시점·가격 데이터·설정 개념을 확장한다.
+롱/숏·현금·목표 유지가 필요하므로 반환형은 단순 비중 dict와 구분한다.
+
+```python
+from datetime import UTC, datetime, timedelta
+from ohlryn.models.trade import PositionSide
+from ohlryn.strategy import (
+    PortfolioStrategy, PortfolioData, IntervalSchedule,
+    PortfolioWeight, TargetDecision,
+)
+
+class MomentumPortfolio(PortfolioStrategy):
+    investment = 0.8
+    data = PortfolioData(history_bars=61, min_history_bars=61)
+    schedule = IntervalSchedule(datetime(2026, 1, 6, tzinfo=UTC), timedelta(days=14))
+
+    async def compute_target(self, context):
+        scores = {
+            pair: float(frame.close.iloc[-1] / frame.close.iloc[0] - 1)
+            for pair, frame in context.price_data.items()
+            if len(frame) >= 61
+        }
+        positive = sorted((p for p in scores if scores[p] > 0),
+                          key=scores.get, reverse=True)[:5]
+        if not positive:
+            return TargetDecision.cash()
+        total = sum(scores[p] for p in positive)
+        invested = context.params['investment']
+        return TargetDecision.allocate(
+            tuple(PortfolioWeight(p, PositionSide.LONG, invested * scores[p] / total)
+                  for p in positive),
+            cash_weight=1 - invested,
+            diagnostics={'scores': scores},
+        )
+```
+
+- 비중은 **전략에 배정된 자본 기준**이다. 롱/숏 모두 양수 비중이며 방향은
+  `PositionSide`로 분리한다. 비중 합계+현금 비중은 1이다. 계좌의 95%를 배정하고
+  전략이 80%를 투자하면 계좌 기준 투자 목표는 76%다. 레버리지는 기존 실행 설정이다.
+- `allocate`는 새 목표, `keep`은 현재 목표 유지, `cash`는 전액 현금 전환,
+  `unavailable(reason)`은 입력 부족 등의 계산 실패다. 빈 종목과 현금 0은 유효하지 않다.
+- `IntervalSchedule`, `MonthEndSchedule`(달력상 월말), `DateSchedule`을 제공한다.
+  일정은 실행 경계이고 입력은 그때까지 완료된 UTC 캔들이다. 거래소 휴장일 이동은
+  실행 calendar 설정이 담당하며 월말을 자동으로 마지막 영업일로 바꾸지 않는다.
+- `price_data`는 미래 봉을 제외한 독립 복사본이다. 설정·보유·상태는 중첩 값까지
+  읽기 전용이다. `data.include_holdings=True`이면 종목별 `side/amount/entry_price/stake`를
+  받는다. 최초 결정 입력을 저장하며 이후 체결로 바뀐 보유는 목표 재계산을 유발하지 않는다.
+- 보조 캔들은 `PortfolioData(additional_data=((pair, timeframe), ...))`에 선언하고
+  `context.additional_data[(pair, timeframe)]`에서 읽는다. runtime data provider에 해당
+  입력이 준비돼 있어야 하며 없는 입력을 조용히 생략하지 않는다. 보조 데이터도 입력 지문에 포함한다.
+- 전략 고유의 누적 상태는 `context.state`로 받고 `TargetDecision.allocate(..., state=...)`로
+  돌려준다. 상태·diagnostics는 유한한 JSON 값이어야 한다. DB·해시·재시작 코드는 엔진이 소유한다.
+- 비리밸런싱 시점 시작은 이전 목표를 표시하고 리스크 관리만 수행한다. 이미 시작한
+  transaction은 복구한다. 완료하거나 리스크로 중단한 목표를 자동 보충하지 않는다.
+  이 버전은 cycle 보존 정책을 제공하며 매 틱 목표 추적 정책은 제공하지 않는다.
+
+새 목표 metadata는 v2 문서로 저장하며 기존 v1 문서는 읽을 수 있다. 구버전으로 rollback할 때는
+새 목표/transaction 상태를 구버전이 읽을 수 있다고 가정하면 안 된다.
+
+백테스트의 portfolio 경로도 퍼센트 deadband를 완료 기준으로 사용하지 않는다.
+거래소 단위로 정규화한 수량은 슬리피지 계산 뒤에도 유지하며, 비용은 체결 가격과 사용 자본에 반영한다.
+완료와 재시작은 같은 최소주문 dust 판정을 사용하고 dust의 금액과 equity 비율을 기록한다.
+
+백테스트 portfolio의 수량 제약은 종목 명세 `InstrumentSpec`와 JSON의
+`quantity_step`, `min_quantity`, `min_notional`에 기록한다. 명세·결과 아티팩트·checkpoint가
+이 값을 함께 보존한다. 생략하면 연속 수량 모의 실행이며 거래소 최소주문과의 일치 증거가 아니다.
+라이브는 거래소 metadata를 사용한다. 가격 tick 정책과 기존 stake 기반 일반 신호 전략은 유지한다.

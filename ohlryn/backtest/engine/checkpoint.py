@@ -88,7 +88,15 @@ def _encode(value: Any) -> Any:
     if name in _TYPES and is_dataclass(value):
         return {
             "type": name,
-            "fields": {f.name: _encode(getattr(value, f.name)) for f in fields(value)},
+            "fields": {
+                f.name: _encode(getattr(value, f.name))
+                for f in fields(value)
+                if not (
+                    isinstance(value, spec.InstrumentSpec)
+                    and f.name in {"quantity_step", "min_quantity", "min_notional"}
+                    and getattr(value, f.name) is None
+                )
+            },
         }
     raise CheckpointError(f"unsupported_engine_state:{name}")
 
@@ -110,9 +118,13 @@ def _decode(value: Any) -> Any:
     if cls is not None and set(value) == {"type", "enum"} and issubclass(cls, Enum):
         return cls(value["enum"])
     if cls is not None and set(value) == {"type", "fields"} and is_dataclass(cls):
-        if set(value["fields"]) != {f.name for f in fields(cls)}:
+        saved_fields = dict(value["fields"])
+        if cls is spec.InstrumentSpec:
+            for key in ("quantity_step", "min_quantity", "min_notional"):
+                saved_fields.setdefault(key, None)
+        if set(saved_fields) != {f.name for f in fields(cls)}:
             raise CheckpointError("engine_state_fields")
-        decoded = {key: _decode(item) for key, item in value["fields"].items()}
+        decoded = {key: _decode(item) for key, item in saved_fields.items()}
         result = cls(**{f.name: decoded[f.name] for f in fields(cls) if f.init})
         if cls is trade.Trade:
             # Trade's fresh-position initializer resets fields when id is None.

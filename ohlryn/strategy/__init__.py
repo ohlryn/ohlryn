@@ -15,7 +15,14 @@ from .loader import (
     StrategySourceError,
     WorkspaceStrategySource,
 )
-from .portfolio import PortfolioRequest, PortfolioTarget, PortfolioTargetError, PortfolioWeight
+from .portfolio import (
+    PortfolioRequest,
+    PortfolioTarget,
+    PortfolioTargetError,
+    PortfolioWeight,
+    candle_portfolio_request,
+)
+from .quantity import PortfolioQuantityRule
 from .services import (
     DataProvider,
     FundingRateProvider,
@@ -28,6 +35,14 @@ from .services import (
 from .signals import SIGNAL_COLUMNS, analyze_signals, entry_signals, wants_signal_exit
 
 __all__ = [
+    "PortfolioQuantityRule",
+    "DateSchedule",
+    "MonthEndSchedule",
+    "PortfolioStrategy",
+    "TargetDecision",
+    "PortfolioData",
+    "PortfolioContext",
+    "IntervalSchedule",
     "DataProvider",
     "DiagnosticStatus",
     "DuplicateStrategyNameError",
@@ -54,8 +69,19 @@ __all__ = [
     "TradeExecutor",
     "WorkspaceStrategySource",
     "analyze_signals",
+    "candle_portfolio_request",
     "entry_signals",
     "merge_informative_pair",
     "timeframe_to_minutes",
     "wants_signal_exit",
 ]
+
+from .target import (
+    DateSchedule,
+    IntervalSchedule,
+    MonthEndSchedule,
+    PortfolioContext,
+    PortfolioData,
+    PortfolioStrategy,
+    TargetDecision,
+)

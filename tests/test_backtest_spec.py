@@ -584,3 +584,20 @@ def test_parse_and_load_normalize_non_string_text_errors(text):
         parse_jsonc(text)
     with pytest.raises(SpecValidationError, match="text.*string"):
         load_backtest_spec(text)
+
+
+def test_quantity_constraints_roundtrip_and_change_spec_identity():
+    from dataclasses import replace
+
+    from ohlryn.backtest.spec import InstrumentSpec, InstrumentType, SpecValidationError
+    from tests.test_engine_run_artifact import _spec
+
+    spec = _spec()
+    instrument = replace(
+        spec.instruments[0], quantity_step=0.001, min_quantity=0.002, min_notional=5
+    )
+    changed = replace(spec, instruments=(instrument,))
+    assert changed.fingerprint() != spec.fingerprint()
+    assert replace(changed, instruments=changed.snapshot()["instruments"]) == changed
+    with pytest.raises(SpecValidationError):
+        InstrumentSpec("A", "A", "USD", InstrumentType.SPOT, quantity_step=0)

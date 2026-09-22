@@ -319,6 +319,9 @@ class Backtester:
                 for key, value in strategy_params.items():
                     setattr(strategy_instance, key, value)
 
+            vars(strategy_instance)["_configured_parameter_keys"] = tuple(
+                strategy_run.strategy_params or {}
+            )
             pair_params = strategy_run.pair_params or {}
             if pair_params and strategy_instance.portfolio_rebalance_enable:
                 raise ValueError("portfolio targets require one strategy configuration")
@@ -658,6 +661,7 @@ class Backtester:
         tag: str | None = None,
         risk_scale: float = 1.0,
         stake_amount: float | None = None,
+        quantity: float | None = None,
     ) -> Trade | None:
         strategy_id = self._resolve_strategy_id(pair, strategy_id)
         strategy = self._get_strategy(pair, strategy_id)
@@ -683,6 +687,7 @@ class Backtester:
             leverage=strategy.custom_leverage,
             tag=tag,
             strategy_id=strategy_id,
+            **({"quantity": quantity} if quantity is not None else {}),
         )
         if trade is not None:
             if risk_scale != 1.0:

@@ -174,6 +174,9 @@ class InstrumentSpec:
     # that this instrument's contract is one base unit, which is the same
     # distinction the venue metadata pass keeps for the same reason.
     multiplier: int | float | None = None
+    quantity_step: int | float | None = None
+    min_quantity: int | float | None = None
+    min_notional: int | float | None = None
 
     def __post_init__(self) -> None:
         for field_name in ("id", "currency", "settlement_currency"):
@@ -184,6 +187,10 @@ class InstrumentSpec:
             allowed = ", ".join(member.value for member in InstrumentType)
             raise SpecValidationError(f"instrument type must be one of {allowed}") from exc
         object.__setattr__(self, "instrument_type", instrument_type)
+        for name in ("quantity_step", "min_quantity", "min_notional"):
+            value = getattr(self, name)
+            if value is not None and _require_finite_number(value, f"instrument {name}") <= 0:
+                raise SpecValidationError(f"instrument {name} must be greater than zero")
         if self.multiplier is None:
             return
         multiplier = _require_finite_number(self.multiplier, "instrument multiplier")
@@ -701,7 +708,7 @@ def _coerce_instrument(value: object, label: str) -> InstrumentSpec:
         mapping,
         label,
         required={"id", "currency", "settlement_currency", "type"},
-        optional={"multiplier"},
+        optional={"multiplier", "quantity_step", "min_quantity", "min_notional"},
     )
     return InstrumentSpec(
         id=mapping["id"],
@@ -709,6 +716,9 @@ def _coerce_instrument(value: object, label: str) -> InstrumentSpec:
         settlement_currency=mapping["settlement_currency"],
         instrument_type=mapping["type"],
         multiplier=mapping.get("multiplier"),
+        quantity_step=mapping.get("quantity_step"),
+        min_quantity=mapping.get("min_quantity"),
+        min_notional=mapping.get("min_notional"),
     )
 
 
@@ -1058,6 +1068,11 @@ def _to_plain(value: object) -> object:
             "settlement_currency": value.settlement_currency,
             "type": value.instrument_type.value,
             "multiplier": value.multiplier,
+            **{
+                name: getattr(value, name)
+                for name in ("quantity_step", "min_quantity", "min_notional")
+                if getattr(value, name) is not None
+            },
         }
     if isinstance(value, CostModelSpec):
         return {
