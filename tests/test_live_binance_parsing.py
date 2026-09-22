@@ -10,12 +10,14 @@ from __future__ import annotations
 
 import pytest
 
+from ohlryn.application.live.orders import ReadOnlyExchange
 from ohlryn.live import (
     BinanceFuturesClient,
     ExchangePositionSide,
     OrderStatus,
     Secret,
     TimeInForce,
+    UnsupportedOperation,
 )
 from ohlryn.live.exchange.binance._stream import _parse_order_stream_payload
 from tests._live_fixtures import exchange_info, order_trade_update, with_instruments
@@ -47,6 +49,30 @@ def test_a_small_step_is_written_in_full_rather_than_as_an_exponent() -> None:
 
     assert client.round_amount("BTC/USDT:USDT", 0.00001) == "0.00001"
     assert "E" not in client.round_amount("BTC/USDT:USDT", 0.000012)
+
+
+@pytest.mark.parametrize(
+    ("step", "amount", "expected"),
+    [("1", 100.6, "100"), ("0.025", 0.074, "0.050"), ("0.00001", 0.000016, "0.00001")],
+)
+def test_budget_rounding_is_downward_and_identical_through_read_only_gate(step, amount, expected):
+    client = with_instruments(
+        BinanceFuturesClient(api_key=Secret("k"), secret_key=Secret("s")),
+        exchange_info(step_size=step),
+    )
+    assert client.round_amount_down("BTC/USDT:USDT", amount) == expected
+    assert ReadOnlyExchange(client).round_amount_down("BTC/USDT:USDT", amount) == expected
+    assert float(expected) <= amount
+    assert client.round_amount("BTC/USDT:USDT", float(expected)) == expected
+    assert client.round_amount("BTC/USDT:USDT", amount) == expected
+
+
+def test_budget_rounding_refuses_unknown_quantity_step():
+    client = with_instruments(
+        BinanceFuturesClient(api_key=Secret("k"), secret_key=Secret("s")), exchange_info()
+    )
+    with pytest.raises(UnsupportedOperation, match="quantity step"):
+        client.round_amount_down("UNKNOWN/USDT:USDT", 100.6)
 
 
 def test_price_precision_counts_the_ticks_significant_decimals() -> None:

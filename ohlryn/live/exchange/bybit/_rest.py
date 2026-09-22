@@ -19,7 +19,7 @@ import re
 import time
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal
 from typing import Any, Final
 from urllib.parse import urlencode
 
@@ -626,10 +626,20 @@ class BybitFuturesClient(IExchange):
         return self._round_value(price, price_filter["tickSize"])
 
     def round_amount(self, symbol: str, amount: float) -> str:
+        """Floor a quantity to whole steps without exceeding the request."""
+
         lot_filter = self._lot_filter(symbol)
         if not lot_filter:
             raise ValueError(f"lot size filter not found for symbol: {symbol}")
-        return self._round_value(amount, lot_filter["qtyStep"])
+        return self.round_amount_down(symbol, amount)
+
+    def round_amount_down(self, symbol: str, amount: float) -> str:
+        lot_filter = self._lot_filter(symbol)
+        if not lot_filter or Decimal(lot_filter["qtyStep"]) <= 0:
+            raise UnsupportedOperation(f"quantity step unavailable for {symbol}")
+        step = Decimal(lot_filter["qtyStep"])
+        units = (Decimal(str(amount)) / step).quantize(Decimal("1"), rounding=ROUND_DOWN)
+        return f"{units * step:f}"
 
     async def set_leverage(self, symbol: str, leverage: int) -> None:
         try:
@@ -957,9 +967,15 @@ class BybitFuturesClient(IExchange):
             raise ValueError("Bybit orderLinkId must be passed through client_order_id, not params")
         if params and "reduceOnly" in params:
             raise ValueError("Bybit reduceOnly must be passed through reduce_only, not params")
+        if params and "qty" in params:
+            raise ValueError("Bybit qty must be passed through amount, not params")
         if client_order_id is not None:
             _validate_client_order_id(client_order_id)
         quantity = self.round_amount(symbol, amount)
+        if float(quantity) <= 0:
+            raise ValueError(
+                f"order amount {amount} for {symbol} rounds to zero at the venue's step"
+            )
         self.validate_order(symbol, float(quantity), price)
         payload: dict[str, Any] = {
             "category": "linear",

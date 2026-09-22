@@ -43,7 +43,7 @@ import time
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal
 from typing import Any, Final
 from urllib.parse import urlencode
 
@@ -770,13 +770,21 @@ class BinanceFuturesClient(IExchange):
         return self._round_value(price, precision["price_tick"])
 
     def round_amount(self, symbol: str, amount: float) -> str:
-        """Quantize a quantity to the symbol's step."""
+        """Floor a quantity to whole steps without exceeding the request."""
 
         precision = self._get_precision(symbol)
         if not precision:
             logger.warning("no precision for %s", symbol)
             return str(amount)
-        return self._round_value(amount, precision["quantity_step"])
+        return self.round_amount_down(symbol, amount)
+
+    def round_amount_down(self, symbol: str, amount: float) -> str:
+        precision = self._get_precision(symbol)
+        if not precision or Decimal(precision["quantity_step"]) <= 0:
+            raise UnsupportedOperation(f"quantity step unavailable for {symbol}")
+        step = Decimal(precision["quantity_step"])
+        units = (Decimal(str(amount)) / step).quantize(Decimal("1"), rounding=ROUND_DOWN)
+        return f"{units * step:f}"
 
     def get_all_futures_pairs(self) -> list[str]:
         """Every trading USDT perpetual, in Ohlryn pair spelling."""
@@ -973,6 +981,15 @@ class BinanceFuturesClient(IExchange):
             initial_margin=self._entry_margin(entry_price, amount, leverage),
             maintenance_margin=float(p["maintMargin"]),
             unrealized_pnl=float(p["unRealizedProfit"]),
+            # Cross buying power already includes PnL. Closing releases the
+            # current requirement, not entry cost plus PnL. Unknown/isolated
+            # collateral has no proven linear partial-close release contract.
+            releasable_margin=(
+                margin
+                if float(p.get("isolatedWallet", "nan")) == 0
+                and float(p.get("isolatedMargin", "nan")) == 0
+                else None
+            ),
         )
 
     async def get_positions(self, *, retry_rate_limit: bool = True) -> list[ExchangePosition]:
@@ -1227,6 +1244,8 @@ class BinanceFuturesClient(IExchange):
             )
         if params and "reduceOnly" in params:
             raise ValueError("Binance reduceOnly must be passed through reduce_only, not params")
+        if params and "quantity" in params:
+            raise ValueError("Binance quantity must be passed through amount, not params")
         if client_order_id is not None:
             _validate_client_order_id(client_order_id, client_id_field)
 
@@ -1235,6 +1254,17 @@ class BinanceFuturesClient(IExchange):
             raise ValueError(
                 f"order amount {amount} for {symbol} rounds to zero at the venue's step"
             )
+        minimum = self.get_min_order_quantity(symbol)
+        if minimum is not None and Decimal(prec_amount) < Decimal(str(minimum)):
+            raise ValueError(f"order amount {prec_amount} is below minimum {minimum} for {symbol}")
+        min_notional = self.get_min_notional_value(symbol)
+        if (
+            not reduce_only
+            and price is not None
+            and min_notional is not None
+            and Decimal(prec_amount) * Decimal(str(price)) < Decimal(str(min_notional))
+        ):
+            raise ValueError(f"order value is below minimum {min_notional} for {symbol}")
 
         endpoint = "/fapi/v1/algoOrder" if is_algo_order else "/fapi/v1/order"
 

@@ -1,3 +1,5 @@
+import sys
+from dataclasses import replace
 from datetime import timedelta
 
 import pytest
@@ -7,6 +9,7 @@ from ohlryn.application.live.position_ledger import LedgerFedSink, LivePositionL
 from ohlryn.application.live.shared_config import StrategyDataRequirements
 from ohlryn.application.live.tick import LiveContext, LiveOrderBook
 from ohlryn.live import AccountBalance, LiveExecutionCoordinator, OrderSide
+from ohlryn.live.exchange.binance._rest import BinanceFuturesClient
 from ohlryn.models.trade import PositionSide
 from ohlryn.strategy.portfolio import PortfolioRequest, PortfolioWeight
 from tests._live_driver_fixtures import (
@@ -70,6 +73,32 @@ class PortfolioVenue(ReplayVenue):
                 self.equity, self.equity - 100, max(0, self.margin_ceiling - used), used, 100
             )
         }
+
+
+class BinanceLotVenue(PortfolioVenue, BinanceFuturesClient):
+    """Offline fills with the real Binance quantity normalization and minimums."""
+
+    get_min_order_quantity = BinanceFuturesClient.get_min_order_quantity
+    get_min_notional_value = BinanceFuturesClient.get_min_notional_value
+
+    def __init__(self):
+        super().__init__()
+        self.equity = self.margin_ceiling = 2000 * 100.6 / 190
+        self.precisions = {
+            self.clean_symbol(pair): {
+                "quantity_step": ("0.01", "0.025", "0.03")[index % 3],
+                "min_qty": "0.01",
+                "min_notional": "5",
+            }
+            for index, pair in enumerate((*PAIRS, "OLD/USDT:USDT"))
+        }
+
+
+class CrossMarginVenue(PortfolioVenue):
+    async def get_positions(self, **kwargs):
+        return [
+            replace(p, releasable_margin=p.position_amount * 100) for p in self.positions.values()
+        ]
 
 
 class Run:
@@ -158,6 +187,216 @@ async def test_close_reduce_sync_open_and_restart_use_one_95_percent_budget():
     assert PortfolioStrategy.rank_calls == 1
 
 
+async def test_one_fractional_step_keeps_every_slot_inside_its_budget(monkeypatch):
+    monkeypatch.setattr(sys.modules[__name__], "PAIRS", ("ONE/USDT:USDT", *PAIRS[1:]))
+    venue = BinanceLotVenue()
+    run = Run(venue)
+    await run.start()
+    for _ in range(25):
+        await run.tick()
+    state = run.driver._portfolio.state
+    assert state["status"] == "COMPLETE"
+    held = run.ledger.positions_of("portfolio")
+    assert len(held) == 10
+    assert sum(p.side is PositionSide.LONG for p in held) == 5
+    assert sum(p.side is PositionSide.SHORT for p in held) == 5
+    # ONE's assigned amount is 100.6 lot steps: nearest rounding would overspend.
+    assert state["amounts"]["ONE/USDT:USDT"] == 1.0
+    allocation = venue.equity * 0.95 / 10
+    assert all(p.current_amount * 100 <= allocation for p in held)
+    assert sum(p.current_amount * 100 for p in held) <= venue.equity * 0.95
+    assert all(p.current_amount >= 0.01 and p.current_amount * 100 >= 5 for p in held)
+    before = len(run.commands)
+    await run.start()
+    await run.tick()
+    assert len(run.commands) == before
+
+
+@pytest.mark.parametrize(
+    "equity,held_amount,reduction", [(10000, 10.2, 0.7), (2000 * 100.1 / 190, 1.2, 0.2)]
+)
+async def test_reduce_decimal_delta_cannot_leave_one_lot_over_budget(
+    equity, held_amount, reduction
+):
+    venue = BinanceLotVenue()
+    venue.equity = venue.margin_ceiling = equity
+    for precision in venue.precisions.values():
+        precision["quantity_step"] = "0.01"
+    run = Run(venue)
+    await run.seed(PAIRS[0], held_amount)
+    await run.start()
+    for _ in range(25):
+        await run.tick()
+    assert run.driver._portfolio.state["status"] == "COMPLETE"
+    assert run.commands[0].amount == reduction
+    held = run.ledger.positions_of("portfolio")
+    assert all(p.current_amount * 100 <= venue.equity * 0.95 / 10 for p in held)
+    assert sum(p.current_amount * 100 for p in held) <= venue.equity * 0.95
+    before = len(run.commands)
+    await run.start()
+    await run.tick()
+    assert len(run.commands) == before
+
+
+@pytest.mark.parametrize("minimum_type", ["min_qty", "min_notional"])
+@pytest.mark.parametrize("held_amount", [9.3, 9.7])
+@pytest.mark.parametrize("minimum,dust", [(5, False), (50, True)])
+async def test_resize_ignores_deadband_and_only_accepts_untradeable_dust(
+    held_amount, minimum, dust, minimum_type
+):
+    venue = BinanceLotVenue()
+    venue.equity = venue.margin_ceiling = 10000
+    for precision in venue.precisions.values():
+        precision["quantity_step"] = "0.01"
+        precision[minimum_type] = str(minimum / 100 if minimum_type == "min_qty" else minimum)
+    run = Run(venue)
+    await run.seed("OLD/USDT:USDT", 1)
+    await run.seed(PAIRS[0], held_amount)
+    await run.start()
+    for _ in range(25):
+        await run.tick()
+    state = run.driver._portfolio.state
+    assert state["status"] == "COMPLETE"
+    orders = [o for o in run.commands if o.symbol == PAIRS[0]]
+    if dust:
+        assert orders == []
+        assert state["dust"][PAIRS[0]]["notional"] == pytest.approx(20)
+        assert state["dust"][PAIRS[0]]["equity_fraction"] == pytest.approx(0.002)
+        assert state["dust"][PAIRS[0]]["direction"] == ("under" if held_amount < 9.5 else "over")
+    else:
+        assert len(orders) == 1 and orders[0].amount == 0.2
+        assert not state["dust"]
+    before = len(run.commands)
+    await run.start()
+    await run.tick()
+    assert len(run.commands) == before
+    assert run.driver._portfolio.state["status"] == "COMPLETE"
+
+
+async def test_float_conversion_cannot_round_ten_allocations_above_budget():
+    venue = BinanceLotVenue()
+    venue.equity = venue.margin_ceiling = 2000 * 100 / 190
+    for precision in venue.precisions.values():
+        precision["quantity_step"] = "0.01"
+    run = Run(venue)
+    await run.start()
+    for _ in range(25):
+        await run.tick()
+    state = run.driver._portfolio.state
+    assert state["status"] == "COMPLETE"
+    held = run.ledger.positions_of("portfolio")
+    assert sum(p.current_amount * 100 for p in held) <= state["budget"]
+    assert all(p.current_amount * 100 <= state["budget"] / 10 for p in held)
+
+
+async def test_restart_cannot_mark_an_over_budget_completed_slot_complete():
+    run = Run(BinanceLotVenue())
+    await run.start()
+    for _ in range(25):
+        await run.tick()
+    assert run.driver._portfolio.state["status"] == "COMPLETE"
+    await run.seed(PAIRS[0], 0.05)
+    before = len(run.commands)
+    await run.start()
+    await run.tick()
+    assert run.driver._portfolio.state["status"] == "INCOMPLETE"
+    assert len(run.commands) == before
+
+
+@pytest.mark.parametrize("held_amount,reduction", [(0.4, 0.3), (0.8, 0.7), (100.0, 99.9)])
+async def test_reduced_ledger_float_residue_completes_without_a_dust_order(held_amount, reduction):
+    venue = BinanceLotVenue()
+    venue.equity = venue.margin_ceiling = 2000 * 10.01 / 190
+    for precision in venue.precisions.values():
+        precision["quantity_step"] = "0.01"
+    run = Run(venue)
+    await run.seed(PAIRS[0], held_amount)
+    await run.start()
+    for _ in range(25):
+        await run.tick()
+    assert run.driver._portfolio.state["status"] == "COMPLETE"
+    assert run.commands[0].amount == reduction
+    assert len(run.commands) == 10
+    assert len(run.ledger.positions_of("portfolio")) == 10
+    before = len(run.commands)
+    await run.start()
+    await run.tick()
+    assert len(run.commands) == before
+
+
+async def test_incomplete_persisted_partial_fill_history_cannot_invent_held_quantity(tmp_path):
+    from ohlryn.application.live.trade_store import SqliteTradeStore
+
+    venue = BinanceLotVenue()
+    venue.equity = venue.margin_ceiling = 2000 * 10.01 / 190
+    for precision in venue.precisions.values():
+        precision["quantity_step"] = "0.01"
+    run = Run(venue, store=SqliteTradeStore(tmp_path / "trades.db"))
+    await run.seed(PAIRS[0], 0.8)
+    for amount in (0.3, 0.4):
+        venue._apply_fill(PAIRS[0], OrderSide.SELL, amount, 100)
+        await run.ledger.apply_fill(
+            pair=PAIRS[0],
+            strategy_id="portfolio",
+            side=OrderSide.SELL,
+            quantity=amount,
+            price=100,
+            at=run.now,
+            order_id="partial",
+            client_order_id="partial",
+        )
+    await run.ledger.restore()
+    await run.start()
+    await run.tick()
+    assert run.commands == []
+    assert run.driver._portfolio.state["status"] == "INCOMPLETE"
+    assert "fill history" in run.driver._portfolio.state["reason"]
+    run.store.close()
+
+
+@pytest.mark.parametrize("minimum", ["min_qty", "min_notional"])
+async def test_floor_below_exchange_minimum_aborts_before_any_close(minimum):
+    venue = BinanceLotVenue()
+    venue.equity = venue.margin_ceiling = 2000 * 5.6 / 190
+    venue.precisions[venue.clean_symbol(PAIRS[0])][minimum] = (
+        "0.06" if minimum == "min_qty" else "5.5"
+    )
+    run = Run(venue)
+    await run.seed("OLD/USDT:USDT", 0.3)
+    await run.start()
+    await run.tick()
+    assert run.commands == []
+    assert run.driver._portfolio.state["status"] == "INCOMPLETE"
+    assert run.ledger.position("OLD/USDT:USDT", "portfolio") is not None
+
+
+async def test_lot_normalization_preserves_close_reduce_sync_open_increase_order():
+    run = Run(BinanceLotVenue())
+    await run.seed("OLD/USDT:USDT", 0.3)
+    await run.seed(PAIRS[0], 1.5)
+    await run.seed(PAIRS[1], 0.5)
+    await run.start()
+    observed = []
+    for _ in range(25):
+        commands = await run.tick()
+        observed.append((run.driver._portfolio.state["phase"], len(commands)))
+    assert run.driver._portfolio.state["status"] == "COMPLETE"
+    assert [order.symbol for order in run.commands[:2]] == ["OLD/USDT:USDT", PAIRS[0]]
+    assert all(order.side is OrderSide.SELL for order in run.commands[:2])
+    assert ("SYNC", 0) in observed
+    assert [phase for phase, count in observed if count] == [
+        "CLOSE",
+        "REDUCE",
+        *(["OPEN"] * 8),
+        "INCREASE",
+    ]
+    assert run.commands[-1].symbol == PAIRS[1]
+    before = len(run.commands)
+    await run.start()
+    await run.tick()
+    assert len(run.commands) == before
+
+
 async def test_an_unfilled_close_blocks_every_open_even_after_restart():
     run = Run(PortfolioVenue(defer_fills=True))
     await run.seed("OLD/USDT:USDT", 2)
@@ -185,6 +424,89 @@ async def test_margin_preflight_scales_all_ten_slots_equally():
     state = run.driver.operator_observation(run.context())["selection"]["last_rebalance"]
     assert state["scale"] == pytest.approx(1000 / 1900)
     assert state["status"] == "COMPLETE"
+
+
+async def test_profitable_owned_cross_margin_funds_95_percent_after_close_and_sync():
+    run = Run(CrossMarginVenue())
+    # Five units entered at 50 now require 500 at the current 100 mark. Equity
+    # already includes the 250 unrealized gain; do not add the PnL a second time.
+    run.venue._apply_fill("OLD/USDT:USDT", OrderSide.BUY, 5, 100)
+    await run.ledger.apply_fill(
+        pair="OLD/USDT:USDT",
+        strategy_id="portfolio",
+        side=OrderSide.BUY,
+        quantity=5,
+        price=50,
+        at=run.now,
+        order_id="seed",
+        client_order_id="seed",
+    )
+    await run.start()
+    for _ in range(25):
+        await run.tick()
+    state = run.driver._portfolio.state
+    assert state["status"] == "COMPLETE"
+    assert state["scale"] == 1
+    assert sum(
+        p.current_amount * 100 for p in run.ledger.positions_of("portfolio")
+    ) == pytest.approx(1900)
+    assert run.commands[0].symbol == "OLD/USDT:USDT"
+    before = len(run.commands)
+    await run.start()
+    await run.tick()
+    assert len(run.commands) == before
+
+
+@pytest.mark.parametrize("venue_type", [CrossMarginVenue, PortfolioVenue])
+@pytest.mark.parametrize("other_side", [OrderSide.BUY, OrderSide.SELL])
+async def test_margin_credit_preserves_shared_owners_and_external_order_reservations(
+    other_side, venue_type
+):
+    run = Run(venue_type())
+    run.venue.margin_ceiling = 1900  # 100 reserved by an external order.
+    pair = "OLD/USDT:USDT"
+    await run.seed(pair, 5)
+    run.venue._apply_fill(pair, other_side, 2, 100)
+    await run.ledger.apply_fill(
+        pair=pair,
+        strategy_id="other",
+        side=other_side,
+        quantity=2,
+        price=100,
+        at=run.now,
+        order_id="other",
+        client_order_id="other",
+    )
+    await run.start()
+    for _ in range(25):
+        await run.tick()
+    state = run.driver._portfolio.state
+    assert run.ledger.position(pair, "other").current_amount == 2
+    if other_side is OrderSide.SELL:
+        assert state["status"] == "INCOMPLETE"
+        assert run.commands == []
+    else:
+        assert state["status"] == "COMPLETE"
+        assert state["scale"] == pytest.approx(1700 / 1900)
+        assert sum(
+            p.current_amount * 100 for p in run.ledger.positions_of("portfolio")
+        ) == pytest.approx(1700)
+        assert run.venue.positions[pair].position_amount == 2
+
+
+async def test_fresh_sync_balance_must_cover_the_entire_missing_portfolio_before_open():
+    run = Run(CrossMarginVenue())
+    await run.seed("OLD/USDT:USDT", 5)
+    await run.start()
+    await run.tick()  # close
+    await run.tick()  # terminal fill and SYNC
+    assert run.driver._portfolio.state["phase"] == "SYNC"
+    # Enough for one slot is not evidence for the complete ten-slot plan.
+    run.venue.margin_ceiling = 1000
+    before = len(run.commands)
+    await run.tick()
+    assert len(run.commands) == before
+    assert run.driver._portfolio.state["status"] == "INCOMPLETE"
 
 
 async def test_impossible_minimum_aborts_before_closing_an_existing_position():
@@ -221,7 +543,7 @@ async def test_a_retired_filled_open_is_not_submitted_again():
     assert run.ledger.position(first.symbol, "portfolio").current_amount == pytest.approx(1.9)
 
 
-async def test_preflight_validates_resize_deltas_before_any_close():
+async def test_untradeable_resize_dust_does_not_prevent_valid_closes_and_opens():
     class Minimum(PortfolioVenue):
         def get_min_notional_value(self, symbol):
             return 50
@@ -230,9 +552,11 @@ async def test_preflight_validates_resize_deltas_before_any_close():
     await run.seed("OLD/USDT:USDT", 2)
     await run.seed(PAIRS[0], 2.2)
     await run.start()
-    await run.tick()
-    assert run.commands == []
-    assert len(run.ledger.positions_of("portfolio")) == 2
+    for _ in range(25):
+        await run.tick()
+    assert run.driver._portfolio.state["status"] == "COMPLETE"
+    assert run.driver._portfolio.state["dust"][PAIRS[0]]["notional"] == pytest.approx(30)
+    assert len(run.ledger.positions_of("portfolio")) == 10
 
 
 async def test_complete_drift_is_reported_without_reopening_a_closed_slot():

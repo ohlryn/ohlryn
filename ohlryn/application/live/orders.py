@@ -212,6 +212,9 @@ class ReadOnlyExchange(IExchange):
     def round_amount(self, symbol: str, amount: float) -> str:
         return self.__delegate.round_amount(symbol, amount)
 
+    def round_amount_down(self, symbol: str, amount: float) -> str:
+        return self.__delegate.round_amount_down(symbol, amount)
+
     # ---- account ---------------------------------------------------------
 
     async def set_leverage(self, symbol: str, leverage: int) -> None:

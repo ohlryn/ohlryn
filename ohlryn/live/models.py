@@ -206,6 +206,12 @@ class ExchangePosition:
     """Margin committed at the entry average, not against the mark notional."""
     maintenance_margin: float
     unrealized_pnl: float
+    releasable_margin: float | None = None
+    """Current margin released to free balance on a full close, excluding PnL
+    already included in free. None means the connector cannot establish it.
+    Only linearly attributable margin may be reported, not isolated excess
+    collateral whose partial-close release is unknown.
+    """
 
 
 @dataclass(frozen=True, slots=True)

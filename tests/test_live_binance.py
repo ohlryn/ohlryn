@@ -146,6 +146,20 @@ async def test_a_flat_symbol_is_reported_as_no_position() -> None:
     assert await client.get_positions() == []
 
 
+@pytest.mark.parametrize(
+    "isolated_wallet,isolated_margin,credit", [("0", "0", 2500), ("2000", "7000", None)]
+)
+async def test_cross_releasable_margin_preserves_current_requirement_separately_from_entry_cost(
+    isolated_wallet, isolated_margin, credit
+):
+    row = position_row()
+    row.update(isolatedWallet=isolated_wallet, isolatedMargin=isolated_margin)
+    client, _ = client_with([row])
+    (position,) = await client.get_positions()
+    assert position.initial_margin == 2000
+    assert position.releasable_margin == credit
+
+
 async def test_a_position_uses_the_venues_side_and_reports_absolute_size() -> None:
     client, _ = client_with([position_row(position_amt="-2.0", position_side="LONG")])
 
@@ -277,6 +291,68 @@ async def test_reduce_only_cannot_be_smuggled_through_binance_params() -> None:
             "market",
             1.0,
             params={"reduceOnly": "true"},
+        )
+
+    assert session.requests == []
+
+
+@pytest.mark.parametrize("amount", [0.0016, 0.001])
+@pytest.mark.parametrize(
+    "order_type, reduce_only",
+    [("market", False), ("limit", False), ("market", True), ("stop_market", True)],
+)
+async def test_submission_floors_quantity_without_changing_price_or_reduce_only(
+    amount: float, order_type: str, reduce_only: bool
+) -> None:
+    response = (
+        {"algoId": 77, "algoStatus": "NEW", "clientAlgoId": "sizing-test"}
+        if order_type == "stop_market"
+        else order_row(status="NEW", executed_qty="0", origQty="0.001")
+    )
+    client, session = with_instruments_client(response)
+
+    await client.create_order(
+        "BTC/USDT:USDT",
+        "sell",
+        order_type,
+        amount,
+        price=20_000.06,
+        reduce_only=reduce_only,
+    )
+
+    payload = session.params_at(0)
+    assert payload["quantity"] == "0.001"
+    assert payload.get("reduceOnly") == ("true" if reduce_only else None)
+    if order_type != "market":
+        assert payload["triggerPrice" if order_type == "stop_market" else "price"] == "20000.10"
+
+
+@pytest.mark.parametrize(
+    "amount, min_qty, price, reason",
+    [
+        (0.0006, "0.001", 20_000, "zero"),
+        (0.0016, "0.0015", 20_000, "minimum"),
+        (0.0016, "0.001", 4_000, "minimum"),
+    ],
+)
+async def test_untradable_floor_is_rejected_without_upsizing_or_transport(
+    amount: float, min_qty: str, price: float, reason: str
+) -> None:
+    client, session = with_instruments_client()
+    with_instruments(client, exchange_info(min_qty=min_qty))
+
+    with pytest.raises(ValueError, match=reason):
+        await client.create_order("BTC/USDT:USDT", "buy", "limit", amount, price=price)
+
+    assert session.requests == []
+
+
+async def test_params_cannot_override_the_normalized_submission_quantity() -> None:
+    client, session = with_instruments_client()
+
+    with pytest.raises(ValueError, match="quantity.*amount"):
+        await client.create_order(
+            "BTC/USDT:USDT", "buy", "market", 0.0016, params={"quantity": "0.002"}
         )
 
     assert session.requests == []

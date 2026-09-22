@@ -215,6 +215,18 @@ class IExchange(ABC):
 
         return str(amount)
 
+    def round_amount_down(self, symbol: str, amount: float) -> str:
+        """Return a venue-valid quantity no greater than the supplied allocation.
+
+        Connectors that round to nearest must override this with their lot step.
+        Existing exact/downward implementations can use the conservative default.
+        """
+
+        rounded = self.round_amount(symbol, amount)
+        if not float(rounded) <= amount:
+            raise UnsupportedOperation("venue does not provide downward quantity normalization")
+        return rounded
+
     # ---- account ---------------------------------------------------------
 
     @abstractmethod

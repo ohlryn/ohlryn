@@ -13,12 +13,13 @@ import logging
 import math
 from collections.abc import Callable
 from datetime import datetime, timedelta
+from decimal import Decimal
 from typing import Any
 
 from ohlryn.application.live.tick import LiveContext, SubmitOrder
 from ohlryn.live import ExecutionStatus, OrderIntent, OrderSide, OrderStatus, StrategyRisk
 from ohlryn.live.errors import LiveError
-from ohlryn.models.trade import OrderType, PositionSide
+from ohlryn.models.trade import OrderType, PositionEffect, PositionSide, Trade
 from ohlryn.strategy.portfolio import PortfolioTarget, PortfolioTargetError
 
 logger = logging.getLogger("ohlryn.live")
@@ -118,7 +119,11 @@ class PortfolioRebalancer:
     async def _account(self, context: LiveContext, symbols: set[str]):
         # Compare venue net to *all* ledger owners, not only this strategy on a
         # shared account. A ledger fill alone does not prove venue convergence.
-        positions = {p.symbol: p for p in await context.market.get_positions()}
+        observed = {p.symbol: p for p in await context.market.get_positions()}
+        positions = {
+            symbol: observed.get(symbol) or observed.get(context.market.clean_symbol(symbol))
+            for symbol in symbols
+        }
         for symbol in symbols:
             if abs(context.ledger.disagreement(symbol, positions.get(symbol))) > 1e-8:
                 raise PortfolioTargetError(f"venue/ledger position mismatch for {symbol}")
@@ -128,7 +133,7 @@ class PortfolioRebalancer:
             math.isfinite(v) for v in (balance.total_equity, balance.free, balance.used)
         ):
             raise PortfolioTargetError("fresh account equity and margin are required")
-        return balance
+        return balance, positions
 
     async def halt(self, context: LiveContext, target: PortfolioTarget, reason: str) -> None:
         if self.state is None or self.state.get("target_id") != target.identity:
@@ -143,17 +148,27 @@ class PortfolioRebalancer:
         self.state["halted"] = True
         await self.incomplete(context, reason)
 
-    def _quantity(self, context: LiveContext, symbol: str, amount: float, price: float) -> float:
-        rounded = float(context.market.round_amount(symbol, amount))
+    def _quantity(
+        self,
+        context: LiveContext,
+        symbol: str,
+        amount: float,
+        price: float,
+        *,
+        allow_dust: bool = False,
+    ) -> float:
+        rounded = float(context.market.round_amount_down(symbol, amount))
         minimum = context.market.get_min_order_quantity(symbol)
         notional = context.market.get_min_notional_value(symbol)
+        if not math.isfinite(rounded) or rounded < 0 or rounded > amount:
+            raise PortfolioTargetError(f"invalid normalized quantity for {symbol}")
         if (
-            not math.isfinite(rounded)
-            or rounded <= 0
-            or rounded > amount * (1 + 1e-9)
+            rounded == 0
             or (minimum is not None and rounded < minimum)
             or (notional is not None and rounded * price < notional)
         ):
+            if allow_dust:
+                return 0.0
             raise PortfolioTargetError(f"target/order below exchange minimum for {symbol}")
         return rounded
 
@@ -264,39 +279,68 @@ class PortfolioRebalancer:
             return ()
         try:
             if state is None or state.get("target_id") != target.identity:
-                balance = await self._account(context, symbols)
+                balance, positions = await self._account(context, symbols)
                 budget = balance.total_equity * self.capital_weight
                 # Every owned slot can release its margin. Other strategies'
                 # commitments stay unavailable. One scale applies to all slots.
-                released = sum(
-                    p.current_stake_amount for p in context.ledger.positions_of(self.strategy_id)
-                )
+                released = 0.0
+                for owned_position in context.ledger.positions_of(self.strategy_id):
+                    if any(
+                        p.side != owned_position.side
+                        for p in context.ledger.positions(owned_position.pair)
+                    ):
+                        raise PortfolioTargetError(
+                            "opposing owners cannot share portfolio margin credit"
+                        )
+                    observed = positions[owned_position.pair]
+                    if observed is None or observed.releasable_margin is None:
+                        released += owned_position.current_stake_amount
+                        continue
+                    credit = observed.releasable_margin
+                    if not math.isfinite(credit) or credit < 0 or observed.position_amount <= 0:
+                        raise PortfolioTargetError("invalid releasable position margin")
+                    released += credit * min(
+                        1.0, self._held_amount(owned_position) / observed.position_amount
+                    )
                 spendable = min(budget * risk_scale, max(0.0, balance.free + released))
                 if not math.isfinite(budget) or budget <= 0 or spendable <= 0:
                     raise PortfolioTargetError("no portfolio budget available")
                 amounts = {}
+                allocated = Decimal(0)
                 for w in target.weights:
                     price = float(await context.market.get_current_price(w.instrument_id))
                     leverage = self.leverage_for(w.instrument_id)
                     if not math.isfinite(price) or price <= 0 or leverage < 1:
                         raise PortfolioTargetError("invalid portfolio price/leverage")
-                    amounts[w.instrument_id] = self._quantity(
-                        context, w.instrument_id, spendable * w.weight * leverage / price, price
-                    )
+                    slot_budget = Decimal(str(spendable)) * Decimal(str(w.weight))
+                    raw = slot_budget * Decimal(str(leverage)) / Decimal(str(price))
+                    amount = float(raw)
+                    if Decimal(str(amount)) > raw:
+                        amount = math.nextafter(amount, 0.0)
+                    quantity = self._quantity(context, w.instrument_id, amount, price)
+                    cost = Decimal(str(quantity)) * Decimal(str(price)) / Decimal(str(leverage))
+                    if cost > slot_budget:
+                        raise PortfolioTargetError("normalized quantity exceeds slot budget")
+                    allocated += cost
+                    amounts[w.instrument_id] = quantity
+                if allocated > Decimal(str(spendable)):
+                    raise PortfolioTargetError("normalized quantities exceed portfolio budget")
                 weights = {w.instrument_id: w for w in target.weights}
                 for p in context.ledger.positions_of(self.strategy_id):
                     price = float(await context.market.get_current_price(p.pair))
                     if p.pair not in weights or p.side != weights[p.pair].side:
-                        self._quantity(context, p.pair, p.current_amount, price)
+                        self._quantity(context, p.pair, self._held_amount(p), price)
                     else:
-                        delta = abs(p.current_amount - amounts[p.pair])
-                        if delta > amounts[p.pair] * target.request.deadband:
-                            self._quantity(context, p.pair, delta, price)
+                        delta = abs(self._delta(self._held_amount(p), amounts[p.pair]))
+                        if delta:
+                            self._quantity(context, p.pair, delta, price, allow_dust=True)
                 state = {
                     "version": 1,
                     "target_id": target.identity,
                     "target": target.document(),
                     "budget": budget,
+                    "equity": balance.total_equity,
+                    "dust": {},
                     "scale": spendable / budget,
                     "risk_scale": risk_scale,
                     "amounts": amounts,
@@ -312,7 +356,7 @@ class PortfolioRebalancer:
             if state.get("halted"):
                 return ()
             if state.get("completed_at"):
-                if not self._matches(context, target):
+                if not await self._matches(context, target):
                     state["halted"] = True
                     return await self.incomplete(
                         context,
@@ -335,22 +379,43 @@ class PortfolioRebalancer:
             if phase == "CLOSE":
                 for pair, p in sorted(held.items()):
                     if pair not in weights or p.side != weights[pair].side:
-                        return await self._order(context, pair, p.side, p.current_amount, False)
+                        return await self._order(context, pair, p.side, self._held_amount(p), False)
                 state["phase"] = "REDUCE"
                 phase = "REDUCE"
             if phase == "REDUCE":
                 for pair, p in sorted(held.items()):
                     target_amount = amounts[pair]
-                    if p.current_amount > target_amount * (1 + target.request.deadband):
-                        return await self._order(
-                            context, pair, p.side, p.current_amount - target_amount, False
-                        )
+                    delta = self._delta(self._held_amount(p), target_amount)
+                    if delta > 0:
+                        price = float(await context.market.get_current_price(pair))
+                        quantity = self._quantity(context, pair, delta, price, allow_dust=True)
+                        if quantity:
+                            return await self._order(context, pair, p.side, quantity, False)
                 state["phase"] = "SYNC"
                 await self._save(context)
                 return ()
             # Each subsequent tick reads venue positions and balance again.
-            balance = await self._account(context, symbols)
+            balance, positions = await self._account(context, symbols)
             if phase == "SYNC":
+                required = Decimal(0)
+                for pair in amounts:
+                    missing = self._delta(
+                        amounts[pair], self._held_amount(held[pair]) if pair in held else 0.0
+                    )
+                    if missing > 0:
+                        price = float(await context.market.get_current_price(pair))
+                        quantity = self._quantity(
+                            context, pair, missing, price, allow_dust=pair in held
+                        )
+                        required += (
+                            Decimal(str(quantity))
+                            * Decimal(str(price))
+                            / Decimal(str(self.leverage_for(pair)))
+                        )
+                if required > Decimal(str(balance.free)):
+                    return await self.incomplete(
+                        context, "fresh margin cannot fund remaining target"
+                    )
                 state["phase"] = "OPEN"
                 phase = "OPEN"
             if phase == "OPEN":
@@ -364,19 +429,17 @@ class PortfolioRebalancer:
             if phase == "INCREASE":
                 for pair, w in weights.items():
                     underweight = held.get(pair)
-                    if underweight is not None and underweight.current_amount < amounts[pair] * (
-                        1 - target.request.deadband
-                    ):
-                        return await self._order(
-                            context,
-                            pair,
-                            w.side,
-                            amounts[pair] - underweight.current_amount,
-                            True,
-                            free=balance.free,
-                        )
+                    if underweight is not None:
+                        delta = self._delta(amounts[pair], self._held_amount(underweight))
+                        if delta > 0:
+                            price = float(await context.market.get_current_price(pair))
+                            quantity = self._quantity(context, pair, delta, price, allow_dust=True)
+                            if quantity:
+                                return await self._order(
+                                    context, pair, w.side, quantity, True, free=balance.free
+                                )
                 state["phase"] = "RECONCILE"
-            if not self._matches(context, target):
+            if not await self._matches(context, target):
                 state["phase"] = "CLOSE"
                 return await self.incomplete(context, "final slot/side/size reconciliation failed")
             state.update(status="COMPLETE", completed_at=context.now.isoformat())
@@ -386,6 +449,35 @@ class PortfolioRebalancer:
             return ()
         except (PortfolioTargetError, OSError, TimeoutError) as exc:
             return await self.incomplete(context, str(exc))
+
+    @staticmethod
+    def _delta(left: float, right: float) -> float:
+        # Lot-aligned decimal quantities must not lose one lot when a binary
+        # subtraction such as 1.2 - 1.0 is subsequently rounded down.
+        return float(Decimal(str(left)) - Decimal(str(right)))
+
+    @staticmethod
+    def _held_amount(position: Trade) -> float:
+        # Reconstruct the lot quantity from fills, not repeated binary arithmetic
+        # (e.g. 0.8 - 0.7). The persisted ledger and shared Trade stay untouched.
+        if not any(
+            o.is_filled and o.position_effect is PositionEffect.OPEN for o in position.orders
+        ):
+            return position.current_amount
+        amount = Decimal(str(position.amount))
+        recorded = position.amount
+        for order in position.orders:
+            if not order.is_filled:
+                continue
+            if order.position_effect is PositionEffect.ADD:
+                amount += Decimal(str(order.amount))
+                recorded += order.amount
+            elif order.position_effect in (PositionEffect.REDUCE, PositionEffect.CLOSE):
+                amount -= Decimal(str(order.amount))
+                recorded -= order.amount
+        if recorded != position.current_amount:
+            raise PortfolioTargetError(f"incomplete fill history for {position.pair}")
+        return float(amount)
 
     async def _order(
         self,
@@ -425,16 +517,36 @@ class PortfolioRebalancer:
         await self._save(context)
         return (SubmitOrder(self._intent(pending)),)
 
-    def _matches(self, context: LiveContext, target: PortfolioTarget) -> bool:
+    async def _matches(self, context: LiveContext, target: PortfolioTarget) -> bool:
         assert self.state is not None
         held = {p.pair: p for p in context.ledger.positions_of(self.strategy_id)}
         amounts = self.state["amounts"]
-        return set(held) == set(amounts) and all(
-            held[w.instrument_id].side == w.side
-            and abs(held[w.instrument_id].current_amount - amounts[w.instrument_id])
-            <= amounts[w.instrument_id] * target.request.deadband + 1e-10
-            for w in target.weights
-        )
+        if set(held) != set(amounts):
+            return False
+        dust = {}
+        equity = self.state.get("equity", self.state["budget"] / self.capital_weight)
+        for w in target.weights:
+            p = held[w.instrument_id]
+            if p.side != w.side:
+                return False
+            delta = self._delta(amounts[p.pair], self._held_amount(p))
+            if delta == 0:
+                continue
+            price = float(await context.market.get_current_price(p.pair))
+            if self._quantity(context, p.pair, abs(delta), price, allow_dust=True):
+                return False
+            notional = abs(delta) * price
+            dust[p.pair] = {
+                "direction": "under" if delta > 0 else "over",
+                "quantity": abs(delta),
+                "notional": notional,
+                "equity_fraction": notional / equity,
+                "reason": "below exchange quantity/step or notional minimum",
+            }
+        if self.state.get("dust") != dust:
+            self.state["dust"] = dust
+            await self._save(context)
+        return True
 
     @staticmethod
     def _intent(pending: dict[str, Any]) -> OrderIntent:

@@ -3151,17 +3151,20 @@ def _below_exchange_minimum(market: IExchange, symbol: str, amount: float, price
     ``None`` here, and ``None`` never rules an amount out.
     """
 
+    try:
+        amount = float(market.round_amount(symbol, amount))
+    except Exception:
+        # Keep the existing raw-amount check when the venue cannot quantize.
+        pass
+    if amount <= 0:
+        return True
     min_quantity = market.get_min_order_quantity(symbol)
     if min_quantity is not None and amount < min_quantity:
         return True
     min_notional = market.get_min_notional_value(symbol)
     if min_notional is not None and amount * price < min_notional:
         return True
-    try:
-        rounded = float(market.round_amount(symbol, amount))
-    except Exception:
-        return False
-    return rounded <= 0
+    return False
 
 
 def _as_utc(value: Any) -> datetime:

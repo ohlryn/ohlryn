@@ -2324,6 +2324,33 @@ async def test_an_addition_below_the_venues_minimum_order_is_skipped() -> None:
     assert await driver.on_tick(_context(venue, book, now, ledger=ledger)) == ()
 
 
+@pytest.mark.parametrize("stake", [16.0, -16.0])
+@pytest.mark.parametrize("minimum", ["quantity", "notional"])
+async def test_an_adjustment_that_floors_below_the_minimum_is_skipped(stake, minimum) -> None:
+    from tests._live_fixtures import client_with, exchange_info, with_instruments
+
+    quantizer, _ = client_with()
+    with_instruments(quantizer, exchange_info(symbol="EXAMPLEUSDT", step_size="0.1"))
+    frame = candles()
+    venue = ReplayVenue(frame)
+    venue.price_override = 100.0
+    venue.round_amount = quantizer.round_amount
+    if minimum == "quantity":
+        venue.min_order_quantity_override = 0.15
+    else:
+        venue.min_notional_value_override = 15.0
+    book = _AlwaysEmpty()
+    ledger = await _holding(frame)
+    _ScalingStrategy.add_stake = stake
+    _ScalingStrategy.max_position_adjustments = None
+    driver = await _started(venue, frame, book, strategy_type=_ScalingStrategy)
+    driver._executor.current_capital = 10_000.0
+    now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
+
+    # Raw 0.16 passes the minimum; its tradable floor 0.1 does not.
+    assert await driver.on_tick(_context(venue, book, now, ledger=ledger)) == ()
+
+
 async def test_a_round_trip_that_ended_is_announced_before_the_next_is_decided() -> None:
     """`after_close_position` is what a strategy hears when a trade finished.
 

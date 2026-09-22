@@ -564,6 +564,10 @@ def test_instrument_info_pages_by_opaque_cursor_and_preserves_rounding() -> None
     assert client._session.requests[1]["params"]["cursor"] == "opaque/page+1"
     assert client.round_price("BTC/USDT:USDT", 100.06) == "100.10"
     assert client.round_amount("BTC/USDT:USDT", 0.0014) == "0.001"
+    assert client.round_amount("BTC/USDT:USDT", 0.0016) == "0.001"
+    assert client.round_amount_down("BTC/USDT:USDT", 0.0016) == "0.001"
+    with pytest.raises(UnsupportedOperation, match="quantity step"):
+        client.round_amount_down("UNKNOWN", 0.0016)
     assert client.get_price_precision("UNKNOWN") is None
     assert [entry.instrument_id for entry in client.get_instrument_catalog().entries] == [
         "BTC/USDT:USDT",
@@ -819,6 +823,82 @@ async def test_primary_decrease_and_account_protector_have_distinct_wire_flags()
     assert primary["symbol"] == "BTCUSDT"
     assert "reduceOnly" not in primary
     assert protector["reduceOnly"] is True
+
+
+@pytest.mark.parametrize("amount", [0.0016, 0.001])
+@pytest.mark.parametrize(
+    "order_type, reduce_only",
+    [("market", False), ("limit", False), ("market", True), ("stop_market", True)],
+)
+async def test_submission_floors_quantity_without_changing_price_or_reduce_only(
+    amount: float, order_type: str, reduce_only: bool
+) -> None:
+    client, session = order_client_with(
+        FakeResponse(
+            {
+                "retCode": 0,
+                "result": {"orderId": "order-1"},
+                "time": 1_700_000_000_123,
+            }
+        )
+    )
+
+    await client.create_order(
+        "BTC/USDT:USDT",
+        "sell",
+        order_type,
+        amount,
+        price=20_000.06,
+        reduce_only=reduce_only,
+    )
+
+    payload = json.loads(session.requests[0]["data"])
+    assert payload["qty"] == "0.001"
+    assert payload.get("reduceOnly") == (True if reduce_only else None)
+    if order_type != "market":
+        assert payload["triggerPrice" if order_type == "stop_market" else "price"] == "20000.10"
+
+
+@pytest.mark.parametrize(
+    "amount, min_qty, price",
+    [(0.0006, "0.001", 20_000), (0.0016, "0.0015", 20_000), (0.0016, "0.001", 4_000)],
+)
+async def test_untradable_floor_is_rejected_without_upsizing_or_transport(
+    amount: float, min_qty: str, price: float
+) -> None:
+    client, session = order_client_with()
+    client.lot_size_filters["BTCUSDT"]["minOrderQty"] = min_qty
+
+    with pytest.raises(ValueError, match="zero|minimum"):
+        await client.create_order("BTC/USDT:USDT", "buy", "limit", amount, price=price)
+
+    assert session.requests == []
+
+
+async def test_params_cannot_override_the_normalized_submission_quantity() -> None:
+    client, session = order_client_with()
+
+    with pytest.raises(ValueError, match="qty.*amount"):
+        await client.create_order("BTC/USDT:USDT", "buy", "market", 0.0016, params={"qty": "0.002"})
+
+    assert session.requests == []
+
+
+async def test_zero_floor_cannot_become_a_bybit_close_all_order() -> None:
+    client, session = order_client_with()
+    client.lot_size_filters["BTCUSDT"].pop("minOrderQty")
+
+    with pytest.raises(ValueError, match="zero"):
+        await client.create_order(
+            "BTC/USDT:USDT",
+            "sell",
+            "market",
+            0.0006,
+            reduce_only=True,
+            params={"closeOnTrigger": True},
+        )
+
+    assert session.requests == []
 
 
 @pytest.mark.parametrize(
