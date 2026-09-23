@@ -102,6 +102,11 @@ def _write_entry(root: Path, bot: str, entry: dict[str, Any]) -> None:
         except FileNotFoundError:
             pass
         raise
+    directory = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
 
 
 def _require_release_present(root: Path, candidate: dict[str, Any]) -> None:
@@ -150,6 +155,13 @@ def activate(root: Path, bot: str, candidate_digest: str) -> dict[str, Any]:
     pending" could activate a candidate a concurrent ``prepare`` swapped in
     between the two calls -- naming the digest turns that race into a refusal
     instead of a silent wrong activation.
+
+    Activating the digest that is already active is refused rather than
+    treated as a no-op: any digest this bot re-prepares and re-activates is
+    dropped from ``retained``/``retired`` first, so a candidate can never end
+    up both active and still listed as a rollback target, or active and
+    marked retired -- either of which would mislead a GC or an operator
+    reading this entry.
     """
 
     with _root_lock(root):
@@ -162,24 +174,38 @@ def activate(root: Path, bot: str, candidate_digest: str) -> dict[str, Any]:
                 f"bot {bot!r} has {pending['candidate_digest']} pending, not {candidate_digest}; "
                 "another prepare ran first"
             )
-        retained = list(entry["retained"])
+        if entry["active"] is not None and entry["active"]["candidate_digest"] == candidate_digest:
+            raise ValueError(f"candidate {candidate_digest} is already active for {bot!r}")
+        retained = [
+            item for item in entry["retained"] if item["candidate_digest"] != candidate_digest
+        ]
         if entry["active"] is not None:
             retained.insert(0, {**entry["active"], "retained_at": _now()})
+        retired = [digest for digest in entry["retired"] if digest != candidate_digest]
         entry = {
             **entry,
             "active": {"candidate_digest": pending["candidate_digest"], "activated_at": _now()},
             "pending": None,
             "retained": retained,
+            "retired": retired,
         }
         _write_entry(root, bot, entry)
         return entry
 
 
 def rollback(root: Path, bot: str, candidate_digest: str) -> dict[str, Any]:
-    """Swap the active candidate for one this bot still holds for rollback."""
+    """Swap the active candidate for one this bot still holds for rollback.
+
+    Rolling back to the digest that is already active is refused as a no-op,
+    for the same reason ``activate`` refuses it: the point is to swap, and
+    every other digest this leaves in ``retained``/``retired`` stays disjoint
+    from whichever one becomes active.
+    """
 
     with _root_lock(root):
         entry = _read_entry(root, bot)
+        if entry["active"] is not None and entry["active"]["candidate_digest"] == candidate_digest:
+            raise ValueError(f"candidate {candidate_digest} is already active for {bot!r}")
         retained = list(entry["retained"])
         target = next(
             (item for item in retained if item["candidate_digest"] == candidate_digest), None
@@ -192,10 +218,12 @@ def rollback(root: Path, bot: str, candidate_digest: str) -> dict[str, Any]:
             raise ValueError(f"bot {bot!r} has no active candidate to roll back from")
         remaining = [item for item in retained if item["candidate_digest"] != candidate_digest]
         remaining.insert(0, {**entry["active"], "retained_at": _now()})
+        retired = [digest for digest in entry["retired"] if digest != candidate_digest]
         entry = {
             **entry,
             "active": {"candidate_digest": candidate_digest, "activated_at": _now()},
             "retained": remaining,
+            "retired": retired,
         }
         _write_entry(root, bot, entry)
         return entry
@@ -211,6 +239,11 @@ def retire(root: Path, bot: str, candidate_digest: str) -> dict[str, Any]:
 
     with _root_lock(root):
         entry = _read_entry(root, bot)
+        if entry["active"] is not None and entry["active"]["candidate_digest"] == candidate_digest:
+            raise ValueError(
+                f"candidate {candidate_digest} is currently active for {bot!r}; retire never "
+                "touches the active candidate"
+            )
         remaining = [
             item for item in entry["retained"] if item["candidate_digest"] != candidate_digest
         ]
@@ -242,6 +275,13 @@ def protected_candidate_digests(root: Path) -> frozenset[str]:
     than silently treated as protecting nothing. An absent ``registry/``
     directory is the one case that is genuinely empty -- a root nothing has
     ever prepared a candidate on -- so that alone returns an empty set.
+
+    This does not take ``_root_lock`` itself, so it is a point-in-time read: a
+    concurrent ``prepare``/``activate``/``rollback``/``retire`` on this root
+    could change the answer before a caller acts on it. A future GC must
+    compute this (and delete on the strength of it) while holding the lock for
+    the whole operation -- calling this first and locking only for the delete
+    would reopen the same race the state transitions above refuse to allow.
     """
 
     registry_dir = root / "registry"

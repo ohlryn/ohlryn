@@ -61,7 +61,7 @@ def _fake_release(root: Path, capsule: dict) -> Path:
     if not owner.exists():
         owner.write_bytes(canonical_bytes(OWNER))
     release = root / "releases" / capsule["digest"]
-    release.mkdir(parents=True)
+    release.mkdir(parents=True, exist_ok=True)
     (release / "capsule.json").write_bytes(json.dumps(capsule).encode())
     return release
 
@@ -230,8 +230,51 @@ def test_retire_refuses_the_active_candidate(tmp_path: Path) -> None:
     candidate = _prepared(tmp_path, "bot-a")
     activate(tmp_path, "bot-a", candidate["digest"])
 
-    with pytest.raises(ValueError, match="not retained"):
+    with pytest.raises(ValueError, match="currently active"):
         retire(tmp_path, "bot-a", candidate["digest"])
+
+
+def test_retire_refuses_a_candidate_this_bot_never_retained(tmp_path: Path) -> None:
+    _prepared(tmp_path, "bot-a")
+
+    with pytest.raises(ValueError, match="not retained"):
+        retire(tmp_path, "bot-a", "f" * 64)
+
+
+def test_activate_refuses_the_digest_that_is_already_active(tmp_path: Path) -> None:
+    candidate = _prepared(tmp_path, "bot-a")
+    activate(tmp_path, "bot-a", candidate["digest"])
+    _prepared(tmp_path, "bot-a", candidate["capsule"])  # re-prepare the same candidate
+
+    with pytest.raises(ValueError, match="already active"):
+        activate(tmp_path, "bot-a", candidate["digest"])
+
+
+def test_rollback_refuses_the_digest_that_is_already_active(tmp_path: Path) -> None:
+    candidate = _prepared(tmp_path, "bot-a")
+    activate(tmp_path, "bot-a", candidate["digest"])
+
+    with pytest.raises(ValueError, match="already active"):
+        rollback(tmp_path, "bot-a", candidate["digest"])
+
+
+def test_reactivating_a_prior_candidate_never_leaves_it_in_both_active_and_retained(
+    tmp_path: Path,
+) -> None:
+    """The exact sequence an independent review found could duplicate state:
+    activate A, activate B, re-prepare A, activate A again."""
+
+    first = _prepared(tmp_path, "bot-a")
+    activate(tmp_path, "bot-a", first["digest"])
+    second = _prepared(tmp_path, "bot-a", _variant_capsule())
+    activate(tmp_path, "bot-a", second["digest"])
+    _prepared(tmp_path, "bot-a", first["capsule"])
+    entry = activate(tmp_path, "bot-a", first["digest"])
+
+    assert entry["active"]["candidate_digest"] == first["digest"]
+    retained_digests = [item["candidate_digest"] for item in entry["retained"]]
+    assert retained_digests == [second["digest"]]
+    assert first["digest"] not in entry["retired"]
 
 
 def test_protected_digests_span_every_bot_on_the_root(tmp_path: Path) -> None:
