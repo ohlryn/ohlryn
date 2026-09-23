@@ -1,0 +1,300 @@
+"""Per-host bookkeeping: which candidate each bot has prepared, activated, or
+kept for rollback, and which materialized artifacts that makes safe to keep.
+
+A managed root can serve several bots that share the same materialized
+releases, wheels and dependency layers -- so "is anything still using this?"
+cannot be answered from one bot's state alone. This module gives every bot its
+own small, mutable pointer file (``registry/<bot>.json``), and a candidate a
+bot points at is published once, immutably, content-addressed by its own
+digest (``candidates/<digest>.json``) -- the same shape ``releases/`` already
+uses for capsules. That split is what lets a reference count be computed at
+all: read every bot's pointers, dereference the candidates they name, and
+whatever capsule digest none of them still needs is not referenced by anyone.
+
+Every state transition holds the same root lock a materialize does, so it is
+never valid to read one bot's file, decide something, and write it back
+without holding that lock the whole time -- a concurrent transition on another
+bot, or a second write to the same bot, is what the lock rules out.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import tempfile
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from ._host import _canonical, _publish, _root_lock
+from .contract import verify
+from .integrity import canonical_bytes, read_json
+
+_BOT_NAME_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+_ENTRY_FIELDS = frozenset(
+    {"kind", "schema_version", "bot", "pending", "active", "retained", "retired"}
+)
+
+
+def _now() -> str:
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _bot_name(bot: str) -> str:
+    if not _BOT_NAME_PATTERN.fullmatch(bot):
+        raise ValueError(f"invalid bot name: {bot!r}")
+    return bot
+
+
+def _candidate_path(root: Path, candidate_digest: str) -> Path:
+    return root / "candidates" / f"{candidate_digest}.json"
+
+
+def _registry_path(root: Path, bot: str) -> Path:
+    return root / "registry" / f"{_bot_name(bot)}.json"
+
+
+def _empty_entry(bot: str) -> dict[str, Any]:
+    return {
+        "kind": "installed-release-registry-entry",
+        "schema_version": 1,
+        "bot": bot,
+        "pending": None,
+        "active": None,
+        "retained": [],
+        "retired": [],
+    }
+
+
+def _read_entry(root: Path, bot: str) -> dict[str, Any]:
+    path = _registry_path(root, bot)
+    if path.is_symlink():
+        raise ValueError(f"registry entry cannot be a symlink: {path}")
+    if not path.exists():
+        return _empty_entry(bot)
+    entry = read_json(path)
+    if set(entry) != _ENTRY_FIELDS:
+        raise ValueError(f"registry entry {path} has an unexpected shape")
+    if entry["kind"] != "installed-release-registry-entry" or entry["schema_version"] != 1:
+        raise ValueError(f"registry entry {path} is not a recognized entry")
+    if entry["bot"] != bot:
+        raise ValueError(f"registry entry {path} names a different bot")
+    return entry
+
+
+def _write_entry(root: Path, bot: str, entry: dict[str, Any]) -> None:
+    """Atomically replace the whole file; this is a mutable pointer, not an
+    immutable artifact, so unlike ``_publish`` it is expected to change."""
+
+    path = _registry_path(root, bot)
+    _canonical(path.parent, create=True)
+    data = canonical_bytes(entry)
+    descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix=".tmp-")
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def _require_release_present(root: Path, candidate: dict[str, Any]) -> None:
+    capsule_digest = candidate["capsule"]["digest"]
+    release = root / "releases" / capsule_digest
+    if release.is_symlink() or not release.is_dir():
+        raise ValueError(f"no materialized release for capsule {capsule_digest}")
+    on_disk = read_json(release / "capsule.json")
+    if on_disk.get("digest") != capsule_digest:
+        raise ValueError("materialized release capsule digest differs from candidate")
+
+
+def prepare(root: Path, bot: str, candidate: dict[str, Any]) -> dict[str, Any]:
+    """Publish a verified candidate and record it as this bot's pending release.
+
+    The candidate is re-verified here regardless of the caller's own state: this
+    is the boundary that persists it, so it is the boundary that must not trust
+    an unverified document. Publishing is idempotent -- the same candidate
+    digest always names the same bytes -- so calling this again with the same
+    candidate is a no-op past the first time.
+    """
+
+    candidate = verify(dict(candidate))
+    if candidate["kind"] != "deployment-candidate":
+        raise ValueError("prepare requires a deployment-candidate")
+    with _root_lock(root):
+        _require_release_present(root, candidate)
+        _canonical(root / "candidates", create=True)
+        _publish(_candidate_path(root, candidate["digest"]), canonical_bytes(candidate))
+        entry = _read_entry(root, bot)
+        entry = {
+            **entry,
+            "pending": {"candidate_digest": candidate["digest"], "prepared_at": _now()},
+        }
+        _write_entry(root, bot, entry)
+        return entry
+
+
+def activate(root: Path, bot: str, candidate_digest: str) -> dict[str, Any]:
+    """Promote the pending candidate to active; a prior active is retained.
+
+    ``candidate_digest`` must name exactly what the caller intends to
+    activate, checked against what is pending at the moment the lock is
+    acquired. ``prepare`` and ``activate`` are two separate locked operations,
+    not one transaction, so a caller that only said "activate whatever is
+    pending" could activate a candidate a concurrent ``prepare`` swapped in
+    between the two calls -- naming the digest turns that race into a refusal
+    instead of a silent wrong activation.
+    """
+
+    with _root_lock(root):
+        entry = _read_entry(root, bot)
+        pending = entry["pending"]
+        if pending is None:
+            raise ValueError(f"bot {bot!r} has no pending candidate to activate")
+        if pending["candidate_digest"] != candidate_digest:
+            raise ValueError(
+                f"bot {bot!r} has {pending['candidate_digest']} pending, not {candidate_digest}; "
+                "another prepare ran first"
+            )
+        retained = list(entry["retained"])
+        if entry["active"] is not None:
+            retained.insert(0, {**entry["active"], "retained_at": _now()})
+        entry = {
+            **entry,
+            "active": {"candidate_digest": pending["candidate_digest"], "activated_at": _now()},
+            "pending": None,
+            "retained": retained,
+        }
+        _write_entry(root, bot, entry)
+        return entry
+
+
+def rollback(root: Path, bot: str, candidate_digest: str) -> dict[str, Any]:
+    """Swap the active candidate for one this bot still holds for rollback."""
+
+    with _root_lock(root):
+        entry = _read_entry(root, bot)
+        retained = list(entry["retained"])
+        target = next(
+            (item for item in retained if item["candidate_digest"] == candidate_digest), None
+        )
+        if target is None:
+            raise ValueError(
+                f"candidate {candidate_digest} is not a retained rollback target for {bot!r}"
+            )
+        if entry["active"] is None:
+            raise ValueError(f"bot {bot!r} has no active candidate to roll back from")
+        remaining = [item for item in retained if item["candidate_digest"] != candidate_digest]
+        remaining.insert(0, {**entry["active"], "retained_at": _now()})
+        entry = {
+            **entry,
+            "active": {"candidate_digest": candidate_digest, "activated_at": _now()},
+            "retained": remaining,
+        }
+        _write_entry(root, bot, entry)
+        return entry
+
+
+def retire(root: Path, bot: str, candidate_digest: str) -> dict[str, Any]:
+    """Drop a retained candidate from rollback eligibility, so GC may reclaim it.
+
+    Retiring the active candidate, or one this bot never retained, is refused:
+    retire only narrows what a bot still protects, it never changes what a bot
+    is currently running.
+    """
+
+    with _root_lock(root):
+        entry = _read_entry(root, bot)
+        remaining = [
+            item for item in entry["retained"] if item["candidate_digest"] != candidate_digest
+        ]
+        if len(remaining) == len(entry["retained"]):
+            raise ValueError(f"candidate {candidate_digest} is not retained for {bot!r}")
+        retired = entry["retired"]
+        if candidate_digest not in retired:
+            retired = [*retired, candidate_digest]
+        entry = {**entry, "retained": remaining, "retired": retired}
+        _write_entry(root, bot, entry)
+        return entry
+
+
+def read_entry(root: Path, bot: str) -> dict[str, Any]:
+    """Read-only: a bot's current pending/active/retained/retired pointers."""
+
+    return _read_entry(root, bot)
+
+
+def protected_candidate_digests(root: Path) -> frozenset[str]:
+    """Every candidate digest still reachable from any bot's registry entry.
+
+    Not ``retired``: that state exists precisely to mark a candidate no longer
+    protected, so garbage collection may reclaim what only it still named.
+
+    A GC trusts this set as "safe to delete anything not in it", so an
+    under-report here is far worse than an over-report: a registry directory
+    or an entry file that is not what it should be is refused outright rather
+    than silently treated as protecting nothing. An absent ``registry/``
+    directory is the one case that is genuinely empty -- a root nothing has
+    ever prepared a candidate on -- so that alone returns an empty set.
+    """
+
+    registry_dir = root / "registry"
+    if registry_dir.is_symlink():
+        raise ValueError(f"registry directory cannot be a symlink: {registry_dir}")
+    if not registry_dir.exists():
+        return frozenset()
+    if not registry_dir.is_dir():
+        raise ValueError(f"registry directory is not a directory: {registry_dir}")
+    protected: set[str] = set()
+    for path in sorted(registry_dir.glob("*.json")):
+        if path.is_symlink():
+            raise ValueError(f"registry entry cannot be a symlink: {path}")
+        entry = read_json(path)
+        if entry.get("pending"):
+            protected.add(entry["pending"]["candidate_digest"])
+        if entry.get("active"):
+            protected.add(entry["active"]["candidate_digest"])
+        for item in entry.get("retained") or []:
+            protected.add(item["candidate_digest"])
+    return frozenset(protected)
+
+
+def protected_capsule_digests(root: Path) -> frozenset[str]:
+    """Every capsule digest a still-protected candidate's release depends on.
+
+    A candidate digest a registry entry still names but that has no matching
+    file in ``candidates/`` is refused outright, for the same reason as above:
+    silently treating it as protecting nothing would let a GC delete a release
+    a bot's ``active`` or ``pending`` pointer still names.
+    """
+
+    protected: set[str] = set()
+    for candidate_digest in protected_candidate_digests(root):
+        path = _candidate_path(root, candidate_digest)
+        if path.is_symlink():
+            raise ValueError(f"candidate {candidate_digest} cannot be a symlink: {path}")
+        if not path.is_file():
+            raise ValueError(
+                f"candidate {candidate_digest} is referenced by the registry but missing from "
+                "the candidate store; resolve this before trusting the result as a GC reference"
+            )
+        candidate = read_json(path)
+        protected.add(candidate["capsule"]["digest"])
+    return frozenset(protected)
+
+
+__all__ = [
+    "activate",
+    "prepare",
+    "protected_candidate_digests",
+    "protected_capsule_digests",
+    "read_entry",
+    "retire",
+    "rollback",
+]

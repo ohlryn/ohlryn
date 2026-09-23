@@ -1,0 +1,318 @@
+"""Per-bot pending/active/retained/retired pointers, and what they protect.
+
+Materializing a real release is a whole other subsystem's concern
+(``test_host_materializer.py``); these tests fabricate the one fact the
+registry actually reads off a release -- its ``capsule.json`` -- so state
+transitions can be tested without paying for a real ``uv``-backed install.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+import pytest
+from test_deployment_contract import attestation_fixture, capsule_fixture
+
+from ohlryn.deployment import seal, verify
+from ohlryn.deployment.registry import (
+    activate,
+    prepare,
+    protected_candidate_digests,
+    protected_capsule_digests,
+    read_entry,
+    retire,
+    rollback,
+)
+
+
+def _candidate(capsule: dict | None = None) -> dict:
+    capsule = capsule or capsule_fixture()
+    attestation = attestation_fixture(capsule)
+    return seal(
+        {
+            "kind": "deployment-candidate",
+            "schema_version": 1,
+            "capsule": capsule,
+            "attestation": attestation,
+        }
+    )
+
+
+def _variant_capsule() -> dict:
+    """A second, distinct, schema-valid capsule -- same shape, different digest."""
+
+    base = capsule_fixture()
+    unsealed = {key: value for key, value in base.items() if key != "digest"}
+    unsealed["engine"] = {
+        **unsealed["engine"],
+        "wheel": {"path": "engine/ohlryn.whl", "sha256": "9" * 64},
+    }
+    return seal(unsealed)
+
+
+def _fake_release(root: Path, capsule: dict) -> Path:
+    from ohlryn.deployment._host import OWNER
+    from ohlryn.deployment.integrity import canonical_bytes
+
+    root.mkdir(parents=True, exist_ok=True)
+    owner = root / ".owner.json"
+    if not owner.exists():
+        owner.write_bytes(canonical_bytes(OWNER))
+    release = root / "releases" / capsule["digest"]
+    release.mkdir(parents=True)
+    (release / "capsule.json").write_bytes(json.dumps(capsule).encode())
+    return release
+
+
+def _prepared(root: Path, bot: str, capsule: dict | None = None) -> dict:
+    """Prepare a fresh candidate against a fake release; return the candidate."""
+
+    capsule = capsule or capsule_fixture()
+    candidate = _candidate(capsule)
+    _fake_release(root, capsule)
+    prepare(root, bot, candidate)
+    return candidate
+
+
+def test_prepare_refuses_a_candidate_with_no_materialized_release(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="no materialized release"):
+        prepare(tmp_path, "bot-a", _candidate())
+
+
+def test_prepare_refuses_a_release_whose_capsule_json_was_swapped(tmp_path: Path) -> None:
+    capsule = capsule_fixture()
+    candidate = _candidate(capsule)
+    release = _fake_release(tmp_path, capsule)
+    (release / "capsule.json").write_bytes(json.dumps(_variant_capsule()).encode())
+
+    with pytest.raises(ValueError, match="capsule digest differs"):
+        prepare(tmp_path, "bot-a", candidate)
+
+
+def test_prepare_refuses_a_symlinked_release_directory(tmp_path: Path) -> None:
+    capsule = capsule_fixture()
+    candidate = _candidate(capsule)
+    real = _fake_release(tmp_path, capsule)
+    real.rename(tmp_path / "elsewhere")
+    (tmp_path / "releases" / capsule["digest"]).symlink_to(tmp_path / "elsewhere")
+
+    with pytest.raises(ValueError, match="no materialized release"):
+        prepare(tmp_path, "bot-a", candidate)
+
+
+def test_prepare_refuses_a_candidate_whose_digest_no_longer_matches_its_contents(
+    tmp_path: Path,
+) -> None:
+    """The boundary that persists a candidate must not trust it unverified."""
+
+    capsule = capsule_fixture()
+    candidate = _candidate(capsule)
+    _fake_release(tmp_path, capsule)
+    tampered = {
+        **candidate,
+        "attestation": {**candidate["attestation"], "verified_at": "2099-01-01T00:00:00Z"},
+    }
+
+    with pytest.raises(ValueError):
+        prepare(tmp_path, "bot-a", tampered)
+
+
+def test_prepare_records_a_pending_candidate_and_publishes_it(tmp_path: Path) -> None:
+    capsule = capsule_fixture()
+    candidate = _candidate(capsule)
+    _fake_release(tmp_path, capsule)
+
+    entry = prepare(tmp_path, "bot-a", candidate)
+
+    assert entry["pending"]["candidate_digest"] == candidate["digest"]
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", entry["pending"]["prepared_at"])
+    assert entry["active"] is None
+    assert entry["retained"] == []
+    assert read_entry(tmp_path, "bot-a") == entry
+    published_path = tmp_path / "candidates" / f"{candidate['digest']}.json"
+    assert published_path.is_file()
+    assert verify(json.loads(published_path.read_bytes())) == candidate
+
+
+def test_prepare_is_idempotent_for_the_same_candidate(tmp_path: Path) -> None:
+    capsule = capsule_fixture()
+    candidate = _candidate(capsule)
+    _fake_release(tmp_path, capsule)
+
+    prepare(tmp_path, "bot-a", candidate)
+    prepare(tmp_path, "bot-a", candidate)  # must not raise: same digest, same bytes
+
+
+def test_read_entry_refuses_a_symlinked_entry_file(tmp_path: Path) -> None:
+    candidate = _prepared(tmp_path, "bot-a")
+    activate(tmp_path, "bot-a", candidate["digest"])
+    real = tmp_path / "registry" / "bot-a.json"
+    real.rename(tmp_path / "registry" / "elsewhere.json")
+    real.symlink_to(tmp_path / "registry" / "elsewhere.json")
+
+    with pytest.raises(ValueError, match="cannot be a symlink"):
+        read_entry(tmp_path, "bot-a")
+
+
+def test_activate_promotes_pending_and_clears_it(tmp_path: Path) -> None:
+    candidate = _prepared(tmp_path, "bot-a")
+
+    entry = activate(tmp_path, "bot-a", candidate["digest"])
+
+    assert entry["active"]["candidate_digest"] == candidate["digest"]
+    assert entry["pending"] is None
+    assert entry["retained"] == []
+
+
+def test_activate_refuses_when_nothing_is_pending(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="no pending candidate"):
+        activate(tmp_path, "bot-a", "a" * 64)
+
+
+def test_activate_refuses_a_digest_that_is_not_what_is_pending(tmp_path: Path) -> None:
+    """A concurrent prepare must not let a caller activate the wrong candidate."""
+
+    intended = _prepared(tmp_path, "bot-a")
+    swapped_in = _prepared(tmp_path, "bot-a", _variant_capsule())
+    assert swapped_in["digest"] != intended["digest"]
+
+    with pytest.raises(ValueError, match="another prepare ran first"):
+        activate(tmp_path, "bot-a", intended["digest"])
+
+
+def test_a_second_activation_retains_the_first_active(tmp_path: Path) -> None:
+    first = _prepared(tmp_path, "bot-a")
+    activate(tmp_path, "bot-a", first["digest"])
+
+    second = _prepared(tmp_path, "bot-a", _variant_capsule())
+    entry = activate(tmp_path, "bot-a", second["digest"])
+
+    assert entry["active"]["candidate_digest"] == second["digest"]
+    assert [item["candidate_digest"] for item in entry["retained"]] == [first["digest"]]
+
+
+def test_rollback_swaps_active_for_a_retained_candidate(tmp_path: Path) -> None:
+    first = _prepared(tmp_path, "bot-a")
+    activate(tmp_path, "bot-a", first["digest"])
+    second = _prepared(tmp_path, "bot-a", _variant_capsule())
+    activate(tmp_path, "bot-a", second["digest"])
+
+    entry = rollback(tmp_path, "bot-a", first["digest"])
+
+    assert entry["active"]["candidate_digest"] == first["digest"]
+    assert [item["candidate_digest"] for item in entry["retained"]] == [second["digest"]]
+
+
+def test_rollback_refuses_a_candidate_this_bot_never_retained(tmp_path: Path) -> None:
+    candidate = _prepared(tmp_path, "bot-a")
+    activate(tmp_path, "bot-a", candidate["digest"])
+
+    with pytest.raises(ValueError, match="not a retained rollback target"):
+        rollback(tmp_path, "bot-a", "f" * 64)
+
+
+def test_retire_narrows_retained_without_touching_active(tmp_path: Path) -> None:
+    first = _prepared(tmp_path, "bot-a")
+    activate(tmp_path, "bot-a", first["digest"])
+    second = _prepared(tmp_path, "bot-a", _variant_capsule())
+    activate(tmp_path, "bot-a", second["digest"])
+
+    entry = retire(tmp_path, "bot-a", first["digest"])
+
+    assert entry["retained"] == []
+    assert entry["retired"] == [first["digest"]]
+    assert entry["active"]["candidate_digest"] == second["digest"]
+
+
+def test_retire_refuses_the_active_candidate(tmp_path: Path) -> None:
+    candidate = _prepared(tmp_path, "bot-a")
+    activate(tmp_path, "bot-a", candidate["digest"])
+
+    with pytest.raises(ValueError, match="not retained"):
+        retire(tmp_path, "bot-a", candidate["digest"])
+
+
+def test_protected_digests_span_every_bot_on_the_root(tmp_path: Path) -> None:
+    a_candidate = _prepared(tmp_path, "bot-a")
+    activate(tmp_path, "bot-a", a_candidate["digest"])
+
+    b_candidate = _prepared(tmp_path, "bot-b", _variant_capsule())  # left pending
+
+    assert protected_candidate_digests(tmp_path) == {a_candidate["digest"], b_candidate["digest"]}
+    assert protected_capsule_digests(tmp_path) == {
+        a_candidate["capsule"]["digest"],
+        b_candidate["capsule"]["digest"],
+    }
+
+
+def test_a_retained_rollback_target_is_still_protected(tmp_path: Path) -> None:
+    """The rollback half of the reference set: retained, not just active."""
+
+    first = _prepared(tmp_path, "bot-a")
+    activate(tmp_path, "bot-a", first["digest"])
+    second = _prepared(tmp_path, "bot-a", _variant_capsule())
+    activate(tmp_path, "bot-a", second["digest"])
+
+    protected_candidates = protected_candidate_digests(tmp_path)
+    protected_capsules = protected_capsule_digests(tmp_path)
+
+    assert first["digest"] in protected_candidates
+    assert second["digest"] in protected_candidates
+    assert first["capsule"]["digest"] in protected_capsules
+    assert second["capsule"]["digest"] in protected_capsules
+
+
+def test_retired_candidates_are_not_protected(tmp_path: Path) -> None:
+    first = _prepared(tmp_path, "bot-a")
+    activate(tmp_path, "bot-a", first["digest"])
+    second = _prepared(tmp_path, "bot-a", _variant_capsule())
+    activate(tmp_path, "bot-a", second["digest"])
+    retire(tmp_path, "bot-a", first["digest"])
+
+    assert first["digest"] not in protected_candidate_digests(tmp_path)
+    assert first["capsule"]["digest"] not in protected_capsule_digests(tmp_path)
+    assert second["digest"] in protected_candidate_digests(tmp_path)
+
+
+def test_an_unresolved_candidate_reference_is_refused_not_silently_dropped(
+    tmp_path: Path,
+) -> None:
+    """A registry entry naming a candidate whose file is missing must be a hard
+    failure: silently excluding its capsule would let a GC delete a release a
+    bot's own pointer still names."""
+
+    candidate = _prepared(tmp_path, "bot-a")
+    (tmp_path / "candidates" / f"{candidate['digest']}.json").unlink()
+
+    assert candidate["digest"] in protected_candidate_digests(tmp_path)
+    with pytest.raises(ValueError, match="missing from the candidate store"):
+        protected_capsule_digests(tmp_path)
+
+
+def test_an_absent_registry_directory_is_the_only_case_that_is_empty(tmp_path: Path) -> None:
+    assert protected_candidate_digests(tmp_path) == frozenset()
+    assert protected_capsule_digests(tmp_path) == frozenset()
+
+
+def test_a_symlinked_registry_directory_is_refused_not_treated_as_empty(
+    tmp_path: Path,
+) -> None:
+    _prepared(tmp_path, "bot-a")
+    real = tmp_path / "registry"
+    real.rename(tmp_path / "registry-real")
+    real.symlink_to(tmp_path / "registry-real")
+
+    with pytest.raises(ValueError, match="cannot be a symlink"):
+        protected_candidate_digests(tmp_path)
+
+
+def test_a_symlinked_registry_entry_is_refused_not_skipped(tmp_path: Path) -> None:
+    _prepared(tmp_path, "bot-a")
+    real = tmp_path / "registry" / "bot-a.json"
+    real.rename(tmp_path / "registry" / "bot-a-real.json")
+    real.symlink_to(tmp_path / "registry" / "bot-a-real.json")
+
+    with pytest.raises(ValueError, match="cannot be a symlink"):
+        protected_candidate_digests(tmp_path)
