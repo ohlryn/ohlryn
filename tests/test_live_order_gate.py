@@ -745,6 +745,29 @@ def test_an_attested_run_refuses_a_process_outside_any_capsule(
         require_verified(config.strategies, config.workspace)
 
 
+def test_an_attested_run_refuses_a_process_with_a_partial_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A half-set launcher environment must not escape as the gate's own error type."""
+    from ohlryn.application.live.errors import LiveVerificationError
+    from ohlryn.application.live.verified import require_verified
+
+    _set_build_attestation_env(monkeypatch)
+    composition = _authorized_composition(
+        tmp_path,
+        build_attestation={
+            "capsule_digest": _CAPSULE_DIGEST,
+            "git_ref": _GIT_REF,
+            "wheel_sha256": _WHEEL_SHA256,
+        },
+    )
+    assert composition.gate.orders_enabled
+    monkeypatch.delenv("OHLRYN_RUNTIME_CAPSULE_DIGEST", raising=False)
+    config = load_live_run_config(tmp_path / "bot.jsonc")
+    with pytest.raises(LiveVerificationError, match="environment is invalid"):
+        require_verified(config.strategies, config.workspace)
+
+
 def test_a_malformed_build_attestation_is_refused(tmp_path: Path) -> None:
     from ohlryn.application.live.errors import LiveVerificationError
     from ohlryn.application.live.verified import require_verified
