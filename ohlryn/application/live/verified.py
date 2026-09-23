@@ -1,13 +1,37 @@
 """Compare a proposed live strategy with its published backtest settings.
 
-The order gate requires a manifest with a resolved spec. It compares the engine
-version string, source digest, parameters, instruments, data requirements,
-calendar and effective order policy. Components are also recomputed for
-inspection; no stored aggregate or exact engine build is attested here.
+The order gate requires a manifest with a resolved spec. It compares source
+digest, parameters, instruments, data requirements, calendar and effective
+order policy. Components are also recomputed for inspection; no stored
+aggregate is attested here.
+
+Engine identity is always checked by package version, as before. A run
+produced inside a Q1 materialized capsule additionally carries a build
+attestation, and is then held to the exact build that verified it as well:
+the same Git commit, the same wheel bytes and the same capsule digest, which
+also covers the dependency graph. The attestation only ever adds to the
+version check -- it never lets a different version through -- so a run tagged
+the same package version but built from a different commit or wheel is
+refused, while a run without one (today's ordinary ``ohlryn backtest``, and
+any compatibility-mode deployment that does not run through a capsule
+launcher) stops at the version check, as it always has. Two builds sharing a
+version tag are not distinguished on that path; that gap closes as deployments
+move onto capsule launchers, not by refusing every run this weaker guarantee
+would otherwise still let a person choose to trade.
 
 A matching run is not an investment approval. The operator reviews research
 quality and live-only account and execution settings separately. See
 ``docs/guide/live-trading.md`` for the checks and their limits.
+
+None of this reads back a signature: this whole module trusts the plain JSON
+manifest at ``verified_run`` and the plain process environment. Someone able
+to edit the manifest can always delete ``build_attestation`` and fall back to
+the weaker version check; someone able to set process environment variables
+can always claim any attestation string. The exact-build check guards against
+build drift and misconfiguration -- a run tagged the same version but built
+from a different commit or wheel -- not against an operator or attacker who
+can already write the files or environment a deploy trusts. That is the same
+boundary Q1's capsule inspector states for itself.
 """
 
 from __future__ import annotations
@@ -22,6 +46,7 @@ from ohlryn.application.live.bot_config import LiveOrderPolicy
 from ohlryn.application.live.errors import LiveConfigError, LiveVerificationError
 from ohlryn.application.live.fingerprints import resolve_fingerprints
 from ohlryn.application.live.shared_config import SharedStrategyConfig, strategy_settings
+from ohlryn.backtest.artifacts import SpecValidationError, current_build_attestation
 
 logger = logging.getLogger("ohlryn.live")
 
@@ -31,6 +56,8 @@ logger = logging.getLogger("ohlryn.live")
 PERFORMED_CHECKS = (
     "the run manifest parses and names this strategy",
     "the run engine version string matches this package version",
+    "if the run also carries a build attestation, this process's exact capsule "
+    "digest, git commit and wheel additionally match it",
     "the strategy source resolves to the digest that run attested",
     "resolved parameters, instruments, data requirements, calendar and order policy match",
     "components and aggregate are recomputed for inspection, not compared to a stored aggregate",
@@ -66,6 +93,70 @@ def require_verified(
         _require_match(shared, workspace, shared.execution_policy or execution_policy)
 
 
+_BUILD_ATTESTATION_KEYS = frozenset({"capsule_digest", "git_ref", "wheel_sha256"})
+
+
+def _require_engine_identity(manifest: dict[str, Any], shared: SharedStrategyConfig) -> None:
+    """Require the same package version, and the same exact build if attested.
+
+    The version check always runs: it is the one every run, attested or not,
+    has always had to satisfy, and a build attestation only ever adds to it --
+    it never lets a run with a different version through. A run produced
+    inside a Q1 capsule additionally carries ``build_attestation`` and is held
+    to that exact build. A run without one -- everything before Q2, and every
+    compatibility-mode deployment that still bypasses a capsule launcher --
+    stops at the version check, so neither existing verified runs nor
+    compatibility-mode deployments are refused by a check they cannot satisfy.
+    """
+
+    ran_on = _text(manifest, "engine_version", shared)
+    if ran_on != __version__:
+        raise LiveVerificationError(
+            f"strategy {shared.strategy_id!r} was verified by Ohlryn {ran_on} and this is "
+            f"Ohlryn {__version__}; a run verified by one engine is not verified for another"
+        )
+    if "build_attestation" not in manifest:
+        return
+    attested = manifest["build_attestation"]
+    if not isinstance(attested, dict) or set(attested) != _BUILD_ATTESTATION_KEYS:
+        raise LiveVerificationError(
+            f"the run that verified strategy {shared.strategy_id!r} has an invalid build "
+            "attestation"
+        )
+    for field in _BUILD_ATTESTATION_KEYS:
+        if type(attested[field]) is not str or not attested[field]:
+            raise LiveVerificationError(
+                f"the run that verified strategy {shared.strategy_id!r} has an invalid build "
+                "attestation"
+            )
+    try:
+        current = current_build_attestation()
+    except SpecValidationError as exc:
+        raise LiveVerificationError(
+            f"strategy {shared.strategy_id!r} was verified by a run with an exact build "
+            f"attestation, and this process's own build attestation environment is invalid: "
+            f"{exc}"
+        ) from exc
+    if current is None:
+        raise LiveVerificationError(
+            f"strategy {shared.strategy_id!r} was verified by a run with an exact build "
+            "attestation, and this process is not running inside a materialized capsule that "
+            "can prove one; run it through a Q1 capsule launcher, or verify against a run "
+            "without a build attestation"
+        )
+    live = {
+        "capsule_digest": current.capsule_digest,
+        "git_ref": current.git_ref,
+        "wheel_sha256": current.wheel_sha256,
+    }
+    if attested != live:
+        raise LiveVerificationError(
+            f"strategy {shared.strategy_id!r} was verified by a different exact build than "
+            f"this process ({attested} != {live}); a run verified by one build is not "
+            "verified for another, even when they share a package version"
+        )
+
+
 def _require_match(
     shared: SharedStrategyConfig,
     workspace: Path | None,
@@ -80,12 +171,7 @@ def _require_match(
             f"strategy {shared.strategy_id!r} names a run with an external backend; "
             "verify this Python live strategy with the built-in Python backtest"
         )
-    ran_on = _text(manifest, "engine_version", shared)
-    if ran_on != __version__:
-        raise LiveVerificationError(
-            f"strategy {shared.strategy_id!r} was verified by Ohlryn {ran_on} and this is "
-            f"Ohlryn {__version__}; a run verified by one engine is not verified for another"
-        )
+    _require_engine_identity(manifest, shared)
     attested = manifest.get("strategy_fingerprints")
     if not isinstance(attested, dict):
         raise LiveVerificationError(

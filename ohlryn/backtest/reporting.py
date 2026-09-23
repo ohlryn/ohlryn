@@ -19,6 +19,7 @@ from ohlryn.backtest.artifacts import (
     ArtifactDataset,
     ArtifactDatasetState,
     BackendIdentity,
+    BuildAttestation,
     _compute_artifact_content_fingerprint,
     _freeze_json,
     _freeze_record_sequence,
@@ -60,7 +61,8 @@ _V1_MANIFEST_KEYS = {
 # than emitting it empty. That is what keeps a run which never opened the axis
 # byte-identical to the same run before it existed, and it is why this key is
 # optional here instead of joining the closed set above.
-_V1_OPTIONAL_MANIFEST_KEYS = {"series_fingerprints", "backend"}
+_V1_OPTIONAL_MANIFEST_KEYS = {"series_fingerprints", "backend", "build_attestation"}
+_BUILD_ATTESTATION_KEYS = {"capsule_digest", "git_ref", "wheel_sha256"}
 
 
 class DatasetState(StrEnum):
@@ -498,6 +500,20 @@ def _read_v1(
         if set(backend) != {"name", "version"}:
             raise SpecValidationError("run artifact backend must contain name and version")
         backend_identity = BackendIdentity(backend["name"], backend["version"])
+    if "build_attestation" in manifest:
+        attestation = _require_mapping(
+            manifest["build_attestation"], "run artifact build_attestation"
+        )
+        if set(attestation) != _BUILD_ATTESTATION_KEYS:
+            raise SpecValidationError(
+                "run artifact build_attestation must contain capsule_digest, git_ref "
+                "and wheel_sha256"
+            )
+        BuildAttestation(
+            capsule_digest=attestation["capsule_digest"],
+            git_ref=attestation["git_ref"],
+            wheel_sha256=attestation["wheel_sha256"],
+        )
     # Checked against the stored bytes rather than against a revived object.
     #
     # This used to do `BacktestSpec(**payload)` -- "whatever ran, it was a

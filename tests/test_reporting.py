@@ -2508,6 +2508,38 @@ def test_the_reader_refuses_a_dataset_it_does_not_know(tmp_path: Path) -> None:
         ArtifactReader().read(artifact_path)
 
 
+def test_the_reader_accepts_a_run_artifact_with_a_build_attestation(tmp_path: Path) -> None:
+    from ohlryn.backtest import ArtifactReader
+
+    artifact_path = _copy_v1_artifact(tmp_path)
+    _rewrite_manifest(
+        artifact_path,
+        lambda manifest: manifest.__setitem__(
+            "build_attestation",
+            {"capsule_digest": "c" * 64, "git_ref": "a" * 40, "wheel_sha256": "d" * 64},
+        ),
+    )
+
+    # Reading it at all is the assertion: an artifact holding this new optional
+    # key must not be refused as incomplete or unclosed.
+    ArtifactReader().read(artifact_path)
+
+
+def test_the_reader_refuses_a_build_attestation_missing_a_field(tmp_path: Path) -> None:
+    from ohlryn.backtest import ArtifactReader, SpecValidationError
+
+    artifact_path = _copy_v1_artifact(tmp_path)
+    _rewrite_manifest(
+        artifact_path,
+        lambda manifest: manifest.__setitem__(
+            "build_attestation", {"capsule_digest": "c" * 64, "git_ref": "a" * 40}
+        ),
+    )
+
+    with pytest.raises(SpecValidationError, match="capsule_digest, git_ref"):
+        ArtifactReader().read(artifact_path)
+
+
 def test_the_reader_projects_the_order_stream(tmp_path: Path) -> None:
     from ohlryn.backtest import ArtifactReader
 

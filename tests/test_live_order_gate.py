@@ -346,7 +346,12 @@ def test_even_an_authorized_run_hands_what_it_drives_a_read_only_venue(
     assert probe.outcome == "OrdersNotEnabledError"
 
 
-def _authorized_composition(tmp_path: Path, *, strategy_execution_policy: dict | None = None):
+def _authorized_composition(
+    tmp_path: Path,
+    *,
+    strategy_execution_policy: dict | None = None,
+    build_attestation: dict | None = None,
+):
     """One composition whose order path is open, from one document.
 
     Authorized means both gates agreed: the document asks for orders, and the
@@ -402,6 +407,7 @@ def _authorized_composition(tmp_path: Path, *, strategy_execution_policy: dict |
                 "engine_version": __version__,
                 "strategy_fingerprints": {"probe": attested.source_only},
                 "spec": {"strategies": [attested_strategy]},
+                **({"build_attestation": build_attestation} if build_attestation else {}),
             }
         ),
         encoding="utf-8",
@@ -658,3 +664,149 @@ def test_external_backend_artifact_cannot_verify_a_python_live_strategy(tmp_path
     config = load_live_run_config(tmp_path / "bot.jsonc")
     with pytest.raises(LiveVerificationError, match="backend"):
         require_verified(config.strategies, config.workspace)
+
+
+_CAPSULE_DIGEST = "c" * 64
+_GIT_REF = "a" * 40
+_WHEEL_SHA256 = "d" * 64
+
+
+def _set_build_attestation_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OHLRYN_RUNTIME_CAPSULE_DIGEST", _CAPSULE_DIGEST)
+    monkeypatch.setenv("OHLRYN_RUNTIME_GIT_REF", _GIT_REF)
+    monkeypatch.setenv("OHLRYN_RUNTIME_WHEEL_SHA256", _WHEEL_SHA256)
+
+
+def test_a_run_with_a_matching_build_attestation_verifies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run built inside a capsule is held to that exact build, and it can match."""
+
+    _set_build_attestation_env(monkeypatch)
+    composition = _authorized_composition(
+        tmp_path,
+        build_attestation={
+            "capsule_digest": _CAPSULE_DIGEST,
+            "git_ref": _GIT_REF,
+            "wheel_sha256": _WHEEL_SHA256,
+        },
+    )
+    assert composition.gate.orders_enabled
+
+
+def test_a_different_exact_build_is_refused_even_with_the_same_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The gap Q2 closes: the same package version tag, a different real build."""
+    from ohlryn.application.live.errors import LiveVerificationError
+    from ohlryn.application.live.verified import require_verified
+
+    _set_build_attestation_env(monkeypatch)
+    composition = _authorized_composition(
+        tmp_path,
+        build_attestation={
+            "capsule_digest": _CAPSULE_DIGEST,
+            "git_ref": _GIT_REF,
+            "wheel_sha256": _WHEEL_SHA256,
+        },
+    )
+    assert composition.gate.orders_enabled
+    path = tmp_path / "runs" / "verified" / "manifest.json"
+    manifest = json.loads(path.read_text())
+    manifest["build_attestation"]["capsule_digest"] = "e" * 64
+    path.write_text(json.dumps(manifest))
+    config = load_live_run_config(tmp_path / "bot.jsonc")
+    with pytest.raises(LiveVerificationError, match="different exact build"):
+        require_verified(config.strategies, config.workspace)
+
+
+def test_an_attested_run_refuses_a_process_outside_any_capsule(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run demanding exact-build proof cannot be waved through by a bare process."""
+    from ohlryn.application.live.errors import LiveVerificationError
+    from ohlryn.application.live.verified import require_verified
+
+    _set_build_attestation_env(monkeypatch)
+    composition = _authorized_composition(
+        tmp_path,
+        build_attestation={
+            "capsule_digest": _CAPSULE_DIGEST,
+            "git_ref": _GIT_REF,
+            "wheel_sha256": _WHEEL_SHA256,
+        },
+    )
+    assert composition.gate.orders_enabled
+    monkeypatch.delenv("OHLRYN_RUNTIME_CAPSULE_DIGEST", raising=False)
+    monkeypatch.delenv("OHLRYN_RUNTIME_GIT_REF", raising=False)
+    monkeypatch.delenv("OHLRYN_RUNTIME_WHEEL_SHA256", raising=False)
+    config = load_live_run_config(tmp_path / "bot.jsonc")
+    with pytest.raises(LiveVerificationError, match="not running inside a materialized capsule"):
+        require_verified(config.strategies, config.workspace)
+
+
+def test_a_malformed_build_attestation_is_refused(tmp_path: Path) -> None:
+    from ohlryn.application.live.errors import LiveVerificationError
+    from ohlryn.application.live.verified import require_verified
+
+    _authorized_composition(tmp_path)
+    path = tmp_path / "runs" / "verified" / "manifest.json"
+    manifest = json.loads(path.read_text())
+    manifest["build_attestation"] = {"capsule_digest": _CAPSULE_DIGEST}
+    path.write_text(json.dumps(manifest))
+    config = load_live_run_config(tmp_path / "bot.jsonc")
+    with pytest.raises(LiveVerificationError, match="invalid build attestation"):
+        require_verified(config.strategies, config.workspace)
+
+
+def test_an_explicit_null_build_attestation_is_refused_not_waved_through(
+    tmp_path: Path,
+) -> None:
+    """A present but null key is a malformed manifest, not "no attestation"."""
+    from ohlryn.application.live.errors import LiveVerificationError
+    from ohlryn.application.live.verified import require_verified
+
+    _authorized_composition(tmp_path)
+    path = tmp_path / "runs" / "verified" / "manifest.json"
+    manifest = json.loads(path.read_text())
+    manifest["build_attestation"] = None
+    path.write_text(json.dumps(manifest))
+    config = load_live_run_config(tmp_path / "bot.jsonc")
+    with pytest.raises(LiveVerificationError, match="invalid build attestation"):
+        require_verified(config.strategies, config.workspace)
+
+
+def test_a_matching_build_attestation_does_not_waive_the_version_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The gate this closes: attestation must add to the version check, not replace it."""
+    from ohlryn.application.live.errors import LiveVerificationError
+    from ohlryn.application.live.verified import require_verified
+
+    _set_build_attestation_env(monkeypatch)
+    composition = _authorized_composition(
+        tmp_path,
+        build_attestation={
+            "capsule_digest": _CAPSULE_DIGEST,
+            "git_ref": _GIT_REF,
+            "wheel_sha256": _WHEEL_SHA256,
+        },
+    )
+    assert composition.gate.orders_enabled
+    path = tmp_path / "runs" / "verified" / "manifest.json"
+    manifest = json.loads(path.read_text())
+    manifest["engine_version"] = "0.0.0-other"
+    path.write_text(json.dumps(manifest))
+    config = load_live_run_config(tmp_path / "bot.jsonc")
+    with pytest.raises(LiveVerificationError, match="was verified by Ohlryn"):
+        require_verified(config.strategies, config.workspace)
+
+
+def test_a_run_without_a_build_attestation_still_falls_back_to_the_version_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Compatibility mode is not bricked by a process that happens to run in a capsule."""
+
+    _set_build_attestation_env(monkeypatch)
+    composition = _authorized_composition(tmp_path)
+    assert composition.gate.orders_enabled

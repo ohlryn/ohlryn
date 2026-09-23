@@ -33,6 +33,13 @@ from ohlryn.backtest.spec import RunSpec, SpecProvenance
 RUN_ARTIFACT_SCHEMA_VERSION = 1
 _RUN_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 _FINGERPRINT_PATTERN = re.compile(r"[0-9a-f]{64}\Z")
+_GIT_REF_PATTERN = re.compile(r"[0-9a-f]{40}\Z")
+#: Set by a Q1 capsule launcher (``ohlryn/deployment/_host.py``) before the
+#: engine ever imports; absent when the process runs outside a materialized
+#: release, which is exactly when this run cannot carry a build attestation.
+_CAPSULE_DIGEST_ENV = "OHLRYN_RUNTIME_CAPSULE_DIGEST"
+_GIT_REF_ENV = "OHLRYN_RUNTIME_GIT_REF"
+_WHEEL_SHA256_ENV = "OHLRYN_RUNTIME_WHEEL_SHA256"
 _DATASET_NAMES = ("trades", "equity", "orders", "costs", "liquidations")
 _DATASET_PATHS = {name: f"data/{name}.jsonl" for name in _DATASET_NAMES}
 _ORDERING_KEYS = {
@@ -72,6 +79,65 @@ class BackendIdentity:
 
 
 @dataclass(frozen=True)
+class BuildAttestation:
+    """Exact engine identity a Q1 capsule launcher pinned this process to.
+
+    A package version string is a label a maintainer chose, not a build: two
+    engines tagged the same version can differ in every byte. This is the
+    identity the launcher verified against the sealed capsule -- the Git
+    commit, the exact wheel bytes, and the capsule digest that also covers the
+    dependency graph -- so a live order gate can require the same exact build
+    rather than the same label.
+    """
+
+    capsule_digest: str
+    git_ref: str
+    wheel_sha256: str
+
+    def __post_init__(self) -> None:
+        if not (
+            isinstance(self.capsule_digest, str)
+            and _FINGERPRINT_PATTERN.fullmatch(self.capsule_digest)
+        ):
+            raise SpecValidationError(
+                "build attestation capsule_digest must be a sha256 hex digest"
+            )
+        if not (isinstance(self.git_ref, str) and _GIT_REF_PATTERN.fullmatch(self.git_ref)):
+            raise SpecValidationError("build attestation git_ref must be a 40-hex git commit")
+        if not (
+            isinstance(self.wheel_sha256, str) and _FINGERPRINT_PATTERN.fullmatch(self.wheel_sha256)
+        ):
+            raise SpecValidationError("build attestation wheel_sha256 must be a sha256 hex digest")
+
+
+def current_build_attestation() -> BuildAttestation | None:
+    """Return this process's build attestation, or ``None`` outside a capsule.
+
+    All three variables come from the same launcher write
+    (``ohlryn/deployment/_host.py:_launch``), so a process either has all of
+    them or none. Any other combination means something between the launcher
+    and this call tampered with, cleared, or partially forwarded the
+    environment, which is refused rather than treated as "no attestation".
+    """
+
+    env_names = (_CAPSULE_DIGEST_ENV, _GIT_REF_ENV, _WHEEL_SHA256_ENV)
+    values = {name: os.environ.get(name) for name in env_names}
+    present = {name: value for name, value in values.items() if value}
+    if not present:
+        return None
+    if len(present) != len(values):
+        missing = ", ".join(sorted(set(values) - set(present)))
+        raise SpecValidationError(
+            f"process carries a partial build attestation environment; missing {missing}"
+        )
+    return BuildAttestation(
+        capsule_digest=values[_CAPSULE_DIGEST_ENV] or "",
+        git_ref=values[_GIT_REF_ENV] or "",
+        wheel_sha256=values[_WHEEL_SHA256_ENV] or "",
+    )
+
+
+@dataclass(frozen=True)
 class RunManifest:
     """Complete immutable provenance required to reproduce one backtest run."""
 
@@ -93,6 +159,10 @@ class RunManifest:
     # Absence preserves the v1 built-in Python representation byte for byte.
     # External producers must name themselves; this field is content-hashed.
     backend: BackendIdentity | None = None
+    # Absent for a run that never executed inside a materialized capsule --
+    # today's ordinary `ohlryn backtest` and compatibility-mode deploys. Present
+    # only when a Q1 launcher pinned this process to one exact build.
+    build_attestation: BuildAttestation | None = None
     schema_version: int = field(init=False, default=RUN_ARTIFACT_SCHEMA_VERSION)
     engine_version: str = field(init=False, default=__version__)
     spec_fingerprint: str = field(init=False)
@@ -101,6 +171,11 @@ class RunManifest:
     def __post_init__(self) -> None:
         if self.backend is not None and type(self.backend) is not BackendIdentity:
             raise SpecValidationError("run manifest backend must be a BackendIdentity")
+        if (
+            self.build_attestation is not None
+            and type(self.build_attestation) is not BuildAttestation
+        ):
+            raise SpecValidationError("run manifest build_attestation must be a BuildAttestation")
         run_id = _require_run_id(self.run_id)
         created_at = require_utc_datetime(self.created_at, "run manifest created_at")
         spec = _copy_spec(self.spec)
@@ -277,6 +352,17 @@ class RunArtifact:
                 if self.manifest.series_fingerprints
                 else {}
             ),
+            **(
+                {
+                    "build_attestation": {
+                        "capsule_digest": self.manifest.build_attestation.capsule_digest,
+                        "git_ref": self.manifest.build_attestation.git_ref,
+                        "wheel_sha256": self.manifest.build_attestation.wheel_sha256,
+                    }
+                }
+                if self.manifest.build_attestation is not None
+                else {}
+            ),
         }
         files: dict[str, bytes] = {}
         descriptors: dict[str, dict[str, object]] = {}
@@ -370,6 +456,7 @@ def _copy_manifest(value: RunManifest) -> RunManifest:
         schedule_fingerprints=value.schedule_fingerprints,
         series_fingerprints=value.series_fingerprints,
         backend=value.backend,
+        build_attestation=value.build_attestation,
     )
 
 

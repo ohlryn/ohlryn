@@ -138,6 +138,95 @@ def test_manifest_records_resolved_inputs_and_detaches_fingerprint_mappings() ->
     assert "later" not in detached
 
 
+def test_manifest_omits_the_build_attestation_key_entirely_when_absent() -> None:
+    """A run outside a capsule writes no key at all -- never a null -- so pre-Q2
+    fixtures and goldens serialize unchanged."""
+
+    assert _manifest().build_attestation is None
+    payload = json.loads(_artifact().serialized_files()["manifest.json"])
+    assert "build_attestation" not in payload
+
+
+def test_manifest_carries_and_round_trips_a_build_attestation() -> None:
+    from ohlryn.backtest.artifacts import BuildAttestation, RunArtifact
+
+    attestation = BuildAttestation(capsule_digest="c" * 64, git_ref="a" * 40, wheel_sha256="d" * 64)
+    manifest = replace(_manifest(), build_attestation=attestation)
+    assert manifest.build_attestation == attestation
+    artifact = RunArtifact(
+        manifest=manifest,
+        trades=_artifact().trades,
+        equity=_artifact().equity,
+    )
+    payload = json.loads(artifact.serialized_files()["manifest.json"])
+    assert payload["build_attestation"] == {
+        "capsule_digest": "c" * 64,
+        "git_ref": "a" * 40,
+        "wheel_sha256": "d" * 64,
+    }
+
+
+@pytest.mark.parametrize(
+    ("capsule_digest", "git_ref", "wheel_sha256", "message"),
+    [
+        ("not-hex", "a" * 40, "d" * 64, "capsule_digest"),
+        ("c" * 64, "too-short", "d" * 64, "git_ref"),
+        ("c" * 64, "a" * 40, "", "wheel_sha256"),
+    ],
+)
+def test_build_attestation_rejects_malformed_fields(
+    capsule_digest: str, git_ref: str, wheel_sha256: str, message: str
+) -> None:
+    from ohlryn.backtest.artifacts import BuildAttestation
+    from ohlryn.backtest.spec import SpecValidationError
+
+    with pytest.raises(SpecValidationError, match=message):
+        BuildAttestation(capsule_digest=capsule_digest, git_ref=git_ref, wheel_sha256=wheel_sha256)
+
+
+def test_current_build_attestation_is_none_outside_a_capsule(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ohlryn.backtest.artifacts import current_build_attestation
+
+    for name in (
+        "OHLRYN_RUNTIME_CAPSULE_DIGEST",
+        "OHLRYN_RUNTIME_GIT_REF",
+        "OHLRYN_RUNTIME_WHEEL_SHA256",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    assert current_build_attestation() is None
+
+
+def test_current_build_attestation_reads_the_launcher_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ohlryn.backtest.artifacts import BuildAttestation, current_build_attestation
+
+    monkeypatch.setenv("OHLRYN_RUNTIME_CAPSULE_DIGEST", "c" * 64)
+    monkeypatch.setenv("OHLRYN_RUNTIME_GIT_REF", "a" * 40)
+    monkeypatch.setenv("OHLRYN_RUNTIME_WHEEL_SHA256", "d" * 64)
+
+    assert current_build_attestation() == BuildAttestation(
+        capsule_digest="c" * 64, git_ref="a" * 40, wheel_sha256="d" * 64
+    )
+
+
+def test_current_build_attestation_refuses_a_partial_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ohlryn.backtest.artifacts import current_build_attestation
+    from ohlryn.backtest.spec import SpecValidationError
+
+    monkeypatch.delenv("OHLRYN_RUNTIME_CAPSULE_DIGEST", raising=False)
+    monkeypatch.setenv("OHLRYN_RUNTIME_GIT_REF", "a" * 40)
+    monkeypatch.setenv("OHLRYN_RUNTIME_WHEEL_SHA256", "d" * 64)
+
+    with pytest.raises(SpecValidationError, match="partial build attestation"):
+        current_build_attestation()
+
+
 class _DuplicateFingerprintMapping(Mapping[str, str]):
     def __getitem__(self, key: str) -> str:
         if key == "alpha":

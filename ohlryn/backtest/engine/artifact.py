@@ -50,6 +50,7 @@ from ohlryn.backtest.artifacts import (
     LocalRunArtifactStore,
     RunArtifact,
     RunManifest,
+    current_build_attestation,
 )
 from ohlryn.backtest.engine.loop import Backtester
 from ohlryn.backtest.reporting import (
@@ -262,6 +263,7 @@ def _build_manifest(
             data_fingerprints=_data_fingerprints(engine, instrument_ids),
             schedule_fingerprints=_schedule_fingerprints(engine),
             series_fingerprints=_series_fingerprints(engine),
+            build_attestation=current_build_attestation(),
         )
     except SpecValidationError as exc:
         raise EngineArtifactError(f"invalid run provenance: {exc}") from exc

@@ -452,6 +452,36 @@ def test_the_published_artifact_reads_back_through_the_canonical_reader(tmp_path
     assert model.trades[0].instrument_id == _PAIR
 
 
+def test_a_run_published_inside_a_capsule_carries_its_build_attestation(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OHLRYN_RUNTIME_CAPSULE_DIGEST", "c" * 64)
+    monkeypatch.setenv("OHLRYN_RUNTIME_GIT_REF", "a" * 40)
+    monkeypatch.setenv("OHLRYN_RUNTIME_WHEEL_SHA256", "d" * 64)
+
+    _engine, _trades, _equity, published = _run_and_publish(tmp_path)
+
+    manifest = json.loads((published.artifact_path / "manifest.json").read_text())
+    assert manifest["build_attestation"] == {
+        "capsule_digest": "c" * 64,
+        "git_ref": "a" * 40,
+        "wheel_sha256": "d" * 64,
+    }
+
+
+def test_a_run_published_with_a_partial_capsule_environment_is_refused(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("OHLRYN_RUNTIME_CAPSULE_DIGEST", raising=False)
+    monkeypatch.setenv("OHLRYN_RUNTIME_GIT_REF", "a" * 40)
+    monkeypatch.setenv("OHLRYN_RUNTIME_WHEEL_SHA256", "d" * 64)
+    engine = _build(_EnterThenExitStrategy, [100.0, 100.0, 110.0, 120.0, 120.0])
+    engine.run()
+
+    with pytest.raises(EngineArtifactError, match="partial build attestation"):
+        _publish(engine, tmp_path)
+
+
 def test_a_specification_naming_an_instrument_the_run_never_traded_is_refused(tmp_path):
     engine = _build(_EnterThenExitStrategy, [100.0, 100.0, 110.0, 120.0, 120.0])
     trades, equity = engine.run()

@@ -39,6 +39,7 @@ from ohlryn.backtest.artifacts import (
     LocalRunArtifactStore,
     RunArtifact,
     RunManifest,
+    current_build_attestation,
 )
 
 
@@ -99,6 +100,7 @@ def publish_allocation_run(
             spec=spec,
             strategy_fingerprints={spec.strategy: _strategy_fingerprint(engine)},
             data_fingerprints=_data_fingerprints(engine, spec.universe),
+            build_attestation=current_build_attestation(),
         )
         artifact = RunArtifact(
             manifest,

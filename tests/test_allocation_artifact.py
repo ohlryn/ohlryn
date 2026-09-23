@@ -75,6 +75,34 @@ def test_a_published_run_is_read_back_by_this_repos_own_reader(tmp_path: Path) -
     assert model.trades, "this scenario closes round trips"
 
 
+def test_a_run_published_inside_a_capsule_carries_its_build_attestation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OHLRYN_RUNTIME_CAPSULE_DIGEST", "c" * 64)
+    monkeypatch.setenv("OHLRYN_RUNTIME_GIT_REF", "a" * 40)
+    monkeypatch.setenv("OHLRYN_RUNTIME_WHEEL_SHA256", "d" * 64)
+
+    _run, published = _published(tmp_path)
+
+    manifest = json.loads((published.artifact_path / "manifest.json").read_text())
+    assert manifest["build_attestation"] == {
+        "capsule_digest": "c" * 64,
+        "git_ref": "a" * 40,
+        "wheel_sha256": "d" * 64,
+    }
+
+
+def test_a_run_published_with_a_partial_capsule_environment_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("OHLRYN_RUNTIME_CAPSULE_DIGEST", raising=False)
+    monkeypatch.setenv("OHLRYN_RUNTIME_GIT_REF", "a" * 40)
+    monkeypatch.setenv("OHLRYN_RUNTIME_WHEEL_SHA256", "d" * 64)
+
+    with pytest.raises(AllocationArtifactError, match="partial build attestation"):
+        _published(tmp_path)
+
+
 def test_the_axes_this_engine_does_not_have_are_declined(tmp_path: Path) -> None:
     """Declining and reporting zero are different answers."""
 
