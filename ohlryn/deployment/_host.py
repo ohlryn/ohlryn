@@ -1,0 +1,514 @@
+"""Standalone POSIX host materialization; no preinstalled Ohlryn dependencies.
+
+The operator validates the full v1 schema and independently supplies its digest.
+This bootstrap checks those approved bytes, the target and installed environment.
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import hashlib
+import io
+import json
+import os
+import re
+import runpy
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import zipfile
+from contextlib import contextmanager
+from email.parser import BytesParser
+from pathlib import Path
+
+from .integrity import (
+    BOOTSTRAP_GUARD,
+    canonical_bytes,
+    digest,
+    payload_files,
+    read_json,
+    relative_path,
+    verify_file_map,
+)
+from .target import runtime_target
+
+OWNER = {"kind": "ohlryn-runtime-root", "schema_version": 1}
+
+
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _canonical(path: Path, *, create: bool = False) -> Path:
+    if not path.is_absolute() or path.resolve() != path or path.is_symlink():
+        raise ValueError(f"non-canonical managed directory: {path}")
+    if create:
+        path.mkdir(parents=True, exist_ok=True)
+    if not path.is_dir():
+        raise ValueError(f"missing managed directory: {path}")
+    return path
+
+
+def _environment() -> dict[str, str]:
+    return {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(("UV_", "PYTHON", "PIP_")) and key != "VIRTUAL_ENV"
+    } | {
+        "UV_NO_CONFIG": "1",
+        "UV_PYTHON_DOWNLOADS": "never",
+        "UV_DEFAULT_INDEX": "https://pypi.org/simple",
+    }
+
+
+def _run(*args: object) -> str:
+    return subprocess.check_output(
+        [str(arg) for arg in args], env=_environment(), text=True
+    ).strip()
+
+
+def _publish(path: Path, contents: bytes, *, mode: int = 0o644) -> None:
+    """No overwrite: publish complete bytes using an atomic link."""
+    _canonical(path.parent, create=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+        stream.write(contents)
+        stream.flush()
+        os.fsync(stream.fileno())
+    try:
+        temporary.chmod(mode)
+        try:
+            os.link(temporary, path)
+        except FileExistsError:
+            if path.is_symlink() or not path.is_file() or path.read_bytes() != contents:
+                raise ValueError(f"immutable artifact differs: {path}") from None
+    finally:
+        temporary.unlink()
+
+
+def _load_capsule(directory: Path, expected_digest: str) -> dict:
+    _canonical(directory)
+    if not re.fullmatch(r"[0-9a-f]{64}", expected_digest):
+        raise ValueError("expected capsule digest is required")
+    manifest = directory / "capsule.json"
+    if manifest.is_symlink():
+        raise ValueError("capsule manifest cannot be a symlink")
+    capsule = read_json(manifest)
+    if (
+        capsule.get("kind") != "runtime-capsule"
+        or type(capsule.get("schema_version")) is not int
+        or capsule["schema_version"] != 1
+        or capsule.get("digest") != expected_digest
+        or digest({k: v for k, v in capsule.items() if k != "digest"}) != expected_digest
+    ):
+        raise ValueError("capsule differs from reviewed identity")
+    dependencies = capsule["dependencies"]
+    graph = {key: dependencies[key] for key in ("schema_version", "target", "extras", "packages")}
+    if digest(graph) != dependencies["dependency_digest"]:
+        raise ValueError("dependency graph digest differs")
+    if dependencies["target"] != runtime_target():
+        raise ValueError("target interpreter/ABI/platform differs from capsule")
+    if dependencies["uv_version"] != "0.10.3":
+        raise ValueError("unsupported uv toolchain")
+    if any(p["source"] != "https://pypi.org/simple" for p in dependencies["packages"]):
+        raise ValueError("Q1 requires index binary dependencies")
+    verify_file_map(payload_files(capsule), directory / "payload")
+    return capsule
+
+
+def _dependency_key(capsule: dict) -> str:
+    deps = capsule["dependencies"]
+    return digest(
+        {
+            "graph": deps["dependency_digest"],
+            "uv": deps["uv_version"],
+            "export": deps["export"]["sha256"],
+        }
+    )
+
+
+@contextmanager
+def _root_lock(root: Path):
+    _canonical(root, create=True)
+    owner = root / ".owner.json"
+    if not owner.exists() and any(root.iterdir()):
+        raise ValueError("refuse unmanaged runtime root")
+    _publish(owner, canonical_bytes(OWNER))
+    descriptor = os.open(root / ".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(descriptor, "w") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        for name in ("dependencies", "wheels", "releases"):
+            _canonical(root / name, create=True)
+        yield
+
+
+def _inventory(root: Path, *, venv: bool = False) -> dict:
+    result: dict[str, dict] = {}
+    for path in root.rglob("*"):
+        name = path.relative_to(root).as_posix()
+        if name == ".complete.json":
+            continue
+        if path.is_symlink():
+            allowed = venv and (
+                re.fullmatch(r"bin/python(?:3(?:\.\d+)?)?", name) or name == "lib64"
+            )
+            if not allowed:
+                raise ValueError(f"unexpected layer symlink: {name}")
+            result[name] = {"link": os.readlink(path)}
+        elif path.is_file():
+            result[name] = {
+                "sha256": _sha(path.read_bytes()),
+                "mode": stat.S_IMODE(path.stat().st_mode),
+            }
+        elif not path.is_dir():
+            raise ValueError(f"non-regular layer file: {name}")
+    return result
+
+
+def _finish(path: Path, identity: dict, *, venv: bool = False) -> None:
+    _publish(
+        path / ".complete.json",
+        canonical_bytes({"identity": identity, "files": _inventory(path, venv=venv)}),
+    )
+
+
+def _check_layer(path: Path, identity: dict, *, venv: bool = False) -> None:
+    _canonical(path)
+    marker = path / ".complete.json"
+    if marker.is_symlink() or not marker.is_file():
+        raise ValueError(f"incomplete runtime layer: {path}")
+    if read_json(marker) != {"identity": identity, "files": _inventory(path, venv=venv)}:
+        raise ValueError(f"immutable runtime layer differs: {path}")
+
+
+def _wheel_files(data: bytes) -> tuple[str, dict[str, bytes]]:
+    result = {}
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        for entry in archive.infolist():
+            if entry.is_dir():
+                continue
+            relative_path(entry.filename)
+            if (
+                entry.filename in result
+                or stat.S_ISLNK(entry.external_attr >> 16)
+                or any(part.endswith(".data") for part in Path(entry.filename).parts)
+                or entry.filename.endswith(".pth")
+            ):
+                raise ValueError("unsupported wheel layout")
+            result[entry.filename] = archive.read(entry)
+    metadata = [name for name in result if name.endswith(".dist-info/METADATA")]
+    wheel = [name for name in result if name.endswith(".dist-info/WHEEL")]
+    if len(metadata) != 1 or len(wheel) != 1:
+        raise ValueError("wheel must contain exactly one distribution")
+    wheel_metadata = BytesParser().parsebytes(result[wheel[0]])
+    if wheel_metadata.get("Root-Is-Purelib", "").lower() != "true":
+        raise ValueError("Q1 requires pure Python engine/strategy wheels")
+    if "py3-none-any" not in wheel_metadata.get_all("Tag", []):
+        raise ValueError("Q1 requires a py3-none-any wheel")
+    name = BytesParser().parsebytes(result[metadata[0]])["Name"]
+    if not name:
+        raise ValueError("wheel metadata requires a distribution name")
+    return re.sub(r"[-_.]+", "-", name).lower(), result
+
+
+def _wheel_layer(root: Path, data: bytes, expected_name: str | None = None) -> tuple[Path, str]:
+    name, contents = _wheel_files(data)
+    if expected_name and name != expected_name:
+        raise ValueError("unexpected engine distribution")
+    sha = _sha(data)
+    path = root / "wheels" / sha
+    identity = {"wheel_sha256": sha}
+    if (path / ".complete.json").exists():
+        _check_layer(path, identity)
+    else:
+        if path.exists() or path.is_symlink():
+            raise ValueError("refuse unowned/incomplete wheel layer")
+        with tempfile.TemporaryDirectory(prefix=".pending-", dir=root / "wheels") as temporary:
+            staged = Path(temporary) / "wheel"
+            _publish(staged / "wheel.whl", data)
+            for filename, contents_bytes in contents.items():
+                _publish(staged / "site" / filename, contents_bytes)
+            _finish(staged, identity)
+            staged.rename(path)
+    # Compare extracted bytes to the independently pinned wheel, not just local metadata.
+    verify_file_map({key: _sha(value) for key, value in contents.items()}, path / "site")
+    if (path / "wheel.whl").read_bytes() != data:
+        raise ValueError("cached wheel bytes differ")
+    return path, name
+
+
+def _recover_dependency(root: Path, venv: Path, identity: dict) -> None:
+    """Remove exactly this owned incomplete environment while holding the root lock."""
+    _canonical(venv)
+    owner = venv / ".owner.json"
+    if (
+        owner.is_symlink()
+        or not owner.is_file()
+        or read_json(owner) != identity
+        or (venv / ".complete.json").is_symlink()
+    ):
+        raise ValueError("refuse unowned/incomplete dependency environment")
+    _inventory(venv, venv=True)  # Refuse unexpected links/special files before cleanup.
+    for release in (root / "releases").iterdir():
+        if release.name.startswith(".pending-") and not release.is_symlink():
+            continue  # These temporary directories have never published a launcher.
+        _canonical(release)
+        manifest = release / "capsule.json"
+        if manifest.is_symlink() or not manifest.is_file():
+            raise ValueError("unresolved release; defer incomplete environment recovery")
+        if _dependency_key(read_json(manifest)) == identity["dependency_key"]:
+            raise ValueError("incomplete dependency environment is referenced by a release")
+    shutil.rmtree(venv)
+
+
+def _dependency_site(venv: Path) -> Path:
+    version = f"{sys.version_info.major}.{sys.version_info.minor}"
+    return venv / "lib" / f"python{version}" / "site-packages"
+
+
+def _inspect_graph(
+    venv: Path,
+    wheel: Path,
+    capsule: dict,
+    strategy: Path | None = None,
+    strategy_name: str | None = None,
+) -> list:
+    request = {
+        "dependency_environment": str(venv),
+        "dependency_site": str(_dependency_site(venv)),
+        "engine_site": str(wheel / "site"),
+        "target": capsule["dependencies"]["target"],
+        "packages": capsule["dependencies"]["packages"],
+        "strategy_site": str(strategy / "site") if strategy else None,
+        "strategy_name": strategy_name,
+    }
+    with zipfile.ZipFile(Path(sys.argv[0])) as archive:
+        inspector = archive.read("bootstrap/_inspect.py").decode()
+    return json.loads(
+        _run(venv / "bin/python", "-I", "-S", "-B", "-c", inspector, json.dumps(request))
+    )
+
+
+def _paths(root: Path, capsule: dict) -> tuple[Path, Path, Path]:
+    return (
+        root / "dependencies" / _dependency_key(capsule),
+        root / "wheels" / capsule["engine"]["wheel"]["sha256"],
+        root / "releases" / capsule["digest"],
+    )
+
+
+def _launcher(release: Path, venv: Path, capsule: dict, kind: str) -> bytes:
+    args = [
+        str(venv / "bin/python"),
+        "-I",
+        "-S",
+        "-B",
+        "-c",
+        BOOTSTRAP_GUARD,
+        str(release / "payload/bootstrap/host.pyz"),
+        capsule["bootstrap"]["bootstrap/host.pyz"],
+        "launch",
+        "--release",
+        str(release),
+        "--digest",
+        capsule["digest"],
+        "--kind",
+        kind,
+        "--",
+    ]
+    return ("#!/bin/sh\nexec " + shlex.join(args) + ' "$@"\n').encode()
+
+
+def _receipt(release: Path, venv: Path, capsule: dict, installed: list) -> dict:
+    result = {
+        "kind": "materialization-receipt",
+        "schema_version": 1,
+        "capsule_digest": capsule["digest"],
+        "dependency_digest": capsule["dependencies"]["dependency_digest"],
+        "engine": capsule["engine"],
+        "target": runtime_target(),
+        "installed": installed,
+        "launcher_sha256": _sha(_launcher(release, venv, capsule, "python")),
+    }
+    return result | {"digest": digest(result)}
+
+
+def _result(root: Path, capsule: dict, receipt: dict, cache_hit: bool) -> dict:
+    venv, _, release = _paths(root, capsule)
+    return {
+        "release": str(release),
+        "dependency_environment": str(venv),
+        "python": str(release / "bin/python"),
+        "ohlryn": str(release / "bin/ohlryn"),
+        "receipt": receipt,
+        "dependency_cache_hit": cache_hit,
+    }
+
+
+def materialize(directory: Path, root: Path, *, expected_digest: str, uv: str) -> dict:
+    capsule = _load_capsule(directory, expected_digest)
+    if _run(uv, "--version").split()[1] != capsule["dependencies"]["uv_version"]:
+        raise ValueError("host uv version differs from capsule")
+    payload = directory / "payload"
+    engine_data = (payload / capsule["engine"]["wheel"]["path"]).read_bytes()
+    if _wheel_files(engine_data)[0] != "ohlryn":
+        raise ValueError("engine wheel must be ohlryn")
+    with _root_lock(root):
+        venv, _, release = _paths(root, capsule)
+        identity = {"dependency_key": _dependency_key(capsule)}
+        cache_hit = (venv / ".complete.json").exists()
+        if cache_hit:
+            _check_layer(venv, identity, venv=True)
+        else:
+            if venv.exists() or venv.is_symlink():
+                _recover_dependency(root, venv, identity)
+            _canonical(venv, create=True)
+            _publish(venv / ".owner.json", canonical_bytes(identity))
+            _run(uv, "--no-config", "venv", "--python", sys.executable, venv, "--allow-existing")
+            _run(
+                uv,
+                "--no-config",
+                "pip",
+                "sync",
+                "--python",
+                venv / "bin/python",
+                "--require-hashes",
+                "--only-binary",
+                ":all:",
+                "--link-mode",
+                "copy",
+                payload / capsule["dependencies"]["export"]["path"],
+            )
+        wheel, _ = _wheel_layer(root, engine_data, "ohlryn")
+        strategy, strategy_name = None, None
+        if capsule["source"]["kind"] == "wheel":
+            strategy, strategy_name = _wheel_layer(
+                root, (payload / capsule["source"]["wheel"]["path"]).read_bytes()
+            )
+        installed = _inspect_graph(venv, wheel, capsule, strategy, strategy_name)
+        if not cache_hit:
+            _finish(venv, identity, venv=True)
+        if release.exists():
+            return inspect_release(release, expected_digest=expected_digest)
+        with tempfile.TemporaryDirectory(prefix=".pending-", dir=root / "releases") as temporary:
+            staged = Path(temporary) / "release"
+            shutil.copytree(payload, staged / "payload")
+            _publish(staged / "capsule.json", canonical_bytes(capsule))
+            for kind in ("python", "ohlryn"):
+                _publish(staged / "bin" / kind, _launcher(release, venv, capsule, kind), mode=0o755)
+            receipt = _receipt(release, venv, capsule, installed)
+            _publish(staged / "receipt.json", canonical_bytes(receipt))
+            _finish(staged, {"capsule_digest": capsule["digest"]})
+            staged.rename(release)
+        return _result(root, capsule, receipt, cache_hit)
+
+
+def inspect_release(release: Path, *, expected_digest: str) -> dict:
+    capsule = _load_capsule(release, expected_digest)
+    root = release.parent.parent
+    _canonical(root)
+    if read_json(root / ".owner.json") != OWNER:
+        raise ValueError("unmanaged runtime root")
+    venv, wheel, expected_release = _paths(root, capsule)
+    if release != expected_release:
+        raise ValueError("release path differs from capsule")
+    _check_layer(release, {"capsule_digest": capsule["digest"]})
+    _check_layer(venv, {"dependency_key": _dependency_key(capsule)}, venv=True)
+    _check_layer(wheel, {"wheel_sha256": capsule["engine"]["wheel"]["sha256"]})
+    raw = (release / "payload" / capsule["engine"]["wheel"]["path"]).read_bytes()
+    _, contents = _wheel_files(raw)
+    verify_file_map({name: _sha(data) for name, data in contents.items()}, wheel / "site")
+    strategy, strategy_name = None, None
+    if capsule["source"]["kind"] == "wheel":
+        source = capsule["source"]["wheel"]
+        strategy = root / "wheels" / source["sha256"]
+        _check_layer(strategy, {"wheel_sha256": source["sha256"]})
+        strategy_name, strategy_files = _wheel_files(
+            (release / "payload" / source["path"]).read_bytes()
+        )
+        verify_file_map(
+            {name: _sha(data) for name, data in strategy_files.items()}, strategy / "site"
+        )
+    installed = _inspect_graph(venv, wheel, capsule, strategy, strategy_name)
+    receipt = read_json(release / "receipt.json")
+    if receipt != _receipt(release, venv, capsule, installed):
+        raise ValueError("receipt differs from capsule")
+    for kind in ("python", "ohlryn"):
+        if (release / "bin" / kind).read_bytes() != _launcher(release, venv, capsule, kind):
+            raise ValueError("launcher differs from capsule")
+    return _result(root, capsule, receipt, True)
+
+
+def _launch(release: Path, expected_digest: str, kind: str, arguments: list[str]) -> None:
+    inspect_release(release, expected_digest=expected_digest)
+    capsule = read_json(release / "capsule.json")
+    venv, wheel, _ = _paths(release.parent.parent, capsule)
+    sys.prefix = sys.exec_prefix = str(venv)
+    sys.path.extend([str(_dependency_site(venv)), str(wheel / "site"), str(release / "payload")])
+    if capsule["source"]["kind"] == "wheel":
+        sys.path.append(
+            str(release.parent.parent / "wheels" / capsule["source"]["wheel"]["sha256"] / "site")
+        )
+    sys.dont_write_bytecode = True
+    for name in list(os.environ):
+        if name.startswith("PYTHON"):
+            os.environ.pop(name)
+    os.environ.update(
+        {
+            "OHLRYN_RUNTIME_CAPSULE_DIGEST": capsule["digest"],
+            "OHLRYN_RUNTIME_GIT_REF": capsule["engine"]["git_ref"],
+            "OHLRYN_RUNTIME_WHEEL_SHA256": capsule["engine"]["wheel"]["sha256"],
+        }
+    )
+    if kind == "ohlryn":
+        from ohlryn.cli import main as cli
+
+        sys.argv = [str(release / "bin/ohlryn"), *arguments]
+        raise SystemExit(cli())
+    if not arguments:
+        raise ValueError("runtime python requires -c, -m or a script")
+    if arguments[0] == "-c":
+        sys.argv = ["-c", *arguments[2:]]
+        exec(compile(arguments[1], "<string>", "exec"), {"__name__": "__main__"})
+    elif arguments[0] == "-m":
+        sys.argv = [arguments[1], *arguments[2:]]
+        runpy.run_module(arguments[1], run_name="__main__", alter_sys=True)
+    else:
+        sys.argv = arguments
+        runpy.run_path(arguments[0], run_name="__main__")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    install = commands.add_parser("materialize")
+    install.add_argument("--capsule", type=Path, required=True)
+    install.add_argument("--root", type=Path, required=True)
+    install.add_argument("--uv", required=True)
+    install.add_argument("--digest", required=True)
+    inspect = commands.add_parser("inspect")
+    inspect.add_argument("--release", type=Path, required=True)
+    inspect.add_argument("--digest", required=True)
+    launch = commands.add_parser("launch")
+    launch.add_argument("--release", type=Path, required=True)
+    launch.add_argument("--digest", required=True)
+    launch.add_argument("--kind", choices=("python", "ohlryn"), required=True)
+    launch.add_argument("arguments", nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    if args.command == "materialize":
+        result = materialize(args.capsule, args.root, expected_digest=args.digest, uv=args.uv)
+    elif args.command == "inspect":
+        result = inspect_release(args.release, expected_digest=args.digest)
+    else:
+        _launch(
+            args.release,
+            args.digest,
+            args.kind,
+            args.arguments[1:] if args.arguments[:1] == ["--"] else args.arguments,
+        )
+        return
+    print(json.dumps(result, sort_keys=True))

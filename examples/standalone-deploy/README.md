@@ -33,5 +33,26 @@ uv run --locked --extra test pytest \
   tests/test_deployment_contract.py tests/test_deployment_prototype.py -q
 ```
 
-The prototype is deliberately separate from `ohlryn deploy`. Q1 must address
-publication/recovery/layer reuse before this can become a host materializer.
+The prototype is deliberately separate from `ohlryn deploy`. The Q1 implementation
+below adds publication, recovery and layer reuse through the public materializer API.
+
+## Q1 public builder and materializer smoke
+
+After committing the Q1 implementation, run the production modules against a
+clean disposable Linux container:
+
+```sh
+uv run --locked --extra test python examples/standalone-deploy/materialize.py \
+  /tmp/ohlryn-q1-example
+```
+
+The command builds the exact current Git revision, creates an external sample
+Git project, calls `build_capsule`, and runs the shipped stdlib bootstrap with
+system Python. It provisions only pinned uv before materialization. The second
+install must reuse the same dependency directory/inode, and the isolated launcher
+must import the exact wheel and sample strategy without Vector. Full receipts and
+import origins are saved to `evidence.json`. Only the capsule and empty managed
+runtime directory are mounted; no repository or operator environment is present
+on the host. The runtime tree is disposable and is not activated in systemd.
+
+See [Q1 API and limitations](../../spec/standalone-materializer.md).
