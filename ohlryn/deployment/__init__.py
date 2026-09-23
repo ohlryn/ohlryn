@@ -4,6 +4,7 @@ from .builder import EngineWheel, build_capsule, build_engine_wheel
 from .candidate import seal_candidate
 from .contract import canonical_bytes, digest, read_artifact, seal, verify, verify_payload
 from .dependencies import dependency_identity
+from .gc import collect, collect_garbage
 from .materialize import bootstrap_command, inspect_materialization, materialize_capsule
 from .registry import (
     activate,
@@ -20,6 +21,8 @@ __all__ = [
     "EngineWheel",
     "activate",
     "bootstrap_command",
+    "collect",
+    "collect_garbage",
     "inspect_materialization",
     "materialize_capsule",
     "build_capsule",

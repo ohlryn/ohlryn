@@ -66,17 +66,25 @@ def _empty_entry(bot: str) -> dict[str, Any]:
     }
 
 
+def _validate_entry_shape(entry: Any, path: Path) -> dict[str, Any]:
+    """The one check every reader of a registry entry needs, in one place --
+    so a malformed or future-schema entry is refused everywhere this file is
+    read, not only through ``_read_entry``."""
+
+    if not isinstance(entry, dict) or set(entry) != _ENTRY_FIELDS:
+        raise ValueError(f"registry entry {path} has an unexpected shape")
+    if entry["kind"] != "installed-release-registry-entry" or entry["schema_version"] != 1:
+        raise ValueError(f"registry entry {path} is not a recognized entry")
+    return entry
+
+
 def _read_entry(root: Path, bot: str) -> dict[str, Any]:
     path = _registry_path(root, bot)
     if path.is_symlink():
         raise ValueError(f"registry entry cannot be a symlink: {path}")
     if not path.exists():
         return _empty_entry(bot)
-    entry = read_json(path)
-    if set(entry) != _ENTRY_FIELDS:
-        raise ValueError(f"registry entry {path} has an unexpected shape")
-    if entry["kind"] != "installed-release-registry-entry" or entry["schema_version"] != 1:
-        raise ValueError(f"registry entry {path} is not a recognized entry")
+    entry = _validate_entry_shape(read_json(path), path)
     if entry["bot"] != bot:
         raise ValueError(f"registry entry {path} names a different bot")
     return entry
@@ -295,12 +303,12 @@ def protected_candidate_digests(root: Path) -> frozenset[str]:
     for path in sorted(registry_dir.glob("*.json")):
         if path.is_symlink():
             raise ValueError(f"registry entry cannot be a symlink: {path}")
-        entry = read_json(path)
-        if entry.get("pending"):
+        entry = _validate_entry_shape(read_json(path), path)
+        if entry["pending"]:
             protected.add(entry["pending"]["candidate_digest"])
-        if entry.get("active"):
+        if entry["active"]:
             protected.add(entry["active"]["candidate_digest"])
-        for item in entry.get("retained") or []:
+        for item in entry["retained"]:
             protected.add(item["candidate_digest"])
     return frozenset(protected)
 
