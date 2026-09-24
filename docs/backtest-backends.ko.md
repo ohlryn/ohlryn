@@ -2,8 +2,9 @@
 
 `ohlryn backtest --config config.jsonc`는 기본 Python backend를 사용합니다.
 `--engine python`도 같습니다. `--engine rust`는 `rust`라는 이름으로 설치된
-provider를 선택합니다. Ohlryn은 아직 Rust runtime이나 private 전략 catalog를
-포함하지 않습니다. 없거나 중복되거나 로드가 깨진 provider는 Python으로
+provider를 선택합니다. Ohlryn은 Rust provider나 전략 catalog를 포함하지 않고,
+그런 provider가 링크할 [Rust 캔들 루프 코어](#rust-candle-loop-core)를
+포함합니다. 없거나 중복되거나 로드가 깨진 provider는 Python으로
 대체하지 않고 실패합니다. Allocation 문서는 기존 Python allocation runner를
 사용하며, 외부 backend 선택은 거부합니다.
 
@@ -94,5 +95,35 @@ traceback은 유지됩니다. `KeyboardInterrupt`와 `SystemExit`은 전파됩�
 Native abort는 잡을 수 없습니다.
 
 외부 backend artifact는 Python live 전략의 검증 근거로 거부됩니다. Live Rust
-실행, generic Rust crate 소유권, native wheel build/release 검증은 Q0–Q1
-범위 밖입니다. Vector import나 private 전략은 포함하지 않습니다.
+실행과 native wheel build/release 검증은 제공하지 않습니다. Private 전략은
+포함하지 않습니다.
+
+## Rust 캔들 루프 코어 {#rust-candle-loop-core}
+
+`crates/ohlryn-engine`은 Python 캔들 루프를 옮긴 순수 Rust 라이브러리입니다.
+이벤트 순서, 체결, 비용, 증거금, 펀딩, parameter schedule, grid 레벨, 랭킹을
+옮겼습니다. Python binding, 전략 catalog, config parser, 파일 reader는 없습니다. Provider가
+이 crate를 링크하고, 해석된 run의 캔들과 펀딩 시리즈를 직접 읽고, 자기
+`IStrategy` 구현을 공급하고, 결과를 canonical `RunArtifact`로 옮깁니다. 호출자가
+공급할 것은 crate README에 있습니다.
+
+- Rust 전략과 그 Python 대응은 별개의 코드입니다. Crate가 보장하는 것은 둘을
+  감싸는 루프가 같다는 것뿐입니다.
+- 루프는 없는 펀딩 시리즈를 0 요율로 읽지 않고 run을 실패시킵니다.
+- `RiskManager`는 루프가 risk service에 묻는 두 질문입니다. 답을 내는 service는
+  provider의 것입니다.
+
+대조 fixture가 두 루프를 맞춰 둡니다. Python suite는 시나리오를 다시 돌려
+`crates/ohlryn-engine/tests/fixtures/python_parity.json`이 현재 Python 엔진과
+같은지 보고, `cargo test`는 같은 파일에 기록된 거래 필드, 청산 사유, 모든 equity
+봉을 Rust 루프가 재현하는지 봅니다. 시나리오는 신호 진입·청산, 초기·추적 손절,
+전량 익절, 증액, 수수료, 슬리피지, 펀딩, 롱·숏 격리 증거금 청산, 보유 한도 아래
+랭킹 진입을 다룹니다. Parameter schedule, informative timeframe, grid 레벨, 부분
+익절, 혼합 timeframe, risk service는 옮겼지만 아직 fixture에 없습니다. 일부는 crate
+단위 테스트가 있고 grid 레벨은 없습니다. Python 결과를 의도적으로 바꾸면 fixture를 다시 쓰고, Rust
+루프가 따라올 때까지 `cargo test`가 실패합니다:
+
+```bash
+uv run python -m tests._rust_engine_parity
+cargo test
+```

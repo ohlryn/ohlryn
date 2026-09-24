@@ -2,7 +2,8 @@
 
 `ohlryn backtest --config config.jsonc` uses the built-in Python backend.
 `--engine python` is equivalent. `--engine rust` selects an installed provider
-named `rust`; Ohlryn ships no Rust runtime or private strategy catalog yet.
+named `rust`. Ohlryn ships no Rust provider or strategy catalog; it ships the
+[Rust candle-loop core](#rust-candle-loop-core) such a provider can link.
 Unknown, duplicate or broken providers fail without falling back to Python.
 Allocation documents still use the built-in Python allocation runner; selecting
 an external backend for one is refused.
@@ -98,5 +99,39 @@ refusals retain their diagnostics, and Python programming defects still raise.
 `KeyboardInterrupt` and `SystemExit` propagate. A native abort cannot be caught.
 
 External backend artifacts are refused as verification for a Python live strategy.
-Live Rust execution, generic Rust crate ownership and native wheel build/release
-validation are outside Q0–Q1. No Vector imports or private strategies are shipped.
+Live Rust execution and native wheel build/release validation are not provided.
+No private strategies are shipped.
+
+## Rust candle-loop core
+
+`crates/ohlryn-engine` is a pure-Rust port of the Python candle loop: event
+order, fills, costs, margin, funding, parameter schedules, grid levels and
+ranking. It has
+no Python bindings, strategy catalog, config parser or file reader. A provider
+links it, loads the resolved run's candles and funding series itself, supplies
+its own `IStrategy` implementations and projects the result into a canonical
+`RunArtifact`. The crate's README lists what the caller supplies.
+
+- A Rust strategy and its Python counterpart are separate code. The crate
+  guarantees only that the loop around them matches.
+- The loop never reads a missing funding series as a zero rate; the run fails.
+- `RiskManager` carries the two questions the loop asks of a risk service. The
+  service behind the answers is the provider's.
+
+A parity fixture keeps the two loops in step. The Python suite reruns its
+scenarios and requires `crates/ohlryn-engine/tests/fixtures/python_parity.json`
+to match the current Python engine; `cargo test` requires the Rust loop to
+reproduce the recorded trade fields, exit reasons and every equity bar in the
+same file. Its scenarios cover signalled entries and exits, initial and trailing
+stops, full take profits, additions, commission, slippage, funding, isolated
+liquidation of longs and shorts, and ranked entries under an open-trade budget.
+Parameter schedules, informative timeframes, grid levels, partial take profits,
+mixed timeframes and a risk service are ported but not yet in the fixture;
+some have unit tests in the crate, and grid levels have none. An intended
+change to Python results rewrites the fixture, and `cargo test` then fails until
+the Rust loop agrees:
+
+```bash
+uv run python -m tests._rust_engine_parity
+cargo test
+```

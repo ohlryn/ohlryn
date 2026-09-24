@@ -31,3 +31,13 @@ repos:
         language: system
         pass_filenames: false
         stages: [pre-push]
+      # The Rust candle loop replays the Python engine's parity fixture, so it
+      # runs whenever the crate or that fixture changes. The Python side of the
+      # same fixture runs in pytest above.
+      - id: cargo-test
+        name: cargo test
+        entry: cargo test --workspace --quiet
+        language: system
+        pass_filenames: false
+        files: ^(crates/|Cargo\.(toml|lock)$)
+        stages: [pre-push]

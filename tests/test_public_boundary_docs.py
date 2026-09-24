@@ -30,18 +30,42 @@ def test_public_strategy_examples_use_the_engine_owned_working_frame():
 def test_public_entry_docs_keep_rust_strategy_acceleration_private():
     """README의 Not Included가 이 경계의 유일한 소유자다.
 
-    `crates/`는 README 한 장짜리 예약 스캐폴드였고, 그 README는 같은 경계를 두
-    번째로 서술했다. 자리를 비워 두는 것과 그 자리에 무엇이 없는지 적는 것은
-    다른 일이라, 문장만 README에 남기고 디렉터리는 지웠다. 그래서 여기서는
-    디렉터리가 돌아오지 않았다는 것까지 함께 확인한다.
+    `crates/`에는 범용 캔들 루프 crate 하나만 있다. Rust 전략과 그것을 Python에서
+    돌리는 확장은 공개 엔진의 것이 아니므로, 전략 crate나 binding이 이 트리에
+    들어오면 여기서 드러나야 한다. crate가 PyO3나 다른 crate를 경로·git으로
+    끌어오면 그것이 곧 binding이나 전략 catalog가 들어왔다는 신호다.
     """
 
     repository = Path(__file__).parents[1]
     readme = (repository / "README.md").read_text(encoding="utf-8")
 
-    assert not (repository / "crates").exists()
+    crates = repository / "crates"
+    assert sorted(path.name for path in crates.iterdir()) == ["ohlryn-engine"]
+    engine = crates / "ohlryn-engine"
+    manifests = sorted(path.relative_to(engine).as_posix() for path in engine.rglob("Cargo.toml"))
+    assert manifests == ["Cargo.toml"], manifests
+    manifest = tomllib.loads((engine / "Cargo.toml").read_text("utf-8"))
+    tables = [manifest]
+    tables.extend(manifest.get("target", {}).values())
+    dependencies = {
+        name: spec
+        for table in tables
+        for kind in ("dependencies", "dev-dependencies", "build-dependencies")
+        for name, spec in table.get(kind, {}).items()
+    }
+    assert not [name for name in dependencies if "pyo3" in name], dependencies
+    assert not [
+        name
+        for name, spec in dependencies.items()
+        if isinstance(spec, dict) and ("path" in spec or "git" in spec)
+    ], dependencies
+    # A Python extension is a cdylib exporting a module, whatever links it.
+    assert "cdylib" not in manifest.get("lib", {}).get("crate-type", [])
+    sources = [path.read_text("utf-8") for path in engine.rglob("*.rs")]
+    assert not [source for source in sources if "pymodule" in source]
+
     assert "Rust acceleration crates" not in readme
-    assert "Rust strategy acceleration remains in `vector-backtester`" in readme
+    assert "Rust strategies and the Python extension that runs them" in readme
 
 
 def test_public_docs_define_the_read_only_allocation_kernel_boundary():

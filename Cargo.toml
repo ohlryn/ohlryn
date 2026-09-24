@@ -1,0 +1,3 @@
+[workspace]
+members = ["crates/ohlryn-engine"]
+resolver = "3"

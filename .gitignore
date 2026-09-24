@@ -42,3 +42,6 @@ examples/live-walkthrough/runtime/
 
 # Runtime records produced by the four-chapter guide.
 examples/trading-workflow/runtime/
+
+# Rust build output
+target/

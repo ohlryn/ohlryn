@@ -1,0 +1,538 @@
+"""Scenarios the Rust candle loop must reproduce from the Python engine.
+
+The Rust crate in ``crates/ohlryn-engine`` mirrors the Python candle loop. What
+keeps the two from drifting apart is a fixture both sides read: this module runs
+each scenario through the Python engine and records the trades and every
+equity bar; the crate's ``python_parity`` test replays the same candles through
+a Rust strategy with the same rules and must land on the same records.
+
+The fixture is only a guard if it is current. ``test_rust_engine_parity``
+reruns these scenarios and compares them with the file, so a change to the
+Python loop that moves a result fails there until the fixture is rewritten --
+and a rewritten fixture fails ``cargo test`` until the Rust loop agrees.
+
+The strategy reads its signals from the scenario rather than computing them.
+The fixture is about the loop -- event order, fills, costs, sizing -- and a
+signal both sides are handed cannot differ between them. Everything the
+strategy does decide (stake, leverage, stops, targets, additions, ranking) is a
+fixed rule written the same way in ``crates/ohlryn-engine/tests/python_parity.rs``.
+
+Rewrite the fixture with ``uv run python -m tests._rust_engine_parity``.
+"""
+
+from __future__ import annotations
+
+import json
+import random
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+
+from ohlryn.backtest.engine import Backtester, StrategyRun
+from ohlryn.backtest.engine.data import HistoricalDataSource
+from ohlryn.backtest.engine.market import MarketType
+from ohlryn.models.trade import PositionSide, StopLossTakeProfitContext
+from ohlryn.strategy import IStrategy
+
+FIXTURE_PATH = (
+    Path(__file__).resolve().parents[1]
+    / "crates"
+    / "ohlryn-engine"
+    / "tests"
+    / "fixtures"
+    / "python_parity.json"
+)
+FIXTURE_VERSION = 1
+
+_EPOCH = datetime(2026, 1, 1, tzinfo=UTC)
+_STEP = timedelta(hours=1)
+_TIMEFRAME = "1h"
+_VENUE = "example-venue"
+_STRATEGY_ID = "parity"
+_SIGNALS = ("enter_long", "enter_short", "exit_long", "exit_short")
+
+# Closed trades keep whatever the engine last held in these two, and the two
+# engines leave different residue there. Profit and cost fields already cover a
+# closed trade, so these are compared only while a trade is open.
+OPEN_ONLY_TRADE_FIELDS = frozenset({"current_amount", "current_stake_amount"})
+TRADE_FIELDS = (
+    "pair",
+    "strategy_id",
+    "side",
+    "entry_date",
+    "exit_date",
+    "entry_price",
+    "exit_price",
+    "stake_amount",
+    "amount",
+    "current_amount",
+    "current_stake_amount",
+    "current_average_price",
+    "initial_stop_loss",
+    "pnl",
+    "pnl_pct",
+    "fees",
+    "slippage",
+    "funding_fee",
+    "is_open",
+    "nr_of_successful_entries",
+    "exit_tag",
+)
+EQUITY_FIELDS = ("equity", "capital", "min_equity")
+
+
+@dataclass(frozen=True)
+class StrategyRules:
+    """The decisions the parity strategy makes, identical on both sides.
+
+    Prices are fractions of the entry price; the addition threshold is compared
+    with ``Trade.calculate_unrealized_pnl_pct`` at the candle open.
+    """
+
+    leverage: int
+    stake_fraction: float
+    stop_fraction: float
+    trailing_fraction: float | None
+    take_profit_fraction: float | None
+    add_below_profit: float | None = None
+    add_stake: float = 0.0
+    max_additions: int | None = None
+    max_open_trades: int | None = None
+
+
+@dataclass(frozen=True)
+class Scenario:
+    name: str
+    description: str
+    rules: StrategyRules
+    pairs: tuple[str, ...]
+    candles: int
+    seed: int
+    margin_mode: str
+    commission_rate: float
+    slippage_rate: float
+    apply_funding_fee: bool
+    signal_probability: float
+    initial_capital: float = 10_000.0
+    maintenance_margin_rate: float = 0.01
+    # (pair, candle index, extreme as a fraction of the open): a candle forced
+    # to reach far from its open -- below it when the fraction is under one,
+    # above it otherwise -- with a fresh position open against the move, for
+    # scenarios about what resolves first.
+    shocks: tuple[tuple[str, int, float], ...] = field(default_factory=tuple)
+
+
+SCENARIOS: tuple[Scenario, ...] = (
+    Scenario(
+        name="cross_signals_stops_additions_funding",
+        description=(
+            "Two perpetuals under cross margin: signalled long and short entries, "
+            "signal exits, an initial and trailing stop, a full take profit, "
+            "additions on a loss, commission, slippage and 8h funding."
+        ),
+        rules=StrategyRules(
+            leverage=3,
+            stake_fraction=0.25,
+            stop_fraction=0.04,
+            trailing_fraction=0.06,
+            take_profit_fraction=0.07,
+            add_below_profit=-1.5,
+            add_stake=50.0,
+            max_additions=2,
+        ),
+        pairs=("AAA/USDT:USDT", "BBB/USDT:USDT"),
+        candles=480,
+        seed=20260924,
+        margin_mode="cross",
+        commission_rate=0.0005,
+        slippage_rate=0.0002,
+        apply_funding_fee=True,
+        signal_probability=0.05,
+    ),
+    Scenario(
+        name="isolated_liquidation_before_stop",
+        description=(
+            "Isolated margin at 5x with a stop placed beyond the liquidation price: "
+            "a crash under a long and a spike over a short must liquidate before "
+            "the stop is looked at, while the rest keeps trading."
+        ),
+        rules=StrategyRules(
+            leverage=5,
+            stake_fraction=0.2,
+            stop_fraction=0.25,
+            trailing_fraction=None,
+            take_profit_fraction=0.08,
+        ),
+        pairs=("AAA/USDT:USDT", "BBB/USDT:USDT"),
+        candles=240,
+        seed=7,
+        margin_mode="isolated",
+        commission_rate=0.0004,
+        slippage_rate=0.0,
+        apply_funding_fee=False,
+        signal_probability=0.06,
+        shocks=(
+            ("AAA/USDT:USDT", 120, 0.7),
+            ("AAA/USDT:USDT", 200, 0.7),
+            ("BBB/USDT:USDT", 160, 1.3),
+        ),
+    ),
+    Scenario(
+        name="ranked_entries_under_open_trade_budget",
+        description=(
+            "Three perpetuals competing for two open-trade slots: candidates are "
+            "ranked in reverse pair order and the budget decides who enters."
+        ),
+        rules=StrategyRules(
+            leverage=2,
+            stake_fraction=0.3,
+            stop_fraction=0.05,
+            trailing_fraction=0.05,
+            take_profit_fraction=0.06,
+            max_open_trades=2,
+        ),
+        pairs=("AAA/USDT:USDT", "BBB/USDT:USDT", "CCC/USDT:USDT"),
+        candles=360,
+        seed=42,
+        margin_mode="cross",
+        commission_rate=0.0005,
+        slippage_rate=0.0001,
+        apply_funding_fee=False,
+        signal_probability=0.08,
+    ),
+)
+
+
+def _round(value: float) -> float:
+    # Candle prices are written with a fixed precision so the JSON text is the
+    # exact binary value both sides parse.
+    return round(value, 6)
+
+
+def build_candles(scenario: Scenario) -> dict[str, dict[str, list]]:
+    """Deterministic OHLCV and signal columns per pair."""
+
+    rng = random.Random(scenario.seed)
+    shocks = {(pair, index): extreme for pair, index, extreme in scenario.shocks}
+    frames: dict[str, dict[str, list]] = {}
+    for pair_index, pair in enumerate(scenario.pairs):
+        price = 100.0 * (1 + 0.5 * pair_index)
+        columns: dict[str, list] = {
+            name: [] for name in ("date", "open", "high", "low", "close", "volume", *_SIGNALS)
+        }
+        for index in range(scenario.candles):
+            open_ = _round(price)
+            close = _round(open_ * (1 + rng.gauss(0.0, 0.012)))
+            high = _round(max(open_, close) * (1 + abs(rng.gauss(0.0, 0.006))))
+            low = _round(min(open_, close) * (1 - abs(rng.gauss(0.0, 0.006))))
+            extreme = shocks.get((pair, index))
+            if extreme is not None and extreme < 1:
+                low = _round(open_ * extreme)
+                close = _round(max(low, close * 0.8))
+            elif extreme is not None:
+                high = _round(open_ * extreme)
+                close = _round(min(high, close * 1.2))
+            columns["date"].append(int((_EPOCH + index * _STEP).timestamp() * 1000))
+            columns["open"].append(open_)
+            columns["high"].append(high)
+            columns["low"].append(low)
+            columns["close"].append(close)
+            columns["volume"].append(_round(1_000.0 + 500.0 * rng.random()))
+            for signal in _SIGNALS:
+                columns[signal].append(int(rng.random() < scenario.signal_probability))
+            price = close
+        for shocked_pair, index, extreme in scenario.shocks:
+            if shocked_pair == pair:
+                _hold_into(columns, index, "enter_long" if extreme < 1 else "enter_short")
+        frames[pair] = columns
+    return frames
+
+
+def _hold_into(columns: dict[str, list], index: int, entry: str) -> None:
+    """Arrange signals so a fresh position is open when candle ``index`` opens.
+
+    Both exits fire well before the shock to flatten whatever was open, entries
+    stay quiet until the ``entry`` signal two candles out, and nothing else
+    fires before the shock resolves.
+    """
+
+    for offset in range(index - 12, index + 1):
+        for signal in _SIGNALS:
+            columns[signal][offset] = 0
+    columns["exit_long"][index - 10] = 1
+    columns["exit_short"][index - 10] = 1
+    columns[entry][index - 3] = 1
+
+
+def build_funding(scenario: Scenario) -> dict[str, dict[str, list]]:
+    """An 8h settlement series per pair, covering the whole run."""
+
+    if not scenario.apply_funding_fee:
+        return {}
+    rng = random.Random(scenario.seed + 1)
+    series: dict[str, dict[str, list]] = {}
+    settlements = scenario.candles // 8 + 1
+    for pair in scenario.pairs:
+        series[pair] = {
+            "date": [
+                int((_EPOCH + index * timedelta(hours=8)).timestamp() * 1000)
+                for index in range(settlements)
+            ],
+            "funding_rate": [round(rng.uniform(-0.0003, 0.0006), 8) for _ in range(settlements)],
+        }
+    return series
+
+
+def _datetimes(milliseconds: list[int]) -> pd.DatetimeIndex:
+    return pd.to_datetime(milliseconds, unit="ms", utc=True).as_unit("ns")
+
+
+def _parity_strategy(scenario: Scenario, candles: dict[str, dict[str, list]]) -> type[IStrategy]:
+    rules = scenario.rules
+    signals = {
+        pair: {name: dict(zip(columns["date"], columns[name], strict=True)) for name in _SIGNALS}
+        for pair, columns in candles.items()
+    }
+
+    class ParityStrategy(IStrategy):
+        custom_leverage = rules.leverage
+        can_short = True
+        warmup_bars = 0
+        position_adjustment_enable = rules.add_below_profit is not None
+        max_position_adjustments = rules.max_additions
+        max_open_trades = rules.max_open_trades
+
+        async def calculate_indicators(self, pair, dataframe):
+            return dataframe.copy()
+
+        async def calculate_entry_trend(self, pair, dataframe):
+            return self._signal_columns(pair, dataframe, ("enter_long", "enter_short"))
+
+        async def calculate_exit_trend(self, pair, dataframe):
+            return self._signal_columns(pair, dataframe, ("exit_long", "exit_short"))
+
+        def _signal_columns(self, pair, dataframe, names):
+            rows = dataframe.copy()
+            keys = [int(stamp.timestamp() * 1000) for stamp in pd.DatetimeIndex(rows["date"])]
+            for name in names:
+                rows[name] = [signals[pair][name].get(key, 0) for key in keys]
+            return rows
+
+        async def custom_stake_amount(self, current_time, pair, current_rate, side):
+            return self.get_capital() * rules.stake_fraction
+
+        async def custom_stop_loss(self, current_time, trade, current_rate, side, context):
+            sign = 1.0 if side == PositionSide.LONG else -1.0
+            if context == StopLossTakeProfitContext.INITIAL_ENTRY:
+                return trade.entry_price * (1 - sign * rules.stop_fraction)
+            if context == StopLossTakeProfitContext.UPDATE and rules.trailing_fraction:
+                trail = current_rate * (1 - sign * rules.trailing_fraction)
+                if trade.stop_loss is None:
+                    return trail
+                return max(trade.stop_loss, trail) if sign > 0 else min(trade.stop_loss, trail)
+            return None
+
+        async def custom_take_profit(self, current_time, trade, current_rate, side, context):
+            if context != StopLossTakeProfitContext.INITIAL_ENTRY:
+                return None
+            if rules.take_profit_fraction is None:
+                return None
+            sign = 1.0 if side == PositionSide.LONG else -1.0
+            return trade.entry_price * (1 + sign * rules.take_profit_fraction)
+
+        async def adjust_trade_position(
+            self, current_time, trade, current_rate, current_profit, **kwargs
+        ):
+            if rules.add_below_profit is not None and current_profit < rules.add_below_profit:
+                return rules.add_stake
+            return None
+
+    if rules.max_open_trades is None:
+        # Declaring a ranking of its own puts a strategy on the ranked entry
+        # path, so only the scenario about that path declares one.
+        return ParityStrategy
+
+    class RankingParityStrategy(ParityStrategy):
+        async def rank_candidates(self, current_time, candidates):
+            return sorted(candidates, key=lambda candidate: candidate.pair, reverse=True)
+
+    return RankingParityStrategy
+
+
+def run_scenario(scenario: Scenario) -> dict[str, Any]:
+    """Run one scenario through the Python engine and project its results."""
+
+    candles = build_candles(scenario)
+    funding = build_funding(scenario)
+    first = _EPOCH
+    last = _EPOCH + (scenario.candles - 1) * _STEP
+    session_map = dict.fromkeys(scenario.pairs, "always_open")
+    source = HistoricalDataSource(
+        start_date=first,
+        end_date=last + _STEP,
+        data_dir=Path("/nonexistent"),
+        market_type=MarketType.CRYPTO,
+        exchange=_VENUE,
+        pair_session_map=session_map,
+    )
+    for pair, columns in candles.items():
+        dates = _datetimes(columns["date"])
+        frame = pd.DataFrame(
+            {"date": dates, **{name: columns[name] for name in ("open", "high", "low", "close")}}
+        )
+        frame["volume"] = columns["volume"]
+        frame.index = pd.DatetimeIndex(frame["date"])
+        frame.index.name = None
+        source.dataframes[(pair, _TIMEFRAME)] = frame
+    for pair in scenario.pairs:
+        series = funding.get(pair, {"date": [], "funding_rate": []})
+        source.dataframes[(pair, "8h", "funding_rate")] = pd.DataFrame(
+            {
+                "date": _datetimes(series["date"]),
+                "funding_rate": pd.Series(series["funding_rate"], dtype="float64"),
+            }
+        )
+
+    backtester = Backtester(
+        start_date=first,
+        end_date=last + _STEP,
+        strategy_runs=[
+            StrategyRun(
+                timeframe=_TIMEFRAME,
+                pairs=list(scenario.pairs),
+                strategy_cls=_parity_strategy(scenario, candles),
+                strategy_id=_STRATEGY_ID,
+            )
+        ],
+        data_dir="/nonexistent",
+        market_type="crypto",
+        exchange=_VENUE,
+        initial_capital=scenario.initial_capital,
+        commission_rate=scenario.commission_rate,
+        slippage_rate=scenario.slippage_rate,
+        margin_mode=scenario.margin_mode,
+        maintenance_margin_rate=scenario.maintenance_margin_rate,
+        apply_funding_fee=scenario.apply_funding_fee,
+        pair_session_map=session_map,
+        data_provider=source,
+    )
+    trades, equity = backtester.run()
+    return {
+        "name": scenario.name,
+        "description": scenario.description,
+        "config": {
+            "timeframe": _TIMEFRAME,
+            "start_ms": candles[scenario.pairs[0]]["date"][0],
+            "end_ms": candles[scenario.pairs[0]]["date"][-1],
+            "initial_capital": scenario.initial_capital,
+            "commission_rate": scenario.commission_rate,
+            "slippage_rate": scenario.slippage_rate,
+            "margin_mode": scenario.margin_mode,
+            "maintenance_margin_rate": scenario.maintenance_margin_rate,
+            "apply_funding_fee": scenario.apply_funding_fee,
+            "strategy_id": _STRATEGY_ID,
+            "pairs": list(scenario.pairs),
+        },
+        "rules": {
+            "leverage": scenario.rules.leverage,
+            "stake_fraction": scenario.rules.stake_fraction,
+            "stop_fraction": scenario.rules.stop_fraction,
+            "trailing_fraction": scenario.rules.trailing_fraction,
+            "take_profit_fraction": scenario.rules.take_profit_fraction,
+            "add_below_profit": scenario.rules.add_below_profit,
+            "add_stake": scenario.rules.add_stake,
+            "max_additions": scenario.rules.max_additions,
+            "max_open_trades": scenario.rules.max_open_trades,
+        },
+        "candles": candles,
+        "funding": funding,
+        "expected": {
+            "trades": [project_trade(trade) for trade in trades],
+            "equity": project_equity(equity),
+        },
+    }
+
+
+def _milliseconds(value: datetime | None) -> int | None:
+    return None if value is None else int(value.timestamp() * 1000)
+
+
+def project_trade(trade) -> dict[str, Any]:
+    record: dict[str, Any] = {}
+    for name in TRADE_FIELDS:
+        if name in OPEN_ONLY_TRADE_FIELDS and not trade.is_open:
+            continue
+        # The closing order's tag is where the Python trade keeps why it closed.
+        value = trade.custom_data.get(name) if name == "exit_tag" else getattr(trade, name)
+        if isinstance(value, datetime):
+            value = _milliseconds(value)
+        elif isinstance(value, PositionSide):
+            value = "long" if value == PositionSide.LONG else "short"
+        record[name] = value
+    return record
+
+
+def project_equity(equity: pd.DataFrame) -> list[dict[str, Any]]:
+    return [
+        {
+            "timestamp": _milliseconds(pd.Timestamp(index).to_pydatetime()),
+            **{name: float(row[name]) for name in EQUITY_FIELDS},
+        }
+        for index, row in equity.iterrows()
+    ]
+
+
+def build_fixture() -> dict[str, Any]:
+    return {
+        "version": FIXTURE_VERSION,
+        "trade_fields": list(TRADE_FIELDS),
+        "open_only_trade_fields": sorted(OPEN_ONLY_TRADE_FIELDS),
+        "equity_fields": list(EQUITY_FIELDS),
+        "scenarios": [run_scenario(scenario) for scenario in SCENARIOS],
+    }
+
+
+def _dump(value: Any, depth: int = 0) -> str:
+    """JSON with one record per line.
+
+    Objects nest one key per line; a list of records puts each record on its
+    own line and a list of values stays on one. A changed trade or bar is then
+    one changed line, and the file stays small enough to review.
+    """
+
+    pad = " " * depth
+    if isinstance(value, dict):
+        if not value:
+            return "{}"
+        items = [
+            f"{pad} {json.dumps(key)}: {_dump(value[key], depth + 1)}" for key in sorted(value)
+        ]
+        return "{\n" + ",\n".join(items) + f"\n{pad}}}"
+    if isinstance(value, list) and value and all(isinstance(item, dict) for item in value):
+        if all(_is_record(item) for item in value):
+            rows = [f"{pad} {_compact(item)}" for item in value]
+        else:
+            rows = [f"{pad} {_dump(item, depth + 1)}" for item in value]
+        return "[\n" + ",\n".join(rows) + f"\n{pad}]"
+    return _compact(value)
+
+
+def _compact(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
+def _is_record(value: dict) -> bool:
+    return not any(isinstance(item, (dict, list)) for item in value.values())
+
+
+def write_fixture(path: Path = FIXTURE_PATH) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(_dump(build_fixture()) + "\n")
+
+
+if __name__ == "__main__":
+    write_fixture()
+    print(f"wrote {FIXTURE_PATH}")
