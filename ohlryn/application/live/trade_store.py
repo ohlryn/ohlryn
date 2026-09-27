@@ -1398,12 +1398,9 @@ class SqliteTradeStore:
     async def read_capital_records(self) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
         """The series and the bases, in the order a projection expects them."""
 
-        records = [
-            json.loads(row["payload"])
-            for row in await self._read(
-                "SELECT payload FROM capital_history ORDER BY captured_at", ()
-            )
-        ]
+        rows = await self._read("SELECT payload FROM capital_history ORDER BY captured_at", ())
+        # One payload per tick; parsing them all is not work for the event loop.
+        records = await asyncio.to_thread(lambda: [json.loads(row["payload"]) for row in rows])
         bases = {
             row["scope"]: json.loads(row["payload"])
             for row in await self._read("SELECT scope,payload FROM capital_basis", ())

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import math
 from datetime import datetime
 from pathlib import Path
@@ -196,11 +197,12 @@ async def read_account_capital(path: Path | str) -> dict[str, Any] | None:
             records.append(
                 {"cashflows": {"availability": "available", "value": evidence["cashflows"]}}
             )
-    return project_capital(records, bases)
+    # A point per tick adds up to tens of thousands; projecting them is pure
+    # Python, and the caller's loop is the one running the trading tick.
+    return await asyncio.to_thread(project_capital, records, bases)
 
 
 async def _read_capital_evidence(database: Path, digest: str) -> dict[str, Any]:
-    import asyncio
     import json
     import sqlite3
 

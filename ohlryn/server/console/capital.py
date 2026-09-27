@@ -62,5 +62,11 @@ def with_capital(report, capital, trades, *, pairs=(), strategy_ids=()):
         return result
     account = capital.get("account")
     if account:
-        result["account_capital"] = account
+        # The series has a point per tick -- 17k points and 3.6MB of a 3.6MB
+        # response on a live account -- and the screen reads only the current
+        # one. The projection keeps the whole path for the metrics above.
+        result["account_capital"] = {
+            **account,
+            "equity_history": account.get("equity_history", [])[-1:],
+        }
     return result

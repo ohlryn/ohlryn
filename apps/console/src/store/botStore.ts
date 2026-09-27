@@ -80,6 +80,16 @@ function formatError(err: unknown): string {
     return getErrorMessage(err, 'Unknown error');
 }
 
+function pick<T>(record: Record<string, T>, ids: Set<string>): Record<string, T> {
+    return Object.fromEntries(Object.entries(record).filter(([id]) => ids.has(id)));
+}
+
+/** The record with `id` set to `value`, or without `id` when there is none. */
+function without<T>(record: Record<string, T>, id: string, value?: T): Record<string, T> {
+    const rest = Object.fromEntries(Object.entries(record).filter(([key]) => key !== id));
+    return value === undefined ? rest : { ...rest, [id]: value };
+}
+
 function isCurrentBotSelection(current: BotDetail | null, pair: string, configName?: string): boolean {
     if (!current) return true;
     if (current.status.pair !== pair) return false;
@@ -123,32 +133,47 @@ export const useBotStore = create<BotState>((set, get) => ({
 
     fetchBots: async () => {
         const connections = useConnectionStore.getState().connections;
-        const allBots: BotStatusWithConnection[] = [];
-        const connStatuses: Record<string, ConnectionStatus> = {};
-        const allStreams: Record<string, StreamStatus[]> = {};
-        const allSummaries: Record<string, AccountSummary> = {};
         let hasError = false;
+
+        // Each connection is shown as soon as it answers. Waiting for all of
+        // them held every card back for as long as the slowest bot took, and a
+        // bot whose loop is busy can take seconds. Until its answer arrives a
+        // connection keeps what it showed last.
+        const settle = (id: string, bots: BotStatusWithConnection[], status: ConnectionStatus, streams?: StreamStatus[], summary?: AccountSummary) => {
+            const live = new Set(useConnectionStore.getState().connections.map(c => c.id));
+            set(state => ({
+                bots: [...state.bots.filter(b => b.connectionId !== id && live.has(b.connectionId)), ...(live.has(id) ? bots : [])],
+                connectionStatuses: pick({ ...state.connectionStatuses, [id]: status }, live),
+                streamStatuses: pick(without(state.streamStatuses, id, streams), live),
+                accountSummaries: pick(without(state.accountSummaries, id, summary), live),
+            }));
+        };
 
         await Promise.all(connections.map(async (conn) => {
             try {
                 const data = await getBots(conn);
-                data.bots.forEach(bot => {
-                    allBots.push({
-                        ...bot,
-                        connectionId: conn.id,
-                        connectionName: conn.name
-                    });
-                });
-                allStreams[conn.id] = normalizeStreamStatuses(data.streams);
-                allSummaries[conn.id] = {
-                    account_balance: data.account_balance ?? null,
-                    open_position_count: data.open_position_count === undefined ? 0 : data.open_position_count,
-                };
-                connStatuses[conn.id] = { status: 'connected', lastSeen: Date.now(), uptimeSeconds: data.uptime_seconds };
+                settle(
+                    conn.id,
+                    data.bots.map(bot => ({ ...bot, connectionId: conn.id, connectionName: conn.name })),
+                    { status: 'connected', lastSeen: Date.now(), uptimeSeconds: data.uptime_seconds },
+                    normalizeStreamStatuses(data.streams),
+                    {
+                        account_balance: data.account_balance ?? null,
+                        open_position_count: data.open_position_count === undefined ? 0 : data.open_position_count,
+                    },
+                );
             } catch (err) {
                 hasError = true;
-                connStatuses[conn.id] = { status: 'error', error: formatError(err) };
+                settle(conn.id, [], { status: 'error', error: formatError(err) });
             }
+        }));
+        // A connection removed with nothing in flight has no answer to clear it.
+        const live = new Set(useConnectionStore.getState().connections.map(c => c.id));
+        set(state => ({
+            bots: state.bots.filter(b => live.has(b.connectionId)),
+            connectionStatuses: pick(state.connectionStatuses, live),
+            streamStatuses: pick(state.streamStatuses, live),
+            accountSummaries: pick(state.accountSummaries, live),
         }));
 
         // Exponential backoff: double interval on error, reset on all-success
@@ -157,8 +182,6 @@ export const useBotStore = create<BotState>((set, get) => ({
         } else {
             currentPollInterval = BASE_POLL_INTERVAL;
         }
-
-        set({ bots: allBots, connectionStatuses: connStatuses, streamStatuses: allStreams, accountSummaries: allSummaries });
     },
 
     selectBot: async (connectionId: string, pair: string, configName?: string) => {

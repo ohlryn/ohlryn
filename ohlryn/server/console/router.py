@@ -107,6 +107,18 @@ def _balance(account):
     }
 
 
+def _matching(rows, *, pair=None, strategy_id=None, is_open=None, pairs=(), strategy_ids=()):
+    return [
+        (trade, cost)
+        for trade, cost in rows
+        if (pair is None or trade.pair == pair)
+        and (strategy_id is None or trade.strategy_id == strategy_id)
+        and (is_open is None or trade.is_open == is_open)
+        and (not pairs or trade.pair in pairs)
+        and (not strategy_ids or trade.strategy_id in strategy_ids)
+    ]
+
+
 class _Runtime:
     def __init__(
         self,
@@ -289,20 +301,35 @@ class _Runtime:
             ]
         except (OSError, sqlite3.DatabaseError, ValueError):
             raise _unavailable("trades", "artifact-unreadable") from None
-        return [
-            (trade, cost)
-            for trade, cost in rows
-            if (pair is None or trade.pair == pair)
-            and (strategy_id is None or trade.strategy_id == strategy_id)
-            and (is_open is None or trade.is_open == is_open)
-            and (not pairs or trade.pair in pairs)
-            and (not strategy_ids or trade.strategy_id in strategy_ids)
-        ]
+        return _matching(
+            rows,
+            pair=pair,
+            strategy_id=strategy_id,
+            is_open=is_open,
+            pairs=pairs,
+            strategy_ids=strategy_ids,
+        )
 
-    async def positions(self, pair=None, strategy_id=None, *, pairs=(), strategy_ids=()):
+    async def positions(
+        self, pair=None, strategy_id=None, *, pairs=(), strategy_ids=(), ledger=None
+    ):
+        """Open positions, priced at the last recorded mark.
+
+        `ledger` is rows a caller has already read from `trades()`; passing them
+        spares a second read of the whole ledger in the same request.
+        """
+
         result = []
-        trades = await self.trades(
-            pair=pair, strategy_id=strategy_id, is_open=True, pairs=pairs, strategy_ids=strategy_ids
+        selection = {
+            "pair": pair,
+            "strategy_id": strategy_id,
+            "pairs": pairs,
+            "strategy_ids": strategy_ids,
+        }
+        trades = (
+            await self.trades(is_open=True, **selection)
+            if ledger is None
+            else _matching(ledger, is_open=True, **selection)
         )
         if not trades:
             return result
@@ -729,13 +756,22 @@ def create_router(
             and (not strategy_id or trade.strategy_id in strategy_id)
         ]
         selected.sort(key=lambda row: row[0].exit_date or row[0].entry_date)
-        opened = await runtime.positions(pairs=pair, strategy_ids=strategy_id)
+        opened = await runtime.positions(pairs=pair, strategy_ids=strategy_id, ledger=all_rows)
         account = _balance(_value("balance", (await runtime.market()).account))
-        report = performance(selected, rows, opened, account, pair, strategy_id)
         capital = await read_account_capital(runtime.directory / "trades.db")
-        return with_capital(
-            report, capital, [trade for trade, _ in all_rows], pairs=pair, strategy_ids=strategy_id
-        )
+
+        def report():
+            return with_capital(
+                performance(selected, rows, opened, account, pair, strategy_id),
+                capital,
+                [trade for trade, _ in all_rows],
+                pairs=pair,
+                strategy_ids=strategy_id,
+            )
+
+        # Pure arithmetic over the whole ledger, and the loop it would hold is
+        # the one running the trading tick.
+        return await asyncio.to_thread(report)
 
     @router.get("/{pair:path}/candles")
     async def candles(

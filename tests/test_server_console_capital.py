@@ -37,6 +37,21 @@ def test_monitor_window_is_not_a_lifetime_trade_denominator():
     assert value["account_capital"]["metrics"]["profit_on_baseline_pct"] == 4.5
 
 
+def test_the_screen_is_sent_the_latest_equity_point_not_the_whole_series():
+    # A live account records a point every tick: 17k points, 3.6MB, for a
+    # screen that reads the current drawdown off the last one.
+    series = [{"timestamp": f"t{i}", "drawdown_pct": float(i)} for i in range(5)]
+    capital = evidence()
+    capital["account"]["equity_history"] = series
+    report = {"initial_capital": None, "roi_pct": None, "net_pnl": 20, "availability": {}}
+    value = with_capital(report, capital, [])
+    assert value["account_capital"]["equity_history"] == [series[-1]]
+    assert value["account_capital"]["metrics"] == capital["account"]["metrics"]
+    assert len(capital["account"]["equity_history"]) == 5
+    capital["account"]["equity_history"] = []
+    assert with_capital(report, capital, [])["account_capital"]["equity_history"] == []
+
+
 def test_certified_strategy_basis_does_not_use_the_whole_account_or_a_late_baseline():
     trade = SimpleNamespace(entry_date=datetime(2026, 1, 2, tzinfo=UTC), strategy_id="alpha")
     assert certified_initial(evidence(), [trade], strategy_id="alpha") == 200
