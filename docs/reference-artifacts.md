@@ -82,6 +82,12 @@ query. No removed backtest execution routes return. A disabled RiskManager does
 not hide reference results. Rejected references show reasons and timestamps and
 never contribute normal-looking performance or trade overlays.
 
-## Regression checks
-Regression checks use synthetic reference data.
+## Synthetic migration regression
 
+`tests/fixtures/reference/synthetic-22-instances.json` exercises 22 neutral
+strategy instances across ten synthetic bots. Seven rows deliberately differ by
+venue, parameters, or missing historical-universe attestation. The fixture owns
+only the public comparison shape; private project strategy names, parameters,
+paths, hosts, and observations remain in the strategy project that owns them.
+
+Tests separately cover both no-recent-trade and genuinely stale data cases.

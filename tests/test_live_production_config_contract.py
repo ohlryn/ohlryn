@@ -37,6 +37,22 @@ _FIXTURE = Path(__file__).parent / "fixtures" / "live" / "production-config-cont
 _MIXED_POLICY_FIXTURE = Path(__file__).parent / "fixtures" / "live" / "binance-mixed-policy.json"
 
 
+def _catalog_entry(
+    instrument_id: str, venue_symbol: str, quote: str, contract: str, status: str
+) -> InstrumentCatalogEntry:
+    return InstrumentCatalogEntry(
+        instrument_id,
+        venue_symbol,
+        quote,
+        contract,
+        status,
+        currency=instrument_id.split("/", 1)[0],
+        settlement_currency=quote,
+        instrument_type="perpetual",
+        multiplier=1,
+    )
+
+
 def test_timeframe_history_budgets_survive_the_public_bot_loader(tmp_path: Path) -> None:
     """Primary and informative series keep their own availability requirement."""
 
@@ -138,9 +154,9 @@ def test_dynamic_universe_resolution_is_fixture_only_and_content_identified() ->
     universe = config.strategies[0].instrument_universe
     assert universe is not None
     observed = datetime(2026, 9, 1, tzinfo=UTC)
-    btc = InstrumentCatalogEntry("BTC/USDT:USDT", "BTCUSDT", "USDT", "perpetual", "trading")
-    eth = InstrumentCatalogEntry("ETH/USDT:USDT", "ETHUSDT", "USDT", "perpetual", "trading")
-    ignored = InstrumentCatalogEntry("SOL/USDC:USDC", "SOLUSDC", "USDC", "perpetual", "trading")
+    btc = _catalog_entry("BTC/USDT:USDT", "BTCUSDT", "USDT", "perpetual", "trading")
+    eth = _catalog_entry("ETH/USDT:USDT", "ETHUSDT", "USDT", "perpetual", "trading")
+    ignored = _catalog_entry("SOL/USDC:USDC", "SOLUSDC", "USDC", "perpetual", "trading")
     first = InstrumentCatalogSnapshot.from_entries([eth, ignored, btc], observed_at=observed)
     reordered = InstrumentCatalogSnapshot.from_entries([btc, eth, ignored], observed_at=observed)
     direct = InstrumentCatalogSnapshot(entries=(ignored, eth, btc), observed_at=observed)
@@ -151,6 +167,20 @@ def test_dynamic_universe_resolution_is_fixture_only_and_content_identified() ->
     assert resolved.snapshot_identity == reordered.identity
     assert resolved.snapshot_identity == direct.identity
     assert resolved.snapshot_identity.startswith("sha256:")
+
+
+def test_dynamic_universe_excludes_an_instrument_without_a_complete_live_spec() -> None:
+    universe = load_live_run_config(_FIXTURE).strategies[0].instrument_universe
+    assert universe is not None
+    complete = _catalog_entry("BTC/USDT:USDT", "BTCUSDT", "USDT", "perpetual", "trading")
+    incomplete = InstrumentCatalogEntry(
+        "UNKNOWN/USDT:USDT", "UNKNOWNUSDT", "USDT", "perpetual", "trading"
+    )
+
+    resolved = universe.resolve(InstrumentCatalogSnapshot.from_entries([complete, incomplete]))
+
+    assert resolved.instrument_ids == ("BTC/USDT:USDT",)
+    assert [spec.id for spec in resolved.instrument_specs] == ["BTC/USDT:USDT"]
 
 
 @pytest.mark.asyncio
@@ -233,8 +263,8 @@ async def test_the_production_fixture_reaches_runtime_and_wire_without_semantic_
     )
     catalog = InstrumentCatalogSnapshot.from_entries(
         [
-            InstrumentCatalogEntry("BTC/USDT:USDT", "BTCUSDT", "USDT", "perpetual", "trading"),
-            InstrumentCatalogEntry("ETH/USDT:USDT", "ETHUSDT", "USDT", "perpetual", "trading"),
+            _catalog_entry("BTC/USDT:USDT", "BTCUSDT", "USDT", "perpetual", "trading"),
+            _catalog_entry("ETH/USDT:USDT", "ETHUSDT", "USDT", "perpetual", "trading"),
         ],
         observed_at=now,
     )

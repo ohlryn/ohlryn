@@ -21,6 +21,12 @@ from ohlryn.backtest.report_render import BACKTEST_RENDERER, DEFAULT_RENDERER, r
 #: `ReportSourceIdentity.unpublished` carries empty fingerprints beside it, so
 #: nothing can mistake it for a published run.
 UNPUBLISHED_RUN_ID = "unpublished"
+DEPLOY_ENV = "OHLRYN_DEPLOY"
+
+
+def _default_deploy_path() -> Path:
+    return Path(os.environ.get(DEPLOY_ENV, Path.home() / ".config" / "ohlryn" / "deploy.toml"))
+
 
 if TYPE_CHECKING:  # pragma: no cover - import shape, not behaviour
     from collections.abc import Callable, Iterable
@@ -325,23 +331,18 @@ def build_parser() -> argparse.ArgumentParser:
         "deploy",
         help="Put one bot on the machine its manifest names.",
         description=(
-            "Ships the manifest, the documents it names for one bot and that "
-            "bot's workspace into a release directory named after their digest, "
-            "installs a unit that runs them, checks the new release without "
-            "running it, and only then restarts. Prints the plan and does "
-            "nothing unless --yes is given."
+            "Builds or reuses the verified candidate for current project state, "
+            "ships its immutable capsule to the bot's server, checks the new "
+            "release without running it, and only then activates and restarts. "
+            "Prints the comparison and plan and does nothing unless --yes is given."
         ),
     )
-    deploy.add_argument("--deploy", dest="manifest", type=Path, required=True)
+    deploy.add_argument("--deploy", dest="manifest", type=Path, default=_default_deploy_path())
     deploy.add_argument("--bot", required=True)
     deploy.add_argument(
-        "--environment-file",
-        action="append",
-        type=Path,
-        default=[],
+        "--candidate",
         help=(
-            "Local 0600 environment file to install at the corresponding env_files path "
-            "in the selected bot manifest. Repeat in manifest order."
+            "Deploy this already-built candidate digest instead of building current project state."
         ),
     )
     deploy.add_argument(
@@ -375,7 +376,7 @@ def build_parser() -> argparse.ArgumentParser:
             "is given."
         ),
     )
-    rollback.add_argument("--deploy", dest="manifest", type=Path, required=True)
+    rollback.add_argument("--deploy", dest="manifest", type=Path, default=_default_deploy_path())
     rollback.add_argument("--bot", required=True)
     rollback.add_argument(
         "--to",
@@ -404,16 +405,16 @@ def build_parser() -> argparse.ArgumentParser:
         "build-candidate",
         help="Build, verify and seal one candidate for a bot -- never deploys it.",
         description=(
-            "Reads a bot's capsule_build declaration and its own config/live "
-            "documents, builds a capsule, verifies it with a real backtest run "
-            "through the capsule's own isolated launcher, seals a candidate, "
-            "and publishes all three into the bot's candidate_root. Prints the "
-            "resulting digests and the backtest's own summary. Never sets "
-            "candidate_digest anywhere -- deciding whether this candidate is "
-            "the one to deploy stays a manual edit to the deploy manifest."
+            "Assembles the bot's strategy documents, builds the exact Ohlryn "
+            "revision pinned by the project, and verifies the resulting capsule "
+            "with a real backtest before sealing it. Reuses an already verified "
+            "candidate for identical capsule bytes. Prints the digests and "
+            "backtest summary but never activates anything."
         ),
     )
-    build_candidate.add_argument("--deploy", dest="manifest", type=Path, required=True)
+    build_candidate.add_argument(
+        "--deploy", dest="manifest", type=Path, default=_default_deploy_path()
+    )
     build_candidate.add_argument("--bot", required=True)
     build_candidate.set_defaults(func=run_build_candidate_command)
 
@@ -421,15 +422,17 @@ def build_parser() -> argparse.ArgumentParser:
         "prune-candidates",
         help="Delete local run artifacts for candidates no bot currently deploys.",
         description=(
-            "For every candidate_root a deploy manifest's bots name, deletes "
+            "From the local Ohlryn candidate store, deletes "
             "the full raw run artifact (trades/equity/costs) for any "
-            "published candidate that is not any bot's current "
-            "candidate_digest. Each candidate's own small report summary is "
+            "published candidate that no local deployment ref or remote registry "
+            "keeps active, pending, or retained. Each candidate's small summary is "
             "kept regardless -- only the heavy artifact is removed. Explicit "
             "only: nothing in this codebase runs this automatically."
         ),
     )
-    prune_candidates.add_argument("--deploy", dest="manifest", type=Path, required=True)
+    prune_candidates.add_argument(
+        "--deploy", dest="manifest", type=Path, default=_default_deploy_path()
+    )
     prune_candidates.set_defaults(func=run_prune_candidates_command)
 
     reference = subcommands.add_parser(
@@ -478,7 +481,9 @@ def build_parser() -> argparse.ArgumentParser:
             "Prints the plan and does nothing unless --yes is given."
         ),
     )
-    install_timer.add_argument("--deploy", dest="manifest", type=Path, required=True)
+    install_timer.add_argument(
+        "--deploy", dest="manifest", type=Path, default=_default_deploy_path()
+    )
     install_timer.add_argument("--server", dest="server_name", required=True)
     install_timer.add_argument(
         "--interval", type=int, default=15, metavar="MINUTES", help="Default: 15."
@@ -497,7 +502,9 @@ def build_parser() -> argparse.ArgumentParser:
         "uninstall-timer",
         help="Remove a previously installed reference-refresh timer from a server.",
     )
-    uninstall_timer.add_argument("--deploy", dest="manifest", type=Path, required=True)
+    uninstall_timer.add_argument(
+        "--deploy", dest="manifest", type=Path, default=_default_deploy_path()
+    )
     uninstall_timer.add_argument("--server", dest="server_name", required=True)
     uninstall_timer.add_argument(
         "--show-commands", action="store_true", help="Show every command in the plan."
@@ -710,9 +717,15 @@ def _live_inputs(args: argparse.Namespace) -> _LiveInputs:
     unable to tell which won, so the combination is refused rather than ordered.
     """
 
-    from ohlryn.application.live.deploy import load_deploy_manifest
+    from ohlryn.application.live.deploy import (
+        check_deployments,
+        load_deploy_manifest,
+        read_deploy_environment,
+    )
     from ohlryn.application.live.errors import LiveConfigError
 
+    if args.deploy is None and args.bot is not None and args.config is None:
+        args.deploy = _default_deploy_path()
     if args.deploy is None:
         if args.bot is not None:
             raise LiveConfigError("--bot names a bot in a --deploy manifest; pass --deploy too")
@@ -730,12 +743,25 @@ def _live_inputs(args: argparse.Namespace) -> _LiveInputs:
     if args.bot is None:
         raise LiveConfigError("--deploy needs --bot to say which bot to act on")
     manifest = load_deploy_manifest(args.deploy)
+    findings = check_deployments(manifest)
+    if findings:
+        raise LiveConfigError(findings[0])
     bot = manifest.bot(args.bot)
     if not bot.enabled:
         # Declared off rather than removed, which is how an operator keeps a
         # bot's settings while it is not running. Starting it anyway would make
         # that declaration mean nothing.
         raise LiveConfigError(f"bots.{bot.name} is declared enabled=false in {args.deploy}")
+    from ohlryn.application.live.bot_document import assemble_bot_document, publish_bot_document
+
+    if bot.is_local:
+        server = None
+        os.environ.update(read_deploy_environment(bot.environment_file))
+    else:
+        assert bot.server is not None  # noqa: S101 - parsed remote bots name a server
+        server = manifest.server(bot.server)
+    document = assemble_bot_document(bot, server=server)
+    publish_bot_document(bot.config, document)
     return _LiveInputs(
         config=bot.config,
         live=bot.live,
@@ -1369,22 +1395,39 @@ def run_deploy_command(args: argparse.Namespace) -> int:
 
     import subprocess
 
-    from ohlryn.application.live.deploy import load_deploy_manifest
+    from ohlryn.application.live.build_candidate import build_candidate_for_bot
+    from ohlryn.application.live.deploy import check_deployments, load_deploy_manifest
     from ohlryn.application.live.deploy_receipt import (
         candidate_comparison,
         create_deploy_receipt,
         save_deploy_receipt,
     )
+    from ohlryn.application.live.errors import LiveConfigError
     from ohlryn.application.live.rollout import build_deploy_plan
     from ohlryn.application.root import resolve_ohlryn_root
 
     _route_diagnostics_to_stderr()
     try:
         manifest = load_deploy_manifest(args.manifest)
+        findings = check_deployments(manifest)
+        if findings:
+            raise LiveConfigError(findings[0])
+        bot = manifest.bot(args.bot)
+        if bot.is_local:
+            server = None
+        else:
+            assert bot.server is not None  # noqa: S101 - parsed remote bots name a server
+            server = manifest.server(bot.server)
+        if args.candidate is None:
+            built = build_candidate_for_bot(bot, server=server)
+            candidate_digest = built.candidate_digest
+        else:
+            candidate_digest = args.candidate
         plan = build_deploy_plan(
             manifest,
             args.bot,
-            environment_files=args.environment_file,
+            environment_files=(() if bot.environment_file is None else (bot.environment_file,)),
+            candidate_digest=candidate_digest,
         )
     except _live_boundary_errors() as exc:
         print(f"deploy error: {exc}", file=sys.stderr)
@@ -1499,12 +1542,9 @@ def run_rollback_command(args: argparse.Namespace) -> int:
     discipline ``ohlryn deploy`` follows, since this also stops and restarts
     a process holding a live account.
 
-    Deliberately does not edit the deploy manifest's own ``candidate_digest``
-    itself: that field is the operator's explicit "what should be running"
-    statement, and a command silently rewriting it would let a later,
-    unrelated ``ohlryn deploy`` immediately roll forward again without
-    anyone having decided that. Printed instead, as the one remaining manual
-    step.
+    Candidate choice is not stored in the manifest. The remote registry records
+    this rollback; a later default deploy builds current project state again,
+    while ``--candidate`` can explicitly select any locally retained candidate.
     """
 
     import subprocess
@@ -1606,18 +1646,14 @@ def run_rollback_command(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
     print(
-        f"rolled back; update bots.{plan.bot}.candidate_digest in {manifest.path} to "
-        f"{plan.candidate_digest} so the next `ohlryn deploy` does not roll forward again"
+        f"rolled back to {plan.candidate_digest}; a later default deploy evaluates current "
+        "project state, or --candidate can select this digest explicitly"
     )
     return 0
 
 
 def run_build_candidate_command(args: argparse.Namespace) -> int:
-    """Build, verify and seal one candidate; print its digests and backtest summary.
-
-    Never deploys and never sets candidate_digest -- see build_candidate.py's
-    own module docstring for why that stays a manual decision.
-    """
+    """Build, verify and seal one candidate; print its digests and summary."""
 
     from ohlryn.application.live.build_candidate import build_candidate_for_bot
     from ohlryn.application.live.deploy import load_deploy_manifest
@@ -1626,7 +1662,11 @@ def run_build_candidate_command(args: argparse.Namespace) -> int:
     try:
         manifest = load_deploy_manifest(args.manifest)
         bot = manifest.bot(args.bot)
-        server = None if bot.server is None else manifest.servers[bot.server]
+        if bot.is_local:
+            server = None
+        else:
+            assert bot.server is not None  # noqa: S101 - parsed remote bots name a server
+            server = manifest.server(bot.server)
         built = build_candidate_for_bot(bot, server=server)
     except _live_boundary_errors() as exc:
         print(f"build-candidate error: {exc}", file=sys.stderr)
@@ -1642,10 +1682,7 @@ def run_build_candidate_command(args: argparse.Namespace) -> int:
                 print(f"  {name}: {metric['value']}{unit}")
             else:
                 print(f"  {name}: {metric['state']} ({metric['reason']})")
-    print(
-        f"published under {manifest.bot(args.bot).candidate_root}; "
-        "not activated -- set bots.<name>.candidate_digest to deploy it"
-    )
+    print(f"published under {manifest.bot(args.bot).candidate_root}; not activated")
     return 0
 
 

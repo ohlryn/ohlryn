@@ -569,10 +569,13 @@ def test_instrument_info_pages_by_opaque_cursor_and_preserves_rounding() -> None
     with pytest.raises(UnsupportedOperation, match="quantity step"):
         client.round_amount_down("UNKNOWN", 0.0016)
     assert client.get_price_precision("UNKNOWN") is None
-    assert [entry.instrument_id for entry in client.get_instrument_catalog().entries] == [
+    snapshot = client.get_instrument_catalog()
+    assert [entry.instrument_id for entry in snapshot.entries] == [
         "BTC/USDT:USDT",
         "ETH/USDT:USDT",
     ]
+    assert [entry.instrument_spec().currency for entry in snapshot.entries] == ["BTC", "ETH"]
+    assert all(entry.instrument_spec().settlement_currency == "USDT" for entry in snapshot.entries)
 
 
 def test_a_dated_contract_does_not_claim_the_perpetual_identity() -> None:

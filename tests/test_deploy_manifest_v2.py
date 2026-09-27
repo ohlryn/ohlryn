@@ -1,0 +1,474 @@
+from __future__ import annotations
+
+import copy
+import json
+import os
+from pathlib import Path
+
+import pytest
+from _bot_configs import BOT
+
+from ohlryn.application.live.bot_document import assemble_bot_document
+from ohlryn.application.live.config import load_live_run_config
+from ohlryn.application.live.deploy import check_deployments, load_deploy_manifest
+from ohlryn.application.live.errors import LiveConfigError
+
+_ENVIRONMENT = {
+    "BINANCE_API_KEY": "test-key",
+    "BINANCE_SECRET_KEY": "test-secret",
+    "WEB_USERNAME": "operator",
+    "WEB_PASSWORD": "password",
+    "TELEGRAM_TOKEN": "telegram-token",
+    "TELEGRAM_CHAT_ID": "telegram-chat",
+    "SERVER_NAME": "test-server",
+}
+
+_ELEVEN_BOT_SHAPES = {
+    f"bot_{number:02d}": (
+        "binance" if number % 2 else "bybit",
+        tuple(f"bot_{number:02d}_strategy_{index:02d}" for index in range(1, count + 1)),
+    )
+    for number, count in enumerate((2, 2, 4, 4, 2, 1, 2, 2, 1, 1, 2), start=1)
+}
+
+
+def _write_environment(path: Path, values: dict[str, str] | None = None) -> None:
+    selected = _ENVIRONMENT if values is None else values
+    path.write_text(
+        "".join(f"{name}={value}\n" for name, value in selected.items()),
+        encoding="utf-8",
+    )
+    path.chmod(0o600)
+
+
+def _strategy_document(strategy_id: str, *, initial_cash: int = 1_000) -> dict:
+    document = copy.deepcopy(BOT)
+    document.pop("venue")
+    document.pop("runtime")
+    document["workspace"] = {"source": "external", "path": "workspace"}
+    document["account"]["initial_cash"] = initial_cash
+    document["data"]["exchange"] = "binance"
+    document["strategies"][0]["id"] = strategy_id
+    return document
+
+
+def _deployment(tmp_path: Path, *, second_initial_cash: int = 1_000) -> Path:
+    repository = tmp_path / "repository"
+    repository.mkdir(parents=True)
+    (repository / "workspace").mkdir()
+    (repository / "one.json").write_text(json.dumps(_strategy_document("one")), encoding="utf-8")
+    second = _strategy_document("two", initial_cash=second_initial_cash)
+    second["cost_model"]["commission"]["rate"] = 0.002
+    (repository / "two.json").write_text(json.dumps(second), encoding="utf-8")
+    (tmp_path / "account.json").write_text(
+        json.dumps({"exchange": "binance", "max_leverage": 20}), encoding="utf-8"
+    )
+    _write_environment(tmp_path / "bot.env")
+    path = tmp_path / "deploy.toml"
+    path.write_text(
+        f'''schema_version = 2
+repository = "{repository}"
+
+[monitor]
+host = "127.0.0.1"
+allow_origin = "http://127.0.0.1:5173,http://localhost:5173"
+
+[servers.prod]
+host = "prod.example"
+service_user = "ohlryn"
+
+[bots.alpha_bot]
+server = "prod"
+strategies = ["one.json", "two.json"]
+account = "account.json"
+environment_file = "bot.env"
+monitor_port = 8010
+''',
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_toml_manifest_resolves_only_placement_inputs(tmp_path: Path) -> None:
+    manifest = load_deploy_manifest(_deployment(tmp_path))
+    bot = manifest.bot("alpha_bot")
+
+    assert manifest.repository == (tmp_path / "repository").resolve()
+    assert bot.server == "prod"
+    assert bot.runtime_id == "alpha-bot"
+    assert [path.name for path in bot.strategies] == ["one.json", "two.json"]
+    assert bot.environment_file == (tmp_path / "bot.env").resolve()
+    assert bot.serving is not None
+    assert bot.serving.username_env == "WEB_USERNAME"
+    assert bot.serving.token_env is None
+
+
+def test_jsonc_and_legacy_candidate_fields_are_rejected(tmp_path: Path) -> None:
+    legacy = tmp_path / "deploy.jsonc"
+    legacy.write_text('{"schema_version": 1, "bots": {}}', encoding="utf-8")
+    with pytest.raises(LiveConfigError, match="cannot read deploy manifest"):
+        load_deploy_manifest(legacy)
+
+    path = _deployment(tmp_path / "new")
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write('candidate_digest = "' + "a" * 64 + '"\n')
+    with pytest.raises(LiveConfigError, match="unknown deploy manifest bots.alpha_bot field"):
+        load_deploy_manifest(path)
+
+
+def test_server_is_required_and_local_is_reserved(tmp_path: Path) -> None:
+    path = _deployment(tmp_path)
+    path.write_text(path.read_text().replace('server = "prod"\n', ""), encoding="utf-8")
+    with pytest.raises(LiveConfigError, match="bots.alpha_bot.server"):
+        load_deploy_manifest(path)
+
+    path = _deployment(tmp_path / "reserved")
+    text = path.read_text().replace("[servers.prod]", "[servers.local]")
+    path.write_text(text, encoding="utf-8")
+    with pytest.raises(LiveConfigError, match="servers.local is reserved"):
+        load_deploy_manifest(path)
+
+
+def test_invalid_local_root_is_a_manifest_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = _deployment(tmp_path)
+    monkeypatch.setenv("OHLRYN_ROOT", "relative/state")
+
+    with pytest.raises(LiveConfigError, match="OHLRYN_ROOT must be an absolute path"):
+        load_deploy_manifest(path)
+
+
+def test_bot_names_must_not_collapse_to_one_runtime_id(tmp_path: Path) -> None:
+    path = _deployment(tmp_path)
+    _write_environment(
+        tmp_path / "other.env",
+        {**_ENVIRONMENT, "BINANCE_API_KEY": "other-key"},
+    )
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write(
+            """
+[bots."alpha-bot"]
+server = "prod"
+strategies = ["one.json"]
+account = "account.json"
+environment_file = "other.env"
+monitor_port = 8011
+"""
+        )
+
+    with pytest.raises(LiveConfigError, match="same runtime id 'alpha-bot'"):
+        load_deploy_manifest(path)
+
+
+def test_assembly_keeps_initial_cash_shared_and_costs_per_strategy(tmp_path: Path) -> None:
+    manifest = load_deploy_manifest(_deployment(tmp_path))
+    bot = manifest.bot("alpha_bot")
+    document = assemble_bot_document(bot, server=manifest.server("prod"))
+    path = tmp_path / "assembled.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+
+    assert document["account"]["initial_cash"] == 1_000
+    assert document["strategies"][0]["cost_model"]["commission"]["rate"] == 0.0005
+    assert document["strategies"][1]["cost_model"]["commission"]["rate"] == 0.002
+    assert "source" not in document["strategies"][0].get("parameter_schedule", [{}])[0]
+    assert [item.strategy_id for item in load_live_run_config(path).strategies] == ["one", "two"]
+
+
+def test_assembly_preserves_an_explicit_strategy_cost_override(tmp_path: Path) -> None:
+    path = _deployment(tmp_path)
+    second_path = tmp_path / "repository" / "two.json"
+    second = json.loads(second_path.read_text(encoding="utf-8"))
+    second["strategies"][0]["cost_model"] = copy.deepcopy(second["cost_model"])
+    second["strategies"][0]["cost_model"]["commission"]["rate"] = 0.003
+    second_path.write_text(json.dumps(second), encoding="utf-8")
+    manifest = load_deploy_manifest(path)
+
+    document = assemble_bot_document(manifest.bot("alpha_bot"), server=manifest.server("prod"))
+
+    assert document["strategies"][1]["cost_model"]["commission"]["rate"] == 0.003
+
+
+def test_eleven_bot_shape_fixture_uses_one_thousand_and_strategy_costs(
+    tmp_path: Path,
+) -> None:
+    repository = tmp_path / "repository"
+    (repository / "workspace").mkdir(parents=True)
+    manifest_lines = [
+        "schema_version = 2",
+        f"repository = {json.dumps(str(repository))}",
+        "",
+        "[monitor]",
+        'host = "127.0.0.1"',
+        'allow_origin = "http://127.0.0.1:5173"',
+        "",
+        "[servers.prod]",
+        'host = "prod.example"',
+        'service_user = "ohlryn"',
+    ]
+    expected_costs: dict[str, dict[str, float]] = {}
+    for bot_index, (bot_name, (exchange, strategy_ids)) in enumerate(_ELEVEN_BOT_SHAPES.items()):
+        account_name = f"{bot_name}-account.json"
+        (tmp_path / account_name).write_text(
+            json.dumps({"exchange": exchange, "max_leverage": 20}), encoding="utf-8"
+        )
+        environment_name = f"{bot_name}.env"
+        key_prefix = "BINANCE" if exchange == "binance" else "BYBIT"
+        _write_environment(
+            tmp_path / environment_name,
+            {
+                f"{key_prefix}_API_KEY": f"{bot_name}-key",
+                f"{key_prefix}_SECRET_KEY": f"{bot_name}-secret",
+                "WEB_USERNAME": "operator",
+                "WEB_PASSWORD": "password",
+            },
+        )
+        strategy_paths: list[str] = []
+        costs: dict[str, float] = {}
+        for strategy_index, strategy_id in enumerate(strategy_ids):
+            source = _strategy_document(strategy_id, initial_cash=1_000)
+            source["data"]["exchange"] = exchange
+            rate = 0.0001 * (strategy_index + 1)
+            source["cost_model"]["commission"]["rate"] = rate
+            relative = f"{bot_name}-{strategy_index}.json"
+            (repository / relative).write_text(json.dumps(source), encoding="utf-8")
+            strategy_paths.append(relative)
+            costs[strategy_id] = rate
+        expected_costs[bot_name] = costs
+        manifest_lines.extend(
+            [
+                "",
+                f"[bots.{json.dumps(bot_name)}]",
+                'server = "prod"',
+                f"strategies = {json.dumps(strategy_paths)}",
+                f"account = {json.dumps(account_name)}",
+                f"environment_file = {json.dumps(environment_name)}",
+                f"monitor_port = {8100 + bot_index}",
+                'notifications = "none"',
+            ]
+        )
+    manifest_path = tmp_path / "deploy.toml"
+    manifest_path.write_text("\n".join(manifest_lines) + "\n", encoding="utf-8")
+
+    manifest = load_deploy_manifest(manifest_path)
+
+    assert set(manifest.bots) == set(_ELEVEN_BOT_SHAPES)
+    for bot_name, (_exchange, strategy_ids) in _ELEVEN_BOT_SHAPES.items():
+        document = assemble_bot_document(manifest.bot(bot_name), server=manifest.server("prod"))
+        assert document["account"]["initial_cash"] == 1_000
+        assert [strategy["id"] for strategy in document["strategies"]] == list(strategy_ids)
+        assert {
+            strategy["id"]: strategy["cost_model"]["commission"]["rate"]
+            for strategy in document["strategies"]
+        } == expected_costs[bot_name]
+
+
+def test_assembly_rejects_different_initial_cash(tmp_path: Path) -> None:
+    manifest = load_deploy_manifest(_deployment(tmp_path, second_initial_cash=20_000))
+    with pytest.raises(LiveConfigError, match="account.initial_cash differs"):
+        assemble_bot_document(manifest.bot("alpha_bot"), server=manifest.server("prod"))
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        (("account", "margin", "policy"), "isolated", "account.margin.policy differs"),
+        (
+            ("account", "margin", "short_enabled"),
+            True,
+            "account.margin.short_enabled differs",
+        ),
+        (
+            ("account", "fx_conversion"),
+            {"source": "USDT", "target": "USD", "rate": 1.0},
+            "account.fx_conversion differs",
+        ),
+        (
+            ("execution_policy", "event_order"),
+            "candle_event_order_v2",
+            "execution_policy differs",
+        ),
+        (("mark_policy", "policy"), "underlying_netting", "mark_policy differs"),
+        (
+            ("liquidation_policy", "maintenance_margin_rate"),
+            0.01,
+            "liquidation_policy differs",
+        ),
+    ],
+)
+def test_assembly_rejects_different_shared_risk_policy(
+    tmp_path: Path, field: tuple[str, ...], value: object, message: str
+) -> None:
+    path = _deployment(tmp_path)
+    second_path = tmp_path / "repository" / "two.json"
+    second = json.loads(second_path.read_text(encoding="utf-8"))
+    target = second
+    for part in field[:-1]:
+        target = target[part]
+    target[field[-1]] = value
+    second_path.write_text(json.dumps(second), encoding="utf-8")
+    manifest = load_deploy_manifest(path)
+
+    with pytest.raises(LiveConfigError, match=message):
+        assemble_bot_document(manifest.bot("alpha_bot"), server=manifest.server("prod"))
+
+
+def test_assembly_inlines_schedule_file_and_preserves_capital_weights(tmp_path: Path) -> None:
+    path = _deployment(tmp_path)
+    repository = tmp_path / "repository"
+    schedule = [
+        {
+            "start": "2026-01-01T00:00:00Z",
+            "end": "2026-02-01T00:00:00Z",
+            "params": {"lookback": 30},
+            "source": "wfa",
+        }
+    ]
+    (repository / "schedule.json").write_text(json.dumps(schedule), encoding="utf-8")
+    first_path = repository / "one.json"
+    first = json.loads(first_path.read_text(encoding="utf-8"))
+    first["strategies"][0]["capital_weight"] = 0.25
+    first["strategies"][0]["parameter_schedule"] = {"file": "schedule.json"}
+    first_path.write_text(json.dumps(first), encoding="utf-8")
+    second_path = repository / "two.json"
+    second = json.loads(second_path.read_text(encoding="utf-8"))
+    second["strategies"][0]["capital_weight"] = 0.75
+    second_path.write_text(json.dumps(second), encoding="utf-8")
+    manifest = load_deploy_manifest(path)
+
+    document = assemble_bot_document(manifest.bot("alpha_bot"), server=manifest.server("prod"))
+
+    assert [strategy["capital_weight"] for strategy in document["strategies"]] == [
+        0.25,
+        0.75,
+    ]
+    assert document["strategies"][0]["parameter_schedule"] == [
+        {
+            "start": "2026-01-01T00:00:00Z",
+            "end": "2026-02-01T00:00:00Z",
+            "params": {"lookback": 30},
+        }
+    ]
+
+
+def test_assembly_rejects_duplicate_strategy_ids(tmp_path: Path) -> None:
+    path = _deployment(tmp_path)
+    second_path = tmp_path / "repository" / "two.json"
+    second = json.loads(second_path.read_text(encoding="utf-8"))
+    second["strategies"][0]["id"] = "one"
+    second_path.write_text(json.dumps(second), encoding="utf-8")
+    manifest = load_deploy_manifest(path)
+
+    with pytest.raises(LiveConfigError, match="duplicate strategy id: one"):
+        assemble_bot_document(manifest.bot("alpha_bot"), server=manifest.server("prod"))
+
+
+def test_notifications_none_omits_the_runtime_notifier(tmp_path: Path) -> None:
+    path = _deployment(tmp_path)
+    path.write_text(
+        path.read_text(encoding="utf-8") + 'notifications = "none"\n',
+        encoding="utf-8",
+    )
+    manifest = load_deploy_manifest(path)
+
+    document = assemble_bot_document(manifest.bot("alpha_bot"), server=manifest.server("prod"))
+
+    assert "notifier" not in document["runtime"]
+
+
+def test_local_live_command_loads_the_declared_environment_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ohlryn.cli import _live_inputs, build_parser
+
+    path = _deployment(tmp_path)
+    path.write_text(path.read_text().replace('server = "prod"', 'server = "local"'))
+    monkeypatch.delenv("BINANCE_API_KEY", raising=False)
+    args = build_parser().parse_args(["live", "run", "--deploy", str(path), "--bot", "alpha_bot"])
+
+    _live_inputs(args)
+
+    assert os.environ["BINANCE_API_KEY"] == "test-key"
+
+
+def test_enabled_bots_with_the_same_api_key_are_rejected_without_exposing_it(
+    tmp_path: Path,
+) -> None:
+    path = _deployment(tmp_path)
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write(
+            """
+[bots.beta]
+server = "local"
+strategies = ["one.json"]
+account = "account.json"
+environment_file = "bot.env"
+monitor_port = 8011
+"""
+        )
+    findings = check_deployments(load_deploy_manifest(path))
+
+    assert len(findings) == 1
+    assert "same binance API key" in findings[0]
+    assert "test-key" not in findings[0]
+
+
+@pytest.mark.parametrize(
+    "missing",
+    [
+        "BINANCE_API_KEY",
+        "BINANCE_SECRET_KEY",
+        "WEB_USERNAME",
+        "WEB_PASSWORD",
+        "TELEGRAM_TOKEN",
+        "TELEGRAM_CHAT_ID",
+        "SERVER_NAME",
+    ],
+)
+def test_deploy_check_requires_every_derived_environment_name(tmp_path: Path, missing: str) -> None:
+    path = _deployment(tmp_path)
+    _write_environment(
+        tmp_path / "bot.env",
+        {name: value for name, value in _ENVIRONMENT.items() if name != missing},
+    )
+
+    findings = check_deployments(load_deploy_manifest(path))
+
+    assert len(findings) == 1
+    assert missing in findings[0]
+
+
+def test_notifications_none_does_not_require_telegram_environment(tmp_path: Path) -> None:
+    path = _deployment(tmp_path)
+    path.write_text(
+        path.read_text(encoding="utf-8") + 'notifications = "none"\n',
+        encoding="utf-8",
+    )
+    _write_environment(
+        tmp_path / "bot.env",
+        {
+            name: value
+            for name, value in _ENVIRONMENT.items()
+            if not name.startswith("TELEGRAM_") and name != "SERVER_NAME"
+        },
+    )
+
+    assert check_deployments(load_deploy_manifest(path)) == []
+
+
+def test_disabled_bot_may_share_an_enabled_bots_api_key(tmp_path: Path) -> None:
+    path = _deployment(tmp_path)
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write(
+            """
+[bots.beta]
+server = "local"
+strategies = ["one.json"]
+account = "account.json"
+environment_file = "bot.env"
+monitor_port = 8011
+enabled = false
+"""
+        )
+
+    assert check_deployments(load_deploy_manifest(path)) == []

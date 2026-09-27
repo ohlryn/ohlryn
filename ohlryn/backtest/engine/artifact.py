@@ -336,18 +336,6 @@ def _require_same_configuration(spec: BacktestSpec, engine: Backtester) -> None:
 
     for label, stated, executed in (
         ("account initial_cash", spec.account.initial_cash, engine.executor.initial_capital),
-        # A disabled cost component is already pinned to a zero rate by the
-        # specification itself, so the rate alone carries both cases.
-        (
-            "cost_model commission rate",
-            spec.cost_model.commission.rate,
-            engine.executor.commission_rate,
-        ),
-        (
-            "cost_model slippage rate",
-            spec.cost_model.slippage.rate,
-            engine.executor.slippage_rate,
-        ),
         (
             "liquidation_policy maintenance_margin_rate",
             spec.liquidation_policy.maintenance_margin_rate,
@@ -358,11 +346,23 @@ def _require_same_configuration(spec: BacktestSpec, engine: Backtester) -> None:
             raise EngineArtifactError(
                 f"stated {label} {stated!r} is not the {executed!r} the run used"
             )
-    if spec.cost_model.funding.enabled != engine.applies_funding_fee:
-        raise EngineArtifactError(
-            f"stated cost_model funding enabled {spec.cost_model.funding.enabled!r} is not "
-            f"the {engine.applies_funding_fee!r} the run used"
-        )
+    for strategy_id in _stated_strategy_ids(spec):
+        stated_cost = spec.cost_model_for(strategy_id)
+        executed_cost = engine.executor.cost_model_for(strategy_id)
+        for component in ("commission", "slippage"):
+            stated_rate = getattr(stated_cost, component).rate
+            executed_rate = getattr(executed_cost, component).rate
+            if float(stated_rate) != float(executed_rate):
+                raise EngineArtifactError(
+                    f"stated strategy {strategy_id!r} {component} rate {stated_rate!r} "
+                    f"is not the {executed_rate!r} the run used"
+                )
+        if stated_cost.funding.enabled != engine.funding_enabled_for(strategy_id):
+            raise EngineArtifactError(
+                f"stated strategy {strategy_id!r} funding enabled "
+                f"{stated_cost.funding.enabled!r} is not the "
+                f"{engine.funding_enabled_for(strategy_id)!r} the run used"
+            )
     if spec.account.margin.policy is not engine.margin_mode:
         raise EngineArtifactError(
             f"stated account margin policy {spec.account.margin.policy.value!r} is not the "

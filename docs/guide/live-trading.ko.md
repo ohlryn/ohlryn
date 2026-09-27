@@ -665,136 +665,85 @@ tick만큼 신선하고 따라잡힐 대상이 아니므로, `runtime-updating`�
 
 ### 매니페스트 하나, 봇 여러 대
 
-`--config` 와 `--live` 는 문서를 직접 가리킨다. **배포 매니페스트**는 봇마다 한
-번 가리키고, 두 문서가 담지 않는 것 둘을 더한다 -- 프로세스가 어디서 도는지,
-그리고 누가 들여다볼 수 있는지.
+배포 manifest는 봇마다 전략 문서 목록, account 입력, monitor port, 명시적인
+실행 위치를 이름 붙인다. 형식은 TOML schema version 2이며, 옛 JSONC
+`config`/`live` manifest는 받지 않는다.
 
 ```bash
-ohlryn live run    --deploy ohlryn-deploy.jsonc --bot bot-a
-ohlryn live doctor --deploy ohlryn-deploy.jsonc
+ohlryn live run    --deploy deploy.toml --bot paper
+ohlryn live doctor --deploy deploy.toml --bot paper
 ```
 
-```jsonc
-// ohlryn-deploy.jsonc
-{
-  "schema_version": 1,
-  "servers": {
-    "server1": { "host": "ops@10.0.1.20", "release_root": "/srv/ohlryn/releases", "service_user": "ohlryn" }
-  },
-  "bots": {
-    "bot-a": {
-      "config": "strategy-run.jsonc",
-      "live": "live-a.jsonc",
-      "server": "server1",
-      "serving": {
-        "port": 8014,
-        "host": "0.0.0.0",
-        "allow_origins": ["http://10.0.1.20:5173"],
-        "auth": { "token_env": "BOT_A_API_TOKEN" },
-        "operator_writes": true
-      },
-      "logging": { "level": "INFO" }
-    },
-    // The same account, on the machine this command is typed on. No extra document.
-    "local": { "config": "strategy-run.jsonc", "live": "live-a.jsonc",
-               "serving": { "port": 8014, "auth": { "token_env": "BOT_A_API_TOKEN" } } }
-  }
-}
+```toml
+schema_version = 2
+repository = "."
+
+[monitor]
+host = "0.0.0.0"
+allow_origin = "http://127.0.0.1:5173"
+
+[servers.server1]
+host = "ops@10.0.1.20"
+service_user = "ohlryn"
+root = "/var/lib/ohlryn"
+
+[bots.bot_a]
+server = "server1"
+strategies = ["strategy_configs/strategy-a.json", "strategy_configs/strategy-b.json"]
+account = "accounts/binance.json"
+environment_file = ".secrets/bot-a.env"
+monitor_port = 8014
+
+[bots.paper]
+server = "local"
+strategies = ["strategy_configs/strategy-a.json"]
+account = "accounts/binance-paper.json"
+environment_file = ".secrets/paper.env"
+monitor_port = 8114
+notifications = "none"
 ```
 
-**`serving` 블록을 적는 것이 화면을 서빙하는 것이다.** 매니페스트 없는
-`live run` 은 지금까지처럼 거래만 하고 아무것도 서빙하지 않는다. 적었는데 주소를
-못 열면 **첫 틱 전에** 거절한다 — 화면을 요청한 배포가 화면을 못 주면 그 배포는
-일어나지 않은 것이고, "화면 없이 거래만" 은 블록을 빼는 것으로 이미 말할 수 있다.
-그러지 않으면 아무도 볼 수 없는 봇이 거래하고, 그 문제의 유일한 기록은 화면이
-읽는 수단인 로그의 한 줄이 된다. 블록은 포트,
-허용할 브라우저 origin, 그리고 자격 증명을 읽을 **환경 변수 이름**을 말한다 --
-자격 증명 자체는 절대 담지 않는다. 변수가 비어 있으면 조립 시점에 거절한다.
-인증 없이 떠버리지 않는다.
+전략 경로는 `repository`를, account와 environment 경로는 manifest를 기준으로
+해석한다. 로컬 봇은 `server = "local"`을 반드시 쓰고, 원격 봇은 선언한 서버를
+이름 붙인다. Monitor host와 허용 browser origin은 공통이다. 각 봇은 port를
+정하며 Basic 인증은 environment 파일의 `WEB_USERNAME`과 `WEB_PASSWORD`를
+항상 읽는다.
 
-| 필드 | 말하는 것 | 기본값 |
-|---|---|---|
-| `config` | 전략 문서. 매니페스트 기준으로 해석 | 필수 |
-| `live` | 두 문서로 나눈 봇의 라이브 절반 | 한 문서 |
-| `server` | 선언된 기계 중 이 봇이 놓일 곳 | 이 기계 |
-| `serving.port` | API 가 답하는 TCP 포트 | 화면 없음 |
-| `serving.host` | 바인딩할 인터페이스 | `127.0.0.1` |
-| `serving.id` | API 에서 답하는 신원 | 봇 이름 |
-| `serving.allow_origins` | 화면을 열 수 있는 브라우저 origin | 없음 |
-| `serving.auth.token_env` | 읽기 전용 Bearer 토큰이 든 변수 | — |
-| `serving.auth.username_env` / `password_env` | 운영자 Basic 쌍이 든 변수. 함께 | — |
-| `serving.operator_writes` | 명시적으로 요청한 명령을 받을지 | `false` |
-| `serving.reference_directory` | 리스크 reference 를 읽는 곳 | 없음 |
-| `logging.level` | 이 봇의 로그 레벨 | `INFO` |
-| `enabled` | `false` 는 설정을 지키고 띄우지 않는다 | `true` |
+조립할 때 Ohlryn은 나열한 전략 문서를 `OHLRYN_ROOT` 아래의 bot 문서 하나로
+합친다. 공통 account와 위험 설정은 같아야 한다. 각 원본 문서의 `cost_model`은
+해당 전략으로 복사되어 그 전략의 체결 비용에 쓰인다.
 
-`serving.auth` 는 토큰 또는 username/password 쌍이 필요하다. 둘 다 없이 서빙되는
-API 는 가벼운 배포가 아니라 열린 배포이므로, 기본값을 주지 않고 거절한다.
-
-**`live doctor --deploy` 는 한 봇에게 물을 수 없는 질문에 답한다.** 두 봇이
-충돌하는가 -- 포트에서, 런타임 디렉터리에서, 그리고 가장 비싼 것으로 계좌에서.
-프로세스 잠금은 *디렉터리*를 지킨다. 디렉터리가 다르고 자격 증명이 같은 두 봇은
-둘 다 뜨고, 둘 다 주문장을 자기 것으로 믿는다. 두 봇을 함께 이름 붙이는 곳이
-매니페스트뿐이므로 여기서만 보인다.
+**`live doctor --deploy`는 한 봇에게 물을 수 없는 질문에 답한다.** 조립 입력을
+검사하고 활성 봇끼리 서버 port가 겹치거나 같은 거래소 API 키를 쓰면 거절한다.
+키는 비교할 때만 해시하며 출력하지 않는다.
 
 ### 봇을 기계에 올리기
 
-`ohlryn deploy` 는 매니페스트가 말한 서버로 봇 하나를 싣고, 무엇을 할지 먼저
-전부 찍은 다음에야 한다.
+`ohlryn deploy`는 현재 프로젝트 상태의 candidate를 빌드하거나 재사용하고,
+비교와 rollout 계획을 보여 준다. `--yes`가 없으면 아무것도 바꾸지 않는다.
 
 ```bash
-ohlryn deploy --deploy ohlryn-deploy.jsonc --bot bot-a        # print the plan
-ohlryn deploy --deploy ohlryn-deploy.jsonc --bot bot-a --yes  # run it
+ohlryn deploy --deploy deploy.toml --bot bot_a        # print the plan
+ohlryn deploy --deploy deploy.toml --bot bot_a --yes  # run it
 ```
 
-배포의 단위는 **번들**이다: 매니페스트, 그 봇에 대해 매니페스트가 이름 부른
-문서들, 그리고 그 봇의 워크스페이스. 합쳐진 다이제스트로 이름 붙은 디렉터리에
-함께 실린다. 번들의 뿌리는 매니페스트 자신의 디렉터리이므로 문서 안의 상대
-경로가 뜻을 유지한다. 그 밖의 문서는 평평하게 눌러 담지 않고 거절한다.
+Candidate 빌드는 bot 문서를 조립하고 source를 snapshot하고 프로젝트의
+`uv.lock`이 고정한 정확한 Ohlryn Git commit을 빌드한 뒤 검증 백테스트를
+실행한다. 전략 코드의 정본은 Ohlryn이 아니라 전략 프로젝트가 계속 소유하고,
+candidate에는 배포용 불변 snapshot만 담긴다. Candidate 선택은 manifest 필드가 아니다. 이전 candidate를 명시하려면
+`--candidate <digest>`를 쓴다.
 
-내용으로 주소를 잡는 이유는 둘이다. 누가 제자리에서 고친 파일을 재시작이
-집어들 수 없다 — 고치면 사는 곳이 바뀐다. 그리고 되돌리기가 아직 거기 있는
-다이제스트를 가리키는 일이 된다. 무언가를 다시 빌드해서 같게 나오기를 바라는
-것이 아니라.
+원격 순서는 **싣고, 확인하고, 재시작**이다.
 
-순서는 **싣고, 확인하고, 재시작**이다:
+1. 불변 capsule과 candidate를 전송하고 byte를 검증한다.
+2. release를 materialize하고 등록한다.
+3. 옛 프로세스가 도는 동안 `live doctor`를 실행한다.
+4. candidate를 활성화하고 systemd unit을 설치한다.
+5. needrestart 제외 규칙을 설치하고 검증한다.
+6. 재시작한 뒤 unit이 active인지 확인한다.
 
-1. 모든 파일을 임시 이름으로 복사한 뒤 제자리로 옮긴다 — 존재하는 릴리스
-   디렉터리는 완전한 것이다
-2. 유닛을 렌더링해 설치하고 서비스 매니저를 다시 읽힌다
-3. **옛 프로세스가 아직 도는 동안, 새 릴리스에 대고 `live doctor`.** doctor 는
-   런타임 디렉터리를 잠그지 않으므로 그럴 수 있다. 조립되지 않는 번들을 찾는
-   비용이 0인 유일한 순간이다
-4. `enabled` 에 맞춰 부팅 시 활성/비활성을 맞춘다
-5. 재시작하고, 떴는지 확인한다
-
-계획이 필요로 하는 서버 필드는 이것들이다:
-
-| 필드 | 말하는 것 |
-|---|---|
-| `servers.X.host` | ssh 대상. `user@host` |
-| `servers.X.release_root` | 그 기계에서 번들이 발행되는 곳 |
-| `servers.X.service_user` | 유닛이 실행되는 계정이자 확인이 실행되는 계정 |
-| `servers.X.ohlryn` | 그곳의 엔진 실행 파일. 기본값은 PATH 의 `ohlryn` |
-| `bots.X.env_files` | 프로세스가 뜨기 전에 서비스 매니저가 읽는 절대 경로들 |
-
-`env_files` 는 **서비스 매니저**가 읽는 파일을 이름 부른다. 프로세스는 그 파일을
-보지 않으므로 여기서 말하는 데 순서 문제가 없다. 계좌 키를 콘솔 키와 다른
-파일에 두는 것이, 한쪽을 읽을 수 없는 계정이 다른 쪽을 읽게 하는 방법이다.
-
-`server` 없는 봇은 배포되지 않는다 — 명령을 친 곳에서 도는 것이고, `deploy` 는
-반쪽짜리를 하는 대신 그렇게 말한다:
-
-```
-bots.local names no server, so there is nothing to ship;
-run it here with: ohlryn live run --deploy ohlryn-deploy.jsonc --bot local
-```
-
-**이것은 봇을 다른 writer 에서 옮겨 오지 않는다.** 도는 프로세스를 멈추고, 누가
-계좌를 소유하는지 증명하고, 데이터베이스가 조용해졌는지 확인하는 것은 자기
-증거를 가진 일회성 전환이다. 그것은 떠나오는 쪽의 몫이고, 평범한 릴리스마다
-그 절차를 지나가게 하면 모든 릴리스가 이제 아무도 필요로 하지 않는 절차를 지고
-가게 된다.
+로컬 봇은 `ohlryn live run --deploy ...`로 실행하며 원격 deploy 대상이 아니다.
+다른 writer에서 계좌를 옮기는 것은 여전히 별도의 운영 전환이다.
 
 ### 실행이 남기는 자기 로그
 

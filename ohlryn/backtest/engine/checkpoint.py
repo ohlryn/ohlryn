@@ -193,6 +193,10 @@ def _identity(engine) -> str:
         key: value
         for key, value in arguments.items()
         if key not in {"end_date", "data_dir", "data_provider", "risk_manager", "strategy_runs"}
+        # ``None`` and an empty mapping both mean "use the run-level cost
+        # model".  Keep that existing execution identity stable while still
+        # fingerprinting real per-strategy overrides.
+        and not (key == "strategy_cost_models" and not value)
     }
     values["runs"] = [
         {
@@ -439,9 +443,15 @@ class CheckpointSession:
         ):
             raise CheckpointError("auxiliary_series_not_checkpointed")
         executor = {
-            k: v for k, v in vars(engine.executor).items() if k not in {"repository", "_ledger"}
+            k: v
+            for k, v in vars(engine.executor).items()
+            if k not in {"repository", "_ledger", "_strategy_cost_models"}
         }
-        book = {k: v for k, v in vars(engine.executor._ledger).items() if k != "_cost_ledger"}
+        book = {
+            k: v
+            for k, v in vars(engine.executor._ledger).items()
+            if k not in {"_cost_ledger", "_position_cost_models"}
+        }
         return {
             "executor": _encode(executor),
             "ledger": _encode(book),
@@ -462,14 +472,27 @@ class CheckpointSession:
     def _restore_state(self, state):
         engine = self.engine
         decoded = _decode(state["executor"])
-        current = set(vars(engine.executor)) - {"repository", "_ledger"}
+        current = set(vars(engine.executor)) - {
+            "repository",
+            "_ledger",
+            "_strategy_cost_models",
+        }
         if set(decoded) != current:
             raise CheckpointError("executor_state_fields")
         book = _decode(state["ledger"])
-        if set(book) != set(vars(engine.executor._ledger)) - {"_cost_ledger"}:
+        if set(book) != set(vars(engine.executor._ledger)) - {
+            "_cost_ledger",
+            "_position_cost_models",
+        }:
             raise CheckpointError("ledger_state_fields")
         vars(engine.executor).update(decoded)
         vars(engine.executor._ledger).update(book)
+        engine.executor._ledger._position_cost_models = {
+            position_id: engine.executor.cost_model_for(
+                key[1] if isinstance(key, tuple) and len(key) == 2 else None
+            )
+            for key, position_id in engine.executor._ledger_ids.items()
+        }
         engine.executor._ledger._cost_ledger._events_by_application_id = _decode(state["costs"])
         engine.repository.trades = _decode(state["trades"])
         engine.repository._kv_store = _durable(state["repository"])

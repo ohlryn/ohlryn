@@ -713,141 +713,89 @@ status, so a restart cannot quietly turn uncertainty into a cancellation.
 
 ### One manifest, several bots
 
-`--config` and `--live` name documents directly. A **deploy manifest** names them
-once per bot instead, and adds the two things neither document holds: where the
-process runs, and who may watch it.
+A deployment manifest names the strategy documents for each bot, its account
+input, monitor port, and explicit placement. It is TOML schema version 2; the
+old JSONC `config`/`live` manifest is not accepted.
 
 ```bash
-ohlryn live run    --deploy ohlryn-deploy.jsonc --bot bot-a
-ohlryn live doctor --deploy ohlryn-deploy.jsonc
+ohlryn live run    --deploy deploy.toml --bot paper
+ohlryn live doctor --deploy deploy.toml --bot paper
 ```
 
-```jsonc
-// ohlryn-deploy.jsonc
-{
-  "schema_version": 1,
-  "servers": {
-    "server1": { "host": "ops@10.0.1.20", "release_root": "/srv/ohlryn/releases", "service_user": "ohlryn" }
-  },
-  "bots": {
-    "bot-a": {
-      "config": "strategy-run.jsonc",
-      "live": "live-a.jsonc",
-      "server": "server1",
-      "serving": {
-        "port": 8014,
-        "host": "0.0.0.0",
-        "allow_origins": ["http://10.0.1.20:5173"],
-        "auth": { "token_env": "BOT_A_API_TOKEN" },
-        "operator_writes": true
-      },
-      "logging": { "level": "INFO" }
-    },
-    // The same account, on the machine this command is typed on. No extra document.
-    "local": { "config": "strategy-run.jsonc", "live": "live-a.jsonc",
-               "serving": { "port": 8014, "auth": { "token_env": "BOT_A_API_TOKEN" } } }
-  }
-}
+```toml
+schema_version = 2
+repository = "."
+
+[monitor]
+host = "0.0.0.0"
+allow_origin = "http://127.0.0.1:5173"
+
+[servers.server1]
+host = "ops@10.0.1.20"
+service_user = "ohlryn"
+root = "/var/lib/ohlryn"
+
+[bots.bot_a]
+server = "server1"
+strategies = ["strategy_configs/strategy-a.json", "strategy_configs/strategy-b.json"]
+account = "accounts/binance.json"
+environment_file = ".secrets/bot-a.env"
+monitor_port = 8014
+
+[bots.paper]
+server = "local"
+strategies = ["strategy_configs/strategy-a.json"]
+account = "accounts/binance-paper.json"
+environment_file = ".secrets/paper.env"
+monitor_port = 8114
+notifications = "none"
 ```
 
-**Naming a `serving` block is what serves the screen.** `live run` with no
-manifest trades and serves nothing, as before. Stating one and then failing to
-open the address is refused *before the first tick*: a deployment that asked for
-a screen and cannot serve one did not happen, and "trade without a screen" is
-already sayable by leaving the block out. The alternative would be a bot nobody
-can watch, trading, whose only record of the problem is one line in a log the
-screen is the way to read. The block states the port, the
-allowed browser origins, and the **environment names** the credentials are read
-from -- never the credentials. A variable that is unset refuses at assembly
-rather than coming up unauthenticated.
+Strategy paths resolve against `repository`; account and environment paths
+resolve against the manifest. A local bot must say `server = "local"`, while a
+remote bot names a declared server. Monitor host and allowed browser origins are
+shared. Each bot supplies its port, and Basic authentication always reads
+`WEB_USERNAME` and `WEB_PASSWORD` from its environment file.
 
-| Field | What it states | Default |
-|---|---|---|
-| `config` | The strategy document, resolved against the manifest | required |
-| `live` | Its live half, when the bot is stated as two documents | one document |
-| `server` | Which declared machine this bot is placed on | this machine |
-| `serving.port` | The TCP port the API answers on | no screen |
-| `serving.host` | The interface it binds | `127.0.0.1` |
-| `serving.id` | The identity it answers to over the API | the bot's name |
-| `serving.allow_origins` | Browser origins the screen may be opened from | none |
-| `serving.auth.token_env` | Variable holding the read-only Bearer token | — |
-| `serving.auth.username_env` / `password_env` | Variables holding the operator's Basic pair, together | — |
-| `serving.operator_writes` | Whether commands asked for outright are accepted | `false` |
-| `serving.reference_directory` | Where the risk references are read from | none |
-| `logging.level` | This bot's log level | `INFO` |
-| `enabled` | `false` keeps the settings and does not start it | `true` |
+During assembly, Ohlryn combines every listed strategy document into one
+generated bot document under `OHLRYN_ROOT`. Shared account and risk settings
+must match. Each source document keeps its own `cost_model`, which is copied to
+its strategies and used for their fills.
 
-`serving.auth` needs a token or a username/password pair. An API served without
-either is not a lighter deployment, it is an open one, so it is refused rather
-than defaulted.
-
-**`live doctor --deploy` answers the question no single bot can be asked.**
-Whether two bots collide -- on a port, on a runtime directory, or, the expensive
-one, on an account. The process lock guards a *directory*: two bots with
-different directories and the same credentials both start, and both believe they
-own the order book. Only a manifest names two bots together, so only here can
-that be seen.
+**`live doctor --deploy` answers the question no single bot can be asked.** It
+checks the assembled input and rejects enabled bots that collide on a server
+port or use the same exchange API key. The key is hashed for comparison and is
+never printed.
 
 ### Putting a bot on a machine
 
-`ohlryn deploy` ships one bot to the server its manifest names, and prints what
-it will do before doing any of it.
+`ohlryn deploy` builds or reuses the candidate for current project state,
+shows its comparison and rollout plan, and changes nothing without `--yes`.
 
 ```bash
-ohlryn deploy --deploy ohlryn-deploy.jsonc --bot bot-a        # print the plan
-ohlryn deploy --deploy ohlryn-deploy.jsonc --bot bot-a --yes  # run it
+ohlryn deploy --deploy deploy.toml --bot bot_a        # print the plan
+ohlryn deploy --deploy deploy.toml --bot bot_a --yes  # run it
 ```
 
-The unit of a deployment is a **bundle**: the manifest, the documents it names
-for that bot, and the bot's workspace, shipped together into a directory named
-after their combined digest. A bundle is the manifest's own directory, so the
-relative paths inside the documents keep meaning what they meant; a document
-outside it is refused rather than flattened.
+Candidate building assembles the bot, snapshots its source, builds the exact
+Ohlryn Git commit pinned by the project's `uv.lock`, and runs a verification
+backtest. Strategy code remains owned by the strategy project, not Ohlryn; the
+candidate contains only its immutable deployment snapshot. Candidate selection
+is not a manifest field; `--candidate <digest>`
+selects a previously built one explicitly.
 
-Content-addressed for two reasons. A restart cannot pick up a file somebody
-edited in place, because editing it changes where it lives. And rolling back is
-pointing the unit at a digest that is still there, rather than rebuilding
-something and hoping it comes out the same.
+The remote order is **ship, check, then restart**:
 
-The order is **ship, check, then restart**:
+1. ship and verify the immutable capsule and candidate;
+2. materialize the release and register it;
+3. run `live doctor` while the old process still runs;
+4. activate the candidate and install the systemd unit;
+5. install and verify the needrestart exclusion;
+6. restart and verify the unit is active.
 
-1. copy every file under a staging name, then move it into place — a release
-   directory that exists is a whole one
-2. render and install the unit, and reload the service manager
-3. **`live doctor` against the new release, while the old process is still
-   running.** `doctor` does not acquire the runtime directory, so it can; this is
-   the only moment where finding a bundle that does not assemble costs nothing
-4. enable or disable at boot, to match `enabled`
-5. restart, and verify it came up
-
-These servers fields are what the plan needs:
-
-| Field | What it states |
-|---|---|
-| `servers.X.host` | The ssh destination, `user@host` |
-| `servers.X.release_root` | Where bundles are published on that machine |
-| `servers.X.service_user` | The account the unit runs as, and that the check runs as |
-| `servers.X.ohlryn` | The engine's executable there. Defaults to `ohlryn` on PATH |
-| `bots.X.env_files` | Absolute paths the service manager loads before the process starts |
-
-`env_files` names files the **service manager** reads, so the process never sees
-them and there is no ordering problem in stating them here. Keeping an account's
-keys in a different file from the console's is what lets one be readable by an
-account that cannot read the other.
-
-A bot with no `server` is not deployed — it runs where the command is typed, and
-`deploy` says so rather than doing half of something:
-
-```
-bots.local names no server, so there is nothing to ship;
-run it here with: ohlryn live run --deploy ohlryn-deploy.jsonc --bot local
-```
-
-**This does not migrate a bot away from another writer.** Stopping an existing
-process, attesting who owns an account, and verifying a database was quiesced are
-a one-time cutover with its own evidence. They belong to whatever is being moved
-away from, and putting them in the path of every ordinary release would make
-every release carry a procedure nobody needs any more.
+A local bot is run with `ohlryn live run --deploy ...`; it is not a remote
+deployment target. Moving an account away from another writer is still a
+separate operational cutover.
 
 ### The run's own log
 

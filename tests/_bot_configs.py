@@ -180,17 +180,82 @@ def write_manifest(
     *,
     bots: dict[str, Any] | None = None,
     servers: dict[str, Any] | None = None,
-    name: str = "ohlryn-deploy.jsonc",
+    name: str = "deploy.toml",
 ) -> Path:
-    """One deploy manifest, for the tests that need documents placed somewhere."""
+    """One v2 deploy manifest, translating old fixture shorthand at the test boundary."""
 
-    document: dict[str, Any] = {"schema_version": 1, "bots": bots or {}}
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    (tmp_path / "account.json").write_text(
+        json.dumps({"exchange": "binance", "max_leverage": 20}), encoding="utf-8"
+    )
+    resolved_bots: dict[str, Any] = {}
+    for index, (bot_name, entry) in enumerate((bots or {}).items()):
+        declared = copy.deepcopy(entry)
+        environment = tmp_path / f"{bot_name}.env"
+        environment.write_text(
+            f"BINANCE_API_KEY={bot_name}-key\n"
+            f"BINANCE_SECRET_KEY={bot_name}-secret\n"
+            "WEB_USERNAME=operator\n"
+            "WEB_PASSWORD=password\n"
+            "TELEGRAM_TOKEN=telegram-token\n"
+            "TELEGRAM_CHAT_ID=telegram-chat\n"
+            "SERVER_NAME=test-server\n",
+            encoding="utf-8",
+        )
+        environment.chmod(0o600)
+        config = declared.get("config", "strategy.jsonc")
+        resolved_bots[bot_name] = {
+            "server": declared.get("server", "local"),
+            "strategies": declared.get("strategies", [config]),
+            "account": declared.get("account", "account.json"),
+            "environment_file": declared.get("environment_file", environment.name),
+            "monitor_port": declared.get("monitor_port", 8010 + index),
+            "notifications": declared.get("notifications", "telegram"),
+            "enabled": declared.get("enabled", True),
+        }
+    document: dict[str, Any] = {
+        "schema_version": 2,
+        "repository": str(tmp_path),
+        "monitor": {
+            "host": "127.0.0.1",
+            "allow_origin": "http://127.0.0.1:5173",
+        },
+        "bots": resolved_bots,
+    }
     if servers is not None:
         document["servers"] = servers
-    tmp_path.mkdir(parents=True, exist_ok=True)
     path = tmp_path / name
-    path.write_text(json.dumps(document), encoding="utf-8")
+    path.write_text(_toml(document), encoding="utf-8")
     return path
+
+
+def _toml(document: dict[str, Any]) -> str:
+    lines: list[str] = []
+
+    def scalar(value: Any) -> str:
+        if isinstance(value, str):
+            return json.dumps(value)
+        if isinstance(value, bool):
+            return str(value).lower()
+        if isinstance(value, (int, float)):
+            return str(value)
+        if isinstance(value, list):
+            return "[" + ", ".join(scalar(item) for item in value) + "]"
+        raise TypeError(f"unsupported TOML fixture value: {value!r}")
+
+    def table(path: tuple[str, ...], value: dict[str, Any]) -> None:
+        if path:
+            lines.append("[" + ".".join(path) + "]")
+        for key, item in value.items():
+            if not isinstance(item, dict):
+                lines.append(f"{key} = {scalar(item)}")
+        for key, item in value.items():
+            if isinstance(item, dict):
+                lines.append("")
+                table((*path, key), item)
+
+    table((), document)
+    return "\n".join(lines) + "\n"
 
 
 #: One serving block that satisfies the loader, for tests about something else.

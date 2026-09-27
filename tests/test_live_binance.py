@@ -1313,6 +1313,14 @@ def test_exchange_info_is_exposed_as_a_canonical_catalog_snapshot() -> None:
     assert snapshot.entries[0].status == "trading"
     assert snapshot.entries[0].order_types == frozenset({OrderType.LIMIT, OrderType.MARKET})
     assert snapshot.entries[0].time_in_force == frozenset({TimeInForce.GTC, TimeInForce.IOC})
+    spec = snapshot.entries[0].instrument_spec()
+    assert spec is not None
+    assert (spec.currency, spec.settlement_currency, spec.instrument_type, spec.multiplier) == (
+        "BTC",
+        "USDT",
+        "perpetual",
+        1,
+    )
 
 
 def test_a_dated_contract_does_not_claim_the_perpetual_identity() -> None:

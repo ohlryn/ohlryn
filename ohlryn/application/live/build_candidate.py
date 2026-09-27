@@ -1,32 +1,27 @@
-"""Build a capsule, verify it with a real backtest, and seal a candidate --
-all from what a deploy manifest's bot already declares (its ``config``/
-``live`` document names, and its ``capsule_build``/``candidate_root``).
+"""Build, verify and seal the candidate described by current project inputs.
 
-Building is a separate, earlier concern from deploying (the same distinction
-``remote_materialize.py``'s own docstring draws for shipping): this module
-never activates anything and never sets ``bots.<name>.candidate_digest`` --
-that stays a manual edit to the deploy manifest, the explicit "which
-candidate to run" decision a person makes only after reading the backtest
-summary this returns. Automating it away would remove the one review point
-nothing here can perform for them (see ``ohlryn.application.live.verified``'s
-own ``DEFERRED_CHECKS``: a fingerprint match is not an investment approval).
+The deploy manifest owns placement only. Strategy documents are assembled into
+one generated bot document, the project's lock supplies the exact Ohlryn engine,
+and the local Ohlryn root supplies the content-addressed candidate store. A
+matching published capsule reuses its already verified candidate; otherwise the
+new capsule is verified before a candidate is sealed. Nothing here activates a
+candidate -- ``ohlryn deploy`` still prints the comparison and plan before the
+operator chooses ``--yes``.
 """
 
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import tempfile
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ohlryn.application.live.deploy import (
-    BotDeployment,
-    CapsuleBuildSettings,
-    EngineBuildSettings,
-    ServerSettings,
-)
+from ohlryn.application.live.bot_document import assemble_bot_document, bot_document_bytes
+from ohlryn.application.live.deploy import BotDeployment, ServerSettings
 from ohlryn.application.live.errors import LiveConfigError
 from ohlryn.application.live.remote_materialize import (
     probe_target_over_ssh,
@@ -72,25 +67,27 @@ def build_candidate_for_bot(bot: BotDeployment, *, server: ServerSettings | None
     caller is expected to catch specifically.
     """
 
-    build = bot.capsule_build
-    if build is None:
-        raise LiveConfigError(f"bots.{bot.name} names no capsule_build; nothing to build")
     if bot.candidate_root is None:
         raise LiveConfigError(f"bots.{bot.name} names no candidate_root to publish into")
+    if bot.repository is None:
+        raise LiveConfigError(f"bots.{bot.name} names no repository to build")
 
     try:
-        return _build_candidate_for_bot(bot, build, server)
+        return _build_candidate_for_bot(bot, server)
     except (ValueError, subprocess.CalledProcessError, json.JSONDecodeError, StopIteration) as exc:
         raise LiveConfigError(f"bots.{bot.name}'s candidate build failed: {exc}") from exc
 
 
-def _build_candidate_for_bot(
-    bot: BotDeployment, build: CapsuleBuildSettings, server: ServerSettings | None
-) -> BuiltCandidate:
+def _build_candidate_for_bot(bot: BotDeployment, server: ServerSettings | None) -> BuiltCandidate:
     assert bot.candidate_root is not None  # noqa: S101 - checked by the caller
 
     target = runtime_target() if server is None else probe_target_over_ssh(server.host)
-    documents = [name for name in (bot.config.name, bot.live.name if bot.live else None) if name]
+    assert bot.repository is not None  # noqa: S101 - checked by the caller
+    document_name = bot.config.name
+    document = assemble_bot_document(bot, server=server)
+    workspace = document["workspace"]["path"]
+    if not isinstance(workspace, str):
+        raise LiveConfigError(f"bots.{bot.name}'s assembled workspace path is invalid")
 
     with tempfile.TemporaryDirectory(prefix="ohlryn-build-candidate-") as scratch_name:
         scratch = Path(scratch_name)
@@ -98,20 +95,28 @@ def _build_candidate_for_bot(
         # function stages, so a fresh engine wheel's bytes are still on disk
         # when build_capsule reads them below -- a temporary directory scoped
         # to a helper of its own would be deleted before that read happens.
-        engine = _resolve_engine(build.engine, scratch / "engine")
+        engine = _resolve_project_engine(bot.repository, scratch / "engine")
         staged_capsule = scratch / "capsule"
         build_capsule(
-            build.project,
+            bot.repository,
             staged_capsule,
             engine=engine,
             target=target,
-            source_roots=list(build.source_roots),
-            documents=documents,
-            strategy_wheel=build.strategy_wheel,
+            source_roots=[workspace],
+            documents=[],
+            document_bytes={document_name: bot_document_bytes(document)},
         )
-        _refuse_document_mismatch(bot, staged_capsule)
         capsule = read_artifact(staged_capsule / "capsule.json")
         capsule_directory = local_store.publish_capsule(bot.candidate_root, staged_capsule)
+        existing = local_store.find_candidate_for_capsule(bot.candidate_root, capsule["digest"])
+        if existing is not None:
+            summary = local_store.read_run_summary(bot.candidate_root, existing["digest"])
+            if summary is not None:
+                return BuiltCandidate(
+                    capsule_digest=capsule["digest"],
+                    candidate_digest=existing["digest"],
+                    summary=summary,
+                )
 
         if server is None:
             verify_root = scratch / "verify"
@@ -124,7 +129,7 @@ def _build_candidate_for_bot(
                         str(release / "bin" / "ohlryn"),
                         "backtest",
                         "--config",
-                        str(release / "payload" / bot.config.name),
+                        str(release / "payload" / document_name),
                         "--output",
                         str(run_output),
                         "--no-report",
@@ -143,7 +148,7 @@ def _build_candidate_for_bot(
                 server,
                 capsule_directory,
                 capsule_digest=capsule["digest"],
-                config_document=bot.config.name,
+                config_document=document_name,
                 local_output=scratch / "runs",
             )
 
@@ -158,29 +163,32 @@ def _build_candidate_for_bot(
     )
 
 
-def _refuse_document_mismatch(bot: BotDeployment, staged_capsule: Path) -> None:
-    """Refuse a capsule that embedded different bytes than the manifest's own copy.
+def _resolve_project_engine(project: Path, output: Path) -> EngineWheel:
+    """Build the exact Ohlryn revision the strategy project's lock pins."""
 
-    ``build_capsule`` reads documents by bare file name off ``build.project``
-    -- not from ``bot.config``/``bot.live`` themselves, which may live
-    elsewhere (``CapsuleBuildSettings``'s own docstring says so). If the two
-    ever disagree, this capsule would embed a document nobody reviewed under
-    that name, and the deploy-side guard checks only the name, not the
-    bytes -- silently running whatever ``build.project`` happened to hold,
-    which is exactly the wrong-account risk an earlier review already found
-    and fixed once for the deploy side alone.
-    """
-
-    for document in (bot.config, bot.live):
-        if document is None:
-            continue
-        embedded = staged_capsule / "payload" / document.name
-        if embedded.read_bytes() != document.read_bytes():
-            raise LiveConfigError(
-                f"bots.{bot.name}'s capsule_build.project holds a different "
-                f"{document.name!r} than {document}; a build cannot embed a "
-                "document nobody pointed the manifest at"
-            )
+    try:
+        lock = tomllib.loads((project / "uv.lock").read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, tomllib.TOMLDecodeError) as exc:
+        raise LiveConfigError(f"cannot read project uv.lock: {exc}") from exc
+    packages = [item for item in lock.get("package", []) if item.get("name") == "ohlryn"]
+    if len(packages) != 1:
+        raise LiveConfigError("project uv.lock must pin exactly one ohlryn package")
+    source = packages[0].get("source", {})
+    git = source.get("git") if isinstance(source, dict) else None
+    if not isinstance(git, str) or "#" not in git:
+        raise LiveConfigError("project uv.lock must pin ohlryn to an exact Git revision")
+    repository_url, revision = git.rsplit("#", 1)
+    repository_url = repository_url.split("?", 1)[0]
+    if re.fullmatch(r"[0-9a-f]{40}", revision) is None:
+        raise LiveConfigError("project uv.lock ohlryn revision must be a full Git commit")
+    checkout = output.parent / "ohlryn-source"
+    subprocess.run(
+        ["git", "clone", "--filter=blob:none", "--no-checkout", repository_url, str(checkout)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return build_engine_wheel(checkout, revision, output)
 
 
 def _only_run_directory(run_output: Path) -> Path:
@@ -199,10 +207,3 @@ def _only_run_directory(run_output: Path) -> Path:
             f"expected exactly one run directory under {run_output}, found {len(directories)}"
         )
     return directories[0]
-
-
-def _resolve_engine(engine: EngineBuildSettings, output: Path) -> EngineWheel:
-    if engine.repository is not None:
-        return build_engine_wheel(engine.repository, engine.git_ref, output)
-    assert engine.wheel is not None  # noqa: S101 - schema pairs repository/wheel XOR
-    return EngineWheel.from_path(engine.wheel, git_ref=engine.git_ref)

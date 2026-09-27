@@ -150,6 +150,44 @@ def verify_capsule_over_ssh(
 
     scratch_root = PurePosixPath("/tmp") / f".ohlryn-verify-{capsule_digest}"
     remote_directory = capsule_staging_directory(capsule_digest)
+    try:
+        return _verify_capsule_over_ssh(
+            server,
+            capsule_directory,
+            capsule_digest=capsule_digest,
+            config_document=config_document,
+            local_output=local_output,
+            scratch_root=scratch_root,
+            remote_directory=remote_directory,
+        )
+    finally:
+        # Candidate verification is a rehearsal. A deploy preview may invoke
+        # it, so deterministic /tmp trees must not become durable server state.
+        subprocess.run(
+            _remote(
+                server,
+                "rm",
+                "-rf",
+                "--",
+                scratch_root.as_posix(),
+                remote_directory.as_posix(),
+            ),
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+
+
+def _verify_capsule_over_ssh(
+    server: ServerSettings,
+    capsule_directory: Path,
+    *,
+    capsule_digest: str,
+    config_document: str,
+    local_output: Path,
+    scratch_root: PurePosixPath,
+    remote_directory: PurePosixPath,
+) -> Path:
     for step in build_shipment_steps(server, capsule_directory, remote_directory):
         subprocess.run(step.argv, check=True, capture_output=True, text=True)
     materialize_step = build_materialize_step(

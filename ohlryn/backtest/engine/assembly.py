@@ -83,6 +83,7 @@ _OPTIONAL_STRATEGY_FIELDS = frozenset(
         "strategy_params",
         "pair_params",
         "capital_weight",
+        "cost_model",
         "parameter_schedule",
         "instrument_universe",
         # Which sessions this strategy's instruments have candles in. Stated on
@@ -274,6 +275,11 @@ def build_engine(
     strategy_runs = resolved_runs
 
     cost_model = spec.cost_model
+    strategy_cost_models = {
+        run.strategy_id: spec.cost_model_for(run.strategy_id)
+        for run in strategy_runs
+        if run.strategy_id is not None
+    }
     try:
         return Backtester(
             start,
@@ -289,6 +295,7 @@ def build_engine(
             account_margin=margin,
             maintenance_margin_rate=spec.liquidation_policy.maintenance_margin_rate,
             apply_funding_fee=bool(cost_model.funding.enabled),
+            strategy_cost_models=strategy_cost_models,
             pair_session_map=pair_session_map,
             # The document's own instrument registry, rather than metadata the
             # engine would otherwise invent per pair on its first fill.

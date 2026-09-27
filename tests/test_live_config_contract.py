@@ -111,6 +111,22 @@ def test_the_committed_example_satisfies_both_the_schema_and_the_parser() -> Non
     assert not config.orders_requested
 
 
+def test_a_combined_document_accepts_strategy_owned_cost_models(tmp_path: Path) -> None:
+    document = _example_document()
+    document["strategies"][0]["cost_model"] = {
+        "commission": {"enabled": True, "model": "proportional", "rate": 0.002},
+        "slippage": {"enabled": False, "model": "none", "rate": 0},
+        "funding": {"enabled": True},
+    }
+    path = tmp_path / "bot.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+
+    _validator("live", "v1", "bot-config.schema.json").validate(document)
+    config = load_live_run_config(path)
+
+    assert [strategy.strategy_id for strategy in config.strategies] == ["demo-momentum"]
+
+
 def test_the_production_contract_fixture_satisfies_schema_and_runtime_parser() -> None:
     path = _REPOSITORY / "tests" / "fixtures" / "live" / "production-config-contract.json"
     document = json.loads(path.read_text(encoding="utf-8"))

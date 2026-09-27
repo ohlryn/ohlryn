@@ -166,7 +166,7 @@ class StatefulBuyer(ResumableBuyer):
         self.active_calls = state["active_calls"]
 
 
-def _rich_engine(end):
+def _rich_engine(end, *, strategy_cost_models=None):
     from datetime import timedelta
 
     from _engine_backtest import _EPOCH, Backtester, StrategyRun, _frame, _FrameDataSource
@@ -226,6 +226,7 @@ def _rich_engine(end):
         apply_funding_fee=True,
         pair_session_map=dict.fromkeys(pairs, "always_open"),
         data_provider=source,
+        strategy_cost_models=strategy_cost_models,
     )
 
 
@@ -271,6 +272,40 @@ def test_golden_mixed_timeframes_funding_costs_schedule_and_strategy_state():
     assert _golden(next_engine, resumed) == expected
     pd.testing.assert_frame_equal(resumed.equity, full.equity)
     assert all(s.starts == 1 for s in next_engine.strategies)
+
+
+def test_resume_rebuilds_open_position_cost_models_from_strategy_configuration():
+    from ohlryn.backtest.spec import CostComponentSpec, CostModelSpec, FundingCostSpec
+
+    expensive = CostModelSpec(
+        commission=CostComponentSpec(True, "proportional", 0.02),
+        slippage=CostComponentSpec(True, "proportional", 0.03),
+        funding=FundingCostSpec(True),
+    )
+    models = {"hourly": expensive}
+    first = _rich_engine(5, strategy_cost_models=models).run_checkpointed(
+        producer_fingerprint="strategy-costs-v1",
+        generation_id="prefix",
+    )
+    resumed_engine = _rich_engine(13, strategy_cost_models=models)
+    resumed = resumed_engine.run_checkpointed(
+        producer_fingerprint="strategy-costs-v1",
+        generation_id="complete",
+        checkpoint=first.checkpoint,
+        expected_generation_id="prefix",
+    )
+    full_engine = _rich_engine(13, strategy_cost_models=models)
+    full = full_engine.run_checkpointed(
+        producer_fingerprint="strategy-costs-v1",
+        generation_id="complete",
+    )
+
+    assert resumed.mode == "resume"
+    assert [trade.to_dict() for trade in resumed.trades] == [
+        trade.to_dict() for trade in full.trades
+    ]
+    assert resumed_engine.executor._ledger.snapshot() == full_engine.executor._ledger.snapshot()
+    assert resumed.checkpoint.to_dict()["state"] == full.checkpoint.to_dict()["state"]
 
 
 def test_restore_failure_discards_partial_mutation_before_full_fallback():

@@ -429,10 +429,13 @@ def test_verify_capsule_over_ssh_ships_materializes_backtests_and_pulls_the_run_
     assert calls.index(rm_run_calls[0]) < calls.index(
         next(c for c in calls if c[0] == "ssh" and "backtest" in c[2])
     )
-    backtest_call = calls[-2]
+    cleanup_call = calls[-1]
+    assert cleanup_call[0] == "ssh" and "rm -rf" in cleanup_call[2]
+    assert "/tmp/.ohlryn-verify-" + capsule_digest in cleanup_call[2]
+    backtest_call = calls[-3]
     assert backtest_call[0] == "ssh" and "backtest" in backtest_call[2]
     assert "strategy.json" in backtest_call[2]
-    pull_back_call = calls[-1]
+    pull_back_call = calls[-2]
     assert pull_back_call[0] == "scp" and pull_back_call[1:3] == ("-q", "-r")
 
 

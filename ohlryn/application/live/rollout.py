@@ -43,6 +43,8 @@ from ohlryn.application.root import OHLRYN_ROOT_ENV
 #: deployment that needed a different path would be better served by a symlink
 #: than by every reader of this having to find out where units went.
 UNIT_DIRECTORY = PurePosixPath("/etc/systemd/system")
+NEEDRESTART_CONFIG = PurePosixPath("/etc/needrestart/conf.d/90-ohlryn-bots.conf")
+NEEDRESTART_RULE = "$nrconf{override_rc}{qr(^ohlryn-)} = 0;\n"
 
 _UNIT_TEMPLATE = """\
 [Unit]
@@ -168,6 +170,7 @@ def build_deploy_plan(
     bot_name: str,
     *,
     environment_files: Sequence[Path] = (),
+    candidate_digest: str | None = None,
 ) -> DeployPlan:
     """Every command that puts one bot on its machine, in order.
 
@@ -184,12 +187,12 @@ def build_deploy_plan(
     """
 
     bot = manifest.bot(bot_name)
-    if bot.candidate_digest is not None:
-        return _build_candidate_deploy_plan(manifest, bot_name, environment_files=environment_files)
-    if bot.candidate_root is not None:
-        raise LiveConfigError(
-            f"bots.{bot_name} names a candidate_root but no candidate_digest yet; "
-            "build one with ohlryn build-candidate, then set candidate_digest to deploy it"
+    if candidate_digest is not None:
+        return _build_candidate_deploy_plan(
+            manifest,
+            bot_name,
+            environment_files=environment_files,
+            candidate_digest=candidate_digest,
         )
     if bot.is_local:
         raise LiveConfigError(
@@ -234,6 +237,7 @@ def build_deploy_plan(
         _preserve_unit(server, unit_name, bundle.digest),
         *_install_unit(server, unit_name),
         Step("reload the service manager", _sudo(server, "systemctl", "daemon-reload")),
+        *_needrestart_steps(server, unit_name),
         Step(
             "enable at boot" if bot.enabled else "disable at boot",
             _sudo(server, "systemctl", "enable" if bot.enabled else "disable", unit_name),
@@ -261,6 +265,7 @@ def _build_candidate_deploy_plan(
     bot_name: str,
     *,
     environment_files: Sequence[Path],
+    candidate_digest: str,
 ) -> DeployPlan:
     """The candidate path ``build_deploy_plan`` takes for a capsule/candidate bot.
 
@@ -285,9 +290,7 @@ def _build_candidate_deploy_plan(
     from ohlryn.deployment import local_store
 
     bot = manifest.bot(bot_name)
-    assert (  # noqa: S101 - schema pairs them
-        bot.candidate_root is not None and bot.candidate_digest is not None
-    )
+    assert bot.candidate_root is not None  # noqa: S101 - derived for every v2 bot
     if bot.is_local:
         raise LiveConfigError(
             f"bots.{bot_name} names no server, so there is nothing to materialize"
@@ -295,10 +298,10 @@ def _build_candidate_deploy_plan(
     server = manifest.servers[bot.server or ""]
     managed_environment = _managed_environment_files(bot, environment_files)
     try:
-        candidate = local_store.read_candidate(bot.candidate_root, bot.candidate_digest)
+        candidate = local_store.read_candidate(bot.candidate_root, candidate_digest)
         capsule = candidate["capsule"]
         capsule_directory = local_store.capsule_directory(bot.candidate_root, capsule["digest"])
-        candidate_path = local_store.candidate_path(bot.candidate_root, bot.candidate_digest)
+        candidate_path = local_store.candidate_path(bot.candidate_root, candidate_digest)
         shipment_steps = build_candidate_shipment_plan(
             server,
             bot.name,
@@ -363,6 +366,7 @@ def _build_candidate_deploy_plan(
         _preserve_unit(server, unit_name, digest),
         *_install_unit(server, unit_name),
         Step("reload the service manager", _sudo(server, "systemctl", "daemon-reload")),
+        *_needrestart_steps(server, unit_name),
         Step(
             "enable at boot" if bot.enabled else "disable at boot",
             _sudo(server, "systemctl", "enable" if bot.enabled else "disable", unit_name),
@@ -467,6 +471,7 @@ def build_rollback_plan(manifest: DeployManifest, bot_name: str, *, to: str) -> 
         _preserve_unit(server, unit_name, digest),
         *_install_unit(server, unit_name),
         Step("reload the service manager", _sudo(server, "systemctl", "daemon-reload")),
+        *_needrestart_steps(server, unit_name),
         Step(
             "enable at boot" if bot.enabled else "disable at boot",
             _sudo(server, "systemctl", "enable" if bot.enabled else "disable", unit_name),
@@ -957,11 +962,13 @@ def _install_unit(server: ServerSettings, unit_name: str) -> Iterator[Step]:
     )
 
 
-def _preserve_unit(server: ServerSettings, unit_name: str, digest: str) -> Step:
+def _preserve_unit(server: ServerSettings, unit_name: str, _digest: str) -> Step:
     """Leave the exact overwritten unit available for a manual revert."""
 
     target = UNIT_DIRECTORY / unit_name
-    backup = UNIT_DIRECTORY / f"{unit_name}.before-{digest}"
+    # One recoverable previous unit per bot; digest-suffixed copies accumulated
+    # forever even though only current and previous releases are retained.
+    backup = UNIT_DIRECTORY / f"{unit_name}.before"
     source = shlex.quote(target.as_posix())
     saved = shlex.quote(backup.as_posix())
     required = (
@@ -980,6 +987,34 @@ def _preserve_unit(server: ServerSettings, unit_name: str, digest: str) -> Step:
             f"install -m 0644 -- {source} {saved}; "
             f"else {required}; fi",
         ),
+    )
+
+
+def _needrestart_steps(server: ServerSettings, unit_name: str) -> tuple[Step, Step]:
+    """Install idempotently and prove this unit is excluded before restart."""
+
+    target = shlex.quote(NEEDRESTART_CONFIG.as_posix())
+    content = shlex.quote(NEEDRESTART_RULE)
+    install = (
+        "if [ ! -d /etc/needrestart ]; then "
+        "echo 'needrestart not installed; exclusion skipped'; exit 0; fi; "
+        "tmp=$(mktemp); trap 'rm -f \"$tmp\"' EXIT; "
+        f'printf %s {content} > "$tmp"; '
+        f'if ! cmp -s "$tmp" {target}; then install -m 0644 -- "$tmp" {target}; fi'
+    )
+    perl = (
+        "our %nrconf; do '/etc/needrestart/needrestart.conf'; "
+        "for my $f (glob('/etc/needrestart/conf.d/*.conf')) { do $f; } "
+        "my $unit=$ARGV[0]; for my $pattern (keys %{$nrconf{override_rc}}) { "
+        "exit 0 if $unit =~ /$pattern/ && $nrconf{override_rc}{$pattern} == 0; } exit 1;"
+    )
+    verify = (
+        "if [ ! -d /etc/needrestart ]; then exit 0; fi; "
+        f"perl -e {shlex.quote(perl)} {shlex.quote(unit_name)}"
+    )
+    return (
+        Step("install the needrestart exclusion", _sudo(server, "sh", "-c", install)),
+        Step("verify the needrestart exclusion", _sudo(server, "sh", "-c", verify)),
     )
 
 

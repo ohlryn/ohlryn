@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from ohlryn.application.root import OHLRYN_ROOT_ENV
-from ohlryn.cli import main
+from ohlryn.cli import DEPLOY_ENV, build_parser, main
 
 _EXAMPLES = Path(__file__).parents[1] / "examples"
 _EXAMPLE = _EXAMPLES / "engine-backtest"
@@ -16,6 +16,20 @@ _COMMITTED_EXAMPLES = {
     "engine-backtest": ("example-run", "2026-01-02T00:00:00Z"),
     "guide-walkthrough": ("walkthrough", "2026-07-01T00:00:00Z"),
 }
+
+
+def test_deploy_commands_default_to_ohlryn_deploy_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest = tmp_path / "operator.toml"
+    monkeypatch.setenv(DEPLOY_ENV, str(manifest))
+
+    assert build_parser().parse_args(["deploy", "--bot", "alpha"]).manifest == manifest
+    assert (
+        build_parser().parse_args(["rollback", "--bot", "alpha", "--to", "abc"]).manifest
+        == manifest
+    )
+    assert build_parser().parse_args(["build-candidate", "--bot", "alpha"]).manifest == manifest
 
 
 def test_doctor_reports_ok(capsys) -> None:

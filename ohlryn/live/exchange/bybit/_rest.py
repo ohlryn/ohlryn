@@ -586,6 +586,14 @@ class BybitFuturesClient(IExchange):
                         else contract_type.lower()
                     ),
                     status=str(row.get("status", "unknown")).lower(),
+                    currency=base,
+                    settlement_currency=str(row.get("settleCoin") or quote),
+                    instrument_type=(
+                        "perpetual"
+                        if contract_type in {"LinearPerpetual", "InversePerpetual"}
+                        else None
+                    ),
+                    multiplier=1,
                     order_types=frozenset({OrderType.MARKET, OrderType.LIMIT}),
                     time_in_force=frozenset(
                         {

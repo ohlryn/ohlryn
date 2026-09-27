@@ -180,6 +180,32 @@ def test_backtest_spec_constructor_coerces_and_freezes_raw_strategy_mappings():
         )
 
 
+def test_each_strategy_may_override_the_run_cost_model() -> None:
+    from ohlryn.config import load_backtest_spec
+
+    profile = _profile_without_instruments()
+    expensive = {
+        "commission": {"enabled": True, "model": "proportional", "rate": 0.002},
+        "slippage": {"enabled": True, "model": "proportional", "rate": 0.003},
+        "funding": {"enabled": True},
+    }
+    profile["strategies"] = [
+        {"id": "cheap", "instruments": ["BTC/USDT:USDT"]},
+        {
+            "id": "expensive",
+            "instruments": ["ETH/USDT:USDT"],
+            "cost_model": expensive,
+        },
+    ]
+
+    spec = load_backtest_spec(json.dumps({"schema_version": 1, **profile}))
+
+    assert spec.cost_model_for("cheap") is spec.cost_model
+    assert spec.cost_model_for("expensive").commission.rate == 0.002
+    assert spec.cost_model_for("expensive").slippage.rate == 0.003
+    assert spec.cost_model_for("expensive").funding.enabled is True
+
+
 def test_backtest_spec_freezes_nested_mappings_inside_strategy_tuples():
     from ohlryn.config import BacktestSpec
 

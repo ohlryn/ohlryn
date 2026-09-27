@@ -14,6 +14,7 @@ import pytest
 from ohlryn.backtest.engine.market import MarketType
 from ohlryn.backtest.engine.positions import EnsemblePositionManager, PositionManager
 from ohlryn.backtest.engine.repository import InMemoryRepository
+from ohlryn.backtest.spec import CostComponentSpec, CostModelSpec, FundingCostSpec
 from ohlryn.models.trade import PositionEffect, PositionSide
 
 TS = datetime(2024, 1, 1)
@@ -94,6 +95,40 @@ def test_ensemble_equity_counts_only_the_asking_strategys_own_positions() -> Non
         assert epm.get_equity("B") == pytest.approx(epm.current_capital * 0.5 - 20.0)
         # The account total sees both.
         assert epm.get_equity() == pytest.approx(epm.current_capital + 20.0 - 20.0)
+
+    asyncio.run(exercise())
+
+
+def test_ensemble_fills_apply_each_strategys_cost_model() -> None:
+    async def exercise() -> None:
+        expensive = CostModelSpec(
+            commission=CostComponentSpec(True, "proportional", 0.01),
+            slippage=CostComponentSpec(True, "proportional", 0.02),
+            funding=FundingCostSpec(False),
+        )
+        epm = EnsemblePositionManager(
+            initial_capital=2_000,
+            commission_rate=0,
+            slippage_rate=0,
+            market_type=MarketType.CRYPTO,
+            repository=InMemoryRepository(),
+            strategy_weights={"cheap": 0.5, "expensive": 0.5},
+            strategy_cost_models={"expensive": expensive},
+        )
+
+        cheap = await epm.open_position(
+            "BTC/USDT", PositionSide.LONG, 100, TS, 100, strategy_id="cheap"
+        )
+        costly = await epm.open_position(
+            "ETH/USDT", PositionSide.LONG, 100, TS, 100, strategy_id="expensive"
+        )
+
+        assert cheap is not None and costly is not None
+        assert cheap.entry_price == 100
+        assert cheap.fees == 0
+        assert costly.entry_price == 102
+        assert costly.fees == pytest.approx(1)
+        assert costly.slippage == pytest.approx(2)
 
     asyncio.run(exercise())
 

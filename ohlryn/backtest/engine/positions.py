@@ -11,7 +11,7 @@ policy behind the equity curve.
 
 import logging
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 
 from ohlryn.backtest.accounting import CostEvent, calculate_fill_cost, calculate_funding_cost
@@ -381,6 +381,9 @@ class PositionManager:
                     timestamp=moment,
                     signal_time=moment,
                     leverage=exact_number(leverage),
+                    cost_model=self.cost_model_for(
+                        key[1] if isinstance(key, tuple) and len(key) == 2 else None
+                    ),
                 )
             except SpecValidationError as exc:
                 if "free margin" in str(exc):
@@ -453,14 +456,21 @@ class PositionManager:
             signal_time=moment,
         )
 
-    def _apply_slippage(self, price: float, side: PositionSide) -> float:
+    def cost_model_for(self, strategy_id: str | None = None) -> CostModelSpec:
+        """The fill-cost policy for one strategy, or the run default."""
+
+        return self._ohlryn_cost_model
+
+    def _apply_slippage(
+        self, price: float, side: PositionSide, strategy_id: str | None = None
+    ) -> float:
         """Resolve the execution price through the canonical fill arithmetic.
 
         ``side`` carries the fill direction (long buys, short sells), which is
         exactly the mapping the canonical OPEN effect applies.
         """
         return calculate_fill_cost(
-            self._ohlryn_cost_model,
+            self.cost_model_for(strategy_id),
             reference_price=exact_number(price),
             quantity=1,
             multiplier=1,
@@ -468,8 +478,9 @@ class PositionManager:
             effect=PositionEffect.OPEN,
         ).execution_price
 
-    def _calculate_fees(self, position_value: float) -> float:
-        return position_value * self.commission_rate
+    def _calculate_fees(self, position_value: float, strategy_id: str | None = None) -> float:
+        model = self.cost_model_for(strategy_id)
+        return position_value * (model.commission.rate if model.commission.enabled else 0)
 
     def get_capital(self, config_name: str | None = None) -> float:
         """Available capital. A single-account manager applies no weight."""
@@ -763,7 +774,7 @@ class PositionManager:
         tag: str | None = None,
         quantity: float | None = None,
     ) -> Order | None:
-        execution_price = self._apply_slippage(price, trade.side)
+        execution_price = self._apply_slippage(price, trade.side, trade.strategy_id)
         amount = (
             quantity
             if quantity is not None
@@ -772,7 +783,7 @@ class PositionManager:
         if quantity is not None:
             stake_amount = amount * execution_price * trade.multiplier / trade.leverage
         position_value = execution_price * amount * trade.multiplier
-        fees = self._calculate_fees(position_value)
+        fees = self._calculate_fees(position_value, trade.strategy_id)
         slippage = abs(execution_price - price) / price * stake_amount * trade.leverage
 
         order_id = str(next(self._order_id_counter))
@@ -826,7 +837,9 @@ class PositionManager:
         disagrees with the trade being reduced.
         """
         execution_price = self._apply_slippage(
-            price, PositionSide.SHORT if trade.side == PositionSide.LONG else PositionSide.LONG
+            price,
+            PositionSide.SHORT if trade.side == PositionSide.LONG else PositionSide.LONG,
+            trade.strategy_id,
         )
 
         requested_amount = (
@@ -851,7 +864,7 @@ class PositionManager:
 
         amount = requested_amount
         position_value = execution_price * amount * trade.multiplier
-        fees = self._calculate_fees(position_value)
+        fees = self._calculate_fees(position_value, trade.strategy_id)
         slippage = abs(execution_price - price) / price * stake_amount * trade.leverage
 
         order_id = str(next(self._order_id_counter))
@@ -999,6 +1012,7 @@ class EnsemblePositionManager(PositionManager):
         market_type: MarketType,
         repository: Repository,
         strategy_weights: dict[str, float],
+        strategy_cost_models: Mapping[str, CostModelSpec] | None = None,
         account_margin: MarginSpec | None = None,
         instruments: Sequence[InstrumentSpec] | None = None,
         settlement_currency: str | None = None,
@@ -1014,6 +1028,7 @@ class EnsemblePositionManager(PositionManager):
             settlement_currency,
         )
         self.strategy_weights = strategy_weights
+        self._strategy_cost_models = dict(strategy_cost_models or {})
         # The book is keyed by (pair, strategy_id) instead of by pair. Capital
         # stays on the single shared ledger; a strategy's share is a weight
         # applied on read.
@@ -1021,6 +1036,11 @@ class EnsemblePositionManager(PositionManager):
 
     def _trade_key(self, trade: Trade) -> object:
         return (trade.pair, trade.strategy_id)
+
+    def cost_model_for(self, strategy_id: str | None = None) -> CostModelSpec:
+        if strategy_id is None:
+            return super().cost_model_for()
+        return self._strategy_cost_models.get(strategy_id, super().cost_model_for())
 
     def _active_positions(self) -> list[tuple[str, Trade]]:
         return [
@@ -1087,7 +1107,7 @@ class EnsemblePositionManager(PositionManager):
         if quantity is not None:
             stake_amount = (
                 quantity
-                * self._apply_slippage(price, side)
+                * self._apply_slippage(price, side, sid)
                 * self.instrument(pair).contract_size
                 / leverage
             )
@@ -1150,7 +1170,7 @@ class EnsemblePositionManager(PositionManager):
         if stake_amount <= 0:
             return None
 
-        execution_price = self._apply_slippage(price, side)
+        execution_price = self._apply_slippage(price, side, sid)
         entry_slippage = abs(execution_price - price) / price * stake_amount * leverage
 
         multiplier = self.instrument(pair).contract_size
@@ -1164,7 +1184,7 @@ class EnsemblePositionManager(PositionManager):
             return None
         amount = final_amount
         position_value = execution_price * amount * multiplier
-        fees = self._calculate_fees(position_value)
+        fees = self._calculate_fees(position_value, sid)
 
         tp_req = None
         if take_profit is not None:
@@ -1225,10 +1245,12 @@ class EnsemblePositionManager(PositionManager):
             return None
 
         execution_price = self._apply_slippage(
-            price, PositionSide.SHORT if trade.side == PositionSide.LONG else PositionSide.LONG
+            price,
+            PositionSide.SHORT if trade.side == PositionSide.LONG else PositionSide.LONG,
+            sid,
         )
         position_value = execution_price * trade.current_amount * trade.multiplier
-        exit_fees = self._calculate_fees(position_value)
+        exit_fees = self._calculate_fees(position_value, sid)
         exit_slippage = (
             abs(execution_price - price) / price * trade.current_stake_amount * trade.leverage
         )
@@ -1281,7 +1303,7 @@ class EnsemblePositionManager(PositionManager):
             )
             value = (
                 quantity
-                * self._apply_slippage(price, order_side)
+                * self._apply_slippage(price, order_side, sid)
                 * trade.multiplier
                 / trade.leverage
             )

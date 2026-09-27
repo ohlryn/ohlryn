@@ -225,6 +225,26 @@ def test_disabled_cost_components_are_configured_as_no_cost(workspace: Path) -> 
     assert engine.executor.slippage_rate == 0.0003
 
 
+def test_engine_carries_strategy_cost_overrides_into_fill_execution(workspace: Path) -> None:
+    document = _spec_document()
+    expensive = dict(document["strategies"][0])
+    expensive["id"] = "expensive"
+    expensive["cost_model"] = {
+        "commission": {"enabled": True, "model": "proportional", "rate": 0.02},
+        "slippage": {"enabled": True, "model": "proportional", "rate": 0.03},
+        "funding": {"enabled": True},
+    }
+    document["strategies"].append(expensive)
+
+    engine = _build(workspace, document)
+
+    assert engine.executor.cost_model_for("example").commission.rate == 0.0007
+    assert engine.executor.cost_model_for("expensive").commission.rate == 0.02
+    assert engine.executor.cost_model_for("expensive").slippage.rate == 0.03
+    assert engine.funding_enabled_for("expensive") is True
+    assert engine.funding_enabled_for("example") is False
+
+
 def test_an_unstated_window_is_read_from_the_candles(workspace: Path) -> None:
     engine = _build(workspace, _spec_document())
 

@@ -823,6 +823,14 @@ class BinanceFuturesClient(IExchange):
                         else str(row.get("contractType", "")).lower()
                     ),
                     status=str(row.get("status", "unknown")).lower(),
+                    currency=base,
+                    settlement_currency=str(row.get("marginAsset") or quote),
+                    instrument_type=(
+                        "perpetual"
+                        if str(row.get("contractType", "")).upper() == "PERPETUAL"
+                        else None
+                    ),
+                    multiplier=1,
                     order_types=frozenset(
                         OrderType(value)
                         for value in row.get("orderTypes", [])

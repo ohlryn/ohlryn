@@ -11,6 +11,7 @@ import tarfile
 import tempfile
 import tomllib
 import zipfile
+from collections.abc import Mapping
 from dataclasses import dataclass
 from email.parser import BytesParser
 from pathlib import Path
@@ -198,6 +199,7 @@ def build_capsule(
     target: dict[str, str],
     source_roots: list[str],
     documents: list[str],
+    document_bytes: Mapping[str, bytes] | None = None,
     extras: tuple[str, ...] = (),
     strategy_wheel: Path | None = None,
     uv: str = "uv",
@@ -217,6 +219,12 @@ def build_capsule(
     if _sha(engine.path.read_bytes()) != engine.sha256:
         raise ValueError("engine wheel changed after review")
     roots = sorted(set(source_roots))
+    supplied_documents = dict(document_bytes or {})
+    overlap = sorted(set(documents) & set(supplied_documents))
+    if overlap:
+        raise ValueError(f"document supplied by path and bytes: {overlap[0]}")
+    for name in supplied_documents:
+        relative_path(name)
     doc_names = sorted({*documents, "pyproject.toml", "uv.lock"})
     if roots:
         revision = _clean_project(project, roots)
@@ -278,6 +286,9 @@ def build_capsule(
             name: _write(payload, name, docs_read[name])
             for name in sorted({*documents, "pyproject.toml"})
         }
+        docs.update(
+            {name: _write(payload, name, data) for name, data in sorted(supplied_documents.items())}
+        )
         lock_sha = _write(payload, "uv.lock", docs_read["uv.lock"])
         export_sha = _write(payload, "requirements.txt", requirements.encode())
         bootstrap_sha = _write(payload, "bootstrap/host.pyz", bootstrap_bytes())

@@ -44,6 +44,7 @@ from ohlryn.live import (
     ExecutionOrderRole,
     ExecutionPolicy,
     ExecutionStatus,
+    InstrumentCatalogEntry,
     OrderIntent,
     OrderSide,
     OrderStatus,
@@ -64,6 +65,22 @@ _PROTECTIVE_STRATEGY_ID = "protective-strategy-with-a-long-readable-identity"
 STEP = timedelta(hours=1)
 #: The candle whose tick submits the first entry, so a restart can land on it.
 _ENTRY_CANDLE = 4
+
+
+def _catalog_entry(
+    instrument_id: str, venue_symbol: str, quote: str, contract: str, status: str
+) -> InstrumentCatalogEntry:
+    return InstrumentCatalogEntry(
+        instrument_id,
+        venue_symbol,
+        quote,
+        contract,
+        status,
+        currency=instrument_id.split("/", 1)[0],
+        settlement_currency=quote,
+        instrument_type="perpetual",
+        multiplier=1,
+    )
 
 
 class _FrameSource(HistoricalDataSource):
@@ -3875,7 +3892,7 @@ def test_the_bot_documents_parameter_schedule_is_the_one_the_driver_binds() -> N
 def test_dynamic_universe_refresh_uses_catalog_content_and_declared_cadence() -> None:
     from ohlryn.application.live import LiveStrategyDriver, StrategyDataRequirements
     from ohlryn.application.live.shared_config import InstrumentUniverse
-    from ohlryn.live import InstrumentCatalogEntry, InstrumentCatalogSnapshot
+    from ohlryn.live import InstrumentCatalogSnapshot
 
     now = datetime(2026, 9, 1, tzinfo=UTC)
     driver = LiveStrategyDriver(
@@ -3898,15 +3915,17 @@ def test_dynamic_universe_refresh_uses_catalog_content_and_declared_cadence() ->
         capital_weight=1.0,
     )
     first = InstrumentCatalogSnapshot.from_entries(
-        [InstrumentCatalogEntry("BTC/USDT:USDT", "BTCUSDT", "USDT", "perpetual", "trading")],
+        [_catalog_entry("BTC/USDT:USDT", "BTCUSDT", "USDT", "perpetual", "trading")],
         observed_at=now,
     )
     second = InstrumentCatalogSnapshot.from_entries(
-        [InstrumentCatalogEntry("ETH/USDT:USDT", "ETHUSDT", "USDT", "perpetual", "trading")],
+        [_catalog_entry("ETH/USDT:USDT", "ETHUSDT", "USDT", "perpetual", "trading")],
         observed_at=now + timedelta(minutes=5),
     )
 
     assert driver.resolve_instrument_universe(first, now=now) == ("BTC/USDT:USDT",)
+    assert list(driver.instrument_specs) == ["BTC/USDT:USDT"]
+    assert driver.instrument_specs["BTC/USDT:USDT"].currency == "BTC"
     assert not driver.universe_refresh_due(now + timedelta(seconds=299))
     assert driver.universe_refresh_due(now + timedelta(seconds=300))
     assert driver.resolve_instrument_universe(second, now=now + timedelta(seconds=300)) == (
@@ -3915,13 +3934,14 @@ def test_dynamic_universe_refresh_uses_catalog_content_and_declared_cadence() ->
     driver._strategy = driver._strategy_by_instrument["ETH/USDT:USDT"]
     third = InstrumentCatalogSnapshot.from_entries(
         [
-            InstrumentCatalogEntry("BTC/USDT:USDT", "BTCUSDT", "USDT", "perpetual", "trading"),
-            InstrumentCatalogEntry("ETH/USDT:USDT", "ETHUSDT", "USDT", "perpetual", "trading"),
+            _catalog_entry("BTC/USDT:USDT", "BTCUSDT", "USDT", "perpetual", "trading"),
+            _catalog_entry("ETH/USDT:USDT", "ETHUSDT", "USDT", "perpetual", "trading"),
         ],
         observed_at=now + timedelta(minutes=10),
     )
     driver.resolve_instrument_universe(third, now=now + timedelta(minutes=10))
 
+    assert list(driver.instrument_specs) == ["BTC/USDT:USDT", "ETH/USDT:USDT"]
     assert driver._strategy_by_instrument["BTC/USDT:USDT"].fast == 2
     assert driver.sizing_leverage == 1.0
     assert driver.sizing_leverage_for("ETH/USDT:USDT") == 3.0
@@ -3940,7 +3960,7 @@ def test_universe_rotation_forgets_the_candle_cache_of_a_dropped_instrument() ->
 
     from ohlryn.application.live import LiveStrategyDriver, StrategyDataRequirements
     from ohlryn.application.live.shared_config import InstrumentUniverse
-    from ohlryn.live import InstrumentCatalogEntry, InstrumentCatalogSnapshot
+    from ohlryn.live import InstrumentCatalogSnapshot
 
     class _RecordingProvider:
         def __init__(self) -> None:
@@ -3972,13 +3992,13 @@ def test_universe_rotation_forgets_the_candle_cache_of_a_dropped_instrument() ->
     driver._provider = provider  # type: ignore[assignment]
     both = InstrumentCatalogSnapshot.from_entries(
         [
-            InstrumentCatalogEntry("BTC/USDT:USDT", "BTCUSDT", "USDT", "perpetual", "trading"),
-            InstrumentCatalogEntry("ETH/USDT:USDT", "ETHUSDT", "USDT", "perpetual", "trading"),
+            _catalog_entry("BTC/USDT:USDT", "BTCUSDT", "USDT", "perpetual", "trading"),
+            _catalog_entry("ETH/USDT:USDT", "ETHUSDT", "USDT", "perpetual", "trading"),
         ],
         observed_at=now,
     )
     btc_only = InstrumentCatalogSnapshot.from_entries(
-        [InstrumentCatalogEntry("BTC/USDT:USDT", "BTCUSDT", "USDT", "perpetual", "trading")],
+        [_catalog_entry("BTC/USDT:USDT", "BTCUSDT", "USDT", "perpetual", "trading")],
         observed_at=now + timedelta(minutes=5),
     )
 
@@ -4005,7 +4025,7 @@ def test_universe_rotation_without_a_started_provider_does_not_raise() -> None:
 
     from ohlryn.application.live import LiveStrategyDriver, StrategyDataRequirements
     from ohlryn.application.live.shared_config import InstrumentUniverse
-    from ohlryn.live import InstrumentCatalogEntry, InstrumentCatalogSnapshot
+    from ohlryn.live import InstrumentCatalogSnapshot
 
     now = datetime(2026, 9, 1, tzinfo=UTC)
     driver = LiveStrategyDriver(
@@ -4029,13 +4049,13 @@ def test_universe_rotation_without_a_started_provider_does_not_raise() -> None:
     assert driver._provider is None
     both = InstrumentCatalogSnapshot.from_entries(
         [
-            InstrumentCatalogEntry("BTC/USDT:USDT", "BTCUSDT", "USDT", "perpetual", "trading"),
-            InstrumentCatalogEntry("ETH/USDT:USDT", "ETHUSDT", "USDT", "perpetual", "trading"),
+            _catalog_entry("BTC/USDT:USDT", "BTCUSDT", "USDT", "perpetual", "trading"),
+            _catalog_entry("ETH/USDT:USDT", "ETHUSDT", "USDT", "perpetual", "trading"),
         ],
         observed_at=now,
     )
     btc_only = InstrumentCatalogSnapshot.from_entries(
-        [InstrumentCatalogEntry("BTC/USDT:USDT", "BTCUSDT", "USDT", "perpetual", "trading")],
+        [_catalog_entry("BTC/USDT:USDT", "BTCUSDT", "USDT", "perpetual", "trading")],
         observed_at=now + timedelta(minutes=5),
     )
 

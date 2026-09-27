@@ -10,12 +10,14 @@ from __future__ import annotations
 
 import json
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 from test_candidate_comparison import _candidate_into, _manifest
 
 from ohlryn.application.live.deploy import load_deploy_manifest
+from ohlryn.application.live.deploy_receipt import create_deploy_receipt
 from ohlryn.application.live.errors import LiveConfigError
 from ohlryn.application.live.rollout import build_rollback_plan
 from ohlryn.deployment import local_store
@@ -34,6 +36,17 @@ def _registry_entry(*, active_digest: str, retained_digests: list[str]) -> dict:
         ],
         "retired": [],
     }
+
+
+def _load_manifest(path: Path, store: Path):
+    manifest = load_deploy_manifest(path)
+    bot = replace(
+        manifest.bot("bot-a"),
+        config=path.parent / "docs" / "strategy-run.jsonc",
+        live=path.parent / "docs" / "live-a.jsonc",
+        candidate_root=store,
+    )
+    return replace(manifest, bots={"bot-a": bot})
 
 
 def _stub_remote(
@@ -79,7 +92,7 @@ def test_rollback_plan_checks_swaps_and_restarts_without_shipping(
     active = _candidate_into(store, tmp_path / "build-1", stake_amount=100.0)
     retained = _candidate_into(store, tmp_path / "build-2", stake_amount=200.0)
     manifest_path = _manifest(tmp_path, store, active)
-    manifest = load_deploy_manifest(manifest_path)
+    manifest = _load_manifest(manifest_path, tmp_path / "store")
 
     _stub_remote(
         monkeypatch,
@@ -116,7 +129,7 @@ def test_rollback_accepts_an_unambiguous_digest_prefix(
     active = _candidate_into(store, tmp_path / "build-1", stake_amount=100.0)
     retained = _candidate_into(store, tmp_path / "build-2", stake_amount=200.0)
     manifest_path = _manifest(tmp_path, store, active)
-    manifest = load_deploy_manifest(manifest_path)
+    manifest = _load_manifest(manifest_path, store)
 
     _stub_remote(
         monkeypatch,
@@ -131,6 +144,30 @@ def test_rollback_accepts_an_unambiguous_digest_prefix(
     assert plan.candidate_digest == retained["digest"]
 
 
+def test_rollback_receipt_does_not_require_the_retained_candidate_locally(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = tmp_path / "store"
+    active = _candidate_into(store, tmp_path / "build-1", stake_amount=100.0)
+    retained = _candidate_into(store, tmp_path / "build-2", stake_amount=200.0)
+    manifest_path = _manifest(tmp_path, store, active)
+    manifest = _load_manifest(manifest_path, store)
+    _stub_remote(
+        monkeypatch,
+        store,
+        registry_entry=_registry_entry(
+            active_digest=active["digest"], retained_digests=[retained["digest"]]
+        ),
+    )
+    plan = build_rollback_plan(manifest, "bot-a", to=retained["digest"])
+    local_store.candidate_path(store, retained["digest"]).unlink()
+
+    _path, receipt = create_deploy_receipt(tmp_path / "receipts", manifest, plan)
+
+    assert receipt["candidate_digest"] == retained["digest"]
+    assert receipt["verified_runs"] == {}
+
+
 def test_rollback_refuses_an_ambiguous_prefix(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -139,7 +176,7 @@ def test_rollback_refuses_an_ambiguous_prefix(
     retained_a = _candidate_into(store, tmp_path / "build-2", stake_amount=200.0)
     retained_b = _candidate_into(store, tmp_path / "build-3", stake_amount=300.0)
     manifest_path = _manifest(tmp_path, store, active)
-    manifest = load_deploy_manifest(manifest_path)
+    manifest = _load_manifest(manifest_path, store)
 
     _stub_remote(
         monkeypatch,
@@ -167,7 +204,7 @@ def test_rollback_refuses_a_digest_that_is_not_retained(
     store = tmp_path / "store"
     active = _candidate_into(store, tmp_path / "build-1", stake_amount=100.0)
     manifest_path = _manifest(tmp_path, store, active)
-    manifest = load_deploy_manifest(manifest_path)
+    manifest = _load_manifest(manifest_path, store)
 
     _stub_remote(
         monkeypatch,
@@ -193,7 +230,7 @@ def test_rollback_refuses_a_local_bot(tmp_path: Path, monkeypatch: pytest.Monkey
             }
         },
     )
-    manifest = load_deploy_manifest(manifest_path)
+    manifest = _load_manifest(manifest_path, tmp_path / "store")
 
     with pytest.raises(LiveConfigError, match="nothing to roll back"):
         build_rollback_plan(manifest, "bot-a", to="a" * 64)
@@ -205,7 +242,7 @@ def test_rollback_refuses_a_bot_never_deployed_to_its_server(
     store = tmp_path / "store"
     active = _candidate_into(store, tmp_path / "build-1", stake_amount=100.0)
     manifest_path = _manifest(tmp_path, store, active)
-    manifest = load_deploy_manifest(manifest_path)
+    manifest = _load_manifest(manifest_path, store)
 
     _stub_remote(monkeypatch, store, registry_entry=None)
 
@@ -214,26 +251,25 @@ def test_rollback_refuses_a_bot_never_deployed_to_its_server(
 
 
 def test_rollback_updates_the_local_ref_after_a_successful_run(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """The CLI path, not just plan construction: a successful ``--yes`` run
-    must leave the local store's ref pointed at the rolled-back digest, so
-    ``prune-candidates``/``candidate_comparison`` see it correctly afterward."""
-
     from ohlryn.cli import main
 
     store = tmp_path / "store"
     active = _candidate_into(store, tmp_path / "build-1", stake_amount=100.0)
     retained = _candidate_into(store, tmp_path / "build-2", stake_amount=200.0)
     manifest_path = _manifest(tmp_path, store, active)
+    manifest = _load_manifest(manifest_path, store)
     local_store.write_deploy_ref(store, "bot-a", active["digest"])
-
     _stub_remote(
         monkeypatch,
         store,
         registry_entry=_registry_entry(
             active_digest=active["digest"], retained_digests=[retained["digest"]]
         ),
+    )
+    monkeypatch.setattr(
+        "ohlryn.application.live.deploy.load_deploy_manifest", lambda _path: manifest
     )
 
     exit_code = main(
@@ -251,6 +287,6 @@ def test_rollback_updates_the_local_ref_after_a_successful_run(
 
     assert exit_code == 0
     assert local_store.read_deploy_refs(store)["bot-a"] == retained["digest"]
-    out = capsys.readouterr().out
-    assert "rolled back" in out
-    assert retained["digest"] in out
+    output = capsys.readouterr().out
+    assert "rolled back" in output
+    assert retained["digest"] in output

@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 from test_candidate_comparison import _candidate_into, _manifest
 
+from ohlryn.application.root import resolve_ohlryn_root
 from ohlryn.cli import main
 from ohlryn.deployment import local_store
 
@@ -36,7 +37,7 @@ def _stub_remote_registry(monkeypatch: pytest.MonkeyPatch, entries: dict[str, di
 def test_prune_candidates_removes_artifacts_no_bot_currently_deploys(
     tmp_path: Path, capsys, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    store = tmp_path / "store"
+    store = resolve_ohlryn_root("local").candidates
     old = _candidate_into(store, tmp_path / "build-1", stake_amount=100.0)
     active = _candidate_into(store, tmp_path / "build-2", stake_amount=200.0)
     for candidate in (old, active):

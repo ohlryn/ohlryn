@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
+from ohlryn.backtest.spec import InstrumentSpec, InstrumentType, SpecValidationError
 from ohlryn.live.models import TimeInForce
 from ohlryn.models.trade import OrderType
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,6 +27,31 @@ class InstrumentCatalogEntry:
     status: str
     order_types: frozenset[OrderType] = frozenset()
     time_in_force: frozenset[TimeInForce] = frozenset()
+    currency: str | None = None
+    settlement_currency: str | None = None
+    instrument_type: InstrumentType | str | None = None
+    multiplier: int | float | None = None
+
+    def instrument_spec(self) -> InstrumentSpec | None:
+        """Canonical live spec, or ``None`` when the venue row was incomplete."""
+
+        if (
+            self.currency is None
+            or self.settlement_currency is None
+            or self.instrument_type is None
+            or self.multiplier is None
+        ):
+            return None
+        try:
+            return InstrumentSpec(
+                id=self.instrument_id,
+                currency=self.currency,
+                settlement_currency=self.settlement_currency,
+                instrument_type=InstrumentType(self.instrument_type),
+                multiplier=self.multiplier,
+            )
+        except (ValueError, SpecValidationError):
+            return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,6 +97,14 @@ class InstrumentCatalogSnapshot:
                 "status": entry.status,
                 "order_types": sorted(value.value for value in entry.order_types),
                 "time_in_force": sorted(value.value for value in entry.time_in_force),
+                "currency": entry.currency,
+                "settlement_currency": entry.settlement_currency,
+                "instrument_type": (
+                    entry.instrument_type.value
+                    if isinstance(entry.instrument_type, InstrumentType)
+                    else entry.instrument_type
+                ),
+                "multiplier": entry.multiplier,
             }
             for entry in self.entries
         ]

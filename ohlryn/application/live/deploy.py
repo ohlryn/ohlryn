@@ -1,79 +1,51 @@
-"""Which bots run where, and who may look at them.
+"""Read the TOML placement manifest for standalone Ohlryn bots.
 
-A bot is stated by documents that say what it trades and which account it
-reaches. Neither says *where the process runs* or *who may watch it*, and for
-good reason: those change when the machine changes, not when the account does.
-Held in the same file they would multiply -- running one account on a second host
-would mean a second copy of that account's document, and a copy is something
-that can differ from the one a backtest verified.
-
-So they are stated here, once per deployment, beside the pair they point at:
-
-    strategy document   what is traded          (the backtest reads this)
-    live document       which account           (venue, runtime)
-    this manifest       where, and who looks    (server, serving, logging)
-
-**Nothing here reaches the bot spec.** A manifest cannot state a strategy, an
-account, a venue or a runtime. It names the documents that do, so the values a
-run trades on come from the files that were verified and from nowhere else.
-
-**Structural checks happen when this file is read; cross-document checks do
-not.** Whether two bots collide on a port is answerable from this file alone.
-Whether two bots share a runtime directory or an account is not -- it needs
-their documents, which on any one host may not all exist. `check_deployments`
-does those, and `live doctor` is where they are asked.
+The manifest names a strategy project, operator-owned account/environment
+files, monitor policy, and where each bot runs. Trading behavior stays in the
+strategy documents and is assembled into one generated bot document only when
+Ohlryn builds or starts that bot. Structural checks happen while parsing;
+cross-bot credential ownership checks happen in :func:`check_deployments`.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
+import stat
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any
 
 from ohlryn.application.live.bot_config import (
-    SCHEMA_VERSION,
     _closed,
-    _env_name,
     _object,
     _resolve,
     _text,
 )
 from ohlryn.application.live.documents import require_exact_schema_version
 from ohlryn.application.live.errors import LiveConfigError
-from ohlryn.application.root import SERVER_DEFAULT_ROOT
-from ohlryn.config import parse_jsonc
+from ohlryn.application.root import SERVER_DEFAULT_ROOT, OhlrynRootError, resolve_ohlryn_root
 
-_TOP_LEVEL_FIELDS = frozenset({"schema_version", "servers", "bots"})
+_TOP_LEVEL_FIELDS = frozenset({"schema_version", "repository", "monitor", "servers", "bots"})
+_MONITOR_FIELDS = frozenset({"host", "allow_origin"})
 _SERVER_FIELDS = frozenset({"host", "release_root", "service_user", "ohlryn", "root"})
 _BOT_FIELDS = frozenset(
     {
-        "config",
-        "live",
         "server",
-        "serving",
-        "logging",
+        "strategies",
+        "account",
+        "environment_file",
+        "monitor_port",
+        "notifications",
         "enabled",
-        "env_files",
-        "unit_name",
-        "sources",
-        "candidate_root",
-        "candidate_digest",
-        "capsule_build",
     }
 )
-_SERVING_FIELDS = frozenset(
-    {"id", "host", "port", "allow_origins", "auth", "operator_writes", "reference_directory"}
-)
-_AUTH_FIELDS = frozenset({"token_env", "username_env", "password_env"})
-_LOGGING_FIELDS = frozenset({"level"})
-_CAPSULE_BUILD_FIELDS = frozenset({"project", "source_roots", "strategy_wheel", "engine"})
-_ENGINE_BUILD_FIELDS = frozenset({"repository", "wheel", "git_ref"})
-_DIGEST_PATTERN = re.compile(r"[0-9a-f]{64}")
-
-#: Loopback. A console reachable from the network is a decision worth stating,
-#: not one to inherit from an omitted field.
-DEFAULT_SERVING_HOST = "127.0.0.1"
+DEPLOY_SCHEMA_VERSION = 2
+_CREDENTIAL_ENVS = {
+    "binance": ("BINANCE_API_KEY", "BINANCE_SECRET_KEY"),
+    "bybit": ("BYBIT_API_KEY", "BYBIT_SECRET_KEY"),
+}
 
 #: What the unit runs. A path because a deployment installs the engine into a
 #: virtualenv of its own; the bare name is right when it is on the service
@@ -93,10 +65,6 @@ DEFAULT_OHLRYN_EXECUTABLE = "ohlryn"
 #: ``<root>/runtime``, ``<root>/reference``, and ``<root>/data``.
 DEFAULT_ROOT = PurePosixPath(SERVER_DEFAULT_ROOT)
 
-#: Levels this accepts. Spelled out rather than handed to ``logging`` by name,
-#: which would accept any string and leave a typo silently meaning WARNING.
-LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
-
 
 @dataclass(frozen=True, slots=True)
 class ServingSettings:
@@ -111,6 +79,14 @@ class ServingSettings:
     password_env: str | None
     operator_writes: bool
     reference_directory: Path | None
+
+
+@dataclass(frozen=True, slots=True)
+class MonitorSettings:
+    """The common monitor endpoint policy for every bot in a manifest."""
+
+    host: str
+    allow_origins: tuple[str, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,39 +124,6 @@ class ServerSettings:
 
 
 @dataclass(frozen=True, slots=True)
-class EngineBuildSettings:
-    """Which Ohlryn build becomes a bot's capsule.
-
-    Either a repository to build a fresh wheel from, or an already-built
-    wheel to reuse -- always paired with the exact Git commit it names, the
-    same pairing ``EngineWheel``/``build_engine_wheel`` already require.
-    """
-
-    repository: Path | None
-    wheel: Path | None
-    git_ref: str
-
-
-@dataclass(frozen=True, slots=True)
-class CapsuleBuildSettings:
-    """How ``ohlryn build-candidate`` builds this bot's capsule.
-
-    Read only by that command, never by ``ohlryn deploy`` -- a bot may be
-    deploy-only, its candidate already built and published elsewhere, in
-    which case this is absent. ``source_roots``/``strategy_wheel`` mirror
-    ``build_capsule``'s own mutually-exclusive source declaration, both
-    resolved against ``project`` -- the strategy project's own root, holding
-    its ``pyproject.toml``/``uv.lock`` -- which is not necessarily where this
-    manifest's ``config``/``live`` documents happen to live.
-    """
-
-    project: Path
-    source_roots: tuple[str, ...]
-    strategy_wheel: Path | None
-    engine: EngineBuildSettings
-
-
-@dataclass(frozen=True, slots=True)
 class BotDeployment:
     """One bot: the documents it is, the machine it is on, and who watches it."""
 
@@ -198,19 +141,19 @@ class BotDeployment:
     env_files: tuple[Path, ...]
     unit_name: str
     sources: tuple[Path, ...]
-    #: A local content-addressed store (``local_store.py``'s layout) and the
-    #: one explicit decision this manifest states: which sealed candidate, by
-    #: its own digest, to deploy right now. Not a path to a capsule/candidate
-    #: pair -- every other path (which capsule, where its payload lives) is
-    #: derived from the candidate document itself, never typed by hand. Both
-    #: or neither, since one without the other names nothing.
+    #: A local content-addressed store (``local_store.py``'s layout). Candidate
+    #: identity is supplied by the candidate just built or by the deploy CLI,
+    #: never persisted in the placement manifest.
     candidate_root: Path | None
-    candidate_digest: str | None
-    #: How to build a new candidate for this bot, when this manifest is also
-    #: used with ``ohlryn build-candidate``. Independent of candidate_root/
-    #: candidate_digest: a bot can be build-capable without one being active
-    #: yet, or deploy-only with no build declaration at all.
-    capsule_build: CapsuleBuildSettings | None
+    #: Canonical strategy documents assembled into this bot at deploy time.
+    strategies: tuple[Path, ...] = ()
+    #: Operator-owned non-secret account declaration.
+    account: Path | None = None
+    #: Operator-owned secret environment file, resolved against the manifest.
+    environment_file: Path | None = None
+    monitor_port: int | None = None
+    notifications: str = "telegram"
+    repository: Path | None = None
 
     @property
     def is_local(self) -> bool:
@@ -220,7 +163,11 @@ class BotDeployment:
         runs on their own machine to see the same screen before shipping it.
         """
 
-        return self.server is None
+        return self.server in {None, "local"}
+
+    @property
+    def runtime_id(self) -> str:
+        return self.name.replace("_", "-")
 
 
 @dataclass(frozen=True, slots=True)
@@ -228,6 +175,8 @@ class DeployManifest:
     """Every bot one operator deploys, and the machines available to them."""
 
     path: Path
+    repository: Path
+    monitor: MonitorSettings
     servers: dict[str, ServerSettings]
     bots: dict[str, BotDeployment]
 
@@ -267,93 +216,99 @@ def load_deploy_manifest(path: Path) -> DeployManifest:
     """Read one deploy manifest, resolving its document paths against itself."""
 
     try:
-        text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeError) as exc:
+        with path.open("rb") as stream:
+            parsed = tomllib.load(stream)
+    except (OSError, UnicodeError, tomllib.TOMLDecodeError) as exc:
         raise LiveConfigError(f"cannot read deploy manifest {path}: {exc}") from exc
-    document = _object(parse_jsonc(text), "deploy manifest")
+    document = _object(parsed, "deploy manifest")
     _closed(document, _TOP_LEVEL_FIELDS, "deploy manifest")
     require_exact_schema_version(
         document.get("schema_version"),
-        expected=SCHEMA_VERSION,
+        expected=DEPLOY_SCHEMA_VERSION,
         label="deploy manifest",
         error=LiveConfigError,
     )
     root = path.parent.resolve()
+    repository = _resolve(root, _text(document.get("repository"), "deploy manifest repository"))
+    monitor = _read_monitor(document.get("monitor"))
     servers = {
         name: _read_server(name, value)
         for name, value in _object(document.get("servers", {}), "deploy manifest servers").items()
     }
+    if "local" in servers:
+        raise LiveConfigError("deploy manifest servers.local is reserved for local bots")
     declared = _object(document.get("bots"), "deploy manifest bots")
     if not declared:
         raise LiveConfigError("deploy manifest requires at least one bot")
-    bots = {name: _read_bot(name, value, root, servers) for name, value in declared.items()}
-    manifest = DeployManifest(path=path.resolve(), servers=servers, bots=bots)
+    bots = {
+        name: _read_bot(name, value, root, repository, monitor, servers)
+        for name, value in declared.items()
+    }
+    manifest = DeployManifest(
+        path=path.resolve(),
+        repository=repository,
+        monitor=monitor,
+        servers=servers,
+        bots=bots,
+    )
     _refuse_serving_collisions(manifest)
     return manifest
 
 
 def check_deployments(manifest: DeployManifest) -> list[str]:
-    """Every collision that needs the bots' own documents, as findings.
+    """Validate required environment values and reject shared API keys.
 
-    Three, and the third is the expensive one:
-
-    * **Two bots on one runtime directory.** ``flock`` already refuses the
-      second process, so this turns a startup failure into an answer before
-      anything is shipped.
-    * **Two bots on one environment file for credentials.** Two accounts whose
-      keys are read from the same variables are one account.
-    * **Two bots on one account.** This is the one nothing else can see. The
-      lock guards a *directory*, so two bots with different directories and the
-      same credentials both start, both believe they own the order book, and
-      both resubmit what the other placed. It is visible only here, because only
-      here are two bots named together.
-
-    Returned as findings rather than raised: a manifest may reference a document
-    that is not on this host, and a report that stopped at the first missing file
-    would answer nothing about the rest. Reading them all and saying what was
-    unreadable is the more useful answer.
+    Structural runtime-id and port collisions are rejected while parsing.
+    Account ownership needs the operator's account and environment files, so it
+    is reported here as findings without ever retaining or printing secret
+    values.
     """
 
-    from ohlryn.application.live.bot_config import (
-        _load_legacy_deploy_live_document,
-        load_bot_document,
-        read_venue,
-    )
-
     findings: list[str] = []
-    directories: dict[Path, str] = {}
-    accounts: dict[tuple[str, ...], str] = {}
+    accounts: dict[tuple[str, str], str] = {}
     for name in sorted(manifest.bots):
         bot = manifest.bots[name]
         if not bot.enabled:
             continue
         try:
-            document = load_bot_document(bot.config)
-            if bot.live is not None:
-                document = _load_legacy_deploy_live_document(bot.live)
-            runtime = _object(document.get("runtime"), f"bots.{name} runtime")
-            directory = _resolve(
-                (bot.live or bot.config).parent.resolve(),
-                _text(runtime.get("directory"), f"bots.{name} runtime.directory"),
-            )
-            credentials = tuple(sorted(read_venue(document).credential_envs.values()))
-        except LiveConfigError as exc:
+            exchange, _ = read_deploy_account(bot.account)
+            environment = read_deploy_environment(bot.environment_file)
+            credential_names = _CREDENTIAL_ENVS[exchange]
+            required_names = [*credential_names, "WEB_USERNAME", "WEB_PASSWORD"]
+            if bot.notifications != "none":
+                required_names.extend(["TELEGRAM_TOKEN", "TELEGRAM_CHAT_ID", "SERVER_NAME"])
+            missing = [name for name in required_names if not environment.get(name)]
+            if missing:
+                raise LiveConfigError(
+                    f"environment file requires {', '.join(missing)} for {exchange}"
+                )
+            api_key_name = credential_names[0]
+            api_key = environment.get(api_key_name)
+            assert api_key
+            identity = (exchange, hashlib.sha256(api_key.encode("utf-8")).hexdigest())
+        except (LiveConfigError, OSError, UnicodeError) as exc:
             findings.append(f"bots.{name}: {exc}")
             continue
-        first = directories.setdefault(directory, name)
-        if first != name:
-            findings.append(
-                f"bots.{name} and bots.{first} share the runtime directory {directory}; "
-                "the second process to start will be refused"
-            )
-        owner = accounts.setdefault(credentials, name)
+        owner = accounts.setdefault(identity, name)
         if owner != name:
             findings.append(
-                f"bots.{name} and bots.{owner} read the same credentials "
-                f"({', '.join(credentials)}); two processes on one account each believe "
-                "they own the order book"
+                f"bots.{name} and bots.{owner} use the same {exchange} API key; "
+                "one account may be owned by only one enabled bot"
             )
     return findings
+
+
+def _read_monitor(value: object) -> MonitorSettings:
+    monitor = _object(value, "deploy manifest monitor")
+    _closed(monitor, _MONITOR_FIELDS, "deploy manifest monitor")
+    raw_origins = _text(monitor.get("allow_origin"), "deploy manifest monitor.allow_origin")
+    origins = tuple(part.strip() for part in raw_origins.split(",") if part.strip())
+    if not origins:
+        raise LiveConfigError("deploy manifest monitor.allow_origin must name an origin")
+    return MonitorSettings(
+        host=_text(monitor.get("host"), "deploy manifest monitor.host"),
+        allow_origins=_read_origins(origins, "deploy manifest monitor.allow_origin"),
+    )
 
 
 def _read_server(name: str, value: object) -> ServerSettings:
@@ -402,192 +357,140 @@ def _read_server(name: str, value: object) -> ServerSettings:
 
 
 def _read_bot(
-    name: str, value: object, root: Path, servers: dict[str, ServerSettings]
+    name: str,
+    value: object,
+    root: Path,
+    repository: Path,
+    monitor: MonitorSettings,
+    servers: dict[str, ServerSettings],
 ) -> BotDeployment:
     label = f"deploy manifest bots.{name}"
     if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", name) is None:
         raise LiveConfigError(f"{label} name must be a systemd-safe bot name")
     bot = _object(value, label)
     _closed(bot, _BOT_FIELDS, label)
-    server = bot.get("server")
-    if server is not None:
-        server = _text(server, f"{label}.server")
-        if server not in servers:
-            known = ", ".join(sorted(servers)) or "none"
-            raise LiveConfigError(f"{label}.server {server!r} is not a declared server: {known}")
+    server = _text(bot.get("server"), f"{label}.server")
+    if server != "local" and server not in servers:
+        known = ", ".join(["local", *sorted(servers)])
+        raise LiveConfigError(f"{label}.server {server!r} is not a declared server: {known}")
     enabled = bot.get("enabled", True)
     if type(enabled) is not bool:
         raise LiveConfigError(f"{label}.enabled must be true or false")
-    unit_name = bot.get("unit_name", f"ohlryn-{name}.service")
-    allowed_units = {f"ohlryn-{name}.service", f"ohlryn-bot-{name}.service"}
-    if unit_name not in allowed_units:
+    strategies = tuple(
+        _resolve(repository, _text(entry, f"{label}.strategies[{index}]"))
+        for index, entry in enumerate(_as_list(bot.get("strategies"), f"{label}.strategies"))
+    )
+    monitor_port = bot.get("monitor_port")
+    if type(monitor_port) is not int or not 1 <= monitor_port <= 65535:
+        raise LiveConfigError(f"{label}.monitor_port must be a TCP port between 1 and 65535")
+    notifications = bot.get("notifications", "telegram")
+    if notifications not in {"telegram", "none"}:
+        raise LiveConfigError(f"{label}.notifications must be 'telegram' or 'none'")
+    environment_file = _resolve(
+        root, _text(bot.get("environment_file"), f"{label}.environment_file")
+    )
+    account = _resolve(root, _text(bot.get("account"), f"{label}.account"))
+    runtime_id = name.replace("_", "-")
+    try:
+        local_root = resolve_ohlryn_root("local")
+    except OhlrynRootError as exc:
+        raise LiveConfigError(str(exc)) from exc
+    try:
+        environment_digest = hashlib.sha256(environment_file.read_bytes()).hexdigest()
+    except OSError as exc:
         raise LiveConfigError(
-            f"{label}.unit_name must be one of {', '.join(sorted(allowed_units))}"
-        )
-    candidate_root = bot.get("candidate_root")
-    candidate_digest = bot.get("candidate_digest")
-    if candidate_digest is not None and candidate_root is None:
-        raise LiveConfigError(f"{label} needs candidate_root to look up candidate_digest in")
+            f"cannot read {label}.environment_file {environment_file}: {exc}"
+        ) from exc
+    installed_environment = (
+        environment_file
+        if server == "local"
+        else Path(str(servers[server].root / runtime_id / f"environment-{environment_digest}"))
+    )
     return BotDeployment(
         name=name,
-        config=_resolve(root, _text(bot.get("config"), f"{label}.config")),
-        live=(
-            None if bot.get("live") is None else _resolve(root, _text(bot["live"], f"{label}.live"))
-        ),
+        # The document does not exist until assembly. This deterministic name is
+        # both the local generated path and the payload name candidate building
+        # and rollout share. Tool output stays outside the operator's project.
+        config=local_root.bot_state(runtime_id) / f"{runtime_id}.json",
+        live=None,
         server=server,
-        serving=(None if bot.get("serving") is None else _read_serving(name, bot["serving"], root)),
-        log_level=_read_log_level(bot.get("logging"), f"{label}.logging"),
+        serving=ServingSettings(
+            id=runtime_id,
+            host=monitor.host,
+            port=monitor_port,
+            allow_origins=monitor.allow_origins,
+            token_env=None,
+            username_env="WEB_USERNAME",
+            password_env="WEB_PASSWORD",
+            operator_writes=False,
+            reference_directory=None,
+        ),
+        log_level=None,
         enabled=enabled,
-        env_files=_read_env_files(bot.get("env_files", ()), f"{label}.env_files"),
-        unit_name=unit_name,
-        sources=_read_sources(bot.get("sources", ()), root, f"{label}.sources"),
-        candidate_root=(
-            None
-            if candidate_root is None
-            else _resolve(root, _text(candidate_root, f"{label}.candidate_root"))
-        ),
-        candidate_digest=(
-            None
-            if candidate_digest is None
-            else _digest(candidate_digest, f"{label}.candidate_digest")
-        ),
-        capsule_build=(
-            None
-            if bot.get("capsule_build") is None
-            else _read_capsule_build(name, bot["capsule_build"], root)
-        ),
+        env_files=(installed_environment,),
+        unit_name=f"ohlryn-{runtime_id}.service",
+        sources=strategies,
+        candidate_root=local_root.candidates,
+        strategies=strategies,
+        account=account,
+        environment_file=environment_file,
+        monitor_port=monitor_port,
+        notifications=notifications,
+        repository=repository,
     )
 
 
-def _digest(value: object, label: str) -> str:
-    text = _text(value, label)
-    if _DIGEST_PATTERN.fullmatch(text) is None:
-        raise LiveConfigError(f"{label} must be a sha256 digest (64 lowercase hex characters)")
-    return text
+def read_deploy_account(path: Path | None) -> tuple[str, float]:
+    """Read the exact non-secret account document named by a bot."""
+
+    if path is None:
+        raise LiveConfigError("bot names no account file")
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise LiveConfigError(f"cannot read account file {path}: {exc}") from exc
+    account = _object(value, f"account file {path}")
+    _closed(account, frozenset({"exchange", "max_leverage"}), f"account file {path}")
+    exchange = _text(account.get("exchange"), f"account file {path}.exchange").lower()
+    if exchange not in _CREDENTIAL_ENVS:
+        raise LiveConfigError(
+            f"account file {path}.exchange must be one of {sorted(_CREDENTIAL_ENVS)}"
+        )
+    leverage = account.get("max_leverage")
+    if isinstance(leverage, bool) or not isinstance(leverage, (int, float)) or leverage <= 0:
+        raise LiveConfigError(f"account file {path}.max_leverage must be a number above zero")
+    return exchange, float(leverage)
 
 
-def _read_capsule_build(bot_name: str, value: object, root: Path) -> CapsuleBuildSettings:
-    label = f"deploy manifest bots.{bot_name}.capsule_build"
-    build = _object(value, label)
-    _closed(build, _CAPSULE_BUILD_FIELDS, label)
-    source_roots = build.get("source_roots")
-    strategy_wheel = build.get("strategy_wheel")
-    if (source_roots is None) == (strategy_wheel is None):
-        raise LiveConfigError(f"{label} needs exactly one of source_roots or strategy_wheel")
-    return CapsuleBuildSettings(
-        project=_resolve(root, _text(build.get("project"), f"{label}.project")),
-        source_roots=(
-            ()
-            if source_roots is None
-            else tuple(
-                _text(entry, f"{label}.source_roots[{index}]")
-                for index, entry in enumerate(_as_list(source_roots, f"{label}.source_roots"))
-            )
-        ),
-        strategy_wheel=(
-            None
-            if strategy_wheel is None
-            else _resolve(root, _text(strategy_wheel, f"{label}.strategy_wheel"))
-        ),
-        engine=_read_engine_build(bot_name, build.get("engine"), root),
-    )
+def read_deploy_environment(path: Path | None) -> dict[str, str]:
+    """Read the exact secret environment declaration named by a bot."""
 
-
-def _read_engine_build(bot_name: str, value: object, root: Path) -> EngineBuildSettings:
-    label = f"deploy manifest bots.{bot_name}.capsule_build.engine"
-    engine = _object(value, label)
-    _closed(engine, _ENGINE_BUILD_FIELDS, label)
-    repository = engine.get("repository")
-    wheel = engine.get("wheel")
-    if (repository is None) == (wheel is None):
-        raise LiveConfigError(f"{label} needs exactly one of repository or wheel")
-    return EngineBuildSettings(
-        repository=(
-            None if repository is None else _resolve(root, _text(repository, f"{label}.repository"))
-        ),
-        wheel=(None if wheel is None else _resolve(root, _text(wheel, f"{label}.wheel"))),
-        git_ref=_text(engine.get("git_ref"), f"{label}.git_ref"),
-    )
+    if path is None:
+        raise LiveConfigError("bot names no environment_file")
+    if path.is_symlink() or not path.is_file():
+        raise LiveConfigError(f"environment file {path} must be a regular file")
+    mode = stat.S_IMODE(path.stat().st_mode)
+    if mode != 0o600:
+        raise LiveConfigError(f"environment file {path} must have mode 0600, not {mode:04o}")
+    values: dict[str, str] = {}
+    for number, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        key, separator, value = line.partition("=")
+        if not separator or not key.strip():
+            raise LiveConfigError(f"environment file {path}:{number} must be NAME=value")
+        key = key.strip()
+        if key in values:
+            raise LiveConfigError(f"environment file {path} repeats {key}")
+        values[key] = value.strip().strip('"').strip("'")
+    return values
 
 
 def _as_list(value: object, label: str) -> list[object]:
     if not isinstance(value, (list, tuple)) or not value:
         raise LiveConfigError(f"{label} must be a non-empty array")
     return list(value)
-
-
-def _read_sources(value: object, root: Path, label: str) -> tuple[Path, ...]:
-    if not isinstance(value, (list, tuple)):
-        raise LiveConfigError(f"{label} must be an array of files or directories")
-    return tuple(
-        _resolve(root, _text(entry, f"{label}[{index}]")) for index, entry in enumerate(value)
-    )
-
-
-def _read_env_files(value: object, label: str) -> tuple[Path, ...]:
-    """Absolute paths on the target host, stated once each.
-
-    Absolute because the service manager resolves them, not this file, and a
-    relative path would be read against whatever directory systemd happened to
-    be in. Listed rather than single because the arrangement that keeps an
-    account's keys away from the console's is two files.
-    """
-
-    if not isinstance(value, (list, tuple)):
-        raise LiveConfigError(f"{label} must be an array of paths")
-    files = []
-    for index, entry in enumerate(value):
-        path = Path(_text(entry, f"{label}[{index}]"))
-        if not path.is_absolute():
-            raise LiveConfigError(f"{label}[{index}] must be an absolute path on the target host")
-        if path in files:
-            raise LiveConfigError(f"{label}[{index}] names {path} twice")
-        files.append(path)
-    return tuple(files)
-
-
-def _read_serving(bot_name: str, value: object, root: Path) -> ServingSettings:
-    label = f"deploy manifest bots.{bot_name}.serving"
-    serving = _object(value, label)
-    _closed(serving, _SERVING_FIELDS, label)
-    port = serving.get("port")
-    if type(port) is not int or not 1 <= port <= 65535:
-        raise LiveConfigError(f"{label}.port must be a TCP port between 1 and 65535")
-    auth = _object(serving.get("auth"), f"{label}.auth")
-    _closed(auth, _AUTH_FIELDS, f"{label}.auth")
-    token_env = _optional_env(auth, "token_env", f"{label}.auth")
-    username_env = _optional_env(auth, "username_env", f"{label}.auth")
-    password_env = _optional_env(auth, "password_env", f"{label}.auth")
-    # Both or neither: a username without a password is not half an operator,
-    # it is a surface nobody can sign in to that still refuses reads.
-    if bool(username_env) != bool(password_env):
-        raise LiveConfigError(f"{label}.auth needs username_env and password_env together")
-    # A served API with no credentials at all is not a lighter deployment, it is
-    # an open one. Required rather than defaulted, because a default here would
-    # be a protection that is absent exactly where nobody looked.
-    if token_env is None and username_env is None:
-        raise LiveConfigError(f"{label}.auth requires token_env or username_env and password_env")
-    operator_writes = serving.get("operator_writes", False)
-    if type(operator_writes) is not bool:
-        raise LiveConfigError(f"{label}.operator_writes must be true or false")
-    reference_directory = serving.get("reference_directory")
-    return ServingSettings(
-        # Defaults to the bot's own name. Naming it twice is one more thing two
-        # files can disagree about, for a value the manifest already holds.
-        id=_text(serving.get("id", bot_name), f"{label}.id"),
-        host=_text(serving.get("host", DEFAULT_SERVING_HOST), f"{label}.host"),
-        port=port,
-        allow_origins=_read_origins(serving.get("allow_origins", ()), f"{label}.allow_origins"),
-        token_env=token_env,
-        username_env=username_env,
-        password_env=password_env,
-        operator_writes=operator_writes,
-        reference_directory=(
-            None
-            if reference_directory is None
-            else _resolve(root, _text(reference_directory, f"{label}.reference_directory"))
-        ),
-    )
 
 
 def _read_origins(value: object, label: str) -> tuple[str, ...]:
@@ -604,24 +507,6 @@ def _read_origins(value: object, label: str) -> tuple[str, ...]:
     return tuple(origins)
 
 
-def _read_log_level(value: object, label: str) -> str | None:
-    if value is None:
-        return None
-    logging_block = _object(value, label)
-    _closed(logging_block, _LOGGING_FIELDS, label)
-    if "level" not in logging_block:
-        return None
-    level = _text(logging_block["level"], f"{label}.level")
-    if level not in LOG_LEVELS:
-        raise LiveConfigError(f"{label}.level must be one of {list(LOG_LEVELS)}")
-    return level
-
-
-def _optional_env(auth: dict[str, Any], field: str, label: str) -> str | None:
-    value = auth.get(field)
-    return None if value is None else _env_name(value, f"{label}.{field}")
-
-
 def _refuse_serving_collisions(manifest: DeployManifest) -> None:
     """Two bots on one machine cannot answer on the same port.
 
@@ -631,14 +516,25 @@ def _refuse_serving_collisions(manifest: DeployManifest) -> None:
     """
 
     seen: dict[tuple[str | None, int], str] = {}
+    runtimes: dict[tuple[str | None, str], str] = {}
     for name in sorted(manifest.bots):
         bot = manifest.bots[name]
-        if bot.serving is None or not bot.enabled:
+        if not bot.enabled:
+            continue
+        runtime_key = (bot.server, bot.runtime_id)
+        first_runtime = runtimes.get(runtime_key)
+        if first_runtime is not None:
+            raise LiveConfigError(
+                f"deploy manifest bots.{name} and bots.{first_runtime} resolve to the same "
+                f"runtime id {bot.runtime_id!r} on server {bot.server!r}"
+            )
+        runtimes[runtime_key] = name
+        if bot.serving is None:
             continue
         key = (bot.server, bot.serving.port)
         first = seen.get(key)
         if first is not None:
-            where = "this machine" if bot.server is None else f"server {bot.server}"
+            where = "this machine" if bot.is_local else f"server {bot.server}"
             raise LiveConfigError(
                 f"deploy manifest bots.{name} serves port {bot.serving.port} on {where}, "
                 f"which bots.{first} already serves"
@@ -649,14 +545,12 @@ def _refuse_serving_collisions(manifest: DeployManifest) -> None:
 __all__ = [
     "DEFAULT_OHLRYN_EXECUTABLE",
     "DEFAULT_ROOT",
-    "DEFAULT_SERVING_HOST",
-    "LOG_LEVELS",
     "BotDeployment",
-    "CapsuleBuildSettings",
     "DeployManifest",
-    "EngineBuildSettings",
+    "MonitorSettings",
     "ServerSettings",
     "ServingSettings",
     "check_deployments",
     "load_deploy_manifest",
+    "read_deploy_environment",
 ]

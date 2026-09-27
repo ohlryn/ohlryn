@@ -15,29 +15,46 @@ from uuid import uuid4
 from ohlryn.application.live.deploy import DeployManifest
 from ohlryn.application.live.rollout import DeployPlan
 from ohlryn.config import parse_jsonc
+from ohlryn.deployment import local_store
 
 
-def _verified_runs(manifest: DeployManifest, name: str) -> dict[str, str]:
-    # For a candidate deploy, this still reads the manifest's local bot.config/
-    # bot.live rather than the capsule's embedded documents -- a known gap: it
-    # assumes the operator's local copies are byte-identical to what the
-    # capsule embeds, which nothing here enforces.
+def _verified_runs(
+    manifest: DeployManifest, name: str, candidate_digest: str | None
+) -> dict[str, str]:
+    """Read verification pointers from the exact document being deployed."""
+
     bot = manifest.bot(name)
+    if candidate_digest is not None:
+        if bot.candidate_root is None:
+            return {}
+        try:
+            candidate = local_store.read_candidate(bot.candidate_root, candidate_digest)
+        except (OSError, UnicodeError, ValueError):
+            # A rollback is intentionally driven by the remote registry and may
+            # name a retained candidate no longer present on this workstation.
+            return {}
+        capsule_digest = candidate["capsule"]["digest"]
+        source = (
+            local_store.capsule_directory(bot.candidate_root, capsule_digest)
+            / "payload"
+            / bot.config.name
+        )
+    else:
+        source = bot.config
+    document = parse_jsonc(source.read_text(encoding="utf-8"))
+    if not isinstance(document, dict):
+        return {}
+    strategies = document.get("strategies")
+    if not isinstance(strategies, list):
+        return {}
     runs: dict[str, str] = {}
-    for source in (bot.config, bot.live):
-        if source is None:
+    for entry in strategies:
+        if not isinstance(entry, dict) or not isinstance(entry.get("id"), str):
             continue
-        document = parse_jsonc(source.read_text(encoding="utf-8"))
-        if not isinstance(document, dict):
-            continue
-        strategies = document.get("strategies")
-        if not isinstance(strategies, list):
-            continue
-        for entry in strategies:
-            if isinstance(entry, dict) and isinstance(entry.get("id"), str):
-                run = entry.get("verified_run")
-                if isinstance(run, str):
-                    runs[entry["id"]] = run
+        live = entry.get("live")
+        run = live.get("verified_run") if isinstance(live, dict) else entry.get("verified_run")
+        if isinstance(run, str):
+            runs[entry["id"]] = run
     return runs
 
 
@@ -77,8 +94,8 @@ def create_deploy_receipt(
         "environment_files": {
             entry.target.as_posix(): entry.sha256 for entry in plan.environment_files
         },
-        "verified_runs": _verified_runs(manifest, plan.bot),
-        "rollback_unit": f"/etc/systemd/system/{plan.unit_name}.before-{plan.bundle.digest}",
+        "verified_runs": _verified_runs(manifest, plan.bot, plan.candidate_digest),
+        "rollback_unit": f"/etc/systemd/system/{plan.unit_name}.before",
         "planned_steps": [step.label for step in plan.steps],
         "status": "planned",
         "created_at": datetime.now(UTC).isoformat(),

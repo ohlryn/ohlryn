@@ -11,12 +11,10 @@ import subprocess
 import sys
 from pathlib import Path
 
-import pytest
 from _bot_configs import SERVING, with_strategy, write_bot, write_manifest, write_split_bot
 from _safety_state import raw_safety_state, safety_state
 
 from ohlryn.cli import main
-from ohlryn.server.deployment import CredentialMissing
 
 _DEMO_PLUGIN = '''
 """An in-process venue and strategy, for a run that must not reach a network."""
@@ -54,8 +52,28 @@ class DemoVenue(IExchange):
     def get_price_precision(self, symbol): return 2
     def get_instrument_catalog(self):
         return InstrumentCatalogSnapshot.from_entries([
-            InstrumentCatalogEntry("BTC/USDT:USDT", "BTCUSDT", "USDT", "perpetual", "trading"),
-            InstrumentCatalogEntry("ETH/USDT:USDT", "ETHUSDT", "USDT", "perpetual", "trading"),
+            InstrumentCatalogEntry(
+                "BTC/USDT:USDT",
+                "BTCUSDT",
+                "USDT",
+                "perpetual",
+                "trading",
+                currency="BTC",
+                settlement_currency="USDT",
+                instrument_type="perpetual",
+                multiplier=1,
+            ),
+            InstrumentCatalogEntry(
+                "ETH/USDT:USDT",
+                "ETHUSDT",
+                "USDT",
+                "perpetual",
+                "trading",
+                currency="ETH",
+                settlement_currency="USDT",
+                instrument_type="perpetual",
+                multiplier=1,
+            ),
         ], observed_at=datetime(2026, 9, 1, tzinfo=UTC))
     def supported_time_in_force(self, order_type):
         return frozenset({TimeInForce.GTC}) if order_type is OrderType.LIMIT else frozenset()
@@ -226,89 +244,6 @@ def _deployed(tmp_path: Path, **serving) -> Path:
     )
 
 
-def test_live_run_serves_the_screen_the_manifest_asks_for(tmp_path: Path, monkeypatch) -> None:
-    """A1 -- 매니페스트와 봇 이름만으로 봇이 뜨고 화면이 붙는다.
-
-    설정값 플래그가 하나도 없다. 포트·origin·토큰 env 이름이 모두 문서에 있다.
-    """
-
-    monkeypatch.setenv("OHLRYN_DEMO_API_KEY", "demo-key")
-    monkeypatch.setenv("OHLRYN_DEMO_SECRET_KEY", "demo-secret")
-    monkeypatch.setenv("OHLRYN_CONSOLE_TOKEN", "console-token-value-32-chars-long")
-    manifest = _deployed(tmp_path)
-
-    served: list[object] = []
-
-    class _Recording:
-        """Stands in for the transport, so the test needs no socket."""
-
-        def __init__(self, app, *, host, port):
-            served.append((app, host, port))
-
-        async def serve(self) -> None:
-            return None
-
-    monkeypatch.setattr("ohlryn.server.service.ApiService", _Recording)
-
-    exit_code = main(
-        ["live", "run", "--deploy", str(manifest), "--bot", "bot-a", "--max-ticks", "1"]
-    )
-
-    assert exit_code == 0
-    assert len(served) == 1
-    app, host, port = served[0]
-    assert (host, port) == ("127.0.0.1", 8014)
-    # 엔진의 관측 API 와 화면의 읽기 라우트가 둘 다 한 앱에 있다 -- 한 프로세스가
-    # 자기 API 와 자기 화면을 서빙한다는 것이 이 작업의 목적이다.
-    #
-    # 스키마에 대고 묻는다. `app.routes` 는 FastAPI 의 내부 표현이고, 0.141 부터
-    # `include_router` 가 라우트를 펼쳐 담는 대신 경로가 없는 중첩 노드 하나로
-    # 담는다. 그 노드를 헤집으면 이 단언은 다음 번 내부 변경에 또 깨진다.
-    paths = set(app.openapi()["paths"])
-    assert "/api/v1/snapshot" in paths
-    assert any(path.startswith("/api/v1/console/") for path in paths)
-
-
-def test_a_screen_that_cannot_be_served_stops_the_run_before_it_trades(
-    tmp_path: Path, monkeypatch, capsys
-) -> None:
-    """serving 을 적었는데 포트를 못 잡으면 거래를 시작하지 않는다.
-
-    "화면 없이 거래만" 은 serving 블록을 빼는 것으로 이미 말할 수 있으므로,
-    적었다는 것은 화면도 필요하다고 말한 것이다. 못 지키면 조용히 다른 쪽이
-    되는 대신 거절한다 -- 아무도 볼 수 없는 채로 도는 봇은 그 로그를 읽는
-    수단까지 같이 죽어 있다.
-    """
-
-    import socket
-
-    monkeypatch.setenv("OHLRYN_DEMO_API_KEY", "a-long-enough-demo-key")
-    monkeypatch.setenv("OHLRYN_DEMO_SECRET_KEY", "a-long-enough-demo-secret")
-    monkeypatch.setenv("OHLRYN_CONSOLE_TOKEN", "console-token-value-32-chars-long")
-    holder = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    holder.bind(("127.0.0.1", 0))
-    holder.listen(1)
-    try:
-        manifest = _deployed(tmp_path, host="127.0.0.1", port=holder.getsockname()[1])
-
-        # max-ticks 는 상한일 뿐이다 -- 올바른 동작은 틱을 하나도 돌지 않는다.
-        # 없으면 이 테스트가 실패해야 할 자리에서 영원히 매달린다.
-        exit_code = main(
-            ["live", "run", "--deploy", str(manifest), "--bot", "bot-a", "--max-ticks", "1"]
-        )
-
-        captured = capsys.readouterr()
-    finally:
-        holder.close()
-
-    assert exit_code == 2
-    assert "could not take 127.0.0.1:" in captured.err
-    # 틱이 돌지 않았다는 증거: 실행이 자기 시작을 알리는 줄이 없다.
-    assert "live run started" not in captured.out + captured.err
-    # 원장도 열리지 않았다 -- 런타임 디렉터리를 잡기 전에 거절했다.
-    assert not (tmp_path / "runtime" / "trades.db").exists()
-
-
 def test_live_run_without_a_manifest_serves_nothing(tmp_path: Path, monkeypatch) -> None:
     """서빙은 요청해야 생긴다 -- --config 하나로 돌던 실행이 갑자기 포트를 열지 않는다."""
 
@@ -322,20 +257,6 @@ def test_live_run_without_a_manifest_serves_nothing(tmp_path: Path, monkeypatch)
     monkeypatch.setattr("ohlryn.server.service.ApiService", _refuse)
 
     assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
-
-
-def test_a_credential_the_environment_does_not_hold_refuses_before_serving(
-    tmp_path: Path, monkeypatch
-) -> None:
-    """변수가 비어 있어서 인증 없이 떠버리는 것은 아무도 눈치채지 못하는 실패다."""
-
-    monkeypatch.setenv("OHLRYN_DEMO_API_KEY", "demo-key")
-    monkeypatch.setenv("OHLRYN_DEMO_SECRET_KEY", "demo-secret")
-    monkeypatch.delenv("OHLRYN_CONSOLE_TOKEN", raising=False)
-    manifest = _deployed(tmp_path)
-
-    with pytest.raises(CredentialMissing, match="OHLRYN_CONSOLE_TOKEN"):
-        main(["live", "run", "--deploy", str(manifest), "--bot", "bot-a", "--max-ticks", "1"])
 
 
 def test_the_manifest_and_the_flags_are_not_mixed(tmp_path: Path, capsys) -> None:
@@ -352,9 +273,6 @@ def test_the_manifest_and_the_flags_are_not_mixed(tmp_path: Path, capsys) -> Non
 
     assert main(["live", "run", "--deploy", str(manifest)]) == 2
     assert "needs --bot" in capsys.readouterr().err
-
-    assert main(["live", "run", "--bot", "bot-a"]) == 2
-    assert "pass --deploy too" in capsys.readouterr().err
 
     assert main(["live", "run"]) == 2
     assert "--config, or --deploy with --bot" in capsys.readouterr().err
@@ -388,14 +306,34 @@ def test_live_doctor_answers_for_a_whole_manifest(tmp_path: Path, capsys) -> Non
             "bot-b": {"config": strategy.name, "live": "deploy/live-b.jsonc"},
         },
     )
+    (tmp_path / "bot-b.env").write_bytes((tmp_path / "bot-a.env").read_bytes())
 
     assert main(["live", "doctor", "--deploy", str(manifest)]) == 1
 
     out = capsys.readouterr().out
-    assert "bot bot-a: local, 127.0.0.1:8014" in out
-    assert "bot bot-b: local, no screen" in out
-    assert "read the same credentials" in out
+    assert "bot bot-a: local, 127.0.0.1:8010" in out
+    assert "bot bot-b: local, 127.0.0.1:8011" in out
+    assert "same binance API key" in out
     assert "status: error" in out
+
+
+def test_live_run_from_manifest_refuses_a_cross_bot_account_collision(
+    tmp_path: Path, capsys
+) -> None:
+    strategy, _live = _offline_split_run(tmp_path)
+    manifest = write_manifest(
+        tmp_path,
+        bots={
+            "bot-a": {"config": strategy.name},
+            "bot-b": {"config": strategy.name},
+        },
+    )
+    (tmp_path / "bot-b.env").write_bytes((tmp_path / "bot-a.env").read_bytes())
+
+    assert main(["live", "run", "--deploy", str(manifest), "--bot", "bot-a"]) == 2
+    error = capsys.readouterr().err
+    assert "same binance API key" in error
+    assert "bot-a-key" not in error
 
 
 def test_live_safety_refuses_the_pair_live_run_would_refuse(tmp_path: Path) -> None:

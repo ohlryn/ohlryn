@@ -85,6 +85,7 @@ from ohlryn.backtest.execution import (
     resolve_take_profit_fill_price,
 )
 from ohlryn.backtest.schedule import ParameterSchedule, ParameterScheduleCursor
+from ohlryn.backtest.spec import InstrumentSpec
 from ohlryn.calendar import TradingCalendar, get_calendar, is_order_eligible
 from ohlryn.data import CandleFrame, LiveCandleProvider, parse_timeframe
 from ohlryn.live import (
@@ -265,6 +266,7 @@ class LiveStrategyDriver:
         # two would stop predicting each other for a reason no reader would
         # find in the strategy.
         self._instrument_ids = tuple(sorted(instrument_ids))
+        self._instrument_specs: dict[str, InstrumentSpec] = {}
         self._instrument_universe = instrument_universe
         self._universe_snapshot_identity: str | None = None
         self._universe_refresh_at: datetime | None = None
@@ -1250,6 +1252,12 @@ class LiveStrategyDriver:
 
         return self._instrument_ids
 
+    @property
+    def instrument_specs(self) -> Mapping[str, InstrumentSpec]:
+        """Canonical specs retained from the latest dynamic catalog snapshot."""
+
+        return MappingProxyType(dict(self._instrument_specs))
+
     def capital_observation(self) -> dict[str, Any]:
         """The sizing baseline's amount and provenance, independent of analysis rows."""
         return {
@@ -1470,7 +1478,9 @@ class LiveStrategyDriver:
         if universe is None:
             return self._instrument_ids
         previous_instrument_ids = self._instrument_ids
+        previous_specs = self._instrument_specs
         resolved = universe.resolve(snapshot)
+        catalog_specs = dict(zip(resolved.instrument_ids, resolved.instrument_specs, strict=True))
         selected = set(resolved.instrument_ids)
         if context is not None:
             for instrument_id in previous_instrument_ids:
@@ -1481,6 +1491,12 @@ class LiveStrategyDriver:
                 ):
                     selected.add(instrument_id)
         self._instrument_ids = tuple(sorted(selected))
+        self._instrument_specs = {
+            instrument_id: spec
+            for instrument_id in self._instrument_ids
+            if (spec := catalog_specs.get(instrument_id, previous_specs.get(instrument_id)))
+            is not None
+        }
         self._strategy_by_instrument = {
             instrument_id: self._override_strategies.get(instrument_id, self._default_strategy)
             for instrument_id in self._instrument_ids

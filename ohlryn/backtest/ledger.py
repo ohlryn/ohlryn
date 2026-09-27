@@ -244,6 +244,7 @@ class AccountLedger:
         for value in _require_sequence(instruments, "account ledger instruments"):
             self.register_instrument(value)
         self._cost_model = cost_model
+        self._position_cost_models: dict[str, CostModelSpec] = {}
         self._cash: int | float = account.initial_cash
         self._open: dict[str, PositionState] = {}
         self._fills: list[FillEvent] = []
@@ -290,6 +291,7 @@ class AccountLedger:
         stop_loss: int | float | None = None,
         take_profit: int | float | None = None,
         leverage: int | float = 1,
+        cost_model: CostModelSpec | None = None,
     ) -> FillEvent:
         """Fill one market entry, apply its cash effect, and record cost events."""
 
@@ -319,8 +321,16 @@ class AccountLedger:
                 raise SpecValidationError("cash margin rejects short entry")
             if not self._margin.short_enabled:
                 raise SpecValidationError("short entry requires short_enabled margin")
+        selected_cost_model = self._cost_model if cost_model is None else cost_model
+        if type(selected_cost_model) is not CostModelSpec:
+            raise SpecValidationError("ledger fill cost_model must be an exact CostModelSpec")
+        if selected_cost_model.funding.enabled and self._margin.policy is MarginPolicy.CASH:
+            raise SpecValidationError(
+                "funding application is unsupported by the cash account ledger; "
+                "enabled funding requires isolated margin"
+            )
         fill_cost = calculate_fill_cost(
-            self._cost_model,
+            selected_cost_model,
             reference_price=reference_price,
             quantity=quantity,
             multiplier=instrument.contract_size,
@@ -361,6 +371,7 @@ class AccountLedger:
             leverage=leverage,
             margin=margin,
         )
+        self._position_cost_models[position_id] = selected_cost_model
         self._fills.append(fill)
         return fill
 
@@ -391,7 +402,7 @@ class AccountLedger:
             raise SpecValidationError(f"unknown open ledger position_id: {position_id}")
         instrument = self._instruments[position.instrument_id]
         fill_cost = calculate_fill_cost(
-            self._cost_model,
+            self._position_cost_models[position_id],
             reference_price=reference_price,
             quantity=quantity,
             multiplier=instrument.contract_size,
@@ -491,7 +502,7 @@ class AccountLedger:
             )
         instrument = self._instruments[position.instrument_id]
         fill_cost = calculate_fill_cost(
-            self._cost_model,
+            self._position_cost_models[position_id],
             reference_price=reference_price,
             quantity=quantity,
             multiplier=instrument.contract_size,
@@ -574,7 +585,7 @@ class AccountLedger:
             raise SpecValidationError(f"unknown open ledger position_id: {position_id}")
         instrument = self._instruments[position.instrument_id]
         fill_cost = calculate_fill_cost(
-            self._cost_model,
+            self._position_cost_models[position_id],
             reference_price=reference_price,
             quantity=position.quantity,
             multiplier=instrument.contract_size,
@@ -645,6 +656,7 @@ class AccountLedger:
         self._record_fill_costs(fill, stage="exit")
         self._cash = self._cash + fill.cash_delta
         del self._open[position_id]
+        del self._position_cost_models[position_id]
         self._fills.append(fill)
         self._trades.append(trade)
         return fill, trade

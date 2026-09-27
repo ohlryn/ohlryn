@@ -17,16 +17,14 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from _deployment_fixtures import commit, project, run, wheel
+from _deployment_fixtures import commit, run
 
-from ohlryn.application.live.build_candidate import _resolve_engine, build_candidate_for_bot
-from ohlryn.application.live.deploy import (
-    BotDeployment,
-    CapsuleBuildSettings,
-    EngineBuildSettings,
+from ohlryn.application.live.build_candidate import (
+    _resolve_project_engine,
+    build_candidate_for_bot,
 )
+from ohlryn.application.live.deploy import BotDeployment
 from ohlryn.application.live.errors import LiveConfigError
-from ohlryn.deployment.builder import EngineWheel
 
 
 def _bot(tmp_path: Path, **overrides) -> BotDeployment:
@@ -42,79 +40,28 @@ def _bot(tmp_path: Path, **overrides) -> BotDeployment:
         "unit_name": "ohlryn-bot-a.service",
         "sources": (),
         "candidate_root": None,
-        "candidate_digest": None,
-        "capsule_build": None,
     }
     defaults.update(overrides)
     return BotDeployment(**defaults)
 
 
-def test_build_candidate_refuses_a_bot_with_no_build_declaration(tmp_path: Path) -> None:
+def test_build_candidate_refuses_a_bot_with_no_repository(tmp_path: Path) -> None:
     bot = _bot(tmp_path, candidate_root=tmp_path / "store")
 
-    with pytest.raises(LiveConfigError, match="no capsule_build"):
+    with pytest.raises(LiveConfigError, match="no repository"):
         build_candidate_for_bot(bot, server=None)
 
 
 def test_build_candidate_refuses_a_bot_with_no_candidate_root(tmp_path: Path) -> None:
-    build = CapsuleBuildSettings(
-        project=tmp_path,
-        source_roots=("src",),
-        strategy_wheel=None,
-        engine=EngineBuildSettings(
-            repository=None, wheel=tmp_path / "ohlryn.whl", git_ref="a" * 40
-        ),
-    )
-    bot = _bot(tmp_path, capsule_build=build)
+    bot = _bot(tmp_path, repository=tmp_path)
 
     with pytest.raises(LiveConfigError, match="no candidate_root"):
         build_candidate_for_bot(bot, server=None)
 
 
-def test_build_candidate_refuses_when_bot_config_disagrees_with_the_built_document(
+def test_resolve_project_engine_builds_the_exact_git_revision_from_uv_lock(
     tmp_path: Path,
 ) -> None:
-    """``build.project`` is not necessarily where ``bot.config``/``bot.live``
-    live -- if the same-named document there disagrees, embedding it anyway
-    would silently ship a document nobody reviewed under that name, exactly
-    the wrong-account risk an earlier review already fixed once for the
-    deploy side alone."""
-
-    engine = EngineWheel.from_path(wheel(tmp_path / "engine"), git_ref="a" * 40)
-    strategy = wheel(tmp_path / "strategy", "external", name="sample_strategy", version="1.0.0")
-    build_project = project(tmp_path / "project", engine.path)
-    # `project()` already writes strategy.json = {"fixture": true}.
-    build = CapsuleBuildSettings(
-        project=build_project,
-        source_roots=(),
-        strategy_wheel=strategy,
-        engine=EngineBuildSettings(repository=None, wheel=engine.path, git_ref="a" * 40),
-    )
-    outside_config = tmp_path / "docs" / "strategy.json"
-    outside_config.parent.mkdir()
-    outside_config.write_text('{"different": true}\n', encoding="utf-8")
-    bot = _bot(
-        tmp_path,
-        capsule_build=build,
-        candidate_root=tmp_path / "store",
-        config=outside_config,
-    )
-
-    with pytest.raises(LiveConfigError, match="strategy.json"):
-        build_candidate_for_bot(bot, server=None)
-
-
-def test_resolve_engine_reuses_an_existing_wheel(tmp_path: Path) -> None:
-    wheel_path = wheel(tmp_path / "engine")
-    settings = EngineBuildSettings(repository=None, wheel=wheel_path, git_ref="a" * 40)
-
-    engine = _resolve_engine(settings, tmp_path / "unused")
-
-    assert engine.path == wheel_path
-    assert engine.git_ref == "a" * 40
-
-
-def test_resolve_engine_builds_a_fresh_wheel_from_a_repository(tmp_path: Path) -> None:
     repository = tmp_path / "engine-repo"
     repository.mkdir()
     run("git", "init", "-q", repository)
@@ -124,23 +71,32 @@ def test_resolve_engine_builds_a_fresh_wheel_from_a_repository(tmp_path: Path) -
         '[tool.hatch.build.targets.wheel]\npackages=["ohlryn_stub"]\n'
     )
     (repository / "ohlryn_stub").mkdir()
-    (repository / "ohlryn_stub" / "__init__.py").write_text("LABEL = 'engine-repo'\n")
+    (repository / "ohlryn_stub" / "__init__.py").write_text("LABEL = 'locked-engine'\n")
     revision = commit(repository)
-
-    engine = _resolve_engine(
-        EngineBuildSettings(repository=repository, wheel=None, git_ref=revision),
-        tmp_path / "built",
+    project_root = tmp_path / "project"
+    project_root.mkdir()
+    (project_root / "uv.lock").write_text(
+        'version = 1\nrevision = 3\nrequires-python = ">=3.12"\n\n'
+        '[[package]]\nname = "ohlryn"\nversion = "0.0.1a0"\n'
+        f'source = {{ git = "file://{repository}#{revision}" }}\n',
+        encoding="utf-8",
     )
+
+    engine = _resolve_project_engine(project_root, tmp_path / "built")
 
     assert engine.git_ref == revision
     assert engine.path.name.startswith("ohlryn-0.0.1a0-")
 
 
-def test_resolve_engine_refuses_when_neither_repository_nor_wheel_is_given() -> None:
-    settings = EngineBuildSettings(repository=None, wheel=None, git_ref="a" * 40)
+def test_resolve_project_engine_requires_a_full_commit_pin(tmp_path: Path) -> None:
+    (tmp_path / "uv.lock").write_text(
+        '[[package]]\nname = "ohlryn"\nversion = "0.0.1a0"\n'
+        'source = { git = "https://example.invalid/ohlryn.git#main" }\n',
+        encoding="utf-8",
+    )
 
-    with pytest.raises(AssertionError):
-        _resolve_engine(settings, Path("/unused"))
+    with pytest.raises(LiveConfigError, match="full Git commit"):
+        _resolve_project_engine(tmp_path, tmp_path / "built")
 
 
 def test_only_run_directory_ignores_the_backtest_artifact_lock_file(tmp_path: Path) -> None:

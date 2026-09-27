@@ -1,0 +1,885 @@
+{
+  "kind": "synthetic-reference-migration-regression",
+  "schema_version": 1,
+  "instances": [
+    {
+      "bot": "bot-01",
+      "serving_id": "bot-01",
+      "venue": {
+        "exchange": "binance",
+        "market": "futures",
+        "position_mode": "one-way"
+      },
+      "strategy": {
+        "id": "strategy-01",
+        "class_name": "SyntheticStrategy01",
+        "data_requirements": {
+          "primary_timeframe": "1h",
+          "informative_timeframes": [],
+          "required_history_bars": 100,
+          "event_timing": "closed-candle-only"
+        },
+        "calendar": "always_open",
+        "strategy_params": {
+          "window": 11
+        },
+        "instruments": [
+          "ASSET0101/USDT:USDT"
+        ],
+        "capital_weight": 1
+      },
+      "legacy": {
+        "exchange": "bybit",
+        "strategy_name": "SyntheticStrategy01",
+        "strategy_params": {
+          "window": 11
+        },
+        "pairs": [
+          "ASSET0101/USDT:USDT"
+        ],
+        "timeframe": "1h"
+      },
+      "expected_mismatches": [
+        "venue"
+      ]
+    },
+    {
+      "bot": "bot-01",
+      "serving_id": "bot-01",
+      "venue": {
+        "exchange": "binance",
+        "market": "futures",
+        "position_mode": "one-way"
+      },
+      "strategy": {
+        "id": "strategy-02",
+        "class_name": "SyntheticStrategy02",
+        "data_requirements": {
+          "primary_timeframe": "15m",
+          "informative_timeframes": [],
+          "required_history_bars": 100,
+          "event_timing": "closed-candle-only"
+        },
+        "calendar": "always_open",
+        "strategy_params": {
+          "window": 12
+        },
+        "instruments": [
+          "ASSET0102/USDT:USDT"
+        ],
+        "capital_weight": 1
+      },
+      "legacy": {
+        "exchange": "bybit",
+        "strategy_name": "SyntheticStrategy02",
+        "strategy_params": {
+          "window": 12
+        },
+        "pairs": [
+          "ASSET0102/USDT:USDT"
+        ],
+        "timeframe": "15m"
+      },
+      "expected_mismatches": [
+        "venue"
+      ]
+    },
+    {
+      "bot": "bot-01",
+      "serving_id": "bot-01",
+      "venue": {
+        "exchange": "binance",
+        "market": "futures",
+        "position_mode": "one-way"
+      },
+      "strategy": {
+        "id": "strategy-03",
+        "class_name": "SyntheticStrategy03",
+        "data_requirements": {
+          "primary_timeframe": "1h",
+          "informative_timeframes": [],
+          "required_history_bars": 100,
+          "event_timing": "closed-candle-only"
+        },
+        "calendar": "always_open",
+        "strategy_params": {
+          "window": 13
+        },
+        "instruments": [
+          "ASSET0103/USDT:USDT"
+        ],
+        "capital_weight": 1
+      },
+      "legacy": {
+        "exchange": "bybit",
+        "strategy_name": "SyntheticStrategy03",
+        "strategy_params": {
+          "window": 13
+        },
+        "pairs": [
+          "ASSET0103/USDT:USDT"
+        ],
+        "timeframe": "1h"
+      },
+      "expected_mismatches": [
+        "venue"
+      ]
+    },
+    {
+      "bot": "bot-02",
+      "serving_id": "bot-02",
+      "venue": {
+        "exchange": "bybit",
+        "market": "futures",
+        "position_mode": "one-way"
+      },
+      "strategy": {
+        "id": "strategy-01",
+        "class_name": "SyntheticStrategy01",
+        "data_requirements": {
+          "primary_timeframe": "1h",
+          "informative_timeframes": [],
+          "required_history_bars": 100,
+          "event_timing": "closed-candle-only"
+        },
+        "calendar": "always_open",
+        "strategy_params": {
+          "window": 11
+        },
+        "instruments": [
+          "ASSET0201/USDT:USDT"
+        ],
+        "capital_weight": 1
+      },
+      "legacy": {
+        "exchange": "bybit",
+        "strategy_name": "SyntheticStrategy01",
+        "strategy_params": {
+          "window": 999
+        },
+        "pairs": [
+          "ASSET0201/USDT:USDT"
+        ],
+        "timeframe": "1h"
+      },
+      "expected_mismatches": [
+        "params"
+      ]
+    },
+    {
+      "bot": "bot-02",
+      "serving_id": "bot-02",
+      "venue": {
+        "exchange": "bybit",
+        "market": "futures",
+        "position_mode": "one-way"
+      },
+      "strategy": {
+        "id": "strategy-02",
+        "class_name": "SyntheticStrategy02",
+        "data_requirements": {
+          "primary_timeframe": "15m",
+          "informative_timeframes": [],
+          "required_history_bars": 100,
+          "event_timing": "closed-candle-only"
+        },
+        "calendar": "always_open",
+        "strategy_params": {
+          "window": 12
+        },
+        "instruments": [
+          "ASSET0202/USDT:USDT"
+        ],
+        "capital_weight": 1
+      },
+      "legacy": {
+        "exchange": "bybit",
+        "strategy_name": "SyntheticStrategy02",
+        "strategy_params": {
+          "window": 999
+        },
+        "pairs": [
+          "ASSET0202/USDT:USDT"
+        ],
+        "timeframe": "15m"
+      },
+      "expected_mismatches": [
+        "params"
+      ]
+    },
+    {
+      "bot": "bot-02",
+      "serving_id": "bot-02",
+      "venue": {
+        "exchange": "bybit",
+        "market": "futures",
+        "position_mode": "one-way"
+      },
+      "strategy": {
+        "id": "strategy-03",
+        "class_name": "SyntheticStrategy03",
+        "data_requirements": {
+          "primary_timeframe": "1h",
+          "informative_timeframes": [],
+          "required_history_bars": 100,
+          "event_timing": "closed-candle-only"
+        },
+        "calendar": "always_open",
+        "strategy_params": {
+          "window": 13
+        },
+        "instruments": [
+          "ASSET0203/USDT:USDT"
+        ],
+        "capital_weight": 1
+      },
+      "legacy": {
+        "exchange": "bybit",
+        "strategy_name": "SyntheticStrategy03",
+        "strategy_params": {
+          "window": 999
+        },
+        "pairs": [
+          "ASSET0203/USDT:USDT"
+        ],
+        "timeframe": "1h"
+      },
+      "expected_mismatches": [
+        "params"
+      ]
+    },
+    {
+      "bot": "bot-03",
+      "serving_id": "bot-03",
+      "venue": {
+        "exchange": "binance",
+        "market": "futures",
+        "position_mode": "one-way"
+      },
+      "strategy": {
+        "id": "strategy-01",
+        "class_name": "SyntheticStrategy01",
+        "data_requirements": {
+          "primary_timeframe": "1h",
+          "informative_timeframes": [],
+          "required_history_bars": 100,
+          "event_timing": "closed-candle-only"
+        },
+        "calendar": "always_open",
+        "strategy_params": {
+          "window": 11
+        },
+        "instruments": [
+          "ASSET0301/USDT:USDT"
+        ],
+        "capital_weight": 1,
+        "instrument_universe": {
+          "source": "exchange",
+          "quote": "USDT",
+          "contract": "perpetual",
+          "status": "trading",
+          "refresh_interval_seconds": 3600
+        }
+      },
+      "legacy": {
+        "exchange": "binance",
+        "strategy_name": "SyntheticStrategy01",
+        "strategy_params": {
+          "window": 11
+        },
+        "pairs": [
+          "ASSET0301/USDT:USDT"
+        ],
+        "timeframe": "1h"
+      },
+      "expected_mismatches": [
+        "historical-universe-unattested"
+      ]
+    },
+    {
+      "bot": "bot-03",
+      "serving_id": "bot-03",
+      "venue": {
+        "exchange": "binance",
+        "market": "futures",
+        "position_mode": "one-way"
+      },
+      "strategy": {
+        "id": "strategy-02",
+        "class_name": "SyntheticStrategy02",
+        "data_requirements": {
+          "primary_timeframe": "15m",
+          "informative_timeframes": [],
+          "required_history_bars": 100,
+          "event_timing": "closed-candle-only"
+        },
+        "calendar": "always_open",
+        "strategy_params": {
+          "window": 12
+        },
+        "instruments": [
+          "ASSET0302/USDT:USDT"
+        ],
+        "capital_weight": 1
+      },
+      "legacy": {
+        "exchange": "binance",
+        "strategy_name": "SyntheticStrategy02",
+        "strategy_params": {
+          "window": 12
+        },
+        "pairs": [
+          "ASSET0302/USDT:USDT"
+        ],
+        "timeframe": "15m"
+      },
+      "expected_mismatches": []
+    },
+    {
+      "bot": "bot-04",
+      "serving_id": "bot-04",
+      "venue": {
+        "exchange": "bybit",
+        "market": "futures",
+        "position_mode": "one-way"
+      },
+      "strategy": {
+        "id": "strategy-01",
+        "class_name": "SyntheticStrategy01",
+        "data_requirements": {
+          "primary_timeframe": "1h",
+          "informative_timeframes": [],
+          "required_history_bars": 100,
+          "event_timing": "closed-candle-only"
+        },
+        "calendar": "always_open",
+        "strategy_params": {
+          "window": 11
+        },
+        "instruments": [
+          "ASSET0401/USDT:USDT"
+        ],
+        "capital_weight": 1
+      },
+      "legacy": {
+        "exchange": "bybit",
+        "strategy_name": "SyntheticStrategy01",
+        "strategy_params": {
+          "window": 11
+        },
+        "pairs": [
+          "ASSET0401/USDT:USDT"
+        ],
+        "timeframe": "1h"
+      },
+      "expected_mismatches": []
+    },
+    {
+      "bot": "bot-04",
+      "serving_id": "bot-04",
+      "venue": {
+        "exchange": "bybit",
+        "market": "futures",
+        "position_mode": "one-way"
+      },
+      "strategy": {
+        "id": "strategy-02",
+        "class_name": "SyntheticStrategy02",
+        "data_requirements": {
+          "primary_timeframe": "15m",
+          "informative_timeframes": [],
+          "required_history_bars": 100,
+          "event_timing": "closed-candle-only"
+        },
+        "calendar": "always_open",
+        "strategy_params": {
+          "window": 12
+        },
+        "instruments": [
+          "ASSET0402/USDT:USDT"
+        ],
+        "capital_weight": 1
+      },
+      "legacy": {
+        "exchange": "bybit",
+        "strategy_name": "SyntheticStrategy02",
+        "strategy_params": {
+          "window": 12
+        },
+        "pairs": [
+          "ASSET0402/USDT:USDT"
+        ],
+        "timeframe": "15m"
+      },
+      "expected_mismatches": []
+    },
+    {
+      "bot": "bot-05",
+      "serving_id": "bot-05",
+      "venue": {
+        "exchange": "binance",
+        "market": "futures",
+        "position_mode": "one-way"
+      },
+      "strategy": {
+        "id": "strategy-01",
+        "class_name": "SyntheticStrategy01",
+        "data_requirements": {
+          "primary_timeframe": "1h",
+          "informative_timeframes": [],
+          "required_history_bars": 100,
+          "event_timing": "closed-candle-only"
+        },
+        "calendar": "always_open",
+        "strategy_params": {
+          "window": 11
+        },
+        "instruments": [
+          "ASSET0501/USDT:USDT"
+        ],
+        "capital_weight": 1
+      },
+      "legacy": {
+        "exchange": "binance",
+        "strategy_name": "SyntheticStrategy01",
+        "strategy_params": {
+          "window": 11
+        },
+        "pairs": [
+          "ASSET0501/USDT:USDT"
+        ],
+        "timeframe": "1h"
+      },
+      "expected_mismatches": []
+    },
+    {
+      "bot": "bot-05",
+      "serving_id": "bot-05",
+      "venue": {
+        "exchange": "binance",
+        "market": "futures",
+        "position_mode": "one-way"
+      },
+      "strategy": {
+        "id": "strategy-02",
+        "class_name": "SyntheticStrategy02",
+        "data_requirements": {
+          "primary_timeframe": "15m",
+          "informative_timeframes": [],
+          "required_history_bars": 100,
+          "event_timing": "closed-candle-only"
+        },
+        "calendar": "always_open",
+        "strategy_params": {
+          "window": 12
+        },
+        "instruments": [
+          "ASSET0502/USDT:USDT"
+        ],
+        "capital_weight": 1
+      },
+      "legacy": {
+        "exchange": "binance",
+        "strategy_name": "SyntheticStrategy02",
+        "strategy_params": {
+          "window": 12
+        },
+        "pairs": [
+          "ASSET0502/USDT:USDT"
+        ],
+        "timeframe": "15m"
+      },
+      "expected_mismatches": []
+    },
+    {
+      "bot": "bot-06",
+      "serving_id": "bot-06",
+      "venue": {
+        "exchange": "bybit",
+        "market": "futures",
+        "position_mode": "one-way"
+      },
+      "strategy": {
+        "id": "strategy-01",
+        "class_name": "SyntheticStrategy01",
+        "data_requirements": {
+          "primary_timeframe": "1h",
+          "informative_timeframes": [],
+          "required_history_bars": 100,
+          "event_timing": "closed-candle-only"
+        },
+        "calendar": "always_open",
+        "strategy_params": {
+          "window": 11
+        },
+        "instruments": [
+          "ASSET0601/USDT:USDT"
+        ],
+        "capital_weight": 1
+      },
+      "legacy": {
+        "exchange": "bybit",
+        "strategy_name": "SyntheticStrategy01",
+        "strategy_params": {
+          "window": 11
+        },
+        "pairs": [
+          "ASSET0601/USDT:USDT"
+        ],
+        "timeframe": "1h"
+      },
+      "expected_mismatches": []
+    },
+    {
+      "bot": "bot-06",
+      "serving_id": "bot-06",
+      "venue": {
+        "exchange": "bybit",
+        "market": "futures",
+        "position_mode": "one-way"
+      },
+      "strategy": {
+        "id": "strategy-02",
+        "class_name": "SyntheticStrategy02",
+        "data_requirements": {
+          "primary_timeframe": "15m",
+          "informative_timeframes": [],
+          "required_history_bars": 100,
+          "event_timing": "closed-candle-only"
+        },
+        "calendar": "always_open",
+        "strategy_params": {
+          "window": 12
+        },
+        "instruments": [
+          "ASSET0602/USDT:USDT"
+        ],
+        "capital_weight": 1
+      },
+      "legacy": {
+        "exchange": "bybit",
+        "strategy_name": "SyntheticStrategy02",
+        "strategy_params": {
+          "window": 12
+        },
+        "pairs": [
+          "ASSET0602/USDT:USDT"
+        ],
+        "timeframe": "15m"
+      },
+      "expected_mismatches": []
+    },
+    {
+      "bot": "bot-07",
+      "serving_id": "bot-07",
+      "venue": {
+        "exchange": "binance",
+        "market": "futures",
+        "position_mode": "one-way"
+      },
+      "strategy": {
+        "id": "strategy-01",
+        "class_name": "SyntheticStrategy01",
+        "data_requirements": {
+          "primary_timeframe": "1h",
+          "informative_timeframes": [],
+          "required_history_bars": 100,
+          "event_timing": "closed-candle-only"
+        },
+        "calendar": "always_open",
+        "strategy_params": {
+          "window": 11
+        },
+        "instruments": [
+          "ASSET0701/USDT:USDT"
+        ],
+        "capital_weight": 1
+      },
+      "legacy": {
+        "exchange": "binance",
+        "strategy_name": "SyntheticStrategy01",
+        "strategy_params": {
+          "window": 11
+        },
+        "pairs": [
+          "ASSET0701/USDT:USDT"
+        ],
+        "timeframe": "1h"
+      },
+      "expected_mismatches": []
+    },
+    {
+      "bot": "bot-07",
+      "serving_id": "bot-07",
+      "venue": {
+        "exchange": "binance",
+        "market": "futures",
+        "position_mode": "one-way"
+      },
+      "strategy": {
+        "id": "strategy-02",
+        "class_name": "SyntheticStrategy02",
+        "data_requirements": {
+          "primary_timeframe": "15m",
+          "informative_timeframes": [],
+          "required_history_bars": 100,
+          "event_timing": "closed-candle-only"
+        },
+        "calendar": "always_open",
+        "strategy_params": {
+          "window": 12
+        },
+        "instruments": [
+          "ASSET0702/USDT:USDT"
+        ],
+        "capital_weight": 1
+      },
+      "legacy": {
+        "exchange": "binance",
+        "strategy_name": "SyntheticStrategy02",
+        "strategy_params": {
+          "window": 12
+        },
+        "pairs": [
+          "ASSET0702/USDT:USDT"
+        ],
+        "timeframe": "15m"
+      },
+      "expected_mismatches": []
+    },
+    {
+      "bot": "bot-08",
+      "serving_id": "bot-08",
+      "venue": {
+        "exchange": "bybit",
+        "market": "futures",
+        "position_mode": "one-way"
+      },
+      "strategy": {
+        "id": "strategy-01",
+        "class_name": "SyntheticStrategy01",
+        "data_requirements": {
+          "primary_timeframe": "1h",
+          "informative_timeframes": [],
+          "required_history_bars": 100,
+          "event_timing": "closed-candle-only"
+        },
+        "calendar": "always_open",
+        "strategy_params": {
+          "window": 11
+        },
+        "instruments": [
+          "ASSET0801/USDT:USDT"
+        ],
+        "capital_weight": 1
+      },
+      "legacy": {
+        "exchange": "bybit",
+        "strategy_name": "SyntheticStrategy01",
+        "strategy_params": {
+          "window": 11
+        },
+        "pairs": [
+          "ASSET0801/USDT:USDT"
+        ],
+        "timeframe": "1h"
+      },
+      "expected_mismatches": []
+    },
+    {
+      "bot": "bot-08",
+      "serving_id": "bot-08",
+      "venue": {
+        "exchange": "bybit",
+        "market": "futures",
+        "position_mode": "one-way"
+      },
+      "strategy": {
+        "id": "strategy-02",
+        "class_name": "SyntheticStrategy02",
+        "data_requirements": {
+          "primary_timeframe": "15m",
+          "informative_timeframes": [],
+          "required_history_bars": 100,
+          "event_timing": "closed-candle-only"
+        },
+        "calendar": "always_open",
+        "strategy_params": {
+          "window": 12
+        },
+        "instruments": [
+          "ASSET0802/USDT:USDT"
+        ],
+        "capital_weight": 1
+      },
+      "legacy": {
+        "exchange": "bybit",
+        "strategy_name": "SyntheticStrategy02",
+        "strategy_params": {
+          "window": 12
+        },
+        "pairs": [
+          "ASSET0802/USDT:USDT"
+        ],
+        "timeframe": "15m"
+      },
+      "expected_mismatches": []
+    },
+    {
+      "bot": "bot-09",
+      "serving_id": "bot-09",
+      "venue": {
+        "exchange": "binance",
+        "market": "futures",
+        "position_mode": "one-way"
+      },
+      "strategy": {
+        "id": "strategy-01",
+        "class_name": "SyntheticStrategy01",
+        "data_requirements": {
+          "primary_timeframe": "1h",
+          "informative_timeframes": [],
+          "required_history_bars": 100,
+          "event_timing": "closed-candle-only"
+        },
+        "calendar": "always_open",
+        "strategy_params": {
+          "window": 11
+        },
+        "instruments": [
+          "ASSET0901/USDT:USDT"
+        ],
+        "capital_weight": 1
+      },
+      "legacy": {
+        "exchange": "binance",
+        "strategy_name": "SyntheticStrategy01",
+        "strategy_params": {
+          "window": 11
+        },
+        "pairs": [
+          "ASSET0901/USDT:USDT"
+        ],
+        "timeframe": "1h"
+      },
+      "expected_mismatches": []
+    },
+    {
+      "bot": "bot-09",
+      "serving_id": "bot-09",
+      "venue": {
+        "exchange": "binance",
+        "market": "futures",
+        "position_mode": "one-way"
+      },
+      "strategy": {
+        "id": "strategy-02",
+        "class_name": "SyntheticStrategy02",
+        "data_requirements": {
+          "primary_timeframe": "15m",
+          "informative_timeframes": [],
+          "required_history_bars": 100,
+          "event_timing": "closed-candle-only"
+        },
+        "calendar": "always_open",
+        "strategy_params": {
+          "window": 12
+        },
+        "instruments": [
+          "ASSET0902/USDT:USDT"
+        ],
+        "capital_weight": 1
+      },
+      "legacy": {
+        "exchange": "binance",
+        "strategy_name": "SyntheticStrategy02",
+        "strategy_params": {
+          "window": 12
+        },
+        "pairs": [
+          "ASSET0902/USDT:USDT"
+        ],
+        "timeframe": "15m"
+      },
+      "expected_mismatches": []
+    },
+    {
+      "bot": "bot-10",
+      "serving_id": "bot-10",
+      "venue": {
+        "exchange": "bybit",
+        "market": "futures",
+        "position_mode": "one-way"
+      },
+      "strategy": {
+        "id": "strategy-01",
+        "class_name": "SyntheticStrategy01",
+        "data_requirements": {
+          "primary_timeframe": "1h",
+          "informative_timeframes": [],
+          "required_history_bars": 100,
+          "event_timing": "closed-candle-only"
+        },
+        "calendar": "always_open",
+        "strategy_params": {
+          "window": 11
+        },
+        "instruments": [
+          "ASSET1001/USDT:USDT"
+        ],
+        "capital_weight": 1
+      },
+      "legacy": {
+        "exchange": "bybit",
+        "strategy_name": "SyntheticStrategy01",
+        "strategy_params": {
+          "window": 11
+        },
+        "pairs": [
+          "ASSET1001/USDT:USDT"
+        ],
+        "timeframe": "1h"
+      },
+      "expected_mismatches": []
+    },
+    {
+      "bot": "bot-10",
+      "serving_id": "bot-10",
+      "venue": {
+        "exchange": "bybit",
+        "market": "futures",
+        "position_mode": "one-way"
+      },
+      "strategy": {
+        "id": "strategy-02",
+        "class_name": "SyntheticStrategy02",
+        "data_requirements": {
+          "primary_timeframe": "15m",
+          "informative_timeframes": [],
+          "required_history_bars": 100,
+          "event_timing": "closed-candle-only"
+        },
+        "calendar": "always_open",
+        "strategy_params": {
+          "window": 12
+        },
+        "instruments": [
+          "ASSET1002/USDT:USDT"
+        ],
+        "capital_weight": 1
+      },
+      "legacy": {
+        "exchange": "bybit",
+        "strategy_name": "SyntheticStrategy02",
+        "strategy_params": {
+          "window": 12
+        },
+        "pairs": [
+          "ASSET1002/USDT:USDT"
+        ],
+        "timeframe": "15m"
+      },
+      "expected_mismatches": []
+    }
+  ]
+}

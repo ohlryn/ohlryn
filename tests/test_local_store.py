@@ -103,6 +103,23 @@ def test_publish_candidate_twice_is_a_no_op(tmp_path: Path) -> None:
     assert local_store.read_candidate(root, candidate["digest"]) == candidate
 
 
+def test_find_candidate_for_capsule_reuses_only_a_valid_published_candidate(
+    tmp_path: Path,
+) -> None:
+    built = _capsule(tmp_path / "a")
+    candidate = _candidate_for(built, tmp_path)
+    root = tmp_path / "store"
+    capsule_digest = candidate["capsule"]["digest"]
+
+    assert local_store.find_candidate_for_capsule(root, capsule_digest) is None
+    malformed = local_store.candidate_path(root, "0" * 64)
+    malformed.parent.mkdir(parents=True)
+    malformed.write_text("not json", encoding="utf-8")
+    local_store.publish_candidate(root, candidate)
+
+    assert local_store.find_candidate_for_capsule(root, capsule_digest) == candidate
+
+
 def test_publish_candidate_refuses_a_document_that_is_not_a_candidate(tmp_path: Path) -> None:
     built = _capsule(tmp_path / "a")
     capsule = read_artifact(built / "capsule.json")

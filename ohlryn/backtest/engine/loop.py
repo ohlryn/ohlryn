@@ -10,7 +10,7 @@ pair is allowed to create or increase exposure.
 import asyncio
 import logging
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -40,7 +40,7 @@ from ohlryn.backtest.execution import (
 )
 from ohlryn.backtest.risk import resolve_isolated_liquidation_price
 from ohlryn.backtest.schedule import ParameterSchedule, ParameterScheduleCursor
-from ohlryn.backtest.spec import InstrumentSpec, MarginPolicy, MarginSpec
+from ohlryn.backtest.spec import CostModelSpec, InstrumentSpec, MarginPolicy, MarginSpec
 from ohlryn.models.trade import (
     EntryCandidate,
     EntryTargetContext,
@@ -202,6 +202,7 @@ class Backtester:
         data_provider: HistoricalDataSource | None = None,
         risk_manager: RiskManager | None = None,
         pair_market_map: dict[str, tuple[MarketType, str]] | None = None,
+        strategy_cost_models: Mapping[str, CostModelSpec] | None = None,
     ):
         self._constructor_arguments = {
             key: value for key, value in locals().items() if key != "self"
@@ -228,7 +229,11 @@ class Backtester:
         self.portfolio_margin = portfolio_margin
         market_type = MarketType(market_type)
         self.market_type = market_type
-        self._apply_funding_fee = apply_funding_fee
+        self._strategy_cost_models = dict(strategy_cost_models or {})
+        self._default_apply_funding_fee = apply_funding_fee
+        self._apply_funding_fee = self._default_apply_funding_fee or any(
+            model.funding.enabled for model in self._strategy_cost_models.values()
+        )
         self.repository = InMemoryRepository()
         # Without an explicit override, each pair takes its (asset class, venue)
         # from the strategy that trades it, falling back to the run-level pair.
@@ -384,6 +389,7 @@ class Backtester:
             market_type=market_type,
             repository=self.repository,
             strategy_weights=strategy_weights,
+            strategy_cost_models=self._strategy_cost_models,
             account_margin=account_margin,
             instruments=instruments,
             settlement_currency=settlement_currency,
@@ -422,6 +428,12 @@ class Backtester:
     def applies_funding_fee(self) -> bool:
         """Whether this run charges funding against the positions it holds open."""
         return self._apply_funding_fee
+
+    def funding_enabled_for(self, strategy_id: str) -> bool:
+        """Whether one strategy accrues funding under its own cost model."""
+
+        model = self._strategy_cost_models.get(strategy_id)
+        return self._default_apply_funding_fee if model is None else bool(model.funding.enabled)
 
     def _count_open_trades(self, strategy_id: str) -> int:
         """How many positions this strategy currently holds."""
@@ -1458,6 +1470,8 @@ class Backtester:
             # resolution, so it settles before anything reads equity.
             if self._apply_funding_fee:
                 for pair, sid, funding_position in self.executor.get_all_positions():
+                    if not self.funding_enabled_for(sid):
+                        continue
                     if ":" not in pair:
                         continue
                     rate = self.data_provider.get_funding_rate(pair, prev_time, current_time)

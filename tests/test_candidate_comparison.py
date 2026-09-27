@@ -14,6 +14,7 @@ rather than writing local receipt files.
 from __future__ import annotations
 
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -135,7 +136,14 @@ def _manifest(tmp_path: Path, store: Path, candidate: dict) -> Path:
 
 def _plan(tmp_path: Path, store: Path, candidate: dict) -> tuple[DeployManifest, DeployPlan]:
     manifest = load_deploy_manifest(_manifest(tmp_path, store, candidate))
-    return manifest, build_deploy_plan(manifest, "bot-a")
+    bot = replace(
+        manifest.bot("bot-a"),
+        config=tmp_path / "docs" / "strategy-run.jsonc",
+        live=tmp_path / "docs" / "live-a.jsonc",
+        candidate_root=store,
+    )
+    manifest = replace(manifest, bots={"bot-a": bot})
+    return manifest, build_deploy_plan(manifest, "bot-a", candidate_digest=candidate["digest"])
 
 
 def test_no_comparison_on_a_first_deploy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

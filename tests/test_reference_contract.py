@@ -16,8 +16,8 @@ def bot_document():
         "cost_model": {"commission": {"rate": 0.0005}},
         "strategies": [
             {
-                "id": "sample-ladder",
-                "class_name": "SampleLadder",
+                "id": "strategy-a",
+                "class_name": "StrategyA",
                 "strategy_params": {"gap": 2},
                 "data_requirements": {"primary_timeframe": "1h", "informative_timeframes": []},
                 "instruments": ["XRP/USDT:USDT"],
@@ -29,30 +29,30 @@ def bot_document():
 
 def test_same_strategy_name_in_different_bots_or_venues_cannot_share_reference():
     doc = bot_document()
-    expected = build_reference_identity(doc, "redacted_a9fedc4b75ceac99", "sample-ladder")
-    assert expected != build_reference_identity(doc, "redacted_ca6833242f8292e4", "sample-ladder")
+    expected = build_reference_identity(doc, "bot-a", "strategy-a")
+    assert expected != build_reference_identity(doc, "bot-b", "strategy-a")
     other = deepcopy(doc)
     other["venue"]["exchange"] = "binance"
-    assert expected != build_reference_identity(other, "redacted_a9fedc4b75ceac99", "sample-ladder")
+    assert expected != build_reference_identity(other, "bot-a", "strategy-a")
 
 
 def test_settings_change_invalidates_but_paths_and_risk_policy_do_not():
     doc = bot_document()
-    expected = build_reference_identity(doc, "redacted_a9fedc4b75ceac99", "sample-ladder")
+    expected = build_reference_identity(doc, "bot-a", "strategy-a")
     relocated = deepcopy(doc)
     relocated.update(runtime={"orders": "disabled"}, workspace={"path": "/new/release"})
     relocated["venue"]["credentials"] = {"api_key_env": "DIFFERENT_ENV"}
     relocated["strategies"][0].update(verified_run="/new/receipt", risk_manager={"enabled": True})
-    assert build_reference_identity(relocated, "redacted_a9fedc4b75ceac99", "sample-ladder") == expected
+    assert build_reference_identity(relocated, "bot-a", "strategy-a") == expected
     for changed in ("strategy_params", "pair_params", "parameter_schedule", "capital_weight"):
         other = deepcopy(doc)
         other["strategies"][0][changed] = {"changed": True}
-        assert build_reference_identity(other, "redacted_a9fedc4b75ceac99", "sample-ladder") != expected
+        assert build_reference_identity(other, "bot-a", "strategy-a") != expected
 
 
-def test_captured_22_instances_have_seven_structural_mismatches_and_no_identity():
+def test_synthetic_22_instances_have_seven_structural_mismatches_and_no_identity():
     capture = json.loads(
-        (Path(__file__).parent / "fixtures/reference/production-2026-09-21.json").read_text()
+        (Path(__file__).parent / "fixtures/reference/synthetic-22-instances.json").read_text()
     )
     rows = capture["instances"]
     assert len(rows) == 22
@@ -87,7 +87,7 @@ def test_captured_22_instances_have_seven_structural_mismatches_and_no_identity(
 def reference_document():
     return {
         "schema_version": 2,
-        "identity": build_reference_identity(bot_document(), "redacted_a9fedc4b75ceac99", "sample-ladder"),
+        "identity": build_reference_identity(bot_document(), "bot-a", "strategy-a"),
         "generated_at": "2026-09-21T02:10:00+00:00",
         "data_start": "2026-01-01T00:00:00+00:00",
         "data_end": "2026-09-21T02:00:00+00:00",
@@ -163,7 +163,7 @@ def test_funding_enabled_reference_requires_source_observation_not_a_recent_sett
     now = datetime(2026, 9, 21, 3, 15, tzinfo=UTC)
     bot = bot_document()
     bot["cost_model"]["funding"] = {"enabled": True}
-    doc["identity"] = build_reference_identity(bot, "redacted_a9fedc4b75ceac99", "sample-ladder")
+    doc["identity"] = build_reference_identity(bot, "bot-a", "strategy-a")
     assert (
         assess_reference(doc, doc["identity"], now=now)[1] == "reference-funding-coverage-missing"
     )
@@ -186,7 +186,7 @@ def test_funding_boolean_shorthand_is_supported():
     doc = reference_document()
     bot = bot_document()
     bot["cost_model"]["funding"] = False
-    doc["identity"] = build_reference_identity(bot, "redacted_a9fedc4b75ceac99", "sample-ladder")
+    doc["identity"] = build_reference_identity(bot, "bot-a", "strategy-a")
     assert assess_reference(doc, doc["identity"], now=datetime(2026, 9, 21, 3, 15, tzinfo=UTC)) == (
         "available",
         None,
@@ -209,7 +209,7 @@ def test_dynamic_reference_attests_historical_cohort_and_retired_boundaries():
         "status": "trading",
         "refresh_interval_seconds": 3600,
     }
-    doc["identity"] = build_reference_identity(bot, "redacted_a9fedc4b75ceac99", "sample-ladder")
+    doc["identity"] = build_reference_identity(bot, "bot-a", "strategy-a")
     now = datetime(2026, 9, 21, 3, 15, tzinfo=UTC)
     assert (
         assess_reference(doc, doc["identity"], now=now)[1]

@@ -21,6 +21,7 @@ The executable user workflow is described in ``docs/guide/live-trading.md``.
 
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -31,7 +32,7 @@ from typing import Any
 
 from ohlryn.application.live.bot_config import EVENT_ORDER, LiveOrderPolicy
 from ohlryn.application.live.errors import LiveConfigError
-from ohlryn.backtest.spec import SpecValidationError, _coerce_instrument
+from ohlryn.backtest.spec import InstrumentSpec, SpecValidationError, _coerce_instrument
 from ohlryn.calendar import TradingCalendar, get_calendar
 
 # Re-exported from the one place the shared document's schema_version is owned,
@@ -40,6 +41,8 @@ from ohlryn.calendar import TradingCalendar, get_calendar
 from ohlryn.config import SCHEMA_VERSION
 from ohlryn.data import parse_timeframe
 from ohlryn.live import InstrumentCatalogSnapshot
+
+logger = logging.getLogger(__name__)
 
 #: Where a stop loss or a take profit is enforced, which is a live-only
 #: question because a backtest has no venue to leave an order resting at.
@@ -82,13 +85,25 @@ class InstrumentUniverse:
     def resolve(self, snapshot: InstrumentCatalogSnapshot) -> ResolvedInstrumentUniverse:
         """Select a stable, sorted set from one authoritative catalog snapshot."""
 
-        instrument_ids = tuple(
-            entry.instrument_id
+        matching = tuple(
+            entry
             for entry in snapshot.entries
             if entry.quote == self.quote
             and entry.contract == self.contract
             and entry.status == self.status
         )
+        valid: list[tuple[Any, InstrumentSpec]] = []
+        for entry in matching:
+            spec = entry.instrument_spec()
+            if spec is None:
+                logger.warning(
+                    "excluding catalog instrument %s because its canonical specification "
+                    "is incomplete",
+                    entry.instrument_id,
+                )
+            else:
+                valid.append((entry, spec))
+        instrument_ids = tuple(entry.instrument_id for entry, _spec in valid)
         if not instrument_ids:
             raise LiveConfigError(
                 "instrument_universe matched no instruments in exchange catalog "
@@ -96,6 +111,7 @@ class InstrumentUniverse:
             )
         return ResolvedInstrumentUniverse(
             instrument_ids=instrument_ids,
+            instrument_specs=tuple(spec for _entry, spec in valid),
             snapshot_identity=snapshot.identity,
             observed_at=snapshot.observed_at,
         )
@@ -106,6 +122,7 @@ class ResolvedInstrumentUniverse:
     """A selector result carrying the exact catalog identity it came from."""
 
     instrument_ids: tuple[str, ...]
+    instrument_specs: tuple[InstrumentSpec, ...]
     snapshot_identity: str
     observed_at: datetime
 
@@ -234,6 +251,10 @@ _ENTRY_FIELDS = frozenset(
         "strategy_params",
         "pair_params",
         "capital_weight",
+        # A combined bot document preserves the execution costs each source
+        # strategy declared. Live execution does not price simulated fills,
+        # but it must accept the same document the backtest half executes.
+        "cost_model",
         "parameter_schedule",
         "calendar",
         "live",

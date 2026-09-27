@@ -531,6 +531,13 @@ class BacktestSpec:
             raise SpecValidationError("duplicate instrument id")
         _validate_strategy_instrument_ids(self.strategies, set(ids))
         object.__setattr__(self, "cost_model", _coerce_cost_model(self.cost_model, "cost_model"))
+        for strategy in self.strategies:
+            strategy_id = strategy.payload.get("id", "?")
+            if "cost_model" in strategy.payload:
+                _coerce_cost_model(
+                    strategy.payload["cost_model"],
+                    f"strategy {strategy_id!r} cost_model",
+                )
         object.__setattr__(self, "calendar", _coerce_calendar(self.calendar, "calendar"))
         object.__setattr__(
             self,
@@ -578,6 +585,24 @@ class BacktestSpec:
         """Rehydrate an exact detached copy from this spec's owned snapshot schema."""
 
         return BacktestSpec(**self.snapshot(), schedule_sources=self.schedule_sources)
+
+    def cost_model_for(self, strategy_id: str) -> CostModelSpec:
+        """Return the execution costs owned by one strategy.
+
+        A source document may keep one run-level default because it normally
+        describes one strategy.  A deployment-assembled document can override
+        that default on each strategy so unlike strategies still backtest with
+        the costs they declared before being combined.
+        """
+
+        for strategy in self.strategies:
+            if strategy.payload.get("id") != strategy_id:
+                continue
+            value = strategy.payload.get("cost_model")
+            if value is None:
+                return cast(CostModelSpec, self.cost_model)
+            return _coerce_cost_model(value, f"strategy {strategy_id!r} cost_model")
+        raise SpecValidationError(f"unknown strategy id for cost model: {strategy_id}")
 
     @property
     def reporting_currency(self) -> str:

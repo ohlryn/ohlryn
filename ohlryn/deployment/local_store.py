@@ -37,6 +37,7 @@ __all__ = [
     "publish_run_artifact",
     "publish_run_summary",
     "read_candidate",
+    "find_candidate_for_capsule",
     "read_capsule",
     "read_deploy_refs",
     "read_run_summary",
@@ -204,6 +205,23 @@ def read_candidate(root: Path, candidate_digest: str) -> dict[str, Any]:
             f"{candidate_digest}"
         )
     return candidate
+
+
+def find_candidate_for_capsule(root: Path, capsule_digest: str) -> dict[str, Any] | None:
+    """Return the published candidate attesting one capsule, if any."""
+
+    directory = root / "candidates"
+    if not directory.is_dir():
+        return None
+    for path in sorted(directory.glob("*.json")):
+        try:
+            candidate = read_candidate(root, path.stem)
+        except (OSError, UnicodeError, ValueError):
+            continue
+        capsule = candidate.get("capsule")
+        if isinstance(capsule, dict) and capsule.get("digest") == capsule_digest:
+            return candidate
+    return None
 
 
 def read_capsule(root: Path, capsule_digest: str) -> dict[str, Any]:
