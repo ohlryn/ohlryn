@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from ohlryn.application.live.bot_config import (
@@ -44,7 +44,7 @@ from ohlryn.application.live.errors import LiveConfigError
 from ohlryn.config import parse_jsonc
 
 _TOP_LEVEL_FIELDS = frozenset({"schema_version", "servers", "bots"})
-_SERVER_FIELDS = frozenset({"host", "release_root", "service_user", "ohlryn"})
+_SERVER_FIELDS = frozenset({"host", "release_root", "service_user", "ohlryn", "managed_root"})
 _BOT_FIELDS = frozenset(
     {
         "config",
@@ -56,6 +56,9 @@ _BOT_FIELDS = frozenset(
         "env_files",
         "unit_name",
         "sources",
+        "candidate_root",
+        "candidate_digest",
+        "capsule_build",
     }
 )
 _SERVING_FIELDS = frozenset(
@@ -63,6 +66,9 @@ _SERVING_FIELDS = frozenset(
 )
 _AUTH_FIELDS = frozenset({"token_env", "username_env", "password_env"})
 _LOGGING_FIELDS = frozenset({"level"})
+_CAPSULE_BUILD_FIELDS = frozenset({"project", "source_roots", "strategy_wheel", "engine"})
+_ENGINE_BUILD_FIELDS = frozenset({"repository", "wheel", "git_ref"})
+_DIGEST_PATTERN = re.compile(r"[0-9a-f]{64}")
 
 #: Loopback. A console reachable from the network is a decision worth stating,
 #: not one to inherit from an omitted field.
@@ -102,6 +108,45 @@ class ServerSettings:
     release_root: Path | None
     service_user: str | None
     executable: str
+    #: Where a candidate-mode bot's capsule is materialized on this host (Q1's
+    #: managed root: releases/, wheels/, dependencies/, registry/,
+    #: candidates/). ``None`` for a server that only ever receives the
+    #: preinstalled-executable bundle path -- required for any bot on it that
+    #: names a ``capsule``.
+    managed_root: PurePosixPath | None
+
+
+@dataclass(frozen=True, slots=True)
+class EngineBuildSettings:
+    """Which Ohlryn build becomes a bot's capsule.
+
+    Either a repository to build a fresh wheel from, or an already-built
+    wheel to reuse -- always paired with the exact Git commit it names, the
+    same pairing ``EngineWheel``/``build_engine_wheel`` already require.
+    """
+
+    repository: Path | None
+    wheel: Path | None
+    git_ref: str
+
+
+@dataclass(frozen=True, slots=True)
+class CapsuleBuildSettings:
+    """How ``ohlryn build-candidate`` builds this bot's capsule.
+
+    Read only by that command, never by ``ohlryn deploy`` -- a bot may be
+    deploy-only, its candidate already built and published elsewhere, in
+    which case this is absent. ``source_roots``/``strategy_wheel`` mirror
+    ``build_capsule``'s own mutually-exclusive source declaration, both
+    resolved against ``project`` -- the strategy project's own root, holding
+    its ``pyproject.toml``/``uv.lock`` -- which is not necessarily where this
+    manifest's ``config``/``live`` documents happen to live.
+    """
+
+    project: Path
+    source_roots: tuple[str, ...]
+    strategy_wheel: Path | None
+    engine: EngineBuildSettings
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,6 +167,19 @@ class BotDeployment:
     env_files: tuple[Path, ...]
     unit_name: str
     sources: tuple[Path, ...]
+    #: A local content-addressed store (``local_store.py``'s layout) and the
+    #: one explicit decision this manifest states: which sealed candidate, by
+    #: its own digest, to deploy right now. Not a path to a capsule/candidate
+    #: pair -- every other path (which capsule, where its payload lives) is
+    #: derived from the candidate document itself, never typed by hand. Both
+    #: or neither, since one without the other names nothing.
+    candidate_root: Path | None
+    candidate_digest: str | None
+    #: How to build a new candidate for this bot, when this manifest is also
+    #: used with ``ohlryn build-candidate``. Independent of candidate_root/
+    #: candidate_digest: a bot can be build-capable without one being active
+    #: yet, or deploy-only with no build declaration at all.
+    capsule_build: CapsuleBuildSettings | None
 
     @property
     def is_local(self) -> bool:
@@ -251,6 +309,7 @@ def _read_server(name: str, value: object) -> ServerSettings:
     server = _object(value, f"deploy manifest servers.{name}")
     _closed(server, _SERVER_FIELDS, f"deploy manifest servers.{name}")
     release_root = server.get("release_root")
+    managed_root = server.get("managed_root")
     return ServerSettings(
         name=name,
         host=_text(server.get("host"), f"deploy manifest servers.{name}.host"),
@@ -267,6 +326,11 @@ def _read_server(name: str, value: object) -> ServerSettings:
         executable=_text(
             server.get("ohlryn", DEFAULT_OHLRYN_EXECUTABLE),
             f"deploy manifest servers.{name}.ohlryn",
+        ),
+        managed_root=(
+            None
+            if managed_root is None
+            else PurePosixPath(_text(managed_root, f"deploy manifest servers.{name}.managed_root"))
         ),
     )
 
@@ -294,6 +358,10 @@ def _read_bot(
         raise LiveConfigError(
             f"{label}.unit_name must be one of {', '.join(sorted(allowed_units))}"
         )
+    candidate_root = bot.get("candidate_root")
+    candidate_digest = bot.get("candidate_digest")
+    if candidate_digest is not None and candidate_root is None:
+        raise LiveConfigError(f"{label} needs candidate_root to look up candidate_digest in")
     return BotDeployment(
         name=name,
         config=_resolve(root, _text(bot.get("config"), f"{label}.config")),
@@ -307,7 +375,79 @@ def _read_bot(
         env_files=_read_env_files(bot.get("env_files", ()), f"{label}.env_files"),
         unit_name=unit_name,
         sources=_read_sources(bot.get("sources", ()), root, f"{label}.sources"),
+        candidate_root=(
+            None
+            if candidate_root is None
+            else _resolve(root, _text(candidate_root, f"{label}.candidate_root"))
+        ),
+        candidate_digest=(
+            None
+            if candidate_digest is None
+            else _digest(candidate_digest, f"{label}.candidate_digest")
+        ),
+        capsule_build=(
+            None
+            if bot.get("capsule_build") is None
+            else _read_capsule_build(name, bot["capsule_build"], root)
+        ),
     )
+
+
+def _digest(value: object, label: str) -> str:
+    text = _text(value, label)
+    if _DIGEST_PATTERN.fullmatch(text) is None:
+        raise LiveConfigError(f"{label} must be a sha256 digest (64 lowercase hex characters)")
+    return text
+
+
+def _read_capsule_build(bot_name: str, value: object, root: Path) -> CapsuleBuildSettings:
+    label = f"deploy manifest bots.{bot_name}.capsule_build"
+    build = _object(value, label)
+    _closed(build, _CAPSULE_BUILD_FIELDS, label)
+    source_roots = build.get("source_roots")
+    strategy_wheel = build.get("strategy_wheel")
+    if (source_roots is None) == (strategy_wheel is None):
+        raise LiveConfigError(f"{label} needs exactly one of source_roots or strategy_wheel")
+    return CapsuleBuildSettings(
+        project=_resolve(root, _text(build.get("project"), f"{label}.project")),
+        source_roots=(
+            ()
+            if source_roots is None
+            else tuple(
+                _text(entry, f"{label}.source_roots[{index}]")
+                for index, entry in enumerate(_as_list(source_roots, f"{label}.source_roots"))
+            )
+        ),
+        strategy_wheel=(
+            None
+            if strategy_wheel is None
+            else _resolve(root, _text(strategy_wheel, f"{label}.strategy_wheel"))
+        ),
+        engine=_read_engine_build(bot_name, build.get("engine"), root),
+    )
+
+
+def _read_engine_build(bot_name: str, value: object, root: Path) -> EngineBuildSettings:
+    label = f"deploy manifest bots.{bot_name}.capsule_build.engine"
+    engine = _object(value, label)
+    _closed(engine, _ENGINE_BUILD_FIELDS, label)
+    repository = engine.get("repository")
+    wheel = engine.get("wheel")
+    if (repository is None) == (wheel is None):
+        raise LiveConfigError(f"{label} needs exactly one of repository or wheel")
+    return EngineBuildSettings(
+        repository=(
+            None if repository is None else _resolve(root, _text(repository, f"{label}.repository"))
+        ),
+        wheel=(None if wheel is None else _resolve(root, _text(wheel, f"{label}.wheel"))),
+        git_ref=_text(engine.get("git_ref"), f"{label}.git_ref"),
+    )
+
+
+def _as_list(value: object, label: str) -> list[object]:
+    if not isinstance(value, (list, tuple)) or not value:
+        raise LiveConfigError(f"{label} must be a non-empty array")
+    return list(value)
 
 
 def _read_sources(value: object, root: Path, label: str) -> tuple[Path, ...]:
@@ -445,7 +585,9 @@ __all__ = [
     "DEFAULT_SERVING_HOST",
     "LOG_LEVELS",
     "BotDeployment",
+    "CapsuleBuildSettings",
     "DeployManifest",
+    "EngineBuildSettings",
     "ServerSettings",
     "ServingSettings",
     "check_deployments",

@@ -120,6 +120,11 @@ class DeployPlan:
     bundle: Bundle
     steps: tuple[Step, ...]
     environment_files: tuple[ManagedEnvironmentFile, ...] = ()
+    #: The sealed candidate's own digest, for a candidate deploy -- distinct
+    #: from ``bundle.digest`` (the capsule's), and what ``registry.rollback``/
+    #: ``retire`` need to name a target. ``None`` for the bundle path, which
+    #: has no registry entry to name.
+    candidate_digest: str | None = None
 
 
 def build_bundle(manifest: DeployManifest, bot_name: str) -> Bundle:
@@ -168,9 +173,23 @@ def build_deploy_plan(
     Ship, then check, then restart. The check reads the new bundle while the old
     process is still running, so a release that does not assemble never becomes a
     stopped bot.
+
+    A bot naming ``candidate_root``/``candidate_digest`` takes the candidate
+    path instead -- ship the capsule, materialize it on the target, register
+    and activate it in that host's release registry, then check and restart
+    against the release it produced. Everything from "the plan is the
+    product" to "check before restart" still holds; only what gets shipped
+    and what the unit points at differ.
     """
 
     bot = manifest.bot(bot_name)
+    if bot.candidate_digest is not None:
+        return _build_candidate_deploy_plan(manifest, bot_name, environment_files=environment_files)
+    if bot.candidate_root is not None:
+        raise LiveConfigError(
+            f"bots.{bot_name} names a candidate_root but no candidate_digest yet; "
+            "build one with ohlryn build-candidate, then set candidate_digest to deploy it"
+        )
     if bot.is_local:
         raise LiveConfigError(
             f"bots.{bot_name} names no server, so there is nothing to ship; "
@@ -180,7 +199,7 @@ def build_deploy_plan(
     managed_environment = _managed_environment_files(bot, environment_files)
     release_root = _release_root(server)
     bundle = build_bundle(manifest, bot.name)
-    _outlives_the_release(manifest, bot)
+    _outlives_the_release(bot.name, bot.config, bot.live, boundary=manifest.path.parent.resolve())
     release = PurePosixPath(release_root.as_posix()) / bot.name / bundle.digest
     incoming = release.with_name(f"{bundle.digest}.incoming")
     unit_name = bot.unit_name
@@ -201,7 +220,7 @@ def build_deploy_plan(
                 "enabled=$(systemctl is-enabled "
                 f"{shlex.quote(competing_unit)} 2>/dev/null || true); "
                 'test "$active" != active && '
-                'case "$enabled" in disabled|masked|not-found) exit 0;; *) exit 1;; esac',
+                'case "$enabled" in ""|disabled|masked|not-found) exit 0;; *) exit 1;; esac',
             ),
         ),
         *_ship(server, bundle, incoming=incoming, release=release),
@@ -234,6 +253,404 @@ def build_deploy_plan(
         steps=steps,
         environment_files=managed_environment,
     )
+
+
+def _build_candidate_deploy_plan(
+    manifest: DeployManifest,
+    bot_name: str,
+    *,
+    environment_files: Sequence[Path],
+) -> DeployPlan:
+    """The candidate path ``build_deploy_plan`` takes for a capsule/candidate bot.
+
+    Ship, materialize and register (``prepare``) come from ``remote_materialize``
+    (imported here, not at module level: that module imports ``Step`` from this
+    one, so importing it back at the top would be a cycle) and stop short of
+    activating. Activation happens here, after ``live doctor`` has checked the
+    materialized release -- the same "ship, check, then restart" order the
+    bundle path holds to, since activating is the promise that this release is
+    the one that runs. Everything after -- preserve the previous unit, install,
+    restart, verify -- reuses the exact same helpers the bundle path does; only
+    what gets shipped and what the unit points at differ.
+    """
+
+    from ohlryn.application.live.remote_materialize import (
+        build_activate_step,
+        release_python,
+    )
+    from ohlryn.application.live.remote_materialize import (
+        build_candidate_deploy_plan as build_candidate_shipment_plan,
+    )
+    from ohlryn.deployment import local_store
+
+    bot = manifest.bot(bot_name)
+    assert (  # noqa: S101 - schema pairs them
+        bot.candidate_root is not None and bot.candidate_digest is not None
+    )
+    if bot.is_local:
+        raise LiveConfigError(
+            f"bots.{bot_name} names no server, so there is nothing to materialize"
+        )
+    server = manifest.servers[bot.server or ""]
+    if server.managed_root is None:
+        raise LiveConfigError(
+            f"deploy manifest servers.{server.name} needs managed_root for "
+            f"bots.{bot_name}'s candidate"
+        )
+    managed_environment = _managed_environment_files(bot, environment_files)
+    try:
+        candidate = local_store.read_candidate(bot.candidate_root, bot.candidate_digest)
+        capsule = candidate["capsule"]
+        capsule_directory = local_store.capsule_directory(bot.candidate_root, capsule["digest"])
+        candidate_path = local_store.candidate_path(bot.candidate_root, bot.candidate_digest)
+        shipment_steps = build_candidate_shipment_plan(
+            server,
+            bot.name,
+            capsule_directory,
+            candidate_path,
+            managed_root=server.managed_root,
+        )
+    except ValueError as exc:
+        raise LiveConfigError(f"bots.{bot_name}'s candidate is invalid: {exc}") from exc
+    config_document, live_document = _candidate_capsule_documents(capsule, bot)
+    _outlives_the_release(
+        bot_name,
+        capsule_directory / "payload" / config_document,
+        None if live_document is None else capsule_directory / "payload" / live_document,
+        boundary=capsule_directory.resolve(),
+    )
+    digest = capsule["digest"]
+    release = server.managed_root / "releases" / digest
+    unit_name = bot.unit_name
+    competing_unit = (
+        f"ohlryn-bot-{bot.name}.service"
+        if unit_name == f"ohlryn-{bot.name}.service"
+        else f"ohlryn-{bot.name}.service"
+    )
+    unit_text = render_candidate_unit(
+        server, bot, release=release, config_document=config_document, live_document=live_document
+    )
+    steps = (
+        Step(
+            "refuse a competing Ohlryn unit",
+            _remote(
+                server,
+                "sh",
+                "-c",
+                f"active=$(systemctl is-active {shlex.quote(competing_unit)} 2>/dev/null || true); "
+                "enabled=$(systemctl is-enabled "
+                f"{shlex.quote(competing_unit)} 2>/dev/null || true); "
+                'test "$active" != active && '
+                'case "$enabled" in ""|disabled|masked|not-found) exit 0;; *) exit 1;; esac',
+            ),
+        ),
+        *shipment_steps,
+        *_ship_environment(server, bot, managed_environment),
+        # Check before activating, the same reason the bundle path checks before
+        # restarting: `activate` flips this bot's registry pointer, a promise
+        # that this release runs, so nothing should make that promise until
+        # `live doctor` has already proven the release assembles.
+        _candidate_doctor(
+            server,
+            bot,
+            release=release,
+            config_document=config_document,
+            live_document=live_document,
+        ),
+        build_activate_step(
+            server,
+            release_python(server.managed_root, digest),
+            managed_root=server.managed_root,
+            bot=bot.name,
+            candidate_digest=candidate["digest"],
+        ),
+        _preserve_unit(server, unit_name, digest),
+        *_install_unit(server, unit_name),
+        Step("reload the service manager", _sudo(server, "systemctl", "daemon-reload")),
+        Step(
+            "enable at boot" if bot.enabled else "disable at boot",
+            _sudo(server, "systemctl", "enable" if bot.enabled else "disable", unit_name),
+        ),
+        Step(
+            "restart the bot on the new release",
+            _sudo(server, "systemctl", "restart", unit_name),
+        ),
+        Step("verify it is running", _remote(server, "systemctl", "is-active", unit_name)),
+    )
+    return DeployPlan(
+        bot=bot.name,
+        server=server.name,
+        release=release,
+        unit_name=unit_name,
+        unit_text=unit_text,
+        bundle=_capsule_bundle(capsule_directory, capsule),
+        steps=steps,
+        environment_files=managed_environment,
+        candidate_digest=candidate["digest"],
+    )
+
+
+def build_rollback_plan(manifest: DeployManifest, bot_name: str, *, to: str) -> DeployPlan:
+    """Roll a candidate-mode bot back to a candidate it still holds retained.
+
+    Ships nothing: the target already has this release materialized from
+    when it was first activated (materializing never deletes a still-
+    referenced release), so this only re-checks it, swaps the registry's
+    active pointer (``registry.rollback``, refused for anything that is not
+    an actual retained target for this bot), and re-points/restarts the
+    systemd unit. Requires no local capsule or candidate files at all --
+    everything needed (the registry entry, the target candidate document) is
+    read live from the host itself, over ssh, which is the whole point: a
+    rollback should not depend on whatever the operator's local checkout
+    happens to still have on disk.
+
+    ``to`` may be a full candidate digest or an unambiguous prefix of one,
+    matched only against this bot's ``retained`` list -- never ``active`` or
+    ``pending``, the same distinction ``registry.rollback`` itself enforces.
+    """
+
+    import subprocess
+
+    from ohlryn.application.live.remote_materialize import (
+        build_rollback_step,
+        read_remote_candidate,
+        read_remote_registry_entry,
+        release_python,
+    )
+
+    bot = manifest.bot(bot_name)
+    if bot.candidate_root is None:
+        raise LiveConfigError(f"bots.{bot_name} names no candidate_root; nothing to roll back")
+    if bot.is_local:
+        raise LiveConfigError(f"bots.{bot_name} names no server, so there is nothing to roll back")
+    server = manifest.servers[bot.server or ""]
+    if server.managed_root is None:
+        raise LiveConfigError(
+            f"deploy manifest servers.{server.name} needs managed_root for "
+            f"bots.{bot_name}'s rollback"
+        )
+    try:
+        entry = read_remote_registry_entry(server, server.managed_root, bot.name)
+    except (OSError, subprocess.CalledProcessError, ValueError) as exc:
+        raise LiveConfigError(
+            f"bots.{bot_name}'s remote registry could not be read over ssh: {exc}"
+        ) from exc
+    if entry is None:
+        raise LiveConfigError(
+            f"bots.{bot_name} has never been deployed to {server.name}; nothing to roll back to"
+        )
+    retained_digest = _match_retained_digest(entry, to, bot_name)
+    try:
+        candidate = read_remote_candidate(server, server.managed_root, retained_digest)
+    except (OSError, subprocess.CalledProcessError, ValueError) as exc:
+        raise LiveConfigError(
+            f"bots.{bot_name}'s retained candidate {retained_digest} could not be read: {exc}"
+        ) from exc
+    capsule = candidate["capsule"]
+    config_document, live_document = _candidate_capsule_documents(capsule, bot)
+    digest = capsule["digest"]
+    release = server.managed_root / "releases" / digest
+    unit_name = bot.unit_name
+    unit_text = render_candidate_unit(
+        server, bot, release=release, config_document=config_document, live_document=live_document
+    )
+    steps = (
+        # Check before the promise, the same reason the deploy path checks
+        # before activating: rollback is also a promise that this release
+        # runs, so nothing should make it until doctor has re-proven the
+        # release still assembles.
+        _candidate_doctor(
+            server,
+            bot,
+            release=release,
+            config_document=config_document,
+            live_document=live_document,
+        ),
+        build_rollback_step(
+            server,
+            release_python(server.managed_root, digest),
+            managed_root=server.managed_root,
+            bot=bot.name,
+            candidate_digest=retained_digest,
+        ),
+        _preserve_unit(server, unit_name, digest),
+        *_install_unit(server, unit_name),
+        Step("reload the service manager", _sudo(server, "systemctl", "daemon-reload")),
+        Step(
+            "enable at boot" if bot.enabled else "disable at boot",
+            _sudo(server, "systemctl", "enable" if bot.enabled else "disable", unit_name),
+        ),
+        Step(
+            "restart the bot on the rolled-back release",
+            _sudo(server, "systemctl", "restart", unit_name),
+        ),
+        Step("verify it is running", _remote(server, "systemctl", "is-active", unit_name)),
+    )
+    return DeployPlan(
+        bot=bot.name,
+        server=server.name,
+        release=release,
+        unit_name=unit_name,
+        unit_text=unit_text,
+        # Nothing is shipped, so there is no local payload to enumerate --
+        # the capsule digest alone is still meaningful identity for a receipt.
+        bundle=Bundle(digest=digest, files=()),
+        steps=steps,
+        candidate_digest=retained_digest,
+    )
+
+
+def _match_retained_digest(entry: dict, requested: str, bot_name: str) -> str:
+    """Resolve ``requested`` (a full digest or an unambiguous prefix) against
+    a bot's actual retained rollback targets. Deliberately narrow: matching
+    against ``active``/``pending`` too would let this "roll back" to the
+    release already running, or to one nothing has finished registering yet
+    -- ``registry.rollback`` itself refuses both for the same reason.
+    """
+
+    retained = [item["candidate_digest"] for item in entry.get("retained", ())]
+    matches = [digest for digest in retained if digest == requested or digest.startswith(requested)]
+    if not matches:
+        raise LiveConfigError(
+            f"bots.{bot_name} has no retained candidate matching {requested!r}; retained: "
+            f"{', '.join(sorted(retained)) or 'none'}"
+        )
+    if len(matches) > 1:
+        raise LiveConfigError(
+            f"bots.{bot_name}: {requested!r} matches more than one retained candidate: "
+            f"{', '.join(sorted(matches))}; give more of the digest"
+        )
+    return matches[0]
+
+
+def _candidate_capsule_documents(capsule: dict, bot: BotDeployment) -> tuple[str, str | None]:
+    """Which of a capsule's own embedded documents are this bot's config and live.
+
+    Named by the manifest, not by a fixed convention: ``strategy-run.jsonc`` is
+    the one strategy document a capsule embeds, but the live document varies by
+    account (``live-a.jsonc``, ``live-b.jsonc``, ...), and a capsule shared by
+    several bots may embed more than one. Using this bot's own ``config``/
+    ``live`` file names, rather than a name guessed at here, is what keeps a
+    bot pointed at the account its manifest actually names.
+    """
+
+    documents = capsule.get("documents", {})
+    config_document = bot.config.name
+    if config_document not in documents:
+        raise LiveConfigError(
+            f"capsule at {capsule.get('digest', '?')} has no {config_document!r} among its "
+            f"documents; bots.{bot.name}.config names a document this capsule does not embed"
+        )
+    live_document = None if bot.live is None else bot.live.name
+    if live_document is not None and live_document not in documents:
+        raise LiveConfigError(
+            f"capsule at {capsule.get('digest', '?')} has no {live_document!r} among its "
+            f"documents; bots.{bot.name}.live names a document this capsule does not embed"
+        )
+    return config_document, live_document
+
+
+def _capsule_bundle(capsule_directory: Path, capsule: dict) -> Bundle:
+    """The capsule's own content-addressed identity, in ``Bundle`` shape.
+
+    ``Bundle`` declares nothing bundle-specific -- a digest and files with
+    their own sha256 -- so a candidate deploy's receipt can record exactly
+    what it shipped through the same ``bundle_digest``/``bundle_files``
+    fields ``deploy_receipt.py`` already reads, without that module needing
+    to know a candidate deploy exists.
+    """
+
+    from ohlryn.deployment.integrity import payload_files
+
+    files = [
+        BundleFile(
+            capsule_directory / "capsule.json",
+            PurePosixPath("capsule.json"),
+            hashlib.sha256((capsule_directory / "capsule.json").read_bytes()).hexdigest(),
+        )
+    ]
+    for relative, digest in payload_files(capsule).items():
+        files.append(
+            BundleFile(
+                capsule_directory / "payload" / relative,
+                PurePosixPath("payload") / relative,
+                digest,
+            )
+        )
+    ordered = tuple(sorted(files, key=lambda entry: entry.relative.as_posix()))
+    return Bundle(digest=capsule["digest"], files=ordered)
+
+
+def render_candidate_unit(
+    server: ServerSettings,
+    bot: BotDeployment,
+    *,
+    release: PurePosixPath,
+    config_document: str,
+    live_document: str | None,
+) -> str:
+    """One unit for one candidate-mode bot.
+
+    Every setting it reads is inside the release the capsule materialized --
+    no ``PYTHONPATH`` manipulation, no deploy manifest shipped for the
+    runtime to read back from. The release's own launcher is already
+    isolated to exactly the engine and dependencies its capsule declared.
+    """
+
+    environment = "".join(f"EnvironmentFile={path.as_posix()}\n" for path in bot.env_files)
+    launcher = release / "bin" / "ohlryn"
+    parts = [
+        launcher.as_posix(),
+        "live",
+        "run",
+        "--config",
+        (release / "payload" / config_document).as_posix(),
+    ]
+    if live_document is not None:
+        parts += ["--live", (release / "payload" / live_document).as_posix()]
+    command = "/usr/bin/env " + shlex.join(parts)
+    return _UNIT_TEMPLATE.format(
+        bot=bot.name,
+        user="" if server.service_user is None else f"User={server.service_user}\n",
+        release=release.as_posix(),
+        environment=environment,
+        command=command,
+    )
+
+
+def _candidate_doctor(
+    server: ServerSettings,
+    bot: BotDeployment,
+    *,
+    release: PurePosixPath,
+    config_document: str,
+    live_document: str | None,
+) -> Step:
+    """Assemble the candidate release with the environment its unit will receive."""
+
+    command = [
+        "systemd-run",
+        "--quiet",
+        "--wait",
+        "--pipe",
+        "--collect",
+        "--service-type=exec",
+    ]
+    if server.service_user is not None:
+        command.append(f"--uid={server.service_user}")
+    command.extend(f"--property=EnvironmentFile={path.as_posix()}" for path in bot.env_files)
+    command.extend(
+        (
+            (release / "bin" / "ohlryn").as_posix(),
+            "live",
+            "doctor",
+            "--config",
+            (release / "payload" / config_document).as_posix(),
+        )
+    )
+    if live_document is not None:
+        command.extend(("--live", (release / "payload" / live_document).as_posix()))
+    return Step("assemble the new release without running it", _sudo(server, *command))
 
 
 def _managed_environment_files(
@@ -297,7 +714,9 @@ def _release_root(server: ServerSettings) -> Path:
     return root
 
 
-def _outlives_the_release(manifest: DeployManifest, bot: BotDeployment) -> None:
+def _outlives_the_release(
+    bot_name: str, config: Path, live: Path | None, *, boundary: Path
+) -> None:
     """Refuse a deployed bot whose durable state sits inside what a release replaces.
 
     The runtime directory holds the ledger, the checkpoint, the event log and the
@@ -306,6 +725,13 @@ def _outlives_the_release(manifest: DeployManifest, bot: BotDeployment) -> None:
     goes with it. The bot would start every release with an empty ledger, and the
     log that recorded whatever made the release necessary would be gone with it.
 
+    ``config``/``live`` and ``boundary`` are the documents and the directory that
+    will actually exist on the target -- for the bundle path that is the bundle's
+    own root; for a candidate that is the capsule's ``payload`` directory, which
+    is what the release's own ``payload`` mirrors byte for byte. Checking the
+    operator's local copies against the local manifest's directory would answer
+    a question about files that are never shipped.
+
     Only for a deployed bot. Resolving to somewhere under the bundle is the right
     answer for a run on the machine a person is sitting at, and the committed
     example does exactly that.
@@ -313,11 +739,10 @@ def _outlives_the_release(manifest: DeployManifest, bot: BotDeployment) -> None:
 
     from ohlryn.application.live.config import load_live_run_config
 
-    directory = load_live_run_config(bot.config, live=bot.live).runtime.directory
-    root = manifest.path.parent.resolve()
-    if directory.is_relative_to(root):
+    directory = load_live_run_config(config, live=live).runtime.directory
+    if directory.is_relative_to(boundary):
         raise LiveConfigError(
-            f"bots.{bot.name} keeps its runtime directory inside the bundle "
+            f"bots.{bot_name} keeps its runtime directory inside the bundle "
             f"({directory}); a release replaces the bundle, so the ledger and the log "
             "would start empty on every deploy. Give runtime.directory a path outside it"
         )
@@ -652,5 +1077,7 @@ __all__ = [
     "Step",
     "build_bundle",
     "build_deploy_plan",
+    "build_rollback_plan",
+    "render_candidate_unit",
     "render_unit",
 ]

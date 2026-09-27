@@ -1,0 +1,209 @@
+"""The operator's local, content-addressed capsule/candidate store.
+
+Single-writer, immutable, no locking -- unlike registry.py's remote managed
+root. These tests are about the store's own guarantees (idempotent publish,
+clear refusal of the unpublished), not about building real capsules end to
+end (test_remote_materialize.py and test_candidate_deploy.py already cover
+that surface).
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+from _deployment_fixtures import project, wheel
+from test_deployment_contract import attestation_fixture
+
+from ohlryn.deployment import build_capsule, local_store, read_artifact, runtime_target, seal
+from ohlryn.deployment.builder import EngineWheel
+
+
+def _capsule(tmp_path: Path) -> Path:
+    engine = EngineWheel.from_path(wheel(tmp_path / "engine"), git_ref="a" * 40)
+    strategy = wheel(tmp_path / "strategy", "external", name="sample_strategy", version="1.0.0")
+    source = project(tmp_path / "project", engine.path)
+    output = tmp_path / "built-capsule"
+    build_capsule(
+        source,
+        output,
+        engine=engine,
+        target=runtime_target(),
+        source_roots=[],
+        strategy_wheel=strategy,
+        documents=["strategy.json"],
+    )
+    return output
+
+
+def _candidate_for(capsule_directory: Path, tmp_path: Path) -> dict:
+    capsule = read_artifact(capsule_directory / "capsule.json")
+    run_directory = tmp_path / "run"
+    run_directory.mkdir()
+    (run_directory / "manifest.json").write_text(json.dumps({"spec_fingerprint": "f" * 64}))
+    return seal(
+        {
+            "kind": "deployment-candidate",
+            "schema_version": 1,
+            "capsule": capsule,
+            "attestation": attestation_fixture(capsule),
+        }
+    )
+
+
+def test_publish_capsule_is_named_by_its_own_digest(tmp_path: Path) -> None:
+    built = _capsule(tmp_path / "a")
+    digest = read_artifact(built / "capsule.json")["digest"]
+    root = tmp_path / "store"
+
+    destination = local_store.publish_capsule(root, built)
+
+    assert destination == local_store.capsule_directory(root, digest)
+    assert (destination / "capsule.json").is_file()
+    assert local_store.read_capsule(root, digest)["digest"] == digest
+
+
+def test_publish_capsule_twice_is_a_no_op(tmp_path: Path) -> None:
+    built = _capsule(tmp_path / "a")
+    root = tmp_path / "store"
+
+    first = local_store.publish_capsule(root, built)
+    second = local_store.publish_capsule(root, built)
+
+    assert first == second
+    assert first.is_dir()
+
+
+def test_read_capsule_refuses_an_unpublished_digest(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="no capsule published"):
+        local_store.read_capsule(tmp_path / "store", "a" * 64)
+
+
+def test_publish_and_read_candidate_round_trips(tmp_path: Path) -> None:
+    built = _capsule(tmp_path / "a")
+    candidate = _candidate_for(built, tmp_path)
+    root = tmp_path / "store"
+
+    path = local_store.publish_candidate(root, candidate)
+
+    assert path == local_store.candidate_path(root, candidate["digest"])
+    assert local_store.read_candidate(root, candidate["digest"]) == candidate
+
+
+def test_publish_candidate_twice_is_a_no_op(tmp_path: Path) -> None:
+    built = _capsule(tmp_path / "a")
+    candidate = _candidate_for(built, tmp_path)
+    root = tmp_path / "store"
+
+    first = local_store.publish_candidate(root, candidate)
+    second = local_store.publish_candidate(root, candidate)
+
+    assert first == second
+    assert local_store.read_candidate(root, candidate["digest"]) == candidate
+
+
+def test_publish_candidate_refuses_a_document_that_is_not_a_candidate(tmp_path: Path) -> None:
+    built = _capsule(tmp_path / "a")
+    capsule = read_artifact(built / "capsule.json")
+
+    with pytest.raises(ValueError, match="deployment-candidate"):
+        local_store.publish_candidate(tmp_path / "store", capsule)
+
+
+def test_read_candidate_refuses_an_unpublished_digest(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="no candidate published"):
+        local_store.read_candidate(tmp_path / "store", "b" * 64)
+
+
+def test_read_candidate_refuses_a_digest_that_does_not_match_the_file(tmp_path: Path) -> None:
+    """``read_artifact`` only checks internal self-consistency -- a
+    hand-copied or renamed file at the wrong digest-named path would
+    otherwise be silently trusted as whatever the path claims."""
+
+    built = _capsule(tmp_path / "a")
+    candidate = _candidate_for(built, tmp_path)
+    root = tmp_path / "store"
+    local_store.publish_candidate(root, candidate)
+    wrong_digest = "0" * 64
+    assert wrong_digest != candidate["digest"]
+    local_store.candidate_path(root, wrong_digest).write_bytes(
+        local_store.candidate_path(root, candidate["digest"]).read_bytes()
+    )
+
+    with pytest.raises(ValueError, match="not the requested"):
+        local_store.read_candidate(root, wrong_digest)
+
+
+def test_read_capsule_refuses_a_digest_that_does_not_match_the_directory(tmp_path: Path) -> None:
+    built = _capsule(tmp_path / "a")
+    root = tmp_path / "store"
+    real_digest = read_artifact(built / "capsule.json")["digest"]
+    local_store.publish_capsule(root, built)
+    wrong_digest = "1" * 64
+    assert wrong_digest != real_digest
+    import shutil
+
+    shutil.copytree(
+        local_store.capsule_directory(root, real_digest),
+        local_store.capsule_directory(root, wrong_digest),
+    )
+
+    with pytest.raises(ValueError, match="not the requested"):
+        local_store.read_capsule(root, wrong_digest)
+
+
+def test_run_summary_round_trips_and_defaults_to_none(tmp_path: Path) -> None:
+    root = tmp_path / "store"
+    digest = "c" * 64
+
+    assert local_store.read_run_summary(root, digest) is None
+
+    local_store.publish_run_summary(root, digest, {"reports": []})
+
+    assert local_store.read_run_summary(root, digest) == {"reports": []}
+
+
+def test_publish_run_artifact_copies_the_directory(tmp_path: Path) -> None:
+    root = tmp_path / "store"
+    digest = "d" * 64
+    source = tmp_path / "run"
+    source.mkdir()
+    (source / "trades.jsonl").write_text("{}\n")
+
+    destination = local_store.publish_run_artifact(root, digest, source)
+
+    assert destination == local_store.run_artifact_directory(root, digest)
+    assert (destination / "trades.jsonl").read_text() == "{}\n"
+
+
+def test_prune_removes_only_artifacts_outside_keep_digests(tmp_path: Path) -> None:
+    root = tmp_path / "store"
+    kept, pruned = "e" * 64, "f" * 64
+    for digest in (kept, pruned):
+        source = tmp_path / digest
+        source.mkdir()
+        (source / "trades.jsonl").write_text("{}\n")
+        local_store.publish_run_artifact(root, digest, source)
+        local_store.publish_run_summary(root, digest, {"reports": []})
+
+    result = local_store.prune_unreferenced_run_artifacts(root, keep_digests=frozenset({kept}))
+
+    assert result.pruned == (pruned,)
+    assert result.failed == ()
+    assert local_store.run_artifact_directory(root, kept).is_dir()
+    assert not local_store.run_artifact_directory(root, pruned).exists()
+    # The summary survives pruning -- only the heavy artifact is removed.
+    assert local_store.read_run_summary(root, pruned) == {"reports": []}
+
+
+def test_deploy_ref_round_trips_and_is_overwritten_by_the_next_deploy(tmp_path: Path) -> None:
+    root = tmp_path / "store"
+
+    assert local_store.read_deploy_refs(root) == {}
+
+    local_store.write_deploy_ref(root, "bot-a", "a" * 64)
+    assert local_store.read_deploy_refs(root) == {"bot-a": "a" * 64}
+
+    local_store.write_deploy_ref(root, "bot-a", "b" * 64)
+    assert local_store.read_deploy_refs(root) == {"bot-a": "b" * 64}

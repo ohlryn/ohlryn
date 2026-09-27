@@ -376,6 +376,41 @@ def test_an_existing_ohlryn_bot_unit_is_the_one_deployed(tmp_path: Path) -> None
     assert _labels(plan)[0] == "refuse a competing Ohlryn unit"
 
 
+def test_competing_unit_check_proceeds_when_systemctl_has_never_heard_of_it(
+    tmp_path: Path,
+) -> None:
+    """A brand-new host's ``systemctl is-enabled`` on a unit that was never
+    installed prints nothing to stdout (the error goes to stderr) and exits
+    non-zero -- it does not print the literal string ``not-found`` this
+    guard's case pattern originally only accepted. Found rehearsing a real
+    deploy against a container that had never run this unit before: the
+    guard refused every deploy on a genuinely clean host, which is exactly
+    the host this check exists to allow."""
+
+    plan = _plan(tmp_path)
+    remote_command = plan.steps[0].argv[2]
+    assert remote_command.startswith("sh -c ")
+
+    fake_bin = tmp_path / "fakebin"
+    fake_bin.mkdir()
+    (fake_bin / "systemctl").write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = is-active ]; then echo inactive; exit 0; fi\n'
+        'if [ "$1" = is-enabled ]; then '
+        'echo "Failed to get unit file state: No such file or directory" >&2; exit 1; fi\n'
+    )
+    (fake_bin / "systemctl").chmod(0o755)
+
+    import os
+
+    result = subprocess.run(
+        ["sh", "-c", remote_command],
+        env={**os.environ, "PATH": f"{fake_bin}:{os.environ['PATH']}"},
+    )
+
+    assert result.returncode == 0
+
+
 def test_new_release_is_checked_before_the_live_unit_is_replaced(tmp_path: Path) -> None:
     labels = _labels(_plan(tmp_path, unit_name="ohlryn-bot-bot-a.service"))
 

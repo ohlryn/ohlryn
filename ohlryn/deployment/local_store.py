@@ -1,0 +1,329 @@
+"""A local, content-addressed store for capsules and candidates an operator builds.
+
+Unlike ``registry.py`` (the remote managed root: mutable pending/active/
+retained pointers, flock-protected, written by whatever host materializes a
+release), this store has exactly one writer -- the operator's own machine,
+one ``ohlryn build-candidate`` invocation at a time -- and holds nothing
+mutable. Every object is named by its own digest and never rewritten, so no
+locking is needed here; adding it would be weight this model does not carry.
+
+Layout under one ``root``::
+
+    capsules/<capsule-digest>/          capsule.json + payload/, as build_capsule wrote it
+    candidates/<candidate-digest>.json  the sealed deployment-candidate document
+    runs/<candidate-digest>/summary.json   small report projection, kept forever
+    runs/<candidate-digest>/artifact/      the full raw run artifact, kept only
+                                            while something still references it
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from .contract import read_artifact, verify
+
+__all__ = [
+    "PruneResult",
+    "candidate_path",
+    "capsule_directory",
+    "prune_unreferenced_run_artifacts",
+    "publish_candidate",
+    "publish_capsule",
+    "publish_run_artifact",
+    "publish_run_summary",
+    "read_candidate",
+    "read_capsule",
+    "read_deploy_refs",
+    "read_run_summary",
+    "run_artifact_directory",
+    "run_summary_path",
+    "write_deploy_ref",
+]
+
+
+def capsule_directory(root: Path, capsule_digest: str) -> Path:
+    """Where a capsule with this digest lives, published or not."""
+
+    return root / "capsules" / capsule_digest
+
+
+def candidate_path(root: Path, candidate_digest: str) -> Path:
+    """Where a sealed candidate with this digest lives, published or not."""
+
+    return root / "candidates" / f"{candidate_digest}.json"
+
+
+def run_summary_path(root: Path, candidate_digest: str) -> Path:
+    """Where a run's small report summary lives, published or not."""
+
+    return root / "runs" / candidate_digest / "summary.json"
+
+
+def run_artifact_directory(root: Path, candidate_digest: str) -> Path:
+    """Where a run's full raw artifact lives, published or not."""
+
+    return root / "runs" / candidate_digest / "artifact"
+
+
+def _fsync_file(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _fsync_directory(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _cleanup_stale_staging(destination: Path, current: Path) -> None:
+    """Best-effort removal of a previous crashed publish's leftover staging.
+
+    Never fatal: a stale entry this fails to remove is harmless (the next
+    publish attempt names its own staging path by the current pid) and must
+    never block the publish actually being attempted right now.
+    """
+
+    for entry in destination.parent.glob(f".{destination.name}.staging-*"):
+        if entry != current:
+            try:
+                if entry.is_dir():
+                    shutil.rmtree(entry)
+                else:
+                    entry.unlink()
+            except OSError:
+                pass
+
+
+def _publish_directory(destination: Path, source: Path) -> Path:
+    """Atomic no-overwrite publish of a directory tree.
+
+    Content-addressed, so publishing the same digest twice is a no-op: the
+    directory that already exists names exactly these bytes by construction.
+    A same-digest race between two writers is out of scope -- this store has
+    exactly one, per its own module docstring.
+    """
+
+    if destination.exists():
+        return destination
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    staging = destination.parent / f".{destination.name}.staging-{os.getpid()}"
+    _cleanup_stale_staging(destination, staging)
+    if staging.exists():
+        shutil.rmtree(staging)
+    shutil.copytree(source, staging)
+    for path in staging.rglob("*"):
+        if path.is_file():
+            _fsync_file(path)
+    try:
+        os.rename(staging, destination)
+    except FileExistsError:
+        shutil.rmtree(staging, ignore_errors=True)
+    _fsync_directory(destination.parent)
+    return destination
+
+
+def _publish_bytes(destination: Path, contents: bytes) -> Path:
+    """Atomic no-overwrite publish of one file's bytes."""
+
+    if destination.exists():
+        return destination
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    staging = destination.parent / f".{destination.name}.staging-{os.getpid()}"
+    _cleanup_stale_staging(destination, staging)
+    with open(staging, "wb") as stream:
+        stream.write(contents)
+        stream.flush()
+        os.fsync(stream.fileno())
+    try:
+        os.rename(staging, destination)
+    except FileExistsError:
+        staging.unlink(missing_ok=True)
+    _fsync_directory(destination.parent)
+    return destination
+
+
+def publish_capsule(root: Path, built_capsule_directory: Path) -> Path:
+    """Publish a just-built capsule directory, named by its own digest."""
+
+    capsule = read_artifact(built_capsule_directory / "capsule.json")
+    return _publish_directory(capsule_directory(root, capsule["digest"]), built_capsule_directory)
+
+
+def publish_candidate(root: Path, candidate: dict[str, Any]) -> Path:
+    """Publish a sealed candidate document, named by its own digest."""
+
+    if candidate.get("kind") != "deployment-candidate":
+        raise ValueError("local_store.publish_candidate requires a deployment-candidate")
+    verify(candidate)
+    contents = (json.dumps(candidate, indent=2, sort_keys=True) + "\n").encode()
+    return _publish_bytes(candidate_path(root, candidate["digest"]), contents)
+
+
+def publish_run_summary(root: Path, candidate_digest: str, summary: dict[str, Any]) -> Path:
+    """Publish a run's small report summary. Kept forever -- see module docstring."""
+
+    contents = (json.dumps(summary, indent=2, sort_keys=True) + "\n").encode()
+    return _publish_bytes(run_summary_path(root, candidate_digest), contents)
+
+
+def publish_run_artifact(root: Path, candidate_digest: str, run_directory: Path) -> Path:
+    """Publish a run's full raw artifact directory."""
+
+    return _publish_directory(run_artifact_directory(root, candidate_digest), run_directory)
+
+
+def read_candidate(root: Path, candidate_digest: str) -> dict[str, Any]:
+    """Read and verify a published candidate.
+
+    ``read_artifact`` only checks that a document's digest is internally
+    self-consistent (its own bytes hash to its own ``digest`` field) -- it
+    never compares that against the digest the CALLER asked for. Nothing
+    else does either: this store names a candidate by digest in its path
+    alone, so a hand-copied or renamed file at the wrong path would
+    otherwise be silently trusted as whatever digest its filename claims.
+    """
+
+    path = candidate_path(root, candidate_digest)
+    if not path.is_file():
+        raise ValueError(f"no candidate published at digest {candidate_digest} under {root}")
+    candidate = read_artifact(path)
+    if candidate["digest"] != candidate_digest:
+        raise ValueError(
+            f"candidate at {path} has digest {candidate['digest']}, not the requested "
+            f"{candidate_digest}"
+        )
+    return candidate
+
+
+def read_capsule(root: Path, capsule_digest: str) -> dict[str, Any]:
+    """Read and verify a published capsule. See ``read_candidate`` for why
+    the requested digest is cross-checked against the document's own."""
+
+    directory = capsule_directory(root, capsule_digest)
+    if not directory.is_dir():
+        raise ValueError(f"no capsule published at digest {capsule_digest} under {root}")
+    capsule = read_artifact(directory / "capsule.json")
+    if capsule["digest"] != capsule_digest:
+        raise ValueError(
+            f"capsule at {directory} has digest {capsule['digest']}, not the requested "
+            f"{capsule_digest}"
+        )
+    return capsule
+
+
+def read_run_summary(root: Path, candidate_digest: str) -> dict[str, Any] | None:
+    """Read a run's summary, or ``None`` if it was never published."""
+
+    path = run_summary_path(root, candidate_digest)
+    if not path.is_file():
+        return None
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _deploy_ref_path(root: Path, bot_name: str) -> Path:
+    return root / "refs" / f"{bot_name}.json"
+
+
+def write_deploy_ref(root: Path, bot_name: str, candidate_digest: str) -> Path:
+    """Record what this bot is currently deployed at -- the one thing in
+    this store that IS overwritten, since "what is bot X pointed at right
+    now" changes on every real deploy, unlike everything else here which is
+    named and frozen by its own digest.
+
+    This is what makes pruning fail-closed across manifests: two different
+    deploy manifests (paper vs live, say) can name the same ``candidate_root``
+    for different bots, and a prune invoked with only one of them must not
+    delete what the other still has deployed. Reading every bot's ref
+    straight from the store itself -- rather than trusting whichever single
+    manifest a prune happens to be given -- means the keep-set does not
+    depend on which manifest is on hand.
+    """
+
+    path = _deploy_ref_path(root, bot_name)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    staging = path.parent / f".{path.name}.staging-{os.getpid()}"
+    contents = json.dumps({"candidate_digest": candidate_digest}, indent=2, sort_keys=True) + "\n"
+    with open(staging, "w", encoding="utf-8") as stream:
+        stream.write(contents)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(staging, path)
+    _fsync_directory(path.parent)
+    return path
+
+
+def read_deploy_refs(root: Path) -> dict[str, str]:
+    """Every bot's currently-deployed digest, read from the store's own
+    refs -- see ``write_deploy_ref``. Malformed or unreadable entries are
+    skipped rather than failing the whole read: a prune that cannot make
+    sense of one bot's ref should still protect every other bot's."""
+
+    refs_directory = root / "refs"
+    if not refs_directory.is_dir():
+        return {}
+    result: dict[str, str] = {}
+    for path in refs_directory.glob("*.json"):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError):
+            continue
+        digest = data.get("candidate_digest") if isinstance(data, dict) else None
+        if isinstance(digest, str):
+            result[path.stem] = digest
+    return result
+
+
+@dataclass(frozen=True, slots=True)
+class PruneResult:
+    """What one prune pass actually did -- some digests may fail to delete
+    (a locked file, a permissions error) without that aborting the rest."""
+
+    pruned: tuple[str, ...]
+    failed: tuple[tuple[str, str], ...]
+
+
+def prune_unreferenced_run_artifacts(root: Path, *, keep_digests: frozenset[str]) -> PruneResult:
+    """Delete full run artifacts for candidates nothing currently names.
+
+    Explicit, caller-invoked pruning of the heavy ``runs/<digest>/artifact/``
+    directories only -- the cheap ``summary.json`` beside each is untouched,
+    so a pruned candidate's performance is still comparable later, only its
+    raw trades/equity data is gone. Never called automatically: a candidate
+    an operator built and has not yet pointed any bot at is still "currently
+    referenced" only if the caller says so via ``keep_digests`` -- this
+    function does not itself decide what counts as in use.
+
+    One digest's deletion failing (a locked file, a permissions error) does
+    not abort the rest of the batch -- it is recorded in ``failed`` and the
+    remaining digests are still attempted.
+    """
+
+    runs_directory = root / "runs"
+    if not runs_directory.is_dir():
+        return PruneResult(pruned=(), failed=())
+    pruned = []
+    failed = []
+    for entry in sorted(runs_directory.iterdir()):
+        if not entry.is_dir() or entry.name in keep_digests:
+            continue
+        artifact = entry / "artifact"
+        if not artifact.is_dir():
+            continue
+        try:
+            shutil.rmtree(artifact)
+        except OSError as exc:
+            failed.append((entry.name, str(exc)))
+        else:
+            pruned.append(entry.name)
+    return PruneResult(pruned=tuple(pruned), failed=tuple(failed))

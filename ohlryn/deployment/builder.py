@@ -86,15 +86,57 @@ def _archive(project: Path, revision: str, roots: list[str]) -> dict[str, bytes]
 
 
 def _clean_project(project: Path, roots: list[str]) -> str:
+    """Git-verify exactly the declared source closure, not the whole project.
+
+    Only ``source_roots`` needs this: a directory closure has no other way to
+    prove nothing extra slipped in, since ``git ls-files`` is what enumerates
+    "everything really tracked under here" at all. A capsule's documents and
+    lock files are pinned by their own bytes instead (``_read_project_files``),
+    so they no longer widen what this has to keep clean -- an unrelated dirty
+    file elsewhere in the project is none of this function's business.
+    """
     if _run("git", "-C", project, "rev-parse", "--show-toplevel") != str(project):
         raise ValueError("source must name the Git project root")
-    if _run("git", "-C", project, "status", "--porcelain", "--untracked-files=all"):
-        raise ValueError("source project must be clean, with no untracked files")
     for root in roots:
         relative_path(root)
+    if roots and _run(
+        "git",
+        "-C",
+        project,
+        "--literal-pathspecs",
+        "status",
+        "--porcelain",
+        "--untracked-files=all",
+        "--",
+        *roots,
+    ):
+        raise ValueError("source project must be clean, with no untracked files")
+    for root in roots:
         if _run("git", "-C", project, "--literal-pathspecs", "ls-files", "--others", "--", root):
             raise ValueError("untracked or ignored files in declared inputs")
     return _run("git", "-C", project, "rev-parse", "HEAD")
+
+
+def _read_project_files(project: Path, names: list[str]) -> dict[str, bytes]:
+    """Read named files directly off disk, hashed but never Git-required.
+
+    Unlike ``_archive``, this proves nothing about history or a clean tree --
+    it embeds exactly the bytes on disk right now, the same trust a strategy
+    wheel already gets. What used to make these Git-tracked bought an audit
+    trail (``git log`` on the document) this repository does not otherwise
+    need: a deployed capsule's own digest, recorded wherever candidates and
+    releases are tracked, already answers "what exactly was deployed and
+    when" without requiring the document that produced it to have been a
+    Git commit in this project first.
+    """
+    result: dict[str, bytes] = {}
+    for name in names:
+        relative_path(name)
+        path = project / name
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f"capsule document is not a regular file: {name}")
+        result[name] = path.read_bytes()
+    return result
 
 
 def _write(root: Path, name: str, data: bytes) -> str:
@@ -174,10 +216,15 @@ def build_capsule(
     if _sha(engine.path.read_bytes()) != engine.sha256:
         raise ValueError("engine wheel changed after review")
     roots = sorted(set(source_roots))
-    inputs = sorted({*roots, *documents, "pyproject.toml", "uv.lock"})
-    revision = _clean_project(project, inputs)
-    tracked = _archive(project, revision, inputs)
-    _engine_lock(project, tracked["uv.lock"], engine)
+    doc_names = sorted({*documents, "pyproject.toml", "uv.lock"})
+    if roots:
+        revision = _clean_project(project, roots)
+        tracked = _archive(project, revision, roots)
+    else:
+        revision = None
+        tracked = {}
+    docs_read = _read_project_files(project, doc_names)
+    _engine_lock(project, docs_read["uv.lock"], engine)
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".ohlryn-capsule-", dir=output.parent) as temporary:
         staging = Path(temporary)
@@ -203,8 +250,10 @@ def build_capsule(
         graph = dependency_identity(
             _run(*export, "--no-hashes", cwd=project), target=target, extras=extras
         )
-        if _clean_project(project, inputs) != revision:
+        if roots and _clean_project(project, roots) != revision:
             raise ValueError("source revision changed during export")
+        if _read_project_files(project, doc_names) != docs_read:
+            raise ValueError("project documents changed during export")
         if any(package["source"] != "https://pypi.org/simple" for package in graph["packages"]):
             raise ValueError("Q1 materialization requires index binary dependencies")
         capsule_dir = staging / "capsule"
@@ -221,17 +270,14 @@ def build_capsule(
                 },
             }
         else:
-            source_files = {
-                name: _write(payload, name, data)
-                for name, data in tracked.items()
-                if any(name == root or name.startswith(root + "/") for root in roots)
-            }
+            assert revision is not None  # noqa: S101 - guaranteed by the roots/wheel XOR above
+            source_files = {name: _write(payload, name, data) for name, data in tracked.items()}
             source = {"kind": "git", "git_ref": revision, "roots": roots, "files": source_files}
         docs = {
-            name: _write(payload, name, tracked[name])
+            name: _write(payload, name, docs_read[name])
             for name in sorted({*documents, "pyproject.toml"})
         }
-        lock_sha = _write(payload, "uv.lock", tracked["uv.lock"])
+        lock_sha = _write(payload, "uv.lock", docs_read["uv.lock"])
         export_sha = _write(payload, "requirements.txt", requirements.encode())
         bootstrap_sha = _write(payload, "bootstrap/host.pyz", bootstrap_bytes())
         manifest = seal(

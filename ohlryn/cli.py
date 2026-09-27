@@ -15,7 +15,7 @@ from types import ModuleType
 from typing import TYPE_CHECKING
 
 from ohlryn import __version__
-from ohlryn.backtest.report_render import DEFAULT_RENDERER, plain_value, renderer_names
+from ohlryn.backtest.report_render import DEFAULT_RENDERER, renderer_names
 
 #: What a run that was never written to a store is called in its own report.
 #: `ReportSourceIdentity.unpublished` carries empty fingerprints beside it, so
@@ -354,6 +354,75 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run the plan. Without this the plan is printed and nothing happens.",
     )
     deploy.set_defaults(func=run_deploy_command)
+
+    rollback = subcommands.add_parser(
+        "rollback",
+        help="Swap a bot's active candidate for one it still holds retained.",
+        description=(
+            "Ships nothing: the target already has the retained release "
+            "materialized from when it was first activated. Re-checks it "
+            "with live doctor, swaps the release registry's active pointer, "
+            "and re-points/restarts the systemd unit. Requires no local "
+            "capsule or candidate files -- everything is read live from the "
+            "target over ssh. Prints the plan and does nothing unless --yes "
+            "is given."
+        ),
+    )
+    rollback.add_argument("--deploy", dest="manifest", type=Path, required=True)
+    rollback.add_argument("--bot", required=True)
+    rollback.add_argument(
+        "--to",
+        required=True,
+        help="A retained candidate's digest, or an unambiguous prefix of one.",
+    )
+    rollback.add_argument(
+        "--show-commands", action="store_true", help="Show every command in the plan."
+    )
+    rollback.add_argument(
+        "--receipt-dir",
+        type=Path,
+        default=Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state"))
+        / "ohlryn/deployments",
+        help="Directory for JSON plan and deployment receipts.",
+    )
+    rollback.add_argument(
+        "--yes",
+        action="store_true",
+        help="Run the plan. Without this the plan is printed and nothing happens.",
+    )
+    rollback.set_defaults(func=run_rollback_command)
+
+    build_candidate = subcommands.add_parser(
+        "build-candidate",
+        help="Build, verify and seal one candidate for a bot -- never deploys it.",
+        description=(
+            "Reads a bot's capsule_build declaration and its own config/live "
+            "documents, builds a capsule, verifies it with a real backtest run "
+            "through the capsule's own isolated launcher, seals a candidate, "
+            "and publishes all three into the bot's candidate_root. Prints the "
+            "resulting digests and the backtest's own summary. Never sets "
+            "candidate_digest anywhere -- deciding whether this candidate is "
+            "the one to deploy stays a manual edit to the deploy manifest."
+        ),
+    )
+    build_candidate.add_argument("--deploy", dest="manifest", type=Path, required=True)
+    build_candidate.add_argument("--bot", required=True)
+    build_candidate.set_defaults(func=run_build_candidate_command)
+
+    prune_candidates = subcommands.add_parser(
+        "prune-candidates",
+        help="Delete local run artifacts for candidates no bot currently deploys.",
+        description=(
+            "For every candidate_root a deploy manifest's bots name, deletes "
+            "the full raw run artifact (trades/equity/costs) for any "
+            "published candidate that is not any bot's current "
+            "candidate_digest. Each candidate's own small report summary is "
+            "kept regardless -- only the heavy artifact is removed. Explicit "
+            "only: nothing in this codebase runs this automatically."
+        ),
+    )
+    prune_candidates.add_argument("--deploy", dest="manifest", type=Path, required=True)
+    prune_candidates.set_defaults(func=run_prune_candidates_command)
 
     download = subcommands.add_parser(
         "download",
@@ -1133,6 +1202,7 @@ def run_report_command(args: argparse.Namespace) -> int:
     import json
 
     from ohlryn.backtest import REPORT_DEFINITIONS, ArtifactReader
+    from ohlryn.backtest.report_summary import report_payload
 
     if args.list:
         for definition_id in REPORT_DEFINITIONS.definition_ids():
@@ -1154,33 +1224,8 @@ def run_report_command(args: argparse.Namespace) -> int:
         print(f"report error: {exc}", file=sys.stderr)
         return 2
 
-    print(json.dumps([_report_payload(report) for report in reports], indent=2, sort_keys=True))
+    print(json.dumps([report_payload(report) for report in reports], indent=2, sort_keys=True))
     return 0
-
-
-def _report_payload(report: object) -> dict[str, object]:
-    """Project one report onto plain JSON, keeping each metric's availability.
-
-    A metric that is absent, not applicable, or undefined says so here. Flattening
-    those to a number would hand the reader a value the run never supported.
-    """
-
-    metrics = {
-        name: {
-            "state": str(metric.state),
-            "value": plain_value(metric.value),
-            "unit": metric.unit,
-            "reason": metric.reason,
-        }
-        for name, metric in report.metrics.items()  # type: ignore[attr-defined]
-    }
-    return {
-        "definition_id": report.definition_id,  # type: ignore[attr-defined]
-        "definition_version": report.definition_version,  # type: ignore[attr-defined]
-        "run_id": report.source.run_id,  # type: ignore[attr-defined]
-        "reporting_currency": report.source.reporting_currency,  # type: ignore[attr-defined]
-        "metrics": metrics,
-    }
 
 
 def _route_diagnostics_to_stderr() -> None:
@@ -1218,7 +1263,11 @@ def run_deploy_command(args: argparse.Namespace) -> int:
     import subprocess
 
     from ohlryn.application.live.deploy import load_deploy_manifest
-    from ohlryn.application.live.deploy_receipt import create_deploy_receipt, save_deploy_receipt
+    from ohlryn.application.live.deploy_receipt import (
+        candidate_comparison,
+        create_deploy_receipt,
+        save_deploy_receipt,
+    )
     from ohlryn.application.live.rollout import build_deploy_plan
 
     _route_diagnostics_to_stderr()
@@ -1232,6 +1281,10 @@ def run_deploy_command(args: argparse.Namespace) -> int:
     except _live_boundary_errors() as exc:
         print(f"deploy error: {exc}", file=sys.stderr)
         return 2
+
+    # Read before writing today's receipt -- a listing taken after would
+    # include the one this deploy is about to create.
+    comparison = candidate_comparison(args.receipt_dir, manifest, plan)
 
     try:
         receipt_path, receipt = create_deploy_receipt(args.receipt_dir, manifest, plan)
@@ -1253,6 +1306,8 @@ def run_deploy_command(args: argparse.Namespace) -> int:
     )
     for name, path in receipt["verified_runs"].items():
         print(f"verified run {name}: {path}")
+    for line in comparison:
+        print(line)
     if args.show_commands:
         for index, step in enumerate(plan.steps, start=1):
             print(f"{index:2}. {step.label}")
@@ -1311,8 +1366,264 @@ def run_deploy_command(args: argparse.Namespace) -> int:
     except OSError as exc:
         print(f"deployed, but receipt update failed: {exc}; inspect server state", file=sys.stderr)
         return 2
+    if plan.candidate_digest is not None:
+        from ohlryn.deployment import local_store
+
+        bot = manifest.bot(plan.bot)
+        assert bot.candidate_root is not None  # noqa: S101 - schema pairs them
+        try:
+            local_store.write_deploy_ref(bot.candidate_root, plan.bot, plan.candidate_digest)
+        except OSError as exc:
+            print(
+                f"deployed, but recording the local store's deploy ref failed: {exc}; "
+                "prune-candidates may not protect this candidate",
+                file=sys.stderr,
+            )
     print("deployed")
     return 0
+
+
+def run_rollback_command(args: argparse.Namespace) -> int:
+    """Swap a bot's active candidate for a retained one, printing the plan
+    and running it only when asked -- the same "the plan is the product"
+    discipline ``ohlryn deploy`` follows, since this also stops and restarts
+    a process holding a live account.
+
+    Deliberately does not edit the deploy manifest's own ``candidate_digest``
+    itself: that field is the operator's explicit "what should be running"
+    statement, and a command silently rewriting it would let a later,
+    unrelated ``ohlryn deploy`` immediately roll forward again without
+    anyone having decided that. Printed instead, as the one remaining manual
+    step.
+    """
+
+    import subprocess
+
+    from ohlryn.application.live.deploy import load_deploy_manifest
+    from ohlryn.application.live.deploy_receipt import create_deploy_receipt, save_deploy_receipt
+    from ohlryn.application.live.rollout import build_rollback_plan
+
+    _route_diagnostics_to_stderr()
+    try:
+        manifest = load_deploy_manifest(args.manifest)
+        plan = build_rollback_plan(manifest, args.bot, to=args.to)
+    except _live_boundary_errors() as exc:
+        print(f"rollback error: {exc}", file=sys.stderr)
+        return 2
+
+    try:
+        receipt_path, receipt = create_deploy_receipt(args.receipt_dir, manifest, plan)
+    except (OSError, ValueError, UnicodeError) as exc:
+        print(f"rollback error: cannot write plan receipt: {exc}", file=sys.stderr)
+        return 2
+
+    print(f"bot {plan.bot} -> server {plan.server}; unit {plan.unit_name}")
+    print(f"rolling back to candidate {plan.candidate_digest}")
+    print(f"release {plan.release}")
+    print("steps: check without running -> swap the registry pointer -> restart -> verify active")
+    if args.show_commands:
+        for index, step in enumerate(plan.steps, start=1):
+            print(f"{index:2}. {step.label}")
+            print(f"    {shlex.join(step.argv)}")
+    print(f"receipt {receipt_path}")
+    if not args.yes:
+        print("server unchanged: pass --yes to run this plan")
+        return 0
+
+    receipt["status"] = "running"
+    try:
+        save_deploy_receipt(receipt_path, receipt)
+    except OSError as exc:
+        print(f"rollback error: cannot start receipt: {exc}", file=sys.stderr)
+        return 2
+    for index, step in enumerate(plan.steps, start=1):
+        print(f"running {index}: {step.label}", file=sys.stderr)
+        try:
+            completed = subprocess.run(step.argv, text=True, check=False)
+            returncode = completed.returncode
+        except OSError as exc:
+            returncode = None
+            print(f"rollback step error: {exc}", file=sys.stderr)
+        if returncode != 0:
+            receipt["status"] = "failed"
+            receipt["failed_step"] = {"index": index, "label": step.label, "exit_code": returncode}
+            try:
+                save_deploy_receipt(receipt_path, receipt)
+            except OSError as exc:
+                print(
+                    f"rollback receipt update failed after step {index}: {exc}; "
+                    "inspect server state",
+                    file=sys.stderr,
+                )
+                return 2
+            print(
+                f"rollback stopped at step {index} ({step.label}): exit {returncode}",
+                file=sys.stderr,
+            )
+            return 1
+        receipt["completed_steps"].append({"index": index, "label": step.label})
+        try:
+            save_deploy_receipt(receipt_path, receipt)
+        except OSError as exc:
+            print(
+                f"rollback receipt update failed after step {index}: {exc}; inspect server state",
+                file=sys.stderr,
+            )
+            return 2
+    receipt["status"] = "deployed"
+    try:
+        save_deploy_receipt(receipt_path, receipt)
+    except OSError as exc:
+        print(
+            f"rolled back, but receipt update failed: {exc}; inspect server state",
+            file=sys.stderr,
+        )
+        return 2
+
+    from ohlryn.deployment import local_store
+
+    bot = manifest.bot(plan.bot)
+    assert bot.candidate_root is not None  # noqa: S101 - schema pairs them
+    assert plan.candidate_digest is not None  # noqa: S101 - always set by build_rollback_plan
+    try:
+        local_store.write_deploy_ref(bot.candidate_root, plan.bot, plan.candidate_digest)
+    except OSError as exc:
+        print(
+            f"rolled back, but recording the local store's deploy ref failed: {exc}; "
+            "prune-candidates may not protect this candidate",
+            file=sys.stderr,
+        )
+    print(
+        f"rolled back; update bots.{plan.bot}.candidate_digest in {manifest.path} to "
+        f"{plan.candidate_digest} so the next `ohlryn deploy` does not roll forward again"
+    )
+    return 0
+
+
+def run_build_candidate_command(args: argparse.Namespace) -> int:
+    """Build, verify and seal one candidate; print its digests and backtest summary.
+
+    Never deploys and never sets candidate_digest -- see build_candidate.py's
+    own module docstring for why that stays a manual decision.
+    """
+
+    from ohlryn.application.live.build_candidate import build_candidate_for_bot
+    from ohlryn.application.live.deploy import load_deploy_manifest
+
+    _route_diagnostics_to_stderr()
+    try:
+        manifest = load_deploy_manifest(args.manifest)
+        bot = manifest.bot(args.bot)
+        server = None if bot.server is None else manifest.servers[bot.server]
+        built = build_candidate_for_bot(bot, server=server)
+    except _live_boundary_errors() as exc:
+        print(f"build-candidate error: {exc}", file=sys.stderr)
+        return 2
+
+    print(f"capsule {built.capsule_digest}")
+    print(f"candidate {built.candidate_digest}")
+    for report in built.summary["reports"]:
+        print(f"report {report['definition_id']} v{report['definition_version']}")
+        for name, metric in sorted(report["metrics"].items()):
+            unit = f" {metric['unit']}" if metric["unit"] else ""
+            if metric["state"] == "present":
+                print(f"  {name}: {metric['value']}{unit}")
+            else:
+                print(f"  {name}: {metric['state']} ({metric['reason']})")
+    print(
+        f"published under {manifest.bot(args.bot).candidate_root}; "
+        "not activated -- set bots.<name>.candidate_digest to deploy it"
+    )
+    return 0
+
+
+def run_prune_candidates_command(args: argparse.Namespace) -> int:
+    """Delete run artifacts for candidates nothing currently deploys.
+
+    "Currently deploys" is the union of two sources: each store's own
+    ``refs/`` markers (``local_store.read_deploy_refs``, written by
+    ``ohlryn deploy`` on every real ``--yes`` run -- the only source
+    available for a local, no-server bot), and, for every server-bound bot,
+    that bot's ACTUAL remote registry entry read live over ssh (pending,
+    active, and every retained rollback target). The local ref alone is not
+    enough: it only ever names one digest (whatever this manifest last
+    activated), while the remote registry can hold several retained rollback
+    targets that a redeploy or an ``ohlryn rollback`` made current at some
+    point this manifest's local state never recorded. Trusting only the
+    local ref pruned a real rollback target's run artifact during this
+    Work Brief's own Q6 rehearsal.
+
+    A ``candidate_root`` may also be shared by more than one deploy manifest
+    (a paper and a live copy of the same bot, say); trusting only the
+    manifest passed here would delete run artifacts the OTHER manifest's bot
+    still has deployed -- the local ref-marker source already covers this,
+    since it reads the store's own state rather than this one manifest.
+
+    If a server-bound bot's remote registry cannot be read (host down, ssh
+    misconfigured), that store's prune is refused outright rather than
+    proceeding with a keep-set known to be incomplete: an under-report here
+    deletes something still in use, which is worse than not pruning at all
+    this run.
+    """
+
+    import subprocess
+
+    from ohlryn.application.live.deploy import load_deploy_manifest
+    from ohlryn.application.live.remote_materialize import (
+        read_remote_registry_entry,
+        registry_candidate_digests,
+    )
+    from ohlryn.deployment import local_store
+
+    try:
+        manifest = load_deploy_manifest(args.manifest)
+    except _live_boundary_errors() as exc:
+        print(f"prune-candidates error: {exc}", file=sys.stderr)
+        return 2
+
+    roots = {bot.candidate_root for bot in manifest.bots.values() if bot.candidate_root is not None}
+
+    if not roots:
+        print("no candidate-mode bots in this manifest; nothing to prune")
+        return 0
+
+    exit_code = 0
+    for root in sorted(roots):
+        keep_digests = set(local_store.read_deploy_refs(root).values())
+        root_readable = True
+        for bot in manifest.bots.values():
+            if bot.candidate_root != root or bot.is_local:
+                continue
+            server = manifest.servers[bot.server or ""]
+            if server.managed_root is None:
+                continue
+            try:
+                entry = read_remote_registry_entry(server, server.managed_root, bot.name)
+            except (OSError, subprocess.CalledProcessError, ValueError) as exc:
+                print(
+                    f"prune-candidates error: could not read bots.{bot.name}'s remote "
+                    f"registry over ssh ({exc}); refusing to prune {root} without its "
+                    "full keep-set",
+                    file=sys.stderr,
+                )
+                root_readable = False
+                continue
+            if entry is not None:
+                keep_digests.update(registry_candidate_digests(entry))
+        if not root_readable:
+            exit_code = 1
+            continue
+        result = local_store.prune_unreferenced_run_artifacts(
+            root, keep_digests=frozenset(keep_digests)
+        )
+        if not result.pruned and not result.failed:
+            print(f"nothing to prune under {root}")
+        for digest in result.pruned:
+            print(f"pruned run artifact {digest} under {root}")
+        for digest, reason in result.failed:
+            print(f"prune-candidates error: {digest} under {root}: {reason}", file=sys.stderr)
+            exit_code = 1
+    return exit_code
 
 
 def run_download_macro_command(args: argparse.Namespace) -> int:

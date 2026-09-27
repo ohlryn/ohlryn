@@ -52,6 +52,173 @@ def test_a_bot_without_a_server_is_the_local_one(tmp_path: Path) -> None:
     assert manifest.bot("bot-a").is_local
 
 
+def test_a_server_may_state_a_managed_root_for_candidate_mode(tmp_path: Path) -> None:
+    strategy, live = write_split_bot(tmp_path / "docs")
+    path = write_manifest(
+        tmp_path,
+        bots={"bot-a": {"config": "docs/strategy.jsonc", "live": "docs/live.jsonc"}},
+        servers={
+            "server1": {"host": "ops@10.0.1.20", "managed_root": "/srv/ohlryn/runtime"},
+        },
+    )
+
+    server = load_deploy_manifest(path).servers["server1"]
+
+    assert str(server.managed_root) == "/srv/ohlryn/runtime"
+
+
+def test_a_server_with_no_managed_root_states_none(tmp_path: Path) -> None:
+    strategy, live = write_split_bot(tmp_path / "docs")
+    path = write_manifest(
+        tmp_path,
+        bots={
+            "bot-a": {
+                "config": "docs/strategy.jsonc",
+                "live": "docs/live.jsonc",
+                "server": "server1",
+            }
+        },
+        servers={"server1": {"host": "ops@10.0.1.20"}},
+    )
+
+    manifest = load_deploy_manifest(path)
+
+    assert manifest.servers["server1"].managed_root is None
+
+
+_DIGEST = "a" * 64
+
+
+def test_a_bot_may_name_a_local_store_and_which_candidate_to_deploy(tmp_path: Path) -> None:
+    strategy, live = write_split_bot(tmp_path / "docs")
+    path = write_manifest(
+        tmp_path,
+        bots={
+            "bot-a": {
+                "config": "docs/strategy.jsonc",
+                "live": "docs/live.jsonc",
+                "server": "server1",
+                "candidate_root": "build/store",
+                "candidate_digest": _DIGEST,
+            }
+        },
+        servers={"server1": {"host": "ops@10.0.1.20", "managed_root": "/srv/ohlryn/runtime"}},
+    )
+
+    bot = load_deploy_manifest(path).bot("bot-a")
+
+    assert bot.candidate_root == (tmp_path / "build" / "store").resolve()
+    assert bot.candidate_digest == _DIGEST
+
+
+def test_a_bot_without_a_candidate_root_states_neither(tmp_path: Path) -> None:
+    bot = load_deploy_manifest(_one_bot(tmp_path)).bot("bot-a")
+
+    assert bot.candidate_root is None
+    assert bot.candidate_digest is None
+
+
+def test_a_bot_may_name_a_candidate_root_with_no_digest_yet(tmp_path: Path) -> None:
+    """Build-capable but not yet deployable: ``ohlryn build-candidate`` only
+    needs somewhere to publish into, not a digest to deploy -- that decision
+    comes later, once a person has read the backtest summary it prints."""
+
+    manifest = load_deploy_manifest(_one_bot(tmp_path, candidate_root="build/store"))
+
+    bot = manifest.bot("bot-a")
+    assert bot.candidate_root is not None
+    assert bot.candidate_digest is None
+
+
+def test_a_bot_cannot_name_a_candidate_digest_without_a_root(tmp_path: Path) -> None:
+    with pytest.raises(LiveConfigError, match="candidate_root to look up candidate_digest in"):
+        load_deploy_manifest(_one_bot(tmp_path, candidate_digest=_DIGEST))
+
+
+def test_a_candidate_digest_must_be_a_sha256_hex_string(tmp_path: Path) -> None:
+    with pytest.raises(LiveConfigError, match="sha256 digest"):
+        load_deploy_manifest(
+            _one_bot(tmp_path, candidate_root="build/store", candidate_digest="not-a-digest")
+        )
+
+
+def test_a_bot_may_declare_how_to_build_its_capsule_from_source_roots(tmp_path: Path) -> None:
+    path = _one_bot(
+        tmp_path,
+        capsule_build={
+            "project": ".",
+            "source_roots": ["src/my_strategy"],
+            "engine": {"repository": "engine-repo", "git_ref": "a" * 40},
+        },
+    )
+
+    build = load_deploy_manifest(path).bot("bot-a").capsule_build
+
+    assert build is not None
+    assert build.project == tmp_path.resolve()
+    assert build.source_roots == ("src/my_strategy",)
+    assert build.strategy_wheel is None
+    assert build.engine.repository == (tmp_path / "engine-repo").resolve()
+    assert build.engine.git_ref == "a" * 40
+
+
+def test_a_bot_may_declare_how_to_build_its_capsule_from_a_strategy_wheel(tmp_path: Path) -> None:
+    path = _one_bot(
+        tmp_path,
+        capsule_build={
+            "project": ".",
+            "strategy_wheel": "dist/my_strategy.whl",
+            "engine": {"wheel": "dist/ohlryn.whl", "git_ref": "b" * 40},
+        },
+    )
+
+    build = load_deploy_manifest(path).bot("bot-a").capsule_build
+
+    assert build is not None
+    assert build.source_roots == ()
+    assert build.strategy_wheel == (tmp_path / "dist" / "my_strategy.whl").resolve()
+    assert build.engine.wheel == (tmp_path / "dist" / "ohlryn.whl").resolve()
+
+
+def test_a_bot_without_a_build_declaration_states_none(tmp_path: Path) -> None:
+    bot = load_deploy_manifest(_one_bot(tmp_path)).bot("bot-a")
+
+    assert bot.capsule_build is None
+
+
+def test_capsule_build_needs_exactly_one_of_source_roots_or_strategy_wheel(tmp_path: Path) -> None:
+    with pytest.raises(LiveConfigError, match="source_roots or strategy_wheel"):
+        load_deploy_manifest(
+            _one_bot(
+                tmp_path,
+                capsule_build={
+                    "project": ".",
+                    "source_roots": ["src"],
+                    "strategy_wheel": "dist/x.whl",
+                    "engine": {"repository": "engine", "git_ref": "a" * 40},
+                },
+            )
+        )
+
+
+def test_capsule_build_engine_needs_exactly_one_of_repository_or_wheel(tmp_path: Path) -> None:
+    with pytest.raises(LiveConfigError, match="repository or wheel"):
+        load_deploy_manifest(
+            _one_bot(
+                tmp_path,
+                capsule_build={
+                    "project": ".",
+                    "source_roots": ["src"],
+                    "engine": {
+                        "repository": "engine",
+                        "wheel": "dist/ohlryn.whl",
+                        "git_ref": "a" * 40,
+                    },
+                },
+            )
+        )
+
+
 def test_serving_defaults_to_loopback_and_the_bots_own_name(tmp_path: Path) -> None:
     """네트워크에 열리는 것은 적어서 정하는 결정이다 -- 빠뜨려서 되는 것이 아니다."""
 

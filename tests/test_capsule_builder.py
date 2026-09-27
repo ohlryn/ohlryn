@@ -1,6 +1,26 @@
 from pathlib import Path
 
-from _deployment_fixtures import project, wheel
+from _deployment_fixtures import project, run, wheel
+
+
+def _ungoverned_project(root: Path, engine_wheel: Path) -> Path:
+    """A project with no Git repository at all -- not even ``git init``.
+
+    Only a wheel-source capsule can be built from this: documents,
+    ``pyproject.toml`` and ``uv.lock`` are read directly off disk now, and a
+    strategy wheel never needed Git either. ``source_roots`` still would --
+    that path is what ``_clean_project`` continues to guard.
+    """
+
+    root.mkdir()
+    (root / "strategy.json").write_text('{"fixture":true}\n')
+    (root / "pyproject.toml").write_text(
+        '[project]\nname="external-sample"\nversion="0.1.0"\nrequires-python=">=3.12,<3.13"\n'
+        'dependencies=["ohlryn"]\n[tool.uv.sources]\n'
+        f'ohlryn={{path="{engine_wheel}"}}\n'
+    )
+    run("uv", "lock", "--directory", root)
+    return root
 
 
 def test_capsule_contains_only_declared_tracked_source_and_locked_payload(tmp_path):
@@ -100,3 +120,100 @@ def test_builder_refuses_dirty_untracked_and_ignored_source(tmp_path):
             path.unlink()
         else:
             path.write_bytes(original)
+
+
+def test_wheel_mode_documents_need_not_be_committed_to_git(tmp_path):
+    """A capsule's documents are pinned by their own bytes now, not by Git --
+    the same trust a strategy wheel already got."""
+
+    from ohlryn.deployment import EngineWheel, build_capsule, read_artifact, runtime_target
+
+    engine = EngineWheel.from_path(wheel(tmp_path / "engine"), git_ref="a" * 40)
+    strategy = wheel(tmp_path / "strategy", "external", name="sample_strategy", version="1.0.0")
+    source = project(tmp_path / "project", engine.path)
+    # Uncommitted change to the very file that must not need a commit.
+    (source / "strategy.json").write_text('{"fixture":true,"uncommitted":true}\n')
+
+    manifest = build_capsule(
+        source,
+        tmp_path / "capsule",
+        engine=engine,
+        target=runtime_target(),
+        source_roots=[],
+        strategy_wheel=strategy,
+        documents=["strategy.json"],
+    )
+
+    assert read_artifact(tmp_path / "capsule" / "capsule.json") == manifest
+    assert (
+        tmp_path / "capsule/payload/strategy.json"
+    ).read_text() == '{"fixture":true,"uncommitted":true}\n'
+
+
+def test_wheel_mode_does_not_require_a_git_repository_at_all(tmp_path):
+    from ohlryn.deployment import EngineWheel, build_capsule, runtime_target
+
+    engine = EngineWheel.from_path(wheel(tmp_path / "engine"), git_ref="a" * 40)
+    strategy = wheel(tmp_path / "strategy", "external", name="sample_strategy", version="1.0.0")
+    source = _ungoverned_project(tmp_path / "project", engine.path)
+    assert not (source / ".git").exists()
+
+    manifest = build_capsule(
+        source,
+        tmp_path / "capsule",
+        engine=engine,
+        target=runtime_target(),
+        source_roots=[],
+        strategy_wheel=strategy,
+        documents=["strategy.json"],
+    )
+
+    assert manifest["source"]["kind"] == "wheel"
+
+
+def test_git_mode_documents_need_not_be_committed_either(tmp_path):
+    """Only the declared source_roots closure needs Git; documents are read
+    directly off disk in both source modes now."""
+
+    from ohlryn.deployment import EngineWheel, build_capsule, runtime_target
+
+    engine = EngineWheel.from_path(wheel(tmp_path / "engine"), git_ref="a" * 40)
+    source = project(tmp_path / "project", engine.path)
+    (source / "strategy.json").write_text('{"fixture":true,"uncommitted":true}\n')
+
+    manifest = build_capsule(
+        source,
+        tmp_path / "capsule",
+        engine=engine,
+        target=runtime_target(),
+        source_roots=["workspace"],
+        documents=["strategy.json"],
+    )
+
+    assert manifest["source"]["kind"] == "git"
+    assert (
+        tmp_path / "capsule/payload/strategy.json"
+    ).read_text() == '{"fixture":true,"uncommitted":true}\n'
+
+
+def test_dirty_source_roots_are_still_refused_even_with_clean_documents(tmp_path):
+    """The narrowing is one-directional: source_roots is still Git-strict."""
+
+    import pytest
+
+    from ohlryn.deployment import EngineWheel, build_capsule, runtime_target
+
+    engine = EngineWheel.from_path(wheel(tmp_path / "engine"), git_ref="a" * 40)
+    source = project(tmp_path / "project", engine.path)
+    (source / "workspace" / "extra.py").write_text("# unrecorded source")
+
+    with pytest.raises(ValueError, match="clean|untracked"):
+        build_capsule(
+            source,
+            tmp_path / "capsule",
+            engine=engine,
+            target=runtime_target(),
+            source_roots=["workspace"],
+            documents=["strategy.json"],
+        )
+    assert not (tmp_path / "capsule").exists()
