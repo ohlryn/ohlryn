@@ -41,7 +41,7 @@ def test_seal_candidate_binds_a_real_run_to_a_capsule(tmp_path: Path) -> None:
     assert set(attestation["run_files"]) >= {
         "manifest.json",
         "data/trades.jsonl",
-        "data/equity.jsonl",
+        "data/equity.parquet",
     }
 
 
@@ -91,7 +91,7 @@ def test_seal_candidate_refuses_a_run_artifact_that_fails_its_own_validation(
     """A run this repository would not call valid is never sealed into a candidate."""
 
     run_directory = _published_run(tmp_path)
-    (run_directory / "data" / "equity.jsonl").write_bytes(b"")
+    (run_directory / "data" / "equity.parquet").write_bytes(b"")
 
     with pytest.raises(Exception):  # noqa: B017,PT011 - ArtifactReader's own validation error
         seal_candidate(capsule_fixture(), run_directory)

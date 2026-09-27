@@ -8,7 +8,7 @@ when checking what happened; use reports to calculate summary numbers.
 runs/walkthrough/manifest.json
 runs/walkthrough/data/trades.jsonl
 runs/walkthrough/data/orders.jsonl
-runs/walkthrough/data/equity.jsonl
+runs/walkthrough/data/equity.parquet
 runs/walkthrough/data/costs.jsonl
 runs/walkthrough/data/liquidations.jsonl
 ```
@@ -70,7 +70,8 @@ partly closed. Unfilled orders do not appear in this dataset.
 
 **`equity` records account value.** Each row includes `equity`, `min_equity`
 (using the worst supplied mark), and `realized_equity` (excluding all open
-position marks).
+position marks). It is the one dataset stored as a Parquet table rather than
+JSONL; `pandas.read_parquet` opens it.
 
 **`costs` records commission, slippage, and funding events.** Slippage is already
 included in the execution price. Do not subtract it from cash again; the

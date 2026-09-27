@@ -273,7 +273,7 @@ def test_an_output_root_is_answered_rather_than_ignored(
     assert "run_id: " in out and "artifact: " in out
 
     published = next((tmp_path / "runs").glob("*/manifest.json")).parent
-    assert (published / "data" / "equity.jsonl").exists()
+    assert (published / "data" / "equity.parquet").exists()
 
     # 그리고 쓴 것을 이 레포의 독자가 다시 읽는다. 쓸 수는 있고 읽을 수는
     # 없는 영수증은 영수증이 아니다.

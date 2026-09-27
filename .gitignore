@@ -33,6 +33,9 @@ deploy/
 # layer, so they are committed despite the blanket data-file rules above.
 !tests/fixtures/**/*.csv
 !tests/fixtures/**/*.parquet
+# A published run stores its equity stream as Parquet, and the committed
+# examples are published runs.
+!examples/*/expected/data/*.parquet
 
 # Working review notes stay with the worktree that produced them.
 review-findings.md

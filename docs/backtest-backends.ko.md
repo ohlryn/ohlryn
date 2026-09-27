@@ -57,6 +57,9 @@ class Backend:
   Provider는 출력 파일을 직접 쓰지 않습니다. 기존 저장소는 배타적·원자적
   발행을 제공하고 기존 run ID를 거부합니다. 발행 전 실패에는 최종 artifact가
   남지 않습니다. 취소는 재시도 없이 전파됩니다.
+- equity 곡선은 봉마다 레코드를 만들지 말고 런이 이미 가진 배열 그대로
+  `ArtifactEquityColumns`로 반환합니다 —
+  [런 아티팩트 리포팅](run-artifact-reporting.md#equity-record-fields) 참고.
 - 실제 strategy/source, data, schedule, 보조 series fingerprint를 기존 manifest
   계약으로 채웁니다. Native 구현은 실행하지 않은 Python class 대신 실제 실행한
   전략 source/build를 fingerprint해야 합니다. Host는 coverage와 SHA-256 형식을

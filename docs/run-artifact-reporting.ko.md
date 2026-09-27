@@ -84,6 +84,12 @@ columns = EquityColumns(
 model = CanonicalReportModel(source=source, equity=columns, ...)
 ```
 
+`ArtifactReader`는 모델의 equity를 `EquityColumns.from_artifact`로 이렇게 만들고,
+발행하지 않고 비교만 하는 런은 `build_report_model(source, trades=...,
+equity=columns)`에 equity 레코드 대신 같은 열을 넘깁니다. 이 경로는
+`EquityColumns`가 확인하는 것 외에는 다시 검사하지 않습니다 — 정렬과 부호는 같은
+방식으로 넘긴 레코드와 마찬가지로 producer가 보장합니다.
+
 `EquityColumns`는 point 튜플과 같은 관측을 서술합니다. 시각은 UTC `datetime64`
 값이며 마이크로초 단위로 떨어져야 하고, 모든 마크는 유한수여야 합니다. 선택 마크는
 열 전체가 있거나 없는 둘 중 하나입니다 — 그 마크를 읽는 지표는 관측 하나만 빠져도
@@ -114,22 +120,23 @@ manifest 서술자에 대한 도메인 분리 SHA-256입니다. present인 각 �
   manifest.json
   data/
     trades.jsonl
-    equity.jsonl
+    equity.parquet
     orders.jsonl         # only when availability is present
     costs.jsonl          # only when availability is present
     liquidations.jsonl   # only when availability is present
 ```
 
-present인 모든 데이터셋은 개행으로 끝나는 strict JSONL입니다. 레코드가 0인
+equity 스트림은 Parquet 파일 하나이고([Equity record fields](#equity-record-fields)
+참고), 그 밖의 present 데이터셋은 모두 개행으로 끝나는 strict JSONL입니다. 레코드가 0인
 `present`는 빈 파일이며, manifest에 안정적인 사유가 있고 placeholder 파일이 없는
 `unavailable`·`not_applicable`과 구별됩니다. 리포트는 결코 권위 있는 아티팩트
 구성원이 아닙니다.
 
-`RunArtifact`는 모든 데이터셋을 `ArtifactDataset` 값으로 지니므로 그 구분이
-균일합니다 — 아무것도 거래하지 않은 런은 present인 빈 거래 데이터셋을 진술하며,
-그것은 아예 발행하지 않은 생산자와 **다른 주장**입니다. `trades`와 `equity`는
-canonical 배치가 요구하므로 여전히 present여야 하고, `equity`는 비어 있지 않아야
-합니다. 인메모리 런 요약은 아티팩트가 아니라 `BacktestRunResult.report`에
+`RunArtifact`는 equity를 뺀 모든 데이터셋을 `ArtifactDataset` 값으로 지니므로 그
+구분이 균일합니다 — 아무것도 거래하지 않은 런은 present인 빈 거래 데이터셋을
+진술하며, 그것은 아예 발행하지 않은 생산자와 **다른 주장**입니다. `trades`는
+canonical 배치가 요구하므로 present여야 합니다. equity는 항상 present이고 비어 있지
+않으므로 스트림 자체, 즉 `ArtifactEquityColumns`로 지닙니다. 인메모리 런 요약은 아티팩트가 아니라 `BacktestRunResult.report`에
 있습니다 — 영속화된 구성원이었던 적이 없고, 아티팩트에 두면 그런 것처럼
 읽혔습니다.
 
@@ -281,17 +288,30 @@ dataset으로 발행합니다. 과거 reporting fixture의 unavailable은 그 fi
 
 ### Equity record fields
 
-equity 스트림은 레코드 키가 닫혀 있는 유일한 데이터셋입니다. 그 위의 모든 필드가
-리포트가 산술로 다루는 수이기 때문입니다. 새 관측은 레코드를 여는 방식이 아니라
-**명시적 optional 집합**으로 받아들입니다 — 오탈자 `min_equtiy`는 장중을 마킹하지
-않은 생산자로 읽히는 대신 거부됩니다.
+equity 스트림은 열로 저장합니다. 그 위의 모든 필드가 리포트가 산술로 다루는 수이고,
+긴 런은 관측이 수십만 개이기 때문입니다. producer는 이를 `ArtifactEquityColumns`로
+`RunArtifact`에 넘기고, 이 타입이 생성 시 스트림 전체를 한 번 검사합니다.
+`data/equity.parquet`는 정확히 아래 네 열만 가집니다:
 
-| Field | Requirement |
+| Column | Requirement |
 |---|---|
-| `timestamp` | required; canonical UTC timestamp ending in `Z`, strictly increasing |
-| `equity` | required; finite, non-negative — the close-marked account |
-| `min_equity` | optional; finite, at most `equity` — the account at the worst mark supplied for the observation |
-| `realized_equity` | optional; finite — the account with every open mark removed |
+| `timestamp` | required; UTC, whole microseconds, strictly increasing, years 1–9999 |
+| `equity` | required; finite `float64`, non-negative — the close-marked account |
+| `min_equity` | optional; finite `float64`, at most `equity` — the account at the worst mark supplied for the observation |
+| `realized_equity` | optional; finite `float64` — the account with every open mark removed |
+
+선택 열은 모든 관측을 덮거나 아예 없습니다 — producer는 그 마크를 추적하거나 하지
+않으며, 일부 행만 null인 열은 거부됩니다. 수치는 `float64`만 받습니다. 변환은
+producer가 하므로 아티팩트가 반올림 방식을 대신 고르지 않습니다. 시각은 일~나노초
+어느 단위의 `datetime64`든 마이크로초 단위로 떨어지면 받습니다.
+
+파일은 Zstd level 3, row group 65,536, dictionary 없음, `DELTA_BINARY_PACKED` 시각,
+`BYTE_STREAM_SPLIT` double, 열 통계 없음으로 쓰며, 서술자의 `media_type`은
+`application/vnd.apache.parquet`입니다. 같은 pyarrow 버전에서 같은 스트림은 같은
+바이트가 되고, footer가 그 버전을 기록합니다. reader는 파일을 읽기 전에 경계를
+둡니다 — 파일 크기와, 이어서 footer가 선언한 압축 해제 크기가 1 MiB + 선언 행당
+48바이트를 넘으면 안 됩니다. 그다음 SHA-256, 행 수, 정확한 스키마와 압축을 확인하고,
+마지막으로 `ArtifactEquityColumns`를 다시 만들어 모든 관측을 재검사합니다.
 
 `min_equity`는 `equity`가 가진 비음수 바닥을 **의도적으로** 적용받지 않습니다.
 캔들 안의 최악 가격은 그것을 해소하는 청산 이전에 계좌를 0 아래로 놓을 수 있고,
@@ -302,9 +322,9 @@ equity 스트림은 레코드 키가 닫혀 있는 유일한 데이터셋입니�
 대한 주장이 아닙니다. `realized_equity`에는 부호 제약이 아예 없습니다 — 손실이
 조달한 것을 넘으면 은행 잔고는 음수가 됩니다.
 
-**부재는 0이 아닙니다.** 이 필드들이 생기기 전에 쓰인 아티팩트는 계속 읽히고 그
-optional 관측은 `None`으로 투영되며, 그것을 읽는 definition은 허공에서 나온
-전손 낙폭이 아니라 사유를 담은 `unavailable`로 보고합니다. `AccountLedger`는
+**부재는 0이 아닙니다.** optional 마크를 추적하지 않는 producer는 그 열을 null로
+남기고, 그 마크는 `None`으로 투영되며, 그것을 읽는 definition은 허공에서 나온 전손
+낙폭이 아니라 사유를 담은 `unavailable`로 보고합니다. `AccountLedger`는
 `realized_equity`를 자본에서 마크를 빼는 방식이 아니라, 계좌를 값매길 때 이미 쓴
 마진 정책으로 정산합니다. 그래서 움직이지 않은 실현 곡선은 마지막 비트에서
 흔들리는 대신 정확히 평평하게 남습니다.

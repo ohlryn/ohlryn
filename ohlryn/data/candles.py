@@ -16,7 +16,6 @@ from ohlryn._validation import (
     _require_exact_utf8_string,
     _require_finite_number,
     _require_mapping,
-    _require_nesting_depth,
     _require_nonempty_string,
     _validate_mapping_fields,
     require_utc_datetime,
@@ -123,28 +122,58 @@ class CandleFrame:
         return self._canonical_json_bytes() == other._canonical_json_bytes()
 
     def _canonical_json_bytes(self) -> bytes:
-        payload = {
-            "schema_version": CANDLE_SCHEMA_VERSION,
-            "instrument_id": self.instrument_id,
-            "timeframe_microseconds": _timeframe_microseconds(self.timeframe),
-            "candles": [
-                {
-                    "open_time": _canonical_utc_timestamp(candle.open_time),
-                    "open": candle.open,
-                    "high": candle.high,
-                    "low": candle.low,
-                    "close": candle.close,
-                    "volume": candle.volume,
-                }
+        """Spell the frame's canonical JSON directly, candle by candle.
+
+        The bytes are exactly those of ``json.dumps`` over the payload
+        ``{"schema_version", "instrument_id", "timeframe_microseconds",
+        "candles": [{"open_time", "open", "high", "low", "close", "volume"}]}``
+        with sorted keys, compact separators, ASCII escaping, and every
+        integral number written as an integer. A frame is fingerprinted once
+        per instrument per published run, over every candle the run read, so
+        walking a generic nested payload for a quarter of a million candles was
+        most of what publishing cost; every field here is already a validated
+        ``Candle`` value, so it is spelled rather than walked.
+        """
+
+        number = _canonical_number
+        stamp = _canonical_utc_timestamp
+        body = ",".join(
+            [
+                f'{{"close":{number(candle.close)},"high":{number(candle.high)},'
+                f'"low":{number(candle.low)},"open":{number(candle.open)},'
+                f'"open_time":"{stamp(candle.open_time)}","volume":{number(candle.volume)}}}'
                 for candle in cast(tuple[Candle, ...], self.candles)
-            ],
-        }
-        return json.dumps(
-            _canonicalize_json_numbers(payload),
-            sort_keys=True,
-            separators=(",", ":"),
-            allow_nan=False,
+            ]
+        )
+        instrument_id = json.dumps(
+            _require_exact_utf8_string(self.instrument_id, "candle fingerprint string")
+        )
+        timeframe = _require_bounded_integer(
+            _timeframe_microseconds(self.timeframe), "candle fingerprint integer"
+        )
+        return (
+            f'{{"candles":[{body}],"instrument_id":{instrument_id},'
+            f'"schema_version":{CANDLE_SCHEMA_VERSION},"timeframe_microseconds":{timeframe}}}'
         ).encode()
+
+
+def _canonical_number(value: int | float) -> str:
+    """One candle number as canonical JSON spells it.
+
+    An integral float is written as the integer it equals, so ``100`` and
+    ``100.0`` fingerprint alike; any other float is its shortest repr, which
+    is what ``json.dumps`` writes.
+    """
+
+    if type(value) is float:
+        if not math.isfinite(value):
+            raise SpecValidationError("candle fingerprint values must contain only finite numbers")
+        if value.is_integer():
+            return int.__repr__(_require_bounded_integer(int(value), "candle fingerprint integer"))
+        return float.__repr__(value)
+    if type(value) is int:
+        return int.__repr__(_require_bounded_integer(value, "candle fingerprint integer"))
+    raise SpecValidationError("candle fingerprint values must be numbers")
 
 
 def _coerce_candle(value: object) -> Candle:
@@ -181,32 +210,6 @@ def _interval_end(open_time: datetime, timeframe: timedelta) -> datetime:
 
 def _canonical_utc_timestamp(value: datetime) -> str:
     return value.isoformat(timespec="microseconds").replace("+00:00", "Z")
-
-
-def _canonicalize_json_numbers(value: object, parent_depth: int = 0) -> object:
-    if isinstance(value, Mapping):
-        container_depth = parent_depth + 1
-        _require_nesting_depth(container_depth)
-        return {
-            _require_exact_utf8_string(
-                key, "candle fingerprint object key"
-            ): _canonicalize_json_numbers(item, container_depth)
-            for key, item in value.items()
-        }
-    if isinstance(value, tuple | list):
-        container_depth = parent_depth + 1
-        _require_nesting_depth(container_depth)
-        return [_canonicalize_json_numbers(item, container_depth) for item in value]
-    if type(value) is int:
-        return _require_bounded_integer(value, "candle fingerprint integer")
-    if type(value) is float:
-        if not math.isfinite(value):
-            raise SpecValidationError("candle fingerprint values must contain only finite numbers")
-        if value.is_integer():
-            return _require_bounded_integer(int(value), "candle fingerprint integer")
-    if type(value) is str:
-        return _require_exact_utf8_string(value, "candle fingerprint string")
-    return value
 
 
 __all__ = ["CANDLE_SCHEMA_VERSION", "Candle", "CandleFrame"]

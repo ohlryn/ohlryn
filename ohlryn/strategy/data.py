@@ -178,6 +178,11 @@ class StrategyDataView:
         self._series_reader = series_reader
         self._analyzed: dict[tuple[str, str], _AnalyzedSnapshot] = {}
         self._pending_raw: dict[tuple[str, str], pd.DataFrame] = {}
+        # The last latest-bar answer per series, keyed by the exact snapshot
+        # and cutoff it was computed from. See ``get_latest_bar``.
+        self._latest_bars: dict[
+            tuple[str, str], tuple[_AnalyzedSnapshot, datetime, _AnalyzedRow | None]
+        ] = {}
 
     def load_ohlcv_data(self, pair: str, timeframe: str) -> pd.DataFrame:
         duration = parse_timeframe(timeframe)
@@ -292,6 +297,9 @@ class StrategyDataView:
             validated = validate_strategy_frame(frame)
             _require_preserved_raw_candles(validated, raw)
         self._analyzed[key] = _AnalyzedSnapshot(validated, duration)
+        # The remembered answer names the replaced snapshot and could never
+        # match again; dropping it also stops it keeping that frame alive.
+        self._latest_bars.pop(key, None)
 
     def get_analyzed_dataframe(
         self,
@@ -311,6 +319,19 @@ class StrategyDataView:
         timeframe: str,
         current_time: datetime | None,
     ) -> tuple[_AnalyzedSnapshot, int] | None:
+        analyzed, cutoff = self._analyzed_at(pair, timeframe, current_time)
+        if analyzed is None:
+            return None
+        return analyzed, _visible_stop(analyzed, cutoff)
+
+    def _analyzed_at(
+        self,
+        pair: str,
+        timeframe: str,
+        current_time: datetime | None,
+    ) -> tuple[_AnalyzedSnapshot | None, datetime]:
+        """Validate a read's arguments and find its snapshot, in that order."""
+
         if type(timeframe) is not str:
             parse_timeframe(timeframe)
         analyzed = self._analyzed.get((pair, timeframe))
@@ -320,11 +341,7 @@ class StrategyDataView:
             self._clock() if current_time is None else current_time,
             "strategy data current_time",
         )
-        if analyzed is None:
-            return None
-        visible_through = pd.Timestamp(cutoff) - analyzed.duration
-        stop = _complete_prefix_stop(analyzed.frame.index, visible_through)
-        return analyzed, stop
+        return analyzed, cutoff
 
     def get_latest_bar(
         self,
@@ -332,11 +349,34 @@ class StrategyDataView:
         timeframe: str,
         current_time: datetime,
     ) -> Mapping[str, Any] | None:
-        visible = self._visible_analyzed(pair, timeframe, current_time)
-        if visible is None:
+        """The last analyzed row whose interval has closed by ``current_time``.
+
+        The answer is a function of the published snapshot and the cutoff
+        alone, and a run asks it many times per cutoff -- every strategy on
+        the series, at every stage of the candle -- so the last answer per
+        series is kept and returned again for the same snapshot and cutoff.
+        The arguments are validated on every call, hit or not; a republished
+        snapshot or any other cutoff, earlier or later, computes afresh.
+        """
+
+        analyzed, cutoff = self._analyzed_at(pair, timeframe, current_time)
+        if analyzed is None:
             return None
-        snapshot, stop = visible
-        return None if stop == 0 else snapshot.row(stop - 1)
+        key = (pair, timeframe)
+        remembered = self._latest_bars.get(key)
+        if remembered is not None and remembered[0] is analyzed and remembered[1] == cutoff:
+            return remembered[2]
+        stop = _visible_stop(analyzed, cutoff)
+        row = None if stop == 0 else analyzed.row(stop - 1)
+        self._latest_bars[key] = (analyzed, cutoff, row)
+        return row
+
+
+def _visible_stop(analyzed: _AnalyzedSnapshot, cutoff: datetime) -> int:
+    """How many rows of a snapshot have closed intervals at ``cutoff``."""
+
+    visible_through = pd.Timestamp(cutoff) - analyzed.duration
+    return _complete_prefix_stop(analyzed.frame.index, visible_through)
 
 
 __all__ = ["StrategyDataView"]

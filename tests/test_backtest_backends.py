@@ -51,7 +51,14 @@ def test_installed_provider_receives_resolved_input_and_publishes_canonical_arti
     plugin = tmp_path / "fake_native.py"
     plugin.write_text("""
 from ohlryn.backtest.backends import BackendIdentity
-from ohlryn.backtest.artifacts import ArtifactDataset, RunArtifact, RunManifest
+import numpy as np
+
+from ohlryn.backtest.artifacts import (
+    ArtifactDataset,
+    ArtifactEquityColumns,
+    RunArtifact,
+    RunManifest,
+)
 
 class Backend:
     identity = BackendIdentity("test.native", "1.2.3")
@@ -68,9 +75,10 @@ class Backend:
                 backend=self.identity,
             ),
             trades=ArtifactDataset.present([]),
-            equity=ArtifactDataset.present([
-                {"timestamp": "2026-01-01T00:00:00.000000Z", "equity": 1000.0}
-            ]),
+            equity=ArtifactEquityColumns(
+                timestamps=np.array(["2026-01-01"], dtype="datetime64[us]"),
+                equity=np.array([1000.0]),
+            ),
         )
 """)
     monkeypatch.syspath_prepend(str(tmp_path))
@@ -134,7 +142,14 @@ def _spec():
 
 
 def _artifact(request, identity):
-    from ohlryn.backtest.artifacts import ArtifactDataset, RunArtifact, RunManifest
+    import numpy as np
+
+    from ohlryn.backtest.artifacts import (
+        ArtifactDataset,
+        ArtifactEquityColumns,
+        RunArtifact,
+        RunManifest,
+    )
 
     return RunArtifact(
         RunManifest(
@@ -146,10 +161,9 @@ def _artifact(request, identity):
             backend=identity,
         ),
         trades=ArtifactDataset.present([]),
-        equity=ArtifactDataset.present(
-            [
-                {"timestamp": "2026-01-01T00:00:00.000000Z", "equity": 1000.0},
-            ]
+        equity=ArtifactEquityColumns(
+            timestamps=np.array(["2026-01-01"], dtype="datetime64[us]"),
+            equity=np.array([1000.0]),
         ),
     )
 

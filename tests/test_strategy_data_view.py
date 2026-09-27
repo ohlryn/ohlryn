@@ -655,3 +655,68 @@ def test_strategy_view_serves_taker_volume_under_the_same_rule() -> None:
     visible = view.load_taker_volume_data("BTC-USDT", "1h")
 
     assert visible["taker_buy_volume"].tolist() == [10.0]
+
+
+def _latest_bar_view(count: int = 4) -> tuple[StrategyDataView, pd.DataFrame]:
+    source = _frame(count)
+    view = StrategyDataView(
+        InMemoryCandleReader([source]),
+        clock=lambda: datetime(2026, 1, 1, count, tzinfo=UTC),
+    )
+    analyzed = to_strategy_frame(source)
+    analyzed["signal"] = list(range(count))
+    view.publish_analyzed("BTC-USDT", "1h", analyzed)
+    return view, analyzed
+
+
+def test_latest_bar_repeats_the_same_answer_for_the_same_snapshot_and_cutoff() -> None:
+    view, _analyzed = _latest_bar_view()
+    at = datetime(2026, 1, 1, 2, tzinfo=UTC)
+
+    first = view.get_latest_bar("BTC-USDT", "1h", at)
+    again = view.get_latest_bar("BTC-USDT", "1h", datetime(2026, 1, 1, 2, tzinfo=UTC))
+
+    assert first is not None
+    assert first["signal"] == 1
+    assert again is first
+
+
+def test_latest_bar_never_answers_a_later_or_earlier_cutoff_from_memory() -> None:
+    """Moving the clock either way must read the snapshot again, never a remembered row."""
+
+    view, _analyzed = _latest_bar_view()
+
+    def signal(hour: int) -> object:
+        row = view.get_latest_bar("BTC-USDT", "1h", datetime(2026, 1, 1, hour, tzinfo=UTC))
+        return None if row is None else row["signal"]
+
+    assert [signal(hour) for hour in (2, 3, 3, 1, 0, 4, 2)] == [1, 2, 2, 0, None, 3, 1]
+
+
+def test_latest_bar_reads_a_republished_snapshot_at_a_remembered_cutoff() -> None:
+    view, analyzed = _latest_bar_view()
+    at = datetime(2026, 1, 1, 3, tzinfo=UTC)
+    before = view.get_latest_bar("BTC-USDT", "1h", at)
+
+    changed = analyzed.copy()
+    changed["signal"] = [10, 11, 12, 13]
+    view.publish_analyzed("BTC-USDT", "1h", changed)
+    after = view.get_latest_bar("BTC-USDT", "1h", at)
+
+    assert before is not None and before["signal"] == 2
+    assert after is not None and after["signal"] == 12
+
+
+def test_latest_bar_validates_the_cutoff_even_when_it_would_be_remembered() -> None:
+    view, _analyzed = _latest_bar_view()
+    view.get_latest_bar("BTC-USDT", "1h", datetime(2026, 1, 1, 2, tzinfo=UTC))
+
+    with pytest.raises(Exception, match="current_time"):
+        view.get_latest_bar("BTC-USDT", "1h", datetime(2026, 1, 1, 2))
+
+
+def test_latest_bar_remembers_nothing_for_a_series_never_published() -> None:
+    view, _analyzed = _latest_bar_view()
+
+    assert view.get_latest_bar("ETH-USDT", "1h", datetime(2026, 1, 1, 2, tzinfo=UTC)) is None
+    assert ("ETH-USDT", "1h") not in view._latest_bars  # type: ignore[attr-defined]

@@ -41,12 +41,16 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 
+import numpy as np
+import numpy.typing as npt
 import pandas as pd
 
 from ohlryn.backtest._validation import SpecValidationError
 from ohlryn.backtest.accounting import CostComponent
+from ohlryn.backtest.artifact_equity import utc_microsecond_column
 from ohlryn.backtest.artifacts import (
     ArtifactDataset,
+    ArtifactEquityColumns,
     LocalRunArtifactStore,
     RunArtifact,
     RunManifest,
@@ -55,6 +59,7 @@ from ohlryn.backtest.artifacts import (
 from ohlryn.backtest.engine.loop import Backtester
 from ohlryn.backtest.reporting import (
     CanonicalReportModel,
+    EquityColumns,
     ReportSourceIdentity,
     build_report_model,
 )
@@ -182,7 +187,7 @@ def build_engine_artifact(
         artifact = RunArtifact(
             manifest,
             trades=ArtifactDataset.present(_trade_records(resolved_run_id, trades)),
-            equity=ArtifactDataset.present(_equity_records(engine.executor.equity_curve)),
+            equity=_equity_columns(engine.executor.equity_curve),
             costs=ArtifactDataset.present(_cost_records(resolved_run_id, engine, trades)),
             liquidations=ArtifactDataset.present(_liquidation_records(resolved_run_id, trades)),
             orders=ArtifactDataset.present(_order_records(resolved_run_id, trades)),
@@ -228,7 +233,7 @@ def project_engine_run(
             reporting_currency=cast(AccountSpec, spec.account).settlement_currency,
         ),
         trades=cast("list[Any]", _trade_records(run_id, trades)),
-        equity=cast("list[Any]", _equity_records(engine.executor.equity_curve)),
+        equity=_report_equity(engine.executor.equity_curve),
         costs=cast("list[Any]", _cost_records(run_id, engine, trades)),
         liquidations=cast("list[Any]", _liquidation_records(run_id, trades)),
         orders=cast("list[Any]", _order_records(run_id, trades)),
@@ -880,32 +885,98 @@ def _order_ordering_key(order: Order) -> str:
     return f"fill-unnumbered:{identifier}"
 
 
-def _equity_records(equity_curve: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """Project the engine's equity observations into the canonical equity records.
+@dataclass(frozen=True, slots=True)
+class _Curve:
+    """The engine's equity observations laid out as columns, before any contract.
 
-    The canonical record keys are closed, so the curve's other columns are
-    dropped rather than carried: ``max_equity`` has no report definition that
-    reads an upside excursion, and ``unrealized_pnl`` and ``realized_pnl`` are
-    both differences between columns already recorded. What survives is the close
+    An optional mark is a column only when every observation carried it;
+    ``partial`` names the marks some observations carried and others did not.
+    """
+
+    timestamps: npt.NDArray[np.datetime64]
+    equity: npt.NDArray[np.float64]
+    min_equity: npt.NDArray[np.float64] | None
+    realized_equity: npt.NDArray[np.float64] | None
+    partial: tuple[str, ...]
+
+
+def _curve(equity_curve: Sequence[Mapping[str, Any]]) -> _Curve:
+    """Lay the engine's equity observations out as the canonical columns.
+
+    The canonical columns are closed, so the curve's other fields are dropped
+    rather than carried: ``max_equity`` has no report definition that reads an
+    upside excursion, and ``unrealized_pnl`` and ``realized_pnl`` are both
+    differences between columns already recorded. What survives is the close
     mark, the worst mark inside the candle, and the capital actually banked,
-    which is what lets a report tell a decline the account took from one its open
-    marks only implied.
+    which is what lets a report tell a decline the account took from one its
+    open marks only implied.
     """
 
     if not equity_curve:
         raise EngineArtifactError("an engine run publishes at least one equity observation")
-    records: list[dict[str, Any]] = []
-    for observation in equity_curve:
-        record: dict[str, Any] = {
-            "timestamp": _timestamp(observation["timestamp"]),
-            "equity": _number(observation["equity"]),
-        }
-        if "min_equity" in observation:
-            record["min_equity"] = _number(observation["min_equity"])
-        if "capital" in observation:
-            record["realized_equity"] = _number(observation["capital"])
-        records.append(record)
-    return records
+    count = len(equity_curve)
+
+    def column(key: str) -> npt.NDArray[np.float64]:
+        values = np.fromiter(
+            (float(observation[key]) for observation in equity_curve),
+            dtype=np.float64,
+            count=count,
+        )
+        # A non-finite mark is the shape a division by an emptied account
+        # leaves; it is refused, not a number to report on.
+        if not np.isfinite(values).all():
+            raise EngineArtifactError("run artifact numbers must be finite")
+        return values
+
+    marks: dict[str, npt.NDArray[np.float64] | None] = {}
+    partial: list[str] = []
+    for name, key in (("min_equity", "min_equity"), ("realized_equity", "capital")):
+        recorded = sum(key in observation for observation in equity_curve)
+        marks[name] = column(key) if recorded == count else None
+        if 0 < recorded < count:
+            partial.append(name)
+    return _Curve(
+        timestamps=utc_microsecond_column(
+            [observation["timestamp"] for observation in equity_curve]
+        ),
+        equity=column("equity"),
+        min_equity=marks["min_equity"],
+        realized_equity=marks["realized_equity"],
+        partial=tuple(partial),
+    )
+
+
+def _equity_columns(equity_curve: Sequence[Mapping[str, Any]]) -> ArtifactEquityColumns:
+    """The run's equity as the stored columns, held to the record contract."""
+
+    curve = _curve(equity_curve)
+    if curve.partial:
+        raise EngineArtifactError(f"the run marked {curve.partial[0]} on some observations only")
+    return ArtifactEquityColumns(
+        timestamps=curve.timestamps,
+        equity=curve.equity,
+        min_equity=curve.min_equity,
+        realized_equity=curve.realized_equity,
+    )
+
+
+def _report_equity(equity_curve: Sequence[Mapping[str, Any]]) -> EquityColumns:
+    """The run's equity as a report reads it, without the record contract.
+
+    A projection is compared, never published, and has always been read
+    without the ordering and sign checks publishing applies: a candidate whose
+    account ran below zero is scored, not refused. A mark missing from some
+    observations is absent from the whole stream, as a report reads it either
+    way.
+    """
+
+    curve = _curve(equity_curve)
+    return EquityColumns(
+        timestamps=curve.timestamps,
+        equity=curve.equity,
+        min_equity=curve.min_equity,
+        realized_equity=curve.realized_equity,
+    )
 
 
 def _cost_records(

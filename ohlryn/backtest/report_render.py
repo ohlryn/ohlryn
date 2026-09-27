@@ -13,14 +13,16 @@ Registering one under a name in `RENDERERS` is the whole extension point.
 
 from __future__ import annotations
 
-import math
 import re
-from bisect import bisect_right
 from collections.abc import Iterator, Mapping, Sequence
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Protocol
 
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_MICROSECOND = timedelta(microseconds=1)
+
 if TYPE_CHECKING:
-    from ohlryn.backtest.reporting import CanonicalReportModel, EquityPoint
+    from ohlryn.backtest.reporting import CanonicalReportModel, EquityColumns
 
 # The definitions registry reaches for numeric kernels, and this module is
 # imported to build the CLI parser. Keeping that import inside the calls is what
@@ -158,13 +160,12 @@ def render_statistical_validation(model: CanonicalReportModel) -> Iterator[str]:
     from ohlryn.validation import binomial_test_p_value
 
     total = len(model.trades)
-    timestamps = [point.timestamp for point in model.equity]
+    columns = model.equity_columns()
     wins = 0
     for trade in model.trades:
-        if trade.opened_at is None or trade.gross_pnl is None or not timestamps:
+        if trade.opened_at is None or trade.gross_pnl is None or not len(columns):
             continue
-        point_index = max(0, bisect_right(timestamps, trade.opened_at) - 1)
-        entry_equity = float(model.equity[point_index].equity)
+        entry_equity = float(columns.equity[_mark_at_or_before(columns, trade.opened_at)])
         if entry_equity == 0:
             continue
         displayed_return = round(float(trade.gross_pnl) / entry_equity * 100, 2)
@@ -371,7 +372,7 @@ def _empty_yearly_row(annual_return: float = 0.0) -> dict[str, float | int]:
 
 def _annual_order_returns(model: CanonicalReportModel) -> dict[str, dict[str, float]]:
     trades = {trade.trade_id: trade for trade in model.trades}
-    timestamps = [point.timestamp for point in model.equity]
+    columns = model.equity_columns()
     entry_equity: dict[str, float] = {}
     result: dict[str, dict[str, float]] = {}
     for order in model.orders:
@@ -388,8 +389,8 @@ def _annual_order_returns(model: CanonicalReportModel) -> dict[str, dict[str, fl
         ):
             raise ValueError("canonical order attribution is missing a required field")
         if trade.trade_id not in entry_equity:
-            index = max(0, bisect_right(timestamps, trade.opened_at) - 1)
-            entry_equity[trade.trade_id] = float(model.equity[index].equity)
+            index = _mark_at_or_before(columns, trade.opened_at)
+            entry_equity[trade.trade_id] = float(columns.equity[index])
         side = 1 if trade.side == "long" else -1
         pnl = (
             (float(order.requested_price) - float(trade.entry_execution_price))
@@ -402,26 +403,38 @@ def _annual_order_returns(model: CanonicalReportModel) -> dict[str, dict[str, fl
     return result
 
 
+def _mark_at_or_before(columns: EquityColumns, moment: datetime) -> int:
+    """The last observation at or before ``moment``, or the first if none is."""
+
+    import numpy as np
+
+    instant = np.datetime64((moment - _EPOCH) // _MICROSECOND, "us")
+    return max(0, int(np.searchsorted(columns.timestamps, instant, side="right")) - 1)
+
+
 def _unmeasurable_intrabar_drawdowns(model: CanonicalReportModel) -> dict[str, float]:
-    by_year: dict[str, list[EquityPoint]] = {}
-    for point in model.equity:
-        by_year.setdefault(str(point.timestamp.year), []).append(point)
+    import numpy as np
+
+    columns = model.equity_columns()
+    assert columns.min_equity is not None
+    years = columns.timestamps.astype("datetime64[Y]").astype(np.int64) + 1970
+    starts = np.flatnonzero(np.r_[True, years[1:] != years[:-1]])
     result: dict[str, float] = {}
-    for year, points in by_year.items():
-        peak: float | None = None
-        declines: list[float] = []
-        for point in points:
-            close = float(point.equity)
-            assert point.min_equity is not None
-            mark = float(point.min_equity)
-            peak = close if peak is None else max(peak, close)
-            if peak == 0:
-                decline = float("nan") if mark == 0 else math.copysign(float("inf"), mark)
-            else:
-                decline = (mark - peak) / peak
-            if not math.isnan(decline):
-                declines.append(decline)
-        result[year] = round(min(declines) * 100, 2) if declines else float("nan")
+    for start, stop in zip(starts, [*starts[1:], len(years)], strict=True):
+        # The running peak and each decline from it, per year, in the same
+        # float arithmetic a per-observation walk performs.
+        peak = np.maximum.accumulate(columns.equity[start:stop])
+        mark = columns.min_equity[start:stop]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            decline = np.where(
+                peak == 0,
+                np.where(mark == 0, np.nan, np.copysign(np.inf, mark)),
+                (mark - peak) / peak,
+            )
+        declines = decline[~np.isnan(decline)]
+        result[str(int(years[start]))] = (
+            round(float(declines.min()) * 100, 2) if declines.size else float("nan")
+        )
     return result
 
 

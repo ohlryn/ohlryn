@@ -64,15 +64,32 @@ def _manifest(run_id: str = "run-001"):
     )
 
 
+def _equity(*equity: float, min_equity=None, realized_equity=None):
+    """Hourly equity columns from 2026-07-18T00:00Z, one per mark."""
+
+    import numpy as np
+
+    from ohlryn.backtest import ArtifactEquityColumns
+
+    def column(values):
+        return None if values is None else np.array(values, dtype=np.float64)
+
+    return ArtifactEquityColumns(
+        timestamps=np.datetime64("2026-07-18T00:00:00", "us")
+        + np.arange(len(equity)) * np.timedelta64(1, "h"),
+        equity=np.array(equity, dtype=np.float64),
+        min_equity=column(min_equity),
+        realized_equity=column(realized_equity),
+    )
+
+
 def _artifact(run_id: str = "run-001"):
     from ohlryn.backtest import ArtifactDataset, RunArtifact
 
     return RunArtifact(
         manifest=_manifest(run_id),
         trades=ArtifactDataset.present([{"trade_id": "trade-0001", "net_pnl": 1}]),
-        equity=ArtifactDataset.present(
-            [{"timestamp": "2026-07-18T00:00:00.000000Z", "equity": 10_001}]
-        ),
+        equity=_equity(10_001),
     )
 
 
@@ -454,24 +471,18 @@ def test_artifact_detaches_ordered_records_from_source_mutation() -> None:
     from ohlryn.backtest import ArtifactDataset, RunArtifact
 
     trades = [{"trade_id": "a"}, {"trade_id": "b"}]
-    equity = [
-        {"timestamp": "2026-07-18T00:00:00.000000Z", "equity": 1},
-        {"timestamp": "2026-07-18T01:00:00.000000Z", "equity": 2},
-    ]
     manifest = _manifest()
     artifact = RunArtifact(
         manifest,
         ArtifactDataset.present(trades),
-        ArtifactDataset.present(equity),
+        _equity(1, 2),
     )
     object.__setattr__(manifest, "run_id", "mutated")
     trades.reverse()
     trades[0]["trade_id"] = "changed"
-    equity.clear()
 
     assert artifact.manifest.run_id == "run-001"
     assert tuple(record["trade_id"] for record in artifact.trades.records) == ("a", "b")
-    assert tuple(record["equity"] for record in artifact.equity.records) == (1, 2)
 
 
 @pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), object(), 10**513])
@@ -512,7 +523,7 @@ def test_artifact_json_values_may_contain_valid_utf8_controls() -> None:
     artifact = RunArtifact(
         _manifest(),
         ArtifactDataset.present([{"trade_id": "a", "controls": "\x00\x7f\x80"}]),
-        ArtifactDataset.present([{"timestamp": "2026-07-18T00:00:00.000000Z", "equity": 1}]),
+        _equity(1),
     )
 
     assert artifact.trades.records[0]["controls"] == "\x00\x7f\x80"
@@ -548,7 +559,7 @@ def test_trade_outer_array_counts_toward_exact_nesting_limit() -> None:
     artifact = RunArtifact(
         _manifest(),
         ArtifactDataset.present([{"trade_id": "a", "nested": accepted}]),
-        ArtifactDataset.present([{"timestamp": "2026-07-18T00:00:00.000000Z", "equity": 1}]),
+        _equity(1),
     )
     assert "data/trades.jsonl" in artifact.serialized_files()
 
@@ -572,7 +583,7 @@ def test_backtest_spec_owns_exact_snapshot_copy() -> None:
     [
         ("manifest", object(), "exact RunManifest"),
         ("trades", (), "trades must be an exact ArtifactDataset"),
-        ("equity", [], "equity must be an exact ArtifactDataset"),
+        ("equity", [], "equity must be an exact ArtifactEquityColumns"),
         ("costs", {}, "costs must be an exact ArtifactDataset"),
     ],
 )
@@ -584,9 +595,7 @@ def test_artifact_requires_every_dataset_to_be_an_exact_dataset(
     arguments: dict[str, object] = {
         "manifest": _manifest(),
         "trades": ArtifactDataset.present(()),
-        "equity": ArtifactDataset.present(
-            [{"timestamp": "2026-07-18T00:00:00.000000Z", "equity": 1}]
-        ),
+        "equity": _equity(1),
     }
     arguments[field] = value
     with pytest.raises(SpecValidationError, match=message):
@@ -624,11 +633,9 @@ def test_serialization_is_strict_golden_and_byte_identical_on_replay() -> None:
     second = artifact.serialized_files()
 
     assert first == second
-    assert tuple(first) == ("manifest.json", "data/trades.jsonl", "data/equity.jsonl")
+    assert tuple(first) == ("manifest.json", "data/trades.jsonl", "data/equity.parquet")
     assert first["data/trades.jsonl"] == (b'{"net_pnl":1,"trade_id":"trade-0001"}\n')
-    assert first["data/equity.jsonl"] == (
-        b'{"equity":10001,"timestamp":"2026-07-18T00:00:00.000000Z"}\n'
-    )
+    assert first["data/equity.parquet"].startswith(b"PAR1")
     manifest = json.loads(first["manifest.json"])
     assert manifest["created_at"] == "2026-07-18T01:02:03.456789Z"
     assert manifest["spec_fingerprint"] == _spec().fingerprint()
@@ -653,7 +660,7 @@ def test_local_store_accumulates_runs_and_never_overwrites(tmp_path: Path) -> No
     assert {path.name for path in first.iterdir()} == {"manifest.json", "data"}
     assert {path.name for path in (first / "data").iterdir()} == {
         "trades.jsonl",
-        "equity.jsonl",
+        "equity.parquet",
     }
     with pytest.raises(FileExistsError):
         store.write(_artifact("run-001"))
@@ -905,13 +912,7 @@ def test_canonical_v1_store_round_trips_raw_layout_into_query_report(
                 }
             ]
         ),
-        equity=ArtifactDataset.present(
-            [
-                {"timestamp": "2026-07-18T00:00:00.000000Z", "equity": 10_000},
-                {"timestamp": "2026-07-18T01:00:00.000000Z", "equity": 9_000},
-                {"timestamp": "2026-07-18T02:00:00.000000Z", "equity": 10_100},
-            ]
-        ),
+        equity=_equity(10_000, 9_000, 10_100),
         costs=ArtifactDataset.unavailable("accounting-cost-events-unavailable"),
         liquidations=ArtifactDataset.unavailable("accounting-liquidation-events-unavailable"),
     )
@@ -946,14 +947,6 @@ def test_canonical_v1_store_round_trips_raw_layout_into_query_report(
             [{"trade_id": "trade-0002"}, {"trade_id": "trade-0001"}],
             "strictly increasing trade_id",
         ),
-        (
-            "equity",
-            [
-                {"timestamp": "2026-07-18T01:00:00.000000Z", "equity": 1},
-                {"timestamp": "2026-07-18T01:00:00.000000Z", "equity": 2},
-            ],
-            "strictly increasing timestamp",
-        ),
     ],
 )
 def test_canonical_v1_writer_rejects_noncanonical_record_order(
@@ -966,9 +959,7 @@ def test_canonical_v1_writer_rejects_noncanonical_record_order(
     arguments = {
         "manifest": _manifest(),
         "trades": ArtifactDataset.present([{"trade_id": "trade-0001"}]),
-        "equity": ArtifactDataset.present(
-            [{"timestamp": "2026-07-18T00:00:00.000000Z", "equity": 10_000}]
-        ),
+        "equity": _equity(10_000),
     }
     arguments[field] = ArtifactDataset.present(records)
 
@@ -982,7 +973,7 @@ def test_canonical_v1_availability_controls_dataset_files(tmp_path: Path) -> Non
     artifact = RunArtifact(
         manifest=_manifest(),
         trades=ArtifactDataset.present(()),
-        equity=ArtifactDataset.present([{"timestamp": "2026-07-18T00:00:00.000000Z", "equity": 1}]),
+        equity=_equity(1),
         costs=ArtifactDataset.present(()),
         liquidations=ArtifactDataset.not_applicable("cash-account-has-no-liquidations"),
     )
@@ -1000,174 +991,14 @@ def test_canonical_v1_availability_controls_dataset_files(tmp_path: Path) -> Non
     }
 
 
-@pytest.mark.parametrize(
-    ("equity", "message"),
-    [
-        (
-            [{"timestamp": "2026-07-18T00:00:00Z", "equity": 10_000}],
-            "canonical UTC timestamp",
-        ),
-        (
-            [
-                {
-                    "timestamp": "2026-07-18T00:00:00.000000Z",
-                    "equity": 10_000,
-                    "cash": 10_000,
-                }
-            ],
-            "complete and closed",
-        ),
-        (
-            [{"timestamp": "2026-07-18T00:00:00.000000Z", "equity": -1}],
-            "non-negative",
-        ),
-        (
-            [
-                {
-                    "timestamp": "2026-07-18T00:00:00.000000Z",
-                    "equity": 10_000,
-                    # A near miss on an optional key is a producer bug, not a
-                    # producer that recorded nothing.
-                    "min_equtiy": 9_000,
-                }
-            ],
-            "complete and closed",
-        ),
-        (
-            [
-                {
-                    "timestamp": "2026-07-18T00:00:00.000000Z",
-                    "equity": 10_000,
-                    "min_equity": 10_001,
-                }
-            ],
-            "min_equity must not exceed equity",
-        ),
-        (
-            [
-                {
-                    "timestamp": "2026-07-18T00:00:00.000000Z",
-                    "equity": 10_000,
-                    "min_equity": "9000",
-                }
-            ],
-            "min_equity must be a finite number",
-        ),
-        (
-            [
-                {
-                    "timestamp": "2026-07-18T00:00:00.000000Z",
-                    "equity": 10_000,
-                    "realized_equity": True,
-                }
-            ],
-            "realized_equity must be a finite number",
-        ),
-    ],
-)
-def test_canonical_v1_writer_cannot_publish_equity_the_reader_would_reject(
-    equity: list[dict[str, object]],
-    message: str,
-) -> None:
-    from ohlryn.backtest import ArtifactDataset, RunArtifact, SpecValidationError
-
-    with pytest.raises(SpecValidationError, match=message):
-        RunArtifact(
-            manifest=_manifest(),
-            trades=ArtifactDataset.present(()),
-            equity=ArtifactDataset.present(equity),
-        )
-
-
-def test_canonical_v1_writer_requires_nonempty_equity() -> None:
-    from ohlryn.backtest import ArtifactDataset, RunArtifact, SpecValidationError
-
-    with pytest.raises(SpecValidationError, match="equity must not be empty"):
-        RunArtifact(
-            manifest=_manifest(),
-            trades=ArtifactDataset.present(()),
-            equity=ArtifactDataset.present(()),
-        )
-
-
-def test_canonical_v1_writer_accepts_a_terminal_zero_equity_row() -> None:
-    from ohlryn.backtest import ArtifactDataset, RunArtifact
-
-    artifact = RunArtifact(
-        manifest=_manifest(),
-        trades=ArtifactDataset.present(()),
-        equity=ArtifactDataset.present(
-            (
-                {"timestamp": "2026-07-18T00:00:00.000000Z", "equity": 10_000},
-                {"timestamp": "2026-07-18T01:00:00.000000Z", "equity": 0},
-            )
-        ),
-    )
-
-    payload = artifact.serialized_files()["data/equity.jsonl"]
-    assert payload.endswith(b'{"equity":0,"timestamp":"2026-07-18T01:00:00.000000Z"}\n')
-
-
-def test_canonical_v1_writer_persists_the_optional_equity_observations() -> None:
-    from ohlryn.backtest import ArtifactDataset, RunArtifact
-
-    artifact = RunArtifact(
-        manifest=_manifest(),
-        trades=ArtifactDataset.present(()),
-        equity=ArtifactDataset.present(
-            (
-                {
-                    "timestamp": "2026-07-18T00:00:00.000000Z",
-                    "equity": 10_000,
-                    # The account dipped below zero inside the observation and
-                    # recovered by its close: an honest record the equity floor
-                    # deliberately does not apply to.
-                    "min_equity": -250.5,
-                    "realized_equity": 9_900,
-                },
-            )
-        ),
-    )
-
-    payload = artifact.serialized_files()["data/equity.jsonl"]
-    assert payload == (
-        b'{"equity":10000,"min_equity":-250.5,"realized_equity":9900,'
-        b'"timestamp":"2026-07-18T00:00:00.000000Z"}\n'
-    )
-
-
-def test_canonical_v1_equity_observations_may_be_recorded_one_at_a_time() -> None:
-    """A producer that tracks one of the two is not forced to invent the other."""
-
-    from ohlryn.backtest import ArtifactDataset, RunArtifact
-
-    artifact = RunArtifact(
-        manifest=_manifest(),
-        trades=ArtifactDataset.present(()),
-        equity=ArtifactDataset.present(
-            (
-                {
-                    "timestamp": "2026-07-18T00:00:00.000000Z",
-                    "equity": 10_000,
-                    "realized_equity": 9_900,
-                },
-            )
-        ),
-    )
-
-    assert b"min_equity" not in artifact.serialized_files()["data/equity.jsonl"]
-
-
-@pytest.mark.parametrize("name", ["trades", "equity"])
+@pytest.mark.parametrize("name", ["trades"])
 def test_artifact_requires_the_core_datasets_to_declare_presence(name: str) -> None:
     from ohlryn.backtest import ArtifactDataset, RunArtifact, SpecValidationError
 
     arguments = {
         "manifest": _manifest(),
         "trades": ArtifactDataset.present(()),
-        "equity": ArtifactDataset.present(
-            [{"timestamp": "2026-07-18T00:00:00.000000Z", "equity": 1}]
-        ),
+        "equity": _equity(1),
     }
     arguments[name] = ArtifactDataset.unavailable("producer-did-not-create-dataset")
 
@@ -1187,7 +1018,7 @@ def test_present_empty_trade_dataset_is_distinct_from_a_missing_one(tmp_path: Pa
     artifact = RunArtifact(
         manifest=_manifest("empty-trades"),
         trades=ArtifactDataset.present(()),
-        equity=ArtifactDataset.present([{"timestamp": "2026-07-18T00:00:00.000000Z", "equity": 1}]),
+        equity=_equity(1),
     )
 
     artifact_path = LocalRunArtifactStore(tmp_path / "runs").write(artifact)

@@ -79,7 +79,7 @@ def capsule_fixture():
             "dependencies": {
                 **graph,
                 "dependency_digest": digest(graph),
-                "uv_version": "0.10.3",
+                "uv_version": "0.12.18",
                 "lock": {"path": "uv.lock", "sha256": "c" * 64},
                 "export": {"path": "requirements.txt", "sha256": "d" * 64},
             },

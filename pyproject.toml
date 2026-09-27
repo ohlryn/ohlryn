@@ -61,6 +61,11 @@ test = [
   # without a loop to run the coroutine under test.
   "pytest-asyncio>=1.3,<2",
   "requests>=2.32,<3",
+  # The capsule builder and host materializer pin the uv release a deploy runs
+  # (`build_capsule(uv_version=...)`), and the deployment tests drive real uv.
+  # Pinned here so the suite runs against that release rather than whichever
+  # uv the operator happens to have installed.
+  "uv==0.12.18",
   "websockets>=15,<17",
   # The anchor check slugifies headings with the site's own slugifier rather
   # than a copy of its rules, so a link can only pass here if it resolves there.

@@ -26,6 +26,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 from ohlryn._validation import SpecValidationError
@@ -34,8 +35,10 @@ from ohlryn.backtest.allocation.models import AllocationRun
 from ohlryn.backtest.allocation.report import COMMISSION_COMPONENT
 from ohlryn.backtest.allocation.spec import AllocationSpec
 from ohlryn.backtest.allocation.trades import round_trips
+from ohlryn.backtest.artifact_equity import utc_microsecond_column
 from ohlryn.backtest.artifacts import (
     ArtifactDataset,
+    ArtifactEquityColumns,
     LocalRunArtifactStore,
     RunArtifact,
     RunManifest,
@@ -105,7 +108,7 @@ def publish_allocation_run(
         artifact = RunArtifact(
             manifest,
             trades=ArtifactDataset.present(_trade_records(resolved_run_id, run)),
-            equity=ArtifactDataset.present(_equity_records(run)),
+            equity=_equity_columns(run),
             costs=ArtifactDataset.present(_cost_records(resolved_run_id, run)),
             liquidations=ArtifactDataset.not_applicable(_NO_LIQUIDATIONS),
             orders=ArtifactDataset.not_applicable(_NO_ORDERS),
@@ -189,14 +192,14 @@ def _trade_records(run_id: str, run: AllocationRun) -> list[dict[str, Any]]:
     ]
 
 
-def _equity_records(run: AllocationRun) -> list[dict[str, Any]]:
-    return [
-        {
-            "timestamp": _timestamp(record.date.to_pydatetime()),
-            "equity": float(record.equity),
-        }
-        for record in run.equity_curve.itertuples()
-    ]
+def _equity_columns(run: AllocationRun) -> ArtifactEquityColumns:
+    """The session marks as stored columns. This engine marks closes only and
+    banks no capital separately, so it states neither optional mark."""
+
+    return ArtifactEquityColumns(
+        timestamps=utc_microsecond_column(run.equity_curve["date"].tolist()),
+        equity=run.equity_curve["equity"].to_numpy(dtype=np.float64),
+    )
 
 
 def _cost_records(run_id: str, run: AllocationRun) -> list[dict[str, Any]]:

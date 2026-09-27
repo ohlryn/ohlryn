@@ -13,6 +13,7 @@ import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -269,6 +270,17 @@ def _publish(engine, tmp_path: Path, *, spec=None, **overrides):
 
 
 def _records(path: Path, name: str) -> list[dict]:
+    if name == "equity":
+        # The engine publishes equity as columns (artifact schema 2); read the
+        # stored file back as the records it states.
+        from ohlryn.backtest.artifact_equity import decode_equity_parquet
+
+        manifest = json.loads((path / "manifest.json").read_bytes())
+        columns = decode_equity_parquet(
+            (path / "data" / "equity.parquet").read_bytes(),
+            row_count=manifest["datasets"]["equity"]["row_count"],
+        )
+        return [dict(record) for record in columns.records]
     text = (path / "data" / f"{name}.jsonl").read_text(encoding="utf-8")
     return [json.loads(line) for line in text.splitlines() if line]
 
@@ -1475,7 +1487,14 @@ def test_projecting_a_run_reads_the_same_datasets_publishing_would_have_written(
     projected = project_engine_run(engine, spec=spec, run_id="published-run")
 
     assert projected.trades == from_artifact.trades
-    assert projected.equity == from_artifact.equity
+    # Both are columns now, which compare by identity; the observations are
+    # what has to agree.
+    assert tuple(projected.equity) == tuple(from_artifact.equity)
+    for name in ("timestamps", "equity", "min_equity", "realized_equity"):
+        assert np.array_equal(
+            getattr(projected.equity_columns(), name),
+            getattr(from_artifact.equity_columns(), name),
+        ), name
     assert projected.costs == from_artifact.costs
     assert projected.liquidations == from_artifact.liquidations
     assert projected.orders == from_artifact.orders
@@ -1523,3 +1542,65 @@ def test_artifact_rejects_quantity_constraints_different_from_executed_registry(
     changed = replace(spec, instruments=(instrument,))
     with pytest.raises(EngineArtifactError, match="quantity_step"):
         _require_same_configuration(changed, engine)
+
+
+def test_the_engine_publishes_equity_as_columns(tmp_path):
+    from ohlryn.backtest import ArtifactEquityColumns
+
+    _engine, _trades, equity, published = _run_and_publish(tmp_path)
+    manifest = json.loads((published.artifact_path / "manifest.json").read_bytes())
+
+    assert type(published.artifact.equity) is ArtifactEquityColumns
+    assert manifest["datasets"]["equity"]["path"] == "data/equity.parquet"
+    assert manifest["datasets"]["equity"]["row_count"] == len(equity)
+
+
+def test_the_published_equity_is_the_curve_bit_for_bit(tmp_path):
+    from ohlryn.backtest.artifact_equity import decode_equity_parquet
+
+    engine = _build(_EnterThenExitStrategy, [100.0, 100.0, 110.0, 120.0, 120.0])
+    engine.run()
+    published = _publish(engine, tmp_path)
+    decoded = decode_equity_parquet(
+        (published.artifact_path / "data" / "equity.parquet").read_bytes(),
+        row_count=len(engine.executor.equity_curve),
+    )
+    curve = engine.executor.equity_curve
+
+    assert [_timestamp_of(row["timestamp"]) for row in curve] == [
+        record["timestamp"] for record in decoded.records
+    ]
+    for column, key in (
+        ("equity", "equity"),
+        ("min_equity", "min_equity"),
+        ("realized_equity", "capital"),
+    ):
+        expected = np.array([float(row[key]) for row in curve])
+        assert getattr(decoded, column).view(np.uint64).tolist() == (
+            expected.view(np.uint64).tolist()
+        ), column
+
+
+def test_a_projection_scores_an_equity_path_publishing_would_refuse(tmp_path):
+    """A walk-forward candidate whose account ran below zero is scored, not refused.
+
+    Publishing holds the equity record contract; a projection never has, and a
+    search that aborted on one such candidate would lose every other score.
+    """
+
+    from ohlryn.backtest.engine.artifact import project_engine_run
+
+    engine = _build(_EnterThenExitStrategy, [100.0, 100.0, 110.0, 120.0, 120.0])
+    engine.run()
+    curve = engine.executor.equity_curve
+    curve[1]["equity"] = -5.0
+    curve[2]["timestamp"] = curve[1]["timestamp"]
+    del curve[3]["min_equity"]
+
+    projected = project_engine_run(engine, spec=_spec(), run_id="scored")
+
+    assert projected.equity.equity[1] == -5.0
+    assert projected.equity.min_equity is None
+    assert projected.equity.realized_equity is not None
+    with pytest.raises(EngineArtifactError):
+        _publish(engine, tmp_path)

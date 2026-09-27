@@ -43,8 +43,8 @@ UTF-8 키 길이를 8바이트 big-endian으로 + 정확한 UTF-8 키이며, SHA
 접기나 경로 정규화를 결코 하지 않습니다.
 
 `RunArtifact`는 인메모리 요약과 순서 있는 엄격한 JSON 원자료 데이터셋을
-분리합니다. canonical 영속화는 `manifest.json`과 `data/*.jsonl` 아래의 present
-데이터셋이며, **인메모리 요약은 의도적으로 제외**됩니다. 닫힌 manifest 콘텐츠
+분리합니다. canonical 영속화는 `manifest.json`, `data/equity.parquet`의 equity
+스트림, `data/*.jsonl` 아래의 그 밖의 present 데이터셋이며, **인메모리 요약은 의도적으로 제외**됩니다. 닫힌 manifest 콘텐츠
 인덱스가 availability, canonical 경로, media type, 레코드 스키마 버전, SHA-256,
 행 수, 정렬 키를 기록합니다. 직렬화는 정렬된 객체 키, 압축 구분자, 이스케이프하지
 않은 비ASCII, 유한한 수치, 레코드당 개행 하나를 씁니다. 그래서 같은 아티팩트는

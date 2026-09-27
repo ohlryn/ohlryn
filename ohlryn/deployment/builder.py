@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from email.parser import BytesParser
 from pathlib import Path
 
+from ._host import UV_VERSION
 from .bootstrap import bootstrap_bytes, uv_environment
 from .contract import seal, verify_payload
 from .dependencies import dependency_identity
@@ -200,7 +201,7 @@ def build_capsule(
     extras: tuple[str, ...] = (),
     strategy_wheel: Path | None = None,
     uv: str = "uv",
-    uv_version: str = "0.10.3",
+    uv_version: str = UV_VERSION,
 ) -> dict:
     """Prepare a v1 capsule; neither mutate the source lock nor install on the operator."""
     project = project.resolve(strict=True)

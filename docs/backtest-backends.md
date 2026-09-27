@@ -59,6 +59,9 @@ class Backend:
   The provider must not write outputs itself. The existing store gives exclusive,
   atomic publication and refuses an existing run ID. Failures before publication
   leave no final artifact. Cancellation is propagated, not retried.
+- Return the equity curve as `ArtifactEquityColumns` -- the arrays the run
+  already holds, not one record per bar. See
+  [run artifact reporting](run-artifact-reporting.md#equity-record-fields).
 - Populate actual strategy/source, data, schedule and auxiliary-series
   fingerprints using the existing manifest contract. A native implementation
   must fingerprint the strategy sources/build it executed, never a Python class

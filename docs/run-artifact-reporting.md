@@ -87,6 +87,13 @@ columns = EquityColumns(
 model = CanonicalReportModel(source=source, equity=columns, ...)
 ```
 
+`ArtifactReader` produces the model's equity this way, through
+`EquityColumns.from_artifact`, and `build_report_model(source, trades=...,
+equity=columns)` takes it in place of equity records for a run that is compared
+rather than published. That path re-checks nothing beyond what `EquityColumns`
+checks: ordering and signs stay the producer's to guarantee, as they are for
+records passed the same way.
+
 `EquityColumns` states the same observations as a tuple of points. Timestamps
 are UTC `datetime64` values and must be whole microseconds; every mark must be
 finite; an optional mark is a whole column or absent, because every metric that
@@ -119,22 +126,24 @@ created.
   manifest.json
   data/
     trades.jsonl
-    equity.jsonl
+    equity.parquet
     orders.jsonl         # only when availability is present
     costs.jsonl          # only when availability is present
     liquidations.jsonl   # only when availability is present
 ```
 
-Every present dataset is newline-terminated strict JSONL. `present` with zero
-records is an empty file and remains distinct from `unavailable` or
+The equity stream is one Parquet file (see
+[Equity record fields](#equity-record-fields)); every other present dataset is
+newline-terminated strict JSONL. `present` with zero records is an empty file and remains distinct from `unavailable` or
 `not_applicable`, which have a stable reason in the manifest and no placeholder
 file. Reports are never authoritative artifact members.
 
-`RunArtifact` carries every dataset as an `ArtifactDataset` value, so that
-distinction is uniform: a run that traded nothing declares a present empty trade
-dataset, which is not the same claim as a producer that never emitted one.
-`trades` and `equity` must still be present because the canonical layout
-requires them, and `equity` must be non-empty. The in-memory run summary lives
+`RunArtifact` carries every dataset but equity as an `ArtifactDataset` value, so
+that distinction is uniform: a run that traded nothing declares a present empty
+trade dataset, which is not the same claim as a producer that never emitted one.
+`trades` must be present because the canonical layout requires it. Equity is
+always present and never empty, so it is carried as the stream itself, an
+`ArtifactEquityColumns`. The in-memory run summary lives
 on `BacktestRunResult.report`, not on the artifact — it was never a persisted
 member, and keeping it on the artifact implied otherwise.
 
@@ -292,18 +301,35 @@ so a producer may persist richer records without invalidating a report.
 
 ### Equity record fields
 
-The equity stream is the one dataset whose record keys are closed, because every
-field on it is a number a report reasons about arithmetically. New observations
-are admitted as an explicit optional set rather than by opening the record: a
-misspelled `min_equtiy` is refused instead of being read as a producer that
-never marked intrabar.
+The equity stream is stored as columns, because every field on it is a number a
+report reasons about arithmetically and a long run has hundreds of thousands of
+observations. A producer hands it to `RunArtifact` as `ArtifactEquityColumns`,
+which checks the whole stream once at construction; `data/equity.parquet` has
+exactly these four columns and no others:
 
-| Field | Requirement |
+| Column | Requirement |
 |---|---|
-| `timestamp` | required; canonical UTC timestamp ending in `Z`, strictly increasing |
-| `equity` | required; finite, non-negative — the close-marked account |
-| `min_equity` | optional; finite, at most `equity` — the account at the worst mark supplied for the observation |
-| `realized_equity` | optional; finite — the account with every open mark removed |
+| `timestamp` | required; UTC, whole microseconds, strictly increasing, years 1–9999 |
+| `equity` | required; finite `float64`, non-negative — the close-marked account |
+| `min_equity` | optional; finite `float64`, at most `equity` — the account at the worst mark supplied for the observation |
+| `realized_equity` | optional; finite `float64` — the account with every open mark removed |
+
+An optional column covers every observation or none: a producer either tracks
+the mark or it does not, and a column that is null on some rows is refused.
+Numbers are `float64` and nothing else; a producer converts its own values, so
+the artifact never chooses a rounding for it. Timestamps may be handed over as
+`datetime64` in any unit from days to nanoseconds that lands on whole
+microseconds.
+
+The file is written with Zstd level 3, row groups of 65,536, no dictionary,
+`DELTA_BINARY_PACKED` timestamps, `BYTE_STREAM_SPLIT` doubles and no column
+statistics, and its descriptor names `media_type`
+`application/vnd.apache.parquet`. The same stream encodes to the same bytes
+under one pyarrow version; the footer names that version. The reader bounds
+the file before it reads it -- its size, then the decompressed size its footer
+declares, may not exceed 1 MiB plus 48 bytes per declared row -- then checks the
+SHA-256, row count, exact schema and compression, and finally rebuilds
+`ArtifactEquityColumns`, which re-checks every observation.
 
 `min_equity` is deliberately not held to the non-negative floor `equity` has: the
 worst price inside a candle can put an account below zero before the liquidation
@@ -315,10 +341,9 @@ rather than a claim about prices between closes. `realized_equity` carries no si
 constraint at all — banked capital can go negative once losses exceed what was
 funded.
 
-Absent is not zero. An artifact written before these fields existed stays
-readable and its optional observations project as `None`, which the definitions
-that read them report as `unavailable` with a reason rather than as a total
-drawdown out of thin air. `AccountLedger` settles `realized_equity` against the
+Absent is not zero. A producer that does not track an optional mark leaves the
+column null, it projects as `None`, and the definitions that read it report
+`unavailable` with a reason rather than a total drawdown out of thin air. `AccountLedger` settles `realized_equity` against the
 margin policy it already used to value the account rather than subtracting the
 mark from the equity, so a realized path that did not move stays exactly flat
 instead of wobbling in the last bits.

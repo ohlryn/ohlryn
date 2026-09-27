@@ -155,10 +155,8 @@ def test_backtest_publishes_the_committed_example(example: str, tmp_path: Path, 
     published = tmp_path / run_id
     expected = root / "expected"
     assert (published / "manifest.json").read_bytes() == (expected / "manifest.json").read_bytes()
-    for name in ("trades", "equity", "costs", "liquidations"):
-        assert (published / "data" / f"{name}.jsonl").read_bytes() == (
-            expected / "data" / f"{name}.jsonl"
-        ).read_bytes()
+    for name in ("trades.jsonl", "equity.parquet", "costs.jsonl", "liquidations.jsonl"):
+        assert (published / "data" / name).read_bytes() == (expected / "data" / name).read_bytes()
 
 
 def test_the_walkthrough_data_is_what_its_generator_writes(tmp_path: Path) -> None:

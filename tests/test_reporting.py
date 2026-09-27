@@ -170,8 +170,43 @@ def _rewrite_manifest(artifact_path: Path, mutate) -> None:
 
 
 def _read_dataset(artifact_path: Path, name: str) -> list[dict[str, object]]:
+    if name == "equity":
+        from ohlryn.backtest.artifact_equity import decode_equity_parquet
+
+        manifest = json.loads((artifact_path / "manifest.json").read_bytes())
+        columns = decode_equity_parquet(
+            (artifact_path / "data" / "equity.parquet").read_bytes(),
+            row_count=manifest["datasets"]["equity"]["row_count"],
+        )
+        return [dict(record) for record in columns.records]
     payload = (artifact_path / "data" / f"{name}.jsonl").read_text()
     return [json.loads(line) for line in payload.splitlines()]
+
+
+def _equity_payload(records: list[dict[str, object]]) -> bytes:
+    """Encode equity records the way the writer stores them."""
+
+    import numpy as np
+
+    from ohlryn.backtest import ArtifactEquityColumns
+    from ohlryn.backtest.artifact_equity import encode_equity_parquet
+
+    def column(key: str):
+        if not any(key in record for record in records):
+            return None
+        return np.array([record[key] for record in records], dtype=np.float64)
+
+    return encode_equity_parquet(
+        ArtifactEquityColumns(
+            timestamps=np.array(
+                [str(record["timestamp"]).removesuffix("Z") for record in records],
+                dtype="datetime64[us]",
+            ),
+            equity=np.array([record["equity"] for record in records], dtype=np.float64),
+            min_equity=column("min_equity"),
+            realized_equity=column("realized_equity"),
+        )
+    )
 
 
 def _rewrite_dataset(
@@ -179,6 +214,16 @@ def _rewrite_dataset(
     name: str,
     records: list[dict[str, object]],
 ) -> None:
+    if name == "equity":
+        payload = _equity_payload(records)
+        (artifact_path / "data" / "equity.parquet").write_bytes(payload)
+
+        def update_equity(manifest):
+            manifest["datasets"][name]["sha256"] = hashlib.sha256(payload).hexdigest()
+            manifest["datasets"][name]["row_count"] = len(records)
+
+        _rewrite_manifest(artifact_path, update_equity)
+        return
     payload = b"".join(
         (
             json.dumps(
@@ -415,15 +460,18 @@ def test_artifact_reader_rejects_raw_dataset_hash_corruption(tmp_path: Path) -> 
         ArtifactReader().read(artifact_path)
 
 
-@pytest.mark.parametrize("name", ["trades", "equity"])
+@pytest.mark.parametrize(
+    ("name", "path"), [("trades", "trades.jsonl"), ("equity", "equity.parquet")]
+)
 def test_artifact_reader_requires_core_datasets_to_be_present(
     tmp_path: Path,
     name: str,
+    path: str,
 ) -> None:
     from ohlryn.backtest import ArtifactReader, SpecValidationError
 
     artifact_path = _copy_v1_artifact(tmp_path)
-    (artifact_path / "data" / f"{name}.jsonl").unlink()
+    (artifact_path / "data" / path).unlink()
 
     def mark_unavailable(manifest):
         manifest["datasets"][name] = {

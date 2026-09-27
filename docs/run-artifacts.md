@@ -48,8 +48,9 @@ UTF-8 strings of at most 4096 encoded bytes and are never case-folded or
 path-normalized.
 
 `RunArtifact` detaches an in-memory summary plus ordered strict JSON raw
-datasets. Canonical persistence is `manifest.json` and present datasets under
-`data/*.jsonl`; the in-memory summary is deliberately excluded. The closed
+datasets. Canonical persistence is `manifest.json`, the equity stream as
+`data/equity.parquet`, and every other present dataset under `data/*.jsonl`;
+the in-memory summary is deliberately excluded. The closed
 manifest content index records availability, canonical path, media type,
 record-schema version, SHA-256, row count, and ordering key. Serialization uses
 sorted object keys, compact separators, unescaped non-ASCII, finite numbers,

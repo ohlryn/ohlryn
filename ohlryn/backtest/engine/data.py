@@ -28,7 +28,6 @@ from ohlryn.data import (
     HistoricalCandleProvider,
     empty_strategy_frame,
     parse_timeframe,
-    to_strategy_frame,
     validate_strategy_frame,
 )
 from ohlryn.strategy import StrategyDataView
@@ -163,11 +162,18 @@ class _HistoricalFrameReader:
     def __init__(self) -> None:
         self._frames: dict[tuple[str, timedelta], CandleFrame] = {}
 
-    def publish(self, pair: str, timeframe: str, frame: pd.DataFrame) -> pd.DataFrame:
+    def publish(self, pair: str, timeframe: str, frame: pd.DataFrame) -> None:
+        """Hold one loaded frame as validated candles for point-in-time reads.
+
+        Nothing is returned: the one caller already holds the frame it
+        published, and laying the candles back out as a strategy frame cost a
+        pass over every candle only to be discarded.
+        """
+
         duration = parse_timeframe(timeframe)
         if frame.empty:
             self._frames.pop((pair, duration), None)
-            return empty_strategy_frame()
+            return
         canonical = _canonical_strategy_frame(frame)
         candles = DataFrameCandleSource(
             pair,
@@ -176,7 +182,6 @@ class _HistoricalFrameReader:
             open_time_column="date",
         ).load_candles()
         self._frames[(pair, duration)] = candles
-        return to_strategy_frame(candles)
 
     def publish_candles(self, frame: CandleFrame) -> None:
         self._frames[(frame.instrument_id, frame.timeframe)] = frame

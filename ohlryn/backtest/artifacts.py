@@ -12,7 +12,7 @@ import stat
 from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
@@ -23,10 +23,14 @@ from ohlryn.backtest._validation import (
     SpecValidationError,
     _require_bounded_integer,
     _require_exact_utf8_string,
-    _require_finite_number,
     _require_nesting_depth,
     _require_stable_key,
     require_utc_datetime,
+)
+from ohlryn.backtest.artifact_equity import (
+    EQUITY_PARQUET_MEDIA_TYPE,
+    ArtifactEquityColumns,
+    encode_equity_parquet,
 )
 from ohlryn.backtest.spec import RunSpec, SpecProvenance
 
@@ -41,7 +45,14 @@ _CAPSULE_DIGEST_ENV = "OHLRYN_RUNTIME_CAPSULE_DIGEST"
 _GIT_REF_ENV = "OHLRYN_RUNTIME_GIT_REF"
 _WHEEL_SHA256_ENV = "OHLRYN_RUNTIME_WHEEL_SHA256"
 _DATASET_NAMES = ("trades", "equity", "orders", "costs", "liquidations")
-_DATASET_PATHS = {name: f"data/{name}.jsonl" for name in _DATASET_NAMES}
+# The datasets carried as records; equity is carried as columns.
+_RECORD_DATASET_NAMES = tuple(name for name in _DATASET_NAMES if name != "equity")
+# Equity is stored as columns; every other dataset is strict JSONL.
+_DATASET_PATHS = {
+    name: "data/equity.parquet" if name == "equity" else f"data/{name}.jsonl"
+    for name in _DATASET_NAMES
+}
+_JSONL_MEDIA_TYPE = "application/x-ndjson"
 _ORDERING_KEYS = {
     "trades": "trade_id",
     "equity": "timestamp",
@@ -49,14 +60,6 @@ _ORDERING_KEYS = {
     "costs": "event_id",
     "liquidations": "event_id",
 }
-# The equity stream is the one dataset whose record keys are closed, because
-# every field on it is a number the reader has to reason about arithmetically.
-# New observations are admitted as an explicit optional set rather than by
-# opening the record: a misspelled `min_equtiy` must be refused, not silently
-# read as a producer that never marked intrabar.
-_EQUITY_REQUIRED_KEYS = frozenset({"timestamp", "equity"})
-_EQUITY_OPTIONAL_KEYS = frozenset({"min_equity", "realized_equity"})
-_EQUITY_ALLOWED_KEYS = _EQUITY_REQUIRED_KEYS | _EQUITY_OPTIONAL_KEYS
 _CONTENT_FINGERPRINT_DOMAIN = b"ohlryn.run-artifact.v1\0"
 _LOCK_FILENAME = ".ohlryn-run-artifacts.lock"
 
@@ -313,16 +316,17 @@ class ArtifactDataset:
 class RunArtifact:
     """One detached manifest plus canonical raw datasets.
 
-    Every dataset is an ``ArtifactDataset``, so the availability vocabulary
-    applies uniformly: a present but empty dataset stays distinct from one that
-    was never produced, for the trade and equity streams as much as for the
-    cost ledger. ``trades`` and ``equity`` must be present because the canonical
-    layout requires them; the others may declare why they are absent.
+    ``equity`` is always present and never empty, so it is not an
+    ``ArtifactDataset`` but the stream itself, as ``ArtifactEquityColumns``.
+    Every other dataset is an ``ArtifactDataset``, so the availability
+    vocabulary applies uniformly: a present but empty dataset stays distinct
+    from one that was never produced. ``trades`` must be present because the
+    canonical layout requires it; the others may declare why they are absent.
     """
 
     manifest: RunManifest
     trades: ArtifactDataset
-    equity: ArtifactDataset
+    equity: ArtifactEquityColumns
     costs: ArtifactDataset = field(
         default_factory=lambda: ArtifactDataset.unavailable("v1-cost-ledger-unavailable")
     )
@@ -337,7 +341,10 @@ class RunArtifact:
         if type(self.manifest) is not RunManifest:
             raise SpecValidationError("run artifact manifest must be an exact RunManifest")
         object.__setattr__(self, "manifest", _copy_manifest(self.manifest))
-        for name in _DATASET_NAMES:
+        # Validated in full at construction and immutable since.
+        if type(self.equity) is not ArtifactEquityColumns:
+            raise SpecValidationError("run artifact equity must be an exact ArtifactEquityColumns")
+        for name in _RECORD_DATASET_NAMES:
             dataset = getattr(self, name)
             if type(dataset) is not ArtifactDataset:
                 raise SpecValidationError(f"run artifact {name} must be an exact ArtifactDataset")
@@ -346,14 +353,11 @@ class RunArtifact:
             # over every record on each publish.
             if dataset.state is ArtifactDatasetState.PRESENT:
                 _validate_dataset_records(name, dataset.records)
-        for name in ("trades", "equity"):
-            if getattr(self, name).state is not ArtifactDatasetState.PRESENT:
-                raise SpecValidationError(f"run artifact {name} dataset must be present")
-        if not self.equity.records:
-            raise SpecValidationError("run artifact equity must not be empty")
+        if self.trades.state is not ArtifactDatasetState.PRESENT:
+            raise SpecValidationError("run artifact trades dataset must be present")
 
     def serialized_files(self) -> Mapping[str, bytes]:
-        """Return the canonical manifest and raw JSONL dataset payloads."""
+        """Return the canonical manifest and raw dataset payloads."""
 
         manifest_payload = {
             "schema_version": self.manifest.schema_version,
@@ -401,20 +405,20 @@ class RunArtifact:
         files: dict[str, bytes] = {}
         descriptors: dict[str, dict[str, object]] = {}
         for name in _DATASET_NAMES:
+            if name == "equity":
+                payload = encode_equity_parquet(self.equity)
+                files[_DATASET_PATHS[name]] = payload
+                descriptors[name] = _present_descriptor(
+                    name, EQUITY_PARQUET_MEDIA_TYPE, payload, len(self.equity)
+                )
+                continue
             dataset: ArtifactDataset = getattr(self, name)
             if dataset.state is ArtifactDatasetState.PRESENT:
-                path = _DATASET_PATHS[name]
                 payload = _strict_jsonl_bytes(dataset.records)
-                files[path] = payload
-                descriptors[name] = {
-                    "availability": dataset.state,
-                    "path": path,
-                    "media_type": "application/x-ndjson",
-                    "record_schema_version": 1,
-                    "sha256": hashlib.sha256(payload).hexdigest(),
-                    "row_count": len(dataset.records),
-                    "ordering_key": _ORDERING_KEYS[name],
-                }
+                files[_DATASET_PATHS[name]] = payload
+                descriptors[name] = _present_descriptor(
+                    name, _JSONL_MEDIA_TYPE, payload, len(dataset.records)
+                )
             else:
                 descriptors[name] = {
                     "availability": dataset.state,
@@ -430,6 +434,20 @@ class RunArtifact:
                 **files,
             }
         )
+
+
+def _present_descriptor(
+    name: str, media_type: str, payload: bytes, row_count: int
+) -> dict[str, object]:
+    return {
+        "availability": ArtifactDatasetState.PRESENT,
+        "path": _DATASET_PATHS[name],
+        "media_type": media_type,
+        "record_schema_version": 1,
+        "sha256": hashlib.sha256(payload).hexdigest(),
+        "row_count": row_count,
+        "ordering_key": _ORDERING_KEYS[name],
+    }
 
 
 class LocalRunArtifactStore:
@@ -622,62 +640,15 @@ def _validate_dataset_records(
     ordering_key = _ORDERING_KEYS[name]
     previous: str | None = None
     for index, record in enumerate(records):
-        if name == "equity":
-            if not _EQUITY_REQUIRED_KEYS <= set(record) <= _EQUITY_ALLOWED_KEYS:
-                raise SpecValidationError("run artifact equity records must be complete and closed")
-            value = _require_canonical_utc_timestamp(
-                record.get(ordering_key),
-                f"run artifact {name} record {index} {ordering_key}",
-            )
-            _validate_equity_observations(f"run artifact equity record {index}", record)
-        else:
-            value = _require_stable_key(
-                record.get(ordering_key),
-                f"run artifact {name} record {index} {ordering_key}",
-            )
+        value = _require_stable_key(
+            record.get(ordering_key),
+            f"run artifact {name} record {index} {ordering_key}",
+        )
         if previous is not None and value <= previous:
             raise SpecValidationError(
                 f"run artifact {name} records require strictly increasing {ordering_key}"
             )
         previous = value
-
-
-def _validate_equity_observations(label: str, record: Mapping[str, Any]) -> None:
-    """Hold one equity record's numbers to what their names claim.
-
-    ``equity`` stays non-negative: the engine floors a wiped-out account at zero
-    and persists that terminal mark. ``min_equity`` is deliberately not held to
-    the same floor — the worst price inside a candle can put the account below
-    zero before the liquidation that resolves it, and refusing that would force
-    a producer to round its own breach away. It must not exceed the close mark,
-    though, because "worst" is the whole claim the field makes — a producer that
-    supplied no separate worst mark records it equal to ``equity``.
-    ``realized_equity`` carries no sign constraint at all: banked capital can go
-    negative once losses exceed what was funded.
-    """
-
-    equity = _require_finite_number(record["equity"], f"{label} equity")
-    if equity < 0:
-        raise SpecValidationError(f"{label} equity must be a finite non-negative number")
-    if "min_equity" in record:
-        minimum = _require_finite_number(record["min_equity"], f"{label} min_equity")
-        if minimum > equity:
-            raise SpecValidationError(f"{label} min_equity must not exceed equity")
-    if "realized_equity" in record:
-        _require_finite_number(record["realized_equity"], f"{label} realized_equity")
-
-
-def _require_canonical_utc_timestamp(value: object, label: str) -> str:
-    text = _require_exact_utf8_string(value, label)
-    if not text.endswith("Z"):
-        raise SpecValidationError(f"{label} must be a canonical UTC timestamp")
-    try:
-        parsed = datetime.fromisoformat(text[:-1] + "+00:00")
-    except ValueError as exc:
-        raise SpecValidationError(f"{label} must be a canonical UTC timestamp") from exc
-    if parsed.tzinfo != UTC or _format_utc(parsed) != text:
-        raise SpecValidationError(f"{label} must be a canonical UTC timestamp")
-    return text
 
 
 def _freeze_json(
@@ -962,6 +933,7 @@ __all__ = [
     "RUN_ARTIFACT_SCHEMA_VERSION",
     "ArtifactDataset",
     "ArtifactDatasetState",
+    "ArtifactEquityColumns",
     "LocalRunArtifactStore",
     "RunArtifact",
     "RunManifest",

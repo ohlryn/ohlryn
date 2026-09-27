@@ -32,3 +32,23 @@ def _account_locks_stay_out_of_the_real_home(tmp_path_factory, monkeypatch) -> N
     # environment across and cannot carry a monkeypatched attribute.
     monkeypatch.setenv(accounts.ACCOUNT_LOCK_ROOT_ENV, str(root))
     monkeypatch.setattr(accounts, "DEFAULT_ACCOUNT_LOCK_ROOT", root)
+
+
+@pytest.fixture(autouse=True)
+def _deployment_tools_come_from_this_environment(monkeypatch) -> None:
+    """Resolve `uv` to the one this environment's test extra pins.
+
+    The capsule builder and the host materializer refuse any uv but the release
+    a deploy pins, and the deployment tests drive real uv through `PATH`. The
+    operator's own uv is whatever they last installed, so the suite would pass
+    or fail by machine. Putting this interpreter's `bin` first makes the
+    pinned one answer however pytest was started -- `uv run` does this already,
+    a bare `.venv/bin/python -m pytest` does not.
+    """
+
+    import os
+    import sys
+    from pathlib import Path
+
+    tools = str(Path(sys.executable).parent)
+    monkeypatch.setenv("PATH", os.pathsep.join([tools, os.environ.get("PATH", "")]))

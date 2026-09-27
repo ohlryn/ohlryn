@@ -17,7 +17,14 @@ import numpy as np
 import numpy.typing as npt
 
 from ohlryn.backtest.accounting import CostComponent
+from ohlryn.backtest.artifact_equity import (
+    EQUITY_PARQUET_MEDIA_TYPE,
+    ArtifactEquityColumns,
+    decode_equity_parquet,
+    equity_parquet_byte_bound,
+)
 from ohlryn.backtest.artifacts import (
+    _DATASET_PATHS,
     _ORDERING_KEYS,
     ArtifactDataset,
     ArtifactDatasetState,
@@ -71,6 +78,10 @@ _V1_OPTIONAL_MANIFEST_KEYS = {
     "schedule_sources",
 }
 _BUILD_ATTESTATION_KEYS = {"capsule_digest", "git_ref", "wheel_sha256"}
+# A bound on the equity rows one artifact may declare, so the size bound derived
+# from the count stays a bound. A billion observations is centuries of
+# one-second marks.
+_MAX_EQUITY_ROWS = 1_000_000_000
 
 
 class DatasetState(StrEnum):
@@ -220,6 +231,19 @@ class EquityColumns(Sequence[EquityPoint]):
             realized_equity=(
                 None if None in realized_equity else np.array(realized_equity, dtype=np.float64)
             ),
+        )
+
+    @classmethod
+    def from_artifact(cls, columns: ArtifactEquityColumns) -> EquityColumns:
+        """The stored equity stream as a report reads it."""
+
+        if type(columns) is not ArtifactEquityColumns:
+            raise SpecValidationError("equity columns project an exact ArtifactEquityColumns")
+        return cls(
+            timestamps=columns.timestamps,
+            equity=columns.equity,
+            min_equity=columns.min_equity,
+            realized_equity=columns.realized_equity,
         )
 
     def __reduce__(self) -> tuple[type[EquityColumns], tuple[object, ...]]:
@@ -395,9 +419,9 @@ class CanonicalReportModel:
     """Immutable typed view constructed from canonical artifact inputs.
 
     ``equity`` is either a tuple of points or the same stream as columns. The
-    artifact reader keeps producing points; a producer that holds arrays hands
-    them over as ``EquityColumns`` without building a point per observation.
-    Report definitions read both through ``equity_columns``.
+    artifact reader produces columns, as does any producer that holds arrays;
+    points remain for a caller that states the stream as records. Report
+    definitions read both through ``equity_columns``.
     """
 
     source: ReportSourceIdentity
@@ -721,6 +745,7 @@ def _read_v1(
     _validate_v1_layout(path, descriptors)
 
     payloads: dict[str, list[Any]] = {}
+    equity: ArtifactEquityColumns | None = None
     availability: dict[str, DatasetAvailability] = {}
     for name in _DATASET_NAMES:
         if name not in descriptors:
@@ -735,7 +760,10 @@ def _read_v1(
         )
         state = _read_dataset_state(descriptor, name)
         if state is ArtifactDatasetState.PRESENT:
-            payloads[name] = _read_present_dataset(path, name, descriptor)
+            if name == "equity":
+                equity = _read_equity(path, descriptor)
+            else:
+                payloads[name] = _read_present_dataset(path, name, descriptor)
             availability[name] = DatasetAvailability(DatasetState.PRESENT)
         else:
             reason = _require_string(
@@ -763,11 +791,11 @@ def _read_v1(
             manifest["reporting_currency"], "run artifact reporting_currency"
         ),
     )
-    equity = _read_v1_equity(payloads["equity"])
+    assert equity is not None
     trades = _read_v1_trades(payloads["trades"])
     return CanonicalReportModel(
         source=source,
-        equity=equity,
+        equity=EquityColumns.from_artifact(equity),
         trades=trades,
         equity_availability=availability["equity"],
         trades_availability=availability["trades"],
@@ -792,7 +820,7 @@ def _validate_v1_layout(
     # Every descriptor, not every known name: the caller has already refused
     # names this reader does not know, and a known name may be absent.
     expected_files = {
-        f"{name}.jsonl"
+        _DATASET_PATHS[name].removeprefix("data/")
         for name, descriptor in descriptors.items()
         if isinstance(descriptor, Mapping) and descriptor.get("availability") == "present"
     }
@@ -859,6 +887,42 @@ def _read_present_dataset(
     return list(validated)
 
 
+def _read_equity(artifact_path: Path, descriptor: Mapping[str, Any]) -> ArtifactEquityColumns:
+    """Read the equity dataset, checking the index before the file.
+
+    The descriptor is held to exactly what the writer states. The file's size
+    is bounded by its declared row count before a byte of it is read, its
+    SHA-256 is checked before it is decoded, and decoding re-checks every
+    observation against the record contract.
+    """
+
+    expected_path = _DATASET_PATHS["equity"]
+    if descriptor["path"] != expected_path:
+        raise SpecValidationError("run artifact equity path is not canonical")
+    if descriptor["media_type"] != EQUITY_PARQUET_MEDIA_TYPE:
+        raise SpecValidationError("run artifact equity media_type is unsupported")
+    if type(descriptor["record_schema_version"]) is not int:
+        raise SpecValidationError(
+            "run artifact equity record_schema_version must be an exact integer"
+        )
+    if descriptor["record_schema_version"] != 1:
+        raise SpecValidationError("unsupported run artifact equity record_schema_version")
+    if descriptor["ordering_key"] != _ORDERING_KEYS["equity"]:
+        raise SpecValidationError("run artifact equity ordering_key mismatch")
+    row_count = descriptor["row_count"]
+    if type(row_count) is not int or not 0 < row_count <= _MAX_EQUITY_ROWS:
+        raise SpecValidationError("run artifact equity row_count must be a positive integer")
+    file_path = artifact_path / expected_path
+    if file_path.is_symlink() or not file_path.is_file():
+        raise SpecValidationError(f"run artifact requires regular file: {file_path.name}")
+    if file_path.stat().st_size > equity_parquet_byte_bound(row_count):
+        raise SpecValidationError("run artifact equity file exceeds its size bound")
+    payload = _read_regular_file(file_path)
+    if descriptor["sha256"] != hashlib.sha256(payload).hexdigest():
+        raise SpecValidationError("run artifact equity SHA-256 mismatch")
+    return decode_equity_parquet(payload, row_count=row_count)
+
+
 def _strict_jsonl_loads(payload: bytes, label: str) -> list[Any]:
     if not payload:
         return []
@@ -876,7 +940,7 @@ def build_report_model(
     source: ReportSourceIdentity,
     *,
     trades: list[Any],
-    equity: list[Any],
+    equity: list[Any] | EquityColumns,
     costs: list[Any] | None = None,
     liquidations: list[Any] | None = None,
     orders: list[Any] | None = None,
@@ -896,13 +960,19 @@ def build_report_model(
         source: what this model is a view of. A run that was not published has
             nothing to attest, which `ReportSourceIdentity.unpublished` says.
         trades: canonical v1 trade records.
-        equity: canonical v1 equity records.
+        equity: the equity stream as ``EquityColumns``, or as equity record
+            mappings. Neither is re-checked against the record contract
+            beyond what ``EquityColumns`` checks itself -- ordering and signs
+            are the producer's to guarantee; a stream that has to be held to
+            the full contract is published and read back.
         costs: canonical v1 cost records, or `None` if none were produced.
         liquidations: canonical v1 liquidation records, or `None`.
         orders: canonical v1 order records, or `None`.
     """
 
     present = DatasetAvailability(DatasetState.PRESENT)
+    if isinstance(equity, EquityColumns) and not len(equity):
+        raise SpecValidationError("run artifact v1 equity must not be empty")
 
     def availability(records: list[Any] | None, name: str) -> DatasetAvailability:
         if records is None:
@@ -911,7 +981,7 @@ def build_report_model(
 
     return CanonicalReportModel(
         source=source,
-        equity=_read_v1_equity(equity),
+        equity=equity if isinstance(equity, EquityColumns) else _read_v1_equity(equity),
         trades=_read_v1_trades(trades),
         equity_availability=present,
         trades_availability=present,
@@ -925,13 +995,10 @@ def build_report_model(
 
 
 def _read_v1_equity(payload: list[Any]) -> tuple[EquityPoint, ...]:
-    """Project the equity stream, whose record contract the writer already owns.
+    """Project equity record mappings handed to ``build_report_model`` as points.
 
-    Every key, number, bound, and ordering rule on an equity record lives in
-    `_validate_dataset_records`, which `_read_present_dataset` runs over this
-    same payload before it gets here. Restating any of them would put the
-    equity contract in two places, and the two would eventually disagree about
-    which observations a producer is allowed to write.
+    The records are parsed, not held to the record contract; that contract
+    lives with ``ArtifactEquityColumns``, which a published stream passes.
 
     The optional observations are absent, not zero, when a producer never wrote
     them: an older artifact marked no intrabar range and banked no separately

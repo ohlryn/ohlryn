@@ -37,6 +37,10 @@ from .integrity import (
 from .target import runtime_target
 
 OWNER = {"kind": "ohlryn-runtime-root", "schema_version": 1}
+#: The one uv release a capsule is built and materialized with. Defined here,
+#: in the file shipped to hosts, so the host check and the builder's default
+#: cannot name two releases.
+UV_VERSION = "0.12.18"
 
 
 def _sha(data: bytes) -> str:
@@ -112,7 +116,7 @@ def _load_capsule(directory: Path, expected_digest: str) -> dict:
         raise ValueError("dependency graph digest differs")
     if dependencies["target"] != runtime_target():
         raise ValueError("target interpreter/ABI/platform differs from capsule")
-    if dependencies["uv_version"] != "0.10.3":
+    if dependencies["uv_version"] != UV_VERSION:
         raise ValueError("unsupported uv toolchain")
     if any(p["source"] != "https://pypi.org/simple" for p in dependencies["packages"]):
         raise ValueError("Q1 requires index binary dependencies")

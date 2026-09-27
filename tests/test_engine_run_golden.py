@@ -106,12 +106,16 @@ _CASES: dict[str, dict[str, object]] = {
 # comparison confirms all five cases retain byte-identical data/*.jsonl.
 # Q15 cycle admission callback: baseline 1994f684 archive comparison again
 # confirms byte-identical datasets for every case; manifest identity alone moves.
+# 2026-09-27 (Q7b): the equity stream is stored as data/equity.parquet instead of
+# data/equity.jsonl. Base 0f4085e comparison: trades, orders, costs and
+# liquidations JSONL are byte-identical in every case and every equity record
+# reads back equal; the file set, the equity bytes and the manifest move.
 _EXPECTED_DIGESTS: dict[str, str] = {
-    "contract_multiplier": "19898e2480ef203013e5a5d219546ddd8b0bfb81617295b42abe4b05878bee75",
-    "levered_liquidation": "52a52aaf730df8a1e22281f724a30686a16f0b3d8943be06d075af8f87770170",
-    "scale_in": "294fff6678d2c96e4d7da36907fc24212f3ab1e5831c2a834fe167430724b8eb",
-    "short_round_trip": "f38157c57a785e10d3f052381169c9972339a92c4e4862e0accd59422223063c",
-    "signal_entry_and_exit": "c5daf85ef4809b0616dc22a67072e4fd1f6c66979d0a9fe2fda2813d006fae7b",
+    "contract_multiplier": "396d266bcd1372eb3b233e844fad4ae13ad9b62e88a2a9775608dc0b5ce26853",
+    "levered_liquidation": "34e084355a892372555a5f372ea694ac1664de2f1badfe91a2fd71e15f63e23a",
+    "scale_in": "8391f27e452ca63ee063e784335bdf3438ea6cd66be644986dc772481b66963a",
+    "short_round_trip": "6c9e3b19fba550cdd5cd06a3f86693403acfb516759319dd0016ff002eb1e033",
+    "signal_entry_and_exit": "a2e0c08482cf94f5338dd31c7ab9e63f0a9eac0b98e90bc1459567132b322513",
 }
 
 
@@ -270,8 +274,14 @@ def test_the_published_files_match_the_in_memory_artifact(tmp_path: Path) -> Non
     on_disk = {
         "manifest.json": (root / "manifest.json").read_bytes(),
         **{
-            f"data/{name}.jsonl": (root / "data" / f"{name}.jsonl").read_bytes()
-            for name in ("trades", "equity", "orders", "costs", "liquidations")
+            f"data/{name}": (root / "data" / name).read_bytes()
+            for name in (
+                "trades.jsonl",
+                "equity.parquet",
+                "orders.jsonl",
+                "costs.jsonl",
+                "liquidations.jsonl",
+            )
         },
     }
 
