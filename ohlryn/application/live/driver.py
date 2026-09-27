@@ -55,6 +55,7 @@ from ohlryn.application.live.driven_services import (
     VenueCandleSource,
 )
 from ohlryn.application.live.errors import LiveConfigError, LivePluginError
+from ohlryn.application.live.grid_state import grid_attempt_record
 from ohlryn.application.live.monitoring import StrategyMarketState
 from ohlryn.application.live.selection_state import load_selection, save_selection
 from ohlryn.application.live.shared_config import (
@@ -117,6 +118,9 @@ from ohlryn.models.trade import (
     StopLossTakeProfitContext,
     TakeProfitRequest,
     Trade,
+)
+from ohlryn.models.trade import (
+    Order as TradeOrder,
 )
 from ohlryn.strategy import (
     IStrategy,
@@ -310,6 +314,7 @@ class LiveStrategyDriver:
         # Keep this separate from signal decisions, which may be deferred by
         # an outstanding order while the grid can still be reconciled.
         self._grid_checked_through: dict[str, datetime] = {}
+        self._grid_replacing: set[str] = set()
         # Decisions whose order is placed and not yet answered, so a later tick
         # can place the next attempt without asking the strategy again. Only a
         # strategy that asked for retries or a market fallback puts anything
@@ -1748,7 +1753,10 @@ class LiveStrategyDriver:
                 newest = completed.candles[-1]
                 opened = newest["open_time"] if isinstance(newest, Mapping) else newest.open_time
                 closed_at = _as_utc(opened)
-                if self._grid_checked_through.get(symbol) != closed_at:
+                if (
+                    self._grid_checked_through.get(symbol) != closed_at
+                    or symbol in self._grid_replacing
+                ):
                     laddered = await self._grid(context, symbol, held)
                     self._grid_checked_through[symbol] = closed_at
                     if laddered:
@@ -1805,12 +1813,6 @@ class LiveStrategyDriver:
         ladder = await self._strategy.get_grid_entries_cache(
             current_time=self._now, pair=symbol, has_position=held is not None
         )
-        wanted: dict[str, GridEntry] = {}
-        for entry in ladder:
-            if entry.filled or entry.price <= 0 or entry.stake_amount <= 0:
-                continue
-            wanted[_grid_key(entry)] = entry
-
         legacy_prefix = f"{self.strategy_id}:{_symbol_key(symbol)}:{_GRID}:"
         resting = {
             order.client_order_id: order
@@ -1837,6 +1839,30 @@ class LiveStrategyDriver:
                 or order.client_order_id.startswith(legacy_prefix)
             )
         )
+        if any(
+            order.tag is not None and _grid_entry_from_order(order) is None
+            for order in known_grid_orders
+        ):
+            logger.error(
+                "strategy %s found a grid order whose price, side, or tag disagrees for %s; "
+                "new grid exposure is blocked",
+                self.strategy_id,
+                symbol,
+            )
+            return ()
+        state_key = f"grid_ladder:{self.strategy_id}:{symbol}"
+        state = await context.store.get_kv(state_key)
+        if state is not None and (
+            not isinstance(state, dict)
+            or state.get("version") != 1
+            or state.get("strategy_id") != self.strategy_id
+            or state.get("symbol") != symbol
+            or state.get("phase") not in {"active", "replacing"}
+            or not isinstance(state.get("levels"), list)
+            or not isinstance(state.get("attempt_ids"), list)
+            or not isinstance(state.get("confirmed_terminal_ids", []), list)
+        ):
+            raise ValueError(f"unrecoverable grid ladder state for {self.strategy_id} {symbol}")
         closed = await context.store.get_trades(
             pair=symbol, is_open=False, strategy_id=self.strategy_id
         )
@@ -1850,6 +1876,331 @@ class LiveStrategyDriver:
                 tuple(order.client_order_id for order in closed[-1].orders),
             )
         )
+        latest_closed_cycle = (
+            None
+            if not closed
+            else compact_client_order_id("grid-cycle", self.strategy_id, symbol, grid_cycle)
+        )
+        closed_order_ids = {order.client_order_id for trade in closed for order in trade.orders}
+        if state is not None:
+            trade_order_ids = closed_order_ids | {
+                order.client_order_id for order in (() if held is None else held.orders)
+            }
+            confirmed_terminal_ids = set(state.get("confirmed_terminal_ids", []))
+            for order in known_grid_orders:
+                if (
+                    order.client_order_id in state["attempt_ids"]
+                    and order.status.is_terminal
+                    and not context.order_book.has_pending_fill_projection(order.client_order_id)
+                    and (
+                        order.cumulative_filled_quantity == 0
+                        or order.client_order_id in trade_order_ids
+                    )
+                ):
+                    confirmed_terminal_ids.add(order.client_order_id)
+            if confirmed_terminal_ids != set(state.get("confirmed_terminal_ids", [])):
+                state = {**state, "confirmed_terminal_ids": sorted(confirmed_terminal_ids)}
+                await context.store.set_kv(state_key, state)
+            observed_ids = (
+                {order.client_order_id for order in known_grid_orders}
+                | {
+                    order.client_order_id
+                    for trade in (*closed, *((held,) if held is not None else ()))
+                    for order in trade.orders
+                }
+                | confirmed_terminal_ids
+            )
+            missing_ids = set(state["attempt_ids"]) - observed_ids
+            if missing_ids:
+                logger.error(
+                    "strategy %s has %d grid attempt(s) without checkpoint or trade evidence "
+                    "for %s; new grid exposure is blocked",
+                    self.strategy_id,
+                    len(missing_ids),
+                    symbol,
+                )
+                return ()
+            if held is None and state.get("last_closed_trade_cycle") != latest_closed_cycle:
+                previous = [
+                    order
+                    for order in known_grid_orders
+                    if order.client_order_id in state["attempt_ids"]
+                ]
+                unfinished = [order for order in previous if not order.status.is_terminal]
+                if unfinished:
+                    self._grid_replacing.add(symbol)
+                    return tuple(
+                        CancelOrder(order.client_order_id)
+                        for order in unfinished
+                        if order.status is not ExecutionStatus.CANCEL_PENDING
+                    )
+                if any(
+                    context.order_book.has_pending_fill_projection(order.client_order_id)
+                    or (
+                        order.cumulative_filled_quantity > 0
+                        and order.client_order_id not in closed_order_ids
+                    )
+                    for order in previous
+                ):
+                    logger.error(
+                        "strategy %s cannot close the previous grid ladder before its fills "
+                        "reach the trade ledger for %s",
+                        self.strategy_id,
+                        symbol,
+                    )
+                    return ()
+                self._grid_replacing.discard(symbol)
+                state = None
+
+        if state is not None:
+            original = [GridEntry.from_dict(item) for item in state["levels"]]
+            if held is not None:
+                # A fill during an outage binds this position to the original
+                # ladder even when the current reference candle has changed.
+                ladder = original
+                self._strategy._grid_cache_entries[symbol] = ladder
+                if state["phase"] == "replacing":
+                    state = {**state, "phase": "active", "replacement_candidate": None}
+                    await context.store.set_kv(state_key, state)
+                self._grid_replacing.discard(symbol)
+            elif state["phase"] == "replacing":
+                # A cancel acknowledgement is not terminal. Keep the candidate
+                # durable and ask again until every old order has a final state.
+                self._grid_replacing.add(symbol)
+                old_ids = set(state["cancel_ids"])
+                old_orders = [
+                    order for order in known_grid_orders if order.client_order_id in old_ids
+                ]
+                if any(order.cumulative_filled_quantity > 0 for order in old_orders):
+                    return ()
+                if old_ids - (
+                    {order.client_order_id for order in old_orders} | confirmed_terminal_ids
+                ):
+                    logger.error(
+                        "strategy %s cannot confirm every old grid order for %s",
+                        self.strategy_id,
+                        symbol,
+                    )
+                    return ()
+                unfinished = [order for order in old_orders if not order.status.is_terminal]
+                if unfinished:
+                    return tuple(
+                        CancelOrder(order.client_order_id)
+                        for order in unfinished
+                        if order.status is not ExecutionStatus.CANCEL_PENDING
+                    )
+                ladder = [GridEntry.from_dict(item) for item in state["replacement_candidate"]]
+                kept_ids = [
+                    order.client_order_id
+                    for order in known_grid_orders
+                    if order.client_order_id not in old_ids
+                    and any(_grid_order_matches(order, entry) for entry in ladder)
+                ]
+                state = {
+                    **state,
+                    "phase": "active",
+                    "levels": list(state["replacement_candidate"]),
+                    "reference_candle": self._now.isoformat(),
+                    "attempt_ids": kept_ids,
+                    "confirmed_terminal_ids": [
+                        client_order_id
+                        for client_order_id in state.get("confirmed_terminal_ids", [])
+                        if client_order_id in kept_ids
+                    ],
+                    "prepared_attempts": {
+                        client_order_id: intent
+                        for client_order_id, intent in state.get("prepared_attempts", {}).items()
+                        if client_order_id in kept_ids
+                    },
+                    "cancel_ids": [],
+                    "replacement_candidate": None,
+                }
+                self._grid_replacing.discard(symbol)
+            else:
+                original_keys = {_grid_key(entry) for entry in original}
+                proposed_keys = {_grid_key(entry) for entry in ladder}
+                if original_keys != proposed_keys:
+                    to_cancel = [
+                        order
+                        for order in resting.values()
+                        if not any(_grid_order_matches(order, entry) for entry in ladder)
+                    ]
+                    if to_cancel:
+                        state = {
+                            **state,
+                            "phase": "replacing",
+                            "replacement_candidate": [
+                                _grid_level_plan(entry, self._sizing_leverage()) for entry in ladder
+                            ],
+                            "cancel_ids": [order.client_order_id for order in to_cancel],
+                        }
+                        await context.store.set_kv(state_key, state)
+                        self._grid_replacing.add(symbol)
+                        return tuple(
+                            CancelOrder(order.client_order_id)
+                            for order in to_cancel
+                            if order.status is not ExecutionStatus.CANCEL_PENDING
+                        )
+                    state = {
+                        **state,
+                        "levels": [
+                            _grid_level_plan(entry, self._sizing_leverage()) for entry in ladder
+                        ],
+                        "reference_candle": self._now.isoformat(),
+                        "attempt_ids": [
+                            order.client_order_id
+                            for order in known_grid_orders
+                            if any(_grid_order_matches(order, entry) for entry in ladder)
+                        ],
+                    }
+                    state["prepared_attempts"] = {
+                        client_order_id: intent
+                        for client_order_id, intent in state.get("prepared_attempts", {}).items()
+                        if client_order_id in state["attempt_ids"]
+                    }
+                    state["confirmed_terminal_ids"] = [
+                        client_order_id
+                        for client_order_id in state.get("confirmed_terminal_ids", [])
+                        if client_order_id in state["attempt_ids"]
+                    ]
+                else:
+                    ladder = original
+        elif held is not None:
+            # Upgrade an older runtime from its managed orders and the fills
+            # attached to this strategy's trade. Price levels from the current
+            # candle are deliberately excluded: they did not place this trade.
+            recovered: dict[tuple[int, PositionSide], GridEntry] = {}
+            owned_ids = {order.client_order_id for order in held.orders}
+            sources: list[ExecutionOrderSnapshot | TradeOrder] = [
+                order
+                for order in known_grid_orders
+                if order.client_order_id in resting or order.client_order_id in owned_ids
+            ]
+            sources.extend(
+                order
+                for order in held.orders
+                if order.client_order_id not in {row.client_order_id for row in sources}
+            )
+            for source in sources:
+                entry = _grid_entry_from_order(source)
+                if entry is None:
+                    continue
+                identity = (entry.level, entry.position_side)
+                earlier = recovered.get(identity)
+                if earlier is not None and earlier.price != entry.price:
+                    recovered.clear()
+                    break
+                recovered[identity] = entry
+            if not recovered or len(recovered) != len(ladder):
+                logger.error(
+                    "strategy %s cannot reconstruct the complete original grid ladder for %s; "
+                    "new grid exposure is blocked",
+                    self.strategy_id,
+                    symbol,
+                )
+                return ()
+            ladder = sorted(
+                recovered.values(), key=lambda entry: (entry.level, entry.position_side.name)
+            )
+            self._strategy._grid_cache_entries[symbol] = ladder
+            state = {
+                "version": 1,
+                "strategy_id": self.strategy_id,
+                "symbol": symbol,
+                "ladder_id": new_grid_order_id(),
+                "reference_candle": None,
+                "phase": "active",
+                "levels": [entry.to_dict() for entry in ladder],
+                "attempt_ids": [order.client_order_id for order in known_grid_orders],
+                "confirmed_terminal_ids": [],
+                "prepared_attempts": {},
+                "replacement_candidate": None,
+                "trade_id": held.id,
+                "last_closed_trade_cycle": latest_closed_cycle,
+            }
+            await context.store.set_kv(state_key, state)
+        elif resting:
+            reconstructed: dict[tuple[int, PositionSide], GridEntry] = {}
+            for order in resting.values():
+                entry = _grid_entry_from_order(order)
+                if entry is None:
+                    matching = next(
+                        (
+                            candidate
+                            for candidate in ladder
+                            if _grid_order_matches(order, candidate)
+                        ),
+                        None,
+                    )
+                    if matching is not None:
+                        entry = GridEntry(
+                            level=matching.level,
+                            price=matching.price,
+                            position_side=matching.position_side,
+                            stake_amount=matching.stake_amount,
+                        )
+                if entry is None:
+                    logger.error(
+                        "strategy %s cannot attribute an existing grid order for %s",
+                        self.strategy_id,
+                        symbol,
+                    )
+                    return ()
+                identity = (entry.level, entry.position_side)
+                if identity in reconstructed and reconstructed[identity].price != entry.price:
+                    logger.error(
+                        "strategy %s found conflicting existing grid levels for %s",
+                        self.strategy_id,
+                        symbol,
+                    )
+                    return ()
+                reconstructed[identity] = entry
+            original = sorted(
+                reconstructed.values(), key=lambda entry: (entry.level, entry.position_side.name)
+            )
+            to_cancel = [
+                order
+                for order in resting.values()
+                if not any(_grid_order_matches(order, entry) for entry in ladder)
+            ]
+            state = {
+                "version": 1,
+                "strategy_id": self.strategy_id,
+                "symbol": symbol,
+                "ladder_id": new_grid_order_id(),
+                "reference_candle": None,
+                "phase": "active",
+                "levels": [entry.to_dict() for entry in original],
+                "attempt_ids": list(resting),
+                "confirmed_terminal_ids": [],
+                "prepared_attempts": {},
+                "replacement_candidate": None,
+                "last_closed_trade_cycle": latest_closed_cycle,
+            }
+            if to_cancel:
+                state["phase"] = "replacing"
+                state["cancel_ids"] = [order.client_order_id for order in to_cancel]
+                state["replacement_candidate"] = [
+                    _grid_level_plan(entry, self._sizing_leverage()) for entry in ladder
+                ]
+                await context.store.set_kv(state_key, state)
+                self._grid_replacing.add(symbol)
+                return tuple(
+                    CancelOrder(order.client_order_id)
+                    for order in to_cancel
+                    if order.status is not ExecutionStatus.CANCEL_PENDING
+                )
+            if {_grid_key(entry) for entry in original} == {_grid_key(entry) for entry in ladder}:
+                ladder = original
+            else:
+                state["levels"] = [entry.to_dict() for entry in ladder]
+                state["reference_candle"] = self._now.isoformat()
+
+        wanted: dict[str, GridEntry] = {}
+        for entry in ladder:
+            if entry.filled or entry.price <= 0 or entry.stake_amount <= 0:
+                continue
+            wanted[_grid_key(entry)] = entry
         commands: list[OrderCommand] = []
         wanted_client_ids: set[str] = set()
         durable_client_ids = {
@@ -1866,6 +2217,11 @@ class LiveStrategyDriver:
             level_orders = tuple(
                 order
                 for order in known_grid_orders
+                if order.client_order_id not in closed_order_ids or order.client_order_id in resting
+            )
+            level_orders = tuple(
+                order
+                for order in level_orders
                 if order.tag == key
                 or order.client_order_id in {base_client_order_id, legacy_client_order_id}
             )
@@ -1925,6 +2281,97 @@ class LiveStrategyDriver:
             if client_order_id not in wanted_client_ids
             and order.status is not ExecutionStatus.CANCEL_PENDING
         )
+        if state is None:
+            state = {
+                "version": 1,
+                "strategy_id": self.strategy_id,
+                "symbol": symbol,
+                "ladder_id": new_grid_order_id(),
+                "reference_candle": self._now.isoformat(),
+                "phase": "active",
+                "levels": [_grid_level_plan(entry, self._sizing_leverage()) for entry in ladder],
+                "attempt_ids": list(resting),
+                "confirmed_terminal_ids": [],
+                "prepared_attempts": {},
+                "replacement_candidate": None,
+                "last_closed_trade_cycle": latest_closed_cycle,
+            }
+        state["attempt_ids"] = list(
+            dict.fromkeys(
+                [
+                    *state["attempt_ids"],
+                    *(
+                        command.intent.client_order_id
+                        for command in commands
+                        if isinstance(command, SubmitOrder)
+                    ),
+                ]
+            )
+        )
+        prepared = dict(state.get("prepared_attempts", {}))
+        for command in commands:
+            if isinstance(command, SubmitOrder):
+                prepared[command.intent.client_order_id] = grid_attempt_record(command.intent)
+        state["prepared_attempts"] = prepared
+        existing_levels = {_grid_key(GridEntry.from_dict(row)): row for row in state["levels"]}
+        allowed_attempts = set(state["attempt_ids"])
+        level_records: list[dict[str, Any]] = []
+        for entry in ladder:
+            key = _grid_key(entry)
+            previous = existing_levels.get(key, {})
+            saved_attempts = previous.get("attempt_client_ids", [])
+            linked = [
+                client_order_id
+                for client_order_id in saved_attempts
+                if client_order_id in allowed_attempts
+            ]
+            linked.extend(
+                order.client_order_id
+                for order in known_grid_orders
+                if order.client_order_id in allowed_attempts and _grid_order_matches(order, entry)
+            )
+            linked.extend(
+                client_order_id
+                for client_order_id, intent in prepared.items()
+                if client_order_id in allowed_attempts and intent.get("tag") == key
+            )
+            linked = list(dict.fromkeys(linked))
+            matching_prepared = next(
+                (
+                    prepared[client_order_id]
+                    for client_order_id in linked
+                    if client_order_id in prepared
+                ),
+                None,
+            )
+            matching_order = next(
+                (order for order in known_grid_orders if order.client_order_id in linked),
+                None,
+            )
+            planned_quantity = previous.get("planned_quantity")
+            if planned_quantity is None:
+                if matching_prepared is not None:
+                    planned_quantity = matching_prepared["amount"]
+                elif matching_order is not None:
+                    planned_quantity = matching_order.amount
+            sizing_leverage = previous.get("sizing_leverage")
+            if sizing_leverage is None:
+                if matching_prepared is not None:
+                    sizing_leverage = matching_prepared.get("sizing_leverage")
+                elif matching_order is not None:
+                    sizing_leverage = matching_order.sizing_leverage
+            level_records.append(
+                {
+                    **entry.to_dict(),
+                    "tag": key,
+                    "planned_quantity": planned_quantity,
+                    "sizing_leverage": sizing_leverage,
+                    "attempt_client_ids": linked,
+                }
+            )
+        state["levels"] = level_records
+        state["trade_id"] = None if held is None else held.id
+        await context.store.set_kv(state_key, state)
         return tuple(commands)
 
     async def _publish_analysis(
@@ -3128,6 +3575,68 @@ def _grid_key(entry: GridEntry) -> str:
     """
 
     return f"{entry.level}:{entry.position_side.name[0]}:{entry.price:.10g}"
+
+
+def _grid_level_plan(entry: GridEntry, leverage: float) -> dict[str, Any]:
+    """The original level plan; fills and remaining size live in the order ledger."""
+
+    return {
+        **entry.to_dict(),
+        "tag": _grid_key(entry),
+        "planned_quantity": _entry_amount(entry.stake_amount, entry.price, leverage),
+        "sizing_leverage": int(leverage),
+        "attempt_client_ids": [],
+    }
+
+
+def _grid_entry_from_order(order: ExecutionOrderSnapshot | TradeOrder) -> GridEntry | None:
+    tag = getattr(order, "tag", None)
+    if not isinstance(tag, str):
+        client_order_id = getattr(order, "client_order_id", "")
+        if not isinstance(client_order_id, str) or ":g:" not in client_order_id:
+            return None
+        tag = client_order_id.rsplit(":g:", 1)[1]
+    pieces = tag.split(":")
+    if len(pieces) != 3 or pieces[1] not in {"L", "S"}:
+        return None
+    if order.price is None:
+        return None
+    try:
+        level = int(pieces[0])
+        price = float(order.price)
+        if f"{price:.10g}" != pieces[2]:
+            return None
+        stake = getattr(order, "stake_amount", None)
+        if stake is None:
+            leverage = float(getattr(order, "sizing_leverage", None) or 1)
+            stake = float(order.amount) * price / leverage
+        stake = float(stake)
+    except (AttributeError, TypeError, ValueError, ZeroDivisionError):
+        return None
+    expected_sides = (
+        {OrderSide.BUY, PositionSide.LONG}
+        if pieces[1] == "L"
+        else {OrderSide.SELL, PositionSide.SHORT}
+    )
+    if (
+        level <= 0
+        or getattr(order, "side", None) not in expected_sides
+        or not all(math.isfinite(value) and value > 0 for value in (price, stake))
+    ):
+        return None
+    return GridEntry(
+        level=level,
+        price=price,
+        position_side=PositionSide.LONG if pieces[1] == "L" else PositionSide.SHORT,
+        stake_amount=stake,
+    )
+
+
+def _grid_order_matches(order: ExecutionOrderSnapshot, entry: GridEntry) -> bool:
+    side = OrderSide.BUY if entry.position_side is PositionSide.LONG else OrderSide.SELL
+    return (
+        order.price == entry.price and order.side is side and order.tag in {None, _grid_key(entry)}
+    )
 
 
 def _declares_grid(strategy_type: type[IStrategy]) -> bool:

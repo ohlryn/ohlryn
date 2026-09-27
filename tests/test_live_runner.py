@@ -16,6 +16,8 @@ import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from _bot_configs import resolved_manifest_spec, with_strategy, write_bot
@@ -100,6 +102,491 @@ def _expected_demo_entry_id(order: dict) -> str:
     created_at = datetime.fromisoformat(order["created_at"])
     closed_at = created_at.replace(minute=0, second=0, microsecond=0) - timedelta(hours=1)
     return decision_id("demo", "BTC/USDT:USDT", "el", closed_at)
+
+
+async def test_startup_refuses_an_incomplete_open_order_snapshot(tmp_path: Path) -> None:
+    """A conditional-order read failure cannot look like an empty account."""
+
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.runner import LiveApplication
+    from ohlryn.live import SystemClock
+
+    config = load_live_run_config(_EXAMPLE / "bot.jsonc", runtime_directory=tmp_path / "runtime")
+    application = LiveApplication(compose_live_run(config), clock=SystemClock())
+    venue = SimpleNamespace(
+        get_open_orders=AsyncMock(return_value=[]),
+        get_open_orders_strict=AsyncMock(side_effect=ValueError("conditional orders unavailable")),
+    )
+    coordinator = SimpleNamespace(recover=AsyncMock(return_value=()), orders=lambda: ())
+
+    with pytest.raises(ValueError, match="conditional orders unavailable"):
+        await application._recover(coordinator, venue)
+    venue.get_open_orders_strict.assert_awaited_once_with()
+    coordinator.recover.assert_not_awaited()
+
+
+@pytest.mark.parametrize("venue_name", ["binance", "bybit"])
+async def test_startup_rate_limited_open_snapshot_never_reaches_recovery(
+    tmp_path: Path, venue_name: str
+) -> None:
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.runner import LiveApplication
+    from ohlryn.live import BinanceRateLimited, BybitRateLimited, SystemClock
+
+    application = LiveApplication(
+        compose_live_run(load_live_run_config(_enabled_config(tmp_path))),
+        clock=SystemClock(),
+    )
+    refusal = (
+        BinanceRateLimited(-1003, "rate limited")
+        if venue_name == "binance"
+        else BybitRateLimited(10006, "rate limited")
+    )
+    venue = SimpleNamespace(get_open_orders_strict=AsyncMock(side_effect=refusal))
+    coordinator = SimpleNamespace(recover=AsyncMock(), orders=lambda: ())
+
+    with pytest.raises(type(refusal)):
+        await application._recover(coordinator, venue)
+
+    coordinator.recover.assert_not_awaited()
+
+
+async def test_startup_resolves_a_managed_order_missing_from_open_orders(tmp_path: Path) -> None:
+    """A fill during an outage must reach the ledger before strategy startup."""
+
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.runner import LiveApplication
+    from ohlryn.live import ExecutionStatus, SystemClock
+
+    config = load_live_run_config(_EXAMPLE / "bot.jsonc", runtime_directory=tmp_path / "runtime")
+    application = LiveApplication(compose_live_run(config), clock=SystemClock())
+    pending = SimpleNamespace(
+        status=ExecutionStatus.PENDING,
+        symbol="BTC/USDT:USDT",
+        order_id="venue-1",
+        client_order_id="managed-1",
+    )
+    terminal = object()
+    venue = SimpleNamespace(
+        get_open_orders=AsyncMock(return_value=[]),
+        get_open_orders_strict=AsyncMock(return_value=[]),
+        get_order=AsyncMock(return_value=terminal),
+    )
+    coordinator = SimpleNamespace(
+        recover=AsyncMock(return_value=(pending,)),
+        orders=lambda: (pending,),
+        get_order=lambda client_order_id: pending,
+        has_pending_fill_projection=lambda client_order_id: False,
+        on_exchange_update=AsyncMock(),
+    )
+
+    await application._recover(coordinator, venue)
+
+    venue.get_order.assert_awaited_once_with(
+        symbol="BTC/USDT:USDT", order_id="venue-1", client_order_id="managed-1"
+    )
+    coordinator.on_exchange_update.assert_awaited_once_with(terminal)
+
+
+async def test_startup_keeps_a_stream_fill_that_arrives_during_the_open_snapshot(
+    tmp_path: Path,
+) -> None:
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.runner import LiveApplication
+    from ohlryn.live import ExecutionStatus, SystemClock
+
+    config = load_live_run_config(_EXAMPLE / "bot.jsonc", runtime_directory=tmp_path / "runtime")
+    application = LiveApplication(compose_live_run(config), clock=SystemClock())
+    pending = SimpleNamespace(
+        status=ExecutionStatus.PENDING,
+        symbol="BTC/USDT:USDT",
+        order_id="venue-1",
+        client_order_id="managed-1",
+    )
+    filled = SimpleNamespace(
+        status=ExecutionStatus.FILLED,
+        symbol=pending.symbol,
+        order_id=pending.order_id,
+        client_order_id=pending.client_order_id,
+    )
+    current = pending
+    updates: list[object] = []
+
+    async def apply(update: object) -> object:
+        nonlocal current
+        updates.append(update)
+        if update.status is ExecutionStatus.FILLED:
+            current = filled
+        return current
+
+    coordinator = SimpleNamespace(
+        recover=AsyncMock(),
+        orders=lambda: (current,),
+        has_pending_fill_projection=lambda client_order_id: False,
+        on_exchange_update=AsyncMock(side_effect=apply),
+    )
+
+    async def snapshot() -> list[object]:
+        await coordinator.on_exchange_update(filled)
+        return [pending]
+
+    venue = SimpleNamespace(
+        get_open_orders_strict=AsyncMock(side_effect=snapshot),
+        get_order=AsyncMock(),
+    )
+
+    await application._recover(coordinator, venue, checkpoint_restored=True)
+
+    coordinator.recover.assert_not_awaited()
+    assert updates == [filled, pending]
+    assert current is filled
+    venue.get_order.assert_not_awaited()
+
+
+@pytest.mark.parametrize("projection_pending", [False, True])
+async def test_startup_accepts_a_stream_terminal_during_per_order_lookup(
+    tmp_path: Path, projection_pending: bool
+) -> None:
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.errors import LiveVenueError
+    from ohlryn.application.live.runner import LiveApplication
+    from ohlryn.live import ExecutionStatus, SystemClock
+
+    application = LiveApplication(
+        compose_live_run(load_live_run_config(_enabled_config(tmp_path))),
+        clock=SystemClock(),
+    )
+    pending = SimpleNamespace(
+        status=ExecutionStatus.PENDING,
+        symbol="BTC/USDT:USDT",
+        order_id="venue-1",
+        client_order_id="managed-1",
+    )
+    terminal = SimpleNamespace(**{**vars(pending), "status": ExecutionStatus.FILLED})
+    current = pending
+
+    async def apply(update: object) -> object:
+        nonlocal current
+        current = terminal
+        return current
+
+    coordinator = SimpleNamespace(
+        recover=AsyncMock(return_value=(pending,)),
+        orders=lambda: (current,),
+        get_order=lambda client_order_id: current,
+        has_pending_fill_projection=lambda client_order_id: projection_pending,
+        on_exchange_update=AsyncMock(side_effect=apply),
+    )
+
+    async def lookup(**kwargs: object) -> None:
+        await coordinator.on_exchange_update(terminal)
+        return None
+
+    venue = SimpleNamespace(
+        get_open_orders_strict=AsyncMock(return_value=[]),
+        get_order=AsyncMock(side_effect=lookup),
+    )
+
+    if projection_pending:
+        with pytest.raises(LiveVenueError, match="managed-1"):
+            await application._recover(coordinator, venue)
+    else:
+        await application._recover(coordinator, venue)
+
+    assert current is terminal
+    venue.get_order.assert_awaited_once()
+
+
+@pytest.mark.parametrize("initial_status", ["pending", "terminal"])
+async def test_startup_blocks_when_a_managed_fill_is_still_waiting_for_ledger_projection(
+    tmp_path: Path, initial_status: str
+) -> None:
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.errors import LiveVenueError
+    from ohlryn.application.live.runner import LiveApplication
+    from ohlryn.live import ExecutionStatus, SystemClock
+
+    application = LiveApplication(
+        compose_live_run(load_live_run_config(_enabled_config(tmp_path))),
+        clock=SystemClock(),
+    )
+    terminal = SimpleNamespace(
+        status=ExecutionStatus.FILLED,
+        symbol="BTC/USDT:USDT",
+        order_id="venue-1",
+        client_order_id="managed-1",
+    )
+    pending = SimpleNamespace(**{**vars(terminal), "status": ExecutionStatus.PENDING})
+    current = pending if initial_status == "pending" else terminal
+
+    async def apply(observation: object) -> object:
+        nonlocal current
+        current = terminal
+        return current
+
+    coordinator = SimpleNamespace(
+        recover=AsyncMock(return_value=(current,)),
+        orders=lambda: (current,),
+        get_order=lambda client_order_id: current,
+        has_pending_fill_projection=lambda client_order_id: True,
+        on_exchange_update=AsyncMock(side_effect=apply),
+    )
+    venue = SimpleNamespace(
+        get_open_orders_strict=AsyncMock(return_value=[]),
+        get_order=AsyncMock(return_value=terminal),
+    )
+
+    with pytest.raises(LiveVenueError, match="managed-1.*unprojected fill"):
+        await application._recover(coordinator, venue)
+
+
+async def test_startup_keeps_an_unresolved_managed_order_out_of_strategy_decisions(
+    tmp_path: Path,
+) -> None:
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.errors import LiveVenueError
+    from ohlryn.application.live.runner import LiveApplication
+    from ohlryn.live import ExecutionStatus, SystemClock
+
+    config = load_live_run_config(_enabled_config(tmp_path))
+    application = LiveApplication(compose_live_run(config), clock=SystemClock())
+    pending = SimpleNamespace(
+        status=ExecutionStatus.SUBMITTING,
+        symbol="BTC/USDT:USDT",
+        order_id=None,
+        client_order_id="managed-1",
+    )
+    venue = SimpleNamespace(
+        get_open_orders_strict=AsyncMock(return_value=[]),
+        get_order=AsyncMock(return_value=None),
+    )
+    coordinator = SimpleNamespace(
+        recover=AsyncMock(return_value=(pending,)),
+        orders=lambda: (pending,),
+        get_order=lambda client_order_id: pending,
+    )
+
+    with pytest.raises(LiveVenueError, match="managed-1"):
+        await application._recover(coordinator, venue)
+
+
+@pytest.mark.parametrize("outcome", ["adopted", "missing", "projection_pending"])
+@pytest.mark.parametrize("symbol", ["BTC/USDT:USDT", "ETH/USDT:USDT"])
+async def test_startup_looks_up_and_adopts_a_grid_attempt_saved_before_checkpoint(
+    tmp_path: Path,
+    outcome: str,
+    symbol: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.errors import LiveVenueError
+    from ohlryn.application.live.grid_state import grid_attempt_record
+    from ohlryn.application.live.runner import LiveApplication
+    from ohlryn.live import OrderIntent, OrderSide, SystemClock
+    from ohlryn.models.trade import OrderType
+
+    application = LiveApplication(
+        compose_live_run(load_live_run_config(_enabled_config(tmp_path))),
+        clock=SystemClock(),
+    )
+    intent = OrderIntent(
+        client_order_id="prepared-grid-1",
+        symbol=symbol,
+        side=OrderSide.BUY,
+        order_type=OrderType.LIMIT,
+        amount=2.0,
+        price=90.0,
+        strategy_id="demo",
+        rests=True,
+        tag="1:L:90",
+    )
+    store = SqliteTradeStore(tmp_path / "grid-trades.db")
+    try:
+        await store.set_kv(
+            f"grid_ladder:demo:{symbol}",
+            {
+                "attempt_ids": [intent.client_order_id],
+                "prepared_attempts": {
+                    intent.client_order_id: grid_attempt_record(intent),
+                },
+            },
+        )
+        observed = None if outcome == "missing" else object()
+        venue = SimpleNamespace(
+            get_open_orders_strict=AsyncMock(return_value=[]),
+            get_order=AsyncMock(return_value=observed),
+        )
+        coordinator = SimpleNamespace(
+            recover=AsyncMock(return_value=()),
+            orders=lambda: (),
+            get_order=lambda client_order_id: None,
+            adopt_prepared=AsyncMock(),
+            has_pending_fill_projection=lambda client_order_id: outcome == "projection_pending",
+        )
+
+        if outcome == "projection_pending":
+            with pytest.raises(LiveVenueError, match="unprojected fill"):
+                await application._recover(coordinator, venue, store=store)
+        else:
+            await application._recover(coordinator, venue, store=store)
+
+        venue.get_order.assert_awaited_once_with(
+            symbol=symbol, order_id=None, client_order_id=intent.client_order_id
+        )
+        if outcome != "missing":
+            coordinator.adopt_prepared.assert_awaited_once_with(intent, observed)
+        else:
+            coordinator.adopt_prepared.assert_not_awaited()
+            assert "new Grid exposure remains blocked" in caplog.text
+    finally:
+        store.close()
+
+
+async def test_startup_adopts_a_dropped_grid_symbol_with_its_venue_spelling(
+    tmp_path: Path,
+) -> None:
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.grid_state import grid_attempt_record
+    from ohlryn.application.live.persistence import FileExecutionRepository, JsonlEventSink
+    from ohlryn.application.live.runner import LiveApplication
+    from ohlryn.live import (
+        ExchangeOrder,
+        ExchangePositionSide,
+        InstrumentSymbols,
+        LiveExecutionCoordinator,
+        OrderIntent,
+        OrderSide,
+        OrderStatus,
+        SystemClock,
+        TimeInForce,
+    )
+    from ohlryn.models.trade import OrderType
+
+    application = LiveApplication(
+        compose_live_run(load_live_run_config(_enabled_config(tmp_path))),
+        clock=SystemClock(),
+    )
+    intent = OrderIntent(
+        client_order_id="prepared-grid-eth",
+        symbol="ETH/USDT:USDT",
+        side=OrderSide.BUY,
+        order_type=OrderType.LIMIT,
+        amount=2.0,
+        price=90.0,
+        strategy_id="demo",
+        rests=True,
+        tag="1:L:90",
+    )
+    observed = ExchangeOrder(
+        order_id="venue-eth",
+        client_order_id=intent.client_order_id,
+        symbol="ETHUSDT",
+        status=OrderStatus.PENDING,
+        type=OrderType.LIMIT,
+        side=OrderSide.BUY,
+        position_side=ExchangePositionSide.BOTH,
+        price=90.0,
+        avg_price=0.0,
+        orig_qty=2.0,
+        exec_qty=0.0,
+        exec_quote=0.0,
+        time_in_force=TimeInForce.GTC,
+        updated_at=datetime.now(UTC),
+    )
+    venue = SimpleNamespace(
+        clean_symbol=lambda symbol: symbol.split(":", maxsplit=1)[0].replace("/", ""),
+        get_open_orders_strict=AsyncMock(return_value=[]),
+        get_order=AsyncMock(return_value=observed),
+    )
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    try:
+        await store.set_kv(
+            f"grid_ladder:demo:{intent.symbol}",
+            {
+                "attempt_ids": [intent.client_order_id],
+                "prepared_attempts": {intent.client_order_id: grid_attempt_record(intent)},
+            },
+        )
+        symbols = InstrumentSymbols.bind(["BTC/USDT:USDT"], venue.clean_symbol)
+        await application._bind_saved_grid_symbols(store, symbols, venue)
+        coordinator = LiveExecutionCoordinator(
+            venue,
+            FileExecutionRepository(tmp_path / "checkpoint.json"),
+            JsonlEventSink(tmp_path / "events.jsonl"),
+            instrument_symbols=symbols,
+        )
+        await coordinator.recover([])
+
+        await application._recover(coordinator, venue, store=store, checkpoint_restored=True)
+
+        assert coordinator.get_order(intent.client_order_id) is not None
+        assert coordinator.get_order(intent.client_order_id).symbol == intent.symbol
+        venue.get_order.assert_awaited_once_with(
+            symbol=intent.symbol, order_id=None, client_order_id=intent.client_order_id
+        )
+    finally:
+        store.close()
+
+
+async def test_startup_preserves_confirmed_grid_cancel_before_checkpoint_retirement(
+    tmp_path: Path,
+) -> None:
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.runner import LiveApplication
+    from ohlryn.live import ExecutionStatus, SystemClock
+
+    application = LiveApplication(
+        compose_live_run(load_live_run_config(_enabled_config(tmp_path))),
+        clock=SystemClock(),
+    )
+    store = SqliteTradeStore(tmp_path / "grid-trades.db")
+    key = "grid_ladder:demo:BTC/USDT:USDT"
+    terminal = SimpleNamespace(
+        client_order_id="old-grid-entry",
+        order_id="venue-1",
+        symbol="BTC/USDT:USDT",
+        strategy_id="demo",
+        status=ExecutionStatus.CANCELED,
+        cumulative_filled_quantity=0.0,
+    )
+    try:
+        await store.set_kv(key, {"attempt_ids": [terminal.client_order_id]})
+        coordinator = SimpleNamespace(
+            recover=AsyncMock(return_value=()),
+            orders=lambda: (terminal,),
+            get_order=lambda client_order_id: terminal,
+            has_pending_fill_projection=lambda client_order_id: False,
+        )
+        venue = SimpleNamespace(get_open_orders_strict=AsyncMock(return_value=[]))
+
+        await application._recover(coordinator, venue, store=store)
+
+        state = await store.get_kv(key)
+        assert state["confirmed_terminal_ids"] == [terminal.client_order_id]
+        state["prepared_attempts"] = {terminal.client_order_id: {"retired": True}}
+        await store.set_kv(key, state)
+        retired = SimpleNamespace(
+            recover=AsyncMock(return_value=()),
+            orders=lambda: (),
+            get_order=lambda client_order_id: None,
+        )
+        venue.get_order = AsyncMock()
+
+        await application._recover(retired, venue, store=store)
+
+        venue.get_order.assert_not_awaited()
+    finally:
+        store.close()
 
 
 def _write_running_safety(runtime: Path) -> None:
@@ -254,7 +741,9 @@ async def test_read_only_run_isolates_one_legacy_order_identity(
     summary = await application.run(max_ticks=1)
 
     assert summary.ticks == 1
-    assert observed == [legacy_client_id, healthy_client_id]
+    # Startup now probes each recovered order before the first tick. The
+    # passive tick repeats the read so it can notice later fills.
+    assert observed == [legacy_client_id, healthy_client_id] * 2
 
 
 def test_a_read_only_venue_refuses_an_order_write_rather_than_ignoring_it(
@@ -1333,7 +1822,13 @@ async def test_successful_routed_command_resets_only_the_order_refusal_streak(
     )
 
     await application._apply(  # type: ignore[arg-type]
-        Coordinator(), safety, composition.strategies[0], commands, datetime.now(UTC), None
+        Coordinator(),
+        safety,
+        composition.strategies[0],
+        commands,
+        datetime.now(UTC),
+        None,
+        allow_increase=True,
     )
 
     assert application._refused == 2
@@ -1929,12 +2424,68 @@ async def test_a_reconnected_order_stream_is_audited_without_waiting_for_the_int
 
     application._account_audited_at = time.monotonic() - 30
     manager.connection_epoch = 2
+    coordinator = SimpleNamespace(orders=lambda: ())
 
     assert (
-        await application._observe_account_if_due(object(), object(), context)  # type: ignore[arg-type]
+        await application._observe_account_if_due(coordinator, object(), context)  # type: ignore[arg-type]
         is AccountObservation.FRESH
     )
     assert audits == 2, "a long interval must not sit out a reconnect"
+
+
+@pytest.mark.parametrize("outcome", ["missing", "resolved", "unprojected"])
+async def test_reconnected_stream_resolves_missing_managed_order_before_account_audit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    import time
+    from dataclasses import replace
+
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.runner import AccountObservation, LiveApplication
+    from ohlryn.live import ExecutionStatus, SystemClock
+
+    pending = SimpleNamespace(
+        status=ExecutionStatus.PENDING,
+        symbol="BTC/USDT:USDT",
+        order_id="venue-1",
+        client_order_id="managed-1",
+    )
+    terminal = object()
+    events: list[str] = []
+
+    async def lookup(**kwargs: object) -> object | None:
+        events.append("order")
+        return terminal if outcome != "missing" else None
+
+    venue = SimpleNamespace(get_order=AsyncMock(side_effect=lookup))
+    composition = replace(
+        compose_live_run(load_live_run_config(_enabled_config(tmp_path))), venue=venue
+    )
+    application = LiveApplication(composition, clock=SystemClock())
+
+    async def audit(*args: object) -> None:
+        events.append("account")
+
+    monkeypatch.setattr(application, "_observe_account", audit)
+    application._order_binding = SimpleNamespace(manager=SimpleNamespace(connection_epoch=2))
+    application._account_audited_stream_epoch = 1
+    application._account_audited_at = time.monotonic() - 30
+    coordinator = SimpleNamespace(
+        orders=lambda: (pending,),
+        get_order=lambda client_order_id: pending,
+        has_pending_fill_projection=lambda client_order_id: outcome == "unprojected",
+        on_exchange_update=AsyncMock(return_value=pending),
+    )
+
+    observed = await application._observe_account_if_due(
+        coordinator, object(), SimpleNamespace(ledger=object())
+    )
+
+    assert observed is (
+        AccountObservation.FRESH if outcome == "resolved" else AccountObservation.FAILED
+    )
+    assert events == (["order", "account"] if outcome == "resolved" else ["order"])
 
 
 async def test_the_tick_asks_about_the_account_in_the_mode_that_does_not_sleep(
@@ -2120,6 +2671,233 @@ async def test_a_congested_tick_submits_nothing_and_parks_the_operator_queue(
 
     assert converged == [], "a refused venue is not the moment to submit a close"
     assert claimed == [False], "a tick that did not look must not admit new operator action"
+
+
+async def test_a_deferred_account_read_blocks_strategy_increases_at_the_runner_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dataclasses import replace
+
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.runner import AccountObservation, LiveApplication
+    from ohlryn.application.live.tick import SubmitOrder
+    from ohlryn.live import OrderIntent, OrderSide, StrategyRisk, SystemClock
+    from ohlryn.models.trade import OrderType
+
+    routed: list[str] = []
+
+    class Coordinator:
+        async def tick(self, now: datetime):
+            return ()
+
+    class Strategy:
+        strategy_id = "grid"
+
+        async def on_tick(self, context):
+            return (
+                SubmitOrder(
+                    OrderIntent(
+                        client_order_id="grid-entry",
+                        symbol="BTC/USDT:USDT",
+                        side=OrderSide.BUY,
+                        order_type=OrderType.LIMIT,
+                        amount=1.0,
+                        price=90.0,
+                        strategy_id=self.strategy_id,
+                        logical_risk=StrategyRisk.INCREASE,
+                    )
+                ),
+            )
+
+    async def no_op(*args, **kwargs) -> None:
+        return None
+
+    async def deferred(*args, **kwargs) -> AccountObservation:
+        return AccountObservation.DEFERRED
+
+    async def route(coordinator, safety, command, now) -> bool:
+        routed.append(command.intent.client_order_id)
+        return True
+
+    config = _enabled_config(tmp_path)
+    composition = replace(
+        compose_live_run(load_live_run_config(config)),
+        strategies=(Strategy(),),
+    )
+    application = LiveApplication(composition, clock=SystemClock())
+    monkeypatch.setattr(application, "_observe_account_if_due", deferred)
+    monkeypatch.setattr(application, "_converge_safety", no_op)
+    monkeypatch.setattr(application, "_refresh_risk", no_op)
+    monkeypatch.setattr(application, "_converge_risk", no_op)
+    monkeypatch.setattr(application, "_breaches_limits", no_op)
+    monkeypatch.setattr(application, "_route", route)
+    context = SimpleNamespace(
+        market=object(), order_book=object(), orders_enabled=True, store=object(), ledger=object()
+    )
+
+    await application._tick(  # type: ignore[arg-type]
+        Coordinator(), object(), context, datetime.now(UTC)
+    )
+
+    assert routed == []
+
+    async def fresh(*args, **kwargs) -> AccountObservation:
+        return AccountObservation.FRESH
+
+    monkeypatch.setattr(application, "_observe_account_if_due", fresh)
+
+    class EmptyCoordinator:
+        def orders(self):
+            return ()
+
+    application._remember_external_orders(
+        EmptyCoordinator(),
+        [
+            SimpleNamespace(
+                symbol="BTC/USDT:USDT", client_order_id="manual-order", order_id="venue-1"
+            )
+        ],
+    )
+    application._remember_external_orders(EmptyCoordinator(), [])
+    await application._tick(Coordinator(), object(), context, datetime.now(UTC))  # type: ignore[arg-type]
+    assert routed == []
+
+    application._external_order_ids.clear()
+    application._position_mismatch_symbols.add("BTC/USDT:USDT")
+    await application._tick(Coordinator(), object(), context, datetime.now(UTC))  # type: ignore[arg-type]
+    assert routed == []
+
+    application._position_mismatch_symbols.clear()
+    await application._tick(Coordinator(), object(), context, datetime.now(UTC))  # type: ignore[arg-type]
+    assert routed == ["grid-entry"]
+
+
+async def test_the_final_route_blocks_operator_increase_when_order_ownership_is_unknown(
+    tmp_path: Path,
+) -> None:
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.runner import LiveApplication
+    from ohlryn.application.live.tick import CancelOrder, SubmitOrder
+    from ohlryn.live import OrderIntent, OrderSide, SystemClock
+    from ohlryn.live._order_identity import new_grid_order_id
+    from ohlryn.models.trade import OrderType
+
+    application = LiveApplication(
+        compose_live_run(load_live_run_config(_enabled_config(tmp_path))),
+        clock=SystemClock(),
+    )
+    command = SubmitOrder(
+        OrderIntent(
+            client_order_id="manual-entry",
+            symbol="BTC/USDT:USDT",
+            side=OrderSide.BUY,
+            order_type=OrderType.MARKET,
+            amount=1.0,
+            strategy_id="demo",
+        )
+    )
+    application._external_order_ids.add(("BTC/USDT:USDT", "unknown", "venue-1"))
+
+    routed = await application._route(object(), object(), command, datetime.now(UTC))  # type: ignore[arg-type]
+
+    assert routed is False
+    assert application._suppressed == 1
+
+    grid_id = new_grid_order_id()
+    coordinator = SimpleNamespace(
+        get_order=lambda client_order_id: SimpleNamespace(symbol="BTC/USDT:USDT")
+    )
+    cancelled = await application._route(  # type: ignore[arg-type]
+        coordinator, object(), CancelOrder(grid_id), datetime.now(UTC)
+    )
+    assert cancelled is False
+    assert application._suppressed == 2
+
+
+async def test_a_definitely_unsent_grid_attempt_is_removed_from_its_saved_plan(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.grid_state import grid_attempt_record
+    from ohlryn.application.live.runner import LiveApplication
+    from ohlryn.application.live.tick import SubmitOrder
+    from ohlryn.live import OrderIntent, OrderSide, SystemClock
+    from ohlryn.live._order_identity import new_grid_order_id
+    from ohlryn.models.trade import OrderType
+
+    application = LiveApplication(
+        compose_live_run(load_live_run_config(_enabled_config(tmp_path))),
+        clock=SystemClock(),
+    )
+    intent = OrderIntent(
+        client_order_id=new_grid_order_id(),
+        symbol="BTC/USDT:USDT",
+        side=OrderSide.BUY,
+        order_type=OrderType.LIMIT,
+        amount=2.0,
+        price=90.0,
+        strategy_id="demo",
+        rests=True,
+        tag="1:L:90",
+    )
+    store = SqliteTradeStore(tmp_path / "grid-trades.db")
+    key = "grid_ladder:demo:BTC/USDT:USDT"
+    try:
+        await store.set_kv(
+            key,
+            {
+                "attempt_ids": [intent.client_order_id],
+                "prepared_attempts": {intent.client_order_id: grid_attempt_record(intent)},
+            },
+        )
+        context = SimpleNamespace(store=store)
+        await application._apply(  # type: ignore[arg-type]
+            object(),
+            object(),
+            SimpleNamespace(strategy_id="demo"),
+            (SubmitOrder(intent),),
+            datetime.now(UTC),
+            context,
+            allow_increase=False,
+        )
+
+        state = await store.get_kv(key)
+        assert state["attempt_ids"] == []
+        assert state["prepared_attempts"] == {}
+
+        await store.set_kv(
+            key,
+            {
+                "attempt_ids": [intent.client_order_id],
+                "prepared_attempts": {intent.client_order_id: grid_attempt_record(intent)},
+            },
+        )
+
+        async def no_breach(*args, **kwargs):
+            return None
+
+        async def ambiguous(*args, **kwargs):
+            raise RuntimeError("venue receipt unknown")
+
+        monkeypatch.setattr(application, "_breaches_limits", no_breach)
+        monkeypatch.setattr(application, "_route", ambiguous)
+        await application._apply(  # type: ignore[arg-type]
+            object(),
+            object(),
+            SimpleNamespace(strategy_id="demo"),
+            (SubmitOrder(intent),),
+            datetime.now(UTC),
+            context,
+            allow_increase=True,
+        )
+        state = await store.get_kv(key)
+        assert state["attempt_ids"] == [intent.client_order_id]
+    finally:
+        store.close()
 
 
 async def test_venue_congestion_is_not_a_run_that_cannot_see_its_account(

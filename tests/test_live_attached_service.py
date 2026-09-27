@@ -271,9 +271,9 @@ async def test_orders_stay_unknown_until_the_run_reads_back_what_was_resting(
     recover = application._recover
     during: list[object] = []
 
-    async def capture(coordinator, venue):
+    async def capture(coordinator, venue, **kwargs):
         during.append(await application.observations.snapshot())
-        await recover(coordinator, venue)
+        await recover(coordinator, venue, **kwargs)
 
     application._recover = capture  # type: ignore[method-assign]
 

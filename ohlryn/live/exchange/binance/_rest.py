@@ -38,6 +38,7 @@ import asyncio
 import hashlib
 import hmac
 import logging
+import math
 import re
 import time
 from collections.abc import Mapping, Sequence
@@ -1189,20 +1190,8 @@ class BinanceFuturesClient(IExchange):
             return order
         if order.avg_price > 0 and order.exec_quote > 0 and not require_fills:
             return order
-        if order.status not in (OrderStatus.FILLED, OrderStatus.PARTIALLY_FILLED):
-            return order
-
         try:
-            trades = await self._request_async(
-                "GET",
-                "/fapi/v1/userTrades",
-                params={
-                    "symbol": self.clean_symbol(symbol),
-                    "orderId": order.order_id,
-                    "limit": 1000,
-                },
-                signed=True,
-            )
+            trades = await self._order_user_trades(symbol, order.order_id, low_priority=False)
         except Exception as exc:
             if raise_on_failure:
                 raise
@@ -1226,6 +1215,12 @@ class BinanceFuturesClient(IExchange):
                     f"userTrades returned zero-quantity fills for order {order.order_id}",
                     endpoint="/fapi/v1/userTrades",
                 )
+            return order
+        if totals["exec_qty"] < order.exec_qty and not math.isclose(
+            totals["exec_qty"], order.exec_qty, rel_tol=1e-9, abs_tol=1e-12
+        ):
+            if raise_on_failure:
+                raise ValueError(f"incomplete Binance fills for order {order.order_id}")
             return order
         return self._with_fills(order, totals)
 
@@ -1787,18 +1782,48 @@ class BinanceFuturesClient(IExchange):
             is_maker=t["maker"],
         )
 
+    async def _order_user_trades(
+        self, symbol: str, order_id: str, *, low_priority: bool
+    ) -> list[Mapping[str, Any]]:
+        """Collect every raw fill for one order, retaining the venue cursor."""
+
+        trades: list[Mapping[str, Any]] = []
+        # Omitting fromId asks for recent trades, which could hide older fills
+        # of an order whose history spans more than one page.
+        from_id = 1
+        first_page = True
+        limit = 1000
+        while True:
+            params: dict[str, Any] = {
+                "symbol": self.clean_symbol(symbol),
+                "orderId": order_id,
+                "limit": limit,
+                "fromId": from_id,
+            }
+            rows = await self._request_async(
+                "GET",
+                "/fapi/v1/userTrades",
+                params=params,
+                signed=True,
+                retry_rate_limit=not low_priority,
+                low_priority=low_priority,
+            )
+            if not isinstance(rows, list):
+                raise ValueError("incomplete Binance order execution response")
+            new_rows = rows if first_page else [row for row in rows if int(row["id"]) > from_id]
+            trades.extend(new_rows)
+            if len(rows) < limit:
+                return trades
+            if not new_rows:
+                raise ValueError(f"binance order executions cannot advance past id {from_id}")
+            from_id = max(int(row["id"]) for row in rows)
+            first_page = False
+
     async def get_executions(self, symbol: str, order_id: str) -> list[ExchangeExecution]:
         """Every fill against one order."""
 
-        trades = await self._request_async(
-            "GET",
-            "/fapi/v1/userTrades",
-            params={"symbol": self.clean_symbol(symbol), "orderId": order_id},
-            signed=True,
-            retry_rate_limit=False,
-            low_priority=True,
-        )
-        return [self._parse_user_trade(t) for t in trades]
+        trades = await self._order_user_trades(symbol, order_id, low_priority=True)
+        return [self._parse_user_trade(row) for row in trades]
 
     async def get_executions_window(
         self,
@@ -1852,13 +1877,9 @@ class BinanceFuturesClient(IExchange):
                 break
             if not new_rows:
                 # A full page holding nothing past the cursor cannot advance
-                # it, and the next request would ask the same question. Stop
-                # rather than spin.
-                logger.warning(
-                    "binance userTrades returned a full page with nothing past id %s",
-                    from_id,
-                )
-                break
+                # it. Returning the pages so far would misreport an incomplete
+                # venue history as a completed reconciliation.
+                raise ValueError(f"binance userTrades cannot advance past id {from_id}")
             from_id = max(int(r["id"]) for r in rows)
         return result
 

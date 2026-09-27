@@ -396,6 +396,16 @@ class SqliteTradeStore:
         row = await self._read("SELECT value FROM strategy_state WHERE key = ?", (key,))
         return None if not row else json.loads(row[0]["value"])
 
+    async def get_kv_by_prefix(self, prefix: str) -> dict[str, Any]:
+        """Find durable strategy state even when its symbol left the current universe."""
+
+        rows = await self._read(
+            "SELECT key, value FROM strategy_state "
+            "WHERE substr(key, 1, length(?)) = ? ORDER BY key",
+            (prefix, prefix),
+        )
+        return {row["key"]: json.loads(row["value"]) for row in rows}
+
     async def set_kv(self, key: str, value: Any) -> None:
         await self._write(
             "INSERT INTO strategy_state (key, value) VALUES (?, ?) "

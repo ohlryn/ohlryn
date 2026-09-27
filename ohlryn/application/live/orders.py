@@ -323,6 +323,9 @@ class ReadOnlyExchange(IExchange):
     ) -> list[ExchangeOrder]:
         return await self.__delegate.get_open_orders(symbol, retry_rate_limit=retry_rate_limit)
 
+    async def get_open_orders_strict(self, symbol: str | None = None) -> list[ExchangeOrder]:
+        return await self.__delegate.get_open_orders_strict(symbol)
+
     async def get_order(
         self,
         symbol: str,

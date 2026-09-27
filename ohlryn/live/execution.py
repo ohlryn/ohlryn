@@ -1006,6 +1006,72 @@ class LiveExecutionCoordinator:
                 await self._save_and_flush()
         return self.orders()
 
+    async def adopt_prepared(
+        self,
+        intent: OrderIntent,
+        observation: ExchangeOrder,
+    ) -> ExecutionOrderSnapshot:
+        """Restore a durable intent missing from the coordinator checkpoint.
+
+        The caller must first find this exact client ID at the venue. This
+        path checkpoints the observed order and projects its cumulative fill;
+        it never sends an order or treats a failed lookup as proof of absence.
+        """
+
+        observed = self._canonical_order(observation)
+        if (
+            not observed.order_id
+            or observed.client_order_id != intent.client_order_id
+            or observed.symbol != self._instrument_symbols.canonical(intent.symbol)
+            or observed.side is not intent.side
+            or observed.type is not intent.order_type
+            or not _positive_finite(observed.orig_qty)
+            or not math.isfinite(observed.exec_qty)
+            or observed.exec_qty < 0
+            or not math.isfinite(observed.exec_quote)
+            or observed.exec_quote < 0
+            or not math.isfinite(observed.avg_price)
+            or observed.avg_price < 0
+            or (
+                observed.orig_qty > intent.amount
+                and not math.isclose(observed.orig_qty, intent.amount, rel_tol=1e-9, abs_tol=1e-12)
+            )
+            or observed.exec_qty > observed.orig_qty
+            or (
+                intent.price is not None
+                and not math.isclose(observed.price, intent.price, rel_tol=1e-9, abs_tol=1e-12)
+            )
+            or (
+                intent.time_in_force is not None
+                and observed.time_in_force is not intent.time_in_force
+            )
+        ):
+            raise ValueError("prepared order intent disagrees with the venue observation")
+        key = self._instrument_symbols.correlation_key(intent.symbol)
+        lock = self._pair_locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            if intent.client_order_id in self._orders or (
+                observed.order_id and observed.order_id in self._client_id_by_order_id
+            ):
+                raise DuplicateOrderError("prepared order is already managed")
+            now = require_utc_datetime(self._clock.now(), "prepared order recovery now")
+            order = _ManagedOrder(
+                intent=replace(intent, amount=observed.orig_qty),
+                order_id=None,
+                status=ExecutionStatus.SUBMITTING,
+                cumulative_filled_quantity=0.0,
+                cumulative_filled_quote=0.0,
+                average_fill_price=0.0,
+                created_at=now,
+                updated_at=now,
+                deadline=now + (intent.timeout or self._policy.order_timeout),
+            )
+            self._orders[intent.client_order_id] = order
+            self._apply_exchange_update(order, observed)
+            self._replay_unmatched_updates(order)
+            await self._save_and_flush()
+            return order.snapshot()
+
     async def reconcile_position(
         self,
         expected: PositionExpectation | None,

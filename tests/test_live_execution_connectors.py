@@ -145,7 +145,12 @@ async def _bybit_partial() -> ExchangeOrder:
         }
     )
     client = BybitFuturesClient(api_key=Secret("test-key"), secret_key=Secret("test-secret"))
-    client.async_session = BybitSession([response])
+    client.async_session = BybitSession(
+        [
+            response,
+            BybitResponse({"retCode": 0, "retMsg": "OK", "result": {"list": []}}),
+        ]
+    )
     order = await client.get_order("BTC/USDT:USDT", order_id="venue-1")
     assert order is not None
     return order

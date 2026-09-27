@@ -478,6 +478,7 @@ async def test_deferred_close_fences_strategy_increases_until_primary_close_is_t
             ],
             NOW,
             context,
+            allow_increase=True,
         )
         assert len(venue.created) == 1
         await coordinator.on_exchange_update(_order(status=OrderStatus.CANCELED, executed=0))

@@ -43,6 +43,7 @@ from ohlryn.application.live.errors import (
     LiveVenueError,
     SafetyControlError,
 )
+from ohlryn.application.live.grid_state import prepared_grid_intent
 from ohlryn.application.live.leverage import LeverageAdmission, LeverageAdmissionError
 from ohlryn.application.live.monitoring import (
     MonitorStrategy,
@@ -100,6 +101,7 @@ from ohlryn.application.live.tick import (
 from ohlryn.application.live.trade_store import SqliteTradeStore
 from ohlryn.live import (
     Clock,
+    DuplicateOrderError,
     EventSink,
     ExchangeOrder,
     ExchangePosition,
@@ -116,7 +118,9 @@ from ohlryn.live import (
     PositionReconciliationKind,
     StrategyRisk,
     SystemClock,
+    UnsupportedOperation,
 )
+from ohlryn.live._order_identity import is_compact_grid_order_id
 from ohlryn.models.trade import OrderType
 
 logger = logging.getLogger("ohlryn.live")
@@ -398,6 +402,10 @@ class LiveApplication:
         self._account_audited_stream_epoch: int | None = None
         self._order_command_refusal_streak = 0
         self._external_order_ids: set[tuple[str, str, str]] = set()
+        self._position_mismatch_symbols: set[str] = set()
+        # Commands are routed only after startup recovery; each tick replaces
+        # this with the result of its account/order observation.
+        self._exposure_reconciliation_ready = True
         self._logged_position_evidence: dict[str, tuple[object, ...]] = {}
         self._instrument_symbols = InstrumentSymbols.passthrough()
         self._decrease_admission: StrategyDecreaseAdmission | None = None
@@ -660,6 +668,7 @@ class LiveApplication:
                     raise LiveConfigError(str(exc)) from exc
                 self._instrument_symbols = instrument_symbols
 
+            await self._bind_saved_grid_symbols(store, instrument_symbols, venue)
             coordinator = LiveExecutionCoordinator(
                 venue,
                 repository,
@@ -679,6 +688,10 @@ class LiveApplication:
             )
             await admission.restore()
             self._decrease_admission = admission
+            # Restore identities before the stream opens. Otherwise a fill
+            # pushed while the strict open-book read is in flight has nothing
+            # to match and can be lost before per-order recovery begins.
+            await coordinator.recover([])
             # Opened before recovery reads the venue, so an order that fills
             # while the run is still starting is heard rather than waited for.
             # The teardown is promised before the socket exists, for the reason
@@ -747,7 +760,9 @@ class LiveApplication:
                 await self._bind_margin(venue)
 
             async with _venue_phase("reading the orders already resting"):
-                await self._recover(coordinator, venue)
+                await self._recover(
+                    coordinator, venue, store=store, ledger=ledger, checkpoint_restored=True
+                )
                 if self._composition.gate.orders_enabled:
                     self._submitted += await admission.recover(venue)
                     self._decrease_admission_ready = True
@@ -972,12 +987,104 @@ class LiveApplication:
             )
         return adapter
 
-    async def _recover(self, coordinator: LiveExecutionCoordinator, venue: IExchange) -> None:
+    async def _recover(
+        self,
+        coordinator: LiveExecutionCoordinator,
+        venue: IExchange,
+        *,
+        store: SqliteTradeStore | None = None,
+        ledger: LivePositionLedger | None = None,
+        checkpoint_restored: bool = False,
+    ) -> None:
         """Restore the last checkpoint and reconcile it against what the venue shows."""
 
-        exchange_snapshot = list(await venue.get_open_orders())
-        restored = await coordinator.recover(exchange_snapshot)
+        try:
+            exchange_snapshot = list(await venue.get_open_orders_strict())
+        except UnsupportedOperation:
+            # A connector without a complete-book contract keeps its existing
+            # startup behavior. Binance and Bybit implement the strict read;
+            # their conditional orders must never disappear behind a partial
+            # success response.
+            exchange_snapshot = list(await venue.get_open_orders())
+        if checkpoint_restored:
+            managed = coordinator.orders()
+            managed_client_ids = {order.client_order_id for order in managed}
+            managed_order_ids = {order.order_id for order in managed if order.order_id is not None}
+            for snapshot_order in exchange_snapshot:
+                if (
+                    snapshot_order.client_order_id in managed_client_ids
+                    or snapshot_order.order_id in managed_order_ids
+                ):
+                    await coordinator.on_exchange_update(snapshot_order)
+            restored = coordinator.orders()
+        else:
+            restored = await coordinator.recover(exchange_snapshot)
         pending = [order for order in restored if not order.status.is_terminal]
+        # An open-book snapshot cannot name an order that filled or was
+        # cancelled while the process was down. Resolve every durable managed
+        # identity before a strategy gets control, including those absent from
+        # the snapshot. The coordinator projects any newly found fill through
+        # its existing idempotent ledger sink.
+        for order in pending:
+            current = coordinator.get_order(order.client_order_id)
+            if current is not None and current.status.is_terminal:
+                if not coordinator.has_pending_fill_projection(order.client_order_id):
+                    continue
+            try:
+                observation = await venue.get_order(
+                    symbol=order.symbol,
+                    order_id=order.order_id,
+                    client_order_id=order.client_order_id,
+                )
+            except InvalidClientOrderIdentity:
+                if self._composition.gate.orders_enabled:
+                    raise
+                # A passive run cannot add exposure. Keep its existing
+                # per-order isolation so one malformed legacy identity does
+                # not suppress observation of its healthy peers.
+                logger.exception(
+                    "read-only startup cannot query managed order %s; it remains unresolved",
+                    order.client_order_id,
+                )
+                continue
+            if observation is None:
+                current = coordinator.get_order(order.client_order_id)
+                if (
+                    current is not None
+                    and current.status.is_terminal
+                    and not coordinator.has_pending_fill_projection(order.client_order_id)
+                ):
+                    continue
+                if not self._composition.gate.orders_enabled:
+                    logger.warning(
+                        "read-only startup cannot resolve managed order %s; it remains unresolved",
+                        order.client_order_id,
+                    )
+                    continue
+                raise LiveVenueError(
+                    f"managed order {order.client_order_id!r} could not be resolved "
+                    "during startup recovery"
+                )
+            updated = await coordinator.on_exchange_update(observation)
+            if updated is None:
+                raise LiveVenueError(
+                    f"managed order {order.client_order_id!r} lost its ownership "
+                    "during startup recovery"
+                )
+        if store is not None:
+            await self._recover_prepared_grid(coordinator, venue, store, ledger)
+        unprojected = [
+            order.client_order_id
+            for order in coordinator.orders()
+            if coordinator.has_pending_fill_projection(order.client_order_id)
+        ]
+        if unprojected:
+            message = (
+                f"managed order {unprojected[0]!r} has an unprojected fill during startup recovery"
+            )
+            if self._composition.gate.orders_enabled:
+                raise LiveVenueError(message)
+            logger.warning("%s; read-only observation continues", message)
         if pending and not self._composition.gate.orders_enabled:
             logger.warning(
                 "this runtime directory has %d order(s) a read-only run cannot manage; "
@@ -991,6 +1098,128 @@ class LiveApplication:
         )
         self._unmanaged_orders = self._passive_recovered_orders
         self._remember_external_orders(coordinator, exchange_snapshot)
+
+    async def _recover_prepared_grid(
+        self,
+        coordinator: LiveExecutionCoordinator,
+        venue: IExchange,
+        store: SqliteTradeStore,
+        ledger: LivePositionLedger | None,
+    ) -> None:
+        """Adopt only prepared attempts proved to exist under their saved ID."""
+
+        for strategy in self._composition.strategies:
+            strategy_id = strategy.strategy_id
+            prefix = f"grid_ladder:{strategy_id}:"
+            saved_states = await store.get_kv_by_prefix(prefix)
+            symbols = set(getattr(strategy, "instrument_ids", ()))
+            symbols.update(key.removeprefix(prefix) for key in saved_states)
+            symbols.update(
+                order.symbol for order in coordinator.orders() if order.strategy_id == strategy_id
+            )
+            if ledger is not None:
+                symbols.update(trade.pair for trade in ledger.positions_of(strategy_id))
+            for symbol in sorted(symbols):
+                state = saved_states.get(f"{prefix}{symbol}")
+                if not isinstance(state, dict):
+                    continue
+                attempt_ids = state.get("attempt_ids", ())
+                if not isinstance(attempt_ids, list):
+                    continue
+                registered = {
+                    client_order_id: coordinator.get_order(client_order_id)
+                    for client_order_id in attempt_ids
+                }
+                terminal = [
+                    order
+                    for order in registered.values()
+                    if order is not None
+                    and order.status.is_terminal
+                    and not coordinator.has_pending_fill_projection(order.client_order_id)
+                ]
+                trade_order_ids: set[str] = set()
+                if any(order.cumulative_filled_quantity > 0 for order in terminal):
+                    trade_order_ids = {
+                        order.client_order_id
+                        for trade in await store.get_trades(pair=symbol, strategy_id=strategy_id)
+                        for order in trade.orders
+                    }
+                confirmed = set(state.get("confirmed_terminal_ids", ()))
+                confirmed.update(
+                    order.client_order_id
+                    for order in terminal
+                    if order.cumulative_filled_quantity == 0
+                    or order.client_order_id in trade_order_ids
+                )
+                if confirmed != set(state.get("confirmed_terminal_ids", ())):
+                    state = {**state, "confirmed_terminal_ids": sorted(confirmed)}
+                    await store.set_kv(f"grid_ladder:{strategy_id}:{symbol}", state)
+                attempts = state.get("prepared_attempts")
+                if not isinstance(attempts, dict):
+                    continue
+                for client_order_id in attempt_ids:
+                    if client_order_id in confirmed:
+                        continue
+                    if registered[client_order_id] is not None:
+                        continue
+                    saved = attempts.get(client_order_id)
+                    if not isinstance(saved, dict):
+                        logger.error(
+                            "prepared Grid attempt %s has no recoverable intent; "
+                            "new Grid exposure remains blocked",
+                            client_order_id,
+                        )
+                        continue
+                    try:
+                        intent = prepared_grid_intent(saved, strategy_id=strategy_id, symbol=symbol)
+                        if intent.client_order_id != client_order_id:
+                            raise ValueError("prepared Grid attempt ID disagrees with its key")
+                        observed = await venue.get_order(
+                            symbol=symbol,
+                            order_id=None,
+                            client_order_id=client_order_id,
+                        )
+                        if observed is None:
+                            raise LiveVenueError("venue could not confirm the prepared order")
+                    except Exception:
+                        logger.exception(
+                            "prepared Grid attempt %s could not be adopted; "
+                            "new Grid exposure remains blocked",
+                            client_order_id,
+                        )
+                        continue
+                    try:
+                        await coordinator.adopt_prepared(intent, observed)
+                    except (ValueError, DuplicateOrderError):
+                        logger.exception(
+                            "prepared Grid attempt %s disagrees with its venue observation; "
+                            "new Grid exposure remains blocked",
+                            client_order_id,
+                        )
+                        continue
+                    if coordinator.has_pending_fill_projection(client_order_id):
+                        raise LiveVenueError(
+                            f"prepared Grid attempt {client_order_id!r} has an unprojected fill"
+                        )
+
+    async def _bind_saved_grid_symbols(
+        self,
+        store: SqliteTradeStore,
+        instrument_symbols: InstrumentSymbols,
+        venue: IExchange,
+    ) -> None:
+        """Bind venue aliases for durable ladders before order recovery or stream updates."""
+
+        saved_symbols: set[str] = set()
+        for strategy in self._composition.strategies:
+            prefix = f"grid_ladder:{strategy.strategy_id}:"
+            states = await store.get_kv_by_prefix(prefix)
+            saved_symbols.update(key.removeprefix(prefix) for key in states)
+        if saved_symbols:
+            try:
+                instrument_symbols.add(sorted(saved_symbols), venue.clean_symbol)
+            except ValueError as exc:
+                raise LiveConfigError(str(exc)) from exc
 
     def _remember_external_orders(
         self,
@@ -1016,7 +1245,10 @@ class LiveApplication:
                 len(new_ids),
             )
             self._unmanaged_orders += len(new_ids)
-        self._external_order_ids = external_ids
+        # A later non-strict account read can omit conditional orders on a
+        # partial venue response. Absence from that read cannot prove an
+        # unowned order is gone, so keep its symbol blocked for this run.
+        self._external_order_ids.update(external_ids)
 
     async def _reconcile_positions(
         self,
@@ -1050,7 +1282,9 @@ class LiveApplication:
             )
             if reconciliation.kind is PositionReconciliationKind.MATCHED:
                 self._logged_position_evidence.pop(symbol, None)
+                self._position_mismatch_symbols.discard(symbol)
                 continue
+            self._position_mismatch_symbols.add(symbol)
             evidence = (
                 reconciliation.kind,
                 None if expected is None else expected.direction,
@@ -1096,6 +1330,44 @@ class LiveApplication:
                 continue
             if observation is not None:
                 await coordinator.on_exchange_update(observation)
+
+    async def _reconcile_stream_gap(self, coordinator: LiveExecutionCoordinator) -> None:
+        """Resolve managed orders the stream may have missed while disconnected."""
+
+        for snapshot in coordinator.orders():
+            if snapshot.status.is_terminal:
+                continue
+            current = coordinator.get_order(snapshot.client_order_id)
+            if current is not None and current.status.is_terminal:
+                if not coordinator.has_pending_fill_projection(snapshot.client_order_id):
+                    continue
+            observation = await self._composition.venue.get_order(
+                symbol=snapshot.symbol,
+                order_id=snapshot.order_id,
+                client_order_id=snapshot.client_order_id,
+            )
+            if observation is None:
+                current = coordinator.get_order(snapshot.client_order_id)
+                if (
+                    current is not None
+                    and current.status.is_terminal
+                    and not coordinator.has_pending_fill_projection(snapshot.client_order_id)
+                ):
+                    continue
+                raise LiveVenueError(
+                    f"managed order {snapshot.client_order_id!r} could not be resolved "
+                    "after order stream reconnection"
+                )
+            if await coordinator.on_exchange_update(observation) is None:
+                raise LiveVenueError(
+                    f"managed order {snapshot.client_order_id!r} lost ownership "
+                    "after order stream reconnection"
+                )
+            if coordinator.has_pending_fill_projection(snapshot.client_order_id):
+                raise LiveVenueError(
+                    f"managed order {snapshot.client_order_id!r} has an unprojected fill "
+                    "after order stream reconnection"
+                )
 
     async def _observe_account(
         self,
@@ -1431,6 +1703,8 @@ class LiveApplication:
             )
 
         try:
+            if reconnected and self._account_audited_stream_epoch is not None:
+                await self._reconcile_stream_gap(coordinator)
             await self._observe_account(coordinator, context.ledger)
         except ExchangeRateLimited as refusal:
             self._account_observation_stand_downs += 1
@@ -1606,6 +1880,8 @@ class LiveApplication:
             risk_convergence_ready = False
             logger.exception("live order reconciliation failed for this tick")
 
+        self._exposure_reconciliation_ready = reconciliation_ready
+
         await self._converge_safety(coordinator, safety)
 
         tick_context = LiveContext(
@@ -1647,7 +1923,15 @@ class LiveApplication:
                 # another's orders, or to drop the tick that reconciles them.
                 logger.exception("strategy %s failed this tick", strategy.strategy_id)
                 continue
-            await self._apply(coordinator, safety, strategy, commands, now, tick_context)
+            await self._apply(
+                coordinator,
+                safety,
+                strategy,
+                commands,
+                now,
+                tick_context,
+                allow_increase=reconciliation_ready,
+            )
 
     async def _resolve_leverage(
         self, request: dict[str, Any], context: LiveContext
@@ -1985,8 +2269,30 @@ class LiveApplication:
         commands: Sequence[OrderCommand],
         now: datetime,
         context: LiveContext,
+        *,
+        allow_increase: bool,
     ) -> None:
         for command in commands:
+            if (
+                isinstance(command, SubmitOrder)
+                and command.intent.logical_risk is StrategyRisk.INCREASE
+                and (
+                    not allow_increase
+                    or command.intent.symbol in self._position_mismatch_symbols
+                    or any(
+                        symbol == command.intent.symbol for symbol, _, _ in self._external_order_ids
+                    )
+                )
+            ):
+                self._suppressed += 1
+                logger.warning(
+                    "strategy %s: not submitting exposure-increasing order %s while "
+                    "account or order ownership reconciliation is incomplete",
+                    strategy.strategy_id,
+                    command.intent.client_order_id,
+                )
+                await self._discard_unsent_grid_attempt(context, command)
+                continue
             if (
                 self._operator_control is not None
                 and isinstance(command, SubmitOrder)
@@ -1996,6 +2302,7 @@ class LiveApplication:
                 )
             ):
                 self._suppressed += 1
+                await self._discard_unsent_grid_attempt(context, command)
                 continue
             breach = await self._breaches_limits(strategy, command, context)
             if breach is not None:
@@ -2005,6 +2312,7 @@ class LiveApplication:
                     strategy.strategy_id,
                     breach,
                 )
+                await self._discard_unsent_grid_attempt(context, command)
                 continue
             try:
                 routed = await self._route(coordinator, safety, command, now)
@@ -2030,6 +2338,33 @@ class LiveApplication:
             else:
                 if routed:
                     self._order_command_refusal_streak = 0
+                else:
+                    await self._discard_unsent_grid_attempt(context, command)
+
+    async def _discard_unsent_grid_attempt(
+        self, context: LiveContext, command: OrderCommand
+    ) -> None:
+        """Remove an attempt only when routing proved no venue call was made."""
+
+        if not isinstance(command, SubmitOrder):
+            return
+        client_order_id = command.intent.client_order_id
+        if not is_compact_grid_order_id(client_order_id):
+            return
+        state_key = f"grid_ladder:{command.intent.strategy_id}:{command.intent.symbol}"
+        state = await context.store.get_kv(state_key)
+        if not isinstance(state, dict) or client_order_id not in state.get("prepared_attempts", {}):
+            return
+        prepared = dict(state["prepared_attempts"])
+        prepared.pop(client_order_id)
+        state = {
+            **state,
+            "prepared_attempts": prepared,
+            "attempt_ids": [
+                attempt for attempt in state["attempt_ids"] if attempt != client_order_id
+            ],
+        }
+        await context.store.set_kv(state_key, state)
 
     async def _trip_safety(
         self,
@@ -2226,8 +2561,37 @@ class LiveApplication:
             self._suppressed += 1
             return False
         command = adjusted
+        if isinstance(command, CancelOrder) and (
+            is_compact_grid_order_id(command.client_order_id) or ":g:" in command.client_order_id
+        ):
+            owned = coordinator.get_order(command.client_order_id)
+            if (
+                not self._exposure_reconciliation_ready
+                or owned is None
+                or owned.symbol in self._position_mismatch_symbols
+                or any(symbol == owned.symbol for symbol, _, _ in self._external_order_ids)
+            ):
+                self._suppressed += 1
+                logger.warning(
+                    "not cancelling Grid order %s while account or order ownership "
+                    "reconciliation is incomplete",
+                    command.client_order_id,
+                )
+                return False
         enabled = self._composition.gate.orders_enabled
         if isinstance(command, SubmitOrder):
+            if command.intent.logical_risk is StrategyRisk.INCREASE and (
+                not self._exposure_reconciliation_ready
+                or command.intent.symbol in self._position_mismatch_symbols
+                or any(symbol == command.intent.symbol for symbol, _, _ in self._external_order_ids)
+            ):
+                self._suppressed += 1
+                logger.warning(
+                    "not submitting exposure-increasing order %s while account or order "
+                    "ownership reconciliation is incomplete",
+                    command.intent.client_order_id,
+                )
+                return False
             if not enabled:
                 self._suppressed += 1
                 _report_suppressed(command.intent, now)

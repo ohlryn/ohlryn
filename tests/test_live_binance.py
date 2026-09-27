@@ -210,6 +210,49 @@ async def test_a_filled_order_missing_its_average_price_is_asked_about() -> None
     assert "/v1/userTrades" in session.endpoints()[1]
 
 
+async def test_a_cancelled_order_with_a_fill_recovers_its_actual_fill_price() -> None:
+    client, _ = client_with(
+        order_row(status="CANCELED", executed_qty="0.4", avg_price="0", cum_quote="0"),
+        [user_trade(trade_id=1, price="20000", qty="0.4")],
+    )
+
+    order = await client.get_order("BTC/USDT:USDT", order_id="1")
+
+    assert order is not None
+    assert order.status is OrderStatus.CANCELED
+    assert order.exec_qty == pytest.approx(0.4)
+    assert order.exec_quote == pytest.approx(8000.0)
+    assert order.avg_price == pytest.approx(20000.0)
+
+
+async def test_a_filled_order_collects_every_execution_page() -> None:
+    client, session = client_with(
+        order_row(status="FILLED", origQty="1001", executed_qty="1001"),
+        [user_trade(trade_id=index, price="1", qty="1") for index in range(1, 1001)],
+        [
+            user_trade(trade_id=1000, price="1", qty="1"),
+            user_trade(trade_id=1001, price="1", qty="1"),
+        ],
+    )
+
+    order = await client.get_order("BTC/USDT:USDT", order_id="1")
+
+    assert order is not None
+    assert order.exec_qty == pytest.approx(1001.0)
+    assert len(order.fills) == 1001
+    assert session.params_at(2)["fromId"] == 1000
+
+
+async def test_an_order_lookup_refuses_a_nonempty_but_incomplete_fill_history() -> None:
+    client, _ = client_with(
+        order_row(status="FILLED", executed_qty="1"),
+        [user_trade(trade_id=1, price="20000", qty="0.4")],
+    )
+
+    with pytest.raises(ValueError, match="incomplete Binance fills"):
+        await client.get_order("BTC/USDT:USDT", order_id="1")
+
+
 async def test_an_order_the_venue_has_no_record_of_is_absent_not_an_error() -> None:
     """``-2013`` is an answer: there is no such order."""
 
@@ -1710,6 +1753,7 @@ async def test_finished_partial_algo_reconciles_the_actual_child_lifecycle() -> 
             avg_price="19000",
             cum_quote="7600",
         ),
+        [user_trade(trade_id=1, order_id="9001", price="19000", qty="0.4")],
     )
 
     order = await client.get_order("BTC/USDT:USDT", client_order_id=client_id)
@@ -1723,6 +1767,7 @@ async def test_finished_partial_algo_reconciles_the_actual_child_lifecycle() -> 
         "order",
         "algoOrder",
         "order",
+        "userTrades",
     ]
     assert session.params_at(2)["symbol"] == "BTCUSDT"
     assert session.params_at(2)["orderId"] == 9001
@@ -1903,6 +1948,21 @@ async def test_commission_ledger_rate_limit_refuses_once_for_low_priority_defer(
     assert len(session.requests) == 1
 
 
+async def test_order_execution_history_pages_by_trade_id_without_losing_the_boundary_fill() -> None:
+    first_page = [user_trade(trade_id=index, order_id="7") for index in range(1, 1001)]
+    client, session = client_with(
+        first_page,
+        [user_trade(trade_id=1000, order_id="7"), user_trade(trade_id=1001, order_id="7")],
+    )
+
+    fills = await client.get_executions("BTC/USDT:USDT", "7")
+
+    assert len(fills) == 1001
+    assert session.params_at(0)["fromId"] == 1
+    assert str(session.params_at(1)["orderId"]) == "7"
+    assert session.params_at(1)["fromId"] == 1000
+
+
 async def test_a_transport_failure_is_retried_and_then_surfaced() -> None:
     """A connection that never comes back is not silently reported as empty."""
 
@@ -2025,22 +2085,22 @@ async def test_reported_times_are_timezone_aware_and_in_utc() -> None:
     assert event.event_time.utcoffset() == timedelta(0)
 
 
-async def test_a_page_that_cannot_advance_the_cursor_stops_instead_of_spinning() -> None:
-    """A full page holding nothing past the cursor would ask the same question forever."""
+async def test_stuck_trade_cursor_fails_instead_of_returning_partial_history() -> None:
+    """A stuck page is an incomplete history, not a successful shorter one."""
 
     stuck_page = [user_trade(trade_id=1) for _ in range(1000)]
     client, session = client_with(stuck_page, stuck_page, stuck_page)
 
-    fills = await asyncio.wait_for(
-        client.get_executions_window(
-            "BTC/USDT:USDT",
-            datetime(2025, 1, 1, tzinfo=UTC),
-            datetime(2025, 1, 5, tzinfo=UTC),
-        ),
-        timeout=5,
-    )
+    with pytest.raises(ValueError, match="cannot advance"):
+        await asyncio.wait_for(
+            client.get_executions_window(
+                "BTC/USDT:USDT",
+                datetime(2025, 1, 1, tzinfo=UTC),
+                datetime(2025, 1, 5, tzinfo=UTC),
+            ),
+            timeout=5,
+        )
 
-    assert len(fills) == 1000
     assert len(session.requests) == 2
 
 

@@ -405,10 +405,10 @@ def test_a_venue_position_no_strategy_accounts_for_is_reported_at_startup(
     ]
 
 
-def test_a_shared_account_stays_tradeable_while_external_activity_changes(
+def test_a_shared_account_blocks_new_exposure_on_an_unowned_symbol(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
 ) -> None:
-    """External account activity is evidence, never strategy ownership or a gate."""
+    """Unowned orders and position quantity block new exposure on their symbol."""
 
     import sqlite3
     from dataclasses import replace
@@ -517,7 +517,7 @@ def test_a_shared_account_stays_tradeable_while_external_activity_changes(
     assert venue.orders["manual-fill"].status is OrderStatus.FILLED
     assert venue.orders["manual-cancel"].status is OrderStatus.CANCELED
     assert not {"manual-startup", "manual-fill", "manual-cancel"} & set(venue.cancelled_client_ids)
-    assert _submitted(tmp_path)
+    assert _submitted(tmp_path) == []
 
     # The run reported its own counters as it finished. Nothing external to it
     # keeps them once it is gone -- the observation the API serves lives in the
@@ -556,7 +556,7 @@ def test_a_shared_account_stays_tradeable_while_external_activity_changes(
         owned_client_ids = {
             row[0] for row in connection.execute("SELECT client_order_id FROM orders")
         }
-    assert owned_client_ids
+    assert owned_client_ids == set()
     assert not {"manual-startup", "manual-fill", "manual-cancel"} & owned_client_ids
 
 

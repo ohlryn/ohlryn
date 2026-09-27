@@ -729,6 +729,97 @@ async def test_open_orders_page_and_normalize_post_only_and_position_slot() -> N
     assert client._session.requests == []
 
 
+async def test_order_lookup_keeps_the_newer_realtime_fill_when_history_lags() -> None:
+    client, session = client_with(
+        ok({"list": [order_row(orderStatus="New", updatedTime="1700000000000")]}),
+        ok(
+            {
+                "list": [
+                    order_row(
+                        orderStatus="PartiallyFilled",
+                        avgPrice="100",
+                        cumExecQty="1",
+                        cumExecValue="100",
+                        updatedTime="1700000001000",
+                    )
+                ]
+            }
+        ),
+    )
+
+    order = await client.get_order("BTC/USDT:USDT", order_id="order-1")
+
+    assert order is not None
+    assert order.exec_qty == 1.0
+    assert session.requests[0]["url"].endswith("/v5/order/history")
+    assert session.requests[1]["url"].endswith("/v5/order/realtime")
+
+
+async def test_order_lookup_checks_realtime_when_history_has_no_order() -> None:
+    client, _ = client_with(
+        FakeResponse({"retCode": 110001, "retMsg": "order not exists", "result": {}}),
+        ok({"list": [order_row()]}),
+    )
+
+    order = await client.get_order("BTC/USDT:USDT", order_id="order-1")
+
+    assert order is not None
+    assert order.order_id == "order-1"
+
+
+async def test_order_lookup_reports_no_evidence_when_both_retained_views_expire() -> None:
+    missing = FakeResponse({"retCode": 110001, "retMsg": "order not exists", "result": {}})
+    client, session = client_with(missing, missing)
+
+    assert await client.get_order("BTC/USDT:USDT", order_id="order-1") is None
+    assert len(session.requests) == 2
+
+
+async def test_order_lookup_refuses_a_partial_history_response() -> None:
+    client, _ = client_with(
+        ok({}),
+        ok({"list": [order_row(orderId="order-1")], "nextPageCursor": ""}),
+    )
+
+    with pytest.raises(ValueError, match="incomplete Bybit order lookup response"):
+        await client.get_order("BTC/USDT:USDT", order_id="order-1")
+
+
+async def test_order_lookup_refuses_a_row_for_another_order() -> None:
+    client, _ = client_with(ok({"list": [order_row(orderId="another-order")]}))
+
+    with pytest.raises(ValueError, match="identity disagrees"):
+        await client.get_order("BTC/USDT:USDT", order_id="order-1")
+
+
+@pytest.mark.parametrize("status", ["Filled", "Cancelled"])
+async def test_order_lookup_recovers_missing_fill_price_from_executions(status: str) -> None:
+    client, session = client_with(
+        ok({"list": [order_row(orderStatus=status, cumExecQty="1", cumExecValue="0")]}),
+        ok({"list": []}),
+        ok({"list": [execution_row()], "nextPageCursor": ""}),
+    )
+
+    order = await client.get_order("BTC/USDT:USDT", order_id="order-1")
+
+    assert order is not None
+    assert order.exec_qty == 1.0
+    assert order.exec_quote == 100.0
+    assert order.avg_price == 100.0
+    assert session.requests[2]["url"].endswith("/v5/execution/list")
+
+
+async def test_order_lookup_refuses_incomplete_execution_fallback() -> None:
+    client, _ = client_with(
+        ok({"list": [order_row(orderStatus="Filled", cumExecQty="2", cumExecValue="0")]}),
+        ok({"list": []}),
+        ok({"list": [execution_row()], "nextPageCursor": ""}),
+    )
+
+    with pytest.raises(ValueError, match="incomplete Bybit fills"):
+        await client.get_order("BTC/USDT:USDT", order_id="order-1")
+
+
 def test_triggered_conditional_order_is_not_reported_as_filled() -> None:
     order = BybitFuturesClient._parse_order(order_row(orderStatus="Triggered"))
 
@@ -747,6 +838,19 @@ async def test_order_history_pages_at_venue_limit_and_honors_requested_total() -
     assert session.requests[0]["params"]["limit"] == 2
     assert session.requests[1]["params"]["cursor"] == "next"
     assert session.requests[1]["params"]["limit"] == 1
+
+
+async def test_order_history_refuses_an_incomplete_page_or_repeated_cursor() -> None:
+    incomplete, _ = client_with(ok({"nextPageCursor": ""}))
+    with pytest.raises(ValueError, match="incomplete Bybit order history response"):
+        await incomplete.get_orders("BTC/USDT", limit=2)
+
+    repeated, _ = client_with(
+        ok({"list": [order_row(orderId="order-1")], "nextPageCursor": "same"}),
+        ok({"list": [], "nextPageCursor": "same"}),
+    )
+    with pytest.raises(ValueError, match="repeated Bybit order history cursor"):
+        await repeated.get_orders("BTC/USDT", limit=2)
 
 
 async def test_create_order_reports_the_venues_acknowledgement_time() -> None:
@@ -1465,7 +1569,12 @@ async def test_create_order_translates_and_returns_the_effective_time_in_force()
 async def test_execution_pages_keep_fees_and_mark_realized_pnl_unpublished() -> None:
     client, session = client_with(
         ok({"list": [execution_row("fill-1", "0.04")], "nextPageCursor": "next"}),
-        ok({"list": [execution_row("fill-2", "0.03")], "nextPageCursor": ""}),
+        ok(
+            {
+                "list": [execution_row("fill-1", "0.04"), execution_row("fill-2", "0.03")],
+                "nextPageCursor": "",
+            }
+        ),
     )
 
     executions = await client.get_executions("BTC/USDT", "order-1")
@@ -1473,6 +1582,19 @@ async def test_execution_pages_keep_fees_and_mark_realized_pnl_unpublished() -> 
     assert [item.execution_id for item in executions] == ["fill-1", "fill-2"]
     assert [item.realized_pnl for item in executions] == [None, None]
     assert session.requests[1]["params"]["cursor"] == "next"
+
+
+async def test_execution_history_refuses_a_partial_response_and_repeated_cursor() -> None:
+    incomplete, _ = client_with(ok({"nextPageCursor": ""}))
+    with pytest.raises(ValueError, match="incomplete Bybit execution response"):
+        await incomplete.get_executions("BTC/USDT", "order-1")
+
+    repeated, _ = client_with(
+        ok({"list": [execution_row("fill-1", "0.04")], "nextPageCursor": "same"}),
+        ok({"list": [execution_row("fill-2", "0.03")], "nextPageCursor": "same"}),
+    )
+    with pytest.raises(ValueError, match="repeated Bybit execution cursor"):
+        await repeated.get_executions("BTC/USDT", "order-1")
 
 
 async def test_funding_pages_normalize_venue_income_to_signed_cost() -> None:

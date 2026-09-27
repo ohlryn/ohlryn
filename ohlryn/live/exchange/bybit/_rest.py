@@ -15,9 +15,11 @@ import asyncio
 import hashlib
 import hmac
 import logging
+import math
 import re
 import time
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal
 from typing import Any, Final
@@ -1149,20 +1151,88 @@ class BybitFuturesClient(IExchange):
             params["orderLinkId"] = client_order_id
         else:
             raise ValueError("either order_id or client_order_id must be provided")
-        try:
-            response = await self._request_async(
-                "GET", "/v5/order/history", params=params, signed=True
-            )
-            if not response["result"].get("list"):
-                response = await self._request_async(
-                    "GET", "/v5/order/realtime", params=params, signed=True
-                )
-        except BybitAPIError as exc:
-            if exc.code == _ORDER_NOT_FOUND:
-                return None
-            raise
-        rows = response["result"].get("list", [])
-        return self._parse_order(rows[0]) if rows else None
+        rows: list[Mapping[str, Any]] = []
+        for endpoint in ("/v5/order/history", "/v5/order/realtime"):
+            try:
+                response = await self._request_async("GET", endpoint, params=params, signed=True)
+            except BybitAPIError as exc:
+                if exc.code == _ORDER_NOT_FOUND:
+                    continue
+                raise
+            if (
+                not isinstance(response, Mapping)
+                or not isinstance(response.get("result"), Mapping)
+                or not isinstance(response["result"].get("list"), list)
+                or response["result"].get("nextPageCursor")
+            ):
+                raise ValueError("incomplete Bybit order lookup response")
+            for row in response["result"]["list"]:
+                if (order_id and str(row.get("orderId")) != str(order_id)) or (
+                    not order_id
+                    and client_order_id is not None
+                    and row.get("orderLinkId") != client_order_id
+                ):
+                    raise ValueError("Bybit order lookup identity disagrees with the request")
+            rows.extend(response["result"]["list"])
+        if not rows:
+            return None
+        candidates = [self._parse_order(row) for row in rows]
+        terminal = {
+            OrderStatus.FILLED,
+            OrderStatus.CANCELED,
+            OrderStatus.EXPIRED,
+            OrderStatus.EXPIRED_IN_MATCH,
+            OrderStatus.REJECTED,
+        }
+        order = max(
+            candidates,
+            key=lambda order: (
+                order.exec_qty,
+                order.status in terminal,
+                order.updated_at,
+            ),
+        )
+        if order.exec_qty <= 0:
+            return order
+        if order.exec_quote > 0 and order.avg_price > 0:
+            return order
+        if order.exec_quote > 0:
+            return replace(order, avg_price=order.exec_quote / order.exec_qty)
+        if order.avg_price > 0:
+            return replace(order, exec_quote=order.avg_price * order.exec_qty)
+        executions = await self._execution_list(
+            {
+                "category": "linear",
+                "symbol": self.clean_symbol(symbol),
+                "orderId": order.order_id,
+                "limit": 100,
+            },
+            low_priority=False,
+        )
+        if any(execution.order_id != order.order_id for execution in executions):
+            raise ValueError("Bybit execution lookup identity disagrees with the order")
+        quantity = sum(execution.amount for execution in executions)
+        quote = sum(execution.quote_amount for execution in executions)
+        if (
+            quantity < order.exec_qty
+            and not math.isclose(quantity, order.exec_qty, rel_tol=1e-9, abs_tol=1e-12)
+        ) or quote <= 0:
+            raise ValueError(f"incomplete Bybit fills for order {order.order_id}")
+        return replace(
+            order,
+            exec_qty=quantity,
+            exec_quote=quote,
+            avg_price=quote / quantity,
+            commission=sum(execution.commission for execution in executions),
+            commission_asset=next(
+                (
+                    execution.commission_asset
+                    for execution in executions
+                    if execution.commission_asset
+                ),
+                "",
+            ),
+        )
 
     async def get_orders(
         self,
@@ -1192,6 +1262,7 @@ class BybitFuturesClient(IExchange):
         orders: list[ExchangeOrder] = []
         for window_start_ms, window_end_ms in windows:
             cursor: str | None = None
+            seen: set[str] = set()
             while len(orders) < limit:
                 params: dict[str, Any] = {
                     "category": "linear",
@@ -1207,11 +1278,21 @@ class BybitFuturesClient(IExchange):
                 response = await self._request_async(
                     "GET", "/v5/order/history", params=params, signed=True
                 )
+                if (
+                    not isinstance(response, Mapping)
+                    or not isinstance(response.get("result"), Mapping)
+                    or not isinstance(response["result"].get("list"), list)
+                    or not isinstance(response["result"].get("nextPageCursor"), str)
+                ):
+                    raise ValueError("incomplete Bybit order history response")
                 result = response["result"]
-                orders.extend(self._parse_order(row) for row in result.get("list", []))
-                cursor = result.get("nextPageCursor") or None
+                orders.extend(self._parse_order(row) for row in result["list"])
+                cursor = result["nextPageCursor"] or None
                 if not cursor:
                     break
+                if cursor in seen:
+                    raise ValueError("repeated Bybit order history cursor")
+                seen.add(cursor)
             if len(orders) >= limit:
                 break
         return orders[:limit]
@@ -1232,9 +1313,12 @@ class BybitFuturesClient(IExchange):
             is_maker=bool(row["isMaker"]),
         )
 
-    async def _execution_list(self, base_params: dict[str, Any]) -> list[ExchangeExecution]:
-        executions: list[ExchangeExecution] = []
+    async def _execution_list(
+        self, base_params: dict[str, Any], *, low_priority: bool = True
+    ) -> list[ExchangeExecution]:
+        executions: dict[str, ExchangeExecution] = {}
         cursor: str | None = None
+        seen: set[str] = set()
         while True:
             params = dict(base_params)
             if cursor:
@@ -1244,14 +1328,29 @@ class BybitFuturesClient(IExchange):
                 "/v5/execution/list",
                 params=params,
                 signed=True,
-                retry_rate_limit=False,
-                low_priority=True,
+                retry_rate_limit=not low_priority,
+                low_priority=low_priority,
             )
-            result = response.get("result", {})
-            executions.extend(self._parse_execution(row) for row in result.get("list", []))
-            cursor = result.get("nextPageCursor") or None
+            if (
+                not isinstance(response, Mapping)
+                or not isinstance(response.get("result"), Mapping)
+                or not isinstance(response["result"].get("list"), list)
+                or not isinstance(response["result"].get("nextPageCursor"), str)
+            ):
+                raise ValueError("incomplete Bybit execution response")
+            result = response["result"]
+            for row in result["list"]:
+                execution = self._parse_execution(row)
+                earlier = executions.get(execution.execution_id)
+                if earlier is not None and earlier != execution:
+                    raise ValueError("conflicting Bybit execution ID across pages")
+                executions.setdefault(execution.execution_id, execution)
+            cursor = result["nextPageCursor"] or None
             if not cursor:
-                return executions
+                return list(executions.values())
+            if cursor in seen:
+                raise ValueError("repeated Bybit execution cursor")
+            seen.add(cursor)
 
     async def get_executions(self, symbol: str, order_id: str) -> list[ExchangeExecution]:
         return await self._execution_list(

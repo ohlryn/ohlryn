@@ -1618,6 +1618,9 @@ class _RestingBook(_AlwaysEmpty):
         assert status.is_terminal
         self._states[client_order_id] = (status, cumulative_filled_quantity)
 
+    def partial_fill(self, client_order_id: str, quantity: float) -> None:
+        self._states[client_order_id] = (ExecutionStatus.PARTIALLY_FILLED, quantity)
+
     def retire(self, client_order_id: str) -> None:
         """Model the coordinator dropping a terminal order after its retention TTL."""
 
@@ -1685,7 +1688,10 @@ class _Snapshot:
         self.role = intent.role
         self.symbol = intent.symbol
         self.order_type = intent.order_type
+        self.side = intent.side
         self.price = intent.price
+        self.amount = intent.amount
+        self.sizing_leverage = intent.sizing_leverage
         self.reduce_only = intent.reduce_only
         self.rests = intent.rests
         self.strategy_id = intent.strategy_id
@@ -2533,6 +2539,18 @@ async def test_a_ladder_becomes_resting_limit_orders_at_its_levels() -> None:
     assert len({command.intent.client_order_id for command in submitted}) == 2
 
 
+async def test_a_durable_grid_level_links_its_planned_quantity_to_its_attempt() -> None:
+    store = MemoryTradeStore()
+    submitted, _ = await _tick_ladder([_level(1, 90.0)], store=store)
+
+    state = await store.get_kv(f"grid_ladder:{submitted[0].intent.strategy_id}:{PAIR}")
+    (level,) = state["levels"]
+    assert level["tag"] == submitted[0].intent.tag
+    assert level["planned_quantity"] == pytest.approx(submitted[0].intent.amount)
+    assert level["sizing_leverage"] == submitted[0].intent.sizing_leverage
+    assert level["attempt_client_ids"] == [submitted[0].intent.client_order_id]
+
+
 async def test_a_level_already_resting_is_not_placed_again() -> None:
     """A resting level is reused when a driver starts again."""
 
@@ -2542,6 +2560,255 @@ async def test_a_level_already_resting_is_not_placed_again() -> None:
     again = await _tick_ladder(ladder, book=book)
 
     assert again[0] == ()
+
+
+@pytest.mark.parametrize("fill_quantity", [1.0, 0.4])
+async def test_a_restart_after_the_first_grid_fill_keeps_the_original_ladder(
+    fill_quantity: float,
+) -> None:
+    """A fill while stopped binds the position to the ladder that placed it."""
+
+    strategy_id = "grid-strategy-with-a-long-readable-identity"
+    store = MemoryTradeStore()
+    original = [_level(1, 90.0), _level(2, 80.0)]
+    submitted, book = await _tick_ladder(original, strategy_id=strategy_id, store=store)
+    book.rest(submitted)
+    first = next(command.intent for command in submitted if command.intent.price == 90.0)
+
+    # The venue fills this order while the process is absent. Recovery has
+    # projected the fill before the strategy gets its first decision.
+    ledger = LivePositionLedger(store)
+    await ledger.apply_fill(
+        pair=PAIR,
+        strategy_id=strategy_id,
+        side=OrderSide.BUY,
+        quantity=fill_quantity,
+        price=90.0,
+        at=EPOCH,
+        order_id="offline-grid-fill",
+        client_order_id=first.client_order_id,
+        tag=first.tag,
+    )
+    if fill_quantity == 1.0:
+        book.terminal(first.client_order_id, ExecutionStatus.FILLED, cumulative_filled_quantity=1.0)
+    else:
+        book.partial_fill(first.client_order_id, fill_quantity)
+
+    # The reference candle changed during the outage. Neither the filled level
+    # nor the still resting level belongs to the new reference candle.
+    moved = [_level(1, 85.0), _level(2, 75.0)]
+    restarted, _ = await _tick_ladder(moved, book=book, strategy_id=strategy_id, store=store)
+
+    assert restarted == ()
+
+
+async def test_a_held_grid_restart_matches_the_continuous_driver_after_prices_move() -> None:
+    strategy_id = "grid-strategy-with-a-long-readable-identity"
+    frame = candles()
+    venue = ReplayVenue(frame)
+    venue.price_override = 100.0
+    book = _RestingBook()
+    store = MemoryTradeStore()
+    _LadderStrategy.levels = [_level(1, 90.0), _level(2, 80.0)]
+    continuous = await _started(
+        venue, frame, book, strategy_type=_LadderStrategy, strategy_id=strategy_id, store=store
+    )
+    first_at = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
+    first = await continuous.on_tick(_context(venue, book, first_at, store=store))
+    book.rest(first)
+    filled = next(command.intent for command in first if command.intent.price == 90.0)
+    ledger = LivePositionLedger(store)
+    await ledger.apply_fill(
+        pair=PAIR,
+        strategy_id=strategy_id,
+        side=OrderSide.BUY,
+        quantity=1.0,
+        price=90.0,
+        at=first_at,
+        order_id="held-grid-fill",
+        client_order_id=filled.client_order_id,
+        tag=filled.tag,
+    )
+    book.terminal(filled.client_order_id, ExecutionStatus.FILLED, cumulative_filled_quantity=1.0)
+
+    _LadderStrategy.levels = [_level(1, 85.0), _level(2, 75.0)]
+    next_at = frame.index[_EXIT_CANDLE + 1].to_pydatetime() + timedelta(seconds=1)
+    venue.now = next_at
+    uninterrupted = await continuous.on_tick(
+        _context(venue, book, next_at, ledger=ledger, store=store)
+    )
+    restarted, _ = await _tick_ladder(
+        _LadderStrategy.levels, book=book, strategy_id=strategy_id, store=store
+    )
+
+    assert uninterrupted == ()
+    assert restarted == uninterrupted
+
+
+@pytest.mark.parametrize("fill_quantity", [1.0, 0.4])
+async def test_a_legacy_held_grid_is_migrated_from_its_orders_before_deciding(
+    fill_quantity: float,
+) -> None:
+    strategy_id = "grid-strategy-with-a-long-readable-identity"
+    store = MemoryTradeStore()
+    original = [_level(1, 90.0), _level(2, 80.0)]
+    submitted, book = await _tick_ladder(original, strategy_id=strategy_id, store=store)
+    book.rest(submitted)
+    store.values.clear()  # A runtime created before ladder records existed.
+    first = next(command.intent for command in submitted if command.intent.price == 90.0)
+    ledger = LivePositionLedger(store)
+    await ledger.apply_fill(
+        pair=PAIR,
+        strategy_id=strategy_id,
+        side=OrderSide.BUY,
+        quantity=fill_quantity,
+        price=90.0,
+        at=EPOCH,
+        order_id="legacy-grid-fill",
+        client_order_id=first.client_order_id,
+        tag=first.tag,
+    )
+    if fill_quantity == 1.0:
+        book.terminal(first.client_order_id, ExecutionStatus.FILLED, cumulative_filled_quantity=1.0)
+    else:
+        book.partial_fill(first.client_order_id, fill_quantity)
+
+    commands, _ = await _tick_ladder(
+        [_level(1, 85.0), _level(2, 75.0)],
+        book=book,
+        strategy_id=strategy_id,
+        store=store,
+    )
+
+    assert commands == ()
+    record = await store.get_kv(f"grid_ladder:{strategy_id}:{PAIR}")
+    assert record is not None
+    assert [level["price"] for level in record["levels"]] == [90.0, 80.0]
+    first_level = next(level for level in record["levels"] if level["price"] == 90.0)
+    assert first_level["planned_quantity"] == pytest.approx(first.amount)
+    assert first_level["attempt_client_ids"] == [first.client_order_id]
+
+
+async def test_a_legacy_flat_waiting_grid_is_migrated_without_order_changes() -> None:
+    store = MemoryTradeStore()
+    original = [_level(1, 90.0), _level(2, 80.0)]
+    submitted, book = await _tick_ladder(original, store=store)
+    book.rest(submitted)
+    store.values.clear()
+
+    commands, _ = await _tick_ladder(original, book=book, store=store)
+
+    assert commands == ()
+    state = await store.get_kv(f"grid_ladder:{submitted[0].intent.strategy_id}:{PAIR}")
+    assert [level["price"] for level in state["levels"]] == [90.0, 80.0]
+    assert set(state["attempt_ids"]) == {command.intent.client_order_id for command in submitted}
+
+
+async def test_a_saved_grid_attempt_missing_from_checkpoint_cannot_be_sent_again() -> None:
+    store = MemoryTradeStore()
+    first, _ = await _tick_ladder([_level(1, 90.0)], store=store)
+    state = await store.get_kv(f"grid_ladder:{first[0].intent.strategy_id}:{PAIR}")
+
+    # The strategy's plan reached SQLite, but the process stopped before the
+    # coordinator checkpointed its intent or the venue answered.
+    restarted, _ = await _tick_ladder([_level(1, 90.0)], store=store)
+
+    assert len(first) == 1
+    assert isinstance(first[0], SubmitOrder)
+    assert (
+        state["prepared_attempts"][first[0].intent.client_order_id]["amount"]
+        == first[0].intent.amount
+    )
+    assert restarted == ()
+
+
+async def test_a_confirmed_cancel_can_be_rearmed_after_checkpoint_retirement() -> None:
+    store = MemoryTradeStore()
+    level = _level(1, 90.0)
+    first, book = await _tick_ladder([level], store=store)
+    book.rest(first)
+    original_id = first[0].intent.client_order_id
+    book.terminal(original_id, ExecutionStatus.CANCELED)
+    state_key = f"grid_ladder:{first[0].intent.strategy_id}:{PAIR}"
+    state = await store.get_kv(state_key)
+    state["confirmed_terminal_ids"] = [original_id]
+    await store.set_kv(state_key, state)
+    book.retire(original_id)
+
+    rearmed, _ = await _tick_ladder([_level(1, 90.0)], book=book, store=store)
+
+    assert len(rearmed) == 1
+    assert isinstance(rearmed[0], SubmitOrder)
+    assert rearmed[0].intent.client_order_id != original_id
+    saved = await store.get_kv(state_key)
+    assert saved["levels"][0]["attempt_client_ids"] == [
+        original_id,
+        rearmed[0].intent.client_order_id,
+    ]
+    assert saved["levels"][0]["planned_quantity"] == pytest.approx(first[0].intent.amount)
+
+
+async def test_a_grid_order_with_conflicting_price_and_tag_is_left_untouched(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    store = MemoryTradeStore()
+    first, book = await _tick_ladder([_level(1, 90.0)], store=store)
+    book.rest((SubmitOrder(replace(first[0].intent, price=80.0)),))
+
+    commands, _ = await _tick_ladder([_level(1, 85.0)], book=book, store=store)
+
+    assert commands == ()
+    assert "price, side, or tag disagrees" in caplog.text
+
+
+async def test_a_closed_grid_trade_with_old_entry_resting_cancels_before_new_cycle() -> None:
+    store = MemoryTradeStore()
+    levels = [_level(1, 90.0), _level(2, 80.0)]
+    first, book = await _tick_ladder(levels, store=store)
+    book.rest(first)
+    filled = next(command.intent for command in first if command.intent.price == 90.0)
+    old_resting = next(command.intent for command in first if command.intent.price == 80.0)
+    book.terminal(
+        filled.client_order_id,
+        ExecutionStatus.FILLED,
+        cumulative_filled_quantity=1.0,
+    )
+    ledger = LivePositionLedger(store)
+    await ledger.apply_fill(
+        pair=PAIR,
+        strategy_id=filled.strategy_id,
+        side=OrderSide.BUY,
+        quantity=1.0,
+        price=90.0,
+        at=EPOCH,
+        order_id="old-entry",
+        client_order_id=filled.client_order_id,
+        tag=filled.tag,
+    )
+    await ledger.apply_fill(
+        pair=PAIR,
+        strategy_id=filled.strategy_id,
+        side=OrderSide.SELL,
+        quantity=1.0,
+        price=100.0,
+        at=EPOCH + STEP,
+        order_id="old-exit",
+        client_order_id="old-exit-client",
+    )
+    record = await store.get_kv(f"grid_ladder:{filled.strategy_id}:{PAIR}")
+    assert set(record["attempt_ids"]) == {filled.client_order_id, old_resting.client_order_id}
+    assert record["last_closed_trade_cycle"] is None
+    closed = await store.get_trades(pair=PAIR, is_open=False, strategy_id=filled.strategy_id)
+    assert closed
+
+    retiring, _ = await _tick_ladder(levels, book=book, store=store)
+    assert retiring == (CancelOrder(old_resting.client_order_id),)
+    book.cancel_pending(old_resting.client_order_id)
+    waiting, _ = await _tick_ladder(levels, book=book, store=store)
+    assert waiting == ()
+    book.terminal(old_resting.client_order_id, ExecutionStatus.CANCELED)
+    new_cycle, _ = await _tick_ladder(levels, book=book, store=store)
+    assert [type(command) for command in new_cycle] == [SubmitOrder, SubmitOrder]
 
 
 async def test_grid_ladder_changes_only_after_the_next_primary_candle_closes() -> None:
@@ -2679,15 +2946,111 @@ async def test_a_grid_level_waiting_for_cancel_confirmation_is_not_withdrawn_aga
     assert repeated == ()
 
 
-async def test_a_moved_level_is_a_different_order() -> None:
-    """A level is named by which one it is and where it sits, so moving it shows."""
+async def test_a_moved_level_withdraws_the_old_order_first() -> None:
+    """A moved level cannot add exposure while its old order may still fill."""
 
     first, book = await _tick_ladder([_level(1, 90.0)])
     book.rest(first)
     moved, _book = await _tick_ladder([_level(1, 85.0)], book=book)
 
-    kinds = [type(command).__name__ for command in moved]
-    assert sorted(kinds) == ["CancelOrder", "SubmitOrder"]
+    assert moved == (CancelOrder(first[0].intent.client_order_id),)
+
+
+async def test_a_grid_plan_store_failure_prevents_the_first_venue_submission() -> None:
+    class FailingStore(MemoryTradeStore):
+        async def set_kv(self, key, value) -> None:
+            if key.startswith("grid_ladder:"):
+                raise OSError("grid plan store unavailable")
+            await super().set_kv(key, value)
+
+    commands, _ = await _tick_ladder([_level(1, 90.0)], store=FailingStore())
+
+    assert commands == ()
+
+
+async def test_a_flat_grid_waits_for_cancel_confirmation_before_replacing_a_moved_level() -> None:
+    store = MemoryTradeStore()
+    first, book = await _tick_ladder([_level(1, 90.0)], store=store)
+    book.rest(first)
+    original_id = first[0].intent.client_order_id
+
+    replacing, _ = await _tick_ladder([_level(1, 85.0)], book=book, store=store)
+    assert replacing == (CancelOrder(original_id),)
+    replacing_state = await store.get_kv(f"grid_ladder:{first[0].intent.strategy_id}:{PAIR}")
+    assert replacing_state["replacement_candidate"][0]["tag"] == "1:L:85"
+    assert replacing_state["replacement_candidate"][0]["planned_quantity"] > 0
+
+    book.cancel_pending(original_id)
+    waiting, _ = await _tick_ladder([_level(1, 85.0)], book=book, store=store)
+    assert waiting == ()
+
+    book.terminal(original_id, ExecutionStatus.CANCELED)
+    ready, _ = await _tick_ladder([_level(1, 85.0)], book=book, store=store)
+    assert [type(command) for command in ready] == [SubmitOrder]
+    assert ready[0].intent.price == 85.0
+
+
+@pytest.mark.parametrize("confirmation_saved", [False, True])
+async def test_a_moved_grid_level_uses_saved_cancel_confirmation_after_retirement(
+    confirmation_saved: bool,
+) -> None:
+    store = MemoryTradeStore()
+    first, book = await _tick_ladder([_level(1, 90.0)], store=store)
+    book.rest(first)
+    original_id = first[0].intent.client_order_id
+    replacing, _ = await _tick_ladder([_level(1, 85.0)], book=book, store=store)
+    assert replacing == (CancelOrder(original_id),)
+
+    book.terminal(original_id, ExecutionStatus.CANCELED)
+    state_key = f"grid_ladder:{first[0].intent.strategy_id}:{PAIR}"
+    state = await store.get_kv(state_key)
+    if confirmation_saved:
+        state["confirmed_terminal_ids"] = [original_id]
+        await store.set_kv(state_key, state)
+    book.retire(original_id)
+
+    ready, _ = await _tick_ladder([_level(1, 85.0)], book=book, store=store)
+
+    if confirmation_saved:
+        assert len(ready) == 1
+        assert isinstance(ready[0], SubmitOrder)
+        assert ready[0].intent.price == 85.0
+    else:
+        assert ready == ()
+
+
+async def test_a_grid_cancel_ack_followed_by_fill_keeps_the_original_ladder() -> None:
+    store = MemoryTradeStore()
+    first, book = await _tick_ladder([_level(1, 90.0)], store=store)
+    book.rest(first)
+    original = first[0].intent
+    replacing, _ = await _tick_ladder([_level(1, 85.0)], book=book, store=store)
+    assert replacing == (CancelOrder(original.client_order_id),)
+    book.cancel_pending(original.client_order_id)
+    ledger = LivePositionLedger(store)
+    await ledger.apply_fill(
+        pair=PAIR,
+        strategy_id=original.strategy_id,
+        side=original.side,
+        quantity=1.0,
+        price=original.price,
+        at=EPOCH,
+        order_id="cancel-race-fill",
+        client_order_id=original.client_order_id,
+        tag=original.tag,
+    )
+    book.terminal(
+        original.client_order_id,
+        ExecutionStatus.FILLED,
+        cumulative_filled_quantity=1.0,
+    )
+
+    recovered, _ = await _tick_ladder([_level(1, 85.0)], book=book, store=store)
+
+    assert recovered == ()
+    state = await store.get_kv(f"grid_ladder:{original.strategy_id}:{PAIR}")
+    assert state["phase"] == "active"
+    assert [entry["price"] for entry in state["levels"]] == [90.0]
 
 
 async def test_a_legacy_colon_grid_level_is_reused_and_withdrawn_without_parsing_new_ids() -> None:
@@ -2774,7 +3137,11 @@ async def test_grid_ids_change_after_a_closed_cycle_and_recover_a_registered_ord
     store = MemoryTradeStore()
     levels = [_level(1, 90.0)]
 
-    first, _ = await _tick_ladder(levels, strategy_id=strategy_id, store=store)
+    first, book = await _tick_ladder(levels, strategy_id=strategy_id, store=store)
+    book.rest(first)
+    book.terminal(
+        first[0].intent.client_order_id, ExecutionStatus.FILLED, cumulative_filled_quantity=1.0
+    )
 
     ledger = LivePositionLedger(store)
     await ledger.apply_fill(
@@ -2785,7 +3152,8 @@ async def test_grid_ids_change_after_a_closed_cycle_and_recover_a_registered_ord
         price=90.0,
         at=EPOCH,
         order_id="entry",
-        client_order_id="entry-client",
+        client_order_id=first[0].intent.client_order_id,
+        tag=first[0].intent.tag,
     )
     await ledger.apply_fill(
         pair=PAIR,
@@ -2798,14 +3166,18 @@ async def test_grid_ids_change_after_a_closed_cycle_and_recover_a_registered_ord
         client_order_id="exit-client",
     )
 
-    next_cycle, book = await _tick_ladder(levels, strategy_id=strategy_id, store=store)
+    next_cycle, book = await _tick_ladder(levels, book=book, strategy_id=strategy_id, store=store)
     book.rest(next_cycle)
     restarted, _ = await _tick_ladder(levels, book=book, strategy_id=strategy_id, store=store)
 
     assert first[0].intent.client_order_id != next_cycle[0].intent.client_order_id
     assert restarted == ()
 
-    book.terminal(next_cycle[0].intent.client_order_id, ExecutionStatus.CANCELED)
+    book.terminal(
+        next_cycle[0].intent.client_order_id,
+        ExecutionStatus.FILLED,
+        cumulative_filled_quantity=1.0,
+    )
     book.retire(next_cycle[0].intent.client_order_id)
 
     await ledger.apply_fill(
@@ -2816,7 +3188,8 @@ async def test_grid_ids_change_after_a_closed_cycle_and_recover_a_registered_ord
         price=90.0,
         at=EPOCH,
         order_id="entry-2",
-        client_order_id="entry-client-2",
+        client_order_id=next_cycle[0].intent.client_order_id,
+        tag=next_cycle[0].intent.tag,
     )
     await ledger.apply_fill(
         pair=PAIR,
@@ -2828,7 +3201,9 @@ async def test_grid_ids_change_after_a_closed_cycle_and_recover_a_registered_ord
         order_id="exit-2",
         client_order_id="exit-client-2",
     )
-    same_timestamp_cycle, _ = await _tick_ladder(levels, strategy_id=strategy_id, store=store)
+    same_timestamp_cycle, _ = await _tick_ladder(
+        levels, book=book, strategy_id=strategy_id, store=store
+    )
 
     assert same_timestamp_cycle[0].intent.client_order_id != next_cycle[0].intent.client_order_id
 

@@ -179,6 +179,115 @@ class FailingFillSink(RecordingEventSink):
         await super().emit(event)
 
 
+@pytest.mark.asyncio
+async def test_prepared_grid_attempt_is_adopted_from_venue_without_another_submit() -> None:
+    exchange = RecordingExchange()
+    repository = InMemoryExecutionRepository()
+    sink = RecordingEventSink()
+    coordinator = LiveExecutionCoordinator(
+        exchange=exchange,  # type: ignore[arg-type]
+        repository=repository,
+        event_sink=sink,
+    )
+    await coordinator.recover([])
+    intent = OrderIntent(
+        client_order_id="client-1",
+        symbol="BTC/USDT:USDT",
+        side=OrderSide.BUY,
+        order_type=OrderType.LIMIT,
+        amount=10.0,
+        price=100.0,
+        strategy_id="grid",
+        role=ExecutionOrderRole.PRIMARY,
+        rests=True,
+        tag="1:L:100",
+    )
+    observed = replace(
+        exchange_order(status=OrderStatus.PARTIALLY_FILLED, executed_quantity=3.0),
+        orig_qty=9.9,
+    )
+
+    adopted = await coordinator.adopt_prepared(intent, observed)
+    await coordinator.on_exchange_update(observed)
+
+    assert adopted.client_order_id == intent.client_order_id
+    assert adopted.amount == 9.9
+    assert adopted.cumulative_filled_quantity == 3.0
+    assert repository.checkpoint is not None
+    assert exchange.created == 0
+    assert [event.kind for event in sink.events].count(ExecutionEventKind.FILL_APPLIED) == 1
+
+
+@pytest.mark.asyncio
+async def test_prepared_grid_attempt_with_conflicting_venue_identity_is_not_adopted() -> None:
+    coordinator = LiveExecutionCoordinator(
+        exchange=RecordingExchange(),  # type: ignore[arg-type]
+        repository=InMemoryExecutionRepository(),
+        event_sink=RecordingEventSink(),
+    )
+    await coordinator.recover([])
+    intent = OrderIntent(
+        client_order_id="client-1",
+        symbol="BTC/USDT:USDT",
+        side=OrderSide.BUY,
+        order_type=OrderType.LIMIT,
+        amount=10.0,
+        price=100.0,
+        strategy_id="grid",
+        rests=True,
+        tag="1:L:100",
+    )
+
+    with pytest.raises(ValueError, match="prepared order"):
+        await coordinator.adopt_prepared(
+            intent,
+            replace(exchange_order(status=OrderStatus.PENDING, executed_quantity=0.0), price=99.0),
+        )
+    assert coordinator.get_order(intent.client_order_id) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "quantity"),
+    [(OrderStatus.PARTIALLY_FILLED, 3.0), (OrderStatus.FILLED, 10.0)],
+)
+async def test_adopting_an_offline_grid_fill_projects_it_once_to_the_trade_ledger(
+    tmp_path, status: OrderStatus, quantity: float
+) -> None:
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    try:
+        ledger = LivePositionLedger(store)
+        coordinator = LiveExecutionCoordinator(
+            exchange=RecordingExchange(),  # type: ignore[arg-type]
+            repository=InMemoryExecutionRepository(),
+            event_sink=LedgerFedSink(ledger, RecordingEventSink(), {"grid": 1}),
+            clock=MutableClock(),
+        )
+        await coordinator.recover([])
+        intent = OrderIntent(
+            client_order_id="client-1",
+            symbol="BTC/USDT:USDT",
+            side=OrderSide.BUY,
+            order_type=OrderType.LIMIT,
+            amount=10.0,
+            price=100.0,
+            strategy_id="grid",
+            rests=True,
+            tag="1:L:100",
+        )
+        filled = exchange_order(status=status, executed_quantity=quantity)
+
+        await coordinator.adopt_prepared(intent, filled)
+        await coordinator.on_exchange_update(filled)
+
+        position = ledger.position("BTC/USDT:USDT", "grid")
+        assert position is not None
+        assert position.current_amount == pytest.approx(quantity)
+        assert len(position.orders) == 1
+    finally:
+        store.close()
+
+
 class FailingCancelSink(RecordingEventSink):
     async def emit(self, event) -> None:
         if event.kind is ExecutionEventKind.CANCEL_REQUESTED:
