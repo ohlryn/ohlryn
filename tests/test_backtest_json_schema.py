@@ -74,6 +74,27 @@ def test_published_v1_schemas_are_valid_draft_2020_12_resources() -> None:
         assert registry.contents(f"{SCHEMA_BASE_URI}{filename}") == _load_schema(filename)
 
 
+def test_schedule_schema_accepts_windows_and_file_reference_but_closes_reference_shape() -> None:
+    payload = json.loads((FIXTURE_ROOT / "valid" / "complete.json").read_text(encoding="utf-8"))
+    validator = Draft202012Validator(
+        _load_schema("complete-config.schema.json"), registry=_offline_registry()
+    )
+    strategy = payload["strategies"][0]
+    strategy["parameter_schedule"] = [
+        {
+            "start": "2026-01-01T00:00:00Z",
+            "end": "2026-02-01T00:00:00Z",
+            "params": {"fast": 5},
+            "source": "wfa",
+        }
+    ]
+    assert validator.is_valid(payload)
+    strategy["parameter_schedule"] = {"file": "source.schedule.json"}
+    assert validator.is_valid(payload)
+    strategy["parameter_schedule"] = {"path": "source.schedule.json"}
+    assert not validator.is_valid(payload)
+
+
 def test_the_schema_root_matches_the_one_config_authoring_surface() -> None:
     common = _load_schema("common.schema.json")
     profile_fields = common["$defs"]["profileFields"]

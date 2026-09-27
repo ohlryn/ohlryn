@@ -2091,14 +2091,10 @@ def _parse_utc_moment(value: str, *, label: str) -> datetime:
 def _load_spec(path: Path):
     from ohlryn.backtest._validation import SpecValidationError
     from ohlryn.backtest.engine.assembly import EngineAssemblyError
-    from ohlryn.config import load_backtest_spec
+    from ohlryn.config import load_backtest_spec_file
 
     try:
-        text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeError) as exc:
-        raise EngineAssemblyError(f"cannot read config {path}: {exc}") from exc
-    try:
-        return load_backtest_spec(text)
+        return load_backtest_spec_file(path)
     except SpecValidationError as exc:
         raise EngineAssemblyError(f"invalid backtest config: {exc}") from exc
 

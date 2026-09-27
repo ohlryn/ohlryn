@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, cast
 
 from ohlryn.backtest._validation import _require_mapping, _require_sequence
@@ -40,6 +43,7 @@ __all__ = [
     "MAX_INTEGER_DIGITS",
     "MAX_NESTING_DEPTH",
     "SCHEMA_VERSION",
+    "ResolvedBacktestDocument",
     "AccountSpec",
     "BacktestSpec",
     "CalendarKind",
@@ -60,8 +64,112 @@ __all__ = [
     "StrategyConfig",
     "TradingCalendarSpec",
     "load_backtest_spec",
+    "load_backtest_spec_file",
     "parse_jsonc",
+    "resolve_backtest_document",
 ]
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedBacktestDocument:
+    """A document with schedules inlined and each schedule's input receipt."""
+
+    document: dict[str, Any]
+    schedule_sources: dict[str, dict[str, str | None]]
+
+
+def resolve_backtest_document(path: Path, *, text: str | None = None) -> ResolvedBacktestDocument:
+    """Resolve schedule files relative to a backtest document's own path.
+
+    ``text`` lets a caller resolve an in-memory edit of the document at that
+    path, as a walk-forward search does for each candidate.
+    """
+
+    from ohlryn.backtest.engine.assembly import EngineAssemblyError, _require_schedule_shape
+
+    path = Path(path).resolve()
+    if text is None:
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as exc:
+            raise EngineAssemblyError(f"cannot read config {path}: {exc}") from exc
+    document = parse_jsonc(text)
+    if not isinstance(document, dict):
+        raise SpecValidationError("complete config must be an object")
+    strategies = document.get("strategies")
+    if not isinstance(strategies, list):
+        raise SpecValidationError("strategies must be an array")
+    default_path = path.with_name(f"{path.stem}.schedule.json")
+    default_exists = default_path.exists()
+    if default_exists and len(strategies) != 1:
+        raise EngineAssemblyError("a default parameter_schedule file requires one strategy")
+    sources: dict[str, dict[str, str | None]] = {}
+    resolved = []
+    for entry in strategies:
+        if not isinstance(entry, dict):
+            resolved.append(entry)
+            continue
+        strategy = dict(entry)
+        declared = strategy.get("parameter_schedule")
+        if "parameter_schedule" in strategy and default_exists and not isinstance(declared, dict):
+            raise EngineAssemblyError("inline parameter_schedule conflicts with default file")
+        source = "inline"
+        file_path: Path | None = None
+        if isinstance(declared, dict):
+            if (
+                set(declared) != {"file"}
+                or type(declared["file"]) is not str
+                or not declared["file"].strip()
+            ):
+                raise EngineAssemblyError(
+                    "parameter_schedule reference must be {'file': <relative path>}"
+                )
+            reference = Path(declared["file"])
+            if reference.is_absolute():
+                raise EngineAssemblyError(
+                    "parameter_schedule file must be relative to the document"
+                )
+            file_path = (path.parent / reference).resolve()
+            source = "file"
+        elif "parameter_schedule" not in strategy and default_exists:
+            file_path = default_path
+            source = "default_file"
+        if file_path is not None:
+            try:
+                raw = file_path.read_text(encoding="utf-8")
+                json.loads(raw)  # A schedule file is JSON, not JSONC.
+                declared = parse_jsonc(raw)  # Also reject duplicates and non-finite numbers.
+            except (OSError, UnicodeError, json.JSONDecodeError, SpecValidationError) as exc:
+                raise EngineAssemblyError(
+                    f"cannot read parameter_schedule file {file_path}: {exc}"
+                ) from exc
+            if not isinstance(declared, list):
+                raise EngineAssemblyError("parameter_schedule file must contain a JSON array")
+            strategy["parameter_schedule"] = declared
+        if "parameter_schedule" in strategy:
+            if declared is None:
+                raise EngineAssemblyError("parameter_schedule must be an array or file reference")
+            _require_schedule_shape(declared)
+            if declared:
+                content = json.dumps(
+                    declared, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+                )
+                sources[str(strategy.get("id"))] = {
+                    "source": source,
+                    "path": str(file_path) if file_path is not None else None,
+                    "content_hash": hashlib.sha256(content.encode("utf-8")).hexdigest(),
+                }
+        resolved.append(strategy)
+    document["strategies"] = resolved
+    return ResolvedBacktestDocument(document, sources)
+
+
+def load_backtest_spec_file(path: Path) -> BacktestSpec:
+    """Load a backtest document and resolve its schedule inputs together."""
+
+    resolved = resolve_backtest_document(path)
+    return _load_backtest_document(resolved.document, resolved.schedule_sources)
+
 
 _PROFILE_FIELDS = frozenset(
     {
@@ -141,6 +249,12 @@ def load_backtest_spec(text: str) -> BacktestSpec:
     """Load a complete backtest spec from one JSONC document."""
 
     config = _require_object(parse_jsonc(text), "complete config")
+    return _load_backtest_document(config, {})
+
+
+def _load_backtest_document(
+    config: dict[str, Any], schedule_sources: dict[str, dict[str, str | None]]
+) -> BacktestSpec:
     _validate_top_level_fields(config, _COMPLETE_FIELDS)
     _validate_schema_version(config.get("schema_version"))
     if "strategies" not in config:
@@ -160,6 +274,7 @@ def load_backtest_spec(text: str) -> BacktestSpec:
         strategies=tuple(
             _load_strategy_payload(strategy, "strategies item") for strategy in resolved_strategies
         ),
+        schedule_sources=schedule_sources,
         **cast(Any, payload),
     )
 

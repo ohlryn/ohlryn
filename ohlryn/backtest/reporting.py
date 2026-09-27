@@ -64,7 +64,12 @@ _V1_MANIFEST_KEYS = {
 # than emitting it empty. That is what keeps a run which never opened the axis
 # byte-identical to the same run before it existed, and it is why this key is
 # optional here instead of joining the closed set above.
-_V1_OPTIONAL_MANIFEST_KEYS = {"series_fingerprints", "backend", "build_attestation"}
+_V1_OPTIONAL_MANIFEST_KEYS = {
+    "series_fingerprints",
+    "backend",
+    "build_attestation",
+    "schedule_sources",
+}
 _BUILD_ATTESTATION_KEYS = {"capsule_digest", "git_ref", "wheel_sha256"}
 
 

@@ -30,6 +30,28 @@
       },
       "uniqueItems": true
     },
+    "parameterScheduleWindow": {
+      "type": "object",
+      "required": ["start", "end", "params"],
+      "properties": {
+        "start": {"$ref": "#/$defs/nonBlankString"},
+        "end": {"$ref": "#/$defs/nonBlankString"},
+        "params": {"$ref": "#/$defs/jsonObject"},
+        "source": {"enum": ["wfa", "prefix", "bridge", "carry_forward"]}
+      },
+      "additionalProperties": false
+    },
+    "parameterSchedule": {
+      "oneOf": [
+        {"type": "array", "items": {"$ref": "#/$defs/parameterScheduleWindow"}},
+        {
+          "type": "object",
+          "required": ["file"],
+          "properties": {"file": {"$ref": "#/$defs/nonBlankString"}},
+          "additionalProperties": false
+        }
+      ]
+    },
     "strategyPayload": {
       "type": "object",
       "properties": {
@@ -38,6 +60,9 @@
         },
         "instruments": {
           "$ref": "#/$defs/instrumentRegistry"
+        },
+        "parameter_schedule": {
+          "$ref": "#/$defs/parameterSchedule"
         }
       },
       "additionalProperties": true

@@ -310,6 +310,31 @@ class TestConfiguration:
                 config_root=_EXAMPLE,
             )
 
+    def test_searching_a_document_with_a_default_schedule_file_is_refused(
+        self, tmp_path: Path
+    ) -> None:
+        config_path = tmp_path / "search.jsonc"
+        (tmp_path / "search.schedule.json").write_text(
+            json.dumps(
+                [
+                    {
+                        "start": "2026-01-01T00:00:00Z",
+                        "end": "2026-04-01T00:00:00Z",
+                        "params": {"fast": 5},
+                    }
+                ]
+            ),
+            encoding="utf-8",
+        )
+
+        with pytest.raises(SpecValidationError, match="declares a parameter_schedule"):
+            search(
+                _spec(),
+                config_text=_config_text(),
+                config_root=_EXAMPLE,
+                config_path=config_path,
+            )
+
     def test_a_strategy_the_config_does_not_declare_is_refused(self) -> None:
         with pytest.raises(SpecValidationError, match="no strategy 'absent'"):
             search(

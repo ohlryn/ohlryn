@@ -107,9 +107,10 @@ _OPTIONAL_STRATEGY_FIELDS = frozenset(
         "execution_policy",
     }
 )
-# What one window of an inline schedule is. Nothing upstream declares this
-# field -- no schema, no specification type -- so it is held here or nowhere.
-_SCHEDULE_WINDOW_FIELDS = frozenset({"start", "end", "params"})
+# What one resolved schedule window is. The authoring schema describes it,
+# while assembly checks the runtime value after inline or file resolution.
+_SCHEDULE_WINDOW_FIELDS = frozenset({"start", "end", "params", "source"})
+_SCHEDULE_WINDOW_REQUIRED = frozenset({"start", "end", "params"})
 
 
 class EngineAssemblyError(ValueError):
@@ -420,6 +421,8 @@ def _strategy_payload(
     for instrument_id, override in (declared.get("pair_params") or {}).items():
         if not isinstance(override, Mapping):
             raise EngineAssemblyError(f"strategy pair_params for {instrument_id} must be an object")
+    if "parameter_schedule" in declared and declared["parameter_schedule"] is None:
+        raise EngineAssemblyError("strategy parameter_schedule must be a list of windows")
     _require_schedule_shape(declared.get("parameter_schedule"))
     weight = declared.get("capital_weight")
     if weight is not None and not _is_positive_number(weight):
@@ -501,11 +504,18 @@ def _require_schedule_shape(schedule: object) -> None:
                 f"{label} states {unread[0]!r}, which this runtime does not read; "
                 f"the canonical schedule document spells a window differently"
             )
-        missing = sorted(_SCHEDULE_WINDOW_FIELDS - set(window))
+        missing = sorted(_SCHEDULE_WINDOW_REQUIRED - set(window))
         if missing:
             raise EngineAssemblyError(f"{label} requires field: {missing[0]}")
         if not isinstance(window["params"], Mapping):
             raise EngineAssemblyError(f"{label} params must be an object")
+        if "source" in window and window["source"] not in {
+            "wfa",
+            "prefix",
+            "bridge",
+            "carry_forward",
+        }:
+            raise EngineAssemblyError(f"{label} source is unknown")
 
 
 def _is_positive_number(value: object) -> bool:
@@ -647,7 +657,12 @@ def _strategy_run(
         # The loop reads a schedule off the strategy instance, so it travels
         # with the rest of the injected parameters rather than through a
         # separate channel.
-        parameters["param_schedule"] = _plain(schedule)
+        # Window source is producer metadata; it cannot alter execution or the
+        # semantic schedule fingerprint.
+        parameters["param_schedule"] = [
+            {key: _plain(value) for key, value in window.items() if key != "source"}
+            for window in schedule
+        ]
     return StrategyRun(
         timeframe=payload["timeframe"],
         pairs=list(payload["instrument_ids"]),

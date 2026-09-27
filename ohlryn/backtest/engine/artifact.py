@@ -262,6 +262,7 @@ def _build_manifest(
             strategy_fingerprints=_strategy_fingerprints(engine),
             data_fingerprints=_data_fingerprints(engine, instrument_ids),
             schedule_fingerprints=_schedule_fingerprints(engine),
+            schedule_sources=_schedule_sources(spec),
             series_fingerprints=_series_fingerprints(engine),
             build_attestation=current_build_attestation(),
         )
@@ -701,6 +702,28 @@ def _schedule_fingerprints(engine: Backtester) -> dict[str, str]:
             digest.update(text.encode("utf-8"))
         fingerprints[strategy_id] = digest.hexdigest()
     return fingerprints
+
+
+def _schedule_sources(spec: BacktestSpec) -> dict[str, dict[str, str | None]]:
+    """Record where each resolved schedule came from, including inline ones."""
+
+    from ohlryn.backtest.engine.assembly import _plain
+
+    sources = {key: dict(value) for key, value in spec.schedule_sources.items()}
+    for strategy in spec.strategies:
+        payload = strategy.payload
+        schedule = payload.get("parameter_schedule")
+        if not schedule or payload["id"] in sources:
+            continue
+        content = json.dumps(
+            _plain(schedule), sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        )
+        sources[payload["id"]] = {
+            "source": "inline",
+            "path": None,
+            "content_hash": hashlib.sha256(content.encode("utf-8")).hexdigest(),
+        }
+    return sources
 
 
 def _canonical_schedule_text(schedule: Sequence[Mapping[str, Any]]) -> str:

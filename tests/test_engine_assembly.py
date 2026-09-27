@@ -8,11 +8,13 @@ document that says something this runtime cannot honour refused rather than run.
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pandas as pd
 import pytest
 
+from ohlryn.backtest.engine.artifact import build_engine_artifact
 from ohlryn.backtest.engine.assembly import (
     EngineAssemblyError,
     WorkspaceCatalog,
@@ -20,7 +22,12 @@ from ohlryn.backtest.engine.assembly import (
     load_workspace_catalog,
 )
 from ohlryn.backtest.spec import MarginPolicy
-from ohlryn.config import SpecValidationError, load_backtest_spec
+from ohlryn.config import (
+    SpecValidationError,
+    load_backtest_spec,
+    load_backtest_spec_file,
+    resolve_backtest_document,
+)
 
 _PAIR = "EXAMPLE/USDT"
 _STRATEGY = '''
@@ -991,6 +998,7 @@ def test_an_override_that_is_not_an_object_is_refused(workspace: Path, override:
         # A mapping and a string are both iterable, so a walk that only checked
         # each element would step through keys or characters and report on
         # "window 0" -- naming something the document does not contain.
+        (None, "parameter_schedule must be a list of windows"),
         ({"params": {"entry_on": 2}}, "parameter_schedule must be a list of windows"),
         ("every-hour", "parameter_schedule must be a list of windows"),
         (["nope"], "parameter_schedule window 0 must be an object"),
@@ -1061,10 +1069,9 @@ def test_a_declared_default_that_is_a_sequence_or_none_still_configures(
 def test_a_window_missing_or_exceeding_what_a_window_is_gets_refused(
     workspace: Path, window: dict, message: str
 ) -> None:
-    """Nothing upstream constrains this field, so it is refused here or nowhere.
+    """Assembly checks the runtime value even if a caller skips JSON Schema.
 
-    No schema declares `parameter_schedule` and the specification does not model
-    it, which leaves assembly the only gate. A window short of the fields that
+    The specification does not model the window fields. A window short of the fields that
     make it one reaches the loop and dies there on a `KeyError`, where the
     document that caused it is out of view.
 
@@ -1112,6 +1119,220 @@ def test_a_well_formed_schedule_still_assembles_and_runs(workspace: Path) -> Non
     # The last window holds past its end, so the value it put in effect is the
     # one the run finished on rather than the class default of 1.
     assert strategy.entry_on == 5
+
+
+def test_default_schedule_file_assembles_the_same_run_as_inline(workspace: Path) -> None:
+    windows = [
+        {"start": "2026-01-01T00:00:00Z", "end": "2026-01-01T03:00:00Z", "params": {"entry_on": 2}},
+        {"start": "2026-01-01T03:00:00Z", "end": "2026-01-01T06:00:00Z", "params": {"entry_on": 5}},
+    ]
+    inline = _spec_document()
+    inline["strategies"][0]["parameter_schedule"] = windows
+    expected = _build(workspace, inline)
+    expected.run()
+
+    document = _spec_document()
+    path = workspace / "config.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    (workspace / "config.schedule.json").write_text(json.dumps(windows), encoding="utf-8")
+    resolved = load_backtest_spec_file(path)
+    actual = build_engine(resolved, config_root=workspace)
+    actual.run()
+
+    assert resolved.fingerprint() == load_backtest_spec(json.dumps(inline)).fingerprint()
+    assert (
+        actual.strategy_map[(_PAIR, "example")].entry_on
+        == expected.strategy_map[(_PAIR, "example")].entry_on
+    )
+
+
+def test_inline_default_and_explicit_files_have_identical_run_results_and_schedule_identity(
+    workspace: Path,
+) -> None:
+    windows = [
+        {
+            "start": "2026-01-01T00:00:00Z",
+            "end": "2026-01-01T06:00:00Z",
+            "params": {
+                "entry_on": 2,
+                "enabled": True,
+                "threshold": 0.5,
+                "per_instrument": {"SEED/USDT": 1.25},
+                "indicator_param_keys": ["threshold"],
+            },
+            "source": "wfa",
+        }
+    ]
+    inline = _spec_document()
+    inline["strategies"][0]["parameter_schedule"] = windows
+    default = _spec_document()
+    follower = _spec_document()
+    follower["strategies"][0]["parameter_schedule"] = {"file": "config.schedule.json"}
+    (workspace / "config.schedule.json").write_text(json.dumps(windows), encoding="utf-8")
+    paths = []
+    for name, document in (("inline", inline), ("config", default), ("follower", follower)):
+        path = workspace / f"{name}.json"
+        path.write_text(json.dumps(document), encoding="utf-8")
+        paths.append(path)
+    resolved_values = resolve_backtest_document(paths[1]).document["strategies"][0][
+        "parameter_schedule"
+    ][0]["params"]
+    assert [
+        type(resolved_values[key])
+        for key in ("entry_on", "enabled", "threshold", "per_instrument", "indicator_param_keys")
+    ] == [int, bool, float, dict, list]
+
+    artifacts = []
+    for path in paths:
+        spec = load_backtest_spec_file(path)
+        engine = build_engine(spec, config_root=workspace)
+        engine.run()
+        artifacts.append(
+            build_engine_artifact(
+                engine,
+                spec=spec,
+                run_id="schedule-parity",
+                created_at=datetime(2026, 1, 2, tzinfo=UTC),
+            )
+        )
+
+    assert len({artifact.manifest.spec_fingerprint for artifact in artifacts}) == 1
+    assert (
+        len({tuple(artifact.manifest.schedule_fingerprints.items()) for artifact in artifacts}) == 1
+    )
+    assert all(artifact.trades.records == artifacts[0].trades.records for artifact in artifacts)
+    assert all(artifact.equity.records == artifacts[0].equity.records for artifact in artifacts)
+    assert [artifact.manifest.schedule_sources["example"]["source"] for artifact in artifacts] == [
+        "inline",
+        "default_file",
+        "file",
+    ]
+    assert (
+        len(
+            {
+                artifact.manifest.schedule_sources["example"]["content_hash"]
+                for artifact in artifacts
+            }
+        )
+        == 1
+    )
+    assert artifacts[0].manifest.schedule_sources["example"]["path"] is None
+    assert all(
+        artifact.manifest.schedule_sources["example"]["path"]
+        == str(workspace / "config.schedule.json")
+        for artifact in artifacts[1:]
+    )
+
+
+def test_committed_file_schedule_example_matches_an_inline_run() -> None:
+    root = Path(__file__).parents[1] / "examples" / "schedule-file-reference"
+    document = json.loads((root / "source.json").read_text(encoding="utf-8"))
+    windows = json.loads((root / "source.schedule.json").read_text(encoding="utf-8"))
+    document["strategies"][0]["parameter_schedule"] = windows
+    resolved = resolve_backtest_document(root / "source.json")
+    assert resolved.document["strategies"][0]["parameter_schedule"] == windows
+    assert resolved.schedule_sources["crossover-spot"]["source"] == "default_file"
+    specs = [
+        load_backtest_spec(json.dumps(document)),
+        load_backtest_spec_file(root / "source.json"),
+        load_backtest_spec_file(root / "follower.json"),
+    ]
+    artifacts = []
+    for spec in specs:
+        engine = build_engine(spec, config_root=root)
+        engine.run()
+        artifacts.append(
+            build_engine_artifact(
+                engine,
+                spec=spec,
+                run_id="file-example",
+                created_at=datetime(2026, 7, 1, tzinfo=UTC),
+            )
+        )
+
+    assert artifacts[0].trades.records
+    assert all(artifact.trades.records == artifacts[0].trades.records for artifact in artifacts)
+    assert all(artifact.equity.records == artifacts[0].equity.records for artifact in artifacts)
+    assert (
+        len({artifact.manifest.schedule_fingerprints["crossover-spot"] for artifact in artifacts})
+        == 1
+    )
+
+
+@pytest.mark.parametrize(
+    ("declaration", "file_text", "message"),
+    [
+        ({"file": "missing.json"}, None, "cannot read parameter_schedule file"),
+        ({"file": "windows.json"}, "{broken", "cannot read parameter_schedule file"),
+        ({"file": "windows.json"}, "null", "must contain a JSON array"),
+        ({"file": "windows.json"}, '[{"start": "2026-01-01"}]', "requires field"),
+        ({"path": "windows.json"}, None, "reference must"),
+    ],
+)
+def test_invalid_schedule_file_reference_is_refused_before_assembly(
+    workspace: Path, declaration: dict, file_text: str | None, message: str
+) -> None:
+    document = _spec_document()
+    document["strategies"][0]["parameter_schedule"] = declaration
+    path = workspace / "config.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    if file_text is not None:
+        (workspace / "windows.json").write_text(file_text, encoding="utf-8")
+
+    with pytest.raises(EngineAssemblyError, match=message):
+        load_backtest_spec_file(path)
+
+
+def test_inline_schedule_conflicts_with_adjacent_default_file(workspace: Path) -> None:
+    document = _spec_document()
+    document["strategies"][0]["parameter_schedule"] = [_window(entry_on=2)]
+    path = workspace / "config.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    (workspace / "config.schedule.json").write_text("[]", encoding="utf-8")
+
+    with pytest.raises(EngineAssemblyError, match="conflicts with default file"):
+        load_backtest_spec_file(path)
+
+
+def test_explicit_reference_selects_its_file_even_when_a_default_exists(workspace: Path) -> None:
+    document = _spec_document()
+    document["strategies"][0]["parameter_schedule"] = {"file": "chosen.json"}
+    path = workspace / "config.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    (workspace / "config.schedule.json").write_text(json.dumps([_window(entry_on=2)]))
+    (workspace / "chosen.json").write_text(json.dumps([_window(entry_on=5)]))
+
+    spec = load_backtest_spec_file(path)
+    engine = build_engine(spec, config_root=workspace)
+
+    assert engine.strategy_map[(_PAIR, "example")].param_schedule[0]["params"]["entry_on"] == 5
+    assert spec.schedule_sources["example"]["source"] == "file"
+
+
+def test_default_schedule_file_is_refused_for_multiple_strategies(workspace: Path) -> None:
+    document = _spec_document()
+    document["strategies"].append({**document["strategies"][0], "id": "second"})
+    path = workspace / "config.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    (workspace / "config.schedule.json").write_text("[]", encoding="utf-8")
+
+    with pytest.raises(EngineAssemblyError, match="requires one strategy"):
+        load_backtest_spec_file(path)
+
+
+def test_multiple_strategies_can_each_name_a_schedule_file(workspace: Path) -> None:
+    document = _spec_document()
+    document["strategies"][0]["parameter_schedule"] = {"file": "shared.json"}
+    document["strategies"].append({**document["strategies"][0], "id": "second"})
+    path = workspace / "config.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    (workspace / "shared.json").write_text(json.dumps([_window(entry_on=2)]), encoding="utf-8")
+
+    spec = load_backtest_spec_file(path)
+    engine = build_engine(spec, config_root=workspace)
+
+    assert set(spec.schedule_sources) == {"example", "second"}
+    assert len(engine.strategy_map) == 2
 
 
 _CONTRACTED_STRATEGY = '''

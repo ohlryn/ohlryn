@@ -1,0 +1,47 @@
+{
+  "schema_version": 1,
+  "account": {
+    "settlement_currency": "USDT",
+    "initial_cash": 20000,
+    "margin": {
+      "policy": "cross",
+      "max_leverage": 2,
+      "short_enabled": false
+    }
+  },
+  "cost_model": {
+    "commission": 0.0006,
+    "slippage": 0.0002,
+    "funding": true
+  },
+  "execution_policy": {
+    "event_order": "candle_event_order_v1"
+  },
+  "mark_policy": "position_worst",
+  "liquidation_policy": 0.005,
+  "data": {
+    "dir": "../guide-walkthrough/data",
+    "exchange": "demo-venue",
+    "market_type": "crypto"
+  },
+  "workspace": {
+    "source": "external",
+    "path": "../guide-walkthrough/workspace"
+  },
+  "strategies": [
+    {
+      "id": "crossover-spot",
+      "class_name": "CrossoverStrategy",
+      "instruments": [
+        "DEMO/USDT"
+      ],
+      "timeframe": "1d",
+      "calendar": "always_open",
+      "strategy_params": {
+        "fast": 10,
+        "slow": 40,
+        "stake_amount": 4000.0
+      }
+    }
+  ]
+}

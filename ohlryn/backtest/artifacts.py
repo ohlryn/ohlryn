@@ -151,6 +151,9 @@ class RunManifest:
     # attest a run whose parameters it cannot reconstruct. Only scheduled
     # strategies appear here; an unscheduled run carries an empty mapping.
     schedule_fingerprints: Mapping[str, str] = field(default_factory=dict)
+    # The file location is provenance, while schedule_fingerprints identify the
+    # values actually used. This optional receipt leaves older manifests valid.
+    schedule_sources: Mapping[str, Mapping[str, str | None]] = field(default_factory=dict)
     # Non-price series are an optional axis, so only a run that declared one
     # carries provenance for it. The serialized manifest omits the field
     # entirely when this is empty, which is what keeps a run that never opened
@@ -192,6 +195,31 @@ class RunManifest:
             self.schedule_fingerprints,
             "run manifest schedule_fingerprints",
         )
+        schedule_sources = _freeze_json(self.schedule_sources, "run manifest schedule_sources")
+        if not isinstance(schedule_sources, Mapping):
+            raise SpecValidationError("run manifest schedule_sources must be an object")
+        if not set(schedule_sources) <= set(schedule_fingerprints):
+            raise SpecValidationError(
+                "run manifest schedule_sources keys must name scheduled strategies"
+            )
+        for source in schedule_sources.values():
+            if not isinstance(source, Mapping) or set(source) != {"source", "path", "content_hash"}:
+                raise SpecValidationError(
+                    "run manifest schedule source must contain source, path and content_hash"
+                )
+            if source["source"] not in {"inline", "default_file", "file"}:
+                raise SpecValidationError("run manifest schedule source is unknown")
+            if source["path"] is not None and type(source["path"]) is not str:
+                raise SpecValidationError("run manifest schedule source path must be text or null")
+            digest = source["content_hash"]
+            if (
+                type(digest) is not str
+                or len(digest) != 64
+                or any(c not in "0123456789abcdef" for c in digest)
+            ):
+                raise SpecValidationError(
+                    "run manifest schedule source content_hash must be sha256"
+                )
         series_fingerprints = _copy_fingerprint_mapping(
             self.series_fingerprints,
             "run manifest series_fingerprints",
@@ -209,6 +237,7 @@ class RunManifest:
         object.__setattr__(self, "strategy_fingerprints", strategy_fingerprints)
         object.__setattr__(self, "data_fingerprints", data_fingerprints)
         object.__setattr__(self, "schedule_fingerprints", schedule_fingerprints)
+        object.__setattr__(self, "schedule_sources", schedule_sources)
         object.__setattr__(self, "series_fingerprints", series_fingerprints)
         object.__setattr__(self, "spec_fingerprint", spec.fingerprint())
         # Asked of the spec once, here, and written into the artifact. The
@@ -338,6 +367,11 @@ class RunArtifact:
             "data_fingerprints": _thaw_json(self.manifest.data_fingerprints),
             "schedule_fingerprints": _thaw_json(self.manifest.schedule_fingerprints),
             **(
+                {"schedule_sources": _thaw_json(self.manifest.schedule_sources)}
+                if self.manifest.schedule_sources
+                else {}
+            ),
+            **(
                 {
                     "backend": {
                         "name": self.manifest.backend.name,
@@ -454,6 +488,7 @@ def _copy_manifest(value: RunManifest) -> RunManifest:
         strategy_fingerprints=value.strategy_fingerprints,
         data_fingerprints=value.data_fingerprints,
         schedule_fingerprints=value.schedule_fingerprints,
+        schedule_sources=value.schedule_sources,
         series_fingerprints=value.series_fingerprints,
         backend=value.backend,
         build_attestation=value.build_attestation,

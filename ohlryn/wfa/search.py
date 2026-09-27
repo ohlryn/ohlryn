@@ -148,6 +148,7 @@ def search(
     *,
     config_text: str,
     config_root: Path,
+    config_path: Path | None = None,
     workers: int = 1,
     chunk_size: int = DEFAULT_CHUNK_SIZE,
     evaluate: FitnessFunction | None = None,
@@ -161,6 +162,9 @@ def search(
             own right rather than a patched object.
         config_root: the directory that document's relative locations resolve
             against.
+        config_path: the document path, needed to discover its adjacent default
+            schedule file. When supplied, preflight uses the public document
+            resolver and refuses a search that would consume a schedule.
         workers: how many processes evaluate candidates at once. One runs them
             in this process, which is what a small search or a debugging session
             wants.
@@ -176,7 +180,7 @@ def search(
         raise SpecValidationError("walk-forward search needs at least one worker")
     if evaluate is None:
         _require_importable_caller(workers)
-    _preflight(config_text, spec)
+    _preflight(config_text, spec, config_path=config_path)
     candidates = expand(spec.space)
     outcomes: list[WindowOutcome] = []
     for window in generate_windows(spec.windows):
@@ -222,7 +226,9 @@ def search(
     return SearchResult(outcomes=tuple(outcomes))
 
 
-def _preflight(config_text: str, spec: WalkForwardSearchSpec) -> None:
+def _preflight(
+    config_text: str, spec: WalkForwardSearchSpec, *, config_path: Path | None = None
+) -> None:
     """Refuse a configuration the search cannot answer for, before any run.
 
     **One strategy.** A run settles every strategy through one account, and a
@@ -237,14 +243,22 @@ def _preflight(config_text: str, spec: WalkForwardSearchSpec) -> None:
     twenty-fourth of what it says it does.
     """
 
-    from ohlryn.config import parse_jsonc
+    from ohlryn.config import parse_jsonc, resolve_backtest_document
 
-    document = parse_jsonc(config_text)
+    document = (
+        resolve_backtest_document(config_path, text=config_text).document
+        if config_path is not None
+        else parse_jsonc(config_text)
+    )
     if not isinstance(document, dict):
         raise SpecValidationError("walk-forward search config must be a JSON object")
     strategies = document.get("strategies")
     if not isinstance(strategies, list) or not strategies:
         raise SpecValidationError("walk-forward search config must declare strategies")
+    if any(entry.get("parameter_schedule") for entry in strategies):
+        raise SpecValidationError(
+            "walk-forward search cannot search a strategy that declares a parameter_schedule"
+        )
     if len(strategies) > 1:
         others = sorted(
             str(entry.get("id")) for entry in strategies if entry.get("id") != spec.strategy_id

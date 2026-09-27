@@ -494,6 +494,11 @@ class BacktestSpec:
     calendar: TradingCalendarSpec | Mapping[str, Any] | str = "always_open"
     data: Mapping[str, Any] = field(default_factory=_empty_mapping)
     workspace: Mapping[str, Any] = field(default_factory=_empty_mapping)
+    # Document provenance is separate from the resolved run specification: it
+    # must not change the spec fingerprint when the schedule values are equal.
+    schedule_sources: Mapping[str, Mapping[str, str | None]] = field(
+        default_factory=_empty_mapping, compare=False, repr=False
+    )
 
     def __post_init__(self) -> None:
         _validate_schema_version(self.schema_version)
@@ -551,6 +556,7 @@ class BacktestSpec:
         for name in _OPAQUE_PROFILE_FIELDS:
             value = _require_mapping(getattr(self, name), name)
             object.__setattr__(self, name, _freeze_mapping(value))
+        object.__setattr__(self, "schedule_sources", _freeze_mapping(self.schedule_sources))
         self._canonical_snapshot()
 
     def fingerprint(self) -> str:
@@ -571,7 +577,7 @@ class BacktestSpec:
     def copy(self) -> BacktestSpec:
         """Rehydrate an exact detached copy from this spec's owned snapshot schema."""
 
-        return BacktestSpec(**self.snapshot())
+        return BacktestSpec(**self.snapshot(), schedule_sources=self.schedule_sources)
 
     @property
     def reporting_currency(self) -> str:
