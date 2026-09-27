@@ -13,7 +13,12 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from ohlryn.backtest.engine.assembly import EngineAssemblyError, build_engine
+from ohlryn.backtest.engine.assembly import (
+    EngineAssemblyError,
+    WorkspaceCatalog,
+    build_engine,
+    load_workspace_catalog,
+)
 from ohlryn.backtest.spec import MarginPolicy
 from ohlryn.config import SpecValidationError, load_backtest_spec
 
@@ -1321,3 +1326,113 @@ def test_strategies_on_different_instruments_may_state_different_sessions(
     sessions = engine.pair_session_map
     assert sessions[first["instruments"][0]["id"]] == "always_open"
     assert sessions["ETH/USDT:USDT"] == "us_rth"
+
+
+def _build_from(root: Path, document: dict, **options):
+    path = root / "config.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    spec = load_backtest_spec(path.read_text(encoding="utf-8"))
+    return build_engine(spec, config_root=root, **options)
+
+
+def test_a_run_from_a_loaded_catalog_is_the_run_from_the_workspace(workspace: Path) -> None:
+    document = _shorting(_spec_document())
+    document["account"]["margin"]["short_enabled"] = True
+    catalog = load_workspace_catalog(workspace / "workspace")
+
+    loaded_trades, loaded_curve = _build_from(workspace, document).run()
+    injected_trades, injected_curve = _build_from(
+        workspace, document, strategy_catalog=catalog
+    ).run()
+    again_trades, again_curve = _build_from(workspace, document, strategy_catalog=catalog).run()
+
+    assert loaded_trades, "the run must trade for the comparison to mean anything"
+    assert injected_trades == loaded_trades
+    assert again_trades == loaded_trades
+    pd.testing.assert_frame_equal(injected_curve, loaded_curve)
+    pd.testing.assert_frame_equal(again_curve, loaded_curve)
+
+
+def test_a_loaded_catalog_is_not_loaded_again(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ohlryn.strategy import StrategyLoader
+
+    catalog = load_workspace_catalog(workspace / "workspace")
+
+    def refuse(*_args, **_kwargs):
+        raise AssertionError("the workspace was loaded again")
+
+    monkeypatch.setattr(StrategyLoader, "load", refuse)
+    engine = _build_from(workspace, _spec_document(), strategy_catalog=catalog)
+
+    assert list(engine.strategy_map) == [(_PAIR, "example")]
+
+
+def test_a_catalog_follows_the_workspace_a_run_is_pointed_at(
+    workspace: Path, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    moved = tmp_path_factory.mktemp("moved") / "workspace"
+    (moved / "strategies").mkdir(parents=True)
+    (moved / "strategies" / "example.py").write_text(_STRATEGY, encoding="utf-8")
+    catalog = load_workspace_catalog(moved)
+
+    with pytest.raises(EngineAssemblyError, match="loaded from"):
+        _build_from(workspace, _spec_document(), strategy_catalog=catalog)
+    engine = _build_from(
+        workspace, _spec_document(), workspace_path=moved, strategy_catalog=catalog
+    )
+    assert list(engine.strategy_map) == [(_PAIR, "example")]
+
+
+def test_a_catalog_is_matched_to_the_workspace_by_where_it_resolves(workspace: Path) -> None:
+    # Both spellings name one directory; neither side may be compared as text.
+    document = _spec_document()
+    document["workspace"]["path"] = "data/../workspace"
+    catalog = load_workspace_catalog(workspace / "workspace" / "strategies" / "..")
+
+    engine = _build_from(workspace, document, strategy_catalog=catalog)
+    overridden = _build_from(
+        workspace,
+        _spec_document(),
+        workspace_path=workspace / "data" / ".." / "workspace",
+        strategy_catalog=catalog,
+    )
+
+    assert list(engine.strategy_map) == [(_PAIR, "example")]
+    assert list(overridden.strategy_map) == [(_PAIR, "example")]
+
+
+def test_only_a_catalog_the_loader_built_is_accepted(workspace: Path) -> None:
+    catalog = load_workspace_catalog(workspace / "workspace")
+
+    with pytest.raises(EngineAssemblyError, match="load_workspace_catalog"):
+        _build_from(workspace, _spec_document(), strategy_catalog=catalog.catalog)
+
+
+def test_a_broken_source_is_refused_the_same_way_with_a_catalog(workspace: Path) -> None:
+    (workspace / "workspace" / "strategies" / "broken.py").write_text(
+        "raise RuntimeError('not a strategy')\n", encoding="utf-8"
+    )
+    catalog = load_workspace_catalog(workspace / "workspace")
+
+    with pytest.raises(EngineAssemblyError) as loaded:
+        _build_from(workspace, _spec_document())
+    with pytest.raises(EngineAssemblyError) as injected:
+        _build_from(workspace, _spec_document(), strategy_catalog=catalog)
+
+    assert "every strategy source must load cleanly" in str(loaded.value)
+    assert str(injected.value) == str(loaded.value)
+
+
+def test_a_workspace_that_cannot_be_read_fails_to_load_as_a_catalog(tmp_path: Path) -> None:
+    with pytest.raises(EngineAssemblyError, match="strategy load failed"):
+        load_workspace_catalog(tmp_path / "missing")
+
+
+def test_a_catalog_records_the_workspace_it_was_read_from(workspace: Path) -> None:
+    catalog = load_workspace_catalog(workspace / "workspace")
+
+    assert type(catalog) is WorkspaceCatalog
+    assert catalog.workspace == (workspace / "workspace").resolve()
+    assert "ExampleStrategy" in catalog.catalog.names

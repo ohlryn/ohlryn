@@ -22,11 +22,15 @@ from datetime import datetime
 from typing import cast
 
 import numpy as np
+import numpy.typing as npt
 
 from ohlryn.backtest.reporting import (
+    _EPOCH,
+    _MICROSECOND,
     CanonicalReportModel,
     DatasetAvailability,
     DatasetState,
+    EquityColumns,
     EquityPoint,
     GenericReport,
     ReportDefinition,
@@ -208,12 +212,10 @@ def _build_generic_summary_metrics(
     if first.equity <= 0:
         raise SpecValidationError("generic summary requires a positive first equity observation")
     roi = _round_metric(((last.equity / first.equity) - 1) * 100)
-    peak = float(first.equity)
-    minimum_drawdown = 0.0
-    for point in model.equity:
-        value = float(point.equity)
-        peak = max(peak, value)
-        minimum_drawdown = min(minimum_drawdown, ((value / peak) - 1) * 100)
+    equity = model.equity_columns().equity
+    with np.errstate(over="ignore"):
+        drawdowns = ((equity / np.maximum.accumulate(equity)) - 1) * 100
+    minimum_drawdown = min(0.0, float(drawdowns.min()))
 
     return {
         "period_start": _available(_format_utc(first.timestamp), "utc_timestamp"),
@@ -383,7 +385,8 @@ def _build_growth_profile_metrics(
         # against zero.
         return _declined(_GROWTH_PROFILE_METRIC_NAMES, _NON_POSITIVE_FIRST_EQUITY_REASON)
 
-    monthly = _monthly_growth(equity)
+    columns = model.equity_columns()
+    monthly = _monthly_growth(columns)
     if monthly is None:
         # Growth out of a wiped-out account has no finite factor, so every
         # metric here would be built on one undefined step. Nothing in this
@@ -398,7 +401,7 @@ def _build_growth_profile_metrics(
         return _declined(_GROWTH_PROFILE_METRIC_NAMES, _UNREPRESENTABLE_GROWTH_REASON)
     return {
         "cagr": _cagr(equity),
-        "max_underwater_days": _max_underwater_days(equity),
+        "max_underwater_days": _max_underwater_days(columns),
         "monthly_returns": _period_returns(
             (f"{year:04d}-{month:02d}", value) for (year, month), value in monthly
         ),
@@ -457,30 +460,42 @@ def _cagr(equity: Sequence[EquityPoint]) -> ReportMetric:
     return _available(_round_metric((math.exp(log_growth) - 1) * 100), "percent")
 
 
-def _max_underwater_days(equity: Sequence[EquityPoint]) -> ReportMetric:
+def _max_underwater_days(equity: EquityColumns) -> ReportMetric:
     """Longest stretch that never recovered the running high, in days.
 
     A run that ends below its own peak counts the unrecovered tail, because the
     recovery that would have closed the stretch never happened.
+
+    Each mark is measured from the latest mark at or before it that stood at
+    its running high. The first mark always does, so every mark has one.
     """
 
-    peak = float(equity[0].equity)
-    peak_time = equity[0].timestamp
-    longest = 0.0
-    for point in equity:
-        value = float(point.equity)
-        peak = max(peak, value)
-        if (value - peak) / peak >= -_PEAK_RECOGNITION_TOLERANCE:
-            peak_time = point.timestamp
-        longest = max(
-            longest,
-            (point.timestamp - peak_time).total_seconds() / _SECONDS_PER_DAY,
-        )
-    return _available(_round_metric(longest), "days")
+    values = equity.equity
+    peaks = np.maximum.accumulate(values)
+    with np.errstate(over="ignore"):
+        recognized = (values - peaks) / peaks >= -_PEAK_RECOGNITION_TOLERANCE
+    positions = np.arange(values.size)
+    last_peak = np.maximum.accumulate(np.where(recognized, positions, 0))
+    instants = equity.timestamps.view(np.int64)
+    underwater = _elapsed_seconds(instants - instants[last_peak]) / _SECONDS_PER_DAY
+    return _available(_round_metric(max(0.0, float(underwater.max()))), "days")
+
+
+def _elapsed_seconds(microseconds: npt.NDArray[np.int64]) -> npt.NDArray[np.float64]:
+    """Seconds in each microsecond count, rounded as ``timedelta.total_seconds`` rounds.
+
+    Both divide the exact count by a million once. Converting the count to a
+    float first is exact below 2**53 microseconds -- some 285 years -- so only
+    a longer span needs the integer division.
+    """
+
+    if microseconds.size and int(np.abs(microseconds).max()) >= 2**53:
+        return np.array([count / 1_000_000 for count in microseconds.tolist()])
+    return microseconds / 1_000_000
 
 
 def _monthly_growth(
-    equity: Sequence[EquityPoint],
+    equity: EquityColumns,
 ) -> tuple[tuple[tuple[int, int], float], ...] | None:
     """Compound each calendar month's mark-to-mark returns, gaps included.
 
@@ -488,32 +503,62 @@ def _monthly_growth(
     simply did not move where nobody looked. Returning it as `0` keeps the
     series contiguous so that compounding it into a year needs no gap handling.
 
+    Each step belongs to the month of the mark it ends at, and a month's steps
+    compound in the order they were observed. Floating-point products depend
+    on their order, so the month's factor is a running product rather than a
+    reduction free to regroup it.
+
     Returns `None` when one step has no finite growth factor, which is only
     possible when equity leaves zero.
     """
 
-    factors: dict[tuple[int, int], float] = {}
-    previous: float | None = None
-    for point in equity:
-        month = (point.timestamp.year, point.timestamp.month)
-        factors.setdefault(month, 1.0)
-        if previous == 0 and point.equity != 0:
-            return None
-        # A previous mark of zero falls through: an account that stayed wiped
+    values = equity.equity
+    previous, current = values[:-1], values[1:]
+    if np.any((previous == 0) & (current != 0)):
+        return None
+    with np.errstate(over="ignore", invalid="ignore"):
+        # A previous mark of zero is a flat step: an account that stayed wiped
         # out did not move, so the step is a flat 0% rather than a ratio that
-        # does not exist.
-        if previous:
-            # `1 + (r - 1)` is not `r` in binary floating point — the two can
-            # differ in the last bit, and the reported return is `r - 1`. This
-            # slice is verified against a consumer that computes the return
-            # first and compounds `1 + return`, so the round trip through the
-            # return is load-bearing, not redundant.
-            factors[month] *= 1.0 + ((point.equity / previous) - 1.0)
-        previous = float(point.equity)
+        # does not exist. Its ratio of 1 compounds as exactly nothing.
+        ratios = np.divide(current, previous, out=np.ones_like(current), where=previous != 0)
+        # `1 + (r - 1)` is not `r` in binary floating point — the two can
+        # differ in the last bit, and the reported return is `r - 1`. This
+        # slice is verified against a consumer that computes the return first
+        # and compounds `1 + return`, so the round trip through the return is
+        # load-bearing, not redundant.
+        steps = 1.0 + (ratios - 1.0)
+        months = _month_indices(equity)
+        # Grouped by a stable sort, which keeps each month's steps in the order
+        # they were observed even where the marks themselves are not ordered.
+        order = np.argsort(months[1:], kind="stable")
+        step_months = months[1:][order]
+        starts = np.flatnonzero(np.diff(step_months, prepend=step_months[:1] - 1))
+        factors = {
+            int(step_months[start]): float(np.multiply.accumulate(group)[-1])
+            for start, group in zip(starts, np.split(steps[order], starts[1:]), strict=False)
+            if group.size
+        }
 
-    first = (equity[0].timestamp.year, equity[0].timestamp.month)
-    last = (equity[-1].timestamp.year, equity[-1].timestamp.month)
-    return tuple((month, factors.get(month, 1.0) - 1.0) for month in _calendar_months(first, last))
+    first, last = _year_month(int(months[0])), _year_month(int(months[-1]))
+    return tuple(
+        (month, factors.get(_month_index(month), 1.0) - 1.0)
+        for month in _calendar_months(first, last)
+    )
+
+
+def _month_indices(equity: EquityColumns) -> npt.NDArray[np.int64]:
+    """Calendar month of each mark, counted from January 1970."""
+
+    return equity.timestamps.astype("datetime64[M]").view(np.int64)
+
+
+def _year_month(index: int) -> tuple[int, int]:
+    year, month = divmod(index, 12)
+    return 1970 + year, month + 1
+
+
+def _month_index(month: tuple[int, int]) -> int:
+    return (month[0] - 1970) * 12 + month[1] - 1
 
 
 def _calendar_months(
@@ -604,33 +649,37 @@ def _entry_equity_returns(model: CanonicalReportModel) -> Iterable[float]:
     and the win rate toward a trade nobody could have taken.
     """
 
-    timestamps = [point.timestamp for point in model.equity]
+    equity = model.equity_columns()
+    marks_at = _marks_at_or_before(equity)
     for trade in model.trades:
         if trade.gross_pnl is None or trade.opened_at is None:
             continue
-        entry_equity = _equity_at(model.equity, timestamps, trade.opened_at)
+        # Equity as of the entry: the mark at or before it, else the opening
+        # mark. A trade may open before the first observed mark — in a warmup
+        # window, or when the marks start late. Attributing it to the opening
+        # capital keeps it scored instead of silently dropping it.
+        index = marks_at((trade.opened_at - _EPOCH) // _MICROSECOND) - 1
+        entry_equity = float(equity.equity[max(index, 0)])
         if entry_equity == 0:
             continue
         yield trade.gross_pnl / entry_equity
 
 
-def _equity_at(
-    equity: Sequence[EquityPoint],
-    timestamps: Sequence[datetime],
-    moment: datetime,
-) -> float:
-    """Equity as of one moment: the mark at or before it, else the opening mark.
-
-    A trade may open before the first observed mark — in a warmup window, or
-    when the marks start late. Attributing it to the opening capital keeps it
-    scored instead of silently dropping it.
+def _marks_at_or_before(equity: EquityColumns) -> Callable[[int], int]:
+    """Count the marks at or before an instant, the way a bisection counts them.
 
     The binary search assumes ordered marks, which the artifact reader
-    enforces. A projection that skips the reader owes the caller that ordering.
+    enforces. A projection that skips the reader owes the caller that ordering,
+    and over marks it did not order a bisection still lands somewhere definite:
+    the report keeps that answer rather than a different one from another
+    search, so only ordered marks take the array search.
     """
 
-    index = bisect_right(timestamps, moment) - 1
-    return float(equity[index].equity if index >= 0 else equity[0].equity)
+    instants = equity.timestamps.view(np.int64)
+    if bool(np.all(instants[1:] >= instants[:-1])):
+        return lambda instant: int(np.searchsorted(instants, instant, side="right"))
+    ordered_as_given = instants.tolist()
+    return lambda instant: bisect_right(ordered_as_given, instant)
 
 
 _GROSS_ATTRIBUTION_METRIC_NAMES = ("instrument_stats", "strategy_stats")
@@ -880,12 +929,12 @@ def _build_drawdown_profile_metrics(
     )
     if declined is not None:
         return declined
-    equity = model.equity
-    realized = [point.realized_equity for point in equity]
+    equity = model.equity_columns()
+    realized = equity.realized_equity
     return {
         "intrabar_mdd": _marked_drawdown(
-            peaks=[point.equity for point in equity],
-            marks=[point.min_equity for point in equity],
+            peaks=equity.equity,
+            marks=equity.min_equity,
             missing_reason=_NO_INTRABAR_MARK_REASON,
             non_positive_peak_reason=_NON_POSITIVE_FIRST_EQUITY_REASON,
         ),
@@ -900,35 +949,32 @@ def _build_drawdown_profile_metrics(
 
 def _marked_drawdown(
     *,
-    peaks: Sequence[int | float | None],
-    marks: Sequence[int | float | None],
+    peaks: npt.NDArray[np.float64] | None,
+    marks: npt.NDArray[np.float64] | None,
     missing_reason: str,
     non_positive_peak_reason: str,
 ) -> ReportMetric:
     """Worst signed decline of one marked series below the running peak of another.
 
-    A single missing observation declines the whole metric. Skipping it instead
-    would splice two different marking bases into one series and report the
-    deepest point of a curve that was never observed.
+    A single missing observation declines the whole metric -- a column that
+    lacks one is absent. Skipping it instead would splice two different marking
+    bases into one series and report the deepest point of a curve that was
+    never observed.
 
     Assumes at least one observation, which every caller reaches through
     `_declined_inputs` and its empty-equity check.
     """
 
-    if any(value is None for value in (*peaks, *marks)):
+    if peaks is None or marks is None:
         return _unavailable(missing_reason)
-    first_peak = cast(int | float, peaks[0])
-    if first_peak <= 0:
+    if peaks[0] <= 0:
         # The running peak never falls below the first observation, so a
         # non-positive opening level is the one case where the ratio below has
         # no denominator to divide by.
         return _unavailable(non_positive_peak_reason)
-    peak = float(first_peak)
-    worst = ((float(cast(int | float, marks[0])) / peak) - 1) * 100
-    for peak_value, mark in zip(peaks[1:], marks[1:], strict=True):
-        peak = max(peak, float(cast(int | float, peak_value)))
-        worst = min(worst, ((float(cast(int | float, mark)) / peak) - 1) * 100)
-    return _available(_round_metric(worst), "percent")
+    with np.errstate(over="ignore"):
+        drawdowns = ((marks / np.maximum.accumulate(peaks)) - 1) * 100
+    return _available(_round_metric(float(drawdowns.min())), "percent")
 
 
 _ANNUAL_DRAWDOWN_PROFILE_METRIC_NAMES = (
@@ -960,24 +1006,26 @@ def _build_annual_drawdown_profile_metrics(
     )
     if declined is not None:
         return declined
+    equity = model.equity_columns()
+    years = [str(year) for year in (_month_indices(equity) // 12 + 1970).tolist()]
     return {
         "annual_mtm_drawdown": _annual_compounded_drawdown(
-            model.equity,
-            lambda point: point.equity,
+            years,
+            equity.equity,
             _EMPTY_EQUITY_REASON,
         ),
-        "annual_intrabar_drawdown": _annual_marked_drawdown(model.equity),
+        "annual_intrabar_drawdown": _annual_marked_drawdown(years, equity),
         "annual_realized_drawdown": _annual_compounded_drawdown(
-            model.equity,
-            lambda point: point.realized_equity,
+            years,
+            equity.realized_equity,
             _NO_REALIZED_EQUITY_REASON,
         ),
     }
 
 
 def _annual_compounded_drawdown(
-    equity: Sequence[EquityPoint],
-    mark: Callable[[EquityPoint], int | float | None],
+    years: Sequence[str],
+    marks: npt.NDArray[np.float64] | None,
     missing_reason: str,
 ) -> ReportMetric:
     """Worst decline inside each year, off a path compounded within that year.
@@ -1002,16 +1050,13 @@ def _annual_compounded_drawdown(
     that goes negative later. Per year, only the year that does so is lost.
     """
 
+    if marks is None:
+        return _unavailable(missing_reason)
     by_year: dict[str, list[float]] = {}
     unmeasurable: set[str] = set()
     previous: float | None = None
     previous_year: str | None = None
-    for point in equity:
-        value = mark(point)
-        if value is None:
-            return _unavailable(missing_reason)
-        current = float(value)
-        year = str(point.timestamp.year)
+    for year, current in zip(years, marks.tolist(), strict=True):
         if previous is None or previous == 0.0:
             change = 0.0
         elif previous < 0:
@@ -1056,20 +1101,20 @@ def _worst_compounded_decline(changes: Sequence[float]) -> float | None:
     return worst if answered else None
 
 
-def _annual_marked_drawdown(equity: Sequence[EquityPoint]) -> ReportMetric:
+def _annual_marked_drawdown(years: Sequence[str], equity: EquityColumns) -> ReportMetric:
     """Worst intrabar mark of each year, against that year's running peak of closes.
 
     The peak restarts each year rather than carrying, because this asks how far
     the account fell inside the year, not how far below an older high it sat.
     """
 
+    if equity.min_equity is None:
+        return _unavailable(_NO_INTRABAR_MARK_REASON)
     by_year: dict[str, list[tuple[float, float]]] = {}
-    for point in equity:
-        if point.min_equity is None:
-            return _unavailable(_NO_INTRABAR_MARK_REASON)
-        by_year.setdefault(str(point.timestamp.year), []).append(
-            (float(point.equity), float(point.min_equity))
-        )
+    for year, close, marked in zip(
+        years, equity.equity.tolist(), equity.min_equity.tolist(), strict=True
+    ):
+        by_year.setdefault(year, []).append((close, marked))
     return _period_drawdowns(
         (year, _worst_marked_decline(observations))
         for year, observations in sorted(by_year.items())

@@ -45,6 +45,26 @@ class selection is required; there is no first-class or filename default.
 Only concrete classes defined by a source module and subclassing the injected
 base type are executable candidates. Imported classes are not rediscovered.
 
+### One load for many backtests
+
+Assembling a backtest loads its workspace, which executes every source in it.
+A caller that assembles many runs from one workspace -- a parameter grid, a
+walk-forward search -- can load it once and hand the result to each run:
+
+```python
+from ohlryn.backtest.engine.assembly import build_engine, load_workspace_catalog
+
+catalog = load_workspace_catalog(workspace_path)
+engine = build_engine(spec, config_root=config_root, strategy_catalog=catalog)
+```
+
+The catalog records the workspace it was read from, and `build_engine` refuses
+it for a run whose workspace resolves elsewhere. A source that fails to import
+is refused when a run is assembled, with the same message as without a catalog.
+The catalog is a snapshot: sources edited after the load are not what the runs
+execute, and every run built from it shares the same classes, so a strategy
+must keep its state on instances rather than on its class.
+
 ## Diagnostics and failure policy
 
 Each source file produces one deterministic `StrategyDiagnostic`:

@@ -69,6 +69,31 @@ canonical 디렉터리는 `manifest.json`과 `data/`만 담습니다. 파생된 
 인덱싱되지 않은 파일, 심볼릭 링크, 해시 불일치, 정렬 불일치는 아티팩트를
 무효화합니다. 지표는 **인덱싱된 raw 데이터셋에서만** 나옵니다.
 
+### 열로 넘기는 equity
+
+equity 스트림을 이미 배열로 가진 producer는 관측마다 `EquityPoint`를 만들지 않고
+모델에 넘길 수 있습니다:
+
+```python
+columns = EquityColumns(
+    timestamps=curve.index.values,  # datetime64, UTC instants
+    equity=curve["equity"].to_numpy(),
+    min_equity=curve["min_equity"].to_numpy(),
+    realized_equity=curve["capital"].to_numpy(),
+)
+model = CanonicalReportModel(source=source, equity=columns, ...)
+```
+
+`EquityColumns`는 point 튜플과 같은 관측을 서술합니다. 시각은 UTC `datetime64`
+값이며 마이크로초 단위로 떨어져야 하고, 모든 마크는 유한수여야 합니다. 선택 마크는
+열 전체가 있거나 없는 둘 중 하나입니다 — 그 마크를 읽는 지표는 관측 하나만 빠져도
+전부 거절하기 때문입니다. 생성 시 각 열을 복사해 고정합니다. 열을 인덱싱하거나
+순회하면 여전히 `EquityPoint`가 나오므로 point 기준으로 쓴 코드는 그대로 동작합니다.
+
+모든 definition은 `model.equity_columns()`로 스트림을 읽고, 이 메서드는 point
+튜플을 모델당 한 번만 열로 펼칩니다. 따라서 입력 형태는 리포트를 만드는 속도만
+바꿀 뿐 내용은 바꾸지 않습니다.
+
 ## 소스 정체성
 
 v1에서 `artifact_content_fingerprint`는 지문 필드 자신을 생략한 canonical

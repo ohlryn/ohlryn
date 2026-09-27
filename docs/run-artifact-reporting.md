@@ -72,6 +72,32 @@ The canonical directory contains only `manifest.json` and `data/`. A derived
 `report.json`, unindexed file, symlink, hash mismatch, or ordering mismatch
 invalidates the artifact. Metrics come only from indexed raw datasets.
 
+### Equity as columns
+
+A producer that already holds its equity stream as arrays can hand it to a
+model without building one `EquityPoint` per observation:
+
+```python
+columns = EquityColumns(
+    timestamps=curve.index.values,  # datetime64, UTC instants
+    equity=curve["equity"].to_numpy(),
+    min_equity=curve["min_equity"].to_numpy(),
+    realized_equity=curve["capital"].to_numpy(),
+)
+model = CanonicalReportModel(source=source, equity=columns, ...)
+```
+
+`EquityColumns` states the same observations as a tuple of points. Timestamps
+are UTC `datetime64` values and must be whole microseconds; every mark must be
+finite; an optional mark is a whole column or absent, because every metric that
+reads one declines when a single observation lacks it. Construction copies and
+freezes each column. Indexing or iterating the columns still yields
+`EquityPoint` values, so code written against points keeps working.
+
+Every definition reads the stream through `model.equity_columns()`, which lays
+a tuple of points out as columns once per model, so the choice of input changes
+how fast a report is built, never what it says.
+
 ## Source identity
 
 For v1, `artifact_content_fingerprint` is a domain-separated SHA-256 over the

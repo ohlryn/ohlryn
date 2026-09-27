@@ -46,6 +46,25 @@ strategy_type = catalog.select("MomentumStrategy")
 소스 모듈이 정의했고 주입된 base 타입을 상속하는 구체 클래스만 실행 후보입니다.
 import된 클래스는 다시 발견되지 않습니다.
 
+### 여러 백테스트에 한 번의 로드
+
+백테스트를 조립할 때마다 workspace를 불러오고, 그때 안의 소스를 전부 실행합니다.
+한 workspace에서 많은 실행을 조립하는 호출자(파라미터 그리드, walk-forward 탐색)는
+한 번 불러 각 실행에 넘길 수 있습니다:
+
+```python
+from ohlryn.backtest.engine.assembly import build_engine, load_workspace_catalog
+
+catalog = load_workspace_catalog(workspace_path)
+engine = build_engine(spec, config_root=config_root, strategy_catalog=catalog)
+```
+
+카탈로그는 자신을 읽은 workspace를 기록하고, `build_engine`은 workspace가 다른
+곳으로 해석되는 실행에는 그것을 거절합니다. import에 실패하는 소스는 실행을 조립할 때
+카탈로그가 없을 때와 같은 메시지로 거절됩니다. 카탈로그는 스냅샷입니다 — 로드 뒤에
+고친 소스는 실행되지 않고, 카탈로그로 만든 모든 실행이 같은 클래스를 공유하므로 전략은
+상태를 클래스가 아니라 인스턴스에 두어야 합니다.
+
 ## 진단과 실패 정책
 
 각 소스 파일은 결정적인 `StrategyDiagnostic` 하나를 만듭니다.

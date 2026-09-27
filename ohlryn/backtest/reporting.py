@@ -5,13 +5,16 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, cast
+from typing import Any, cast, overload
+
+import numpy as np
+import numpy.typing as npt
 
 from ohlryn.backtest.accounting import CostComponent
 from ohlryn.backtest.artifacts import (
@@ -137,6 +140,148 @@ class EquityPoint:
     realized_equity: int | float | None = None
 
 
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_MICROSECOND = timedelta(microseconds=1)
+_NO_OFFSET = timedelta(0)
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class EquityColumns(Sequence[EquityPoint]):
+    """The equity stream as parallel columns instead of one object per observation.
+
+    The same observations ``EquityPoint`` states, laid out the way a producer
+    that already holds arrays keeps them: a year of fifteen-minute marks is some
+    thirty-five thousand points, and building an object for each only for a
+    metric to read one number back out of it is most of what reporting on such
+    a run costs.
+
+    ``timestamps`` are UTC instants as ``datetime64[us]``. ``equity`` is the
+    close-marked account; ``min_equity`` and ``realized_equity`` are the two
+    optional marks and are ``None`` when the producer did not track them. A
+    column states every observation or none, which is the only granularity a
+    metric can use: every metric that reads an optional mark declines when a
+    single observation lacks it.
+
+    Construction copies each column and freezes the copy, so the model cannot
+    change under a report built from it. Every value must be finite -- the
+    artifact reader holds a written stream to the same rule, and a metric has
+    no honest answer over a mark that is not a number. Ordering is the
+    producer's to guarantee, exactly as it is for a sequence of points.
+
+    Iterating or indexing yields ``EquityPoint`` values with UTC timestamps, so
+    a consumer written against the point sequence keeps working; it only pays
+    per observation for what the columns were built to avoid.
+    """
+
+    timestamps: npt.NDArray[np.datetime64]
+    equity: npt.NDArray[np.float64]
+    min_equity: npt.NDArray[np.float64] | None = None
+    realized_equity: npt.NDArray[np.float64] | None = None
+
+    def __post_init__(self) -> None:
+        timestamps = _timestamp_column(self.timestamps)
+        object.__setattr__(self, "timestamps", timestamps)
+        object.__setattr__(self, "equity", _mark_column(self.equity, "equity", timestamps.size))
+        for name in ("min_equity", "realized_equity"):
+            column = getattr(self, name)
+            if column is not None:
+                object.__setattr__(self, name, _mark_column(column, name, timestamps.size))
+
+    @classmethod
+    def from_points(cls, points: Sequence[EquityPoint]) -> EquityColumns:
+        """Lay a sequence of points out as columns.
+
+        An optional mark missing from any observation becomes an absent column,
+        which is how every metric already reads it. Timestamps must be UTC --
+        aware, with no offset -- because a column holds instants and a point
+        on another clock would be labelled by a calendar the metrics do not
+        use.
+        """
+
+        if isinstance(points, EquityColumns):
+            return points
+        stamps = [point.timestamp for point in points]
+        if {stamp.tzinfo for stamp in stamps} - {UTC} and not all(
+            stamp.utcoffset() == _NO_OFFSET for stamp in stamps
+        ):
+            raise SpecValidationError("equity columns require UTC timestamps")
+        instants = np.array([(stamp - _EPOCH) // _MICROSECOND for stamp in stamps], dtype=np.int64)
+        min_equity = [point.min_equity for point in points]
+        realized_equity = [point.realized_equity for point in points]
+        return cls(
+            timestamps=instants.view("datetime64[us]"),
+            equity=np.array([point.equity for point in points], dtype=np.float64),
+            min_equity=None if None in min_equity else np.array(min_equity, dtype=np.float64),
+            realized_equity=(
+                None if None in realized_equity else np.array(realized_equity, dtype=np.float64)
+            ),
+        )
+
+    def __reduce__(self) -> tuple[type[EquityColumns], tuple[object, ...]]:
+        # Rebuilt through the constructor so the copy crossing a process
+        # boundary is frozen again: an array's read-only flag is not pickled.
+        return (
+            type(self),
+            (self.timestamps, self.equity, self.min_equity, self.realized_equity),
+        )
+
+    def __len__(self) -> int:
+        return int(self.timestamps.size)
+
+    @overload
+    def __getitem__(self, index: int) -> EquityPoint: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> tuple[EquityPoint, ...]: ...
+
+    def __getitem__(self, index: int | slice) -> EquityPoint | tuple[EquityPoint, ...]:
+        if isinstance(index, slice):
+            return tuple(self[position] for position in range(*index.indices(len(self))))
+        return self._point(range(len(self))[index])
+
+    def __iter__(self) -> Iterator[EquityPoint]:
+        return (self._point(position) for position in range(len(self)))
+
+    def _point(self, position: int) -> EquityPoint:
+        return EquityPoint(
+            timestamp=_EPOCH + int(self.timestamps.view(np.int64)[position]) * _MICROSECOND,
+            equity=float(self.equity[position]),
+            min_equity=None if self.min_equity is None else float(self.min_equity[position]),
+            realized_equity=(
+                None if self.realized_equity is None else float(self.realized_equity[position])
+            ),
+        )
+
+
+def _timestamp_column(value: object) -> npt.NDArray[np.datetime64]:
+    if not isinstance(value, np.ndarray) or value.ndim != 1:
+        raise SpecValidationError("equity timestamps must be a one-dimensional datetime64 array")
+    if not np.issubdtype(value.dtype, np.datetime64):
+        raise SpecValidationError("equity timestamps must be a one-dimensional datetime64 array")
+    column = value.astype("datetime64[us]")
+    if np.isnat(column).any():
+        raise SpecValidationError("equity timestamps must not contain NaT")
+    # A finer unit is accepted only when it loses nothing: a point carries
+    # microseconds, and truncating here would move an observation silently.
+    if (column.astype(value.dtype) != value).any():
+        raise SpecValidationError("equity timestamps must be whole microseconds")
+    column.setflags(write=False)
+    return column
+
+
+def _mark_column(value: object, name: str, size: int) -> npt.NDArray[np.float64]:
+    try:
+        column = np.array(value, dtype=np.float64)
+    except (TypeError, ValueError) as exc:
+        raise SpecValidationError(f"equity column {name} must be numeric") from exc
+    if column.ndim != 1 or column.size != size:
+        raise SpecValidationError(f"equity column {name} must have one value per timestamp")
+    if not np.isfinite(column).all():
+        raise SpecValidationError(f"equity column {name} must be finite")
+    column.setflags(write=False)
+    return column
+
+
 @dataclass(frozen=True, slots=True)
 class TradeResult:
     """Typed v1-compatible trade projection with a stable query identity.
@@ -242,10 +387,16 @@ class ReportBenchmark:
 
 @dataclass(frozen=True, slots=True)
 class CanonicalReportModel:
-    """Immutable typed view constructed from canonical artifact inputs."""
+    """Immutable typed view constructed from canonical artifact inputs.
+
+    ``equity`` is either a tuple of points or the same stream as columns. The
+    artifact reader keeps producing points; a producer that holds arrays hands
+    them over as ``EquityColumns`` without building a point per observation.
+    Report definitions read both through ``equity_columns``.
+    """
 
     source: ReportSourceIdentity
-    equity: tuple[EquityPoint, ...]
+    equity: tuple[EquityPoint, ...] | EquityColumns
     trades: tuple[TradeResult, ...]
     equity_availability: DatasetAvailability
     trades_availability: DatasetAvailability
@@ -261,6 +412,22 @@ class CanonicalReportModel:
     )
     orders: tuple[OrderRecord, ...] = ()
     benchmark: ReportBenchmark | None = None
+    _equity_columns: EquityColumns | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def equity_columns(self) -> EquityColumns:
+        """The equity stream as columns, laid out at most once per model.
+
+        Every definition that walks the whole stream reads it here, so a model
+        of points pays for the layout once no matter how many reports it feeds.
+        """
+
+        if isinstance(self.equity, EquityColumns):
+            return self.equity
+        if self._equity_columns is None:
+            object.__setattr__(self, "_equity_columns", EquityColumns.from_points(self.equity))
+        return cast(EquityColumns, self._equity_columns)
 
 
 ReportMetricValue = str | int | float | bool | Mapping[str, Any] | Sequence[Any] | None
@@ -1023,6 +1190,7 @@ __all__ = [
     "CostRecord",
     "DatasetAvailability",
     "DatasetState",
+    "EquityColumns",
     "EquityPoint",
     "GenericReport",
     "LiquidationRecord",

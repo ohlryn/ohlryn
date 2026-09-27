@@ -40,6 +40,37 @@ def test_calendar_is_importable_as_the_first_ohlryn_submodule() -> None:
     assert probe.returncode == 0, probe.stderr
 
 
+def test_the_exchange_calendar_provider_loads_only_when_an_exchange_session_is_asked() -> None:
+    # A crypto run never asks for an exchange session, and importing the
+    # provider costs such a process a noticeable share of its startup. The
+    # engine's assembly path must not pull it in on its own behalf.
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys\n"
+                "from datetime import UTC, datetime\n"
+                "import ohlryn.backtest.engine.assembly\n"
+                "import ohlryn.backtest.report_definitions\n"
+                "from ohlryn.calendar import CalendarId, get_calendar, is_order_eligible\n"
+                "always = get_calendar(CalendarId.ALWAYS_OPEN)\n"
+                "assert is_order_eligible(always, datetime(2024, 7, 3, 15, tzinfo=UTC))\n"
+                "assert 'pandas_market_calendars' not in sys.modules\n"
+                "from datetime import date\n"
+                "from ohlryn.calendar import session_bounds\n"
+                "session_bounds(get_calendar(CalendarId.NYSE_RTH), date(2024, 7, 3))\n"
+                "assert 'pandas_market_calendars' in sys.modules\n"
+            ),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+    assert probe.returncode == 0, probe.stderr
+
+
 def test_calendar_public_type_hints_are_runtime_resolvable() -> None:
     assert get_type_hints(TradingCalendar)["kind"] is CalendarKind
     assert get_type_hints(get_calendar)["return"] is TradingCalendar
@@ -111,14 +142,16 @@ def test_nyse_rth_schedule_lookup_hits_the_provider_at_most_once_per_calendar_ye
     calendar_module._nyse_schedule_for.cache_clear()
     calendar_module._nyse_schedule_year.cache_clear()
 
+    import pandas_market_calendars as mcal
+
     calls: list[str] = []
-    real_get_calendar = calendar_module.mcal.get_calendar
+    real_get_calendar = mcal.get_calendar
 
     def counting_get_calendar(name: str):
         calls.append(name)
         return real_get_calendar(name)
 
-    monkeypatch.setattr(calendar_module.mcal, "get_calendar", counting_get_calendar)
+    monkeypatch.setattr(mcal, "get_calendar", counting_get_calendar)
 
     calendar = get_calendar(CalendarId.NYSE_RTH)
     for month in range(1, 13):

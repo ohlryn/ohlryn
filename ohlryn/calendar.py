@@ -12,7 +12,6 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
-import pandas_market_calendars as mcal
 
 from ohlryn.backtest.spec import CalendarKind, TradingCalendarSpec
 
@@ -131,7 +130,14 @@ def _nyse_schedule_year(year: int) -> dict[date, SessionBounds]:
     regardless of the requested range, so fetching one day at a time (as a
     per-date cache key implies) pays that cost once per session date instead
     of once per year actually touched.
+
+    The provider is imported here rather than with this module. Its import
+    alone costs a noticeable share of a process that never asks for an
+    exchange session, and every crypto run is such a process: ``always_open``
+    answers without it.
     """
+    import pandas_market_calendars as mcal
+
     schedule = mcal.get_calendar("NYSE").schedule(
         start_date=date(year, 1, 1),
         end_date=date(year, 12, 31),

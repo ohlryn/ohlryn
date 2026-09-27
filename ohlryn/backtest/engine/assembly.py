@@ -34,7 +34,7 @@ report numbers for a strategy nobody configured.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -58,6 +58,7 @@ from ohlryn.calendar import get_calendar
 from ohlryn.strategy import (
     DiagnosticStatus,
     IStrategy,
+    StrategyCatalog,
     StrategyLoader,
     WorkspaceStrategySource,
 )
@@ -119,12 +120,46 @@ class EngineAssemblyError(ValueError):
     """
 
 
+@dataclass(frozen=True, slots=True)
+class WorkspaceCatalog:
+    """The strategy classes of one workspace, loaded once to assemble many runs.
+
+    Loading a workspace executes every strategy source in it, and a search that
+    assembles one engine per candidate per window would otherwise pay that for
+    every run. Build one with ``load_workspace_catalog`` and hand it to
+    ``build_engine``; the workspace it was read from travels with it, so it
+    cannot be applied to a run whose specification points somewhere else.
+
+    The catalog is a snapshot. A source edited after the load is not what the
+    runs assembled from it execute, and the classes are shared by every run
+    built from it -- a strategy that keeps state on its class rather than on its
+    instances carries that state from one run into the next.
+    """
+
+    workspace: Path
+    catalog: StrategyCatalog[IStrategy]
+
+
+def load_workspace_catalog(workspace_path: Path) -> WorkspaceCatalog:
+    """Load a workspace's strategies the way ``build_engine`` loads them.
+
+    Raises:
+        EngineAssemblyError: when the workspace cannot be read at all. A source
+            that fails to import is reported by ``build_engine`` when a run is
+            assembled from the catalog, exactly as it is without one.
+    """
+
+    workspace = Path(workspace_path)
+    return WorkspaceCatalog(workspace=workspace.resolve(), catalog=_load_catalog(workspace))
+
+
 def build_engine(
     spec: BacktestSpec,
     *,
     config_root: Path,
     data_dir: Path | None = None,
     workspace_path: Path | None = None,
+    strategy_catalog: WorkspaceCatalog | None = None,
 ) -> Backtester:
     """Build the engine one specification describes, ready to ``run()``.
 
@@ -136,6 +171,9 @@ def build_engine(
             inputs move together.
         data_dir: overrides the declared candle directory.
         workspace_path: overrides the declared strategy source directory.
+        strategy_catalog: strategies already loaded from that directory by
+            ``load_workspace_catalog``, used instead of loading it again. It
+            must have been read from the directory this run resolves to.
 
     Returns:
         A backtester configured from the specification and nothing else, so that
@@ -189,8 +227,19 @@ def build_engine(
         _strategy_payload(strategy.payload, instruments=spec.instruments)
         for strategy in spec.strategies
     ]
-    strategy_types = _load_strategy_types(
-        resolved_workspace, {payload["class_name"] for payload in payloads}
+    if strategy_catalog is None:
+        catalog = _load_catalog(resolved_workspace)
+    elif type(strategy_catalog) is not WorkspaceCatalog:
+        raise EngineAssemblyError("strategy_catalog must come from load_workspace_catalog")
+    elif strategy_catalog.workspace != resolved_workspace.resolve():
+        raise EngineAssemblyError(
+            f"strategy_catalog was loaded from {strategy_catalog.workspace}, "
+            f"but this run's workspace is {resolved_workspace.resolve()}"
+        )
+    else:
+        catalog = strategy_catalog.catalog
+    strategy_types = _select_strategy_types(
+        catalog, {payload["class_name"] for payload in payloads}
     )
     strategy_runs = [_strategy_run(payload, strategy_types) for payload in payloads]
     _require_permitted_strategies(margin, payloads, strategy_types)
@@ -616,13 +665,18 @@ def _strategy_run(
     )
 
 
-def _load_strategy_types(workspace_path: Path, class_names: set[str]) -> dict[str, type[IStrategy]]:
+def _load_catalog(workspace_path: Path) -> StrategyCatalog[IStrategy]:
     try:
-        catalog = StrategyLoader(IStrategy).load(
+        return StrategyLoader(IStrategy).load(
             WorkspaceStrategySource(workspace_path), attested_sources=True
         )
     except (ValueError, LookupError, TypeError, OSError) as exc:
         raise EngineAssemblyError(f"strategy load failed: {exc}") from exc
+
+
+def _select_strategy_types(
+    catalog: StrategyCatalog[IStrategy], class_names: set[str]
+) -> dict[str, type[IStrategy]]:
     allowed = {DiagnosticStatus.OK, DiagnosticStatus.NO_STRATEGY}
     bad = [item for item in catalog.diagnostics if item.status not in allowed]
     if bad:
@@ -709,4 +763,4 @@ def _moment(value: object, label: str) -> datetime | None:
         raise EngineAssemblyError(f"{label} must be a valid ISO-8601 UTC timestamp") from exc
 
 
-__all__ = ["EngineAssemblyError", "build_engine"]
+__all__ = ["EngineAssemblyError", "WorkspaceCatalog", "build_engine", "load_workspace_catalog"]
