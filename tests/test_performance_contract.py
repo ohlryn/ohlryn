@@ -220,3 +220,56 @@ def test_the_callback_pass_runs_once_over_the_whole_frame(tmp_path) -> None:
         ("entry", length),
         ("exit", length),
     ]
+
+
+def test_reading_at_new_cutoffs_does_not_convert_them_through_pandas(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A read answers from the snapshot's integer open times, not a Timestamp per cutoff.
+
+    Each candle of a run asks at a new cutoff, so a per-read ``Timestamp``
+    subtraction and unit conversion is paid once per candle per series.
+    """
+
+    source = _candle_frame(48)
+    view = _view_over(source)
+    view.publish_analyzed("BTC-USDT", "1h", to_strategy_frame(source))
+    tally = _Tally()
+    original = strategy_data._complete_prefix_stop
+
+    def counted(index: pd.DatetimeIndex, latest_complete_open: pd.Timestamp) -> int:
+        tally.calls += 1
+        return original(index, latest_complete_open)
+
+    monkeypatch.setattr(strategy_data, "_complete_prefix_stop", counted)
+    for hour in range(48):
+        at = datetime(2026, 1, 1, tzinfo=UTC) + timedelta(hours=hour, minutes=30)
+        view.get_latest_bar("BTC-USDT", "1h", at)
+        view.get_analyzed_dataframe("BTC-USDT", "1h", at)
+
+    assert tally.calls == 0
+
+
+def test_a_run_reads_its_start_bound_a_fixed_number_of_times(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Normalizing the start bound is per run, not per candle of the timeline."""
+
+    import ohlryn.backtest.engine.loop as loop
+
+    original = loop._as_utc
+    counts = []
+    for length in (40, 80):
+        tally = _Tally()
+
+        def counted(value: datetime, tally: _Tally = tally) -> datetime:
+            tally.calls += 1
+            return original(value)
+
+        engine = _run_of(tmp_path / str(length), length)
+        monkeypatch.setattr(loop, "_as_utc", counted)
+        engine.run()
+        monkeypatch.setattr(loop, "_as_utc", original)
+        counts.append(tally.calls)
+
+    assert counts[0] == counts[1]

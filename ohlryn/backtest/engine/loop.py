@@ -1271,8 +1271,9 @@ class Backtester:
             all_timestamps.update(dataframe.index)
 
         # Warm-up candles feed indicators only; simulation starts at start_date.
+        simulation_start = _as_utc(self.start_date)
         frame_timestamps: list[datetime] = sorted(
-            t for t in all_timestamps if t >= _as_utc(self.start_date)
+            t for t in all_timestamps if t >= simulation_start
         )
         common_timestamps: list[datetime]
         if self.start_date.tzinfo is None:

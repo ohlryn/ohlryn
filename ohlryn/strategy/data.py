@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from types import MappingProxyType
 from typing import Any
 
+import numpy as np
 import pandas as pd
 from pandas.api.types import is_bool_dtype, is_numeric_dtype
 
@@ -27,15 +28,26 @@ class _AnalyzedSnapshot:
     """One published analyzed frame and its lazily bound column buffers.
 
     Most publishes are only ever read as a frame, so the per-column buffers
-    are bound on the first row read rather than on publish.
+    are bound on the first row read rather than on publish. The integer open
+    times every visibility read searches are bound the same way, and like the
+    buffers they live and die with this snapshot.
     """
 
-    __slots__ = ("_columns", "duration", "frame")
+    __slots__ = ("_columns", "_open_times", "duration", "frame")
 
     def __init__(self, frame: pd.DataFrame, duration: timedelta) -> None:
         self.frame = frame
         self.duration = duration
         self._columns: tuple[Mapping[str, int], tuple[Any, ...]] | None = None
+        self._open_times: tuple[np.ndarray, str, int] | None = None
+
+    def open_times(self) -> tuple[np.ndarray, str, int]:
+        """The index as integers in its own unit, that unit, and the duration in microseconds."""
+
+        if self._open_times is None:
+            index = self.frame.index
+            self._open_times = (index.asi8, index.unit, self.duration // _MICROSECOND)
+        return self._open_times
 
     def row(self, row_position: int) -> _AnalyzedRow:
         if self._columns is None:
@@ -390,11 +402,41 @@ class StrategyDataView:
         return row
 
 
-def _visible_stop(analyzed: _AnalyzedSnapshot, cutoff: datetime) -> int:
-    """How many rows of a snapshot have closed intervals at ``cutoff``."""
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_MICROSECOND = timedelta(microseconds=1)
+# The representable nanosecond range; its negative end stops one short of
+# int64 because that value is NaT.
+_NANOSECOND_LIMIT = 2**63 - 1
 
-    visible_through = pd.Timestamp(cutoff) - analyzed.duration
-    return _complete_prefix_stop(analyzed.frame.index, visible_through)
+
+def _visible_stop(analyzed: _AnalyzedSnapshot, cutoff: datetime) -> int:
+    """How many rows of a snapshot have closed intervals at ``cutoff``.
+
+    The same answer as ``_complete_prefix_stop(index, Timestamp(cutoff) -
+    duration)``, computed in integers because every candle of a run asks at a
+    new cutoff. ``cutoff`` is the validated UTC ``datetime`` of the read, so it
+    is exact in microseconds; coarser units floor like ``as_unit`` does, and a
+    nanosecond bound outside the representable range sees nothing or
+    everything, as the pandas fallback does.
+    """
+
+    opens, unit, duration = analyzed.open_times()
+    if not len(opens):
+        return 0
+    through = (cutoff - _EPOCH) // _MICROSECOND - duration
+    if unit == "ns":
+        through *= 1_000
+        if through > _NANOSECOND_LIMIT:
+            return len(opens)
+        if through < -_NANOSECOND_LIMIT:
+            return 0
+    elif unit == "ms":
+        through //= 1_000
+    elif unit == "s":
+        through //= 1_000_000
+    elif unit != "us":
+        raise ValueError(f"analyzed index has unsupported datetime unit {unit!r}")
+    return int(opens.searchsorted(through, side="right"))
 
 
 __all__ = ["StrategyDataView"]

@@ -720,3 +720,96 @@ def test_latest_bar_remembers_nothing_for_a_series_never_published() -> None:
 
     assert view.get_latest_bar("ETH-USDT", "1h", datetime(2026, 1, 1, 2, tzinfo=UTC)) is None
     assert ("ETH-USDT", "1h") not in view._latest_bars  # type: ignore[attr-defined]
+
+
+_UNITS = ("s", "ms", "us", "ns")
+
+
+def _reference_visible_stop(index: pd.DatetimeIndex, duration: timedelta, cutoff: datetime) -> int:
+    """The pandas formulation the integer read must reproduce exactly."""
+
+    from ohlryn.strategy.data import _complete_prefix_stop
+
+    return _complete_prefix_stop(index, pd.Timestamp(cutoff) - duration)
+
+
+def _snapshot(opens: list[datetime], unit: str, duration: timedelta):
+    from ohlryn.strategy.data import _AnalyzedSnapshot
+
+    index = pd.DatetimeIndex(opens).as_unit(unit)
+    frame = pd.DataFrame({"signal": range(len(index))}, index=index)
+    return _AnalyzedSnapshot(frame, duration), index
+
+
+@pytest.mark.parametrize("unit", _UNITS)
+@pytest.mark.parametrize(
+    "opens",
+    [
+        # Sub-unit offsets: a coarse index truncates what finer cutoffs can see.
+        [datetime(2026, 1, 1, 0, 0, 0, micro, tzinfo=UTC) for micro in (0, 400_000, 999_999)],
+        # Before the epoch, where truncation and flooring differ.
+        [datetime(1969, 12, 31, 23, 59, 59, micro, tzinfo=UTC) for micro in (0, 500_000, 999_000)],
+        [datetime(1970, 1, 1, tzinfo=UTC) + timedelta(hours=hour) for hour in (-2, -1, 0, 1)],
+    ],
+)
+@pytest.mark.parametrize("duration", [timedelta(hours=1), timedelta(microseconds=1), timedelta(0)])
+def test_visible_stop_matches_the_pandas_cutoff_at_every_boundary(unit, opens, duration) -> None:
+    from ohlryn.strategy.data import _visible_stop
+
+    snapshot, index = _snapshot(opens, unit, duration)
+    cutoffs = {datetime.min.replace(tzinfo=UTC), datetime.max.replace(tzinfo=UTC)}
+    for open_time in opens:
+        for close in (open_time + duration, open_time):
+            for step in (-1_000_001, -1_000, -1, 0, 1, 999, 1_000, 1_000_000):
+                cutoffs.add(close + timedelta(microseconds=step))
+
+    for cutoff in sorted(cutoffs):
+        expected = _reference_visible_stop(index, duration, cutoff)
+        assert _visible_stop(snapshot, cutoff) == expected, cutoff
+
+
+@pytest.mark.parametrize("unit", ("s", "ms", "us"))
+def test_visible_stop_matches_the_pandas_cutoff_across_the_datetime_range(unit) -> None:
+    from ohlryn.strategy.data import _visible_stop
+
+    opens = [datetime(year, 1, 1, tzinfo=UTC) for year in (1, 2, 1600, 1970, 2262, 2263, 9999)]
+    duration = timedelta(days=1)
+    snapshot, index = _snapshot(opens, unit, duration)
+
+    for open_time in opens:
+        for step in (-1, 0, 1):
+            cutoff = open_time + duration + timedelta(microseconds=step)
+            expected = _reference_visible_stop(index, duration, cutoff)
+            assert _visible_stop(snapshot, cutoff) == expected
+    assert _visible_stop(snapshot, datetime.max.replace(tzinfo=UTC)) == len(opens)
+    assert _visible_stop(snapshot, datetime.min.replace(tzinfo=UTC)) == 0
+
+
+@pytest.mark.parametrize("unit", _UNITS)
+def test_visible_stop_of_an_empty_snapshot_is_zero(unit) -> None:
+    from ohlryn.strategy.data import _visible_stop
+
+    snapshot, _index = _snapshot([], unit, timedelta(hours=1))
+
+    assert _visible_stop(snapshot, datetime(2026, 1, 1, tzinfo=UTC)) == 0
+
+
+def test_republishing_a_different_resolution_reads_the_new_open_times() -> None:
+    """Derived open times belong to one snapshot; a republish never reads the old ones."""
+
+    raw = to_strategy_frame(_frame(3))
+    view = StrategyDataView(InMemoryCandleReader(), clock=lambda: datetime.max.replace(tzinfo=UTC))
+    at = datetime(2026, 1, 1, 2, tzinfo=UTC)
+    view.publish_analyzed("BTC-USDT", "1h", view.publish_raw("BTC-USDT", "1h", raw))
+    before = view.get_analyzed_dataframe("BTC-USDT", "1h", at)
+
+    shifted = raw.copy()
+    dates = (raw.index + pd.Timedelta(minutes=30)).as_unit("s")
+    shifted["date"] = dates
+    shifted.index = dates
+    view.publish_analyzed("BTC-USDT", "1h", view.publish_raw("BTC-USDT", "1h", shifted))
+    after = view.get_analyzed_dataframe("BTC-USDT", "1h", at)
+
+    assert len(before) == 2
+    assert len(after) == 1
+    assert after.index.unit == "s"
