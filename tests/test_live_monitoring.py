@@ -409,3 +409,56 @@ async def test_an_answer_that_is_not_a_digit_count_reads_as_not_said(tmp_path, a
     assert instrument.price_precision is None
     # 가격은 살아남는다.
     assert instrument.current_price.value == 60_100.0
+
+
+@pytest.mark.asyncio
+async def test_unchanged_candles_are_not_converted_again_but_a_rewritten_one_is(
+    store: SqliteTradeStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A daily strategy over 527 instruments converted 500 candles each on
+    # every 5s capture: ~263k objects per tick for candles that change daily.
+    import ohlryn.application.live.monitoring as monitoring
+
+    converted: list[datetime] = []
+    original = monitoring.MonitorCandle
+
+    def counting(**fields):
+        converted.append(fields["open_time"])
+        return original(**fields)
+
+    monkeypatch.setattr(monitoring, "MonitorCandle", counting)
+    first = Candle(_NOW - timedelta(hours=2), 59_000, 60_000, 58_500, 59_500, 20)
+    held = [first, Candle(_NOW - timedelta(hours=1), 59_500, 60_200, 59_000, 60_000, 25)]
+
+    class Held(_Strategy):
+        def monitor_market_state(self) -> StrategyMarketState:
+            # Each read is a new frame over the provider's candle objects,
+            # as InMemoryCandleReader slices return.
+            frame = CandleFrame("BTC/USDT:USDT", timedelta(hours=1), tuple(held))
+            return StrategyMarketState("ranking", "1h", 0.5, (frame,))
+
+    recorder = RuntimeMonitorRecorder(store)
+
+    async def closes() -> list[float]:
+        await recorder.capture(at=_NOW, market=_Market(), strategies=(Held("ranking"),))  # type: ignore[arg-type]
+        snapshot = (await recorder.read()).value
+        assert snapshot is not None
+        return [c.close for c in snapshot.strategies.value[0].instruments[0].candles]
+
+    assert await closes() == [59_500, 60_000]
+    assert len(converted) == 2
+    assert await closes() == [59_500, 60_000]
+    assert len(converted) == 2
+    # The venue rewrites the newest candle under the same open time.
+    held[-1] = Candle(_NOW - timedelta(hours=1), 59_500, 60_300, 59_000, 60_100, 26)
+    assert await closes() == [59_500, 60_100]
+    assert len(converted) == 4
+
+
+@pytest.mark.asyncio
+async def test_an_instrument_no_longer_shown_is_not_kept(store: SqliteTradeStore) -> None:
+    recorder = RuntimeMonitorRecorder(store)
+    await recorder.capture(at=_NOW, market=_Market(), strategies=(_Strategy("ranking"),))  # type: ignore[arg-type]
+    assert list(recorder._candles._held) == [("ranking", "BTC/USDT:USDT")]
+    await recorder.capture(at=_NOW, market=_Market(), strategies=())  # type: ignore[arg-type]
+    assert recorder._candles._held == {}

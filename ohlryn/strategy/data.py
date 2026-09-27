@@ -184,6 +184,24 @@ class StrategyDataView:
             tuple[str, str], tuple[_AnalyzedSnapshot, datetime, _AnalyzedRow | None]
         ] = {}
 
+    def latest_open_time(self, pair: str, timeframe: str) -> datetime | None:
+        """When the newest candle ``load_ohlcv_data`` would return opened.
+
+        The same read, without projecting it into a frame. A caller that only
+        needs to know whether a new candle has closed would otherwise build the
+        whole frame to look at its last row.
+        """
+
+        candles = self._reader.read_candles(
+            pair,
+            parse_timeframe(timeframe),
+            as_of=require_utc_datetime(self._clock(), "strategy data clock"),
+        )
+        if candles is None or not candles.candles:
+            return None
+        newest = candles.candles[-1]
+        return newest["open_time"] if isinstance(newest, Mapping) else newest.open_time
+
     def load_ohlcv_data(self, pair: str, timeframe: str) -> pd.DataFrame:
         duration = parse_timeframe(timeframe)
         candles = self._reader.read_candles(

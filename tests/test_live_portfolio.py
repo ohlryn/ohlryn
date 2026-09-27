@@ -1,6 +1,6 @@
 import sys
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import pytest
 
@@ -919,3 +919,97 @@ async def test_cash_only_closes_when_entry_risk_and_free_margin_are_zero():
     assert handler.state["status"] == "COMPLETE"
     restarted = PortfolioRebalancer("portfolio", 1, lambda pair: 1)
     assert await restarted.tick(run.context(), target) == ()
+
+
+def _count_strategy_frames(monkeypatch):
+    import ohlryn.strategy.data as data
+
+    built = []
+    original = data.to_strategy_frame
+
+    def counting(frame):
+        built.append(frame.instrument_id)
+        return original(frame)
+
+    monkeypatch.setattr(data, "to_strategy_frame", counting)
+    return built
+
+
+async def test_steady_ticks_do_not_rebuild_frames_until_a_candle_closes(monkeypatch):
+    # sampletrend ticks every 5s over a 527-instrument universe of daily candles.
+    # Each tick used to turn every held candle list into a new DataFrame only
+    # to read its last timestamp and find the analysis already current: about
+    # a second of CPU per tick for a frame thrown straight away.
+    run = Run()
+    await run.start()
+    await run.tick()
+    built = _count_strategy_frames(monkeypatch)
+    for _ in range(5):
+        await run.tick()
+    assert built == []
+    run.now += timedelta(hours=1)
+    await run.tick()
+    assert sorted(set(built)) == sorted(run.driver._instrument_ids)
+    built.clear()
+    await run.tick()
+    assert built == []
+
+
+async def test_the_candle_being_decided_early_is_analysed_on_every_tick(monkeypatch):
+    # Inside the entry lead the newest candle is still being written: its
+    # open time stays put while its prices move, so it is read on every tick.
+    run = Run()
+    await run.start()
+    await run.tick()
+    run.driver._entry_lead = timedelta(minutes=30)
+    step = timedelta(hours=1)
+    closes = run.now - (run.now - datetime.min.replace(tzinfo=run.now.tzinfo)) % step + step
+    run.now = closes - timedelta(minutes=10)
+    await run.tick()
+    built = _count_strategy_frames(monkeypatch)
+    await run.tick()
+    await run.tick()
+    assert len(built) == 2 * len(run.driver._instrument_ids)
+
+
+async def test_a_universe_whose_candles_stopped_is_still_refused_without_a_new_frame(monkeypatch):
+    # The skipped frame used to be where staleness was read. An instrument the
+    # venue stopped publishing leaves its last analysis current forever; that
+    # is exactly the case the skip would otherwise wave through.
+    run = Run()
+    await run.start()
+    await run.tick()
+    # The fixture's last candle closes here; after it the venue publishes none.
+    run.now += timedelta(hours=1)
+    await run.tick()
+    reasons = []
+    original = run.driver._portfolio.incomplete
+
+    async def record(context, reason, *args, **kwargs):
+        reasons.append(reason)
+        return await original(context, reason, *args, **kwargs)
+
+    monkeypatch.setattr(run.driver._portfolio, "incomplete", record)
+    built = _count_strategy_frames(monkeypatch)
+    run.now += timedelta(hours=3)
+    await run.tick()
+    assert reasons == ["universe analysis incomplete"]
+    assert built == []
+
+
+async def test_the_lead_window_reanalyses_even_before_the_forming_candle_arrives(monkeypatch):
+    # Inside the lead window the previous candle is analysed again on every
+    # tick, whether or not the venue has published the forming one yet --
+    # which is the case here, where the fixture has no candle after 17:00.
+    run = Run()
+    await run.start()
+    await run.tick()
+    run.now += timedelta(hours=1)
+    await run.tick()
+    run.driver._entry_lead = timedelta(minutes=30)
+    step = timedelta(hours=1)
+    closes = run.now - (run.now - datetime.min.replace(tzinfo=run.now.tzinfo)) % step + step
+    run.now = closes - timedelta(minutes=10)
+    built = _count_strategy_frames(monkeypatch)
+    await run.tick()
+    assert len(built) == len(run.driver._instrument_ids)

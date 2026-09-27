@@ -1622,14 +1622,31 @@ class LiveStrategyDriver:
             if not self._is_current(symbol, step):
                 await provider.refresh(symbol, step)
                 self._asked_during[(symbol, step)] = _candle_start(self._now, step)
-        raw = view.load_ohlcv_data(symbol, self._requirements.primary_timeframe)
+        primary = self._requirements.primary_timeframe
+        # The cache _publish_analysis would hit, asked before the frame is
+        # built rather than after. Every tick of a candle used to project each
+        # instrument's whole history into a DataFrame only to find its last row
+        # already analysed -- across a 527-instrument universe that was most of
+        # a second of CPU per tick, spent on a frame that was thrown away.
+        # Not inside the lead window, where _publish_analysis analyses on every
+        # tick: the newest candle may be one still being written, or -- before
+        # the venue has published it -- the previous one, read again.
+        if not self._in_lead_window(self._candle):
+            newest = view.latest_open_time(symbol, primary)
+            if newest is not None and self._analyzed_through.get(symbol) == _as_utc(newest):
+                self._require_fresh_universe(symbol, _as_utc(newest))
+                return
+        raw = view.load_ohlcv_data(symbol, primary)
         if raw.empty:
             raise LiveConfigError(f"universe analysis missing for {symbol}")
-        if self._default_strategy.portfolio_rebalance_enable and _as_utc(raw.index[-1]) < (
+        self._require_fresh_universe(symbol, _as_utc(raw.index[-1]))
+        await self._publish_analysis(symbol, view, raw, _as_utc(raw.index[-1]))
+
+    def _require_fresh_universe(self, symbol: str, newest: datetime) -> None:
+        if self._default_strategy.portfolio_rebalance_enable and newest < (
             _candle_start(self._now, self._candle) - self._candle
         ):
             raise LiveConfigError(f"portfolio universe has stale candles for {symbol}")
-        await self._publish_analysis(symbol, view, raw, _as_utc(raw.index[-1]))
 
     async def _instrument_tick(
         self,
