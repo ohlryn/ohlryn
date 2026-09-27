@@ -587,6 +587,40 @@ def test_strategy_view_rejects_valid_but_changed_raw_candle_values() -> None:
         view.publish_analyzed("BTC-USDT", "1h", analyzed)
 
 
+class _AnalyzedSubclass(pd.DataFrame):
+    """A frame the trusted path declines, so it is judged after validation."""
+
+    @property
+    def _constructor(self):
+        return _AnalyzedSubclass
+
+
+@pytest.mark.parametrize("frame_type", [pd.DataFrame, _AnalyzedSubclass])
+def test_strategy_view_judges_raw_candles_alike_on_either_publish_path(frame_type) -> None:
+    source = _frame()
+    view = StrategyDataView(
+        InMemoryCandleReader([source]),
+        clock=lambda: datetime(2026, 1, 1, 2, tzinfo=UTC),
+    )
+    loaded = view.load_ohlcv_data("BTC-USDT", "1h")
+
+    preserved = frame_type(loaded.copy())
+    preserved["signal"] = [1, 2]
+    view.publish_analyzed("BTC-USDT", "1h", preserved)
+    published = view.get_analyzed_dataframe("BTC-USDT", "1h")
+    assert published["signal"].tolist() == [1, 2]
+    assert published.index.equals(loaded.index)
+
+    changed = frame_type(loaded.copy())
+    changed.loc[changed.index[-1], "close"] = 107.0
+    with pytest.raises(ValueError, match="must preserve raw candle field close$"):
+        view.publish_analyzed("BTC-USDT", "1h", changed)
+
+    dropped = frame_type(loaded.iloc[:-1].copy())
+    with pytest.raises(ValueError, match="must preserve the raw candle rows$"):
+        view.publish_analyzed("BTC-USDT", "1h", dropped)
+
+
 def _open_interest(count: int = 3) -> MarketSeriesFrame:
     return open_interest_series(count=count)
 

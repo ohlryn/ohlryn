@@ -130,9 +130,7 @@ def _analyzed_reusing_trusted_raw(
     # exact type check is what keeps the comparison below meaningful.
     if type(frame.index) is not pd.DatetimeIndex:
         return None
-    if not frame.index.equals(raw.index):
-        return None
-    if any(not frame[name].equals(raw[name]) for name in STRATEGY_CANDLE_COLUMNS):
+    if _raw_candle_mismatch(frame, raw) is not None:
         return None
     result = frame.copy(deep=False)
     # The trusted index is already the UTC, unnamed normalization that the
@@ -162,14 +160,19 @@ def _is_canonical_raw(raw: pd.DataFrame) -> bool:
     )
 
 
-def _require_preserved_raw_candles(validated: pd.DataFrame, raw: pd.DataFrame) -> None:
-    """The message-producing twin of the equality checks above."""
+def _raw_candle_mismatch(frame: pd.DataFrame, raw: pd.DataFrame) -> str | None:
+    """Why ``frame`` does not carry ``raw``'s candles unchanged, or ``None``.
 
-    if len(validated) != len(raw) or not validated.index.equals(raw.index):
-        raise ValueError("analyzed strategy view must preserve the raw candle rows")
+    The one equality check behind both publish paths: the trusted path only
+    needs to know whether it holds, the validating path reports why not.
+    """
+
+    if len(frame) != len(raw) or not frame.index.equals(raw.index):
+        return "analyzed strategy view must preserve the raw candle rows"
     for name in STRATEGY_CANDLE_COLUMNS:
-        if not validated[name].equals(raw[name]):
-            raise ValueError(f"analyzed strategy view must preserve raw candle field {name}")
+        if not frame[name].equals(raw[name]):
+            return f"analyzed strategy view must preserve raw candle field {name}"
+    return None
 
 
 class StrategyDataView:
@@ -325,7 +328,9 @@ class StrategyDataView:
         validated = _analyzed_reusing_trusted_raw(frame, raw)
         if validated is None:
             validated = validate_strategy_frame(frame)
-            _require_preserved_raw_candles(validated, raw)
+            mismatch = _raw_candle_mismatch(validated, raw)
+            if mismatch is not None:
+                raise ValueError(mismatch)
         self._analyzed[key] = _AnalyzedSnapshot(validated, duration)
         # The remembered answer names the replaced snapshot and could never
         # match again; dropping it also stops it keeping that frame alive.
