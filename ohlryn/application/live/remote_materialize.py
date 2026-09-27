@@ -92,10 +92,18 @@ def read_remote_registry_entry(
     means the file does not exist yet -- a bot this host has never prepared a
     candidate for -- the same fail-open answer ``registry._read_entry`` gives
     an absent file locally.
+
+    Checks existence with ``test -e`` before reading, rather than folding
+    "absent" and "present but unreadable" (permission denied, an I/O error, a
+    ``root`` pointing at the wrong tree after a migration) into the same
+    ``null`` -- a caller like ``candidate_comparison`` that means to tell
+    "nothing deployed yet" apart from "could not find out" needs the read
+    itself to fail in the second case, not silently agree with the first.
     """
 
     path = (managed_root / "registry" / f"{bot}.json").as_posix()
-    script = f"cat {shlex.quote(path)} 2>/dev/null || printf null"
+    quoted = shlex.quote(path)
+    script = f"test -e {quoted} || {{ printf null; exit 0; }}; cat {quoted}"
     result = subprocess.run(
         ("ssh", server.host, script), check=True, capture_output=True, text=True
     )

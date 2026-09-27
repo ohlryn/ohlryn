@@ -3,49 +3,61 @@
 Printed as part of ``ohlryn deploy``'s plan (see cli.py's run_deploy_command),
 so an operator sees what changed and how the new candidate's backtest
 compares before deciding to run the plan.
+
+"Previously deployed" is read live from the target's own release registry
+(over ssh), not a local receipt -- a receipt only ever lived on whichever
+machine ran ``ohlryn deploy``, which a second operator or a second machine
+would never see. These tests fake the ssh read (``read_remote_registry_entry``)
+rather than writing local receipt files.
 """
 
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 
+import pytest
 from _bot_configs import write_manifest, write_split_bot
 from _deployment_fixtures import project, wheel
 from test_deployment_contract import attestation_fixture
 
 from ohlryn.application.live.deploy import DeployManifest, load_deploy_manifest
-from ohlryn.application.live.deploy_receipt import (
-    candidate_comparison,
-    create_deploy_receipt,
-    save_deploy_receipt,
-)
+from ohlryn.application.live.deploy_receipt import candidate_comparison
 from ohlryn.application.live.rollout import DeployPlan, build_deploy_plan
 from ohlryn.deployment import build_capsule, local_store, read_artifact, runtime_target, seal
 from ohlryn.deployment.builder import EngineWheel
-
-
-def _deploy(receipts: Path, manifest: DeployManifest, plan: DeployPlan) -> None:
-    """Record a receipt the way a REAL ``--yes`` run finishes, not a preview.
-
-    ``create_deploy_receipt`` alone only ever writes ``status: "planned"``
-    (what a preview, with no ``--yes``, also produces) -- ``candidate_comparison``
-    must not treat that as "previously deployed", so every fixture standing
-    in for an actual past deploy has to reach ``"deployed"`` the same way
-    ``cli.py``'s own ``run_deploy_command`` does once every step succeeds.
-    """
-
-    path, receipt = create_deploy_receipt(receipts, manifest, plan)
-    receipt["status"] = "deployed"
-    save_deploy_receipt(path, receipt)
-
 
 _SERVERS = {
     "server1": {
         "host": "ops@10.0.1.20",
         "service_user": "ohlryn",
-        "managed_root": "/srv/ohlryn/runtime",
+        "root": "/srv/ohlryn",
     }
 }
+
+
+def _fake_active(monkeypatch: pytest.MonkeyPatch, candidate_digest: str | None) -> None:
+    """Make the target's registry report ``candidate_digest`` as active (or,
+    with ``None``, report no registry entry at all -- a bot never deployed
+    here). Patched where ``candidate_comparison`` looks it up from, not by
+    faking a subprocess -- these tests are about the comparison logic, not
+    about ``read_remote_registry_entry``'s own ssh/quoting, already covered
+    in ``test_remote_materialize.py``.
+    """
+
+    def fake(server, managed_root, bot):
+        if candidate_digest is None:
+            return None
+        return {
+            "active": {"candidate_digest": candidate_digest},
+            "pending": None,
+            "retained": [],
+            "retired": [],
+        }
+
+    monkeypatch.setattr(
+        "ohlryn.application.live.remote_materialize.read_remote_registry_entry", fake
+    )
 
 
 def _runtime_directory(tmp_path: Path) -> Path:
@@ -121,35 +133,36 @@ def _manifest(tmp_path: Path, store: Path, candidate: dict) -> Path:
     return write_manifest(tmp_path, bots={"bot-a": entry}, servers=_SERVERS)
 
 
-def test_no_comparison_on_a_first_deploy(tmp_path: Path) -> None:
+def _plan(tmp_path: Path, store: Path, candidate: dict) -> tuple[DeployManifest, DeployPlan]:
+    manifest = load_deploy_manifest(_manifest(tmp_path, store, candidate))
+    return manifest, build_deploy_plan(manifest, "bot-a")
+
+
+def test_no_comparison_on_a_first_deploy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     store = tmp_path / "store"
     candidate = _candidate_into(store, tmp_path / "build-1", stake_amount=100.0)
-    manifest = load_deploy_manifest(_manifest(tmp_path, store, candidate))
-    plan = build_deploy_plan(manifest, "bot-a")
+    manifest, plan = _plan(tmp_path, store, candidate)
+    _fake_active(monkeypatch, None)
 
-    assert candidate_comparison(tmp_path / "receipts", manifest, plan) == []
+    assert candidate_comparison(manifest, plan) == []
 
 
-def test_no_comparison_when_redeploying_the_same_candidate(tmp_path: Path) -> None:
+def test_no_comparison_when_redeploying_the_same_candidate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     store = tmp_path / "store"
     candidate = _candidate_into(store, tmp_path / "build-1", stake_amount=100.0)
-    manifest = load_deploy_manifest(_manifest(tmp_path, store, candidate))
-    plan = build_deploy_plan(manifest, "bot-a")
-    receipts = tmp_path / "receipts"
-    _deploy(receipts, manifest, plan)
+    manifest, plan = _plan(tmp_path, store, candidate)
+    _fake_active(monkeypatch, candidate["digest"])
 
-    assert candidate_comparison(receipts, manifest, plan) == []
+    assert candidate_comparison(manifest, plan) == []
 
 
 def test_comparison_reports_a_changed_document_and_both_performance_summaries(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     store = tmp_path / "store"
     first = _candidate_into(store, tmp_path / "build-1", stake_amount=100.0)
-    manifest = load_deploy_manifest(_manifest(tmp_path, store, first))
-    first_plan = build_deploy_plan(manifest, "bot-a")
-    receipts = tmp_path / "receipts"
-    _deploy(receipts, manifest, first_plan)
     local_store.publish_run_summary(
         store,
         first["digest"],
@@ -164,8 +177,6 @@ def test_comparison_reports_a_changed_document_and_both_performance_summaries(
     )
 
     second = _candidate_into(store, tmp_path / "build-2", stake_amount=200.0)
-    manifest = load_deploy_manifest(_manifest(tmp_path, store, second))
-    second_plan = build_deploy_plan(manifest, "bot-a")
     local_store.publish_run_summary(
         store,
         second["digest"],
@@ -178,8 +189,10 @@ def test_comparison_reports_a_changed_document_and_both_performance_summaries(
             ]
         },
     )
+    manifest, plan = _plan(tmp_path, store, second)
+    _fake_active(monkeypatch, first["digest"])
 
-    lines = candidate_comparison(receipts, manifest, second_plan)
+    lines = candidate_comparison(manifest, plan)
 
     assert any(first["digest"][:12] in line for line in lines)
     assert any("strategy-run.jsonc: changed" in line for line in lines)
@@ -188,7 +201,7 @@ def test_comparison_reports_a_changed_document_and_both_performance_summaries(
 
 
 def test_comparison_reports_a_pruned_previous_candidate_instead_of_silence(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A pruned or otherwise missing previous candidate is not an error, but
     it is a real discontinuity -- distinct from "nothing changed", which
@@ -196,50 +209,37 @@ def test_comparison_reports_a_pruned_previous_candidate_instead_of_silence(
 
     store = tmp_path / "store"
     first = _candidate_into(store, tmp_path / "build-1", stake_amount=100.0)
-    manifest = load_deploy_manifest(_manifest(tmp_path, store, first))
-    first_plan = build_deploy_plan(manifest, "bot-a")
-    receipts = tmp_path / "receipts"
-    _deploy(receipts, manifest, first_plan)
     local_store.candidate_path(store, first["digest"]).unlink()
 
     second = _candidate_into(store, tmp_path / "build-2", stake_amount=200.0)
-    manifest = load_deploy_manifest(_manifest(tmp_path, store, second))
-    second_plan = build_deploy_plan(manifest, "bot-a")
+    manifest, plan = _plan(tmp_path, store, second)
+    _fake_active(monkeypatch, first["digest"])
 
-    lines = candidate_comparison(receipts, manifest, second_plan)
+    lines = candidate_comparison(manifest, plan)
 
     assert len(lines) == 1
     assert "cannot compare" in lines[0]
     assert first["digest"][:12] in lines[0]
 
 
-def test_no_comparison_against_a_preview_that_was_never_actually_deployed(
-    tmp_path: Path,
+def test_cannot_compare_when_the_remote_registry_is_unreadable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Previewing (no ``--yes``) writes a ``status: "planned"`` receipt too --
-    it must never be mistaken for "the bot's last deployed candidate", or
-    previewing B then actually deploying C would compare C against its own
-    still-unrun preview and print nothing."""
+    """An ssh failure reading the registry is a real discontinuity too, not
+    silence -- distinct from a genuine first deploy (no registry entry)."""
 
     store = tmp_path / "store"
-    first = _candidate_into(store, tmp_path / "build-1", stake_amount=100.0)
-    manifest = load_deploy_manifest(_manifest(tmp_path, store, first))
-    first_plan = build_deploy_plan(manifest, "bot-a")
-    receipts = tmp_path / "receipts"
-    _deploy(receipts, manifest, first_plan)
+    candidate = _candidate_into(store, tmp_path / "build-1", stake_amount=100.0)
+    manifest, plan = _plan(tmp_path, store, candidate)
 
-    previewed = _candidate_into(store, tmp_path / "build-2", stake_amount=200.0)
-    manifest = load_deploy_manifest(_manifest(tmp_path, store, previewed))
-    previewed_plan = build_deploy_plan(manifest, "bot-a")
-    create_deploy_receipt(receipts, manifest, previewed_plan)  # preview only, no --yes
+    def fake(server, managed_root, bot):
+        raise subprocess.CalledProcessError(255, ("ssh",))
 
-    deployed = _candidate_into(store, tmp_path / "build-3", stake_amount=300.0)
-    manifest = load_deploy_manifest(_manifest(tmp_path, store, deployed))
-    deployed_plan = build_deploy_plan(manifest, "bot-a")
+    monkeypatch.setattr(
+        "ohlryn.application.live.remote_materialize.read_remote_registry_entry", fake
+    )
 
-    lines = candidate_comparison(receipts, manifest, deployed_plan)
+    lines = candidate_comparison(manifest, plan)
 
-    # Compared against the FIRST (actually deployed) candidate, not the
-    # previewed-but-never-run second one.
-    assert any(first["digest"][:12] in line for line in lines)
-    assert not any(previewed["digest"][:12] in line for line in lines)
+    assert len(lines) == 1
+    assert "cannot compare" in lines[0]

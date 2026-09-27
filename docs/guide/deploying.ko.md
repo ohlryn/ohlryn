@@ -330,3 +330,50 @@ ohlryn live doctor --deploy ohlryn-deploy.jsonc
 deploy`는 문서와 소스를 싣지만 Python 의존성은 설치하지 않는다. 실행 전 계획과
 기존 실행 파일 경로를 확인해 수동 복귀 수단을 남기고, 봇을 하나씩 전환한다.
 재시작 뒤에는 실제 거래소 포지션과 미체결 주문을 대조한다.
+
+## reference를 계속 최신으로 유지하기
+
+봇의 reference는 같은 backtest를 주기적으로 다시 돌린 결과다 — 그래야 실제 기록된
+성과를 전략이 원래 냈어야 할 성과와 어긋남 없이 비교할 수 있다. 한 호스트에 여러
+봇이 있어도 호출 한 번이면 release registry가 지금 active로 기록한 봇들을 전부
+갱신한다:
+
+```bash
+ssh ops@10.0.1.20 ohlryn reference refresh-host
+```
+
+서버는 경로를 최대 하나(`root`, 기본값 `/var/lib/ohlryn` — Docker가 자기 이미지와
+레이어를 호스트마다 정하게 하지 않고 `/var/lib/docker` 아래 두는 것과 같은 이유)만
+선언한다 — `managed_root`(조립된 release, wheel, release registry)와
+`reference_root`(이 갱신 루프 자체의 산출물)는 전부 거기서 유도된다
+(`<root>/runtime`, `<root>/reference`). 매니페스트가 따로 이름 붙일 경로가 두 개
+더 느는 게 아니다. 디스크 구성이 실제로 다른 서버만 `"root": "/srv/ohlryn"`처럼
+한 번 선언하면 나머지는 그대로 따라가고, 매니페스트 없이 손으로 `refresh-host`를
+돌릴 때도 `--root` 하나면 된다.
+
+봇마다 독립적으로 갱신되므로 하나가 실패해도 나머지는 계속 진행되고, 실패나
+스킵은 전부 공용 `notify` CLI로 알려진다 — 조용히 지나가면 "안 돌았다"와
+"돌았는데 알릴 게 없었다"를 구분할 수 없기 때문이다.
+
+이 호출은 crontab이 아니라 systemd timer로 주기 실행한다. 이 프로젝트의 봇
+유닛도 이미 systemd service이고 `journalctl`이 이미 그 로그를 갖고 있으며,
+timer는 "이게 실행됐는지, 다음은 언제인지"를 별도 조치 없이 바로 답해주지만
+crontab 항목은 둘 다 따로 손봐야 답할 수 있다.
+
+```bash
+ohlryn reference install-timer \
+  --deploy ohlryn-deploy.jsonc --server main --interval 15 --yes
+```
+
+이 명령은 `ohlryn-reference.service`(그 서버의 `root` 기준으로 `refresh-host`를
+한 번 실행)와 `ohlryn-reference.timer`(15분마다, 그리고 부팅 15분 뒤에 실행)를
+지정한 서버로 보내고 timer를 즉시 활성화한다. 다른 `--interval`로 다시 설치하면
+스케줄이 그 자리에서 갱신된다 — 두 유닛 다 자체 상태를 갖지 않으므로 봇 자체의
+service처럼 교체 전에 보존해야 할 것이 없다. `ohlryn reference uninstall-timer
+--deploy ... --server ... --yes`는 두 유닛을 멈추고 제거한다.
+
+기존 crontab 항목에서 이 timer로 옮기는 건 배포가 아니라 운영 전환이다: timer를
+설치하고 최소 한 번은 정상 실행되는지(`systemctl status
+ohlryn-reference.timer`와 서버의 `journalctl -u ohlryn-reference.service`)
+확인한 뒤에만 기존 crontab 항목을 지운다 — 둘 다 남겨두면 같은 갱신이 동시에
+두 번 돌 수 있다.

@@ -22,6 +22,7 @@ from ohlryn.application.live.remote_materialize import (
     build_shipment_steps,
     capsule_staging_directory,
     parse_materialize_result,
+    read_remote_registry_entry,
     release_python,
 )
 from ohlryn.deployment import build_capsule, read_artifact, runtime_target
@@ -33,7 +34,8 @@ _SERVER = ServerSettings(
     release_root=None,
     service_user="ohlryn",
     executable="ohlryn",
-    managed_root=None,
+    managed_root=PurePosixPath("/srv/ohlryn/runtime"),
+    reference_root=PurePosixPath("/srv/ohlryn/reference"),
 )
 
 
@@ -193,7 +195,8 @@ def test_every_remote_argument_is_quoted(tmp_path: Path) -> None:
         release_root=None,
         service_user="oh; rm -rf /",
         executable="ohlryn",
-        managed_root=None,
+        managed_root=PurePosixPath("/srv/ohlryn/runtime"),
+        reference_root=PurePosixPath("/srv/ohlryn/reference"),
     )
     capsule_directory = _capsule(tmp_path)
     digest = _digest(capsule_directory)
@@ -431,3 +434,52 @@ def test_verify_capsule_over_ssh_ships_materializes_backtests_and_pulls_the_run_
     assert "strategy.json" in backtest_call[2]
     pull_back_call = calls[-1]
     assert pull_back_call[0] == "scp" and pull_back_call[1:3] == ("-q", "-r")
+
+
+def test_read_remote_registry_entry_distinguishes_missing_from_unreadable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A registry file that does not exist yet and one that exists but can't
+    be read (permission denied, an I/O error) must not collapse into the same
+    ``None`` -- a caller like ``candidate_comparison`` needs the second case
+    to raise, not silently agree with "nothing deployed yet".
+
+    Runs the real embedded shell script locally via ``sh -c`` against a real
+    file (in place of an actual ssh session) so this is genuine behavior, not
+    an assertion about the script's text.
+    """
+
+    import subprocess as _subprocess
+
+    real_run = _subprocess.run
+
+    def run_locally(argv: tuple[str, ...], **kwargs: object) -> _subprocess.CompletedProcess:
+        assert argv[0] == "ssh"
+        script = argv[2]
+        return real_run(
+            ["sh", "-c", script], capture_output=True, text=True, check=kwargs.get("check", False)
+        )
+
+    monkeypatch.setattr("ohlryn.application.live.remote_materialize.subprocess.run", run_locally)
+
+    root = PurePosixPath(str(tmp_path))
+    registry_dir = tmp_path / "registry"
+    registry_dir.mkdir()
+
+    # Missing entirely: None, not an error.
+    assert read_remote_registry_entry(_SERVER, root, "bot-a") is None
+
+    # Present and readable: the real JSON.
+    entry_path = registry_dir / "bot-a.json"
+    entry_path.write_text('{"active": {"candidate_digest": "a"}}')
+    assert read_remote_registry_entry(_SERVER, root, "bot-a") == {
+        "active": {"candidate_digest": "a"}
+    }
+
+    # Present but unreadable: must raise, not silently return None.
+    entry_path.chmod(0o000)
+    try:
+        with pytest.raises(Exception):  # noqa: B017 - CalledProcessError, cross-platform
+            read_remote_registry_entry(_SERVER, root, "bot-a")
+    finally:
+        entry_path.chmod(0o644)

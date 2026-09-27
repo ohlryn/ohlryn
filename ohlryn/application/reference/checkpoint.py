@@ -1,0 +1,239 @@
+"""Generation publication and weekly audits over Ohlryn's own checkpoint contract.
+
+Ported from Vector's ``scripts/reference_checkpoint.py``. The only change from
+that source is where the trade-MDD/equity-curve projection comes from: Vector
+imported it from ``vector_backtester.simulator``; here it comes from
+``ohlryn.application.reference.report_projection``, a thin projection over
+Ohlryn's own canonical report machinery with nothing Vector-specific in it.
+Every other rule -- the resume-disable latch, the weekly full-vs-resume parity
+audit, generation retention -- is unchanged.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from pathlib import Path
+from uuid import UUID, uuid4
+
+__all__ = [
+    "ReferenceExecution",
+    "audit_due",
+    "checkpoint_path",
+    "execute_reference",
+    "publish_generation",
+    "refresh_metadata",
+    "run_checkpointed",
+]
+
+
+@dataclass
+class ReferenceExecution:
+    trades: list
+    equity: list
+    mdd: float | None
+    checkpoint: dict | None = None
+    generation: str = field(default_factory=lambda: uuid4().hex)
+    state: str = "FULL_SUCCESS"
+    reason: str = "fresh"
+    active_events: int = 0
+    warmup_events: int = 0
+    warmup: tuple = ()
+    engine_seconds: float = 0.0
+    last_audit_at: str | None = None
+    audit: dict | None = None
+
+
+def checkpoint_path(reference_path: Path, generation: str) -> Path:
+    if type(generation) is not str or UUID(generation).hex != generation:
+        raise ValueError("invalid_generation")
+    return (
+        reference_path.with_name(reference_path.name.removesuffix(".ref.json") + ".checkpoints")
+        / f"{generation}.json"
+    )
+
+
+def refresh_metadata(artifact: dict | None) -> dict:
+    value = (artifact or {}).get("refresh")
+    return value if isinstance(value, dict) else {}
+
+
+def audit_due(artifact: dict | None, moment: datetime) -> bool:
+    if artifact is None:
+        return False
+    value = refresh_metadata(artifact).get("last_full_audit_at")
+    if value is None:
+        return True
+    try:
+        previous = datetime.fromisoformat(value)
+        return previous > moment or moment - previous >= timedelta(days=7)
+    except (ValueError, TypeError):
+        return True
+
+
+def run_checkpointed(
+    spec, *, config_root, data_dir, producer, generation, checkpoint=None, expected_generation=None
+):
+    from ohlryn.application.reference.report_projection import (
+        calculate_trade_mdd,
+        equity_curve_points,
+    )
+    from ohlryn.backtest.engine.assembly import build_engine
+
+    result = build_engine(spec, config_root=config_root, data_dir=data_dir).run_checkpointed(
+        producer_fingerprint=producer,
+        generation_id=generation,
+        checkpoint=checkpoint,
+        expected_generation_id=expected_generation,
+    )
+    return ReferenceExecution(
+        trades=[trade.to_dict() for trade in result.trades],
+        equity=equity_curve_points(result.equity),
+        mdd=calculate_trade_mdd(result.equity)
+        if result.equity is not None and len(result.equity)
+        else None,
+        checkpoint=result.checkpoint.to_dict() if result.checkpoint else None,
+        generation=generation,
+        state={
+            "full": "FULL_SUCCESS",
+            "resume": "RESUME_SUCCESS",
+            "fallback_full": "FALLBACK_FULL_SUCCESS",
+        }[result.mode],
+        reason=result.reason,
+        active_events=result.active_events,
+        warmup_events=result.warmup_events,
+        warmup=result.warmup,
+        engine_seconds=result.elapsed_seconds,
+    )
+
+
+def execute_reference(
+    spec, *, config_root, data_dir, producer, current, reference_path, reason, moment, write
+):
+    generation = uuid4().hex
+    checkpoint = None
+    expected = None
+    fallback = None
+    policy_path = reference_path.with_name(
+        reference_path.name.removesuffix(".ref.json") + ".resume-policy.json"
+    )
+    disabled = False
+    disabled_reason = "resume_disabled:parity_mismatch"
+    if policy_path.exists():
+        try:
+            policy = json.loads(policy_path.read_text())
+            saved_producer = policy["producer_fingerprint"]
+            if type(saved_producer) is not str or len(saved_producer) != 64:
+                raise ValueError("invalid_policy_producer")
+            disabled = saved_producer == producer["fingerprint"]
+        except (OSError, ValueError, KeyError, TypeError):
+            # An unreadable safety latch must not silently enable resume.
+            disabled = True
+            disabled_reason = "resume_disabled:policy_invalid"
+    compatible = current is not None and reason in {
+        "FULL_DUE",
+        "FULL_INPUT_CHANGED",
+        "RESUME_DUE",
+        "RESUME_INPUT_CHANGED",
+        "AUDIT_DUE",
+    }
+    if compatible and not disabled:
+        expected = refresh_metadata(current).get("generation_id")
+        if refresh_metadata(current).get("checkpoint_available") is not False:
+            try:
+                checkpoint = json.loads(checkpoint_path(reference_path, expected).read_text())
+                if not isinstance(checkpoint, dict):
+                    raise ValueError("checkpoint_not_object")
+            except (OSError, ValueError, TypeError, AttributeError) as error:
+                fallback = f"checkpoint_unavailable:{type(error).__name__}"
+    kwargs = {
+        "config_root": config_root,
+        "data_dir": data_dir,
+        "producer": producer["fingerprint"],
+        "generation": generation,
+    }
+    result = run_checkpointed(spec, **kwargs, checkpoint=checkpoint, expected_generation=expected)
+    if reason == "FALLBACK_COHORT_REVISION":
+        fallback = "cohort_revision"
+    if fallback:
+        result.state, result.reason = "FALLBACK_FULL_SUCCESS", fallback
+    elif disabled:
+        result.reason = disabled_reason
+    elif result.state == "FULL_SUCCESS" and result.reason == "fresh":
+        result.reason = reason
+    result.last_audit_at = refresh_metadata(current).get("last_full_audit_at")
+    if result.state != "RESUME_SUCCESS":
+        result.last_audit_at = moment.isoformat()
+    elif audit_due(current, moment):
+        full = run_checkpointed(spec, **kwargs)
+
+        # Compare complete published performance AND the opaque continuation JSON.
+        # No tolerance is added: both runs use the same Python engine and inputs.
+        def parity(value):
+            return json.dumps(
+                [value.trades, value.equity, value.mdd, value.checkpoint],
+                sort_keys=True,
+                default=str,
+                allow_nan=False,
+            )
+
+        matched = parity(result) == parity(full)
+        full.audit = {
+            "matched": matched,
+            "resume_active_events": result.active_events,
+            "full_active_events": full.active_events,
+            "resume_warmup_events": result.warmup_events,
+            "full_warmup_events": full.warmup_events,
+            "resume_seconds": result.engine_seconds,
+            "full_seconds": full.engine_seconds,
+        }
+        full.engine_seconds += result.engine_seconds
+        full.last_audit_at = moment.isoformat()
+        full.state = "AUDIT_SUCCESS" if matched else "AUDIT_MISMATCH_FULL"
+        full.reason = "weekly_parity_match" if matched else "weekly_parity_mismatch"
+        if not matched:
+            # Persist before publishing: a failed/crashed publish must not lose the latch.
+            write(
+                policy_path,
+                {
+                    "producer_fingerprint": producer["fingerprint"],
+                    "disabled_at": moment.isoformat(),
+                    "reason": "parity_mismatch",
+                },
+            )
+        result = full
+    return result
+
+
+def publish_generation(reference_path, artifact, result, current, *, write):
+    """Checkpoint first; the reference is the sole successful-generation marker."""
+    previous = refresh_metadata(current).get("checkpoint_generations", [])
+    if not isinstance(previous, list):
+        previous = []
+    retained = []
+    for generation in previous:
+        try:
+            checkpoint_path(reference_path, generation)
+        except (ValueError, TypeError, AttributeError):
+            continue
+        retained.append(generation)
+    if result.checkpoint is not None:
+        if result.checkpoint.get("generation_id") != result.generation:
+            raise ValueError("publication_generation_mismatch")
+        write(checkpoint_path(reference_path, result.generation), result.checkpoint)
+        retained = [result.generation, *retained][:2]
+    artifact["refresh"]["checkpoint_generations"] = retained
+    write(reference_path, artifact)
+    directory = checkpoint_path(reference_path, result.generation).parent
+    for path in directory.glob("*.json"):
+        try:
+            checkpoint_path(reference_path, path.stem)
+        except (ValueError, TypeError, AttributeError):
+            continue
+        if path.stem not in retained:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as error:
+                # The reference already committed; retention can be retried next success.
+                print(f"checkpoint retention deferred: {path.name}: {error}", flush=True)

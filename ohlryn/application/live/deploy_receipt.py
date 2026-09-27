@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import subprocess
 import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
@@ -90,60 +91,28 @@ def create_deploy_receipt(
     return path, receipt
 
 
-def latest_receipt_for_bot(
-    directory: Path, bot: str, *, status: str | None = None
-) -> dict[str, Any] | None:
-    """The most recently created receipt naming this bot, or ``None``.
-
-    Read by ``created_at`` rather than by filename order alone -- the
-    filename's leading timestamp already sorts this way, but the field is
-    the actual fact and the filename is only where it happens to also live.
-    Call this before writing today's receipt: a directory listing taken
-    after would include the one just written.
-
-    ``status``, when given, restricts the search to receipts that reached
-    exactly that status -- e.g. ``"deployed"``, so a preview or a failed run
-    (both of which also write a receipt) is skipped in favor of the actual
-    most recent completed deploy, rather than this simply returning ``None``
-    whenever the single latest receipt happens to be one of those.
-    """
-
-    if not directory.is_dir():
-        return None
-    receipts = []
-    for path in directory.glob("*.json"):
-        try:
-            receipt = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, ValueError):
-            continue
-        if not isinstance(receipt, dict) or receipt.get("bot") != bot:
-            continue
-        if status is not None and receipt.get("status") != status:
-            continue
-        receipts.append(receipt)
-    if not receipts:
-        return None
-    return max(receipts, key=lambda receipt: receipt.get("created_at", ""))
-
-
-def candidate_comparison(
-    receipt_directory: Path, manifest: DeployManifest, plan: DeployPlan
-) -> list[str]:
+def candidate_comparison(manifest: DeployManifest, plan: DeployPlan) -> list[str]:
     """Lines comparing this plan's candidate against the bot's last deployed one.
 
-    Silent (an empty list) whenever there is genuinely nothing to compare: a
-    bundle deploy (no candidate at all), a first deploy (no prior receipt),
-    or a redeploy of the same candidate. "Last deployed" means a receipt
-    whose ``status`` actually reached ``"deployed"`` -- a preview (``status:
-    "planned"``, written on every run including one without ``--yes``) or a
-    failed run must never count as "previously deployed", or previewing
-    candidate B then actually deploying C would compare C against its own
-    still-``"planned"`` preview and print nothing.
+    "Last deployed" is read live from the target's own release registry (its
+    ``active`` pointer), not a local receipt -- a receipt lives on whichever
+    machine ran ``ohlryn deploy``, and a second operator (or the same one, on
+    a different machine) deploying the same bot next would otherwise see no
+    history at all and be told this is a first deploy when it is not. The
+    registry is the one place "what is actually active on this bot" can never
+    disagree with reality, since it is what activation itself just wrote.
+    Called before this plan's own steps run, so the registry still reflects
+    the PREVIOUS candidate -- the one this comparison is against.
 
-    A previous digest that IS on record as deployed but can no longer be
-    read from the store (pruned, or ``candidate_root`` changed) is reported
-    as an explicit "cannot compare" line rather than silence -- that case is
-    a real discontinuity in what can be shown, not "nothing changed".
+    Silent (an empty list) whenever there is genuinely nothing to compare: a
+    bundle deploy (no candidate at all), a first deploy (registry has no
+    active entry yet), or a redeploy of the same candidate.
+
+    A registry that cannot be read over ssh, or a previous digest that IS on
+    record but can no longer be read from the local store (pruned, or
+    ``candidate_root`` changed), is reported as an explicit "cannot compare"
+    line rather than silence -- both are a real discontinuity in what can be
+    shown, not "nothing changed".
     """
 
     if plan.candidate_digest is None:
@@ -151,10 +120,22 @@ def candidate_comparison(
     bot = manifest.bot(plan.bot)
     if bot.candidate_root is None:
         return []
-    previous_receipt = latest_receipt_for_bot(receipt_directory, plan.bot, status="deployed")
-    if previous_receipt is None:
+    server = manifest.servers[bot.server or ""]
+
+    from ohlryn.application.live.remote_materialize import read_remote_registry_entry
+
+    try:
+        entry = read_remote_registry_entry(server, server.managed_root, bot.name)
+    except (OSError, subprocess.CalledProcessError, ValueError) as exc:
+        return [
+            f"cannot compare: bots.{bot.name}'s remote registry could not be read over ssh: {exc}"
+        ]
+    if entry is None:
         return []
-    previous_digest = previous_receipt.get("candidate_digest")
+    active = entry.get("active")
+    if active is None:
+        return []
+    previous_digest = active.get("candidate_digest")
     if previous_digest is None or previous_digest == plan.candidate_digest:
         return []
 

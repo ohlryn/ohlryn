@@ -44,7 +44,7 @@ from ohlryn.application.live.errors import LiveConfigError
 from ohlryn.config import parse_jsonc
 
 _TOP_LEVEL_FIELDS = frozenset({"schema_version", "servers", "bots"})
-_SERVER_FIELDS = frozenset({"host", "release_root", "service_user", "ohlryn", "managed_root"})
+_SERVER_FIELDS = frozenset({"host", "release_root", "service_user", "ohlryn", "root"})
 _BOT_FIELDS = frozenset(
     {
         "config",
@@ -79,6 +79,19 @@ DEFAULT_SERVING_HOST = "127.0.0.1"
 #: user's PATH, which is the simpler arrangement and so the default.
 DEFAULT_OHLRYN_EXECUTABLE = "ohlryn"
 
+#: Where Ohlryn keeps everything it owns on a candidate-mode server, unless a
+#: manifest says otherwise. ``/var/lib/<name>`` is the FHS location for state
+#: a program owns and manages itself -- the same reasoning Docker keeps its
+#: own images, layers and container state under ``/var/lib/docker`` rather
+#: than asking every host to decide; ``/srv`` is for data a host *serves
+#: out*, a different thing, and not what this tree is.
+#:
+#: The one path an operator states. ``managed_root`` (materialized releases,
+#: dependency layers, the release registry) and ``reference_root``
+#: (reference-refresh artifacts) are both siblings derived from it --
+#: ``<root>/runtime`` and ``<root>/reference`` -- not two more paths to name.
+DEFAULT_ROOT = PurePosixPath("/var/lib/ohlryn")
+
 #: Levels this accepts. Spelled out rather than handed to ``logging`` by name,
 #: which would accept any string and leave a typo silently meaning WARNING.
 LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
@@ -110,10 +123,15 @@ class ServerSettings:
     executable: str
     #: Where a candidate-mode bot's capsule is materialized on this host (Q1's
     #: managed root: releases/, wheels/, dependencies/, registry/,
-    #: candidates/). ``None`` for a server that only ever receives the
-    #: preinstalled-executable bundle path -- required for any bot on it that
-    #: names a ``capsule``.
-    managed_root: PurePosixPath | None
+    #: candidates/). Derived from the manifest's ``root`` as ``<root>/runtime``
+    #: -- see ``DEFAULT_ROOT``.
+    managed_root: PurePosixPath
+    #: Where this host's reference-refresh loop publishes bots' reference
+    #: artifacts. Derived from the manifest's ``root`` as ``<root>/reference``,
+    #: a sibling of ``managed_root`` rather than nested under it -- reference
+    #: data is not part of what a release manages, and the release GC never
+    #: has reason to walk into it.
+    reference_root: PurePosixPath
 
 
 @dataclass(frozen=True, slots=True)
@@ -215,6 +233,22 @@ class DeployManifest:
                 f"deploy manifest {self.path} has no bot {name!r}; it states: {known}"
             ) from None
 
+    def server(self, name: str) -> ServerSettings:
+        """The named machine, or a refusal that says which names exist.
+
+        Host-level commands (installing a reference-refresh timer, say) name
+        a server directly rather than through a bot, so they need the same
+        "not found" niceness ``bot`` already gives.
+        """
+
+        try:
+            return self.servers[name]
+        except KeyError:
+            known = ", ".join(sorted(self.servers)) or "none"
+            raise LiveConfigError(
+                f"deploy manifest {self.path} has no server {name!r}; it states: {known}"
+            ) from None
+
 
 def load_deploy_manifest(path: Path) -> DeployManifest:
     """Read one deploy manifest, resolving its document paths against itself."""
@@ -309,7 +343,12 @@ def _read_server(name: str, value: object) -> ServerSettings:
     server = _object(value, f"deploy manifest servers.{name}")
     _closed(server, _SERVER_FIELDS, f"deploy manifest servers.{name}")
     release_root = server.get("release_root")
-    managed_root = server.get("managed_root")
+    root = server.get("root")
+    resolved_root = (
+        DEFAULT_ROOT
+        if root is None
+        else PurePosixPath(_text(root, f"deploy manifest servers.{name}.root"))
+    )
     return ServerSettings(
         name=name,
         host=_text(server.get("host"), f"deploy manifest servers.{name}.host"),
@@ -327,11 +366,8 @@ def _read_server(name: str, value: object) -> ServerSettings:
             server.get("ohlryn", DEFAULT_OHLRYN_EXECUTABLE),
             f"deploy manifest servers.{name}.ohlryn",
         ),
-        managed_root=(
-            None
-            if managed_root is None
-            else PurePosixPath(_text(managed_root, f"deploy manifest servers.{name}.managed_root"))
-        ),
+        managed_root=resolved_root / "runtime",
+        reference_root=resolved_root / "reference",
     )
 
 
@@ -582,6 +618,7 @@ def _refuse_serving_collisions(manifest: DeployManifest) -> None:
 
 __all__ = [
     "DEFAULT_OHLRYN_EXECUTABLE",
+    "DEFAULT_ROOT",
     "DEFAULT_SERVING_HOST",
     "LOG_LEVELS",
     "BotDeployment",

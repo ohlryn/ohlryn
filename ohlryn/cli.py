@@ -424,6 +424,82 @@ def build_parser() -> argparse.ArgumentParser:
     prune_candidates.add_argument("--deploy", dest="manifest", type=Path, required=True)
     prune_candidates.set_defaults(func=run_prune_candidates_command)
 
+    reference = subcommands.add_parser(
+        "reference",
+        help="Keep a host's deployed bots' reference records fresh.",
+    )
+    reference_commands = reference.add_subparsers(dest="reference_command", required=True)
+    refresh_host = reference_commands.add_parser(
+        "refresh-host",
+        help="Refresh every bot this host's registry names an active candidate for.",
+        description=(
+            "Reads the managed root's registry for every bot with an active "
+            "candidate, refreshes each one's reference record through its own "
+            "materialized release, and reports every failure and every skip "
+            "via the shared notify CLI -- silence would be indistinguishable "
+            "from the scheduler never having run."
+        ),
+    )
+    from ohlryn.application.live.deploy import DEFAULT_ROOT
+
+    refresh_host.add_argument(
+        "--root",
+        type=Path,
+        help=f"Defaults to {DEFAULT_ROOT}. managed_root/reference_root are "
+        "<root>/runtime and <root>/reference -- not separate flags.",
+    )
+    refresh_host.add_argument(
+        "--lock",
+        dest="lock_path",
+        type=Path,
+        help="Defaults to <managed-root>/reference.lock, the same path install-timer uses.",
+    )
+    refresh_host.set_defaults(func=run_reference_refresh_host_command)
+
+    install_timer = reference_commands.add_parser(
+        "install-timer",
+        help="Schedule `ohlryn reference refresh-host` on a server with a systemd timer.",
+        description=(
+            "Renders one oneshot service unit (runs refresh-host once) and one "
+            "timer unit (fires it on a schedule), ships both to the named "
+            "server over ssh and enables the timer. managed_root/reference_root "
+            "come from the server's own manifest entry, not a flag -- one place "
+            "names them, for this and for every other command that reads them. "
+            "Reinstalling with a new --interval updates the schedule in place. "
+            "Prints the plan and does nothing unless --yes is given."
+        ),
+    )
+    install_timer.add_argument("--deploy", dest="manifest", type=Path, required=True)
+    install_timer.add_argument("--server", dest="server_name", required=True)
+    install_timer.add_argument(
+        "--interval", type=int, default=15, metavar="MINUTES", help="Default: 15."
+    )
+    install_timer.add_argument(
+        "--show-commands", action="store_true", help="Show every command in the plan."
+    )
+    install_timer.add_argument(
+        "--yes",
+        action="store_true",
+        help="Run the plan. Without this the plan is printed and nothing happens.",
+    )
+    install_timer.set_defaults(func=run_reference_install_timer_command)
+
+    uninstall_timer = reference_commands.add_parser(
+        "uninstall-timer",
+        help="Remove a previously installed reference-refresh timer from a server.",
+    )
+    uninstall_timer.add_argument("--deploy", dest="manifest", type=Path, required=True)
+    uninstall_timer.add_argument("--server", dest="server_name", required=True)
+    uninstall_timer.add_argument(
+        "--show-commands", action="store_true", help="Show every command in the plan."
+    )
+    uninstall_timer.add_argument(
+        "--yes",
+        action="store_true",
+        help="Run the plan. Without this the plan is printed and nothing happens.",
+    )
+    uninstall_timer.set_defaults(func=run_reference_uninstall_timer_command)
+
     download = subcommands.add_parser(
         "download",
         help="Acquire public exchange candles into the directory a run reads.",
@@ -1282,9 +1358,10 @@ def run_deploy_command(args: argparse.Namespace) -> int:
         print(f"deploy error: {exc}", file=sys.stderr)
         return 2
 
-    # Read before writing today's receipt -- a listing taken after would
-    # include the one this deploy is about to create.
-    comparison = candidate_comparison(args.receipt_dir, manifest, plan)
+    # Read before this plan's own steps run -- the target's registry still
+    # names the PREVIOUS candidate only until this deploy activates the new
+    # one.
+    comparison = candidate_comparison(manifest, plan)
 
     try:
         receipt_path, receipt = create_deploy_receipt(args.receipt_dir, manifest, plan)
@@ -1595,8 +1672,6 @@ def run_prune_candidates_command(args: argparse.Namespace) -> int:
             if bot.candidate_root != root or bot.is_local:
                 continue
             server = manifest.servers[bot.server or ""]
-            if server.managed_root is None:
-                continue
             try:
                 entry = read_remote_registry_entry(server, server.managed_root, bot.name)
             except (OSError, subprocess.CalledProcessError, ValueError) as exc:
@@ -1624,6 +1699,131 @@ def run_prune_candidates_command(args: argparse.Namespace) -> int:
             print(f"prune-candidates error: {digest} under {root}: {reason}", file=sys.stderr)
             exit_code = 1
     return exit_code
+
+
+def run_reference_refresh_host_command(args: argparse.Namespace) -> int:
+    """Refresh every due bot's reference once; every failure and skip is notified.
+
+    Never raises on a per-bot problem -- ``run_host_reference_refresh`` itself
+    isolates each bot's failure and reports through ``notify``, the same
+    silence-is-not-success discipline this codebase's other unattended paths
+    already follow.
+    """
+
+    from ohlryn.application.live.deploy import DEFAULT_ROOT
+    from ohlryn.application.reference.host_service import run_host_reference_refresh
+
+    # managed_root/reference_root/lock_path all derived from --root alone,
+    # matching load_deploy_manifest's own derivation for a server that names
+    # no root explicitly -- one path to state, not three.
+    root = args.root or Path(str(DEFAULT_ROOT))
+    managed_root = root / "runtime"
+    reference_root = root / "reference"
+    lock_path = args.lock_path or managed_root / "reference.lock"
+    outcomes = run_host_reference_refresh(managed_root, reference_root, lock_path=lock_path)
+    for bot, strategies in outcomes.items():
+        print(f"{bot}: {strategies}")
+    return 0
+
+
+def run_reference_install_timer_command(args: argparse.Namespace) -> int:
+    """Install (or update) the reference-refresh timer on one server, printing
+    the plan and running it only when asked."""
+
+    from ohlryn.application.live.deploy import load_deploy_manifest
+    from ohlryn.application.reference.host_timer import (
+        SERVICE_NAME,
+        TIMER_NAME,
+        build_install_timer_plan,
+    )
+
+    _route_diagnostics_to_stderr()
+    try:
+        manifest = load_deploy_manifest(args.manifest)
+        server = manifest.server(args.server_name)
+        plan = build_install_timer_plan(
+            server, managed_root=server.managed_root, interval_minutes=args.interval
+        )
+    except _live_boundary_errors() as exc:
+        print(f"install-timer error: {exc}", file=sys.stderr)
+        return 2
+
+    print(f"server {plan.server}: install {SERVICE_NAME} and {TIMER_NAME}")
+    print(
+        "steps: stage service -> install -> stage timer -> install -> "
+        "reload -> enable -> restart -> verify"
+    )
+    if args.show_commands:
+        for index, step in enumerate(plan.steps, start=1):
+            print(f"{index:2}. {step.label}")
+            print(f"    {shlex.join(step.argv)}")
+    if not args.yes:
+        print("server unchanged: pass --yes to run this plan")
+        return 0
+
+    return _run_timer_steps(plan.steps, plan.service_unit_text, plan.timer_unit_text)
+
+
+def run_reference_uninstall_timer_command(args: argparse.Namespace) -> int:
+    """Remove the reference-refresh timer from one server, printing the plan
+    and running it only when asked."""
+
+    from ohlryn.application.live.deploy import load_deploy_manifest
+    from ohlryn.application.reference.host_timer import (
+        SERVICE_NAME,
+        TIMER_NAME,
+        build_uninstall_timer_plan,
+    )
+
+    _route_diagnostics_to_stderr()
+    try:
+        manifest = load_deploy_manifest(args.manifest)
+        server = manifest.server(args.server_name)
+        steps = build_uninstall_timer_plan(server)
+    except _live_boundary_errors() as exc:
+        print(f"uninstall-timer error: {exc}", file=sys.stderr)
+        return 2
+
+    print(f"server {server.name}: stop, disable and remove {TIMER_NAME}/{SERVICE_NAME}")
+    if args.show_commands:
+        for index, step in enumerate(steps, start=1):
+            print(f"{index:2}. {step.label}")
+            print(f"    {shlex.join(step.argv)}")
+    if not args.yes:
+        print("server unchanged: pass --yes to run this plan")
+        return 0
+
+    return _run_timer_steps(steps, None, None)
+
+
+def _run_timer_steps(steps, service_unit_text: str | None, timer_unit_text: str | None) -> int:
+    """Run install/uninstall steps, feeding the right unit text to whichever
+    ``stage <name>`` step asks for it -- the same stdin special-case
+    ``run_deploy_command`` already makes for its own "stage the unit" step,
+    generalized to this command's two distinct files."""
+
+    import subprocess
+
+    from ohlryn.application.reference.host_timer import SERVICE_NAME, TIMER_NAME
+
+    stdin_by_label = {
+        f"stage {SERVICE_NAME}": service_unit_text,
+        f"stage {TIMER_NAME}": timer_unit_text,
+    }
+    for index, step in enumerate(steps, start=1):
+        print(f"running {index}: {step.label}", file=sys.stderr)
+        stdin = stdin_by_label.get(step.label)
+        try:
+            completed = subprocess.run(step.argv, input=stdin, text=True, check=False)
+            returncode = completed.returncode
+        except OSError as exc:
+            returncode = None
+            print(f"step error: {exc}", file=sys.stderr)
+        if returncode != 0:
+            print(f"step {index} ({step.label}) failed: exit {returncode}", file=sys.stderr)
+            return 2
+    print("done")
+    return 0
 
 
 def run_download_macro_command(args: argparse.Namespace) -> int:

@@ -292,11 +292,6 @@ def _build_candidate_deploy_plan(
             f"bots.{bot_name} names no server, so there is nothing to materialize"
         )
     server = manifest.servers[bot.server or ""]
-    if server.managed_root is None:
-        raise LiveConfigError(
-            f"deploy manifest servers.{server.name} needs managed_root for "
-            f"bots.{bot_name}'s candidate"
-        )
     managed_environment = _managed_environment_files(bot, environment_files)
     try:
         candidate = local_store.read_candidate(bot.candidate_root, bot.candidate_digest)
@@ -424,11 +419,6 @@ def build_rollback_plan(manifest: DeployManifest, bot_name: str, *, to: str) -> 
     if bot.is_local:
         raise LiveConfigError(f"bots.{bot_name} names no server, so there is nothing to roll back")
     server = manifest.servers[bot.server or ""]
-    if server.managed_root is None:
-        raise LiveConfigError(
-            f"deploy manifest servers.{server.name} needs managed_root for "
-            f"bots.{bot_name}'s rollback"
-        )
     try:
         entry = read_remote_registry_entry(server, server.managed_root, bot.name)
     except (OSError, subprocess.CalledProcessError, ValueError) as exc:

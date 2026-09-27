@@ -27,7 +27,7 @@ _SERVERS = {
     "server1": {
         "host": "ops@10.0.1.20",
         "service_user": "ohlryn",
-        "managed_root": "/srv/ohlryn/runtime",
+        "root": "/srv/ohlryn",
     }
 }
 
@@ -241,12 +241,6 @@ def test_candidate_plan_records_both_the_capsule_and_candidate_digest(tmp_path: 
 def test_candidate_bot_with_no_server_is_refused(tmp_path: Path) -> None:
     with pytest.raises(LiveConfigError, match="nothing to materialize"):
         _plan(tmp_path, server=None)
-
-
-def test_candidate_bot_on_a_server_without_managed_root_is_refused(tmp_path: Path) -> None:
-    servers = {"server1": {"host": "ops@10.0.1.20", "service_user": "ohlryn"}}
-    with pytest.raises(LiveConfigError, match="managed_root"):
-        _plan(tmp_path, servers=servers)
 
 
 def test_candidate_missing_the_conventional_config_document_is_refused(tmp_path: Path) -> None:

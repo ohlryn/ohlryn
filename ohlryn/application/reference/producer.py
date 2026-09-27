@@ -1,0 +1,720 @@
+"""Reference refresh decision, execution and producer identity.
+
+Ported from Vector's ``scripts/native_reference.py``, which already carried
+almost no Vector-specific dependency -- it already consumed
+``ohlryn.reference``, ``ohlryn.acquisition``, ``ohlryn.config`` and
+``ohlryn.data`` directly. Two things change from that source:
+
+1. ``scripts.reference_checkpoint`` becomes
+   ``ohlryn.application.reference.checkpoint`` (also ported, see that
+   module).
+2. Engine identity no longer comes from ``importlib.metadata``'s installed
+   VCS revision (Vector's deploy path pip-installed Ohlryn from a Git ref).
+   Ohlryn's own capsule/candidate model (Q1-Q3) already pins an exact engine
+   identity -- Git ref, wheel SHA-256, and the capsule digest that also covers
+   the dependency graph -- into every environment variable a materialized
+   release's launcher sets before this process ever imports. Reading
+   ``ohlryn.backtest.artifacts.current_build_attestation()`` is that same
+   identity Q2's live order gate already trusts, and it is *more* exact than
+   Vector's revision string: it also attests the dependency environment, not
+   only the engine's own commit.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import tempfile
+import time
+from collections.abc import Callable
+from copy import deepcopy
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Literal
+
+from ohlryn.acquisition.coverage import ensure_candle_coverage, ensure_funding_coverage
+from ohlryn.acquisition.store import read_stored_candles, resolve_candle_destination
+from ohlryn.application.reference.checkpoint import (
+    ReferenceExecution,
+    audit_due,
+    execute_reference,
+    publish_generation,
+)
+from ohlryn.backtest.artifacts import current_build_attestation
+from ohlryn.backtest.engine.artifact import strategy_source_fingerprint
+from ohlryn.backtest.spec import CostModelSpec
+from ohlryn.config import load_backtest_spec
+from ohlryn.data import parse_timeframe
+from ohlryn.reference import assess_reference, build_reference_identity
+from ohlryn.strategy import IStrategy, StrategyLoader, WorkspaceStrategySource
+
+REFERENCE_REFRESH_GRACE = timedelta(minutes=5)
+REFERENCE_PRODUCER_SCHEMA_VERSION = 1
+
+__all__ = [
+    "REFERENCE_PRODUCER_SCHEMA_VERSION",
+    "REFERENCE_REFRESH_GRACE",
+    "ReferenceRefreshContext",
+    "ReferenceRefreshPlan",
+    "ReferenceRefreshResult",
+    "assess_reference_producer",
+    "atomic_json",
+    "build_reference_producers",
+    "historical_cohort",
+    "plan_reference_refresh",
+    "reference_cadence_slot",
+    "refresh_bot",
+]
+
+
+@dataclass(frozen=True, slots=True)
+class ReferenceRefreshContext:
+    runtime_id: str
+    strategy_id: str
+    primary_timeframe: str
+    as_of: datetime
+    expected_identity: dict
+    expected_producer: dict
+    current_artifact: dict | None
+    target_data_end: datetime | None = None
+    input_fingerprint: str | None = None
+    audit_required: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class ReferenceRefreshPlan:
+    mode: Literal["skip", "full", "resume"]
+    reason: str
+    runtime_id: str
+    strategy_id: str
+    target_data_end: datetime | None
+    cadence_slot: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class ReferenceRefreshResult:
+    runtime_id: str
+    strategy_id: str
+    state: str
+    reason: str
+    success: bool
+    duration_seconds: float
+    data_end: str | None = None
+    active_events: int = 0
+    warmup_events: int = 0
+    engine_seconds: float = 0.0
+    warmup: tuple = ()
+    audit: dict | None = None
+
+
+def _timestamp(value: str) -> datetime:
+    result = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if result.tzinfo is None:
+        raise ValueError("reference timestamp requires a timezone")
+    return result.astimezone(UTC)
+
+
+def reference_cadence_slot(
+    as_of: datetime,
+    primary_timeframe: str,
+    *,
+    grace: timedelta = REFERENCE_REFRESH_GRACE,
+) -> datetime:
+    """Return the latest refresh boundary whose publication grace has elapsed."""
+    if as_of.tzinfo is None:
+        raise ValueError("reference refresh as_of requires a timezone")
+    cadence = max(parse_timeframe(primary_timeframe), timedelta(hours=1))
+    eligible = as_of.astimezone(UTC) - grace
+    seconds = int(eligible.timestamp())
+    slot = seconds - seconds % int(cadence.total_seconds())
+    return datetime.fromtimestamp(slot, UTC)
+
+
+def plan_reference_refresh(context: ReferenceRefreshContext) -> ReferenceRefreshPlan:
+    """Choose cadence, invalidation and execution mode from immutable inputs."""
+    slot = reference_cadence_slot(context.as_of, context.primary_timeframe)
+    artifact = context.current_artifact
+    mode: Literal["skip", "full", "resume"] = "full"
+    reason = "FULL_INITIAL"
+    if artifact is not None:
+        if artifact.get("schema_version", 2) != 2:
+            reason = "FULL_SCHEMA_MISMATCH"
+        elif artifact.get("identity") != context.expected_identity:
+            reason = "FULL_IDENTITY_MISMATCH"
+        elif artifact.get("producer") != context.expected_producer:
+            reason = "FULL_PRODUCER_MISMATCH"
+        else:
+            try:
+                previous_slot = _timestamp(artifact["refresh"]["cadence_slot"])
+            except (KeyError, TypeError, ValueError, AttributeError):
+                reason = "FULL_REFRESH_METADATA_INVALID"
+            else:
+                if previous_slot > slot:
+                    reason = "FULL_REFRESH_METADATA_INVALID"
+                elif previous_slot == slot:
+                    mode, reason = "skip", "SKIP_NOT_DUE"
+                elif context.target_data_end is not None:
+                    try:
+                        previous_end = _timestamp(artifact["data_end"])
+                    except (KeyError, TypeError, ValueError, AttributeError):
+                        reason = "FULL_REFRESH_METADATA_INVALID"
+                    else:
+                        if previous_end != context.target_data_end:
+                            reason = "FULL_DUE"
+                        elif (
+                            artifact.get("refresh", {}).get("input_fingerprint")
+                            == context.input_fingerprint
+                        ):
+                            if context.audit_required:
+                                reason = "AUDIT_DUE"
+                            else:
+                                mode, reason = "skip", "SKIP_UNCHANGED"
+                        else:
+                            reason = "FULL_INPUT_CHANGED"
+                else:
+                    reason = "FULL_DUE"
+    if context.target_data_end is not None and reason in {
+        "FULL_DUE",
+        "FULL_INPUT_CHANGED",
+        "AUDIT_DUE",
+    }:
+        if context.audit_required:
+            mode, reason = "full", "AUDIT_DUE"
+        else:
+            # Reachable only through the branches above that already required
+            # `artifact is not None` to set one of these three reasons.
+            assert artifact is not None  # noqa: S101
+            if artifact["refresh"].get("checkpoint_available") is True:
+                mode = "resume"
+                reason = "RESUME_DUE" if reason == "FULL_DUE" else "RESUME_INPUT_CHANGED"
+    return ReferenceRefreshPlan(
+        mode=mode,
+        reason=reason,
+        runtime_id=context.runtime_id,
+        strategy_id=context.strategy_id,
+        target_data_end=context.target_data_end,
+        cadence_slot=slot,
+    )
+
+
+def _engine_version() -> str:
+    """The exact engine identity this process was launched with.
+
+    A capsule digest, not a bare Git ref: it also pins the dependency graph a
+    Git commit alone does not, so a strategy source fingerprint change is not
+    the only thing that can force a rebuild here.
+    """
+
+    attestation = current_build_attestation()
+    if attestation is None:
+        raise ValueError(
+            "reference producer requires a materialized release's build attestation; "
+            "run it through a capsule launcher, not an ambient install"
+        )
+    return attestation.capsule_digest
+
+
+def _producer_fingerprint(document: dict) -> str:
+    encoded = json.dumps(document, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+def build_reference_producers(document: dict, *, config_root: Path) -> dict[str, dict]:
+    """Attest the deployed engine, runner bytes and selected strategy sources."""
+    workspace = document.get("workspace")
+    if not isinstance(workspace, dict) or workspace.get("source") != "external":
+        raise ValueError("reference producer requires an external strategy workspace")
+    declared = workspace.get("path")
+    if type(declared) is not str or not declared.strip():
+        raise ValueError("reference producer workspace path must be non-blank")
+    workspace_path = Path(declared)
+    if not workspace_path.is_absolute():
+        workspace_path = (config_root / workspace_path).resolve()
+    catalog = StrategyLoader(IStrategy).load(  # type: ignore[type-abstract]
+        WorkspaceStrategySource(workspace_path),
+        attested_sources=True,
+    )
+    engine_version = _engine_version()
+    runner_version = hashlib.sha256(
+        Path(__file__).read_bytes() + Path(__file__).with_name("checkpoint.py").read_bytes()
+    ).hexdigest()
+    producers = {}
+    for strategy in document["strategies"]:
+        payload = {
+            "schema_version": REFERENCE_PRODUCER_SCHEMA_VERSION,
+            "ohlryn_engine_version": engine_version,
+            "reference_runner_version": runner_version,
+            "strategy_source_fingerprint": strategy_source_fingerprint(
+                catalog.select(strategy["class_name"])
+            ),
+        }
+        producers[strategy["id"]] = {**payload, "fingerprint": _producer_fingerprint(payload)}
+    return producers
+
+
+def assess_reference_producer(document: dict, expected_producer: dict) -> tuple[str, str | None]:
+    """Reject absent, malformed or outdated producer evidence as a mismatch."""
+    try:
+        producer = document["producer"]
+        fingerprint = producer["fingerprint"]
+        payload = {key: value for key, value in producer.items() if key != "fingerprint"}
+        valid = (
+            producer == expected_producer
+            and type(fingerprint) is str
+            and fingerprint == _producer_fingerprint(payload)
+        )
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
+        valid = False
+    return ("available", None) if valid else ("mismatch", "reference-producer-mismatch")
+
+
+def _read_reference(path: Path) -> dict | None:
+    try:
+        document = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError, UnicodeError):
+        return None
+    return document if isinstance(document, dict) else None
+
+
+def _reference_input_fingerprint(coverage: dict, data_end: datetime) -> str:
+    """Fingerprint Phase 1 boundary evidence without hashing full market history."""
+    series_fields = ("pair", "timeframe", "first_open", "last_open", "last_close", "historical_end")
+    funding_fields = ("pair", "first_observed", "observed_through", "last_settlement")
+    universe = coverage.get("universe")
+    payload = {
+        "data_end": data_end.isoformat(),
+        "series": sorted(
+            (
+                {key: row.get(key) for key in series_fields if key in row}
+                for row in coverage["series"]
+            ),
+            key=lambda row: (row["pair"], row["timeframe"]),
+        ),
+        "funding": sorted(
+            (
+                {key: row.get(key) for key in funding_fields if key in row}
+                for row in coverage["funding"]
+            ),
+            key=lambda row: row["pair"],
+        ),
+        "universe": None
+        if universe is None
+        else {
+            "cohort_sha256": universe.get("cohort_sha256"),
+            "source": universe.get("source"),
+        },
+    }
+    return _producer_fingerprint(payload)
+
+
+def atomic_json(path: Path, document: dict) -> None:
+    """Readers see either the previous complete document or the new one."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as stream:
+            temporary = Path(stream.name)
+            json.dump(document, stream, default=str, allow_nan=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary.replace(path)
+        # Persist the rename and a newly-created generation directory before the
+        # reference commit marker can point at it.
+        for directory in (path.parent, path.parent.parent):
+            descriptor = os.open(directory, os.O_RDONLY)
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def historical_cohort(data_dir: Path, venue: str, selector: dict) -> dict:
+    """Require both source lists; never silently substitute today's registry."""
+    if selector.get("contract") != "perpetual" or selector.get("status") != "trading":
+        raise ValueError("unsupported-reference-universe")
+    quote = selector["quote"]
+    suffix = f"/{quote}:{quote}"
+    lists, sources = {}, {}
+    for kind, name in [("active", "pairs"), ("delisted", "delisted")]:
+        path = data_dir / f"{venue}-{name}.json"
+        payload = path.read_bytes()
+        values = json.loads(payload)
+        if not isinstance(values, list) or any(not isinstance(pair, str) for pair in values):
+            raise ValueError(f"invalid historical cohort list: {path}")
+        lists[kind] = sorted({pair for pair in values if pair.endswith(suffix)})
+        sources[kind] = {"path": str(path), "sha256": hashlib.sha256(payload).hexdigest()}
+    lists["delisted"] = sorted(set(lists["delisted"]) - set(lists["active"]))
+    cohort = sorted(set(lists["active"]) | set(lists["delisted"]))
+    if not lists["active"]:
+        raise ValueError("historical cohort has no active members")
+    return {
+        "basis": "historical-candle-cohort-v1",
+        **lists,
+        "source": sources,
+        "cohort_sha256": hashlib.sha256(
+            json.dumps(cohort, separators=(",", ":")).encode()
+        ).hexdigest(),
+    }
+
+
+def _acquire_funding(pair, *, venue, start, end, data_dir, as_of):
+    return ensure_funding_coverage(
+        pair, start=start, end=end, data_dir=data_dir, venue=venue, as_of=as_of
+    )
+
+
+def refresh_bot(
+    document: dict,
+    runtime_id: str,
+    reference_dir: Path,
+    *,
+    config_root: Path,
+    as_of: datetime | None = None,
+    run=None,
+    funding=None,
+    clock=None,
+    producers: dict[str, dict] | None = None,
+    result_sink: Callable[[ReferenceRefreshResult], None] | None = None,
+) -> dict[str, bool]:
+    """Refresh each strategy independently; preserve last success on any failure.
+
+    A single as-of instant bounds every source. Native account/cost/parameter
+    settings are retained; removing RiskManager produces the vanilla reference.
+    The native engine applies capital_weight to account cash itself.
+    """
+    current_time = (lambda: datetime.now(UTC)) if clock is None else clock
+    moment = current_time() if as_of is None else as_of.astimezone(UTC)
+    funding_download = _acquire_funding if funding is None else funding
+    outcomes = {}
+    funding_cache = {}
+    producer_error = None
+    if producers is None:
+        try:
+            producers = build_reference_producers(document, config_root=config_root)
+        except Exception as error:  # per-strategy failure artifacts preserve the previous success
+            producers = {}
+            producer_error = error
+    for strategy in document["strategies"]:
+        sid = strategy["id"]
+        identity = build_reference_identity(document, runtime_id, sid)  # validates safe paths
+        started = time.perf_counter()
+        failure_path = reference_dir / f"{sid}.failure.json"
+        reference_path = reference_dir / f"{sid}.ref.json"
+        plan = None
+        execution = None
+        try:
+            if producer_error is not None:
+                raise producer_error
+            producer = producers[sid]
+            requirements = strategy["data_requirements"]
+            primary = requirements["primary_timeframe"]
+            current_artifact = _read_reference(reference_path)
+            plan = plan_reference_refresh(
+                ReferenceRefreshContext(
+                    runtime_id=runtime_id,
+                    strategy_id=sid,
+                    primary_timeframe=primary,
+                    as_of=moment,
+                    expected_identity=identity,
+                    expected_producer=producer,
+                    current_artifact=current_artifact,
+                )
+            )
+            if plan.mode == "skip":
+                duration = time.perf_counter() - started
+                print(f"{runtime_id}/{sid}: {plan.reason} duration={duration:.3f}s", flush=True)
+                if result_sink is not None:
+                    result_sink(
+                        ReferenceRefreshResult(
+                            runtime_id, sid, plan.reason, plan.reason, True, duration
+                        )
+                    )
+                outcomes[sid] = True
+                continue
+            native = deepcopy(document)
+            native["strategies"] = [deepcopy(strategy)]
+            native["strategies"][0].pop("risk_manager", None)
+            venue = document["venue"]["exchange"]
+            if native["data"]["exchange"] != venue:
+                raise ValueError("bot-data-venue-mismatch")
+            data_dir = Path(native["data"]["dir"])
+            if not data_dir.is_absolute():
+                data_dir = config_root / data_dir
+            universe = None
+            if "instrument_universe" in strategy:
+                universe = historical_cohort(data_dir, venue, strategy["instrument_universe"])
+                pairs = sorted(set(universe["active"]) | set(universe["delisted"]))
+                registry = {
+                    item if isinstance(item, str) else item["id"]: item
+                    for item in native.get("instruments", [])
+                }
+                native["instruments"] = [registry.get(pair, pair) for pair in pairs]
+            else:
+                pairs = sorted(
+                    item if isinstance(item, str) else item["id"]
+                    for item in strategy["instruments"]
+                )
+            timeframes = sorted({primary, *requirements.get("informative_timeframes", [])})
+            rows, starts, closes, funding_rows = [], {}, [], []
+            pair_ends = {}
+            for pair in pairs:
+                for timeframe in timeframes:
+                    step = parse_timeframe(timeframe)
+                    retired = universe is not None and pair in universe["delisted"]
+                    end = moment
+                    if retired:
+                        path = resolve_candle_destination(
+                            pair, timeframe, data_dir=data_dir, venue=venue
+                        )
+                        stored = read_stored_candles(path)
+                        if stored.empty:
+                            raise ValueError(
+                                f"historical candle evidence missing: {pair} {timeframe}"
+                            )
+                        end = stored["date"].max().to_pydatetime() + step
+                        if end > moment:
+                            raise ValueError("historical candle boundary is in future")
+                    result = ensure_candle_coverage(
+                        pair, timeframe, data_dir=data_dir, venue=venue, as_of=end
+                    )
+                    if not result.complete:
+                        raise ValueError(
+                            f"candle acquisition incomplete: {pair} {timeframe}: "
+                            f"{result.unavailable_segments} {result.remaining_gaps}"
+                        )
+                    first = result.frame["date"].min().to_pydatetime()
+                    last = result.frame["date"].max().to_pydatetime()
+                    row = {
+                        "pair": pair,
+                        "venue": venue,
+                        "timeframe": timeframe,
+                        "complete": True,
+                        "first_open": first.isoformat(),
+                        "last_open": last.isoformat(),
+                        "last_close": (last + step).isoformat(),
+                    }
+                    if result.availability is not None:
+                        row["availability"] = asdict(result.availability)
+                    if result.leading_shortfall is not None:
+                        row["leading_shortfall"] = [
+                            value.isoformat() for value in result.leading_shortfall
+                        ]
+                    if retired:
+                        row["historical_end"] = (last + step).isoformat()
+                    rows.append(row)
+                    if timeframe == primary:
+                        starts[pair] = first
+                        pair_ends[pair] = last + step
+                        if not retired:
+                            closes.append(last + step)
+            start, end = min(starts.values()), min(closes)
+            native["data"].update(
+                start=start.isoformat().replace("+00:00", "Z"),
+                end=(end - timedelta(microseconds=1)).isoformat().replace("+00:00", "Z"),
+            )
+            spec = load_backtest_spec(json.dumps(native))
+            # load_backtest_spec always resolves cost_model to CostModelSpec; the
+            # Mapping half of the field's declared type belongs to a different,
+            # partially-resolved construction path this function never takes.
+            assert isinstance(spec.cost_model, CostModelSpec)  # noqa: S101
+            if spec.cost_model.funding.enabled:
+                for pair in pairs:
+                    if ":" not in pair:
+                        continue
+                    observed_through = min(moment, pair_ends[pair])
+                    key = (venue, pair, starts[pair], observed_through, data_dir)
+                    if key not in funding_cache:
+                        funding_cache[key] = funding_download(
+                            pair,
+                            venue=venue,
+                            start=starts[pair],
+                            end=observed_through,
+                            data_dir=data_dir,
+                            as_of=moment,
+                        )
+                    result = funding_cache[key]
+                    if not result.complete:
+                        raise ValueError(
+                            f"funding acquisition incomplete: {pair}: {result.unavailable_segments}"
+                        )
+                    funding_rows.append(
+                        {
+                            "pair": pair,
+                            "complete": True,
+                            "first_observed": starts[pair].isoformat(),
+                            "observed_through": observed_through.isoformat(),
+                            "last_settlement": None
+                            if result.frame.empty
+                            else result.frame["date"].max().isoformat(),
+                        }
+                    )
+            coverage = {
+                "complete": True,
+                "as_of": moment.isoformat(),
+                "series": rows,
+                "funding": funding_rows,
+            }
+            if universe:
+                coverage["universe"] = universe
+            input_fingerprint = _reference_input_fingerprint(coverage, end)
+            plan = plan_reference_refresh(
+                ReferenceRefreshContext(
+                    runtime_id=runtime_id,
+                    strategy_id=sid,
+                    primary_timeframe=primary,
+                    as_of=moment,
+                    expected_identity=identity,
+                    expected_producer=producer,
+                    current_artifact=current_artifact,
+                    target_data_end=end,
+                    input_fingerprint=input_fingerprint,
+                    audit_required=run is None and audit_due(current_artifact, moment),
+                )
+            )
+            if plan.mode == "skip":
+                failure_path.unlink(missing_ok=True)
+                duration = time.perf_counter() - started
+                print(
+                    f"{runtime_id}/{sid}: {plan.reason} data_end={end.isoformat()} "
+                    f"duration={duration:.3f}s",
+                    flush=True,
+                )
+                if result_sink is not None:
+                    result_sink(
+                        ReferenceRefreshResult(
+                            runtime_id,
+                            sid,
+                            plan.reason,
+                            plan.reason,
+                            True,
+                            duration,
+                            end.isoformat(),
+                        )
+                    )
+                outcomes[sid] = True
+                continue
+            cohort_changed = current_artifact is not None and current_artifact.get(
+                "coverage", {}
+            ).get("universe") != coverage.get("universe")
+            if run is None:
+                execution = execute_reference(
+                    spec,
+                    config_root=config_root,
+                    data_dir=data_dir,
+                    producer=producer,
+                    current=current_artifact,
+                    reference_path=reference_path,
+                    reason="FALLBACK_COHORT_REVISION" if cohort_changed else plan.reason,
+                    moment=moment,
+                    write=atomic_json,
+                )
+            else:
+                trades, equity, mdd = run(spec, config_root=config_root, data_dir=data_dir)
+                execution = ReferenceExecution(trades, equity, mdd, reason=plan.reason)
+            trades, equity, mdd = execution.trades, execution.equity, execution.mdd
+            published_at = current_time()
+            artifact = {
+                "schema_version": 2,
+                "identity": identity,
+                "producer": producer,
+                "generated_at": published_at.isoformat(),
+                "data_start": start.isoformat(),
+                "data_end": end.isoformat(),
+                "refresh": {
+                    "cadence_slot": plan.cadence_slot.isoformat(),
+                    "input_fingerprint": input_fingerprint,
+                    "mode": execution.state,
+                    "reason": execution.reason,
+                    "generation_id": execution.generation,
+                    "checkpoint_available": execution.checkpoint is not None,
+                    "last_full_audit_at": execution.last_audit_at,
+                    "active_events": execution.active_events,
+                    "warmup_events": execution.warmup_events,
+                    "warmup": execution.warmup,
+                    "engine_seconds": execution.engine_seconds,
+                    "audit": execution.audit,
+                },
+                "coverage": coverage,
+                "trades": trades,
+                "equity_curve": equity,
+                "trade_mdd": mdd,
+                "vanilla_trade_count": len(trades),
+                "risk_managed_trades": [],
+            }
+            status, reason = assess_reference(artifact, identity, now=published_at)
+            if status != "available":
+                raise ValueError(f"{status}: {reason}")
+            producer_status, producer_reason = assess_reference_producer(artifact, producer)
+            if producer_status != "available":
+                raise ValueError(f"{producer_status}: {producer_reason}")
+            publish_generation(
+                reference_path, artifact, execution, current_artifact, write=atomic_json
+            )
+            failure_path.unlink(missing_ok=True)
+            duration = time.perf_counter() - started
+            print(
+                f"{runtime_id}/{sid}: {execution.state} reason={execution.reason} "
+                f"data_end={end.isoformat()} "
+                f"active_events={execution.active_events} warmup_events={execution.warmup_events} "
+                f"duration={duration:.3f}s engine={execution.engine_seconds:.3f}s "
+                f"warmup={json.dumps(execution.warmup)} audit={json.dumps(execution.audit)}",
+                flush=True,
+            )
+            if result_sink is not None:
+                result_sink(
+                    ReferenceRefreshResult(
+                        runtime_id,
+                        sid,
+                        execution.state,
+                        execution.reason,
+                        True,
+                        duration,
+                        end.isoformat(),
+                        execution.active_events,
+                        execution.warmup_events,
+                        execution.engine_seconds,
+                        execution.warmup,
+                        execution.audit,
+                    )
+                )
+            outcomes[sid] = True
+        except Exception as error:
+            atomic_json(
+                failure_path,
+                {
+                    "attempted_at": moment.isoformat(),
+                    "identity": identity,
+                    "reason": str(error),
+                    "complete": False,
+                },
+            )
+            attempted = plan.reason if plan is not None else "FULL_PRODUCER_UNAVAILABLE"
+            duration = time.perf_counter() - started
+            print(
+                f"{runtime_id}/{sid}: FAILURE reason={attempted} error={error} "
+                f"duration={duration:.3f}s",
+                flush=True,
+            )
+            if result_sink is not None:
+                result_sink(
+                    ReferenceRefreshResult(
+                        runtime_id,
+                        sid,
+                        "FAILURE",
+                        f"{attempted}:{error}",
+                        False,
+                        duration,
+                        active_events=execution.active_events if execution else 0,
+                        warmup_events=execution.warmup_events if execution else 0,
+                        engine_seconds=execution.engine_seconds if execution else 0.0,
+                        warmup=execution.warmup if execution else (),
+                        audit=execution.audit if execution else None,
+                    )
+                )
+            outcomes[sid] = False
+    return outcomes

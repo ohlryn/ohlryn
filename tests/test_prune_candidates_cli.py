@@ -93,7 +93,7 @@ def test_prune_candidates_protects_a_candidate_deployed_by_a_different_manifest(
             "server1": {
                 "host": "ops@10.0.1.20",
                 "service_user": "ohlryn",
-                "managed_root": "/srv/ohlryn/runtime",
+                "root": "/srv/ohlryn",
             }
         },
     )

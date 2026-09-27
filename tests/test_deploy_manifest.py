@@ -52,22 +52,23 @@ def test_a_bot_without_a_server_is_the_local_one(tmp_path: Path) -> None:
     assert manifest.bot("bot-a").is_local
 
 
-def test_a_server_may_state_a_managed_root_for_candidate_mode(tmp_path: Path) -> None:
+def test_a_server_may_state_a_root_for_candidate_mode(tmp_path: Path) -> None:
     strategy, live = write_split_bot(tmp_path / "docs")
     path = write_manifest(
         tmp_path,
         bots={"bot-a": {"config": "docs/strategy.jsonc", "live": "docs/live.jsonc"}},
         servers={
-            "server1": {"host": "ops@10.0.1.20", "managed_root": "/srv/ohlryn/runtime"},
+            "server1": {"host": "ops@10.0.1.20", "root": "/srv/ohlryn"},
         },
     )
 
     server = load_deploy_manifest(path).servers["server1"]
 
     assert str(server.managed_root) == "/srv/ohlryn/runtime"
+    assert str(server.reference_root) == "/srv/ohlryn/reference"
 
 
-def test_a_server_with_no_managed_root_states_none(tmp_path: Path) -> None:
+def test_a_server_with_no_root_gets_the_default_root(tmp_path: Path) -> None:
     strategy, live = write_split_bot(tmp_path / "docs")
     path = write_manifest(
         tmp_path,
@@ -81,9 +82,10 @@ def test_a_server_with_no_managed_root_states_none(tmp_path: Path) -> None:
         servers={"server1": {"host": "ops@10.0.1.20"}},
     )
 
-    manifest = load_deploy_manifest(path)
+    server = load_deploy_manifest(path).servers["server1"]
 
-    assert manifest.servers["server1"].managed_root is None
+    assert str(server.managed_root) == "/var/lib/ohlryn/runtime"
+    assert str(server.reference_root) == "/var/lib/ohlryn/reference"
 
 
 _DIGEST = "a" * 64
@@ -102,7 +104,7 @@ def test_a_bot_may_name_a_local_store_and_which_candidate_to_deploy(tmp_path: Pa
                 "candidate_digest": _DIGEST,
             }
         },
-        servers={"server1": {"host": "ops@10.0.1.20", "managed_root": "/srv/ohlryn/runtime"}},
+        servers={"server1": {"host": "ops@10.0.1.20", "root": "/srv/ohlryn"}},
     )
 
     bot = load_deploy_manifest(path).bot("bot-a")

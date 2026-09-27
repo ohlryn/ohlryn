@@ -351,3 +351,54 @@ for the release. `ohlryn deploy` ships documents and source; it does not install
 Python dependencies. Review the dry-run plan, retain the previous executable
 path for a manual rollback, and switch one bot at a time. Check live
 positions and open orders against the venue after the restart.
+
+## Keeping references fresh
+
+A bot's reference is the same backtest re-run on a schedule, so its own
+recorded performance can be checked against what the strategy would have done
+with no drift. One host may run several bots; one call refreshes whichever of
+them the release registry currently names active:
+
+```bash
+ssh ops@10.0.1.20 ohlryn reference refresh-host
+```
+
+A server states at most one path, `root` (defaults to `/var/lib/ohlryn`, the
+same reasoning Docker keeps its own images and layers under
+`/var/lib/docker` rather than asking every host to decide) -- `managed_root`
+(materialized releases, wheels, the release registry) and `reference_root`
+(this refresh loop's own artifacts) are both derived from it, `<root>/runtime`
+and `<root>/reference`, not two more paths a manifest has to name. A server
+whose disk layout genuinely differs states `"root": "/srv/ohlryn"` (say) once,
+and everything else follows; running `refresh-host` by hand with no manifest
+at hand takes `--root` the same way.
+
+Each bot is refreshed independently -- one failing does not stop the rest --
+and every failure or skip is reported through the shared `notify` CLI, since a
+silent run is indistinguishable from one that never happened at all.
+
+Run that on a schedule with a systemd timer, not a crontab entry: this
+project's own bot units are already systemd services, `journalctl` already
+holds their logs, and a timer answers "did this run, and when will it run
+again" directly, where a crontab entry answers neither without extra work.
+
+```bash
+ohlryn reference install-timer \
+  --deploy ohlryn-deploy.jsonc --server main --interval 15 --yes
+```
+
+This ships `ohlryn-reference.service` (one oneshot run of `refresh-host`,
+against that server's own `root`) and `ohlryn-reference.timer` (fires it every
+15 minutes, and again 15 minutes after boot) to the named server and enables
+the timer immediately. Reinstalling with a different `--interval` updates the
+schedule in place -- neither unit holds state of its own, so there is nothing
+to preserve across a reinstall the way a bot's own service is backed up
+before being replaced. `ohlryn reference uninstall-timer --deploy ... --server
+... --yes` stops and removes both units.
+
+Moving a bot's reference refresh off an existing crontab entry onto this timer
+is an operational cutover, not a deploy: install the timer, confirm it runs
+successfully at least once (`systemctl status ohlryn-reference.timer` and
+`journalctl -u ohlryn-reference.service` on the server), and only then remove
+the old crontab entry -- leaving both in place at once means the same
+refresh can run twice at once.
