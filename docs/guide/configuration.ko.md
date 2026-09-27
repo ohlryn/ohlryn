@@ -11,8 +11,6 @@
 
 ```jsonc
 {
-  "schema_version": 1,
-
   "account": {
     "settlement_currency": "USDT",
     "initial_cash": 20000,
@@ -63,7 +61,6 @@ runtime 지원 범위는
 
 | 필드 | 적을 내용 |
 |---|---|
-| `schema_version` | 설정 형식의 버전. 현재 `1` |
 | `account` | 시작 금액, 정산 통화, 마진 방식. 보고서도 정산 통화를 사용함 |
 | `strategies[].instruments` | 그 전략이 거래하는 것. 별도 최상위 목록이 아니라 거래하는 자리에서 선언합니다 |
 | `cost_model` | 수수료, 슬리피지, 펀딩비 설정 |

@@ -101,7 +101,6 @@ def _event() -> ExecutionEvent:
 
 def _checkpoint() -> ExecutionCheckpoint:
     return ExecutionCheckpoint(
-        version=1,
         revision=7,
         saved_at=_NOW,
         orders=(_snapshot(),),
@@ -141,6 +140,41 @@ async def test_a_saved_checkpoint_reads_back_as_the_same_state(tmp_path: Path) -
 
     restored = await FileExecutionRepository(tmp_path / "checkpoint.json").load_checkpoint()
     assert restored == _checkpoint()
+
+
+async def test_a_checkpoint_is_saved_without_a_format_version(tmp_path: Path) -> None:
+    path = tmp_path / "checkpoint.json"
+    await FileExecutionRepository(path).save_checkpoint(_checkpoint())
+
+    assert "version" not in json.loads(path.read_text(encoding="utf-8"))
+
+
+async def test_a_checkpoint_saved_with_its_old_format_version_still_recovers(
+    tmp_path: Path,
+) -> None:
+    """배포 서버의 checkpoint.json에는 "version": 1이 남아 있다.
+
+    못 읽으면 업그레이드 직후 봇이 기동을 거부하므로, 그 키는 무시하고 나머지를 복구한다.
+    """
+
+    path = tmp_path / "checkpoint.json"
+    repository = FileExecutionRepository(path)
+    await repository.save_checkpoint(_checkpoint())
+    document = json.loads(path.read_text(encoding="utf-8"))
+    path.write_text(json.dumps({"version": 1, **document}), encoding="utf-8")
+
+    assert await repository.load_checkpoint() == _checkpoint()
+
+
+async def test_a_checkpoint_with_an_unknown_field_is_still_refused(tmp_path: Path) -> None:
+    path = tmp_path / "checkpoint.json"
+    repository = FileExecutionRepository(path)
+    await repository.save_checkpoint(_checkpoint())
+    document = json.loads(path.read_text(encoding="utf-8"))
+    path.write_text(json.dumps({**document, "future": 1}), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="unknown field: future"):
+        await repository.load_checkpoint()
 
 
 async def test_a_legacy_checkpoint_defaults_new_intent_metadata_without_rewriting_it(

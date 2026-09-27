@@ -5,7 +5,6 @@
   "captured_at": "2026-08-27T05:30:00Z",
   "safety": {
     "artifact_status": "available",
-    "schema_version": 1,
     "revision": 4,
     "state": "entry-halted",
     "incident_id": "8d3b8e4e0d0342a1ae4cf1c2105075a1",

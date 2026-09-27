@@ -26,8 +26,8 @@ retrieval.
 
 [Configuration, account and costs](config-and-account.md) contains the full
 Complete config example, including every required typed object. Its root owns
-`schema_version`, `strategies`, the required Profile config fields, and optional
-`data` and `workspace` objects.
+`strategies`, the required Profile config fields, and optional `data` and
+`workspace` objects.
 
 A Profile config has the same root as that Complete config with `strategies`
 removed -- and, because instruments are declared inside strategies rather than
@@ -39,7 +39,6 @@ these are two complete Strategy config documents:
 
 ```json
 {
-  "schema_version": 1,
   "strategy": {
     "id": "breakout",
     "instruments": ["BTC/USDT:USDT"],
@@ -52,7 +51,6 @@ these are two complete Strategy config documents:
 
 ```json
 {
-  "schema_version": 1,
   "strategy": {
     "id": "redacted_5f7bfad4f8f43baf",
     "instruments": ["BTC/USDT:USDT"],
@@ -118,7 +116,6 @@ registry = Registry().with_resources(
     for schema in schemas.values()
 )
 complete_config = {
-    "schema_version": 1,
     "account": {
         "settlement_currency": "USDT",
         "initial_cash": 10000,
@@ -193,10 +190,9 @@ floating-point overflow, the 512-digit integer limit, 64-level nesting limit,
 UTF-8 encodability, and cyclic direct-constructor containers. A schema validator
 must not be presented as replacing those checks.
 
-The schemas use `const: 1` for `schema_version`. JSON Schema number equality
-treats `1.0` as integer-equivalent to `1`, while Ohlryn runtime validation
-requires the exact integer value and rejects `1.0`. The fixture manifest records
-this intentional schema-valid/runtime-invalid boundary.
+`schema_version` is neither required nor checked. Earlier documents carried
+`1`; both the schemas and the runtime accept it, whether written `1` or `1.0`,
+and ignore its value. New documents omit it.
 
 The following relations also remain runtime-only because they depend on a
 registry, external knowledge, multiple values, or composition history:

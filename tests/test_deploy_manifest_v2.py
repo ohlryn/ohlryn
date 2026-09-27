@@ -175,6 +175,27 @@ def test_assembly_keeps_initial_cash_shared_and_costs_per_strategy(tmp_path: Pat
     assert [item.strategy_id for item in load_live_run_config(path).strategies] == ["one", "two"]
 
 
+def test_assembly_reads_old_versioned_strategies_and_writes_no_version(tmp_path: Path) -> None:
+    """Strategy documents on disk may still carry ``schema_version: 1``; it is not carried on."""
+
+    path = _deployment(tmp_path)
+    for name in ("one.json", "two.json"):
+        strategy_path = tmp_path / "repository" / name
+        strategy = json.loads(strategy_path.read_text(encoding="utf-8"))
+        strategy_path.write_text(json.dumps({"schema_version": 1, **strategy}), encoding="utf-8")
+    manifest = load_deploy_manifest(path)
+
+    document = assemble_bot_document(manifest.bot("alpha_bot"), server=manifest.server("prod"))
+
+    assert "schema_version" not in document
+    assembled = tmp_path / "assembled.json"
+    assembled.write_text(json.dumps(document), encoding="utf-8")
+    assert [item.strategy_id for item in load_live_run_config(assembled).strategies] == [
+        "one",
+        "two",
+    ]
+
+
 def test_assembly_preserves_an_explicit_strategy_cost_override(tmp_path: Path) -> None:
     path = _deployment(tmp_path)
     second_path = tmp_path / "repository" / "two.json"

@@ -40,12 +40,10 @@ SAFETY_LOCK_FILE = "safety.lock"
 SAFETY_STATE_KEY = "safety"
 #: How long a transition waits for the ledger's write lock. See `_connect`.
 _TRANSITION_TIMEOUT_SECONDS = 30.0
-SAFETY_SCHEMA_VERSION = 1
 UNINITIALIZED_INCIDENT_ID = "uninitialized"
 
 _STATE_FIELDS = frozenset(
     {
-        "schema_version",
         "revision",
         "state",
         "incident_id",
@@ -55,6 +53,11 @@ _STATE_FIELDS = frozenset(
         "reason",
     }
 )
+#: Rows written before the latch dropped its format version still carry one.
+#: It never changed, so it is read past rather than checked -- an old row is
+#: exactly as trustworthy as a new one, and refusing it would halt every entry
+#: on the first start after an upgrade.
+_IGNORED_STATE_FIELDS = frozenset({"schema_version"})
 
 
 class SafetyStateName(StrEnum):
@@ -66,7 +69,6 @@ class SafetyArtifactStatus(StrEnum):
     AVAILABLE = "available"
     MISSING = "missing"
     CORRUPT = "corrupt"
-    UNSUPPORTED = "unsupported"
     UNREADABLE = "unreadable"
 
 
@@ -75,7 +77,6 @@ class SafetyStatus:
     """Public-safe effective state, including fail-closed artifact failures."""
 
     artifact_status: SafetyArtifactStatus
-    schema_version: int | None
     revision: int | None
     state: SafetyStateName
     incident_id: str | None
@@ -90,10 +91,6 @@ class SafetyStatus:
             self.artifact_status is SafetyArtifactStatus.AVAILABLE
             and self.state is SafetyStateName.RUNNING
         )
-
-
-class _UnsupportedState(ValueError):
-    pass
 
 
 class LedgerSafetyRepository:
@@ -175,8 +172,7 @@ class LedgerSafetyRepository:
                 revision = (current.revision or 0) + 1
             else:
                 raise SafetyTransitionError(
-                    "safety re-arm cannot replace a running, corrupt, unreadable, or "
-                    "unsupported safety state"
+                    "safety re-arm cannot replace a running, corrupt, or unreadable safety state"
                 )
             if expected is None:  # decoded entry-halted documents always carry one
                 raise SafetyControlError("entry-halted safety state has no current incident id")
@@ -186,7 +182,6 @@ class LedgerSafetyRepository:
                 )
             state = SafetyStatus(
                 artifact_status=SafetyArtifactStatus.AVAILABLE,
-                schema_version=SAFETY_SCHEMA_VERSION,
                 revision=revision,
                 state=SafetyStateName.RUNNING,
                 incident_id=None,
@@ -212,11 +207,10 @@ class LedgerSafetyRepository:
                 SafetyArtifactStatus.AVAILABLE,
             }:
                 raise SafetyControlError(
-                    "refusing to overwrite a corrupt, unreadable, or unsupported safety state"
+                    "refusing to overwrite a corrupt or unreadable safety state"
                 )
             state = SafetyStatus(
                 artifact_status=SafetyArtifactStatus.AVAILABLE,
-                schema_version=SAFETY_SCHEMA_VERSION,
                 revision=(current.revision or 0) + 1,
                 state=SafetyStateName.ENTRY_HALTED,
                 incident_id=uuid4().hex,
@@ -253,10 +247,6 @@ class LedgerSafetyRepository:
             if row is None:
                 return _missing_status()
             return _decode_state(json.loads(row[0]))
-        except _UnsupportedState:
-            return _failed_status(
-                SafetyArtifactStatus.UNSUPPORTED, "safety state version is unsupported"
-            )
         except (json.JSONDecodeError, OverflowError, TypeError, ValueError):
             return _failed_status(SafetyArtifactStatus.CORRUPT, "safety state is corrupt")
         except sqlite3.Error:
@@ -334,7 +324,6 @@ class LedgerSafetyRepository:
 def _missing_status() -> SafetyStatus:
     return SafetyStatus(
         artifact_status=SafetyArtifactStatus.MISSING,
-        schema_version=None,
         revision=0,
         state=SafetyStateName.ENTRY_HALTED,
         incident_id=UNINITIALIZED_INCIDENT_ID,
@@ -348,7 +337,6 @@ def _missing_status() -> SafetyStatus:
 def _failed_status(status: SafetyArtifactStatus, reason: str) -> SafetyStatus:
     return SafetyStatus(
         artifact_status=status,
-        schema_version=None,
         revision=None,
         state=SafetyStateName.ENTRY_HALTED,
         incident_id=None,
@@ -362,12 +350,7 @@ def _failed_status(status: SafetyArtifactStatus, reason: str) -> SafetyStatus:
 def _decode_state(raw: object) -> SafetyStatus:
     if not isinstance(raw, dict):
         raise ValueError("safety state must be an object")
-    version = raw.get("schema_version")
-    if type(version) is not int:
-        raise ValueError("safety schema version must be an integer")
-    if version != SAFETY_SCHEMA_VERSION:
-        raise _UnsupportedState
-    if set(raw) != _STATE_FIELDS:
+    if set(raw) - _IGNORED_STATE_FIELDS != _STATE_FIELDS:
         raise ValueError("safety state fields do not match the schema")
     revision = raw["revision"]
     if type(revision) is not int or revision < 1:
@@ -392,7 +375,6 @@ def _decode_state(raw: object) -> SafetyStatus:
         parsed_at = _utc(datetime.fromisoformat(occurred_at))
     return SafetyStatus(
         artifact_status=SafetyArtifactStatus.AVAILABLE,
-        schema_version=version,
         revision=revision,
         state=state,
         incident_id=incident_id,
@@ -405,7 +387,6 @@ def _decode_state(raw: object) -> SafetyStatus:
 
 def _encode_state(state: SafetyStatus) -> dict[str, object]:
     return {
-        "schema_version": state.schema_version,
         "revision": state.revision,
         "state": state.state.value,
         "incident_id": state.incident_id,
@@ -444,7 +425,6 @@ def _utc(value: datetime) -> datetime:
 
 __all__ = [
     "SAFETY_LOCK_FILE",
-    "SAFETY_SCHEMA_VERSION",
     "SAFETY_STATE_KEY",
     "UNINITIALIZED_INCIDENT_ID",
     "LedgerSafetyRepository",

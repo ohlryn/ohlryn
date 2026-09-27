@@ -11,6 +11,7 @@ from packaging.version import InvalidVersion, Version
 
 from .integrity import (
     canonical_bytes,
+    dependency_graph,
     digest,
     payload_files,
     read_json,
@@ -38,18 +39,13 @@ def verify(document: dict[str, Any]) -> dict[str, Any]:
         Draft202012Validator(schema, format_checker=FormatChecker()).validate(document)
     except ValidationError as exc:
         raise ValueError(f"invalid deployment artifact at {list(exc.absolute_path)}") from exc
-    if type(document["schema_version"]) is not int:
-        raise ValueError("schema_version must be an exact integer")
     payload = {key: value for key, value in document.items() if key != "digest"}
     if digest(payload) != document["digest"]:
         raise ValueError("artifact digest mismatch")
     kind = document["kind"]
     if kind == "runtime-capsule":
         dependencies = document["dependencies"]
-        graph = {
-            key: dependencies[key] for key in ("schema_version", "target", "extras", "packages")
-        }
-        if digest(graph) != dependencies["dependency_digest"]:
+        if digest(dependency_graph(dependencies)) != dependencies["dependency_digest"]:
             raise ValueError("dependency digest mismatch")
         if dependencies["extras"] != sorted(set(dependencies["extras"])):
             raise ValueError("extras must be sorted and unique")

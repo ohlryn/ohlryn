@@ -67,6 +67,57 @@ def test_warm_install_and_engine_only_update_reuse_dependencies(tmp_path):
         assert subprocess.check_output([result["ohlryn"]], text=True).strip() == label
 
 
+def test_a_root_and_release_written_with_old_format_versions_keep_working(tmp_path):
+    """서버의 runtime root에는 schema_version을 품은 owner marker와 receipt가 이미 있다.
+
+    새 엔진은 그 root를 소유로 인정하고(덮어쓰지 않고), 그 release를 자기 receipt로 검증하고,
+    같은 root 위에 다음 release를 올릴 수 있어야 한다.
+    """
+
+    from pathlib import Path
+
+    from ohlryn.deployment import digest, inspect_materialization, materialize_capsule
+    from ohlryn.deployment.integrity import canonical_bytes
+
+    source, first = capsule(tmp_path)
+    root = tmp_path / "runtime"
+    before = materialize_capsule(source, root, expected_digest=first["digest"])
+    assert "schema_version" not in before["receipt"]
+    # Put the root and the release back the way an earlier release left them.
+    old_marker = canonical_bytes({"kind": "ohlryn-runtime-root", "schema_version": 1})
+    (root / ".owner.json").unlink()
+    (root / ".owner.json").write_bytes(old_marker)
+    receipt_path = Path(before["release"]) / "receipt.json"
+    receipt = {k: v for k, v in before["receipt"].items() if k != "digest"}
+    receipt = {**receipt, "schema_version": 1}
+    receipt_path.unlink()
+    receipt_path.write_bytes(canonical_bytes(receipt | {"digest": digest(receipt)}))
+    receipt_path.chmod(0o644)
+    # The release's completion inventory, as that earlier release sealed it.
+    from ohlryn.deployment._host import _inventory
+
+    completion = Path(before["release"]) / ".complete.json"
+    completion.unlink()
+    completion.write_bytes(
+        canonical_bytes(
+            {
+                "identity": {"capsule_digest": first["digest"]},
+                "files": _inventory(Path(before["release"])),
+            }
+        )
+    )
+
+    assert inspect_materialization(before["release"])["receipt"]["schema_version"] == 1
+    again = materialize_capsule(source, root, expected_digest=first["digest"])
+    assert again["receipt"]["schema_version"] == 1
+    second_source, second = capsule(tmp_path, "second")
+    after = materialize_capsule(second_source, root, expected_digest=second["digest"])
+    assert "schema_version" not in after["receipt"]
+    assert (root / ".owner.json").read_bytes() == old_marker
+    assert subprocess.check_output([before["ohlryn"]], text=True).strip() == "first"
+    assert subprocess.check_output([after["ohlryn"]], text=True).strip() == "second"
+
+
 def test_interrupted_install_recovers_only_owned_unpublished_environment(tmp_path):
     import shutil
     from pathlib import Path
@@ -242,9 +293,7 @@ def test_target_drift_and_wheel_tampering_fail_before_runtime_root_is_created(tm
     changed.pop("digest")
     deps = changed["dependencies"]
     deps["target"]["abi"] = "other-abi"
-    deps["dependency_digest"] = digest(
-        {k: deps[k] for k in ("schema_version", "target", "extras", "packages")}
-    )
+    deps["dependency_digest"] = digest({k: deps[k] for k in ("target", "extras", "packages")})
     changed = seal(changed)
     (source / "capsule.json").write_bytes(canonical_bytes(changed))
     with pytest.raises(subprocess.CalledProcessError):
@@ -266,9 +315,7 @@ def test_installed_graph_mismatch_cannot_publish_completion_or_launcher(tmp_path
     manifest.pop("digest")
     deps = manifest["dependencies"]
     deps["packages"][0]["version"] = "==25.0"  # Export still installs the hashed packaging 26.0.
-    deps["dependency_digest"] = digest(
-        {k: deps[k] for k in ("schema_version", "target", "extras", "packages")}
-    )
+    deps["dependency_digest"] = digest({k: deps[k] for k in ("target", "extras", "packages")})
     manifest = seal(manifest)
     (source / "capsule.json").write_bytes(canonical_bytes(manifest))
     root = tmp_path / "runtime"

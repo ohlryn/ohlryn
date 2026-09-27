@@ -22,8 +22,8 @@ Ohlryn은 에디터 자동완성, 이식 가능한 작성 검사, 오프라인 �
 ## 입력 모양
 
 [설정·계좌·비용](config-and-account.md)에 필수 typed 객체를 전부 포함한 완전한
-Complete config 예제가 있습니다. 그 루트는 `schema_version`, `strategies`, 필수
-Profile config 필드, 선택적 `data`·`workspace` 객체를 소유합니다.
+Complete config 예제가 있습니다. 그 루트는 `strategies`, 필수 Profile config
+필드, 선택적 `data`·`workspace` 객체를 소유합니다.
 
 Profile config는 그 Complete config에서 `strategies`를 뺀 것과 같은 루트를
 가집니다 — 그리고 instrument는 run-wide 등록부가 아니라 전략 안에서 선언되므로,
@@ -35,7 +35,6 @@ config 문서 두 개입니다.
 
 ```json
 {
-  "schema_version": 1,
   "strategy": {
     "id": "breakout",
     "instruments": ["BTC/USDT:USDT"],
@@ -48,7 +47,6 @@ config 문서 두 개입니다.
 
 ```json
 {
-  "schema_version": 1,
   "strategy": {
     "id": "redacted_5f7bfad4f8f43baf",
     "instruments": ["BTC/USDT:USDT"],
@@ -114,7 +112,6 @@ registry = Registry().with_resources(
     for schema in schemas.values()
 )
 complete_config = {
-    "schema_version": 1,
     "account": {
         "settlement_currency": "USDT",
         "initial_cash": 10000,
@@ -183,10 +180,9 @@ JSON Schema는 JSONC 소스 텍스트가 아니라 파싱된 JSON 값을 평가�
 한계, 64단계 중첩 한계, UTF-8 인코딩 가능성, 순환하는 직접 생성자 컨테이너.
 스키마 검증기가 그 검사들을 대체하는 것처럼 제시되어서는 안 됩니다.
 
-스키마는 `schema_version`에 `const: 1`을 씁니다. JSON Schema의 수치 동등성은
-`1.0`을 `1`과 정수 동치로 취급하지만, Ohlryn 런타임 검증은 정확한 정수 값을
-요구하고 `1.0`을 거부합니다. fixture manifest가 이 의도된 "스키마 유효 / 런타임
-무효" 경계를 기록합니다.
+`schema_version`은 필수도 아니고 검사하지도 않습니다. 이전 문서는 `1`을
+적었습니다. 스키마와 런타임 모두 `1`이든 `1.0`이든 받아들이고 그 값을
+무시합니다. 새 문서에는 적지 않습니다.
 
 아래 관계들도 등록부, 외부 지식, 여러 값, 또는 조합 이력에 의존하므로 런타임
 전용으로 남습니다.

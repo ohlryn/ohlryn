@@ -50,11 +50,8 @@ from ohlryn._validation import (
 )
 from ohlryn.data import parse_timeframe
 
-WALK_FORWARD_WINDOWS_SCHEMA_VERSION = 1
-
 _SPEC_FIELDS = frozenset(
     {
-        "schema_version",
         "data_start",
         "data_end",
         "timeframe",
@@ -63,6 +60,9 @@ _SPEC_FIELDS = frozenset(
         "test_days",
     }
 )
+# Earlier plans carried ``schema_version: 1``. It was never bumped and never
+# decided anything, so a plan may still carry it and its value is not read.
+_IGNORED_SPEC_FIELDS = frozenset({"schema_version"})
 # The published pattern for an RFC 3339 UTC instant. The schema is authority for
 # the shape; this is the same shape spelled for a runtime that reads no schema.
 _UTC_INSTANT = re.compile(
@@ -113,16 +113,8 @@ class WalkForwardWindowSpec:
     warmup_bars: int
     train_days: int
     test_days: int
-    schema_version: int = WALK_FORWARD_WINDOWS_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
-        if (
-            type(self.schema_version) is not int
-            or self.schema_version != WALK_FORWARD_WINDOWS_SCHEMA_VERSION
-        ):
-            raise SpecValidationError(
-                f"walk-forward window schema_version must be {WALK_FORWARD_WINDOWS_SCHEMA_VERSION}"
-            )
         object.__setattr__(
             self, "data_start", require_utc_datetime(self.data_start, "walk-forward data_start")
         )
@@ -224,12 +216,16 @@ def load_walk_forward_window_spec(text: str) -> WalkForwardWindowSpec:
         raise SpecValidationError(f"walk-forward window plan is not valid JSONC: {exc}") from exc
     if not isinstance(document, Mapping):
         raise SpecValidationError("walk-forward window plan must be a JSON object")
-    _validate_mapping_fields(document, "walk-forward window plan", required=set(_SPEC_FIELDS))
+    _validate_mapping_fields(
+        document,
+        "walk-forward window plan",
+        required=set(_SPEC_FIELDS),
+        optional=set(_IGNORED_SPEC_FIELDS),
+    )
     # Field values pass through unchecked except for the instants, whose text
     # shape only this side knows: the spec refuses everything else, and checking
     # twice would give one document two different messages for one fault.
     return WalkForwardWindowSpec(
-        schema_version=document["schema_version"],
         data_start=_parse_instant(document["data_start"], "data_start"),
         data_end=_parse_instant(document["data_end"], "data_end"),
         timeframe=document["timeframe"],
@@ -271,7 +267,6 @@ def _parse_instant(value: object, field: str) -> datetime:
 
 
 __all__ = [
-    "WALK_FORWARD_WINDOWS_SCHEMA_VERSION",
     "WalkForwardWindow",
     "WalkForwardWindowSpec",
     "generate_windows",

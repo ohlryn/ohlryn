@@ -142,7 +142,6 @@ def assemble_bot_document(
     if bot.notifications != "none":
         runtime["notifier"] = dict(_TELEGRAM_ENVS)
     assembled: dict[str, Any] = {
-        "schema_version": 1,
         "workspace": {"source": "external", "path": workspace_path},
         "account": profile_account,
         "venue": {

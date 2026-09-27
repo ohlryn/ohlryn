@@ -83,7 +83,6 @@ def create_deploy_receipt(
     plan_id = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     receipt_id = uuid4().hex
     receipt = {
-        "schema_version": 1,
         "receipt_id": receipt_id,
         "plan_id": plan_id,
         "bot": plan.bot,

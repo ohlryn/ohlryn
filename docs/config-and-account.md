@@ -22,9 +22,10 @@ files into an immutable `BacktestSpec`. Existing imports from `ohlryn.config`
 remain compatible and re-export the exact canonical type objects from
 `ohlryn.backtest.spec`.
 
-The current schema is `schema_version: 1`. The Profile config owns account,
-cost model, calendar, execution policy, mark policy, liquidation policy, data,
-and workspace inputs. It does not own an instrument registry: each strategy
+A document carries no format version; an older one that still states
+`schema_version: 1` reads the same, the field ignored. The Profile config owns
+account, cost model, calendar, execution policy, mark policy, liquidation
+policy, data, and workspace inputs. It does not own an instrument registry: each strategy
 declares the instruments it trades directly. Strategy config files only own a
 single `strategy` payload; profile-owned fields in strategy config files are
 rejected as unknown top-level fields.
@@ -59,7 +60,6 @@ guardrail. Cash policy remains inherently one-times and long-only.
 
 ```jsonc
 {
-  "schema_version": 1,
   "account": {
     "settlement_currency": "USDT",
     "initial_cash": 10000,

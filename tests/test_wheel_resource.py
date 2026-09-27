@@ -61,7 +61,7 @@ def test_built_wheel_exposes_the_validated_public_resources(tmp_path):
                 "calculate_funding_cost, LiquidationPolicySpec, MarkPolicy, "
                 "MarkPolicySpec, LocalRunArtifactStore, RunArtifact, RunManifest, "
                 "derive_child_seed, evaluate_liquidation, resolve_execution_stage_order, spec); "
-                "assert load_capability_manifest().schema_version == 1; "
+                "assert load_capability_manifest().capabilities; "
                 "assert ParameterContract.__required_keys__ == "
                 "frozenset({'kind', 'schedulable', 'effect'}); "
                 "catalog = StrategyLoader(IStrategy).load(WorkspaceStrategySource(sys.argv[1])); "

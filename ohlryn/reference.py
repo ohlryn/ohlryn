@@ -12,6 +12,8 @@ import re
 from copy import deepcopy
 from typing import Any
 
+#: The one reference artifact format the producer writes and every reader accepts.
+REFERENCE_ARTIFACT_SCHEMA_VERSION = 2
 _COMPONENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z")
 _PROFILE = ("account", "cost_model", "execution_policy", "mark_policy", "liquidation_policy")
 
@@ -78,7 +80,10 @@ def _assess_reference(document, expected_identity, *, now=None):
     from ohlryn.data import parse_timeframe
 
     moment = datetime.now(UTC) if now is None else now.astimezone(UTC)
-    if document.get("schema_version") != 2 or "identity" not in document:
+    if (
+        document.get("schema_version") != REFERENCE_ARTIFACT_SCHEMA_VERSION
+        or "identity" not in document
+    ):
         return "unverified", "reference-provenance-missing"
     if document["identity"] != expected_identity:
         return "mismatch", "reference-identity-mismatch"

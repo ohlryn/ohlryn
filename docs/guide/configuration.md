@@ -13,8 +13,6 @@ calendar defaults to `always_open`; choose a different one if its market has ses
 
 ```jsonc
 {
-  "schema_version": 1,
-
   "account": {
     "settlement_currency": "USDT",
     "initial_cash": 20000,
@@ -67,7 +65,6 @@ Check these fields first. The run refuses to start if one is missing.
 
 | Field | What to put here |
 |---|---|
-| `schema_version` | The config format version: currently `1` |
 | `account` | Starting cash, settlement currency, and margin policy. Reports use the settlement currency too |
 | `strategies[].instruments` | What that strategy trades. Declared where it is traded, not in a separate top-level list |
 | `cost_model` | Commission, slippage, and funding settings |

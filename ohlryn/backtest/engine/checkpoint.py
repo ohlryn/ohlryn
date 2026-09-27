@@ -29,8 +29,6 @@ from ohlryn.warmup import resolve_warmup_budget
 
 logger = logging.getLogger(__name__)
 
-CHECKPOINT_SCHEMA_VERSION = 1
-ENGINE_COMPATIBILITY_VERSION = "python-backtest-warmup1000-v1"
 
 # Only engine-owned value types may be decoded. No imports or callable names
 # supplied by a checkpoint are executed.
@@ -262,10 +260,6 @@ class CheckpointSession:
                 if isinstance(checkpoint, BacktestCheckpoint)
                 else dict(checkpoint)
             )
-            if saved.get("schema_version") != CHECKPOINT_SCHEMA_VERSION:
-                raise CheckpointError("schema_mismatch")
-            if saved.get("engine_compatibility") != ENGINE_COMPATIBILITY_VERSION:
-                raise CheckpointError("engine_mismatch")
             if saved.get("producer_fingerprint") != producer:
                 raise CheckpointError("producer_mismatch")
             if saved.get("identity") != self.identity:
@@ -514,8 +508,6 @@ class CheckpointSession:
             return
         cursor = self.cursor(timestamps, len(timestamps) - 1)
         payload = {
-            "schema_version": CHECKPOINT_SCHEMA_VERSION,
-            "engine_compatibility": ENGINE_COMPATIBILITY_VERSION,
             "producer_fingerprint": self.producer,
             "identity": self.identity,
             "generation_id": self.generation,
@@ -532,6 +524,11 @@ async def run_checkpointed_async(
     engine, *, producer_fingerprint, generation_id, checkpoint=None, expected_generation_id=None
 ):
     """Attempt resume, rebuilding a fresh engine on validation/restore failure.
+
+    ``producer_fingerprint`` is the only thing that says whether a checkpoint
+    was made by this code, so it must name the engine and strategy code that
+    ran -- both reference producers put the engine version into it. A
+    checkpoint from any other producer falls back to a full run.
 
     Exceptions during active simulation propagate; callers must preserve their
     previous successful publication. No file or external write occurs here.

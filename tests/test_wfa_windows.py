@@ -38,7 +38,6 @@ def _spec(**overrides) -> WalkForwardWindowSpec:
 
 def _document(**overrides) -> str:
     payload = {
-        "schema_version": 1,
         "data_start": "2024-01-01T00:00:00Z",
         "data_end": "2024-12-31T00:00:00Z",  # 365 days after a leap-year start
         "timeframe": "1h",
@@ -218,13 +217,15 @@ class TestDocument:
 
         assert loaded == _spec(warmup_bars=200, timeframe="15m")
 
+    @pytest.mark.parametrize("version", [1, 2, True])
+    def test_a_plan_written_with_the_old_version_field_loads_the_same(self, version) -> None:
+        """Earlier plans carried ``schema_version``; it is accepted and never read."""
+
+        assert load_walk_forward_window_spec(_document(schema_version=version)) == _spec()
+
     @pytest.mark.parametrize(
         ("overrides", "message"),
         [
-            ({"schema_version": 2}, "schema_version must be 1"),
-            # `True != 1` is false, so the value check alone would read as if it
-            # accepted a boolean where the version belongs.
-            ({"schema_version": True}, "schema_version must be 1"),
             ({"data_start": "2024-01-01"}, "data_start must be an RFC 3339 UTC instant"),
             ({"data_end": "2024-12-31T00:00:00+09:00"}, "data_end must be an RFC 3339 UTC"),
             ({"timeframe": "1 hour"}, "timeframe must use a positive integer"),
@@ -303,10 +304,15 @@ class TestPublishedSchema:
         assert not list(self._validator().iter_errors(payload))
         assert load_walk_forward_window_spec(json.dumps(payload))
 
+    def test_the_schema_accepts_an_old_plan_that_still_carries_its_version(self) -> None:
+        payload = json.loads(_document(schema_version=1))
+
+        assert not list(self._validator().iter_errors(payload))
+        assert load_walk_forward_window_spec(json.dumps(payload)) == _spec()
+
     @pytest.mark.parametrize(
         "overrides",
         [
-            {"schema_version": 2},
             {"data_start": "2024-01-01"},
             {"warmup_bars": -1},
             {"train_days": 0},

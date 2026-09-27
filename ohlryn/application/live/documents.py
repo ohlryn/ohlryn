@@ -3,13 +3,13 @@
 JSON Schema closes a document's shape, but Draft 2020-12 numeric equality
 treats ``1`` and ``1.0`` as the same value. A document that drifted to a float
 would validate against the published schema while naming a version this
-runtime never agreed to, so every contract document here is held to an
+runtime never agreed to, so a versioned contract document is held to an
 *exact integer* version after parsing.
 
-That rule is one line and three surfaces use it. It lives here rather than
-copied into each, because the copies are what a later reader "simplifies" to
-``isinstance`` -- which accepts ``True`` as an integer and floats as ints, and
-so silently removes the check.
+The rule lives here rather than inline, because an inline copy is what a later
+reader "simplifies" to ``isinstance`` -- which accepts ``True`` as an integer
+and floats as ints, and so silently removes the check. The deploy manifest is
+the one document that still carries a version; the bot document does not.
 """
 
 from __future__ import annotations

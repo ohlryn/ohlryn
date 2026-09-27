@@ -111,7 +111,10 @@ def test_the_schema_root_matches_the_one_config_authoring_surface() -> None:
     assert set(profile_fields["properties"]) == profile_names
     # ``execution_policy`` is not required: it has one legal event order, so
     # demanding it made an author type a word they could not choose.
+    # ``schema_version`` is described but not required: earlier documents
+    # carried 1, readers ignore it, and new documents omit it.
     assert set(profile_fields["required"]) == profile_names - {
+        "schema_version",
         "data",
         "workspace",
         "execution_policy",
@@ -184,6 +187,22 @@ def test_instrument_id_pattern_accepts_a_non_ascii_exchange_ticker() -> None:
     assert not validator.is_valid("BTC/usdt:USDT")
     assert not validator.is_valid("/USDT")
     assert not validator.is_valid("BTC USDT/USDT")
+
+
+@pytest.mark.parametrize("version", [None, 1, 2, 1.0])
+def test_schema_and_runtime_ignore_the_old_version_field(version: object) -> None:
+    """Earlier documents carried ``schema_version: 1``; both surfaces ignore it."""
+
+    payload = json.loads((FIXTURE_ROOT / "valid" / "complete.json").read_text(encoding="utf-8"))
+    payload.pop("schema_version", None)
+    if version is not None:
+        payload["schema_version"] = version
+    validator = Draft202012Validator(
+        _load_schema("complete-config.schema.json"), registry=_offline_registry()
+    )
+
+    assert validator.is_valid(payload)
+    assert _runtime_accepts("complete", payload)
 
 
 def test_schema_and_runtime_accept_open_margin_permissions_by_default() -> None:

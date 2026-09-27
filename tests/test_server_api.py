@@ -269,7 +269,6 @@ def test_rest_snapshot_preserves_application_availability_and_hides_the_path(tmp
         }
     assert payload["safety"] == {
         "artifact_status": "missing",
-        "schema_version": None,
         "revision": 0,
         "state": "entry-halted",
         "incident_id": "uninitialized",

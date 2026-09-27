@@ -28,6 +28,9 @@ from typing import Any
 
 from ohlryn.backtest._validation import SpecValidationError, _require_stable_key
 
+#: Earlier schedules carried ``schema_version: 1``. It never changed and says
+#: nothing a reader acts on, so it is accepted and ignored, and no longer written.
+_IGNORED_ROOT_FIELDS = frozenset({"schema_version"})
 RUNTIME_ONLY = "runtime-only"
 RECOMPUTE_INDICATORS = "recompute-indicators"
 _EFFECTS = (RUNTIME_ONLY, RECOMPUTE_INDICATORS)
@@ -35,7 +38,6 @@ _GAP_POLICIES = ("use-base-parameters", "reject")
 _AFTER_END_POLICIES = ("use-base-parameters", "hold-last", "reject")
 _ROOT_FIELDS = frozenset(
     {
-        "schema_version",
         "schedule_id",
         "strategy_id",
         "provenance",
@@ -168,17 +170,12 @@ def load_parameter_schedule(text: str) -> ParameterSchedule:
         raise SpecValidationError(f"parameter schedule is not valid JSONC: {exc}") from exc
     if not isinstance(document, Mapping):
         raise SpecValidationError("parameter schedule must be a JSON object")
-    unknown = sorted(set(document) - _ROOT_FIELDS)
+    unknown = sorted(set(document) - _ROOT_FIELDS - _IGNORED_ROOT_FIELDS)
     if unknown:
         raise SpecValidationError(f"parameter schedule has an unsupported field: {unknown[0]}")
     missing = sorted(_ROOT_FIELDS - set(document))
     if missing:
         raise SpecValidationError(f"parameter schedule requires field: {missing[0]}")
-    version = document["schema_version"]
-    # The type check comes first: ``True != 1`` is false, so the value check
-    # alone would read as if it accepted a boolean.
-    if type(version) is not int or version != 1:
-        raise SpecValidationError("parameter schedule schema_version must be 1")
     schedule_id = _require_identity(document["schedule_id"], "parameter schedule schedule_id")
     strategy_id = _require_identity(document["strategy_id"], "parameter schedule strategy_id")
     gap_policy = _require_choice(

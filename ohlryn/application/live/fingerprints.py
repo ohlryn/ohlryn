@@ -34,8 +34,6 @@ from ohlryn.strategy.loader import StrategyLoader, WorkspaceStrategySource
 #: digest of another that happens to serialize identically.
 _DOMAIN = b"ohlryn.shared-config.v1\0"
 
-SCHEMA_VERSION = 1
-
 
 @dataclass(frozen=True, slots=True)
 class ReleaseFingerprints:
@@ -149,7 +147,6 @@ def resolve_fingerprints(
     semantic = _digest(
         "semantic",
         {
-            "schema_version": SCHEMA_VERSION,
             "strategy_source_fingerprint": strategy_source,
             "strategy_config_fingerprint": strategy_config,
             "parameter_schedule_fingerprint": parameter_schedule,
@@ -240,4 +237,4 @@ def _plain(value: object) -> Any:
     return value
 
 
-__all__ = ["SCHEMA_VERSION", "ReleaseFingerprints", "resolve_fingerprints"]
+__all__ = ["ReleaseFingerprints", "resolve_fingerprints"]

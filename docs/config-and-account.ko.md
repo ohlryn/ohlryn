@@ -19,7 +19,8 @@ config에 순서 있는 Strategy config 파일 하나 이상을 더한 것을 �
 `BacktestSpec`으로 해석합니다. 기존의 `ohlryn.config` import는 계속 호환되며
 `ohlryn.backtest.spec`의 정확한 canonical 타입 객체를 재수출합니다.
 
-현재 스키마는 `schema_version: 1`입니다. Profile config가 account, cost model,
+문서는 형식 버전을 적지 않습니다. `schema_version: 1`을 적은 이전 문서도 그 필드를
+무시한 채 똑같이 읽힙니다. Profile config가 account, cost model,
 calendar, execution policy, mark policy, liquidation policy, data, workspace
 입력을 소유합니다. instrument registry는 소유하지 않습니다 — 각 전략이 자신이
 거래하는 종목을 직접 선언합니다. Strategy config 파일은 `strategy` 페이로드
@@ -53,7 +54,6 @@ entry나 성공 artifact로 기록되지 않습니다.
 
 ```jsonc
 {
-  "schema_version": 1,
   "account": {
     "settlement_currency": "USDT",
     "initial_cash": 10000,

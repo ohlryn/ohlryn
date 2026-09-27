@@ -43,8 +43,8 @@ class PortfolioRebalancer:
         state = await context.store.get_kv(self._key)
         if state is not None:
             try:
-                if not isinstance(state, dict) or state.get("version") != 1:
-                    raise ValueError("unknown checkpoint version")
+                if not isinstance(state, dict):
+                    raise ValueError("portfolio checkpoint must be an object")
                 if state["phase"] not in {
                     "PREFLIGHT",
                     "PROTECTION",
@@ -89,7 +89,9 @@ class PortfolioRebalancer:
                 raise PortfolioTargetError(
                     f"unreadable portfolio transaction checkpoint: {exc}"
                 ) from exc
-            self.state = copy.deepcopy(state)
+            # Checkpoints saved before the format version was dropped carry
+            # "version": 1. It is read past here, so the next save leaves it out.
+            self.state = copy.deepcopy({k: v for k, v in state.items() if k != "version"})
         self._loaded = True
 
     @property
@@ -102,7 +104,6 @@ class PortfolioRebalancer:
     async def incomplete(self, context: LiveContext, reason: str) -> tuple:
         if self.state is None:
             self.state = {
-                "version": 1,
                 "target_id": None,
                 "phase": "PREFLIGHT",
                 "pending": None,
@@ -139,7 +140,6 @@ class PortfolioRebalancer:
     async def halt(self, context: LiveContext, target: PortfolioTarget, reason: str) -> None:
         if self.state is None or self.state.get("target_id") != target.identity:
             self.state = {
-                "version": 1,
                 "target_id": target.identity,
                 "target": target.document(),
                 "phase": "PROTECTION",
@@ -338,7 +338,6 @@ class PortfolioRebalancer:
                         if delta:
                             self._quantity(context, p.pair, delta, price, allow_dust=True)
                 state = {
-                    "version": 1,
                     "target_id": target.identity,
                     "target": target.document(),
                     "budget": budget,

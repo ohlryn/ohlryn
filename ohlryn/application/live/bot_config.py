@@ -26,14 +26,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
-from ohlryn.application.live.documents import require_exact_schema_version
 from ohlryn.application.live.errors import LiveConfigError
 
-# One document, one ``schema_version`` field -- read here for the live half and
-# by ``load_backtest_spec`` for the backtest half. Declaring a second literal
-# here would need it bumped in lockstep by hand forever; importing the one the
-# backtest side owns makes that impossible to forget.
-from ohlryn.config import SCHEMA_VERSION, parse_jsonc
+# One document, one rule for the fields it may carry and ignore -- read here for
+# the live half and by ``load_backtest_spec`` for the backtest half.
+from ohlryn.config import _IGNORED_ROOT_FIELDS, parse_jsonc
 from ohlryn.live import TimeInForce
 from ohlryn.models.trade import OrderType
 
@@ -54,7 +51,7 @@ ORDER_MODES = ("disabled", "enabled")
 #: that refused it would refuse the document its own backtest half requires.
 _TOP_LEVEL_FIELDS = frozenset(
     {
-        "schema_version",
+        *_IGNORED_ROOT_FIELDS,
         "workspace",
         "account",
         "venue",
@@ -72,7 +69,7 @@ _TOP_LEVEL_FIELDS = frozenset(
 #: and nothing else: a live document that could restate a strategy or an
 #: account would be a second place to write what the backtest verified, which
 #: is the one thing splitting the document must not buy.
-_LIVE_DOCUMENT_FIELDS = frozenset({"schema_version", "venue", "runtime"})
+_LIVE_DOCUMENT_FIELDS = frozenset({"venue", "runtime"})
 _VENUE_FIELDS = frozenset(
     {"exchange", "market", "position_mode", "connector", "testnet", "credentials"}
 )
@@ -203,25 +200,13 @@ class LiveOrderPolicy:
 
 
 def _read_document(path: Path, label: str) -> dict[str, Any]:
-    """Parse one JSONC contract document and hold it to this engine's version.
-
-    The version is checked here rather than by each caller because both halves
-    of a split bot must name the same one; a check placed per document type is a
-    check a later document type can be added without.
-    """
+    """Parse one JSONC contract document into an object."""
 
     try:
         text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeError) as exc:
         raise LiveConfigError(f"cannot read {label} {path}: {exc}") from exc
-    document = _object(parse_jsonc(text), label)
-    require_exact_schema_version(
-        document.get("schema_version"),
-        expected=SCHEMA_VERSION,
-        label=label,
-        error=LiveConfigError,
-    )
-    return document
+    return _object(parse_jsonc(text), label)
 
 
 def load_bot_document(path: Path) -> dict[str, Any]:
@@ -252,7 +237,7 @@ def _load_legacy_deploy_live_document(path: Path) -> dict[str, Any]:
     """
 
     document = _read_document(path, "deploy live config")
-    unknown = sorted(set(document) - _LIVE_DOCUMENT_FIELDS)
+    unknown = sorted(set(document) - _LIVE_DOCUMENT_FIELDS - _IGNORED_ROOT_FIELDS)
     if unknown:
         raise LiveConfigError(f"unknown deploy live config field: {unknown[0]}")
     return document
@@ -267,7 +252,7 @@ def require_no_live_blocks(document: Mapping[str, Any]) -> None:
     overlap, and this is what keeps that true.
     """
 
-    for field in sorted(_LIVE_DOCUMENT_FIELDS - {"schema_version"}):
+    for field in sorted(_LIVE_DOCUMENT_FIELDS):
         if field in document:
             raise LiveConfigError(
                 f"bot config must not state {field} when a live config is given: "
@@ -579,7 +564,6 @@ def _plugin_reference(value: object, label: str) -> str:
 __all__ = [
     "EVENT_ORDER",
     "ORDER_MODES",
-    "SCHEMA_VERSION",
     "AccountSettings",
     "RuntimeSettings",
     "LiveOrderPolicy",

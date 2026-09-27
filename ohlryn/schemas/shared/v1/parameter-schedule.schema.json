@@ -3,9 +3,9 @@
   "$id": "https://ohlryn.github.io/ohlryn/schemas/shared/v1/parameter-schedule.schema.json",
   "title": "Ohlryn ParameterScheduleSpec v1",
   "type": "object",
-  "required": ["schema_version", "schedule_id", "strategy_id", "provenance", "gap_policy", "after_end_policy", "entries"],
+  "required": ["schedule_id", "strategy_id", "provenance", "gap_policy", "after_end_policy", "entries"],
   "properties": {
-    "schema_version": {"const": 1},
+    "schema_version": {"description": "Ignored. Earlier schedules carried 1; readers accept it and new schedules omit it."},
     "schedule_id": {"$ref": "shared-contracts.schema.json#/$defs/stableId"},
     "strategy_id": {"$ref": "shared-contracts.schema.json#/$defs/stableId"},
     "provenance": {"$ref": "shared-contracts.schema.json#/$defs/scheduleProvenance"},

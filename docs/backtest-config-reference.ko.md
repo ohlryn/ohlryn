@@ -25,18 +25,17 @@
 | **현재 거부** | public v1 spec으로 표현할 수 있지만 `ohlryn backtest`가 engine 조립 중 중단함 |
 | **전략 소유** | engine은 field 형태를 지원하고, 허용 이름이나 동작은 선택한 strategy class가 정의함 |
 
-`schema_version`은 계속 `1`입니다. 이 레퍼런스는 현재 계약을 설명할 뿐 schema를
-바꾸지 않습니다.
+이 레퍼런스는 현재 계약을 설명할 뿐 schema를 바꾸지 않습니다.
 
 ## 작성 표면과 root field
 
 Complete config는 Profile field와 `strategies`를 함께 가집니다. 조합형 run은 Profile
 config 하나와 Strategy config 하나 이상을 사용합니다. Strategy config에는
-`schema_version`과 단일 `strategy` payload만 있습니다.
+단일 `strategy` payload만 있습니다.
 
 | Field | 필수 | 허용값 | Runtime 지원과 의미 |
 |---|---:|---|---|
-| `schema_version` | 예 | 정확한 정수 `1` | **실행 반영.** v1 해석을 선택합니다. `1.0`은 schema-valid이지만 runtime-invalid입니다 |
+| `schema_version` | 아니오 | 아무 값 | **무시.** 이전 문서는 `1`을 적었습니다. 읽을 때 받아들이고 새 문서에는 적지 않습니다 |
 | `account` | Profile/Complete에서 예 | 닫힌 object | 계좌와 보고 가정. 하위 field는 아래에서 설명합니다 |
 | `cost_model` | Profile/Complete에서 예 | 닫힌 object; 컴포넌트별 스칼라 축약형도 허용 | Commission·slippage·observed funding switch |
 | `calendar` | Profile/Complete에서 예 | 5개 ID 중 하나 | session profile 선택 |

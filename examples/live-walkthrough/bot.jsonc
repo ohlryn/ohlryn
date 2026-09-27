@@ -4,7 +4,6 @@
   // written once -- a strategy written twice is one that can be written
   // differently, and the difference arrives as a live run that does not do
   // what was verified.
-  "schema_version": 1,
   "workspace": { "source": "external", "path": "workspace" },
 
   // What this trades with. A simulation reads the cash; a live run reads the

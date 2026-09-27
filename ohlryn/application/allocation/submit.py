@@ -89,7 +89,6 @@ def confirmation_token(plan: DryRunPlan, snapshot: AccountSnapshot) -> str:
     """
 
     payload = {
-        "version": 1,
         "account": snapshot.account_fingerprint,
         "cash_usd": str(snapshot.cash_usd),
         "holdings": sorted((holding.symbol, holding.quantity) for holding in snapshot.holdings),

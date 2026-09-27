@@ -21,7 +21,6 @@ from ohlryn._validation import (
     require_utc_datetime,
 )
 
-CANDLE_SCHEMA_VERSION = 1
 _CANDLE_FIELDS = {"open_time", "open", "high", "low", "close", "volume"}
 # The fingerprint's domain: what the digest is of, so it cannot be mistaken for any
 # other SHA-256 the run records. Bumping it is how a change of preimage is announced.
@@ -285,7 +284,6 @@ def _canonical_utc_timestamp(value: datetime) -> str:
 
 __all__ = [
     "CANDLE_FINGERPRINT_DOMAIN",
-    "CANDLE_SCHEMA_VERSION",
     "Candle",
     "CandleFrame",
     "candle_columns_fingerprint",

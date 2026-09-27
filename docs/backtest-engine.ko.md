@@ -249,8 +249,8 @@ checkpoint_document = result.checkpoint.to_dict() if result.checkpoint else None
 ```
 
 `BacktestCheckpoint.to_dict()` / `from_dict()`로 JSON을 저장·복원한다. runner에 raw
-mapping을 전달할 수도 있다. schema v1과 `ENGINE_COMPATIBILITY_VERSION`은 Python
-백테스트 전용이며 live checkpoint나 다른 엔진 state와 교환하지 않는다. cursor는
+mapping을 전달할 수도 있다. `producer_fingerprint`는 checkpoint를 만든 엔진과
+전략 코드를 가리켜야 하며, 다른 producer가 만든 checkpoint는 전체 실행으로 돌아간다. cursor는
 union timeline의 ordinal·timestamp·정렬된 `(pair, strategy_id, timeframe)` 목록과
 `after_equity_before_terminal_valuation` phase를 기록한다. 같은 봉의 funding·risk·주문·
 equity 단계가 모두 끝나야 저장하며, 봉 내부의 부분 단계 재개는 지원하지 않는다.

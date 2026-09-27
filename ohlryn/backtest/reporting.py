@@ -39,7 +39,6 @@ from ohlryn.backtest.artifacts import (
 )
 from ohlryn.backtest.spec import SpecValidationError, spec_canonical_json_bytes
 
-GENERIC_REPORT_SCHEMA_VERSION = 1
 # The reader's own vocabulary, deliberately not the writer's: this is the set of
 # names it knows how to project, and an artifact may legitimately index fewer.
 # The ordering keys below are imported instead, because those are one v1 fact
@@ -60,7 +59,6 @@ _V1_MANIFEST_KEYS = {
     "engine_version",
     "run_id",
     "schedule_fingerprints",
-    "schema_version",
     "spec",
     "spec_fingerprint",
     "reporting_currency",
@@ -77,6 +75,13 @@ _V1_OPTIONAL_MANIFEST_KEYS = {
     "build_attestation",
     "schedule_sources",
 }
+# Artifacts written before the format versions were dropped carry
+# ``schema_version`` at the root and ``record_schema_version`` on each present
+# dataset, both always 1. Neither ever decided how a file was read, so an old
+# artifact may still carry them and their values are not read. They stay part
+# of the stored manifest, so the content fingerprint over it still verifies.
+_IGNORED_MANIFEST_KEYS = {"schema_version"}
+_IGNORED_DESCRIPTOR_KEYS = {"record_schema_version"}
 _BUILD_ATTESTATION_KEYS = {"capsule_digest", "git_ref", "wheel_sha256"}
 # A bound on the equity rows one artifact may declare, so the size bound derived
 # from the count stays a bound. A billion observations is centuries of
@@ -104,7 +109,6 @@ class DatasetAvailability:
 class ReportSourceIdentity:
     """Artifact identity and report-relevant run context."""
 
-    artifact_schema_version: int
     run_id: str
     artifact_content_fingerprint: str
     manifest_fingerprint: str
@@ -122,7 +126,6 @@ class ReportSourceIdentity:
         """
 
         return cls(
-            artifact_schema_version=1,
             run_id=run_id,
             artifact_content_fingerprint="",
             manifest_fingerprint="",
@@ -497,7 +500,6 @@ class ReportMetric:
 class GenericReport:
     """Versioned generic report projection."""
 
-    report_schema_version: int
     definition_id: str
     definition_version: int
     source: ReportSourceIdentity
@@ -524,13 +526,11 @@ class GenericReport:
 
         return canonical_json_bytes(
             {
-                "report_schema_version": self.report_schema_version,
                 "report_definition": {
                     "id": self.definition_id,
                     "version": self.definition_version,
                 },
                 "source": {
-                    "artifact_schema_version": self.source.artifact_schema_version,
                     "run_id": self.source.run_id,
                     "artifact_content_fingerprint": (self.source.artifact_content_fingerprint),
                     "manifest_fingerprint": self.source.manifest_fingerprint,
@@ -553,7 +553,7 @@ class GenericReport:
 
 
 class ArtifactReader:
-    """Strict version-dispatched reader for immutable local run artifacts."""
+    """Strict reader for immutable local run artifacts."""
 
     def read(self, artifact_path: str | Path) -> CanonicalReportModel:
         path = Path(artifact_path)
@@ -568,11 +568,6 @@ class ArtifactReader:
             ),
             "run artifact manifest",
         )
-        schema_version = manifest.get("schema_version")
-        if type(schema_version) is not int:
-            raise SpecValidationError("run artifact schema_version must be an exact integer")
-        if schema_version != 1:
-            raise SpecValidationError(f"unsupported run artifact schema_version: {schema_version}")
         return _read_v1(path, manifest_bytes, manifest)
 
 
@@ -627,7 +622,6 @@ class ReportDefinitionRegistry:
         if type(model) is not CanonicalReportModel:
             raise SpecValidationError("report input must be an exact CanonicalReportModel")
         return GenericReport(
-            report_schema_version=GENERIC_REPORT_SCHEMA_VERSION,
             definition_id=definition.definition_id,
             definition_version=definition.definition_version,
             source=model.source,
@@ -675,7 +669,7 @@ def _read_v1(
     manifest_bytes: bytes,
     manifest: Mapping[str, Any],
 ) -> CanonicalReportModel:
-    if set(manifest) - _V1_OPTIONAL_MANIFEST_KEYS != _V1_MANIFEST_KEYS:
+    if set(manifest) - _V1_OPTIONAL_MANIFEST_KEYS - _IGNORED_MANIFEST_KEYS != _V1_MANIFEST_KEYS:
         raise SpecValidationError("run artifact v1 manifest must be complete and closed")
     content_fingerprint = _require_string(
         manifest["artifact_content_fingerprint"],
@@ -781,7 +775,6 @@ def _read_v1(
             raise SpecValidationError(f"run artifact v1 {name} dataset must be present")
 
     source = ReportSourceIdentity(
-        artifact_schema_version=1,
         run_id=run_id,
         artifact_content_fingerprint=content_fingerprint,
         manifest_fingerprint=hashlib.sha256(manifest_bytes).hexdigest(),
@@ -845,14 +838,13 @@ def _read_dataset_state(
             "availability",
             "path",
             "media_type",
-            "record_schema_version",
             "sha256",
             "row_count",
             "ordering_key",
         }
     else:
         expected = {"availability", "reason"}
-    if set(descriptor) != expected:
+    if set(descriptor) - _IGNORED_DESCRIPTOR_KEYS != expected:
         raise SpecValidationError(f"run artifact {name} descriptor must be complete and closed")
     return state
 
@@ -867,12 +859,6 @@ def _read_present_dataset(
         raise SpecValidationError(f"run artifact {name} path is not canonical")
     if descriptor["media_type"] != "application/x-ndjson":
         raise SpecValidationError(f"run artifact {name} media_type is unsupported")
-    if type(descriptor["record_schema_version"]) is not int:
-        raise SpecValidationError(
-            f"run artifact {name} record_schema_version must be an exact integer"
-        )
-    if descriptor["record_schema_version"] != 1:
-        raise SpecValidationError(f"unsupported run artifact {name} record_schema_version")
     payload = _read_regular_file(artifact_path / expected_path)
     if descriptor["sha256"] != hashlib.sha256(payload).hexdigest():
         raise SpecValidationError(f"run artifact {name} SHA-256 mismatch")
@@ -901,12 +887,6 @@ def _read_equity(artifact_path: Path, descriptor: Mapping[str, Any]) -> Artifact
         raise SpecValidationError("run artifact equity path is not canonical")
     if descriptor["media_type"] != EQUITY_PARQUET_MEDIA_TYPE:
         raise SpecValidationError("run artifact equity media_type is unsupported")
-    if type(descriptor["record_schema_version"]) is not int:
-        raise SpecValidationError(
-            "run artifact equity record_schema_version must be an exact integer"
-        )
-    if descriptor["record_schema_version"] != 1:
-        raise SpecValidationError("unsupported run artifact equity record_schema_version")
     if descriptor["ordering_key"] != _ORDERING_KEYS["equity"]:
         raise SpecValidationError("run artifact equity ordering_key mismatch")
     row_count = descriptor["row_count"]
@@ -1256,7 +1236,6 @@ def _require_positive_number(value: object, label: str) -> int | float:
 
 
 __all__ = [
-    "GENERIC_REPORT_SCHEMA_VERSION",
     "ArtifactReader",
     "CanonicalReportModel",
     "CostRecord",

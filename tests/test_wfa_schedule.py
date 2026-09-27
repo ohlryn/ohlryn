@@ -317,6 +317,19 @@ class TestWitness:
         assert len(witness["windows"][0]["candidates"]) == 4
         assert witness["windows"][0]["winner"] == {"fast": 5, "slow": 20, "stake": 100.0}
 
+    def test_a_witness_carries_no_format_version(self) -> None:
+        """The version was a constant mixed into every witness digest and never moved."""
+
+        witness = json.loads(
+            build_witness(
+                SearchResult(outcomes=(_outcome(0, {"fast": 5, "slow": 20}),)),
+                spec=_spec(),
+                wfa_run_id="wfa-1",
+            )
+        )
+
+        assert "schema_version" not in witness
+
     def test_a_different_search_gets_a_different_fingerprint(self) -> None:
         one = build_witness(
             SearchResult(outcomes=(_outcome(0, {"fast": 5, "slow": 20}),)),

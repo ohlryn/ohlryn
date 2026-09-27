@@ -27,6 +27,32 @@ def test_local_json_and_tabular_sources_produce_the_same_candle_frame() -> None:
     assert isinstance(table, pd.DataFrame)
 
 
+def test_a_candle_document_reads_the_same_with_or_without_the_old_version_field(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    path = Path(__file__).parents[1] / "examples" / "sample-run" / "candles.json"
+    document = json.loads(path.read_text(encoding="utf-8"))
+    assert document["schema_version"] == 1
+    expected = LocalJsonCandleSource(path).load_candles()
+
+    for variant, version in (("without", None), ("renumbered", 2)):
+        if version is None:
+            document.pop("schema_version", None)
+        else:
+            document["schema_version"] = version
+        target = tmp_path / f"{variant}.json"
+        target.write_text(json.dumps(document), encoding="utf-8")
+        assert LocalJsonCandleSource(target).load_candles() == expected
+
+    document["format_version"] = 1
+    refused = tmp_path / "unknown.json"
+    refused.write_text(json.dumps(document), encoding="utf-8")
+    with pytest.raises(SpecValidationError, match="keys must be exactly"):
+        LocalJsonCandleSource(refused).load_candles()
+
+
 def test_the_same_candles_fingerprint_identically_across_every_storage_format(
     tmp_path: Path,
 ) -> None:

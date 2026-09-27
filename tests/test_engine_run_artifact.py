@@ -238,7 +238,6 @@ def _spec(
     )
 
     return BacktestSpec(
-        schema_version=1,
         strategies=tuple(StrategyConfig({"id": strategy_id}) for strategy_id in strategy_ids),
         account=AccountSpec(
             settlement_currency="USDT",

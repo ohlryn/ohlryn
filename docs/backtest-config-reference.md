@@ -26,18 +26,17 @@ return here for its exact accepted values.
 | **Refused** | The public v1 spec can represent the value, but `ohlryn backtest` stops during engine assembly |
 | **Strategy-owned** | The engine supports the field shape, while the selected strategy class defines the permitted names or behavior |
 
-`schema_version` remains `1`. This reference documents the current contract; it
-does not change the schema.
+This reference documents the current contract; it does not change the schema.
 
 ## Authoring surfaces and root fields
 
 A Complete config contains Profile fields plus `strategies`. A composed run uses
 one Profile config and one or more Strategy config files. A Strategy config has
-only `schema_version` and a single `strategy` payload.
+only a single `strategy` payload.
 
 | Field | Required | Accepted value | Runtime status and meaning |
 |---|---:|---|---|
-| `schema_version` | yes | exact integer `1` | **Executed.** Selects the v1 interpretation. `1.0` is schema-valid but runtime-invalid |
+| `schema_version` | no | anything | **Ignored.** Earlier documents carried `1`; readers accept it and new documents omit it |
 | `account` | yes, Profile/Complete | closed object | Account and reporting assumptions; fields are below |
 | `cost_model` | yes, Profile/Complete | closed object; scalar shorthand also accepted per component | Commission, slippage, and observed funding switches |
 | `calendar` | yes, Profile/Complete | one of five IDs | Selects the session profile |

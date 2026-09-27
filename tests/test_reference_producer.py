@@ -23,7 +23,6 @@ from ohlryn.application.reference.producer import (
 
 def _producer(strategy_revision: str = "strategy-a") -> dict:
     payload = {
-        "schema_version": 1,
         "ohlryn_engine_version": "a" * 64,
         "reference_runner_version": "b" * 64,
         "strategy_source_fingerprint": strategy_revision,

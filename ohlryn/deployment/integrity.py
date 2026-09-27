@@ -17,6 +17,19 @@ def digest(value: object) -> str:
     return hashlib.sha256(canonical_bytes(value)).hexdigest()
 
 
+#: What a capsule's ``dependency_digest`` covers. A capsule built before the
+#: format version was dropped also has ``schema_version`` in its graph and in
+#: its digest, so that key is covered where present -- an old capsule still
+#: verifies as itself -- and never required.
+_DEPENDENCY_GRAPH_FIELDS = ("schema_version", "target", "extras", "packages")
+
+
+def dependency_graph(dependencies: dict[str, Any]) -> dict[str, Any]:
+    """The part of a capsule's dependencies its ``dependency_digest`` covers."""
+
+    return {key: dependencies[key] for key in _DEPENDENCY_GRAPH_FIELDS if key in dependencies}
+
+
 def relative_path(name: str) -> None:
     path = PurePosixPath(name)
     if (

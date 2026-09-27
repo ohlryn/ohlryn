@@ -143,7 +143,6 @@ bot 문서 하나가 프로세스와 inline `strategies[]`를 서술한다. 아�
 
 ```jsonc
 {
-  "schema_version": 1,
   "workspace": {"source": "external", "path": "workspace"},
   "account": {
     "settlement_currency": "USDT", "initial_cash": 10000,
@@ -220,7 +219,6 @@ ohlryn live run  --config strategy-run.jsonc --live live-b.jsonc
 ```jsonc
 // live-a.jsonc
 {
-  "schema_version": 1,
   "venue": {
     "exchange": "binance", "market": "linear", "position_mode": "one-way",
     "credentials": {
@@ -869,7 +867,7 @@ verified-run이 만든 구조적 capability를 좁힐 수만 있다. 닫힌 capa
 파일에 있다. 유효한 상태는 schema version, 단조 증가 revision, `running` 또는
 `entry-halted`, current incident id, 발생 시각, trigger, source, public-safe
 reason을 담는다. `entry-halted`는 restart 뒤에도 남고 첫 strategy decision 전에
-적용된다. missing·unreadable·corrupt·unsupported 상태는 모두 효과상
+적용된다. missing·unreadable·corrupt 상태는 모두 효과상
 `entry-halted`이며, 어느 것도 조용히 `running`으로 복구하지 않는다.
 
 파일로 남는 것은 `safety.lock` 하나이고, 의도적이다. 노출 admission 은 그것이
@@ -897,7 +895,7 @@ ohlryn live safety re-arm --config bot.jsonc --incident-id <current-incident-id>
 
 `re-arm`은 `status`가 지금 보여 주는 정확한 incident를 지정해야 한다. 새 halt마다
 새 incident와 revision이 생기므로 오래된 복구 명령은 더 최근 incident를 지우지
-못한다. corrupt·unreadable·unsupported 문서는 이 CLI가 re-arm하거나 덮어쓰지
+못한다. corrupt·unreadable 문서는 이 CLI가 re-arm하거나 덮어쓰지
 않는다. 손상 artifact를 보존·진단한 뒤 의도적으로 격리하면 `status`가 다시
 `uninitialized`를 보고하고 위 초기화 명령을 쓸 수 있다.
 
@@ -957,7 +955,7 @@ consumer는 이 release와 함께 갱신해야 하며 검증된 example이 compa
 | `was verified by Ohlryn <version> and this is Ohlryn <version>` | 가리킨 run이 다른 엔진에서 나왔다. 이 엔진으로 다시 검증하거나 그 run의 엔진을 사용하라 |
 | `orders a read-only run cannot manage` | checkpoint에 살아 있는 주문이 있는데 이 실행은 취소할 수 없다. 주문이 활성화된 실행이 그 디렉터리를 넘겨받기 전까지 타임아웃이 구동되지 않는다 |
 | `state: entry-halted` | 신규 노출이 차단됐다. artifact status, reason, current incident id를 읽고 원인을 해결한 뒤 그 incident를 정확히 지정해 re-arm하라 |
-| `artifact: corrupt`, `unreadable`, `unsupported` | 신규 노출은 fail-closed이고 CLI는 문서를 `running`으로 고치지 않는다. 보존·진단 뒤 의도적으로 격리하라 |
+| `artifact: corrupt`, `unreadable` | 신규 노출은 fail-closed이고 CLI는 문서를 `running`으로 고치지 않는다. 보존·진단 뒤 의도적으로 격리하라 |
 | `strategy <id> failed this tick` | 당신의 전략이 예외를 냈다. 그 tick은 잃었고 실행은 계속됐으며 traceback은 진단 스트림에 있다 |
 | `<command> was refused` | coordinator나 거래소가 주문 명령을 거절했다 — 만료된 키, IP 차단, 부족한 증거금, 중복 id. 실행은 계속되고 **종료 코드는 0이 아니다.** 모든 명령이 거부된 실행이 조용한 실행과 똑같이 보이면 안 되기 때문이다 |
 | `publishes no testnet endpoint to ask for` | 그 인자를 받을 수 없는 커넥터에 `venue.testnet`을 요구했다. 리허설 endpoint가 있는 커넥터를 가져와라 — 그 줄을 빼면 실행이 실계좌 endpoint로 간다 |

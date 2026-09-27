@@ -21,7 +21,6 @@ from typing import Any
 
 from ohlryn.application.live.bot_config import (
     ORDER_MODES,
-    SCHEMA_VERSION,
     AccountSettings,
     LiveOrderPolicy,
     RuntimeSettings,
@@ -44,7 +43,6 @@ from ohlryn.backtest.engine.market import MarketType
 class LiveRunConfig:
     """One resolved live run, with every declared path made absolute."""
 
-    schema_version: int
     config_path: Path
     #: Kept temporarily for report compatibility; the single-document format
     #: always resolves this to ``None``.
@@ -99,7 +97,6 @@ def load_live_run_config(
     live_document, live_root = document, root
     execution_policy = read_execution_policy(document)
     return LiveRunConfig(
-        schema_version=SCHEMA_VERSION,
         config_path=path.resolve(),
         live_path=None,
         workspace=_workspace(workspace, document.get("workspace"), root),
@@ -200,7 +197,6 @@ def _strategies(
 
 __all__ = [
     "ORDER_MODES",
-    "SCHEMA_VERSION",
     "LiveRunConfig",
     "load_live_run_config",
 ]

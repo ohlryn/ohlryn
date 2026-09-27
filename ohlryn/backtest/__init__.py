@@ -9,7 +9,6 @@ from ohlryn.backtest.accounting import (
     calculate_funding_cost,
 )
 from ohlryn.backtest.artifacts import (
-    RUN_ARTIFACT_SCHEMA_VERSION,
     ArtifactDataset,
     ArtifactDatasetState,
     ArtifactEquityColumns,
@@ -17,7 +16,7 @@ from ohlryn.backtest.artifacts import (
     RunArtifact,
     RunManifest,
 )
-from ohlryn.backtest.candles import CANDLE_SCHEMA_VERSION, Candle, CandleFrame
+from ohlryn.backtest.candles import Candle, CandleFrame
 from ohlryn.backtest.execution import (
     CANDLE_EVENT_ORDER_V1_STAGE_ORDER,
     ExecutionStage,
@@ -76,7 +75,6 @@ from ohlryn.backtest.report_render import (
     renderer_names,
 )
 from ohlryn.backtest.reporting import (
-    GENERIC_REPORT_SCHEMA_VERSION,
     ArtifactReader,
     CanonicalReportModel,
     CostRecord,
@@ -122,7 +120,6 @@ from ohlryn.backtest.risk_state import (
 from ohlryn.backtest.spec import (
     MAX_INTEGER_DIGITS,
     MAX_NESTING_DEPTH,
-    SCHEMA_VERSION,
     AccountSpec,
     BacktestSpec,
     CalendarKind,
@@ -149,7 +146,6 @@ from ohlryn.backtest.spec import (
 __all__ = [
     "RunSpec",
     "SpecProvenance",
-    "CANDLE_SCHEMA_VERSION",
     "CircuitBreakerAction",
     "CircuitBreakerRiskManager",
     "CircuitBreakerSpec",
@@ -159,7 +155,6 @@ __all__ = [
     "COST_BREAKDOWN_DEFINITION_VERSION",
     "DRAWDOWN_PROFILE_DEFINITION_ID",
     "DRAWDOWN_PROFILE_DEFINITION_VERSION",
-    "GENERIC_REPORT_SCHEMA_VERSION",
     "GENERIC_SUMMARY_DEFINITION_ID",
     "GENERIC_SUMMARY_DEFINITION_VERSION",
     "GROSS_ATTRIBUTION_DEFINITION_ID",
@@ -191,8 +186,6 @@ __all__ = [
     "MAX_NESTING_DEPTH",
     "MAX_SEED",
     "CANDLE_EVENT_ORDER_V1_STAGE_ORDER",
-    "RUN_ARTIFACT_SCHEMA_VERSION",
-    "SCHEMA_VERSION",
     "AccountLedger",
     "AccountSpec",
     "ArtifactDataset",

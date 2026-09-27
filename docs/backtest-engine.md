@@ -276,8 +276,9 @@ checkpoint_document = result.checkpoint.to_dict() if result.checkpoint else None
 
 Persist checkpoint JSON with `BacktestCheckpoint.to_dict()` and read it with
 `BacktestCheckpoint.from_dict()`. A raw checkpoint mapping can also be passed to
-the runner. Schema v1 and `ENGINE_COMPATIBILITY_VERSION` distinguish this Python
-contract from live and other engine state. The cursor names the union-timeline
+the runner. `producer_fingerprint` must name the engine and strategy code that
+produced the checkpoint; a checkpoint from any other producer falls back to a
+full run. The cursor names the union-timeline
 ordinal, timestamp, ordered `(pair, strategy_id, timeframe)` participants and the
 `after_equity_before_terminal_valuation` phase. The entire candle's funding,
 risk, order and equity stages are atomic: partial-stage checkpoints are unsupported.

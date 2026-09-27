@@ -61,7 +61,6 @@ def _artifact(equity=None, run_id: str = "equity-run"):
 
     disabled = CostComponentSpec(False, "none", 0)
     spec = BacktestSpec(
-        schema_version=1,
         strategies=(StrategyConfig({"id": "alpha"}),),
         account=AccountSpec(
             settlement_currency="USDT",
@@ -273,7 +272,6 @@ def test_a_published_run_indexes_its_equity_file(tmp_path: Path) -> None:
         "availability": "present",
         "path": "data/equity.parquet",
         "media_type": "application/vnd.apache.parquet",
-        "record_schema_version": 1,
         "sha256": hashlib.sha256((published / "data" / "equity.parquet").read_bytes()).hexdigest(),
         "row_count": 3,
         "ordering_key": "timestamp",
@@ -599,8 +597,6 @@ def test_a_footer_declaring_more_than_the_bound_is_refused_before_decoding(
     [
         ("path", "data/equity.jsonl", "layout does not match content index"),
         ("media_type", "application/x-ndjson", "media_type is unsupported"),
-        ("record_schema_version", 2, "unsupported run artifact equity record_schema_version"),
-        ("record_schema_version", True, "must be an exact integer"),
         ("ordering_key", "equity", "ordering_key mismatch"),
         ("row_count", 0, "positive integer"),
         ("row_count", 10**10, "positive integer"),

@@ -38,7 +38,6 @@ def _seal_candidate(*, documents: dict[str, str] | None = None) -> dict:
     return seal(
         {
             "kind": "deployment-candidate",
-            "schema_version": 1,
             "capsule": capsule,
             "attestation": attestation_fixture(capsule),
         }

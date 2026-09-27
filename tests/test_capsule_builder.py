@@ -54,6 +54,8 @@ def test_capsule_contains_only_declared_tracked_source_and_locked_payload(tmp_pa
         {"name": "packaging", "version": "==26.0", "source": "https://pypi.org/simple"}
     ]
     assert "bootstrap/host.pyz" in manifest["bootstrap"]
+    assert "schema_version" not in manifest
+    assert "schema_version" not in manifest["dependencies"]
     assert isinstance(engine.path, Path)
 
 

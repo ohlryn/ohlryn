@@ -349,7 +349,6 @@ class ExecutionCheckpoint:
     the same ``event_id`` but cannot require the coordinator to invent a fill.
     """
 
-    version: int
     revision: int
     saved_at: datetime
     orders: tuple[ExecutionOrderSnapshot, ...]
@@ -915,8 +914,8 @@ class LiveExecutionCoordinator:
         checkpoint = await self._repository.load_checkpoint()
         if checkpoint is None:
             return ()
-        if not isinstance(checkpoint, ExecutionCheckpoint) or checkpoint.version != 1:
-            raise LiveExecutionError("unsupported live execution checkpoint version")
+        if not isinstance(checkpoint, ExecutionCheckpoint):
+            raise LiveExecutionError("live execution recovery requires an ExecutionCheckpoint")
 
         self._revision = checkpoint.revision
         self._position_event_sequence = checkpoint.position_event_sequence
@@ -1130,7 +1129,6 @@ class LiveExecutionCoordinator:
     def checkpoint(self) -> ExecutionCheckpoint:
         now = require_utc_datetime(self._clock.now(), "execution clock now")
         return ExecutionCheckpoint(
-            version=1,
             revision=self._revision,
             saved_at=now,
             orders=self.orders(),

@@ -110,12 +110,17 @@ _CASES: dict[str, dict[str, object]] = {
 # data/equity.jsonl. Base 0f4085e comparison: trades, orders, costs and
 # liquidations JSONL are byte-identical in every case and every equity record
 # reads back equal; the file set, the equity bytes and the manifest move.
+# 2026-09-28: the manifest stops writing `schema_version` and every present
+# dataset descriptor stops writing `record_schema_version`; neither was ever
+# bumped. Putting both keys back into the new manifest and recomputing its
+# content fingerprint reproduces every previous digest exactly, so every data
+# file is byte-identical and only the manifest moves.
 _EXPECTED_DIGESTS: dict[str, str] = {
-    "contract_multiplier": "1af3f35fb7b6067f38fe41fe9b7cd4562ff90f673ea9d79aae153dff4974f5a3",
-    "levered_liquidation": "fbd8252f2bcfeb1538b7f1fdbe112755bb4f06a77df1091e61fe2b39033ad227",
-    "scale_in": "973748fc6755bb02d23a20a6b597e97a3a48c1a276c4199700fe2e0eaae23383",
-    "short_round_trip": "27911b55a36ff79f19809ab305409eddc118c1184112c000b37d6c2cc33af353",
-    "signal_entry_and_exit": "e3bddca05cc2dac21a17f0af96e5378ede7efa346ca75ce19a7f58aaa086f2d7",
+    "contract_multiplier": "9afafc77ed8c0deed16cfcfef9f7c94556b843122830c6568ca823f4633cabdd",
+    "levered_liquidation": "6852cfc61889315081f7d355b4795f6555fa34822f5357fd3ae8703908096ca5",
+    "scale_in": "26fed354cbdd2a735c1e7de39078e781473bcce8152f7d61cd4fc37340c74b1e",
+    "short_round_trip": "295d25a46b262a5386e4411a79e70c1f369cb24129ab6ca18dee99d6a487f27f",
+    "signal_entry_and_exit": "8f593067dfbe1dc44f40a8824335916cb589de691c29688287e7d8775e343ac5",
 }
 
 
@@ -138,7 +143,6 @@ def _spec(*, naked_short: bool = False, margin_policy: str = "cross", multiplier
 
     calendar = get_calendar("always_open")
     return BacktestSpec(
-        schema_version=1,
         strategies=(StrategyConfig({"id": "example"}),),
         account=AccountSpec(
             settlement_currency="USDT",

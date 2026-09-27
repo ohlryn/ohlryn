@@ -35,9 +35,6 @@ from ohlryn.backtest.schedule import CARRIED, INITIAL, SEARCHED
 from ohlryn.wfa.search import SearchResult, WalkForwardSearchSpec
 from ohlryn.wfa.space import ParameterValue
 
-SCHEDULE_SCHEMA_VERSION = 1
-WITNESS_SCHEMA_VERSION = 1
-
 
 @dataclass(frozen=True, slots=True)
 class SearchDiagnostics:
@@ -86,7 +83,6 @@ def build_witness(
     """
 
     payload = {
-        "schema_version": WITNESS_SCHEMA_VERSION,
         "wfa_run_id": _require_stable_key(wfa_run_id, "walk-forward wfa_run_id"),
         "strategy_id": spec.strategy_id,
         "fitness": spec.fitness
@@ -212,7 +208,6 @@ def build_schedule(
         entries.append(_entry(last_end, end, carried, effects, CARRIED))
 
     document = {
-        "schema_version": SCHEDULE_SCHEMA_VERSION,
         "schedule_id": _require_stable_key(schedule_id, "walk-forward schedule_id"),
         "strategy_id": spec.strategy_id,
         "provenance": {
@@ -341,8 +336,6 @@ def _score_payload(score: Any) -> dict[str, Any] | None:
 
 
 __all__ = [
-    "SCHEDULE_SCHEMA_VERSION",
-    "WITNESS_SCHEMA_VERSION",
     "CUSTOM_FITNESS",
     "SearchDiagnostics",
     "build_schedule",

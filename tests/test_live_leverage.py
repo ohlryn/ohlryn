@@ -264,9 +264,7 @@ async def test_restore_rejects_corrupt_bindings_without_contacting_venue(setup, 
     from ohlryn.application.live.leverage import LeverageAdmission, LeverageAdmissionError
 
     venue, context, symbols, strategies, _ = setup
-    monkeypatch.setattr(
-        context.store, "get_kv", AsyncMock(return_value={"version": 99, "bindings": {}})
-    )
+    monkeypatch.setattr(context.store, "get_kv", AsyncMock(return_value={"bindings": []}))
     with pytest.raises(LeverageAdmissionError, match="artifact"):
         await LeverageAdmission(venue, 10, strategies, symbols).restore(context.store)
     assert venue.changes == []
@@ -344,3 +342,17 @@ async def test_an_unprojected_fill_never_refuses_an_entry_that_changes_no_levera
         assert venue.created[-1]["client_order_id"] == "ordinary"
     finally:
         store.close()
+
+
+async def test_bindings_saved_with_the_old_version_key_restore(setup, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from ohlryn.application.live.leverage import LeverageAdmission
+
+    venue, context, symbols, strategies, _ = setup
+    monkeypatch.setattr(
+        context.store, "get_kv", AsyncMock(return_value={"version": 1, "bindings": {}})
+    )
+    admission = LeverageAdmission(venue, 10, strategies, symbols)
+    await admission.restore(context.store)
+    assert admission.bindings() == {}

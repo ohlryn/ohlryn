@@ -14,7 +14,6 @@ from ohlryn.backtest._validation import _require_mapping, _require_sequence
 from ohlryn.backtest.spec import (
     MAX_INTEGER_DIGITS,
     MAX_NESTING_DEPTH,
-    SCHEMA_VERSION,
     AccountSpec,
     BacktestSpec,
     CalendarKind,
@@ -36,13 +35,11 @@ from ohlryn.backtest.spec import (
     TradingCalendarSpec,
     _coerce_instrument,
     _validate_container_nesting,
-    _validate_schema_version,
 )
 
 __all__ = [
     "MAX_INTEGER_DIGITS",
     "MAX_NESTING_DEPTH",
-    "SCHEMA_VERSION",
     "ResolvedBacktestDocument",
     "AccountSpec",
     "BacktestSpec",
@@ -225,12 +222,16 @@ _LIVE_ONLY_FIELDS = frozenset({"venue", "runtime"})
 #: Optional, because a document made entirely of fixed strategies already
 #: builds its registry from them.
 _TOP_LEVEL_INSTRUMENT_FIELDS = frozenset({"instruments"})
+#: Earlier documents carried ``schema_version: 1``. It never changed and says
+#: nothing a reader acts on, so it is accepted and ignored, and no longer
+#: written. The bot and deploy documents read the same rule from here.
+_IGNORED_ROOT_FIELDS = frozenset({"schema_version"})
 #: ``calendar`` is recognised here and refused in :func:`_agreed_calendar`, so a
 #: document written against the older contract is told where the field moved
 #: instead of being handed an anonymous unknown-field refusal.
 _COMPLETE_FIELDS = frozenset(
     {
-        "schema_version",
+        *_IGNORED_ROOT_FIELDS,
         "strategies",
         "calendar",
         *_PROFILE_FIELDS,
@@ -273,7 +274,6 @@ def _load_backtest_document(
     config: dict[str, Any], schedule_sources: dict[str, dict[str, str | None]]
 ) -> BacktestSpec:
     _validate_top_level_fields(config, _COMPLETE_FIELDS)
-    _validate_schema_version(config.get("schema_version"))
     if "strategies" not in config:
         raise SpecValidationError("complete config requires strategies")
     strategies = config["strategies"]
@@ -287,7 +287,6 @@ def _load_backtest_document(
     payload["instruments"] = instruments
     payload["calendar"] = _agreed_calendar(resolved_strategies, config)
     return BacktestSpec(
-        schema_version=SCHEMA_VERSION,
         strategies=tuple(
             _load_strategy_payload(strategy, "strategies item") for strategy in resolved_strategies
         ),

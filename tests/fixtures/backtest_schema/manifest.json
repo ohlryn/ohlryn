@@ -9,13 +9,6 @@
       "reason": "Complete authoring surface with open strategy, data, workspace, and report objects."
     },
     {
-      "file": "boundary/schema-version-1.0-complete.json",
-      "surface": "complete",
-      "schema_valid": true,
-      "runtime_valid": false,
-      "reason": "JSON Schema treats 1.0 as integer-equivalent to const 1; runtime requires exact Python int 1."
-    },
-    {
       "file": "invalid/unknown-calendar-id-complete.json",
       "surface": "complete",
       "schema_valid": false,

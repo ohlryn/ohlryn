@@ -13,7 +13,6 @@ from pathlib import Path
 import pytest
 
 from ohlryn.backtest import (
-    GENERIC_REPORT_SCHEMA_VERSION,
     CanonicalReportModel,
     CostRecord,
     DatasetAvailability,
@@ -30,7 +29,6 @@ _EPOCH = datetime(2024, 1, 1, tzinfo=UTC)
 
 def _synthetic_source() -> ReportSourceIdentity:
     return ReportSourceIdentity(
-        artifact_schema_version=1,
         run_id="synthetic-run",
         artifact_content_fingerprint="a" * 64,
         manifest_fingerprint="b" * 64,
@@ -134,7 +132,6 @@ def _report_with(
     """Wrap hand-built metrics in an envelope, to exercise serialization alone."""
 
     return GenericReport(
-        report_schema_version=GENERIC_REPORT_SCHEMA_VERSION,
         definition_id="synthetic",
         definition_version=1,
         source=model.source,
@@ -279,7 +276,6 @@ def test_v1_raw_artifact_rebuilds_minimal_generic_summary_without_report_input(
 
     assert not (artifact_path / "report.json").exists()
     assert model.source.reporting_currency == "USDT"
-    assert summary.report_schema_version == 1
     assert summary.definition_id == "generic-summary"
     assert summary.definition_version == 1
     assert summary.metrics["period_start"].value == "2026-01-01T00:00:00.000000Z"
@@ -317,7 +313,6 @@ def test_generic_summary_serialization_is_deterministic_and_preserves_availabili
         "version": 1,
     }
     assert payload["source"] == {
-        "artifact_schema_version": 1,
         "run_id": "public-toy-run",
         "artifact_content_fingerprint": model.source.artifact_content_fingerprint,
         "manifest_fingerprint": model.source.manifest_fingerprint,
@@ -368,20 +363,88 @@ def test_generic_summary_mtm_mdd_is_signed_from_running_peak(tmp_path: Path) -> 
     assert summary.metrics["mtm_mdd"].value == -25.0
 
 
-def test_artifact_reader_rejects_unknown_exact_schema_version(tmp_path: Path) -> None:
-    from ohlryn.backtest import ArtifactReader, SpecValidationError
+def test_an_artifact_written_with_the_old_format_versions_reads_and_verifies(
+    tmp_path: Path,
+) -> None:
+    """A published artifact is immutable, so the versions it was written with stay.
 
-    artifact_path = tmp_path / "future-artifact"
-    artifact_path.mkdir()
-    (artifact_path / "manifest.json").write_text(
-        '{"schema_version":2}\n',
-        encoding="utf-8",
+    The committed sample predates the versions being dropped: its manifest
+    carries ``schema_version`` and every present dataset ``record_schema_version``.
+    Its content fingerprint was computed over those keys, and it still verifies
+    because the reader recomputes it over the stored manifest as written.
+    """
+
+    from ohlryn.backtest import ArtifactReader
+
+    artifact_path = _copy_v1_artifact(tmp_path)
+    manifest = json.loads((artifact_path / "manifest.json").read_bytes())
+    assert manifest["schema_version"] == 1
+    assert all(
+        descriptor["record_schema_version"] == 1
+        for descriptor in manifest["datasets"].values()
+        if descriptor["availability"] == "present"
     )
 
-    with pytest.raises(
-        SpecValidationError,
-        match="unsupported run artifact schema_version: 2",
-    ):
+    model = ArtifactReader().read(artifact_path)
+
+    assert model.source.artifact_content_fingerprint == manifest["artifact_content_fingerprint"]
+    assert [trade.trade_id for trade in model.trades]
+
+
+def test_the_old_format_versions_are_ignored_whatever_their_value(tmp_path: Path) -> None:
+    from ohlryn.backtest import ArtifactReader
+
+    baseline = ArtifactReader().read(_copy_v1_artifact(tmp_path / "baseline"))
+
+    def renumber(manifest) -> None:
+        manifest["schema_version"] = 2
+        for descriptor in manifest["datasets"].values():
+            if "record_schema_version" in descriptor:
+                descriptor["record_schema_version"] = "anything"
+
+    renumbered = _copy_v1_artifact(tmp_path / "renumbered")
+    _rewrite_manifest(renumbered, renumber)
+
+    def strip(manifest) -> None:
+        del manifest["schema_version"]
+        for descriptor in manifest["datasets"].values():
+            descriptor.pop("record_schema_version", None)
+
+    stripped = _copy_v1_artifact(tmp_path / "stripped")
+    _rewrite_manifest(stripped, strip)
+
+    for path in (renumbered, stripped):
+        model = ArtifactReader().read(path)
+        assert model.trades == baseline.trades
+        assert model.equity_columns().equity.tolist() == (baseline.equity_columns().equity.tolist())
+
+
+def test_the_old_version_field_is_still_covered_by_the_content_fingerprint(
+    tmp_path: Path,
+) -> None:
+    """Ignoring its value must not mean an old manifest can be edited unnoticed."""
+
+    from ohlryn.backtest import ArtifactReader, SpecValidationError
+
+    artifact_path = _copy_v1_artifact(tmp_path)
+    manifest_path = artifact_path / "manifest.json"
+    manifest = json.loads(manifest_path.read_bytes())
+    manifest["schema_version"] = 2
+    manifest_path.write_bytes(
+        (json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    )
+
+    with pytest.raises(SpecValidationError, match="content fingerprint does not match"):
+        ArtifactReader().read(artifact_path)
+
+
+def test_an_unknown_root_key_is_still_refused(tmp_path: Path) -> None:
+    from ohlryn.backtest import ArtifactReader, SpecValidationError
+
+    artifact_path = _copy_v1_artifact(tmp_path)
+    _rewrite_manifest(artifact_path, lambda m: m.__setitem__("format_version", 1))
+
+    with pytest.raises(SpecValidationError, match="complete and closed"):
         ArtifactReader().read(artifact_path)
 
 
@@ -541,7 +604,6 @@ def _present_dataset(
             "availability": "present",
             "path": f"data/{name}.jsonl",
             "media_type": "application/x-ndjson",
-            "record_schema_version": 1,
             "sha256": hashlib.sha256(payload).hexdigest(),
             "row_count": len(records),
             "ordering_key": "event_id",

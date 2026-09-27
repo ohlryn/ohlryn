@@ -4,7 +4,6 @@ from ohlryn.backtest import spec
 
 def test_config_reexports_canonical_backtest_domain_objects() -> None:
     public_names = (
-        "SCHEMA_VERSION",
         "MAX_INTEGER_DIGITS",
         "MAX_NESTING_DEPTH",
         "SpecValidationError",

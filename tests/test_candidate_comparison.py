@@ -103,7 +103,6 @@ def _candidate_into(store: Path, build_root: Path, *, stake_amount: float) -> di
     candidate = seal(
         {
             "kind": "deployment-candidate",
-            "schema_version": 1,
             "capsule": capsule,
             "attestation": attestation_fixture(capsule),
         }

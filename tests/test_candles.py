@@ -382,6 +382,5 @@ def test_backtest_package_reexports_candle_contracts() -> None:
     from ohlryn import backtest
     from ohlryn.backtest import candles
 
-    assert backtest.CANDLE_SCHEMA_VERSION is candles.CANDLE_SCHEMA_VERSION
     assert backtest.Candle is candles.Candle
     assert backtest.CandleFrame is candles.CandleFrame

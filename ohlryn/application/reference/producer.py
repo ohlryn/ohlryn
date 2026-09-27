@@ -47,18 +47,20 @@ from ohlryn.backtest.engine.artifact import strategy_source_fingerprint
 from ohlryn.backtest.spec import CostModelSpec
 from ohlryn.config import load_backtest_spec
 from ohlryn.data import parse_timeframe
-from ohlryn.reference import assess_reference, build_reference_identity
+from ohlryn.reference import (
+    REFERENCE_ARTIFACT_SCHEMA_VERSION,
+    assess_reference,
+    build_reference_identity,
+)
 from ohlryn.strategy import IStrategy, StrategyLoader, WorkspaceStrategySource
 
 REFERENCE_REFRESH_GRACE = timedelta(minutes=5)
-REFERENCE_PRODUCER_SCHEMA_VERSION = 1
 # Automatic host refresh is unattended. Only sources whose public, unauthenticated
 # acquisition contract is implemented here may be contacted without a person
 # approving cost and credentials first.
 _AUTOMATIC_ACQUISITION_SOURCES = frozenset({"binance", "bybit"})
 
 __all__ = [
-    "REFERENCE_PRODUCER_SCHEMA_VERSION",
     "REFERENCE_REFRESH_GRACE",
     "ReferenceRefreshContext",
     "ReferenceRefreshPlan",
@@ -143,7 +145,10 @@ def plan_reference_refresh(context: ReferenceRefreshContext) -> ReferenceRefresh
     mode: Literal["skip", "full", "resume"] = "full"
     reason = "FULL_INITIAL"
     if artifact is not None:
-        if artifact.get("schema_version", 2) != 2:
+        if (
+            artifact.get("schema_version", REFERENCE_ARTIFACT_SCHEMA_VERSION)
+            != REFERENCE_ARTIFACT_SCHEMA_VERSION
+        ):
             reason = "FULL_SCHEMA_MISMATCH"
         elif artifact.get("identity") != context.expected_identity:
             reason = "FULL_IDENTITY_MISMATCH"
@@ -247,7 +252,6 @@ def build_reference_producers(document: dict, *, config_root: Path) -> dict[str,
     producers = {}
     for strategy in document["strategies"]:
         payload = {
-            "schema_version": REFERENCE_PRODUCER_SCHEMA_VERSION,
             "ohlryn_engine_version": engine_version,
             "reference_runner_version": runner_version,
             "strategy_source_fingerprint": strategy_source_fingerprint(
@@ -666,7 +670,7 @@ def refresh_bot(
             trades, equity, mdd = execution.trades, execution.equity, execution.mdd
             published_at = current_time()
             artifact = {
-                "schema_version": 2,
+                "schema_version": REFERENCE_ARTIFACT_SCHEMA_VERSION,
                 "identity": identity,
                 "producer": producer,
                 "generated_at": published_at.isoformat(),

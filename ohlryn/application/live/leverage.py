@@ -72,11 +72,7 @@ class LeverageAdmission:
         document = await store.get_kv(_STATE_KEY)
         records = {}
         if document is not None:
-            if (
-                not isinstance(document, dict)
-                or document.get("version") != 1
-                or not isinstance(document.get("bindings"), dict)
-            ):
+            if not isinstance(document, dict) or not isinstance(document.get("bindings"), dict):
                 raise LeverageAdmissionError("invalid leverage binding artifact")
             for symbol, record in document["bindings"].items():
                 if not isinstance(symbol, str) or not isinstance(record, dict):
@@ -99,7 +95,7 @@ class LeverageAdmission:
 
     async def _save(self, symbol: str, record: dict[str, Any], store: Repository) -> None:
         records = {**self._records, symbol: record}
-        await store.set_kv(_STATE_KEY, {"version": 1, "bindings": records})
+        await store.set_kv(_STATE_KEY, {"bindings": records})
         self._records = records
 
     async def _require_flat(self, symbol: str, context: LiveContext) -> None:

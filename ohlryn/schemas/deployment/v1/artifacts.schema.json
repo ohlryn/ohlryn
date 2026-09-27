@@ -165,7 +165,7 @@
           "const": "materialization-receipt"
         },
         "schema_version": {
-          "const": 1
+          "description": "Ignored. Written by releases before the format version was dropped; still accepted so those documents verify against their own digests."
         },
         "capsule_digest": {
           "type": "string",
@@ -198,7 +198,6 @@
       },
       "required": [
         "kind",
-        "schema_version",
         "capsule_digest",
         "dependency_digest",
         "engine",
@@ -224,7 +223,7 @@
       "type": "object",
       "properties": {
         "schema_version": {
-          "const": 1
+          "description": "Ignored. Written by releases before the format version was dropped; still accepted so those documents verify against their own digests."
         },
         "target": {
           "$ref": "#/$defs/target"
@@ -261,7 +260,6 @@
         }
       },
       "required": [
-        "schema_version",
         "target",
         "extras",
         "packages",
@@ -327,7 +325,7 @@
       "type": "object",
       "properties": {
         "schema_version": {
-          "const": 1
+          "description": "Ignored. Written by releases before the format version was dropped; still accepted so those documents verify against their own digests."
         },
         "digest": {
           "$ref": "#/$defs/sha256"
@@ -352,7 +350,6 @@
         }
       },
       "required": [
-        "schema_version",
         "digest",
         "kind",
         "engine",
@@ -367,7 +364,7 @@
       "type": "object",
       "properties": {
         "schema_version": {
-          "const": 1
+          "description": "Ignored. Written by releases before the format version was dropped; still accepted so those documents verify against their own digests."
         },
         "digest": {
           "$ref": "#/$defs/sha256"
@@ -399,11 +396,10 @@
           "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
         },
         "verification_schema_version": {
-          "const": 1
+          "description": "Ignored. Written by releases before the format version was dropped; still accepted so those documents verify against their own digests."
         }
       },
       "required": [
-        "schema_version",
         "digest",
         "kind",
         "capsule_digest",
@@ -412,8 +408,7 @@
         "resolved_spec_fingerprint",
         "run_files",
         "run_digest",
-        "verified_at",
-        "verification_schema_version"
+        "verified_at"
       ],
       "additionalProperties": false
     },
@@ -421,7 +416,7 @@
       "type": "object",
       "properties": {
         "schema_version": {
-          "const": 1
+          "description": "Ignored. Written by releases before the format version was dropped; still accepted so those documents verify against their own digests."
         },
         "digest": {
           "$ref": "#/$defs/sha256"
@@ -437,7 +432,6 @@
         }
       },
       "required": [
-        "schema_version",
         "digest",
         "kind",
         "capsule",

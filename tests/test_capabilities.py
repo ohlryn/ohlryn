@@ -17,7 +17,6 @@ def test_bundled_manifest_distinguishes_current_and_private_capabilities():
 
     manifest = load_capability_manifest()
 
-    assert manifest.schema_version == 1
     assert manifest.state_for("strategy.contract") is CapabilityState.SUPPORTED
     loader = manifest.capabilities["loader.workspace"]
     assert loader.state is CapabilityState.SUPPORTED
@@ -98,17 +97,6 @@ def test_manifest_rejects_an_unknown_state():
     payload["capabilities"]["strategy.contract"]["state"] = "planned"
 
     with pytest.raises(ManifestValidationError, match="planned"):
-        validate_capability_manifest(payload)
-
-
-@pytest.mark.parametrize("invalid_version", [True, 1.0])
-def test_manifest_requires_integer_schema_version(invalid_version):
-    from ohlryn.strategy.capabilities import ManifestValidationError, validate_capability_manifest
-
-    payload = _bundled_payload()
-    payload["schema_version"] = invalid_version
-
-    with pytest.raises(ManifestValidationError, match="schema_version"):
         validate_capability_manifest(payload)
 
 

@@ -41,7 +41,10 @@ CHECKPOINT_FILE = "checkpoint.json"
 EVENT_LOG_FILE = "events.jsonl"
 LOCK_FILE = "live.lock"
 
-_SUPPORTED_CHECKPOINT_VERSION = 1
+#: Checkpoints saved before the format version was dropped still carry one. It
+#: never changed, so it is read past: refusing it would stop the bot from
+#: starting on the first run after an upgrade.
+_IGNORED_CHECKPOINT_FIELDS = ("version",)
 
 
 class FileExecutionRepository:
@@ -63,9 +66,10 @@ class FileExecutionRepository:
         if text is None:
             return None
         document = json.loads(text)
-        version = document.get("version")
-        if type(version) is not int or version != _SUPPORTED_CHECKPOINT_VERSION:
-            raise ValueError(f"unsupported live execution checkpoint version: {version!r}")
+        if not isinstance(document, dict):
+            raise ValueError("live execution checkpoint must be a JSON object")
+        for name in _IGNORED_CHECKPOINT_FIELDS:
+            document.pop(name, None)
         return _decode(ExecutionCheckpoint, document)
 
     async def save_checkpoint(self, checkpoint: ExecutionCheckpoint) -> None:

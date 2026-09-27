@@ -275,7 +275,7 @@ def test_the_documents_schedule_is_attested_instead_of_a_class_default(tmp_path:
 #: Q15 portfolio callbacks change inherited source/semantic identity only.
 #: Q15 cycle admission callback: source/semantic change; all other fields match 1994f684.
 _GOLDEN = {
-    "semantic_fingerprint": "78a7b2d733dc0cb609b814b90661160ab01002353132e89d06c7d9d131b4406b",
+    "semantic_fingerprint": "819a5485d303c7c973a5d531968287f53df2f428d38827368330da2fb46923e3",
     "strategy_source_fingerprint": (
         "c6493aacb99e2828d3304b54f0dff3d06eea7d5a0b9c4b5911924d5651bb8fcb"
     ),

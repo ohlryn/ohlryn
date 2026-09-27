@@ -15,7 +15,6 @@ from typing import Any, Protocol
 from ohlryn.application.live.operator_observation import json_value
 from ohlryn.models.trade import EntryCandidate, PositionSide
 
-_VERSION = 1
 _KEY_PREFIX = "live.selection.v1"
 
 
@@ -85,7 +84,6 @@ async def save_selection(
     await store.set_kv(
         selection_state_key(strategy_id),
         {
-            "version": _VERSION,
             "strategy_id": strategy_id,
             "captured_at": captured_at.astimezone(UTC).isoformat(timespec="microseconds"),
             "universe_snapshot_identity": universe_snapshot_identity,
@@ -95,11 +93,7 @@ async def save_selection(
 
 
 def _parse_snapshot(document: Any, *, strategy_id: str) -> SelectionSnapshot:
-    if (
-        not isinstance(document, dict)
-        or document.get("version") != _VERSION
-        or document.get("strategy_id") != strategy_id
-    ):
+    if not isinstance(document, dict) or document.get("strategy_id") != strategy_id:
         raise SelectionStateError("unsupported selection state")
     captured_at = _instant(document.get("captured_at"))
     identity = document.get("universe_snapshot_identity")

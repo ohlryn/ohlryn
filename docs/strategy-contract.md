@@ -292,14 +292,14 @@ injects it through the same protocol as any other implementation.
 ## Capability preflight
 
 `ohlryn/strategy/capabilities.json`, shipped inside the installed package, is
-the machine-readable source for current delivery and ownership state. Its
-schema version is `1`, and every capability has exactly one state:
+the machine-readable source for current delivery and ownership state. Every
+capability has exactly one state:
 
 - `supported`: available from the current public package.
 - `unsupported`: part of the public target but not implemented yet.
 - `private-extension`: intentionally owned outside public Ohlryn.
 
-The bundled manifest is validated when loaded. Unknown schema versions, fields,
+The bundled manifest is validated when loaded. Unknown fields,
 states, and capability IDs are errors. `capabilities_for_strategy_type` detects
 the mandatory signal group, optional callback overrides, adjustment/ranking
 attributes, explicit `required_capabilities`, and any name the contract has

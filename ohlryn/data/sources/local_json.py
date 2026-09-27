@@ -12,7 +12,10 @@ from ohlryn._validation import MAX_INTEGER_DIGITS, SpecValidationError
 from ohlryn.data.candles import CandleFrame
 from ohlryn.data.timeframes import parse_timeframe
 
-_FIELDS = {"schema_version", "instrument_id", "timeframe", "candles"}
+_FIELDS = {"instrument_id", "timeframe", "candles"}
+# Earlier documents carried ``schema_version: 1``. It never decided how a
+# document was read, so a document may still carry it and its value is not read.
+_IGNORED_FIELDS = {"schema_version"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,13 +48,10 @@ def load_local_candle_frame(path: Path) -> tuple[CandleFrame, str]:
         raise SpecValidationError(f"invalid local candle JSON: {exc.msg}") from exc
     except RecursionError as exc:
         raise SpecValidationError("invalid local candle JSON: nesting is too deep") from exc
-    if not isinstance(payload, dict) or set(payload) != _FIELDS:
+    if not isinstance(payload, dict) or set(payload) - _IGNORED_FIELDS != _FIELDS:
         raise SpecValidationError(
-            "local candle JSON keys must be exactly schema_version, instrument_id, "
-            "timeframe, candles"
+            "local candle JSON keys must be exactly instrument_id, timeframe, candles"
         )
-    if type(payload["schema_version"]) is not int or payload["schema_version"] != 1:
-        raise SpecValidationError("local candle JSON schema_version must be integer 1")
     timeframe_text = payload["timeframe"]
     timeframe = parse_timeframe(timeframe_text)
     rows = payload["candles"]

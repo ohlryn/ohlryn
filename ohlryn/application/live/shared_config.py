@@ -34,11 +34,6 @@ from ohlryn.application.live.bot_config import EVENT_ORDER, LiveOrderPolicy
 from ohlryn.application.live.errors import LiveConfigError
 from ohlryn.backtest.spec import InstrumentSpec, SpecValidationError, _coerce_instrument
 from ohlryn.calendar import TradingCalendar, get_calendar
-
-# Re-exported from the one place the shared document's schema_version is owned,
-# so this module cannot drift from what ``load_backtest_spec`` and
-# ``bot_config`` expect on the same field. See ``bot_config``'s import for why.
-from ohlryn.config import SCHEMA_VERSION
 from ohlryn.data import parse_timeframe
 from ohlryn.live import InstrumentCatalogSnapshot
 
@@ -685,7 +680,6 @@ def _text(value: object, label: str) -> str:
 
 __all__ = [
     "EVENT_ORDER",
-    "SCHEMA_VERSION",
     "CLOSED_CANDLE_ONLY",
     "PROTECTIVE_PLACEMENTS",
     "InstrumentUniverse",

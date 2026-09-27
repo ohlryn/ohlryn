@@ -222,7 +222,6 @@ def test_parse_materialize_result_verifies_the_receipt() -> None:
     from ohlryn.deployment import digest, seal
 
     installed_graph = {
-        "schema_version": 1,
         "target": target_fixture(),
         "extras": [],
         "packages": [],
@@ -230,7 +229,6 @@ def test_parse_materialize_result_verifies_the_receipt() -> None:
     receipt = seal(
         {
             "kind": "materialization-receipt",
-            "schema_version": 1,
             "capsule_digest": "a" * 64,
             "dependency_digest": digest(installed_graph),
             "engine": {
@@ -265,7 +263,6 @@ def _candidate_for(tmp_path: Path, capsule_directory: Path) -> Path:
     candidate = seal(
         {
             "kind": "deployment-candidate",
-            "schema_version": 1,
             "capsule": capsule,
             "attestation": attestation_fixture(capsule),
         }
@@ -362,7 +359,6 @@ def test_verify_capsule_over_ssh_ships_materializes_backtests_and_pulls_the_run_
     capsule_digest = _digest(capsule_directory)
 
     installed_graph = {
-        "schema_version": 1,
         "target": target_fixture(),
         "extras": [],
         "packages": [],
@@ -370,7 +366,6 @@ def test_verify_capsule_over_ssh_ships_materializes_backtests_and_pulls_the_run_
     receipt = seal(
         {
             "kind": "materialization-receipt",
-            "schema_version": 1,
             "capsule_digest": capsule_digest,
             "dependency_digest": digest(installed_graph),
             "engine": {

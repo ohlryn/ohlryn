@@ -37,7 +37,6 @@ _CAPITAL = 1_000.0
 
 def _source() -> ReportSourceIdentity:
     return ReportSourceIdentity(
-        artifact_schema_version=1,
         run_id="wfa-fitness",
         artifact_content_fingerprint="a" * 64,
         manifest_fingerprint="b" * 64,

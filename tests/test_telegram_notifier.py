@@ -268,7 +268,7 @@ async def test_limit_batch_uses_durable_order_price_amount_and_skips_market(tmp_
         )
         for o in orders
     )
-    checkpoint = ExecutionCheckpoint(1, 1, now, orders, (), events, 0)
+    checkpoint = ExecutionCheckpoint(1, now, orders, (), events, 0)
     await FileExecutionRepository(tmp_path / "checkpoint.json").save_checkpoint(checkpoint)
     async with provider(tmp_path) as adapter:
         for event in events:
@@ -485,7 +485,7 @@ async def test_retired_limit_redelivery_does_not_block_later_fill_projection(tmp
         cancel_requested_at=None,
     )
     await repo.save_checkpoint(
-        ExecutionCheckpoint(1, 1, at, (retired, filled_order), (), (accepted, later), 0)
+        ExecutionCheckpoint(1, at, (retired, filled_order), (), (accepted, later), 0)
     )
     store = SqliteTradeStore(tmp_path / "trades.db")
 
@@ -787,7 +787,7 @@ async def test_a_resting_ladder_level_is_not_announced_when_it_is_placed(tmp_pat
         )
         for o in orders
     )
-    checkpoint = ExecutionCheckpoint(1, 1, now, orders, (), events, 0)
+    checkpoint = ExecutionCheckpoint(1, now, orders, (), events, 0)
     await FileExecutionRepository(tmp_path / "checkpoint.json").save_checkpoint(checkpoint)
     async with provider(tmp_path) as adapter:
         for event in events:

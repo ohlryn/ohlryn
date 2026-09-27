@@ -34,7 +34,6 @@ from ohlryn.backtest.artifact_equity import (
 )
 from ohlryn.backtest.spec import RunSpec, SpecProvenance
 
-RUN_ARTIFACT_SCHEMA_VERSION = 1
 _RUN_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 _FINGERPRINT_PATTERN = re.compile(r"[0-9a-f]{64}\Z")
 _GIT_REF_PATTERN = re.compile(r"[0-9a-f]{40}\Z")
@@ -169,7 +168,6 @@ class RunManifest:
     # today's ordinary `ohlryn backtest` and compatibility-mode deploys. Present
     # only when a Q1 launcher pinned this process to one exact build.
     build_attestation: BuildAttestation | None = None
-    schema_version: int = field(init=False, default=RUN_ARTIFACT_SCHEMA_VERSION)
     engine_version: str = field(init=False, default=__version__)
     spec_fingerprint: str = field(init=False)
     reporting_currency: str = field(init=False)
@@ -360,7 +358,6 @@ class RunArtifact:
         """Return the canonical manifest and raw dataset payloads."""
 
         manifest_payload = {
-            "schema_version": self.manifest.schema_version,
             "run_id": self.manifest.run_id,
             "created_at": _format_utc(self.manifest.created_at),
             "engine_version": self.manifest.engine_version,
@@ -443,7 +440,6 @@ def _present_descriptor(
         "availability": ArtifactDatasetState.PRESENT,
         "path": _DATASET_PATHS[name],
         "media_type": media_type,
-        "record_schema_version": 1,
         "sha256": hashlib.sha256(payload).hexdigest(),
         "row_count": row_count,
         "ordering_key": _ORDERING_KEYS[name],
@@ -930,7 +926,6 @@ def _cleanup_temp_directory(root_fd: int, temp_name: str) -> None:
 
 
 __all__ = [
-    "RUN_ARTIFACT_SCHEMA_VERSION",
     "ArtifactDataset",
     "ArtifactDatasetState",
     "ArtifactEquityColumns",

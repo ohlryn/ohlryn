@@ -61,12 +61,13 @@ non-string key fails closed at construction rather than at serialization.
 Canonical values are not rounded for presentation; they carry ten decimal
 places, and a renderer rounds at the point of display.
 
-`ArtifactReader` dispatches on the exact integer
-`manifest.json.schema_version`. Unknown versions and the earlier flat draft
-layout fail closed. The reader validates the closed content index, canonical
-paths, dataset availability, record schema versions, hashes, row counts,
-ordering keys, strict JSON resource bounds, the embedded spec and its
-fingerprint, then constructs an immutable `CanonicalReportModel`.
+`ArtifactReader` validates the closed content index, canonical paths, dataset
+availability, hashes, row counts, ordering keys, strict JSON resource bounds,
+the embedded spec and its fingerprint, then constructs an immutable
+`CanonicalReportModel`. The earlier flat draft layout fails closed. Artifacts
+written before the format versions were dropped carry `schema_version` in the
+manifest and `record_schema_version` on each present dataset; both are accepted
+and not read, and the content fingerprint still covers them as written.
 
 The canonical directory contains only `manifest.json` and `data/`. A derived
 `report.json`, unindexed file, symlink, hash mismatch, or ordering mismatch
@@ -226,10 +227,8 @@ The report envelope is deterministic, newline-terminated strict JSON:
     "id": "generic-summary",
     "version": 1
   },
-  "report_schema_version": 1,
   "source": {
     "artifact_content_fingerprint": "<sha256>",
-    "artifact_schema_version": 1,
     "engine_version": "<engine>",
     "manifest_fingerprint": "<sha256>",
     "reporting_currency": "USDT",

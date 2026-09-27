@@ -634,7 +634,6 @@ def test_backtest_spec_constructor_detaches_typed_inputs_from_mutable_mappings()
     liquidation_policy = payload["liquidation_policy"]
 
     spec = BacktestSpec(
-        schema_version=1,
         strategies=(strategy,),
         account=account,
         instruments=instruments,

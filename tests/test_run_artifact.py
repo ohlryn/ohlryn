@@ -34,7 +34,6 @@ def _spec():
 
     disabled = CostComponentSpec(False, "none", 0)
     return BacktestSpec(
-        schema_version=1,
         strategies=(StrategyConfig({"id": "alpha", "window": 20}),),
         account=AccountSpec(
             settlement_currency="USDT",
@@ -95,7 +94,6 @@ def _artifact(run_id: str = "run-001"):
 
 def test_run_artifact_public_api_is_importable() -> None:
     from ohlryn.backtest import (
-        RUN_ARTIFACT_SCHEMA_VERSION,
         LocalRunArtifactStore,
         RunArtifact,
         RunManifest,
@@ -103,7 +101,6 @@ def test_run_artifact_public_api_is_importable() -> None:
         resolve_seed,
     )
 
-    assert RUN_ARTIFACT_SCHEMA_VERSION == 1
     assert RunManifest.__module__ == "ohlryn.backtest.artifacts"
     assert RunArtifact.__module__ == "ohlryn.backtest.artifacts"
     assert LocalRunArtifactStore.__module__ == "ohlryn.backtest.artifacts"
@@ -144,7 +141,6 @@ def test_manifest_records_resolved_inputs_and_detaches_fingerprint_mappings() ->
     strategies["later"] = _FINGERPRINT_A
     object.__setattr__(source_spec, "data", {})
 
-    assert manifest.schema_version == 1
     assert manifest.run_id == "run-001"
     assert manifest.created_at == datetime(2026, 7, 18, 1, 2, 3, 456789, tzinfo=UTC)
     assert manifest.engine_version == __version__
@@ -924,14 +920,14 @@ def test_canonical_v1_store_round_trips_raw_layout_into_query_report(
 
     assert {path.name for path in artifact_path.iterdir()} == {"manifest.json", "data"}
     assert not (artifact_path / "report.json").exists()
-    assert manifest["schema_version"] == 1
+    assert "schema_version" not in manifest
+    assert all("record_schema_version" not in d for d in manifest["datasets"].values())
     assert manifest["artifact_content_fingerprint"] == (model.source.artifact_content_fingerprint)
     assert manifest["datasets"]["trades"]["path"] == "data/trades.jsonl"
     assert manifest["datasets"]["costs"] == {
         "availability": "unavailable",
         "reason": "accounting-cost-events-unavailable",
     }
-    assert model.source.artifact_schema_version == 1
     assert model.trades[0].trade_id == "trade-001"
     assert model.trades[0].identity_kind == "canonical"
     assert model.costs_availability.state is DatasetState.UNAVAILABLE

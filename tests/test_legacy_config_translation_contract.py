@@ -187,11 +187,6 @@ def _validate_test_document(value: object) -> None:
                 value["base_envelope"]["contract_version"],
                 "base_envelope.contract_version",
             )
-            for name, output in value["expected_outputs"].items():
-                _require_exact_integer_version(
-                    output["schema_version"],
-                    f"expected_outputs.{name}.schema_version",
-                )
             _validate_envelope_stable_keys(value["base_envelope"])
             allowed_categories = set(_load_json(CONTRACT_PATH)["error_categories"])
             expected_categories = {
@@ -869,7 +864,6 @@ def _translate_test_only(
         )
 
     output = {
-        "schema_version": 1,
         **{name: value for name, value in profile.items() if name != "calendar"},
         "strategies": strategies,
     }
@@ -1420,7 +1414,7 @@ def test_open_profile_objects_and_strategy_payload_preserve_neutral_extensions()
     assert json.loads(loaded.canonical_json_bytes()) == _resolved_expected_output(translated)
     assert loaded.fingerprint() == reordered_loaded.fingerprint()
     assert loaded.fingerprint() == (
-        "6a19831e0e6977f1c6c7acc0cb1546ea10b3cce01174cf56fb21766e3e796259"
+        "5eecacc264952d0c4fb30ea1a25d62689f4c9d1c6bf96f67e88f0efc008ab7bf"
     )
     assert translated["data"]["neutral_extension"]["nested"] == [1, True, None]
     assert translated["workspace"]["neutral_extension"]["value"] == "workspace"
@@ -1840,7 +1834,6 @@ def test_open_payload_numeric_mismatch_is_a_structured_translation_failure(
         "contract.supported_contract_versions",
         "cases.case_schema_version",
         "cases.base_envelope.contract_version",
-        "cases.expected_outputs.schema_version",
     ],
 )
 def test_custom_validator_rejects_float_at_every_semantic_version_path(
@@ -1853,10 +1846,8 @@ def test_custom_validator_rejects_float_at_every_semantic_version_path(
         document = copy.deepcopy(_load_json(CASES_PATH))
         if version_path == "cases.case_schema_version":
             document["case_schema_version"] = 1.0
-        elif version_path == "cases.base_envelope.contract_version":
-            document["base_envelope"]["contract_version"] = 1.0
         else:
-            document["expected_outputs"]["single"]["schema_version"] = 1.0
+            document["base_envelope"]["contract_version"] = 1.0
 
     assert _test_contract_validator().is_valid(document)
     with pytest.raises(ValueError, match="exact integer"):

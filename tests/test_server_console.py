@@ -82,7 +82,7 @@ async def runtime(tmp_path):
     path = tmp_path / "bot.json"
     path.write_text(json.dumps(bot_document(root, tmp_path)))
     await FileExecutionRepository(root / "checkpoint.json").save_checkpoint(
-        ExecutionCheckpoint(1, 1, now, (), (), (), 0)
+        ExecutionCheckpoint(1, now, (), (), (), 0)
     )
     SqliteTradeStore(root / "trades.db").close()
     recorder = RuntimeObservationRecorder()
@@ -432,7 +432,7 @@ async def test_pending_grid_order_keeps_ids_remaining_quantity_and_strategy_scop
         tag="2:L:95",
     )
     await FileExecutionRepository(root / "checkpoint.json").save_checkpoint(
-        ExecutionCheckpoint(1, 2, now, (order,), (), (), 0)
+        ExecutionCheckpoint(2, now, (order,), (), (), 0)
     )
     resting(root, order)
     async with client_for(path) as client:

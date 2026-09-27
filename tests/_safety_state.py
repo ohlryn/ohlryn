@@ -16,7 +16,6 @@ from ohlryn.application.live.safety import SAFETY_STATE_KEY
 from ohlryn.application.live.trade_store import CONTROL_SCHEMA
 
 RUNNING_STATE: dict[str, Any] = {
-    "schema_version": 1,
     "revision": 1,
     "state": "running",
     "incident_id": None,

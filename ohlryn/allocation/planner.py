@@ -40,7 +40,6 @@ def _intent_hash(
     target_quantities: Mapping[str, int],
 ) -> str:
     payload = {
-        "version": 1,
         "account_fingerprint": snapshot.account_fingerprint,
         "capital_utilization_pct": _decimal_text(capital_utilization_pct),
         "rebalance_tolerance_pct": _decimal_text(rebalance_tolerance_pct),

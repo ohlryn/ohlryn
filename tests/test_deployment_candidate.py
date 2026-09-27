@@ -38,6 +38,8 @@ def test_seal_candidate_binds_a_real_run_to_a_capsule(tmp_path: Path) -> None:
     attestation = candidate["attestation"]
     assert attestation["capsule_digest"] == capsule["digest"]
     assert attestation["verified_at"] == "2026-09-23T00:00:00Z"
+    assert "schema_version" not in candidate
+    assert not {"schema_version", "verification_schema_version"} & set(attestation)
     assert set(attestation["run_files"]) >= {
         "manifest.json",
         "data/trades.jsonl",

@@ -4726,3 +4726,26 @@ async def test_ranking_price_demand_tracks_selection_without_subscribing_the_uni
     now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
     await driver.on_tick(_context(venue, book, now))
     assert driver.price_instrument_ids == ("ZZZ/USDT:USDT",)
+
+
+async def test_a_selection_saved_with_the_old_version_key_still_loads() -> None:
+    from ohlryn.application.live.selection_state import (
+        load_selection,
+        save_selection,
+        selection_state_key,
+    )
+
+    store = MemoryTradeStore()
+    await save_selection(
+        store,
+        strategy_id=STRATEGY_ID,
+        captured_at=EPOCH,
+        candidates=[],
+        selected=[],
+        universe_snapshot_identity=None,
+    )
+    key = selection_state_key(STRATEGY_ID)
+    written = await store.get_kv(key)
+    assert "version" not in written
+    await store.set_kv(key, {**written, "version": 1})
+    assert await load_selection(store, strategy_id=STRATEGY_ID) is not None

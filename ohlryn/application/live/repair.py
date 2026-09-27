@@ -85,7 +85,6 @@ def repair_known_binance_signature_rejection(
         repaired = (json.dumps(document, indent=2, sort_keys=True) + "\n").encode()
         after_sha256 = hashlib.sha256(repaired).hexdigest()
         evidence: dict[str, Any] = {
-            "schema_version": 1,
             "action": "repair_known_binance_signature_rejection",
             "status": "prepared",
             "client_order_id": KNOWN_BINANCE_SIGNATURE_REJECTION_CLIENT_ID,
@@ -119,8 +118,8 @@ def _decode_checkpoint(payload: bytes) -> dict[str, Any]:
         document = json.loads(payload)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError("legacy repair checkpoint is not valid UTF-8 JSON") from exc
-    if not isinstance(document, dict) or document.get("version") != 1:
-        raise ValueError("legacy repair requires a version 1 checkpoint")
+    if not isinstance(document, dict):
+        raise ValueError("legacy repair checkpoint is not a JSON object")
     if type(document.get("revision")) is not int:
         raise ValueError("legacy repair checkpoint has no integer revision")
     if not isinstance(document.get("orders"), list):

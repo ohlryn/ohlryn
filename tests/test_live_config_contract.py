@@ -127,6 +127,25 @@ def test_a_combined_document_accepts_strategy_owned_cost_models(tmp_path: Path) 
     assert [strategy.strategy_id for strategy in config.strategies] == ["demo-momentum"]
 
 
+@pytest.mark.parametrize("version", [None, 1, 2])
+def test_a_bot_document_reads_the_same_with_or_without_the_old_version_field(
+    version: int | None, tmp_path: Path
+) -> None:
+    """Earlier bot documents carried ``schema_version: 1``; it is ignored, not required."""
+
+    document = _example_document()
+    assert "schema_version" not in document
+    if version is not None:
+        document["schema_version"] = version
+    path = tmp_path / "bot.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+
+    _validator("live", "v1", "bot-config.schema.json").validate(document)
+    config = load_live_run_config(path)
+
+    assert [strategy.strategy_id for strategy in config.strategies] == ["demo-momentum"]
+
+
 def test_the_production_contract_fixture_satisfies_schema_and_runtime_parser() -> None:
     path = _REPOSITORY / "tests" / "fixtures" / "live" / "production-config-contract.json"
     document = json.loads(path.read_text(encoding="utf-8"))
@@ -462,7 +481,6 @@ def _mutations() -> list[tuple[str, dict[str, Any]]]:
         return strategy(**changes)
 
     return [
-        ("a version this runtime never agreed to", mutate(schema_version=2)),
         ("a field nothing reads", mutate(unknown_field="value")),
         ("no runtime directory", mutate(runtime={"tick_interval_seconds": 1})),
         (

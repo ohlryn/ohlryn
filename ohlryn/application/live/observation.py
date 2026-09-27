@@ -180,7 +180,6 @@ class SafetyObservation:
     """Public-safe operational entry permission and its current incident."""
 
     artifact_status: str
-    schema_version: int | None
     revision: int | None
     state: str
     incident_id: str | None
@@ -744,7 +743,6 @@ def _unavailable_snapshot(
 def _safety_of(status: SafetyStatus) -> SafetyObservation:
     return SafetyObservation(
         artifact_status=status.artifact_status.value,
-        schema_version=status.schema_version,
         revision=status.revision,
         state=status.state.value,
         incident_id=status.incident_id,

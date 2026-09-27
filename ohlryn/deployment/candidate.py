@@ -100,7 +100,6 @@ def seal_candidate(
     attestation = seal(
         {
             "kind": "verified-run-attestation",
-            "schema_version": 1,
             "capsule_digest": capsule["digest"],
             "engine": capsule["engine"],
             "source_fingerprint": digest(capsule["source"]),
@@ -108,13 +107,11 @@ def seal_candidate(
             "run_files": run_files,
             "run_digest": digest(run_files),
             "verified_at": moment.strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "verification_schema_version": 1,
         }
     )
     return seal(
         {
             "kind": "deployment-candidate",
-            "schema_version": 1,
             "capsule": capsule,
             "attestation": attestation,
         }

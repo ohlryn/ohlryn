@@ -32,13 +32,10 @@ from .contract import verify
 from .integrity import canonical_bytes, read_json
 
 _BOT_NAME_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
-_ENTRY_FIELDS = frozenset(
-    {"kind", "schema_version", "bot", "pending", "active", "retained", "retired"}
-)
+_ENTRY_FIELDS = frozenset({"kind", "bot", "pending", "active", "retained", "retired"})
 _EVENT_FIELDS = frozenset(
     {
         "kind",
-        "schema_version",
         "bot",
         "action",
         "candidate_digest",
@@ -47,6 +44,10 @@ _EVENT_FIELDS = frozenset(
     }
 )
 _EVENT_ACTIONS = frozenset({"prepare", "activate", "rollback", "retire"})
+#: Entries and events written before the format version was dropped still
+#: carry one. It never changed, so it is read past -- and dropped on the next
+#: write of an entry.
+_IGNORED_ENTRY_FIELDS = frozenset({"schema_version"})
 
 
 def _now() -> str:
@@ -74,7 +75,6 @@ def _events_path(root: Path, bot: str) -> Path:
 def _empty_entry(bot: str) -> dict[str, Any]:
     return {
         "kind": "installed-release-registry-entry",
-        "schema_version": 1,
         "bot": bot,
         "pending": None,
         "active": None,
@@ -85,14 +85,14 @@ def _empty_entry(bot: str) -> dict[str, Any]:
 
 def _validate_entry_shape(entry: Any, path: Path) -> dict[str, Any]:
     """The one check every reader of a registry entry needs, in one place --
-    so a malformed or future-schema entry is refused everywhere this file is
-    read, not only through ``_read_entry``."""
+    so a malformed entry is refused everywhere this file is read, not only
+    through ``_read_entry``."""
 
-    if not isinstance(entry, dict) or set(entry) != _ENTRY_FIELDS:
+    if not isinstance(entry, dict) or set(entry) - _IGNORED_ENTRY_FIELDS != _ENTRY_FIELDS:
         raise ValueError(f"registry entry {path} has an unexpected shape")
-    if entry["kind"] != "installed-release-registry-entry" or entry["schema_version"] != 1:
+    if entry["kind"] != "installed-release-registry-entry":
         raise ValueError(f"registry entry {path} is not a recognized entry")
-    return entry
+    return {key: value for key, value in entry.items() if key in _ENTRY_FIELDS}
 
 
 def _read_entry(root: Path, bot: str) -> dict[str, Any]:
@@ -221,7 +221,6 @@ def _commit_transition(
     event_checkpoint = _event_checkpoint(root, bot)
     event = {
         "kind": "installed-release-registry-event",
-        "schema_version": 1,
         "bot": bot,
         "action": action,
         "candidate_digest": candidate_digest,
@@ -244,9 +243,9 @@ def _commit_transition(
 
 
 def _validate_event(event: Any, path: Path, line_number: int, bot: str) -> dict[str, Any]:
-    if not isinstance(event, dict) or set(event) != _EVENT_FIELDS:
+    if not isinstance(event, dict) or set(event) - _IGNORED_ENTRY_FIELDS != _EVENT_FIELDS:
         raise ValueError(f"registry event {path}:{line_number} has an unexpected shape")
-    if event["kind"] != "installed-release-registry-event" or event["schema_version"] != 1:
+    if event["kind"] != "installed-release-registry-event":
         raise ValueError(f"registry event {path}:{line_number} is not recognized")
     if event["bot"] != bot or event["action"] not in _EVENT_ACTIONS:
         raise ValueError(f"registry event {path}:{line_number} has invalid identity")

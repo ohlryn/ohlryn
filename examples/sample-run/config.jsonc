@@ -1,5 +1,4 @@
 {
-  "schema_version": 1,
   "account": {
     "settlement_currency": "USDT",
     "initial_cash": 1000,

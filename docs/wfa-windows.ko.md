@@ -11,7 +11,6 @@
 
 ```jsonc
 {
-  "schema_version": 1,
   "data_start": "2024-01-01T07:00:00Z",
   "data_end": "2026-01-01T00:00:00Z",
   "timeframe": "15m",

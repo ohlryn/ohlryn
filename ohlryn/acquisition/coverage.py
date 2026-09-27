@@ -150,8 +150,9 @@ def ensure_funding_coverage(
     try:
         evidence = json.loads(evidence_path.read_text())
         if (
-            evidence["schema_version"] == 1
-            and evidence["pair"] == pair
+            # Evidence written earlier also carries ``schema_version: 1``,
+            # which never decided anything and is not read.
+            evidence["pair"] == pair
             and evidence["venue"] == venue
             and path.exists()
             and evidence["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
@@ -208,7 +209,6 @@ def ensure_funding_coverage(
     observed_start = trusted[0] if trusted and trusted[0] <= start <= trusted[1] else start
     observed_end = max(end, trusted[1]) if trusted and start <= trusted[0] <= end else end
     evidence = {
-        "schema_version": 1,
         "pair": pair,
         "venue": venue,
         "start": observed_start.isoformat(),

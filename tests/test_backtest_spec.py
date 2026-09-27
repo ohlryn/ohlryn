@@ -139,20 +139,19 @@ def test_jsonc_container_nesting_accepts_exact_limit_and_rejects_next_level():
         parse_jsonc(json.dumps(_nested_lists(65)))
 
 
-@pytest.mark.parametrize(
-    "payload",
-    [
-        '{"account": {}, "strategies": []}',
-        '{"schema_version": 2, "account": {}, "strategies": []}',
-        '{"schema_version": true, "account": {}, "strategies": []}',
-        '{"schema_version": 1.0, "account": {}, "strategies": []}',
-    ],
-)
-def test_schema_version_is_required_integer_one(payload):
-    from ohlryn.config import SpecValidationError, load_backtest_spec
+def test_a_document_reads_the_same_with_or_without_the_old_version_field():
+    """Earlier documents carried ``schema_version: 1``; it is ignored, not written."""
 
-    with pytest.raises(SpecValidationError):
-        load_backtest_spec(payload)
+    from ohlryn.config import load_backtest_spec
+
+    profile = _profile_without_instruments()
+    profile["strategies"] = [{"id": "a", "instruments": ["BTC/USDT:USDT"]}]
+
+    current = load_backtest_spec(json.dumps(profile))
+    old = load_backtest_spec(json.dumps({"schema_version": 1, **profile}))
+
+    assert old.fingerprint() == current.fingerprint()
+    assert "schema_version" not in current.snapshot()
 
 
 def test_backtest_spec_constructor_coerces_and_freezes_raw_strategy_mappings():
@@ -161,7 +160,6 @@ def test_backtest_spec_constructor_coerces_and_freezes_raw_strategy_mappings():
     payload = {"id": "a", "params": {"window": 10}}
 
     spec = BacktestSpec(
-        schema_version=1,
         strategies=(payload,),
         **_required_profile_payload(),
     )
@@ -174,7 +172,6 @@ def test_backtest_spec_constructor_coerces_and_freezes_raw_strategy_mappings():
 
     with pytest.raises(SpecValidationError, match="strategies item"):
         BacktestSpec(
-            schema_version=1,
             strategies=("not a mapping",),
             **_required_profile_payload(),
         )
@@ -213,7 +210,6 @@ def test_backtest_spec_freezes_nested_mappings_inside_strategy_tuples():
     payload = {"id": "a", "params": (nested,)}
 
     spec = BacktestSpec(
-        schema_version=1,
         strategies=(payload,),
         **_required_profile_payload(),
     )
@@ -323,14 +319,12 @@ def test_direct_constructor_rejects_non_finite_strategy_and_opaque_values():
 
     with pytest.raises(SpecValidationError, match="finite"):
         BacktestSpec(
-            schema_version=1,
             strategies=({"id": "a", "params": {"threshold": float("nan")}},),
             **_required_profile_payload(),
         )
 
     with pytest.raises(SpecValidationError, match="finite"):
         BacktestSpec(
-            schema_version=1,
             strategies=({"id": "a"},),
             data={"limit": float("inf")},
             **_required_profile_payload(),
@@ -350,7 +344,6 @@ def test_direct_constructor_rejects_non_json_strategy_values(invalid_value):
 
     with pytest.raises(SpecValidationError, match="JSON-compatible"):
         BacktestSpec(
-            schema_version=1,
             strategies=({"id": "a", "params": {"invalid": invalid_value}},),
             **_required_profile_payload(),
         )
@@ -361,7 +354,6 @@ def test_direct_constructor_rejects_non_string_mapping_keys_without_collision():
 
     with pytest.raises(SpecValidationError, match="keys must be strings"):
         BacktestSpec(
-            schema_version=1,
             strategies=({"id": "a"},),
             data={1: "integer key", "1": "string key"},
             **_required_profile_payload(),
@@ -371,7 +363,6 @@ def test_direct_constructor_rejects_non_string_mapping_keys_without_collision():
     profile["account"] = {**profile["account"], 1: "integer key", "extra": "string key"}
     with pytest.raises(SpecValidationError, match="keys must be strings"):
         BacktestSpec(
-            schema_version=1,
             strategies=({"id": "a"},),
             **profile,
         )
@@ -392,7 +383,6 @@ def test_direct_constructor_eagerly_rejects_non_utf8_canonical_strings(overrides
     from ohlryn.config import BacktestSpec, SpecValidationError
 
     arguments = {
-        "schema_version": 1,
         "strategies": ({"id": "a"},),
         **_required_profile_payload(),
         **overrides,
@@ -416,7 +406,6 @@ def test_parser_and_direct_specs_reject_integers_over_public_resource_bound():
     at_limit_text = "9" * MAX_INTEGER_DIGITS
     at_limit_int = parse_jsonc(f'{{"value": {at_limit_text}}}')["value"]
     at_limit_spec = BacktestSpec(
-        schema_version=1,
         strategies=({"id": "a", "value": at_limit_int},),
         **_required_profile_payload(),
     )
@@ -482,7 +471,6 @@ def test_backtest_spec_constructor_normalizes_non_sequence_strategies_error():
 
     with pytest.raises(SpecValidationError, match="strategies.*array"):
         BacktestSpec(
-            schema_version=1,
             strategies=None,
             **_required_profile_payload(),
         )
@@ -518,7 +506,6 @@ def test_recursive_freeze_rejects_cycles_but_allows_shared_acyclic_values():
     cyclic_list.append(cyclic_list)
     with pytest.raises(SpecValidationError, match="cyclic"):
         BacktestSpec(
-            schema_version=1,
             strategies=({"id": "a"},),
             data={"cycle": cyclic_list},
             **_required_profile_payload(),
@@ -561,7 +548,6 @@ def test_direct_and_backtest_nesting_share_exact_container_depth_limit():
         StrategyConfig({"nested": _nested_lists(64)})
 
     spec_at_limit = BacktestSpec(
-        schema_version=1,
         strategies=({"id": "a"},),
         data={"nested": _nested_lists(62)},
         **_required_profile_payload(),
@@ -570,7 +556,6 @@ def test_direct_and_backtest_nesting_share_exact_container_depth_limit():
     assert len(spec_at_limit.fingerprint()) == 64
     with pytest.raises(SpecValidationError, match="nesting.*64|64.*nesting"):
         BacktestSpec(
-            schema_version=1,
             strategies=({"id": "a"},),
             data={"nested": _nested_lists(63)},
             **_required_profile_payload(),
@@ -595,7 +580,6 @@ def test_backtest_spec_normalizes_non_mapping_opaque_field_errors(data):
 
     with pytest.raises(SpecValidationError, match="data.*object"):
         BacktestSpec(
-            schema_version=1,
             strategies=({"id": "a"},),
             data=data,
             **_required_profile_payload(),

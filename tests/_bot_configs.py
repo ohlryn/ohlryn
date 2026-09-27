@@ -18,7 +18,6 @@ _EXAMPLE = Path(__file__).parents[1] / "examples" / "live-walkthrough"
 #: The demo venue and strategy the committed example ships, which every test
 #: that only needs *a* runnable bot can borrow.
 BOT: dict[str, Any] = {
-    "schema_version": 1,
     "workspace": {"source": "external", "path": str(_EXAMPLE / "workspace")},
     "account": {
         "settlement_currency": "USDT",
@@ -160,7 +159,7 @@ def write_split_bot(
 
     tmp_path.mkdir(parents=True, exist_ok=True)
     resolved = copy.deepcopy(BOT if document is None else document)
-    live: dict[str, Any] = {"schema_version": resolved["schema_version"]}
+    live: dict[str, Any] = {}
     for block in LIVE_BLOCKS:
         if block in resolved:
             live[block] = resolved.pop(block)

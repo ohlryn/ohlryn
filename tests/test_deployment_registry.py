@@ -35,7 +35,6 @@ def _candidate(capsule: dict | None = None) -> dict:
     return seal(
         {
             "kind": "deployment-candidate",
-            "schema_version": 1,
             "capsule": capsule,
             "attestation": attestation,
         }
@@ -260,7 +259,7 @@ def test_every_registry_transition_appends_the_resulting_state_to_bot_history(
     assert events[-1]["state"] == read_entry(tmp_path, "bot-a")
     assert all(event["bot"] == "bot-a" for event in events)
     assert all(event["kind"] == "installed-release-registry-event" for event in events)
-    assert all(event["schema_version"] == 1 for event in events)
+    assert all("schema_version" not in event for event in events)
 
 
 def test_an_event_append_failure_restores_the_previous_registry_state(
@@ -461,3 +460,85 @@ def test_a_symlinked_registry_entry_is_refused_not_skipped(tmp_path: Path) -> No
 
     with pytest.raises(ValueError, match="cannot be a symlink"):
         protected_candidate_digests(tmp_path)
+
+
+def _old_root(root: Path) -> dict:
+    """A host root as earlier releases left it: every document versioned."""
+
+    from test_deployment_contract import old_candidate_fixture
+
+    from ohlryn.deployment.integrity import canonical_bytes
+
+    old = old_candidate_fixture()
+    root.mkdir(parents=True, exist_ok=True)
+    (root / ".owner.json").write_bytes(
+        canonical_bytes({"kind": "ohlryn-runtime-root", "schema_version": 1})
+    )
+    _fake_release(root, old["capsule"])
+    (root / "candidates").mkdir()
+    (root / "candidates" / f"{old['digest']}.json").write_bytes(canonical_bytes(old))
+    (root / "registry").mkdir()
+    (root / "registry" / "bot-a.json").write_bytes(
+        canonical_bytes(
+            {
+                "kind": "installed-release-registry-entry",
+                "schema_version": 1,
+                "bot": "bot-a",
+                "pending": None,
+                "active": {
+                    "candidate_digest": old["digest"],
+                    "activated_at": "2026-09-01T00:00:00Z",
+                },
+                "retained": [],
+                "retired": [],
+            }
+        )
+    )
+    return old
+
+
+def test_a_root_written_with_old_format_versions_keeps_working(tmp_path: Path) -> None:
+    """서버에 이미 있는 owner marker·registry entry·candidate는 schema_version을 품고 있다.
+
+    새 엔진이 그 root를 소유로 인정하고, entry를 읽고, 그 위에 다음 배포를 올릴 수 있어야 한다.
+    """
+
+    old = _old_root(tmp_path)
+
+    assert read_entry(tmp_path, "bot-a")["active"]["candidate_digest"] == old["digest"]
+    assert protected_candidate_digests(tmp_path) == {old["digest"]}
+    assert protected_capsule_digests(tmp_path) == {old["capsule"]["digest"]}
+
+    new = _prepared(tmp_path, "bot-a", _variant_capsule())
+    entry = activate(tmp_path, "bot-a", new["digest"])
+
+    assert [item["candidate_digest"] for item in entry["retained"]] == [old["digest"]]
+    stored = json.loads((tmp_path / "registry" / "bot-a.json").read_bytes())
+    assert "schema_version" not in stored
+    assert "schema_version" not in new
+    # The marker an earlier release wrote is recognised, not rewritten.
+    assert json.loads((tmp_path / ".owner.json").read_bytes())["schema_version"] == 1
+    # And the old candidate is still a rollback target.
+    assert rollback(tmp_path, "bot-a", old["digest"])["active"]["candidate_digest"] == old["digest"]
+
+
+def test_an_old_entry_with_an_unknown_field_is_still_refused(tmp_path: Path) -> None:
+    _old_root(tmp_path)
+    path = tmp_path / "registry" / "bot-a.json"
+    path.write_text(json.dumps({**json.loads(path.read_bytes()), "future": 1}))
+
+    with pytest.raises(ValueError, match="unexpected shape"):
+        read_entry(tmp_path, "bot-a")
+
+
+def test_a_runtime_root_marker_of_another_kind_is_refused(tmp_path: Path) -> None:
+    from ohlryn.deployment.integrity import canonical_bytes
+
+    tmp_path.joinpath(".owner.json").write_bytes(
+        canonical_bytes({"kind": "something-else", "schema_version": 1})
+    )
+    capsule = capsule_fixture()
+    _fake_release(tmp_path, capsule)
+
+    with pytest.raises(ValueError, match="immutable artifact differs"):
+        prepare(tmp_path, "bot-a", _candidate(capsule))

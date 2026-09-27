@@ -105,7 +105,7 @@ async def test_corrupt_state_stays_observable_and_cannot_be_rearmed(tmp_path: Pa
     """손상 원장을 running으로 고쳐 쓰면 손상이 신규 노출 권한으로 바뀐다."""
 
     runtime = tmp_path / "runtime"
-    write_safety_state(runtime, '{"schema_version": 1,')
+    write_safety_state(runtime, '{"revision": 1,')
     repository = LedgerSafetyRepository(runtime)
 
     status = await repository.status()
@@ -115,13 +115,12 @@ async def test_corrupt_state_stays_observable_and_cannot_be_rearmed(tmp_path: Pa
     assert not status.exposure_allowed
     with pytest.raises(SafetyTransitionError, match="cannot replace"):
         await repository.rearm(UNINITIALIZED_INCIDENT_ID)
-    assert raw_safety_state(runtime) == '{"schema_version": 1,'
+    assert raw_safety_state(runtime) == '{"revision": 1,'
 
 
 async def test_out_of_range_timestamp_is_observable_as_corrupt(tmp_path: Path) -> None:
     runtime = tmp_path / "runtime"
     document = {
-        "schema_version": 1,
         "revision": 1,
         "state": "entry-halted",
         "incident_id": "incident",
@@ -139,33 +138,84 @@ async def test_out_of_range_timestamp_is_observable_as_corrupt(tmp_path: Path) -
     assert not status.exposure_allowed
 
 
-async def test_unsupported_state_is_fail_closed_and_not_repaired(tmp_path: Path) -> None:
-    runtime = tmp_path / "runtime"
-    document = {
-        "schema_version": 2,
-        "revision": 7,
-        "state": "running",
-        "incident_id": None,
-        "occurred_at": None,
-        "trigger": None,
-        "source": None,
-        "reason": None,
-    }
-    write_safety_state(runtime, json.dumps(document))
-
-    status = await LedgerSafetyRepository(runtime).status()
-
-    assert status.artifact_status is SafetyArtifactStatus.UNSUPPORTED
-    assert status.state is SafetyStateName.ENTRY_HALTED
-    assert not status.exposure_allowed
-
-
-async def test_future_state_with_added_fields_is_classified_as_unsupported(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    ("document", "exposure_allowed"),
+    [
+        (
+            {
+                "schema_version": 1,
+                "revision": 3,
+                "state": "running",
+                "incident_id": None,
+                "occurred_at": None,
+                "trigger": None,
+                "source": None,
+                "reason": None,
+            },
+            True,
+        ),
+        (
+            {
+                "schema_version": 1,
+                "revision": 4,
+                "state": "entry-halted",
+                "incident_id": "8d3b8e4e0d0342a1ae4cf1c2105075a1",
+                "occurred_at": "2026-09-11T05:30:00+00:00",
+                "trigger": "manual",
+                "source": "operator-cli",
+                "reason": "operator requested an entry halt",
+            },
+            False,
+        ),
+    ],
+    ids=["running", "entry-halted"],
+)
+async def test_a_latch_row_written_with_its_old_format_version_keeps_its_state(
+    tmp_path: Path, document: dict[str, object], exposure_allowed: bool
 ) -> None:
+    """배포 서버의 trades.db에 남은 옛 행(schema_version 포함)도 제 상태로 읽혀야 한다.
+
+    못 읽으면 업그레이드 직후 첫 기동에서 latch가 fail-closed로 모든 진입을 막는다.
+    """
+
+    runtime = tmp_path / "runtime"
+    write_safety_state(runtime, json.dumps(document))
+    repository = LedgerSafetyRepository(runtime)
+
+    status = await repository.status()
+
+    assert status.artifact_status is SafetyArtifactStatus.AVAILABLE
+    assert status.state.value == document["state"]
+    assert status.revision == document["revision"]
+    assert status.exposure_allowed is exposure_allowed
+    if not exposure_allowed:
+        # And it stays operable: the halted incident re-arms, and the row it
+        # writes no longer carries the version.
+        running = await repository.rearm(str(document["incident_id"]))
+        assert running.revision == 5
+        assert running.exposure_allowed
+        assert "schema_version" not in json.loads(raw_safety_state(runtime) or "{}")
+
+
+async def test_the_latch_row_is_written_without_a_format_version(tmp_path: Path) -> None:
+    runtime = tmp_path / "runtime"
+    repository = LedgerSafetyRepository(runtime)
+
+    await repository.rearm(UNINITIALIZED_INCIDENT_ID)
+    running = json.loads(raw_safety_state(runtime) or "{}")
+    await repository.halt(trigger="manual", source="test-operator", reason="stop")
+    halted = json.loads(raw_safety_state(runtime) or "{}")
+
+    assert "schema_version" not in running
+    assert "schema_version" not in halted
+    assert halted["state"] == "entry-halted"
+
+
+async def test_state_with_an_unknown_field_stays_fail_closed(tmp_path: Path) -> None:
+    """버전 판정이 없어져도, 모르는 필드가 있는 행은 여전히 손상으로 닫힌다."""
+
     runtime = tmp_path / "runtime"
     document = {
-        "schema_version": 2,
         "revision": 7,
         "state": "running",
         "incident_id": None,
@@ -173,14 +223,17 @@ async def test_future_state_with_added_fields_is_classified_as_unsupported(
         "trigger": None,
         "source": None,
         "reason": None,
-        "future_field": "defined by schema v2",
+        "future_field": "defined by some later writer",
     }
     write_safety_state(runtime, json.dumps(document))
+    repository = LedgerSafetyRepository(runtime)
 
-    status = await LedgerSafetyRepository(runtime).status()
+    status = await repository.status()
 
-    assert status.artifact_status is SafetyArtifactStatus.UNSUPPORTED
+    assert status.artifact_status is SafetyArtifactStatus.CORRUPT
     assert not status.exposure_allowed
+    with pytest.raises(SafetyTransitionError, match="cannot replace"):
+        await repository.rearm(UNINITIALIZED_INCIDENT_ID)
 
 
 async def test_concurrent_halts_keep_every_revision_under_the_process_lock(

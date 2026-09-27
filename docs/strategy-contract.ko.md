@@ -276,14 +276,14 @@ spec으로 직접 생성하고 다른 구현과 같은 프로토콜을 통해 �
 ## capability preflight
 
 설치된 패키지 안에 실려 나가는 `ohlryn/strategy/capabilities.json`이 현재 제공
-상태와 소유 상태의 기계 판독 소스입니다. 스키마 버전은 `1`이고, 모든
-capability는 정확히 하나의 상태를 가집니다.
+상태와 소유 상태의 기계 판독 소스입니다. 모든 capability는 정확히 하나의
+상태를 가집니다.
 
 - `supported`: 현재 공개 패키지에서 사용 가능합니다.
 - `unsupported`: 공개 목표의 일부지만 아직 구현되지 않았습니다.
 - `private-extension`: 의도적으로 공개 Ohlryn 밖에서 소유됩니다.
 
-번들된 manifest는 로드될 때 검증됩니다. 알 수 없는 스키마 버전·필드·상태·
+번들된 manifest는 로드될 때 검증됩니다. 알 수 없는 필드·상태·
 capability ID는 오류입니다. `capabilities_for_strategy_type`은 필수 시그널 그룹,
 선택적 콜백 override, adjustment/ranking 속성, 명시적 `required_capabilities`,
 그리고 계약이 **퇴역시킨 이름**을 감지합니다 — `apply_filters`가 그 이유로

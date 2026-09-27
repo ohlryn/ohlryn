@@ -3,9 +3,9 @@
   "$id": "https://ohlryn.github.io/ohlryn/schemas/shared/v1/walk-forward-windows.schema.json",
   "title": "Ohlryn WalkForwardWindowSpec v1",
   "type": "object",
-  "required": ["schema_version", "data_start", "data_end", "timeframe", "warmup_bars", "train_days", "test_days"],
+  "required": ["data_start", "data_end", "timeframe", "warmup_bars", "train_days", "test_days"],
   "properties": {
-    "schema_version": {"const": 1},
+    "schema_version": {"description": "Ignored. Earlier plans carried 1; readers accept it and new plans omit it."},
     "data_start": {
       "type": "string",
       "format": "date-time",

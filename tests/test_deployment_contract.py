@@ -21,12 +21,11 @@ def test_nonportable_json_identity_is_rejected(value):
         canonical_bytes(value)
 
 
-def test_sealed_artifacts_reject_drift_and_unknown_versions():
+def test_sealed_artifacts_reject_drift_and_unknown_fields():
     from ohlryn.deployment import seal, verify
 
     receipt = {
         "kind": "materialization-receipt",
-        "schema_version": 1,
         "capsule_digest": "a" * 64,
         "dependency_digest": "b" * 64,
         "engine": {"git_ref": "c" * 40, "wheel": {"path": "engine/ohlryn.whl", "sha256": "d" * 64}},
@@ -39,9 +38,6 @@ def test_sealed_artifacts_reject_drift_and_unknown_versions():
     assert "digest" not in receipt
     with pytest.raises(ValueError, match="digest"):
         verify(sealed | {"launcher_sha256": "f" * 64})
-    for version in [True, 1.0, 2]:
-        with pytest.raises(ValueError):
-            seal(receipt | {"schema_version": version})
     with pytest.raises(ValueError):
         seal(receipt | {"unknown": "not ignored"})
 
@@ -67,11 +63,10 @@ def target_fixture():
 def capsule_fixture():
     from ohlryn.deployment import seal
 
-    graph = {"schema_version": 1, "target": target_fixture(), "extras": [], "packages": []}
+    graph = {"target": target_fixture(), "extras": [], "packages": []}
     return seal(
         {
             "kind": "runtime-capsule",
-            "schema_version": 1,
             "engine": {
                 "git_ref": "a" * 40,
                 "wheel": {"path": "engine/ohlryn.whl", "sha256": "b" * 64},
@@ -102,7 +97,6 @@ def attestation_fixture(capsule):
     return seal(
         {
             "kind": "verified-run-attestation",
-            "schema_version": 1,
             "capsule_digest": capsule["digest"],
             "engine": capsule["engine"],
             "source_fingerprint": digest(capsule["source"]),
@@ -110,7 +104,6 @@ def attestation_fixture(capsule):
             "run_files": run_files,
             "run_digest": digest(run_files),
             "verified_at": "2026-09-22T03:00:00Z",
-            "verification_schema_version": 1,
         }
     )
 
@@ -123,7 +116,6 @@ def test_candidate_seals_existing_capsule_without_verification_cycle():
     candidate = seal(
         {
             "kind": "deployment-candidate",
-            "schema_version": 1,
             "capsule": capsule,
             "attestation": attestation,
         }
@@ -136,7 +128,6 @@ def test_candidate_seals_existing_capsule_without_verification_cycle():
         seal(
             {
                 "kind": "deployment-candidate",
-                "schema_version": 1,
                 "capsule": seal(changed),
                 "attestation": attestation,
             }
@@ -157,7 +148,6 @@ def test_attestation_cannot_claim_other_inputs(field):
         seal(
             {
                 "kind": "deployment-candidate",
-                "schema_version": 1,
                 "capsule": capsule,
                 "attestation": seal(attestation),
             }
@@ -308,7 +298,7 @@ def test_artifact_reader_rejects_invalid_pins_even_with_recomputed_digests(versi
         {"name": "demo", "version": version, "source": "https://pypi.org/simple"}
     ]
     dependencies["dependency_digest"] = digest(
-        {key: dependencies[key] for key in ("schema_version", "target", "extras", "packages")}
+        {key: dependencies[key] for key in ("target", "extras", "packages")}
     )
     capsule["digest"] = digest({k: v for k, v in capsule.items() if k != "digest"})
     with pytest.raises(ValueError):
@@ -317,7 +307,6 @@ def test_artifact_reader_rejects_invalid_pins_even_with_recomputed_digests(versi
         seal(
             {
                 "kind": "materialization-receipt",
-                "schema_version": 1,
                 "capsule_digest": "a" * 64,
                 "dependency_digest": "b" * 64,
                 "engine": capsule["engine"],
@@ -326,3 +315,112 @@ def test_artifact_reader_rejects_invalid_pins_even_with_recomputed_digests(versi
                 "launcher_sha256": "c" * 64,
             }
         )
+
+
+def _old_sealed(document):
+    """Seal the way releases did while the formats still carried a version."""
+
+    return document | {"digest": digest(document)}
+
+
+def old_capsule_fixture():
+    """A capsule as an earlier release built it: versioned, with the version
+    inside the dependency graph its ``dependency_digest`` covers."""
+
+    capsule = {key: value for key, value in capsule_fixture().items() if key != "digest"}
+    graph = {"schema_version": 1, "target": target_fixture(), "extras": [], "packages": []}
+    capsule["dependencies"] = {
+        **capsule["dependencies"],
+        **graph,
+        "dependency_digest": digest(graph),
+    }
+    return _old_sealed({**capsule, "schema_version": 1})
+
+
+def old_candidate_fixture():
+    capsule = old_capsule_fixture()
+    attestation = {
+        key: value for key, value in attestation_fixture(capsule).items() if key != "digest"
+    }
+    attestation = _old_sealed(
+        {**attestation, "schema_version": 1, "verification_schema_version": 1}
+    )
+    return _old_sealed(
+        {
+            "kind": "deployment-candidate",
+            "schema_version": 1,
+            "capsule": capsule,
+            "attestation": attestation,
+        }
+    )
+
+
+def test_documents_stored_with_their_old_format_version_still_verify_as_themselves():
+    """이미 발행·설치된 capsule/candidate/receipt는 schema_version을 품은 채
+
+    자기 digest로 검증된다.
+    """
+
+    from ohlryn.deployment import verify
+
+    candidate = old_candidate_fixture()
+    assert verify(candidate) == candidate
+    assert verify(candidate["capsule"])["digest"] == candidate["capsule"]["digest"]
+    receipt = _old_sealed(
+        {
+            "kind": "materialization-receipt",
+            "schema_version": 1,
+            "capsule_digest": "a" * 64,
+            "dependency_digest": "b" * 64,
+            "engine": {
+                "git_ref": "c" * 40,
+                "wheel": {"path": "engine/ohlryn.whl", "sha256": "d" * 64},
+            },
+            "target": target_fixture(),
+            "installed": [],
+            "launcher_sha256": "e" * 64,
+        }
+    )
+    assert verify(receipt) == receipt
+
+
+def test_the_old_version_stays_covered_by_the_digests_that_included_it():
+    from ohlryn.deployment import verify
+
+    capsule = old_capsule_fixture()
+    with pytest.raises(ValueError, match="artifact digest"):
+        verify(capsule | {"schema_version": 2})
+    # Re-sealing over a graph whose version was edited still trips the graph digest.
+    edited = {key: value for key, value in capsule.items() if key != "digest"}
+    edited["dependencies"] = {**edited["dependencies"], "schema_version": 2}
+    with pytest.raises(ValueError, match="dependency digest"):
+        verify(_old_sealed(edited))
+
+
+def test_the_graph_vector_419_recorded_still_verifies_inside_a_capsule():
+    import json
+    from pathlib import Path
+
+    from ohlryn.deployment import verify
+
+    fixture = json.loads(
+        (Path(__file__).parent / "fixtures/deployment/vector-419-identity.json").read_text()
+    )
+    graph = {key: value for key, value in fixture["expected"].items() if key != "dependency_digest"}
+    capsule = {key: value for key, value in capsule_fixture().items() if key != "digest"}
+    capsule["dependencies"] = {
+        **capsule["dependencies"],
+        "schema_version": 1,
+        **graph,
+        # The digest Vector #419 recorded, over the graph as it then was.
+        "dependency_digest": "306328b2df64bda999aeb668c6686b698c133402be6bf452052bd2d3097bb919",
+    }
+    assert verify(_old_sealed(capsule))
+
+
+def test_a_new_dependency_graph_carries_no_format_version():
+    from ohlryn.deployment import dependency_identity
+
+    graph = dependency_identity("numpy==2.4.2", target=target_fixture())
+
+    assert "schema_version" not in graph

@@ -148,7 +148,6 @@ example directory. Its demo connector is offline and orders stay disabled:
 
 ```jsonc
 {
-  "schema_version": 1,
   "workspace": {"source": "external", "path": "workspace"},
   "account": {
     "settlement_currency": "USDT", "initial_cash": 10000,
@@ -227,7 +226,6 @@ ohlryn live run  --config strategy-run.jsonc --live live-b.jsonc
 ```jsonc
 // live-a.jsonc
 {
-  "schema_version": 1,
   "venue": {
     "exchange": "binance", "market": "linear", "position_mode": "one-way",
     "credentials": {
@@ -932,9 +930,8 @@ The latch is a row in the runtime's ledger, beside the operator inbox and the
 orders it withholds. A valid state has a schema version, a monotonic revision,
 `running` or `entry-halted`, and the current incident id, occurrence time,
 trigger, source and public-safe reason. `entry-halted` survives restart and is
-applied before the first strategy decision. Missing, unreadable, corrupt or
-unsupported state is effectively `entry-halted`; none is silently repaired to
-`running`.
+applied before the first strategy decision. Missing, unreadable or corrupt
+state is effectively `entry-halted`; none is silently repaired to `running`.
 
 What stays a file is `safety.lock`, and deliberately. An exposure admission is
 held open across the venue submit it authorised, so that a halt cannot report
@@ -962,7 +959,7 @@ ohlryn live safety re-arm --config bot.jsonc --incident-id <current-incident-id>
 
 `re-arm` must name the exact incident currently printed by `status`. Every new
 halt creates a new incident and revision, so a stale recovery command cannot
-clear a newer incident. Corrupt, unreadable and unsupported documents cannot be
+clear a newer incident. Corrupt and unreadable documents cannot be
 re-armed or overwritten by this CLI. Preserve and diagnose the bad artifact,
 then deliberately quarantine it; `status` will report `uninitialized` and the
 explicit initialization command above becomes available again.
@@ -1029,7 +1026,7 @@ compatibility fixture. Later incompatible shapes require a new API version.
 | `was verified by Ohlryn <version> and this is Ohlryn <version>` | The named run came from a different engine. Verify with this engine, or run the engine it names |
 | `orders a read-only run cannot manage` | The checkpoint has live orders and this run cannot cancel them. Their timeouts are not driven until a run with orders enabled takes the directory over |
 | `state: entry-halted` | New exposure is blocked. Read the artifact status, reason and current incident id; fix the cause and re-arm that exact incident deliberately |
-| `artifact: corrupt`, `unreadable` or `unsupported` | Exposure remains fail-closed and the CLI will not repair the document to `running`. Preserve and diagnose it before deliberately quarantining it |
+| `artifact: corrupt` or `unreadable` | Exposure remains fail-closed and the CLI will not repair the document to `running`. Preserve and diagnose it before deliberately quarantining it |
 | `strategy <id> failed this tick` | Your strategy raised. The tick was lost, the run continued, and the traceback is on the diagnostic stream |
 | `<command> was refused` | The coordinator or the venue rejected an order command — an expired key, an IP ban, too little margin, a duplicate id. The run continues and **exits non-zero**, because a run whose every command was refused otherwise looks exactly like a quiet one |
 | `publishes no testnet endpoint to ask for` | `venue.testnet` was asked of a connector whose signature cannot take it. Bring a connector that has a rehearsal endpoint — dropping the line instead points the run at the live endpoint |

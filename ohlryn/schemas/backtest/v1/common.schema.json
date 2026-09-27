@@ -574,7 +574,6 @@
     "profileFields": {
       "type": "object",
       "required": [
-        "schema_version",
         "account",
         "cost_model",
         "mark_policy",
@@ -582,7 +581,7 @@
       ],
       "properties": {
         "schema_version": {
-          "const": 1
+          "description": "Ignored. Earlier documents carried 1; readers accept it and new documents omit it."
         },
         "account": {
           "$ref": "#/$defs/account"

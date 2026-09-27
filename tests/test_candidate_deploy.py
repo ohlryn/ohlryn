@@ -59,7 +59,6 @@ def _candidate(tmp_path: Path, document: dict | None = None) -> tuple[Path, dict
     candidate = seal(
         {
             "kind": "deployment-candidate",
-            "schema_version": 1,
             "capsule": capsule,
             "attestation": attestation_fixture(capsule),
         }

@@ -295,7 +295,6 @@ def build_capsule(
         manifest = seal(
             {
                 "kind": "runtime-capsule",
-                "schema_version": 1,
                 "engine": {
                     "git_ref": engine.git_ref,
                     "wheel": {"path": engine_path, "sha256": engine.sha256},

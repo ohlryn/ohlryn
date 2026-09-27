@@ -28,6 +28,7 @@ from pathlib import Path
 from .integrity import (
     BOOTSTRAP_GUARD,
     canonical_bytes,
+    dependency_graph,
     digest,
     payload_files,
     read_json,
@@ -36,7 +37,13 @@ from .integrity import (
 )
 from .target import runtime_target
 
-OWNER = {"kind": "ohlryn-runtime-root", "schema_version": 1}
+OWNER = {"kind": "ohlryn-runtime-root"}
+#: Documents written before the deployment formats dropped their version still
+#: carry it, and they live on hosts: the owner marker, every capsule's
+#: dependency graph, every release receipt. It never changed, so it is read
+#: past rather than checked -- but where it is part of what a stored digest
+#: covers, it stays in, so an old document still verifies as itself.
+_LEGACY_VERSION_FIELD = "schema_version"
 #: The one uv release a capsule is built and materialized with. Defined here,
 #: in the file shipped to hosts, so the host check and the builder's default
 #: cannot name two releases.
@@ -104,15 +111,12 @@ def _load_capsule(directory: Path, expected_digest: str) -> dict:
     capsule = read_json(manifest)
     if (
         capsule.get("kind") != "runtime-capsule"
-        or type(capsule.get("schema_version")) is not int
-        or capsule["schema_version"] != 1
         or capsule.get("digest") != expected_digest
         or digest({k: v for k, v in capsule.items() if k != "digest"}) != expected_digest
     ):
         raise ValueError("capsule differs from reviewed identity")
     dependencies = capsule["dependencies"]
-    graph = {key: dependencies[key] for key in ("schema_version", "target", "extras", "packages")}
-    if digest(graph) != dependencies["dependency_digest"]:
+    if digest(dependency_graph(dependencies)) != dependencies["dependency_digest"]:
         raise ValueError("dependency graph digest differs")
     if dependencies["target"] != runtime_target():
         raise ValueError("target interpreter/ABI/platform differs from capsule")
@@ -122,6 +126,13 @@ def _load_capsule(directory: Path, expected_digest: str) -> dict:
         raise ValueError("Q1 requires index binary dependencies")
     verify_file_map(payload_files(capsule), directory / "payload")
     return capsule
+
+
+def _is_owner_marker(document: object) -> bool:
+    return (
+        isinstance(document, dict)
+        and {key: value for key, value in document.items() if key != _LEGACY_VERSION_FIELD} == OWNER
+    )
 
 
 def _dependency_key(capsule: dict) -> str:
@@ -139,9 +150,15 @@ def _dependency_key(capsule: dict) -> str:
 def _root_lock(root: Path):
     _canonical(root, create=True)
     owner = root / ".owner.json"
-    if not owner.exists() and any(root.iterdir()):
+    if owner.is_symlink() or owner.exists():
+        # Recognised, never rewritten: a root adopted by an earlier release
+        # keeps the marker it was given, versioned or not.
+        if owner.is_symlink() or not owner.is_file() or not _is_owner_marker(read_json(owner)):
+            raise ValueError(f"immutable artifact differs: {owner}")
+    elif any(root.iterdir()):
         raise ValueError("refuse unmanaged runtime root")
-    _publish(owner, canonical_bytes(OWNER))
+    else:
+        _publish(owner, canonical_bytes(OWNER))
     descriptor = os.open(root / ".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     with os.fdopen(descriptor, "w") as stream:
         fcntl.flock(stream, fcntl.LOCK_EX)
@@ -327,10 +344,16 @@ def _launcher(release: Path, venv: Path, capsule: dict, kind: str) -> bytes:
     return ("#!/bin/sh\nexec " + shlex.join(args) + ' "$@"\n').encode()
 
 
-def _receipt(release: Path, venv: Path, capsule: dict, installed: list) -> dict:
+def _receipt(
+    release: Path, venv: Path, capsule: dict, installed: list, *, legacy: dict | None = None
+) -> dict:
+    """The receipt a release must hold; ``legacy`` carries an old receipt's
+    version field back in, so a release materialized before it was dropped
+    is compared against what it was actually given."""
+
     result = {
+        **(legacy or {}),
         "kind": "materialization-receipt",
-        "schema_version": 1,
         "capsule_digest": capsule["digest"],
         "dependency_digest": capsule["dependencies"]["dependency_digest"],
         "engine": capsule["engine"],
@@ -415,7 +438,7 @@ def inspect_release(release: Path, *, expected_digest: str) -> dict:
     capsule = _load_capsule(release, expected_digest)
     root = release.parent.parent
     _canonical(root)
-    if read_json(root / ".owner.json") != OWNER:
+    if not _is_owner_marker(read_json(root / ".owner.json")):
         raise ValueError("unmanaged runtime root")
     venv, wheel, expected_release = _paths(root, capsule)
     if release != expected_release:
@@ -439,7 +462,12 @@ def inspect_release(release: Path, *, expected_digest: str) -> dict:
         )
     installed = _inspect_graph(venv, wheel, capsule, strategy, strategy_name)
     receipt = read_json(release / "receipt.json")
-    if receipt != _receipt(release, venv, capsule, installed):
+    legacy = (
+        {_LEGACY_VERSION_FIELD: receipt[_LEGACY_VERSION_FIELD]}
+        if isinstance(receipt, dict) and _LEGACY_VERSION_FIELD in receipt
+        else None
+    )
+    if receipt != _receipt(release, venv, capsule, installed, legacy=legacy):
         raise ValueError("receipt differs from capsule")
     for kind in ("python", "ohlryn"):
         if (release / "bin" / kind).read_bytes() != _launcher(release, venv, capsule, kind):

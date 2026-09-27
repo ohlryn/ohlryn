@@ -1013,3 +1013,19 @@ async def test_the_lead_window_reanalyses_even_before_the_forming_candle_arrives
     built = _count_strategy_frames(monkeypatch)
     await run.tick()
     assert len(built) == len(run.driver._instrument_ids)
+
+
+async def test_a_portfolio_checkpoint_saved_with_the_old_version_key_restores():
+    # Checkpoints on running bots were saved with "version": 1. The key is
+    # gone from new saves; the ones already stored must restore as they are.
+    run = Run()
+    await run.start()
+    for _ in range(20):
+        await run.tick()
+    rebalancer = run.driver._portfolio
+    stored = await run.store.get_kv(rebalancer._key)
+    assert stored is not None and "version" not in stored
+    await run.store.set_kv(rebalancer._key, {**stored, "version": 1})
+    rebalancer._loaded = False
+    await rebalancer.restore(run.context())
+    assert rebalancer.state == stored

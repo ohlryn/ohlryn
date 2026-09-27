@@ -1,7 +1,6 @@
 {
   // Everything this run is, and where its inputs live. `ohlryn backtest
   // --config <this file>` needs nothing else.
-  "schema_version": 1,
   "account": {
     "settlement_currency": "USDT",
     "initial_cash": 10000,

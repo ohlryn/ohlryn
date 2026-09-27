@@ -86,7 +86,6 @@
   },
   "expected_outputs": {
     "single": {
-      "schema_version": 1,
       "account": {
         "settlement_currency": "UNIT",
         "initial_cash": 1000,
@@ -144,7 +143,6 @@
       ]
     },
     "ordered-multi": {
-      "schema_version": 1,
       "account": {
         "settlement_currency": "UNIT",
         "initial_cash": 1000,
@@ -217,7 +215,6 @@
       ]
     },
     "explicit-profile": {
-      "schema_version": 1,
       "account": {
         "settlement_currency": "UNIT",
         "initial_cash": 2000,
@@ -278,9 +275,9 @@
     }
   },
   "expected_fingerprints": {
-    "single": "6b670e19faf03fda7c04368396d8db2e2bc8c65febbea7704f7c0bba6f3879f3",
-    "ordered-multi": "d1386b01bd7221f736d9af766af50b51345dca625d78c95b4f1c21521a0d3fc1",
-    "explicit-profile": "ee26f11e215d940a7084a0299aae224733ce682bff0d229b6cedb31153f7bca5"
+    "single": "619513ffc344b55444a039620bb8db5ce733c313a9370e0551a555f7f5c4f79b",
+    "ordered-multi": "778629ab27df31cf860f2146f77f0ea10f5761d5c0ec7d2f0b69ee6e8c0d96e6",
+    "explicit-profile": "c5e1f6bf785cca0e484985c7c9f0a8c46635e8b5d902bef49c79dba63b73f30c"
   },
   "source_id_cases": [
     {

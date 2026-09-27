@@ -43,7 +43,6 @@ class ProcessDTO(_DTO):
 
 class SafetyDTO(_DTO):
     artifact_status: str
-    schema_version: int | None
     revision: int | None
     state: str
     incident_id: str | None

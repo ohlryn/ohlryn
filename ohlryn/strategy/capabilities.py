@@ -117,7 +117,6 @@ class Capability:
 class CapabilityManifest:
     """Immutable, validated startup view of public capability states."""
 
-    schema_version: int
     capabilities: Mapping[str, Capability]
 
     def state_for(self, capability: str) -> CapabilityState:
@@ -142,15 +141,8 @@ def validate_capability_manifest(payload: Any) -> CapabilityManifest:
 
     if not isinstance(payload, dict):
         raise ManifestValidationError("capability manifest must be an object")
-    if set(payload) != {"schema_version", "capabilities"}:
-        raise ManifestValidationError(
-            "capability manifest keys must be exactly schema_version and capabilities"
-        )
-    schema_version = payload["schema_version"]
-    if type(schema_version) is not int or schema_version != 1:
-        raise ManifestValidationError(
-            f"unsupported capability manifest schema_version: {schema_version!r}"
-        )
+    if set(payload) != {"capabilities"}:
+        raise ManifestValidationError("capability manifest keys must be exactly capabilities")
     entries = payload["capabilities"]
     if not isinstance(entries, dict) or not entries:
         raise ManifestValidationError("capabilities must be a non-empty object")
@@ -182,10 +174,7 @@ def validate_capability_manifest(payload: Any) -> CapabilityManifest:
             raise ManifestValidationError(f"capability {name!r} notes must be a non-empty string")
         validated[name] = Capability(state=state, notes=notes)
 
-    return CapabilityManifest(
-        schema_version=1,
-        capabilities=MappingProxyType(validated),
-    )
+    return CapabilityManifest(capabilities=MappingProxyType(validated))
 
 
 def load_capability_manifest() -> CapabilityManifest:

@@ -89,7 +89,6 @@ def test_a_well_formed_document_loads_the_windows_it_declares() -> None:
 @pytest.mark.parametrize(
     ("overrides", "message"),
     [
-        ({"schema_version": 2}, "schema_version must be 1"),
         ({"gap_policy": "carry-forward"}, "gap_policy must be"),
         ({"after_end_policy": "extend"}, "after_end_policy must be"),
         ({"entries": []}, "entries must be a non-empty array"),
@@ -115,6 +114,15 @@ def test_a_well_formed_document_loads_the_windows_it_declares() -> None:
 def test_a_malformed_document_fails_closed(overrides: dict, message: str) -> None:
     with pytest.raises(SpecValidationError, match=message):
         _load(_document(_TWO_INTERVALS, overrides))
+
+
+def test_a_schedule_reads_the_same_with_or_without_the_old_version_field() -> None:
+    # Earlier schedules carried schema_version 1. It never changed and nothing
+    # reads it, so it is neither required nor checked.
+    written = _document(_TWO_INTERVALS, {})
+    without = {k: v for k, v in written.items() if k != "schema_version"}
+    assert _load(without) == _load({**without, "schema_version": 1})
+    assert _load(without) == _load({**without, "schema_version": 7})
 
 
 @pytest.mark.parametrize(

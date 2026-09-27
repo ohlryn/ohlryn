@@ -59,11 +59,12 @@ profit factor가 없습니다 — 그 항목은 JSON `null`입니다. 답인 척
 **생성에서** fail-close합니다. canonical 값은 표시용으로 반올림하지 않고 소수
 10자리를 지니며, 반올림은 렌더러가 표시 시점에 합니다.
 
-`ArtifactReader`는 정확한 정수 `manifest.json.schema_version`으로
-디스패치합니다. 알 수 없는 버전과 이전의 flat 초안 배치는 fail-close합니다.
-reader는 닫힌 콘텐츠 인덱스, canonical 경로, 데이터셋 availability, 레코드 스키마
-버전, 해시, 행 수, 정렬 키, strict JSON 자원 경계, 내장된 spec과 그 지문을 검증한
-뒤 불변 `CanonicalReportModel`을 생성합니다.
+`ArtifactReader`는 닫힌 콘텐츠 인덱스, canonical 경로, 데이터셋 availability,
+해시, 행 수, 정렬 키, strict JSON 자원 경계, 내장된 spec과 그 지문을 검증한 뒤 불변
+`CanonicalReportModel`을 생성합니다. 이전의 flat 초안 배치는 fail-close합니다.
+형식 버전을 없애기 전에 쓴 아티팩트는 manifest에 `schema_version`, 존재하는 각
+데이터셋에 `record_schema_version`을 지니는데, 둘 다 받아들이되 읽지 않으며 콘텐츠
+지문은 쓰인 그대로 이 키들까지 덮습니다.
 
 canonical 디렉터리는 `manifest.json`과 `data/`만 담습니다. 파생된 `report.json`,
 인덱싱되지 않은 파일, 심볼릭 링크, 해시 불일치, 정렬 불일치는 아티팩트를
@@ -217,10 +218,8 @@ reader가 모르는 데이터셋 이름은 거부됩니다. equity 레코드 키
     "id": "generic-summary",
     "version": 1
   },
-  "report_schema_version": 1,
   "source": {
     "artifact_content_fingerprint": "<sha256>",
-    "artifact_schema_version": 1,
     "engine_version": "<engine>",
     "manifest_fingerprint": "<sha256>",
     "reporting_currency": "USDT",

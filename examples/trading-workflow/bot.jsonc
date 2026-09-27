@@ -1,6 +1,5 @@
 // Shared starter for the four guide chapters. Orders start disabled.
 {
-  "schema_version": 1,
   "workspace": {
     "source": "external",
     "path": "../live-walkthrough/workspace"

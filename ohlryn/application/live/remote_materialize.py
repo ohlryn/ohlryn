@@ -130,7 +130,6 @@ def read_remote_registry_events(
         if (
             not isinstance(event, dict)
             or event.get("kind") != "installed-release-registry-event"
-            or event.get("schema_version") != 1
             or event.get("bot") != bot
         ):
             raise ValueError(f"remote registry event {path}:{line_number} is not recognized")

@@ -15,7 +15,6 @@ from ohlryn.backtest.engine.artifact import (
 )
 from ohlryn.backtest.engine.candle_cache import CandleCache, build_candle_cache
 from ohlryn.backtest.engine.checkpoint import (
-    ENGINE_COMPATIBILITY_VERSION,
     BacktestCheckpoint,
     CheckpointDataError,
     CheckpointError,
@@ -48,7 +47,6 @@ __all__ = [
     "CheckpointError",
     "CheckpointRunResult",
     "ProcessedEventCursor",
-    "ENGINE_COMPATIBILITY_VERSION",
     "Backtester",
     "CandleCache",
     "EngineArtifactError",

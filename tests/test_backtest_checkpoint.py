@@ -50,7 +50,6 @@ def test_invalid_checkpoint_falls_back_to_clean_full():
         generation_id="g1",
     )
     for field, value, reason in [
-        ("schema_version", 2, "schema_mismatch"),
         ("producer_fingerprint", "other", "producer_mismatch"),
         ("generation_id", "other", "generation_mismatch"),
         ("checksum", "broken", "checkpoint_corrupt"),

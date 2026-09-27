@@ -52,7 +52,6 @@ def dependency_identity(
             raise ValueError(f"conflicting locked versions for {name}")
         packages[name] = package
     payload = {
-        "schema_version": 1,
         "target": dict(target),
         "extras": normalized_extras,
         "packages": [packages[name] for name in sorted(packages)],

@@ -28,7 +28,6 @@ from ohlryn.backtest._validation import (
     _validate_mapping_fields,
 )
 
-SCHEMA_VERSION = 1
 _OPAQUE_PROFILE_FIELDS = frozenset({"data", "workspace"})
 #: The freqtrade-style bare id grammar a shorthand instrument declaration must
 #: match: BASE/QUOTE for spot, BASE/QUOTE:QUOTE for a linear perpetual. This is
@@ -479,7 +478,6 @@ class BacktestSpec:
 
     __hash__: ClassVar[None] = None  # type: ignore[assignment]
 
-    schema_version: int
     strategies: tuple[StrategyConfig, ...]
     account: AccountSpec | Mapping[str, Any]
     instruments: Sequence[InstrumentSpec | Mapping[str, Any]]
@@ -501,7 +499,6 @@ class BacktestSpec:
     )
 
     def __post_init__(self) -> None:
-        _validate_schema_version(self.schema_version)
         strategy_values = _require_sequence(self.strategies, "strategies")
         object.__setattr__(
             self,
@@ -645,11 +642,6 @@ class BacktestSpec:
         if not isinstance(value, dict):  # BacktestSpec always resolves to a root object.
             raise AssertionError("canonical BacktestSpec snapshot must be an object")
         return value
-
-
-def _validate_schema_version(value: object) -> None:
-    if type(value) is not int or value != SCHEMA_VERSION:
-        raise SpecValidationError(f"schema_version must be integer {SCHEMA_VERSION}")
 
 
 def _validate_container_nesting(value: object, parent_depth: int = 0) -> None:
@@ -1054,7 +1046,6 @@ def _enter_container(value: object, active_containers: set[int]) -> None:
 def _to_plain(value: object) -> object:
     if isinstance(value, BacktestSpec):
         return {
-            "schema_version": value.schema_version,
             "account": _to_plain(value.account),
             "instruments": [_to_plain(instrument) for instrument in value.instruments],
             "cost_model": _to_plain(value.cost_model),
@@ -1169,7 +1160,6 @@ def _canonicalize_json_numbers(value: object, parent_depth: int = 0) -> object:
 __all__ = [
     "MAX_INTEGER_DIGITS",
     "MAX_NESTING_DEPTH",
-    "SCHEMA_VERSION",
     "AccountSpec",
     "BacktestSpec",
     "CalendarKind",

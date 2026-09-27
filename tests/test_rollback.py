@@ -26,7 +26,6 @@ from ohlryn.deployment import local_store
 def _registry_entry(*, active_digest: str, retained_digests: list[str]) -> dict:
     return {
         "kind": "installed-release-registry-entry",
-        "schema_version": 1,
         "bot": "bot-a",
         "pending": None,
         "active": {"candidate_digest": active_digest, "activated_at": "2026-01-01T00:00:00Z"},

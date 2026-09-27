@@ -765,8 +765,8 @@ def test_the_config_the_guide_shows_is_one_the_loader_accepts() -> None:
         page = _pages(locale).get("configuration", "")
         assert page, f"{locale} 설정 장이 없다"
         for block in re.findall(r"```jsonc\n(.*?)```", page, re.S):
-            # `schema_version`이 없는 것은 한 절을 떼어 보여주는 조각이다.
-            if '"schema_version"' not in block:
+            # `account`와 `strategies`가 함께 없는 것은 한 절을 떼어 보여주는 조각이다.
+            if '"account"' not in block or '"strategies"' not in block:
                 continue
             load_backtest_spec(block)
             checked += 1

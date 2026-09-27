@@ -124,7 +124,7 @@ class StrategyDecreaseAdmission:
         document = await self._state_store.get_kv(_STATE_KEY)
         if document is None:
             return
-        if not isinstance(document, dict) or document.get("version") != 1:
+        if not isinstance(document, dict):
             raise ValueError("unsupported strategy decrease admission state")
         rows = document.get("deferred", [])
         if not isinstance(rows, list):
@@ -329,7 +329,6 @@ class StrategyDecreaseAdmission:
         await self._state_store.set_kv(
             _STATE_KEY,
             {
-                "version": 1,
                 "deferred": [
                     {
                         "intent": _intent_to_dict(deferred.intent),

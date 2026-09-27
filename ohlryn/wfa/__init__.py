@@ -16,8 +16,6 @@ from ohlryn.wfa.fitness import (
     unscorable,
 )
 from ohlryn.wfa.schedule import (
-    SCHEDULE_SCHEMA_VERSION,
-    WITNESS_SCHEMA_VERSION,
     SearchDiagnostics,
     build_schedule,
     build_witness,
@@ -39,7 +37,6 @@ from ohlryn.wfa.space import (
     expand,
 )
 from ohlryn.wfa.windows import (
-    WALK_FORWARD_WINDOWS_SCHEMA_VERSION,
     WalkForwardWindow,
     WalkForwardWindowSpec,
     generate_windows,
@@ -49,10 +46,7 @@ from ohlryn.wfa.windows import (
 __all__ = [
     "CONFIDENCE_SAMPLE_CAP",
     "DEFAULT_CHUNK_SIZE",
-    "SCHEDULE_SCHEMA_VERSION",
-    "WITNESS_SCHEMA_VERSION",
     "STANDARD_FITNESS",
-    "WALK_FORWARD_WINDOWS_SCHEMA_VERSION",
     "FitnessFunction",
     "FitnessObservation",
     "FitnessScore",

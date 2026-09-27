@@ -841,3 +841,14 @@ async def test_opposing_strategies_reserve_only_their_own_ownership(tmp_path) ->
     assert all(order["reduce_only"] is False for order in venue.created)
     assert venue.queries == []
     store.close()
+
+
+async def test_deferred_state_saved_with_the_old_version_key_restores() -> None:
+    from unittest.mock import AsyncMock, MagicMock
+
+    from ohlryn.application.live.decrease_admission import StrategyDecreaseAdmission
+
+    store = MagicMock()
+    store.get_kv = AsyncMock(return_value={"version": 1, "deferred": []})
+    admission = StrategyDecreaseAdmission(MagicMock(), MagicMock(), MagicMock(), state_store=store)
+    await admission.restore()

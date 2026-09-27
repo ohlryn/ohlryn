@@ -45,7 +45,6 @@ def _candidate_for(capsule_directory: Path, tmp_path: Path) -> dict:
     return seal(
         {
             "kind": "deployment-candidate",
-            "schema_version": 1,
             "capsule": capsule,
             "attestation": attestation_fixture(capsule),
         }
@@ -89,6 +88,26 @@ def test_publish_and_read_candidate_round_trips(tmp_path: Path) -> None:
 
     assert path == local_store.candidate_path(root, candidate["digest"])
     assert local_store.read_candidate(root, candidate["digest"]) == candidate
+
+
+def test_a_store_written_with_old_format_versions_still_reads(tmp_path: Path) -> None:
+    """이미 로컬 store에 쌓인 capsule·candidate는 schema_version을 품은 채 제 digest로 읽힌다."""
+
+    from test_deployment_contract import old_candidate_fixture
+
+    old = old_candidate_fixture()
+    root = tmp_path / "store"
+    capsule_directory = local_store.capsule_directory(root, old["capsule"]["digest"])
+    capsule_directory.mkdir(parents=True)
+    (capsule_directory / "capsule.json").write_text(json.dumps(old["capsule"]))
+    # As publish_candidate wrote it, without re-verifying through today's writer.
+    candidate_path = local_store.candidate_path(root, old["digest"])
+    candidate_path.parent.mkdir(parents=True)
+    candidate_path.write_text(json.dumps(old, indent=2, sort_keys=True) + "\n")
+
+    assert local_store.read_capsule(root, old["capsule"]["digest"]) == old["capsule"]
+    assert local_store.read_candidate(root, old["digest"]) == old
+    assert local_store.find_candidate_for_capsule(root, old["capsule"]["digest"]) == old
 
 
 def test_publish_candidate_twice_is_a_no_op(tmp_path: Path) -> None:

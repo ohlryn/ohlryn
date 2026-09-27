@@ -132,7 +132,6 @@ def test_prune_candidates_protects_a_remote_retained_rollback_candidate(
         {
             "bot-a": {
                 "kind": "installed-release-registry-entry",
-                "schema_version": 1,
                 "bot": "bot-a",
                 "pending": None,
                 "active": {
