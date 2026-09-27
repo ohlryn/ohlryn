@@ -11,11 +11,13 @@ import json
 from datetime import UTC, datetime
 
 import pytest
+from _bot_configs import bot
 
 from ohlryn.application.reference.producer import (
     ReferenceRefreshContext,
     assess_reference_producer,
     plan_reference_refresh,
+    refresh_bot,
 )
 
 
@@ -28,6 +30,29 @@ def _producer(strategy_revision: str = "strategy-a") -> dict:
     }
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     return {**payload, "fingerprint": hashlib.sha256(encoded.encode()).hexdigest()}
+
+
+def test_automatic_reference_refresh_refuses_a_source_without_public_approval(
+    tmp_path,
+) -> None:
+    document = bot()
+    document["data"]["exchange"] = "databento"
+    document["venue"]["exchange"] = "databento"
+    strategy_id = document["strategies"][0]["id"]
+    reference_dir = tmp_path / "reference"
+
+    outcomes = refresh_bot(
+        document,
+        "paid-source-bot",
+        reference_dir,
+        config_root=tmp_path,
+        as_of=datetime(2026, 9, 27, tzinfo=UTC),
+        producers={strategy_id: _producer()},
+    )
+
+    assert outcomes == {strategy_id: False}
+    failure = json.loads((reference_dir / f"{strategy_id}.failure.json").read_text())
+    assert "automatic acquisition refuses source 'databento'" in failure["reason"]
 
 
 def test_hourly_cadence_waits_for_grace_then_becomes_due() -> None:

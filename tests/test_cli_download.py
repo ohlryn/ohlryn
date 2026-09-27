@@ -26,6 +26,7 @@ from ohlryn.acquisition import (
     InstrumentSnapshot,
     UnavailableSegment,
 )
+from ohlryn.application.root import OHLRYN_ROOT_ENV
 from ohlryn.cli import main
 
 
@@ -142,6 +143,22 @@ def test_a_bare_day_is_read_as_its_first_instant_in_utc(calls) -> None:
     main(["download", "--pair", "BTC/USDT", "--timeframe", "1d", "--start", "2025-03-01"])
 
     assert recorded[0]["start"] == datetime(2025, 3, 1, tzinfo=UTC)
+
+
+def test_download_defaults_to_the_machine_root_data(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calls, instruments
+) -> None:
+    recorded, _ = calls
+    recorded_instruments, _ = instruments
+    root = tmp_path / "ohlryn"
+    monkeypatch.setenv(OHLRYN_ROOT_ENV, str(root))
+
+    assert (
+        main(["download", "--pair", "BTC/USDT", "--timeframe", "1d", "--start", "2025-03-01"]) == 0
+    )
+
+    assert recorded[0]["data_dir"] == root / "data"
+    assert recorded_instruments[0]["data_dir"] == root / "data"
 
 
 def test_an_explicit_timestamp_has_to_state_utc(calls, capsys) -> None:

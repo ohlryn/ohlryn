@@ -82,6 +82,8 @@ def test_wheel_declares_dataframe_dependency_and_external_cwd_preserves_identity
             str(fixture / "config.jsonc"),
             "--output",
             str(output),
+            "--data",
+            str(fixture / "data"),
             "--run-id",
             "example-run",
             "--created-at",

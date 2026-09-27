@@ -1,8 +1,15 @@
 # 데이터 준비
 
-백테스트 전에 가격 파일을 config 옆 `data/` 디렉터리 아래에 두세요. 종목과 시간 단위마다 파일 하나를
-사용합니다. 암호화폐는 **feather**, 주식은 **parquet** 형식입니다.
-한 번의 실행에서는 `--data`로 그 디렉터리를 덮어쓸 수 있습니다.
+Ohlryn은 어느 config checkout이나 worktree에서 실행해도 같은 기계 단위 저장소를
+사용합니다. 로컬 기본값은 `~/.local/share/ohlryn/data`, 서버 기본값은
+`/var/lib/ohlryn/data`입니다. 절대 경로인 `OHLRYN_ROOT` 환경 변수로 전체 루트를
+옮기거나, 한 명령에서만 `--data`로 데이터 디렉터리를 덮어쓸 수 있습니다. 종목과
+시간 단위마다 파일 하나를 사용합니다. 암호화폐는 **feather**, 주식은 **parquet**
+형식입니다.
+
+같은 로컬 루트가 `candidates/`와 `deploy-records/`도 소유합니다. 서버에서는 여기서
+`runtime/`, `reference/`, 공유 `data/`를 유도합니다. Config 파일은 이 도구 소유
+레이아웃 밖에 있는 작성 입력으로 남습니다.
 
 Ohlryn은 파일 경로로 어떤 데이터인지 알아냅니다. 행만으로는 종목을 구분할 수 없습니다.
 경로는 `data.exchange`, 등록된 종목 ID, 전략의 시간 단위를 합쳐 만듭니다.

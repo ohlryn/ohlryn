@@ -52,7 +52,8 @@ uv pip install git+ssh://git@github.com/ohlryn/ohlryn
 From the repository directory, run:
 
 ```bash
-ohlryn backtest --config examples/guide-walkthrough/config.jsonc
+ohlryn backtest --config examples/guide-walkthrough/config.jsonc \
+  --data examples/guide-walkthrough/data
 ```
 
 Check that the output reports five trades and gives the artifact folder.
@@ -130,7 +131,8 @@ calculated values. Colors are used only at a terminal; `--plain` turns them off:
 | `plain` | Every metric in every set, one per line, with no derived or omitted metrics |
 
 ```bash
-ohlryn backtest --config examples/guide-walkthrough/config.jsonc --renderer plain
+ohlryn backtest --config examples/guide-walkthrough/config.jsonc \
+  --data examples/guide-walkthrough/data --renderer plain
 ```
 
 Progress messages, such as a reduced order size or a forced close, go to
@@ -144,6 +146,7 @@ repository's expected result. Success prints `IDENTICAL`:
 
 ```bash
 ohlryn backtest --config examples/guide-walkthrough/config.jsonc \
+  --data examples/guide-walkthrough/data \
   --run-id walkthrough --created-at 2026-07-01T00:00:00Z --output out
 
 diff -r out/walkthrough examples/guide-walkthrough/expected && echo IDENTICAL

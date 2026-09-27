@@ -41,6 +41,7 @@ from ohlryn.application.live.bot_config import (
 )
 from ohlryn.application.live.documents import require_exact_schema_version
 from ohlryn.application.live.errors import LiveConfigError
+from ohlryn.application.root import SERVER_DEFAULT_ROOT
 from ohlryn.config import parse_jsonc
 
 _TOP_LEVEL_FIELDS = frozenset({"schema_version", "servers", "bots"})
@@ -87,10 +88,10 @@ DEFAULT_OHLRYN_EXECUTABLE = "ohlryn"
 #: out*, a different thing, and not what this tree is.
 #:
 #: The one path an operator states. ``managed_root`` (materialized releases,
-#: dependency layers, the release registry) and ``reference_root``
-#: (reference-refresh artifacts) are both siblings derived from it --
-#: ``<root>/runtime`` and ``<root>/reference`` -- not two more paths to name.
-DEFAULT_ROOT = PurePosixPath("/var/lib/ohlryn")
+#: dependency layers, the release registry), ``reference_root`` (reference
+#: artifacts), and the shared market-data store are siblings derived from it:
+#: ``<root>/runtime``, ``<root>/reference``, and ``<root>/data``.
+DEFAULT_ROOT = PurePosixPath(SERVER_DEFAULT_ROOT)
 
 #: Levels this accepts. Spelled out rather than handed to ``logging`` by name,
 #: which would accept any string and leave a typo silently meaning WARNING.
@@ -132,6 +133,18 @@ class ServerSettings:
     #: data is not part of what a release manages, and the release GC never
     #: has reason to walk into it.
     reference_root: PurePosixPath
+
+    @property
+    def root(self) -> PurePosixPath:
+        """The single server root every derived directory belongs to."""
+
+        return self.managed_root.parent
+
+    @property
+    def data_root(self) -> PurePosixPath:
+        """The candle and funding store shared by every bot on this server."""
+
+        return self.root / "data"
 
 
 @dataclass(frozen=True, slots=True)
@@ -353,6 +366,19 @@ def _read_server(name: str, value: object) -> ServerSettings:
         if root is None
         else PurePosixPath(_text(root, f"deploy manifest servers.{name}.root"))
     )
+    if not resolved_root.is_absolute():
+        raise LiveConfigError(
+            f"deploy manifest servers.{name}.root must be an absolute path: {resolved_root}"
+        )
+    if resolved_root.parent == resolved_root:
+        raise LiveConfigError(
+            f"deploy manifest servers.{name}.root is the filesystem root; "
+            "state a directory below it"
+        )
+    if any(ord(character) < 32 or ord(character) == 127 for character in str(resolved_root)):
+        raise LiveConfigError(
+            f"deploy manifest servers.{name}.root must not contain control characters"
+        )
     return ServerSettings(
         name=name,
         host=_text(server.get("host"), f"deploy manifest servers.{name}.host"),

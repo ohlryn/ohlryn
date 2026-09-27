@@ -5,12 +5,18 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 
+import pandas as pd
 import pytest
 from test_deployment_contract import attestation_fixture, capsule_fixture
 
 import ohlryn.application.reference.host_service as host_service
+from ohlryn.acquisition import resolve_candle_destination
+from ohlryn.acquisition.coverage import ensure_candle_coverage
+from ohlryn.acquisition.result import CandleAcquisitionResult
+from ohlryn.acquisition.store import write_candles
 from ohlryn.application.reference.host_service import (
     due_bots,
     host_lock,
@@ -196,6 +202,96 @@ def _outcome(success: bool, state: str = "ok") -> dict[str, object]:
     return {"success": success, "state": state, "reason": state}
 
 
+def test_two_bots_share_one_host_candle_download_and_keep_references_separate(
+    tmp_path: Path,
+) -> None:
+    managed_root = tmp_path / "runtime"
+    reference_root = tmp_path / "reference"
+    data_root = tmp_path / "data"
+    _activate(managed_root, "bot-a")
+    _activate(managed_root, "bot-b")
+    downloads: list[tuple[datetime, datetime]] = []
+    pair = "BTC/USDT:USDT"
+    as_of = datetime(2026, 9, 21, 3, 15, tzinfo=UTC)
+
+    def download(*args, **kwargs):
+        downloads.append((kwargs["start"], kwargs["end"]))
+        path = resolve_candle_destination(pair, "1h", data_dir=data_root, venue="bybit")
+        dates = pd.date_range(kwargs["start"], kwargs["end"], freq="h")
+        frame = pd.DataFrame(
+            {
+                "date": dates,
+                "open": 1.0,
+                "high": 2.0,
+                "low": 0.5,
+                "close": 1.0,
+                "volume": 1.0,
+            }
+        )
+        write_candles(frame, path)
+        return CandleAcquisitionResult(path, frame, True)
+
+    def refresh(bot, references: Path, shared_data: Path):
+        assert shared_data == data_root
+        result = ensure_candle_coverage(
+            pair,
+            "1h",
+            data_dir=shared_data,
+            venue="bybit",
+            start=datetime(2026, 9, 21, 0, tzinfo=UTC),
+            as_of=as_of,
+            download=download,
+        )
+        bot_reference = references / bot.bot
+        bot_reference.mkdir(parents=True, exist_ok=True)
+        (bot_reference / "strategy.ref.json").write_text("{}", encoding="utf-8")
+        return {"strategy": _outcome(result.complete)}
+
+    outcomes = run_host_reference_refresh(
+        managed_root,
+        reference_root,
+        data_root,
+        lock_path=managed_root / "reference.lock",
+        refresh=refresh,
+    )
+
+    assert set(outcomes) == {"bot-a", "bot-b"}
+    assert downloads == [
+        (datetime(2026, 9, 21, 0, tzinfo=UTC), datetime(2026, 9, 21, 2, tzinfo=UTC))
+    ]
+    assert resolve_candle_destination(pair, "1h", data_dir=data_root, venue="bybit").is_file()
+    assert (reference_root / "bot-a" / "strategy.ref.json").is_file()
+    assert (reference_root / "bot-b" / "strategy.ref.json").is_file()
+    assert not list(reference_root.rglob("*.feather"))
+
+
+def test_release_refresh_receives_shared_data_separately_from_reference_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot = host_service.DueBot(
+        bot="bot-a",
+        candidate_digest="a" * 64,
+        capsule_digest="b" * 64,
+        document_names=("bot.jsonc",),
+        release_python=tmp_path / "runtime" / "releases" / ("b" * 64) / "bin" / "python",
+    )
+    reference_root = tmp_path / "reference"
+    data_root = tmp_path / "data"
+    captured: list[str] = []
+
+    def run(argv, **kwargs):
+        captured.extend(argv)
+        Path(argv[-1]).write_text("{}", encoding="utf-8")
+
+    monkeypatch.setattr(host_service.subprocess, "run", run)
+
+    assert host_service._refresh_via_release(bot, reference_root, data_root) == {}
+    assert captured[-2] == str(data_root.resolve())
+    assert "data_directory=Path(sys.argv[5])" in captured[2]
+    assert (reference_root / "bot-a").is_dir()
+    assert not (reference_root / "bot-a" / "data").exists()
+
+
 def test_run_host_reference_refresh_reports_every_failure_and_every_skip(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -215,7 +311,7 @@ def test_run_host_reference_refresh_reports_every_failure_and_every_skip(
         lambda level, message, **kwargs: notifications.append((level, message)),
     )
 
-    def fake_refresh(bot, reference_root):
+    def fake_refresh(bot, reference_root, data_root):
         if bot.bot == "bot-fails":
             raise ValueError("candle acquisition incomplete")
         if bot.bot == "bot-quiet":
@@ -223,7 +319,11 @@ def test_run_host_reference_refresh_reports_every_failure_and_every_skip(
         return {"strategy-1": _outcome(True, "SKIP_NOT_DUE")}
 
     outcomes = run_host_reference_refresh(
-        tmp_path, tmp_path / "refs", lock_path=tmp_path / "host.lock", refresh=fake_refresh
+        tmp_path,
+        tmp_path / "refs",
+        tmp_path / "data",
+        lock_path=tmp_path / "host.lock",
+        refresh=fake_refresh,
     )
 
     assert outcomes["bot-fails"] == {}
@@ -247,11 +347,15 @@ def test_a_partially_failed_bot_is_reported_but_does_not_stop_the_others(
         lambda level, message, **kwargs: notifications.append((level, message)),
     )
 
-    def fake_refresh(bot, reference_root):
+    def fake_refresh(bot, reference_root, data_root):
         return {"strategy-1": _outcome(True), "strategy-2": _outcome(False)}
 
     outcomes = run_host_reference_refresh(
-        tmp_path, tmp_path / "refs", lock_path=tmp_path / "host.lock", refresh=fake_refresh
+        tmp_path,
+        tmp_path / "refs",
+        tmp_path / "data",
+        lock_path=tmp_path / "host.lock",
+        refresh=fake_refresh,
     )
 
     assert outcomes["bot-a"] == {"strategy-1": _outcome(True), "strategy-2": _outcome(False)}
@@ -269,7 +373,7 @@ def test_no_due_bots_still_notifies_so_silence_never_means_it_never_ran(
     )
 
     outcomes = run_host_reference_refresh(
-        tmp_path, tmp_path / "refs", lock_path=tmp_path / "host.lock"
+        tmp_path, tmp_path / "refs", tmp_path / "data", lock_path=tmp_path / "host.lock"
     )
 
     assert outcomes == {}
@@ -288,7 +392,9 @@ def test_lock_contention_notifies_and_returns_cleanly_instead_of_raising(
     lock_path = tmp_path / "host.lock"
 
     with host_lock(lock_path):
-        outcomes = run_host_reference_refresh(tmp_path, tmp_path / "refs", lock_path=lock_path)
+        outcomes = run_host_reference_refresh(
+            tmp_path, tmp_path / "refs", tmp_path / "data", lock_path=lock_path
+        )
 
     assert outcomes == {}
     assert any(level == "warn" for level, _message in notifications)
@@ -310,11 +416,15 @@ def test_a_malformed_registry_entry_is_reported_and_the_rest_still_run(
         lambda level, message, **kwargs: notifications.append((level, message)),
     )
 
-    def fake_refresh(bot, reference_root):
+    def fake_refresh(bot, reference_root, data_root):
         return {"strategy-1": _outcome(True)}
 
     outcomes = run_host_reference_refresh(
-        tmp_path, tmp_path / "refs", lock_path=tmp_path / "host.lock", refresh=fake_refresh
+        tmp_path,
+        tmp_path / "refs",
+        tmp_path / "data",
+        lock_path=tmp_path / "host.lock",
+        refresh=fake_refresh,
     )
 
     assert outcomes == {"bot-good": {"strategy-1": _outcome(True)}}

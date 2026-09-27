@@ -325,6 +325,7 @@ def check_live_config(
 
     from ohlryn.application.live.config import load_live_run_config
     from ohlryn.application.live.errors import LiveApplicationError
+    from ohlryn.application.root import OhlrynRootError
     from ohlryn.config import SpecValidationError
 
     try:
@@ -336,7 +337,7 @@ def check_live_config(
         # refusal raised while rendering would otherwise escape as a traceback
         # from the one function that promises to answer with a report.
         lines = list(describe(composition))
-    except (LiveApplicationError, SpecValidationError) as exc:
+    except (LiveApplicationError, OhlrynRootError, SpecValidationError) as exc:
         return False, [f"config: {_display(path)}", f"  refused: {exc}"]
     return True, lines
 

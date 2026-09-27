@@ -317,7 +317,17 @@ def _refuse(
 
     captured = io.StringIO()
     with contextlib.redirect_stderr(captured), contextlib.redirect_stdout(io.StringIO()):
-        main(["backtest", "--config", str(config), "--output", str(tmp_path / "runs")])
+        main(
+            [
+                "backtest",
+                "--config",
+                str(config),
+                "--output",
+                str(tmp_path / "runs"),
+                "--data",
+                str(root / "data"),
+            ]
+        )
     return captured.getvalue()
 
 
@@ -492,6 +502,8 @@ def test_the_missing_series_refusal_the_guide_quotes_is_the_real_one(
                 str(root / "config.jsonc"),
                 "--output",
                 str(tmp_path / "runs"),
+                "--data",
+                str(root / "data"),
             ]
         )
 
@@ -538,6 +550,8 @@ def test_the_guide_shows_the_output_the_run_actually_prints(tmp_path, capsys) ->
                 str(_WALKTHROUGH / "config.jsonc"),
                 "--output",
                 str(tmp_path),
+                "--data",
+                str(_WALKTHROUGH / "data"),
                 "--run-id",
                 "walkthrough",
                 "--created-at",

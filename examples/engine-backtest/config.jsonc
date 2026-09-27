@@ -20,8 +20,8 @@
   "execution_policy": {"event_order": "candle_event_order_v1"},
   "mark_policy": "position_worst",
   "liquidation_policy": 0.005,
-  // The venue determines the stored market layout. Candles live in the
-  // document's `data/` directory; the run walks whatever files it holds.
+  // The venue determines the stored market layout. The CLI reads candles from
+  // <OHLRYN_ROOT>/data (or --data); the committed fixture is an explicit override.
   "data": {"exchange": "example-venue"},
   "workspace": {"source": "external", "path": "workspace"},
   "strategies": [{

@@ -1,8 +1,16 @@
 # Preparing data
 
-Before a backtest, put price files under the config's sibling `data/` directory.
-Use one file per instrument and timeframe: **feather for crypto, parquet for
-equities**. `--data` may override that directory for one run.
+Ohlryn keeps market data in one machine-wide store, independent of the config
+checkout or worktree that starts a run. Locally it defaults to
+`~/.local/share/ohlryn/data`; on a server it defaults to
+`/var/lib/ohlryn/data`. Set the absolute `OHLRYN_ROOT` environment variable to
+move the whole root, or pass `--data` to override only the data directory for
+one command. Use one file per instrument and timeframe: **feather for crypto,
+parquet for equities**.
+
+The same root also owns `candidates/` and `deploy-records/` locally. A server
+derives `runtime/`, `reference/`, and the shared `data/` store from it. Config
+files remain authored inputs outside this tool-owned layout.
 
 Ohlryn uses the file path to identify the data. The rows alone do not identify
 the instrument. The path combines `data.exchange`, the registered instrument ID,

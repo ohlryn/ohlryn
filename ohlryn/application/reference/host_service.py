@@ -191,6 +191,7 @@ def _summarize(bot: str, result: dict[str, dict[str, Any]]) -> None:
 def run_host_reference_refresh(
     managed_root: Path,
     reference_root: Path,
+    data_root: Path,
     *,
     lock_path: Path,
     refresh=None,
@@ -199,7 +200,10 @@ def run_host_reference_refresh(
 
     ``refresh`` is injected for tests (it would otherwise re-exec each bot's
     own release python and run ``ohlryn.application.reference.producer.
-    refresh_bot`` inside it); real callers leave it unset. Either way it
+    refresh_bot`` inside it); real callers leave it unset. Every bot writes
+    raw candles and funding into the same ``data_root`` while keeping its
+    generated reference artifacts under its own ``reference_root`` child.
+    Either way it
     returns one entry per strategy: ``{"success": bool, "state": str,
     "reason": str}`` -- enough detail to tell a skip from a success from a
     failure in the notify it feeds.
@@ -221,9 +225,9 @@ def run_host_reference_refresh(
             for bot in bots:
                 try:
                     result = (
-                        refresh(bot, reference_root)
+                        refresh(bot, reference_root, data_root)
                         if refresh is not None
-                        else _refresh_via_release(bot, reference_root)
+                        else _refresh_via_release(bot, reference_root, data_root)
                     )
                 except Exception as error:  # one bot's failure must not stop the rest
                     notify("error", f"reference refresh failed for {bot.bot}: {error}")
@@ -237,7 +241,9 @@ def run_host_reference_refresh(
     return outcomes
 
 
-def _refresh_via_release(bot: DueBot, reference_root: Path) -> dict[str, dict[str, Any]]:
+def _refresh_via_release(
+    bot: DueBot, reference_root: Path, data_root: Path
+) -> dict[str, dict[str, Any]]:
     """Re-execute the refresh inside the bot's own materialized release.
 
     Not this process's own interpreter: the release's isolated python is the
@@ -250,15 +256,14 @@ def _refresh_via_release(bot: DueBot, reference_root: Path) -> dict[str, dict[st
     result parsed from a stream that also holds print output is a result
     parsed from garbage the moment there is more than one strategy.
 
-    Its document's ``data.dir``, if relative, is rewritten to resolve under
-    ``reference_root`` rather than left to resolve under the release's own
-    payload directory. A release is immutable and content-verified at
-    materialize time; downloaded candle cache is neither of those things,
-    and it needs to survive the release it was fetched under being replaced
-    or garbage collected. ``workspace`` (the strategy source path) is left
-    alone -- for a source-roots capsule that source genuinely lives inside
-    this release's payload, and resolving it anywhere else would read the
-    wrong strategy entirely.
+    Candle and funding acquisition is always rewritten to the host's shared
+    ``data_root``. Reference artifacts alone live below ``reference_root``.
+    A release is immutable and content-verified at materialize time; both
+    stores need to survive the release being replaced, but candle history is
+    shared across bots while reference artifacts remain bot-scoped.
+    ``workspace`` (the strategy source path) is left alone -- for a
+    source-roots capsule that source genuinely lives inside this release's
+    payload, and resolving it anywhere else would read the wrong strategy.
     """
 
     reference_dir = reference_root / bot.bot
@@ -293,9 +298,6 @@ def _refresh_via_release(bot: DueBot, reference_root: Path) -> dict[str, dict[st
         "    document = {**config_doc, 'venue': live_doc['venue']}\n"
         "    if 'runtime' in live_doc:\n"
         "        document['runtime'] = live_doc['runtime']\n"
-        "data_dir = document.get('data', {}).get('dir')\n"
-        "if data_dir and not Path(data_dir).is_absolute():\n"
-        "    document = {**document, 'data': {**document['data'], 'dir': sys.argv[5]}}\n"
         "results = {}\n"
         "def _sink(result):\n"
         "    results[result.strategy_id] = {\n"
@@ -303,6 +305,7 @@ def _refresh_via_release(bot: DueBot, reference_root: Path) -> dict[str, dict[st
         "    }\n"
         "refresh_bot(\n"
         "    document, sys.argv[2], Path(sys.argv[3]), config_root=Path(sys.argv[4]),\n"
+        "    data_directory=Path(sys.argv[5]),\n"
         "    result_sink=_sink,\n"
         ")\n"
         "Path(sys.argv[6]).write_text(json.dumps(results))\n"
@@ -318,7 +321,7 @@ def _refresh_via_release(bot: DueBot, reference_root: Path) -> dict[str, dict[st
                 bot.bot,
                 str(reference_dir),
                 str(release / "payload"),
-                str((reference_dir / "data").resolve()),
+                str(data_root.resolve()),
                 str(output_path),
             ],
             check=True,

@@ -29,8 +29,8 @@
   "mark_policy": "position_worst",
   "liquidation_policy": 0.005,
 
-  // Candles live in this document's `data/` directory. The run window is left
-  // unstated, so the run walks whatever the files hold.
+  // The CLI reads candles from <OHLRYN_ROOT>/data (or --data). The committed
+  // fixture remains beside this document for explicit --data example runs.
   "data": {"exchange": "demo-venue"},
   "workspace": {"source": "external", "path": "workspace"},
 

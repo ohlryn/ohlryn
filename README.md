@@ -37,12 +37,14 @@ the first candle, so there is no reason to walk six months of them to find out.
 Run the committed example as-is:
 
 ```bash
-ohlryn backtest --config examples/engine-backtest/config.jsonc
+ohlryn backtest --config examples/engine-backtest/config.jsonc \
+  --data examples/engine-backtest/data
 ```
 
-No path overrides or strategy parameters are needed. The config points to its
-own candles and strategy workspace, and the run prints its summary and publishes
-an artifact. Start with the [configuration guide](docs/guide/configuration.md)
+The explicit `--data` reads the committed fixture; normal commands default to
+the shared `<OHLRYN_ROOT>/data` store. The config points to its strategy
+workspace, and the run prints its summary and publishes an artifact. Start with
+the [configuration guide](docs/guide/configuration.md)
 when creating your own run and [reading results](docs/guide/reading-results.md)
 when the first one finishes.
 

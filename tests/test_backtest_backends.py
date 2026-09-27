@@ -23,6 +23,8 @@ def test_explicit_python_preserves_the_committed_artifact(tmp_path, capsys):
                 str(EXAMPLE / "config.jsonc"),
                 "--output",
                 str(tmp_path),
+                "--data",
+                str(EXAMPLE / "data"),
                 "--run-id",
                 "example-run",
                 "--created-at",

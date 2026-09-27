@@ -45,6 +45,8 @@ def model(tmp_path_factory):
                 str(_EXAMPLES / "guide-walkthrough" / "config.jsonc"),
                 "--output",
                 str(output),
+                "--data",
+                str(_EXAMPLES / "guide-walkthrough" / "data"),
                 "--run-id",
                 "walkthrough",
                 "--created-at",
@@ -312,6 +314,8 @@ def test_the_cli_draws_with_the_renderer_it_was_given(tmp_path: Path, capsys) ->
                 str(_EXAMPLES / "guide-walkthrough" / "config.jsonc"),
                 "--output",
                 str(tmp_path),
+                "--data",
+                str(_EXAMPLES / "guide-walkthrough" / "data"),
                 "--renderer",
                 "plain",
             ]

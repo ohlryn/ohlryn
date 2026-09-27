@@ -36,6 +36,7 @@ from ohlryn.application.live.bot_config import (
 from ohlryn.application.live.errors import LiveConfigError
 from ohlryn.application.live.shared_config import SharedStrategyConfig, strategy_settings
 from ohlryn.application.live.stored_candles import LocalCandleStore
+from ohlryn.application.root import resolve_ohlryn_root
 from ohlryn.backtest.engine.market import MarketType
 
 
@@ -106,7 +107,7 @@ def load_live_run_config(
         runtime=read_runtime(live_document, live_root, runtime_directory),
         venue=read_venue(live_document),
         execution_policy=execution_policy,
-        candle_store=_candle_store(document.get("data"), root),
+        candle_store=_candle_store(document.get("data"), resolve_ohlryn_root("local").path),
         strategies=_strategies(
             document,
             root=root,
@@ -119,9 +120,10 @@ def load_live_run_config(
 def _candle_store(declared: object, root: Path) -> LocalCandleStore | None:
     """The store the document declares, or ``None`` when it declares none.
 
-    Both execution modes derive the location as ``<document root>/data`` and
+    Both execution modes derive the location as ``<OHLRYN_ROOT>/data`` and
     derive the market type from the exchange. The window remains owned by the
-    backtest half that walks it.
+    backtest half that walks it; the document's own directory is irrelevant to
+    this machine-wide cache.
     """
 
     if declared is None:

@@ -142,9 +142,10 @@ the storage location and market type instead of accepting duplicate settings.
 | `data.start` | no | ISO-8601 UTC string ending in `Z` | **Executed.** Inclusive run start. If omitted, derived from available files |
 | `data.end` | no | ISO-8601 UTC string ending in `Z` | **Executed.** Inclusive run end. If omitted, derived from available files; it must be after `start` |
 
-Candles are read from `<config directory>/data`. Exchange `us` derives the
-`stock` market type; every other exchange derives `crypto`. Authored `dir` and
-`market_type` fields are rejected.
+CLI runs read candles from `<OHLRYN_ROOT>/data`; the local default is
+`~/.local/share/ohlryn/data`, and `--data` overrides it for one run. Exchange
+`us` derives the `stock` market type; every other exchange derives `crypto`.
+Authored `dir` and `market_type` fields are rejected.
 
 The configured timeframe is not resampled. A matching stored frame must exist;
 see [Preparing data](guide/data.md).

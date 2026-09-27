@@ -51,7 +51,8 @@ uv pip install git+ssh://git@github.com/ohlryn/ohlryn
 저장소 폴더에서 다음 명령을 실행하세요.
 
 ```bash
-ohlryn backtest --config examples/guide-walkthrough/config.jsonc
+ohlryn backtest --config examples/guide-walkthrough/config.jsonc \
+  --data examples/guide-walkthrough/data
 ```
 
 거래 수가 5이고 결과 폴더가 표시되는지 확인하세요.
@@ -128,7 +129,8 @@ Time Range: 2026-01-01 00:00:00+00:00 ~ 2026-06-29 00:00:00+00:00
 | `plain` | 모든 묶음의 모든 지표를 한 줄에 하나씩 표시. 값을 추가로 계산하거나 생략하지 않음 |
 
 ```bash
-ohlryn backtest --config examples/guide-walkthrough/config.jsonc --renderer plain
+ohlryn backtest --config examples/guide-walkthrough/config.jsonc \
+  --data examples/guide-walkthrough/data --renderer plain
 ```
 
 주문 수량을 줄였거나 강제 청산했다는 진행 메시지는 진단 출력인 **stderr**로 갑니다.
@@ -142,6 +144,7 @@ ohlryn backtest --config examples/guide-walkthrough/config.jsonc --renderer plai
 
 ```bash
 ohlryn backtest --config examples/guide-walkthrough/config.jsonc \
+  --data examples/guide-walkthrough/data \
   --run-id walkthrough --created-at 2026-07-01T00:00:00Z --output out
 
 diff -r out/walkthrough examples/guide-walkthrough/expected && echo IDENTICAL

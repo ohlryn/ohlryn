@@ -246,8 +246,9 @@ ohlryn deploy --deploy ohlryn-deploy.jsonc --bot bot-a \
 
 That prints a short plan and does not contact the server. Read the bot, unit,
 release, bundle digest, verified run paths, and step order. A JSON receipt in
-`~/.local/state/ohlryn/deployments/` records the plan ID and exact bundle file
-hashes. Add `--show-commands` when you need every command. When it looks right:
+`<OHLRYN_ROOT>/deploy-records/` (locally
+`~/.local/share/ohlryn/deploy-records/`) records the plan ID and exact bundle
+file hashes. Add `--show-commands` when you need every command. When it looks right:
 
 ```bash
 ohlryn deploy --deploy ohlryn-deploy.jsonc --bot bot-a \
@@ -366,9 +367,11 @@ ssh ops@10.0.1.20 ohlryn reference refresh-host
 A server states at most one path, `root` (defaults to `/var/lib/ohlryn`, the
 same reasoning Docker keeps its own images and layers under
 `/var/lib/docker` rather than asking every host to decide) -- `managed_root`
-(materialized releases, wheels, the release registry) and `reference_root`
-(this refresh loop's own artifacts) are both derived from it, `<root>/runtime`
-and `<root>/reference`, not two more paths a manifest has to name. A server
+(materialized releases, wheels, the release registry), `reference_root`
+(this refresh loop's own artifacts), and the shared market-data store are all
+derived from it: `<root>/runtime`, `<root>/reference`, and `<root>/data`. Raw
+candles and funding stay only under `data`; per-bot reference artifacts stay
+under `reference`. A server
 whose disk layout genuinely differs states `"root": "/srv/ohlryn"` (say) once,
 and everything else follows; running `refresh-host` by hand with no manifest
 at hand takes `--root` the same way.

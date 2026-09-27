@@ -10,6 +10,15 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
+def _ohlryn_root_stays_out_of_the_real_home(tmp_path_factory, monkeypatch) -> None:
+    """Keep machine-owned caches and deploy records inside the test run."""
+
+    from ohlryn.application.root import OHLRYN_ROOT_ENV
+
+    monkeypatch.setenv(OHLRYN_ROOT_ENV, str(tmp_path_factory.mktemp("ohlryn-root")))
+
+
+@pytest.fixture(autouse=True)
 def _account_locks_stay_out_of_the_real_home(tmp_path_factory, monkeypatch) -> None:
     """Keep every account lock inside the test's own temporary tree.
 

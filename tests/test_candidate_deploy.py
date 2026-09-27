@@ -225,6 +225,19 @@ def test_candidate_unit_points_at_the_release_launcher_not_pythonpath(tmp_path: 
     assert "live-a.jsonc" in plan.unit_text
     assert "PYTHONPATH" not in plan.unit_text
     assert "ohlryn-deploy.jsonc" not in plan.unit_text
+    assert 'Environment="OHLRYN_ROOT=/srv/ohlryn"' in plan.unit_text
+    assert "ExecStart=/usr/bin/env OHLRYN_ROOT=/srv/ohlryn" in plan.unit_text
+
+
+def test_candidate_preflight_cannot_have_its_root_overridden_by_an_environment_file(
+    tmp_path: Path,
+) -> None:
+    plan = _plan(tmp_path)
+    doctor = next(
+        step for step in plan.steps if step.label == "assemble the new release without running it"
+    )
+
+    assert "env OHLRYN_ROOT=/srv/ohlryn" in doctor.argv[2]
 
 
 def test_candidate_plan_records_both_the_capsule_and_candidate_digest(tmp_path: Path) -> None:

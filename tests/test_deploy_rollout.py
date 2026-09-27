@@ -22,6 +22,7 @@ from _bot_configs import SERVING, bot, write_manifest, write_split_bot
 from ohlryn.application.live.deploy import load_deploy_manifest
 from ohlryn.application.live.errors import LiveConfigError
 from ohlryn.application.live.rollout import _verify_bundle, build_bundle, build_deploy_plan
+from ohlryn.application.root import OHLRYN_ROOT_ENV
 
 _SERVERS = {
     "server1": {
@@ -347,6 +348,8 @@ def test_the_check_uses_the_unit_user_and_environment_files(tmp_path: Path) -> N
     assert "--uid=ohlryn" in step.argv[2]
     assert "--property=EnvironmentFile=/etc/ohlryn/bot-a.env" in step.argv[2]
     assert "--property=EnvironmentFile=/etc/ohlryn/bot-a-console.env" in step.argv[2]
+    assert "--property=Environment=OHLRYN_ROOT=/var/lib/ohlryn" in step.argv[2]
+    assert " OHLRYN_ROOT=/var/lib/ohlryn " in step.argv[2]
     assert "/srv/ohlryn/venv/bin/ohlryn live doctor" in step.argv[2]
 
 
@@ -356,11 +359,13 @@ def test_the_unit_runs_the_release_and_nothing_else(tmp_path: Path) -> None:
     plan = _plan(tmp_path)
 
     assert (
-        f"ExecStart=/usr/bin/env PYTHONPATH={plan.release} /srv/ohlryn/venv/bin/ohlryn live run "
+        f"ExecStart=/usr/bin/env PYTHONPATH={plan.release} OHLRYN_ROOT=/var/lib/ohlryn "
+        f"/srv/ohlryn/venv/bin/ohlryn live run "
         f"--deploy {plan.release}/ohlryn-deploy.jsonc --bot bot-a" in plan.unit_text
     )
     assert "User=ohlryn" in plan.unit_text
     assert f"WorkingDirectory={plan.release}" in plan.unit_text
+    assert 'Environment="OHLRYN_ROOT=/var/lib/ohlryn"' in plan.unit_text
 
 
 def test_an_existing_ohlryn_bot_unit_is_the_one_deployed(tmp_path: Path) -> None:
@@ -633,6 +638,20 @@ def test_deploy_preview_is_concise_and_records_its_plan(tmp_path: Path, recorded
     assert receipt["completed_steps"] == []
     assert receipt["planned_steps"][-1] == "verify it is running"
     assert receipt["rollback_unit"] in output
+
+
+def test_deploy_receipt_defaults_to_the_machine_root(
+    tmp_path: Path, recorded, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ohlryn.cli import main
+
+    root = tmp_path / "ohlryn"
+    monkeypatch.setenv(OHLRYN_ROOT_ENV, str(root))
+
+    assert main(["deploy", "--deploy", str(_manifest(tmp_path)), "--bot", "bot-a"]) == 0
+
+    receipt = json.loads(next((root / "deploy-records").glob("*.json")).read_text())
+    assert receipt["status"] == "planned"
 
 
 def test_deploy_preview_records_a_managed_environment_without_its_values(

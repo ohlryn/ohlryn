@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from ohlryn.application.root import OHLRYN_ROOT_ENV
 from ohlryn.cli import main
 
 _EXAMPLES = Path(__file__).parents[1] / "examples"
@@ -55,13 +56,16 @@ def test_doctor_fails_when_a_reader_a_run_needs_is_missing(capsys, monkeypatch) 
     assert "pip install" in out
 
 
-def test_doctor_checks_a_config_without_running_it(tmp_path: Path, capsys) -> None:
+def test_doctor_checks_a_config_without_running_it(
+    tmp_path: Path, capsys, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """실행 전에 거부될 것은 실행 없이 물어볼 수 있어야 한다.
 
     이 명령이 생기기 전에는 6개월치 백테스트를 다 돌린 뒤에야 오타 하나로
     거부당하는지 알 수 있었다.
     """
     walkthrough = _EXAMPLES / "guide-walkthrough"
+    monkeypatch.setenv(OHLRYN_ROOT_ENV, str(walkthrough))
 
     assert main(["doctor", "--config", str(walkthrough / "config.jsonc")]) == 0
 
@@ -76,7 +80,7 @@ def test_doctor_checks_a_config_without_running_it(tmp_path: Path, capsys) -> No
 
 
 def test_doctor_names_the_candle_file_a_config_points_at_but_does_not_have(
-    tmp_path: Path, capsys
+    tmp_path: Path, capsys, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """경로는 venue·종목 id·timeframe 셋으로 조립된다.
 
@@ -84,6 +88,7 @@ def test_doctor_names_the_candle_file_a_config_points_at_but_does_not_have(
     엔진이 무엇을 열려 했는지 보여주는 것뿐이다.
     """
     config = _walkthrough_config(tmp_path, lambda document: _retime(document, "4h"))
+    monkeypatch.setenv(OHLRYN_ROOT_ENV, str(config.parent))
 
     assert main(["doctor", "--config", str(config)]) == 1
 
@@ -93,11 +98,14 @@ def test_doctor_names_the_candle_file_a_config_points_at_but_does_not_have(
     assert "status: error" in out
 
 
-def test_doctor_reports_a_refusal_the_run_would_have_reached(tmp_path: Path, capsys) -> None:
+def test_doctor_reports_a_refusal_the_run_would_have_reached(
+    tmp_path: Path, capsys, monkeypatch: pytest.MonkeyPatch
+) -> None:
     config = _walkthrough_config(
         tmp_path,
         lambda document: document["strategies"][0].update(strategy_params={"fast_ma": 10}),
     )
+    monkeypatch.setenv(OHLRYN_ROOT_ENV, str(config.parent))
 
     assert main(["doctor", "--config", str(config)]) == 1
 
@@ -143,6 +151,8 @@ def test_backtest_publishes_the_committed_example(example: str, tmp_path: Path, 
             str(root / "config.jsonc"),
             "--output",
             str(tmp_path),
+            "--data",
+            str(root / "data"),
             "--run-id",
             run_id,
             "--created-at",
@@ -158,6 +168,25 @@ def test_backtest_publishes_the_committed_example(example: str, tmp_path: Path, 
     assert (published / "manifest.json").read_bytes() == (expected / "manifest.json").read_bytes()
     for name in ("trades.jsonl", "equity.parquet", "costs.jsonl", "liquidations.jsonl"):
         assert (published / "data" / name).read_bytes() == (expected / "data" / name).read_bytes()
+
+
+def test_backtest_reads_the_machine_root_data_not_the_config_checkout(
+    tmp_path: Path, capsys, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+
+    config = _walkthrough_config(tmp_path, lambda _document: None)
+    config_data = config.parent / "data"
+    shared_root = tmp_path / "ohlryn"
+    shutil.copytree(config_data, shared_root / "data")
+    shutil.rmtree(config_data)
+    monkeypatch.setenv(OHLRYN_ROOT_ENV, str(shared_root))
+
+    exit_code = main(
+        ["backtest", "--config", str(config), "--output", str(tmp_path / "runs"), "--no-report"]
+    )
+
+    assert exit_code == 0, capsys.readouterr().err
 
 
 def test_the_walkthrough_data_is_what_its_generator_writes(tmp_path: Path) -> None:
@@ -204,7 +233,17 @@ def test_a_refused_capability_is_reported_as_an_error_not_a_traceback(
         source=_STRATEGY_USING_AN_UNSUPPORTED_CALLBACK,
     )
 
-    exit_code = main(["backtest", "--config", str(config), "--output", str(tmp_path / "runs")])
+    exit_code = main(
+        [
+            "backtest",
+            "--config",
+            str(config),
+            "--output",
+            str(tmp_path / "runs"),
+            "--data",
+            str(config.parent / "data"),
+        ]
+    )
 
     assert exit_code == 2
     captured = capsys.readouterr()
@@ -236,7 +275,17 @@ def test_a_broken_schedule_is_reported_as_an_error_not_a_traceback(tmp_path: Pat
         },
     )
 
-    exit_code = main(["backtest", "--config", str(config), "--output", str(tmp_path / "runs")])
+    exit_code = main(
+        [
+            "backtest",
+            "--config",
+            str(config),
+            "--output",
+            str(tmp_path / "runs"),
+            "--data",
+            str(config.parent / "data"),
+        ]
+    )
 
     assert exit_code == 2
     captured = capsys.readouterr()
@@ -256,7 +305,20 @@ def test_engine_diagnostics_stay_off_the_machine_readable_stream(tmp_path: Path,
         account_cash=10,
     )
 
-    assert main(["backtest", "--config", str(config), "--output", str(tmp_path / "runs")]) == 0
+    assert (
+        main(
+            [
+                "backtest",
+                "--config",
+                str(config),
+                "--output",
+                str(tmp_path / "runs"),
+                "--data",
+                str(config.parent / "data"),
+            ]
+        )
+        == 0
+    )
 
     captured = capsys.readouterr()
     identity = captured.out.splitlines()[:3]
@@ -276,6 +338,8 @@ def test_a_finished_run_prints_how_it_did(tmp_path: Path, capsys) -> None:
                 str(_EXAMPLES / "guide-walkthrough" / "config.jsonc"),
                 "--output",
                 str(tmp_path),
+                "--data",
+                str(_EXAMPLES / "guide-walkthrough" / "data"),
                 "--run-id",
                 "walkthrough",
                 "--created-at",
@@ -321,6 +385,8 @@ def test_a_named_metric_set_prints_in_full_beside_the_summary(tmp_path: Path, ca
                 str(_EXAMPLES / "guide-walkthrough" / "config.jsonc"),
                 "--output",
                 str(tmp_path),
+                "--data",
+                str(_EXAMPLES / "guide-walkthrough" / "data"),
                 "--report",
                 "gross-attribution",
             ]
@@ -348,6 +414,8 @@ def test_a_run_can_publish_without_printing_a_metric_set(tmp_path: Path, capsys)
                 str(_EXAMPLE / "config.jsonc"),
                 "--output",
                 str(tmp_path),
+                "--data",
+                str(_EXAMPLE / "data"),
                 "--no-report",
             ]
         )
@@ -368,6 +436,8 @@ def test_an_unbuildable_metric_set_does_not_fail_a_finished_run(tmp_path: Path, 
             str(_EXAMPLE / "config.jsonc"),
             "--output",
             str(tmp_path),
+            "--data",
+            str(_EXAMPLE / "data"),
             "--report",
             "nope",
         ]
@@ -473,6 +543,8 @@ def _publish_example(tmp_path: Path) -> None:
                 str(_EXAMPLE / "config.jsonc"),
                 "--output",
                 str(tmp_path),
+                "--data",
+                str(_EXAMPLE / "data"),
                 "--run-id",
                 "example-run",
                 "--created-at",

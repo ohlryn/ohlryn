@@ -11,6 +11,7 @@ from _bot_configs import bot, write_bot
 
 from ohlryn.application.live.config import load_live_run_config
 from ohlryn.application.live.errors import LiveConfigError
+from ohlryn.application.root import OHLRYN_ROOT_ENV
 from ohlryn.backtest.engine.assembly import build_engine
 from ohlryn.backtest.spec import BacktestSpec
 from ohlryn.config import SpecValidationError, load_backtest_spec, parse_jsonc
@@ -65,7 +66,11 @@ def test_new_strategy_document_preserves_the_verified_backtest() -> None:
     pd.testing.assert_frame_equal(converted_equity, previous_equity)
 
 
-def test_live_run_reads_the_nested_live_block_and_root_data_store(tmp_path: Path) -> None:
+def test_live_run_reads_the_nested_live_block_and_root_data_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ohlryn_root = tmp_path / "ohlryn"
+    monkeypatch.setenv(OHLRYN_ROOT_ENV, str(ohlryn_root))
     config = load_live_run_config(write_bot(tmp_path, _new_bot_document()))
 
     strategy = config.strategies[0]
@@ -76,7 +81,7 @@ def test_live_run_reads_the_nested_live_block_and_root_data_store(tmp_path: Path
     assert strategy.take_profit_placement == "both"
     assert strategy.entry_lead_seconds == 7
     assert config.candle_store is not None
-    assert config.candle_store.directory == (tmp_path / "data").resolve()
+    assert config.candle_store.directory == ohlryn_root / "data"
     assert config.candle_store.market_type.value == "crypto"
 
 

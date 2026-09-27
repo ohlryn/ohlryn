@@ -52,6 +52,10 @@ from ohlryn.strategy import IStrategy, StrategyLoader, WorkspaceStrategySource
 
 REFERENCE_REFRESH_GRACE = timedelta(minutes=5)
 REFERENCE_PRODUCER_SCHEMA_VERSION = 1
+# Automatic host refresh is unattended. Only sources whose public, unauthenticated
+# acquisition contract is implemented here may be contacted without a person
+# approving cost and credentials first.
+_AUTOMATIC_ACQUISITION_SOURCES = frozenset({"binance", "bybit"})
 
 __all__ = [
     "REFERENCE_PRODUCER_SCHEMA_VERSION",
@@ -368,12 +372,25 @@ def _acquire_funding(pair, *, venue, start, end, data_dir, as_of):
     )
 
 
+def _refuse_automatic_acquisition(source: str):
+    allowed = ", ".join(sorted(_AUTOMATIC_ACQUISITION_SOURCES))
+
+    def refuse(*_args, **_kwargs):
+        raise ValueError(
+            f"automatic acquisition refuses source {source!r}; "
+            f"only approved public sources are automatic ({allowed})"
+        )
+
+    return refuse
+
+
 def refresh_bot(
     document: dict,
     runtime_id: str,
     reference_dir: Path,
     *,
     config_root: Path,
+    data_directory: Path | None = None,
     as_of: datetime | None = None,
     run=None,
     funding=None,
@@ -446,12 +463,28 @@ def refresh_bot(
             venue = document["venue"]["exchange"]
             if native["data"]["exchange"] != venue:
                 raise ValueError("bot-data-venue-mismatch")
-            data_dir = Path(native["data"].get("dir", "data"))
-            if not data_dir.is_absolute():
-                data_dir = config_root / data_dir
+            candle_download = (
+                None
+                if venue in _AUTOMATIC_ACQUISITION_SOURCES
+                else _refuse_automatic_acquisition(venue)
+            )
+            strategy_funding_download = (
+                funding_download
+                if venue in _AUTOMATIC_ACQUISITION_SOURCES
+                else _refuse_automatic_acquisition(venue)
+            )
+            resolved_data_dir = (
+                Path(data_directory)
+                if data_directory is not None
+                else Path(native["data"].get("dir", "data"))
+            )
+            if not resolved_data_dir.is_absolute():
+                resolved_data_dir = config_root / resolved_data_dir
             universe = None
             if "instrument_universe" in strategy:
-                universe = historical_cohort(data_dir, venue, strategy["instrument_universe"])
+                universe = historical_cohort(
+                    resolved_data_dir, venue, strategy["instrument_universe"]
+                )
                 pairs = sorted(set(universe["active"]) | set(universe["delisted"]))
                 registry = {
                     item if isinstance(item, str) else item["id"]: item
@@ -478,7 +511,7 @@ def refresh_bot(
                     end = moment
                     if retired:
                         path = resolve_candle_destination(
-                            pair, timeframe, data_dir=data_dir, venue=venue
+                            pair, timeframe, data_dir=resolved_data_dir, venue=venue
                         )
                         stored = read_stored_candles(path)
                         if stored.empty:
@@ -489,7 +522,12 @@ def refresh_bot(
                         if end > moment:
                             raise ValueError("historical candle boundary is in future")
                     result = ensure_candle_coverage(
-                        pair, timeframe, data_dir=data_dir, venue=venue, as_of=end
+                        pair,
+                        timeframe,
+                        data_dir=resolved_data_dir,
+                        venue=venue,
+                        as_of=end,
+                        download=candle_download,
                     )
                     if not result.complete:
                         raise ValueError(
@@ -536,14 +574,14 @@ def refresh_bot(
                     if ":" not in pair:
                         continue
                     observed_through = min(moment, pair_ends[pair])
-                    key = (venue, pair, starts[pair], observed_through, data_dir)
+                    key = (venue, pair, starts[pair], observed_through, resolved_data_dir)
                     if key not in funding_cache:
-                        funding_cache[key] = funding_download(
+                        funding_cache[key] = strategy_funding_download(
                             pair,
                             venue=venue,
                             start=starts[pair],
                             end=observed_through,
-                            data_dir=data_dir,
+                            data_dir=resolved_data_dir,
                             as_of=moment,
                         )
                     result = funding_cache[key]
@@ -614,7 +652,7 @@ def refresh_bot(
                 execution = execute_reference(
                     spec,
                     config_root=config_root,
-                    data_dir=data_dir,
+                    data_dir=resolved_data_dir,
                     producer=producer,
                     current=current_artifact,
                     reference_path=reference_path,
@@ -623,7 +661,7 @@ def refresh_bot(
                     write=atomic_json,
                 )
             else:
-                trades, equity, mdd = run(spec, config_root=config_root, data_dir=data_dir)
+                trades, equity, mdd = run(spec, config_root=config_root, data_dir=resolved_data_dir)
                 execution = ReferenceExecution(trades, equity, mdd, reason=plan.reason)
             trades, equity, mdd = execution.trades, execution.equity, execution.mdd
             published_at = current_time()

@@ -168,7 +168,8 @@ Ohlryn does not rescale their weights to add up to one.
 ## Where the inputs live
 
 `workspace.path` is relative to the config file's folder. Candle data defaults
-to its sibling `data/` folder. To use other input locations for a run, pass:
+to `<OHLRYN_ROOT>/data` (`~/.local/share/ohlryn/data` locally), so separate
+checkouts reuse one store. To use other input locations for a run, pass:
 
 ```bash
 ohlryn backtest --config path/to/config.jsonc \

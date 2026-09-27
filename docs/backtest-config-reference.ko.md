@@ -136,8 +136,10 @@ Rate는 소수 비율입니다. `0.0006`은 6 bp입니다. 비활성 component�
 | `data.start` | 아니요 | `Z`로 끝나는 ISO-8601 UTC 문자열 | **실행 반영.** Inclusive run 시작점. 생략하면 파일 범위에서 유도합니다 |
 | `data.end` | 아니요 | `Z`로 끝나는 ISO-8601 UTC 문자열 | **실행 반영.** Inclusive run 종료점. 생략하면 파일 범위에서 유도하며 `start`보다 뒤여야 합니다 |
 
-Candle은 `<config 디렉터리>/data`에서 읽습니다. `exchange`가 `us`이면 `stock`, 그 외에는
-`crypto` market type을 유도합니다. 작성된 `dir`와 `market_type` field는 거절합니다.
+CLI 런은 `<OHLRYN_ROOT>/data`에서 Candle을 읽습니다. 로컬 기본값은
+`~/.local/share/ohlryn/data`이고 한 번의 실행은 `--data`로 덮어쓸 수 있습니다.
+`exchange`가 `us`이면 `stock`, 그 외에는 `crypto` market type을 유도합니다.
+작성된 `dir`와 `market_type` field는 거절합니다.
 
 설정 timeframe은 resample하지 않습니다. 일치하는 저장 frame이 있어야 합니다.
 [데이터 준비](guide/data.md)를 참고하세요.

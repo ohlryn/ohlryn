@@ -350,9 +350,10 @@ def build_parser() -> argparse.ArgumentParser:
     deploy.add_argument(
         "--receipt-dir",
         type=Path,
-        default=Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state"))
-        / "ohlryn/deployments",
-        help="Directory for JSON plan and deployment receipts.",
+        help=(
+            "Directory for JSON plan and deployment receipts. "
+            "Defaults to <OHLRYN_ROOT>/deploy-records."
+        ),
     )
     deploy.add_argument(
         "--yes",
@@ -387,9 +388,10 @@ def build_parser() -> argparse.ArgumentParser:
     rollback.add_argument(
         "--receipt-dir",
         type=Path,
-        default=Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state"))
-        / "ohlryn/deployments",
-        help="Directory for JSON plan and deployment receipts.",
+        help=(
+            "Directory for JSON plan and deployment receipts. "
+            "Defaults to <OHLRYN_ROOT>/deploy-records."
+        ),
     )
     rollback.add_argument(
         "--yes",
@@ -451,8 +453,9 @@ def build_parser() -> argparse.ArgumentParser:
     refresh_host.add_argument(
         "--root",
         type=Path,
-        help=f"Defaults to {DEFAULT_ROOT}. managed_root/reference_root are "
-        "<root>/runtime and <root>/reference -- not separate flags.",
+        help=f"Overrides OHLRYN_ROOT (server default {DEFAULT_ROOT}). "
+        "managed_root/reference_root/data_root are <root>/runtime, "
+        "<root>/reference, and <root>/data -- not separate flags.",
     )
     refresh_host.add_argument(
         "--lock",
@@ -468,7 +471,7 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Renders one oneshot service unit (runs refresh-host once) and one "
             "timer unit (fires it on a schedule), ships both to the named "
-            "server over ssh and enables the timer. managed_root/reference_root "
+            "server over ssh and enables the timer. managed_root/reference_root/data_root "
             "come from the server's own manifest entry, not a flag -- one place "
             "names them, for this and for every other command that reads them. "
             "Reinstalling with a new --interval updates the schedule in place. "
@@ -543,8 +546,7 @@ def build_parser() -> argparse.ArgumentParser:
     download.add_argument(
         "--data",
         type=Path,
-        default=Path("data"),
-        help="Candle directory to write into. Defaults to ./data.",
+        help="Candle directory to write into. Defaults to <OHLRYN_ROOT>/data.",
     )
     download.add_argument(
         "--source",
@@ -622,8 +624,7 @@ def build_parser() -> argparse.ArgumentParser:
     macro.add_argument(
         "--data",
         type=Path,
-        default=Path("data"),
-        help="Data directory to write into. Defaults to ./data.",
+        help="Data directory to write into. Defaults to <OHLRYN_ROOT>/data.",
     )
     macro.add_argument(
         "--backfill",
@@ -866,6 +867,7 @@ def run_live_run_command(args: argparse.Namespace) -> int:
     import asyncio
 
     from ohlryn.application.live.runner import run_live_application
+    from ohlryn.application.root import OhlrynRootError
 
     # Narration starts here so a config that does not resolve is still heard.
     # Once the config is read the run installs its own logging over this, which
@@ -884,7 +886,7 @@ def run_live_run_command(args: argparse.Namespace) -> int:
                 max_ticks=args.max_ticks,
             )
         )
-    except _live_boundary_errors() as exc:
+    except _live_boundary_errors() + (OhlrynRootError,) as exc:
         print(f"live error: {exc}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:  # pragma: no cover - delivered by the terminal
@@ -1022,15 +1024,17 @@ def _check_config(path: Path) -> bool:
     for before: the only way to find out was to run the backtest.
     """
 
+    from ohlryn.application.root import OhlrynRootError, resolve_ohlryn_root
     from ohlryn.backtest.engine.assembly import build_engine
 
     _route_diagnostics_to_stderr()
     print(f"config: {path}")
     try:
         spec = _load_spec(path)
-        located = _report_declared_inputs(spec, path.parent.resolve())
-        engine = build_engine(spec, config_root=path.parent.resolve())
-    except _boundary_errors() as exc:
+        data_dir = resolve_ohlryn_root("local").data
+        located = _report_declared_inputs(spec, data_dir)
+        engine = build_engine(spec, config_root=path.parent.resolve(), data_dir=data_dir)
+    except _boundary_errors() + (OhlrynRootError,) as exc:
         print(f"  refused: {exc}")
         return False
 
@@ -1041,7 +1045,7 @@ def _check_config(path: Path) -> bool:
     return True
 
 
-def _report_declared_inputs(spec: object, config_root: Path) -> bool:
+def _report_declared_inputs(spec: object, data_dir: Path) -> bool:
     """Print each strategy and the candle file its instruments resolve to.
 
     The path is assembled from the venue, the instrument id and the strategy's
@@ -1053,7 +1057,6 @@ def _report_declared_inputs(spec: object, config_root: Path) -> bool:
     from ohlryn.backtest.engine.data import resolve_data_file
 
     data = dict(spec.data)  # type: ignore[attr-defined]
-    data_dir = (config_root / str(data.get("dir", "."))).resolve()
     exchange = str(data.get("exchange", ""))
     market_type = str(data.get("market_type", ""))
 
@@ -1208,6 +1211,7 @@ def _run_allocation_backtest(args: argparse.Namespace, document: dict) -> int:
 
 
 def run_backtest_command(args: argparse.Namespace) -> int:
+    from ohlryn.application.root import OhlrynRootError, resolve_ohlryn_root
     from ohlryn.backtest.allocation.run import is_allocation_document
     from ohlryn.backtest.backends import run_backtest
     from ohlryn.config import parse_jsonc
@@ -1238,17 +1242,18 @@ def run_backtest_command(args: argparse.Namespace) -> int:
     try:
         spec = _load_spec(args.config)
         created_at = None if args.created_at is None else _parse_utc_timestamp(args.created_at)
+        data_dir = args.data or resolve_ohlryn_root("local").data
         publication = run_backtest(
             spec,
             config_root=args.config.parent.resolve(),
-            data_dir=args.data,
+            data_dir=data_dir,
             workspace_path=args.workspace,
             engine=args.engine,
             output_root=args.output if args.output is not None else Path("runs"),
             run_id=args.run_id,
             created_at=created_at,
         )
-    except _boundary_errors() as exc:
+    except _boundary_errors() + (OhlrynRootError,) as exc:
         print(f"backtest error: {exc}", file=sys.stderr)
         return 2
     print(f"run_id: {publication.artifact.manifest.run_id}")
@@ -1371,6 +1376,7 @@ def run_deploy_command(args: argparse.Namespace) -> int:
         save_deploy_receipt,
     )
     from ohlryn.application.live.rollout import build_deploy_plan
+    from ohlryn.application.root import resolve_ohlryn_root
 
     _route_diagnostics_to_stderr()
     try:
@@ -1390,7 +1396,8 @@ def run_deploy_command(args: argparse.Namespace) -> int:
     comparison = candidate_comparison(manifest, plan)
 
     try:
-        receipt_path, receipt = create_deploy_receipt(args.receipt_dir, manifest, plan)
+        receipt_root = args.receipt_dir or resolve_ohlryn_root("local").deploy_records
+        receipt_path, receipt = create_deploy_receipt(receipt_root, manifest, plan)
     except (OSError, ValueError, UnicodeError) as exc:
         print(f"deploy error: cannot write plan receipt: {exc}", file=sys.stderr)
         return 2
@@ -1505,6 +1512,7 @@ def run_rollback_command(args: argparse.Namespace) -> int:
     from ohlryn.application.live.deploy import load_deploy_manifest
     from ohlryn.application.live.deploy_receipt import create_deploy_receipt, save_deploy_receipt
     from ohlryn.application.live.rollout import build_rollback_plan
+    from ohlryn.application.root import resolve_ohlryn_root
 
     _route_diagnostics_to_stderr()
     try:
@@ -1515,7 +1523,8 @@ def run_rollback_command(args: argparse.Namespace) -> int:
         return 2
 
     try:
-        receipt_path, receipt = create_deploy_receipt(args.receipt_dir, manifest, plan)
+        receipt_root = args.receipt_dir or resolve_ohlryn_root("local").deploy_records
+        receipt_path, receipt = create_deploy_receipt(receipt_root, manifest, plan)
     except (OSError, ValueError, UnicodeError) as exc:
         print(f"rollback error: cannot write plan receipt: {exc}", file=sys.stderr)
         return 2
@@ -1736,17 +1745,23 @@ def run_reference_refresh_host_command(args: argparse.Namespace) -> int:
     already follow.
     """
 
-    from ohlryn.application.live.deploy import DEFAULT_ROOT
     from ohlryn.application.reference.host_service import run_host_reference_refresh
+    from ohlryn.application.root import OhlrynRootError, resolve_ohlryn_root
 
-    # managed_root/reference_root/lock_path all derived from --root alone,
-    # matching load_deploy_manifest's own derivation for a server that names
-    # no root explicitly -- one path to state, not three.
-    root = args.root or Path(str(DEFAULT_ROOT))
-    managed_root = root / "runtime"
-    reference_root = root / "reference"
-    lock_path = args.lock_path or managed_root / "reference.lock"
-    outcomes = run_host_reference_refresh(managed_root, reference_root, lock_path=lock_path)
+    # runtime/reference/data/lock all derive from one root. An explicit flag
+    # wins over OHLRYN_ROOT, whose server default remains /var/lib/ohlryn.
+    try:
+        root = resolve_ohlryn_root("server", override=args.root)
+    except OhlrynRootError as exc:
+        print(f"refresh-host error: {exc}", file=sys.stderr)
+        return 2
+    lock_path = args.lock_path or root.runtime / "reference.lock"
+    outcomes = run_host_reference_refresh(
+        root.runtime,
+        root.reference,
+        root.data,
+        lock_path=lock_path,
+    )
     for bot, strategies in outcomes.items():
         print(f"{bot}: {strategies}")
     return 0
@@ -1886,7 +1901,13 @@ def _run_download_macro(
     fred: ModuleType,
 ) -> int:
     from ohlryn.acquisition import AcquisitionError
+    from ohlryn.application.root import OhlrynRootError, resolve_ohlryn_root
 
+    try:
+        data_dir = args.data or resolve_ohlryn_root("local").data
+    except OhlrynRootError as exc:
+        print(f"download-macro error: {exc}", file=sys.stderr)
+        return 2
     requested = []
     for entry in args.series:
         code, separator, cadence = entry.partition(":")
@@ -1921,7 +1942,7 @@ def _run_download_macro(
                 api_key=key,
                 start=start,
                 end=end,
-                data_dir=args.data,
+                data_dir=data_dir,
                 incremental=not args.backfill,
                 client=client,
                 policy=policy,
@@ -1949,14 +1970,16 @@ def run_download_command(args: argparse.Namespace) -> int:
     """
 
     from ohlryn.acquisition import AcquisitionError, TransferPolicy
+    from ohlryn.application.root import OhlrynRootError, resolve_ohlryn_root
 
     download = _resolve_downloader(args.source)
     venue = args.venue if args.venue is not None else args.source
 
     try:
+        data_dir = args.data or resolve_ohlryn_root("local").data
         start = _parse_utc_moment(args.start, label="start")
         end = datetime.now(tz=UTC) if args.end is None else _parse_utc_moment(args.end, label="end")
-    except ValueError as exc:
+    except (OhlrynRootError, ValueError) as exc:
         print(f"download error: {exc}", file=sys.stderr)
         return 2
 
@@ -1988,7 +2011,7 @@ def run_download_command(args: argparse.Namespace) -> int:
                     timeframe,
                     start=start,
                     end=end,
-                    data_dir=args.data,
+                    data_dir=data_dir,
                     venue=venue,
                     policy=policy,
                     **checksum_option,
@@ -2013,11 +2036,15 @@ def run_download_command(args: argparse.Namespace) -> int:
                 )
             incomplete = incomplete or not result.complete
     if not args.no_instrument_metadata:
-        incomplete = _record_instruments(args, venue=venue, policy=policy) or incomplete
+        incomplete = (
+            _record_instruments(args, data_dir=data_dir, venue=venue, policy=policy) or incomplete
+        )
     return 1 if incomplete else 0
 
 
-def _record_instruments(args: argparse.Namespace, *, venue: str, policy: object) -> bool:
+def _record_instruments(
+    args: argparse.Namespace, *, data_dir: Path, venue: str, policy: object
+) -> bool:
     """Record what the source publishes about each pair, and say what it did not.
 
     Asked once per pair rather than once per pair and timeframe: an increment is
@@ -2040,7 +2067,7 @@ def _record_instruments(args: argparse.Namespace, *, venue: str, policy: object)
         return False
 
     try:
-        results = downloader(args.pair, data_dir=args.data, venue=venue, policy=policy)
+        results = downloader(args.pair, data_dir=data_dir, venue=venue, policy=policy)
     except AcquisitionError as exc:
         # Per-pair failures are already results rather than exceptions, so what
         # reaches here is about the run as a whole -- a missing download

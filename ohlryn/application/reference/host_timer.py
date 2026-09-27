@@ -96,10 +96,10 @@ def render_service_unit(server: ServerSettings, *, root: PurePosixPath) -> str:
     already re-executes each due bot through its OWN release internally, so
     the top-level invocation only needs ``ohlryn`` importable at all, not any
     particular release. Passes only ``--root`` -- ``refresh-host`` derives
-    ``managed_root``/``reference_root``/the lock path from it identically to
-    how a manifest's own ``root`` derives them, so nothing here can drift out
-    of step with that command's own flags the way a duplicated set of paths
-    already has once.
+    ``managed_root``/``reference_root``/the shared ``data_root``/the lock path
+    from it identically to how a manifest's own ``root`` derives them, so
+    nothing here can drift out of step with that command's own flags the way a
+    duplicated set of paths already has once.
 
     ``User=`` matches ``server.service_user`` the same way ``rollout.py``'s
     own unit rendering does -- with no ``User=`` line, systemd runs this as
@@ -130,8 +130,9 @@ def build_install_timer_plan(
     service unit only ever names ``root`` (``managed_root.parent`` -- always
     true, since ``_read_server`` derives ``managed_root`` as exactly
     ``root / "runtime"``) -- ``refresh-host`` itself re-derives
-    ``reference_root``/the lock path from that alone, the same as a manifest
-    does, so nothing here can name a path that command no longer accepts.
+    ``reference_root``/the shared ``data_root``/the lock path from that alone,
+    the same as a manifest does, so nothing here can name a path that command
+    no longer accepts.
 
     Idempotent rather than refusing a competing install: unlike a bot's own
     unit (which a live trading process is running, and which

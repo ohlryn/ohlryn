@@ -37,8 +37,9 @@ covers an instrument's overrides and each window of a parameter schedule.
 ## Local data and signal shape
 
 Candles are read from local tabular files: feather for a crypto venue, parquet
-for an equity one. The authored config's candle root is its sibling `data/`
-directory; `--data` may override it for one run.
+for an equity one. CLI runs use `<OHLRYN_ROOT>/data` (locally
+`~/.local/share/ohlryn/data`) so checkouts share one candle store; `--data` may
+override it for one run.
 
 A tabular file stores rows only, so it declares neither instrument nor
 timeframe. Its path is that declaration, and the run's own values decide the

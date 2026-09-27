@@ -153,8 +153,9 @@ id는 스스로에서 메타데이터를 유도합니다. 그 외 — canonical�
 
 ## 입력 위치
 
-`workspace.path`는 설정 파일이 있는 폴더를 기준으로 읽습니다. Candle data는 그 옆 `data/`를 기본으로 읽습니다.
-이번 실행에서 입력 위치만 바꾸려면 다음과 같이 넘기세요.
+`workspace.path`는 설정 파일이 있는 폴더를 기준으로 읽습니다. Candle data는
+`<OHLRYN_ROOT>/data`(로컬 기본값 `~/.local/share/ohlryn/data`)에서 읽으므로 서로 다른
+checkout도 한 저장소를 재사용합니다. 이번 실행에서 입력 위치만 바꾸려면 다음과 같이 넘기세요.
 
 ```bash
 ohlryn backtest --config path/to/config.jsonc \

@@ -236,9 +236,9 @@ ohlryn deploy --deploy ohlryn-deploy.jsonc --bot bot-a \
 ```
 
 짧은 계획을 찍고 서버에 접속하지 않는다. 봇, 유닛, 릴리스, 번들 지문, verified run
-경로와 단계 순서를 읽는다. `~/.local/state/ohlryn/deployments/` 의 JSON 영수증에는
-계획 ID와 정확한 번들 파일 지문이 기록된다. 모든 명령이 필요하면 `--show-commands`
-를 추가한다. 맞아 보이면:
+경로와 단계 순서를 읽는다. `<OHLRYN_ROOT>/deploy-records/`(로컬 기본값
+`~/.local/share/ohlryn/deploy-records/`)의 JSON 영수증에는 계획 ID와 정확한 번들
+파일 지문이 기록된다. 모든 명령이 필요하면 `--show-commands`를 추가한다. 맞아 보이면:
 
 ```bash
 ohlryn deploy --deploy ohlryn-deploy.jsonc --bot bot-a \
@@ -344,10 +344,11 @@ ssh ops@10.0.1.20 ohlryn reference refresh-host
 
 서버는 경로를 최대 하나(`root`, 기본값 `/var/lib/ohlryn` — Docker가 자기 이미지와
 레이어를 호스트마다 정하게 하지 않고 `/var/lib/docker` 아래 두는 것과 같은 이유)만
-선언한다 — `managed_root`(조립된 release, wheel, release registry)와
-`reference_root`(이 갱신 루프 자체의 산출물)는 전부 거기서 유도된다
-(`<root>/runtime`, `<root>/reference`). 매니페스트가 따로 이름 붙일 경로가 두 개
-더 느는 게 아니다. 디스크 구성이 실제로 다른 서버만 `"root": "/srv/ohlryn"`처럼
+선언한다 — `managed_root`(조립된 release, wheel, release registry),
+`reference_root`(이 갱신 루프 자체의 산출물), 공유 시장 데이터 저장소는 전부 거기서
+유도된다(`<root>/runtime`, `<root>/reference`, `<root>/data`). 원시 캔들과 funding은
+`data` 아래에만, 봇별 reference 산출물은 `reference` 아래에만 둔다. 매니페스트가
+경로를 더 이름 붙이지 않는다. 디스크 구성이 실제로 다른 서버만 `"root": "/srv/ohlryn"`처럼
 한 번 선언하면 나머지는 그대로 따라가고, 매니페스트 없이 손으로 `refresh-host`를
 돌릴 때도 `--root` 하나면 된다.
 

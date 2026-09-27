@@ -27,7 +27,7 @@ from ohlryn.application.live.errors import LiveConfigError
 
 
 def _one_bot(tmp_path: Path, **overrides) -> Path:
-    strategy, live = write_split_bot(tmp_path / "docs")
+    write_split_bot(tmp_path / "docs")
     entry = {"config": "docs/strategy.jsonc", "live": "docs/live.jsonc", **overrides}
     return write_manifest(tmp_path, bots={"bot-a": entry})
 
@@ -66,6 +66,7 @@ def test_a_server_may_state_a_root_for_candidate_mode(tmp_path: Path) -> None:
 
     assert str(server.managed_root) == "/srv/ohlryn/runtime"
     assert str(server.reference_root) == "/srv/ohlryn/reference"
+    assert str(server.data_root) == "/srv/ohlryn/data"
 
 
 def test_a_server_with_no_root_gets_the_default_root(tmp_path: Path) -> None:
@@ -86,6 +87,22 @@ def test_a_server_with_no_root_gets_the_default_root(tmp_path: Path) -> None:
 
     assert str(server.managed_root) == "/var/lib/ohlryn/runtime"
     assert str(server.reference_root) == "/var/lib/ohlryn/reference"
+    assert str(server.data_root) == "/var/lib/ohlryn/data"
+
+
+@pytest.mark.parametrize("root", ["srv/ohlryn", "/"])
+def test_a_server_root_must_be_an_absolute_directory_below_the_filesystem_root(
+    tmp_path: Path, root: str
+) -> None:
+    write_split_bot(tmp_path / "docs")
+    path = write_manifest(
+        tmp_path,
+        bots={"bot-a": {"config": "docs/strategy.jsonc", "live": "docs/live.jsonc"}},
+        servers={"server1": {"host": "ops@10.0.1.20", "root": root}},
+    )
+
+    with pytest.raises(LiveConfigError, match="absolute path|filesystem root"):
+        load_deploy_manifest(path)
 
 
 _DIGEST = "a" * 64

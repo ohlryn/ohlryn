@@ -17,6 +17,7 @@ import pytest
 
 from ohlryn.acquisition.errors import AcquisitionError
 from ohlryn.acquisition.result import SeriesAcquisitionResult
+from ohlryn.application.root import OHLRYN_ROOT_ENV
 from ohlryn.cli import main
 from ohlryn.data import MacroSeries
 
@@ -66,6 +67,37 @@ def test_the_operator_names_the_variable_that_holds_the_key(
     assert seen[0]["api_key"] == "secret-key"
     assert seen[0]["start"] == datetime(2026, 1, 1, tzinfo=UTC)
     assert "FRED:T10Y2Y 1d: 2 observations" in capsys.readouterr().out
+
+
+def test_macro_download_defaults_to_the_machine_root_data(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[dict[str, Any]] = []
+
+    def _download(**kwargs: Any) -> SeriesAcquisitionResult:
+        seen.append(kwargs)
+        return _result(tmp_path)
+
+    root = tmp_path / "ohlryn"
+    monkeypatch.setattr("ohlryn.acquisition.fred.download_fred_macro_series", _download)
+    monkeypatch.setenv("MY_OWN_FRED_KEY", "secret-key")
+    monkeypatch.setenv(OHLRYN_ROOT_ENV, str(root))
+
+    assert (
+        main(
+            [
+                "download-macro",
+                "--series",
+                "T10Y2Y:1d",
+                "--start",
+                "2026-01-01",
+                "--api-key-env",
+                "MY_OWN_FRED_KEY",
+            ]
+        )
+        == 0
+    )
+    assert seen[0]["data_dir"] == root / "data"
 
 
 def test_an_unset_variable_stops_the_run_without_naming_its_contents(

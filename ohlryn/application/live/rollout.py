@@ -36,6 +36,7 @@ from pathlib import Path, PurePosixPath
 
 from ohlryn.application.live.deploy import BotDeployment, DeployManifest, ServerSettings
 from ohlryn.application.live.errors import LiveConfigError
+from ohlryn.application.root import OHLRYN_ROOT_ENV
 
 #: Where a rendered unit is installed. Fixed rather than configurable: a unit
 #: somewhere else is a unit the service manager does not read, and the one
@@ -587,9 +588,12 @@ def render_candidate_unit(
     isolated to exactly the engine and dependencies its capsule declared.
     """
 
-    environment = "".join(f"EnvironmentFile={path.as_posix()}\n" for path in bot.env_files)
+    environment = _unit_environment(OHLRYN_ROOT_ENV, server.root.as_posix()) + "".join(
+        f"EnvironmentFile={path.as_posix()}\n" for path in bot.env_files
+    )
     launcher = release / "bin" / "ohlryn"
     parts = [
+        f"{OHLRYN_ROOT_ENV}={server.root.as_posix()}",
         launcher.as_posix(),
         "live",
         "run",
@@ -628,9 +632,12 @@ def _candidate_doctor(
     ]
     if server.service_user is not None:
         command.append(f"--uid={server.service_user}")
+    command.append(f"--property=Environment={OHLRYN_ROOT_ENV}={server.root.as_posix()}")
     command.extend(f"--property=EnvironmentFile={path.as_posix()}" for path in bot.env_files)
     command.extend(
         (
+            "env",
+            f"{OHLRYN_ROOT_ENV}={server.root.as_posix()}",
             (release / "bin" / "ohlryn").as_posix(),
             "live",
             "doctor",
@@ -760,10 +767,13 @@ def render_unit(
 ) -> str:
     """One unit for one bot. Every setting it reads is in the release it names."""
 
-    environment = "".join(f"EnvironmentFile={path.as_posix()}\n" for path in bot.env_files)
+    environment = _unit_environment(OHLRYN_ROOT_ENV, server.root.as_posix()) + "".join(
+        f"EnvironmentFile={path.as_posix()}\n" for path in bot.env_files
+    )
     manifest = release / manifest_name
     command = (
-        f"/usr/bin/env PYTHONPATH={release} {server.executable} live run "
+        f"/usr/bin/env PYTHONPATH={release} {OHLRYN_ROOT_ENV}={server.root.as_posix()} "
+        f"{server.executable} live run "
         f"--deploy {manifest} --bot {bot.name}"
     )
     return _UNIT_TEMPLATE.format(
@@ -1003,11 +1013,13 @@ def _doctor(
     ]
     if server.service_user is not None:
         command.append(f"--uid={server.service_user}")
+    command.append(f"--property=Environment={OHLRYN_ROOT_ENV}={server.root.as_posix()}")
     command.extend(f"--property=EnvironmentFile={path.as_posix()}" for path in bot.env_files)
     command.extend(
         (
             "env",
             f"PYTHONPATH={release}",
+            f"{OHLRYN_ROOT_ENV}={server.root.as_posix()}",
             server.executable,
             "live",
             "doctor",
@@ -1018,6 +1030,15 @@ def _doctor(
         )
     )
     return Step("assemble the new release without running it", _sudo(server, *command))
+
+
+def _unit_environment(name: str, value: str) -> str:
+    """Render one systemd Environment directive without permitting new directives."""
+
+    if any(character in value for character in ("\0", "\n", "\r")):
+        raise LiveConfigError(f"systemd environment {name} contains a control character")
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+    return f'Environment="{name}={escaped}"\n'
 
 
 def _workspace_directory(bot: BotDeployment) -> Path | None:

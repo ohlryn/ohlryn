@@ -346,9 +346,11 @@ then asks the venue only for what closed since the files were written.
   "data": {"exchange": "binance"}
 ```
 
-The store is derived as the document's sibling `data/` directory.
-The layout is the one the backtest reads, so a store written by acquisition and
-a store seeded into a live run cannot drift apart.
+The store is `<OHLRYN_ROOT>/data` (`~/.local/share/ohlryn/data` locally and
+`/var/lib/ohlryn/data` on a server). The deployed systemd unit and its preflight
+receive the same root. The layout is the one the backtest and acquisition
+commands use, so separate bots and worktrees do not download or keep duplicate
+copies of the same public candles.
 
 This matters most where it is least visible. A strategy that resolves a large
 dynamic universe asks for every instrument's declared window at start-up, and
@@ -361,7 +363,9 @@ since the files were written.
 The store is a head start, not a requirement. An instrument it has never seen
 -- one listed after the files were written -- is answered by the venue exactly
 as it would have been without a store, and a document that declares no `data`
-block behaves exactly as before.
+block behaves exactly as before. Automatic reference refresh acquires only the
+approved public sources (`binance` and `bybit`); paid or credentialed sources
+are refused until an operator performs their separate approval flow.
 
 !!! warning "Account writes happen only after the order gate opens"
 
