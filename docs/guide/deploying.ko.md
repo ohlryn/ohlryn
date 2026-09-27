@@ -169,7 +169,15 @@ ohlryn deploy --deploy deploy.toml --bot bot_a --candidate <digest>
 원격 흐름은 불변 byte를 전송·검증하고, release를 materialize하고, `live doctor`를
 실행하고, candidate를 활성화하고, 안정적인 `.before` unit 백업 하나를 설치하고,
 needrestart 제외를 검증한 뒤에만 봇을 재시작한다. Receipt는
-`<OHLRYN_ROOT>/deploy-records` 아래에 남는다.
+로컬 `<OHLRYN_ROOT>/deploy-records`와 대상 서버의
+`<OHLRYN_ROOT>/runtime/receipts/<receipt-id>.json`에 남는다. Registry의
+`prepare`, `activate`, `rollback`, `retire` 사건은 봇별 append-only JSONL에
+기록된다. 전체 원격 이력이나 봇 하나의 이력을 시간순 JSONL로 읽을 수 있다.
+
+```bash
+ohlryn deploy history --deploy deploy.toml
+ohlryn deploy history --deploy deploy.toml --bot bot_a
+```
 
 ## 롤백과 정리
 

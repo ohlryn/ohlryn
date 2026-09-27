@@ -120,6 +120,9 @@ def test_rollback_plan_checks_swaps_and_restarts_without_shipping(
     assert plan.candidate_digest == retained["digest"]
     assert plan.bundle.digest == retained["capsule"]["digest"]
     assert plan.bundle.files == ()
+    rollback_step = next(step for step in plan.steps if step.label.startswith("roll bot-a back to"))
+    assert active["capsule"]["digest"] in rollback_step.argv[2]
+    assert retained["capsule"]["digest"] not in rollback_step.argv[2]
 
 
 def test_rollback_accepts_an_unambiguous_digest_prefix(
@@ -271,6 +274,11 @@ def test_rollback_updates_the_local_ref_after_a_successful_run(
     monkeypatch.setattr(
         "ohlryn.application.live.deploy.load_deploy_manifest", lambda _path: manifest
     )
+    uploaded: list[tuple[str, dict]] = []
+    monkeypatch.setattr(
+        "ohlryn.application.live.deploy_receipt.upload_deploy_receipt",
+        lambda server, receipt: uploaded.append((server.name, dict(receipt))),
+    )
 
     exit_code = main(
         [
@@ -287,6 +295,7 @@ def test_rollback_updates_the_local_ref_after_a_successful_run(
 
     assert exit_code == 0
     assert local_store.read_deploy_refs(store)["bot-a"] == retained["digest"]
+    assert [(name, item["status"]) for name, item in uploaded] == [("server1", "deployed")]
     output = capsys.readouterr().out
     assert "rolled back" in output
     assert retained["digest"] in output

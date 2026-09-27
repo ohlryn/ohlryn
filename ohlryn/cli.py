@@ -337,8 +337,14 @@ def build_parser() -> argparse.ArgumentParser:
             "Prints the comparison and plan and does nothing unless --yes is given."
         ),
     )
+    deploy.add_argument(
+        "deploy_action",
+        nargs="?",
+        choices=("history",),
+        help="Use 'history' to read the target registry without deploying.",
+    )
     deploy.add_argument("--deploy", dest="manifest", type=Path, default=_default_deploy_path())
-    deploy.add_argument("--bot", required=True)
+    deploy.add_argument("--bot", help="Bot to deploy, or optional history filter.")
     deploy.add_argument(
         "--candidate",
         help=(
@@ -361,7 +367,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Run the plan. Without this the plan is printed and nothing happens.",
     )
-    deploy.set_defaults(func=run_deploy_command)
+    deploy.set_defaults(func=run_deploy_dispatch_command)
 
     rollback = subcommands.add_parser(
         "rollback",
@@ -1386,6 +1392,53 @@ def _route_diagnostics_to_stderr() -> None:
     logger.setLevel(logging.INFO)
 
 
+def run_deploy_dispatch_command(args: argparse.Namespace) -> int:
+    """Keep the existing deploy syntax while hosting read-only deploy commands."""
+
+    if args.deploy_action == "history":
+        return run_deploy_history_command(args)
+    if args.bot is None:
+        print("deploy error: --bot is required unless the action is history", file=sys.stderr)
+        return 2
+    return run_deploy_command(args)
+
+
+def run_deploy_history_command(args: argparse.Namespace) -> int:
+    """Print remote registry events as timestamp-ordered JSON Lines."""
+
+    import json
+    import subprocess
+
+    from ohlryn.application.live.deploy import load_deploy_manifest
+    from ohlryn.application.live.remote_materialize import read_remote_registry_events
+
+    _route_diagnostics_to_stderr()
+    try:
+        manifest = load_deploy_manifest(args.manifest)
+        names = [args.bot] if args.bot is not None else sorted(manifest.bots)
+        events: list[dict] = []
+        for name in names:
+            bot = manifest.bot(name)
+            if bot.is_local:
+                if args.bot is not None:
+                    raise ValueError(f"bots.{name} is local and has no remote deployment history")
+                continue
+            assert bot.server is not None  # noqa: S101 - non-local bots name a server
+            server = manifest.server(bot.server)
+            events.extend(read_remote_registry_events(server, server.managed_root, bot.name))
+    except _live_boundary_errors() as exc:
+        print(f"deploy history error: {exc}", file=sys.stderr)
+        return 2
+    except (OSError, subprocess.CalledProcessError, ValueError) as exc:
+        print(f"deploy history error: {exc}", file=sys.stderr)
+        return 2
+
+    events.sort(key=lambda event: (str(event.get("recorded_at", "")), str(event.get("bot", ""))))
+    for event in events:
+        print(json.dumps(event, sort_keys=True, separators=(",", ":")))
+    return 0
+
+
 def run_deploy_command(args: argparse.Namespace) -> int:
     """Print what deploying one bot will do, and do it only when asked.
 
@@ -1401,6 +1454,7 @@ def run_deploy_command(args: argparse.Namespace) -> int:
         candidate_comparison,
         create_deploy_receipt,
         save_deploy_receipt,
+        upload_deploy_receipt,
     )
     from ohlryn.application.live.errors import LiveConfigError
     from ohlryn.application.live.rollout import build_deploy_plan
@@ -1499,6 +1553,14 @@ def run_deploy_command(args: argparse.Namespace) -> int:
                     file=sys.stderr,
                 )
                 return 2
+            try:
+                upload_deploy_receipt(manifest.server(plan.server), receipt)
+            except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+                print(
+                    f"deploy failed and server receipt upload also failed: {exc}; "
+                    "inspect server state",
+                    file=sys.stderr,
+                )
             print(
                 f"deploy stopped at step {index} ({step.label}): exit {returncode}",
                 file=sys.stderr,
@@ -1532,6 +1594,14 @@ def run_deploy_command(args: argparse.Namespace) -> int:
                 "prune-candidates may not protect this candidate",
                 file=sys.stderr,
             )
+    try:
+        upload_deploy_receipt(manifest.server(plan.server), receipt)
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        print(
+            f"deployed, but server receipt upload failed: {exc}; inspect server state",
+            file=sys.stderr,
+        )
+        return 2
     print("deployed")
     return 0
 
@@ -1550,7 +1620,11 @@ def run_rollback_command(args: argparse.Namespace) -> int:
     import subprocess
 
     from ohlryn.application.live.deploy import load_deploy_manifest
-    from ohlryn.application.live.deploy_receipt import create_deploy_receipt, save_deploy_receipt
+    from ohlryn.application.live.deploy_receipt import (
+        create_deploy_receipt,
+        save_deploy_receipt,
+        upload_deploy_receipt,
+    )
     from ohlryn.application.live.rollout import build_rollback_plan
     from ohlryn.application.root import resolve_ohlryn_root
 
@@ -1608,6 +1682,14 @@ def run_rollback_command(args: argparse.Namespace) -> int:
                     file=sys.stderr,
                 )
                 return 2
+            try:
+                upload_deploy_receipt(manifest.server(plan.server), receipt)
+            except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+                print(
+                    f"rollback failed and server receipt upload also failed: {exc}; "
+                    "inspect server state",
+                    file=sys.stderr,
+                )
             print(
                 f"rollback stopped at step {index} ({step.label}): exit {returncode}",
                 file=sys.stderr,
@@ -1645,6 +1727,14 @@ def run_rollback_command(args: argparse.Namespace) -> int:
             "prune-candidates may not protect this candidate",
             file=sys.stderr,
         )
+    try:
+        upload_deploy_receipt(manifest.server(plan.server), receipt)
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        print(
+            f"rolled back, but server receipt upload failed: {exc}; inspect server state",
+            file=sys.stderr,
+        )
+        return 2
     print(
         f"rolled back to {plan.candidate_digest}; a later default deploy evaluates current "
         "project state, or --candidate can select this digest explicitly"

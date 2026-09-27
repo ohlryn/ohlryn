@@ -175,7 +175,16 @@ ohlryn deploy --deploy deploy.toml --bot bot_a --candidate <digest>
 The remote flow ships and verifies immutable bytes, materializes the release,
 runs `live doctor`, activates the candidate, installs one stable `.before` unit
 backup, verifies the needrestart exclusion, and only then restarts the bot.
-Receipts are written under `<OHLRYN_ROOT>/deploy-records`.
+Receipts are written both to local `<OHLRYN_ROOT>/deploy-records` and to
+`<OHLRYN_ROOT>/runtime/receipts/<receipt-id>.json` on the target. Registry
+`prepare`, `activate`, `rollback`, and `retire` events are appended to per-bot
+JSONL history. Read all remote events, or only one bot's, as timestamp-ordered
+JSON Lines:
+
+```bash
+ohlryn deploy history --deploy deploy.toml
+ohlryn deploy history --deploy deploy.toml --bot bot_a
+```
 
 ## Roll back and prune
 

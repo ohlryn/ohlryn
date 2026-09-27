@@ -110,6 +110,34 @@ def read_remote_registry_entry(
     return json.loads(result.stdout)
 
 
+def read_remote_registry_events(
+    server: ServerSettings, managed_root: PurePosixPath, bot: str
+) -> list[dict]:
+    """Read one bot's append-only registry history without a remote Ohlryn import."""
+
+    path = (managed_root / "registry" / f"{bot}.events.jsonl").as_posix()
+    quoted = shlex.quote(path)
+    script = f"test -e {quoted} || exit 0; cat {quoted}"
+    result = subprocess.run(
+        ("ssh", server.host, script), check=True, capture_output=True, text=True
+    )
+    events: list[dict] = []
+    for line_number, line in enumerate(result.stdout.splitlines(), start=1):
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"remote registry event {path}:{line_number} is invalid JSON") from exc
+        if (
+            not isinstance(event, dict)
+            or event.get("kind") != "installed-release-registry-event"
+            or event.get("schema_version") != 1
+            or event.get("bot") != bot
+        ):
+            raise ValueError(f"remote registry event {path}:{line_number} is not recognized")
+        events.append(event)
+    return events
+
+
 def registry_candidate_digests(entry: dict) -> frozenset[str]:
     """Every candidate digest one registry entry still names: pending, active
     and every retained rollback target -- mirrors ``registry.py``'s own
@@ -512,10 +540,10 @@ def build_rollback_step(
     candidate_digest: str,
 ) -> Step:
     """Swap a bot's active candidate for one it still holds retained --
-    ``registry.rollback``, run through the TARGET candidate's own already-
-    materialized release python (that release was proven to run when it was
-    first activated; nothing here re-verifies it, the same trust
-    ``build_activate_step`` places in the release it points at)."""
+    ``registry.rollback``, run through the CURRENT active candidate's release
+    python. The retained target may predate the event-log contract, while the
+    active control plane is the version performing this transition. The target
+    release is checked separately before this step changes the pointer."""
 
     argv = (str(python), "-c", _ROLLBACK_SCRIPT, managed_root.as_posix(), bot, candidate_digest)
     return Step(f"roll {bot} back to {candidate_digest[:12]}", _remote(server, *argv))
@@ -614,6 +642,7 @@ __all__ = [
     "probe_target_over_ssh",
     "read_remote_candidate",
     "read_remote_registry_entry",
+    "read_remote_registry_events",
     "registry_candidate_digests",
     "release_python",
     "verify_capsule_over_ssh",

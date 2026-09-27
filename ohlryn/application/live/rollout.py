@@ -434,6 +434,16 @@ def build_rollback_plan(manifest: DeployManifest, bot_name: str, *, to: str) -> 
         raise LiveConfigError(
             f"bots.{bot_name} has never been deployed to {server.name}; nothing to roll back to"
         )
+    active = entry.get("active")
+    if not isinstance(active, dict) or not isinstance(active.get("candidate_digest"), str):
+        raise LiveConfigError(f"bots.{bot_name} has no active candidate to roll back from")
+    active_digest = active["candidate_digest"]
+    try:
+        control_candidate = read_remote_candidate(server, server.managed_root, active_digest)
+    except (OSError, subprocess.CalledProcessError, ValueError) as exc:
+        raise LiveConfigError(
+            f"bots.{bot_name}'s active candidate {active_digest} could not be read: {exc}"
+        ) from exc
     retained_digest = _match_retained_digest(entry, to, bot_name)
     try:
         candidate = read_remote_candidate(server, server.managed_root, retained_digest)
@@ -463,7 +473,7 @@ def build_rollback_plan(manifest: DeployManifest, bot_name: str, *, to: str) -> 
         ),
         build_rollback_step(
             server,
-            release_python(server.managed_root, digest),
+            release_python(server.managed_root, control_candidate["capsule"]["digest"]),
             managed_root=server.managed_root,
             bot=bot.name,
             candidate_digest=retained_digest,

@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 from test_deployment_contract import attestation_fixture, capsule_fixture
 
+from ohlryn.deployment import registry as registry_module
 from ohlryn.deployment import seal, verify
 from ohlryn.deployment.registry import (
     activate,
@@ -22,6 +23,7 @@ from ohlryn.deployment.registry import (
     protected_candidate_digests,
     protected_capsule_digests,
     read_entry,
+    read_events,
     retire,
     rollback,
 )
@@ -224,6 +226,106 @@ def test_retire_narrows_retained_without_touching_active(tmp_path: Path) -> None
     assert entry["retained"] == []
     assert entry["retired"] == [first["digest"]]
     assert entry["active"]["candidate_digest"] == second["digest"]
+
+
+def test_every_registry_transition_appends_the_resulting_state_to_bot_history(
+    tmp_path: Path,
+) -> None:
+    first = _prepared(tmp_path, "bot-a")
+    activate(tmp_path, "bot-a", first["digest"])
+    second = _prepared(tmp_path, "bot-a", _variant_capsule())
+    activate(tmp_path, "bot-a", second["digest"])
+    rollback(tmp_path, "bot-a", first["digest"])
+    final = retire(tmp_path, "bot-a", second["digest"])
+
+    events = read_events(tmp_path, "bot-a")
+
+    assert [event["action"] for event in events] == [
+        "prepare",
+        "activate",
+        "prepare",
+        "activate",
+        "rollback",
+        "retire",
+    ]
+    assert [event["candidate_digest"] for event in events] == [
+        first["digest"],
+        first["digest"],
+        second["digest"],
+        second["digest"],
+        first["digest"],
+        second["digest"],
+    ]
+    assert events[-1]["state"] == final
+    assert events[-1]["state"] == read_entry(tmp_path, "bot-a")
+    assert all(event["bot"] == "bot-a" for event in events)
+    assert all(event["kind"] == "installed-release-registry-event" for event in events)
+    assert all(event["schema_version"] == 1 for event in events)
+
+
+def test_an_event_append_failure_restores_the_previous_registry_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    candidate = _prepared(tmp_path, "bot-a")
+    before = read_entry(tmp_path, "bot-a")
+    before_events = read_events(tmp_path, "bot-a")
+
+    def fail_append(*_args, **_kwargs) -> None:
+        raise OSError("injected history write failure")
+
+    monkeypatch.setattr(registry_module, "_append_event", fail_append)
+
+    with pytest.raises(OSError, match="injected history write failure"):
+        activate(tmp_path, "bot-a", candidate["digest"])
+
+    assert read_entry(tmp_path, "bot-a") == before
+    assert read_events(tmp_path, "bot-a") == before_events
+
+
+def test_a_failure_after_appending_the_event_removes_that_uncommitted_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    candidate = _prepared(tmp_path, "bot-a")
+    before = read_entry(tmp_path, "bot-a")
+    before_events = read_events(tmp_path, "bot-a")
+    append = registry_module._append_event
+
+    def append_then_fail(*args, **kwargs) -> None:
+        append(*args, **kwargs)
+        raise OSError("injected failure after event append")
+
+    monkeypatch.setattr(registry_module, "_append_event", append_then_fail)
+
+    with pytest.raises(OSError, match="injected failure after event append"):
+        activate(tmp_path, "bot-a", candidate["digest"])
+
+    assert read_entry(tmp_path, "bot-a") == before
+    assert read_events(tmp_path, "bot-a") == before_events
+
+
+def test_a_failure_after_replacing_state_restores_it_before_returning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    candidate = _prepared(tmp_path, "bot-a")
+    before = read_entry(tmp_path, "bot-a")
+    before_events = read_events(tmp_path, "bot-a")
+    write = registry_module._write_entry
+    injected = False
+
+    def write_then_fail(root: Path, bot: str, entry: dict) -> None:
+        nonlocal injected
+        write(root, bot, entry)
+        if not injected and entry["active"] is not None:
+            injected = True
+            raise OSError("injected failure after state replace")
+
+    monkeypatch.setattr(registry_module, "_write_entry", write_then_fail)
+
+    with pytest.raises(OSError, match="injected failure after state replace"):
+        activate(tmp_path, "bot-a", candidate["digest"])
+
+    assert read_entry(tmp_path, "bot-a") == before
+    assert read_events(tmp_path, "bot-a") == before_events
 
 
 def test_retire_refuses_the_active_candidate(tmp_path: Path) -> None:

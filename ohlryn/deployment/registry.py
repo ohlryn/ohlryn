@@ -19,6 +19,7 @@ bot, or a second write to the same bot, is what the lock rules out.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import tempfile
@@ -34,6 +35,18 @@ _BOT_NAME_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 _ENTRY_FIELDS = frozenset(
     {"kind", "schema_version", "bot", "pending", "active", "retained", "retired"}
 )
+_EVENT_FIELDS = frozenset(
+    {
+        "kind",
+        "schema_version",
+        "bot",
+        "action",
+        "candidate_digest",
+        "recorded_at",
+        "state",
+    }
+)
+_EVENT_ACTIONS = frozenset({"prepare", "activate", "rollback", "retire"})
 
 
 def _now() -> str:
@@ -52,6 +65,10 @@ def _candidate_path(root: Path, candidate_digest: str) -> Path:
 
 def _registry_path(root: Path, bot: str) -> Path:
     return root / "registry" / f"{_bot_name(bot)}.json"
+
+
+def _events_path(root: Path, bot: str) -> Path:
+    return root / "registry" / f"{_bot_name(bot)}.events.jsonl"
 
 
 def _empty_entry(bot: str) -> dict[str, Any]:
@@ -117,6 +134,128 @@ def _write_entry(root: Path, bot: str, entry: dict[str, Any]) -> None:
         os.close(directory)
 
 
+def _append_event(root: Path, bot: str, event: dict[str, Any]) -> None:
+    """Durably append one complete JSON line while the caller holds the root lock."""
+
+    path = _events_path(root, bot)
+    _canonical(path.parent, create=True)
+    if path.is_symlink():
+        raise ValueError(f"registry event history cannot be a symlink: {path}")
+    data = canonical_bytes(event) + b"\n"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    descriptor = os.open(path, flags, 0o600)
+    try:
+        written = os.write(descriptor, data)
+        if written != len(data):
+            raise OSError(f"short registry event write: {written} of {len(data)} bytes")
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _remove_new_entry(root: Path, bot: str) -> None:
+    path = _registry_path(root, bot)
+    path.unlink(missing_ok=True)
+    if not path.parent.exists():
+        return
+    directory = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def _event_checkpoint(root: Path, bot: str) -> tuple[bool, int]:
+    path = _events_path(root, bot)
+    if path.is_symlink():
+        raise ValueError(f"registry event history cannot be a symlink: {path}")
+    if not path.exists():
+        return False, 0
+    return True, path.stat().st_size
+
+
+def _restore_event_checkpoint(root: Path, bot: str, checkpoint: tuple[bool, int]) -> None:
+    path = _events_path(root, bot)
+    existed, size = checkpoint
+    if existed:
+        flags = os.O_WRONLY
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        descriptor = os.open(path, flags)
+        try:
+            os.ftruncate(descriptor, size)
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        return
+    path.unlink(missing_ok=True)
+    if not path.parent.exists():
+        return
+    directory = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def _commit_transition(
+    root: Path,
+    bot: str,
+    previous: dict[str, Any],
+    current: dict[str, Any],
+    *,
+    action: str,
+    candidate_digest: str,
+) -> dict[str, Any]:
+    """Commit state and its audit event as one locked logical transition.
+
+    Two filesystem files cannot be renamed atomically together. The state is
+    therefore replaced first, the event is appended second, and an append
+    failure restores the exact prior state before the exception escapes. Both
+    writes happen under the same root lock held by every public transition.
+    """
+
+    path_existed = _registry_path(root, bot).exists()
+    event_checkpoint = _event_checkpoint(root, bot)
+    event = {
+        "kind": "installed-release-registry-event",
+        "schema_version": 1,
+        "bot": bot,
+        "action": action,
+        "candidate_digest": candidate_digest,
+        "recorded_at": _now(),
+        "state": current,
+    }
+    try:
+        _write_entry(root, bot, current)
+        _append_event(root, bot, event)
+    except BaseException:
+        try:
+            _restore_event_checkpoint(root, bot, event_checkpoint)
+        finally:
+            if path_existed:
+                _write_entry(root, bot, previous)
+            else:
+                _remove_new_entry(root, bot)
+        raise
+    return current
+
+
+def _validate_event(event: Any, path: Path, line_number: int, bot: str) -> dict[str, Any]:
+    if not isinstance(event, dict) or set(event) != _EVENT_FIELDS:
+        raise ValueError(f"registry event {path}:{line_number} has an unexpected shape")
+    if event["kind"] != "installed-release-registry-event" or event["schema_version"] != 1:
+        raise ValueError(f"registry event {path}:{line_number} is not recognized")
+    if event["bot"] != bot or event["action"] not in _EVENT_ACTIONS:
+        raise ValueError(f"registry event {path}:{line_number} has invalid identity")
+    _validate_entry_shape(event["state"], path)
+    if event["state"]["bot"] != bot:
+        raise ValueError(f"registry event {path}:{line_number} names a different bot state")
+    return event
+
+
 def _require_release_present(root: Path, candidate: dict[str, Any]) -> None:
     capsule_digest = candidate["capsule"]["digest"]
     release = root / "releases" / capsule_digest
@@ -144,13 +283,19 @@ def prepare(root: Path, bot: str, candidate: dict[str, Any]) -> dict[str, Any]:
         _require_release_present(root, candidate)
         _canonical(root / "candidates", create=True)
         _publish(_candidate_path(root, candidate["digest"]), canonical_bytes(candidate))
-        entry = _read_entry(root, bot)
+        previous = _read_entry(root, bot)
         entry = {
-            **entry,
+            **previous,
             "pending": {"candidate_digest": candidate["digest"], "prepared_at": _now()},
         }
-        _write_entry(root, bot, entry)
-        return entry
+        return _commit_transition(
+            root,
+            bot,
+            previous,
+            entry,
+            action="prepare",
+            candidate_digest=candidate["digest"],
+        )
 
 
 def activate(root: Path, bot: str, candidate_digest: str) -> dict[str, Any]:
@@ -173,8 +318,8 @@ def activate(root: Path, bot: str, candidate_digest: str) -> dict[str, Any]:
     """
 
     with _root_lock(root):
-        entry = _read_entry(root, bot)
-        pending = entry["pending"]
+        previous = _read_entry(root, bot)
+        pending = previous["pending"]
         if pending is None:
             raise ValueError(f"bot {bot!r} has no pending candidate to activate")
         if pending["candidate_digest"] != candidate_digest:
@@ -182,23 +327,32 @@ def activate(root: Path, bot: str, candidate_digest: str) -> dict[str, Any]:
                 f"bot {bot!r} has {pending['candidate_digest']} pending, not {candidate_digest}; "
                 "another prepare ran first"
             )
-        if entry["active"] is not None and entry["active"]["candidate_digest"] == candidate_digest:
+        if (
+            previous["active"] is not None
+            and previous["active"]["candidate_digest"] == candidate_digest
+        ):
             raise ValueError(f"candidate {candidate_digest} is already active for {bot!r}")
         retained = [
-            item for item in entry["retained"] if item["candidate_digest"] != candidate_digest
+            item for item in previous["retained"] if item["candidate_digest"] != candidate_digest
         ]
-        if entry["active"] is not None:
-            retained.insert(0, {**entry["active"], "retained_at": _now()})
-        retired = [digest for digest in entry["retired"] if digest != candidate_digest]
+        if previous["active"] is not None:
+            retained.insert(0, {**previous["active"], "retained_at": _now()})
+        retired = [digest for digest in previous["retired"] if digest != candidate_digest]
         entry = {
-            **entry,
+            **previous,
             "active": {"candidate_digest": pending["candidate_digest"], "activated_at": _now()},
             "pending": None,
             "retained": retained,
             "retired": retired,
         }
-        _write_entry(root, bot, entry)
-        return entry
+        return _commit_transition(
+            root,
+            bot,
+            previous,
+            entry,
+            action="activate",
+            candidate_digest=candidate_digest,
+        )
 
 
 def rollback(root: Path, bot: str, candidate_digest: str) -> dict[str, Any]:
@@ -211,10 +365,13 @@ def rollback(root: Path, bot: str, candidate_digest: str) -> dict[str, Any]:
     """
 
     with _root_lock(root):
-        entry = _read_entry(root, bot)
-        if entry["active"] is not None and entry["active"]["candidate_digest"] == candidate_digest:
+        previous = _read_entry(root, bot)
+        if (
+            previous["active"] is not None
+            and previous["active"]["candidate_digest"] == candidate_digest
+        ):
             raise ValueError(f"candidate {candidate_digest} is already active for {bot!r}")
-        retained = list(entry["retained"])
+        retained = list(previous["retained"])
         target = next(
             (item for item in retained if item["candidate_digest"] == candidate_digest), None
         )
@@ -222,19 +379,25 @@ def rollback(root: Path, bot: str, candidate_digest: str) -> dict[str, Any]:
             raise ValueError(
                 f"candidate {candidate_digest} is not a retained rollback target for {bot!r}"
             )
-        if entry["active"] is None:
+        if previous["active"] is None:
             raise ValueError(f"bot {bot!r} has no active candidate to roll back from")
         remaining = [item for item in retained if item["candidate_digest"] != candidate_digest]
-        remaining.insert(0, {**entry["active"], "retained_at": _now()})
-        retired = [digest for digest in entry["retired"] if digest != candidate_digest]
+        remaining.insert(0, {**previous["active"], "retained_at": _now()})
+        retired = [digest for digest in previous["retired"] if digest != candidate_digest]
         entry = {
-            **entry,
+            **previous,
             "active": {"candidate_digest": candidate_digest, "activated_at": _now()},
             "retained": remaining,
             "retired": retired,
         }
-        _write_entry(root, bot, entry)
-        return entry
+        return _commit_transition(
+            root,
+            bot,
+            previous,
+            entry,
+            action="rollback",
+            candidate_digest=candidate_digest,
+        )
 
 
 def retire(root: Path, bot: str, candidate_digest: str) -> dict[str, Any]:
@@ -246,29 +409,56 @@ def retire(root: Path, bot: str, candidate_digest: str) -> dict[str, Any]:
     """
 
     with _root_lock(root):
-        entry = _read_entry(root, bot)
-        if entry["active"] is not None and entry["active"]["candidate_digest"] == candidate_digest:
+        previous = _read_entry(root, bot)
+        if (
+            previous["active"] is not None
+            and previous["active"]["candidate_digest"] == candidate_digest
+        ):
             raise ValueError(
                 f"candidate {candidate_digest} is currently active for {bot!r}; retire never "
                 "touches the active candidate"
             )
         remaining = [
-            item for item in entry["retained"] if item["candidate_digest"] != candidate_digest
+            item for item in previous["retained"] if item["candidate_digest"] != candidate_digest
         ]
-        if len(remaining) == len(entry["retained"]):
+        if len(remaining) == len(previous["retained"]):
             raise ValueError(f"candidate {candidate_digest} is not retained for {bot!r}")
-        retired = entry["retired"]
+        retired = previous["retired"]
         if candidate_digest not in retired:
             retired = [*retired, candidate_digest]
-        entry = {**entry, "retained": remaining, "retired": retired}
-        _write_entry(root, bot, entry)
-        return entry
+        entry = {**previous, "retained": remaining, "retired": retired}
+        return _commit_transition(
+            root,
+            bot,
+            previous,
+            entry,
+            action="retire",
+            candidate_digest=candidate_digest,
+        )
 
 
 def read_entry(root: Path, bot: str) -> dict[str, Any]:
     """Read-only: a bot's current pending/active/retained/retired pointers."""
 
     return _read_entry(root, bot)
+
+
+def read_events(root: Path, bot: str) -> list[dict[str, Any]]:
+    """Read and validate one bot's append-only deployment history."""
+
+    path = _events_path(root, bot)
+    if path.is_symlink():
+        raise ValueError(f"registry event history cannot be a symlink: {path}")
+    if not path.exists():
+        return []
+    events: list[dict[str, Any]] = []
+    for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"registry event {path}:{line_number} is not valid JSON") from exc
+        events.append(_validate_event(event, path, line_number, bot))
+    return events
 
 
 def protected_candidate_digests(root: Path) -> frozenset[str]:

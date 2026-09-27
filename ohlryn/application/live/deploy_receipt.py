@@ -5,14 +5,16 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
+import shlex
 import subprocess
 import tempfile
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 from uuid import uuid4
 
-from ohlryn.application.live.deploy import DeployManifest
+from ohlryn.application.live.deploy import DeployManifest, ServerSettings
 from ohlryn.application.live.rollout import DeployPlan
 from ohlryn.config import parse_jsonc
 from ohlryn.deployment import local_store
@@ -79,8 +81,10 @@ def create_deploy_receipt(
         "commands": [list(step.argv) for step in plan.steps],
     }
     plan_id = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    receipt_id = uuid4().hex
     receipt = {
         "schema_version": 1,
+        "receipt_id": receipt_id,
         "plan_id": plan_id,
         "bot": plan.bot,
         "server": plan.server,
@@ -103,9 +107,37 @@ def create_deploy_receipt(
     }
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S.%fZ")
-    path = directory / f"{stamp}-{plan.bot}-{plan_id[:12]}-{uuid4().hex[:8]}.json"
+    path = directory / f"{stamp}-{plan.bot}-{plan_id[:12]}-{receipt_id[:8]}.json"
     save_deploy_receipt(path, receipt)
     return path, receipt
+
+
+def upload_deploy_receipt(server: ServerSettings, receipt: dict[str, Any]) -> PurePosixPath:
+    """Atomically publish a terminal receipt on the server that owns the registry."""
+
+    receipt_id = receipt.get("receipt_id")
+    if not isinstance(receipt_id, str) or re.fullmatch(r"[0-9a-f]{32}", receipt_id) is None:
+        raise ValueError("deploy receipt has an invalid receipt_id")
+    directory = server.managed_root / "receipts"
+    target = directory / f"{receipt_id}.json"
+    temporary = directory / f".{receipt_id}.{uuid4().hex}.tmp"
+    quoted_directory = shlex.quote(directory.as_posix())
+    quoted_target = shlex.quote(target.as_posix())
+    quoted_temporary = shlex.quote(temporary.as_posix())
+    script = (
+        f"umask 077; mkdir -p -- {quoted_directory}; "
+        f"trap 'rm -f -- {quoted_temporary}' EXIT; "
+        f"cat > {quoted_temporary}; mv -f -- {quoted_temporary} {quoted_target}; trap - EXIT"
+    )
+    payload = json.dumps(receipt, sort_keys=True, separators=(",", ":")) + "\n"
+    subprocess.run(
+        ("ssh", server.host, script),
+        input=payload,
+        text=True,
+        check=True,
+        capture_output=True,
+    )
+    return target
 
 
 def candidate_comparison(manifest: DeployManifest, plan: DeployPlan) -> list[str]:

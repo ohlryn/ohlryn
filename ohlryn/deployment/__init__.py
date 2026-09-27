@@ -12,6 +12,7 @@ from .registry import (
     protected_candidate_digests,
     protected_capsule_digests,
     read_entry,
+    read_events,
     retire,
     rollback,
 )
@@ -35,6 +36,7 @@ __all__ = [
     "protected_capsule_digests",
     "read_artifact",
     "read_entry",
+    "read_events",
     "retire",
     "rollback",
     "runtime_target",

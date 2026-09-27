@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -30,6 +31,68 @@ def test_deploy_commands_default_to_ohlryn_deploy_environment(
         == manifest
     )
     assert build_parser().parse_args(["build-candidate", "--bot", "alpha"]).manifest == manifest
+
+
+def test_deploy_history_reads_every_remote_bot_or_one_selected_bot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    remote_a = SimpleNamespace(name="bot-a", server="primary", is_local=False)
+    remote_b = SimpleNamespace(name="bot-b", server="primary", is_local=False)
+    local = SimpleNamespace(name="local-a", server=None, is_local=True)
+    server = SimpleNamespace(name="primary", managed_root=Path("/srv/ohlryn/runtime"))
+    bots = {bot.name: bot for bot in (remote_a, remote_b, local)}
+    manifest = SimpleNamespace(
+        bots=bots,
+        bot=lambda name: bots[name],
+        server=lambda name: server if name == "primary" else None,
+    )
+    monkeypatch.setattr(
+        "ohlryn.application.live.deploy.load_deploy_manifest", lambda _path: manifest
+    )
+    calls: list[str] = []
+
+    def events(_server, _root, bot: str) -> list[dict]:
+        calls.append(bot)
+        return [
+            {
+                "kind": "installed-release-registry-event",
+                "schema_version": 1,
+                "bot": bot,
+                "action": "activate",
+                "candidate_digest": ("a" if bot == "bot-a" else "b") * 64,
+                "recorded_at": (
+                    "2026-09-28T00:00:02Z" if bot == "bot-a" else "2026-09-28T00:00:01Z"
+                ),
+                "state": {},
+            }
+        ]
+
+    monkeypatch.setattr(
+        "ohlryn.application.live.remote_materialize.read_remote_registry_events", events
+    )
+    manifest_path = tmp_path / "deploy.toml"
+
+    assert main(["deploy", "history", "--deploy", str(manifest_path)]) == 0
+
+    assert calls == ["bot-a", "bot-b"]
+    output = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [event["bot"] for event in output] == ["bot-b", "bot-a"]
+
+    calls.clear()
+    assert (
+        main(
+            [
+                "deploy",
+                "history",
+                "--deploy",
+                str(manifest_path),
+                "--bot",
+                "bot-a",
+            ]
+        )
+        == 0
+    )
+    assert calls == ["bot-a"]
 
 
 def test_doctor_reports_ok(capsys) -> None:

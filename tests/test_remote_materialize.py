@@ -23,6 +23,7 @@ from ohlryn.application.live.remote_materialize import (
     capsule_staging_directory,
     parse_materialize_result,
     read_remote_registry_entry,
+    read_remote_registry_events,
     release_python,
 )
 from ohlryn.deployment import build_capsule, read_artifact, runtime_target
@@ -486,3 +487,41 @@ def test_read_remote_registry_entry_distinguishes_missing_from_unreadable(
             read_remote_registry_entry(_SERVER, root, "bot-a")
     finally:
         entry_path.chmod(0o644)
+
+
+def test_read_remote_registry_events_reads_json_lines_and_rejects_wrong_bot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess as _subprocess
+
+    real_run = _subprocess.run
+
+    def run_locally(argv: tuple[str, ...], **kwargs: object) -> _subprocess.CompletedProcess:
+        assert argv[0] == "ssh"
+        return real_run(
+            ["sh", "-c", argv[2]],
+            capture_output=True,
+            text=True,
+            check=kwargs.get("check", False),
+        )
+
+    monkeypatch.setattr("ohlryn.application.live.remote_materialize.subprocess.run", run_locally)
+    root = PurePosixPath(str(tmp_path))
+
+    assert read_remote_registry_events(_SERVER, root, "bot-a") == []
+
+    registry = tmp_path / "registry"
+    registry.mkdir()
+    event = {
+        "kind": "installed-release-registry-event",
+        "schema_version": 1,
+        "bot": "bot-a",
+        "action": "activate",
+    }
+    history = registry / "bot-a.events.jsonl"
+    history.write_text(json.dumps(event) + "\n", encoding="utf-8")
+    assert read_remote_registry_events(_SERVER, root, "bot-a") == [event]
+
+    history.write_text(json.dumps({**event, "bot": "bot-b"}) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="not recognized"):
+        read_remote_registry_events(_SERVER, root, "bot-a")

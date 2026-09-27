@@ -20,7 +20,7 @@ from ohlryn.application.live.deploy import (
     MonitorSettings,
     ServerSettings,
 )
-from ohlryn.application.live.deploy_receipt import create_deploy_receipt
+from ohlryn.application.live.deploy_receipt import create_deploy_receipt, upload_deploy_receipt
 from ohlryn.application.live.errors import LiveConfigError
 from ohlryn.application.live.remote_materialize import MATERIALIZE_STEP_LABEL
 from ohlryn.application.live.rollout import build_deploy_plan
@@ -178,6 +178,37 @@ def test_candidate_receipt_reads_verified_run_from_the_embedded_document(
     assert receipt["rollback_unit"] == "/etc/systemd/system/ohlryn-bot-a.service.before"
 
 
+def test_completed_receipt_is_uploaded_atomically_under_the_server_managed_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plan, _candidate_document = _plan(tmp_path)
+    store, candidate_document = _candidate(tmp_path / "receipt")
+    assert candidate_document
+    manifest = _manifest(tmp_path / "receipt", store)
+    _path, receipt = create_deploy_receipt(tmp_path / "receipts", manifest, plan)
+    _repeat_path, repeated = create_deploy_receipt(tmp_path / "receipts", manifest, plan)
+    receipt["status"] = "deployed"
+    calls: list[tuple[tuple[str, ...], dict]] = []
+
+    def run(argv, **kwargs):
+        calls.append((tuple(argv), kwargs))
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(subprocess, "run", run)
+
+    target = upload_deploy_receipt(manifest.server("prod"), receipt)
+
+    assert repeated["plan_id"] == receipt["plan_id"]
+    assert repeated["receipt_id"] != receipt["receipt_id"]
+    assert target == PurePosixPath(f"/srv/ohlryn/runtime/receipts/{receipt['receipt_id']}.json")
+    assert len(calls) == 1
+    argv, kwargs = calls[0]
+    assert argv[:2] == ("ssh", "ops@example")
+    assert "/srv/ohlryn/runtime/receipts" in argv[2]
+    assert json.loads(kwargs["input"]) == receipt
+    assert kwargs["check"] is True
+
+
 def test_activate_step_receives_candidate_digest_not_capsule_digest(tmp_path: Path) -> None:
     plan, candidate = _plan(tmp_path)
     assert candidate["digest"] != candidate["capsule"]["digest"]
@@ -317,6 +348,11 @@ def test_deploy_yes_runs_steps_in_order_and_records_the_local_ref(
         return subprocess.CompletedProcess(argv, 0)
 
     monkeypatch.setattr(subprocess, "run", succeed)
+    uploaded: list[tuple[str, dict]] = []
+    monkeypatch.setattr(
+        "ohlryn.application.live.deploy_receipt.upload_deploy_receipt",
+        lambda server, receipt: uploaded.append((server.name, dict(receipt))),
+    )
     receipts = tmp_path / "receipts"
 
     assert (
@@ -340,6 +376,7 @@ def test_deploy_yes_runs_steps_in_order_and_records_the_local_ref(
     assert [item["label"] for item in receipt["completed_steps"]] == [
         step.label for step in plan.steps
     ]
+    assert [(name, item["status"]) for name, item in uploaded] == [("prod", "deployed")]
     assert (
         local_store.read_deploy_refs(manifest.bot("bot_a").candidate_root)["bot_a"]
         == candidate["digest"]
@@ -359,6 +396,11 @@ def test_deploy_failure_stops_at_the_failed_step_and_records_it(
         return subprocess.CompletedProcess(argv, 23)
 
     monkeypatch.setattr(subprocess, "run", fail_first)
+    uploaded: list[dict] = []
+    monkeypatch.setattr(
+        "ohlryn.application.live.deploy_receipt.upload_deploy_receipt",
+        lambda _server, receipt: uploaded.append(dict(receipt)),
+    )
     receipts = tmp_path / "receipts"
 
     assert (
@@ -384,3 +426,4 @@ def test_deploy_failure_stops_at_the_failed_step_and_records_it(
         "label": plan.steps[0].label,
         "exit_code": 23,
     }
+    assert [item["status"] for item in uploaded] == ["failed"]
