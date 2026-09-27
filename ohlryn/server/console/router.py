@@ -33,7 +33,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, HTTPException, Query
 
 from ohlryn.application.live.bot_config import load_bot_document, load_live_document
-from ohlryn.application.live.capital import read_account_capital
+from ohlryn.application.live.capital import read_account_capital, read_capital_page
 from ohlryn.application.live.config import load_live_run_config
 from ohlryn.application.live.observation import Availability, ObservationValue, ProcessStatus
 from ohlryn.application.live.performance import read_funding_availability
@@ -733,6 +733,10 @@ def create_router(
             "unavailable_reconciles": costs.unavailable,
             "unmatched_events": costs.unmatched,
         }
+
+    @router.get("/capital")
+    async def capital_page():
+        return await read_capital_page(runtime.directory / "trades.db")
 
     @router.get("/positions")
     async def positions():

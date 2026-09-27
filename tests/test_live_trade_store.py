@@ -283,6 +283,48 @@ async def test_schema_one_is_migrated_without_reinterpreting_the_trade(
     migrated.close()
 
 
+async def test_manual_cash_flow_windows_are_absent_not_erroring_before_the_table_exists(
+    tmp_path: Path,
+) -> None:
+    """A reader opening a ledger no writer of this release touched sees "none recorded".
+
+    The table carries no schema version of its own -- a ledger that has it must
+    still open under an older release, so a rollback stays possible -- so its
+    absence is read from the catalog rather than from ``PRAGMA user_version``.
+    """
+
+    import sqlite3
+
+    path = tmp_path / "trades.db"
+    SqliteTradeStore(path).close()
+
+    legacy = sqlite3.connect(path)
+    legacy.execute("DROP TABLE manual_cash_flow_windows")
+    legacy.close()
+
+    reader = SqliteTradeStore(path, read_only=True)
+    try:
+        assert await reader.list_manual_cash_flow_windows() == []
+    finally:
+        reader.close()
+
+    migrated = SqliteTradeStore(path)
+    try:
+        window_id = await migrated.add_manual_cash_flow_window(
+            {
+                "observed_from": _ENTRY.isoformat(),
+                "observed_to": (_ENTRY + timedelta(hours=1)).isoformat(),
+                "flows": [],
+            },
+            currency="USDT",
+            now=_ENTRY + timedelta(hours=2),
+        )
+        windows = await migrated.list_manual_cash_flow_windows()
+    finally:
+        migrated.close()
+    assert [w["id"] for w in windows] == [window_id]
+
+
 async def test_projected_trade_and_watermark_rollback_together_on_failure(
     tmp_path: Path,
 ) -> None:
@@ -813,3 +855,34 @@ async def test_non_settlement_commission_asset_is_durable_but_not_scalar_project
     assert ledger["trade_id"] is None
     assert ledger["attribution_status"] == "unavailable-asset"
     store.close()
+
+
+async def test_manual_cash_flow_windows_leave_the_schema_version_an_older_release_reads(
+    tmp_path: Path,
+) -> None:
+    import sqlite3
+
+    def stamped() -> int:
+        connection = sqlite3.connect(path)
+        try:
+            return int(connection.execute("PRAGMA user_version").fetchone()[0])
+        finally:
+            connection.close()
+
+    path = tmp_path / "trades.db"
+    SqliteTradeStore(path).close()
+    before = stamped()
+    store = SqliteTradeStore(path)
+    try:
+        await store.add_manual_cash_flow_window(
+            {
+                "observed_from": _ENTRY.isoformat(),
+                "observed_to": (_ENTRY + timedelta(hours=1)).isoformat(),
+                "flows": [],
+            },
+            currency="USDT",
+            now=_ENTRY + timedelta(hours=2),
+        )
+    finally:
+        store.close()
+    assert stamped() == before

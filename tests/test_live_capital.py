@@ -384,6 +384,215 @@ async def test_a_damaged_latest_baseline_stops_adoption_instead_of_reaching_past
     assert adopted["source_reference"] == "trades.db:capital_history.account.baseline"
 
 
+async def add_manual_window(directory, window, **arguments):
+    store = SqliteTradeStore(directory / "trades.db")
+    try:
+        return await store.add_manual_cash_flow_window(window, **arguments)
+    finally:
+        store.close()
+
+
+async def update_manual_window(directory, window_id, window, **arguments):
+    store = SqliteTradeStore(directory / "trades.db")
+    try:
+        await store.update_manual_cash_flow_window(window_id, window, **arguments)
+    finally:
+        store.close()
+
+
+async def delete_manual_window(directory, window_id):
+    store = SqliteTradeStore(directory / "trades.db")
+    try:
+        await store.delete_manual_cash_flow_window(window_id)
+    finally:
+        store.close()
+
+
+async def test_manual_cash_flow_window_closes_a_coverage_gap_the_venue_never_reached(tmp_path):
+    await record(tmp_path, capital_snapshot(NOW, 100, coverage=False))
+    await record(tmp_path, capital_snapshot(NOW + timedelta(hours=1), 120, coverage=False))
+    assert (await read_capital(tmp_path))["account"]["cashflows"]["availability"] == "unknown"
+    await add_manual_window(
+        tmp_path,
+        {
+            "observed_from": NOW.isoformat(),
+            "observed_to": (NOW + timedelta(hours=1)).isoformat(),
+            "flows": [],
+        },
+        currency="USDT",
+        now=NOW + timedelta(hours=2),
+    )
+    account = (await read_capital(tmp_path))["account"]
+    assert account["cashflows"]["availability"] == "available"
+    assert account["metrics"]["profit_on_baseline_pct"] == 20
+    assert account["metrics"]["max_drawdown_pct"] == 0
+
+
+async def test_manual_cash_flow_window_can_be_revised_and_removed(tmp_path):
+    await record(tmp_path, capital_snapshot(NOW, 100, coverage=False))
+    await record(tmp_path, capital_snapshot(NOW + timedelta(hours=1), 150, coverage=False))
+    window_id = await add_manual_window(
+        tmp_path,
+        {
+            "observed_from": NOW.isoformat(),
+            "observed_to": (NOW + timedelta(hours=1)).isoformat(),
+            "flows": [],
+        },
+        currency="USDT",
+        now=NOW + timedelta(hours=2),
+    )
+    before = (await read_capital(tmp_path))["account"]
+    assert before["metrics"]["profit_on_baseline_pct"] == 50
+
+    # A deposit added after the fact explains where the extra equity came from,
+    # so it is no longer counted as profit -- an operator revising a window
+    # takes effect immediately, without a new tick.
+    await update_manual_window(
+        tmp_path,
+        window_id,
+        {
+            "observed_from": NOW.isoformat(),
+            "observed_to": (NOW + timedelta(hours=1)).isoformat(),
+            "flows": [
+                {
+                    "kind": "deposit",
+                    "amount": 50,
+                    "asset": "USDT",
+                    "event_time": (NOW + timedelta(minutes=30)).isoformat(),
+                }
+            ],
+        },
+        currency="USDT",
+        now=NOW + timedelta(hours=2),
+    )
+    edited = (await read_capital(tmp_path))["account"]
+    assert edited["metrics"]["profit_on_baseline_pct"] == 0
+
+    await delete_manual_window(tmp_path, window_id)
+    deleted = (await read_capital(tmp_path))["account"]
+    assert deleted["cashflows"]["availability"] == "unknown"
+    assert deleted["metrics"]["profit_on_baseline_pct"] is None
+
+
+async def test_manual_cash_flow_window_rejects_a_backwards_interval(tmp_path):
+    import pytest
+
+    with pytest.raises(ValueError):
+        await add_manual_window(
+            tmp_path,
+            {
+                "observed_from": (NOW + timedelta(hours=1)).isoformat(),
+                "observed_to": NOW.isoformat(),
+                "flows": [],
+            },
+            currency="USDT",
+            now=NOW + timedelta(hours=2),
+        )
+
+
+async def test_manual_cash_flow_window_rejects_a_flow_in_the_wrong_currency(tmp_path):
+    import pytest
+
+    with pytest.raises(ValueError):
+        await add_manual_window(
+            tmp_path,
+            {
+                "observed_from": NOW.isoformat(),
+                "observed_to": (NOW + timedelta(hours=1)).isoformat(),
+                "flows": [
+                    {
+                        "kind": "deposit",
+                        "amount": 10,
+                        "asset": "BTC",
+                        "event_time": NOW.isoformat(),
+                    }
+                ],
+            },
+            currency="USDT",
+            now=NOW + timedelta(hours=2),
+        )
+
+
+async def test_a_second_window_cannot_overlap_the_first(tmp_path):
+    import pytest
+
+    await add_manual_window(
+        tmp_path,
+        {
+            "observed_from": NOW.isoformat(),
+            "observed_to": (NOW + timedelta(hours=2)).isoformat(),
+            "flows": [],
+        },
+        currency="USDT",
+        now=NOW + timedelta(hours=3),
+    )
+    with pytest.raises(ValueError, match="overlaps"):
+        await add_manual_window(
+            tmp_path,
+            {
+                "observed_from": (NOW + timedelta(hours=1)).isoformat(),
+                "observed_to": (NOW + timedelta(hours=4)).isoformat(),
+                "flows": [],
+            },
+            currency="USDT",
+            now=NOW + timedelta(hours=5),
+        )
+
+
+async def test_editing_a_window_does_not_reject_it_for_overlapping_itself(tmp_path):
+    window_id = await add_manual_window(
+        tmp_path,
+        {
+            "observed_from": NOW.isoformat(),
+            "observed_to": (NOW + timedelta(hours=2)).isoformat(),
+            "flows": [],
+        },
+        currency="USDT",
+        now=NOW + timedelta(hours=3),
+    )
+    # Widening a window's own interval necessarily overlaps its previous
+    # self; the exclusion by id is what tells that apart from a real conflict.
+    await update_manual_window(
+        tmp_path,
+        window_id,
+        {
+            "observed_from": NOW.isoformat(),
+            "observed_to": (NOW + timedelta(hours=3)).isoformat(),
+            "flows": [],
+            "note": "extended",
+        },
+        currency="USDT",
+        now=NOW + timedelta(hours=4),
+    )
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    try:
+        windows = await store.list_manual_cash_flow_windows()
+    finally:
+        store.close()
+    assert len(windows) == 1
+    assert windows[0]["note"] == "extended"
+    assert windows[0]["observed_to"] == (NOW + timedelta(hours=3)).isoformat()
+
+
+async def test_editing_a_missing_manual_cash_flow_window_is_refused(tmp_path):
+    import pytest
+
+    with pytest.raises(KeyError):
+        await update_manual_window(
+            tmp_path,
+            404,
+            {
+                "observed_from": NOW.isoformat(),
+                "observed_to": (NOW + timedelta(hours=1)).isoformat(),
+                "flows": [],
+            },
+            currency="USDT",
+            now=NOW + timedelta(hours=2),
+        )
+    with pytest.raises(KeyError):
+        await delete_manual_window(tmp_path, 404)
+
+
 def test_projection_cost_does_not_grow_with_the_square_of_the_series():
     """A long series must not re-merge its coverage windows once per point.
 
@@ -427,3 +636,18 @@ def test_projection_cost_does_not_grow_with_the_square_of_the_series():
     assert account["equity_history"][-1]["adjusted_equity"] == 100 + count - 1
     assert account["cashflows"]["availability"] == "available"
     assert elapsed < 5, f"projecting {count} points took {elapsed:.1f}s"
+
+
+async def test_the_capital_page_is_sent_the_latest_equity_point_with_whole_path_metrics(tmp_path):
+    # A live account records a point per tick -- 17k points and 3.6MB on a
+    # real bot -- and the Capital page reads its current drawdown off the last.
+    from ohlryn.application.live.capital import read_capital_page
+
+    await record(tmp_path, capital_snapshot(NOW, 100))
+    await record(tmp_path, capital_snapshot(NOW + timedelta(hours=1), 120))
+    await record(tmp_path, capital_snapshot(NOW + timedelta(hours=2), 108))
+    full = (await read_capital(tmp_path))["account"]
+    page = (await read_capital_page(tmp_path / "trades.db"))["account_capital"]
+    assert page["equity_history"] == full["equity_history"][-1:]
+    assert page["metrics"] == full["metrics"]
+    assert page["metrics"]["max_drawdown_pct"] == 10

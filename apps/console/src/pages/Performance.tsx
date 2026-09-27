@@ -1,9 +1,9 @@
 import { ReferenceSummary } from '../components/ReferenceSummary';
 import { useState, useEffect, useRef, useCallback, useMemo, type ReactNode } from 'react';
-import { useParams } from 'react-router-dom';
+import { useParams, Link } from 'react-router-dom';
 import { useConnectionStore } from '../store/connectionStore';
-import { getPerformance, getRiskStatus } from '../services/api';
-import type { PerformanceData, PairPerformance, PeriodReturn, CumulativePnlPoint, RiskStatus } from '../types';
+import { getPerformance, getRiskStatus, getCostReconcileStatus } from '../services/api';
+import type { PerformanceData, PairPerformance, PeriodReturn, CumulativePnlPoint, RiskStatus, CostReconcileStatus } from '../types';
 import { RefreshCw, TrendingUp, TrendingDown, BarChart3, Trophy, AlertTriangle, Clock, Wallet, ShieldAlert, ChevronDown, Filter, X } from 'lucide-react';
 import { AreaSeries, createChart, ColorType, CrosshairMode, LineSeries } from 'lightweight-charts';
 import type { IChartApi, ISeriesApi, SeriesType, UTCTimestamp } from 'lightweight-charts';
@@ -59,8 +59,12 @@ const formatDuration = (minutes: number | null | undefined) => {
 
 const pnlColor = (value: number | null | undefined) => value == null ? 'text-gray-500' : value >= 0 ? 'text-green-400' : 'text-red-400';
 const safeFixed = (value: number | null | undefined, digits = 2) => value == null ? 'Unavailable' : value.toFixed(digits);
+// Matches the Account Balance card's own formatting -- a bare `.toFixed()` on
+// an equity-sized number reads as a different number system next to it.
+const safeLocale = (value: number | null | undefined, digits = 2) =>
+    value == null ? 'Unavailable' : value.toLocaleString(undefined, { minimumFractionDigits: digits, maximumFractionDigits: digits });
 const partialCostScope = (unconfirmed: number | undefined, total: number) =>
-    unconfirmed && unconfirmed > 0 ? `${unconfirmed} of ${total} trades unconfirmed` : null;
+    unconfirmed && unconfirmed > 0 ? `${unconfirmed}/${total} unconfirmed` : null;
 
 export const Performance = () => {
     const { connectionId } = useParams<{ connectionId: string }>();
@@ -77,10 +81,20 @@ export const Performance = () => {
     const costsUnavailable = data?.provisional_net_pnl == null &&
         (data?.cost_availability === 'unavailable' || data?.total_fees === null);
     const pnlMode: PnlMode = costsUnavailable ? 'gross' : requestedPnlMode;
+    const hasProvisionalNotice = data?.provisional_cost_source === 'stored_trade_and_confirmed_ledger'
+        && data.provisional_net_pnl != null;
+    const reconciliationBadgeLabel = (() => {
+        const unconfirmed = data?.unconfirmed_cost_trade_count ?? 0;
+        if (unconfirmed > 0) return `${unconfirmed} unconfirmed`;
+        if (hasProvisionalNotice) return `${data?.stored_cost_trade_count ?? 0} provisional`;
+        return 'Costs unavailable';
+    })();
     const [riskStatuses, setRiskStatuses] = useState<RiskStatus[]>([]);
     const [selectedPairs, setSelectedPairs] = useState<string[]>([]);
     const [selectedStrategies, setSelectedStrategies] = useState<string[]>([]);
     const [openFilter, setOpenFilter] = useState<'pair' | 'strategy' | null>(null);
+    const [showReconciliation, setShowReconciliation] = useState(false);
+    const [reconcileStatus, setReconcileStatus] = useState<CostReconcileStatus | null>(null);
 
     const chartContainerRef = useRef<HTMLDivElement>(null);
     const chartRef = useRef<IChartApi | null>(null);
@@ -116,6 +130,27 @@ export const Performance = () => {
         fetchData(controller.signal);
         return () => controller.abort();
     }, [fetchData]);
+
+    const fetchReconcileStatus = useCallback(async (signal?: AbortSignal) => {
+        if (!connection) return;
+        try {
+            const result = await getCostReconcileStatus(connection, signal);
+            setReconcileStatus(result);
+        } catch (err: unknown) {
+            if (!isAbortError(err)) console.error(err);
+        }
+    }, [connection]);
+
+    useEffect(() => {
+        // Reset on every open (and on a connection switch while it's open) --
+        // caching across connections would show one account's job health
+        // mislabeled as another's after switching in the connection dropdown.
+        setReconcileStatus(null);
+        if (!showReconciliation) return;
+        const controller = new AbortController();
+        fetchReconcileStatus(controller.signal);
+        return () => controller.abort();
+    }, [showReconciliation, connection, fetchReconcileStatus]);
 
     useEffect(() => {
         if (!connection) return;
@@ -455,16 +490,16 @@ export const Performance = () => {
                         <p className="text-sm text-gray-500 mt-0.5">{connection.name} &middot; {connection.url}</p>
                     </div>
                     <div className="flex items-center gap-3">
-                        {data?.provisional_cost_source === 'stored_trade_and_confirmed_ledger' && data.provisional_net_pnl != null &&
-                            <p role="status" className="text-sm text-amber-400">
-                                Provisional Net · {data.unconfirmed_cost_trade_count ?? 0} of {data.trade_count} trades have unconfirmed reconciliation.
-                                {data.stored_cost_trade_count != null ? ` ${data.stored_cost_trade_count} use stored trade fees/funding;` : ' Stored trade fees/funding for unconfirmed costs;'} confirmed ledger where available.
-                            </p>}
-                        {costsUnavailable && <p role="status" className="text-sm text-amber-400">
-                            {partialCostScope(data?.unconfirmed_cost_trade_count, data?.trade_count ?? 0)
-                                ? `${data?.unconfirmed_cost_trade_count} of ${data?.trade_count} trades have unconfirmed costs. Showing gross PnL.`
-                                : 'Historical costs are unavailable. Showing gross PnL.'}
-                        </p>}
+                        {(hasProvisionalNotice || costsUnavailable) && (
+                            <button
+                                aria-expanded={showReconciliation}
+                                onClick={() => setShowReconciliation(v => !v)}
+                                className="flex items-center gap-1.5 px-2.5 py-1 text-xs rounded-lg border border-amber-500/30 bg-amber-500/10 text-amber-400 hover:bg-amber-500/20 transition-all"
+                            >
+                                <AlertTriangle className="w-3.5 h-3.5" />
+                                {reconciliationBadgeLabel}
+                            </button>
+                        )}
                         <div className="flex gap-1">
                             {(['net', 'gross'] as PnlMode[]).map(mode => (
                                 <button
@@ -481,7 +516,7 @@ export const Performance = () => {
                             ))}
                         </div>
                         <button
-                            onClick={() => fetchData()}
+                            onClick={() => { fetchData(); if (showReconciliation) fetchReconcileStatus(); }}
                             disabled={isLoading}
                             className="p-2 bg-surface-elevated hover:bg-surface-overlay border border-border-subtle rounded-lg transition-all hover:border-border-hover"
                         >
@@ -489,6 +524,60 @@ export const Performance = () => {
                         </button>
                     </div>
                 </div>
+
+                {showReconciliation && data && (
+                    <div className="bg-surface border border-amber-500/20 rounded-xl p-4 shadow-card space-y-3">
+                        <div className="flex items-center justify-between">
+                            <h2 className="text-xs font-semibold text-gray-400 uppercase tracking-wider">Reconciliation Status</h2>
+                            <Link to={`/capital/${connection.id}`} className="text-xs text-blue-400 hover:text-blue-300">
+                                Manage cash flow &rarr;
+                            </Link>
+                        </div>
+                        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-3 text-xs">
+                            <div>
+                                <div className="text-gray-500 mb-1">Last success</div>
+                                <div className="text-gray-200 font-mono">
+                                    {reconcileStatus?.last_success ? reconcileStatus.last_success.slice(0, 16).replace('T', ' ') : reconcileStatus ? 'never' : '…'}
+                                </div>
+                            </div>
+                            <div>
+                                <div className="text-gray-500 mb-1">Pending</div>
+                                <div className="text-yellow-400 font-mono">{reconcileStatus?.pending_reconciles ?? '…'}</div>
+                            </div>
+                            <div>
+                                <div className="text-gray-500 mb-1">Failed</div>
+                                <div className="text-red-400 font-mono">{reconcileStatus?.failure_count ?? '…'}</div>
+                            </div>
+                            <div>
+                                <div className="text-gray-500 mb-1">Unavailable</div>
+                                <div className="text-gray-400 font-mono">{reconcileStatus?.unavailable_reconciles ?? '…'}</div>
+                            </div>
+                            <div>
+                                <div className="text-gray-500 mb-1">Unmatched events</div>
+                                <div className="text-gray-400 font-mono">{reconcileStatus?.unmatched_events ?? '…'}</div>
+                            </div>
+                            <div>
+                                <div className="text-gray-500 mb-1">Orphan funding</div>
+                                <div className="text-gray-400 font-mono">{reconcileStatus?.orphan_funding_events ?? '…'}</div>
+                            </div>
+                        </div>
+                        {data.per_pair.some(p => (p.unconfirmed_cost_trade_count ?? 0) > 0) && (
+                            <div>
+                                <div className="text-gray-500 text-xs mb-1.5">Unconfirmed trades by pair</div>
+                                <div className="flex flex-wrap gap-2">
+                                    {data.per_pair.filter(p => (p.unconfirmed_cost_trade_count ?? 0) > 0).map(p => (
+                                        <span key={p.pair} className="text-xs bg-surface-elevated border border-border-subtle rounded-lg px-2 py-1 text-gray-300">
+                                            {p.pair}: <span className="text-amber-400">{p.unconfirmed_cost_trade_count}</span>/{p.trade_count}
+                                        </span>
+                                    ))}
+                                </div>
+                            </div>
+                        )}
+                        <p className="text-[11px] text-gray-600">
+                            Pending/failed reconciliation resolves in the background as the exchange confirms costs; unavailable means the connector does not support it.
+                        </p>
+                    </div>
+                )}
 
                 {data && (
                     <div className="sticky top-0 z-20 bg-surface/95 backdrop-blur border border-border-subtle rounded-xl px-4 py-3 shadow-card">
@@ -683,25 +772,23 @@ export const Performance = () => {
                         )}
 
                         {data.account_capital && (
-                            <div className="bg-surface border border-border-subtle rounded-xl p-4 shadow-card">
-                                <p className="text-xs text-gray-400 mb-3">
-                                    Account since {(data.account_capital.metrics.return_from ?? data.account_capital.metrics.from)?.slice(0, 10) ?? 'unavailable'}
-                                    {' · '}Returns adjusted for deposits and withdrawals
-                                </p>
-                                <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-                                    <SummaryCard label="Account equity" value={safeFixed(data.account_capital.current_equity)}
-                                        icon={<Wallet className="w-4 h-4" />} />
-                                    <SummaryCard label="Account return" value={data.account_capital.metrics.profit_on_baseline_pct == null ? 'N/A' : `${safeFixed(data.account_capital.metrics.profit_on_baseline_pct)}%`}
-                                        icon={<BarChart3 className="w-4 h-4" />} />
-                                    <SummaryCard label="Account drawdown" value={data.account_capital.equity_history.at(-1)?.drawdown_pct == null ? 'N/A' : `${safeFixed(data.account_capital.equity_history.at(-1)?.drawdown_pct)}%`}
-                                        icon={<TrendingDown className="w-4 h-4" />} />
-                                    <SummaryCard label="Account max drawdown" sub={`Observed since ${data.account_capital.metrics.drawdown_from?.slice(0, 10) ?? 'unavailable'}`} value={data.account_capital.metrics.max_drawdown_pct == null ? 'N/A' : `${safeFixed(data.account_capital.metrics.max_drawdown_pct)}%`}
-                                        icon={<TrendingDown className="w-4 h-4" />} />
+                            <Link
+                                to={`/capital/${connection.id}`}
+                                className="flex items-center justify-between bg-surface border border-border-subtle rounded-xl p-4 shadow-card hover:border-border-hover transition-all group"
+                            >
+                                <div className="flex items-center gap-2 text-sm text-gray-300">
+                                    <Wallet className="w-4 h-4 text-blue-400" />
+                                    Account equity {safeLocale(data.account_capital.current_equity)}
+                                    {data.account_capital.metrics.profit_on_baseline_pct != null && (
+                                        <span className={pnlColor(data.account_capital.metrics.profit_on_baseline_pct)}>
+                                            ({safeFixed(data.account_capital.metrics.profit_on_baseline_pct)}%)
+                                        </span>
+                                    )}
                                 </div>
-                                {data.account_capital.cashflows.availability !== 'available' && (
-                                    <p className="text-xs text-gray-500 mt-2">Returns unavailable until cash flow history is reconciled.</p>
-                                )}
-                            </div>
+                                <span className="text-xs text-blue-400 group-hover:text-blue-300">
+                                    Account return, drawdown &amp; cash flow &rarr;
+                                </span>
+                            </Link>
                         )}
 
                         {/* Summary Cards */}
@@ -732,8 +819,8 @@ export const Performance = () => {
                                             icon={<Wallet className="w-4 h-4" />}
                                             sub={data.provisional_cost_source === 'stored_trade_and_confirmed_ledger' || partialCostScope(data.unconfirmed_cost_trade_count, data.trade_count)
                                                 ? data.provisional_total_costs !== undefined
-                                                    ? `Comm ${safeFixed(data.provisional_total_fees)} / Fund ${safeFixed(data.provisional_total_funding_fee)} · Confirmed subtotal ${safeFixed(totalCosts)}${partialCostScope(data.unconfirmed_cost_trade_count, data.trade_count) ? ` · ${partialCostScope(data.unconfirmed_cost_trade_count, data.trade_count)}` : ''}`
-                                                    : `Comm ${safeFixed(data.total_fees)} / Fund ${safeFixed(totalFundingFee)} · Confirmed subtotal · ${partialCostScope(data.unconfirmed_cost_trade_count, data.trade_count)}`
+                                                    ? `Comm ${safeFixed(data.provisional_total_fees)} / Fund ${safeFixed(data.provisional_total_funding_fee)} · Confirmed ${safeFixed(totalCosts)}${partialCostScope(data.unconfirmed_cost_trade_count, data.trade_count) ? ` · ${partialCostScope(data.unconfirmed_cost_trade_count, data.trade_count)}` : ''}`
+                                                    : `Comm ${safeFixed(data.total_fees)} / Fund ${safeFixed(totalFundingFee)} · Confirmed · ${partialCostScope(data.unconfirmed_cost_trade_count, data.trade_count)}`
                                                 : `Comm ${safeFixed(data.total_fees)} / Fund ${safeFixed(totalFundingFee)}`}
                                         />
                                     </>
@@ -875,7 +962,7 @@ export const Performance = () => {
                                                             {safeFixed(shownCosts)}
                                                             <span className="block text-[10px] text-gray-600">F {safeFixed(p.provisional_total_funding_fee ?? totalFundingFee)}</span>
                                                             {(p.provisional_cost_source === 'stored_trade_and_confirmed_ledger' || partialCostScope(p.unconfirmed_cost_trade_count, p.trade_count)) &&
-                                                                <span className="block text-[10px] text-amber-400">{p.provisional_total_costs !== undefined ? `Confirmed subtotal ${safeFixed(totalCosts)}` : 'Confirmed subtotal'}{partialCostScope(p.unconfirmed_cost_trade_count, p.trade_count) ? ` · ${partialCostScope(p.unconfirmed_cost_trade_count, p.trade_count)}` : ''}</span>}
+                                                                <span className="block text-[10px] text-amber-400">{p.provisional_total_costs !== undefined ? `Confirmed ${safeFixed(totalCosts)}` : 'Confirmed'}{partialCostScope(p.unconfirmed_cost_trade_count, p.trade_count) ? ` · ${partialCostScope(p.unconfirmed_cost_trade_count, p.trade_count)}` : ''}</span>}
                                                         </td>
                                                     </>);
                                                 })()}

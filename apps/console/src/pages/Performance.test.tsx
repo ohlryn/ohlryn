@@ -3,7 +3,7 @@ import userEvent from '@testing-library/user-event';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { Performance } from './Performance';
-import type { PerformanceData, RiskStatus } from '../types';
+import type { PerformanceData, RiskStatus, CostReconcileStatus } from '../types';
 
 const chartMocks = vi.hoisted(() => ({
     setData: vi.fn(),
@@ -46,9 +46,14 @@ vi.mock('../store/connectionStore', () => {
 // api mock
 const mockGetPerformance = vi.fn<(...args: unknown[]) => Promise<PerformanceData>>();
 const mockGetRiskStatus = vi.fn<(...args: unknown[]) => Promise<RiskStatus[]>>(() => Promise.resolve([]));
+const mockGetCostReconcileStatus = vi.fn<(...args: unknown[]) => Promise<CostReconcileStatus>>(() => Promise.resolve({
+    last_success: null, failure_count: 0, last_error: null, orphan_funding_events: 0,
+    pending_reconciles: 0, unavailable_reconciles: 0, unmatched_events: 0,
+}));
 vi.mock('../services/api', () => ({
     getPerformance: (...args: unknown[]) => mockGetPerformance(...args),
     getRiskStatus: (...args: unknown[]) => mockGetRiskStatus(...args),
+    getCostReconcileStatus: (...args: unknown[]) => mockGetCostReconcileStatus(...args),
 }));
 
 const makeRiskStatus = (overrides: Partial<RiskStatus>): RiskStatus => ({
@@ -437,7 +442,7 @@ it('keeps gross PnL visible when historical costs and capital are unavailable', 
         cost_availability: 'unavailable', initial_capital: null, roi_pct: null,
     });
     renderPerformance();
-    expect(await screen.findByText(/Historical costs are unavailable/)).toBeInTheDocument();
+    expect(await screen.findByText('Costs unavailable')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Net (- Costs)' })).toBeDisabled();
     expect(screen.getByText('+1000.00')).toBeInTheDocument();
     expect(screen.getAllByText('N/A')).toHaveLength(2);
@@ -457,11 +462,11 @@ it('labels a confirmed cost subtotal and its unconfirmed trade scope without inv
         unconfirmed_cost_trade_count: 2,
     });
     renderPerformance();
-    expect(await screen.findByRole('status')).toHaveTextContent('2 of 10 trades have unconfirmed costs');
+    expect(await screen.findByRole('button', { name: '2 unconfirmed' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Net (- Costs)' })).toBeDisabled();
     expect(screen.getByText('+1000.00')).toBeInTheDocument();
     expect(screen.getByText('5.00')).toBeInTheDocument();
-    expect(screen.getByText(/Confirmed subtotal · 2 of 10 trades unconfirmed/)).toBeInTheDocument();
+    expect(screen.getByText(/Confirmed · 2\/10 unconfirmed/)).toBeInTheDocument();
     expect(screen.queryByText('+995.00')).not.toBeInTheDocument();
 });
 
@@ -497,15 +502,22 @@ it('shows stored provisional costs and net by default while keeping confirmed su
         }],
     });
     renderPerformance();
-    expect(await screen.findByRole('status')).toHaveTextContent('2 of 10 trades');
-    expect(screen.getByRole('status')).toHaveTextContent('stored trade fees');
+    const reconciliationToggle = await screen.findByRole('button', { name: '2 unconfirmed' });
+    expect(reconciliationToggle).toHaveAttribute('aria-expanded', 'false');
     expect(screen.getByRole('button', { name: 'Net (- Costs)' })).toBeEnabled();
     expect(screen.getAllByText('+962.00')).toHaveLength(3);
     expect(screen.getByText('2026-09')).toBeInTheDocument();
-    expect(screen.getByText(/Comm 50.00 \/ Fund -12.00 · Confirmed subtotal 5.00/)).toBeInTheDocument();
+    expect(screen.getByText(/Comm 50.00 \/ Fund -12.00 · Confirmed 5.00/)).toBeInTheDocument();
     await waitFor(() => expect(chartMocks.setData).toHaveBeenCalledWith([{ time: 100, value: 962 }]));
     await userEvent.click(screen.getByRole('button', { name: 'Gross' }));
     expect(screen.getAllByText('+1000.00')).toHaveLength(3);
+
+    // The detail behind the badge is not lost -- expanding it still shows
+    // which pair carries the unconfirmed trades.
+    await userEvent.click(reconciliationToggle);
+    expect(await screen.findByText('Reconciliation Status')).toBeInTheDocument();
+    expect(screen.getByText(/BTC\/USDT:USDT:/)).toBeInTheDocument();
+    expect(reconciliationToggle).toHaveAttribute('aria-expanded', 'true');
 });
 
 it('labels migrated stored costs provisional even when reconciliation is marked available', async () => {
@@ -521,9 +533,9 @@ it('labels migrated stored costs provisional even when reconciliation is marked 
         cost_availability: 'available',
     });
     renderPerformance();
-    expect(await screen.findByRole('status')).toHaveTextContent('1 use stored trade fees/funding');
+    expect(await screen.findByRole('button', { name: '1 provisional' })).toBeInTheDocument();
     expect(screen.getByText('+991.00')).toBeInTheDocument();
-    expect(screen.getByText(/Confirmed subtotal 0.40/)).toBeInTheDocument();
+    expect(screen.getByText(/Confirmed 0.40/)).toBeInTheDocument();
 });
 
 
@@ -545,8 +557,8 @@ it('marks partial cost coverage in pair and period rows', async () => {
     });
     renderPerformance();
     expect(await screen.findByText('BTC/USDT:USDT')).toBeInTheDocument();
-    expect(screen.getByText('Confirmed subtotal · 1 of 10 trades unconfirmed')).toBeInTheDocument();
-    expect(screen.getByText('Confirmed costs · 1 of 10 trades unconfirmed')).toBeInTheDocument();
+    expect(screen.getByText('Confirmed · 1/10 unconfirmed')).toBeInTheDocument();
+    expect(screen.getByText('Confirmed costs · 1/10 unconfirmed')).toBeInTheDocument();
 });
 
 
@@ -566,7 +578,7 @@ it('renders reference data without inventing unavailable runtime risk state', as
 });
 
 
-it('separates the observed account return window from unavailable lifetime trade capital', async () => {
+it('links to the Capital page instead of repeating the account return breakdown', async () => {
     mockGetRiskStatus.mockResolvedValue([]);
     mockGetPerformance.mockResolvedValue({...basePerformanceData, initial_capital: null, roi_pct: null,
         account_capital: { basis: null, current_equity: 1045, observed_at: '2026-09-13T00:00:00Z',
@@ -577,10 +589,11 @@ it('separates the observed account return window from unavailable lifetime trade
     render(<MemoryRouter initialEntries={['/performance/conn-1']}>
         <Routes><Route path="/performance/:connectionId" element={<Performance />} /></Routes>
     </MemoryRouter>);
-    expect(await screen.findByText('Account return')).toBeInTheDocument();
-    expect(screen.getByText('4.50%')).toBeInTheDocument();
-    expect(screen.getByText(/Account since 2026-09-01/)).toBeInTheDocument();
-    expect(screen.getByText('3.20%')).toBeInTheDocument();
+    const link = await screen.findByRole('link', { name: /Account return, drawdown & cash flow/ });
+    expect(link).toHaveAttribute('href', '/capital/conn-1');
+    expect(screen.getByText(/Account equity 1,045.00/)).toBeInTheDocument();
+    expect(screen.getByText('(4.50%)')).toBeInTheDocument();
+    expect(screen.queryByText('Account max drawdown')).not.toBeInTheDocument();
 });
 
 it('separates historical backtest drawdown from disabled runtime risk', async () => {

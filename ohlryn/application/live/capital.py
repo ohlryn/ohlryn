@@ -171,6 +171,62 @@ def project_capital(
     }
 
 
+async def _with_certified_evidence(
+    database: Path, records: list[dict[str, Any]], bases: dict[str, dict[str, Any]]
+) -> list[dict[str, Any]]:
+    digest = (bases.get("account") or {}).get("evidence_sha256")
+    if digest is None:
+        return records
+    evidence = await _read_capital_evidence(database, digest)
+    if evidence.get("cashflows") is None:
+        return records
+    return [*records, {"cashflows": {"availability": "available", "value": evidence["cashflows"]}}]
+
+
+def _with_manual_windows(
+    records: list[dict[str, Any]], manual_windows: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    extra = []
+    for window in manual_windows:
+        flows = [
+            {**flow, "event_id": f"manual:{window['id']}:{index}"}
+            for index, flow in enumerate(window["flows"])
+        ]
+        extra.append(
+            {
+                "cashflows": {
+                    "availability": "available",
+                    "value": {
+                        "observed_from": window["observed_from"],
+                        "observed_to": window["observed_to"],
+                        "flows": flows,
+                    },
+                }
+            }
+        )
+    return [*records, *extra]
+
+
+async def _read_capital_records_with_manual_windows(
+    database: Path,
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], list[dict[str, Any]]]:
+    """One read-only open, shared by every caller that needs both series and log.
+
+    Opening the ledger once per caller instead would double an already-cheap
+    read for no reason, and risk the two answers landing a write apart.
+    """
+
+    store = SqliteTradeStore(database, read_only=True)
+    try:
+        records, bases = await store.read_capital_records()
+        manual_windows = await store.list_manual_cash_flow_windows()
+    finally:
+        store.close()
+    records = await _with_certified_evidence(database, records, bases)
+    records = _with_manual_windows(records, manual_windows)
+    return records, bases, manual_windows
+
+
 async def read_account_capital(path: Path | str) -> dict[str, Any] | None:
     """Project the account's capital from the trade store that recorded it.
 
@@ -185,21 +241,27 @@ async def read_account_capital(path: Path | str) -> dict[str, Any] | None:
         # A run that has not opened its ledger has nothing to say about the
         # account. That is "not recorded", not "zero".
         return None
-    store = SqliteTradeStore(database, read_only=True)
-    try:
-        records, bases = await store.read_capital_records()
-    finally:
-        store.close()
-    digest = (bases.get("account") or {}).get("evidence_sha256")
-    if digest is not None:
-        evidence = await _read_capital_evidence(database, digest)
-        if evidence.get("cashflows") is not None:
-            records.append(
-                {"cashflows": {"availability": "available", "value": evidence["cashflows"]}}
-            )
+    records, bases, _manual_windows = await _read_capital_records_with_manual_windows(database)
     # A point per tick adds up to tens of thousands; projecting them is pure
     # Python, and the caller's loop is the one running the trading tick.
     return await asyncio.to_thread(project_capital, records, bases)
+
+
+async def read_capital_page(path: Path | str) -> dict[str, Any]:
+    """Account capital and the manual cash-flow log, for the console's Capital page."""
+
+    database = Path(path)
+    if not database.exists():
+        return {"account_capital": None, "manual_cash_flow_windows": []}
+    records, bases, manual_windows = await _read_capital_records_with_manual_windows(database)
+    projected = await asyncio.to_thread(project_capital, records, bases)
+    account = None if projected is None else projected.get("account")
+    if account is not None:
+        # A point per tick -- 17k points and 3.6MB on a live account -- for a
+        # page that reads the current one. The metrics above are computed
+        # over the whole path before it is dropped, as /performance does.
+        account = {**account, "equity_history": account.get("equity_history", [])[-1:]}
+    return {"account_capital": account, "manual_cash_flow_windows": manual_windows}
 
 
 async def _read_capital_evidence(database: Path, digest: str) -> dict[str, Any]:
@@ -379,3 +441,70 @@ def validate_capital_evidence(
         "certification": "operator_attested",
     }
     return scope, basis, records
+
+
+def validate_manual_cash_flow_window(
+    window: Any, *, currency: str, now: datetime
+) -> dict[str, Any]:
+    """Validate an operator-entered cash-flow window before it is stored.
+
+    The cash-flow half of :func:`validate_capital_evidence`, without the
+    identity/digest checks a one-time certified import needs: this window is
+    one row of a log an operator can add, edit or delete at any time, not a
+    single attestation the whole return curve is measured from. Each window
+    still closes a coverage gap the same way -- ``project_capital`` merges its
+    ``observed_from``/``observed_to`` into the same windows list regardless of
+    whether the observation came from the venue or an operator.
+    """
+
+    if (
+        not isinstance(window, dict)
+        or window.keys()
+        - {
+            "observed_from",
+            "observed_to",
+            "flows",
+            "note",
+        }
+        or not {"observed_from", "observed_to", "flows"} <= window.keys()
+    ):
+        raise ValueError("invalid manual cash-flow window fields")
+    left, right = _time(window["observed_from"]), _time(window["observed_to"])
+    if left > right or right > now:
+        raise ValueError("invalid manual cash-flow window interval")
+    flows = window["flows"]
+    # An operator types these in by hand; a few dozen rows is the realistic
+    # ceiling. The cap also keeps the encoded command comfortably under the
+    # transport's 16 KiB threshold for actions not on its large-body allowlist
+    # (`ohlryn/server/control.py`) -- this is a manual log, not a bulk import.
+    if not isinstance(flows, list) or len(flows) > 200:
+        raise ValueError("invalid manual cash-flow window flows")
+    normalized = []
+    for flow in flows:
+        if not isinstance(flow, dict) or set(flow) != {"event_time", "kind", "amount", "asset"}:
+            raise ValueError("invalid manual cash-flow event")
+        if flow["asset"] != currency or flow["kind"] not in {"deposit", "withdrawal"}:
+            raise ValueError("invalid manual cash-flow units")
+        amount = _number(flow["amount"])
+        if amount <= 0:
+            raise ValueError("manual cash-flow amount must be positive")
+        event_time = _time(flow["event_time"])
+        if not left <= event_time <= right:
+            raise ValueError("manual cash-flow event is outside its stated window")
+        normalized.append(
+            {
+                "event_time": event_time.isoformat(),
+                "kind": flow["kind"],
+                "amount": amount,
+                "asset": flow["asset"],
+            }
+        )
+    note = window.get("note")
+    if note is not None and (not isinstance(note, str) or len(note) > 512):
+        raise ValueError("manual cash-flow note must be a short string")
+    return {
+        "observed_from": left.isoformat(),
+        "observed_to": right.isoformat(),
+        "flows": normalized,
+        "note": note,
+    }

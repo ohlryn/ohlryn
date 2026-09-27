@@ -3,6 +3,7 @@ import { Dashboard } from './pages/Dashboard';
 import { BotDetail } from './pages/BotDetail';
 import { ConnectionDetail } from './pages/ConnectionDetail';
 import { Performance } from './pages/Performance';
+import { Capital } from './pages/Capital';
 import { Strategy } from './pages/Strategy';
 import { Logs } from './pages/Logs';
 import { Universe } from './pages/Universe';
@@ -17,6 +18,7 @@ function App() {
           <Routes>
             <Route path="/" element={<Dashboard />} />
             <Route path="/performance/:connectionId" element={<Performance />} />
+            <Route path="/capital/:connectionId" element={<Capital />} />
             <Route path="/strategy/:connectionId" element={<Strategy />} />
             <Route path="/logs/:connectionId" element={<Logs />} />
             <Route path="/bots/:connectionId" element={<ConnectionDetail />} />

@@ -555,6 +555,43 @@ async def test_performance_closed_trades_and_unconfirmed_costs_are_not_fabricate
 
 
 @pytest.mark.asyncio
+async def test_capital_endpoint_lists_manual_cash_flow_windows(runtime):
+    path, root, now = runtime
+    store = SqliteTradeStore(root / "trades.db")
+    try:
+        window_id = await store.add_manual_cash_flow_window(
+            {
+                "observed_from": (now - timedelta(hours=1)).isoformat(),
+                "observed_to": now.isoformat(),
+                "flows": [
+                    {
+                        "kind": "deposit",
+                        "amount": 100,
+                        "asset": "USDT",
+                        "event_time": now.isoformat(),
+                    }
+                ],
+            },
+            currency="USDT",
+            now=now,
+        )
+    finally:
+        store.close()
+    async with client_for(path) as client:
+        response = await client.get("/api/v1/console/capital")
+        assert response.status_code == 200, response.text
+        body = response.json()
+        # No account capital has ever been observed in this fixture, so there
+        # is nothing to project yet -- the manual window alone does not
+        # fabricate an account reading.
+        assert body["account_capital"] is None
+        windows = body["manual_cash_flow_windows"]
+        assert len(windows) == 1
+        assert windows[0]["id"] == window_id
+        assert windows[0]["flows"][0]["kind"] == "deposit"
+
+
+@pytest.mark.asyncio
 async def test_unknown_costs_leave_gross_history_and_performance_visible(runtime):
     path, root, now = runtime
     await publish_market(root, now)

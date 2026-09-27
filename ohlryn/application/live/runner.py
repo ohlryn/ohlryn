@@ -797,6 +797,9 @@ class LiveApplication:
                     handlers={
                         "import_capital_baseline": self._import_capital,
                         "resolve_leverage": self._resolve_leverage,
+                        "manual_cash_flow_add": self._manual_cash_flow_add,
+                        "manual_cash_flow_edit": self._manual_cash_flow_edit,
+                        "manual_cash_flow_delete": self._manual_cash_flow_delete,
                     },
                 )
             self._install_signal_handlers(stack)
@@ -1746,6 +1749,60 @@ class LiveApplication:
         except (ValueError, TypeError, KeyError, OverflowError):
             raise ControlRejection("invalid_capital_evidence") from None
         return "completed", {"outcomes": [], "basis": basis}
+
+    async def _manual_cash_flow_add(
+        self, request: dict[str, Any], context: LiveContext
+    ) -> tuple[str, dict[str, Any]]:
+        if self._trade_store is None:
+            raise ControlRejection("capital_writer_unavailable")
+        window = {
+            "observed_from": request["observed_from"],
+            "observed_to": request["observed_to"],
+            "flows": request["flows"],
+            "note": request.get("note"),
+        }
+        try:
+            window_id = await self._trade_store.add_manual_cash_flow_window(
+                window, currency=context.market.balance_currency, now=context.now
+            )
+        except (ValueError, TypeError, KeyError, OverflowError):
+            raise ControlRejection("invalid_manual_cash_flow_window") from None
+        return "completed", {"outcomes": [], "window_id": window_id}
+
+    async def _manual_cash_flow_edit(
+        self, request: dict[str, Any], context: LiveContext
+    ) -> tuple[str, dict[str, Any]]:
+        if self._trade_store is None:
+            raise ControlRejection("capital_writer_unavailable")
+        window = {
+            "observed_from": request["observed_from"],
+            "observed_to": request["observed_to"],
+            "flows": request["flows"],
+            "note": request.get("note"),
+        }
+        try:
+            await self._trade_store.update_manual_cash_flow_window(
+                int(request["window_id"]),
+                window,
+                currency=context.market.balance_currency,
+                now=context.now,
+            )
+        except KeyError:
+            raise ControlRejection("manual_cash_flow_window_not_found") from None
+        except (ValueError, TypeError, OverflowError):
+            raise ControlRejection("invalid_manual_cash_flow_window") from None
+        return "completed", {"outcomes": []}
+
+    async def _manual_cash_flow_delete(
+        self, request: dict[str, Any], context: LiveContext
+    ) -> tuple[str, dict[str, Any]]:
+        if self._trade_store is None:
+            raise ControlRejection("capital_writer_unavailable")
+        try:
+            await self._trade_store.delete_manual_cash_flow_window(int(request["window_id"]))
+        except KeyError:
+            raise ControlRejection("manual_cash_flow_window_not_found") from None
+        return "completed", {"outcomes": []}
 
     async def _refresh_risk(self, context: LiveContext) -> None:
         service = self._risk_service

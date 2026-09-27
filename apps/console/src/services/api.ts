@@ -1,5 +1,6 @@
 import axios, { type AxiosInstance } from 'axios';
-import type { BotDetail, ControlAction, ManualEntryRequest, ManualAddRequest, ManualReduceRequest } from '../types';
+import type { BotDetail, ControlAction, ManualEntryRequest, ManualAddRequest, ManualReduceRequest, CapitalPageData, CostReconcileStatus } from '../types';
+import type { ManualCashFlowEventInput } from './operatorCommands';
 import type { BotConnection } from '../store/connectionStore';
 import { normalizeStreamStatuses } from '../utils/streamStatus';
 import { sendOperatorCommand } from './operatorCommands';
@@ -201,6 +202,24 @@ export const getPerformance = async (
     return response.data;
 };
 
+export const getCapital = async (
+    connection: BotConnection,
+    signal?: AbortSignal,
+): Promise<CapitalPageData> => {
+    const api = getApi(connection);
+    const response = await api.get('/capital', { signal });
+    return response.data;
+};
+
+export const getCostReconcileStatus = async (
+    connection: BotConnection,
+    signal?: AbortSignal,
+): Promise<CostReconcileStatus> => {
+    const api = getApi(connection);
+    const response = await api.get('/cost_reconcile/status', { signal });
+    return response.data;
+};
+
 export const getStrategyInfo = async (connection: BotConnection, signal?: AbortSignal): Promise<import('../types').StrategyInfo[]> => {
     const api = getApi(connection);
     const response = await api.get('/strategy/info', { signal });
@@ -286,6 +305,47 @@ export const manualReduce = async (
     configName?: string,
 ): Promise<unknown> => {
     return sendOperatorCommand(getApi(connection, 'engine'), connection, { action: "manual_reduce", instrument_id: pair, strategy_id: configName, ...request });
+};
+
+// Manual Cash-Flow Log (Capital page)
+
+export interface ManualCashFlowWindowInput {
+    observed_from: string;
+    observed_to: string;
+    flows: ManualCashFlowEventInput[];
+    note?: string;
+}
+
+export const addManualCashFlowWindow = async (
+    connection: BotConnection,
+    window: ManualCashFlowWindowInput,
+): Promise<unknown> => {
+    return sendOperatorCommand(getApi(connection, 'engine'), connection, {
+        action: 'manual_cash_flow_add',
+        ...window,
+    });
+};
+
+export const editManualCashFlowWindow = async (
+    connection: BotConnection,
+    windowId: number,
+    window: ManualCashFlowWindowInput,
+): Promise<unknown> => {
+    return sendOperatorCommand(getApi(connection, 'engine'), connection, {
+        action: 'manual_cash_flow_edit',
+        window_id: windowId,
+        ...window,
+    });
+};
+
+export const deleteManualCashFlowWindow = async (
+    connection: BotConnection,
+    windowId: number,
+): Promise<unknown> => {
+    return sendOperatorCommand(getApi(connection, 'engine'), connection, {
+        action: 'manual_cash_flow_delete',
+        window_id: windowId,
+    });
 };
 
 // ── Cross-Sectional (sampletrend) ──

@@ -22,6 +22,9 @@ from typing import Any
 
 _ACTION_FIELDS = {
     "import_capital_baseline": {"evidence"},
+    "manual_cash_flow_add": {"observed_from", "observed_to", "flows", "note"},
+    "manual_cash_flow_edit": {"window_id", "observed_from", "observed_to", "flows", "note"},
+    "manual_cash_flow_delete": {"window_id"},
     "resolve_leverage": {
         "strategy_id",
         "instrument_id",
@@ -107,6 +110,20 @@ def parse_command(body: object) -> dict[str, Any]:
         command.get("client_order_id") or command.get("venue_order_id")
     ):
         raise ValueError("cancel_order requires client_order_id or venue_order_id")
+    if action in {"manual_cash_flow_add", "manual_cash_flow_edit"}:
+        if not isinstance(command.get("observed_from"), str) or not isinstance(
+            command.get("observed_to"), str
+        ):
+            raise ValueError("manual cash-flow window requires observed_from and observed_to")
+        if not isinstance(command.get("flows"), list):
+            raise ValueError("manual cash-flow window requires a flows list")
+        note = command.get("note")
+        if note is not None and not isinstance(note, str):
+            raise ValueError("manual cash-flow note must be a string")
+    if action in {"manual_cash_flow_edit", "manual_cash_flow_delete"}:
+        window_id = command.get("window_id")
+        if isinstance(window_id, bool) or not isinstance(window_id, int) or window_id <= 0:
+            raise ValueError("manual cash-flow window_id must be a positive integer")
     return command
 
 

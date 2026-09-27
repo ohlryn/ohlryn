@@ -197,6 +197,17 @@ CREATE TABLE IF NOT EXISTS capital_basis_history (
     digest TEXT PRIMARY KEY,
     payload TEXT NOT NULL
 );
+-- An operator-entered cash-flow log an operator can revise at any time, unlike
+-- the one-time certified evidence in ``capital_basis_history``. Each row is one
+-- attested window: "these are every deposit/withdrawal between these two
+-- instants", which lets it close a coverage gap the automatic venue-observed
+-- windows never reached, not just record an isolated event.
+CREATE TABLE IF NOT EXISTS manual_cash_flow_windows (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    payload TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
 
 #: The operator inbox, stated once. The control store may open this file before
@@ -1406,6 +1417,121 @@ class SqliteTradeStore:
             for row in await self._read("SELECT scope,payload FROM capital_basis", ())
         }
         return records, bases
+
+    async def list_manual_cash_flow_windows(self) -> list[dict[str, Any]]:
+        """Every operator-entered window, in the order they were created.
+
+        The table is added by the schema script every writer runs, without a
+        schema version of its own: a ledger that has it still opens under a
+        release that predates it, so rolling back stays possible. A read-only
+        reader may therefore open a ledger no writer of this release has
+        touched yet. That is "none recorded yet" -- checked by asking whether
+        the table exists rather than by catching "no such table", so an
+        unrelated read failure (a lock, a corrupt page) still surfaces.
+        """
+
+        exists = await self._read(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            ("manual_cash_flow_windows",),
+        )
+        if not exists:
+            return []
+        rows = await self._read(
+            "SELECT id, payload, created_at, updated_at FROM manual_cash_flow_windows ORDER BY id",
+            (),
+        )
+        return [
+            {
+                "id": int(row["id"]),
+                **json.loads(row["payload"]),
+                "created_at": row["created_at"],
+                "updated_at": row["updated_at"],
+            }
+            for row in rows
+        ]
+
+    async def add_manual_cash_flow_window(
+        self, window: dict[str, Any], *, currency: str, now: datetime
+    ) -> int:
+        from ohlryn.application.live.capital import validate_manual_cash_flow_window
+
+        normalized = validate_manual_cash_flow_window(window, currency=currency, now=now)
+        body = json.dumps(normalized, allow_nan=False)
+        at = _instant(now)
+        async with self._lock:
+            return await asyncio.to_thread(
+                self._insert_manual_cash_flow_window, body, at, normalized
+            )
+
+    def _insert_manual_cash_flow_window(
+        self, body: str, at: str, normalized: dict[str, Any]
+    ) -> int:
+        self._reject_overlapping_manual_window(normalized, exclude_id=None)
+        cursor = self._connection.execute(
+            "INSERT INTO manual_cash_flow_windows (payload, created_at, updated_at) "
+            "VALUES (?, ?, ?)",
+            (body, at, at),
+        )
+        return int(cursor.lastrowid or 0)
+
+    async def update_manual_cash_flow_window(
+        self, window_id: int, window: dict[str, Any], *, currency: str, now: datetime
+    ) -> None:
+        from ohlryn.application.live.capital import validate_manual_cash_flow_window
+
+        normalized = validate_manual_cash_flow_window(window, currency=currency, now=now)
+        body = json.dumps(normalized, allow_nan=False)
+        at = _instant(now)
+        async with self._lock:
+            updated = await asyncio.to_thread(
+                self._update_manual_cash_flow_window, window_id, body, at, normalized
+            )
+        if not updated:
+            raise KeyError(f"manual cash-flow window {window_id} not found")
+
+    def _update_manual_cash_flow_window(
+        self, window_id: int, body: str, at: str, normalized: dict[str, Any]
+    ) -> bool:
+        self._reject_overlapping_manual_window(normalized, exclude_id=window_id)
+        cursor = self._connection.execute(
+            "UPDATE manual_cash_flow_windows SET payload = ?, updated_at = ? WHERE id = ?",
+            (body, at, window_id),
+        )
+        return cursor.rowcount > 0
+
+    def _reject_overlapping_manual_window(
+        self, normalized: dict[str, Any], *, exclude_id: int | None
+    ) -> None:
+        """Refuse a window that overlaps another: distinct windows have distinct
+        namespaced event ids, so two windows re-asserting the same real flow
+        would double it into ``project_capital``'s cashflow total instead of
+        being caught as a conflict the way a repeated venue event id is.
+        """
+
+        left, right = _moment(normalized["observed_from"]), _moment(normalized["observed_to"])
+        statement = "SELECT id, payload FROM manual_cash_flow_windows"
+        arguments: tuple[Any, ...] = ()
+        if exclude_id is not None:
+            statement += " WHERE id != ?"
+            arguments = (exclude_id,)
+        for row in self._connection.execute(statement, arguments).fetchall():
+            existing = json.loads(row["payload"])
+            existing_left = _moment(existing["observed_from"])
+            existing_right = _moment(existing["observed_to"])
+            if left < existing_right and existing_left < right:
+                raise ValueError(f"manual cash-flow window overlaps existing window {row['id']}")
+
+    async def delete_manual_cash_flow_window(self, window_id: int) -> None:
+        async with self._lock:
+            deleted = await asyncio.to_thread(self._delete_manual_cash_flow_window, window_id)
+        if not deleted:
+            raise KeyError(f"manual cash-flow window {window_id} not found")
+
+    def _delete_manual_cash_flow_window(self, window_id: int) -> bool:
+        cursor = self._connection.execute(
+            "DELETE FROM manual_cash_flow_windows WHERE id = ?", (window_id,)
+        )
+        return cursor.rowcount > 0
 
     # ---- the one place that touches the connection ------------------------
 

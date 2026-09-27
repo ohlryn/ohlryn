@@ -1,8 +1,16 @@
 import type { AxiosInstance } from 'axios';
 
+export interface ManualCashFlowEventInput {
+    kind: 'deposit' | 'withdrawal';
+    amount: number;
+    asset: string;
+    event_time: string;
+}
+
 export interface OperatorCommand {
     action: 'start' | 'stop' | 'manual_entry' | 'manual_add' | 'manual_reduce' | 'close_position'
-        | 'force_rebalance' | 'cancel_order' | 'cancel_all_orders' | 'cancel_grid_orders' | 'close_all_positions';
+        | 'force_rebalance' | 'cancel_order' | 'cancel_all_orders' | 'cancel_grid_orders' | 'close_all_positions'
+        | 'manual_cash_flow_add' | 'manual_cash_flow_edit' | 'manual_cash_flow_delete';
     instrument_id?: string;
     strategy_id?: string;
     client_order_id?: string;
@@ -11,6 +19,11 @@ export interface OperatorCommand {
     stake_amount?: number;
     leverage?: number;
     amount?: number;
+    observed_from?: string;
+    observed_to?: string;
+    flows?: ManualCashFlowEventInput[];
+    note?: string;
+    window_id?: number;
 }
 
 export interface OperatorReceipt {

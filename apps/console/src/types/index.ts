@@ -215,13 +215,46 @@ export interface StrategyInfo {
     strategy_source: string;
 }
 
+export interface CashFlowEntry {
+    event_id: string;
+    kind: 'deposit' | 'withdrawal';
+    amount: number;
+    asset: string;
+    event_time: string;
+}
+
 export interface AccountCapital {
     basis: { amount: number; currency: string; effective_at: string; history_scope: string } | null;
     current_equity: number | null;
     observed_at: string | null;
     equity_history: { timestamp: string; equity: number; adjusted_equity: number | null; drawdown_pct: number | null }[];
     metrics: { profit_on_baseline_pct: number | null; max_drawdown_pct: number | null; return_from?: string | null; drawdown_from?: string | null; from?: string | null; to: string | null };
-    cashflows: { availability: string; reason?: string | null };
+    cashflows: { availability: string; reason?: string | null; entries?: CashFlowEntry[] };
+}
+
+export interface ManualCashFlowWindow {
+    id: number;
+    observed_from: string;
+    observed_to: string;
+    note: string | null;
+    flows: { kind: 'deposit' | 'withdrawal'; amount: number; asset: string; event_time: string }[];
+    created_at: string;
+    updated_at: string;
+}
+
+export interface CapitalPageData {
+    account_capital: AccountCapital | null;
+    manual_cash_flow_windows: ManualCashFlowWindow[];
+}
+
+export interface CostReconcileStatus {
+    last_success: string | null;
+    failure_count: number;
+    last_error: string | null;
+    orphan_funding_events: number;
+    pending_reconciles: number;
+    unavailable_reconciles: number;
+    unmatched_events: number;
 }
 
 export interface PerformanceData {

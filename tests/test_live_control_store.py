@@ -60,11 +60,51 @@ def test_pause_and_child_receipts_are_durable(tmp_path):
         },
         {"request_id": "x", "action": "cancel_order"},
         {"request_id": "x", "action": "stop", "runtime_path": "/other"},
+        {"request_id": "x", "action": "manual_cash_flow_add", "observed_from": "2026-01-01"},
+        {
+            "request_id": "x",
+            "action": "manual_cash_flow_add",
+            "observed_from": "2026-01-01T00:00:00+00:00",
+            "observed_to": "2026-01-02T00:00:00+00:00",
+            "flows": "not-a-list",
+        },
+        {
+            "request_id": "x",
+            "action": "manual_cash_flow_edit",
+            "observed_from": "2026-01-01T00:00:00+00:00",
+            "observed_to": "2026-01-02T00:00:00+00:00",
+            "flows": [],
+            "window_id": -1,
+        },
+        {"request_id": "x", "action": "manual_cash_flow_delete"},
+        {"request_id": "x", "action": "manual_cash_flow_delete", "window_id": True},
     ],
 )
 def test_command_validation_is_closed_and_finite(body):
     with pytest.raises(ValueError):
         parse_command(body)
+
+
+def test_manual_cash_flow_commands_parse_when_well_formed():
+    add = parse_command(
+        {
+            "request_id": "x",
+            "action": "manual_cash_flow_add",
+            "observed_from": "2026-01-01T00:00:00+00:00",
+            "observed_to": "2026-01-02T00:00:00+00:00",
+            "flows": [
+                {
+                    "kind": "deposit",
+                    "amount": 10,
+                    "asset": "USDT",
+                    "event_time": "2026-01-01T12:00:00+00:00",
+                }
+            ],
+        }
+    )
+    assert add["flows"][0]["kind"] == "deposit"
+    delete = parse_command({"request_id": "y", "action": "manual_cash_flow_delete", "window_id": 1})
+    assert delete["window_id"] == 1
 
 
 def test_concurrent_duplicate_accept_and_claim_have_one_winner(tmp_path):

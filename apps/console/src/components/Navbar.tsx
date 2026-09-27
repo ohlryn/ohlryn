@@ -3,7 +3,7 @@ import { useNavigate, useLocation } from 'react-router-dom';
 import { useConnectionStore } from '../store/connectionStore';
 import { useBotStore } from '../store/botStore';
 import { useBotPreferencesStore } from '../store/botPreferencesStore';
-import { ChevronDown, Settings, LayoutDashboard, Bot, BarChart3, Code, ScrollText, Check, AlertTriangle, Globe } from 'lucide-react';
+import { ChevronDown, Settings, LayoutDashboard, Bot, BarChart3, Code, ScrollText, Check, AlertTriangle, Globe, Wallet } from 'lucide-react';
 import { ConnectionManager } from './ConnectionManager';
 
 const formatUptime = (seconds: number): string => {
@@ -38,7 +38,7 @@ export const Navbar = () => {
     const dropdownRef = useRef<HTMLDivElement>(null);
 
     // Extract connectionId from URL, fall back to last selected
-    const match = location.pathname.match(/\/(bot|bots|performance|strategy|logs|universe)\/([^/]+)/);
+    const match = location.pathname.match(/\/(bot|bots|performance|capital|strategy|logs|universe)\/([^/]+)/);
     const urlConnectionId = match?.[2];
     const currentConnectionId = urlConnectionId ?? lastConnectionId;
     const currentConnection = connections.find(c => c.id === currentConnectionId);
@@ -77,6 +77,8 @@ export const Navbar = () => {
             navigate(`/universe/${connId}`);
         } else if (location.pathname.startsWith('/performance')) {
             navigate(`/performance/${connId}`);
+        } else if (location.pathname.startsWith('/capital')) {
+            navigate(`/capital/${connId}`);
         } else if (location.pathname.startsWith('/strategy')) {
             navigate(`/strategy/${connId}`);
         } else if (location.pathname.startsWith('/logs')) {
@@ -114,6 +116,18 @@ export const Navbar = () => {
         }
         if (connections.length > 0) {
             navigate(`/performance/${connections[0].id}`);
+            return;
+        }
+        navigate('/');
+    };
+
+    const handleNavCapital = () => {
+        if (currentConnectionId) {
+            navigate(`/capital/${currentConnectionId}`);
+            return;
+        }
+        if (connections.length > 0) {
+            navigate(`/capital/${connections[0].id}`);
             return;
         }
         navigate('/');
@@ -198,6 +212,10 @@ export const Navbar = () => {
                             <button onClick={handleNavPerformance} className={navLinkClass('/performance')}>
                                 <BarChart3 className="w-3.5 h-3.5" />
                                 Performance
+                            </button>
+                            <button onClick={handleNavCapital} className={navLinkClass('/capital')}>
+                                <Wallet className="w-3.5 h-3.5" />
+                                Capital
                             </button>
                             <button onClick={handleNavStrategy} className={navLinkClass('/strategy')}>
                                 <Code className="w-3.5 h-3.5" />
