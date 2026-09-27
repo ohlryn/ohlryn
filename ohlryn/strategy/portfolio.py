@@ -198,6 +198,21 @@ def _digest(document: Any) -> str:
     ).hexdigest()
 
 
+def _require_within_universe(
+    weights: tuple[PortfolioWeight, ...], instrument_ids: tuple[str, ...]
+) -> None:
+    if not {w.instrument_id for w in weights} <= set(instrument_ids):
+        raise PortfolioTargetError("target contains an instrument outside the analyzed universe")
+
+
+def _before_boundary(current_time: datetime, boundary: datetime | str | None) -> bool:
+    if boundary is None:
+        return False
+    if isinstance(boundary, str):
+        boundary = datetime.fromisoformat(boundary)
+    return current_time < boundary
+
+
 @dataclass
 class _CandleRequestCache:
     source_revision: str
@@ -224,8 +239,9 @@ def candle_portfolio_request(
     """Identify a closed candle window; reuse it only after durable target admission.
 
     Strategies declare the window and slot counts. This module owns source/config
-    identity, canonical candle hashing and the process-local cache. A new strategy
-    instance rechecks the data before prepare_portfolio_target restores its target.
+    identity, canonical candle hashing and the process-local cache. It is asked
+    only when a cycle is being decided: prepare_portfolio_target follows a stored
+    target until its next rebalance without deriving a request.
     """
     from ohlryn.backtest.engine.artifact import strategy_source_fingerprint
 
@@ -334,12 +350,44 @@ async def prepare_portfolio_target(
 ) -> PortfolioTarget | None:
     from ohlryn.strategy.target import PortfolioStrategy, decision_context, effective_parameters
 
+    if not math.isfinite(capital_weight) or not 0 < capital_weight <= 1:
+        raise PortfolioTargetError("portfolio capital weight must be in (0, 1]")
     vars(strategy)["_portfolio_kept"] = False
+    key = f"portfolio.target.v1:{strategy.strategy_id}"
+    current = strategy.portfolio_snapshot
+    if current is None:
+        stored = await strategy.repository.get_kv(key)
+        if stored is not None:
+            current = PortfolioTarget.parse(stored)
+            if current.strategy_id != strategy.strategy_id:
+                raise PortfolioTargetError("saved portfolio belongs to a different strategy")
+    keep_key = f"portfolio.keep.v1:{strategy.strategy_id}"
+    kept = (
+        await strategy.repository.get_kv(keep_key)
+        if isinstance(strategy, PortfolioStrategy)
+        else None
+    )
+    # A cycle is decided once, at its rebalance, and followed until the next.
+    # Nothing learned in between -- a listing, a delisting, a redeploy -- can
+    # change a decision that is no longer being made, so it is not asked for:
+    # re-deriving the request here hashed every instrument's window each tick
+    # and refused the cycle whenever the venue's universe moved.
+    if kept is not None and _before_boundary(current_time, kept.get("next_rebalance_at")):
+        vars(strategy)["_portfolio_kept"] = True
+        vars(strategy)["_portfolio_keep_signal"] = datetime.fromisoformat(kept["signal_at"])
+        # A kept cycle still holds the previous target; it cannot be held
+        # once one of its instruments is no longer tradable.
+        if current is not None:
+            _require_within_universe(current.weights, instrument_ids)
+        strategy.portfolio_snapshot = current
+        return None
+    if current is not None and _before_boundary(current_time, current.request.next_rebalance_at):
+        _require_within_universe(current.weights, instrument_ids)
+        strategy.portfolio_snapshot = current
+        return current
     request = strategy.portfolio_request(current_time, instrument_ids)
     if request is None:
         return None
-    if not math.isfinite(capital_weight) or not 0 < capital_weight <= 1:
-        raise PortfolioTargetError("portfolio capital weight must be in (0, 1]")
     request = replace(
         request,
         revision=_digest(
@@ -352,40 +400,17 @@ async def prepare_portfolio_target(
     )
     if request.data_through > current_time:
         raise PortfolioTargetError("portfolio target cannot read future data")
-    key = f"portfolio.target.v1:{strategy.strategy_id}"
-    current = strategy.portfolio_snapshot
-    if current is None:
-        stored = await strategy.repository.get_kv(key)
-        if stored is not None:
-            current = PortfolioTarget.parse(stored)
-            if current.strategy_id != strategy.strategy_id:
-                raise PortfolioTargetError("saved portfolio belongs to a different strategy")
-    keep_key = f"portfolio.keep.v1:{strategy.strategy_id}"
-    if isinstance(strategy, PortfolioStrategy):
-        kept = await strategy.repository.get_kv(keep_key)
-        if kept is not None:
-            same_cycle = kept["signal_at"] == request.signal_at.isoformat() or (
-                kept.get("next_rebalance_at") is not None
-                and current_time < datetime.fromisoformat(kept["next_rebalance_at"])
-            )
-            if same_cycle:
-                if kept != request.document():
-                    raise PortfolioTargetError(
-                        "input or contract changed during an established cycle"
-                    )
-                vars(strategy)["_portfolio_kept"] = True
-                vars(strategy)["_portfolio_keep_signal"] = request.signal_at
-                strategy.portfolio_snapshot = current
-                return None
+    # Only a document without a stored boundary is still judged by its signal.
+    if kept is not None and kept["signal_at"] == request.signal_at.isoformat():
+        if kept != request.document():
+            raise PortfolioTargetError("input or contract changed during an established cycle")
+        vars(strategy)["_portfolio_kept"] = True
+        vars(strategy)["_portfolio_keep_signal"] = request.signal_at
+        strategy.portfolio_snapshot = current
+        return None
     if (
         current is not None
-        and (
-            current.request.signal_at == request.signal_at
-            or (
-                current.request.next_rebalance_at is not None
-                and current_time < current.request.next_rebalance_at
-            )
-        )
+        and current.request.signal_at == request.signal_at
         and current.request != request
     ):
         raise PortfolioTargetError("input or contract changed during an established cycle")
@@ -427,15 +452,11 @@ async def prepare_portfolio_target(
         else:
             weights = tuple(await strategy.portfolio_weights(request, instrument_ids))
             current = PortfolioTarget(str(strategy.strategy_id), request, weights)
-        if not {w.instrument_id for w in weights} <= set(instrument_ids):
-            raise PortfolioTargetError(
-                "target contains an instrument outside the analyzed universe"
-            )
+        _require_within_universe(weights, instrument_ids)
         # Persistence is part of admission, never best effort. A failed write
         # must not allow a trade whose target a restarted process cannot recover.
         await strategy.repository.set_kv(key, current.document())
-    if not {w.instrument_id for w in current.weights} <= set(instrument_ids):
-        raise PortfolioTargetError("target contains an instrument outside the analyzed universe")
+    _require_within_universe(current.weights, instrument_ids)
     strategy.portfolio_snapshot = current
     return current
 

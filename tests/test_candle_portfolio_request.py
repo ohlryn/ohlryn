@@ -61,7 +61,7 @@ def frames():
     }
 
 
-async def test_candle_request_reuses_admitted_cycle_but_revalidates_on_restart():
+async def test_candles_are_read_once_per_cycle_even_across_a_restart():
     strategy = CandleStrategy(MemoryTradeStore(), frames())
     now = datetime(2026, 9, 22, tzinfo=UTC)
     target = await prepare_portfolio_target(strategy, now, ("A", "B"))
@@ -72,7 +72,7 @@ async def test_candle_request_reuses_admitted_cycle_but_revalidates_on_restart()
 
     restarted = CandleStrategy(strategy.repository, strategy.frames)
     assert await prepare_portfolio_target(restarted, now, ("A", "B")) == target
-    assert restarted.reads == ["A", "B"]
+    assert restarted.reads == []
     assert restarted.ranks == []
 
 
@@ -101,18 +101,14 @@ async def test_invalid_window_does_not_read_or_save_a_target():
     assert await strategy.repository.get_kv("portfolio.target.v1:candles") is None
 
 
-async def test_restart_rejects_corrected_signal_without_replacing_saved_target():
-    import pytest
-
-    from ohlryn.strategy.portfolio import PortfolioTargetError
-
+async def test_a_corrected_signal_bar_does_not_replace_the_decided_target():
     strategy = CandleStrategy(MemoryTradeStore(), frames())
     now = datetime(2026, 9, 22, tzinfo=UTC)
     target = await prepare_portfolio_target(strategy, now, ("A", "B"))
     strategy.frames["A"].loc[now - timedelta(days=1), "close"] += 1
     restarted = CandleStrategy(strategy.repository, strategy.frames)
-    with pytest.raises(PortfolioTargetError, match="established cycle"):
-        await prepare_portfolio_target(restarted, now, ("A", "B"))
+    assert await prepare_portfolio_target(restarted, now, ("A", "B")) == target
+    assert restarted.reads == []
     assert restarted.ranks == []
     assert await strategy.repository.get_kv("portfolio.target.v1:candles") == target.document()
 
@@ -140,18 +136,45 @@ async def test_failed_admission_does_not_cache_incomplete_inputs():
     assert await prepare_portfolio_target(restarted, now, ("A", "B")) == target
 
 
-async def test_restart_cannot_change_declared_window_or_eligibility():
+async def test_a_venue_universe_change_between_rebalances_does_not_reopen_the_cycle():
+    """A listing or delisting mid-cycle leaves the decided target alone.
+
+    STGUSDT settled on 2026-09-24, inside a 14-day sampletrend cycle decided on
+    09-22. The live universe is re-read from the venue, so every tick after the
+    next restart hashed a universe that no longer matched the admitted one and
+    refused the target -- across 527 instruments, every tick, until 10-06.
+    """
+    strategy = CandleStrategy(MemoryTradeStore(), {**frames(), "C": frames()["A"]})
+    now = datetime(2026, 9, 22, tzinfo=UTC)
+    target = await prepare_portfolio_target(strategy, now, ("A", "B", "C"))
+    restarted = CandleStrategy(strategy.repository, strategy.frames)
+    for universe in (("A", "B"), ("A", "B", "C", "D")):
+        later = now + timedelta(days=3)
+        assert await prepare_portfolio_target(restarted, later, universe) == target
+    assert restarted.reads == []
+    assert restarted.ranks == []
+
+
+async def test_a_target_instrument_leaving_the_universe_still_stops_the_cycle():
     import pytest
 
     from ohlryn.strategy.portfolio import PortfolioTargetError
 
     strategy = CandleStrategy(MemoryTradeStore(), frames())
     now = datetime(2026, 9, 22, tzinfo=UTC)
+    await prepare_portfolio_target(strategy, now, ("A", "B"))
+    restarted = CandleStrategy(strategy.repository, strategy.frames)
+    with pytest.raises(PortfolioTargetError, match="outside the analyzed universe"):
+        await prepare_portfolio_target(restarted, now + timedelta(days=3), ("A",))
+
+
+async def test_a_changed_window_waits_for_the_next_cycle():
+    strategy = CandleStrategy(MemoryTradeStore(), frames())
+    now = datetime(2026, 9, 22, tzinfo=UTC)
     target = await prepare_portfolio_target(strategy, now, ("A", "B"))
     for field, changed in (("_history_bars", 4), ("_min_history_bars", 3)):
         restarted = CandleStrategy(strategy.repository, strategy.frames)
         setattr(restarted, field, changed)
-        with pytest.raises(PortfolioTargetError, match="established cycle"):
-            await prepare_portfolio_target(restarted, now, ("A", "B"))
+        assert await prepare_portfolio_target(restarted, now, ("A", "B")) == target
         assert restarted.ranks == []
         assert await strategy.repository.get_kv("portfolio.target.v1:candles") == target.document()

@@ -123,20 +123,18 @@ async def test_holdings_decision_is_restored_after_execution_without_recalculati
         s.calls[0].holdings["A"]["amount"] = 6
 
 
-async def test_instance_only_override_changes_restart_identity_and_context_is_detached():
-    from ohlryn.strategy import PortfolioTargetError
-
+async def test_instance_only_override_waits_for_the_next_cycle_and_context_is_detached():
     s = strategy()
     s._configured_parameter_keys = ("extra",)
     s.extra = {"limit": [2]}
-    await prepare_portfolio_target(s, NOW, ("A", "B"))
+    target = await prepare_portfolio_target(s, NOW, ("A", "B"))
     with pytest.raises(TypeError):
         s.calls[0].params["extra"]["limit"][0] = 8
     restarted = strategy(store=s.repository)
     restarted._configured_parameter_keys = ("extra",)
     restarted.extra = {"limit": [3]}
-    with pytest.raises(PortfolioTargetError, match="established cycle"):
-        await prepare_portfolio_target(restarted, NOW, ("A", "B"))
+    assert await prepare_portfolio_target(restarted, NOW, ("A", "B")) == target
+    assert restarted.calls == []
 
 
 def test_month_end_and_explicit_schedules_preserve_off_day_preview():
@@ -150,9 +148,7 @@ def test_month_end_and_explicit_schedules_preserve_off_day_preview():
     assert dates.window(NOW + timedelta(days=3)) == (NOW, NOW + timedelta(days=9))
 
 
-async def test_declared_auxiliary_data_is_cut_off_and_revalidated_on_restart():
-    from ohlryn.strategy import PortfolioTargetError
-
+async def test_declared_auxiliary_data_is_cut_off_and_not_reread_mid_cycle():
     class Macro(Momentum):
         data = PortfolioData(history_bars=3, min_history_bars=2, additional_data=(("INDEX", "1d"),))
 
@@ -173,9 +169,34 @@ async def test_declared_auxiliary_data_is_cut_off_and_revalidated_on_restart():
     restarted = strategy(Macro, s.repository)
     restarted.dp = s.dp
     data.loc[NOW - timedelta(days=1), "close"] = 40
-    with pytest.raises(PortfolioTargetError, match="established cycle"):
-        await prepare_portfolio_target(restarted, NOW, ("A", "B"))
+    assert await prepare_portfolio_target(restarted, NOW, ("A", "B")) == target
+    assert restarted.calls == []
     assert target.cash_weight == 1
+
+
+async def test_a_universe_refresh_waits_for_the_next_rebalance():
+    s = strategy()
+    original = s.dp.get_analyzed_dataframe
+    reads = []
+
+    def read(pair, tf, through):
+        reads.append(pair)
+        return original("A" if pair == "C" else pair, tf, through)
+
+    s.dp.get_analyzed_dataframe = read
+    target = await prepare_portfolio_target(s, NOW, ("A", "B"))
+    assert len(s.calls) == 1
+    # The same process refreshes its universe hourly; a new listing arrives.
+    reads.clear()
+    mid = await prepare_portfolio_target(s, NOW + timedelta(days=13), ("A", "B", "C"))
+    assert mid == target
+    assert len(s.calls) == 1 and reads == []
+    s.dp.get_analyzed_dataframe = lambda pair, tf, through: read(pair, tf, through).set_axis(
+        read(pair, tf, through).index + timedelta(days=14)
+    )
+    decided = await prepare_portfolio_target(s, NOW + timedelta(days=14), ("A", "B", "C"))
+    assert len(s.calls) == 2
+    assert decided.request.signal_at == target.request.signal_at + timedelta(days=14)
 
 
 async def test_kept_cycle_restores_preview_and_target_metadata_is_immutable():
@@ -203,6 +224,54 @@ async def test_kept_cycle_restores_preview_and_target_metadata_is_immutable():
     restarted.dp = s.dp
     assert await prepare_portfolio_target(restarted, NOW + timedelta(days=14), ("A", "B")) is None
     assert restarted.portfolio_snapshot == target
+
+
+async def test_a_kept_cycle_survives_a_universe_change_without_deciding_again():
+    class Keeping(Momentum):
+        async def compute_target(self, context):
+            if context.data_through > NOW:
+                return TargetDecision.keep()
+            return await super().compute_target(context)
+
+    s = strategy(Keeping)
+    target = await prepare_portfolio_target(s, NOW, ("A", "B"))
+    original = s.dp.get_analyzed_dataframe
+    s.dp.get_analyzed_dataframe = lambda pair, tf, through: original(pair, tf, through).set_axis(
+        original(pair, tf, through).index + timedelta(days=14)
+    )
+    assert await prepare_portfolio_target(s, NOW + timedelta(days=14), ("A", "B")) is None
+    restarted = strategy(Keeping, s.repository)
+    restarted.dp = SimpleNamespace(
+        get_analyzed_dataframe=lambda pair, tf, through: pytest.fail(f"read {pair} mid-cycle")
+    )
+    later = NOW + timedelta(days=20)
+    assert await prepare_portfolio_target(restarted, later, ("A", "B", "C")) is None
+    assert restarted._portfolio_kept is True
+    assert restarted.portfolio_snapshot == target
+    assert restarted.calls == []
+
+
+async def test_a_kept_cycle_still_stops_when_a_held_instrument_leaves_the_universe():
+    from ohlryn.strategy import PortfolioTargetError
+
+    class Keeping(Momentum):
+        async def compute_target(self, context):
+            if context.data_through > NOW:
+                return TargetDecision.keep()
+            return await super().compute_target(context)
+
+    s = strategy(Keeping)
+    await prepare_portfolio_target(s, NOW, ("A", "B"))
+    original = s.dp.get_analyzed_dataframe
+    s.dp.get_analyzed_dataframe = lambda pair, tf, through: original(pair, tf, through).set_axis(
+        original(pair, tf, through).index + timedelta(days=14)
+    )
+    assert await prepare_portfolio_target(s, NOW + timedelta(days=14), ("A", "B")) is None
+    # B is still held by the kept target; a transaction still in progress would
+    # otherwise go on to order an instrument the venue no longer trades.
+    restarted = strategy(Keeping, s.repository)
+    with pytest.raises(PortfolioTargetError, match="outside the analyzed universe"):
+        await prepare_portfolio_target(restarted, NOW + timedelta(days=20), ("A",))
 
 
 async def test_local_calendar_boundary_reads_latest_closed_utc_candle():

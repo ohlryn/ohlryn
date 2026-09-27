@@ -48,6 +48,8 @@ async def test_a_restart_reuses_the_durable_target_without_ranking_again():
     assert restored == first
     assert len(restored.weights) == 10
     assert calls == [pairs]
+    # Code, config, data and even the signal can move before the next
+    # rebalance; the decided cycle is followed, and nothing is ranked again.
     for change in (
         {"revision": "v2"},
         {"data_fingerprint": "corrected-data"},
@@ -57,14 +59,15 @@ async def test_a_restart_reuses_the_durable_target_without_ranking_again():
         },
     ):
         request = replace(request, **change)
-        with pytest.raises(PortfolioTargetError, match="established cycle"):
-            await prepare_portfolio_target(Strategy(), request.data_through, pairs)
+        assert await prepare_portfolio_target(Strategy(), request.data_through, pairs) == first
         assert await store.get_kv("portfolio.target.v1:portfolio") == first.document()
+    assert (
+        await prepare_portfolio_target(Strategy(), request.data_through, pairs, capital_weight=0.9)
+        == first
+    )
     assert len(calls) == 1
-    with pytest.raises(PortfolioTargetError, match="established cycle"):
-        await prepare_portfolio_target(
-            Strategy(), request.data_through, pairs[:-1], capital_weight=0.9
-        )
+    with pytest.raises(PortfolioTargetError, match="outside the analyzed universe"):
+        await prepare_portfolio_target(Strategy(), request.data_through, pairs[:-1])
     await store.set_kv("portfolio.target.v1:portfolio", {"version": 7})
     with pytest.raises(PortfolioTargetError, match="invalid saved"):
         await prepare_portfolio_target(Strategy(), request.data_through, pairs)
