@@ -17,7 +17,6 @@ from uuid import uuid4
 from ohlryn.application.live.safety import LedgerSafetyRepository, SafetyStatus
 from ohlryn.application.live.trade_store import (
     TradeCostSnapshot,
-    UnsupportedTradeStoreError,
     read_cost_reconcile_snapshot,
     read_live_trade_snapshot,
 )
@@ -41,7 +40,6 @@ class AvailabilityReason(StrEnum):
     OBSERVATION_NOT_RECORDED = "observation-not-recorded"
     ARTIFACT_NOT_RECORDED = "artifact-not-recorded"
     ARTIFACT_CORRUPT = "artifact-corrupt"
-    ARTIFACT_UNSUPPORTED = "artifact-unsupported"
     EXECUTION_NOT_OPENED = "execution-not-opened"
     ACTUAL_FEE_NOT_RECORDED = "actual-fee-not-recorded"
     COST_RECONCILE_PENDING = "cost-reconcile-pending"
@@ -511,10 +509,6 @@ async def _strategies_of(runtime: Path) -> ObservationValue[tuple[StrategyObserv
                 positions=tuple(_position_of(trade) for trade in owned if trade.is_open),
             )
             for strategy_id, owned in sorted(by_strategy.items())
-        )
-    except UnsupportedTradeStoreError:
-        return ObservationValue(
-            Availability.UNAVAILABLE, None, AvailabilityReason.ARTIFACT_UNSUPPORTED
         )
     except (OSError, sqlite3.DatabaseError, KeyError, TypeError, ValueError):
         return ObservationValue(Availability.UNAVAILABLE, None, AvailabilityReason.ARTIFACT_CORRUPT)

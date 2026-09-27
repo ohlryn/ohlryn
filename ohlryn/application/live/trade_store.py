@@ -54,10 +54,6 @@ from ohlryn.models.trade import (
 #: certified first is the one a projection measures from.
 ACCOUNT_BASIS_SCOPE = "account"
 
-#: Bumped when the stored shape changes in a way a reader has to know about.
-#: Held in SQLite's own ``user_version`` so it travels with the file rather
-#: than in a table a migration would have to create first.
-SCHEMA_VERSION = 5
 _MAX_FUNDING_EVIDENCE_DISTANCE = timedelta(minutes=5)
 _RESIDUAL_EVIDENCE_INTERVAL = timedelta(minutes=1)
 
@@ -297,10 +293,6 @@ _COLUMNS = (
 )
 
 
-class UnsupportedTradeStoreError(RuntimeError):
-    """The file on disk was written by a shape this reader does not know."""
-
-
 @dataclass(frozen=True, slots=True)
 class CommissionReconcileJob:
     """One durable request to replace a stream fee with venue-ledger facts."""
@@ -370,14 +362,7 @@ class SqliteTradeStore:
         )
         self._connection.row_factory = sqlite3.Row
         try:
-            if read_only:
-                version = int(self._connection.execute("PRAGMA user_version").fetchone()[0])
-                if version not in (1, 2, SCHEMA_VERSION):
-                    raise UnsupportedTradeStoreError(
-                        f"{path} has trade store schema {version}; "
-                        f"dry-run supports 1, 2, or {SCHEMA_VERSION}"
-                    )
-            else:
+            if not read_only:
                 self._prepare()
         except Exception:
             self._connection.close()
@@ -390,18 +375,15 @@ class SqliteTradeStore:
         cursor.execute("PRAGMA journal_mode = WAL")
         cursor.execute("PRAGMA foreign_keys = ON")
         cursor.execute("PRAGMA synchronous = FULL")
-        version = int(cursor.execute("PRAGMA user_version").fetchone()[0])
-        if version not in (0, 1, 2, 3, 4, SCHEMA_VERSION):
-            raise UnsupportedTradeStoreError(
-                f"{self._path} was written with trade store schema {version}; "
-                f"this engine reads {SCHEMA_VERSION}"
-            )
+        # The shape is what the file holds, not a number stamped on it. Every
+        # table is created if missing and every added column is added if
+        # missing, so an older ledger is brought forward on open -- and a
+        # ledger a newer release wrote still opens here, which is what keeps a
+        # rollback possible. A version number would refuse exactly that file.
         self._connection.executescript(_SCHEMA)
         columns = {row[1] for row in cursor.execute("PRAGMA table_info(trades)").fetchall()}
         if "initial_take_profit_request" not in columns:
             cursor.execute("ALTER TABLE trades ADD COLUMN initial_take_profit_request TEXT")
-        if version < SCHEMA_VERSION:
-            cursor.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     def close(self) -> None:
         """Release the file. A closed store answers nothing."""
@@ -1675,12 +1657,25 @@ async def read_cost_reconcile_snapshot(path: Path) -> CostReconcileSnapshot:
     return await asyncio.to_thread(_read_cost_reconcile_snapshot, Path(path))
 
 
+def has_tables(connection: sqlite3.Connection, *names: str) -> bool:
+    """Whether every named table exists in this file."""
+
+    found = {
+        row[0]
+        for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN "
+            f"({', '.join('?' * len(names))})",
+            names,
+        )
+    }
+    return found == set(names)
+
+
 def _read_cost_reconcile_snapshot(path: Path) -> CostReconcileSnapshot:
     connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
     connection.row_factory = sqlite3.Row
     try:
-        version = int(connection.execute("PRAGMA user_version").fetchone()[0])
-        if version < 3:
+        if not has_tables(connection, "commission_reconcile_jobs", "cost_ledger"):
             return CostReconcileSnapshot(0, 0, 0, 0, 0, None)
         return _cost_reconcile_snapshot_of(connection)
     finally:
@@ -1754,16 +1749,14 @@ def _read_live_trade_snapshot(path: Path) -> tuple[tuple[Trade, TradeCostSnapsho
     connection.row_factory = sqlite3.Row
     try:
         connection.execute("BEGIN")
-        version = int(connection.execute("PRAGMA user_version").fetchone()[0])
-        if version not in (1, 2, SCHEMA_VERSION):
-            raise UnsupportedTradeStoreError(
-                f"trade store schema {version} is not supported; expected {SCHEMA_VERSION}"
-            )
+        # A ledger from before cost reconciliation has no cost tables; its
+        # trades are still read, with their costs "not recorded".
+        costs = has_tables(connection, "cost_ledger", "commission_reconcile_jobs")
         rows = connection.execute("SELECT * FROM trades ORDER BY entry_date, id").fetchall()
         trades = [_trade_of(row) for row in rows]
         owned_costs: dict[int, dict[str, float]] = {}
         matched_costs: dict[int, set[str]] = {}
-        if version >= 3:
+        if costs:
             for row in connection.execute(
                 "SELECT trade_id, event_type, SUM(amount) AS total FROM cost_ledger "
                 "WHERE trade_id IS NOT NULL AND attribution_status = 'owned' "
@@ -1788,7 +1781,7 @@ def _read_live_trade_snapshot(path: Path) -> tuple[tuple[Trade, TradeCostSnapsho
             ]
         snapshots: list[tuple[Trade, TradeCostSnapshot]] = []
         for trade in trades:
-            if trade.id is None or version < 3:
+            if trade.id is None or not costs:
                 cost = TradeCostSnapshot(
                     trade_id=int(trade.id or 0),
                     commission=None,
@@ -2037,13 +2030,12 @@ def _optional_moment(value: str | None) -> datetime | None:
 
 
 __all__ = [
+    "has_tables",
     "CommissionReconcileJob",
     "CostReconcileSnapshot",
     "ReconcileState",
-    "SCHEMA_VERSION",
     "SqliteTradeStore",
     "TradeCostSnapshot",
-    "UnsupportedTradeStoreError",
     "read_live_trade_snapshot",
     "read_cost_reconcile_snapshot",
     "read_trades_snapshot",

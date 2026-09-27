@@ -13,7 +13,7 @@ from typing import Any
 from ohlryn.application.live.observation import Availability, AvailabilityReason, ObservationValue
 from ohlryn.application.live.trade_store import (
     TradeCostSnapshot,
-    UnsupportedTradeStoreError,
+    has_tables,
     read_account_basis,
     read_live_trade_snapshot,
 )
@@ -93,10 +93,6 @@ class LivePerformanceReader:
             return ObservationValue(
                 Availability.AVAILABLE,
                 _performance_of(snapshots, funding, basis),
-            )
-        except UnsupportedTradeStoreError:
-            return ObservationValue(
-                Availability.UNAVAILABLE, None, AvailabilityReason.ARTIFACT_UNSUPPORTED
             )
         except (OSError, sqlite3.DatabaseError, KeyError, TypeError, ValueError):
             return ObservationValue(
@@ -318,8 +314,7 @@ def read_funding_availability(path: Path) -> ObservationValue[None]:
     """Read canonical funding reconciliation provenance without mutating the store."""
     connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
     try:
-        version = int(connection.execute("PRAGMA user_version").fetchone()[0])
-        if version < 3:
+        if not has_tables(connection, "cost_reconcile_state"):
             return ObservationValue(
                 Availability.UNKNOWN, None, AvailabilityReason.ARTIFACT_NOT_RECORDED
             )

@@ -18,9 +18,9 @@ import pandas as pd
 import pytest
 
 from ohlryn.application.live.trade_store import (
-    SCHEMA_VERSION,
     SqliteTradeStore,
-    UnsupportedTradeStoreError,
+    read_cost_reconcile_snapshot,
+    read_live_trade_snapshot,
 )
 from ohlryn.live import ObservedCostEvent
 from ohlryn.models.trade import (
@@ -255,7 +255,6 @@ async def test_schema_one_is_migrated_without_reinterpreting_the_trade(
     legacy = sqlite3.connect(path)
     legacy.execute("DROP TABLE managed_fill_projections")
     legacy.execute("ALTER TABLE trades DROP COLUMN initial_take_profit_request")
-    legacy.execute("PRAGMA user_version = 1")
     legacy.close()
 
     migrated = SqliteTradeStore(path)
@@ -265,8 +264,6 @@ async def test_schema_one_is_migrated_without_reinterpreting_the_trade(
     assert restored.stop_loss == 95.0
     assert restored.initial_take_profit is None
     assert restored.take_profit == 125.0
-    version = migrated._connection.execute("PRAGMA user_version").fetchone()[0]
-    assert version == SCHEMA_VERSION
     projection_table = migrated._connection.execute(
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'managed_fill_projections'"
     ).fetchone()
@@ -447,23 +444,49 @@ async def test_strategy_state_survives_a_restart_and_deletes(tmp_path: Path) -> 
     store.close()
 
 
-def test_a_file_from_a_shape_this_engine_does_not_read_is_refused(tmp_path: Path) -> None:
-    """A store is durable, so it outlives the code that wrote it.
+async def test_a_ledger_a_newer_release_stamped_still_opens(tmp_path: Path) -> None:
+    """A rollback has to be able to open the file the newer release left.
 
-    Reading a newer file with older code would answer about columns that no
-    longer mean what they did. Refusing names the two versions.
+    The shape is read from the file itself -- missing tables and columns are
+    added -- so no number stamped on it can refuse it. The old schema version
+    did: a release that bumped it made every earlier release unable to open
+    the ledger, and rolling back meant losing the trading history.
     """
 
     import sqlite3
 
     path = tmp_path / "trades.db"
-    SqliteTradeStore(path).close()
+    store = SqliteTradeStore(path)
+    await store.save_trade(_trade())
+    store.close()
     connection = sqlite3.connect(path)
-    connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION + 1}")
+    connection.execute("PRAGMA user_version = 99")
     connection.close()
 
-    with pytest.raises(UnsupportedTradeStoreError, match=str(SCHEMA_VERSION + 1)):
-        SqliteTradeStore(path)
+    reopened = SqliteTradeStore(path)
+    try:
+        assert len(await reopened.get_trades()) == 1
+    finally:
+        reopened.close()
+    assert len(await read_live_trade_snapshot(path)) == 1
+
+
+async def test_a_ledger_from_before_cost_reconciliation_reads_its_trades(tmp_path: Path) -> None:
+    import sqlite3
+
+    path = tmp_path / "trades.db"
+    store = SqliteTradeStore(path)
+    await store.save_trade(_trade())
+    store.close()
+    legacy = sqlite3.connect(path)
+    for table in ("cost_ledger", "commission_reconcile_jobs", "cost_reconcile_state"):
+        legacy.execute(f"DROP TABLE {table}")
+    legacy.close()
+
+    ((trade, cost),) = await read_live_trade_snapshot(path)
+    assert cost.commission is None and cost.commission_status == "not-recorded"
+    status = await read_cost_reconcile_snapshot(path)
+    assert (status.pending, status.failed, status.last_success_at) == (0, 0, None)
 
 
 def _order(**changes) -> Order:
