@@ -3037,6 +3037,86 @@ async def test_ranking_lifecycle_waits_for_full_universe_analysis() -> None:
     assert seen == [pairs]
 
 
+async def test_a_held_position_still_exits_when_another_instrument_cannot_be_analysed() -> None:
+    """A ranking strategy cannot choose between instruments it has not all read,
+    so it enters nothing -- but what it already holds does not depend on the
+    others. Skipping the whole tick used to skip the stop and the exits of every
+    open position whenever any one instrument in the universe failed to load.
+    """
+
+    from ohlryn.application.live.selection_state import save_selection
+
+    pairs = ("AAA/USDT:USDT", "BBB/USDT:USDT", "ZZZ/USDT:USDT")
+    asked = []
+    ranked = []
+
+    class CrossSectional(_RankingStrategy):
+        max_open_trades = 5
+
+        async def rank_candidates(self, current_time, candidates):
+            ranked.append([c.pair for c in candidates])
+            return await super().rank_candidates(current_time, candidates)
+
+        async def custom_exit(self, current_time, pair, trade, current_rate):
+            asked.append(pair)
+            return "leave" if pair == pairs[0] else None
+
+    frame = candles()
+    venue = ReplayVenue(frame)
+    book = _AlwaysEmpty()
+    store = MemoryTradeStore()
+    await save_selection(
+        store,
+        strategy_id=STRATEGY_ID,
+        captured_at=venue.now,
+        candidates=[],
+        selected=[],
+        universe_snapshot_identity=None,
+    )
+    ledger = LivePositionLedger(store)
+    for held in pairs[:2]:
+        await ledger.apply_fill(
+            pair=held,
+            strategy_id=STRATEGY_ID,
+            side=OrderSide.BUY,
+            quantity=1,
+            price=100,
+            at=frame.index[0].to_pydatetime(),
+            order_id=f"seed-{held}",
+            client_order_id=f"seed-{held}",
+        )
+    driver = await _started(
+        venue,
+        frame,
+        book,
+        instruments=pairs,
+        strategy_type=CrossSectional,
+        store=store,
+    )
+    prepare = driver._prepare_analysis
+
+    async def failing(symbol):
+        if symbol == pairs[2]:
+            raise RuntimeError("candle refresh failed")
+        return await prepare(symbol)
+
+    driver._prepare_analysis = failing
+    now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
+    commands = await driver.on_tick(_context(venue, book, now, ledger=ledger, store=store))
+    assert asked == list(pairs[:2])
+    # AAA's exit is sold. Nothing is bought: not ZZZ, which could not be read,
+    # and not BBB either, though it is held and signals -- a ranking strategy
+    # ranks held instruments too, and there is no whole universe to rank.
+    assert [(c.intent.symbol, c.intent.side) for c in commands] == [(pairs[0], OrderSide.SELL)]
+    # Nor is a ranking taken over the instruments that did read: it would
+    # replace the selection the console shows and a restart recovers with one
+    # that never saw ZZZ.
+    assert ranked == []
+    # ZZZ's candle is not decided, so its signal is asked for again once the
+    # universe reads whole.
+    assert pairs[2] not in driver._decided_through
+
+
 async def test_start_recovers_the_last_ranking_for_operator_observation() -> None:
     """An upgrade can reconstruct the current cycle before it has saved one."""
 

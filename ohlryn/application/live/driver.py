@@ -966,6 +966,13 @@ class LiveStrategyDriver:
         # under the same parameters -- which is the order the backtest applies
         # a schedule in too.
         self._apply_schedule()
+        # Set when a ranking strategy could not read its whole universe. It
+        # then enters nothing, because it cannot choose between instruments it
+        # has not all read -- but what it already holds does not depend on the
+        # others, so every held position is still stopped, managed and exited.
+        # Returning here instead used to skip the stop of every open position
+        # whenever any one instrument in the universe failed to load.
+        entries_blocked = False
         if self._ranks or self._default_strategy.portfolio_rebalance_enable:
             # Cross-sectional lifecycle callbacks consume the same universe as
             # ranking. Never expose a partially published prefix to either.
@@ -981,12 +988,17 @@ class LiveStrategyDriver:
                         await self._portfolio.incomplete(context, "universe analysis incomplete")
                         await self._mark_open_positions(context)
                         return await self._portfolio_protection(context)
-                    return ()
+                    entries_blocked = True
+                    break
         await self._mark_open_positions(context)
         if self._default_strategy.portfolio_rebalance_enable:
             return await self._portfolio_tick(context)
         commands: list[OrderCommand] = []
         for symbol in self._instrument_ids:
+            if entries_blocked and context.ledger.position(symbol, self.strategy_id) is None:
+                # Not decided either, so its signal is still asked for once the
+                # universe reads whole again.
+                continue
             self._strategy = self._strategy_by_instrument[symbol]
             try:
                 commands.extend(await self._instrument_tick(context, symbol))
@@ -1004,7 +1016,7 @@ class LiveStrategyDriver:
                     self.strategy_id,
                     symbol,
                 )
-        if self._candidates:
+        if self._candidates and not entries_blocked:
             commands.extend(await self._rank_and_enter(context))
         return tuple(commands)
 
