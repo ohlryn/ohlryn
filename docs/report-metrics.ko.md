@@ -118,9 +118,17 @@ Total = ((1 + Jan/100) × ... × (1 + Dec/100) - 1) × 100
 
 ## 출력 표면
 
-CLI가 제공하는 `--renderer` 선택지는 2개입니다.
+CLI가 제공하는 `--renderer` 선택지는 3개입니다.
 
-- `summary-grid`가 기본입니다. 압축 요약, 비용 줄, year-by-month 격자를 그린 뒤
+- `backtest-report`는 캔들 백테스트의 기본입니다. 전략을 판정할 때 보는 리포트를 이 순서로
+  그립니다: 요약과 비용 줄, 통계 검증(`render_statistical_validation`), 연간표
+  (`render_yearly_report_table`), 그룹이 둘 이상이면 `gross-attribution`의 종목별·전략별 성적 표
+  (종목이 30개를 넘으면 개수만 표시), 월간 수익률 격자. `summary-grid`와 일부러 다릅니다: 요약에
+  `R Multiple`(`gross-r-multiple.annualized_r_multiple`)이 있고, Win Rate는 gross 기준
+  (`gross-trade-quality.win_rate` — 비용 차감 전 결과의 부호로 승패)이며, Commission은 비용 원장의
+  수수료+슬리피지이고, 모든 값은 소수 둘째 자리로 저장한 수치라 Calmar도 반올림된 CAGR·Trade MDD로
+  계산합니다. 색상은 터미널에서만 쓰고 `--plain`으로 끕니다.
+- `summary-grid`는 할당 백테스트의 기본입니다. 압축 요약, 비용 줄, year-by-month 격자를 그린 뒤
   `--report`로 요청한 definition을 전문으로 출력합니다.
 - `plain`은 요청한 각 definition의 모든 지표를 출력하고 unavailable state와 reason을
   보존합니다. Plain layout에 필요한 unit은 표시하지만, 값만으로 분명한 scalar unit과

@@ -15,7 +15,7 @@ from types import ModuleType
 from typing import TYPE_CHECKING
 
 from ohlryn import __version__
-from ohlryn.backtest.report_render import DEFAULT_RENDERER, renderer_names
+from ohlryn.backtest.report_render import BACKTEST_RENDERER, DEFAULT_RENDERER, renderer_names
 
 #: What a run that was never written to a store is called in its own report.
 #: `ReportSourceIdentity.unpublished` carries empty fingerprints beside it, so
@@ -111,13 +111,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     backtest.add_argument(
         "--renderer",
-        default=DEFAULT_RENDERER,
+        default=None,
         choices=renderer_names(),
         help=(
             "How the finished run is drawn. "
-            f"Defaults to {DEFAULT_RENDERER}, a two-column summary with a "
-            "year-by-month returns grid."
+            f"Defaults to {BACKTEST_RENDERER} for a candle backtest -- summary, "
+            "statistical checks, year table, per-instrument and per-strategy tables "
+            f"and the month grid -- and to {DEFAULT_RENDERER} for an allocation run."
         ),
+    )
+    backtest.add_argument(
+        "--plain",
+        action="store_true",
+        help="Print the report without colors. Colors are also off when output is not a terminal.",
     )
     backtest.add_argument(
         "--no-report",
@@ -1164,8 +1170,9 @@ def _run_allocation_backtest(args: argparse.Namespace, document: dict) -> int:
             run_id=args.run_id or UNPUBLISHED_RUN_ID,
             reporting_currency=request.reporting_currency,
         )
-        for line in render(args.renderer, model, args.report or []):
-            print(line)
+        with _report_colors(args):
+            for line in render(args.renderer or DEFAULT_RENDERER, model, args.report or []):
+                print(line)
     print("")
     if args.output is None:
         # One sentence for one fact, and it is still true when nothing was
@@ -1250,12 +1257,27 @@ def run_backtest_command(args: argparse.Namespace) -> int:
     if args.no_report:
         return 0
     try:
-        _print_run(args.renderer, args.report or [], publication.artifact_path)
+        with _report_colors(args):
+            _print_run(
+                args.renderer or BACKTEST_RENDERER, args.report or [], publication.artifact_path
+            )
     except _report_boundary_errors() as exc:
         # The run is published either way. A metric set that cannot be built
         # says so without turning a finished run into a failed command.
         print(f"report error: {exc}", file=sys.stderr)
     return 0
+
+
+def _report_colors(args: argparse.Namespace):  # type: ignore[no-untyped-def]
+    """Colors are for a person at a terminal; a file or a pipe gets plain text."""
+
+    from contextlib import nullcontext
+
+    from ohlryn.backtest.report_render import colors_disabled
+
+    if getattr(args, "plain", False) or not sys.stdout.isatty():
+        return colors_disabled()
+    return nullcontext()
 
 
 def _print_run(renderer: str, requested: list[str], artifact_path: Path) -> None:
@@ -1270,7 +1292,11 @@ def _print_run(renderer: str, requested: list[str], artifact_path: Path) -> None
     from ohlryn.backtest.report_render import render
 
     model = ArtifactReader().read(artifact_path)
-    for line in render(renderer, model, requested):
+    lines = list(render(renderer, model, requested))
+    # The report is set apart from the publication lines above it.
+    if lines and lines[0]:
+        print("")
+    for line in lines:
         print(line)
 
 

@@ -20,7 +20,14 @@ UTC validation reads `utcoffset()` exactly once; failures are reported as
 original calendar fields and `fold` into a base `datetime` with `datetime.UTC`.
 It does not invoke an overridable `astimezone()` implementation or repeat a
 stateful offset lookup. `CandleFrame.fingerprint()` is deterministic and treats
-integral integers and floats as the same numeric value.
+integral integers and floats as the same numeric value. It is the SHA-256 of the
+frame's columns: the domain `ohlryn.candle-frame.columns.v1`, the instrument id,
+the timeframe and candle count, the open times as little-endian microseconds, and
+open, high, low, close and volume as little-endian float64 (zero written as positive
+zero). An integer that float64 cannot hold exactly is refused rather than rounded.
+`candle_columns_fingerprint` gives the same digest for the same rows stated as
+columns, holding them to the same candle contract, and a published run attests its
+candles that way without building a `Candle` for each row.
 
 ```python
 from datetime import UTC, datetime, timedelta

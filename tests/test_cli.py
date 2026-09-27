@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -291,16 +292,22 @@ def test_a_finished_run_prints_how_it_did(tmp_path: Path, capsys) -> None:
     # 요약이 답이다. 묶음별 원자료를 함께 쏟아 놓지 않는다.
     assert "generic-summary" not in out
     assert "trade-quality" not in out
-    # 거래 비용은 성분별로 남고, 순 영향까지 합산돼 나온다.
+    # 판정에 쓰는 전체 리포트가 순서대로 나온다: 요약, 통계 검증, 연간표, 월간 격자.
+    sections = [
+        out.index(title) for title in ("Time Range:", "통계적 검증", "연간 수익률", "월간 수익률")
+    ]
+    assert sections == sorted(sections)
+    assert "R Multiple" in out
+    # 거래 비용(수수료+슬리피지)과 펀딩, 순 영향이 한 줄로 나온다.
     assert "Commission:" in out
     assert "P&L Impact:" in out
     # 월별 성적은 목록이 아니라 연×월 격자다 -- 나쁜 달을 읽지 않고 보게 한다.
-    assert "Monthly Returns" in out
-    grid = [line for line in out.splitlines() if line.startswith("2026  |")]
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", out)
+    grid = [line for line in plain.splitlines() if line.startswith("2026년|")]
     assert len(grid) == 1
     # 총합 + 12개월, 그리고 관측이 없는 달은 값이 아니라 공백이다.
     assert grid[0].count("|") == 14
-    assert grid[0].startswith("2026  | 13.84% |  0.0%  | 1.22%")
+    assert grid[0].startswith("2026년| 13.84% |  0.0%  | 1.22%")
     assert grid[0].endswith("|        |")
 
 
@@ -324,7 +331,7 @@ def test_a_named_metric_set_prints_in_full_beside_the_summary(tmp_path: Path, ca
     out = capsys.readouterr().out
     # 요약은 그대로 나오고,
     assert "ROI" in out
-    assert "Monthly Returns" in out
+    assert "월간 수익률" in out
     # 요청한 묶음만 아래에 붙는다.
     assert "gross-attribution (USDT)" in out
     assert "instrument_stats" in out

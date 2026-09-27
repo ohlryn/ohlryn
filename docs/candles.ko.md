@@ -19,7 +19,12 @@
 이후 정규화는 원래의 달력 필드와 `fold`를 분리해 `datetime.UTC`를 가진 기본
 `datetime`으로 만듭니다. 재정의 가능한 `astimezone()` 구현을 호출하지 않고,
 상태를 가진 offset 조회를 반복하지도 않습니다. `CandleFrame.fingerprint()`는
-결정적이며 정수형 정수와 실수를 같은 수치 값으로 취급합니다.
+결정적이며 정수형 정수와 실수를 같은 수치 값으로 취급합니다. 값은 프레임 열의
+SHA-256입니다: 도메인 `ohlryn.candle-frame.columns.v1`, 종목 id, timeframe과 캔들 수,
+little-endian 마이크로초 open 시각, little-endian float64 open·high·low·close·volume
+(0은 양의 0으로 기록). float64로 정확히 담을 수 없는 정수는 반올림하지 않고 거절합니다.
+`candle_columns_fingerprint`는 같은 행을 열로 받아 같은 캔들 계약으로 검증하고 같은
+값을 내며, 발행되는 런은 행마다 `Candle`을 만들지 않고 이 방식으로 캔들을 증명합니다.
 
 ```python
 from datetime import UTC, datetime, timedelta

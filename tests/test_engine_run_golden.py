@@ -111,11 +111,11 @@ _CASES: dict[str, dict[str, object]] = {
 # liquidations JSONL are byte-identical in every case and every equity record
 # reads back equal; the file set, the equity bytes and the manifest move.
 _EXPECTED_DIGESTS: dict[str, str] = {
-    "contract_multiplier": "396d266bcd1372eb3b233e844fad4ae13ad9b62e88a2a9775608dc0b5ce26853",
-    "levered_liquidation": "34e084355a892372555a5f372ea694ac1664de2f1badfe91a2fd71e15f63e23a",
-    "scale_in": "8391f27e452ca63ee063e784335bdf3438ea6cd66be644986dc772481b66963a",
-    "short_round_trip": "6c9e3b19fba550cdd5cd06a3f86693403acfb516759319dd0016ff002eb1e033",
-    "signal_entry_and_exit": "a2e0c08482cf94f5338dd31c7ab9e63f0a9eac0b98e90bc1459567132b322513",
+    "contract_multiplier": "1af3f35fb7b6067f38fe41fe9b7cd4562ff90f673ea9d79aae153dff4974f5a3",
+    "levered_liquidation": "fbd8252f2bcfeb1538b7f1fdbe112755bb4f06a77df1091e61fe2b39033ad227",
+    "scale_in": "973748fc6755bb02d23a20a6b597e97a3a48c1a276c4199700fe2e0eaae23383",
+    "short_round_trip": "27911b55a36ff79f19809ab305409eddc118c1184112c000b37d6c2cc33af353",
+    "signal_entry_and_exit": "e3bddca05cc2dac21a17f0af96e5378ede7efa346ca75ce19a7f58aaa086f2d7",
 }
 
 

@@ -374,7 +374,7 @@ def test_candle_frame_fingerprint_is_deterministic_and_numeric_canonical() -> No
     assert integer_frame.fingerprint() == float_frame.fingerprint()
     assert (
         integer_frame.fingerprint()
-        == "4ac6546c5fd7438422c35258b680bed6d09942bac0714eca5aa8cd4541430073"
+        == "6f3b64cd3d96b4b01e2ff45f204c5de552258ba87b500f272915526db3aac07a"
     )
 
 

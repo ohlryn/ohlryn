@@ -323,3 +323,54 @@ def test_the_key_that_excludes_a_parameter_from_rebuilding_is_undeclared():
 
     assert without.seen == [(4, 0.0), (4, 1.0), (4, 2.0)]
     assert with_exclusion.seen == [(4, 0.0)]
+
+
+def _count_publications(monkeypatch) -> list[tuple[str, str]]:
+    from ohlryn.backtest.engine.data import StrategyDataProxy
+
+    published: list[tuple[str, str]] = []
+    original = StrategyDataProxy.publish_analyzed
+
+    def counting(self, pair, timeframe, frame):
+        published.append((pair, timeframe))
+        return original(self, pair, timeframe, frame)
+
+    monkeypatch.setattr(StrategyDataProxy, "publish_analyzed", counting)
+    return published
+
+
+def test_a_window_that_keeps_the_analyzed_set_changes_parameters_without_republishing(
+    monkeypatch,
+):
+    # Every window changes only a runtime value, so every window analyzes like the
+    # configured set. Walk-forward schedules are this shape: a new window per
+    # period, mostly the same indicator values. The frame is published when the
+    # first state is selected and never again; the value still moves each window.
+    windows = [_window(hour, hour + 2, note=float(hour)) for hour in range(0, 8, 2)]
+    reference = _scheduled(windows, runtime_only_param_keys=["note"])
+    published = _count_publications(monkeypatch)
+    engine = _build(reference, [100.0] * 8)
+    before_run = len(published)
+
+    engine.run()
+
+    # Once when the run analyzes, once when the first window is selected -- and not
+    # again for the three windows after it.
+    assert published[before_run:] == [(_PAIR, "1h")] * 2
+    assert engine.strategy_map[(_PAIR, "example")].note == 6.0
+
+
+def test_a_window_that_changes_the_analyzed_set_publishes_each_change(monkeypatch):
+    # A → B → A: every real change of analyzed set is installed, including the
+    # return to one installed before.
+    strategy_cls = _scheduled(
+        [_window(0, 3, exit_on=5), _window(3, 6, exit_on=6), _window(6, 8, exit_on=5)]
+    )
+    published = _count_publications(monkeypatch)
+    engine = _build(strategy_cls, [100.0] * 8)
+    before_run = len(published)
+
+    engine.run()
+
+    # Once when the run analyzes, then once per installed set: 5, 6 and 5 again.
+    assert published[before_run:] == [(_PAIR, "1h")] * 4

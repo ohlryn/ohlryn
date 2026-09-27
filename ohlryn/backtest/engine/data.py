@@ -709,6 +709,30 @@ class HistoricalDataSource:
         self._canonical_ohlcv_frames[key] = weakref.ref(dataframe)
         return dataframe
 
+    def candle_fingerprint(self, instrument_id: str, timeframe: str, frame: pd.DataFrame) -> str:
+        """Fingerprint the whole loaded frame the point-in-time reader answers from.
+
+        A frame the reader already holds as candles is fingerprinted as held.
+        Otherwise the same canonical table the reader would build its candles from
+        is fingerprinted column by column -- the same digest, without laying out a
+        candle object for each row only to hash it.
+        """
+
+        duration = parse_timeframe(timeframe)
+        if self._candle_reader.has_duration(instrument_id, duration):
+            last_open = _as_utc(frame["date"].iloc[-1])
+            held = self._candle_reader.read_candles(
+                instrument_id, duration, as_of=last_open + duration
+            )
+            if held is not None:
+                return held.fingerprint()
+        return DataFrameCandleSource(
+            instrument_id,
+            duration,
+            _canonical_strategy_frame(frame),
+            open_time_column="date",
+        ).fingerprint()
+
     def read_candles(
         self,
         instrument_id: str,

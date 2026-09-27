@@ -13,8 +13,10 @@ Registering one under a name in `RENDERERS` is the whole extension point.
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Protocol
 
@@ -30,12 +32,15 @@ if TYPE_CHECKING:
 
 __all__ = [
     "RENDERERS",
+    "BACKTEST_RENDERER",
+    "colors_disabled",
     "DEFAULT_RENDERER",
     "SUMMARY_REPORTS",
     "ReportRenderer",
     "disable_colors",
     "renderer_names",
     "render",
+    "render_backtest_report",
     "render_statistical_validation",
     "render_summary_grid",
     "render_yearly_report_table",
@@ -65,6 +70,9 @@ SUMMARY_REPORTS: tuple[str, ...] = (
 )
 
 DEFAULT_RENDERER = "summary-grid"
+# What a candle backtest prints when the caller names no renderer: the whole report a
+# strategy is judged by. An allocation run keeps `DEFAULT_RENDERER`.
+BACKTEST_RENDERER = "backtest-report"
 
 
 class ReportRenderer(Protocol):
@@ -132,6 +140,33 @@ def render_summary_grid(model: CanonicalReportModel, requested: Sequence[str]) -
 
     yield from _summary(pool, model)
     yield from _named_sets(model, requested)
+
+
+_COLOR_NAMES = (
+    "RESET",
+    "BOLD",
+    "GREEN",
+    "LIGHT_GREEN",
+    "RED",
+    "LIGHT_RED",
+    "YELLOW",
+    "ORANGE",
+    "BLUE",
+    "CYAN",
+    "HEADER",
+)
+
+
+@contextmanager
+def colors_disabled() -> Iterator[None]:
+    """Draw without ANSI decoration for the duration, then restore what was set."""
+
+    saved = {name: globals()[name] for name in _COLOR_NAMES}
+    disable_colors()
+    try:
+        yield
+    finally:
+        globals().update(saved)
 
 
 def disable_colors() -> None:
@@ -634,6 +669,377 @@ def _grid_cell(value: float | None) -> str:
     return " " * left + text + " " * (padding - left) + "|"
 
 
+# --- backtest report ---------------------------------------------------------
+# The report a candle strategy is judged by, in one fixed order: the summary with
+# its cost line, the statistical checks, the year table, the per-instrument and
+# per-strategy tables when there is more than one, and the month grid last.
+#
+# Every value is rounded the way it is stored for comparison (two decimals, win
+# rates of a group one) and then written as that stored number, so the text is the
+# same whichever tool printed it. Win rate is the gross one: a trade wins by the
+# sign of its result before costs.
+
+_REPORT_LEFT: tuple[tuple[str, str], ...] = (
+    ("ROI", "roi"),
+    ("CAGR", "cagr"),
+    ("R Multiple", "annualized_r_multiple"),
+    ("Win Rate", "win_rate"),
+    ("Market In Time", "market_in_time"),
+)
+_REPORT_RIGHT: tuple[tuple[str, str], ...] = (
+    ("MDD", "mtm_mdd"),
+    ("Trade MDD", "realized_mdd"),
+    ("Calmar", "calmar"),
+    ("Underwater", "max_underwater_days"),
+    ("Trades", "trade_count"),
+)
+# (definition, metric) each summary cell reads, and the decimals it is stored with.
+_REPORT_SOURCES: dict[str, tuple[str, str, int]] = {
+    "roi": ("generic-summary", "roi", 2),
+    "mtm_mdd": ("generic-summary", "mtm_mdd", 2),
+    "trade_count": ("generic-summary", "trade_count", 0),
+    "market_in_time": ("trade-quality", "market_in_time", 2),
+    "cagr": ("growth-profile", "cagr", 2),
+    "max_underwater_days": ("growth-profile", "max_underwater_days", 1),
+    "win_rate": ("gross-trade-quality", "win_rate", 2),
+    "realized_mdd": ("drawdown-profile", "realized_mdd", 2),
+    "annualized_r_multiple": ("gross-r-multiple", "annualized_r_multiple", 2),
+}
+_REPORT_PERCENT = frozenset(
+    {"roi", "cagr", "win_rate", "market_in_time", "mtm_mdd", "realized_mdd"}
+)
+_MONTH_TABLE_WIDTH = 125
+_MONTH_CELL_WIDTH = 8
+_GROUP_TABLE_LIMIT = 30
+_GROUP_HEADERS = ("Trades", "Win(%)", "PnL", "PF", "Long PnL", "Short PnL", "L.Trades", "S.Trades")
+
+
+def render_backtest_report(model: CanonicalReportModel, requested: Sequence[str]) -> Iterator[str]:
+    """The full report of a candle backtest, then any set the caller named."""
+
+    from ohlryn.backtest.report_definitions import REPORT_DEFINITIONS
+
+    built: dict[str, Mapping[str, object]] = {}
+
+    def metric(definition_id: str, name: str) -> object:
+        if definition_id not in built:
+            built[definition_id] = REPORT_DEFINITIONS.build(definition_id, model).metrics
+        return built[definition_id][name]
+
+    yield from _report_summary(model, metric)
+    yield from render_statistical_validation(model)
+    yield from render_yearly_report_table(model)
+    attribution = REPORT_DEFINITIONS.build("gross-attribution", model).metrics
+    yield from _group_table(
+        "종목별 성적", "Pair", attribution["instrument_stats"], 8, _GROUP_TABLE_LIMIT
+    )
+    yield from _group_table("전략별 성적", "Strategy", attribution["strategy_stats"], 10, None)
+    growth = REPORT_DEFINITIONS.build("growth-profile", model).metrics
+    yield from _month_table(
+        _stored_periods(growth["monthly_returns"]), _stored_periods(growth["yearly_returns"])
+    )
+    yield from _named_sets(model, requested)
+
+
+# Reasons a metric gives for a value that is infinite rather than missing: growth too
+# large for a double, or R measured against capital that reached zero. The report
+# states those as `inf`, as the stored comparison has always done.
+_UNBOUNDED_REASONS = frozenset(
+    {"growth-exceeds-representable-range", "running-capital-reaches-zero"}
+)
+
+
+def _stored(metric: object, decimals: int) -> float | int | None:
+    """A present metric as it is stored for comparison, `inf` when it is unbounded, else None."""
+
+    value = _scalar(metric)
+    if value is None:
+        if getattr(metric, "reason", None) in _UNBOUNDED_REASONS:
+            return math.inf
+        return None
+    return int(value) if decimals == 0 else round(float(value), decimals)
+
+
+def _report_summary(model: CanonicalReportModel, metric) -> Iterator[str]:  # type: ignore[no-untyped-def]
+    values: dict[str, float | int] = {}
+    for name, (definition_id, source, decimals) in _REPORT_SOURCES.items():
+        value = _stored(metric(definition_id, source), decimals)
+        if value is not None:
+            values[name] = value
+    cagr, drawdown = values.get("cagr", 0), values.get("realized_mdd", 0)
+    values["calmar"] = round(cagr / abs(drawdown), 2) if drawdown != 0 else 0
+
+    columns = model.equity_columns()
+    if len(columns):
+        first, last = (
+            _EPOCH + _MICROSECOND * int(stamp.astype("datetime64[us]").astype("int64"))
+            for stamp in (columns.timestamps[0], columns.timestamps[-1])
+        )
+        yield f"Time Range: {first} ~ {last}"
+    left = [line for label, name in _REPORT_LEFT if (line := _report_cell(label, name, values))]
+    right = [line for label, name in _REPORT_RIGHT if (line := _report_cell(label, name, values))]
+    separator = f" {BLUE}│{RESET} "
+    for index in range(max(len(left), len(right))):
+        cell = left[index] if index < len(left) else ""
+        pair = right[index] if index < len(right) else ""
+        padded = _pad_colored(cell, _COLUMN_WIDTH) if cell else " " * _COLUMN_WIDTH
+        yield f"{padded}{separator}{pair}"
+
+    commission = round(_cost_total(model, ("commission", "slippage")), 2)
+    funding = _stored(metric("cost-breakdown", "funding_cost_total"), 2) or 0.0
+    if commission != 0 or funding != 0:
+        parts = []
+        if commission != 0:
+            parts.append(f"Commission: -{commission:.1f}")
+        if funding != 0:
+            # A funding cost is positive when paid; the line shows what it did to PnL.
+            parts.append(f"Funding: {-funding:+.1f}")
+        parts.append(f"P&L Impact: {-commission - funding:+.1f}")
+        yield "  " + " │ ".join(parts)
+
+
+def _cost_total(model: CanonicalReportModel, components: tuple[str, ...]) -> float:
+    """What the run paid in the named cost components, from its cost records."""
+
+    return sum(
+        float(record.amount)
+        for record in getattr(model, "costs", ()) or ()
+        if str(getattr(record, "component", "")) in components
+    )
+
+
+def _report_cell(label: str, name: str, values: dict[str, float | int]) -> str:
+    """One `label   value` cell; a zero draws nothing, except a win rate that is really zero."""
+
+    # A win rate is a rate even when nothing traded: it reads 0.0%, not a count of 0.
+    value = values.get(name, 0.0 if name == "win_rate" else 0)
+    if value == 0 and name != "win_rate":
+        return ""
+    value_text = _pad_colored(_report_value(name, value), _VALUE_WIDTH, "right")
+    return f"  {label:<{_LABEL_WIDTH}}{value_text}"
+
+
+def _report_value(name: str, value: float | int) -> str:
+    if name in {"roi", "cagr", "win_rate"}:
+        color = BOLD + LIGHT_GREEN if value > 100 else (GREEN if value > 0 else RED)
+    elif name in {"mtm_mdd", "realized_mdd"}:
+        color = GREEN if value > -10 else YELLOW if value > -20 else ORANGE if value > -30 else RED
+    elif name == "calmar":
+        color = GREEN if value > 1.0 else YELLOW if value > 0.5 else RED
+    elif name == "max_underwater_days":
+        color = GREEN if value < 180 else YELLOW if value < 365 else RED
+    else:
+        color = CYAN
+    if name in _REPORT_PERCENT:
+        return f"{color}{value}%{RESET}"
+    if name == "annualized_r_multiple":
+        return f"{color}{value}R{RESET}"
+    if name == "max_underwater_days":
+        return f"{color}{value:.0f}d{RESET}"
+    return f"{color}{value}{RESET}"
+
+
+def _stored_periods(metric: object) -> list[tuple[str, float]]:
+    if str(metric.state) != "present":  # type: ignore[attr-defined]
+        return []
+    return [
+        (str(entry["period"]), round(float(entry["return"]), 2))
+        for entry in metric.value  # type: ignore[attr-defined]
+    ]
+
+
+def _month_table(
+    monthly: list[tuple[str, float]], yearly: list[tuple[str, float]]
+) -> Iterator[str]:
+    """The year-by-month grid: the year's return first, then each month's."""
+
+    years: dict[str, dict[str, float]] = {}
+    for period, value in monthly:
+        year, _, month_label = period.partition("-")
+        years.setdefault(year, {})[month_label] = value
+    yield ""
+    yield f"{HEADER}월간 수익률{RESET}"
+    yield "-" * _MONTH_TABLE_WIDTH
+    header = "      |" + "  총합  |" + "".join(f"  {month:02d}월  |" for month in range(1, 13))
+    yield f"{HEADER}{header}{RESET}"
+    yield "-" * _MONTH_TABLE_WIDTH
+    for year in sorted(years):
+        row = f"{year}년|"
+        for period, value in yearly:
+            if period == year:
+                row += f"{_pad_colored(_year_cell(value), _MONTH_CELL_WIDTH, 'center')}|"
+        for month in range(1, 13):
+            value_ = years[year].get(f"{month:02d}")
+            if value_ is None:
+                row += " " * _MONTH_CELL_WIDTH + "|"
+            else:
+                row += f"{_pad_colored(_month_cell(value_), _MONTH_CELL_WIDTH, 'center')}|"
+        yield row
+        yield "-" * _MONTH_TABLE_WIDTH
+
+
+def _year_cell(value: float) -> str:
+    color = (
+        BOLD + LIGHT_GREEN
+        if value > 100
+        else GREEN
+        if value > 50
+        else YELLOW
+        if value > 0
+        else LIGHT_RED
+        if value > -30
+        else RED
+    )
+    return f"{color}{value}%{RESET}"
+
+
+def _month_cell(value: float) -> str:
+    if value > 25:
+        color = BOLD + LIGHT_GREEN
+    elif value > 10:
+        color = GREEN
+    elif value > 0:
+        color = YELLOW
+    elif value == 0:
+        color = BLUE
+    elif value > -10:
+        color = LIGHT_RED
+    else:
+        color = RED
+    return f"{color}{value}%{RESET}"
+
+
+def _group_table(
+    title: str, label: str, metric: object, min_width: int, limit: int | None
+) -> Iterator[str]:
+    """One row per instrument or strategy and a Total row, when there are at least two groups."""
+
+    if str(metric.state) != "present" or not metric.value:  # type: ignore[attr-defined]
+        return
+    groups: Mapping[str, Mapping[str, object]] = metric.value  # type: ignore[attr-defined]
+    if limit is not None and len(groups) > limit:
+        yield ""
+        yield f"{HEADER}{title}{RESET} ({len(groups)}개 페어 — 개별 행 생략)"
+        return
+
+    totals = dict.fromkeys(
+        ("trades", "wins", "pnl", "profit", "loss", "long", "short", "l_trades", "s_trades"), 0.0
+    )
+    rows: list[list[str]] = []
+    for group_id in sorted(groups):
+        stats = groups[group_id]
+        trades = int(stats["trade_count"])  # type: ignore[call-overload]
+        win_rate = round(float(stats["win_rate"]), 1)  # type: ignore[arg-type]
+        pnl = round(float(stats["gross_pnl_total"]), 2)  # type: ignore[arg-type]
+        long_pnl = round(float(stats["long_pnl_total"]), 2)  # type: ignore[arg-type]
+        short_pnl = round(float(stats["short_pnl_total"]), 2)  # type: ignore[arg-type]
+        factor = stats["profit_factor"]
+        profit_factor = 0.0 if factor is None else round(float(factor), 2)  # type: ignore[arg-type]
+        long_trades, short_trades = int(stats["long_trade_count"]), int(stats["short_trade_count"])  # type: ignore[call-overload]
+        totals["trades"] += trades
+        totals["wins"] += round(win_rate / 100 * trades)
+        totals["pnl"] += pnl
+        totals["profit"] += float(stats["winning_pnl_total"])  # type: ignore[arg-type]
+        totals["loss"] += float(stats["losing_pnl_total"])  # type: ignore[arg-type]
+        totals["long"] += long_pnl
+        totals["short"] += short_pnl
+        totals["l_trades"] += long_trades
+        totals["s_trades"] += short_trades
+        rows.append(
+            [
+                group_id,
+                *_group_cells(
+                    trades,
+                    win_rate,
+                    pnl,
+                    profit_factor,
+                    long_pnl,
+                    short_pnl,
+                    long_trades,
+                    short_trades,
+                ),
+            ]
+        )
+
+    count = int(totals["trades"])
+    total_win_rate = round(totals["wins"] / count * 100, 1) if count else 0.0
+    total_factor = round(totals["profit"] / totals["loss"], 2) if totals["loss"] > 0 else 0.0
+    total = [
+        BOLD + "Total" + RESET,
+        *_group_cells(
+            count,
+            total_win_rate,
+            totals["pnl"],
+            total_factor,
+            totals["long"],
+            totals["short"],
+            int(totals["l_trades"]),
+            int(totals["s_trades"]),
+        ),
+    ]
+    headers = (label, *_GROUP_HEADERS)
+    widths = [max(len(header), min_width) for header in headers]
+    for row in (*rows, total):
+        for index, cell in enumerate(row):
+            widths[index] = max(widths[index], _display_length(cell))
+    separator = "+" + "+".join("-" * (width + 1) for width in widths) + "+"
+
+    def line(cells: list[str]) -> str:
+        return "|" + "".join(
+            f"{_pad_colored(cell, widths[index] + 1, 'left' if index == 0 else 'right')}|"
+            for index, cell in enumerate(cells)
+        )
+
+    yield ""
+    yield f"{HEADER}{title}{RESET}"
+    yield separator
+    yield "|" + "".join(
+        f"{HEADER}{header:^{widths[index] + 1}}{RESET}|" for index, header in enumerate(headers)
+    )
+    yield separator
+    for row in rows:
+        yield line(row)
+    yield separator
+    yield line(total)
+    yield separator
+
+
+def _group_cells(
+    trades: int,
+    win_rate: float,
+    pnl: float,
+    profit_factor: float,
+    long_pnl: float,
+    short_pnl: float,
+    long_trades: int,
+    short_trades: int,
+) -> list[str]:
+    factor_color = GREEN if profit_factor >= 1.5 else (YELLOW if profit_factor >= 1.0 else RED)
+    return [
+        CYAN + str(trades) + RESET,
+        _group_win_rate(win_rate),
+        _pnl_amount(pnl),
+        factor_color + f"{profit_factor:.2f}" + RESET,
+        _pnl_amount(long_pnl),
+        _pnl_amount(short_pnl),
+        CYAN + str(long_trades) + RESET,
+        CYAN + str(short_trades) + RESET,
+    ]
+
+
+def _group_win_rate(value: float) -> str:
+    color = (
+        BOLD + LIGHT_GREEN if value > 70 else GREEN if value > 50 else YELLOW if value > 30 else RED
+    )
+    return color + f"{value:.1f}%" + RESET
+
+
+def _pnl_amount(value: float) -> str:
+    text = f"{'+' if value >= 0 else ''}{value:,.1f}"
+    color = GREEN if value > 0 else RED if value < 0 else YELLOW
+    return color + text + RESET
+
+
 # --- plain ------------------------------------------------------------------
 
 
@@ -806,6 +1212,7 @@ def plain_value(value: object) -> object:
 
 
 RENDERERS: Mapping[str, ReportRenderer] = {
+    "backtest-report": render_backtest_report,
     "summary-grid": render_summary_grid,
     "plain": render_plain,
 }

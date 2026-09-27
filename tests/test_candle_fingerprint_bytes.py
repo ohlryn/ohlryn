@@ -1,94 +1,53 @@
-"""The candle fingerprint's canonical bytes, held against the generic builder.
+"""The candle fingerprint's preimage, held against an independent spelling.
 
-`CandleFrame._canonical_json_bytes` spells the frame directly instead of
-building a nested payload and walking it. The walk it replaced is kept here,
-verbatim, as the oracle: the fingerprint is recorded in every published
-artifact, so the specialized spelling has to produce the same bytes -- and so
-the same SHA-256 -- for every frame the contract admits, and refuse what the
-generic walk refused.
+A frame is attested by the SHA-256 of its columns: a domain, the instrument and
+timeframe, the candle count, the open times as little-endian microseconds, then
+open, high, low, close and volume as little-endian float64 (zero written as
+positive zero). The run hashes whole columns; the oracle below packs the same
+bytes one candle at a time, so the two agreeing is what says the digest is the
+one the contract describes -- and a table fingerprinted by columns attests the
+same frame its candles would.
 """
 
 from __future__ import annotations
 
 import hashlib
-import json
-import math
 import random
-from collections.abc import Mapping
+import struct
 from datetime import UTC, datetime, timedelta
 from typing import cast
 
+import numpy as np
+import pandas as pd
 import pytest
 
-from ohlryn._validation import (
-    SpecValidationError,
-    _require_bounded_integer,
-    _require_exact_utf8_string,
-    _require_nesting_depth,
-)
+from ohlryn._validation import SpecValidationError
 from ohlryn.data.candles import (
-    CANDLE_SCHEMA_VERSION,
+    CANDLE_FINGERPRINT_DOMAIN,
     Candle,
     CandleFrame,
-    _canonical_utc_timestamp,
     _timeframe_microseconds,
+    candle_columns_fingerprint,
 )
+from ohlryn.data.sources.tabular import DataFrameCandleSource
 
-# --- the generic builder, as it stood before the specialized spelling --------
-
-
-def _oracle_bytes(frame: CandleFrame) -> bytes:
-    payload = {
-        "schema_version": CANDLE_SCHEMA_VERSION,
-        "instrument_id": frame.instrument_id,
-        "timeframe_microseconds": _timeframe_microseconds(frame.timeframe),
-        "candles": [
-            {
-                "open_time": _canonical_utc_timestamp(candle.open_time),
-                "open": candle.open,
-                "high": candle.high,
-                "low": candle.low,
-                "close": candle.close,
-                "volume": candle.volume,
-            }
-            for candle in cast(tuple[Candle, ...], frame.candles)
-        ],
-    }
-    return json.dumps(
-        _oracle_canonicalize(payload),
-        sort_keys=True,
-        separators=(",", ":"),
-        allow_nan=False,
-    ).encode()
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 
-def _oracle_canonicalize(value: object, parent_depth: int = 0) -> object:
-    if isinstance(value, Mapping):
-        container_depth = parent_depth + 1
-        _require_nesting_depth(container_depth)
-        return {
-            _require_exact_utf8_string(key, "candle fingerprint object key"): _oracle_canonicalize(
-                item, container_depth
-            )
-            for key, item in value.items()
-        }
-    if isinstance(value, tuple | list):
-        container_depth = parent_depth + 1
-        _require_nesting_depth(container_depth)
-        return [_oracle_canonicalize(item, container_depth) for item in value]
-    if type(value) is int:
-        return _require_bounded_integer(value, "candle fingerprint integer")
-    if type(value) is float:
-        if not math.isfinite(value):
-            raise SpecValidationError("candle fingerprint values must contain only finite numbers")
-        if value.is_integer():
-            return _require_bounded_integer(int(value), "candle fingerprint integer")
-    if type(value) is str:
-        return _require_exact_utf8_string(value, "candle fingerprint string")
-    return value
+def _oracle(frame: CandleFrame) -> str:
+    candles = cast(tuple[Candle, ...], frame.candles)
+    identity = frame.instrument_id.encode()
+    preimage = bytearray(CANDLE_FINGERPRINT_DOMAIN)
+    preimage += struct.pack("<Q", len(identity)) + identity
+    preimage += struct.pack("<Q", _timeframe_microseconds(frame.timeframe))
+    preimage += struct.pack("<Q", len(candles))
+    for candle in candles:
+        preimage += struct.pack("<q", (candle.open_time - _EPOCH) // timedelta(microseconds=1))
+    for name in ("open", "high", "low", "close", "volume"):
+        for candle in candles:
+            preimage += struct.pack("<d", float(getattr(candle, name)) + 0.0)
+    return hashlib.sha256(bytes(preimage)).hexdigest()
 
-
-# --- frames ------------------------------------------------------------------
 
 _AWKWARD_NUMBERS = [
     0,
@@ -105,19 +64,14 @@ _AWKWARD_NUMBERS = [
     1.5e300,
     1.7976931348623157e308,
     123456789.123456789,
-    10**100,
-    -(10**511),
-    2**53 + 1,
+    2**53,
     float(2**63),
 ]
 
 
 def _envelope(rng: random.Random, values: list[int | float]) -> dict[str, int | float]:
     picked = [rng.choice(values) for _ in range(2)]
-    # Python compares ints and floats exactly; converting a 512-digit int to
-    # float to order it would overflow.
-    low = min(picked)
-    high = max(picked)
+    low, high = min(picked), max(picked)
     return {
         "open": rng.choice(picked),
         "close": rng.choice(picked),
@@ -135,7 +89,7 @@ def _frame(rng: random.Random, instrument_id: str, count: int) -> CandleFrame:
     values: list[int | float] = [
         *_AWKWARD_NUMBERS,
         *(rng.uniform(-1e6, 1e6) for _ in range(8)),
-        *(rng.randrange(-(10**20), 10**20) for _ in range(4)),
+        *(rng.randrange(-(2**53), 2**53) for _ in range(4)),
     ]
     return CandleFrame(
         instrument_id,
@@ -147,76 +101,160 @@ def _frame(rng: random.Random, instrument_id: str, count: int) -> CandleFrame:
     )
 
 
+def _table(frame: CandleFrame) -> pd.DataFrame:
+    candles = cast(tuple[Candle, ...], frame.candles)
+    return pd.DataFrame(
+        {
+            "date": pd.DatetimeIndex([candle.open_time for candle in candles]),
+            **{
+                name: [float(getattr(candle, name)) for candle in candles]
+                for name in ("open", "high", "low", "close", "volume")
+            },
+        }
+    )
+
+
 @pytest.mark.parametrize(
     "instrument_id",
-    [
-        "BTC/USDT:USDT",
-        "비트코인-KRW",
-        'quote"back\\slash',
-        "tab\tnewline\ncontrol\x01del\x7f",
-        "emoji-🚀",
-    ],
+    ["BTC/USDT:USDT", "비트코인-KRW", 'quote"back\\slash', "tab\tnewline\ncontrol", "emoji-🚀"],
 )
 @pytest.mark.parametrize("seed", range(4))
-def test_the_specialized_bytes_are_the_generic_bytes(instrument_id: str, seed: int) -> None:
+def test_the_fingerprint_is_the_columns_the_contract_describes(
+    instrument_id: str, seed: int
+) -> None:
     frame = _frame(random.Random(seed), instrument_id, 300)
 
-    expected = _oracle_bytes(frame)
-
-    assert frame._canonical_json_bytes() == expected
-    assert frame.fingerprint() == hashlib.sha256(expected).hexdigest()
+    assert frame.fingerprint() == _oracle(frame)
 
 
-def test_the_extreme_instants_spell_the_same() -> None:
+@pytest.mark.parametrize("seed", range(4))
+def test_a_table_fingerprinted_by_columns_attests_the_frame_its_candles_would(seed: int) -> None:
+    frame = _frame(random.Random(seed), "BTC/USDT:USDT", 200)
+    source = DataFrameCandleSource(frame.instrument_id, frame.timeframe, _table(frame))
+
+    assert source.fingerprint() == source.load_candles().fingerprint() == frame.fingerprint()
+
+
+def test_a_shuffled_table_is_sorted_before_it_is_attested() -> None:
+    frame = _frame(random.Random(5), "BTC", 50)
+    table = _table(frame).sample(frac=1.0, random_state=3)
+
+    assert DataFrameCandleSource("BTC", frame.timeframe, table).fingerprint() == frame.fingerprint()
+
+
+def test_the_extreme_instants_and_a_slice_attest_as_frames_of_their_candles() -> None:
     first = CandleFrame(
-        "X",
-        timedelta(microseconds=1),
-        [Candle(datetime(1, 1, 1, tzinfo=UTC), 1, 1, 1, 1, 1)],
+        "X", timedelta(microseconds=1), [Candle(datetime(1, 1, 1, tzinfo=UTC), 1, 1, 1, 1, 1)]
     )
     last = CandleFrame(
         "X",
         timedelta(microseconds=1),
         [Candle(datetime(9999, 12, 31, 23, 59, 59, 999_998, tzinfo=UTC), 1, 1, 1, 1, 1)],
     )
-
-    for frame in (first, last):
-        assert frame._canonical_json_bytes() == _oracle_bytes(frame)
-
-
-def test_a_slice_spells_the_same_as_a_frame_of_its_candles() -> None:
     frame = _frame(random.Random(9), "BTC", 50)
     sliced = frame._slice(10, 20)
 
-    assert sliced._canonical_json_bytes() == _oracle_bytes(sliced)
-
-
-def test_the_published_pin_still_holds() -> None:
-    # The digest `test_candles` pins, restated against the specialized path.
-    frame = CandleFrame(
-        "BTC-USDT",
-        timedelta(minutes=5),
-        [
-            {
-                "open_time": datetime(2026, 1, 1, tzinfo=UTC),
-                "open": 100,
-                "high": 110,
-                "low": 90,
-                "close": 105,
-                "volume": 12,
-            }
-        ],
+    for item in (first, last, sliced):
+        assert item.fingerprint() == _oracle(item)
+    # Columns in microseconds hold year 1 and year 9999; nanoseconds would not.
+    for item in (first, last):
+        moment = cast(tuple[Candle, ...], item.candles)[0].open_time.replace(tzinfo=None)
+        times = np.array([moment], dtype="datetime64[us]")
+        columns = {name: [1.0] for name in ("open", "high", "low", "close", "volume")}
+        assert candle_columns_fingerprint("X", item.timeframe, times, columns) == _oracle(item)
+    assert (
+        sliced.fingerprint()
+        == CandleFrame("BTC", frame.timeframe, frame.candles[10:20]).fingerprint()
     )
 
-    assert frame._canonical_json_bytes() == _oracle_bytes(frame)
+
+def test_every_value_and_the_identity_decide_the_digest() -> None:
+    base = _frame(random.Random(11), "BTC", 20)
+    table = _table(base)
+    reference = DataFrameCandleSource("BTC", base.timeframe, table).fingerprint()
+    for name in ("open", "high", "low", "close", "volume"):
+        changed = table.copy()
+        changed.loc[7, name] = np.nextafter(changed.loc[7, name], np.inf)
+        changed.loc[7, "high"] = max(changed.loc[7, ["open", "high", "close"]])
+        changed.loc[7, "low"] = min(changed.loc[7, ["open", "low", "close"]])
+        assert DataFrameCandleSource("BTC", base.timeframe, changed).fingerprint() != reference, (
+            name
+        )
+    later = table.copy()
+    later.loc[19, "date"] = later.loc[19, "date"] + timedelta(microseconds=1)
+    assert DataFrameCandleSource("BTC", base.timeframe, later).fingerprint() != reference
+    assert DataFrameCandleSource("ETH", base.timeframe, table).fingerprint() != reference
+    assert DataFrameCandleSource("BTC", base.timeframe / 2, table).fingerprint() != reference
 
 
-def test_an_instrument_id_the_generic_walk_refused_is_still_refused() -> None:
-    frame = CandleFrame(
-        "ok", timedelta(minutes=1), [Candle(datetime(2026, 1, 1, tzinfo=UTC), 1, 1, 1, 1, 1)]
+def test_an_integer_and_the_float_it_equals_and_either_zero_attest_alike() -> None:
+    moment = datetime(2026, 1, 1, tzinfo=UTC)
+    integers = CandleFrame("A", timedelta(minutes=5), [Candle(moment, 100, 110, 90, 105, 0)])
+    floats = CandleFrame(
+        "A", timedelta(minutes=5), [Candle(moment, 100.0, 110.0, 90.0, 105.0, -0.0)]
     )
-    object.__setattr__(frame, "instrument_id", "bad-\ud800")
 
+    assert integers == floats
+    assert integers.fingerprint() == floats.fingerprint()
+
+
+def test_an_integer_a_column_cannot_hold_is_refused_not_rounded() -> None:
+    moment = datetime(2026, 1, 1, tzinfo=UTC)
+    exact = CandleFrame("A", timedelta(minutes=5), [Candle(moment, 1, 2**53 + 1, 1, 1, 1)])
+    huge = CandleFrame("A", timedelta(minutes=5), [Candle(moment, 1, 10**400, 1, 1, 1)])
+
+    for frame in (exact, huge):
+        with pytest.raises(SpecValidationError, match="exactly representable"):
+            frame.fingerprint()
+
+
+_TIMES = np.array(
+    ["2026-01-01T00:00", "2026-01-01T00:05", "2026-01-01T00:10"], dtype="datetime64[us]"
+)
+_GOOD = {
+    "open": [1.0, 2.0, 3.0],
+    "high": [2.0, 3.0, 4.0],
+    "low": [0.5, 1.5, 2.5],
+    "close": [1.5, 2.5, 3.5],
+    "volume": [1.0, 0.0, 2.0],
+}
+
+
+@pytest.mark.parametrize(
+    "change,message",
+    [
+        ({"open": [1.0, np.nan, 3.0]}, "finite"),
+        ({"volume": [1.0, -1.0, 2.0]}, "negative"),
+        ({"high": [2.0, 1.0, 4.0]}, "envelope"),
+        ({"low": [0.5, 2.6, 2.5]}, "envelope"),
+    ],
+)
+def test_columns_are_held_to_the_candle_contract(change, message) -> None:
+    with pytest.raises(SpecValidationError, match=message):
+        candle_columns_fingerprint("A", timedelta(minutes=5), _TIMES, {**_GOOD, **change})
+
+
+@pytest.mark.parametrize(
+    "times,message",
+    [
+        (_TIMES[[0, 2, 1]], "ascending"),
+        (_TIMES[[0, 0, 1]], "ascending"),
+        (
+            np.array(
+                ["2026-01-01T00:00", "2026-01-01T00:04", "2026-01-01T00:10"], dtype="datetime64[us]"
+            ),
+            "overlap",
+        ),
+        (_TIMES.astype("datetime64[ns]") + np.timedelta64(1, "ns"), "microseconds"),
+        (_TIMES[:0], "at least one"),
+    ],
+)
+def test_open_times_are_held_to_the_frame_contract(times, message) -> None:
+    columns = {name: values[: len(times)] for name, values in _GOOD.items()}
+    with pytest.raises(SpecValidationError, match=message):
+        candle_columns_fingerprint("A", timedelta(minutes=5), times, columns)
+
+
+def test_an_instrument_id_that_is_not_utf8_is_refused() -> None:
     with pytest.raises(SpecValidationError):
-        _oracle_bytes(frame)
-    with pytest.raises(SpecValidationError):
-        frame._canonical_json_bytes()
+        candle_columns_fingerprint("bad-\ud800", timedelta(minutes=5), _TIMES, _GOOD)

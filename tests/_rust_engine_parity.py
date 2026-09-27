@@ -2,8 +2,9 @@
 
 The Rust crate in ``crates/ohlryn-engine`` mirrors the Python candle loop. What
 keeps the two from drifting apart is a fixture both sides read: this module runs
-each scenario through the Python engine and records the trades and every
-equity bar; the crate's ``python_parity`` test replays the same candles through
+each scenario through the Python engine and records the trades, every fill
+with the costs it was charged, every funding settlement and every equity bar;
+the crate's ``python_parity`` test replays the same candles through
 a Rust strategy with the same rules and must land on the same records.
 
 The fixture is only a guard if it is current. ``test_rust_engine_parity``
@@ -22,6 +23,7 @@ Rewrite the fixture with ``uv run python -m tests._rust_engine_parity``.
 
 from __future__ import annotations
 
+import ast
 import json
 import random
 from dataclasses import dataclass, field
@@ -45,7 +47,7 @@ FIXTURE_PATH = (
     / "fixtures"
     / "python_parity.json"
 )
-FIXTURE_VERSION = 1
+FIXTURE_VERSION = 2
 
 _EPOCH = datetime(2026, 1, 1, tzinfo=UTC)
 _STEP = timedelta(hours=1)
@@ -82,6 +84,21 @@ TRADE_FIELDS = (
     "exit_tag",
 )
 EQUITY_FIELDS = ("equity", "capital", "min_equity")
+# One record per fill across the run, in the order the engine numbered them. These
+# are what the canonical order and cost datasets are projected from.
+ORDER_FIELDS = (
+    "order_id",
+    "pair",
+    "effect",
+    "timestamp",
+    "requested_price",
+    "fill_price",
+    "amount",
+    "fees",
+    "slippage",
+    "realized_pnl",
+)
+FUNDING_FIELDS = ("timestamp", "pair", "strategy_id", "amount")
 
 
 @dataclass(frozen=True)
@@ -451,6 +468,8 @@ def run_scenario(scenario: Scenario) -> dict[str, Any]:
         "funding": funding,
         "expected": {
             "trades": [project_trade(trade) for trade in trades],
+            "orders": project_orders(trades),
+            "funding": project_funding(backtester),
             "equity": project_equity(equity),
         },
     }
@@ -475,6 +494,49 @@ def project_trade(trade) -> dict[str, Any]:
     return record
 
 
+def project_orders(trades) -> list[dict[str, Any]]:
+    """Every filled order across the run, in the engine's fill numbering."""
+    fills = [(trade, order) for trade in trades for order in trade.orders if order.is_filled]
+    fills.sort(key=lambda fill: int(fill[1].order_id))
+    return [
+        {
+            "order_id": int(order.order_id),
+            "pair": trade.pair,
+            "effect": order.position_effect.name.lower(),
+            "timestamp": _milliseconds(order.timestamp),
+            "requested_price": order.price,
+            "fill_price": order.avg_price,
+            "amount": order.amount,
+            "fees": order.fees,
+            "slippage": order.slippage,
+            "realized_pnl": order.realized_pnl,
+        }
+        for trade, order in fills
+    ]
+
+
+def project_funding(backtester) -> list[dict[str, Any]]:
+    """Every funding settlement, ordered by time and then by the position it settled."""
+    records = []
+    for event in backtester.executor.recorded_cost_events():
+        if event.component.value != "funding":
+            continue
+        # The ledger names a settlement after its position, and a position after
+        # the (pair, strategy_id) slot that opened it.
+        position_id = event.application_id.split(":funding:", 1)[0]
+        pair, strategy_id = ast.literal_eval(position_id.rsplit("#", 1)[0])
+        records.append(
+            {
+                "timestamp": _milliseconds(event.timestamp),
+                "pair": pair,
+                "strategy_id": strategy_id,
+                "amount": float(event.amount),
+            }
+        )
+    records.sort(key=lambda record: (record["timestamp"], record["pair"], record["strategy_id"]))
+    return records
+
+
 def project_equity(equity: pd.DataFrame) -> list[dict[str, Any]]:
     return [
         {
@@ -491,6 +553,8 @@ def build_fixture() -> dict[str, Any]:
         "trade_fields": list(TRADE_FIELDS),
         "open_only_trade_fields": sorted(OPEN_ONLY_TRADE_FIELDS),
         "equity_fields": list(EQUITY_FIELDS),
+        "order_fields": list(ORDER_FIELDS),
+        "funding_fields": list(FUNDING_FIELDS),
         "scenarios": [run_scenario(scenario) for scenario in SCENARIOS],
     }
 

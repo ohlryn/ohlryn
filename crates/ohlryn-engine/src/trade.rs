@@ -94,15 +94,47 @@ pub struct Trade {
     pub custom_data: HashMap<String, f64>,
 }
 
-/// Order record
+/// What a fill did to its position — the canonical `PositionEffect`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OrderEffect {
+    Open,
+    Add,
+    Reduce,
+    Close,
+}
+
+/// Order record — one fill, with what the canonical Python `Order` records for it.
 #[derive(Debug, Clone, Serialize)]
 pub struct Order {
     pub timestamp: i64,
     pub side: String,     // "buy" or "sell"
+    /// Fill price, after slippage (the canonical `avg_price`).
     pub price: f64,
     pub amount: f64,
     pub cost: f64,
     pub tag: Option<String>,
+    /// Run-wide fill sequence from 1 in execution order — the canonical `order_id`.
+    pub order_id: u64,
+    pub effect: OrderEffect,
+    /// Price the fill was asked at, before slippage (the canonical `price`).
+    pub requested_price: f64,
+    /// Commission charged on this fill.
+    pub fees: f64,
+    /// Dollar cost of slippage on this fill.
+    pub slippage: f64,
+    /// PnL this fill banked against the position's average; zero for open and add.
+    pub realized_pnl: f64,
+}
+
+/// One funding settlement against an open position. `amount` is signed as a
+/// cost: positive paid, negative received.
+#[derive(Debug, Clone, Serialize)]
+pub struct FundingEvent {
+    pub timestamp: i64,
+    pub pair: String,
+    pub strategy_id: Option<String>,
+    pub amount: f64,
 }
 
 /// Grid entry level

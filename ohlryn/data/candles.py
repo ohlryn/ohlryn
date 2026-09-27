@@ -3,16 +3,16 @@
 from __future__ import annotations
 
 import hashlib
-import json
-import math
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any, ClassVar, cast
+
+import numpy as np
+import numpy.typing as npt
 
 from ohlryn._validation import (
     SpecValidationError,
-    _require_bounded_integer,
     _require_exact_utf8_string,
     _require_finite_number,
     _require_mapping,
@@ -23,6 +23,11 @@ from ohlryn._validation import (
 
 CANDLE_SCHEMA_VERSION = 1
 _CANDLE_FIELDS = {"open_time", "open", "high", "low", "close", "volume"}
+# The fingerprint's domain: what the digest is of, so it cannot be mistaken for any
+# other SHA-256 the run records. Bumping it is how a change of preimage is announced.
+CANDLE_FINGERPRINT_DOMAIN = b"ohlryn.candle-frame.columns.v1\0"
+_PRICE_COLUMNS = ("open", "high", "low", "close", "volume")
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 
 @dataclass(frozen=True)
@@ -112,68 +117,134 @@ class CandleFrame:
         return sliced
 
     def fingerprint(self) -> str:
-        """Return a deterministic fingerprint of the normalized candle frame."""
+        """Return a deterministic fingerprint of the normalized candle frame.
 
-        return hashlib.sha256(self._canonical_json_bytes()).hexdigest()
+        The same digest `candle_columns_fingerprint` gives for the frame's columns:
+        a frame and the table it was read from attest alike.
+        """
+
+        candles = cast(tuple[Candle, ...], self.candles)
+        open_times = np.fromiter(
+            ((candle.open_time - _EPOCH) // timedelta(microseconds=1) for candle in candles),
+            dtype=np.int64,
+            count=len(candles),
+        )
+        columns = {
+            name: np.fromiter(
+                (_fingerprint_float(getattr(candle, name)) for candle in candles),
+                dtype=np.float64,
+                count=len(candles),
+            )
+            for name in _PRICE_COLUMNS
+        }
+        return _columns_digest(self.instrument_id, self.timeframe, open_times, columns)
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, CandleFrame):
             return NotImplemented
-        return self._canonical_json_bytes() == other._canonical_json_bytes()
-
-    def _canonical_json_bytes(self) -> bytes:
-        """Spell the frame's canonical JSON directly, candle by candle.
-
-        The bytes are exactly those of ``json.dumps`` over the payload
-        ``{"schema_version", "instrument_id", "timeframe_microseconds",
-        "candles": [{"open_time", "open", "high", "low", "close", "volume"}]}``
-        with sorted keys, compact separators, ASCII escaping, and every
-        integral number written as an integer. A frame is fingerprinted once
-        per instrument per published run, over every candle the run read, so
-        walking a generic nested payload for a quarter of a million candles was
-        most of what publishing cost; every field here is already a validated
-        ``Candle`` value, so it is spelled rather than walked.
-        """
-
-        number = _canonical_number
-        stamp = _canonical_utc_timestamp
-        body = ",".join(
-            [
-                f'{{"close":{number(candle.close)},"high":{number(candle.high)},'
-                f'"low":{number(candle.low)},"open":{number(candle.open)},'
-                f'"open_time":"{stamp(candle.open_time)}","volume":{number(candle.volume)}}}'
-                for candle in cast(tuple[Candle, ...], self.candles)
-            ]
-        )
-        instrument_id = json.dumps(
-            _require_exact_utf8_string(self.instrument_id, "candle fingerprint string")
-        )
-        timeframe = _require_bounded_integer(
-            _timeframe_microseconds(self.timeframe), "candle fingerprint integer"
-        )
+        # Candle values compare exactly (an integer equals the float it is), and this
+        # admits every value a candle does, including integers a column cannot hold.
         return (
-            f'{{"candles":[{body}],"instrument_id":{instrument_id},'
-            f'"schema_version":{CANDLE_SCHEMA_VERSION},"timeframe_microseconds":{timeframe}}}'
-        ).encode()
+            self.instrument_id == other.instrument_id
+            and self.timeframe == other.timeframe
+            and self.candles == other.candles
+        )
 
 
-def _canonical_number(value: int | float) -> str:
-    """One candle number as canonical JSON spells it.
+def candle_columns_fingerprint(
+    instrument_id: str,
+    timeframe: timedelta,
+    open_times: npt.NDArray[np.datetime64],
+    columns: Mapping[str, npt.ArrayLike],
+) -> str:
+    """Fingerprint a candle frame stated as columns, holding it to the candle contract.
 
-    An integral float is written as the integer it equals, so ``100`` and
-    ``100.0`` fingerprint alike; any other float is its shortest repr, which
-    is what ``json.dumps`` writes.
+    The frame is what a `CandleFrame` of the same rows would be -- open times UTC,
+    strictly ascending and non-overlapping; every price finite; volume non-negative;
+    open and close inside `[low, high]` -- and each of those is checked once over
+    the whole column instead of once per candle, so a run of a quarter of a million
+    candles is attested without building an object for each.
+
+    `open_times` are UTC instants as ``datetime64`` (whole microseconds);
+    `columns` names ``open``, ``high``, ``low``, ``close`` and ``volume``.
     """
 
-    if type(value) is float:
-        if not math.isfinite(value):
-            raise SpecValidationError("candle fingerprint values must contain only finite numbers")
-        if value.is_integer():
-            return int.__repr__(_require_bounded_integer(int(value), "candle fingerprint integer"))
-        return float.__repr__(value)
-    if type(value) is int:
-        return int.__repr__(_require_bounded_integer(value, "candle fingerprint integer"))
-    raise SpecValidationError("candle fingerprint values must be numbers")
+    _require_nonempty_string(instrument_id, "candle frame instrument_id")
+    _require_positive_timeframe(timeframe)
+    times = np.asarray(open_times)
+    if times.ndim != 1 or not np.issubdtype(times.dtype, np.datetime64):
+        raise SpecValidationError("candle open times must be a one-dimensional datetime64 column")
+    if times.size == 0:
+        raise SpecValidationError("candle frame must contain at least one candle")
+    if np.isnat(times).any():
+        raise SpecValidationError("candle open_time values must be UTC instants")
+    # Microseconds hold every instant a candle can (years 1 through 9999); a finer unit
+    # would truncate on the way there, so a remainder is refused rather than dropped.
+    micro_times = times.astype("datetime64[us]")
+    if (micro_times.astype(times.dtype) != times).any():
+        raise SpecValidationError("candle open_time values must be whole microseconds")
+    micros = micro_times.astype(np.int64)
+    step = _timeframe_microseconds(timeframe)
+    if (np.diff(micros) < step).any():
+        raise SpecValidationError(
+            "candle frame open_time values must be strictly ascending and must not overlap"
+        )
+    prices: dict[str, npt.NDArray[np.float64]] = {}
+    for name in _PRICE_COLUMNS:
+        column = np.asarray(columns[name], dtype=np.float64)
+        if column.shape != micros.shape:
+            raise SpecValidationError(f"candle {name} must have one value per open time")
+        if not np.isfinite(column).all():
+            raise SpecValidationError(f"candle {name} must be finite")
+        prices[name] = column
+    if (prices["volume"] < 0).any():
+        raise SpecValidationError("candle volume must not be negative")
+    low, high = prices["low"], prices["high"]
+    body_low = np.minimum(prices["open"], prices["close"])
+    body_high = np.maximum(prices["open"], prices["close"])
+    if (high < low).any() or (low > body_low).any() or (high < body_high).any():
+        raise SpecValidationError("candle OHLC values must form a valid price envelope")
+    return _columns_digest(instrument_id, timeframe, micros, prices)
+
+
+def _columns_digest(
+    instrument_id: str,
+    timeframe: timedelta,
+    open_micros: npt.NDArray[np.int64],
+    columns: Mapping[str, npt.NDArray[np.float64]],
+) -> str:
+    """SHA-256 over the domain, the frame's identity and each column's little-endian bytes.
+
+    Zero is written as positive zero, so a sign an integral quantity cannot carry
+    does not split two otherwise equal frames.
+    """
+
+    identity = _require_exact_utf8_string(instrument_id, "candle fingerprint string").encode()
+    digest = hashlib.sha256(CANDLE_FINGERPRINT_DOMAIN)
+    digest.update(len(identity).to_bytes(8, "little") + identity)
+    digest.update(_timeframe_microseconds(timeframe).to_bytes(8, "little", signed=False))
+    digest.update(len(open_micros).to_bytes(8, "little"))
+    digest.update(np.ascontiguousarray(open_micros, dtype="<i8").tobytes())
+    for name in _PRICE_COLUMNS:
+        column = np.ascontiguousarray(columns[name], dtype="<f8") + 0.0
+        digest.update(column.tobytes())
+    return digest.hexdigest()
+
+
+def _fingerprint_float(value: int | float) -> float:
+    """A candle number as the column holds it; an integer must be exactly representable."""
+
+    try:
+        number = float(value)
+    except OverflowError as exc:
+        raise SpecValidationError(
+            "candle fingerprint integers must be exactly representable as float64"
+        ) from exc
+    if type(value) is int and int(number) != value:
+        raise SpecValidationError(
+            "candle fingerprint integers must be exactly representable as float64"
+        )
+    return number
 
 
 def _coerce_candle(value: object) -> Candle:
@@ -212,4 +283,10 @@ def _canonical_utc_timestamp(value: datetime) -> str:
     return value.isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
-__all__ = ["CANDLE_SCHEMA_VERSION", "Candle", "CandleFrame"]
+__all__ = [
+    "CANDLE_FINGERPRINT_DOMAIN",
+    "CANDLE_SCHEMA_VERSION",
+    "Candle",
+    "CandleFrame",
+    "candle_columns_fingerprint",
+]

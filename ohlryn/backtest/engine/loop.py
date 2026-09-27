@@ -1334,6 +1334,10 @@ class Backtester:
         # (sid, pair) -> the parameters in effect before any schedule applied,
         # preserving a pair's own overrides.
         _schedule_original_params: dict[tuple[str, str], dict] = {}
+        # (sid, pair) -> the analyzed variant this run last installed for it. Empty
+        # until the first schedule state is selected, so that selection always
+        # installs its variant.
+        _installed_variants: dict[tuple[str, str], tuple] = {}
 
         for (pair, sid), strat in self.strategy_map.items():
             _sid_instances.setdefault(sid, []).append((pair, strat))
@@ -1392,8 +1396,15 @@ class Backtester:
                             else _schedule_original_set_keys[schedule_key]
                         )
                         ind_key = (sid, pair, set_key)
-                        strat.dp.dataframes[(pair, strat.timeframe)] = _indicator_dfs[ind_key]
-                        cache.swap_key((pair, sid), ind_key)
+                        # A new interval whose indicator values match the installed
+                        # variant only changes runtime parameters: its analyzed frame
+                        # and signals are the ones already in place. Re-publishing
+                        # the frame re-validated every row of it for nothing -- a
+                        # walk-forward schedule does that once per window per pair.
+                        if _installed_variants.get(schedule_key) != ind_key:
+                            strat.dp.dataframes[(pair, strat.timeframe)] = _indicator_dfs[ind_key]
+                            cache.swap_key((pair, sid), ind_key)
+                            _installed_variants[schedule_key] = ind_key
 
         resume_index = None
         if session and session.saved:

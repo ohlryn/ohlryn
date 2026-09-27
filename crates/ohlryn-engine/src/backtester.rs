@@ -12,7 +12,7 @@ use crate::data::{self, DataFrame, FundingRateData};
 use crate::position_manager::{AdjustResult, PositionManager};
 use crate::risk_manager::RiskManager;
 use crate::strategy::{AdjustPositionContext, EntryCandidate, ExitContext, IStrategy, ParamScheduleEntry, StopLossContext, TakeProfitContext, TradeContext};
-use crate::trade::{EquityPoint, GridEntry, PositionSide, StopLossTakeProfitContext, TakeProfitResult, Trade};
+use crate::trade::{EquityPoint, FundingEvent, GridEntry, PositionSide, StopLossTakeProfitContext, TakeProfitResult, Trade};
 
 /// Margin mode — same as the canonical Python engine's `MarginMode`.
 #[derive(Debug, Clone, PartialEq)]
@@ -133,6 +133,9 @@ impl BacktestConfig {
 pub struct BacktestResult {
     pub trades: Vec<Trade>,
     pub equity_curve: Vec<EquityPoint>,
+    /// Every funding settlement in application order (the per-fill costs ride on each
+    /// trade's orders).
+    pub funding_events: Vec<FundingEvent>,
 }
 
 /// Backtester — the main simulation engine.
@@ -676,6 +679,7 @@ impl Backtester {
             return Ok(BacktestResult {
                 trades: Vec::new(),
                 equity_curve: Vec::new(),
+                funding_events: Vec::new(),
             });
         }
 
@@ -884,7 +888,7 @@ impl Backtester {
                     if rate != 0.0 {
                         let price = prices[global_pi];
                         if price > 0.0 {
-                            pm.apply_funding_fee_at(global_pi, si, rate, price);
+                            pm.apply_funding_fee_at(global_pi, si, rate, price, current_time);
                         }
                     }
                 }
@@ -1949,6 +1953,7 @@ impl Backtester {
         Ok(BacktestResult {
             trades: pm.trades,
             equity_curve: pm.equity_curve,
+            funding_events: pm.funding_events,
         })
     }
 

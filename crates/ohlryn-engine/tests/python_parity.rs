@@ -2,7 +2,8 @@
 //!
 //! `tests/fixtures/python_parity.json` is written by `tests/_rust_engine_parity.py`
 //! in the repository root: each scenario carries its candles, funding series, the
-//! strategy rules and the trades and equity bars the Python engine produced. The
+//! strategy rules and the trades, fills, funding settlements and equity bars the
+//! Python engine produced. The
 //! strategy below applies the same rules, so any difference is the loop's.
 //!
 //! The Python suite reruns the same scenarios against the file, so the file cannot
@@ -17,7 +18,7 @@ use ohlryn_engine::strategy::{
     AdjustPositionContext, AdjustPositionResult, EntryCandidate, IStrategy, StopLossContext,
     StopLossResult, TakeProfitContext, TradeContext,
 };
-use ohlryn_engine::trade::{PositionSide, StopLossTakeProfitContext, TakeProfitResult, Trade};
+use ohlryn_engine::trade::{FundingEvent, Order, PositionSide, StopLossTakeProfitContext, TakeProfitResult, Trade};
 use serde_json::Value;
 
 const SIGNALS: [&str; 4] = ["enter_long", "enter_short", "exit_long", "exit_short"];
@@ -266,6 +267,42 @@ fn project_trade(trade: &Trade, fields: &[String], open_only: &[String]) -> serd
     record
 }
 
+fn project_order(trade: &Trade, order: &Order, fields: &[String]) -> serde_json::Map<String, Value> {
+    let mut record = serde_json::Map::new();
+    for field in fields {
+        let value = match field.as_str() {
+            "order_id" => Value::from(order.order_id),
+            "pair" => Value::from(trade.pair.clone()),
+            "effect" => serde_json::to_value(order.effect).unwrap(),
+            "timestamp" => Value::from(order.timestamp),
+            "requested_price" => Value::from(order.requested_price),
+            "fill_price" => Value::from(order.price),
+            "amount" => Value::from(order.amount),
+            "fees" => Value::from(order.fees),
+            "slippage" => Value::from(order.slippage),
+            "realized_pnl" => Value::from(order.realized_pnl),
+            other => panic!("the fixture names an order field this test does not project: {other}"),
+        };
+        record.insert(field.clone(), value);
+    }
+    record
+}
+
+fn project_funding(event: &FundingEvent, fields: &[String]) -> serde_json::Map<String, Value> {
+    let mut record = serde_json::Map::new();
+    for field in fields {
+        let value = match field.as_str() {
+            "timestamp" => Value::from(event.timestamp),
+            "pair" => Value::from(event.pair.clone()),
+            "strategy_id" => Value::from(event.strategy_id.clone()),
+            "amount" => Value::from(event.amount),
+            other => panic!("the fixture names a funding field this test does not project: {other}"),
+        };
+        record.insert(field.clone(), value);
+    }
+    record
+}
+
 fn close_enough(expected: &Value, actual: &Value) -> bool {
     match (expected.as_f64(), actual.as_f64()) {
         (Some(left), Some(right)) if !(expected.is_boolean() || actual.is_boolean()) => {
@@ -307,10 +344,12 @@ fn strings(value: &Value) -> Vec<String> {
 #[test]
 fn rust_loop_reproduces_every_python_trade_and_equity_bar() {
     let fixture = fixture();
-    assert_eq!(fixture["version"], 1, "the fixture format changed; update this test with it");
+    assert_eq!(fixture["version"], 2, "the fixture format changed; update this test with it");
     let trade_fields = strings(&fixture["trade_fields"]);
     let open_only = strings(&fixture["open_only_trade_fields"]);
     let equity_fields = strings(&fixture["equity_fields"]);
+    let order_fields = strings(&fixture["order_fields"]);
+    let funding_fields = strings(&fixture["funding_fields"]);
     let scenarios = fixture["scenarios"].as_array().unwrap();
     assert!(!scenarios.is_empty());
 
@@ -331,6 +370,23 @@ fn rust_loop_reproduces_every_python_trade_and_equity_bar() {
             .collect();
         if let Some(difference) = first_difference(expected["trades"].as_array().unwrap(), &trades) {
             failures.push(format!("{name} trades: {difference}"));
+        }
+
+        let mut fills: Vec<(&Trade, &Order)> =
+            result.trades.iter().flat_map(|trade| trade.orders.iter().map(move |order| (trade, order))).collect();
+        fills.sort_by_key(|(_, order)| order.order_id);
+        let orders: Vec<_> = fills.iter().map(|(trade, order)| project_order(trade, order, &order_fields)).collect();
+        if let Some(difference) = first_difference(expected["orders"].as_array().unwrap(), &orders) {
+            failures.push(format!("{name} orders: {difference}"));
+        }
+
+        let mut settlements: Vec<&FundingEvent> = result.funding_events.iter().collect();
+        settlements.sort_by(|left, right| {
+            (left.timestamp, &left.pair, &left.strategy_id).cmp(&(right.timestamp, &right.pair, &right.strategy_id))
+        });
+        let funding: Vec<_> = settlements.iter().map(|event| project_funding(event, &funding_fields)).collect();
+        if let Some(difference) = first_difference(expected["funding"].as_array().unwrap(), &funding) {
+            failures.push(format!("{name} funding: {difference}"));
         }
 
         let equity: Vec<_> = result

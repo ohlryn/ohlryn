@@ -612,14 +612,25 @@ def _candle_fingerprints(engine: Backtester, instrument_id: str) -> list[tuple[s
                 f"the run read {instrument_id} at {duration} under more than one spelling; "
                 "only one of them is readable back"
             )
-        candles = _read_whole_frame(engine, instrument_id, timeframe, frame)
-        if candles is None:
-            raise EngineArtifactError(
-                f"cannot attest instrument {instrument_id} at {timeframe}: the run's "
-                "candles are not readable through the point-in-time contract"
-            )
-        found[duration] = candles.fingerprint()
+        found[duration] = _frame_fingerprint(engine, instrument_id, timeframe, frame)
     return sorted(found.items())
+
+
+def _frame_fingerprint(
+    engine: Backtester, instrument_id: str, timeframe: str, frame: pd.DataFrame
+) -> str:
+    """One loaded frame's fingerprint, asked of the source when it can answer by columns."""
+
+    by_columns = getattr(engine.data_provider, "candle_fingerprint", None)
+    if by_columns is not None:
+        return str(by_columns(instrument_id, timeframe, frame))
+    candles = _read_whole_frame(engine, instrument_id, timeframe, frame)
+    if candles is None:
+        raise EngineArtifactError(
+            f"cannot attest instrument {instrument_id} at {timeframe}: the run's "
+            "candles are not readable through the point-in-time contract"
+        )
+    return candles.fingerprint()
 
 
 def _read_whole_frame(

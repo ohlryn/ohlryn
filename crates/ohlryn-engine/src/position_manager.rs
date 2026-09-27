@@ -1,4 +1,4 @@
-use crate::trade::{EquityPoint, Order, PositionSide, Trade};
+use crate::trade::{EquityPoint, FundingEvent, Order, OrderEffect, PositionSide, Trade};
 
 /// Return value of `adjust_position`
 pub enum AdjustResult {
@@ -45,6 +45,10 @@ pub struct PositionManager {
     pub equity_curve: Vec<EquityPoint>,
     /// Tracks the equity peak (for O(1) drawdown calculation)
     peak_equity: f64,
+    /// Last issued fill sequence (the canonical engine numbers fills from 1).
+    order_seq: u64,
+    /// Every funding settlement, in the order it was applied.
+    pub funding_events: Vec<FundingEvent>,
 }
 
 impl PositionManager {
@@ -75,7 +79,15 @@ impl PositionManager {
             trades: Vec::new(),
             equity_curve: Vec::with_capacity(50_000), // ~1 year of 15m candles ≈ 35K steps
             peak_equity: initial_capital,
+            order_seq: 0,
+            funding_events: Vec::new(),
         }
+    }
+
+    /// Issue the next fill sequence. Called only once a fill is certain to happen.
+    fn next_order_id(&mut self) -> u64 {
+        self.order_seq += 1;
+        self.order_seq
     }
 
     /// Set the currently active strategy index
@@ -269,6 +281,12 @@ impl PositionManager {
             amount,
             cost: actual_stake,
             tag: tag.clone(),
+            order_id: self.next_order_id(),
+            effect: OrderEffect::Open,
+            requested_price: price,
+            fees: commission,
+            slippage: entry_slippage,
+            realized_pnl: 0.0,
         };
 
         let trade = Trade {
@@ -322,12 +340,11 @@ impl PositionManager {
         tag: Option<&str>,
     ) -> bool {
         let slot_idx = self.slot_idx(pair_idx);
-        let Some(trade) = self.positions[slot_idx].as_mut() else {
-            return false;
-        };
-        if !trade.is_open {
+        if !self.positions[slot_idx].as_ref().is_some_and(|trade| trade.is_open) {
             return false;
         }
+        let order_id = self.next_order_id();
+        let trade = self.positions[slot_idx].as_mut().unwrap();
 
         // Apply slippage (exit direction)
         let slipped_price = match trade.side {
@@ -371,6 +388,12 @@ impl PositionManager {
             amount: trade.current_amount,
             cost: trade.current_stake_amount,
             tag: tag_owned,
+            order_id,
+            effect: OrderEffect::Close,
+            requested_price: price,
+            fees: exit_fees,
+            slippage: exit_slippage,
+            realized_pnl,
         });
 
         // Adjust capital: reflect only realized PnL minus exit commission (same as the
@@ -436,6 +459,7 @@ impl PositionManager {
             let add_slippage =
                 (slipped_price - price).abs() / price * actual_stake * leverage as f64;
 
+            let order_id = self.next_order_id();
             // Recompute the average price (same as the canonical Python engine)
             {
                 let trade = self.positions[slot_idx].as_mut().unwrap();
@@ -460,6 +484,12 @@ impl PositionManager {
                     amount: add_amount,
                     cost: actual_stake,
                     tag: tag.map(|s| s.to_string()),
+                    order_id,
+                    effect: OrderEffect::Add,
+                    requested_price: price,
+                    fees: commission,
+                    slippage: add_slippage,
+                    realized_pnl: 0.0,
                 });
             }
 
@@ -496,6 +526,7 @@ impl PositionManager {
             let reduce_slippage =
                 (slipped_price - price).abs() / price * abs_stake * leverage as f64;
 
+            let order_id = self.next_order_id();
             {
                 let trade = self.positions[slot_idx].as_mut().unwrap();
                 trade.current_amount -= requested_amount;
@@ -512,6 +543,12 @@ impl PositionManager {
                     amount: requested_amount,
                     cost: abs_stake,
                     tag: tag.map(|s| s.to_string()),
+                    order_id,
+                    effect: OrderEffect::Reduce,
+                    requested_price: price,
+                    fees,
+                    slippage: reduce_slippage,
+                    realized_pnl,
                 });
             }
 
@@ -528,27 +565,21 @@ impl PositionManager {
     /// - fee = current_amount * current_price * funding_rate * side_value
     /// - Long + positive rate → long pays short → capital decreases
     /// - Short + positive rate → short receives from long → capital increases
-    pub fn apply_funding_fee(&mut self, pair_idx: usize, funding_rate: f64, current_price: f64) {
-        if funding_rate == 0.0 {
-            return;
-        }
-        let slot_idx = self.slot_idx(pair_idx);
-        let Some(trade) = self.positions[slot_idx].as_mut() else {
-            return;
-        };
-        if !trade.is_open {
-            return;
-        }
-        // Long side_value = 1.0, Short side_value = -1.0
-        // fee > 0: Long pays (capital decreases), Short receives (capital increases)
-        let fee = trade.current_amount * current_price * funding_rate * trade.side.value();
-        trade.funding_fee += fee;
-        self.current_capital -= fee;
+    pub fn apply_funding_fee(&mut self, pair_idx: usize, funding_rate: f64, current_price: f64, timestamp: i64) {
+        self.apply_funding_fee_at(pair_idx, self.current_strategy_idx, funding_rate, current_price, timestamp);
     }
 
     /// Apply the funding fee to a specific composite slot (pair_idx, strategy_idx) — used
-    /// when iterating via get_all_positions()
-    pub fn apply_funding_fee_at(&mut self, pair_idx: usize, strategy_idx: usize, funding_rate: f64, current_price: f64) {
+    /// when iterating via get_all_positions(). Every settlement is recorded in
+    /// `funding_events`, the per-application stream the canonical cost ledger publishes.
+    pub fn apply_funding_fee_at(
+        &mut self,
+        pair_idx: usize,
+        strategy_idx: usize,
+        funding_rate: f64,
+        current_price: f64,
+        timestamp: i64,
+    ) {
         if funding_rate == 0.0 {
             return;
         }
@@ -559,8 +590,16 @@ impl PositionManager {
         if !trade.is_open {
             return;
         }
+        // Long side_value = 1.0, Short side_value = -1.0
+        // fee > 0: Long pays (capital decreases), Short receives (capital increases)
         let fee = trade.current_amount * current_price * funding_rate * trade.side.value();
         trade.funding_fee += fee;
+        self.funding_events.push(FundingEvent {
+            timestamp,
+            pair: trade.pair.clone(),
+            strategy_id: trade.strategy_id.clone(),
+            amount: fee,
+        });
         self.current_capital -= fee;
     }
 
@@ -751,7 +790,7 @@ mod tests {
         let amount = trade.current_amount;
         let expected_fee = amount * 100.0 * 0.001; // rate 0.1%
 
-        pm.apply_funding_fee(0, 0.001, 100.0);
+        pm.apply_funding_fee(0, 0.001, 100.0, 0);
 
         let capital_after = pm.current_capital;
         assert!(
@@ -781,7 +820,7 @@ mod tests {
         // fee = amount * price * rate * side_value(-1) → negative → capital increases
         let expected_fee = amount * 100.0 * 0.001 * (-1.0);
 
-        pm.apply_funding_fee(0, 0.001, 100.0);
+        pm.apply_funding_fee(0, 0.001, 100.0, 0);
 
         let capital_after = pm.current_capital;
         // capital -= fee → capital -= negative → capital increases
@@ -800,7 +839,7 @@ mod tests {
         pm.open_position(0, "BTC", PositionSide::Long, 100.0, 0, 1, Some(100.0), None, None);
         let capital_before = pm.current_capital;
 
-        pm.apply_funding_fee(0, 0.0, 100.0);
+        pm.apply_funding_fee(0, 0.0, 100.0, 0);
 
         assert_eq!(pm.current_capital, capital_before);
     }
@@ -810,7 +849,7 @@ mod tests {
         // Safe no-op when there is no position
         let mut pm = make_pm();
         let capital_before = pm.current_capital;
-        pm.apply_funding_fee(0, 0.001, 100.0);
+        pm.apply_funding_fee(0, 0.001, 100.0, 0);
         assert_eq!(pm.current_capital, capital_before);
     }
 

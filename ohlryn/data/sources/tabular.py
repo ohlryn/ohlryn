@@ -9,7 +9,7 @@ from pathlib import Path
 import pandas as pd
 
 from ohlryn._validation import SpecValidationError
-from ohlryn.data.candles import Candle, CandleFrame
+from ohlryn.data.candles import Candle, CandleFrame, candle_columns_fingerprint
 from ohlryn.data.series import MarketSeriesFrame
 
 _OHLCV = ("open", "high", "low", "close", "volume")
@@ -28,7 +28,42 @@ class DataFrameCandleSource:
     frame: pd.DataFrame
     open_time_column: str = "date"
 
+    def fingerprint(self) -> str:
+        """The fingerprint `load_candles().fingerprint()` gives, without building a candle each.
+
+        The table is normalized exactly as `load_candles` normalizes it -- UTC open
+        times, a stable sort, unique instants -- and held to the same candle contract,
+        column by column.
+        """
+
+        values = self._normalized()
+        open_times = values[self.open_time_column].dt.tz_convert(None).to_numpy()
+        return candle_columns_fingerprint(
+            self.instrument_id,
+            self.timeframe,
+            open_times,
+            {name: values[name].to_numpy() for name in _OHLCV},
+        )
+
     def load_candles(self) -> CandleFrame:
+        values = self._normalized()
+        candles = tuple(
+            Candle(
+                open_time=pd.Timestamp(open_time).to_pydatetime(),
+                open=open_value,
+                high=high,
+                low=low,
+                close=close,
+                volume=volume,
+            )
+            for open_time, open_value, high, low, close, volume in values.itertuples(
+                index=False,
+                name=None,
+            )
+        )
+        return CandleFrame(self.instrument_id, self.timeframe, candles)
+
+    def _normalized(self) -> pd.DataFrame:
         if not isinstance(self.frame, pd.DataFrame):
             raise ValueError("tabular candle source requires a pandas DataFrame")
         required = (self.open_time_column, *_OHLCV)
@@ -47,21 +82,7 @@ class DataFrameCandleSource:
         values = values.sort_values(self.open_time_column, kind="stable")
         if values[self.open_time_column].duplicated().any():
             raise ValueError("tabular candle timestamps must be unique")
-        candles = tuple(
-            Candle(
-                open_time=pd.Timestamp(open_time).to_pydatetime(),
-                open=open_value,
-                high=high,
-                low=low,
-                close=close,
-                volume=volume,
-            )
-            for open_time, open_value, high, low, close, volume in values.itertuples(
-                index=False,
-                name=None,
-            )
-        )
-        return CandleFrame(self.instrument_id, self.timeframe, candles)
+        return values
 
 
 def load_local_tabular_candle_frame(

@@ -59,7 +59,7 @@ def test_python_engine_still_produces_the_fixture(scenario):
     for part in ("config", "rules", "candles", "funding"):
         assert current[part] == recorded[part], f"{scenario.name} {part} changed; {_REWRITE}"
     assert recorded["expected"]["trades"], "a scenario without trades guards nothing"
-    for part in ("trades", "equity"):
+    for part in ("trades", "orders", "funding", "equity"):
         difference = _first_difference(recorded["expected"][part], current["expected"][part])
         assert difference is None, (
             f"the Python engine no longer produces the recorded {scenario.name} {part}: "

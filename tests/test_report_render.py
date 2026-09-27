@@ -20,6 +20,7 @@ from ohlryn.backtest import (
     SpecValidationError,
 )
 from ohlryn.backtest.report_render import (
+    BACKTEST_RENDERER,
     DEFAULT_RENDERER,
     RENDERERS,
     SUMMARY_REPORTS,
@@ -59,9 +60,11 @@ def model(tmp_path_factory):
 def test_the_default_renderer_is_one_of_the_registered_ones() -> None:
     """기본값이 레지스트리 밖을 가리키면 CLI가 기동하자마자 깨진다."""
     assert DEFAULT_RENDERER == "summary-grid"
-    assert DEFAULT_RENDERER in RENDERERS
-    assert DEFAULT_RENDERER in renderer_names()
-    assert renderer_names() == ("plain", "summary-grid")
+    assert BACKTEST_RENDERER == "backtest-report"
+    for name in (DEFAULT_RENDERER, BACKTEST_RENDERER):
+        assert name in RENDERERS
+        assert name in renderer_names()
+    assert renderer_names() == ("backtest-report", "plain", "summary-grid")
 
 
 def test_specialized_terminal_renderers_are_public_backtest_contracts() -> None:
@@ -332,9 +335,10 @@ def test_the_cli_help_describes_the_layout_without_naming_a_consumer(capsys) -> 
     assert caught.value.code == 0
     help_text = capsys.readouterr().out
     normalized = " ".join(help_text.split())
-    assert "summary-grid" in normalized
-    assert "two-column summary" in normalized
-    assert "year-by-month returns grid" in normalized
+    # argparse may break a hyphenated name across lines, so the words are checked apart.
+    assert "for a candle backtest" in normalized
+    assert "summary-grid for an allocation run" in normalized
+    assert "month grid" in normalized
 
 
 def test_the_cli_refuses_a_renderer_it_does_not_have(tmp_path: Path) -> None:
@@ -352,3 +356,94 @@ def test_the_cli_refuses_a_renderer_it_does_not_have(tmp_path: Path) -> None:
             ]
         )
     assert caught.value.code == 2
+
+
+def _plain(lines) -> list[str]:
+    return [re.sub(r"\x1b\[[0-9;]*m", "", line) for line in lines]
+
+
+def _regrouped(model, instruments: list[str], strategies: list[str]):
+    """The walkthrough run with its trades spread over the named instruments and strategies."""
+    trades = tuple(
+        replace(
+            trade,
+            instrument_id=instruments[index % len(instruments)],
+            strategy_id=strategies[index % len(strategies)],
+        )
+        for index, trade in enumerate(model.trades)
+    )
+    return replace(model, trades=trades)
+
+
+def test_backtest_report_draws_the_judged_report_in_order(model) -> None:
+    """요약 → 통계 검증 → 연간표 → 월간 격자. 요약의 승률은 gross, 비용은 수수료+슬리피지 한 줄."""
+    from ohlryn.backtest.report_definitions import REPORT_DEFINITIONS
+
+    lines = _plain(render("backtest-report", model, []))
+    text = "\n".join(lines)
+    order = [
+        text.index(title) for title in ("Time Range:", "통계적 검증", "연간 수익률", "월간 수익률")
+    ]
+    assert order == sorted(order)
+    assert lines[0] == "Time Range: 2026-01-01 00:00:00+00:00 ~ 2026-06-29 00:00:00+00:00"
+
+    gross = REPORT_DEFINITIONS.build("gross-trade-quality", model).metrics["win_rate"].value
+    r_multiple = (
+        REPORT_DEFINITIONS.build("gross-r-multiple", model).metrics["annualized_r_multiple"].value
+    )
+    assert f"Win Rate {round(gross, 2)}%".replace(" ", "") in text.replace(" ", "")
+    assert f"R Multiple {round(r_multiple, 2)}R".replace(" ", "") in text.replace(" ", "")
+
+    costs = {"commission": 0.0, "slippage": 0.0, "funding": 0.0}
+    for record in model.costs:
+        costs[str(record.component)] += float(record.amount)
+    fills = round(costs["commission"] + costs["slippage"], 2)
+    funding = round(costs["funding"], 2)
+    impact = -fills - funding
+    cost_line = f"  Commission: -{fills:.1f} │ Funding: {-funding:+.1f} │ P&L Impact: {impact:+.1f}"
+    assert cost_line in lines
+
+
+def test_backtest_report_draws_instrument_and_strategy_tables_with_a_total(model) -> None:
+    """종목·전략이 둘 이상이면 성적 표와 Total 행을 그린다."""
+    regrouped = _regrouped(model, ["AAA/USDT:USDT", "BBB/USDT:USDT"], ["alpha", "beta"])
+    lines = _plain(render("backtest-report", regrouped, []))
+    for title, first in (("종목별 성적", "Pair"), ("전략별 성적", "Strategy")):
+        start = lines.index(title)
+        table = lines[start + 1 : start + 9]
+        assert table[1].strip("|").split("|")[0].strip() == first
+        assert [row.split("|")[1].strip() for row in table[3:5]] in (
+            ["AAA/USDT:USDT", "BBB/USDT:USDT"],
+            ["alpha", "beta"],
+        )
+        total = table[6]
+        assert total.split("|")[1].strip() == "Total"
+        assert total.split("|")[2].strip() == str(len(model.trades))
+
+
+def test_backtest_report_names_a_crowded_instrument_table_instead_of_drawing_it(model) -> None:
+    """종목이 30개를 넘으면 행을 생략하고 개수만 적는다."""
+    many = replace(model, trades=tuple(model.trades) * 7)
+    crowded = _regrouped(many, [f"P{index:02d}/USDT:USDT" for index in range(31)], ["alpha"])
+    assert "종목별 성적 (31개 페어 — 개별 행 생략)" in _plain(
+        render("backtest-report", crowded, [])
+    )
+
+
+def test_backtest_report_states_an_unbounded_metric_as_inf_and_no_trades_as_zero_win_rate(
+    model,
+) -> None:
+    """Growth too large for a double and R against capital that reached zero read `inf`;
+    a run without trades still has a win rate, and it reads 0.0%."""
+    from types import SimpleNamespace
+
+    from ohlryn.backtest.report_render import _stored
+
+    for reason in ("growth-exceeds-representable-range", "running-capital-reaches-zero"):
+        unbounded = SimpleNamespace(state="unavailable", reason=reason, value=None)
+        assert _stored(unbounded, 2) == float("inf")
+    assert _stored(SimpleNamespace(state="unavailable", reason="no-trades", value=None), 2) is None
+
+    lines = _plain(render("backtest-report", replace(model, trades=(), orders=()), []))
+    win_rate = next(line for line in lines if "Win Rate" in line.split("│")[0])
+    assert win_rate.split("│")[0].split()[-1] == "0.0%"

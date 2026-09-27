@@ -1,6 +1,11 @@
 """Canonical public market-data contracts."""
 
-from ohlryn.data.candles import CANDLE_SCHEMA_VERSION, Candle, CandleFrame
+from ohlryn.data.candles import (
+    CANDLE_SCHEMA_VERSION,
+    Candle,
+    CandleFrame,
+    candle_columns_fingerprint,
+)
 from ohlryn.data.frames import (
     STRATEGY_CANDLE_COLUMNS,
     empty_strategy_frame,
@@ -50,6 +55,7 @@ __all__ = [
     "MARKET_SERIES_KINDS",
     "Candle",
     "CandleFrame",
+    "candle_columns_fingerprint",
     "CandleReader",
     "DataFrameCandleSource",
     "AsyncCandleSource",

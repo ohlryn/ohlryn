@@ -125,10 +125,22 @@ reasons.
 
 ## Output surfaces
 
-The CLI exposes two registered `--renderer` choices:
+The CLI exposes three registered `--renderer` choices:
 
-- `summary-grid` is the default. It draws the compact summary, cost line, and
-  year-by-month grid, then prints any sets requested with `--report` in full.
+- `backtest-report` is the default for a candle backtest. It draws the report a
+  strategy is judged by, in this order: the summary and cost line, the statistical
+  checks (`render_statistical_validation`), the year table
+  (`render_yearly_report_table`), per-instrument and per-strategy tables from
+  `gross-attribution` when there are two or more groups (instruments beyond 30 are
+  counted instead of drawn), and the year-by-month grid. It differs from
+  `summary-grid` on purpose: the summary adds `R Multiple`
+  (`gross-r-multiple.annualized_r_multiple`), its Win Rate is the gross one
+  (`gross-trade-quality.win_rate` — a trade wins by the sign of its result before
+  costs), Commission is commission plus slippage from the cost records, and every
+  value is the two-decimal stored figure, so Calmar is computed from the rounded
+  CAGR and Trade MDD. Colors are drawn only at a terminal (`--plain` turns them off).
+- `summary-grid` is the default for an allocation run. It draws the compact summary,
+  cost line, and year-by-month grid, then prints any sets requested with `--report` in full.
 - `plain` prints every metric of each requested set and preserves unavailable
   states and reasons. Units are shown where the plain layout needs them; it
   intentionally omits self-evident scalar units and structured-value units.
