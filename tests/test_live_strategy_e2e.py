@@ -125,12 +125,9 @@ def _run_config(tmp_path: Path, *, orders: bool, **strategy: object) -> Path:
         "id": "crossover",
         "class_name": "Crossover",
         "instruments": [PAIR],
-        "data_requirements": {
-            "primary_timeframe": TIMEFRAME,
-            "informative_timeframes": [],
-            "required_history_bars": 64,
-            "event_timing": "closed-candle-only",
-        },
+        "timeframe": TIMEFRAME,
+        "informative_timeframes": [],
+        "required_history_bars": 64,
         "strategy_params": {"fast": 2, "slow": 4},
     }
     strategy_document.update(strategy)
@@ -148,7 +145,7 @@ def _run_config(tmp_path: Path, *, orders: bool, **strategy: object) -> Path:
     }
     if orders:
         run = tmp_path / "runs" / "verified"
-        document["strategies"][0]["verified_run"] = str(run)
+        document["strategies"][0]["live"]["verified_run"] = str(run)
         config = write_bot(tmp_path, document)
         resolved = load_live_run_config(config)
         attested = resolve_fingerprints(resolved.strategies[0], resolved.workspace)

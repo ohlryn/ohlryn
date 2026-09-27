@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 from collections.abc import Mapping
 from dataclasses import fields, is_dataclass
 from datetime import UTC, datetime, timedelta
@@ -60,14 +61,12 @@ def research(output: Path, config_path: Path | None = None) -> Path:
     if not isinstance(document, dict):
         raise ValueError("the research bot must be a JSON object")
     document["workspace"]["path"] = str((source.parent / document["workspace"]["path"]).resolve())
-    document["data"]["dir"] = str((source.parent / document["data"]["dir"]).resolve())
     document["runtime"]["directory"] = str(output / "runtime")
     document["runtime"]["orders"] = "disabled"
 
     start, end = START, END
     if config_path is None:
         # Deterministic, synthetic prices. No exchange is contacted and no keys are read.
-        document["data"]["dir"] = str(output / "data")
         dates = pd.date_range(start, end, freq="h", inclusive="left")
         t = np.arange(len(dates))
         close = 100 + 6 * np.sin(t / 11) + 2 * np.sin(t / 37) + t * 0.002
@@ -86,6 +85,7 @@ def research(output: Path, config_path: Path | None = None) -> Path:
         data.mkdir(parents=True)
         candles.to_feather(data / "BTC_USDT_USDT-1h-futures.feather")
     else:
+        shutil.copytree(source.parent / "data", output / "data")
         # In this example the declared research end is exclusive, like the WFA plan.
         start = datetime.fromisoformat(document["data"]["start"])
         end = datetime.fromisoformat(document["data"]["end"])
@@ -169,7 +169,7 @@ def research(output: Path, config_path: Path | None = None) -> Path:
                 "sampling sensitivity on the selected historical trades; not a live approval"
             ),
         }
-    strategy["verified_run"] = str(publication.artifact_path)
+    strategy.setdefault("live", {})["verified_run"] = str(publication.artifact_path)
     bot_path = output / "bot.json"
     write_json(bot_path, document)
     resolved = load_live_run_config(bot_path)

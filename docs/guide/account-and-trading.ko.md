@@ -25,7 +25,7 @@ Binance 예제를 계속한다면
 `strategies`의 전략 항목에 검토한 백테스트 경로를 추가합니다.
 
 ```json
-{"verified_run": "../../reports/runs/first-backtest"}
+{"live": {"verified_run": "../../reports/runs/first-backtest"}}
 ```
 
 경로는 봇 파일이 있는 폴더를 기준으로 해석합니다.

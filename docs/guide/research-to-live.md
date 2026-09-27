@@ -62,7 +62,7 @@ python examples/research-to-live/research.py --config /path/to/research-bot.json
 
 Use the shipped `examples/live-walkthrough/bot.jsonc` as the starting document.
 Keep one `MomentumStrategy`, set the workspace to its strategy directory, and
-point `data.dir` and `data.exchange` at your local market data. State UTC
+put the local market data beside the config under `data/` and set `data.exchange`. State UTC
 `data.start` and `data.end` ending in `Z`; this example treats the end as exclusive.
 The chosen span must contain warm-up, 30 training days and at least 14 test days.
 This mode reads local files and does not fetch data or connect to the venue.

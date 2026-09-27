@@ -47,8 +47,7 @@ run stores candles at `data/binance/futures/BTC_USDT_USDT-1h-futures.feather`.
 Exit code `0` means the requested range is complete. If the command reports a
 gap or an error, inspect that before using the file.
 
-The starter already points `data.dir` at this folder and `data.exchange` at
-`binance`.
+The starter reads its sibling `data/` folder and sets `data.exchange` to `binance`.
 
 To use Bybit data, download it with:
 

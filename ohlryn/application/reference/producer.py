@@ -411,8 +411,12 @@ def refresh_bot(
             if producer_error is not None:
                 raise producer_error
             producer = producers[sid]
-            requirements = strategy["data_requirements"]
-            primary = requirements["primary_timeframe"]
+            requirements = strategy.get("data_requirements")
+            primary = (
+                requirements["primary_timeframe"]
+                if isinstance(requirements, dict)
+                else strategy["timeframe"]
+            )
             current_artifact = _read_reference(reference_path)
             plan = plan_reference_refresh(
                 ReferenceRefreshContext(
@@ -442,7 +446,7 @@ def refresh_bot(
             venue = document["venue"]["exchange"]
             if native["data"]["exchange"] != venue:
                 raise ValueError("bot-data-venue-mismatch")
-            data_dir = Path(native["data"]["dir"])
+            data_dir = Path(native["data"].get("dir", "data"))
             if not data_dir.is_absolute():
                 data_dir = config_root / data_dir
             universe = None
@@ -459,7 +463,12 @@ def refresh_bot(
                     item if isinstance(item, str) else item["id"]
                     for item in strategy["instruments"]
                 )
-            timeframes = sorted({primary, *requirements.get("informative_timeframes", [])})
+            timeframes = sorted(
+                {
+                    primary,
+                    *(requirements.get("informative_timeframes", []) if requirements else []),
+                }
+            )
             rows, starts, closes, funding_rows = [], {}, [], []
             pair_ends = {}
             for pair in pairs:

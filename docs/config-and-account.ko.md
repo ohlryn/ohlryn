@@ -145,8 +145,8 @@ notional로 사고, 같은 수수료를 내고, 같은 손익을 실현합니다
 그 실행을 거부합니다. 경계를 넘지 않고 보존합니다.
 
 **`type`은 기록될 뿐 실행에 쓰이지 않습니다.** 실행에서 이 값으로 분기하는 곳은
-없습니다. funding 발생 여부는 종목 ID의 정산 통화 접미사가, 캔들 위치는 실행의
-`data.market_type`이 결정합니다. vocabulary는 `spot`·`perpetual`·`synthetic`으로
+없습니다. funding 발생 여부는 종목 ID의 정산 통화 접미사가, candle layout은
+`data.exchange`에서 유도합니다(`us`는 stock, 그 외은 crypto). vocabulary는 `spot`·`perpetual`·`synthetic`으로
 닫혀 있어 기록이 실행 간에 비교 가능합니다 — 열린 문자열이라면 한 문서는
 `perpetual`, 다음 문서는 `perp`라 적어도 무엇도 이견을 낼 수 없습니다.
 

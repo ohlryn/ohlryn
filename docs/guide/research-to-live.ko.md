@@ -62,7 +62,7 @@ python examples/research-to-live/research.py --config /path/to/research-bot.json
 
 `examples/live-walkthrough/bot.jsonc`를 출발점으로 쓰세요.
 `MomentumStrategy` 하나를 두고 workspace를 해당 전략 폴더로 지정합니다.
-`data.dir`과 `data.exchange`에는 로컬 시장 데이터 위치를 적습니다.
+로컬 시장 데이터는 config 옆 `data/`에 두고 `data.exchange`를 적습니다.
 `data.start`와 `data.end`는 `Z`로 끝나는 UTC 시각으로 지정합니다.
 이 예제에서는 종료 시각을 포함하지 않습니다. 지표 준비 구간, 학습 30일,
 평가 최소 14일이 들어가는 기간을 확보하세요.

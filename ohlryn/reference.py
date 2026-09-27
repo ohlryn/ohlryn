@@ -26,6 +26,7 @@ def build_reference_identity(
     if len(matches) != 1:
         raise ValueError("reference-strategy-not-unique")
     strategy = deepcopy(matches[0])
+    strategy.pop("live", None)
     for key in ("verified_run", "risk_manager"):
         strategy.pop(key, None)
     if "instruments" in strategy:
@@ -85,9 +86,13 @@ def _assess_reference(document, expected_identity, *, now=None):
     if not isinstance(coverage, dict) or coverage.get("complete") is not True:
         return "unavailable", "reference-data-incomplete"
     strategy = expected_identity["settings"]["strategy"]
-    requirements = strategy["data_requirements"]
-    primary = requirements["primary_timeframe"]
-    timeframes = {primary, *requirements.get("informative_timeframes", [])}
+    requirements = strategy.get("data_requirements")
+    if isinstance(requirements, dict):
+        primary = requirements["primary_timeframe"]
+        timeframes = {primary, *requirements.get("informative_timeframes", [])}
+    else:
+        primary = strategy["timeframe"]
+        timeframes = {primary}
     pairs = {v if isinstance(v, str) else v["id"] for v in strategy.get("instruments", [])}
     universe = coverage.get("universe")
     if "instrument_universe" in strategy:
@@ -131,8 +136,7 @@ def _assess_reference(document, expected_identity, *, now=None):
         opened, closed = timestamp(row["last_open"]), timestamp(row["last_close"])
         if closed != opened + step or closed > moment:
             return "unavailable", "reference-candle-boundary-invalid"
-        # Historical retired members are checked against their explicitly
-        # recorded end, not required to trade after leaving the cohort.
+        # Compatibility for already-published historical cohort references.
         if universe and row["pair"] in universe.get("delisted", []):
             if closed != timestamp(row.get("historical_end", "")):
                 return "unavailable", "reference-historical-end-missing"

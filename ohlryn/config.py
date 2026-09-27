@@ -194,6 +194,23 @@ _REQUIRED_PROFILE_FIELDS = frozenset(
     }
 )
 _OPAQUE_PROFILE_FIELDS = _PROFILE_FIELDS - _REQUIRED_PROFILE_FIELDS
+# ``data`` is authored with only the source identity and an optional window.
+# Its location belongs to the Ohlryn root, and the asset class is a deterministic
+# property of the exchange, so neither is repeated in every strategy document.
+_STRATEGY_LIVE_FIELDS = frozenset(
+    {
+        "informative_timeframes",
+        "required_history_bars",
+        "instrument_universe",
+        "safety_limits",
+        "verified_run",
+        "stop_loss",
+        "take_profit",
+        "entry_lead_seconds",
+        "execution_policy",
+    }
+)
+_OLD_FLAT_STRATEGY_LIVE_FIELDS = _STRATEGY_LIVE_FIELDS | frozenset({"data_requirements"})
 #: What one bot document may state beside the fields a backtest reads. A live
 #: process needs a venue to reach and a runtime to live in, and neither means
 #: anything to a simulation -- but both belong in the same document, because a
@@ -447,13 +464,31 @@ def _profile_payload(config: Mapping[str, object]) -> dict[str, object]:
         if name not in config:
             raise SpecValidationError(f"profile requires {name}")
     payload = {name: config[name] for name in _REQUIRED_PROFILE_FIELDS}
-    payload.update(
-        {
-            name: _require_mapping(config.get(name, {}), name)
-            for name in sorted(_OPAQUE_PROFILE_FIELDS)
-        }
+    payload["execution_policy"] = _require_mapping(
+        config.get("execution_policy", {}), "execution_policy"
     )
+    payload["data"] = _data_payload(config.get("data", {}))
+    payload["workspace"] = _require_mapping(config.get("workspace", {}), "workspace")
     return payload
+
+
+def _data_payload(value: object) -> dict[str, object]:
+    declared = dict(_require_mapping(value, "data"))
+    forbidden = sorted(set(declared) & {"dir", "market_type"})
+    if forbidden:
+        raise SpecValidationError(f"unknown data field: {forbidden[0]}")
+    exchange = declared.get("exchange")
+    if exchange is None:
+        return declared
+    if type(exchange) is not str or not exchange.strip():
+        raise SpecValidationError("data exchange must be a non-empty string")
+    exchange = exchange.strip()
+    return {
+        "dir": "data",
+        "market_type": "stock" if exchange == "us" else "crypto",
+        **declared,
+        "exchange": exchange,
+    }
 
 
 def _resolve_strategy_instruments(
@@ -527,7 +562,17 @@ def _resolve_strategy_instruments(
 
 
 def _load_strategy_payload(value: object, label: str) -> StrategyConfig:
-    return StrategyConfig(_require_mapping(value, label))
+    payload = dict(_require_mapping(value, label))
+    old_flat = sorted(set(payload) & _OLD_FLAT_STRATEGY_LIVE_FIELDS)
+    if old_flat:
+        raise SpecValidationError(f"unknown {label} field: {old_flat[0]}")
+    live = payload.pop("live", None)
+    if live is not None:
+        live = _require_mapping(live, f"{label} live")
+        unknown = sorted(set(live) - _STRATEGY_LIVE_FIELDS)
+        if unknown:
+            raise SpecValidationError(f"unknown {label} live field: {unknown[0]}")
+    return StrategyConfig(payload)
 
 
 def _require_object(value: object, label: str) -> dict[str, object]:

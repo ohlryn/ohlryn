@@ -394,7 +394,7 @@
         "implementation": "synthetic-handler",
         "tag": "one",
         "strategy_name": "synthetic-handler",
-        "data_requirements": {
+        "live": {
           "informative_timeframes": [
             "2h"
           ]

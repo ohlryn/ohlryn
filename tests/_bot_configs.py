@@ -43,7 +43,7 @@ BOT: dict[str, Any] = {
     },
     "mark_policy": {"policy": "position_worst"},
     "liquidation_policy": {"maintenance_margin_rate": 0.005},
-    "data": {"dir": "data", "exchange": "demo", "market_type": "crypto"},
+    "data": {"exchange": "demo"},
     "runtime": {
         "directory": "runtime",
         "tick_interval_seconds": 1,
@@ -54,11 +54,10 @@ BOT: dict[str, Any] = {
             "id": "demo-momentum",
             "class_name": "MomentumStrategy",
             "instruments": ["BTC/USDT:USDT"],
-            "data_requirements": {
-                "primary_timeframe": "1h",
+            "timeframe": "1h",
+            "live": {
                 "informative_timeframes": [],
                 "required_history_bars": 200,
-                "event_timing": "closed-candle-only",
             },
             "strategy_params": {"lookback": 20, "stake_amount": 100.0},
             "capital_weight": 1.0,
@@ -80,7 +79,26 @@ def with_strategy(**changes: Any) -> dict[str, Any]:
     """The demo bot whose one strategy states these fields differently."""
 
     document = copy.deepcopy(BOT)
-    document["strategies"][0].update(copy.deepcopy(changes))
+    changes = copy.deepcopy(changes)
+    requirements = changes.pop("data_requirements", None)
+    if requirements is not None:
+        changes["timeframe"] = requirements["primary_timeframe"]
+        changes["informative_timeframes"] = requirements.get("informative_timeframes", [])
+        changes["required_history_bars"] = requirements["required_history_bars"]
+    live_fields = {
+        "informative_timeframes",
+        "required_history_bars",
+        "instrument_universe",
+        "safety_limits",
+        "verified_run",
+        "stop_loss",
+        "take_profit",
+        "entry_lead_seconds",
+        "execution_policy",
+    }
+    strategy = document["strategies"][0]
+    strategy.update({key: value for key, value in changes.items() if key not in live_fields})
+    strategy["live"].update({key: value for key, value in changes.items() if key in live_fields})
     return document
 
 
@@ -95,7 +113,10 @@ def resolved_manifest_spec(document: dict[str, Any]) -> dict[str, Any]:
 
     spec = copy.deepcopy(document)
     for strategy in spec.get("strategies", []):
-        if not isinstance(strategy, dict) or "instruments" not in strategy:
+        if not isinstance(strategy, dict):
+            continue
+        strategy.pop("live", None)
+        if "instruments" not in strategy:
             continue
         declared = strategy.pop("instruments")
         strategy["instrument_ids"] = [

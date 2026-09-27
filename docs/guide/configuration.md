@@ -31,7 +31,7 @@ calendar defaults to `always_open`; choose a different one if its market has ses
   "mark_policy": "position_worst",
   "liquidation_policy": 0.005,
 
-  "data": {"dir": "data", "exchange": "demo-venue", "market_type": "crypto"},
+  "data": {"exchange": "demo-venue"},
   "workspace": {"source": "external", "path": "workspace"},
 
   "strategies": [
@@ -77,7 +77,7 @@ Check these fields first. The run refuses to start if one is missing.
 | `strategies` | At least one strategy |
 
 Also check `data` and `workspace`. The schema permits their omission, but
-without `data` the run fails because `market_type` is missing. Without
+without `data` the run fails because `exchange` is missing. Without
 `workspace`, it looks for `strategies/` beside the config and fails if that
 folder does not exist.
 
@@ -87,7 +87,7 @@ You can leave these fields out when their defaults fit your run:
 
 | Field | If omitted |
 |---|---|
-| `data.dir` | The folder containing the config |
+| candle data root | The `data/` folder beside the config |
 | `data.start` · `data.end` | Use the dates available in the files |
 | `workspace.source` | `external`, the only supported source |
 | `workspace.path` | The folder containing the config |
@@ -167,8 +167,8 @@ Ohlryn does not rescale their weights to add up to one.
 
 ## Where the inputs live
 
-`data.dir` and `workspace.path` are relative to the config file's folder.
-To use other input locations for a run, pass:
+`workspace.path` is relative to the config file's folder. Candle data defaults
+to its sibling `data/` folder. To use other input locations for a run, pass:
 
 ```bash
 ohlryn backtest --config path/to/config.jsonc \

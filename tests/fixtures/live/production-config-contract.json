@@ -31,24 +31,24 @@
   },
   "mark_policy": {"policy": "position_worst"},
   "liquidation_policy": {"maintenance_margin_rate": 0.005},
-  "data": {"dir": "data", "exchange": "fixture", "market_type": "crypto"},
+  "data": {"exchange": "fixture"},
   "runtime": {"directory": "runtime", "orders": "disabled"},
   "strategies": [
     {
       "id": "production",
       "class_name": "ProductionStrategy",
-      "instrument_universe": {
-        "source": "exchange",
-        "quote": "USDT",
-        "contract": "perpetual",
-        "status": "trading",
-        "refresh_interval_seconds": 300
-      },
-      "data_requirements": {
-        "primary_timeframe": "1h",
+      "instruments": ["BTC/USDT:USDT", "ETH/USDT:USDT"],
+      "timeframe": "1h",
+      "live": {
         "informative_timeframes": [],
         "required_history_bars": 20,
-        "event_timing": "closed-candle-only"
+        "instrument_universe": {
+          "source": "exchange",
+          "quote": "USDT",
+          "contract": "perpetual",
+          "status": "trading",
+          "refresh_interval_seconds": 300
+        }
       },
       "strategy_params": {"lookback": 20, "threshold": 1.5},
       "pair_params": {"ETH/USDT:USDT": {"threshold": 2.5}},

@@ -46,7 +46,6 @@ def _registry() -> Registry:
         (schema["$id"], DRAFT202012.create_resource(schema))
         for schema in (
             _schema("live", "v1", "bot-config.schema.json"),
-            _schema("live", "v1", "live-config.schema.json"),
             _schema("live", "v1", "strategy-config.schema.json"),
             *[_schema("shared", "v1", name) for name in _SHARED_SCHEMAS],
             *[_schema("backtest", "v1", name) for name in _BACKTEST_SCHEMAS],
@@ -189,11 +188,9 @@ def test_no_stated_policy_keeps_the_existing_driver_default() -> None:
 
 def test_the_schema_and_parser_accept_the_same_timeframe_history_map(tmp_path: Path) -> None:
     document = _example_document()
-    document["strategies"][0]["data_requirements"] = {
-        "primary_timeframe": "1h",
+    document["strategies"][0]["live"] = {
         "informative_timeframes": ["4h"],
         "required_history_bars": {"1h": 200, "4h": 80},
-        "event_timing": "closed-candle-only",
     }
     _validator("live", "v1", "bot-config.schema.json").validate(document)
     path = tmp_path / "bot.json"
@@ -218,11 +215,9 @@ def test_runtime_closes_the_history_key_relation_json_schema_cannot_express(
     """Structural schema success never bypasses the pre-connector semantic check."""
 
     document = _example_document()
-    document["strategies"][0]["data_requirements"] = {
-        "primary_timeframe": "1h",
+    document["strategies"][0]["live"] = {
         "informative_timeframes": ["4h"],
         "required_history_bars": budgets,
-        "event_timing": "closed-candle-only",
     }
     assert _validator("live", "v1", "bot-config.schema.json").is_valid(document)
     path = tmp_path / "bot.json"
@@ -406,7 +401,7 @@ def test_every_strategy_field_the_bot_schema_publishes_loads_in_both_modes() -> 
     # the strategy's own ``instrument_ids`` before assembly ever reads the
     # payload, the same way ``calendar`` is read off the strategy but recorded
     # only on the resolved spec.
-    accepted = _REQUIRED_STRATEGY_FIELDS | _OPTIONAL_STRATEGY_FIELDS | {"instruments"}
+    accepted = _REQUIRED_STRATEGY_FIELDS | _OPTIONAL_STRATEGY_FIELDS | {"instruments", "live"}
 
     assert not published - accepted, (
         f"the backtest refuses bot-document strategy fields: {sorted(published - accepted)}"
@@ -429,15 +424,26 @@ def _mutations() -> list[tuple[str, dict[str, Any]]]:
     strategies = _example_document()["strategies"]
 
     def strategy(**changes: Any) -> dict[str, Any]:
-        entry = dict(strategies[0])
-        entry.update(changes)
+        entry = json.loads(json.dumps(strategies[0]))
+        live_fields = {
+            "informative_timeframes",
+            "required_history_bars",
+            "instrument_universe",
+            "safety_limits",
+            "verified_run",
+            "stop_loss",
+            "take_profit",
+            "entry_lead_seconds",
+            "execution_policy",
+        }
+        entry.update({key: value for key, value in changes.items() if key not in live_fields})
+        entry.setdefault("live", {}).update(
+            {key: value for key, value in changes.items() if key in live_fields}
+        )
         return mutate(strategies=[entry])
 
     def dynamic_strategy(**changes: Any) -> dict[str, Any]:
-        entry = dict(strategies[0])
-        entry.pop("instruments")
-        entry.update(changes)
-        return mutate(strategies=[entry])
+        return strategy(**changes)
 
     return [
         ("a version this runtime never agreed to", mutate(schema_version=2)),
@@ -524,24 +530,14 @@ def _mutations() -> list[tuple[str, dict[str, Any]]]:
         (
             "a history map key that is not a timeframe",
             strategy(
-                data_requirements={
-                    "primary_timeframe": "1h",
-                    "informative_timeframes": [],
-                    "required_history_bars": {"hourly": 200},
-                    "event_timing": "closed-candle-only",
+                required_history_bars={
+                    "hourly": 200,
                 }
             ),
         ),
         (
             "an empty history map",
-            strategy(
-                data_requirements={
-                    "primary_timeframe": "1h",
-                    "informative_timeframes": [],
-                    "required_history_bars": {},
-                    "event_timing": "closed-candle-only",
-                }
-            ),
+            strategy(required_history_bars={}),
         ),
     ]
 

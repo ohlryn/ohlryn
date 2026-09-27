@@ -173,7 +173,7 @@ def _offline_split_run(tmp_path: Path, **live_changes) -> tuple[Path, Path]:
     return write_split_bot(tmp_path, document, live_directory=tmp_path / "deploy", **live_changes)
 
 
-def test_live_run_logs_where_the_live_document_says(tmp_path: Path, monkeypatch) -> None:
+def test_live_run_logs_where_the_bot_document_says(tmp_path: Path, monkeypatch) -> None:
     """런타임 디렉터리를 라이브 문서가 소유하므로 로그도 그 문서를 따라간다.
 
     두 변경이 각자 고정하지 못하는 조합이다 -- 문서 분리는 디렉터리가 어디서
@@ -185,16 +185,17 @@ def test_live_run_logs_where_the_live_document_says(tmp_path: Path, monkeypatch)
 
     monkeypatch.setenv("OHLRYN_DEMO_API_KEY", "demo-key")
     monkeypatch.setenv("OHLRYN_DEMO_SECRET_KEY", "demo-secret")
-    strategy, live = _offline_split_run(tmp_path, runtime={"directory": str(tmp_path / "state")})
+    config = _offline_run(tmp_path)
+    document = json.loads(config.read_text(encoding="utf-8"))
+    document["runtime"]["directory"] = str(tmp_path / "state")
+    config.write_text(json.dumps(document), encoding="utf-8")
 
     exit_code = main(
         [
             "live",
             "run",
             "--config",
-            str(strategy),
-            "--live",
-            str(live),
+            str(config),
             "--log-level",
             "INFO",
             "--max-ticks",
@@ -211,15 +212,14 @@ def test_live_run_logs_where_the_live_document_says(tmp_path: Path, monkeypatch)
 
 
 def _deployed(tmp_path: Path, **serving) -> Path:
-    """The offline bot, stated as a split pair plus a manifest that serves it."""
+    """The offline bot plus a manifest that serves it."""
 
-    strategy, live = _offline_split_run(tmp_path)
+    config = _offline_run(tmp_path)
     return write_manifest(
         tmp_path,
         bots={
             "bot-a": {
-                "config": strategy.name,
-                "live": str(live.relative_to(tmp_path)),
+                "config": config.name,
                 "serving": {**SERVING, **serving},
             }
         },
@@ -415,9 +415,7 @@ def test_live_safety_refuses_the_pair_live_run_would_refuse(tmp_path: Path) -> N
     assert main(["live", "run", "--config", str(strategy), "--live", str(live)]) == 2
 
 
-def test_live_doctor_answers_for_a_split_pair_and_names_both_halves(
-    tmp_path: Path, monkeypatch, capsys
-) -> None:
+def test_live_doctor_refuses_a_split_pair(tmp_path: Path, monkeypatch, capsys) -> None:
     """두 문서로 나뉘어도 doctor 의 답은 같고, 어느 계좌였는지 보고에 남는다.
 
     보고가 전략 문서만 적으면 읽는 사람이 이 실행이 어느 계좌를 조립했는지 알
@@ -428,19 +426,16 @@ def test_live_doctor_answers_for_a_split_pair_and_names_both_halves(
     monkeypatch.setenv("OHLRYN_DEMO_SECRET_KEY", "demo-secret")
     strategy, live = _offline_split_run(tmp_path)
 
-    assert main(["live", "doctor", "--config", str(strategy), "--live", str(live)]) == 0
+    assert main(["live", "doctor", "--config", str(strategy), "--live", str(live)]) == 1
 
     out = capsys.readouterr().out
-    assert "venue: demo futures one-way" in out
-    assert "orders: disabled" in out
-    assert "strategy 'demo'" in out
-    assert "status: ok" in out
-    assert f"live: {live.resolve()}" in out
+    assert "live sidecar is no longer supported" in out
+    assert "status: error" in out
     assert "demo-key" not in out
     assert "demo-secret" not in out
 
 
-def test_live_run_drives_a_split_pair(tmp_path: Path, monkeypatch) -> None:
+def test_live_run_refuses_a_split_pair(tmp_path: Path, monkeypatch) -> None:
     """나뉜 두 문서로 실제로 틱이 돈다. 설정값 플래그는 필요하지 않다."""
 
     monkeypatch.setenv("OHLRYN_DEMO_API_KEY", "demo-key")
@@ -451,12 +446,11 @@ def test_live_run_drives_a_split_pair(tmp_path: Path, monkeypatch) -> None:
         ["live", "run", "--config", str(strategy), "--live", str(live), "--max-ticks", "1"]
     )
 
-    assert exit_code == 0
-    # 원장은 라이브 문서가 말한 곳에 있다 -- 전략 문서 옆이 아니다.
-    assert (tmp_path / "runtime" / "trades.db").exists()
+    assert exit_code == 2
+    assert not (tmp_path / "runtime" / "trades.db").exists()
 
 
-def test_live_safety_latches_the_runtime_the_live_document_names(tmp_path: Path, capsys) -> None:
+def test_live_safety_refuses_a_removed_live_sidecar(tmp_path: Path, capsys) -> None:
     """런타임 디렉터리를 라이브 문서가 소유하므로 safety 도 그 문서를 받아야 한다.
 
     받지 못하면 운영자의 halt 가 엉뚱한 디렉터리의 래치를 건드리고, 정작 도는
@@ -481,9 +475,9 @@ def test_live_safety_latches_the_runtime_the_live_document_names(tmp_path: Path,
         ]
     )
 
-    assert exit_code == 0
-    assert "state: entry-halted" in capsys.readouterr().out
-    assert raw_safety_state(ledger) is not None
+    assert exit_code == 2
+    assert "live sidecar is no longer supported" in capsys.readouterr().err
+    assert raw_safety_state(ledger) is None
     assert raw_safety_state(tmp_path / "runtime") is None
 
 
@@ -694,12 +688,15 @@ def test_live_doctor_reports_each_strategy_effective_order_policy(
     overridden = {
         **document["strategies"][0],
         "id": "overridden-limit",
-        "execution_policy": {
-            "orders": {
-                "order_type": "LIMIT",
-                "time_in_force": "GTC",
-                "timeout_seconds": 60,
-            }
+        "live": {
+            **document["strategies"][0]["live"],
+            "execution_policy": {
+                "orders": {
+                    "order_type": "LIMIT",
+                    "time_in_force": "GTC",
+                    "timeout_seconds": 60,
+                }
+            },
         },
     }
     document["strategies"] = [overridden, inherited]
@@ -728,7 +725,7 @@ def test_live_doctor_validates_each_strategy_policy_against_the_venue(
         },
     )
     document = json.loads(config.read_text(encoding="utf-8"))
-    document["strategies"][0]["execution_policy"] = {
+    document["strategies"][0]["live"]["execution_policy"] = {
         "orders": {
             "order_type": "LIMIT",
             "time_in_force": "FOK",
@@ -774,8 +771,7 @@ def test_live_doctor_accepts_a_dynamic_universe_without_querying_the_exchange(
     config = _offline_run(tmp_path)
     document = json.loads(config.read_text(encoding="utf-8"))
     strategy = document["strategies"][0]
-    strategy.pop("instruments")
-    strategy["instrument_universe"] = {
+    strategy["live"]["instrument_universe"] = {
         "source": "exchange",
         "quote": "USDT",
         "contract": "perpetual",
@@ -829,7 +825,7 @@ def test_live_doctor_says_what_verifying_a_run_did_not_prove(
     run.mkdir(parents=True)
     config = _offline_run(tmp_path)
     document = json.loads(config.read_text(encoding="utf-8"))
-    document["strategies"][0]["verified_run"] = str(run)
+    document["strategies"][0]["live"]["verified_run"] = str(run)
     document["runtime"]["orders"] = "enabled"
     config.write_text(json.dumps(document), encoding="utf-8")
 

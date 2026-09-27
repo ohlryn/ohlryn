@@ -170,15 +170,13 @@ example directory. Its demo connector is offline and orders stay disabled:
   },
   "mark_policy": "position_worst",
   "liquidation_policy": 0.005,
-  "data": {"dir": "data", "exchange": "demo", "market_type": "crypto"},
+  "data": {"exchange": "demo"},
   "runtime": {"directory": "runtime", "tick_interval_seconds": 1, "orders": "disabled"},
   "strategies": [{
     "id": "demo-momentum", "class_name": "MomentumStrategy",
     "instruments": ["BTC/USDT:USDT"], "calendar": "always_open",
-    "data_requirements": {
-      "primary_timeframe": "1h", "informative_timeframes": [],
-      "required_history_bars": 200, "event_timing": "closed-candle-only"
-    },
+    "timeframe": "1h",
+    "live": {"informative_timeframes": [], "required_history_bars": 200},
     "strategy_params": {"lookback": 20, "stake_amount": 100.0},
     "capital_weight": 1.0
   }]
@@ -312,14 +310,13 @@ Both modes read it. The following is one entry, not a standalone config:
   "strategy_params": {"lookback": 20, "stake_amount": 100.0},
   "instruments": ["BTC/USDT:USDT"],
   "calendar": "always_open",
-  "data_requirements": {
-    "primary_timeframe": "1h",
+  "timeframe": "1h",
+  "live": {
     "informative_timeframes": [],
     "required_history_bars": 200,
-    "event_timing": "closed-candle-only"
+    "stop_loss": "both"
   },
-  "capital_weight": 1.0,
-  "stop_loss": "both"
+  "capital_weight": 1.0
 }
 ```
 
@@ -330,15 +327,14 @@ Both modes read it. The following is one entry, not a standalone config:
 | `strategy_params` | Values assigned onto the class attributes it declares. A name it does not declare is refused |
 | `instruments` | What it trades. A bare id in canonical `BASE/QUOTE`/`BASE/QUOTE:QUOTE` form or a full instrument object |
 | `calendar` | Which sessions it may trade in. Defaults to `always_open` |
-| `data_requirements.primary_timeframe` | The candles it decides on |
-| `data_requirements.informative_timeframes` | Coarser frames it also reads. Each is refreshed at its declared history budget |
-| `data_requirements.required_history_bars` | Closed-candle history to keep. A scalar applies to every declared timeframe; a map states each primary/informative timeframe exactly once |
-| `data_requirements.event_timing` | `closed-candle-only`. By default, decisions use closed candles |
+| `timeframe` | The candles both backtest and live execution decide on |
+| `live.informative_timeframes` | Coarser frames live acquisition also reads. Each is refreshed at its declared history budget |
+| `live.required_history_bars` | Closed-candle history live execution keeps. A scalar applies to every declared timeframe; a map states each primary/informative timeframe exactly once |
 | `capital_weight` | Fraction of startup account equity made available to this strategy |
-| `safety_limits.max_notional` | Refuse an exposure-increasing order whose notional is over this deployment ceiling |
-| `safety_limits.max_open_positions` | Refuse an order that would open another strategy position beyond this deployment ceiling |
-| `stop_loss` | Where this strategy's stop is enforced: `local`, `venue` or `both`. Defaults to `local` |
-| `take_profit` | The same, for its target |
+| `live.safety_limits.max_notional` | Refuse an exposure-increasing order whose notional is over this deployment ceiling |
+| `live.safety_limits.max_open_positions` | Refuse an order that would open another strategy position beyond this deployment ceiling |
+| `live.stop_loss` | Where this strategy's stop is enforced: `local`, `venue` or `both`. Defaults to `local` |
+| `live.take_profit` | The same, for its target |
 
 ## History the venue does not have to publish twice
 
@@ -347,10 +343,10 @@ declares a `data` block, the run reads that store before it asks the venue, and
 then asks the venue only for what closed since the files were written.
 
 ```json
-  "data": {"dir": "data", "exchange": "binance", "market_type": "crypto"}
+  "data": {"exchange": "binance"}
 ```
 
-`dir` resolves against the document, the way every other declared path does.
+The store is derived as the document's sibling `data/` directory.
 The layout is the one the backtest reads, so a store written by acquisition and
 a store seeded into a live run cannot drift apart.
 
@@ -413,31 +409,25 @@ not reconstruct in an adapter:
   "strategies": [{
     "id": "momentum",
     "class_name": "MomentumStrategy",
-    "instrument_universe": {
-      "source": "exchange",
-      "quote": "USDT",
-      "contract": "perpetual",
-      "status": "trading",
-      "refresh_interval_seconds": 300
-    },
+    "instruments": ["BTC/USDT:USDT", "ETH/USDT:USDT"],
+    "timeframe": "1h",
     "strategy_params": {"lookback": 20, "threshold": 1.5},
     "pair_params": {"ETH/USDT:USDT": {"threshold": 2.5}},
-    "execution_policy": {
-      "orders": {
-        "order_type": "LIMIT",
-        "time_in_force": "GTC",
-        "timeout_seconds": 60
-      }
-    },
     "parameter_schedule": [{
       "start": "2026-09-01T00:00:00Z",
       "end": "2026-09-02T00:00:00Z",
       "params": {"lookback": 30}
     }],
-    "data_requirements": {
-      "primary_timeframe": "1h",
+    "live": {
       "informative_timeframes": ["4h", "1d"],
-      "required_history_bars": {"1h": 200, "4h": 100, "1d": 80}
+      "required_history_bars": {"1h": 200, "4h": 100, "1d": 80},
+      "instrument_universe": {
+        "source": "exchange", "quote": "USDT", "contract": "perpetual",
+        "status": "trading", "refresh_interval_seconds": 300
+      },
+      "execution_policy": {
+        "orders": {"order_type": "LIMIT", "time_in_force": "GTC", "timeout_seconds": 60}
+      }
     }
   }]
 }
@@ -446,60 +436,27 @@ not reconstruct in an adapter:
 `strategy_params` is applied first and an instrument's `pair_params` overlays
 it. The document's `parameter_schedule` is then applied to every resolved
 instrument instance with the same interval semantics as backtest. These values,
-including per-instrument overrides and the order policy, participate in resolved
-and verified identity.
+including per-instrument overrides, participate in backtest identity. The
+nested `live` block is intentionally absent from the backtest spec and its
+fingerprint.
 
 The bot-level order policy is the default for every strategy. A strategy's own
-`execution_policy.orders` replaces that default for that strategy only. If
+`live.execution_policy.orders` replaces that default for that strategy only. If
 neither level declares one, the live driver keeps the strategy's existing
 `OrderSpec` behavior. `live doctor`, venue capability validation, the driver,
-and verified identity all use this same effective policy.
+and live release identity all use this same effective policy.
 
-A strategy states exactly one of fixed `instruments` and
-`instrument_universe`. A dynamic universe is resolved from the catalog the
+A strategy states fixed `instruments` as its reproducible historical snapshot.
+An optional `live.instrument_universe` is resolved from the catalog the
 initialized exchange connector publishes, refreshed at the declared cadence,
 and logged with a deterministic `sha256:` snapshot identity. Instruments that
 leave the selector are retained only while this strategy still owns a position
 or pending order. External/manual positions and orders are observed but never
 adopted, cancelled, flattened, or used to halt all trading.
 
-Backtest resolves the same selector over a declared historical registry: every
-instrument stated across the run's strategies, plus the document's own
-top-level `instruments`, treated together as the reproducible historical
-catalog snapshot while the selector itself is preserved in the resolved run
-manifest. A run whose strategies are all dynamic states none of its own, so a
-document with no fixed strategy to seed the registry declares it directly:
-
-```jsonc
-{
-  "instruments": [
-    {
-      "id": "BTC/USDT:USDT",
-      "currency": "BTC",
-      "settlement_currency": "USDT",
-      "type": "perpetual"
-    }
-  ],
-  "strategies": [{
-    "id": "momentum",
-    "class_name": "MomentumStrategy",
-    "instrument_universe": {
-      "source": "exchange",
-      "quote": "USDT",
-      "contract": "perpetual",
-      "status": "trading",
-      "refresh_interval_seconds": 300
-    }
-  }]
-}
-```
-
-`instruments` is backtest-only: a live run never reads it, because it
-re-resolves its universe from the venue's own catalog on every refresh rather
-than from a snapshot the document pinned. Declaring it does not change what a
-live run trades -- it only gives a document made entirely of dynamic
-strategies something for the backtest half to resolve their selectors
-against.
+Backtest ignores the `live` block and runs the fixed strategy snapshot. A live
+run may select a changing subset from the venue catalog without changing that
+historical snapshot or the fingerprint of the run that verified it.
 
 For declarative `LIMIT`, `time_in_force` is required and is preserved through
 the intent, checkpoint, and connector request. `live doctor` rejects a venue
@@ -942,7 +899,7 @@ lived in that file anyway — ceremony rather than a gate.
 ```jsonc
 {
   "strategies": [
-    {"id": "momentum", "verified_run": "runs/run-1b982bb3"}
+    {"id": "momentum", "live": {"verified_run": "runs/run-1b982bb3"}}
   ]
 }
 ```
@@ -950,12 +907,12 @@ lived in that file anyway — ceremony rather than a gate.
 That is a backtest run directory you already produced. Assembly reads its
 manifest and compares the engine version string and strategy source digest.
 When the manifest contains a resolved `spec` object, it also compares strategy
-parameters, per-instrument parameters, the inline schedule, instruments or the
-universe declaration, and the effective primary-order policy. A mismatch in
-those checked values refuses startup.
+parameters, per-instrument parameters, the inline schedule, fixed historical
+instruments, timeframe and calendar. A mismatch in those checked values refuses
+startup.
 
-The comparison does **not** cover every computed fingerprint component. Margin,
-data requirements and calendar declarations are not compared to the saved run,
+The comparison does **not** cover every computed fingerprint component. Margin
+and nested live data, universe and order-policy declarations are not compared to the saved run,
 and the computed semantic aggregate is not checked against a saved aggregate.
 Legacy manifests without a resolved `spec` object skip the resolved-config
 comparison entirely. Use a current backtest artifact and review those remaining

@@ -129,7 +129,7 @@ def test_backtest_identity_preserves_the_live_limit_policy_it_does_not_execute()
     assert resolved.snapshot()["execution_policy"]["orders"]["time_in_force"] == "GTC"
 
 
-def test_backtest_identity_preserves_each_strategy_order_override() -> None:
+def test_backtest_identity_ignores_each_strategy_live_order_override() -> None:
     from ohlryn.config import load_backtest_spec
 
     payload = _complete_payload()
@@ -137,21 +137,20 @@ def test_backtest_identity_preserves_each_strategy_order_override() -> None:
         "event_order": "candle_event_order_v1",
         "orders": {"order_type": "MARKET", "timeout_seconds": 60},
     }
-    payload["strategies"][0]["execution_policy"] = {
-        "orders": {
-            "order_type": "LIMIT",
-            "time_in_force": "GTC",
-            "timeout_seconds": 60,
+    payload["strategies"][0]["live"] = {
+        "execution_policy": {
+            "orders": {
+                "order_type": "LIMIT",
+                "time_in_force": "GTC",
+                "timeout_seconds": 60,
+            }
         }
     }
 
     resolved = load_backtest_spec(json.dumps(payload))
 
-    assert resolved.snapshot()["strategies"][0]["execution_policy"]["orders"] == {
-        "order_type": "LIMIT",
-        "time_in_force": "GTC",
-        "timeout_seconds": 60,
-    }
+    assert "live" not in resolved.snapshot()["strategies"][0]
+    assert "execution_policy" not in resolved.snapshot()["strategies"][0]
 
 
 def test_execution_policy_public_reexports_preserve_identity() -> None:

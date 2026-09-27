@@ -11,6 +11,21 @@
       "type": "object",
       "additionalProperties": true
     },
+    "dataProfile": {
+      "type": "object",
+      "properties": {
+        "exchange": {"$ref": "#/$defs/nonBlankString"},
+        "start": {"type": "string", "format": "date-time"},
+        "end": {"type": "string", "format": "date-time"},
+        "dir": false,
+        "market_type": false
+      },
+      "additionalProperties": true
+    },
+    "timeframe": {
+      "type": "string",
+      "pattern": "^[1-9][0-9]*(s|m|h|d|w)$"
+    },
     "instrumentId": {
       "type": "string",
       "pattern": "^[^/:\\s]+/[A-Z0-9]+(:[A-Z0-9]+)?$"
@@ -52,6 +67,64 @@
         }
       ]
     },
+    "instrumentUniverse": {
+      "type": "object",
+      "required": ["source", "quote", "contract", "status", "refresh_interval_seconds"],
+      "properties": {
+        "source": {"const": "exchange"},
+        "quote": {"$ref": "#/$defs/nonBlankString"},
+        "contract": {"const": "perpetual"},
+        "status": {"const": "trading"},
+        "refresh_interval_seconds": {"type": "integer", "minimum": 1}
+      },
+      "additionalProperties": false
+    },
+    "strategyExecutionPolicy": {
+      "type": "object",
+      "required": ["orders"],
+      "properties": {
+        "event_order": {"const": "candle_event_order_v1"},
+        "orders": {"$ref": "#/$defs/orderPolicy"}
+      },
+      "additionalProperties": false
+    },
+    "strategyLive": {
+      "type": "object",
+      "properties": {
+        "informative_timeframes": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/timeframe"},
+          "uniqueItems": true
+        },
+        "required_history_bars": {
+          "anyOf": [
+            {"type": "integer", "minimum": 0},
+            {
+              "type": "object",
+              "minProperties": 1,
+              "propertyNames": {"$ref": "#/$defs/timeframe"},
+              "additionalProperties": {"type": "integer", "minimum": 0}
+            }
+          ]
+        },
+        "instrument_universe": {"$ref": "#/$defs/instrumentUniverse"},
+        "safety_limits": {
+          "type": "object",
+          "properties": {
+            "max_notional": {"type": "number", "minimum": 0},
+            "max_open_positions": {"type": "integer", "minimum": 1}
+          },
+          "minProperties": 1,
+          "additionalProperties": false
+        },
+        "verified_run": {"$ref": "#/$defs/nonBlankString"},
+        "stop_loss": {"enum": ["local", "venue", "both"]},
+        "take_profit": {"enum": ["local", "venue", "both"]},
+        "entry_lead_seconds": {"type": "number", "minimum": 0},
+        "execution_policy": {"$ref": "#/$defs/strategyExecutionPolicy"}
+      },
+      "additionalProperties": false
+    },
     "strategyPayload": {
       "type": "object",
       "properties": {
@@ -63,9 +136,24 @@
         },
         "parameter_schedule": {
           "$ref": "#/$defs/parameterSchedule"
+        },
+        "live": {
+          "$ref": "#/$defs/strategyLive"
         }
       },
-      "additionalProperties": true
+      "additionalProperties": true,
+      "not": {
+        "anyOf": [
+          {"required": ["data_requirements"]},
+          {"required": ["instrument_universe"]},
+          {"required": ["safety_limits"]},
+          {"required": ["verified_run"]},
+          {"required": ["stop_loss"]},
+          {"required": ["take_profit"]},
+          {"required": ["entry_lead_seconds"]},
+          {"required": ["execution_policy"]}
+        ]
+      }
     },
     "margin": {
       "type": "object",
@@ -512,7 +600,7 @@
           "$ref": "#/$defs/liquidationPolicy"
         },
         "data": {
-          "$ref": "#/$defs/jsonObject"
+          "$ref": "#/$defs/dataProfile"
         },
         "workspace": {
           "$ref": "#/$defs/jsonObject"

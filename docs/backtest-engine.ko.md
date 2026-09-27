@@ -36,12 +36,12 @@ funding 누적, 청산, 손절, 진입, 포지션 조정, 청산 시그널, 그�
 
 캔들은 로컬 tabular 파일에서 읽습니다 — 암호화폐 venue는 feather, 주식은
 parquet입니다. 파일 하나가 종목 하나와 timeframe 하나를 담으므로, 런은
-`data.dir`를 파일이 아니라 디렉터리에 겨눕니다.
+작성한 config의 candle root는 그 옆 `data/` 디렉터리이며, 한 번의 실행은 `--data`로 덮어쓸 수 있습니다.
 
 tabular 파일은 행만 저장하므로 종목도 timeframe도 진술하지 않습니다. **경로가
 그 선언이고**, 그 경로는 런 자신의 값들이 정합니다 — `data.exchange`가 venue
 디렉터리를, instrument 등록부가 종목을, 그것을 거래하는 전략이 timeframe을
-지목합니다. `data.dir` 아래 배치는 다음과 같습니다.
+지목합니다. 그 data root 아래 배치는 다음과 같습니다.
 
 | 종목 | 경로 |
 |---|---|

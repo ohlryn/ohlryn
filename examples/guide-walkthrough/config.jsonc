@@ -29,9 +29,9 @@
   "mark_policy": "position_worst",
   "liquidation_policy": 0.005,
 
-  // Where the candles are. The run window is left unstated, so the run walks
-  // whatever the files hold.
-  "data": {"dir": "data", "exchange": "demo-venue", "market_type": "crypto"},
+  // Candles live in this document's `data/` directory. The run window is left
+  // unstated, so the run walks whatever the files hold.
+  "data": {"exchange": "demo-venue"},
   "workspace": {"source": "external", "path": "workspace"},
 
   "strategies": [

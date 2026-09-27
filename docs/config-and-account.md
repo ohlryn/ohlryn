@@ -157,7 +157,7 @@ runtime then refuses to run; the boundary is preserved rather than crossed.
 
 **`type` is recorded and never executed on.** Nothing in a run branches on it.
 Whether funding accrues follows the settlement suffix in the instrument id, and
-where candles are read from follows the run's `data.market_type`. The
+the candle layout is derived from `data.exchange` (`us` is stock; others are crypto). The
 vocabulary is closed to `spot`, `perpetual` and `synthetic` so the record stays
 comparable between runs -- an open string would let one document say
 `perpetual` and the next say `perp` about the same instrument with nothing able

@@ -40,7 +40,7 @@
     {
       "name": "informative_timeframes",
       "disposition": "target-promotion",
-      "target": "strategy_records[].payload.data_requirements.informative_timeframes",
+      "target": "strategy_records[].payload.live.informative_timeframes",
       "owner": "strategy-record",
       "reason": "the target contract intentionally promotes a pinned legacy backtest no-op into explicit strategy data requirements"
     },

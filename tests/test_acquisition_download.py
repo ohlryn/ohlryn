@@ -488,7 +488,7 @@ def _spec_document() -> dict:
         "execution_policy": {"event_order": "candle_event_order_v1"},
         "mark_policy": {"policy": "position_worst"},
         "liquidation_policy": {"maintenance_margin_rate": 0.004},
-        "data": {"dir": "data", "exchange": "binance", "market_type": "crypto"},
+        "data": {"exchange": "binance"},
         "workspace": {"source": "external", "path": "workspace"},
         "strategies": [
             {

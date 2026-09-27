@@ -20,9 +20,9 @@
   "execution_policy": {"event_order": "candle_event_order_v1"},
   "mark_policy": "position_worst",
   "liquidation_policy": 0.005,
-  // Where the candles are, and which venue's layout they are stored in. The
-  // run window is left unstated, so the run walks whatever the files hold.
-  "data": {"dir": "data", "exchange": "example-venue", "market_type": "crypto"},
+  // The venue determines the stored market layout. Candles live in the
+  // document's `data/` directory; the run walks whatever files it holds.
+  "data": {"exchange": "example-venue"},
   "workspace": {"source": "external", "path": "workspace"},
   "strategies": [{
     "id": "example",

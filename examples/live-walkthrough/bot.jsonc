@@ -41,7 +41,7 @@
   },
   "mark_policy": "position_worst",
   "liquidation_policy": 0.005,
-  "data": { "dir": "data", "exchange": "demo", "market_type": "crypto" },
+  "data": { "exchange": "demo" },
 
   // The process. A simulation has none of this.
   "runtime": {
@@ -62,16 +62,15 @@
       "id": "demo-momentum",
       "class_name": "MomentumStrategy",
       "instruments": [ "BTC/USDT:USDT" ],
-      "data_requirements": {
-        "primary_timeframe": "1h",
+      "timeframe": "1h",
+      "live": {
         "informative_timeframes": [],
-        "required_history_bars": 200,
-        "event_timing": "closed-candle-only"
+        "required_history_bars": 200
       },
       "calendar": "always_open",
       "strategy_params": { "lookback": 20, "stake_amount": 100.0 },
       "capital_weight": 1.0
-      // "verified_run": "runs/run-..."  ← naming one is what opens orders
+      // Add "verified_run": "runs/run-..." inside `live` to open orders.
     }
   ]
 }

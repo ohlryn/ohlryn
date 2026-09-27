@@ -248,8 +248,7 @@ def test_composition_checks_configured_overrides_before_dynamic_universe_resolut
         strategy_params={"custom_leverage": 5},
         pair_params={instrument_id: {"custom_leverage": 20}},
     )
-    document["strategies"][0].pop("instruments")
-    document["strategies"][0]["instrument_universe"] = {
+    document["strategies"][0]["live"]["instrument_universe"] = {
         "source": "exchange",
         "quote": "USDT",
         "contract": "perpetual",
@@ -386,9 +385,9 @@ def _authorized_composition(
     document["workspace"] = {"source": "external", "path": str(workspace)}
     document["venue"] = {**document["venue"], "connector": "probe_venue:make_connector"}
     document["runtime"] = {**document["runtime"], "orders": "enabled"}
-    document["strategies"][0]["verified_run"] = str(run)
+    document["strategies"][0]["live"]["verified_run"] = str(run)
     if strategy_execution_policy is not None:
-        document["strategies"][0]["execution_policy"] = strategy_execution_policy
+        document["strategies"][0]["live"]["execution_policy"] = strategy_execution_policy
     config = write_bot(tmp_path, document)
 
     # The manifest that run would have written, attesting this very class. A
@@ -397,6 +396,7 @@ def _authorized_composition(
     resolved = load_live_run_config(config)
     attested = resolve_fingerprints(resolved.strategies[0], resolved.workspace)
     attested_strategy = dict(document["strategies"][0])
+    attested_strategy.pop("live", None)
     attested_strategy["instrument_ids"] = attested_strategy.pop("instruments")
     run.mkdir(parents=True, exist_ok=True)
     (run / "manifest.json").write_text(
@@ -430,10 +430,9 @@ def test_verified_identity_includes_resolved_strategy_and_pair_parameters(tmp_pa
         compose_live_run(load_live_run_config(path))
 
 
-def test_verified_identity_includes_the_strategy_effective_order_policy(tmp_path: Path) -> None:
+def test_live_order_policy_is_not_part_of_the_backtest_attestation(tmp_path: Path) -> None:
     from ohlryn.application.live.composition import compose_live_run
     from ohlryn.application.live.config import load_live_run_config
-    from ohlryn.application.live.errors import LiveVerificationError
 
     composition = _authorized_composition(
         tmp_path,
@@ -441,42 +440,56 @@ def test_verified_identity_includes_the_strategy_effective_order_policy(tmp_path
     )
     path = composition.config.config_path
     document = json.loads(path.read_text(encoding="utf-8"))
-    document["strategies"][0]["execution_policy"]["orders"]["timeout_seconds"] = 30
+    document["strategies"][0]["live"]["execution_policy"]["orders"]["timeout_seconds"] = 30
     path.write_text(json.dumps(document), encoding="utf-8")
 
-    with pytest.raises(LiveVerificationError, match="execution order policy"):
-        compose_live_run(load_live_run_config(path))
+    assert compose_live_run(load_live_run_config(path)).gate.orders_enabled
 
 
 @pytest.mark.parametrize(
-    "change",
+    ("change", "refused"),
     [
-        {"calendar": "us_rth"},
-        {"data_requirements": {"primary_timeframe": "4h", "required_history_bars": 200}},
-        {"data_requirements": {"primary_timeframe": "1h", "required_history_bars": 400}},
-        {
-            "data_requirements": {
-                "primary_timeframe": "1h",
-                "informative_timeframes": ["4h"],
-                "required_history_bars": 200,
-            }
-        },
+        ({"calendar": "us_rth"}, True),
+        ({"data_requirements": {"primary_timeframe": "4h", "required_history_bars": 200}}, True),
+        ({"data_requirements": {"primary_timeframe": "1h", "required_history_bars": 400}}, False),
+        (
+            {
+                "data_requirements": {
+                    "primary_timeframe": "1h",
+                    "informative_timeframes": ["4h"],
+                    "required_history_bars": 200,
+                }
+            },
+            False,
+        ),
     ],
     ids=["calendar", "primary-timeframe", "history", "informative-timeframe"],
 )
-def test_orders_refuse_data_or_calendar_changed_after_backtest(
-    tmp_path: Path, change: dict
+def test_backtest_attestation_covers_shared_fields_but_not_live_data_requirements(
+    tmp_path: Path, change: dict, refused: bool
 ) -> None:
     from ohlryn.application.live.errors import LiveVerificationError
 
     composition = _authorized_composition(tmp_path)
     path = composition.config.config_path
     document = json.loads(path.read_text())
+    requirements = change.pop("data_requirements", None)
     document["strategies"][0].update(change)
+    if requirements is not None:
+        document["strategies"][0]["timeframe"] = requirements["primary_timeframe"]
+        document["strategies"][0]["live"].update(
+            {
+                "informative_timeframes": requirements.get("informative_timeframes", []),
+                "required_history_bars": requirements["required_history_bars"],
+            }
+        )
     path.write_text(json.dumps(document))
 
-    with pytest.raises(LiveVerificationError, match="data requirements or calendar"):
-        compose_live_run(load_live_run_config(path))
+    if refused:
+        with pytest.raises(LiveVerificationError, match="timeframe or calendar"):
+            compose_live_run(load_live_run_config(path))
+    else:
+        assert compose_live_run(load_live_run_config(path)).gate.orders_enabled
 
 
 def test_orders_require_a_manifest_with_strategy_settings(tmp_path: Path) -> None:
@@ -498,10 +511,7 @@ def test_orders_accept_equivalent_history_and_calendar_defaults(tmp_path: Path) 
     document = json.loads(path.read_text())
     strategy = document["strategies"][0]
     del strategy["calendar"]  # implicit always_open
-    strategy["data_requirements"] = {
-        "primary_timeframe": "1h",
-        "required_history_bars": {"1h": 200},
-    }
+    strategy["live"]["required_history_bars"] = {"1h": 200}
     path.write_text(json.dumps(document))
 
     assert compose_live_run(load_live_run_config(path)).gate.orders_enabled

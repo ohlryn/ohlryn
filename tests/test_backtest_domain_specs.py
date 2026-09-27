@@ -591,26 +591,28 @@ def test_strategy_instrument_ids_key_is_refused_with_migration_guidance():
         load_backtest_spec(json.dumps(payload))
 
 
-def test_strategy_payload_may_omit_instruments_when_another_strategy_declares_the_registry():
+def test_live_universe_does_not_replace_the_historical_instrument_snapshot():
     from ohlryn.config import load_backtest_spec, parse_jsonc
 
     payload = parse_jsonc(_complete_config())
     universe_strategy = dict(payload["strategies"][0])
-    del universe_strategy["instruments"]
     universe_strategy["id"] = "universe-demo"
-    universe_strategy["instrument_universe"] = {
-        "source": "exchange",
-        "quote": "USDT",
-        "contract": "perpetual",
-        "status": "trading",
-        "refresh_interval_seconds": 300,
+    universe_strategy["live"] = {
+        "instrument_universe": {
+            "source": "exchange",
+            "quote": "USDT",
+            "contract": "perpetual",
+            "status": "trading",
+            "refresh_interval_seconds": 300,
+        }
     }
     payload["strategies"].append(universe_strategy)
 
     spec = load_backtest_spec(json.dumps(payload))
 
     assert spec.strategies[1].payload["id"] == "universe-demo"
-    assert "instrument_ids" not in spec.strategies[1].payload
+    assert spec.strategies[1].payload["instrument_ids"] == ("BTC-USDT",)
+    assert "live" not in spec.strategies[1].payload
 
 
 def test_backtest_spec_constructor_detaches_typed_inputs_from_mutable_mappings():

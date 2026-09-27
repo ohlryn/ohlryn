@@ -16,7 +16,7 @@ type, range, and support in the [field reference](../backtest-config-reference.m
 | Change a parameter for one instrument | `strategies[].pair_params` | [Strategy payload fields](../backtest-config-reference.md) |
 | Give strategies different shares of capital | `strategies[].capital_weight` | [Strategy payload fields](../backtest-config-reference.md) |
 | Change parameters on specified dates | `strategies[].parameter_schedule` | [Parameter schedules](parameter-schedule.md) |
-| Limit dates or change input folders | `data.start`, `data.end`, `data.dir`, `workspace.path` | [Data and workspace fields](../backtest-config-reference.md) |
+| Limit dates or change input folders | `data.start`, `data.end`, `--data`, `workspace.path` | [Data and workspace fields](../backtest-config-reference.md) |
 
 If none applies, keep the defaults in [Set up a backtest](configuration.md).
 

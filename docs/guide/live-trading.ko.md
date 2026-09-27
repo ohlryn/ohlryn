@@ -165,15 +165,13 @@ bot 문서 하나가 프로세스와 inline `strategies[]`를 서술한다. 아�
   },
   "mark_policy": "position_worst",
   "liquidation_policy": 0.005,
-  "data": {"dir": "data", "exchange": "demo", "market_type": "crypto"},
+  "data": {"exchange": "demo"},
   "runtime": {"directory": "runtime", "tick_interval_seconds": 1, "orders": "disabled"},
   "strategies": [{
     "id": "demo-momentum", "class_name": "MomentumStrategy",
     "instruments": ["BTC/USDT:USDT"], "calendar": "always_open",
-    "data_requirements": {
-      "primary_timeframe": "1h", "informative_timeframes": [],
-      "required_history_bars": 200, "event_timing": "closed-candle-only"
-    },
+    "timeframe": "1h",
+    "live": {"informative_timeframes": [], "required_history_bars": 200},
     "strategy_params": {"lookback": 20, "stake_amount": 100.0},
     "capital_weight": 1.0
   }]
@@ -302,14 +300,13 @@ bot 문서의 `strategies[]` 항목마다 전략 하나의 의미를 서술하�
   "strategy_params": {"lookback": 20, "stake_amount": 100.0},
   "instruments": ["BTC/USDT:USDT"],
   "calendar": "always_open",
-  "data_requirements": {
-    "primary_timeframe": "1h",
+  "timeframe": "1h",
+  "live": {
     "informative_timeframes": [],
     "required_history_bars": 200,
-    "event_timing": "closed-candle-only"
+    "stop_loss": "both"
   },
-  "capital_weight": 1.0,
-  "stop_loss": "both"
+  "capital_weight": 1.0
 }
 ```
 
@@ -320,15 +317,14 @@ bot 문서의 `strategies[]` 항목마다 전략 하나의 의미를 서술하�
 | `strategy_params` | 클래스가 선언한 속성에 대입할 값. 선언하지 않은 이름은 거부된다 |
 | `instruments` | 무엇을 거래하는가. canonical `BASE/QUOTE`/`BASE/QUOTE:QUOTE` 형태의 bare id이거나 완전한 instrument 객체 |
 | `calendar` | 어떤 세션에서 거래할 수 있는가. 기본값 `always_open` |
-| `data_requirements.primary_timeframe` | 결정의 근거가 되는 캔들 |
-| `data_requirements.informative_timeframes` | 함께 읽는 더 굵은 프레임. 각 frame의 선언된 history budget으로 갱신된다 |
-| `data_requirements.required_history_bars` | 보유할 closed-candle history. scalar는 모든 선언 timeframe에 적용되고 map은 primary/informative 각각을 정확히 한 번 서술한다 |
-| `data_requirements.event_timing` | `closed-candle-only`. 기본 동작에서는 닫힌 캔들로 판단한다 |
+| `timeframe` | backtest와 live 실행이 함께 결정 근거로 쓰는 캔들 |
+| `live.informative_timeframes` | live acquisition이 함께 읽는 더 굵은 프레임. 각 frame의 선언된 history budget으로 갱신된다 |
+| `live.required_history_bars` | live 실행이 보유할 closed-candle history. scalar는 모든 선언 timeframe에 적용되고 map은 primary/informative 각각을 정확히 한 번 서술한다 |
 | `capital_weight` | 시작 시 account equity 중 이 전략에 배정할 비율 |
-| `safety_limits.max_notional` | 이 배포 상한을 넘는 노출 증가 주문을 거부한다 |
-| `safety_limits.max_open_positions` | 이 배포 상한을 넘어 전략 포지션을 하나 더 열 주문을 거부한다 |
-| `stop_loss` | 이 전략의 stop을 어디서 강제하는가: `local`·`venue`·`both`. 기본값 `local` |
-| `take_profit` | target에 대해 같은 것 |
+| `live.safety_limits.max_notional` | 이 배포 상한을 넘는 노출 증가 주문을 거부한다 |
+| `live.safety_limits.max_open_positions` | 이 배포 상한을 넘어 전략 포지션을 하나 더 열 주문을 거부한다 |
+| `live.stop_loss` | 이 전략의 stop을 어디서 강제하는가: `local`·`venue`·`both`. 기본값 `local` |
+| `live.take_profit` | target에 대해 같은 것 |
 
 ## 거래소가 두 번 발행하지 않아도 되는 히스토리
 
@@ -337,10 +333,10 @@ bot 문서의 `strategies[]` 항목마다 전략 하나의 의미를 서술하�
 쓰인 뒤 마감된 봉만** 묻는다.
 
 ```json
-  "data": {"dir": "data", "exchange": "binance", "market_type": "crypto"}
+  "data": {"exchange": "binance"}
 ```
 
-`dir` 은 다른 모든 선언된 경로와 같이 문서를 기준으로 해석된다. 레이아웃은
+저장 위치는 문서 옆 `data/`로 유도된다. 레이아웃은
 백테스트가 읽는 바로 그 레이아웃이라, acquisition 이 쓴 저장소와 라이브 런이
 시드로 읽는 저장소가 어긋날 수 없다.
 
@@ -397,31 +393,25 @@ Canonical bot document는 production 실행이 adapter에서 재구성하면 안
   "strategies": [{
     "id": "momentum",
     "class_name": "MomentumStrategy",
-    "instrument_universe": {
-      "source": "exchange",
-      "quote": "USDT",
-      "contract": "perpetual",
-      "status": "trading",
-      "refresh_interval_seconds": 300
-    },
+    "instruments": ["BTC/USDT:USDT", "ETH/USDT:USDT"],
+    "timeframe": "1h",
     "strategy_params": {"lookback": 20, "threshold": 1.5},
     "pair_params": {"ETH/USDT:USDT": {"threshold": 2.5}},
-    "execution_policy": {
-      "orders": {
-        "order_type": "LIMIT",
-        "time_in_force": "GTC",
-        "timeout_seconds": 60
-      }
-    },
     "parameter_schedule": [{
       "start": "2026-09-01T00:00:00Z",
       "end": "2026-09-02T00:00:00Z",
       "params": {"lookback": 30}
     }],
-    "data_requirements": {
-      "primary_timeframe": "1h",
+    "live": {
       "informative_timeframes": ["4h", "1d"],
-      "required_history_bars": {"1h": 200, "4h": 100, "1d": 80}
+      "required_history_bars": {"1h": 200, "4h": 100, "1d": 80},
+      "instrument_universe": {
+        "source": "exchange", "quote": "USDT", "contract": "perpetual",
+        "status": "trading", "refresh_interval_seconds": 300
+      },
+      "execution_policy": {
+        "orders": {"order_type": "LIMIT", "time_in_force": "GTC", "timeout_seconds": 60}
+      }
     }
   }]
 }
@@ -429,56 +419,25 @@ Canonical bot document는 production 실행이 adapter에서 재구성하면 안
 
 먼저 `strategy_params`를 적용하고 종목의 `pair_params`가 그 위를 덮는다. 이어서
 문서의 `parameter_schedule`을 backtest와 같은 interval 의미로 모든 해석된 종목
-instance에 적용한다. 종목별 override와 order policy를 포함한 이 값들은 resolved·
-verified identity에 포함된다.
+instance에 적용한다. 종목별 override는 backtest identity에 포함된다. nested `live`
+block은 backtest spec과 fingerprint에서 의도적으로 빠진다.
 
 Bot-level order policy는 모든 전략의 기본값이다. 전략 자체의
-`execution_policy.orders`는 해당 전략에 대해서만 그 기본값을 대체한다. 두 level 모두
+`live.execution_policy.orders`는 해당 전략에 대해서만 그 기본값을 대체한다. 두 level 모두
 선언하지 않으면 live driver는 전략의 기존 `OrderSpec` 동작을 유지한다. `live doctor`,
-venue capability validation, driver, verified identity는 모두 이 effective policy를
+venue capability validation, driver, live release identity는 모두 이 effective policy를
 사용한다.
 
-전략은 고정 `instruments`와 `instrument_universe` 중 정확히 하나만 진술한다.
-Dynamic universe는 초기화된 exchange connector가 발행한 catalog에서 해석되고 선언된
+전략은 재현 가능한 historical snapshot으로 고정 `instruments`를 진술한다. 선택적인
+`live.instrument_universe`는 초기화된 exchange connector가 발행한 catalog에서 해석되고 선언된
 주기로 갱신되며, 결정론적인 `sha256:` snapshot identity를 남긴다. Selector에서 빠진
 종목은 이 전략이 소유한 포지션이나 pending order가 있을 때만 유지한다. 외부·수동
 포지션과 주문은 관찰만 하며 adopt·cancel·flatten하거나 전역 거래 중단 근거로 쓰지
 않는다.
 
-Backtest는 같은 selector를 선언된 historical registry — run의 전략들에 선언된 모든
-instrument에 문서 최상위 `instruments`를 더한 것 — 위에서 해석하고, 이를 재현 가능한
-historical catalog snapshot으로 취급한다. 원본 selector도 resolved run manifest에
-그대로 보존한다. 모든 전략이 dynamic이면 자기 instrument를 하나도 진술하지 않으므로,
-레지스트리를 채울 고정 전략이 없는 문서는 이를 직접 선언한다:
-
-```jsonc
-{
-  "instruments": [
-    {
-      "id": "BTC/USDT:USDT",
-      "currency": "BTC",
-      "settlement_currency": "USDT",
-      "type": "perpetual"
-    }
-  ],
-  "strategies": [{
-    "id": "momentum",
-    "class_name": "MomentumStrategy",
-    "instrument_universe": {
-      "source": "exchange",
-      "quote": "USDT",
-      "contract": "perpetual",
-      "status": "trading",
-      "refresh_interval_seconds": 300
-    }
-  }]
-}
-```
-
-`instruments`는 backtest 전용이다. live run은 매 refresh마다 venue 자체 catalog에서
-universe를 다시 해석하므로 이 필드를 읽지 않는다. 선언해도 live가 거래하는 대상은
-바뀌지 않는다 — 전략이 전부 dynamic인 문서에 backtest 쪽이 selector를 풀 대상을
-줄 뿐이다.
+Backtest는 `live` block을 무시하고 전략의 고정 snapshot을 실행한다. 따라서 live run은
+검증한 historical snapshot이나 그 fingerprint를 바꾸지 않고 venue catalog에서 변하는
+subset을 선택할 수 있다.
 
 선언형 `LIMIT`에는 `time_in_force`가 필수이고 intent·checkpoint·connector request까지
 보존된다. `live doctor`는 venue가 요청된 조합을 선언하지 않으면 초기화나 주문 전에
@@ -884,18 +843,18 @@ run it here with: ohlryn live run --deploy ohlryn-deploy.jsonc --bot local
 ```jsonc
 {
   "strategies": [
-    {"id": "momentum", "verified_run": "runs/run-1b982bb3"}
+    {"id": "momentum", "live": {"verified_run": "runs/run-1b982bb3"}}
   ]
 }
 ```
 
 이미 만든 백테스트 실행 디렉터리다. 조립 시 manifest의 엔진 version 문자열과
 전략 source digest를 대조한다. resolved `spec` object가 있으면 strategy params,
-종목별 params, inline schedule, 종목 또는 universe 선언, effective primary-order
-policy도 비교한다. 이 검사 항목이 다르면 시작을 거부한다.
+종목별 params, inline schedule, 고정 historical instruments, timeframe, calendar도
+비교한다. 이 검사 항목이 다르면 시작을 거부한다.
 
-계산한 fingerprint component를 **전부 대조하는 것은 아니다.** margin·data
-requirements·calendar 선언은 저장된 run과 비교하지 않으며, 계산한 semantic
+계산한 fingerprint component를 **전부 대조하는 것은 아니다.** margin과 nested
+live data·universe·order-policy 선언은 저장된 run과 비교하지 않으며, 계산한 semantic
 aggregate도 저장 aggregate와 대조하지 않는다. resolved `spec` object가 없는
 legacy manifest는 resolved-config 비교 자체를 건너뛴다. 현재 backtest artifact를
 사용하고 나머지 입력은 명시적으로 검토해야 한다. `live doctor`가 fingerprint를

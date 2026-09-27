@@ -133,7 +133,7 @@ def _document(tmp_path: Path, *, orders: str) -> dict:
         "execution_policy": {"event_order": "candle_event_order_v1"},
         "mark_policy": {"policy": "position_worst"},
         "liquidation_policy": {"maintenance_margin_rate": 0.004},
-        "data": {"dir": "data", "exchange": "example-venue", "market_type": "crypto"},
+        "data": {"exchange": "example-venue"},
         "workspace": {"source": "external", "path": str(tmp_path / "workspace")},
         "runtime": {"directory": str(tmp_path / "runtime"), "orders": orders},
         # The registry a document with no fixed strategy would otherwise have
@@ -150,12 +150,15 @@ def _document(tmp_path: Path, *, orders: str) -> dict:
             {
                 "id": "dynamic",
                 "class_name": "FlatStrategy",
-                "instrument_universe": {
-                    "source": "exchange",
-                    "quote": "USDT",
-                    "contract": "perpetual",
-                    "status": "trading",
-                    "refresh_interval_seconds": 300,
+                "instruments": [_PAIR],
+                "live": {
+                    "instrument_universe": {
+                        "source": "exchange",
+                        "quote": "USDT",
+                        "contract": "perpetual",
+                        "status": "trading",
+                        "refresh_interval_seconds": 300,
+                    }
                 },
                 "timeframe": "1h",
                 "calendar": "always_open",
@@ -191,10 +194,11 @@ def test_a_lone_dynamic_universe_bot_backtests_and_opens_orders(tmp_path: Path, 
     assert (run_dir / "manifest.json").exists()
 
     manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["spec"]["strategies"][0]["instrument_universe"]["source"] == "exchange"
+    assert manifest["spec"]["strategies"][0]["instrument_ids"] == [_PAIR]
+    assert "live" not in manifest["spec"]["strategies"][0]
 
     enabled_document = _document(tmp_path, orders="enabled")
-    enabled_document["strategies"][0]["verified_run"] = str(run_dir)
+    enabled_document["strategies"][0]["live"]["verified_run"] = str(run_dir)
     enabled_path = tmp_path / "bot-enabled.json"
     enabled_path.write_text(json.dumps(enabled_document), encoding="utf-8")
 
@@ -206,15 +210,8 @@ def test_a_lone_dynamic_universe_bot_backtests_and_opens_orders(tmp_path: Path, 
     assert "orders: enabled" in doctor_output
 
 
-def test_a_lone_dynamic_universe_bot_without_a_registry_cannot_backtest(
-    tmp_path: Path, capsys
-) -> None:
-    """The regression this whole module exists to lock: no registry, no run.
-
-    Same document, minus the top-level ``instruments`` this module otherwise
-    relies on. This is the exact document shape and the exact message the
-    work brief's original repro hit.
-    """
+def test_a_lone_dynamic_universe_bot_needs_no_run_level_registry(tmp_path: Path, capsys) -> None:
+    """The historical snapshot belongs to the strategy, not a run registry."""
 
     _candles(tmp_path)
     _workspace(tmp_path)
@@ -235,5 +232,4 @@ def test_a_lone_dynamic_universe_bot_without_a_registry_cannot_backtest(
         ]
     )
 
-    assert status == 2
-    assert "instruments must contain at least one instrument" in capsys.readouterr().err
+    assert status == 0, capsys.readouterr().err

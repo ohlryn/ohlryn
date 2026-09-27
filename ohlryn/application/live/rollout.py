@@ -727,9 +727,22 @@ def _outlives_the_release(
     example does exactly that.
     """
 
-    from ohlryn.application.live.config import load_live_run_config
+    if live is None:
+        from ohlryn.application.live.config import load_live_run_config
 
-    directory = load_live_run_config(config, live=live).runtime.directory
+        directory = load_live_run_config(config).runtime.directory
+    else:
+        # Q4.5-A removes sidecars from the runtime loader. The v1 deploy
+        # manifest still names them until Q4.5-C rewrites that manifest, so
+        # rollout planning reads only the durable runtime location here; it
+        # never assembles or starts the removed two-document runtime.
+        from ohlryn.application.live.bot_config import (
+            _load_legacy_deploy_live_document,
+            read_runtime,
+        )
+
+        live_document = _load_legacy_deploy_live_document(live)
+        directory = read_runtime(live_document, live.parent.resolve()).directory
     if directory.is_relative_to(boundary):
         raise LiveConfigError(
             f"bots.{bot_name} keeps its runtime directory inside the bundle "
@@ -1010,9 +1023,11 @@ def _doctor(
 def _workspace_directory(bot: BotDeployment) -> Path | None:
     """The strategy source this bot drives, read the way the run reads it."""
 
-    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.bot_config import load_bot_document
+    from ohlryn.application.live.config import _workspace
 
-    workspace = load_live_run_config(bot.config, live=bot.live).workspace
+    document = load_bot_document(bot.config)
+    workspace = _workspace(None, document.get("workspace"), bot.config.parent.resolve())
     if workspace is None:
         return None
     if not workspace.is_dir():

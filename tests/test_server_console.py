@@ -51,24 +51,23 @@ def bot_document(root, workspace) -> dict:
         "execution_policy": {"event_order": "candle_event_order_v1"},
         "mark_policy": {"policy": "position_worst"},
         "liquidation_policy": {"maintenance_margin_rate": 0.01},
-        "data": {"dir": "data", "exchange": "binance", "market_type": "crypto"},
+        "data": {"exchange": "binance"},
         "runtime": {"directory": str(root), "tick_interval_seconds": 5.0, "orders": "disabled"},
         "strategies": [
             {
                 "id": "fixture",
                 "class_name": "FixtureStrategy",
-                "data_requirements": {
-                    "primary_timeframe": "1h",
+                "timeframe": "1h",
+                "live": {
                     "informative_timeframes": [],
                     "required_history_bars": 1000,
-                    "event_timing": "closed-candle-only",
+                    "stop_loss": "local",
+                    "take_profit": "local",
+                    "entry_lead_seconds": 0.0,
                 },
                 "calendar": "always_open",
                 "strategy_params": {},
                 "capital_weight": 1.0,
-                "stop_loss": "local",
-                "take_profit": "local",
-                "entry_lead_seconds": 0.0,
                 "instruments": ["BTC/USDT:USDT"],
             }
         ],
@@ -1852,7 +1851,7 @@ async def test_the_bot_app_serves_the_screen_beside_its_own_observation_routes(r
 
 
 @pytest.mark.asyncio
-async def test_the_screen_answers_for_a_bot_stated_as_two_documents(runtime, tmp_path):
+async def test_the_screen_refuses_a_removed_live_sidecar(runtime, tmp_path):
     """화면의 라우트는 문서를 다시 읽는다 -- 그러므로 두 절반을 다 받아야 한다.
 
     라이브 문서에 venue 와 runtime 이 있는 봇에게 전략 문서만 건네면 여기서
@@ -1879,23 +1878,20 @@ async def test_the_screen_answers_for_a_bot_stated_as_two_documents(runtime, tmp
     strategy_path = tmp_path / "strategy.json"
     strategy_path.write_text(json.dumps(document), encoding="utf-8")
 
-    app = create_app(
-        "fixture-runtime",
-        root,
-        observations=_SOURCES["observations"],
-        market=_SOURCES["market"],
-        bot_config=strategy_path,
-        live_config=live_path,
-        workspace=path.parent,
-        current=lambda: _CURRENT["document"],
-        analyzed_rows=rows_accessor({}),
-    )
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        screen = await client.get("/api/v1/console/bots")
+    from ohlryn.application.live.errors import LiveConfigError
 
-    assert screen.status_code == 200, screen.text
-    assert [bot["pair"] for bot in screen.json()["bots"]] == ["BTC/USDT:USDT"]
+    with pytest.raises(LiveConfigError, match="live sidecar is no longer supported"):
+        create_app(
+            "fixture-runtime",
+            root,
+            observations=_SOURCES["observations"],
+            market=_SOURCES["market"],
+            bot_config=strategy_path,
+            live_config=live_path,
+            workspace=path.parent,
+            current=lambda: _CURRENT["document"],
+            analyzed_rows=rows_accessor({}),
+        )
 
 
 @pytest.mark.asyncio

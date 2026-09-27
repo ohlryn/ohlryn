@@ -118,7 +118,7 @@ def _spec_document(**overrides) -> dict:
         "execution_policy": {"event_order": "candle_event_order_v1"},
         "mark_policy": {"policy": "position_worst"},
         "liquidation_policy": {"maintenance_margin_rate": 0.004},
-        "data": {"dir": "data", "exchange": "example-venue", "market_type": "crypto"},
+        "data": {"exchange": "example-venue"},
         "workspace": {"source": "external", "path": "workspace"},
         "strategies": [
             {
@@ -184,102 +184,26 @@ def test_the_engine_is_configured_from_the_document_it_was_given(workspace: Path
     assert list(engine.strategy_map) == [(_PAIR, "example")]
 
 
-def test_dynamic_universe_uses_the_declared_registry_as_backtest_snapshot(
+def test_live_universe_does_not_replace_the_backtest_instrument_snapshot(
     workspace: Path,
 ) -> None:
-    pair = "EXAMPLE/USDT:USDT"
-    source = workspace / "data" / "example-venue" / "EXAMPLE_USDT-1h.feather"
-    futures = source.parent / "futures"
-    futures.mkdir()
-    (futures / "EXAMPLE_USDT_USDT-1h-futures.feather").write_bytes(source.read_bytes())
     document = _spec_document()
     strategy = document["strategies"][0]
-    strategy.pop("instruments", None)
-    strategy["instrument_universe"] = {
-        "source": "exchange",
-        "quote": "USDT",
-        "contract": "perpetual",
-        "status": "trading",
-        "refresh_interval_seconds": 300,
-    }
-    # A dynamic universe matches the backtest's own declared registry, which is
-    # now seeded by whichever strategy trades a fixed instrument -- a sibling
-    # here, since this strategy states none of its own.
-    seed_instrument = {
-        **_spec_document()["strategies"][0]["instruments"][0],
-        "id": pair,
-        "type": "perpetual",
-    }
-    document["strategies"].append(
-        {
-            "id": "seed",
-            "class_name": "ExampleStrategy",
-            "instruments": [seed_instrument],
-            "timeframe": "1h",
-            "calendar": "always_open",
+    strategy["live"] = {
+        "instrument_universe": {
+            "source": "exchange",
+            "quote": "USDT",
+            "contract": "perpetual",
+            "status": "trading",
+            "refresh_interval_seconds": 300,
         }
-    )
+    }
 
     spec = load_backtest_spec(json.dumps(document))
     engine = build_engine(spec, config_root=workspace)
 
-    assert (pair, "example") in engine.strategy_map
-    assert spec.snapshot()["strategies"][0]["instrument_universe"]["source"] == "exchange"
-
-
-def test_a_lone_dynamic_strategy_resolves_against_the_documents_own_registry(
-    workspace: Path,
-) -> None:
-    """No sibling states a fixed instrument, so the document has to.
-
-    This is the shape a document with exactly one strategy takes once that
-    strategy is dynamic: nothing else in the file declares an ``instruments``
-    list for the registry to build from. Before the run-level ``instruments``
-    field existed, this document had no way to state what it backtested at
-    all -- the selector had nothing to resolve against.
-    """
-
-    pair = "EXAMPLE/USDT:USDT"
-    source = workspace / "data" / "example-venue" / "EXAMPLE_USDT-1h.feather"
-    futures = source.parent / "futures"
-    futures.mkdir()
-    (futures / "EXAMPLE_USDT_USDT-1h-futures.feather").write_bytes(source.read_bytes())
-    document = _spec_document()
-    strategy = document["strategies"][0]
-    seed_instrument = dict(strategy.pop("instruments")[0], id=pair, type="perpetual")
-    strategy["instrument_universe"] = {
-        "source": "exchange",
-        "quote": "USDT",
-        "contract": "perpetual",
-        "status": "trading",
-        "refresh_interval_seconds": 300,
-    }
-    document["instruments"] = [seed_instrument]
-
-    spec = load_backtest_spec(json.dumps(document))
-    engine = build_engine(spec, config_root=workspace)
-
-    assert (pair, "example") in engine.strategy_map
-
-
-def test_a_lone_dynamic_strategy_without_a_registry_is_refused(workspace: Path) -> None:
-    """The document-level field is what closes the gap; without it, nothing does."""
-
-    document = _spec_document()
-    strategy = document["strategies"][0]
-    strategy.pop("instruments")
-    strategy["instrument_universe"] = {
-        "source": "exchange",
-        "quote": "USDT",
-        "contract": "perpetual",
-        "status": "trading",
-        "refresh_interval_seconds": 300,
-    }
-
-    with pytest.raises(
-        SpecValidationError, match="instruments must contain at least one instrument"
-    ):
-        load_backtest_spec(json.dumps(document))
+    assert list(engine.strategy_map) == [(_PAIR, "example")]
+    assert "live" not in spec.snapshot()["strategies"][0]
 
 
 def test_duplicate_strategy_ids_fail_before_strategy_or_candle_io(tmp_path: Path) -> None:
@@ -429,11 +353,14 @@ def test_cash_margin_is_refused_rather_than_run_without_liquidation(workspace: P
 
 def test_a_run_with_no_candle_file_says_so(workspace: Path) -> None:
     document = _spec_document()
-    document["data"]["dir"] = "elsewhere"
     (workspace / "elsewhere" / "example-venue").mkdir(parents=True)
 
     with pytest.raises(EngineAssemblyError, match="window"):
-        _build(workspace, document)
+        build_engine(
+            load_backtest_spec(json.dumps(document)),
+            config_root=workspace,
+            data_dir=workspace / "elsewhere",
+        )
 
 
 def test_a_declared_location_resolves_beside_its_config(tmp_path: Path, workspace: Path) -> None:
@@ -450,7 +377,6 @@ def test_a_declared_location_resolves_beside_its_config(tmp_path: Path, workspac
 
 def test_an_overridden_location_wins_over_the_document(tmp_path: Path, workspace: Path) -> None:
     document = _spec_document()
-    document["data"]["dir"] = "nowhere"
     document["workspace"]["path"] = "nowhere"
     path = tmp_path / "config.json"
     path.write_text(json.dumps(document), encoding="utf-8")
@@ -1239,7 +1165,11 @@ def test_committed_file_schedule_example_matches_an_inline_run() -> None:
     ]
     artifacts = []
     for spec in specs:
-        engine = build_engine(spec, config_root=root)
+        engine = build_engine(
+            spec,
+            config_root=root,
+            data_dir=root.parent / "guide-walkthrough" / "data",
+        )
         engine.run()
         artifacts.append(
             build_engine_artifact(

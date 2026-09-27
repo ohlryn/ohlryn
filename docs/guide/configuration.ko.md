@@ -29,7 +29,7 @@
   "mark_policy": "position_worst",
   "liquidation_policy": 0.005,
 
-  "data": {"dir": "data", "exchange": "demo-venue", "market_type": "crypto"},
+  "data": {"exchange": "demo-venue"},
   "workspace": {"source": "external", "path": "workspace"},
 
   "strategies": [
@@ -73,7 +73,7 @@ runtime 지원 범위는
 | `strategies` | 하나 이상의 전략 |
 
 `data`와 `workspace`도 확인하세요. 스키마는 생략을 허용하지만, `data`가 없으면
-`market_type`이 빠져서 실행이 거부됩니다. `workspace`가 없으면 설정 파일 옆의
+`exchange`가 빠져서 실행이 거부됩니다. `workspace`가 없으면 설정 파일 옆의
 `strategies/` 폴더를 찾고, 그 폴더가 없으면 실행이 거부됩니다.
 
 ## 생략하면 무엇이 되는가
@@ -82,7 +82,7 @@ runtime 지원 범위는
 
 | 필드 | 생략 시 |
 |---|---|
-| `data.dir` | 설정 파일이 있는 폴더 |
+| candle data root | 설정 파일 옆 `data/` 폴더 |
 | `data.start` · `data.end` | 파일에 있는 날짜 구간 사용 |
 | `workspace.source` | 지원하는 유일한 값인 `external` |
 | `workspace.path` | 설정 파일이 있는 폴더 |
@@ -153,7 +153,7 @@ id는 스스로에서 메타데이터를 유도합니다. 그 외 — canonical�
 
 ## 입력 위치
 
-`data.dir`와 `workspace.path`는 설정 파일이 있는 폴더를 기준으로 읽습니다.
+`workspace.path`는 설정 파일이 있는 폴더를 기준으로 읽습니다. Candle data는 그 옆 `data/`를 기본으로 읽습니다.
 이번 실행에서 입력 위치만 바꾸려면 다음과 같이 넘기세요.
 
 ```bash

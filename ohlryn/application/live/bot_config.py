@@ -235,18 +235,26 @@ def load_bot_document(path: Path) -> dict[str, Any]:
 
 
 def load_live_document(path: Path) -> dict[str, Any]:
-    """Read one live document: which venue this bot reaches and how it runs.
+    """Refuse the removed sidecar authoring surface."""
 
-    The same two blocks a single-document bot states inline, in a file of their
-    own so that one strategy document can be deployed to several accounts
-    without being copied. It is closed to those blocks alone, so a live document
-    cannot quietly become a second place a strategy is written.
+    raise LiveConfigError(
+        "a live sidecar is no longer supported; put each strategy's live values "
+        "under its live block"
+    )
+
+
+def _load_legacy_deploy_live_document(path: Path) -> dict[str, Any]:
+    """Read the deploy manifest's temporary v1 sidecar until Q4.5-C.
+
+    The runtime authoring surface is already closed by ``load_live_document``.
+    Deployment planning still needs the old file's runtime and venue metadata
+    while its manifest schema is migrated in the next merge-gated phase.
     """
 
-    document = _read_document(path, "live config")
+    document = _read_document(path, "deploy live config")
     unknown = sorted(set(document) - _LIVE_DOCUMENT_FIELDS)
     if unknown:
-        raise LiveConfigError(f"unknown live config field: {unknown[0]}")
+        raise LiveConfigError(f"unknown deploy live config field: {unknown[0]}")
     return document
 
 
@@ -453,11 +461,14 @@ def read_strategy_execution_policy(
 ) -> LiveOrderPolicy | None:
     """Resolve one strategy's override over the bot default."""
 
-    if "execution_policy" not in entry:
+    live = entry.get("live", {})
+    if not isinstance(live, Mapping):
+        raise LiveConfigError(f"strategy {strategy_id!r} live must be an object")
+    if "execution_policy" not in live:
         return default
     return _read_execution_policy(
-        entry["execution_policy"],
-        label=f"strategy {strategy_id!r} execution_policy",
+        live["execution_policy"],
+        label=f"strategy {strategy_id!r} live execution_policy",
         require_orders=True,
     )
 

@@ -15,7 +15,7 @@
 | 특정 종목의 설정값 바꾸기 | `strategies[].pair_params` | [전략 필드](../backtest-config-reference.md) |
 | 전략마다 다른 자본 비중 주기 | `strategies[].capital_weight` | [전략 필드](../backtest-config-reference.md) |
 | 지정한 날짜에 설정값 바꾸기 | `strategies[].parameter_schedule` | [파라미터 스케줄](parameter-schedule.md) |
-| 날짜를 제한하거나 입력 폴더 바꾸기 | `data.start`, `data.end`, `data.dir`, `workspace.path` | [데이터·작업 폴더 필드](../backtest-config-reference.md) |
+| 날짜를 제한하거나 입력 폴더 바꾸기 | `data.start`, `data.end`, `--data`, `workspace.path` | [데이터·작업 폴더 필드](../backtest-config-reference.md) |
 
 해당하는 필요가 없으면 [백테스트 설정하기](configuration.md)의 기본값을 유지하세요.
 

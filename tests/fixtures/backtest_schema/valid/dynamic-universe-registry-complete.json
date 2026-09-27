@@ -20,12 +20,15 @@
     {
       "calendar": "always_open",
       "id": "demo",
-      "instrument_universe": {
-        "source": "exchange",
-        "quote": "USDT",
-        "contract": "perpetual",
-        "status": "trading",
-        "refresh_interval_seconds": 300
+      "instruments": ["BTC/USDT:USDT"],
+      "live": {
+        "instrument_universe": {
+          "source": "exchange",
+          "quote": "USDT",
+          "contract": "perpetual",
+          "status": "trading",
+          "refresh_interval_seconds": 300
+        }
       }
     }
   ]

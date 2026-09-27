@@ -242,6 +242,7 @@ def _resolved_expected_output(value: Mapping[str, object]) -> dict[str, object]:
     resolved_strategies = []
     for strategy in expected["strategies"]:
         strategy = dict(strategy)
+        strategy.pop("live", None)
         declared_instruments = strategy.pop("instruments")
         instrument_ids = []
         for instrument in declared_instruments:
@@ -416,7 +417,7 @@ def _project_raw_semantics_test_only(
     for name in sorted(direct_payload_fields & set(raw_input)):
         payload[name] = copy.deepcopy(raw_input[name])
     if "informative_timeframes" in raw_input:
-        payload["data_requirements"] = {
+        payload["live"] = {
             "informative_timeframes": copy.deepcopy(raw_input["informative_timeframes"])
         }
     if "custom_leverage" in raw_input:
@@ -1306,7 +1307,7 @@ def test_representable_raw_semantics_have_accurate_executable_targets() -> None:
     )
     assert semantics["informative_timeframes"]["disposition"] == "target-promotion"
     assert semantics["informative_timeframes"]["target"] == (
-        "strategy_records[].payload.data_requirements.informative_timeframes"
+        "strategy_records[].payload.live.informative_timeframes"
     )
     assert semantics["n_seconds_before_close"]["disposition"] == "private"
     assert semantics["param_schedule"]["disposition"] == "private"
@@ -1401,7 +1402,7 @@ def test_informative_timeframes_is_an_explicit_accepted_migration_divergence() -
         cases["base_envelope"], {"informative_timeframes": ["2h"]}, contract
     )
     output = _translate_test_only(envelope, contract)
-    assert output["strategies"][0]["data_requirements"] == {"informative_timeframes": ["2h"]}
+    assert output["strategies"][0]["live"] == {"informative_timeframes": ["2h"]}
 
 
 def test_open_profile_objects_and_strategy_payload_preserve_neutral_extensions() -> None:

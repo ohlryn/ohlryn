@@ -1,9 +1,9 @@
 """Compare a proposed live strategy with its published backtest settings.
 
 The order gate requires a manifest with a resolved spec. It compares source
-digest, parameters, instruments, data requirements, calendar and effective
-order policy. Components are also recomputed for inspection; no stored
-aggregate is attested here.
+digest, parameters, the fixed historical instruments, timeframe and calendar.
+Nested live settings are recomputed for inspection but are not backtest
+claims, so no stored aggregate or live-only value is attested here.
 
 Engine identity is always checked by package version, as before. A run
 produced inside a Q1 materialized capsule additionally carries a build
@@ -59,7 +59,7 @@ PERFORMED_CHECKS = (
     "if the run also carries a build attestation, this process's exact capsule "
     "digest, git commit and wheel additionally match it",
     "the strategy source resolves to the digest that run attested",
-    "resolved parameters, instruments, data requirements, calendar and order policy match",
+    "resolved parameters, historical instruments, timeframe and calendar match",
     "components and aggregate are recomputed for inspection, not compared to a stored aggregate",
 )
 
@@ -190,7 +190,7 @@ def _require_match(
             f"{fingerprints.source_only}; it changed after the run that verified it, so "
             "back-test what is about to trade and point verified_run at that"
         )
-    _require_resolved_config_match(manifest, shared, execution_policy)
+    _require_resolved_config_match(manifest, shared)
     logger.info(
         "strategy %s matches compared backtest settings (current semantic %s)",
         shared.strategy_id,
@@ -201,7 +201,6 @@ def _require_match(
 def _require_resolved_config_match(
     manifest: dict[str, Any],
     shared: SharedStrategyConfig,
-    execution_policy: LiveOrderPolicy | None,
 ) -> None:
     """Require the settings needed to compare research with the proposed live run."""
 
@@ -238,9 +237,12 @@ def _require_resolved_config_match(
             f"the verified run's strategy settings cannot be resolved: {exc}; "
             "back-test this bot document again"
         ) from exc
-    if previous.requirements != shared.requirements or previous.calendar != shared.calendar:
+    if (
+        previous.requirements.primary_timeframe != shared.requirements.primary_timeframe
+        or previous.calendar != shared.calendar
+    ):
         raise LiveVerificationError(
-            f"strategy {shared.strategy_id!r} data requirements or calendar differ "
+            f"strategy {shared.strategy_id!r} timeframe or calendar differ "
             "from the run that verified it; back-test this bot document again"
         )
     current: dict[str, Any] = {
@@ -259,62 +261,12 @@ def _require_resolved_config_match(
         "pair_params": ran.get("pair_params") or {},
         "parameter_schedule": ran.get("parameter_schedule"),
     }
-    if shared.instrument_universe is None:
-        current["instrument_ids"] = list(shared.instrument_ids)
-        attested["instrument_ids"] = list(previous.instrument_ids)
-    else:
-        universe = shared.instrument_universe
-        current["instrument_universe"] = {
-            "source": universe.source,
-            "quote": universe.quote,
-            "contract": universe.contract,
-            "status": universe.status,
-            "refresh_interval_seconds": universe.refresh_interval_seconds,
-        }
-        attested_universe = previous.instrument_universe
-        attested["instrument_universe"] = (
-            None
-            if attested_universe is None
-            else {
-                "source": attested_universe.source,
-                "quote": attested_universe.quote,
-                "contract": attested_universe.contract,
-                "status": attested_universe.status,
-                "refresh_interval_seconds": attested_universe.refresh_interval_seconds,
-            }
-        )
+    current["instrument_ids"] = list(shared.instrument_ids)
+    attested["instrument_ids"] = list(previous.instrument_ids)
     if _canonical(current) != _canonical(attested):
         raise LiveVerificationError(
             f"strategy {shared.strategy_id!r} resolved parameters or instruments differ "
             "from the run that verified it; back-test this bot document again"
-        )
-    if "execution_policy" in ran:
-        ran_execution = ran["execution_policy"]
-        if not isinstance(ran_execution, dict):
-            raise LiveVerificationError(
-                f"the run that verified strategy {shared.strategy_id!r} has an invalid "
-                "strategy execution policy"
-            )
-    else:
-        ran_execution = spec.get("execution_policy")
-    ran_orders = ran_execution.get("orders") if isinstance(ran_execution, dict) else None
-    current_orders = (
-        None
-        if execution_policy is None
-        else {
-            "order_type": execution_policy.order_type.value,
-            "timeout_seconds": execution_policy.timeout_seconds,
-            **(
-                {}
-                if execution_policy.time_in_force is None
-                else {"time_in_force": execution_policy.time_in_force.value}
-            ),
-        }
-    )
-    if _canonical(ran_orders) != _canonical(current_orders):
-        raise LiveVerificationError(
-            f"strategy {shared.strategy_id!r} live execution order policy differs from the "
-            "run that verified it; back-test this bot document again"
         )
 
 

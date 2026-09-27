@@ -41,12 +41,13 @@ def test_timeframe_history_budgets_survive_the_public_bot_loader(tmp_path: Path)
     """Primary and informative series keep their own availability requirement."""
 
     document = json.loads(_FIXTURE.read_text(encoding="utf-8"))
-    document["strategies"][0]["data_requirements"] = {
-        "primary_timeframe": "15m",
-        "informative_timeframes": ["1h", "4h", "1d"],
-        "required_history_bars": {"15m": 6000, "1h": 200, "4h": 150, "1d": 80},
-        "event_timing": "closed-candle-only",
-    }
+    document["strategies"][0]["timeframe"] = "15m"
+    document["strategies"][0]["live"].update(
+        {
+            "informative_timeframes": ["1h", "4h", "1d"],
+            "required_history_bars": {"15m": 6000, "1h": 200, "4h": 150, "1d": 80},
+        }
+    )
     config_path = tmp_path / "bot.json"
     config_path.write_text(json.dumps(document), encoding="utf-8")
 
@@ -98,12 +99,13 @@ def test_history_budget_maps_are_closed_over_the_declared_timeframes(
     """Missing and unrelated series fail while the document is loaded."""
 
     document = json.loads(_FIXTURE.read_text(encoding="utf-8"))
-    document["strategies"][0]["data_requirements"] = {
-        "primary_timeframe": "1h",
-        "informative_timeframes": ["4h"],
-        "required_history_bars": budgets,
-        "event_timing": "closed-candle-only",
-    }
+    document["strategies"][0]["timeframe"] = "1h"
+    document["strategies"][0]["live"].update(
+        {
+            "informative_timeframes": ["4h"],
+            "required_history_bars": budgets,
+        }
+    )
     config_path = tmp_path / "bot.json"
     config_path.write_text(json.dumps(document), encoding="utf-8")
 
@@ -117,12 +119,13 @@ def test_equivalent_timeframe_spellings_are_rejected_before_runtime(
     """Duration-keyed live loading cannot preserve two names for one series."""
 
     document = json.loads(_FIXTURE.read_text(encoding="utf-8"))
-    document["strategies"][0]["data_requirements"] = {
-        "primary_timeframe": "60m",
-        "informative_timeframes": ["1h"],
-        "required_history_bars": {"60m": 8, "1h": 2},
-        "event_timing": "closed-candle-only",
-    }
+    document["strategies"][0]["timeframe"] = "60m"
+    document["strategies"][0]["live"].update(
+        {
+            "informative_timeframes": ["1h"],
+            "required_history_bars": {"60m": 8, "1h": 2},
+        }
+    )
     config_path = tmp_path / "bot.json"
     config_path.write_text(json.dumps(document), encoding="utf-8")
 
@@ -294,7 +297,7 @@ async def test_mixed_policies_reach_distinct_strategy_orders_on_one_account(
     }
     for strategy in document["strategies"]:
         strategy["class_name"] = "MomentumStrategy"
-        strategy["data_requirements"]["required_history_bars"] = 20
+        strategy["live"]["required_history_bars"] = 20
         strategy["strategy_params"] = {"lookback": 20, "stake_amount": 100.0}
     config_path = tmp_path / "binance.json"
     config_path.write_text(json.dumps(document), encoding="utf-8")
@@ -356,14 +359,15 @@ async def test_runtime_loads_each_timeframe_at_its_declared_history_budget(
 
     document = json.loads(_FIXTURE.read_text(encoding="utf-8"))
     strategy = document["strategies"][0]
-    strategy.pop("instrument_universe")
+    strategy["live"].pop("instrument_universe")
     strategy["instruments"] = ["BTC/USDT:USDT"]
-    strategy["data_requirements"] = {
-        "primary_timeframe": "1h",
-        "informative_timeframes": ["4h"],
-        "required_history_bars": {"1h": 2, "4h": 8},
-        "event_timing": "closed-candle-only",
-    }
+    strategy["timeframe"] = "1h"
+    strategy["live"].update(
+        {
+            "informative_timeframes": ["4h"],
+            "required_history_bars": {"1h": 2, "4h": 8},
+        }
+    )
     config_path = tmp_path / "bot.json"
     config_path.write_text(json.dumps(document), encoding="utf-8")
     config = load_live_run_config(config_path)
@@ -1320,13 +1324,12 @@ def test_a_document_without_a_data_block_declares_no_store(tmp_path) -> None:
     from ohlryn.application.live.config import _candle_store
 
     assert _candle_store(None, tmp_path) is None
-    assert _candle_store({"exchange": "binance"}, tmp_path) is None
 
 
 def test_a_declared_store_resolves_beside_the_document(tmp_path) -> None:
     from ohlryn.application.live.config import _candle_store
 
-    store = _candle_store({"dir": "data", "exchange": "binance"}, tmp_path)
+    store = _candle_store({"exchange": "binance"}, tmp_path)
 
     assert store is not None
     assert store.directory == (tmp_path / "data").resolve()

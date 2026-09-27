@@ -1,13 +1,13 @@
 # 데이터 준비
 
-백테스트 전에 가격 파일을 `data.dir` 아래에 두세요. 종목과 시간 단위마다 파일 하나를
+백테스트 전에 가격 파일을 config 옆 `data/` 디렉터리 아래에 두세요. 종목과 시간 단위마다 파일 하나를
 사용합니다. 암호화폐는 **feather**, 주식은 **parquet** 형식입니다.
-`data.dir`에는 파일 하나의 경로가 아니라 폴더 경로를 적습니다.
+한 번의 실행에서는 `--data`로 그 디렉터리를 덮어쓸 수 있습니다.
 
 Ohlryn은 파일 경로로 어떤 데이터인지 알아냅니다. 행만으로는 종목을 구분할 수 없습니다.
 경로는 `data.exchange`, 등록된 종목 ID, 전략의 시간 단위를 합쳐 만듭니다.
 
-| 종목 | `data.dir` 아래의 경로 |
+| 종목 | data root 아래의 경로 |
 |---|---|
 | 현물 `DEMO/USDT` | `demo-venue/DEMO_USDT-1d.feather` |
 | 무기한 계약 `DEMOPERP/USDT:USDT` | `demo-venue/futures/DEMOPERP_USDT_USDT-1d-futures.feather` |

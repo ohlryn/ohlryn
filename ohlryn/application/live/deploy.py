@@ -301,7 +301,11 @@ def check_deployments(manifest: DeployManifest) -> list[str]:
     unreadable is the more useful answer.
     """
 
-    from ohlryn.application.live.bot_config import load_bot_document, load_live_document, read_venue
+    from ohlryn.application.live.bot_config import (
+        _load_legacy_deploy_live_document,
+        load_bot_document,
+        read_venue,
+    )
 
     findings: list[str] = []
     directories: dict[Path, str] = {}
@@ -313,7 +317,7 @@ def check_deployments(manifest: DeployManifest) -> list[str]:
         try:
             document = load_bot_document(bot.config)
             if bot.live is not None:
-                document = load_live_document(bot.live)
+                document = _load_legacy_deploy_live_document(bot.live)
             runtime = _object(document.get("runtime"), f"bots.{name} runtime")
             directory = _resolve(
                 (bot.live or bot.config).parent.resolve(),

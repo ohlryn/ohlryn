@@ -1,20 +1,12 @@
-"""What one live process is, read out of the documents that describe the bot.
+"""What one live process is, read out of its bot document.
 
 This reads the half a running process needs -- where its durable state lives,
 how often it wakes, which venue it reaches, whether order writes are open at
 all, and which strategies it drives.
 
-**One document or two.** The bot document holds what a backtest reads; a live
-document may hold what only a live run reads, so that *the file a strategy was
-verified against* is the file a live run is given. Their fields do not overlap,
-which is why the pair is read as a union rather than as an override: there is no
-rule about which one wins, because no field has two possible owners. Stating a
-live block in both is refused rather than resolved.
-
-**Each document resolves its own relative paths.** A live document sitting
-beside its deployment names ``runtime.directory`` relative to itself, not to
-wherever the strategy document happens to be checked out, so moving either file
-does not silently move the other's directories.
+Live-only strategy values live under each strategy's closed ``live`` block.
+There is no sidecar and therefore no merge or precedence rule. Relative paths
+resolve against the one document that owns them.
 
 Nothing here restates a strategy. A strategy written in two places is a strategy
 that can be written differently, and the difference arrives as a live run that
@@ -35,13 +27,11 @@ from ohlryn.application.live.bot_config import (
     RuntimeSettings,
     VenueSettings,
     load_bot_document,
-    load_live_document,
     read_account,
     read_execution_policy,
     read_runtime,
     read_strategy_execution_policy,
     read_venue,
-    require_no_live_blocks,
 )
 from ohlryn.application.live.errors import LiveConfigError
 from ohlryn.application.live.shared_config import SharedStrategyConfig, strategy_settings
@@ -55,8 +45,8 @@ class LiveRunConfig:
 
     schema_version: int
     config_path: Path
-    #: The live document this run was given, when it was given one. Kept so a
-    #: report can name both halves of what it assembled rather than one.
+    #: Kept temporarily for report compatibility; the single-document format
+    #: always resolves this to ``None``.
     live_path: Path | None
     workspace: Path | None
     account: AccountSettings
@@ -91,27 +81,26 @@ def load_live_run_config(
     runtime_directory: Path | None = None,
     workspace: Path | None = None,
 ) -> LiveRunConfig:
-    """Read the live half of one bot, resolving each document's paths against itself.
+    """Read one bot document and resolve its paths against the document.
 
     A document that names its inputs relatively is the same bot wherever it is
     checked out, so relative references resolve against the file rather than
-    against the working directory the command happened to start in. With a live
-    document that holds for both files independently.
+    against the working directory the command happened to start in.
     """
 
+    if live is not None:
+        raise LiveConfigError(
+            "a live sidecar is no longer supported; put each strategy's live values "
+            "under its live block"
+        )
     document = load_bot_document(path)
     root = path.parent.resolve()
-    if live is None:
-        live_document, live_root = document, root
-    else:
-        require_no_live_blocks(document)
-        live_document = load_live_document(live)
-        live_root = live.parent.resolve()
+    live_document, live_root = document, root
     execution_policy = read_execution_policy(document)
     return LiveRunConfig(
         schema_version=SCHEMA_VERSION,
         config_path=path.resolve(),
-        live_path=live.resolve() if live is not None else None,
+        live_path=None,
         workspace=_workspace(workspace, document.get("workspace"), root),
         account=read_account(document),
         runtime=read_runtime(live_document, live_root, runtime_directory),
@@ -130,35 +119,27 @@ def load_live_run_config(
 def _candle_store(declared: object, root: Path) -> LocalCandleStore | None:
     """The store the document declares, or ``None`` when it declares none.
 
-    The backtest half reads this block too, and refuses a field it does not
-    know. This reads the subset that says *where*, leaves the window to the
-    half that walks one, and resolves a relative directory against the document
-    for the same reason every other declared path resolves against it.
+    Both execution modes derive the location as ``<document root>/data`` and
+    derive the market type from the exchange. The window remains owned by the
+    backtest half that walks it.
     """
 
     if declared is None:
         return None
     if not isinstance(declared, dict):
         raise LiveConfigError("bot config data must be an object")
-    stated = declared.get("dir")
-    if stated is None:
-        return None
-    if type(stated) is not str or not stated.strip():
-        raise LiveConfigError("bot config data dir must be a non-empty string")
+    unknown = sorted(set(declared) - {"exchange", "start", "end"})
+    if unknown:
+        raise LiveConfigError(f"unknown bot config data field: {unknown[0]}")
     exchange = declared.get("exchange")
     if type(exchange) is not str or not exchange.strip():
         raise LiveConfigError("bot config data requires an exchange to read a store")
-    try:
-        market_type = MarketType(declared.get("market_type", MarketType.CRYPTO))
-    except ValueError as exc:
-        raise LiveConfigError(
-            f"bot config data market_type is not one this engine reads: {exc}"
-        ) from exc
-    candidate = Path(stated)
-    directory = candidate.resolve() if candidate.is_absolute() else (root / candidate).resolve()
+    exchange = exchange.strip()
+    market_type = MarketType.STOCK if exchange == "us" else MarketType.CRYPTO
+    directory = (root / "data").resolve()
     return LocalCandleStore(
         directory=directory,
-        exchange=exchange.strip(),
+        exchange=exchange,
         market_type=market_type,
     )
 

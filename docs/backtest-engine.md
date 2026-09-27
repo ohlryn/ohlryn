@@ -37,14 +37,14 @@ covers an instrument's overrides and each window of a parameter schedule.
 ## Local data and signal shape
 
 Candles are read from local tabular files: feather for a crypto venue, parquet
-for an equity one. A run points `data.dir` at a directory rather than at a file,
-because each file holds one instrument and one timeframe.
+for an equity one. The authored config's candle root is its sibling `data/`
+directory; `--data` may override it for one run.
 
 A tabular file stores rows only, so it declares neither instrument nor
 timeframe. Its path is that declaration, and the run's own values decide the
 path: `data.exchange` names the venue directory, the instrument registry names
 the instrument, and the strategy that trades it names the timeframe. The layout
-under `data.dir` is
+under that data root is
 
 | Instrument | Path |
 |---|---|

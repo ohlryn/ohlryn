@@ -84,7 +84,6 @@
     },
     "strategy": {
       "type": "object",
-      "required": ["id", "class_name"],
       "properties": {
         "id": {"$ref": "../../shared/v1/shared-contracts.schema.json#/$defs/stableId"},
         "class_name": {"$ref": "../../shared/v1/shared-contracts.schema.json#/$defs/nonBlankString"},
@@ -99,9 +98,7 @@
             ]
           }
         },
-        "instrument_universe": {"$ref": "#/$defs/instrumentUniverse"},
         "timeframe": {"$ref": "../../shared/v1/shared-contracts.schema.json#/$defs/timeframe"},
-        "data_requirements": {"$ref": "../../shared/v1/shared-contracts.schema.json#/$defs/strategyDataRequirements"},
         "strategy_params": {"type": "object"},
         "pair_params": {"type": "object", "additionalProperties": {"type": "object"}},
         "parameter_schedule": {
@@ -111,42 +108,9 @@
         },
         "capital_weight": {"type": "number", "exclusiveMinimum": 0},
         "calendar": {"$ref": "../../backtest/v1/common.schema.json#/$defs/calendar"},
-        "safety_limits": {"$ref": "../../shared/v1/shared-contracts.schema.json#/$defs/safetyLimits"},
-        "verified_run": {"$ref": "../../shared/v1/shared-contracts.schema.json#/$defs/nonBlankString"},
-        "stop_loss": {"$ref": "../../shared/v1/shared-contracts.schema.json#/$defs/protectivePlacement"},
-        "take_profit": {"$ref": "../../shared/v1/shared-contracts.schema.json#/$defs/protectivePlacement"},
-        "entry_lead_seconds": {"type": "number", "minimum": 0},
-        "execution_policy": {"$ref": "#/$defs/strategyExecutionPolicy"}
+        "live": {"$ref": "../../backtest/v1/common.schema.json#/$defs/strategyLive"}
       },
-      "anyOf": [
-        {"required": ["timeframe"]},
-        {"required": ["data_requirements"]}
-      ],
-      "oneOf": [
-        {"required": ["instruments"], "not": {"required": ["instrument_universe"]}},
-        {"required": ["instrument_universe"], "not": {"required": ["instruments"]}}
-      ],
-      "additionalProperties": false
-    },
-    "strategyExecutionPolicy": {
-      "type": "object",
-      "required": ["orders"],
-      "properties": {
-        "event_order": {"const": "candle_event_order_v1"},
-        "orders": {"$ref": "../../backtest/v1/common.schema.json#/$defs/orderPolicy"}
-      },
-      "additionalProperties": false
-    },
-    "instrumentUniverse": {
-      "type": "object",
-      "required": ["source", "quote", "contract", "status", "refresh_interval_seconds"],
-      "properties": {
-        "source": {"const": "exchange"},
-        "quote": {"$ref": "../../shared/v1/shared-contracts.schema.json#/$defs/nonBlankString"},
-        "contract": {"const": "perpetual"},
-        "status": {"const": "trading"},
-        "refresh_interval_seconds": {"type": "integer", "minimum": 1}
-      },
+      "required": ["id", "class_name", "instruments", "timeframe"],
       "additionalProperties": false
     },
     "inlineParameterWindow": {

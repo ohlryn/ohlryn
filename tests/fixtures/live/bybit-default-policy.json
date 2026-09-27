@@ -23,18 +23,17 @@
   },
   "mark_policy": {"policy": "position_worst"},
   "liquidation_policy": {"maintenance_margin_rate": 0.01},
-  "data": {"dir": "data", "exchange": "bybit", "market_type": "crypto"},
+  "data": {"exchange": "bybit"},
   "runtime": {"directory": "runtime", "orders": "disabled"},
   "strategies": [
     {
       "id": "momentum",
       "class_name": "MomentumStrategy",
       "instruments": ["BTC/USDT:USDT"],
-      "data_requirements": {
-        "primary_timeframe": "15m",
+      "timeframe": "15m",
+      "live": {
         "informative_timeframes": ["1h", "4h"],
-        "required_history_bars": {"15m": 640, "1h": 160, "4h": 40},
-        "event_timing": "closed-candle-only"
+        "required_history_bars": {"15m": 640, "1h": 160, "4h": 40}
       },
       "strategy_params": {},
       "capital_weight": 0.5,
@@ -44,11 +43,10 @@
       "id": "crossover",
       "class_name": "CrossoverStrategy",
       "instruments": ["PAXG/USDT:USDT"],
-      "data_requirements": {
-        "primary_timeframe": "1h",
+      "timeframe": "1h",
+      "live": {
         "informative_timeframes": [],
-        "required_history_bars": 200,
-        "event_timing": "closed-candle-only"
+        "required_history_bars": 200
       },
       "strategy_params": {},
       "capital_weight": 0.5,

@@ -89,7 +89,7 @@ provenance를 잇는 join key입니다. Engine은 각 전략이 선언한 instru
 | `instruments[].id` | 예 (완전한 형태) | 공백이 아닌 문자열; runtime에서 ID가 고유해야 함 | **실행 반영.** Strategy membership과 candle 조회 key |
 | `instruments[].currency` | 예 (완전한 형태) | 공백이 아닌 문자열 | **실행 반영.** `mark_policy.policy`가 `underlying_netting`일 때 position을 묶는 선언된 underlying이며 ID에서 추론하지 않습니다 |
 | `instruments[].settlement_currency` | 예 (완전한 형태) | 공백이 아닌 문자열 | **실행 반영.** Runtime이 FX conversion을 적용하지 않으므로 실행 가능한 engine에서는 `account.settlement_currency`와 같아야 합니다 |
-| `instruments[].type` | 예 (완전한 형태) | `spot`, `perpetual`, `synthetic` | **검증·기록만.** 어휘는 닫혀 있지만 engine은 이 field로 분기하지 않습니다. Funding은 instrument ID의 `:` suffix를 따르고 storage 동작은 `data.market_type`을 따릅니다 |
+| `instruments[].type` | 예 (완전한 형태) | `spot`, `perpetual`, `synthetic` | **검증·기록만.** 어휘는 닫혀 있지만 engine은 이 field로 분기하지 않습니다. Funding은 instrument ID의 `:` suffix를 따르고 storage 동작은 `data.exchange`에서 유도합니다 |
 | `instruments[].multiplier` | 아니요 | 유한한 수 `> 0` 또는 `null` | **선언 시 실행 반영.** 계약 하나가 나타내는 base 단위 수입니다. Quantity는 계약 수이고 notional은 `price × quantity × multiplier`이며 stake sizing은 quantity를 multiplier로 나눕니다. 생략/`null`이면 선언된 contract convention이 없으며 산술에는 contract size `1`을 사용합니다 |
 
 Tick size, quantity step, minimum quantity, minimum notional은 v1 backtest-config field가
@@ -128,15 +128,16 @@ Rate는 소수 비율입니다. `0.0006`은 6 bp입니다. 비활성 component�
 
 ## Data
 
-Schema는 의도적으로 `data`를 열어 두지만 현재 runtime은 이 표 밖의 field를 모두 거부합니다.
+작성하는 `data` 블록은 source와 선택적 window만 이름 붙입니다. 저장 위치와 market type은 Ohlryn이 유도합니다.
 
 | Field | 필수 | 허용값 | Runtime 지원과 의미 |
 |---|---:|---|---|
-| `data.dir` | 아니요 | 공백이 아닌 path 문자열 | **실행 반영.** Candle root이며 기본값은 config 디렉터리입니다. `--data`가 덮어씁니다 |
 | `data.exchange` | 실제 실행에서는 예 | 공백이 아닌 문자열 | **실행 반영.** Candle file을 찾는 venue 경로 조각 |
-| `data.market_type` | 실제 실행에서는 예 | `crypto` 또는 `stock`; legacy alias `stocks`도 허용 | **실행 반영.** 저장 layout과 stock/crypto position sizing 동작 선택 |
 | `data.start` | 아니요 | `Z`로 끝나는 ISO-8601 UTC 문자열 | **실행 반영.** Inclusive run 시작점. 생략하면 파일 범위에서 유도합니다 |
 | `data.end` | 아니요 | `Z`로 끝나는 ISO-8601 UTC 문자열 | **실행 반영.** Inclusive run 종료점. 생략하면 파일 범위에서 유도하며 `start`보다 뒤여야 합니다 |
+
+Candle은 `<config 디렉터리>/data`에서 읽습니다. `exchange`가 `us`이면 `stock`, 그 외에는
+`crypto` market type을 유도합니다. 작성된 `dir`와 `market_type` field는 거절합니다.
 
 설정 timeframe은 resample하지 않습니다. 일치하는 저장 frame이 있어야 합니다.
 [데이터 준비](guide/data.md)를 참고하세요.

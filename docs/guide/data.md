@@ -1,14 +1,14 @@
 # Preparing data
 
-Before a backtest, put price files under `data.dir`. Use one file per instrument
-and timeframe: **feather for crypto, parquet for equities**. `data.dir` must
-point to a folder, not an individual file.
+Before a backtest, put price files under the config's sibling `data/` directory.
+Use one file per instrument and timeframe: **feather for crypto, parquet for
+equities**. `--data` may override that directory for one run.
 
 Ohlryn uses the file path to identify the data. The rows alone do not identify
 the instrument. The path combines `data.exchange`, the registered instrument ID,
 and the strategy's timeframe:
 
-| Instrument | Path under `data.dir` |
+| Instrument | Path under the data root |
 |---|---|
 | spot `DEMO/USDT` | `demo-venue/DEMO_USDT-1d.feather` |
 | perpetual `DEMOPERP/USDT:USDT` | `demo-venue/futures/DEMOPERP_USDT_USDT-1d-futures.feather` |

@@ -26,7 +26,7 @@ sets the simulation's starting capital. The starter leaves orders disabled.
 Add the reviewed backtest path to the strategy entry in `strategies`:
 
 ```json
-{"verified_run": "../../reports/runs/first-backtest"}
+{"live": {"verified_run": "../../reports/runs/first-backtest"}}
 ```
 
 Paths are relative to the bot file. This path therefore points at the result

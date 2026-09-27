@@ -62,12 +62,6 @@ PROTECTIVE_PLACEMENTS = ("local", "venue", "both")
 CLOSED_CANDLE_ONLY = "closed-candle-only"
 
 _TIMEFRAME = re.compile(r"^[1-9][0-9]*[smhdw]$")
-_DATA_FIELDS = frozenset(
-    {"primary_timeframe", "informative_timeframes", "required_history_bars", "event_timing"}
-)
-#: What a document has to answer. The other two are still accepted -- a stated
-#: ``event_timing`` is held to the one value there is -- but not demanded.
-_REQUIRED_DATA_FIELDS = frozenset({"primary_timeframe", "required_history_bars"})
 _SAFETY_FIELDS = frozenset({"max_notional", "max_open_positions"})
 _UNIVERSE_FIELDS = frozenset({"source", "quote", "contract", "status", "refresh_interval_seconds"})
 _UNIVERSE_SOURCES = ("exchange",)
@@ -236,14 +230,20 @@ _ENTRY_FIELDS = frozenset(
         "id",
         "class_name",
         "instruments",
-        "instrument_universe",
         "timeframe",
-        "data_requirements",
         "strategy_params",
         "pair_params",
         "capital_weight",
         "parameter_schedule",
         "calendar",
+        "live",
+    }
+)
+_LIVE_FIELDS = frozenset(
+    {
+        "informative_timeframes",
+        "required_history_bars",
+        "instrument_universe",
         "safety_limits",
         "verified_run",
         "stop_loss",
@@ -293,11 +293,15 @@ def strategy_settings(
             "instruments directly under its own instruments field"
         )
     _closed(entry, _MANIFEST_ENTRY_FIELDS if manifest else _ENTRY_FIELDS, label)
+    live = _object(entry.get("live", {}), f"{label} live")
+    _closed(live, _LIVE_FIELDS, f"{label} live")
     execution = _object(document.get("execution_policy", {}), "bot config execution_policy")
 
     def stated(name: str, fallback: object = None) -> object:
         """This strategy's own value, or the document's, or nothing."""
 
+        if name in _LIVE_FIELDS and name in live:
+            return live[name]
         if name in entry:
             return entry[name]
         if name in execution:
@@ -309,17 +313,15 @@ def strategy_settings(
     # one would be two places to write it.
     calendar = _calendar(entry.get("calendar"), label)
 
-    requirements = _entry_requirements(entry, label)
+    requirements = _entry_requirements(entry, live, label)
     instrument_ids = (
         _manifest_instrument_ids(entry.get("instrument_ids"), label)
         if manifest
         else _instruments(entry.get("instruments"), label, required=False)
     )
-    instrument_universe = _instrument_universe(entry.get("instrument_universe"), label)
-    if bool(instrument_ids) == (instrument_universe is not None):
-        raise LiveConfigError(
-            f"{label} must state exactly one of instrument_ids or instrument_universe"
-        )
+    instrument_universe = _instrument_universe(live.get("instrument_universe"), label)
+    if not instrument_ids:
+        raise LiveConfigError(f"{label} must state instruments")
     return SharedStrategyConfig(
         path=config_path,
         strategy_id=strategy_id,
@@ -339,8 +341,8 @@ def strategy_settings(
             stated("entry_lead_seconds"), label, requirements.primary_timeframe
         ),
         capital_weight=_capital_weight(entry.get("capital_weight"), label),
-        safety_limits=_safety_limits(entry.get("safety_limits"), label),
-        verified_run=_verified_run(entry.get("verified_run"), label, root),
+        safety_limits=_safety_limits(live.get("safety_limits"), label),
+        verified_run=_verified_run(live.get("verified_run"), label, root),
         execution_policy=execution_policy,
     )
 
@@ -421,31 +423,33 @@ def _instrument_universe(value: object, label: str) -> InstrumentUniverse | None
     )
 
 
-def _entry_requirements(entry: Mapping[str, Any], label: str) -> StrategyDataRequirements:
+def _entry_requirements(
+    entry: Mapping[str, Any], live: Mapping[str, Any], label: str
+) -> StrategyDataRequirements:
     """What candles this strategy needs, however the entry chose to say it.
 
-    ``timeframe`` alone is what a backtest has always written and is enough for
-    one: a simulation holds the whole series, so a history depth is a number it
-    can always satisfy. A live run cannot, so a strategy that will be deployed
-    states ``data_requirements`` and gets told how many bars it is waiting for.
+    ``timeframe`` is shared with backtesting. Informative series and the amount
+    of closed history to retain are live-only acquisition concerns, so they
+    live in the nested block and never enter a backtest spec fingerprint.
     """
 
-    declared = entry.get("data_requirements")
-    stated = entry.get("timeframe")
-    if declared is not None and stated is not None:
-        primary = declared.get("primary_timeframe") if isinstance(declared, Mapping) else None
-        if primary is not None and primary != stated:
-            # One fact, two spellings, and the two modes read them in opposite
-            # order. Refused rather than resolved, because whichever this run
-            # picked, the run that verified it may have picked the other.
-            raise LiveConfigError(
-                f"{label} states timeframe {stated!r} and data_requirements."
-                f"primary_timeframe {primary!r}; they name one candle, so state it once"
-            )
-    if declared is not None:
-        return _requirements(declared, label)
-    timeframe = _text(stated, f"{label} timeframe")
-    return StrategyDataRequirements(primary_timeframe=timeframe)
+    primary = _timeframe(entry.get("timeframe"), f"{label} timeframe")
+    informative = live.get("informative_timeframes", [])
+    if not isinstance(informative, list):
+        raise LiveConfigError(f"{label} live informative_timeframes must be an array")
+    informative_timeframes = tuple(
+        _timeframe(value, f"{label} live informative_timeframes") for value in informative
+    )
+    bars = _history_bars(
+        live.get("required_history_bars", 0),
+        (primary, *informative_timeframes),
+        f"{label} live required_history_bars",
+    )
+    return StrategyDataRequirements(
+        primary_timeframe=primary,
+        informative_timeframes=informative_timeframes,
+        required_history_bars=bars,
+    )
 
 
 def _capital_weight(value: object, label: str) -> float:
@@ -478,43 +482,6 @@ def _calendar(value: object, label: str) -> TradingCalendar:
         return get_calendar(declared)
     except (ValueError, LookupError) as exc:
         raise LiveConfigError(f"{label} calendar cannot be resolved: {exc}") from exc
-
-
-def _requirements(value: object, label: str) -> StrategyDataRequirements:
-    requirements = _object(value, f"{label} data_requirements")
-    _closed(requirements, _DATA_FIELDS, f"{label} data_requirements")
-    # Only what a document can actually answer differently. ``event_timing`` has
-    # one legal value and no second reading, and a strategy that reads no other
-    # timeframe has nothing to list -- requiring either made an author type a
-    # value that could not vary.
-    missing = sorted(_REQUIRED_DATA_FIELDS - set(requirements))
-    if missing:
-        raise LiveConfigError(f"{label} data_requirements requires {missing[0]}")
-    informative = requirements.get("informative_timeframes", [])
-    if not isinstance(informative, list):
-        raise LiveConfigError(f"{label} data_requirements informative_timeframes must be an array")
-    primary = _timeframe(
-        requirements["primary_timeframe"], f"{label} data_requirements primary_timeframe"
-    )
-    informative_timeframes = tuple(
-        _timeframe(entry, f"{label} data_requirements informative_timeframes")
-        for entry in informative
-    )
-    bars = _history_bars(
-        requirements["required_history_bars"],
-        (primary, *informative_timeframes),
-        f"{label} data_requirements required_history_bars",
-    )
-    if requirements.get("event_timing", CLOSED_CANDLE_ONLY) != CLOSED_CANDLE_ONLY:
-        raise LiveConfigError(
-            f"{label} data_requirements event_timing must be {CLOSED_CANDLE_ONLY!r}"
-        )
-    return StrategyDataRequirements(
-        primary_timeframe=primary,
-        informative_timeframes=informative_timeframes,
-        required_history_bars=bars,
-        event_timing=CLOSED_CANDLE_ONLY,
-    )
 
 
 def _history_bars(

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://ohlryn.github.io/ohlryn/schemas/live/v1/strategy-config.schema.json",
   "title": "Ohlryn strategy config v1",
-  "description": "The half of one bot a backtest reads, when the live half is stated in a live config beside it: the market simulated and every strategy driven. The same document a backtest is given, which is the point -- the file verified is the file deployed. The live blocks are refused here rather than ignored, so a field stated in both files is a refusal instead of a rule about which one wins.",
+  "description": "One repository strategy document shared by backtest, data acquisition, and deployment. Live-only values live under each strategy's closed live block; no sidecar restates them.",
   "allOf": [
     {
       "$ref": "../../backtest/v1/common.schema.json#/$defs/profileFields"

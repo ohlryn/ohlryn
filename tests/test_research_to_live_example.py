@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import shutil
 import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
@@ -12,7 +13,6 @@ from pathlib import Path
 import pytest
 
 from ohlryn.application.live.config import load_live_run_config
-from ohlryn.application.live.errors import LiveVerificationError
 from ohlryn.application.live.trade_store import SqliteTradeStore
 from ohlryn.application.live.verified import require_verified
 from ohlryn.backtest import ArtifactReader
@@ -50,14 +50,15 @@ def test_research_publishes_the_training_winner_and_keeps_orders_disabled(
     require_verified(config.strategies, config.workspace, config.execution_policy)
 
 
-def test_published_run_refuses_changed_live_history(research_output: Path, tmp_path: Path) -> None:
+def test_published_run_does_not_attest_changed_live_history(
+    research_output: Path, tmp_path: Path
+) -> None:
     document = json.loads((research_output / "bot.json").read_text())
-    document["strategies"][0]["data_requirements"]["required_history_bars"] = 400
+    document["strategies"][0]["live"]["required_history_bars"] = 400
     path = tmp_path / "changed.json"
     path.write_text(json.dumps(document))
     config = load_live_run_config(path)
-    with pytest.raises(LiveVerificationError, match="data requirements or calendar"):
-        require_verified(config.strategies, config.workspace, config.execution_policy)
+    require_verified(config.strategies, config.workspace, config.execution_policy)
 
 
 def test_research_can_use_supplied_local_data(research_output: Path, tmp_path: Path) -> None:
@@ -65,6 +66,7 @@ def test_research_can_use_supplied_local_data(research_output: Path, tmp_path: P
     document["data"].update(start="2026-01-01T00:00:00Z", end="2026-03-15T00:00:00Z")
     source = tmp_path / "source.json"
     source.write_text(json.dumps(document))
+    shutil.copytree(research_output / "data", tmp_path / "data")
     output = tmp_path / "local-data-research"
     subprocess.run(
         [
@@ -80,8 +82,8 @@ def test_research_can_use_supplied_local_data(research_output: Path, tmp_path: P
         text=True,
     )
     prepared = json.loads((output / "bot.json").read_text())
-    assert prepared["data"]["dir"] == document["data"]["dir"]
-    assert not (output / "data").exists()
+    assert "dir" not in prepared["data"]
+    assert (output / "data").is_dir()
     assert prepared["runtime"]["orders"] == "disabled"
     assert json.loads((output / "decision.json").read_text())["status"] == "research-only"
 

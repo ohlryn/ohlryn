@@ -48,7 +48,7 @@
       "surface": "complete",
       "schema_valid": true,
       "runtime_valid": true,
-      "reason": "A document whose only strategy declares instrument_universe has no strategy-level instruments; the run-level instruments field seeds the registry that selector resolves against."
+      "reason": "The strategy keeps its historical instrument snapshot while live.instrument_universe selects the venue catalog only for deployment."
     },
     {
       "file": "boundary/document-registry-conflicts-strategy-instrument-complete.json",

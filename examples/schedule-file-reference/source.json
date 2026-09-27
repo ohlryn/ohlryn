@@ -20,9 +20,7 @@
   "mark_policy": "position_worst",
   "liquidation_policy": 0.005,
   "data": {
-    "dir": "../guide-walkthrough/data",
-    "exchange": "demo-venue",
-    "market_type": "crypto"
+    "exchange": "demo-venue"
   },
   "workspace": {
     "source": "external",

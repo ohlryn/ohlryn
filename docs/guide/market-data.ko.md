@@ -46,7 +46,7 @@ ohlryn download --source binance --pair BTC/USDT:USDT --timeframe 1h --start 202
 종료 코드 `0`이면 요청한 구간이 모두 있다는 뜻입니다.
 누락이나 오류를 보고했다면 파일을 사용하기 전에 내용을 확인하세요.
 
-시작 설정의 `data.dir`은 이 폴더를, `data.exchange`는 `binance`를 가리킵니다.
+시작 설정은 그 옆 `data/` 폴더를 읽고 `data.exchange`를 `binance`로 설정합니다.
 
 Bybit 데이터를 쓰려면 다음 명령으로 받습니다.
 

@@ -93,7 +93,7 @@ declaration resolves to identical metadata.
 | `instruments[].id` | yes (full form) | non-blank string; IDs must be unique at runtime | **Executed.** Strategy membership and candle lookup key |
 | `instruments[].currency` | yes (full form) | non-blank string | **Executed.** Declared underlying used to group positions when `mark_policy.policy` is `underlying_netting`; it is not inferred from the ID |
 | `instruments[].settlement_currency` | yes (full form) | non-blank string | **Executed.** Must match `account.settlement_currency` for a runnable engine because the runtime applies no FX conversion |
-| `instruments[].type` | yes (full form) | `spot`, `perpetual`, or `synthetic` | **Validated / recorded.** The vocabulary is closed, but the engine does not branch on this field. Funding follows the `:` suffix in the instrument ID and storage behavior follows `data.market_type` |
+| `instruments[].type` | yes (full form) | `spot`, `perpetual`, or `synthetic` | **Validated / recorded.** The vocabulary is closed, but the engine does not branch on this field. Funding follows the `:` suffix in the instrument ID and storage behavior is derived from `data.exchange` |
 | `instruments[].multiplier` | no | finite number `> 0` or `null` | **Executed when declared.** Base units represented by one contract. Quantity is contracts and notional is `price × quantity × multiplier`; stake sizing divides quantity by the multiplier. Omitted/`null` means no declared contract convention, so arithmetic uses a contract size of `1` |
 
 Tick size, quantity step, minimum quantity, and minimum notional are not v1
@@ -133,16 +133,18 @@ in [Trading calendar](trading-calendar.md).
 
 ## Data
 
-The schema intentionally leaves `data` open, but the current runtime refuses
-every field outside this table.
+The authored `data` block names the source and optional window. Ohlryn derives
+the storage location and market type instead of accepting duplicate settings.
 
 | Field | Required | Accepted value | Runtime status and meaning |
 |---|---:|---|---|
-| `data.dir` | no | non-blank path string | **Executed.** Candle root; defaults to the config directory. `--data` overrides it |
 | `data.exchange` | yes in practice | non-blank string | **Executed.** Venue segment used to locate candle files |
-| `data.market_type` | yes in practice | `crypto` or `stock`; legacy alias `stocks` is also accepted | **Executed.** Selects storage layout and stock-versus-crypto position sizing behavior |
 | `data.start` | no | ISO-8601 UTC string ending in `Z` | **Executed.** Inclusive run start. If omitted, derived from available files |
 | `data.end` | no | ISO-8601 UTC string ending in `Z` | **Executed.** Inclusive run end. If omitted, derived from available files; it must be after `start` |
+
+Candles are read from `<config directory>/data`. Exchange `us` derives the
+`stock` market type; every other exchange derives `crypto`. Authored `dir` and
+`market_type` fields are rejected.
 
 The configured timeframe is not resampled. A matching stored frame must exist;
 see [Preparing data](guide/data.md).

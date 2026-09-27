@@ -1,0 +1,143 @@
+"""The repository strategy document shared by research and deployment."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pandas as pd
+import pytest
+from _bot_configs import bot, write_bot
+
+from ohlryn.application.live.config import load_live_run_config
+from ohlryn.application.live.errors import LiveConfigError
+from ohlryn.backtest.engine.assembly import build_engine
+from ohlryn.backtest.spec import BacktestSpec
+from ohlryn.config import SpecValidationError, load_backtest_spec, parse_jsonc
+
+_EXAMPLE = Path(__file__).parents[1] / "examples" / "engine-backtest"
+
+
+def _converted_example() -> dict[str, object]:
+    document = parse_jsonc((_EXAMPLE / "config.jsonc").read_text(encoding="utf-8"))
+    assert isinstance(document, dict)
+    data = document["data"]
+    assert isinstance(data, dict)
+    data.pop("dir", None)
+    data.pop("market_type", None)
+    strategy = document["strategies"][0]
+    strategy["live"] = {
+        "informative_timeframes": ["4h"],
+        "required_history_bars": {"1h": 200, "4h": 50},
+        "stop_loss": "local",
+        "take_profit": "local",
+        "entry_lead_seconds": 7,
+    }
+    return document
+
+
+def _new_bot_document() -> dict[str, object]:
+    document = bot()
+    document["data"] = {"exchange": "demo"}
+    strategy = document["strategies"][0]
+    strategy["live"] = {
+        "informative_timeframes": ["4h"],
+        "required_history_bars": {"1h": 200, "4h": 50},
+        "stop_loss": "venue",
+        "take_profit": "both",
+        "entry_lead_seconds": 7,
+    }
+    return document
+
+
+def test_new_strategy_document_preserves_the_verified_backtest() -> None:
+    """Moving operational fields must not invalidate or change the verified run."""
+
+    manifest = json.loads((_EXAMPLE / "expected" / "manifest.json").read_text(encoding="utf-8"))
+    previous = BacktestSpec(**manifest["spec"])
+    converted = load_backtest_spec(json.dumps(_converted_example()))
+
+    assert converted.fingerprint() == manifest["spec_fingerprint"]
+
+    previous_trades, previous_equity = build_engine(previous, config_root=_EXAMPLE).run()
+    converted_trades, converted_equity = build_engine(converted, config_root=_EXAMPLE).run()
+    assert converted_trades == previous_trades
+    pd.testing.assert_frame_equal(converted_equity, previous_equity)
+
+
+def test_live_run_reads_the_nested_live_block_and_root_data_store(tmp_path: Path) -> None:
+    config = load_live_run_config(write_bot(tmp_path, _new_bot_document()))
+
+    strategy = config.strategies[0]
+    assert strategy.requirements.primary_timeframe == "1h"
+    assert strategy.requirements.informative_timeframes == ("4h",)
+    assert strategy.requirements.required_history_bars == {"1h": 200, "4h": 50}
+    assert strategy.stop_loss_placement == "venue"
+    assert strategy.take_profit_placement == "both"
+    assert strategy.entry_lead_seconds == 7
+    assert config.candle_store is not None
+    assert config.candle_store.directory == (tmp_path / "data").resolve()
+    assert config.candle_store.market_type.value == "crypto"
+
+
+def test_live_run_refuses_a_live_sidecar(tmp_path: Path) -> None:
+    strategy = write_bot(tmp_path, _new_bot_document())
+    sidecar = tmp_path / "strategy.live.json"
+    sidecar.write_text("{}", encoding="utf-8")
+
+    with pytest.raises(LiveConfigError, match="live sidecar is no longer supported"):
+        load_live_run_config(strategy, live=sidecar)
+
+
+@pytest.mark.parametrize("field", ["dir", "market_type"])
+def test_strategy_document_refuses_data_values_owned_by_ohlryn(field: str) -> None:
+    document = _converted_example()
+    document["data"][field] = "somewhere"
+
+    with pytest.raises(SpecValidationError, match=rf"unknown data field: {field}"):
+        load_backtest_spec(json.dumps(document))
+
+
+def test_strategy_document_refuses_unknown_live_fields() -> None:
+    document = _converted_example()
+    document["strategies"][0]["live"]["entry_lead_second"] = 7
+
+    with pytest.raises(
+        SpecValidationError,
+        match="unknown strategies item live field: entry_lead_second",
+    ):
+        load_backtest_spec(json.dumps(document))
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "data_requirements",
+        "informative_timeframes",
+        "required_history_bars",
+        "instrument_universe",
+        "safety_limits",
+        "verified_run",
+        "stop_loss",
+        "take_profit",
+        "entry_lead_seconds",
+        "execution_policy",
+    ],
+)
+def test_strategy_document_refuses_old_flat_live_fields(field: str) -> None:
+    document = _converted_example()
+    document["strategies"][0][field] = {}
+
+    with pytest.raises(SpecValidationError, match=rf"unknown strategies item field: {field}"):
+        load_backtest_spec(json.dumps(document))
+
+
+def test_data_market_type_is_derived_from_exchange() -> None:
+    document = _converted_example()
+    document["data"]["exchange"] = " us "
+
+    spec = load_backtest_spec(json.dumps(document))
+
+    assert spec.data["dir"] == "data"
+    assert spec.data["exchange"] == "us"
+    assert spec.data["market_type"] == "stock"

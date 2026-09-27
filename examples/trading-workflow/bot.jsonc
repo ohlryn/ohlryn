@@ -33,11 +33,7 @@
   },
   "mark_policy": "position_worst",
   "liquidation_policy": 0.005,
-  "data": {
-    "dir": "../../data",
-    "exchange": "binance",
-    "market_type": "crypto"
-  },
+  "data": {"exchange": "binance"},
   "runtime": {
     "directory": "runtime",
     "tick_interval_seconds": 1,
@@ -49,11 +45,9 @@
       "id": "momentum-btc",
       "class_name": "MomentumStrategy",
       "instruments": ["BTC/USDT:USDT"],
-      "data_requirements": {
-        "primary_timeframe": "1h",
+      "live": {
         "informative_timeframes": [],
-        "required_history_bars": 200,
-        "event_timing": "closed-candle-only"
+        "required_history_bars": 200
       },
       "calendar": "always_open",
       "strategy_params": {
