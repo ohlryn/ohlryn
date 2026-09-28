@@ -178,6 +178,11 @@ class _Working:
 #: counts as a change and the parameters are put in effect rather than assumed.
 _NO_INTERVAL_YET = -4
 
+#: How far, as a fraction of its tagged level price, a ledger fill may sit from
+#: that level and still be read as it. Above a venue's tick rounding (0.01% on
+#: a 0.25 price with a 0.0001 tick), well below the spacing between two levels.
+_GRID_FILL_TICK_TOLERANCE = 0.001
+
 _ENTRY_LONG = "el"
 _ENTRY_SHORT = "es"
 _EXIT = "x"
@@ -3727,8 +3732,16 @@ def _grid_entry_from_order(order: ExecutionOrderSnapshot | TradeOrder) -> GridEn
         return None
     try:
         level = int(pieces[0])
-        price = float(order.price)
-        if f"{price:.10g}" != pieces[2]:
+        price = float(pieces[2])
+        # A resting order keeps the price it was asked for, so it must equal the
+        # tag. A ledger fill records the price it filled at, which the venue
+        # rounded to its tick; the tag still names the level it was placed for.
+        # Accept that rounding, never a fill that landed somewhere else.
+        actual = float(order.price)
+        if isinstance(order, TradeOrder):
+            if abs(actual - price) > price * _GRID_FILL_TICK_TOLERANCE:
+                return None
+        elif f"{actual:.10g}" != pieces[2]:
             return None
         stake = getattr(order, "stake_amount", None)
         if stake is None:

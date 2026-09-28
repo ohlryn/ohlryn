@@ -2770,6 +2770,65 @@ async def test_a_legacy_held_grid_is_migrated_from_its_orders_before_deciding(
     assert first_level["attempt_client_ids"] == [first.client_order_id]
 
 
+async def _legacy_grid_filled_at(fill_price: float) -> tuple[tuple, dict | None, str]:
+    """Migrate a pre-ladder-record grid whose first level filled at ``fill_price``."""
+
+    strategy_id = "grid"
+    store = MemoryTradeStore()
+    original = [_level(1, 90.0), _level(2, 80.0)]
+    submitted, book = await _tick_ladder(original, strategy_id=strategy_id, store=store)
+    book.rest(submitted)
+    store.values.clear()  # A runtime created before ladder records existed.
+    first = next(command.intent for command in submitted if command.intent.price == 90.0)
+    await LivePositionLedger(store).apply_fill(
+        pair=PAIR,
+        strategy_id=strategy_id,
+        side=OrderSide.BUY,
+        quantity=1.0,
+        price=fill_price,
+        at=EPOCH,
+        order_id="legacy-grid-fill",
+        client_order_id=first.client_order_id,
+        tag=first.tag,
+    )
+    book.terminal(first.client_order_id, ExecutionStatus.FILLED, cumulative_filled_quantity=1.0)
+    # After a restart the filled order is gone from the book: only the ledger's
+    # fill, at the price it actually filled at, still says which level it was.
+    book.retire(first.client_order_id)
+
+    commands, _ = await _tick_ladder(
+        [_level(1, 85.0), _level(2, 75.0)], book=book, strategy_id=strategy_id, store=store
+    )
+    return commands, await store.get_kv(f"grid_ladder:{strategy_id}:{PAIR}"), first.tag
+
+
+async def test_a_legacy_held_grid_migrates_a_fill_the_venue_rounded_to_its_tick() -> None:
+    """Found cutting a real bot over: a level priced 0.246075 filled at 0.2461.
+
+    A resting order keeps the price it was asked for, but the ledger records the
+    price it filled at, rounded to the venue's tick. Requiring the two to be
+    equal dropped every such fill, the ladder came up short, and the strategy
+    blocked all new grid exposure for that symbol on every restart.
+    """
+
+    commands, record, tag = await _legacy_grid_filled_at(90.03)
+
+    assert commands == ()
+    assert record is not None
+    assert [level["price"] for level in record["levels"]] == [90.0, 80.0]
+    assert tag.endswith(":90")
+
+
+async def test_a_legacy_fill_far_from_its_tagged_level_still_blocks_the_migration(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    commands, record, _tag = await _legacy_grid_filled_at(92.0)
+
+    assert commands == ()
+    assert record is None
+    assert "cannot reconstruct the complete original grid ladder" in caplog.text
+
+
 async def test_a_legacy_flat_waiting_grid_is_migrated_without_order_changes() -> None:
     store = MemoryTradeStore()
     original = [_level(1, 90.0), _level(2, 80.0)]
