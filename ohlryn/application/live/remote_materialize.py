@@ -445,6 +445,17 @@ def parse_materialize_result(stdout: str) -> dict:
     return result
 
 
+def verified_run_directory(managed_root: PurePosixPath, candidate_digest: str) -> PurePosixPath:
+    """Where a deployed candidate's verification run manifest lives on its host.
+
+    Named by candidate digest, like ``candidates/``: the run belongs to the
+    candidate that sealed it, and a unit rolled back to a retained candidate
+    points at that candidate's own run.
+    """
+
+    return managed_root / "verified" / candidate_digest
+
+
 def release_python(managed_root: PurePosixPath, capsule_digest: str) -> PurePosixPath:
     """Where a materialized release's own isolated interpreter will live.
 

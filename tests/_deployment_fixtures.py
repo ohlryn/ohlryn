@@ -32,6 +32,16 @@ def commit(root):
     return run("git", "-C", root, "rev-parse", "HEAD")
 
 
+def verification_run(directory):
+    """A run directory holding only the manifest the order gate reads, and its
+    ``run_files`` as a sealed candidate attests them."""
+
+    directory.mkdir(parents=True)
+    (directory / "manifest.json").write_text('{"run": "fixture"}\n', encoding="utf-8")
+    digest = hashlib.sha256((directory / "manifest.json").read_bytes()).hexdigest()
+    return directory, {"manifest.json": digest}
+
+
 def wheel(
     root: Path, label="first", *, name="ohlryn", version="0.0.1a0", requires_python=">=3.12"
 ) -> Path:

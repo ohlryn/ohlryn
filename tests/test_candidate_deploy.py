@@ -11,7 +11,7 @@ from pathlib import Path, PurePosixPath
 
 import pytest
 from _bot_configs import BOT, write_bot
-from _deployment_fixtures import project, wheel
+from _deployment_fixtures import project, verification_run, wheel
 from test_deployment_contract import attestation_fixture
 
 from ohlryn.application.live.deploy import (
@@ -56,16 +56,18 @@ def _candidate(tmp_path: Path, document: dict | None = None) -> tuple[Path, dict
         documents=["bot.json"],
     )
     capsule = read_artifact(built / "capsule.json")
+    run, run_files = verification_run(tmp_path / "run")
     candidate = seal(
         {
             "kind": "deployment-candidate",
             "capsule": capsule,
-            "attestation": attestation_fixture(capsule),
+            "attestation": attestation_fixture(capsule, run_files),
         }
     )
     store = tmp_path / "store"
     local_store.publish_capsule(store, built)
     local_store.publish_candidate(store, candidate)
+    local_store.publish_run_artifact(store, candidate["digest"], run)
     return store, candidate
 
 
@@ -191,6 +193,74 @@ def test_candidate_plan_prepares_the_server_root_with_sudo_before_shipping(
     # real directory, not a symlink pointing somewhere else.
     assert "chown" not in command
     assert "test ! -L /srv/ohlryn/runtime" in command
+
+
+def test_candidate_plan_ships_the_sealed_run_manifest_and_names_it_to_the_bot(
+    tmp_path: Path,
+) -> None:
+    """The bot document is sealed before its verification run exists, so the
+    order gate would find no verified_run unless the deploy supplies one."""
+
+    plan, candidate = _plan(tmp_path)
+    labels = [step.label for step in plan.steps]
+    directory = f"/srv/ohlryn/runtime/verified/{candidate['digest']}"
+    sealed = candidate["attestation"]["run_files"]["manifest.json"]
+
+    assert (
+        labels.index("copy candidate.json")
+        < labels.index("copy the verified run manifest")
+        < labels.index("install the verified run manifest")
+        < labels.index("assemble the new release without running it")
+    )
+    copy = plan.steps[labels.index("copy the verified run manifest")].argv
+    assert copy[-1] == f"ops@example:{directory}/manifest.json.incoming"
+    assert copy[-2].endswith(f"runs/{candidate['digest']}/artifact/manifest.json")
+    install = plan.steps[labels.index("install the verified run manifest")].argv[2]
+    assert sealed in install and f"{directory}/manifest.json" in install
+    # Only the manifest ships; the run's datasets never leave this machine.
+    assert not any(
+        "/data/" in " ".join(step.argv) for step in plan.steps if "verified" in step.label
+    )
+
+    assert f'Environment="OHLRYN_VERIFIED_RUN={directory}"' in plan.unit_text
+    assert f"OHLRYN_VERIFIED_RUN={directory}" in plan.unit_text.split("ExecStart=")[1]
+    doctor = plan.steps[labels.index("assemble the new release without running it")].argv[2]
+    assert f"--property=Environment=OHLRYN_VERIFIED_RUN={directory}" in doctor
+
+
+def test_candidate_plan_refuses_a_run_manifest_the_candidate_did_not_seal(
+    tmp_path: Path,
+) -> None:
+    store, candidate = _candidate(tmp_path)
+    manifest_path = local_store.run_artifact_directory(store, candidate["digest"]) / "manifest.json"
+    manifest_path.chmod(0o600)
+    manifest_path.write_text('{"run": "edited"}\n', encoding="utf-8")
+    manifest = _manifest(tmp_path, store)
+
+    with pytest.raises(LiveConfigError, match="is not the one its candidate sealed"):
+        build_deploy_plan(
+            manifest,
+            "bot_a",
+            environment_files=(manifest.bot("bot_a").environment_file,),
+            candidate_digest=candidate["digest"],
+        )
+
+
+def test_candidate_receipt_records_the_shipped_verified_run(tmp_path: Path) -> None:
+    store, candidate = _candidate(tmp_path)
+    manifest = _manifest(tmp_path, store)
+    plan = build_deploy_plan(
+        manifest,
+        "bot_a",
+        environment_files=(manifest.bot("bot_a").environment_file,),
+        candidate_digest=candidate["digest"],
+    )
+
+    _path, receipt = create_deploy_receipt(tmp_path / "records", manifest, plan)
+
+    assert receipt["verified_runs"] == {
+        BOT["strategies"][0]["id"]: f"/srv/ohlryn/runtime/verified/{candidate['digest']}"
+    }
 
 
 def test_candidate_plan_refuses_a_locally_readable_environment(tmp_path: Path) -> None:

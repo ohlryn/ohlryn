@@ -172,7 +172,11 @@ ohlryn deploy --deploy deploy.toml --bot bot_a --candidate <digest>
 
 원격 흐름은 불변 byte를 전송·검증하고, release를 materialize하고, `live doctor`를
 실행하고, candidate를 활성화하고, 안정적인 `.before` unit 백업 하나를 설치하고,
-needrestart 제외를 검증한 뒤에만 봇을 재시작한다. Receipt는
+needrestart 제외를 검증한 뒤에만 봇을 재시작한다. 봇 문서는 검증 백테스트보다 먼저 봉인되므로
+문서에 `verified_run`을 적을 수 없다. 대신 candidate가 봉인한 검증 run의 `manifest.json`
+하나(데이터셋은 보내지 않는다)를 해시 대조 후 `<OHLRYN_ROOT>/runtime/verified/<candidate-digest>/`에
+두고, unit이 `OHLRYN_VERIFIED_RUN`으로 그 디렉터리를 모든 전략의 verified run으로 넘긴다.
+문서에 자체 `verified_run`이 있는 전략과 함께 쓰면 거부한다. Receipt는
 로컬 `<OHLRYN_ROOT>/deploy-records`와 대상 서버의
 `<OHLRYN_ROOT>/runtime/receipts/<receipt-id>.json`에 남는다. Registry의
 `prepare`, `activate`, `rollback`, `retire` 사건은 봇별 append-only JSONL에

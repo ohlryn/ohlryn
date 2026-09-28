@@ -34,6 +34,7 @@ from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
+from ohlryn.application.live.config import VERIFIED_RUN_ENV
 from ohlryn.application.live.deploy import BotDeployment, DeployManifest, ServerSettings
 from ohlryn.application.live.errors import LiveConfigError
 from ohlryn.application.root import OHLRYN_ROOT_ENV
@@ -283,6 +284,7 @@ def _build_candidate_deploy_plan(
     from ohlryn.application.live.remote_materialize import (
         build_activate_step,
         release_python,
+        verified_run_directory,
     )
     from ohlryn.application.live.remote_materialize import (
         build_candidate_deploy_plan as build_candidate_shipment_plan,
@@ -312,6 +314,8 @@ def _build_candidate_deploy_plan(
     except ValueError as exc:
         raise LiveConfigError(f"bots.{bot_name}'s candidate is invalid: {exc}") from exc
     config_document, live_document = _candidate_capsule_documents(capsule, bot)
+    verified_manifest, verified_sha256 = _verified_run_manifest(bot, candidate)
+    verified_run = verified_run_directory(server.managed_root, candidate["digest"])
     _outlives_the_release(
         bot_name,
         capsule_directory / "payload" / config_document,
@@ -327,7 +331,12 @@ def _build_candidate_deploy_plan(
         else f"ohlryn-{bot.name}.service"
     )
     unit_text = render_candidate_unit(
-        server, bot, release=release, config_document=config_document, live_document=live_document
+        server,
+        bot,
+        release=release,
+        config_document=config_document,
+        live_document=live_document,
+        verified_run=verified_run,
     )
     steps = (
         Step(
@@ -345,6 +354,7 @@ def _build_candidate_deploy_plan(
         ),
         _prepare_server_root(server),
         *shipment_steps,
+        *_ship_verified_run(server, verified_manifest, verified_sha256, verified_run),
         *_ship_environment(server, bot, managed_environment),
         # Check before activating, the same reason the bundle path checks before
         # restarting: `activate` flips this bot's registry pointer, a promise
@@ -356,6 +366,7 @@ def _build_candidate_deploy_plan(
             release=release,
             config_document=config_document,
             live_document=live_document,
+            verified_run=verified_run,
         ),
         build_activate_step(
             server,
@@ -417,6 +428,7 @@ def build_rollback_plan(manifest: DeployManifest, bot_name: str, *, to: str) -> 
         read_remote_candidate,
         read_remote_registry_entry,
         release_python,
+        verified_run_directory,
     )
 
     bot = manifest.bot(bot_name)
@@ -457,8 +469,16 @@ def build_rollback_plan(manifest: DeployManifest, bot_name: str, *, to: str) -> 
     digest = capsule["digest"]
     release = server.managed_root / "releases" / digest
     unit_name = bot.unit_name
+    # Retained candidates were deployed through this same plan, so the run
+    # that verified them is already under the server's verified/ directory.
+    verified_run = verified_run_directory(server.managed_root, retained_digest)
     unit_text = render_candidate_unit(
-        server, bot, release=release, config_document=config_document, live_document=live_document
+        server,
+        bot,
+        release=release,
+        config_document=config_document,
+        live_document=live_document,
+        verified_run=verified_run,
     )
     steps = (
         # Check before the promise, the same reason the deploy path checks
@@ -471,6 +491,7 @@ def build_rollback_plan(manifest: DeployManifest, bot_name: str, *, to: str) -> 
             release=release,
             config_document=config_document,
             live_document=live_document,
+            verified_run=verified_run,
         ),
         build_rollback_step(
             server,
@@ -595,6 +616,7 @@ def render_candidate_unit(
     release: PurePosixPath,
     config_document: str,
     live_document: str | None,
+    verified_run: PurePosixPath,
 ) -> str:
     """One unit for one candidate-mode bot.
 
@@ -604,12 +626,15 @@ def render_candidate_unit(
     isolated to exactly the engine and dependencies its capsule declared.
     """
 
-    environment = _unit_environment(OHLRYN_ROOT_ENV, server.root.as_posix()) + "".join(
-        f"EnvironmentFile={path.as_posix()}\n" for path in bot.env_files
+    environment = (
+        _unit_environment(OHLRYN_ROOT_ENV, server.root.as_posix())
+        + _unit_environment(VERIFIED_RUN_ENV, verified_run.as_posix())
+        + "".join(f"EnvironmentFile={path.as_posix()}\n" for path in bot.env_files)
     )
     launcher = release / "bin" / "ohlryn"
     parts = [
         f"{OHLRYN_ROOT_ENV}={server.root.as_posix()}",
+        f"{VERIFIED_RUN_ENV}={verified_run.as_posix()}",
         launcher.as_posix(),
         "live",
         "run",
@@ -635,6 +660,7 @@ def _candidate_doctor(
     release: PurePosixPath,
     config_document: str,
     live_document: str | None,
+    verified_run: PurePosixPath,
 ) -> Step:
     """Assemble the candidate release with the environment its unit will receive."""
 
@@ -648,11 +674,13 @@ def _candidate_doctor(
     ]
     command.append(f"--uid={server.service_user}")
     command.append(f"--property=Environment={OHLRYN_ROOT_ENV}={server.root.as_posix()}")
+    command.append(f"--property=Environment={VERIFIED_RUN_ENV}={verified_run.as_posix()}")
     command.extend(f"--property=EnvironmentFile={path.as_posix()}" for path in bot.env_files)
     command.extend(
         (
             "env",
             f"{OHLRYN_ROOT_ENV}={server.root.as_posix()}",
+            f"{VERIFIED_RUN_ENV}={verified_run.as_posix()}",
             (release / "bin" / "ohlryn").as_posix(),
             "live",
             "doctor",
@@ -851,6 +879,68 @@ def _ship(
     yield _verify_bundle(server, release, bundle, "verify published bundle bytes")
     yield Step(
         "remove unused staging directory", _remote(server, "rm", "-rf", "--", incoming.as_posix())
+    )
+
+
+def _verified_run_manifest(bot: BotDeployment, candidate: dict) -> tuple[Path, str]:
+    """The local run manifest this candidate sealed, and the digest it sealed.
+
+    The order gate reads only a run's ``manifest.json``, so that one small
+    file is what ships -- never the run's datasets. It must still be the exact
+    file the candidate attested, or the gate would hold the bot to a run the
+    candidate never verified.
+    """
+
+    assert bot.candidate_root is not None  # noqa: S101 - checked by the caller
+    from ohlryn.deployment import local_store
+
+    attested = candidate["attestation"].get("run_files", {}).get("manifest.json")
+    if not isinstance(attested, str):
+        raise LiveConfigError(
+            f"bots.{bot.name}'s candidate attests no run manifest.json; rebuild the candidate"
+        )
+    path = local_store.run_artifact_directory(bot.candidate_root, candidate["digest"])
+    path = path / "manifest.json"
+    try:
+        actual = hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError as exc:
+        raise LiveConfigError(
+            f"bots.{bot.name}'s verification run manifest {path} cannot be read ({exc}); "
+            "rebuild the candidate"
+        ) from exc
+    if actual != attested:
+        raise LiveConfigError(
+            f"bots.{bot.name}'s verification run manifest {path} is not the one its "
+            "candidate sealed; rebuild the candidate"
+        )
+    return path, attested
+
+
+def _ship_verified_run(
+    server: ServerSettings, source: Path, sha256: str, directory: PurePosixPath
+) -> Iterator[Step]:
+    """Place the sealed run manifest where the unit's verified run points."""
+
+    target = directory / "manifest.json"
+    incoming = directory / "manifest.json.incoming"
+    incoming_q = shlex.quote(incoming.as_posix())
+    yield Step(
+        "prepare the verified run directory",
+        _remote(server, "mkdir", "-p", "--", directory.as_posix()),
+    )
+    yield Step(
+        "copy the verified run manifest",
+        ("scp", "-q", "--", str(source), f"{server.host}:{incoming.as_posix()}"),
+    )
+    yield Step(
+        "install the verified run manifest",
+        _remote(
+            server,
+            "sh",
+            "-c",
+            f"test \"$(sha256sum {incoming_q} | cut -d ' ' -f 1)\" = {shlex.quote(sha256)} && "
+            f"mv -f -- {incoming_q} {shlex.quote(target.as_posix())}",
+        ),
     )
 
 

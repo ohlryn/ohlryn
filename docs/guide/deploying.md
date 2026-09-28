@@ -181,6 +181,13 @@ ohlryn deploy --deploy deploy.toml --bot bot_a --candidate <digest>
 The remote flow ships and verifies immutable bytes, materializes the release,
 runs `live doctor`, activates the candidate, installs one stable `.before` unit
 backup, verifies the needrestart exclusion, and only then restarts the bot.
+The bot document is sealed before its verification backtest exists, so it
+cannot name a `verified_run` itself. Instead the deploy ships the one
+`manifest.json` of the run the candidate sealed (never its datasets), checks
+its digest, places it under `<OHLRYN_ROOT>/runtime/verified/<candidate-digest>/`,
+and the unit names that directory through `OHLRYN_VERIFIED_RUN` as the verified
+run of every strategy. A strategy that also names its own `verified_run` is
+refused.
 Receipts are written both to local `<OHLRYN_ROOT>/deploy-records` and to
 `<OHLRYN_ROOT>/runtime/receipts/<receipt-id>.json` on the target. Registry
 `prepare`, `activate`, `rollback`, and `retire` events are appended to per-bot

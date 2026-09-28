@@ -57,6 +57,13 @@ def _verified_runs(
         run = live.get("verified_run") if isinstance(live, dict) else entry.get("verified_run")
         if isinstance(run, str):
             runs[entry["id"]] = run
+        elif candidate_digest is not None and bot.server is not None:
+            # A deployed unit names its candidate's own run through the
+            # environment; record where that points on the host.
+            from ohlryn.application.live.remote_materialize import verified_run_directory
+
+            managed_root = manifest.server(bot.server).managed_root
+            runs[entry["id"]] = verified_run_directory(managed_root, candidate_digest).as_posix()
     return runs
 
 

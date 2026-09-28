@@ -15,7 +15,8 @@ does not do what was verified.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import os
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +38,10 @@ from ohlryn.application.live.shared_config import SharedStrategyConfig, strategy
 from ohlryn.application.live.stored_candles import LocalCandleStore
 from ohlryn.application.root import resolve_ohlryn_root
 from ohlryn.backtest.engine.market import MarketType
+
+#: The absolute run directory a deployed unit names as the verified run of every
+#: strategy in its bot document. See ``_with_environment_verified_run``.
+VERIFIED_RUN_ENV = "OHLRYN_VERIFIED_RUN"
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,12 +196,38 @@ def _strategies(
         if settings.strategy_id in seen:
             raise LiveConfigError(f"bot config repeats strategy id {settings.strategy_id!r}")
         seen.add(settings.strategy_id)
-        resolved.append(settings)
+        resolved.append(_with_environment_verified_run(settings))
     return tuple(resolved)
+
+
+def _with_environment_verified_run(settings: SharedStrategyConfig) -> SharedStrategyConfig:
+    """Apply the run the deployed unit names, to a strategy that names none.
+
+    A deployed bot document is sealed inside its capsule before the backtest
+    that verifies it exists, so it cannot name that run itself; the unit
+    names it instead, the same way it names ``OHLRYN_ROOT``. That run covers
+    every strategy of the assembled document. A strategy that already names
+    its own is refused rather than silently overridden: two runs claiming the
+    same strategy leave nobody sure which one the order gate held it to.
+    """
+
+    stated = os.environ.get(VERIFIED_RUN_ENV)
+    if not stated:
+        return settings
+    if settings.verified_run is not None:
+        raise LiveConfigError(
+            f"strategy {settings.strategy_id!r} names its own verified_run and "
+            f"{VERIFIED_RUN_ENV} names another; state only one"
+        )
+    path = Path(stated)
+    if not path.is_absolute():
+        raise LiveConfigError(f"{VERIFIED_RUN_ENV} must be an absolute path: {stated}")
+    return replace(settings, verified_run=path.resolve())
 
 
 __all__ = [
     "ORDER_MODES",
+    "VERIFIED_RUN_ENV",
     "LiveRunConfig",
     "load_live_run_config",
 ]

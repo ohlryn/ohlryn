@@ -19,7 +19,7 @@ from pathlib import Path
 
 import pytest
 from _bot_configs import write_manifest, write_split_bot
-from _deployment_fixtures import project, wheel
+from _deployment_fixtures import project, verification_run, wheel
 from test_deployment_contract import attestation_fixture
 
 from ohlryn.application.live.deploy import DeployManifest, load_deploy_manifest
@@ -99,15 +99,17 @@ def _candidate_into(store: Path, build_root: Path, *, stake_amount: float) -> di
         documents=["strategy-run.jsonc", "live-a.jsonc"],
     )
     capsule = read_artifact(built / "capsule.json")
+    run, run_files = verification_run(build_root / "run")
     candidate = seal(
         {
             "kind": "deployment-candidate",
             "capsule": capsule,
-            "attestation": attestation_fixture(capsule),
+            "attestation": attestation_fixture(capsule, run_files),
         }
     )
     local_store.publish_capsule(store, built)
     local_store.publish_candidate(store, candidate)
+    local_store.publish_run_artifact(store, candidate["digest"], run)
     return candidate
 
 

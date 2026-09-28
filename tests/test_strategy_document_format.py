@@ -9,7 +9,7 @@ import pandas as pd
 import pytest
 from _bot_configs import bot, write_bot
 
-from ohlryn.application.live.config import load_live_run_config
+from ohlryn.application.live.config import VERIFIED_RUN_ENV, load_live_run_config
 from ohlryn.application.live.errors import LiveConfigError
 from ohlryn.application.root import OHLRYN_ROOT_ENV
 from ohlryn.backtest.engine.assembly import build_engine
@@ -83,6 +83,31 @@ def test_live_run_reads_the_nested_live_block_and_root_data_store(
     assert config.candle_store is not None
     assert config.candle_store.directory == ohlryn_root / "data"
     assert config.candle_store.market_type.value == "crypto"
+
+
+def test_verified_run_environment_applies_to_strategies_that_name_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A deployed bot's document is sealed before its verification run exists,
+    so the unit names that run through the environment instead."""
+
+    run = tmp_path / "verified-run"
+    monkeypatch.setenv(VERIFIED_RUN_ENV, str(run))
+
+    config = load_live_run_config(write_bot(tmp_path, _new_bot_document()))
+
+    assert [strategy.verified_run for strategy in config.strategies] == [run.resolve()]
+
+
+def test_verified_run_environment_is_refused_beside_a_documented_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    document = _new_bot_document()
+    document["strategies"][0]["live"]["verified_run"] = "documented-run"
+    monkeypatch.setenv(VERIFIED_RUN_ENV, str(tmp_path / "environment-run"))
+
+    with pytest.raises(LiveConfigError, match="names its own verified_run"):
+        load_live_run_config(write_bot(tmp_path, document))
 
 
 def test_live_run_refuses_a_live_sidecar(tmp_path: Path) -> None:

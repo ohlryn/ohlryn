@@ -90,10 +90,10 @@ def capsule_fixture():
     )
 
 
-def attestation_fixture(capsule):
+def attestation_fixture(capsule, run_files=None):
     from ohlryn.deployment import seal
 
-    run_files = {"run/result.json": "1" * 64}
+    run_files = {"run/result.json": "1" * 64} if run_files is None else run_files
     return seal(
         {
             "kind": "verified-run-attestation",
