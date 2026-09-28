@@ -77,6 +77,15 @@ class ShortingStrategy(ExampleStrategy):
         return rows
 
 
+class EnteringStrategy(ExampleStrategy):
+    """Enter long on every pair at its second candle and hold."""
+
+    async def calculate_entry_trend(self, pair, dataframe):
+        rows = dataframe.copy()
+        rows["enter_long"] = [int(position == 1) for position in range(len(rows))]
+        return rows
+
+
 class RuntimeLeverageStrategy(ExampleStrategy):
     """Raise leverage only after assembly has validated the declared value."""
 
@@ -249,6 +258,54 @@ def test_an_unstated_window_is_read_from_the_candles(workspace: Path) -> None:
     engine = _build(workspace, _spec_document())
 
     assert engine.start_date == pd.Timestamp("2026-01-01", tz="UTC").to_pydatetime()
+
+
+def _hourly(hours: int) -> pd.DataFrame:
+    return pd.DataFrame(
+        {
+            "date": pd.date_range("2026-01-01", periods=hours, freq="1h", tz="UTC"),
+            "open": [100.0] * hours,
+            "high": [101.0] * hours,
+            "low": [99.0] * hours,
+            "close": [100.0] * hours,
+            "volume": [10.0] * hours,
+        }
+    )
+
+
+def test_a_delisted_pair_neither_shortens_the_run_nor_stays_open(workspace: Path) -> None:
+    # A universe that lists a delisted instrument has one pair whose candles
+    # stop long before the rest. The run goes on to the newest candle and
+    # closes that pair out at its last price, rather than ending where it
+    # stopped.
+    candles = workspace / "data" / "example-venue"
+    _hourly(72).to_feather(candles / "EXAMPLE_USDT-1h.feather")
+    _hourly(6).to_feather(candles / "DELISTED_USDT-1h.feather")
+    document = _spec_document()
+    document["account"]["margin"] = {"policy": "cross"}
+    document["strategies"][0]["class_name"] = "EnteringStrategy"
+    document["strategies"][0]["instruments"].append(
+        {
+            "id": "DELISTED/USDT",
+            "currency": "DELISTED",
+            "settlement_currency": "USDT",
+            "type": "spot",
+            "multiplier": 1,
+        }
+    )
+
+    engine = _run(workspace, document)
+
+    assert engine.data_provider.end_date == pd.Timestamp("2026-01-03T23:00", tz="UTC")
+    exits = {
+        trade.pair: (trade.get_custom_data("exit_tag"), trade.exit_date)
+        for trade in engine.repository.trades
+    }
+    # DELISTED's last candle is 05:00; the step after it closes the position.
+    assert exits == {
+        "DELISTED/USDT": ("pair_inactive", pd.Timestamp("2026-01-01T06:00", tz="UTC")),
+        "EXAMPLE/USDT": ("end_of_data", pd.Timestamp("2026-01-03T23:00", tz="UTC")),
+    }
 
 
 def test_a_stated_window_governs(workspace: Path) -> None:

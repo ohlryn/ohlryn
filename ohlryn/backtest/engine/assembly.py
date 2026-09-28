@@ -35,7 +35,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -72,6 +72,12 @@ _WORKSPACE_FIELDS = frozenset({"source", "path", "layout"})
 # points at. A document naming another would be describing a load that does not
 # happen here.
 _EXTERNAL_WORKSPACE = "external"
+# How far a pair's last candle may trail the newest one before a derived window
+# takes the pair as delisted rather than not yet updated. Policy, not mechanism:
+# a store refreshed pair by pair trails by minutes, a delisting by as long as
+# the pair has been gone. A day separates the two for every timeframe a store
+# is refreshed at.
+_DELISTED_AFTER = timedelta(days=1)
 # The strategy payload fields the engine actually reads. Everything else in the
 # open payload vocabulary belongs to a different runtime and is refused, so a
 # run cannot silently drop a field its author expected to matter.
@@ -761,7 +767,7 @@ def _run_window(
             "market_type": market_type,
         }
         first = get_data_start_date(pairs, timeframe, **located)
-        last = get_data_end_date(pairs, timeframe, **located)
+        last = get_data_end_date(pairs, timeframe, delisted_after=_DELISTED_AFTER, **located)
         if first is not None:
             starts.append(first)
         if last is not None:
@@ -773,11 +779,14 @@ def _run_window(
         )
     # Both ends narrow across timeframes, but the two helpers do not narrow the
     # same way across pairs, and this cannot make them. `get_data_end_date` is
-    # already the earliest end any pair has, for the reason it documents: past
-    # it some pair has run out and a run reaching further would trade a
-    # shrinking universe. `get_data_start_date` is the opposite -- the earliest
-    # start *any* pair has -- so a derived window can still begin before some
-    # pair has data. State the window to close that.
+    # the earliest end any still-listed pair has, for the reason it documents:
+    # past it a pair that is only behind would read as delisted and be closed
+    # out. A pair delisted long before does not bound it -- a universe that
+    # lists one would otherwise end the whole run at the first delisting -- and
+    # the loop closes that pair out at its last price (`pair_inactive`).
+    # `get_data_start_date` is the opposite -- the earliest start *any* pair
+    # has -- so a derived window can still begin before some pair has data.
+    # State the window to close that.
     start = stated_start if stated_start is not None else max(starts)
     end = stated_end if stated_end is not None else min(ends)
     if start >= end:

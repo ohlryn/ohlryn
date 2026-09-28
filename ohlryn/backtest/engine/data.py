@@ -368,14 +368,22 @@ def get_data_end_date(
     data_dir: Path,
     exchange: str,
     market_type: MarketType | str,
+    delisted_after: timedelta | None = None,
 ) -> datetime | None:
     """Latest instant every one of these pairs still has a candle for.
 
     The minimum of the per-pair last timestamps, not the maximum: past it some
     pair has run out of data, so a run reaching further would silently trade a
     shrinking universe.
+
+    ``delisted_after`` separates a pair that has run out from one that has
+    stopped. A pair whose last candle is more than that before the newest
+    pair's is taken as delisted and does not bound the end; the run closes it
+    out at its last price instead. A pair only a little behind is still being
+    stored, and bounds the end as before, so a store updated pair by pair never
+    reads as a delisting.
     """
-    latest_end: datetime | None = None
+    last_dates: list[datetime] = []
     for pair in pairs:
         file_path = resolve_data_file(
             pair, timeframe, data_dir=data_dir, exchange=exchange, market_type=market_type
@@ -388,11 +396,14 @@ def get_data_end_date(
         if df.empty:
             continue
 
-        last_date = df["date"].iloc[-1].to_pydatetime()
-        if latest_end is None or last_date < latest_end:
-            latest_end = last_date
+        last_dates.append(df["date"].iloc[-1].to_pydatetime())
 
-    return latest_end
+    if not last_dates:
+        return None
+    if delisted_after is not None:
+        listed_since = max(last_dates) - delisted_after
+        last_dates = [last for last in last_dates if last >= listed_since]
+    return min(last_dates)
 
 
 def _load_eod_adj_factors(data_dir: Path, exchange: str, pair: str) -> pd.DataFrame | None:

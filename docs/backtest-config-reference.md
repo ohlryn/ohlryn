@@ -149,7 +149,7 @@ the storage location and market type instead of accepting duplicate settings.
 |---|---:|---|---|
 | `data.exchange` | yes in practice | non-blank string | **Executed.** Venue segment used to locate candle files |
 | `data.start` | no | ISO-8601 UTC string ending in `Z` | **Executed.** Inclusive run start. If omitted, derived from available files |
-| `data.end` | no | ISO-8601 UTC string ending in `Z` | **Executed.** Inclusive run end. If omitted, derived from available files; it must be after `start` |
+| `data.end` | no | ISO-8601 UTC string ending in `Z` | **Executed.** Inclusive run end. If omitted, the last candle every still-listed instrument has, so a refreshed store runs to its newest candle. An instrument whose candles stop more than a day before the newest is taken as delisted: it does not shorten the run and is closed out at its last price. It must be after `start` |
 
 CLI runs read candles from `<OHLRYN_ROOT>/data`; the local default is
 `~/.local/share/ohlryn/data`, and `--data` overrides it for one run. Exchange

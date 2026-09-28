@@ -88,6 +88,28 @@ def test_a_run_window_is_bounded_by_the_pair_that_runs_out_first(tmp_path):
     assert get_data_end_date(pairs, "1h", **common) == _EPOCH + timedelta(hours=4)
 
 
+def test_a_pair_long_behind_the_rest_is_delisted_and_does_not_bound_the_end(tmp_path):
+    from ohlryn.backtest.engine import get_data_end_date
+
+    venue = tmp_path / "binance"
+    venue.mkdir()
+    # AAA is the newest, BBB is an hour behind it and CCC stopped two days
+    # before. Only BBB may bound the end: past it BBB would read as delisted
+    # when it is merely not updated yet.
+    _write_candles(venue, "AAA_USDT", hours=60, start_offset=0)
+    _write_candles(venue, "BBB_USDT", hours=59, start_offset=0)
+    _write_candles(venue, "CCC_USDT", hours=6, start_offset=0)
+
+    pairs = ["AAA/USDT", "BBB/USDT", "CCC/USDT"]
+    common = {"data_dir": tmp_path, "exchange": "binance", "market_type": "crypto"}
+
+    assert get_data_end_date(
+        pairs, "1h", delisted_after=timedelta(days=1), **common
+    ) == _EPOCH + timedelta(hours=58)
+    # Unstated, every pair still bounds it.
+    assert get_data_end_date(pairs, "1h", **common) == _EPOCH + timedelta(hours=5)
+
+
 def test_a_pair_without_a_file_does_not_narrow_the_window_it_says_nothing_about(tmp_path):
     from ohlryn.backtest.engine import get_data_start_date
 
