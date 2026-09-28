@@ -74,8 +74,7 @@ host = "127.0.0.1"
 allow_origin = "http://127.0.0.1:5173,http://localhost:5173"
 
 [servers.prod]
-host = "prod.example"
-service_user = "ohlryn"
+host = "ohlryn@prod.example"
 
 [bots.alpha_bot]
 server = "prod"
@@ -114,6 +113,13 @@ def test_jsonc_and_legacy_candidate_fields_are_rejected(tmp_path: Path) -> None:
         stream.write('candidate_digest = "' + "a" * 64 + '"\n')
     with pytest.raises(LiveConfigError, match="unknown deploy manifest bots.alpha_bot field"):
         load_deploy_manifest(path)
+
+
+def test_server_account_is_the_ssh_login_user(tmp_path: Path) -> None:
+    """The bot runs as the account ssh logs in as."""
+
+    manifest = load_deploy_manifest(_deployment(tmp_path))
+    assert manifest.servers["prod"].service_user == "ohlryn"
 
 
 def test_server_is_required_and_local_is_reserved(tmp_path: Path) -> None:
@@ -224,8 +230,7 @@ def test_eleven_bot_shape_fixture_uses_one_thousand_and_strategy_costs(
         'allow_origin = "http://127.0.0.1:5173"',
         "",
         "[servers.prod]",
-        'host = "prod.example"',
-        'service_user = "ohlryn"',
+        'host = "ohlryn@prod.example"',
     ]
     expected_costs: dict[str, dict[str, float]] = {}
     for bot_index, (bot_name, (exchange, strategy_ids)) in enumerate(_ELEVEN_BOT_SHAPES.items()):

@@ -43,7 +43,12 @@ strategy-project/
 도구가 소유하는 데이터는 프로젝트 안에 두지 않는다. 기본적으로 로컬 candidate,
 생성된 bot 문서, receipt, 공유 시장 데이터는 `~/.local/share/ohlryn` 아래에
 있다. 다른 위치를 쓰려면 절대 경로 `OHLRYN_ROOT`를 지정한다. 서버 기본값은
-`/var/lib/ohlryn`이다.
+`/var/lib/ohlryn`이다. 서버 루트와 그 아래 `runtime`·`data`·`reference`가 없으면
+배포가 sudo로 만들고 ssh 로그인 계정 소유로 둔다. 이미 있는 디렉터리는 소유권을
+바꾸지 않는다. 봇 runtime 디렉터리는 ssh 로그인 계정 소유이고 다른 사용자가 쓸 수
+없어야 한다. 봇과 레퍼런스 타이머도 이 계정으로 돈다. 실행 계정을 따로 지정하는
+설정은 없으며, `host`의 `user@`나 `~/.ssh/config`의 `User`로 정해진다. 이 계정은
+비밀번호 없는 sudo가 필요하다.
 
 ## 전략 문서와 account 문서
 
@@ -97,7 +102,6 @@ allow_origin = "http://127.0.0.1:5173,http://localhost:5173"
 
 [servers.trading1]
 host = "ops@10.0.1.20"
-service_user = "ohlryn"
 root = "/var/lib/ohlryn"
 ohlryn = "/opt/ohlryn/bin/ohlryn"
 

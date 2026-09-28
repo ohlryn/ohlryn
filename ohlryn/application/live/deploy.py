@@ -13,6 +13,7 @@ import hashlib
 import json
 import re
 import stat
+import subprocess
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -29,7 +30,7 @@ from ohlryn.application.root import SERVER_DEFAULT_ROOT, OhlrynRootError, resolv
 
 _TOP_LEVEL_FIELDS = frozenset({"schema_version", "repository", "monitor", "servers", "bots"})
 _MONITOR_FIELDS = frozenset({"host", "allow_origin"})
-_SERVER_FIELDS = frozenset({"host", "release_root", "service_user", "ohlryn", "root"})
+_SERVER_FIELDS = frozenset({"host", "release_root", "ohlryn", "root"})
 _BOT_FIELDS = frozenset(
     {
         "server",
@@ -96,7 +97,11 @@ class ServerSettings:
     name: str
     host: str
     release_root: Path | None
-    service_user: str | None
+    #: The account ssh logs in as, which is also the account every bot, the
+    #: reference timer and the server root belong to. Not a manifest field:
+    #: deploying already needs that account's sudo, so a separate runtime
+    #: account would separate nothing, and two names could only disagree.
+    service_user: str
     executable: str
     #: Where a candidate-mode bot's capsule is materialized on this host (Q1's
     #: managed root: releases/, wheels/, dependencies/, registry/,
@@ -311,6 +316,27 @@ def _read_monitor(value: object) -> MonitorSettings:
     )
 
 
+def ssh_login_user(host: str, label: str) -> str:
+    """The account ``ssh <host>`` logs in as, as ssh itself resolves it.
+
+    ``ssh -G`` prints the effective client configuration without connecting,
+    so ``user@host``, a ``User`` line in ``~/.ssh/config`` and the local
+    default all resolve exactly as the deploy's own ssh commands will.
+    """
+
+    try:
+        result = subprocess.run(
+            ("ssh", "-G", host), check=True, capture_output=True, text=True, timeout=10
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise LiveConfigError(f"{label}: could not resolve the ssh login user: {exc}") from exc
+    for line in result.stdout.splitlines():
+        key, _, value = line.partition(" ")
+        if key == "user" and re.fullmatch(r"[a-z_][a-z0-9_.-]*\$?", value):
+            return value
+    raise LiveConfigError(f"{label}: ssh -G {host!r} names no usable login user")
+
+
 def _read_server(name: str, value: object) -> ServerSettings:
     server = _object(value, f"deploy manifest servers.{name}")
     _closed(server, _SERVER_FIELDS, f"deploy manifest servers.{name}")
@@ -334,19 +360,16 @@ def _read_server(name: str, value: object) -> ServerSettings:
         raise LiveConfigError(
             f"deploy manifest servers.{name}.root must not contain control characters"
         )
+    host = _text(server.get("host"), f"deploy manifest servers.{name}.host")
     return ServerSettings(
         name=name,
-        host=_text(server.get("host"), f"deploy manifest servers.{name}.host"),
+        host=host,
         release_root=(
             None
             if release_root is None
             else Path(_text(release_root, f"deploy manifest servers.{name}.release_root"))
         ),
-        service_user=(
-            None
-            if server.get("service_user") is None
-            else _text(server["service_user"], f"deploy manifest servers.{name}.service_user")
-        ),
+        service_user=ssh_login_user(host, f"deploy manifest servers.{name}.host"),
         executable=_text(
             server.get("ohlryn", DEFAULT_OHLRYN_EXECUTABLE),
             f"deploy manifest servers.{name}.ohlryn",

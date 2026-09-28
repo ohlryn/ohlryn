@@ -101,14 +101,13 @@ def render_service_unit(server: ServerSettings, *, root: PurePosixPath) -> str:
     nothing here can drift out of step with that command's own flags the way a
     duplicated set of paths already has once.
 
-    ``User=`` matches ``server.service_user`` the same way ``rollout.py``'s
-    own unit rendering does -- with no ``User=`` line, systemd runs this as
-    root, which would also make the shared ``notify`` CLI look for its config
-    under root's home rather than the operator's.
+    ``User=`` is ``server.service_user`` -- the ssh login account -- the same
+    way ``rollout.py``'s own unit rendering does, so the shared ``notify`` CLI
+    finds its config under the operator's home rather than root's.
     """
 
     return _SERVICE_TEMPLATE.format(
-        user="" if server.service_user is None else f"User={server.service_user}\n",
+        user=f"User={server.service_user}\n",
         executable=shlex.quote(server.executable),
         root=shlex.quote(root.as_posix()),
     )

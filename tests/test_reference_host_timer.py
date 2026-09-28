@@ -77,20 +77,12 @@ def test_service_unit_names_only_root_and_the_real_parser_accepts_it() -> None:
     assert args.root == PurePosixPath("/srv/ohlryn")
 
 
-def test_service_unit_omits_user_when_the_server_names_none() -> None:
-    server = ServerSettings(
-        name="server1",
-        host="ops@10.0.1.20",
-        release_root=None,
-        service_user=None,
-        executable="ohlryn",
-        managed_root=_MANAGED_ROOT,
-        reference_root=PurePosixPath("/srv/ohlryn/reference"),
-    )
+def test_service_unit_always_runs_as_the_server_account() -> None:
+    """There is no manifest setting that leaves ``User=`` out and runs as root."""
 
-    unit = render_service_unit(server, root=_ROOT)
+    unit = render_service_unit(_SERVER, root=_ROOT)
 
-    assert "User=" not in unit
+    assert f"User={_SERVER.service_user}\n" in unit
 
 
 def test_timer_unit_contains_the_requested_interval() -> None:

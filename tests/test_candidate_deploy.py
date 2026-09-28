@@ -141,6 +141,58 @@ def test_candidate_plan_installs_environment_before_doctor(tmp_path: Path) -> No
     )
 
 
+def test_environment_install_accepts_an_existing_runtime_directory_by_owner(
+    tmp_path: Path,
+) -> None:
+    """An existing runtime directory is held to its owner, not an exact mode.
+
+    Found on a real server: runtime directories an earlier tool made as
+    2750 service_user:observer-group were refused by an exact ``700
+    owner:owner`` check, although nobody but the owner could write them and
+    the environment file itself is installed 0600.
+    """
+
+    plan, _candidate_document = _plan(tmp_path)
+    labels = [step.label for step in plan.steps]
+    command = plan.steps[labels.index("install managed environment")].argv[2]
+
+    assert 'test "$(stat -c %U /srv/ohlryn/bot-a)" = ohlryn' in command
+    assert "find /srv/ohlryn/bot-a -maxdepth 0 -perm /022" in command
+    assert "%U:%G /srv/ohlryn/bot-a" not in command
+    assert "= 700" not in command
+    assert "install -m 0600 -o ohlryn -g ohlryn" in command
+
+
+def test_candidate_plan_prepares_the_server_root_with_sudo_before_shipping(
+    tmp_path: Path,
+) -> None:
+    """Materialize runs as the ssh user, so <root>/runtime must already be its own.
+
+    Found on a real server whose root the old deploy had created as root:root:
+    the ssh user could not create <root>/runtime and materialize failed.
+    """
+
+    plan, _candidate_document = _plan(tmp_path)
+    labels = [step.label for step in plan.steps]
+    prepare = plan.steps[labels.index("prepare the server root")]
+
+    assert labels.index("prepare the server root") < labels.index("copy candidate.json")
+    assert labels.index("prepare the server root") < labels.index(MATERIALIZE_STEP_LABEL)
+    assert prepare.argv[0] == "ssh" and prepare.argv[2].startswith("sudo -n ")
+    command = prepare.argv[2]
+    for directory in (
+        "/srv/ohlryn",
+        "/srv/ohlryn/runtime",
+        "/srv/ohlryn/data",
+        "/srv/ohlryn/reference",
+    ):
+        assert f"install -d -m 0755 -o ohlryn -g ohlryn {directory}" in command
+    # An existing directory is left as it is -- never re-owned -- but must be a
+    # real directory, not a symlink pointing somewhere else.
+    assert "chown" not in command
+    assert "test ! -L /srv/ohlryn/runtime" in command
+
+
 def test_candidate_plan_refuses_a_locally_readable_environment(tmp_path: Path) -> None:
     store, candidate = _candidate(tmp_path)
     manifest = _manifest(tmp_path, store)

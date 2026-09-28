@@ -690,7 +690,6 @@ allow_origin = "http://127.0.0.1:5173"
 
 [servers.server1]
 host = "ops@10.0.1.20"
-service_user = "ohlryn"
 root = "/var/lib/ohlryn"
 
 [bots.bot_a]

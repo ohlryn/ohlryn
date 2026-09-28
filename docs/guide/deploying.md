@@ -46,7 +46,14 @@ strategy-project/
 Tool-owned data does not belong in the project. By default local candidates,
 generated bot documents, receipts, and shared market data live under
 `~/.local/share/ohlryn`; set the absolute `OHLRYN_ROOT` to choose another root.
-On a server the default is `/var/lib/ohlryn`.
+On a server the default is `/var/lib/ohlryn`. When the server root or its
+`runtime`, `data` and `reference` directories are missing, deploy creates them
+with sudo and leaves them owned by the ssh login account; directories that
+already exist keep their ownership. A bot's runtime directory must belong to
+that account and be writable by nobody else. Bots and the reference timer run
+as the same account. There is no setting for a separate runtime account: it is
+whatever `user@` in `host` or `User` in `~/.ssh/config` resolves to, and it
+needs passwordless sudo.
 
 ## Strategy and account documents
 
@@ -101,7 +108,6 @@ allow_origin = "http://127.0.0.1:5173,http://localhost:5173"
 
 [servers.trading1]
 host = "ops@10.0.1.20"
-service_user = "ohlryn"
 root = "/var/lib/ohlryn"
 ohlryn = "/opt/ohlryn/bin/ohlryn"
 

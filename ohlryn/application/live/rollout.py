@@ -343,6 +343,7 @@ def _build_candidate_deploy_plan(
                 'case "$enabled" in ""|disabled|masked|not-found) exit 0;; *) exit 1;; esac',
             ),
         ),
+        _prepare_server_root(server),
         *shipment_steps,
         *_ship_environment(server, bot, managed_environment),
         # Check before activating, the same reason the bundle path checks before
@@ -620,7 +621,7 @@ def render_candidate_unit(
     command = "/usr/bin/env " + shlex.join(parts)
     return _UNIT_TEMPLATE.format(
         bot=bot.name,
-        user="" if server.service_user is None else f"User={server.service_user}\n",
+        user=f"User={server.service_user}\n",
         release=release.as_posix(),
         environment=environment,
         command=command,
@@ -645,8 +646,7 @@ def _candidate_doctor(
         "--collect",
         "--service-type=exec",
     ]
-    if server.service_user is not None:
-        command.append(f"--uid={server.service_user}")
+    command.append(f"--uid={server.service_user}")
     command.append(f"--property=Environment={OHLRYN_ROOT_ENV}={server.root.as_posix()}")
     command.extend(f"--property=EnvironmentFile={path.as_posix()}" for path in bot.env_files)
     command.extend(
@@ -793,7 +793,7 @@ def render_unit(
     )
     return _UNIT_TEMPLATE.format(
         bot=bot.name,
-        user="" if server.service_user is None else f"User={server.service_user}\n",
+        user=f"User={server.service_user}\n",
         release=release.as_posix(),
         environment=environment,
         command=command,
@@ -861,7 +861,7 @@ def _ship_environment(
 ) -> Iterator[Step]:
     """Install secret bytes outside the release before doctor reads them."""
 
-    owner = server.service_user or "root"
+    owner = server.service_user
     for index, entry in enumerate(files, start=1):
         suffix = "" if len(files) == 1 else f" {index}"
         staged = PurePosixPath("/tmp") / f".ohlryn-{bot.name}-{entry.sha256}.env"
@@ -908,10 +908,14 @@ def _ship_environment(
                 server,
                 "sh",
                 "-c",
+                # An existing runtime directory must belong to the service user
+                # and be writable by nobody else; its group and read bits are
+                # left alone (an observer group may read the ledger there), and
+                # the environment file itself is still installed 0600.
                 f"if [ -e {parent_q} ]; then "
                 f"test -d {parent_q} && test ! -L {parent_q} && "
-                f'test "$(stat -c %a {parent_q})" = 700 && '
-                f'test "$(stat -c %U:%G {parent_q})" = {owner_q}:{owner_q}; '
+                f'test "$(stat -c %U {parent_q})" = {owner_q} && '
+                f'test -z "$(find {parent_q} -maxdepth 0 -perm /022)"; '
                 f"else install -d -m 0700 -o {owner_q} -g {owner_q} {parent_q}; fi && "
                 f"if [ -e {target_q} ]; then test -f {target_q} && test ! -L {target_q}; "
                 f"else install -m 0600 -o {owner_q} -g {owner_q} {staged_q} {target_q}; fi",
@@ -933,6 +937,29 @@ def _ship_environment(
             f"remove managed environment staging{suffix}",
             _remote(server, "rm", "-f", "--", staged.as_posix()),
         )
+
+
+def _prepare_server_root(server: ServerSettings) -> Step:
+    """Create the server root and its shared directories before anything writes into them.
+
+    Materialize and register run as the ssh user, and the bot and the reference
+    timer write under ``<root>/data`` and ``<root>/reference``. The root's
+    parent (``/var/lib`` by default) is root-owned, so only sudo can create it;
+    once created, the root belongs to the service user like every state
+    directory below it. A directory that already exists is left as it is --
+    re-owning one could cut off whoever else reads it -- but must be a real
+    directory rather than a symlink to somewhere else.
+    """
+
+    owner = shlex.quote(server.service_user)
+    commands = []
+    for directory in (server.root, server.managed_root, server.data_root, server.reference_root):
+        target = shlex.quote(directory.as_posix())
+        commands.append(
+            f"if [ -e {target} ]; then test -d {target} && test ! -L {target}; "
+            f"else install -d -m 0755 -o {owner} -g {owner} {target}; fi"
+        )
+    return Step("prepare the server root", _sudo(server, "sh", "-c", " && ".join(commands)))
 
 
 def _verify_bundle(server: ServerSettings, root: PurePosixPath, bundle: Bundle, label: str) -> Step:
@@ -1056,8 +1083,7 @@ def _doctor(
         "--collect",
         "--service-type=exec",
     ]
-    if server.service_user is not None:
-        command.append(f"--uid={server.service_user}")
+    command.append(f"--uid={server.service_user}")
     command.append(f"--property=Environment={OHLRYN_ROOT_ENV}={server.root.as_posix()}")
     command.extend(f"--property=EnvironmentFile={path.as_posix()}" for path in bot.env_files)
     command.extend(

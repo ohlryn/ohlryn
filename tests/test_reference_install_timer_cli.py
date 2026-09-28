@@ -16,6 +16,20 @@ from _bot_configs import write_manifest, write_split_bot
 
 from ohlryn.cli import main
 
+_REAL_RUN = subprocess.run
+
+
+def _ssh_config_passes(fake):
+    """Let the manifest's local ``ssh -G`` login lookup through; it connects nowhere."""
+
+    def run(argv, *args, **kwargs):
+        if tuple(argv[:2]) == ("ssh", "-G"):
+            return _REAL_RUN(argv, *args, **kwargs)
+        return fake(argv, *args, **kwargs)
+
+    return run
+
+
 _SERVERS = {"server1": {"host": "ops@10.0.1.20", "root": "/srv/ohlryn"}}
 
 
@@ -36,7 +50,7 @@ def test_install_timer_prints_the_plan_and_does_nothing_without_yes(
     def fail_if_called(*args: object, **kwargs: object) -> None:
         raise AssertionError("no command should run without --yes")
 
-    monkeypatch.setattr(subprocess, "run", fail_if_called)
+    monkeypatch.setattr(subprocess, "run", _ssh_config_passes(fail_if_called))
 
     exit_code = main(
         ["reference", "install-timer", "--deploy", str(manifest_path), "--server", "server1"]
@@ -56,7 +70,7 @@ def test_install_timer_runs_every_step_when_yes_is_given(
         calls.append(tuple(argv))
         return subprocess.CompletedProcess(argv, 0)
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "run", _ssh_config_passes(fake_run))
 
     exit_code = main(
         [
@@ -109,7 +123,7 @@ def test_install_timer_uses_the_default_root_when_a_server_states_none(
             staged_text.append(input)
         return subprocess.CompletedProcess(argv, 0)
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "run", _ssh_config_passes(fake_run))
 
     exit_code = main(
         [
@@ -140,7 +154,7 @@ def test_uninstall_timer_prints_the_plan_and_does_nothing_without_yes(
     monkeypatch.setattr(
         subprocess,
         "run",
-        lambda *a, **k: (_ for _ in ()).throw(AssertionError("should not run")),
+        _ssh_config_passes(lambda *a, **k: (_ for _ in ()).throw(AssertionError("should not run"))),
     )
 
     exit_code = main(

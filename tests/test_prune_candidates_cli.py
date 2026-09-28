@@ -14,6 +14,8 @@ from ohlryn.application.root import resolve_ohlryn_root
 from ohlryn.cli import main
 from ohlryn.deployment import local_store
 
+_REAL_RUN = subprocess.run
+
 
 def _stub_remote_registry(monkeypatch: pytest.MonkeyPatch, entries: dict[str, dict] | None = None):
     """Fake every ``ssh ... cat .../registry/<bot>.json`` this command makes,
@@ -25,6 +27,8 @@ def _stub_remote_registry(monkeypatch: pytest.MonkeyPatch, entries: dict[str, di
     entries = entries or {}
 
     def fake_run(argv: tuple[str, ...], **kwargs: object) -> subprocess.CompletedProcess:
+        if tuple(argv[:2]) == ("ssh", "-G"):
+            return _REAL_RUN(argv, **kwargs)  # local config lookup, never a connection
         assert argv[0] == "ssh"
         script = argv[2]
         bot = next((name for name in entries if f"/{name}.json" in script), None)
@@ -92,8 +96,7 @@ def test_prune_candidates_protects_a_candidate_deployed_by_a_different_manifest(
         },
         servers={
             "server1": {
-                "host": "ops@10.0.1.20",
-                "service_user": "ohlryn",
+                "host": "ohlryn@10.0.1.20",
                 "root": "/srv/ohlryn",
             }
         },
@@ -171,6 +174,8 @@ def test_prune_candidates_refuses_to_prune_when_the_remote_registry_is_unreadabl
     local_store.write_deploy_ref(store, "bot-a", active["digest"])
 
     def fake_run(argv, **kwargs):
+        if tuple(argv[:2]) == ("ssh", "-G"):
+            return _REAL_RUN(argv, **kwargs)  # local config lookup, never a connection
         raise subprocess.CalledProcessError(255, argv, stderr="ssh: connection refused")
 
     monkeypatch.setattr("ohlryn.application.live.remote_materialize.subprocess.run", fake_run)

@@ -30,8 +30,7 @@ from ohlryn.deployment.builder import EngineWheel
 
 _SERVERS = {
     "server1": {
-        "host": "ops@10.0.1.20",
-        "service_user": "ohlryn",
+        "host": "ohlryn@10.0.1.20",
         "root": "/srv/ohlryn",
     }
 }
