@@ -1,7 +1,7 @@
 # 봇 배포하기
 
 배포는 백테스트한 전략 문서 하나 이상을 봇 하나로 만든다. 배포 manifest는
-봇이 어디서 실행되고 어떤 운영자 소유 계좌 입력을 쓰는지만 선언한다. Ohlryn은
+봇이 어디서 실행되고 어떤 운영자 소유 environment 파일을 쓰는지만 선언한다. Ohlryn은
 bot 문서를 조립하고, 전략 프로젝트가 고정한 정확한 엔진 revision을 빌드해
 백테스트로 검증한 뒤 배포 계획을 보여 준다.
 
@@ -10,11 +10,10 @@ bot 문서를 조립하고, 전략 프로젝트가 고정한 정확한 엔진 re
 
 ## 입력
 
-프로젝트에는 네 종류의 입력이 필요하다.
+프로젝트에는 세 종류의 입력이 필요하다.
 
 - 거래 동작과 각 전략의 `cost_model`을 소유하는 전략 문서
-- 계좌마다 하나인 비밀 없는 account 문서
-- 봇마다 하나인 비밀 environment 파일
+- 봇마다 하나이며 거래소도 선언하는 비밀 environment 파일
 - 배치를 선언하는 TOML deploy manifest
 
 프로젝트의 `uv.lock`은 Ohlryn을 정확한 Git commit으로 고정해야 한다. Candidate
@@ -29,8 +28,6 @@ strategy-project/
   pyproject.toml
   uv.lock
   deploy.toml
-  accounts/
-    binance.json
   strategy_configs/
     strategy-a.json
     strategy-b.json
@@ -50,7 +47,7 @@ strategy-project/
 설정은 없으며, `host`의 `user@`나 `~/.ssh/config`의 `User`로 정해진다. 이 계정은
 비밀번호 없는 sudo가 필요하다.
 
-## 전략 문서와 account 문서
+## 전략 문서와 environment 파일
 
 봇 하나의 `strategies` 배열은 `repository`를 기준으로 해석되고 순서대로
 조립된다. 정산 통화, `initial_cash`, 마진 방식, 가격 평가 방식, 청산 정책은
@@ -61,24 +58,22 @@ strategy-project/
 쓰인다. 따라서 cost model은 서로 같을 필요가 없다. 파라미터 스케줄 파일은
 해석한 뒤 생성된 bot 문서에 inline한다.
 
-Account 문서에는 비밀이 없다.
+봇의 레버리지는 전략에서 온다. 전략 문서는 계좌 전체 상한으로
+`account.margin.max_leverage`를 선택적으로 쓸 수 있다. 이 값도 다른 마진 설정처럼
+봇의 전략 문서끼리 같아야 하며, 배포가 따로 넣는 값은 없다.
 
-```json
-{
-  "exchange": "binance",
-  "max_leverage": 20
-}
-```
-
-봇이 거래하는 거래소는 account 문서가 정한다. 조립된 bot 문서의 데이터 거래소도
-이 값을 쓰므로 candidate 검증 백테스트와 레퍼런스는 실제 거래소 데이터로 돈다.
+Environment 파일은 `EXCHANGE`(`binance` 또는 `bybit`)로 거래소를 선언한다. 이
+값이 고정된 자격증명 환경변수 이름, 봇이 거래하는 거래소, 조립된 bot 문서가 읽는
+데이터를 정하므로 candidate 검증 백테스트와 레퍼런스는 실제 거래소 데이터로 돈다.
 전략 문서의 `data.exchange`는 그 문서를 단독으로 연구할 때만 쓰이며, 같은 전략
-문서를 거래소가 다른 봇들이 함께 쓸 수 있다.
+문서를 거래소가 다른 봇들이 함께 쓸 수 있다. `EXCHANGE`가 없거나 비었거나 지원하지
+않는 값이면 거절하며, 거절 메시지에는 파일과 변수 이름만 나오고 파일의 값은 나오지
+않는다.
 
-지원 거래소 이름에 따라 자격증명 환경변수 이름이 고정된다. Environment 파일은
-그 값과 monitor 로그인을 담는다.
+Environment 파일은 거래소, 그 자격증명 값, monitor 로그인을 담는다.
 
 ```bash
+EXCHANGE=binance
 BINANCE_API_KEY=...
 BINANCE_SECRET_KEY=...
 WEB_USERNAME=operator
@@ -113,14 +108,12 @@ ohlryn = "/opt/ohlryn/bin/ohlryn"
 [bots.bot_a]
 server = "trading1"
 strategies = ["strategy_configs/strategy-a.json", "strategy_configs/strategy-b.json"]
-account = "accounts/binance.json"
 environment_file = ".secrets/bot-a.env"
 monitor_port = 8014
 
 [bots.paper]
 server = "local"
 strategies = ["strategy_configs/strategy-a.json"]
-account = "accounts/binance-paper.json"
 environment_file = ".secrets/paper.env"
 monitor_port = 8114
 notifications = "none"

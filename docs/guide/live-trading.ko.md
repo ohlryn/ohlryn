@@ -671,7 +671,7 @@ tick만큼 신선하고 따라잡힐 대상이 아니므로, `runtime-updating`�
 
 ### 매니페스트 하나, 봇 여러 대
 
-배포 manifest는 봇마다 전략 문서 목록, account 입력, monitor port, 명시적인
+배포 manifest는 봇마다 전략 문서 목록, environment 파일, monitor port, 명시적인
 실행 위치를 이름 붙인다. 형식은 TOML schema version 2이며, 옛 JSONC
 `config`/`live` manifest는 받지 않는다.
 
@@ -695,27 +695,28 @@ root = "/var/lib/ohlryn"
 [bots.bot_a]
 server = "server1"
 strategies = ["strategy_configs/strategy-a.json", "strategy_configs/strategy-b.json"]
-account = "accounts/binance.json"
 environment_file = ".secrets/bot-a.env"
 monitor_port = 8014
 
 [bots.paper]
 server = "local"
 strategies = ["strategy_configs/strategy-a.json"]
-account = "accounts/binance-paper.json"
 environment_file = ".secrets/paper.env"
 monitor_port = 8114
 notifications = "none"
 ```
 
-전략 경로는 `repository`를, account와 environment 경로는 manifest를 기준으로
-해석한다. 로컬 봇은 `server = "local"`을 반드시 쓰고, 원격 봇은 선언한 서버를
+전략 경로는 `repository`를, environment 경로는 manifest를 기준으로 해석한다.
+Environment 파일은 `EXCHANGE`(`binance` 또는 `bybit`)로 거래소를 선언하며, 이
+값이 자격증명 환경변수 이름, 거래소, candidate 검증 데이터를 정한다. 로컬 봇은 `server = "local"`을 반드시 쓰고, 원격 봇은 선언한 서버를
 이름 붙인다. Monitor host와 허용 browser origin은 공통이다. 각 봇은 port를
 정하며 Basic 인증은 environment 파일의 `WEB_USERNAME`과 `WEB_PASSWORD`를
 항상 읽는다.
 
 조립할 때 Ohlryn은 나열한 전략 문서를 `OHLRYN_ROOT` 아래의 bot 문서 하나로
-합친다. 공통 account와 위험 설정은 같아야 한다. 각 원본 문서의 `cost_model`은
+합친다. 공통 account와 위험 설정은 같아야 한다. 봇의 레버리지는 전략에서 오며,
+전략 문서는 계좌 전체 상한으로 `account.margin.max_leverage`를 쓸 수 있고 배포가
+따로 넣는 값은 없다. 각 원본 문서의 `cost_model`은
 해당 전략으로 복사되어 그 전략의 체결 비용에 쓰인다.
 
 **`live doctor --deploy`는 한 봇에게 물을 수 없는 질문에 답한다.** 조립 입력을

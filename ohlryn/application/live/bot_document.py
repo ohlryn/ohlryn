@@ -10,15 +10,17 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from ohlryn.application.live.deploy import BotDeployment, ServerSettings, read_deploy_account
+from ohlryn.application.live.deploy import (
+    CREDENTIAL_ENVS,
+    BotDeployment,
+    ServerSettings,
+    deploy_exchange,
+    read_deploy_environment,
+)
 from ohlryn.application.live.errors import LiveConfigError
 from ohlryn.application.root import OhlrynRootError, resolve_ohlryn_root
 from ohlryn.config import load_backtest_spec, resolve_backtest_document
 
-_CREDENTIAL_ENVS = {
-    "binance": {"api_key_env": "BINANCE_API_KEY", "secret_key_env": "BINANCE_SECRET_KEY"},
-    "bybit": {"api_key_env": "BYBIT_API_KEY", "secret_key_env": "BYBIT_SECRET_KEY"},
-}
 _TELEGRAM_ENVS = {
     "type": "telegram",
     "token_env": "TELEGRAM_TOKEN",
@@ -30,6 +32,7 @@ _SHARED_FIELDS = (
     ("account", "initial_cash"),
     ("account", "fx_conversion"),
     ("account", "margin", "policy"),
+    ("account", "margin", "max_leverage"),
     ("account", "margin", "short_enabled"),
     ("execution_policy",),
     ("mark_policy",),
@@ -47,7 +50,9 @@ def assemble_bot_document(
 
     if not bot.strategies or bot.repository is None:
         raise LiveConfigError(f"bots.{bot.name} names no strategy documents")
-    exchange, max_leverage = read_deploy_account(bot.account)
+    # The environment file declares the exchange: it decides the credential
+    # names, the venue, and the data the candidate is verified on.
+    exchange = deploy_exchange(read_deploy_environment(bot.environment_file), bot.environment_file)
     sources = [_read_strategy(path) for path in bot.strategies]
     first_path, first = sources[0]
     for path, document in sources[1:]:
@@ -59,8 +64,9 @@ def assemble_bot_document(
     workspace_roots: set[Path] = set()
     for path, document in sources:
         # A strategy document names the exchange it was researched on; the bot
-        # trades where its account is, and the assembled ``data`` below reads
-        # that exchange, so one document serves a bot on each exchange.
+        # trades on the exchange its environment file declares, and the
+        # assembled ``data`` below reads that exchange, so one document serves
+        # a bot on each exchange.
         _mapping(document.get("data"), f"{path} data")
         workspace = _mapping(document.get("workspace"), f"{path} workspace")
         if workspace.get("source", "external") != "external":
@@ -119,9 +125,8 @@ def assemble_bot_document(
         raise LiveConfigError("strategy workspace.path values must resolve to one source root")
     workspace_root = next(iter(workspace_roots))
     workspace_path = workspace_root.relative_to(bot.repository.resolve()).as_posix()
+    # Exactly what the strategy documents declare; leverage comes from them.
     profile_account = copy.deepcopy(first["account"])
-    profile_account["margin"] = copy.deepcopy(profile_account["margin"])
-    profile_account["margin"]["max_leverage"] = max_leverage
 
     if bot.is_local:
         try:
@@ -147,7 +152,10 @@ def assemble_bot_document(
             "market": "futures",
             "position_mode": "one-way",
             "testnet": False,
-            "credentials": dict(_CREDENTIAL_ENVS[exchange]),
+            "credentials": {
+                "api_key_env": CREDENTIAL_ENVS[exchange][0],
+                "secret_key_env": CREDENTIAL_ENVS[exchange][1],
+            },
         },
         # The top-level value remains the source-compatible default. Every
         # strategy also carries its actual model, which execution now reads.

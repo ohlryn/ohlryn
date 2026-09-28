@@ -2,7 +2,7 @@
 
 A deployment turns one or more backtested strategy documents into one bot. The
 deployment manifest says only where that bot runs and which operator-owned
-account inputs it uses. Ohlryn assembles the bot document, builds the exact
+environment file it uses. Ohlryn assembles the bot document, builds the exact
 engine revision pinned by the strategy project, verifies it with a backtest,
 and then presents a deployment plan.
 
@@ -11,12 +11,11 @@ covers the standalone deployment boundary.
 
 ## Inputs
 
-A project needs four kinds of input:
+A project needs three kinds of input:
 
 - strategy documents, which own trading behavior and each strategy's
   `cost_model`;
-- one non-secret account document per account;
-- one secret environment file per bot; and
+- one secret environment file per bot, which also declares the exchange; and
 - one TOML deployment manifest for placement.
 
 The project must pin Ohlryn to an exact Git commit in `uv.lock`. Candidate
@@ -32,8 +31,6 @@ strategy-project/
   pyproject.toml
   uv.lock
   deploy.toml
-  accounts/
-    binance.json
   strategy_configs/
     strategy-a.json
     strategy-b.json
@@ -55,7 +52,7 @@ as the same account. There is no setting for a separate runtime account: it is
 whatever `user@` in `host` or `User` in `~/.ssh/config` resolves to, and it
 needs passwordless sudo.
 
-## Strategy and account documents
+## Strategy documents and the environment file
 
 The entries in one bot's `strategies` array are resolved against `repository`
 and assembled in order. Their settlement currency, `initial_cash`, margin
@@ -66,25 +63,25 @@ Each source document's `cost_model` is copied to its strategies and used for
 their own fills. Cost models therefore do not need to match. Parameter schedule
 files are resolved and inlined into the generated bot document.
 
-The account document contains no secret:
+A bot's leverage comes from its strategies. A strategy document may also set
+`account.margin.max_leverage` as an optional account-wide ceiling; like the
+rest of the margin profile it must then match across the bot's documents, and
+the deploy adds none of its own.
 
-```json
-{
-  "exchange": "binance",
-  "max_leverage": 20
-}
-```
+The environment file declares the exchange in `EXCHANGE` (`binance` or
+`bybit`). It decides the fixed credential variable names, the venue the bot
+trades on, and the data the assembled bot document reads, so candidate
+verification and references run on the exchange the bot trades. A strategy
+document's `data.exchange` applies only when that document is backtested on its
+own, and bots on different exchanges can share one strategy document. A
+missing, empty or unsupported `EXCHANGE` is refused; the refusal names only the
+file and the variable, never a value from the file.
 
-The account document decides which exchange a bot trades on. The assembled bot
-document reads that exchange's data too, so candidate verification and
-references run on the exchange the bot trades. A strategy document's
-`data.exchange` applies only when that document is backtested on its own, and
-bots on different exchanges can share one strategy document.
-
-Supported exchange names determine the fixed credential variable names. The
-environment file contains their values and the monitor login:
+The environment file holds the exchange, its credential values and the monitor
+login:
 
 ```bash
+EXCHANGE=binance
 BINANCE_API_KEY=...
 BINANCE_SECRET_KEY=...
 WEB_USERNAME=operator
@@ -120,14 +117,12 @@ ohlryn = "/opt/ohlryn/bin/ohlryn"
 [bots.bot_a]
 server = "trading1"
 strategies = ["strategy_configs/strategy-a.json", "strategy_configs/strategy-b.json"]
-account = "accounts/binance.json"
 environment_file = ".secrets/bot-a.env"
 monitor_port = 8014
 
 [bots.paper]
 server = "local"
 strategies = ["strategy_configs/strategy-a.json"]
-account = "accounts/binance-paper.json"
 environment_file = ".secrets/paper.env"
 monitor_port = 8114
 notifications = "none"

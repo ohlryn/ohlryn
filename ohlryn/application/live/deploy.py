@@ -1,7 +1,7 @@
 """Read the TOML placement manifest for standalone Ohlryn bots.
 
-The manifest names a strategy project, operator-owned account/environment
-files, monitor policy, and where each bot runs. Trading behavior stays in the
+The manifest names a strategy project, an operator-owned environment file,
+monitor policy, and where each bot runs. Trading behavior stays in the
 strategy documents and is assembled into one generated bot document only when
 Ohlryn builds or starts that bot. Structural checks happen while parsing;
 cross-bot credential ownership checks happen in :func:`check_deployments`.
@@ -10,11 +10,11 @@ cross-bot credential ownership checks happen in :func:`check_deployments`.
 from __future__ import annotations
 
 import hashlib
-import json
 import re
 import stat
 import subprocess
 import tomllib
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -36,7 +36,6 @@ _BOT_FIELDS = frozenset(
     {
         "server",
         "strategies",
-        "account",
         "environment_file",
         "monitor_port",
         "notifications",
@@ -44,7 +43,10 @@ _BOT_FIELDS = frozenset(
     }
 )
 DEPLOY_SCHEMA_VERSION = 2
-_CREDENTIAL_ENVS = {
+#: The exchange a bot trades on, declared in its environment file.
+EXCHANGE_ENV = "EXCHANGE"
+#: The API key and secret variable names each supported exchange reads.
+CREDENTIAL_ENVS = {
     "binance": ("BINANCE_API_KEY", "BINANCE_SECRET_KEY"),
     "bybit": ("BYBIT_API_KEY", "BYBIT_SECRET_KEY"),
 }
@@ -152,8 +154,6 @@ class BotDeployment:
     candidate_root: Path | None
     #: Canonical strategy documents assembled into this bot at deploy time.
     strategies: tuple[Path, ...] = ()
-    #: Operator-owned non-secret account declaration.
-    account: Path | None = None
     #: Operator-owned secret environment file, resolved against the manifest.
     environment_file: Path | None = None
     monitor_port: int | None = None
@@ -264,8 +264,8 @@ def check_deployments(manifest: DeployManifest) -> list[str]:
     """Validate required environment values and reject shared API keys.
 
     Structural runtime-id and port collisions are rejected while parsing.
-    Account ownership needs the operator's account and environment files, so it
-    is reported here as findings without ever retaining or printing secret
+    Account ownership needs the operator's environment files, so it is
+    reported here as findings without ever retaining or printing secret
     values.
     """
 
@@ -276,9 +276,9 @@ def check_deployments(manifest: DeployManifest) -> list[str]:
         if not bot.enabled:
             continue
         try:
-            exchange, _ = read_deploy_account(bot.account)
             environment = read_deploy_environment(bot.environment_file)
-            credential_names = _CREDENTIAL_ENVS[exchange]
+            exchange = deploy_exchange(environment, bot.environment_file)
+            credential_names = CREDENTIAL_ENVS[exchange]
             required_names = [*credential_names, "WEB_USERNAME", "WEB_PASSWORD"]
             if bot.notifications != "none":
                 required_names.extend(["TELEGRAM_TOKEN", "TELEGRAM_CHAT_ID", "SERVER_NAME"])
@@ -412,7 +412,6 @@ def _read_bot(
     environment_file = _resolve(
         root, _text(bot.get("environment_file"), f"{label}.environment_file")
     )
-    account = _resolve(root, _text(bot.get("account"), f"{label}.account"))
     runtime_id = runtime_id_for(name)
     try:
         local_root = resolve_ohlryn_root("local")
@@ -454,7 +453,6 @@ def _read_bot(
         sources=strategies,
         candidate_root=local_root.candidates,
         strategies=strategies,
-        account=account,
         environment_file=environment_file,
         monitor_port=monitor_port,
         notifications=notifications,
@@ -462,26 +460,21 @@ def _read_bot(
     )
 
 
-def read_deploy_account(path: Path | None) -> tuple[str, float]:
-    """Read the exact non-secret account document named by a bot."""
+def deploy_exchange(environment: Mapping[str, str], path: Path | None) -> str:
+    """The exchange a bot's environment file declares in ``EXCHANGE``.
 
-    if path is None:
-        raise LiveConfigError("bot names no account file")
-    try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
-        raise LiveConfigError(f"cannot read account file {path}: {exc}") from exc
-    account = _object(value, f"account file {path}")
-    _closed(account, frozenset({"exchange", "max_leverage"}), f"account file {path}")
-    exchange = _text(account.get("exchange"), f"account file {path}.exchange").lower()
-    if exchange not in _CREDENTIAL_ENVS:
+    Only the variable name and the supported names are ever reported: the
+    file holds the bot's secrets, so no value read from it is echoed back.
+    """
+
+    exchange = environment.get(EXCHANGE_ENV, "").strip().lower()
+    if exchange not in CREDENTIAL_ENVS:
+        supported = ", ".join(sorted(CREDENTIAL_ENVS))
+        state = "is missing or empty" if not exchange else "names an unsupported exchange"
         raise LiveConfigError(
-            f"account file {path}.exchange must be one of {sorted(_CREDENTIAL_ENVS)}"
+            f"environment file {path} {EXCHANGE_ENV} {state}; it must be one of: {supported}"
         )
-    leverage = account.get("max_leverage")
-    if isinstance(leverage, bool) or not isinstance(leverage, (int, float)) or leverage <= 0:
-        raise LiveConfigError(f"account file {path}.max_leverage must be a number above zero")
-    return exchange, float(leverage)
+    return exchange
 
 
 def read_deploy_environment(path: Path | None) -> dict[str, str]:

@@ -14,6 +14,7 @@ from ohlryn.application.live.deploy import check_deployments, load_deploy_manife
 from ohlryn.application.live.errors import LiveConfigError
 
 _ENVIRONMENT = {
+    "EXCHANGE": "binance",
     "BINANCE_API_KEY": "test-key",
     "BINANCE_SECRET_KEY": "test-secret",
     "WEB_USERNAME": "operator",
@@ -60,9 +61,6 @@ def _deployment(tmp_path: Path, *, second_initial_cash: int = 1_000) -> Path:
     second = _strategy_document("two", initial_cash=second_initial_cash)
     second["cost_model"]["commission"]["rate"] = 0.002
     (repository / "two.json").write_text(json.dumps(second), encoding="utf-8")
-    (tmp_path / "account.json").write_text(
-        json.dumps({"exchange": "binance", "max_leverage": 20}), encoding="utf-8"
-    )
     _write_environment(tmp_path / "bot.env")
     path = tmp_path / "deploy.toml"
     path.write_text(
@@ -79,7 +77,6 @@ host = "ohlryn@prod.example"
 [bots.alpha_bot]
 server = "prod"
 strategies = ["one.json", "two.json"]
-account = "account.json"
 environment_file = "bot.env"
 monitor_port = 8010
 ''',
@@ -157,7 +154,6 @@ def test_bot_names_must_not_collapse_to_one_runtime_id(tmp_path: Path) -> None:
 [bots."alpha-bot"]
 server = "prod"
 strategies = ["one.json"]
-account = "account.json"
 environment_file = "other.env"
 monitor_port = 8011
 """
@@ -181,12 +177,14 @@ def test_assembly_keeps_initial_cash_shared_and_costs_per_strategy(tmp_path: Pat
     assert [item.strategy_id for item in load_live_run_config(path).strategies] == ["one", "two"]
 
 
-def test_the_account_exchange_decides_the_data_a_strategy_is_verified_on(tmp_path: Path) -> None:
+def test_the_environment_exchange_decides_the_data_a_strategy_is_verified_on(
+    tmp_path: Path,
+) -> None:
     """One strategy document serves a bot on each exchange.
 
-    A document names the exchange it was researched on; the bot trades where
-    its account is. The assembled document -- which the candidate verifies and
-    the bot runs -- reads that exchange's data, so what is verified is what
+    A document names the exchange it was researched on; the bot trades on the
+    exchange its environment file declares. The assembled document -- which the
+    candidate verifies and the bot runs -- reads that exchange's data, so what is verified is what
     trades. Found moving a bot whose strategies were researched on one exchange
     and trade on another: the old deploy did this, and refusing it left each
     such strategy needing a copy per exchange.
@@ -204,6 +202,80 @@ def test_the_account_exchange_decides_the_data_a_strategy_is_verified_on(tmp_pat
 
     assert document["data"]["exchange"] == "binance"
     assert document["venue"]["exchange"] == "binance"
+
+
+def test_manifest_refuses_the_removed_account_field(tmp_path: Path) -> None:
+    path = _deployment(tmp_path)
+    path.write_text(path.read_text(encoding="utf-8") + 'account = "account.json"\n')
+    with pytest.raises(LiveConfigError, match="unknown deploy manifest bots.alpha_bot field"):
+        load_deploy_manifest(path)
+
+
+def test_assembly_trades_on_the_exchange_the_environment_file_declares(tmp_path: Path) -> None:
+    path = _deployment(tmp_path)
+    _write_environment(
+        tmp_path / "bot.env",
+        {"EXCHANGE": "bybit", "BYBIT_API_KEY": "k", "BYBIT_SECRET_KEY": "s"},
+    )
+    manifest = load_deploy_manifest(path)
+
+    document = assemble_bot_document(manifest.bot("alpha_bot"), server=manifest.server("prod"))
+
+    assert document["venue"]["exchange"] == "bybit"
+    assert document["venue"]["credentials"] == {
+        "api_key_env": "BYBIT_API_KEY",
+        "secret_key_env": "BYBIT_SECRET_KEY",
+    }
+    assert document["data"]["exchange"] == "bybit"
+
+
+@pytest.mark.parametrize("exchange", [None, "", "kraken"])
+def test_assembly_refuses_a_missing_or_unsupported_exchange_without_exposing_secrets(
+    tmp_path: Path, exchange: str | None
+) -> None:
+    path = _deployment(tmp_path)
+    environment = {name: value for name, value in _ENVIRONMENT.items() if name != "EXCHANGE"}
+    if exchange is not None:
+        environment["EXCHANGE"] = exchange
+    _write_environment(tmp_path / "bot.env", environment)
+    manifest = load_deploy_manifest(path)
+
+    with pytest.raises(LiveConfigError, match="EXCHANGE") as refused:
+        assemble_bot_document(manifest.bot("alpha_bot"), server=manifest.server("prod"))
+
+    message = str(refused.value)
+    assert "bot.env" in message
+    for secret in ("test-key", "test-secret", "password", "telegram-token", "kraken"):
+        assert secret not in message
+
+
+def test_assembled_margin_is_exactly_what_the_strategy_documents_declare(tmp_path: Path) -> None:
+    """The deploy supplies no leverage ceiling; only a strategy document may."""
+
+    path = _deployment(tmp_path)
+    manifest = load_deploy_manifest(path)
+    declared = assemble_bot_document(manifest.bot("alpha_bot"), server=manifest.server("prod"))
+    assert declared["account"]["margin"]["max_leverage"] == 1
+
+    for name in ("one.json", "two.json"):
+        strategy_path = tmp_path / "repository" / name
+        strategy = json.loads(strategy_path.read_text(encoding="utf-8"))
+        del strategy["account"]["margin"]["max_leverage"]
+        strategy_path.write_text(json.dumps(strategy), encoding="utf-8")
+    undeclared = assemble_bot_document(manifest.bot("alpha_bot"), server=manifest.server("prod"))
+
+    assert "max_leverage" not in undeclared["account"]["margin"]
+
+
+def test_deploy_check_requires_the_credentials_of_the_declared_exchange(tmp_path: Path) -> None:
+    path = _deployment(tmp_path)
+    _write_environment(tmp_path / "bot.env", {**_ENVIRONMENT, "EXCHANGE": "bybit"})
+
+    findings = check_deployments(load_deploy_manifest(path))
+
+    assert len(findings) == 1
+    assert "BYBIT_API_KEY, BYBIT_SECRET_KEY" in findings[0]
+    assert "test-key" not in findings[0]
 
 
 def test_assembly_reads_old_versioned_strategies_and_writes_no_version(tmp_path: Path) -> None:
@@ -259,15 +331,12 @@ def test_eleven_bot_shape_fixture_uses_one_thousand_and_strategy_costs(
     ]
     expected_costs: dict[str, dict[str, float]] = {}
     for bot_index, (bot_name, (exchange, strategy_ids)) in enumerate(_ELEVEN_BOT_SHAPES.items()):
-        account_name = f"{bot_name}-account.json"
-        (tmp_path / account_name).write_text(
-            json.dumps({"exchange": exchange, "max_leverage": 20}), encoding="utf-8"
-        )
         environment_name = f"{bot_name}.env"
         key_prefix = "BINANCE" if exchange == "binance" else "BYBIT"
         _write_environment(
             tmp_path / environment_name,
             {
+                "EXCHANGE": exchange,
                 f"{key_prefix}_API_KEY": f"{bot_name}-key",
                 f"{key_prefix}_SECRET_KEY": f"{bot_name}-secret",
                 "WEB_USERNAME": "operator",
@@ -292,7 +361,6 @@ def test_eleven_bot_shape_fixture_uses_one_thousand_and_strategy_costs(
                 f"[bots.{json.dumps(bot_name)}]",
                 'server = "prod"',
                 f"strategies = {json.dumps(strategy_paths)}",
-                f"account = {json.dumps(account_name)}",
                 f"environment_file = {json.dumps(environment_name)}",
                 f"monitor_port = {8100 + bot_index}",
                 'notifications = "none"',
@@ -324,6 +392,7 @@ def test_assembly_rejects_different_initial_cash(tmp_path: Path) -> None:
     ("field", "value", "message"),
     [
         (("account", "margin", "policy"), "isolated", "account.margin.policy differs"),
+        (("account", "margin", "max_leverage"), 5, "account.margin.max_leverage differs"),
         (
             ("account", "margin", "short_enabled"),
             True,
@@ -518,7 +587,6 @@ def test_enabled_bots_with_the_same_api_key_are_rejected_without_exposing_it(
 [bots.beta]
 server = "local"
 strategies = ["one.json"]
-account = "account.json"
 environment_file = "bot.env"
 monitor_port = 8011
 """
@@ -533,6 +601,7 @@ monitor_port = 8011
 @pytest.mark.parametrize(
     "missing",
     [
+        "EXCHANGE",
         "BINANCE_API_KEY",
         "BINANCE_SECRET_KEY",
         "WEB_USERNAME",
@@ -581,7 +650,6 @@ def test_disabled_bot_may_share_an_enabled_bots_api_key(tmp_path: Path) -> None:
 [bots.beta]
 server = "local"
 strategies = ["one.json"]
-account = "account.json"
 environment_file = "bot.env"
 monitor_port = 8011
 enabled = false

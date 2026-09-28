@@ -184,14 +184,12 @@ def write_manifest(
     """One v2 deploy manifest, translating old fixture shorthand at the test boundary."""
 
     tmp_path.mkdir(parents=True, exist_ok=True)
-    (tmp_path / "account.json").write_text(
-        json.dumps({"exchange": "binance", "max_leverage": 20}), encoding="utf-8"
-    )
     resolved_bots: dict[str, Any] = {}
     for index, (bot_name, entry) in enumerate((bots or {}).items()):
         declared = copy.deepcopy(entry)
         environment = tmp_path / f"{bot_name}.env"
         environment.write_text(
+            "EXCHANGE=binance\n"
             f"BINANCE_API_KEY={bot_name}-key\n"
             f"BINANCE_SECRET_KEY={bot_name}-secret\n"
             "WEB_USERNAME=operator\n"
@@ -206,7 +204,6 @@ def write_manifest(
         resolved_bots[bot_name] = {
             "server": declared.get("server", "local"),
             "strategies": declared.get("strategies", [config]),
-            "account": declared.get("account", "account.json"),
             "environment_file": declared.get("environment_file", environment.name),
             "monitor_port": declared.get("monitor_port", 8010 + index),
             "notifications": declared.get("notifications", "telegram"),

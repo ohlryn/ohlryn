@@ -719,8 +719,8 @@ status, so a restart cannot quietly turn uncertainty into a cancellation.
 
 ### One manifest, several bots
 
-A deployment manifest names the strategy documents for each bot, its account
-input, monitor port, and explicit placement. It is TOML schema version 2; the
+A deployment manifest names the strategy documents for each bot, its
+environment file, monitor port, and explicit placement. It is TOML schema version 2; the
 old JSONC `config`/`live` manifest is not accepted.
 
 ```bash
@@ -743,28 +743,30 @@ root = "/var/lib/ohlryn"
 [bots.bot_a]
 server = "server1"
 strategies = ["strategy_configs/strategy-a.json", "strategy_configs/strategy-b.json"]
-account = "accounts/binance.json"
 environment_file = ".secrets/bot-a.env"
 monitor_port = 8014
 
 [bots.paper]
 server = "local"
 strategies = ["strategy_configs/strategy-a.json"]
-account = "accounts/binance-paper.json"
 environment_file = ".secrets/paper.env"
 monitor_port = 8114
 notifications = "none"
 ```
 
-Strategy paths resolve against `repository`; account and environment paths
-resolve against the manifest. A local bot must say `server = "local"`, while a
+Strategy paths resolve against `repository`; environment paths resolve
+against the manifest. The environment file declares the exchange in
+`EXCHANGE` (`binance` or `bybit`), which decides the credential variable names,
+the venue, and the data the candidate is verified on. A local bot must say `server = "local"`, while a
 remote bot names a declared server. Monitor host and allowed browser origins are
 shared. Each bot supplies its port, and Basic authentication always reads
 `WEB_USERNAME` and `WEB_PASSWORD` from its environment file.
 
 During assembly, Ohlryn combines every listed strategy document into one
 generated bot document under `OHLRYN_ROOT`. Shared account and risk settings
-must match. Each source document keeps its own `cost_model`, which is copied to
+must match. The bot's leverage comes from its strategies; a strategy document
+may set `account.margin.max_leverage` as an account-wide ceiling, and the
+deploy adds none of its own. Each source document keeps its own `cost_model`, which is copied to
 its strategies and used for their fills.
 
 **`live doctor --deploy` answers the question no single bot can be asked.** It
