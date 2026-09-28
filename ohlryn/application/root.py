@@ -53,6 +53,13 @@ class OhlrynRoot:
         return self.path / runtime_id
 
 
+def runtime_id(bot_name: str) -> str:
+    """The name one bot's state goes by under a root: its runtime directory,
+    its unit and its reference directory all use it."""
+
+    return bot_name.replace("_", "-")
+
+
 def resolve_ohlryn_root(
     environment_kind: Literal["local", "server"],
     *,
@@ -94,4 +101,5 @@ __all__ = [
     "OhlrynRoot",
     "OhlrynRootError",
     "resolve_ohlryn_root",
+    "runtime_id",
 ]

@@ -211,14 +211,29 @@ ohlryn prune-candidates --deploy deploy.toml
 
 ## Reference 갱신
 
-호스트 timer 하나가 해당 서버 root에 등록된 활성 candidate의 reference를 갱신한다.
-서버마다 한 번 설치한다.
+원격 배포는 봇 unit 옆에 reference 갱신 unit을 함께 설치한다.
+`ohlryn-reference-<runtime-id>.service`와 같은 이름의 timer가 15분마다 이를
+실행한다. service는 봇 자신의 release로
+`<release>/bin/ohlryn reference refresh --config <봇 문서> --bot <runtime-id>`를
+실행하므로, reference는 봇이 돌리는 엔진과 전략 그대로 만들어진다. 롤백하면
+롤백된 release를 가리키도록 다시 설치된다. 로컬 봇에는 timer가 없다.
+
+한 호스트의 모든 봇은 `flock -w 900`으로 같은 lock
+(`<OHLRYN_ROOT>/runtime/reference.lock`)을 잡으므로 한 번에 하나씩 갱신된다. 그보다
+오래 기다린 실행은 실패로 끝나고 timer가 다음 주기에 다시 시도한다.
+
+결과는 봇 monitor가 읽는 `<OHLRYN_ROOT>/reference/<runtime-id>/`에 쓰이고, 시장
+데이터는 공유 `<OHLRYN_ROOT>/data/` 저장소에 쌓인다. 전략별 결과와 봇 단위 요약은
+journal에 남는다.
 
 ```bash
-ohlryn reference install-timer \
-  --deploy deploy.toml --server trading1 --interval 15 --yes
+journalctl -u ohlryn-reference-<runtime-id>
+systemctl list-timers 'ohlryn-reference-*'
 ```
 
-서버 root에서 `runtime/`, `reference/`, 공유 `data/` 저장소가 파생된다. 기존 갱신
-작업을 지우기 전에 timer가 한 번 성공했는지 확인한다. 둘을 함께 돌리면 같은 봇을
-동시에 갱신할 수 있다.
+실패한 전략이 하나라도 있으면 실행이 exit 1로 끝나고 unit이 failed가 된다. 알림은
+운영자가 정한다. 예를 들어 `OnFailure=` drop-in으로 자신의 알림 명령을 실행하는
+unit을 띄울 수 있다.
+
+직접 한 번 갱신하려면 호스트에서 service 사용자로 같은 명령을 실행한다
+(`--root`가 `OHLRYN_ROOT`보다 우선한다).

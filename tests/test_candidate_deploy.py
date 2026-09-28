@@ -381,7 +381,6 @@ def test_candidate_unit_serves_the_monitor_the_manifest_declares(tmp_path: Path)
         username_env="WEB_USERNAME",
         password_env="WEB_PASSWORD",
         operator_writes=False,
-        reference_directory=None,
     )
     manifest = replace(manifest, bots={"bot_a": replace(manifest.bot("bot_a"), serving=serving)})
     plan = build_deploy_plan(
@@ -583,3 +582,152 @@ def test_deploy_failure_stops_at_the_failed_step_and_records_it(
         "exit_code": 23,
     }
     assert [item["status"] for item in uploaded] == ["failed"]
+
+
+def _exec_start(unit_text: str) -> list[str]:
+    line = next(line for line in unit_text.splitlines() if line.startswith("ExecStart="))
+    return shlex.split(line.removeprefix("ExecStart="))
+
+
+def test_candidate_plan_installs_a_reference_timer_before_the_restart(tmp_path: Path) -> None:
+    plan, _candidate_document = _plan(tmp_path)
+    labels = [step.label for step in plan.steps]
+
+    assert (
+        labels.index("install the unit")
+        < labels.index("stage the reference service")
+        < labels.index("install the reference service")
+        < labels.index("stage the reference timer")
+        < labels.index("install the reference timer")
+        < labels.index("reload the service manager")
+        < labels.index("enable the reference timer")
+        < labels.index("start the reference timer")
+        < labels.index("restart the bot on the new release")
+    )
+    steps = {step.label: " ".join(step.argv) for step in plan.steps}
+    assert (
+        "/etc/systemd/system/ohlryn-reference-bot-a.service"
+        in steps["install the reference service"]
+    )
+    assert (
+        "/etc/systemd/system/ohlryn-reference-bot-a.timer" in steps["install the reference timer"]
+    )
+    assert steps["enable the reference timer"].endswith(
+        "systemctl enable ohlryn-reference-bot-a.timer"
+    )
+    assert steps["start the reference timer"].endswith(
+        "systemctl restart ohlryn-reference-bot-a.timer"
+    )
+
+
+def test_a_disabled_bot_stops_its_reference_timer_too(tmp_path: Path) -> None:
+    """A bot declared off should not keep spending the host's CPU and the
+    exchange's rate limit on refreshing a reference nobody is trading against."""
+
+    from dataclasses import replace
+
+    store, candidate = _candidate(tmp_path)
+    manifest = _manifest(tmp_path, store)
+    manifest = replace(manifest, bots={"bot_a": replace(manifest.bot("bot_a"), enabled=False)})
+    plan = build_deploy_plan(
+        manifest,
+        "bot_a",
+        environment_files=(manifest.bot("bot_a").environment_file,),
+        candidate_digest=candidate["digest"],
+    )
+
+    steps = {step.label: " ".join(step.argv) for step in plan.steps}
+    assert "enable the reference timer" not in steps
+    assert "start the reference timer" not in steps
+    assert steps["stop the reference timer"].endswith(
+        "systemctl disable --now ohlryn-reference-bot-a.timer"
+    )
+
+
+def test_reference_service_runs_the_release_under_the_host_lock(tmp_path: Path) -> None:
+    plan, _candidate_document = _plan(tmp_path)
+    release = plan.release.as_posix()
+    service = plan.reference_unit_text
+    assert service is not None
+
+    assert _exec_start(service) == [
+        "/usr/bin/flock",
+        "-w",
+        "900",
+        "/srv/ohlryn/runtime/reference.lock",
+        f"{release}/bin/ohlryn",
+        "reference",
+        "refresh",
+        "--config",
+        f"{release}/payload/bot.json",
+        "--bot",
+        "bot-a",
+    ]
+    assert "Type=oneshot" in service
+    assert "User=ohlryn\n" in service
+    assert 'Environment="OHLRYN_ROOT=/srv/ohlryn"' in service
+    timer = plan.reference_timer_text
+    assert timer is not None
+    assert "OnUnitActiveSec=15min" in timer
+    assert "RandomizedDelaySec=2min" in timer
+    assert "Unit=ohlryn-reference-bot-a.service" in timer
+    assert "WantedBy=timers.target" in timer
+
+
+def test_reference_service_command_parses_as_the_refresh_command(tmp_path: Path) -> None:
+    """Read the service's own command back through the CLI parser: a flag the
+    command does not accept would fail on the host, every 15 minutes, unseen."""
+
+    from ohlryn.cli import build_parser, run_reference_refresh_command
+
+    plan, _candidate_document = _plan(tmp_path)
+    assert plan.reference_unit_text is not None
+    command = _exec_start(plan.reference_unit_text)
+    arguments = command[command.index("reference") :]
+
+    parsed = build_parser().parse_args(arguments)
+
+    assert parsed.func is run_reference_refresh_command
+    assert parsed.config == Path(f"{plan.release.as_posix()}/payload/bot.json")
+    assert parsed.bot == "bot-a"
+    assert parsed.root is None
+
+
+def test_deploy_yes_stages_every_unit_on_stdin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ohlryn.cli import main
+
+    _manifest_document, plan, _candidate_document = _deploy_cli_case(tmp_path, monkeypatch)
+    inputs: dict[str, str | None] = {}
+    labels = {step.argv: step.label for step in plan.steps}
+
+    def succeed(argv, **kwargs):
+        inputs[labels[tuple(argv)]] = kwargs.get("input")
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(subprocess, "run", succeed)
+    monkeypatch.setattr(
+        "ohlryn.application.live.deploy_receipt.upload_deploy_receipt",
+        lambda _server, _receipt: None,
+    )
+
+    exit_code = main(
+        [
+            "deploy",
+            "--deploy",
+            str(tmp_path / "deploy.toml"),
+            "--bot",
+            "bot_a",
+            "--receipt-dir",
+            str(tmp_path / "receipts"),
+            "--yes",
+        ]
+    )
+
+    assert exit_code == 0
+    assert inputs["stage the unit"] == plan.unit_text
+    assert inputs["stage the reference service"] == plan.reference_unit_text
+    assert inputs["stage the reference timer"] == plan.reference_timer_text
+    staged = {"stage the unit", "stage the reference service", "stage the reference timer"}
+    assert all(value is None for label, value in inputs.items() if label not in staged)

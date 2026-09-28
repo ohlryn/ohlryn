@@ -3,9 +3,9 @@
 A reference is a historical simulation kept current for comparison, not a
 live process -- ``ohlryn.reference`` owns the identity a reference is checked
 against; this package owns producing one: deciding whether a refresh is due,
-running it (with checkpoint resume and a weekly full-rebuild parity audit),
-and a host-level loop that reads which candidate is active from
-``ohlryn.deployment.registry`` rather than guessing from a running process.
+and running it (with checkpoint resume and a weekly full-rebuild parity
+audit). ``ohlryn reference refresh`` runs it for one bot; deploy schedules that
+command per bot, from the bot's own release (``ohlryn.application.live.rollout``).
 
 Ported from Vector's ``scripts/native_reference.py`` and
 ``scripts/reference_checkpoint.py``. See each module's own docstring for
@@ -18,12 +18,6 @@ from ohlryn.application.reference.checkpoint import (
     checkpoint_path,
     execute_reference,
     publish_generation,
-)
-from ohlryn.application.reference.host_service import (
-    DueBot,
-    due_bots,
-    host_lock,
-    run_host_reference_refresh,
 )
 from ohlryn.application.reference.producer import (
     ReferenceRefreshContext,
@@ -41,7 +35,6 @@ from ohlryn.application.reference.report_projection import (
 )
 
 __all__ = [
-    "DueBot",
     "ReferenceExecution",
     "ReferenceRefreshContext",
     "ReferenceRefreshPlan",
@@ -51,13 +44,10 @@ __all__ = [
     "build_reference_producers",
     "calculate_trade_mdd",
     "checkpoint_path",
-    "due_bots",
     "equity_curve_points",
     "execute_reference",
-    "host_lock",
     "plan_reference_refresh",
     "publish_generation",
     "reference_cadence_slot",
     "refresh_bot",
-    "run_host_reference_refresh",
 ]

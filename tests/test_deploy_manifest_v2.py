@@ -450,7 +450,6 @@ def test_live_run_serves_the_monitor_its_command_line_names(tmp_path: Path) -> N
         username_env="WEB_USERNAME",
         password_env="WEB_PASSWORD",
         operator_writes=False,
-        reference_directory=None,
     )
 
 

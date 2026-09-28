@@ -27,6 +27,7 @@ from ohlryn.application.live.bot_config import (
 from ohlryn.application.live.documents import require_exact_schema_version
 from ohlryn.application.live.errors import LiveConfigError
 from ohlryn.application.root import SERVER_DEFAULT_ROOT, OhlrynRootError, resolve_ohlryn_root
+from ohlryn.application.root import runtime_id as runtime_id_for
 
 _TOP_LEVEL_FIELDS = frozenset({"schema_version", "repository", "monitor", "servers", "bots"})
 _MONITOR_FIELDS = frozenset({"host", "allow_origin"})
@@ -79,7 +80,6 @@ class ServingSettings:
     username_env: str | None
     password_env: str | None
     operator_writes: bool
-    reference_directory: Path | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -413,7 +413,7 @@ def _read_bot(
         root, _text(bot.get("environment_file"), f"{label}.environment_file")
     )
     account = _resolve(root, _text(bot.get("account"), f"{label}.account"))
-    runtime_id = name.replace("_", "-")
+    runtime_id = runtime_id_for(name)
     try:
         local_root = resolve_ohlryn_root("local")
     except OhlrynRootError as exc:
@@ -446,7 +446,6 @@ def _read_bot(
             username_env="WEB_USERNAME",
             password_env="WEB_PASSWORD",
             operator_writes=False,
-            reference_directory=None,
         ),
         log_level=None,
         enabled=enabled,

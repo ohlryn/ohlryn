@@ -37,7 +37,7 @@ from pathlib import Path, PurePosixPath
 from ohlryn.application.live.config import VERIFIED_RUN_ENV
 from ohlryn.application.live.deploy import BotDeployment, DeployManifest, ServerSettings
 from ohlryn.application.live.errors import LiveConfigError
-from ohlryn.application.root import OHLRYN_ROOT_ENV
+from ohlryn.application.root import OHLRYN_ROOT_ENV, runtime_id
 
 #: Where a rendered unit is installed. Fixed rather than configurable: a unit
 #: somewhere else is a unit the service manager does not read, and the one
@@ -76,6 +76,50 @@ TimeoutStopSec=30
 [Install]
 WantedBy=multi-user.target
 """
+
+#: How often a deployed bot's reference is refreshed. Every bot on a host waits
+#: on one lock, so this is also the cadence of the host's refresh queue.
+REFERENCE_INTERVAL = "15min"
+#: How long a refresh waits for the host lock before its run counts as failed.
+#: The waiting is done by ``flock``, a process of a few megabytes, rather than
+#: by an interpreter that has already loaded the engine.
+REFERENCE_LOCK_WAIT_SECONDS = 900
+
+_REFERENCE_SERVICE_TEMPLATE = """\
+[Unit]
+Description=Ohlryn reference refresh for {bot}
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# One refresh, run by the release the bot itself runs. The host lock makes the
+# bots on one machine take turns: a refresh is a backtest, and several at once
+# would compete for the CPU and the exchange's rate limit.
+Type=oneshot
+{user}WorkingDirectory={release}
+{environment}ExecStart={command}
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=ohlryn-reference-{runtime_id}
+"""
+
+_REFERENCE_TIMER_TEMPLATE = """\
+[Unit]
+Description=Refresh the Ohlryn reference for {bot} every {interval}
+
+[Timer]
+OnBootSec={interval}
+OnUnitActiveSec={interval}
+RandomizedDelaySec=2min
+Unit={service}
+
+[Install]
+WantedBy=timers.target
+"""
+
+STAGE_UNIT_LABEL = "stage the unit"
+STAGE_REFERENCE_SERVICE_LABEL = "stage the reference service"
+STAGE_REFERENCE_TIMER_LABEL = "stage the reference timer"
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,6 +173,23 @@ class DeployPlan:
     #: ``retire`` need to name a target. ``None`` for the bundle path, which
     #: has no registry entry to name.
     candidate_digest: str | None = None
+    #: The reference refresh this bot's release runs on a timer. Candidate
+    #: deploys and rollbacks install both; the bundle path installs neither.
+    reference_unit_text: str | None = None
+    reference_timer_text: str | None = None
+
+    def stdin_for(self, step: Step) -> str | None:
+        """The text a staging step writes on the host, fed to it on stdin.
+
+        Units are rendered here and never written to the operator's disk, so the
+        executor pipes each one into the step that stages it.
+        """
+
+        return {
+            STAGE_UNIT_LABEL: self.unit_text,
+            STAGE_REFERENCE_SERVICE_LABEL: self.reference_unit_text,
+            STAGE_REFERENCE_TIMER_LABEL: self.reference_timer_text,
+        }.get(step.label)
 
 
 def build_bundle(manifest: DeployManifest, bot_name: str) -> Bundle:
@@ -338,6 +399,10 @@ def _build_candidate_deploy_plan(
         live_document=live_document,
         verified_run=verified_run,
     )
+    reference_unit_text = render_reference_unit(
+        server, bot, release=release, config_document=config_document
+    )
+    reference_timer_text = render_reference_timer(bot)
     steps = (
         Step(
             "refuse a competing Ohlryn unit",
@@ -377,12 +442,14 @@ def _build_candidate_deploy_plan(
         ),
         _preserve_unit(server, unit_name, digest),
         *_install_unit(server, unit_name),
+        *_install_reference_units(server, bot),
         Step("reload the service manager", _sudo(server, "systemctl", "daemon-reload")),
         *_needrestart_steps(server, unit_name),
         Step(
             "enable at boot" if bot.enabled else "disable at boot",
             _sudo(server, "systemctl", "enable" if bot.enabled else "disable", unit_name),
         ),
+        *_start_reference_timer(server, bot),
         Step(
             "restart the bot on the new release",
             _sudo(server, "systemctl", "restart", unit_name),
@@ -399,6 +466,8 @@ def _build_candidate_deploy_plan(
         steps=steps,
         environment_files=managed_environment,
         candidate_digest=candidate["digest"],
+        reference_unit_text=reference_unit_text,
+        reference_timer_text=reference_timer_text,
     )
 
 
@@ -480,6 +549,12 @@ def build_rollback_plan(manifest: DeployManifest, bot_name: str, *, to: str) -> 
         live_document=live_document,
         verified_run=verified_run,
     )
+    # The reference follows the bot: after a rollback it is refreshed by the
+    # release the bot runs again, not by the one it was rolled back from.
+    reference_unit_text = render_reference_unit(
+        server, bot, release=release, config_document=config_document
+    )
+    reference_timer_text = render_reference_timer(bot)
     steps = (
         # Check before the promise, the same reason the deploy path checks
         # before activating: rollback is also a promise that this release
@@ -502,12 +577,14 @@ def build_rollback_plan(manifest: DeployManifest, bot_name: str, *, to: str) -> 
         ),
         _preserve_unit(server, unit_name, digest),
         *_install_unit(server, unit_name),
+        *_install_reference_units(server, bot),
         Step("reload the service manager", _sudo(server, "systemctl", "daemon-reload")),
         *_needrestart_steps(server, unit_name),
         Step(
             "enable at boot" if bot.enabled else "disable at boot",
             _sudo(server, "systemctl", "enable" if bot.enabled else "disable", unit_name),
         ),
+        *_start_reference_timer(server, bot),
         Step(
             "restart the bot on the rolled-back release",
             _sudo(server, "systemctl", "restart", unit_name),
@@ -525,6 +602,8 @@ def build_rollback_plan(manifest: DeployManifest, bot_name: str, *, to: str) -> 
         bundle=Bundle(digest=digest, files=()),
         steps=steps,
         candidate_digest=retained_digest,
+        reference_unit_text=reference_unit_text,
+        reference_timer_text=reference_timer_text,
     )
 
 
@@ -663,6 +742,98 @@ def render_candidate_unit(
         release=release.as_posix(),
         environment=environment,
         command=command,
+    )
+
+
+def reference_unit_names(bot: BotDeployment) -> tuple[str, str]:
+    """The reference refresh's service and timer, named by the bot's runtime id."""
+
+    stem = f"ohlryn-reference-{runtime_id(bot.name)}"
+    return f"{stem}.service", f"{stem}.timer"
+
+
+def render_reference_unit(
+    server: ServerSettings,
+    bot: BotDeployment,
+    *,
+    release: PurePosixPath,
+    config_document: str,
+) -> str:
+    """One oneshot refresh of this bot's reference, run by the bot's own release.
+
+    The release's launcher is the engine the bot runs, so the reference is
+    produced by exactly that engine and strategy. ``flock`` waits for the host
+    lock before the interpreter starts, which is what lets every bot on a host
+    share one queue without each keeping a loaded interpreter waiting. It reads
+    only the bot document: a candidate release holds one merged document.
+    """
+
+    launcher = release / "bin" / "ohlryn"
+    command = shlex.join(
+        [
+            "/usr/bin/flock",
+            "-w",
+            str(REFERENCE_LOCK_WAIT_SECONDS),
+            (server.managed_root / "reference.lock").as_posix(),
+            launcher.as_posix(),
+            "reference",
+            "refresh",
+            "--config",
+            (release / "payload" / config_document).as_posix(),
+            "--bot",
+            runtime_id(bot.name),
+        ]
+    )
+    return _REFERENCE_SERVICE_TEMPLATE.format(
+        bot=bot.name,
+        runtime_id=runtime_id(bot.name),
+        user=f"User={server.service_user}\n",
+        release=release.as_posix(),
+        environment=_unit_environment(OHLRYN_ROOT_ENV, server.root.as_posix()),
+        command=command,
+    )
+
+
+def render_reference_timer(bot: BotDeployment) -> str:
+    """The schedule for :func:`render_reference_unit`'s service."""
+
+    service, _timer = reference_unit_names(bot)
+    return _REFERENCE_TIMER_TEMPLATE.format(
+        bot=bot.name, interval=REFERENCE_INTERVAL, service=service
+    )
+
+
+def _install_reference_units(server: ServerSettings, bot: BotDeployment) -> Iterator[Step]:
+    service, timer = reference_unit_names(bot)
+    yield from _stage_and_install(
+        server,
+        service,
+        stage=STAGE_REFERENCE_SERVICE_LABEL,
+        install="install the reference service",
+    )
+    yield from _stage_and_install(
+        server, timer, stage=STAGE_REFERENCE_TIMER_LABEL, install="install the reference timer"
+    )
+
+
+def _start_reference_timer(server: ServerSettings, bot: BotDeployment) -> tuple[Step, ...]:
+    """Enable the timer, and restart it so an edited schedule takes effect now.
+
+    A bot declared off stops its timer too: refreshing a reference nobody is
+    trading against would only spend the host's CPU and the exchange's limit.
+    """
+
+    _service, timer = reference_unit_names(bot)
+    if not bot.enabled:
+        return (
+            Step(
+                "stop the reference timer",
+                _sudo(server, "systemctl", "disable", "--now", timer),
+            ),
+        )
+    return (
+        Step("enable the reference timer", _sudo(server, "systemctl", "enable", timer)),
+        Step("start the reference timer", _sudo(server, "systemctl", "restart", timer)),
     )
 
 
@@ -1083,13 +1254,24 @@ def _verify_bundle(server: ServerSettings, root: PurePosixPath, bundle: Bundle, 
 
 
 def _install_unit(server: ServerSettings, unit_name: str) -> Iterator[Step]:
+    yield from _stage_and_install(
+        server, unit_name, stage=STAGE_UNIT_LABEL, install="install the unit"
+    )
+
+
+def _stage_and_install(
+    server: ServerSettings, unit_name: str, *, stage: str, install: str
+) -> Iterator[Step]:
+    """Write a unit to the host from stdin (see ``DeployPlan.stdin_for``), then
+    install it where the service manager reads units."""
+
     staged = PurePosixPath("/tmp") / unit_name
     yield Step(
-        "stage the unit",
+        stage,
         ("ssh", server.host, f"cat > {shlex.quote(staged.as_posix())}"),
     )
     yield Step(
-        "install the unit",
+        install,
         _sudo(
             server,
             "install",
@@ -1278,6 +1460,9 @@ __all__ = [
     "build_bundle",
     "build_deploy_plan",
     "build_rollback_plan",
+    "reference_unit_names",
     "render_candidate_unit",
+    "render_reference_timer",
+    "render_reference_unit",
     "render_unit",
 ]

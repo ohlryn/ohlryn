@@ -452,84 +452,34 @@ def build_parser() -> argparse.ArgumentParser:
 
     reference = subcommands.add_parser(
         "reference",
-        help="Keep a host's deployed bots' reference records fresh.",
+        help="Keep a deployed bot's reference record fresh.",
     )
     reference_commands = reference.add_subparsers(dest="reference_command", required=True)
-    refresh_host = reference_commands.add_parser(
-        "refresh-host",
-        help="Refresh every bot this host's registry names an active candidate for.",
+    refresh_reference = reference_commands.add_parser(
+        "refresh",
+        help="Refresh one bot's reference record once.",
         description=(
-            "Reads the managed root's registry for every bot with an active "
-            "candidate, refreshes each one's reference record through its own "
-            "materialized release, and reports every failure and every skip "
-            "via the shared notify CLI -- silence would be indistinguishable "
-            "from the scheduler never having run."
+            "Runs the reference backtest for every strategy in one bot document and "
+            "writes the results under <root>/reference/<bot>, reading market data "
+            "from <root>/data. Deploy installs a timer that runs this from the bot's "
+            "own release. Every strategy's outcome is logged to stderr; the exit "
+            "status is 1 when any strategy failed."
         ),
     )
     from ohlryn.application.live.deploy import DEFAULT_ROOT
 
-    refresh_host.add_argument(
+    refresh_reference.add_argument("--config", type=Path, required=True, help="The bot document.")
+    refresh_reference.add_argument(
+        "--bot",
+        required=True,
+        help="The bot's runtime id: its reference directory and the id its monitor serves.",
+    )
+    refresh_reference.add_argument(
         "--root",
         type=Path,
-        help=f"Overrides OHLRYN_ROOT (server default {DEFAULT_ROOT}). "
-        "managed_root/reference_root/data_root are <root>/runtime, "
-        "<root>/reference, and <root>/data -- not separate flags.",
+        help=f"Overrides OHLRYN_ROOT (server default {DEFAULT_ROOT}).",
     )
-    refresh_host.add_argument(
-        "--lock",
-        dest="lock_path",
-        type=Path,
-        help="Defaults to <managed-root>/reference.lock, the same path install-timer uses.",
-    )
-    refresh_host.set_defaults(func=run_reference_refresh_host_command)
-
-    install_timer = reference_commands.add_parser(
-        "install-timer",
-        help="Schedule `ohlryn reference refresh-host` on a server with a systemd timer.",
-        description=(
-            "Renders one oneshot service unit (runs refresh-host once) and one "
-            "timer unit (fires it on a schedule), ships both to the named "
-            "server over ssh and enables the timer. managed_root/reference_root/data_root "
-            "come from the server's own manifest entry, not a flag -- one place "
-            "names them, for this and for every other command that reads them. "
-            "Reinstalling with a new --interval updates the schedule in place. "
-            "Prints the plan and does nothing unless --yes is given."
-        ),
-    )
-    install_timer.add_argument(
-        "--deploy", dest="manifest", type=Path, default=_default_deploy_path()
-    )
-    install_timer.add_argument("--server", dest="server_name", required=True)
-    install_timer.add_argument(
-        "--interval", type=int, default=15, metavar="MINUTES", help="Default: 15."
-    )
-    install_timer.add_argument(
-        "--show-commands", action="store_true", help="Show every command in the plan."
-    )
-    install_timer.add_argument(
-        "--yes",
-        action="store_true",
-        help="Run the plan. Without this the plan is printed and nothing happens.",
-    )
-    install_timer.set_defaults(func=run_reference_install_timer_command)
-
-    uninstall_timer = reference_commands.add_parser(
-        "uninstall-timer",
-        help="Remove a previously installed reference-refresh timer from a server.",
-    )
-    uninstall_timer.add_argument(
-        "--deploy", dest="manifest", type=Path, default=_default_deploy_path()
-    )
-    uninstall_timer.add_argument("--server", dest="server_name", required=True)
-    uninstall_timer.add_argument(
-        "--show-commands", action="store_true", help="Show every command in the plan."
-    )
-    uninstall_timer.add_argument(
-        "--yes",
-        action="store_true",
-        help="Run the plan. Without this the plan is printed and nothing happens.",
-    )
-    uninstall_timer.set_defaults(func=run_reference_uninstall_timer_command)
+    refresh_reference.set_defaults(func=run_reference_refresh_command)
 
     download = subcommands.add_parser(
         "download",
@@ -756,7 +706,6 @@ def _command_line_serving(args: argparse.Namespace) -> object | None:
         username_env="WEB_USERNAME",
         password_env="WEB_PASSWORD",
         operator_writes=False,
-        reference_directory=None,
     )
 
 
@@ -1579,10 +1528,10 @@ def run_deploy_command(args: argparse.Namespace) -> int:
         return 2
     for index, step in enumerate(plan.steps, start=1):
         print(f"running {index}: {step.label}", file=sys.stderr)
-        # The unit is the one step whose input is text rather than a file, so it
-        # is fed on stdin. Writing it to a local temporary first would leave a
+        # Units are the steps whose input is text rather than a file, so each is
+        # fed on stdin. Writing them to a local temporary first would leave a
         # rendered unit on the operator's disk for no reason.
-        stdin = plan.unit_text if step.label == "stage the unit" else None
+        stdin = plan.stdin_for(step)
         try:
             completed = subprocess.run(step.argv, input=stdin, text=True, check=False)
             returncode = completed.returncode
@@ -1712,7 +1661,9 @@ def run_rollback_command(args: argparse.Namespace) -> int:
     for index, step in enumerate(plan.steps, start=1):
         print(f"running {index}: {step.label}", file=sys.stderr)
         try:
-            completed = subprocess.run(step.argv, text=True, check=False)
+            completed = subprocess.run(
+                step.argv, input=plan.stdin_for(step), text=True, check=False
+            )
             returncode = completed.returncode
         except OSError as exc:
             returncode = None
@@ -1910,134 +1861,65 @@ def run_prune_candidates_command(args: argparse.Namespace) -> int:
     return exit_code
 
 
-def run_reference_refresh_host_command(args: argparse.Namespace) -> int:
-    """Refresh every due bot's reference once; every failure and skip is notified.
+def run_reference_refresh_command(args: argparse.Namespace) -> int:
+    """Refresh one bot's reference once, logging every strategy's outcome.
 
-    Never raises on a per-bot problem -- ``run_host_reference_refresh`` itself
-    isolates each bot's failure and reports through ``notify``, the same
-    silence-is-not-success discipline this codebase's other unattended paths
-    already follow.
+    Success, skip and failure all leave a line, and so does a bot with nothing to
+    refresh: a timer whose journal is silent cannot be told from one that never
+    ran. The exit status is what makes a failure visible to the service manager.
     """
 
-    from ohlryn.application.reference.host_service import run_host_reference_refresh
+    from ohlryn.application.reference.producer import refresh_bot
     from ohlryn.application.root import OhlrynRootError, resolve_ohlryn_root
+    from ohlryn.config import parse_jsonc
 
-    # runtime/reference/data/lock all derive from one root. An explicit flag
-    # wins over OHLRYN_ROOT, whose server default remains /var/lib/ohlryn.
+    _route_diagnostics_to_stderr()
+    logger = logging.getLogger("ohlryn.reference")
     try:
         root = resolve_ohlryn_root("server", override=args.root)
-    except OhlrynRootError as exc:
-        print(f"refresh-host error: {exc}", file=sys.stderr)
-        return 2
-    lock_path = args.lock_path or root.runtime / "reference.lock"
-    outcomes = run_host_reference_refresh(
-        root.runtime,
-        root.reference,
-        root.data,
-        lock_path=lock_path,
-    )
-    for bot, strategies in outcomes.items():
-        print(f"{bot}: {strategies}")
-    return 0
+        document = parse_jsonc(args.config.read_text(encoding="utf-8"))
+        if not isinstance(document, dict):
+            raise ValueError(f"{args.config} is not a bot document")
+        reference_dir = root.reference / args.bot
+        reference_dir.mkdir(parents=True, exist_ok=True)
+    except (OhlrynRootError, OSError, ValueError) as exc:
+        logger.error("reference refresh failed for %s: %s", args.bot, exc)
+        return 1
 
+    results: dict[str, tuple[bool, str, str]] = {}
 
-def run_reference_install_timer_command(args: argparse.Namespace) -> int:
-    """Install (or update) the reference-refresh timer on one server, printing
-    the plan and running it only when asked."""
-
-    from ohlryn.application.live.deploy import load_deploy_manifest
-    from ohlryn.application.reference.host_timer import (
-        SERVICE_NAME,
-        TIMER_NAME,
-        build_install_timer_plan,
-    )
-
-    _route_diagnostics_to_stderr()
-    try:
-        manifest = load_deploy_manifest(args.manifest)
-        server = manifest.server(args.server_name)
-        plan = build_install_timer_plan(
-            server, managed_root=server.managed_root, interval_minutes=args.interval
+    def record(result) -> None:
+        results[result.strategy_id] = (result.success, result.state, result.reason)
+        logger.log(
+            logging.INFO if result.success else logging.ERROR,
+            "reference %s/%s: %s%s",
+            args.bot,
+            result.strategy_id,
+            result.state,
+            f" ({result.reason})" if result.reason else "",
         )
-    except _live_boundary_errors() as exc:
-        print(f"install-timer error: {exc}", file=sys.stderr)
-        return 2
 
-    print(f"server {plan.server}: install {SERVICE_NAME} and {TIMER_NAME}")
-    print(
-        "steps: stage service -> install -> stage timer -> install -> "
-        "reload -> enable -> restart -> verify"
-    )
-    if args.show_commands:
-        for index, step in enumerate(plan.steps, start=1):
-            print(f"{index:2}. {step.label}")
-            print(f"    {shlex.join(step.argv)}")
-    if not args.yes:
-        print("server unchanged: pass --yes to run this plan")
-        return 0
-
-    return _run_timer_steps(plan.steps, plan.service_unit_text, plan.timer_unit_text)
-
-
-def run_reference_uninstall_timer_command(args: argparse.Namespace) -> int:
-    """Remove the reference-refresh timer from one server, printing the plan
-    and running it only when asked."""
-
-    from ohlryn.application.live.deploy import load_deploy_manifest
-    from ohlryn.application.reference.host_timer import (
-        SERVICE_NAME,
-        TIMER_NAME,
-        build_uninstall_timer_plan,
-    )
-
-    _route_diagnostics_to_stderr()
     try:
-        manifest = load_deploy_manifest(args.manifest)
-        server = manifest.server(args.server_name)
-        steps = build_uninstall_timer_plan(server)
-    except _live_boundary_errors() as exc:
-        print(f"uninstall-timer error: {exc}", file=sys.stderr)
-        return 2
-
-    print(f"server {server.name}: stop, disable and remove {TIMER_NAME}/{SERVICE_NAME}")
-    if args.show_commands:
-        for index, step in enumerate(steps, start=1):
-            print(f"{index:2}. {step.label}")
-            print(f"    {shlex.join(step.argv)}")
-    if not args.yes:
-        print("server unchanged: pass --yes to run this plan")
+        refresh_bot(
+            document,
+            args.bot,
+            reference_dir,
+            config_root=args.config.resolve().parent,
+            data_directory=root.data,
+            result_sink=record,
+        )
+    except Exception as exc:  # the unit's exit status is the only report
+        logger.error("reference refresh failed for %s: %s", args.bot, exc)
+        return 1
+    failed = sorted(sid for sid, (success, _state, _reason) in results.items() if not success)
+    if failed:
+        logger.error("reference refresh failed for %s: %s", args.bot, ", ".join(failed))
+        return 1
+    if not results:
+        logger.info("reference refresh for %s: nothing to refresh", args.bot)
         return 0
-
-    return _run_timer_steps(steps, None, None)
-
-
-def _run_timer_steps(steps, service_unit_text: str | None, timer_unit_text: str | None) -> int:
-    """Run install/uninstall steps, feeding the right unit text to whichever
-    ``stage <name>`` step asks for it -- the same stdin special-case
-    ``run_deploy_command`` already makes for its own "stage the unit" step,
-    generalized to this command's two distinct files."""
-
-    import subprocess
-
-    from ohlryn.application.reference.host_timer import SERVICE_NAME, TIMER_NAME
-
-    stdin_by_label = {
-        f"stage {SERVICE_NAME}": service_unit_text,
-        f"stage {TIMER_NAME}": timer_unit_text,
-    }
-    for index, step in enumerate(steps, start=1):
-        print(f"running {index}: {step.label}", file=sys.stderr)
-        stdin = stdin_by_label.get(step.label)
-        try:
-            completed = subprocess.run(step.argv, input=stdin, text=True, check=False)
-            returncode = completed.returncode
-        except OSError as exc:
-            returncode = None
-            print(f"step error: {exc}", file=sys.stderr)
-        if returncode != 0:
-            print(f"step {index} ({step.label}) failed: exit {returncode}", file=sys.stderr)
-            return 2
-    print("done")
+    summary = ", ".join(f"{sid}={state}" for sid, (_ok, state, _reason) in sorted(results.items()))
+    logger.info("reference refresh completed for %s: %s", args.bot, summary)
     return 0
 
 

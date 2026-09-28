@@ -46,7 +46,15 @@ def serving_attachment(
     manifest, so the API answers for the directory the run actually acquired.
     Restating it in the manifest would let the screen read one directory while
     the run wrote another -- the same answer, about a different bot.
+
+    The reference directory is derived the same way the refresh writes it:
+    ``<root>/reference/<runtime id>``, and ``serving.id`` is the runtime id. On
+    a server the unit states ``OHLRYN_ROOT``; locally it is the local root.
     """
+
+    from ohlryn.application.root import resolve_ohlryn_root
+
+    reference_directory = resolve_ohlryn_root("local").reference / serving.id
 
     def attach(application: LiveApplication) -> Iterable[AttachedService]:
         from ohlryn.server.app import create_app
@@ -65,7 +73,7 @@ def serving_attachment(
             bot_config=config.config_path,
             live_config=config.live_path,
             workspace=config.workspace,
-            reference_directory=serving.reference_directory,
+            reference_directory=reference_directory,
             current=lambda: application.current,
             analyzed_rows=application.analyzed_rows,
         )

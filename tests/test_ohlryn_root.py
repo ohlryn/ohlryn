@@ -67,32 +67,3 @@ def test_an_invalid_root_is_a_cli_error_not_a_traceback(
     )
 
     assert "download error: OHLRYN_ROOT must be an absolute path" in capsys.readouterr().err
-
-
-def test_refresh_host_derives_every_server_directory_from_ohlryn_root(
-    tmp_path: Path, monkeypatch
-) -> None:
-    import ohlryn.application.reference.host_service as host_service
-
-    stated = tmp_path / "server-root"
-    monkeypatch.setenv(OHLRYN_ROOT_ENV, str(stated))
-    captured: dict[str, Path] = {}
-
-    def refresh(managed_root, reference_root, data_root, *, lock_path):
-        captured.update(
-            managed=managed_root,
-            reference=reference_root,
-            data=data_root,
-            lock=lock_path,
-        )
-        return {}
-
-    monkeypatch.setattr(host_service, "run_host_reference_refresh", refresh)
-
-    assert main(["reference", "refresh-host"]) == 0
-    assert captured == {
-        "managed": stated / "runtime",
-        "reference": stated / "reference",
-        "data": stated / "data",
-        "lock": stated / "runtime" / "reference.lock",
-    }

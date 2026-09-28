@@ -225,14 +225,30 @@ ohlryn prune-candidates --deploy deploy.toml
 
 ## Keep references fresh
 
-One host timer refreshes the active candidates registered under that server's
-root. Install it once per server:
+A remote deploy installs a reference refresh next to the bot unit:
+`ohlryn-reference-<runtime-id>.service` and a timer of the same name that runs
+it every 15 minutes. The service runs the bot's own release,
+`<release>/bin/ohlryn reference refresh --config <bot document> --bot <runtime-id>`,
+so the reference is produced by the engine and strategy the bot runs. A
+rollback points it at the rolled-back release. Local bots get no timer.
+
+Every bot on a host takes the same lock, `<OHLRYN_ROOT>/runtime/reference.lock`,
+through `flock -w 900`, so refreshes run one at a time. A refresh that waits
+longer than that fails its run and the timer tries again later.
+
+Results are written under `<OHLRYN_ROOT>/reference/<runtime-id>/`, which is where
+the bot's monitor reads them. Market data goes to the shared
+`<OHLRYN_ROOT>/data/` store. Each strategy's outcome, and a summary for the bot,
+goes to the journal:
 
 ```bash
-ohlryn reference install-timer \
-  --deploy deploy.toml --server trading1 --interval 15 --yes
+journalctl -u ohlryn-reference-<runtime-id>
+systemctl list-timers 'ohlryn-reference-*'
 ```
 
-The server root derives `runtime/`, `reference/`, and the shared `data/` store.
-Confirm the timer has completed successfully before removing an older refresh
-job; running both can refresh the same bot concurrently.
+A failed strategy makes the run exit 1 and the unit fail. Alerting is up to the
+operator; one way is an `OnFailure=` drop-in that starts a unit running your
+own alerting command.
+
+To refresh once by hand, run the same command as the service user on the
+host (`--root` overrides `OHLRYN_ROOT`).

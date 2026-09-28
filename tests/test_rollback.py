@@ -298,3 +298,93 @@ def test_rollback_updates_the_local_ref_after_a_successful_run(
     output = capsys.readouterr().out
     assert "rolled back" in output
     assert retained["digest"] in output
+
+
+def test_rollback_points_the_reference_refresh_at_the_rolled_back_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = tmp_path / "store"
+    active = _candidate_into(store, tmp_path / "build-1", stake_amount=100.0)
+    retained = _candidate_into(store, tmp_path / "build-2", stake_amount=200.0)
+    manifest = _load_manifest(_manifest(tmp_path, store, active), store)
+    _stub_remote(
+        monkeypatch,
+        store,
+        registry_entry=_registry_entry(
+            active_digest=active["digest"], retained_digests=[retained["digest"]]
+        ),
+    )
+
+    plan = build_rollback_plan(manifest, "bot-a", to=retained["digest"])
+
+    service = plan.reference_unit_text
+    assert service is not None
+    release = plan.release.as_posix()
+    assert release.endswith(retained["capsule"]["digest"])
+    assert f" {release}/bin/ohlryn reference refresh --config {release}/payload/" in service
+    assert active["capsule"]["digest"] not in service
+    labels = [step.label for step in plan.steps]
+    assert (
+        labels.index("install the reference service")
+        < labels.index("install the reference timer")
+        < labels.index("reload the service manager")
+        < labels.index("start the reference timer")
+        < labels.index("restart the bot on the rolled-back release")
+    )
+
+
+def test_rollback_yes_stages_every_unit_on_stdin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ohlryn.cli import main
+
+    store = tmp_path / "store"
+    active = _candidate_into(store, tmp_path / "build-1", stake_amount=100.0)
+    retained = _candidate_into(store, tmp_path / "build-2", stake_amount=200.0)
+    manifest_path = _manifest(tmp_path, store, active)
+    manifest = _load_manifest(manifest_path, store)
+    _stub_remote(
+        monkeypatch,
+        store,
+        registry_entry=_registry_entry(
+            active_digest=active["digest"], retained_digests=[retained["digest"]]
+        ),
+    )
+    plan = build_rollback_plan(manifest, "bot-a", to=retained["digest"])
+    stub = subprocess.run
+    inputs: dict[str, object] = {}
+    labels = {step.argv: step.label for step in plan.steps}
+
+    def record(argv, **kwargs):
+        if tuple(argv) in labels:
+            inputs[labels[tuple(argv)]] = kwargs.get("input")
+        return stub(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", record)
+    monkeypatch.setattr(
+        "ohlryn.application.live.deploy.load_deploy_manifest", lambda _path: manifest
+    )
+    monkeypatch.setattr(
+        "ohlryn.application.live.deploy_receipt.upload_deploy_receipt",
+        lambda _server, _receipt: None,
+    )
+
+    exit_code = main(
+        [
+            "rollback",
+            "--deploy",
+            str(manifest_path),
+            "--bot",
+            "bot-a",
+            "--to",
+            retained["digest"],
+            "--receipt-dir",
+            str(tmp_path / "receipts"),
+            "--yes",
+        ]
+    )
+
+    assert exit_code == 0
+    assert inputs["stage the unit"] == plan.unit_text
+    assert inputs["stage the reference service"] == plan.reference_unit_text
+    assert inputs["stage the reference timer"] == plan.reference_timer_text
