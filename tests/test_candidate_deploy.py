@@ -361,6 +361,41 @@ def test_candidate_unit_uses_release_launcher_and_environment(tmp_path: Path) ->
     assert "PYTHONPATH" not in plan.unit_text
 
 
+def test_candidate_unit_serves_the_monitor_the_manifest_declares(tmp_path: Path) -> None:
+    """Read the unit's own command back through the CLI: it must serve exactly
+    the monitor the manifest declared, since no manifest ships with the bot."""
+
+    from dataclasses import replace
+
+    from ohlryn.application.live.deploy import ServingSettings
+    from ohlryn.cli import _live_inputs, build_parser
+
+    store, candidate = _candidate(tmp_path)
+    manifest = _manifest(tmp_path, store)
+    serving = ServingSettings(
+        id="bot-a",
+        host="0.0.0.0",
+        port=8015,
+        allow_origins=("http://127.0.0.1:5173", "http://localhost:5173"),
+        token_env=None,
+        username_env="WEB_USERNAME",
+        password_env="WEB_PASSWORD",
+        operator_writes=False,
+        reference_directory=None,
+    )
+    manifest = replace(manifest, bots={"bot_a": replace(manifest.bot("bot_a"), serving=serving)})
+    plan = build_deploy_plan(
+        manifest,
+        "bot_a",
+        environment_files=(manifest.bot("bot_a").environment_file,),
+        candidate_digest=candidate["digest"],
+    )
+
+    command = shlex.split(plan.unit_text.split("ExecStart=")[1].splitlines()[0])
+    arguments = command[command.index("live") :]
+    assert _live_inputs(build_parser().parse_args(arguments)).serving == serving
+
+
 def test_unit_backup_is_one_stable_file_per_bot(tmp_path: Path) -> None:
     plan, _candidate_document = _plan(tmp_path)
     preserve = next(step for step in plan.steps if step.label == "preserve the previous unit")

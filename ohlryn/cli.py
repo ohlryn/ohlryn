@@ -243,6 +243,15 @@ def build_parser() -> argparse.ArgumentParser:
             "to stderr. Diagnostic, not a deployment setting (default: INFO)."
         ),
     )
+    # A deployed unit runs one sealed document with no manifest beside it, so
+    # the monitor it serves is stated here -- all four together, or none.
+    live_run.add_argument("--serve-id", help="Bot id the monitor answers for.")
+    live_run.add_argument("--serve-host", help="Address the monitor listens on.")
+    live_run.add_argument("--serve-port", type=int, help="Port the monitor listens on.")
+    live_run.add_argument(
+        "--allow-origin",
+        help="Comma-separated browser origins the monitor accepts.",
+    )
     live_run.add_argument(
         "--max-ticks",
         type=int,
@@ -715,6 +724,42 @@ class _LiveInputs:
     log_level: str | None
 
 
+_SERVE_ARGUMENTS = ("serve_id", "serve_host", "serve_port", "allow_origin")
+
+
+def _command_line_serving(args: argparse.Namespace) -> object | None:
+    """The monitor a ``--config`` run serves, stated wholly on its command line.
+
+    Authentication is the deploy manifest's fixed pair of environment names,
+    so a deployed unit serves exactly what the manifest would have.
+    """
+
+    from ohlryn.application.live.deploy import ServingSettings
+    from ohlryn.application.live.errors import LiveConfigError
+
+    values = [getattr(args, name, None) for name in _SERVE_ARGUMENTS]
+    if all(value is None for value in values):
+        return None
+    if any(value is None for value in values):
+        raise LiveConfigError(
+            "a monitor needs all of --serve-id, --serve-host, --serve-port and --allow-origin"
+        )
+    origins = tuple(part.strip() for part in args.allow_origin.split(",") if part.strip())
+    if not origins:
+        raise LiveConfigError("--allow-origin must name an origin")
+    return ServingSettings(
+        id=args.serve_id,
+        host=args.serve_host,
+        port=args.serve_port,
+        allow_origins=origins,
+        token_env=None,
+        username_env="WEB_USERNAME",
+        password_env="WEB_PASSWORD",
+        operator_writes=False,
+        reference_directory=None,
+    )
+
+
 def _live_inputs(args: argparse.Namespace) -> _LiveInputs:
     """Resolve --config/--live or --deploy/--bot into one set of inputs.
 
@@ -740,12 +785,14 @@ def _live_inputs(args: argparse.Namespace) -> _LiveInputs:
         return _LiveInputs(
             config=args.config,
             live=args.live,
-            serving=None,
+            serving=_command_line_serving(args),
             log_level=getattr(args, "log_level", None),
         )
     for flag, value in (("--config", args.config), ("--live", args.live)):
         if value is not None:
             raise LiveConfigError(f"--deploy already names the documents; drop {flag}")
+    if any(getattr(args, name, None) is not None for name in _SERVE_ARGUMENTS):
+        raise LiveConfigError("--deploy already names the monitor; drop the --serve flags")
     if args.bot is None:
         raise LiveConfigError("--deploy needs --bot to say which bot to act on")
     manifest = load_deploy_manifest(args.deploy)

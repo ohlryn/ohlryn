@@ -187,7 +187,10 @@ cannot name a `verified_run` itself. Instead the deploy ships the one
 its digest, places it under `<OHLRYN_ROOT>/runtime/verified/<candidate-digest>/`,
 and the unit names that directory through `OHLRYN_VERIFIED_RUN` as the verified
 run of every strategy. A strategy that also names its own `verified_run` is
-refused.
+refused. No manifest ships with the release, so the unit states the monitor the
+manifest declares (`monitor_port`, and `host`/`allow_origin` under `[monitor]`)
+through `live run`'s `--serve-id`, `--serve-host`, `--serve-port` and
+`--allow-origin`.
 Receipts are written both to local `<OHLRYN_ROOT>/deploy-records` and to
 `<OHLRYN_ROOT>/runtime/receipts/<receipt-id>.json` on the target. Registry
 `prepare`, `activate`, `rollback`, and `retire` events are appended to per-bot

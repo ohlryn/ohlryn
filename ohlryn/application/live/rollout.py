@@ -643,6 +643,19 @@ def render_candidate_unit(
     ]
     if live_document is not None:
         parts += ["--live", (release / "payload" / live_document).as_posix()]
+    if bot.serving is not None:
+        # No manifest ships with the release, so the monitor it declared is
+        # stated on the command line; ``live run`` rebuilds the same settings.
+        parts += [
+            "--serve-id",
+            bot.serving.id,
+            "--serve-host",
+            bot.serving.host,
+            "--serve-port",
+            str(bot.serving.port),
+            "--allow-origin",
+            ",".join(bot.serving.allow_origins),
+        ]
     command = "/usr/bin/env " + shlex.join(parts)
     return _UNIT_TEMPLATE.format(
         bot=bot.name,

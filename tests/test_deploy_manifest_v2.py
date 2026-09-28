@@ -417,6 +417,73 @@ def test_local_live_command_loads_the_declared_environment_file(
     assert os.environ["BINANCE_API_KEY"] == "test-key"
 
 
+def test_live_run_serves_the_monitor_its_command_line_names(tmp_path: Path) -> None:
+    """A deployed unit runs one sealed document with no manifest beside it, so
+    the monitor it serves has to be stated on its command line."""
+
+    from ohlryn.application.live.deploy import ServingSettings
+    from ohlryn.cli import _live_inputs, build_parser
+
+    args = build_parser().parse_args(
+        [
+            "live",
+            "run",
+            "--config",
+            str(tmp_path / "bot.json"),
+            "--serve-id",
+            "alpha-bot",
+            "--serve-host",
+            "0.0.0.0",
+            "--serve-port",
+            "8015",
+            "--allow-origin",
+            "http://127.0.0.1:5173,http://localhost:5173",
+        ]
+    )
+
+    assert _live_inputs(args).serving == ServingSettings(
+        id="alpha-bot",
+        host="0.0.0.0",
+        port=8015,
+        allow_origins=("http://127.0.0.1:5173", "http://localhost:5173"),
+        token_env=None,
+        username_env="WEB_USERNAME",
+        password_env="WEB_PASSWORD",
+        operator_writes=False,
+        reference_directory=None,
+    )
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ["--serve-port", "8015"],
+        ["--serve-id", "alpha-bot", "--serve-host", "0.0.0.0", "--serve-port", "8015"],
+    ],
+)
+def test_live_run_refuses_a_partial_monitor(tmp_path: Path, extra: list[str]) -> None:
+    from ohlryn.cli import _live_inputs, build_parser
+
+    args = build_parser().parse_args(
+        ["live", "run", "--config", str(tmp_path / "bot.json"), *extra]
+    )
+
+    with pytest.raises(LiveConfigError, match="--serve-id, --serve-host, --serve-port"):
+        _live_inputs(args)
+
+
+def test_live_run_refuses_monitor_flags_beside_a_manifest(tmp_path: Path) -> None:
+    from ohlryn.cli import _live_inputs, build_parser
+
+    args = build_parser().parse_args(
+        ["live", "run", "--deploy", str(_deployment(tmp_path)), "--bot", "alpha_bot"]
+        + ["--serve-port", "8015"]
+    )
+
+    with pytest.raises(LiveConfigError, match="--deploy already names the monitor"):
+        _live_inputs(args)
+
+
 def test_enabled_bots_with_the_same_api_key_are_rejected_without_exposing_it(
     tmp_path: Path,
 ) -> None:
