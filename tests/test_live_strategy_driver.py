@@ -2770,12 +2770,22 @@ async def test_a_legacy_held_grid_is_migrated_from_its_orders_before_deciding(
     assert first_level["attempt_client_ids"] == [first.client_order_id]
 
 
-async def _legacy_grid_filled_at(fill_price: float) -> tuple[tuple, dict | None, str]:
-    """Migrate a pre-ladder-record grid whose first level filled at ``fill_price``."""
+async def _legacy_grid_filled_at(
+    fill_price: float,
+    *,
+    current: list | None = None,
+    original: list | None = None,
+    lost_level: int | None = None,
+) -> tuple[tuple, dict | None, str]:
+    """Migrate a pre-ladder-record grid whose first level filled at ``fill_price``.
+
+    ``current`` is the ladder the strategy asks for after the restart;
+    ``lost_level`` names a resting level whose order left no evidence at all.
+    """
 
     strategy_id = "grid"
     store = MemoryTradeStore()
-    original = [_level(1, 90.0), _level(2, 80.0)]
+    original = original or [_level(1, 90.0), _level(2, 80.0)]
     submitted, book = await _tick_ladder(original, strategy_id=strategy_id, store=store)
     book.rest(submitted)
     store.values.clear()  # A runtime created before ladder records existed.
@@ -2795,9 +2805,20 @@ async def _legacy_grid_filled_at(fill_price: float) -> tuple[tuple, dict | None,
     # After a restart the filled order is gone from the book: only the ledger's
     # fill, at the price it actually filled at, still says which level it was.
     book.retire(first.client_order_id)
+    if lost_level is not None:
+        lost = next(
+            command.intent
+            for command in submitted
+            if command.intent.tag and command.intent.tag.startswith(f"{lost_level}:")
+        )
+        book.terminal(lost.client_order_id, ExecutionStatus.CANCELED)
+        book.retire(lost.client_order_id)
 
     commands, _ = await _tick_ladder(
-        [_level(1, 85.0), _level(2, 75.0)], book=book, strategy_id=strategy_id, store=store
+        current or [_level(1, 85.0), _level(2, 75.0)],
+        book=book,
+        strategy_id=strategy_id,
+        store=store,
     )
     return commands, await store.get_kv(f"grid_ladder:{strategy_id}:{PAIR}"), first.tag
 
@@ -2817,6 +2838,37 @@ async def test_a_legacy_held_grid_migrates_a_fill_the_venue_rounded_to_its_tick(
     assert record is not None
     assert [level["price"] for level in record["levels"]] == [90.0, 80.0]
     assert tag.endswith(":90")
+
+
+async def test_a_legacy_held_grid_migrates_when_the_current_ladder_drops_levels_above_price() -> (
+    None
+):
+    """Found cutting a real bot over: the strategy drops levels above the current
+    close, so the ladder it asks for after a restart can be shorter than the one
+    the held position was placed on. Comparing the two counts refused a complete
+    original ladder; the held position is bound to that original ladder."""
+
+    commands, record, _tag = await _legacy_grid_filled_at(90.0, current=[_level(2, 75.0)])
+
+    assert commands == ()
+    assert record is not None
+    assert [level["price"] for level in record["levels"]] == [90.0, 80.0]
+
+
+async def test_a_legacy_grid_with_a_level_missing_from_every_record_still_blocks(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    commands, record, _tag = await _legacy_grid_filled_at(
+        90.0,
+        original=[_level(1, 90.0), _level(2, 80.0), _level(3, 70.0)],
+        # Shorter than what was recovered, so only the gap can refuse it.
+        current=[_level(3, 65.0)],
+        lost_level=2,
+    )
+
+    assert commands == ()
+    assert record is None
+    assert "cannot reconstruct the complete original grid ladder" in caplog.text
 
 
 async def test_a_legacy_fill_far_from_its_tagged_level_still_blocks_the_migration(

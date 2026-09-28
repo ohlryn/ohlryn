@@ -2096,7 +2096,22 @@ class LiveStrategyDriver:
                     recovered.clear()
                     break
                 recovered[identity] = entry
-            if not recovered or len(recovered) != len(ladder):
+            # Complete means every level from the first up to the highest one has
+            # evidence: a ladder is placed whole, so a gap is an order this
+            # runtime cannot account for. The ladder asked for now is not the
+            # measure -- a strategy may drop levels the price has since moved
+            # past, and the held position stays bound to the ladder it was
+            # placed on.
+            levels_by_side: dict[PositionSide, set[int]] = {}
+            for level, side in recovered:
+                levels_by_side.setdefault(side, set()).add(level)
+            if (
+                not recovered
+                or len(recovered) < len(ladder)
+                or any(
+                    levels != set(range(1, max(levels) + 1)) for levels in levels_by_side.values()
+                )
+            ):
                 logger.error(
                     "strategy %s cannot reconstruct the complete original grid ladder for %s; "
                     "new grid exposure is blocked",
