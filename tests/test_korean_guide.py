@@ -244,12 +244,15 @@ def test_the_quoted_metrics_are_what_the_committed_run_reports(guide: str) -> No
 
 def test_the_quoted_trade_record_is_the_committed_one(guide: str) -> None:
     """거래 레코드는 지어낸 모양이 아니라 발행된 첫 행이다."""
-    first_line = (
-        (_WALKTHROUGH / "expected" / "data" / "trades.jsonl")
-        .read_text(encoding="utf-8")
-        .splitlines()[0]
-    )
-    published = json.loads(first_line)
+    from ohlryn.backtest.artifact_records import decode_records_parquet
+
+    expected = _WALKTHROUGH / "expected"
+    manifest = json.loads((expected / "manifest.json").read_bytes())
+    published = decode_records_parquet(
+        (expected / "data" / "trades.parquet").read_bytes(),
+        row_count=manifest["datasets"]["trades"]["row_count"],
+        label="trades",
+    )[0]
 
     quoted = json.loads(
         guide.split('"trade_id": "walkthrough:trade:00000000"')[0].rsplit("```json", 1)[1]

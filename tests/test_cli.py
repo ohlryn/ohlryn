@@ -243,7 +243,8 @@ def test_backtest_publishes_the_committed_example(example: str, tmp_path: Path, 
     published = tmp_path / run_id
     expected = root / "expected"
     assert (published / "manifest.json").read_bytes() == (expected / "manifest.json").read_bytes()
-    for name in ("trades.jsonl", "equity.parquet", "costs.jsonl", "liquidations.jsonl"):
+    for dataset in ("trades", "equity", "orders", "costs", "liquidations"):
+        name = f"{dataset}.parquet"
         assert (published / "data" / name).read_bytes() == (expected / "data" / name).read_bytes()
 
 

@@ -42,7 +42,7 @@ def test_seal_candidate_binds_a_real_run_to_a_capsule(tmp_path: Path) -> None:
     assert not {"schema_version", "verification_schema_version"} & set(attestation)
     assert set(attestation["run_files"]) >= {
         "manifest.json",
-        "data/trades.jsonl",
+        "data/trades.parquet",
         "data/equity.parquet",
     }
 
@@ -65,7 +65,7 @@ def test_seal_candidate_refuses_a_run_tampered_after_publishing(tmp_path: Path) 
     """A run artifact that no longer matches its own recorded digests is never sealed."""
 
     run_directory = _published_run(tmp_path)
-    (run_directory / "data" / "trades.jsonl").write_bytes(b'{"tampered":true}\n')
+    (run_directory / "data" / "trades.parquet").write_bytes(b"tampered")
 
     with pytest.raises(Exception, match="SHA-256 mismatch"):  # noqa: PT011 - ArtifactReader's own error
         seal_candidate(capsule_fixture(), run_directory)

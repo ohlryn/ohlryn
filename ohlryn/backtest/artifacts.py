@@ -32,6 +32,7 @@ from ohlryn.backtest.artifact_equity import (
     ArtifactEquityColumns,
     encode_equity_parquet,
 )
+from ohlryn.backtest.artifact_records import encode_records_parquet
 from ohlryn.backtest.spec import RunSpec, SpecProvenance
 
 _RUN_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
@@ -46,12 +47,10 @@ _WHEEL_SHA256_ENV = "OHLRYN_RUNTIME_WHEEL_SHA256"
 _DATASET_NAMES = ("trades", "equity", "orders", "costs", "liquidations")
 # The datasets carried as records; equity is carried as columns.
 _RECORD_DATASET_NAMES = tuple(name for name in _DATASET_NAMES if name != "equity")
-# Equity is stored as columns; every other dataset is strict JSONL.
-_DATASET_PATHS = {
-    name: "data/equity.parquet" if name == "equity" else f"data/{name}.jsonl"
-    for name in _DATASET_NAMES
-}
-_JSONL_MEDIA_TYPE = "application/x-ndjson"
+# Every dataset is one Parquet file: equity from its columns, the others from
+# their records.
+_DATASET_PATHS = {name: f"data/{name}.parquet" for name in _DATASET_NAMES}
+_PARQUET_MEDIA_TYPE = EQUITY_PARQUET_MEDIA_TYPE
 _ORDERING_KEYS = {
     "trades": "trade_id",
     "equity": "timestamp",
@@ -406,15 +405,15 @@ class RunArtifact:
                 payload = encode_equity_parquet(self.equity)
                 files[_DATASET_PATHS[name]] = payload
                 descriptors[name] = _present_descriptor(
-                    name, EQUITY_PARQUET_MEDIA_TYPE, payload, len(self.equity)
+                    name, _PARQUET_MEDIA_TYPE, payload, len(self.equity)
                 )
                 continue
             dataset: ArtifactDataset = getattr(self, name)
             if dataset.state is ArtifactDatasetState.PRESENT:
-                payload = _strict_jsonl_bytes(dataset.records)
+                payload = encode_records_parquet(dataset.records, ordering_key=_ORDERING_KEYS[name])
                 files[_DATASET_PATHS[name]] = payload
                 descriptors[name] = _present_descriptor(
-                    name, _JSONL_MEDIA_TYPE, payload, len(dataset.records)
+                    name, _PARQUET_MEDIA_TYPE, payload, len(dataset.records)
                 )
             else:
                 descriptors[name] = {
@@ -723,10 +722,6 @@ def _strict_json_bytes(value: object) -> bytes:
         )
     except (TypeError, ValueError, UnicodeEncodeError, RecursionError) as exc:
         raise SpecValidationError("run artifact JSON serialization failed") from exc
-
-
-def _strict_jsonl_bytes(records: Sequence[Mapping[str, Any]]) -> bytes:
-    return b"".join(_strict_json_bytes(record) for record in records)
 
 
 def _compute_artifact_content_fingerprint(manifest: Mapping[str, Any]) -> str:

@@ -557,7 +557,7 @@ def test_trade_outer_array_counts_toward_exact_nesting_limit() -> None:
         ArtifactDataset.present([{"trade_id": "a", "nested": accepted}]),
         _equity(1),
     )
-    assert "data/trades.jsonl" in artifact.serialized_files()
+    assert "data/trades.parquet" in artifact.serialized_files()
 
     rejected: object = [accepted]
     with pytest.raises(SpecValidationError, match="nesting"):
@@ -629,8 +629,9 @@ def test_serialization_is_strict_golden_and_byte_identical_on_replay() -> None:
     second = artifact.serialized_files()
 
     assert first == second
-    assert tuple(first) == ("manifest.json", "data/trades.jsonl", "data/equity.parquet")
-    assert first["data/trades.jsonl"] == (b'{"net_pnl":1,"trade_id":"trade-0001"}\n')
+    assert tuple(first) == ("manifest.json", "data/trades.parquet", "data/equity.parquet")
+    assert first["data/trades.parquet"].startswith(b"PAR1")
+    assert _decoded(first, "trades") == [{"net_pnl": 1, "trade_id": "trade-0001"}]
     assert first["data/equity.parquet"].startswith(b"PAR1")
     manifest = json.loads(first["manifest.json"])
     assert manifest["created_at"] == "2026-07-18T01:02:03.456789Z"
@@ -641,6 +642,125 @@ def test_serialization_is_strict_golden_and_byte_identical_on_replay() -> None:
         "reason": "v1-cost-ledger-unavailable",
     }
     assert len(manifest["artifact_content_fingerprint"]) == 64
+
+
+def _decoded(files: Mapping[str, bytes], name: str) -> list[dict[str, object]]:
+    from ohlryn.backtest.artifact_records import decode_records_parquet
+
+    manifest = json.loads(files["manifest.json"])
+    return decode_records_parquet(
+        files[f"data/{name}.parquet"],
+        row_count=manifest["datasets"][name]["row_count"],
+        label=name,
+    )
+
+
+def _typed(value: object) -> object:
+    """A value with every scalar tagged by its type, so 1 and 1.0 compare unequal."""
+
+    if isinstance(value, Mapping):
+        return {key: _typed(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_typed(item) for item in value]
+    return (type(value).__name__, value)
+
+
+# Every column layout the writer chooses between: plain typed columns with and
+# without JSON nulls, an all-null column, a column of mixed int and float, a key
+# some records omit, nested objects and arrays, an integer past int64 and
+# non-ASCII text.
+_ROUND_TRIP_RECORDS = [
+    {
+        "trade_id": "t-001",
+        "flag": True,
+        "count": 3,
+        "price": 104.0,
+        "stop": None,
+        "never": None,
+        "mixed": 11,
+        "optional": "present",
+        "nested": {"b": [1, 2.5, None], "a": {"z": "x"}},
+        "huge": 10**30,
+        "note": "원화 -0.0",
+        "negative_zero": -0.0,
+    },
+    {
+        "trade_id": "t-002",
+        "flag": False,
+        "count": -(2**63),
+        "price": 1e-300,
+        "stop": 99.5,
+        "never": None,
+        "mixed": 11.5,
+        "nested": [],
+        "huge": 1,
+        "note": "",
+        "negative_zero": 0.0,
+    },
+    {
+        "trade_id": "t-003",
+        "flag": None,
+        "count": 2**63 - 1,
+        "price": 1.7976931348623157e308,
+        "stop": None,
+        "never": None,
+        "mixed": None,
+        "optional": None,
+        "nested": None,
+        "huge": None,
+        "note": None,
+        "negative_zero": 5e-324,
+    },
+]
+
+
+@pytest.mark.parametrize("records", [_ROUND_TRIP_RECORDS, []], ids=["records", "empty"])
+def test_record_datasets_round_trip_exactly_through_a_published_artifact(
+    tmp_path: Path, records: list[dict[str, object]]
+) -> None:
+    """Records come back with the same keys, values, types and key order.
+
+    A missing key stays missing and a null stays null, an int stays an int
+    beside a float, and an empty dataset is still a readable file.
+    """
+
+    from dataclasses import replace as dataclass_replace
+
+    from ohlryn.backtest import ArtifactDataset, LocalRunArtifactStore
+    from ohlryn.backtest.reporting import _read_present_dataset
+
+    artifact = dataclass_replace(
+        _artifact(),
+        trades=ArtifactDataset.present(records),
+        liquidations=ArtifactDataset.present([]),
+    )
+    artifact_path = LocalRunArtifactStore(tmp_path / "runs").write(artifact)
+    manifest = json.loads((artifact_path / "manifest.json").read_bytes())
+
+    for name, expected in (("trades", records), ("liquidations", [])):
+        decoded = _read_present_dataset(artifact_path, name, manifest["datasets"][name])
+        assert [_typed(record) for record in decoded] == [
+            _typed(json.loads(json.dumps(record, sort_keys=True))) for record in expected
+        ]
+        assert [list(record) for record in decoded] == [sorted(record) for record in expected]
+    assert manifest["datasets"]["liquidations"]["row_count"] == 0
+
+
+def test_record_dataset_bytes_are_a_function_of_the_records() -> None:
+    """The same records publish the same bytes, however the mappings were built."""
+
+    from ohlryn.backtest import ArtifactDataset, RunArtifact
+
+    def build(records: list[dict[str, object]]) -> Mapping[str, bytes]:
+        return RunArtifact(
+            _manifest(), ArtifactDataset.present(records), _equity(1)
+        ).serialized_files()
+
+    first = build(_ROUND_TRIP_RECORDS)
+    reordered = build([dict(reversed(record.items())) for record in _ROUND_TRIP_RECORDS])
+
+    assert first == build(_ROUND_TRIP_RECORDS)
+    assert first == reordered
 
 
 def test_local_store_accumulates_runs_and_never_overwrites(tmp_path: Path) -> None:
@@ -655,7 +775,7 @@ def test_local_store_accumulates_runs_and_never_overwrites(tmp_path: Path) -> No
     assert second == tmp_path / "runs" / "run-002"
     assert {path.name for path in first.iterdir()} == {"manifest.json", "data"}
     assert {path.name for path in (first / "data").iterdir()} == {
-        "trades.jsonl",
+        "trades.parquet",
         "equity.parquet",
     }
     with pytest.raises(FileExistsError):
@@ -923,7 +1043,8 @@ def test_canonical_v1_store_round_trips_raw_layout_into_query_report(
     assert "schema_version" not in manifest
     assert all("record_schema_version" not in d for d in manifest["datasets"].values())
     assert manifest["artifact_content_fingerprint"] == (model.source.artifact_content_fingerprint)
-    assert manifest["datasets"]["trades"]["path"] == "data/trades.jsonl"
+    assert manifest["datasets"]["trades"]["path"] == "data/trades.parquet"
+    assert manifest["datasets"]["trades"]["media_type"] == "application/vnd.apache.parquet"
     assert manifest["datasets"]["costs"] == {
         "availability": "unavailable",
         "reason": "accounting-cost-events-unavailable",
@@ -977,8 +1098,8 @@ def test_canonical_v1_availability_controls_dataset_files(tmp_path: Path) -> Non
     artifact_path = LocalRunArtifactStore(tmp_path / "runs").write(artifact)
     manifest = json.loads((artifact_path / "manifest.json").read_bytes())
 
-    assert (artifact_path / "data" / "costs.jsonl").read_bytes() == b""
-    assert not (artifact_path / "data" / "liquidations.jsonl").exists()
+    assert (artifact_path / "data" / "costs.parquet").read_bytes().startswith(b"PAR1")
+    assert not (artifact_path / "data" / "liquidations.parquet").exists()
     assert manifest["datasets"]["costs"]["availability"] == "present"
     assert manifest["datasets"]["costs"]["row_count"] == 0
     assert manifest["datasets"]["liquidations"] == {
@@ -1020,7 +1141,7 @@ def test_present_empty_trade_dataset_is_distinct_from_a_missing_one(tmp_path: Pa
     artifact_path = LocalRunArtifactStore(tmp_path / "runs").write(artifact)
     model = ArtifactReader().read(artifact_path)
 
-    assert (artifact_path / "data" / "trades.jsonl").read_bytes() == b""
+    assert (artifact_path / "data" / "trades.parquet").read_bytes().startswith(b"PAR1")
     assert model.trades_availability.state is DatasetState.PRESENT
     assert model.trades == ()
 
@@ -1080,7 +1201,7 @@ def test_a_run_artifact_carries_the_orders_that_built_its_trades() -> None:
     files = artifact.serialized_files()
     manifest = json.loads(files["manifest.json"])
 
-    assert "data/orders.jsonl" in files
+    assert "data/orders.parquet" in files
     assert manifest["datasets"]["orders"]["ordering_key"] == "event_id"
     assert manifest["datasets"]["orders"]["row_count"] == 2
 

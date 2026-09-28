@@ -191,8 +191,14 @@ def test_the_trades_written_are_the_round_trips_the_run_closed(tmp_path: Path) -
     run, published = _published(tmp_path)
     expected = round_trips(run.rebalances)
 
-    lines = (published.artifact_path / "data" / "trades.jsonl").read_text(encoding="utf-8")
-    records = [json.loads(line) for line in lines.splitlines() if line]
+    from ohlryn.backtest.artifact_records import decode_records_parquet
+
+    manifest = json.loads((published.artifact_path / "manifest.json").read_bytes())
+    records = decode_records_parquet(
+        (published.artifact_path / "data" / "trades.parquet").read_bytes(),
+        row_count=manifest["datasets"]["trades"]["row_count"],
+        label="trades",
+    )
 
     assert len(records) == len(expected)
     assert [r["instrument_id"] for r in records] == [t.instrument_id for t in expected]

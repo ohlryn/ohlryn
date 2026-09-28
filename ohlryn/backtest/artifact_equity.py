@@ -281,7 +281,7 @@ def decode_equity_parquet(payload: bytes, *, row_count: int) -> ArtifactEquityCo
     the directory also writes the manifest, so the SHA-256 binds the file to
     the manifest, not to a trustworthy producer, and the bounds are computed
     from counts that producer declares. Artifacts are read from stores their
-    readers trust, as the JSONL datasets beside this file always were.
+    readers trust, as the record datasets beside this file are.
     """
 
     import pyarrow as pa

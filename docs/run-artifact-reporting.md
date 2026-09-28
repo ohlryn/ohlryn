@@ -126,18 +126,32 @@ created.
 <run-id>/
   manifest.json
   data/
-    trades.jsonl
+    trades.parquet
     equity.parquet
-    orders.jsonl         # only when availability is present
-    costs.jsonl          # only when availability is present
-    liquidations.jsonl   # only when availability is present
+    orders.parquet         # only when availability is present
+    costs.parquet          # only when availability is present
+    liquidations.parquet   # only when availability is present
 ```
 
-The equity stream is one Parquet file (see
-[Equity record fields](#equity-record-fields)); every other present dataset is
-newline-terminated strict JSONL. `present` with zero records is an empty file and remains distinct from `unavailable` or
-`not_applicable`, which have a stable reason in the manifest and no placeholder
-file. Reports are never authoritative artifact members.
+Every present dataset is one zstd-compressed Parquet file with media type
+`application/vnd.apache.parquet`. The equity stream has a fixed schema (see
+[Equity record fields](#equity-record-fields)). Every other dataset is laid out
+from its records, one column per key, sorted by key, so each record reads back
+exactly as written:
+
+- a key every record carries, whose non-null values are all `bool`, all
+  integers inside int64, all floats, or all strings, is a column of that type,
+  and a null in it is a JSON `null`; a key that is `null` in every record is a
+  null column;
+- any other key -- missing from some record, mixing types such as `1` and
+  `1.5`, an integer past int64, or a nested object or array -- is a text column
+  of each value's canonical JSON, marked `ohlryn.encoding: json` in the field
+  metadata; there a null is a missing key and the text `null` a JSON `null`.
+
+`present` with zero records is still a Parquet file, holding an empty ordering
+key column, and remains distinct from `unavailable` or `not_applicable`, which
+have a stable reason in the manifest and no placeholder file. Artifacts written
+with JSONL record datasets are not read. Reports are never authoritative artifact members.
 
 `RunArtifact` carries every dataset but equity as an `ArtifactDataset` value, so
 that distinction is uniform: a run that traded nothing declares a present empty
@@ -403,8 +417,8 @@ trade opening before or closing after the marks cannot push the share past
 Any optional report cache is outside the run directory and is disposable. Its
 identity is `artifact_content_fingerprint + report definition ID/version +
 normalized options fingerprint`; a missing, corrupt, or mismatched entry is
-ignored and rebuilt from raw datasets. Canonical JSONL remains authoritative;
-Parquet may only be introduced later as a rebuildable read cache or export.
+ignored and rebuilt from raw datasets. The canonical dataset files remain
+authoritative.
 
 ## Accounting basis
 

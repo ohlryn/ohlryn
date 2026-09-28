@@ -266,7 +266,7 @@ def test_a_published_run_indexes_its_equity_file(tmp_path: Path) -> None:
 
     assert sorted(path.name for path in (published / "data").iterdir()) == [
         "equity.parquet",
-        "trades.jsonl",
+        "trades.parquet",
     ]
     assert manifest["datasets"]["equity"] == {
         "availability": "present",

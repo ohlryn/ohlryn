@@ -23,9 +23,11 @@ from ohlryn.backtest.artifact_equity import (
     decode_equity_parquet,
     equity_parquet_byte_bound,
 )
+from ohlryn.backtest.artifact_records import decode_records_parquet
 from ohlryn.backtest.artifacts import (
     _DATASET_PATHS,
     _ORDERING_KEYS,
+    _PARQUET_MEDIA_TYPE,
     ArtifactDataset,
     ArtifactDatasetState,
     BackendIdentity,
@@ -854,17 +856,18 @@ def _read_present_dataset(
     name: str,
     descriptor: Mapping[str, Any],
 ) -> list[Any]:
-    expected_path = f"data/{name}.jsonl"
+    expected_path = _DATASET_PATHS[name]
     if descriptor["path"] != expected_path:
         raise SpecValidationError(f"run artifact {name} path is not canonical")
-    if descriptor["media_type"] != "application/x-ndjson":
+    if descriptor["media_type"] != _PARQUET_MEDIA_TYPE:
         raise SpecValidationError(f"run artifact {name} media_type is unsupported")
+    row_count = descriptor["row_count"]
+    if type(row_count) is not int or row_count < 0:
+        raise SpecValidationError(f"run artifact {name} row_count mismatch")
     payload = _read_regular_file(artifact_path / expected_path)
     if descriptor["sha256"] != hashlib.sha256(payload).hexdigest():
         raise SpecValidationError(f"run artifact {name} SHA-256 mismatch")
-    records = _strict_jsonl_loads(payload, f"run artifact {name}")
-    if type(descriptor["row_count"]) is not int or descriptor["row_count"] != len(records):
-        raise SpecValidationError(f"run artifact {name} row_count mismatch")
+    records = decode_records_parquet(payload, row_count=row_count, label=f"run artifact {name}")
     expected_ordering_key = _ORDERING_KEYS[name]
     if descriptor["ordering_key"] != expected_ordering_key:
         raise SpecValidationError(f"run artifact {name} ordering_key mismatch")
@@ -901,19 +904,6 @@ def _read_equity(artifact_path: Path, descriptor: Mapping[str, Any]) -> Artifact
     if descriptor["sha256"] != hashlib.sha256(payload).hexdigest():
         raise SpecValidationError("run artifact equity SHA-256 mismatch")
     return decode_equity_parquet(payload, row_count=row_count)
-
-
-def _strict_jsonl_loads(payload: bytes, label: str) -> list[Any]:
-    if not payload:
-        return []
-    if not payload.endswith(b"\n"):
-        raise SpecValidationError(f"{label} JSONL must end with a newline")
-    records: list[Any] = []
-    for index, line in enumerate(payload.splitlines(keepends=True)):
-        if line == b"\n":
-            raise SpecValidationError(f"{label} JSONL must not contain blank lines")
-        records.append(_strict_json_loads(line, f"{label} item {index}"))
-    return records
 
 
 def build_report_model(

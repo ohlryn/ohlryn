@@ -43,11 +43,12 @@ UTF-8 키 길이를 8바이트 big-endian으로 + 정확한 UTF-8 키이며, SHA
 접기나 경로 정규화를 결코 하지 않습니다.
 
 `RunArtifact`는 인메모리 요약과 순서 있는 엄격한 JSON 원자료 데이터셋을
-분리합니다. canonical 영속화는 `manifest.json`, `data/equity.parquet`의 equity
-스트림, `data/*.jsonl` 아래의 그 밖의 present 데이터셋이며, **인메모리 요약은 의도적으로 제외**됩니다. 닫힌 manifest 콘텐츠
+분리합니다. canonical 영속화는 `manifest.json`과, present인 데이터셋마다 zstd로
+압축한 Parquet 파일 `data/<name>.parquet`이며, **인메모리 요약은 의도적으로 제외**됩니다. 닫힌 manifest 콘텐츠
 인덱스가 availability, canonical 경로, media type, 레코드 스키마 버전, SHA-256,
-행 수, 정렬 키를 기록합니다. 직렬화는 정렬된 객체 키, 압축 구분자, 이스케이프하지
-않은 비ASCII, 유한한 수치, 레코드당 개행 하나를 씁니다. 그래서 같은 아티팩트는
+행 수, 정렬 키를 기록합니다. manifest는 정렬된 객체 키, 압축 구분자, 이스케이프하지
+않은 비ASCII, 유한한 수치를 쓰고, 레코드 데이터셋은 키마다 열 하나를 키 순서로 두고
+고정된 writer 설정으로 씁니다. 그래서 같은 pyarrow 버전에서 같은 아티팩트는
 바이트 동일한 파일과 안정적인 콘텐츠 지문을 만듭니다.
 
 `LocalRunArtifactStore`는 POSIX 전용이며 디렉터리 FD, no-follow, `flock` 지원이

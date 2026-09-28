@@ -120,17 +120,29 @@ manifest 서술자에 대한 도메인 분리 SHA-256입니다. present인 각 �
 <run-id>/
   manifest.json
   data/
-    trades.jsonl
+    trades.parquet
     equity.parquet
-    orders.jsonl         # only when availability is present
-    costs.jsonl          # only when availability is present
-    liquidations.jsonl   # only when availability is present
+    orders.parquet         # only when availability is present
+    costs.parquet          # only when availability is present
+    liquidations.parquet   # only when availability is present
 ```
 
-equity 스트림은 Parquet 파일 하나이고([Equity record fields](#equity-record-fields)
-참고), 그 밖의 present 데이터셋은 모두 개행으로 끝나는 strict JSONL입니다. 레코드가 0인
-`present`는 빈 파일이며, manifest에 안정적인 사유가 있고 placeholder 파일이 없는
-`unavailable`·`not_applicable`과 구별됩니다. 리포트는 결코 권위 있는 아티팩트
+present인 데이터셋은 모두 zstd로 압축한 Parquet 파일 하나이며 media type은
+`application/vnd.apache.parquet`입니다. equity 스트림은 고정 스키마를 씁니다
+([Equity record fields](#equity-record-fields) 참고). 그 밖의 데이터셋은 레코드에서
+배치를 정하며, 키마다 열 하나를 키 순서로 두어 각 레코드가 쓴 그대로 읽힙니다.
+
+- 모든 레코드에 있고 null이 아닌 값이 모두 `bool`, 모두 int64 안의 정수, 모두
+  실수, 모두 문자열인 키는 그 타입의 열이며, 그 열의 null은 JSON `null`입니다.
+  모든 레코드에서 `null`인 키는 null 열입니다.
+- 그 밖의 키 -- 일부 레코드에 없거나, `1`과 `1.5`처럼 타입이 섞이거나, int64를
+  넘는 정수이거나, 중첩 객체·배열인 키 -- 는 각 값의 canonical JSON을 담은 텍스트
+  열이며 필드 메타데이터에 `ohlryn.encoding: json`으로 표시합니다. 이 열에서 null은
+  키가 없다는 뜻이고 텍스트 `null`은 JSON `null`입니다.
+
+레코드가 0인 `present`도 빈 정렬 키 열을 담은 Parquet 파일이며, manifest에
+안정적인 사유가 있고 placeholder 파일이 없는 `unavailable`·`not_applicable`과
+구별됩니다. 레코드 데이터셋을 JSONL로 쓴 아티팩트는 읽지 않습니다. 리포트는 결코 권위 있는 아티팩트
 구성원이 아닙니다.
 
 `RunArtifact`는 equity를 뺀 모든 데이터셋을 `ArtifactDataset` 값으로 지니므로 그
@@ -382,8 +394,7 @@ unavailable입니다.
 선택적 리포트 캐시는 런 디렉터리 **밖**에 있으며 버릴 수 있습니다. 그 정체성은
 `artifact_content_fingerprint + 리포트 definition ID/버전 + 정규화된 옵션
 지문`입니다. 없거나 손상됐거나 어긋난 항목은 무시되고 raw 데이터셋에서 다시
-만들어집니다. canonical JSONL이 권위로 남으며, Parquet은 이후에 다시 만들 수 있는
-읽기 캐시나 export로만 도입될 수 있습니다.
+만들어집니다. canonical 데이터셋 파일이 권위로 남습니다.
 
 ## 회계 기준
 

@@ -115,12 +115,17 @@ _CASES: dict[str, dict[str, object]] = {
 # bumped. Putting both keys back into the new manifest and recomputing its
 # content fingerprint reproduces every previous digest exactly, so every data
 # file is byte-identical and only the manifest moves.
+# 2026-09-28: trades, orders, costs and liquidations are stored as
+# data/<name>.parquet instead of data/<name>.jsonl. Base 4f276bf comparison:
+# every record of every case decodes back equal to the old JSONL record, with
+# the same keys, key order and int/float types; equity.parquet is
+# byte-identical. The file set, the record-dataset bytes and the manifest move.
 _EXPECTED_DIGESTS: dict[str, str] = {
-    "contract_multiplier": "9afafc77ed8c0deed16cfcfef9f7c94556b843122830c6568ca823f4633cabdd",
-    "levered_liquidation": "6852cfc61889315081f7d355b4795f6555fa34822f5357fd3ae8703908096ca5",
-    "scale_in": "26fed354cbdd2a735c1e7de39078e781473bcce8152f7d61cd4fc37340c74b1e",
-    "short_round_trip": "295d25a46b262a5386e4411a79e70c1f369cb24129ab6ca18dee99d6a487f27f",
-    "signal_entry_and_exit": "8f593067dfbe1dc44f40a8824335916cb589de691c29688287e7d8775e343ac5",
+    "contract_multiplier": "4c1254f2f4bba2063a783232d804b409984752443e8d3baa8641c9443c59606d",
+    "levered_liquidation": "1a41685afda28173f11e251c99995392b7fc5f73d4e1d744eda179f257342a9f",
+    "scale_in": "9620cd9744d6ef642448496237d8b8809270298c4b973168b5423d20be1e2eb8",
+    "short_round_trip": "a0f3ea1d81fc28412f1978a393dcdefa2bfddbe0c70dd7127207c55fbba6644a",
+    "signal_entry_and_exit": "6644659f5d4e74bc0e46e0916d880107048a2ae4cfdd9537e67b914df2f65b86",
 }
 
 
@@ -280,11 +285,11 @@ def test_the_published_files_match_the_in_memory_artifact(tmp_path: Path) -> Non
         **{
             f"data/{name}": (root / "data" / name).read_bytes()
             for name in (
-                "trades.jsonl",
+                "trades.parquet",
                 "equity.parquet",
-                "orders.jsonl",
-                "costs.jsonl",
-                "liquidations.jsonl",
+                "orders.parquet",
+                "costs.parquet",
+                "liquidations.parquet",
             )
         },
     }

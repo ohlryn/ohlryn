@@ -6,15 +6,17 @@ when checking what happened; use reports to calculate summary numbers.
 
 ```
 runs/walkthrough/manifest.json
-runs/walkthrough/data/trades.jsonl
-runs/walkthrough/data/orders.jsonl
+runs/walkthrough/data/trades.parquet
+runs/walkthrough/data/orders.parquet
 runs/walkthrough/data/equity.parquet
-runs/walkthrough/data/costs.jsonl
-runs/walkthrough/data/liquidations.jsonl
+runs/walkthrough/data/costs.parquet
+runs/walkthrough/data/liquidations.parquet
 ```
 
-The artifact keeps the raw records unchanged. A computed report is not saved
-inside it: you can calculate a report from those records whenever you need one.
+The artifact keeps the raw records unchanged. Every dataset is a Parquet table,
+one column per record field; `pandas.read_parquet` opens any of them. A
+computed report is not saved inside it: you can calculate a report from those
+records whenever you need one.
 
 ## The five datasets
 
@@ -70,8 +72,7 @@ partly closed. Unfilled orders do not appear in this dataset.
 
 **`equity` records account value.** Each row includes `equity`, `min_equity`
 (using the worst supplied mark), and `realized_equity` (excluding all open
-position marks). It is the one dataset stored as a Parquet table rather than
-JSONL; `pandas.read_parquet` opens it.
+position marks).
 
 **`costs` records commission, slippage, and funding events.** Slippage is already
 included in the execution price. Do not subtract it from cash again; the

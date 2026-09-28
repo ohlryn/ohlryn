@@ -295,7 +295,7 @@ A finished run prints a metric set — `generic-summary` by default, another wit
 `--report <name>`, none with `--no-report`.
 
 The published artifact is the canonical v1 layout: `manifest.json` plus indexed
-raw JSONL datasets under `data/`. `ohlryn report` queries a published artifact
+raw Parquet datasets under `data/`. `ohlryn report` queries a published artifact
 for any registered metric set later:
 
 ```bash

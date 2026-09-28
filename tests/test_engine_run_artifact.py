@@ -280,8 +280,14 @@ def _records(path: Path, name: str) -> list[dict]:
             row_count=manifest["datasets"]["equity"]["row_count"],
         )
         return [dict(record) for record in columns.records]
-    text = (path / "data" / f"{name}.jsonl").read_text(encoding="utf-8")
-    return [json.loads(line) for line in text.splitlines() if line]
+    from ohlryn.backtest.artifact_records import decode_records_parquet
+
+    manifest = json.loads((path / "manifest.json").read_bytes())
+    return decode_records_parquet(
+        (path / "data" / f"{name}.parquet").read_bytes(),
+        row_count=manifest["datasets"][name]["row_count"],
+        label=name,
+    )
 
 
 def _run_and_publish(

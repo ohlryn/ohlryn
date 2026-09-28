@@ -6,14 +6,15 @@
 
 ```
 runs/walkthrough/manifest.json
-runs/walkthrough/data/trades.jsonl
-runs/walkthrough/data/orders.jsonl
+runs/walkthrough/data/trades.parquet
+runs/walkthrough/data/orders.parquet
 runs/walkthrough/data/equity.parquet
-runs/walkthrough/data/costs.jsonl
-runs/walkthrough/data/liquidations.jsonl
+runs/walkthrough/data/costs.parquet
+runs/walkthrough/data/liquidations.parquet
 ```
 
-결과 파일 묶음인 아티팩트에는 원래 기록을 그대로 남깁니다.
+결과 파일 묶음인 아티팩트에는 원래 기록을 그대로 남깁니다. 데이터셋은 모두
+기록 필드마다 열 하나를 둔 Parquet 표이며, `pandas.read_parquet`로 열 수 있습니다.
 계산한 보고서는 안에 저장하지 않습니다. 필요할 때 기록에서 다시 계산할 수 있습니다.
 
 ## 데이터셋 다섯 개
@@ -69,9 +70,7 @@ runs/walkthrough/data/liquidations.jsonl
 알 수 있습니다. 체결되지 않은 주문은 이 데이터셋에 나오지 않습니다.
 
 **`equity`는 계좌 가치를 기록합니다.** 각 행에는 `equity`, 가장 불리한 평가 가격을
-쓴 `min_equity`, 열린 포지션의 평가액을 뺀 `realized_equity`가 있습니다. JSONL이
-아니라 Parquet 표로 저장하는 유일한 데이터셋이며, `pandas.read_parquet`로 열 수
-있습니다.
+쓴 `min_equity`, 열린 포지션의 평가액을 뺀 `realized_equity`가 있습니다.
 
 **`costs`는 수수료·슬리피지·펀딩 비용을 기록합니다.** 슬리피지는 이미 체결 가격에
 포함되어 있습니다. 현금에서 다시 빼지 마세요. 이 파일의 슬리피지 항목은 보고용입니다.

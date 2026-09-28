@@ -176,8 +176,23 @@ def _read_dataset(artifact_path: Path, name: str) -> list[dict[str, object]]:
             row_count=manifest["datasets"]["equity"]["row_count"],
         )
         return [dict(record) for record in columns.records]
-    payload = (artifact_path / "data" / f"{name}.jsonl").read_text()
-    return [json.loads(line) for line in payload.splitlines()]
+    from ohlryn.backtest.artifact_records import decode_records_parquet
+
+    manifest = json.loads((artifact_path / "manifest.json").read_bytes())
+    return decode_records_parquet(
+        (artifact_path / "data" / f"{name}.parquet").read_bytes(),
+        row_count=manifest["datasets"][name]["row_count"],
+        label=name,
+    )
+
+
+def _records_payload(name: str, records: list[dict[str, object]]) -> bytes:
+    """Encode dataset records the way the writer stores them."""
+
+    from ohlryn.backtest.artifact_records import encode_records_parquet
+    from ohlryn.backtest.artifacts import _ORDERING_KEYS
+
+    return encode_records_parquet(records, ordering_key=_ORDERING_KEYS[name])
 
 
 def _equity_payload(records: list[dict[str, object]]) -> bytes:
@@ -221,20 +236,8 @@ def _rewrite_dataset(
 
         _rewrite_manifest(artifact_path, update_equity)
         return
-    payload = b"".join(
-        (
-            json.dumps(
-                record,
-                sort_keys=True,
-                separators=(",", ":"),
-                ensure_ascii=False,
-                allow_nan=False,
-            )
-            + "\n"
-        ).encode("utf-8")
-        for record in records
-    )
-    (artifact_path / "data" / f"{name}.jsonl").write_bytes(payload)
+    payload = _records_payload(name, records)
+    (artifact_path / "data" / f"{name}.parquet").write_bytes(payload)
 
     def update(manifest):
         manifest["datasets"][name]["sha256"] = hashlib.sha256(payload).hexdigest()
@@ -251,7 +254,7 @@ def _absent_dataset(artifact_path: Path, name: str, reason: str) -> None:
     the layout check holds the two to each other.
     """
 
-    (artifact_path / "data" / f"{name}.jsonl").unlink()
+    (artifact_path / "data" / f"{name}.parquet").unlink()
     _rewrite_manifest(
         artifact_path,
         lambda manifest: manifest["datasets"].__setitem__(
@@ -497,10 +500,16 @@ def test_artifact_reader_rejects_v1_payload_outside_writer_resource_bounds(
 
     artifact_path = _copy_v1_artifact(tmp_path)
     oversized_integer = "1" + ("0" * MAX_INTEGER_DIGITS)
-    payload = (
-        f'{{"trade_id":"public-toy-run:trade:00000001","oversized_integer":{oversized_integer}}}\n'
-    ).encode()
-    (artifact_path / "data" / "trades.jsonl").write_bytes(payload)
+    payload = _records_payload(
+        "trades",
+        [
+            {
+                "trade_id": "public-toy-run:trade:00000001",
+                "oversized_integer": int(oversized_integer),
+            }
+        ],
+    )
+    (artifact_path / "data" / "trades.parquet").write_bytes(payload)
 
     def update(manifest):
         manifest["datasets"]["trades"]["sha256"] = hashlib.sha256(payload).hexdigest()
@@ -516,15 +525,17 @@ def test_artifact_reader_rejects_raw_dataset_hash_corruption(tmp_path: Path) -> 
     from ohlryn.backtest import ArtifactReader, SpecValidationError
 
     artifact_path = _copy_v1_artifact(tmp_path)
-    trades_path = artifact_path / "data" / "trades.jsonl"
-    trades_path.write_bytes(trades_path.read_bytes().replace(b"26.775", b"999.0"))
+    trades_path = artifact_path / "data" / "trades.parquet"
+    payload = bytearray(trades_path.read_bytes())
+    payload[len(payload) // 2] ^= 0xFF
+    trades_path.write_bytes(bytes(payload))
 
     with pytest.raises(SpecValidationError, match="SHA-256 mismatch"):
         ArtifactReader().read(artifact_path)
 
 
 @pytest.mark.parametrize(
-    ("name", "path"), [("trades", "trades.jsonl"), ("equity", "equity.parquet")]
+    ("name", "path"), [("trades", "trades.parquet"), ("equity", "equity.parquet")]
 )
 def test_artifact_reader_requires_core_datasets_to_be_present(
     tmp_path: Path,
@@ -584,26 +595,14 @@ def _present_dataset(
 ) -> None:
     """Promote a non-present v1 dataset to a present, indexed one."""
 
-    payload = b"".join(
-        (
-            json.dumps(
-                record,
-                sort_keys=True,
-                separators=(",", ":"),
-                ensure_ascii=False,
-                allow_nan=False,
-            )
-            + "\n"
-        ).encode("utf-8")
-        for record in records
-    )
-    (artifact_path / "data" / f"{name}.jsonl").write_bytes(payload)
+    payload = _records_payload(name, records)
+    (artifact_path / "data" / f"{name}.parquet").write_bytes(payload)
 
     def update(manifest):
         manifest["datasets"][name] = {
             "availability": "present",
-            "path": f"data/{name}.jsonl",
-            "media_type": "application/x-ndjson",
+            "path": f"data/{name}.parquet",
+            "media_type": "application/vnd.apache.parquet",
             "sha256": hashlib.sha256(payload).hexdigest(),
             "row_count": len(records),
             "ordering_key": "event_id",
@@ -707,7 +706,7 @@ def test_generic_summary_carries_the_dataset_reason_when_costs_are_absent(
     from ohlryn.backtest import ArtifactReader, DatasetState, build_generic_summary
 
     artifact_path = _copy_v1_artifact(tmp_path)
-    (artifact_path / "data" / "liquidations.jsonl").unlink()
+    (artifact_path / "data" / "liquidations.parquet").unlink()
     _rewrite_manifest(
         artifact_path,
         lambda manifest: manifest["datasets"].__setitem__(
@@ -742,8 +741,7 @@ def test_trade_quality_projects_realized_trade_statistics(tmp_path: Path) -> Non
     from ohlryn.backtest import REPORT_DEFINITIONS, ArtifactReader
 
     artifact_path = _copy_v1_artifact(tmp_path)
-    trades_path = artifact_path / "data" / "trades.jsonl"
-    template = json.loads(trades_path.read_text())
+    (template,) = _read_dataset(artifact_path, "trades")
     winner = {
         **template,
         "trade_id": "public-toy-run:trade:00000001",
@@ -921,8 +919,7 @@ def test_market_in_time_clips_trades_to_the_observed_equity_period(
     from ohlryn.backtest import REPORT_DEFINITIONS, ArtifactReader
 
     artifact_path = _copy_v1_artifact(tmp_path)
-    trades_path = artifact_path / "data" / "trades.jsonl"
-    template = json.loads(trades_path.read_text())
+    (template,) = _read_dataset(artifact_path, "trades")
     overhanging = {
         **template,
         "entry_time": "2025-12-31T00:00:00.000000Z",
