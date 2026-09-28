@@ -70,7 +70,19 @@ Environment 파일은 `EXCHANGE`(`binance` 또는 `bybit`)로 거래소를 선�
 않는 값이면 거절하며, 거절 메시지에는 파일과 변수 이름만 나오고 파일의 값은 나오지
 않는다.
 
-Environment 파일은 거래소, 그 자격증명 값, monitor 로그인을 담는다.
+Environment 파일은 거래소, 그 자격증명 값, monitor 로그인, 그리고 알림을 끄지
+않았다면 Telegram 설정을 담는다.
+
+| 변수 | 필수 조건 | 용도 |
+|---|---|---|
+| `EXCHANGE` | 항상 | `binance` 또는 `bybit`. 거래할 거래소, 아래 자격증명 이름, candidate 검증 데이터를 정한다 |
+| `BINANCE_API_KEY`, `BINANCE_SECRET_KEY` | `EXCHANGE=binance`일 때 | 거래소 자격증명 |
+| `BYBIT_API_KEY`, `BYBIT_SECRET_KEY` | `EXCHANGE=bybit`일 때 | 거래소 자격증명 |
+| `WEB_USERNAME`, `WEB_PASSWORD` | 항상 | 봇 monitor의 Basic 로그인 |
+| `TELEGRAM_TOKEN`, `TELEGRAM_CHAT_ID` | `notifications = "none"`이 아닐 때 | 봇 메시지를 보낼 곳 |
+| `SERVER_NAME` | `notifications = "none"`이 아닐 때 | 모든 Telegram 메시지 앞에 붙는 서버 이름 |
+
+Binance 봇의 파일은 다음과 같다.
 
 ```bash
 EXCHANGE=binance
@@ -82,6 +94,10 @@ TELEGRAM_TOKEN=...
 TELEGRAM_CHAT_ID=...
 SERVER_NAME=trading1
 ```
+
+Bybit 봇은 `EXCHANGE=bybit`와 함께 `BYBIT_API_KEY`, `BYBIT_SECRET_KEY`를 쓴다.
+`EXCHANGE`가 가리키지 않는 거래소의 자격증명과 표에 없는 변수는 배포가 읽지
+않는다. 다만 파일 전체가 서버에 unit 환경으로 설치되므로 봇에 필요한 값만 둔다.
 
 권한은 `0600`으로 둔다. Telegram 변수 세 개가 필요 없는 봇은
 `notifications = "none"`으로 설정한다. Ohlryn은 활성 봇 둘이 같은 거래소

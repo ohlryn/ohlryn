@@ -77,8 +77,19 @@ own, and bots on different exchanges can share one strategy document. A
 missing, empty or unsupported `EXCHANGE` is refused; the refusal names only the
 file and the variable, never a value from the file.
 
-The environment file holds the exchange, its credential values and the monitor
-login:
+The environment file holds the exchange, its credential values, the monitor
+login and, unless notifications are off, the Telegram settings:
+
+| Variable | Required | Used for |
+|---|---|---|
+| `EXCHANGE` | always | `binance` or `bybit`: the venue, the credential names below, and the data the candidate is verified on |
+| `BINANCE_API_KEY`, `BINANCE_SECRET_KEY` | when `EXCHANGE=binance` | exchange credentials |
+| `BYBIT_API_KEY`, `BYBIT_SECRET_KEY` | when `EXCHANGE=bybit` | exchange credentials |
+| `WEB_USERNAME`, `WEB_PASSWORD` | always | Basic login of the bot's monitor |
+| `TELEGRAM_TOKEN`, `TELEGRAM_CHAT_ID` | unless `notifications = "none"` | where the bot sends its messages |
+| `SERVER_NAME` | unless `notifications = "none"` | the label every Telegram message starts with |
+
+A Binance bot's file looks like this:
 
 ```bash
 EXCHANGE=binance
@@ -90,6 +101,12 @@ TELEGRAM_TOKEN=...
 TELEGRAM_CHAT_ID=...
 SERVER_NAME=trading1
 ```
+
+A Bybit bot writes `EXCHANGE=bybit` with `BYBIT_API_KEY` and
+`BYBIT_SECRET_KEY` instead. Credentials of the exchange `EXCHANGE` does not
+name, and any variable not in the table, are not read by the deploy; the whole
+file is still installed on the server as the unit's environment, so keep it to
+what the bot needs.
 
 Use mode `0600`. Set `notifications = "none"` for a bot that should not require
 the three Telegram variables. Ohlryn hashes the API key only to reject two
