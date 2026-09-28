@@ -178,3 +178,54 @@ async def test_a_changed_window_waits_for_the_next_cycle():
         assert await prepare_portfolio_target(restarted, now, ("A", "B")) == target
         assert restarted.ranks == []
         assert await strategy.repository.get_kv("portfolio.target.v1:candles") == target.document()
+
+
+def _request(inputs, history_bars=3):
+    strategy = CandleStrategy(MemoryTradeStore(), inputs)
+    strategy._history_bars = history_bars
+    return strategy.portfolio_request(datetime(2026, 9, 22, tzinfo=UTC), ("A", "B"))
+
+
+def test_the_data_fingerprint_follows_the_window_values_not_their_spelling():
+    base = _request(frames())
+    floats = frames()
+    for frame in floats.values():
+        frame["close"] = frame["close"].astype(float)
+    assert _request(floats) == base
+
+    changed = frames()
+    changed["B"].iloc[-2, 0] = 99
+    assert _request(changed).data_fingerprint != base.data_fingerprint
+
+    # Three candles close before the request; a two-bar window leaves the first
+    # of them out, so changing it changes nothing the request declares.
+    outside = frames()
+    outside["B"].iloc[0, 0] = 99
+    assert _request(outside, history_bars=2) == _request(frames(), history_bars=2)
+    assert _request(outside) != base
+
+
+def test_a_window_that_cannot_be_decided_is_not_hashed(monkeypatch):
+    from ohlryn.strategy import portfolio
+
+    hashed = []
+    original = portfolio._window_fingerprint
+    monkeypatch.setattr(
+        portfolio, "_window_fingerprint", lambda *args: hashed.append(args) or original(*args)
+    )
+    strategy = CandleStrategy(MemoryTradeStore(), frames())
+    strategy._min_history_bars = 4
+
+    assert strategy.portfolio_request(datetime(2026, 9, 22, tzinfo=UTC), ("A", "B")) is None
+    assert hashed == []
+
+
+def test_a_run_that_attests_its_candles_is_not_asked_to_hash_them(monkeypatch):
+    from ohlryn.strategy import portfolio
+
+    monkeypatch.setattr(portfolio, "_window_fingerprint", None)
+    strategy = CandleStrategy(MemoryTradeStore(), frames())
+    portfolio.run_attests_portfolio_inputs(strategy)
+
+    request = strategy.portfolio_request(datetime(2026, 9, 22, tzinfo=UTC), ("A", "B"))
+    assert request.data_fingerprint == portfolio.RUN_ATTESTED_DATA

@@ -16,6 +16,7 @@ import pandas as pd
 import pytest
 from _engine_backtest import _build_on_disk, _EnterThenExitStrategy, _frame
 
+import ohlryn.backtest.engine.data as engine_data
 import ohlryn.strategy.data as strategy_data
 from ohlryn.data import CandleFrame, InMemoryCandleReader, to_strategy_frame
 from ohlryn.strategy import StrategyDataView
@@ -33,6 +34,8 @@ class _Tally:
 
 
 def _count_strategy_frame_validations(monkeypatch: pytest.MonkeyPatch) -> _Tally:
+    """Count validations wherever a run makes them: on load and in the view."""
+
     original = strategy_data.validate_strategy_frame
     tally = _Tally()
 
@@ -42,6 +45,7 @@ def _count_strategy_frame_validations(monkeypatch: pytest.MonkeyPatch) -> _Tally
         return original(frame)
 
     monkeypatch.setattr(strategy_data, "validate_strategy_frame", counted)
+    monkeypatch.setattr(engine_data, "validate_strategy_frame", counted)
     return tally
 
 
@@ -168,7 +172,8 @@ def test_a_run_validates_its_strategy_frame_once_not_once_per_candle(
 
     engine.run()
 
-    # One validation of the frame a run was served, not one per step across it.
+    # One validation of the frame a run was served -- when it is loaded -- not
+    # one per step across it, and not again at each seam it passes through.
     assert tally.calls == 1
 
 

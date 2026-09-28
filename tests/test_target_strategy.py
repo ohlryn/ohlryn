@@ -1,6 +1,7 @@
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
+import pandas as pd
 import pytest
 
 from ohlryn.models.trade import PositionSide
@@ -370,3 +371,52 @@ async def test_momentum_can_vary_slots_weights_and_cash_using_turnover_cost(
     assert target.cash_weight == pytest.approx(0.2 if expected else 1.0)
     if len(expected) == 2:
         assert target.weights[0].weight / target.weights[1].weight == pytest.approx(10)
+
+
+@pytest.mark.parametrize(("include_holdings", "decisions"), [(False, 2), (True, 4)])
+async def test_a_backtest_asks_a_failed_decision_again_only_at_the_next_rebalance(
+    include_holdings, decisions
+):
+    from ohlryn.backtest.engine.portfolio import rebalance_portfolios
+
+    class Unavailable(Momentum):
+        data = PortfolioData(history_bars=3, min_history_bars=2, include_holdings=include_holdings)
+
+        async def compute_target(self, context):
+            self.calls.append(context)
+            return TargetDecision.unavailable("no positive weights")
+
+    s = strategy(Unavailable)
+    dates = pd.date_range(NOW - timedelta(days=5), periods=20, tz="UTC")
+    longer = {pair: pd.DataFrame({"close": 10.0}, index=dates) for pair in ("A", "B")}
+    s.dp.get_analyzed_dataframe = lambda pair, tf, through: longer[pair].loc[
+        longer[pair].index < through
+    ]
+    engine = SimpleNamespace(
+        strategy_runs=[SimpleNamespace(strategy_id="test", pairs=("A", "B"), capital_weight=1.0)],
+        strategy_map={("A", "test"): s, ("B", "test"): s},
+        executor=SimpleNamespace(get_all_positions=lambda: []),
+        portfolio_undecided_until={},
+    )
+
+    # Nothing the decision reads changes inside the cycle, so without holdings
+    # the second day would fail the same way; the next cycle is asked again.
+    for now in (NOW, NOW + timedelta(days=1), NOW + timedelta(days=2), NOW + timedelta(days=14)):
+        await rebalance_portfolios(engine, now, {}, {}, {}, set())
+
+    assert len(s.calls) == decisions
+
+
+async def test_a_strategy_writing_to_its_window_leaves_the_published_frame_alone():
+    class Writer(Momentum):
+        async def compute_target(self, context):
+            frame = context.price_data["A"]
+            frame.iloc[-1, frame.columns.get_loc("close")] = -1.0
+            frame["scratch"] = 1
+            return await super().compute_target(context)
+
+    s = strategy(Writer)
+    published = s.dp.get_analyzed_dataframe("A", "1d", NOW).copy()
+    await prepare_portfolio_target(s, NOW, ("A", "B"))
+
+    pd.testing.assert_frame_equal(s.dp.get_analyzed_dataframe("A", "1d", NOW), published)

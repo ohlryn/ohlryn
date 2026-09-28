@@ -164,6 +164,21 @@ def validate_market_series_frame(
     return result
 
 
+def _isoformat_dates(index: pd.Index) -> list[str]:
+    """``Timestamp.isoformat()`` of every stamp, spelled the same way.
+
+    Whole-second UTC stamps -- every exchange series -- are formatted as one
+    array; anything else is formatted one stamp at a time as before.
+    """
+
+    if isinstance(index, pd.DatetimeIndex) and str(index.tz) == "UTC" and len(index):
+        nanoseconds = index.as_unit("ns").asi8
+        if not (nanoseconds % 1_000_000_000).any():
+            seconds = (nanoseconds // 1_000_000_000).astype("datetime64[s]")
+            return [text + "+00:00" for text in np.datetime_as_string(seconds, unit="s").tolist()]
+    return [timestamp.isoformat() for timestamp in index]
+
+
 @dataclass(frozen=True, eq=False)
 class MarketSeriesFrame:
     """Validated non-price observations for one instrument, kind, and timeframe.
@@ -213,9 +228,9 @@ class MarketSeriesFrame:
             "instrument_id": self.instrument_id,
             "kind": self.kind,
             "timeframe_microseconds": int(self.timeframe / timedelta(microseconds=1)),
-            "dates": [timestamp.isoformat() for timestamp in self.observations.index],
+            "dates": _isoformat_dates(self.observations.index),
             "values": {
-                name: [float(value) for value in self.observations[name]] for name in required
+                name: self.observations[name].astype("float64").tolist() for name in required
             },
         }
         return hashlib.sha256(

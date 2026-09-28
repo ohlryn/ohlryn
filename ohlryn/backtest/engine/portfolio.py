@@ -12,14 +12,18 @@ from typing import TYPE_CHECKING
 
 from ohlryn.backtest.spec import MarginPolicy
 from ohlryn.models.trade import StopLossTakeProfitContext, TakeProfitRequest
-from ohlryn.strategy.portfolio import PortfolioTargetError, prepare_portfolio_target
+from ohlryn.strategy.portfolio import (
+    PortfolioTargetError,
+    prepare_portfolio_target,
+    run_attests_portfolio_inputs,
+)
 from ohlryn.strategy.quantity import (
     PortfolioQuantityRule,
     dust_record,
     quantity_delta,
     slot_quantity,
 )
-from ohlryn.strategy.target import holding_inputs
+from ohlryn.strategy.target import PortfolioStrategy, holding_inputs
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -97,6 +101,14 @@ async def rebalance_portfolios(
         if not strategy.portfolio_rebalance_enable:
             continue
         owned.add(sid)
+        run_attests_portfolio_inputs(strategy)
+        # A cycle that could not be decided is asked again every candle until
+        # the next rebalance. Here nothing it reads can change before then --
+        # the window ends at the cycle's signal and the candles are fixed -- so
+        # it would come out the same way each time, unless it reads holdings.
+        undecided = engine.portfolio_undecided_until.get(sid)
+        if undecided is not None and now < undecided:
+            continue
         try:
             target = await prepare_portfolio_target(
                 strategy,
@@ -109,11 +121,16 @@ async def rebalance_portfolios(
             )
         except PortfolioTargetError as exc:
             logger.warning("portfolio %s INCOMPLETE: %s", sid, exc)
+            if isinstance(strategy, PortfolioStrategy) and not strategy.data.include_holdings:
+                engine.portfolio_undecided_until[sid] = strategy.schedule.window(now)[1]
             continue
         kept = target is None and bool(getattr(strategy, "_portfolio_kept", False))
         if kept:
             target = strategy.portfolio_snapshot
         if target is None:
+            # No window to decide yet: too little history before this signal.
+            if isinstance(strategy, PortfolioStrategy):
+                engine.portfolio_undecided_until[sid] = strategy.schedule.window(now)[1]
             continue
         for pair in run.pairs:
             engine.strategy_map[(pair, sid)].portfolio_snapshot = target

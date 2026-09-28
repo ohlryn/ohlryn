@@ -25,6 +25,7 @@ from ohlryn.strategy.frame import timeframe_to_minutes
 from ohlryn.strategy.portfolio import (
     PortfolioTargetError,
     PortfolioWeight,
+    analyzed_rows,
     candle_portfolio_request,
 )
 
@@ -198,12 +199,17 @@ def effective_parameters(strategy: IStrategy) -> dict[str, Any]:
     return copy.deepcopy(values)
 
 
+def _window(strategy, pair, timeframe, data_through, opened_by):
+    frame, stop = analyzed_rows(strategy, pair, timeframe, data_through, opened_by)
+    # Not copied: under pandas copy-on-write a strategy writing to its window
+    # copies it then, and the published frame never changes. Copying up front
+    # cost a copy per instrument per cycle for a protection already there.
+    return frame.iloc[max(stop - strategy.data.history_bars, 0) : stop]
+
+
 def decision_context(strategy, request, instrument_ids, *, holdings=None, state=None):
     frames = {
-        pair: strategy.dp.get_analyzed_dataframe(pair, strategy.timeframe, request.data_through)
-        .loc[lambda frame: frame.index <= request.signal_at]
-        .tail(strategy.data.history_bars)
-        .copy(deep=True)
+        pair: _window(strategy, pair, strategy.timeframe, request.data_through, request.signal_at)
         for pair in instrument_ids
     }
     return PortfolioContext(
@@ -215,17 +221,13 @@ def decision_context(strategy, request, instrument_ids, *, holdings=None, state=
         state=frozen_input(state or {}),
         additional_data=MappingProxyType(
             {
-                (pair, timeframe): strategy.dp.get_analyzed_dataframe(
-                    pair, timeframe, request.data_through
+                (pair, timeframe): _window(
+                    strategy,
+                    pair,
+                    timeframe,
+                    request.data_through,
+                    request.data_through - timedelta(minutes=timeframe_to_minutes(timeframe)),
                 )
-                .loc[
-                    lambda frame, timeframe=timeframe: (
-                        frame.index + timedelta(minutes=timeframe_to_minutes(timeframe))
-                        <= request.data_through
-                    )
-                ]
-                .tail(strategy.data.history_bars)
-                .copy(deep=True)
                 for pair, timeframe in strategy.data.additional_data
             }
         ),

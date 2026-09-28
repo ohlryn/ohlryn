@@ -213,6 +213,70 @@ def _before_boundary(current_time: datetime, boundary: datetime | str | None) ->
     return current_time < boundary
 
 
+def analyzed_rows(strategy: IStrategy, pair: str, timeframe: str, current_time, opened_by):
+    """A series' analyzed frame and how many leading rows opened by ``opened_by``.
+
+    The frame is returned uncut, with a count, so a caller reading a whole
+    universe each cycle cuts only what it keeps: every pandas cut costs the
+    same whether the frame holds ten rows or ten thousand, and hundreds of
+    series made those cuts most of a universe backtest. Its later rows are
+    the future and must never reach a strategy.
+    """
+
+    extent = getattr(strategy.dp, "analyzed_extent", None)
+    if extent is not None:
+        return extent(pair, timeframe, current_time, opened_by)
+    frame = strategy.dp.get_analyzed_dataframe(pair, timeframe, current_time)
+    if not frame.index.is_monotonic_increasing:
+        frame = frame.loc[frame.index <= opened_by]
+        return frame, len(frame)
+    return frame, int(frame.index.searchsorted(opened_by, side="right"))
+
+
+#: The data identity a backtest request carries. A live target is stored and
+#: read back after a restart, so its request must name the candles it was
+#: decided from. A backtest decides and follows its targets inside one process
+#: over candles its artifact already fingerprints, and hashing every
+#: instrument's window each cycle cost most of a universe run's time.
+RUN_ATTESTED_DATA = "attested-by-run"
+#: Set on a strategy instance by the engine that attests its candles itself.
+_RUN_ATTESTS_INPUTS = "_portfolio_run_attests_inputs"
+
+
+def run_attests_portfolio_inputs(strategy: IStrategy) -> None:
+    """Mark a strategy whose engine fingerprints the candles it reads."""
+
+    vars(strategy)[_RUN_ATTESTS_INPUTS] = True
+
+
+def _window_fingerprint(
+    windows: list[tuple[str, str, Any, int]],
+    history_bars: int,
+    additional_data: tuple[tuple[str, str], ...],
+) -> str:
+    import numpy as np
+    import pandas as pd
+
+    digest = hashlib.sha256()
+    for pair, timeframe, frame, stop in windows:
+        visible = frame.iloc[max(stop - history_bars, 0) : stop]
+        visible = visible[sorted(visible.columns)]
+        numeric = list(visible.select_dtypes(include="number").columns)
+        other = [column for column in visible.columns if column not in set(numeric)]
+        digest.update(pair.encode())
+        if (pair, timeframe) in additional_data:
+            digest.update(timeframe.encode())
+        digest.update(json.dumps([[str(c) for c in numeric], [str(c) for c in other]]).encode())
+        digest.update(pd.DatetimeIndex(visible.index).asi8.tobytes())
+        # The values' own bytes, as float64 so an integer column and a float
+        # column holding the same numbers identify the same window. Serialising
+        # them to text instead took seconds a cycle over a large universe.
+        digest.update(np.ascontiguousarray(visible[numeric].to_numpy(dtype="float64")).tobytes())
+        if other:
+            digest.update(visible[other].to_json(orient="split", date_format="iso").encode())
+    return digest.hexdigest()
+
+
 @dataclass
 class _CandleRequestCache:
     source_revision: str
@@ -298,8 +362,6 @@ def candle_portfolio_request(
         if cache.contract != contract:
             raise PortfolioTargetError("portfolio contract changed during an established cycle")
         return cache.request
-    digest = hashlib.sha256()
-    eligible = False
     from datetime import timedelta
 
     from ohlryn.strategy.frame import timeframe_to_minutes
@@ -307,29 +369,36 @@ def candle_portfolio_request(
     inputs = [(pair, strategy.timeframe) for pair in sorted(instrument_ids)] + sorted(
         additional_data
     )
+    windows = []
+    eligible = False
     for pair, timeframe in inputs:
-        frame = strategy.dp.get_analyzed_dataframe(pair, timeframe, data_through)
-        frame = frame.loc[
-            frame.index + timedelta(minutes=timeframe_to_minutes(timeframe)) <= data_through
-        ]
-        if (pair, timeframe) in additional_data and frame.empty:
-            raise PortfolioTargetError(f"missing declared auxiliary data: {pair}/{timeframe}")
-        visible = frame.tail(history_bars).sort_index(axis=1).copy()
-        numeric = visible.select_dtypes(include="number").columns
-        visible[numeric] = visible[numeric].astype(float)
-        digest.update(pair.encode())
-        if (pair, timeframe) in additional_data:
-            digest.update(timeframe.encode())
-        digest.update(
-            visible.to_json(orient="split", date_format="iso", double_precision=15).encode()
+        # Positions in the sorted index answer what the window holds without
+        # cutting it; only a window that is hashed is cut.
+        frame, stop = analyzed_rows(
+            strategy,
+            pair,
+            timeframe,
+            data_through,
+            data_through - timedelta(minutes=timeframe_to_minutes(timeframe)),
         )
-        eligible |= not frame.empty and signal_at in frame.index and len(frame) >= min_history_bars
+        if (pair, timeframe) in additional_data and stop == 0:
+            raise PortfolioTargetError(f"missing declared auxiliary data: {pair}/{timeframe}")
+        windows.append((pair, timeframe, frame, stop))
+        at = int(frame.index.searchsorted(signal_at))
+        eligible |= at < stop and frame.index[at] == signal_at and stop >= min_history_bars
+    # Hash only a window that can be decided. One that cannot is asked again on
+    # the next tick, and hashing it here would pay for every instrument's
+    # window each time without producing a request.
     if not eligible:
         return None
     request = PortfolioRequest(
         signal_at,
         revision,
-        digest.hexdigest(),
+        (
+            RUN_ATTESTED_DATA
+            if getattr(strategy, _RUN_ATTESTS_INPUTS, False)
+            else _window_fingerprint(windows, history_bars, additional_data)
+        ),
         data_through,
         long_count,
         short_count,

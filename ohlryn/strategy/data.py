@@ -282,11 +282,18 @@ class StrategyDataView:
         pair: str,
         timeframe: str,
         frame: pd.DataFrame,
+        *,
+        trusted: bool = False,
     ) -> pd.DataFrame:
-        """Publish an already canonical raw strategy frame without candle objectification."""
+        """Publish an already canonical raw strategy frame without candle objectification.
+
+        ``trusted`` is the caller's word that ``frame`` came out of
+        ``validate_strategy_frame`` and has not changed since -- a loader that
+        validated it on the way in -- so it is not scanned again.
+        """
 
         duration = parse_timeframe(timeframe)
-        validated = validate_strategy_frame(frame)
+        validated = frame if trusted else validate_strategy_frame(frame)
         if len(validated.index):
             try:
                 validated.index[-1].to_pydatetime(warn=False) + duration
@@ -347,6 +354,30 @@ class StrategyDataView:
             return empty_strategy_frame()
         snapshot, stop = visible
         return snapshot.frame.iloc[:stop]
+
+    def analyzed_extent(
+        self,
+        pair: str,
+        timeframe: str,
+        current_time: datetime | None,
+        opened_by: datetime,
+    ) -> tuple[pd.DataFrame, int]:
+        """The whole published frame and how many leading rows a read may use.
+
+        The rows counted are those closed at ``current_time`` that opened by
+        ``opened_by``. Nothing is cut: an engine reading hundreds of series each
+        cycle cuts only the window it keeps, once, and the frame must not reach
+        a strategy uncut since its later rows are the future.
+        """
+
+        visible = self._visible_analyzed(pair, timeframe, current_time)
+        if visible is None:
+            return empty_strategy_frame(), 0
+        snapshot, stop = visible
+        opened = _visible_stop(
+            snapshot, require_utc_datetime(opened_by, "opened_by") + snapshot.duration
+        )
+        return snapshot.frame, min(stop, opened)
 
     def _visible_analyzed(
         self,

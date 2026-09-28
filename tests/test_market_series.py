@@ -370,3 +370,17 @@ def test_a_saturating_read_keeps_the_columns_the_source_shipped() -> None:
 
     assert visible.empty
     assert "open_interest_value" in visible.columns
+
+
+@pytest.mark.parametrize(
+    "index",
+    [
+        pd.date_range("2019-09-10T08:00", periods=5, freq="8h", tz="UTC"),
+        pd.DatetimeIndex(["2026-01-01T00:00:00.5", "2026-01-01T08:00"], tz="UTC"),
+        pd.date_range("2026-01-01", periods=2, freq="1h", tz="Asia/Seoul"),
+    ],
+)
+def test_fingerprint_dates_are_spelled_as_timestamps_spell_themselves(index):
+    from ohlryn.data.series import _isoformat_dates
+
+    assert _isoformat_dates(index) == [timestamp.isoformat() for timestamp in index]

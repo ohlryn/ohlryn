@@ -719,6 +719,12 @@ class HistoricalDataSource:
         """
 
         duration = parse_timeframe(timeframe)
+        loaded = self._canonical_ohlcv_frames.get((instrument_id, timeframe))
+        if loaded is not None and loaded() is frame:
+            # The frame this source loaded, normalized and validated once.
+            return DataFrameCandleSource(
+                instrument_id, duration, frame, open_time_column="date"
+            ).fingerprint()
         if self._candle_reader.has_duration(instrument_id, duration):
             last_open = _as_utc(frame["date"].iloc[-1])
             held = self._candle_reader.read_candles(
@@ -857,19 +863,21 @@ class StrategyDataProxy:
 
     def load_ohlcv_data(self, pair: str, timeframe: str) -> pd.DataFrame:
         """Load shared raw candles through the canonical frame seam."""
+        # The shared source normalizes and validates every frame it loads, once;
+        # only a frame this proxy reshapes for its own calendar is done again.
         dataframe = self._delegate.load_ohlcv_data(pair, timeframe)
         if self._calendar is not None and self._calendar != self._delegate.pair_session_map.get(
             pair, "always_open"
         ):
-            dataframe = filter_calendar_overlaps(
-                normalize_ohlcv_dates_for_calendar(dataframe.copy()),
-                get_calendar(self._calendar),
-                parse_timeframe(timeframe),
-                open_time_column="date",
+            dataframe = _canonical_raw_frame(
+                filter_calendar_overlaps(
+                    normalize_ohlcv_dates_for_calendar(dataframe.copy()),
+                    get_calendar(self._calendar),
+                    parse_timeframe(timeframe),
+                    open_time_column="date",
+                )
             )
-        if _needs_normalization(dataframe):
-            dataframe = _canonical_raw_frame(dataframe)
-        result = self._view.publish_raw(pair, timeframe, dataframe)
+        result = self._view.publish_raw(pair, timeframe, dataframe, trusted=True)
         self._raw_keys.add((pair, timeframe))
         result.index = pd.RangeIndex(len(result))
         return result
@@ -887,8 +895,16 @@ class StrategyDataProxy:
         return self._delegate.get_funding_rate(pair, prev_time, current_time)
 
     def publish_analyzed(self, pair: str, timeframe: str, frame: pd.DataFrame) -> None:
-        """Publish strategy-owned analyzed state through canonical validation."""
-        canonical = _canonical_strategy_frame(frame)
+        """Publish strategy-owned analyzed state.
+
+        Normalized only when its shape needs it. The candles in it are the ones
+        loaded and validated once; the view checks they are still those.
+        """
+        canonical = (
+            _canonical_strategy_frame(frame)
+            if _needs_normalization(frame) or not frame.index.is_monotonic_increasing
+            else frame
+        )
         key = (pair, timeframe)
         if key not in self._raw_keys:
             # A mapping write may precede an explicit raw load.
@@ -911,6 +927,21 @@ class StrategyDataProxy:
             pair,
             timeframe,
             _LATEST_UTC if current_time is None else _as_utc(current_time),
+        )
+
+    def analyzed_extent(
+        self,
+        pair: str,
+        timeframe: str,
+        current_time: datetime | None,
+        opened_by: datetime,
+    ) -> tuple[pd.DataFrame, int]:
+        """See :meth:`StrategyDataView.analyzed_extent`."""
+        return self._view.analyzed_extent(
+            pair,
+            timeframe,
+            _LATEST_UTC if current_time is None else _as_utc(current_time),
+            _as_utc(opened_by),
         )
 
     def get_latest_bar(

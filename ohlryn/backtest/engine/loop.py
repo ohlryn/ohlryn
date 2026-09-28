@@ -298,6 +298,9 @@ class Backtester:
         strategy_weights: dict[str, float] = {}
         self.strategy_map: dict[tuple[str, str], IStrategy] = {}
         self.pair_strategies: dict[str, list[str]] = {}
+        # Portfolio strategies whose cycle could not be decided, and the
+        # rebalance before which it would come out the same way again.
+        self.portfolio_undecided_until: dict[str, datetime] = {}
         self.strategies: list[IStrategy] = []
         all_pairs: set[str] = set()
 
