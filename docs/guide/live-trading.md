@@ -742,14 +742,14 @@ root = "/var/lib/ohlryn"
 
 [bots.bot_a]
 server = "server1"
-strategies = ["strategy_configs/strategy-a.json", "strategy_configs/strategy-b.json"]
-environment_file = ".secrets/bot-a.env"
+strategies = ["configs/strategy-a.json", "configs/strategy-b.json"]
+environment_file = "env/bot-a.env"
 monitor_port = 8014
 
 [bots.paper]
 server = "local"
-strategies = ["strategy_configs/strategy-a.json"]
-environment_file = ".secrets/paper.env"
+strategies = ["configs/strategy-a.json"]
+environment_file = "env/paper.env"
 monitor_port = 8114
 notifications = "none"
 ```
@@ -776,20 +776,22 @@ never printed.
 
 ### Putting a bot on a machine
 
-`ohlryn deploy` builds or reuses the candidate for current project state,
-shows its comparison and rollout plan, and changes nothing without `--yes`.
+`ohlryn build-candidate` seals a verified candidate. `deploy plan` reads its
+rollout steps without writing. `deploy apply --candidate DIGEST` rechecks the
+target state, shows the comparison and asks for confirmation in a terminal.
+Noninteractive use requires `--yes`.
 
 ```bash
-ohlryn deploy --deploy deploy.toml --bot bot_a        # print the plan
-ohlryn deploy --deploy deploy.toml --bot bot_a --yes  # run it
+ohlryn build-candidate --deploy deploy.toml --bot bot_a
+ohlryn deploy plan --deploy deploy.toml --bot bot_a --candidate <digest>
+ohlryn deploy apply --deploy deploy.toml --bot bot_a --candidate <digest> --yes
 ```
 
 Candidate building assembles the bot, snapshots its source, builds the exact
-Ohlryn Git commit pinned by the project's `uv.lock`, and runs a verification
+Ohlryn Git commit supplying the installed CLI, and runs a verification
 backtest. Strategy code remains owned by the strategy project, not Ohlryn; the
 candidate contains only its immutable deployment snapshot. Candidate selection
-is not a manifest field; `--candidate <digest>`
-selects a previously built one explicitly.
+is not a manifest field; `--candidate <digest>` selects a previously built one.
 
 The remote order is **ship, check, then restart**:
 

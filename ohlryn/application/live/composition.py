@@ -492,7 +492,10 @@ def _strategy(shared: SharedStrategyConfig, config: LiveRunConfig) -> LiveStrate
         )
     try:
         loader = StrategyLoader(IStrategy)  # type: ignore[type-abstract]
-        catalog = loader.load(WorkspaceStrategySource(config.workspace), attested_sources=True)
+        catalog = loader.load(
+            WorkspaceStrategySource(config.workspace, direct=config.workspace_layout == "direct"),
+            attested_sources=True,
+        )
     except (ValueError, LookupError, TypeError, OSError) as exc:
         raise LivePluginError(f"{label} could not be loaded: {exc}") from None
     try:

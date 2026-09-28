@@ -694,14 +694,14 @@ root = "/var/lib/ohlryn"
 
 [bots.bot_a]
 server = "server1"
-strategies = ["strategy_configs/strategy-a.json", "strategy_configs/strategy-b.json"]
-environment_file = ".secrets/bot-a.env"
+strategies = ["configs/strategy-a.json", "configs/strategy-b.json"]
+environment_file = "env/bot-a.env"
 monitor_port = 8014
 
 [bots.paper]
 server = "local"
-strategies = ["strategy_configs/strategy-a.json"]
-environment_file = ".secrets/paper.env"
+strategies = ["configs/strategy-a.json"]
+environment_file = "env/paper.env"
 monitor_port = 8114
 notifications = "none"
 ```
@@ -725,16 +725,19 @@ Environment 파일은 `EXCHANGE`(`binance` 또는 `bybit`)로 거래소를 선�
 
 ### 봇을 기계에 올리기
 
-`ohlryn deploy`는 현재 프로젝트 상태의 candidate를 빌드하거나 재사용하고,
-비교와 rollout 계획을 보여 준다. `--yes`가 없으면 아무것도 바꾸지 않는다.
+`ohlryn build-candidate`는 검증한 후보를 봉인한다. `deploy plan`은 기록 없이
+배포 단계를 읽는다. `deploy apply --candidate DIGEST`는 대상 상태를 다시 확인하고
+비교와 rollout 계획을 보여 준 뒤 터미널에서 실행을 확인한다. 비대화형 실행은
+`--yes`가 필요하다.
 
 ```bash
-ohlryn deploy --deploy deploy.toml --bot bot_a        # print the plan
-ohlryn deploy --deploy deploy.toml --bot bot_a --yes  # run it
+ohlryn build-candidate --deploy deploy.toml --bot bot_a
+ohlryn deploy plan --deploy deploy.toml --bot bot_a --candidate <digest>
+ohlryn deploy apply --deploy deploy.toml --bot bot_a --candidate <digest> --yes
 ```
 
-Candidate 빌드는 bot 문서를 조립하고 source를 snapshot하고 프로젝트의
-`uv.lock`이 고정한 정확한 Ohlryn Git commit을 빌드한 뒤 검증 백테스트를
+Candidate 빌드는 bot 문서를 조립하고 source를 snapshot하고 설치된 CLI의
+정확한 Ohlryn Git commit을 빌드한 뒤 검증 백테스트를
 실행한다. 전략 코드의 정본은 Ohlryn이 아니라 전략 프로젝트가 계속 소유하고,
 candidate에는 배포용 불변 snapshot만 담긴다. Candidate 선택은 manifest 필드가 아니다. 이전 candidate를 명시하려면
 `--candidate <digest>`를 쓴다.

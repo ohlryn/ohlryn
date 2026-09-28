@@ -62,6 +62,7 @@ class LiveRunConfig:
     #: document cannot point its two halves at different candles.
     candle_store: LocalCandleStore | None
     strategies: tuple[SharedStrategyConfig, ...]
+    workspace_layout: str = "nested"
 
     @property
     def orders_requested(self) -> bool:
@@ -99,17 +100,23 @@ def load_live_run_config(
         )
     document = load_bot_document(path)
     root = path.parent.resolve()
+    local_root = resolve_ohlryn_root("local", anchor=path)
     live_document, live_root = document, root
     execution_policy = read_execution_policy(document)
     return LiveRunConfig(
         config_path=path.resolve(),
         live_path=None,
         workspace=_workspace(workspace, document.get("workspace"), root),
+        workspace_layout=_workspace_layout(document.get("workspace")),
         account=read_account(document),
         runtime=read_runtime(live_document, live_root, runtime_directory),
         venue=read_venue(live_document),
         execution_policy=execution_policy,
-        candle_store=_candle_store(document.get("data"), resolve_ohlryn_root("local").path),
+        candle_store=_candle_store(
+            document.get("data"),
+            local_root.path,
+            data_dir=local_root.data,
+        ),
         strategies=_strategies(
             document,
             root=root,
@@ -119,7 +126,9 @@ def load_live_run_config(
     )
 
 
-def _candle_store(declared: object, root: Path) -> LocalCandleStore | None:
+def _candle_store(
+    declared: object, root: Path, *, data_dir: Path | None = None
+) -> LocalCandleStore | None:
     """The store the document declares, or ``None`` when it declares none.
 
     Both execution modes derive the location as ``<OHLRYN_ROOT>/data`` and
@@ -140,7 +149,7 @@ def _candle_store(declared: object, root: Path) -> LocalCandleStore | None:
         raise LiveConfigError("bot config data requires an exchange to read a store")
     exchange = exchange.strip()
     market_type = MarketType.STOCK if exchange == "us" else MarketType.CRYPTO
-    directory = (root / "data").resolve()
+    directory = (data_dir or root / "data").resolve()
     return LocalCandleStore(
         directory=directory,
         exchange=exchange,
@@ -164,6 +173,17 @@ def _workspace(override: Path | None, declared: object, root: Path) -> Path | No
         raise LiveConfigError("bot config workspace path must be a non-empty string")
     candidate = Path(stated)
     return candidate.resolve() if candidate.is_absolute() else (root / candidate).resolve()
+
+
+def _workspace_layout(declared: object) -> str:
+    if declared is None:
+        return "nested"
+    if not isinstance(declared, dict):
+        raise LiveConfigError("bot config workspace must be an object")
+    layout = declared.get("layout", "nested")
+    if layout not in {"nested", "direct"}:
+        raise LiveConfigError("bot config workspace.layout must be 'nested' or 'direct'")
+    return layout
 
 
 def _strategies(

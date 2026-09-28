@@ -451,43 +451,11 @@ def _deploy_cli_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         "ohlryn.application.live.deploy_receipt.candidate_comparison",
         lambda _manifest, _plan: [],
     )
-    return manifest, plan, candidate
-
-
-def test_deploy_preview_records_a_plan_without_running_remote_steps(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    from ohlryn.cli import main
-
-    _manifest_document, plan, _candidate_document = _deploy_cli_case(tmp_path, monkeypatch)
-
-    def refuse_run(*_args, **_kwargs):
-        raise AssertionError("a deploy preview must not execute rollout steps")
-
-    monkeypatch.setattr(subprocess, "run", refuse_run)
-    receipts = tmp_path / "receipts"
-
-    assert (
-        main(
-            [
-                "deploy",
-                "--deploy",
-                str(tmp_path / "deploy.toml"),
-                "--bot",
-                "bot_a",
-                "--receipt-dir",
-                str(receipts),
-            ]
-        )
-        == 0
+    monkeypatch.setattr(
+        "ohlryn.application.live.remote_materialize.read_remote_registry_entry",
+        lambda *_args: None,
     )
-    receipt = json.loads(next(receipts.glob("*.json")).read_text(encoding="utf-8"))
-    assert receipt["status"] == "planned"
-    assert receipt["completed_steps"] == []
-    assert f"plan {receipt['plan_id'][:12]}" in capsys.readouterr().out
-    assert plan.steps
+    return manifest, plan, candidate
 
 
 def test_deploy_yes_runs_steps_in_order_and_records_the_local_ref(
@@ -514,10 +482,13 @@ def test_deploy_yes_runs_steps_in_order_and_records_the_local_ref(
         main(
             [
                 "deploy",
+                "apply",
                 "--deploy",
                 str(tmp_path / "deploy.toml"),
                 "--bot",
                 "bot_a",
+                "--candidate",
+                candidate["digest"],
                 "--receipt-dir",
                 str(receipts),
                 "--yes",
@@ -543,7 +514,7 @@ def test_deploy_failure_stops_at_the_failed_step_and_records_it(
 ) -> None:
     from ohlryn.cli import main
 
-    _manifest_document, plan, _candidate_document = _deploy_cli_case(tmp_path, monkeypatch)
+    _manifest_document, plan, candidate = _deploy_cli_case(tmp_path, monkeypatch)
     calls: list[tuple[str, ...]] = []
 
     def fail_first(argv, **_kwargs):
@@ -562,10 +533,13 @@ def test_deploy_failure_stops_at_the_failed_step_and_records_it(
         main(
             [
                 "deploy",
+                "apply",
                 "--deploy",
                 str(tmp_path / "deploy.toml"),
                 "--bot",
                 "bot_a",
+                "--candidate",
+                candidate["digest"],
                 "--receipt-dir",
                 str(receipts),
                 "--yes",
@@ -698,7 +672,7 @@ def test_deploy_yes_stages_every_unit_on_stdin(
 ) -> None:
     from ohlryn.cli import main
 
-    _manifest_document, plan, _candidate_document = _deploy_cli_case(tmp_path, monkeypatch)
+    _manifest_document, plan, candidate = _deploy_cli_case(tmp_path, monkeypatch)
     inputs: dict[str, str | None] = {}
     labels = {step.argv: step.label for step in plan.steps}
 
@@ -715,10 +689,13 @@ def test_deploy_yes_stages_every_unit_on_stdin(
     exit_code = main(
         [
             "deploy",
+            "apply",
             "--deploy",
             str(tmp_path / "deploy.toml"),
             "--bot",
             "bot_a",
+            "--candidate",
+            candidate["digest"],
             "--receipt-dir",
             str(tmp_path / "receipts"),
             "--yes",

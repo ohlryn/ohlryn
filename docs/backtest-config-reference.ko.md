@@ -157,7 +157,7 @@ Schema는 `workspace`도 열어 두지만 runtime은 아래 두 field만 허용�
 | Field | 필수 | 허용값 | Runtime 지원과 의미 |
 |---|---:|---|---|
 | `workspace.source` | 아니요 | `external`만 | **실행 반영.** 기본값은 유일하게 지원하는 strategy source인 `external`입니다 |
-| `workspace.path` | 아니요 | 공백이 아닌 path 문자열 | **실행 반영.** Workspace root이며 기본값은 config 디렉터리입니다. `--workspace`가 덮어씁니다 |
+| `workspace.path` | 아니요 | 공백이 아닌 path 문자열 | **실행 반영.** Workspace root이며 기본값은 가까운 프로젝트 `pyproject.toml`의 `[tool.ohlryn] workspace`, 없으면 config 디렉터리입니다. `--workspace`가 덮어씁니다 |
 
 선택한 class는 `workspace/strategies/` 아래 physical Python module 또는 regular package에서
 import할 수 있어야 합니다. [Strategy loader contract](strategy-loader.md)를 참고하세요.

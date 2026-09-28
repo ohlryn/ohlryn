@@ -202,6 +202,7 @@ def build_capsule(
     source_roots: list[str],
     documents: list[str],
     document_bytes: Mapping[str, bytes] | None = None,
+    dependency_project: Path | None = None,
     extras: tuple[str, ...] = (),
     strategy_wheel: Path | None = None,
     uv: str = "uv",
@@ -209,6 +210,9 @@ def build_capsule(
 ) -> dict:
     """Prepare a v1 capsule; neither mutate the source lock nor install on the operator."""
     project = project.resolve(strict=True)
+    dependency_project = (
+        project if dependency_project is None else dependency_project.resolve(strict=True)
+    )
     output = output.absolute()
     if output.exists() or output.is_symlink():
         raise ValueError("capsule output must not exist")
@@ -227,15 +231,18 @@ def build_capsule(
         raise ValueError(f"document supplied by path and bytes: {overlap[0]}")
     for name in supplied_documents:
         relative_path(name)
-    doc_names = sorted({*documents, "pyproject.toml", "uv.lock"})
+    if set(documents) & {"pyproject.toml", "uv.lock"} and dependency_project != project:
+        raise ValueError("dependency project owns pyproject.toml and uv.lock")
     if roots:
         revision = _clean_project(project, roots)
         tracked = _archive(project, revision, roots)
     else:
         revision = None
         tracked = {}
-    docs_read = _read_project_files(project, doc_names)
-    _engine_lock(project, docs_read["uv.lock"], engine)
+    source_docs = _read_project_files(project, sorted(set(documents)))
+    dependency_docs = _read_project_files(dependency_project, ["pyproject.toml", "uv.lock"])
+    docs_read = {**source_docs, **dependency_docs}
+    _engine_lock(dependency_project, dependency_docs["uv.lock"], engine)
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".ohlryn-capsule-", dir=output.parent) as temporary:
         staging = Path(temporary)
@@ -257,13 +264,17 @@ def build_capsule(
             export.extend(["--extra", extra])
         # uv locks local wheel paths relative to the original project. Export there
         # with --locked, then recheck its tracked inputs; never relocate the lock.
-        requirements = _run(*export, cwd=project) + "\n"
+        requirements = _run(*export, cwd=dependency_project) + "\n"
         graph = dependency_identity(
-            _run(*export, "--no-hashes", cwd=project), target=target, extras=extras
+            _run(*export, "--no-hashes", cwd=dependency_project), target=target, extras=extras
         )
         if roots and _clean_project(project, roots) != revision:
             raise ValueError("source revision changed during export")
-        if _read_project_files(project, doc_names) != docs_read:
+        if (
+            _read_project_files(project, sorted(set(documents))) != source_docs
+            or _read_project_files(dependency_project, ["pyproject.toml", "uv.lock"])
+            != dependency_docs
+        ):
             raise ValueError("project documents changed during export")
         if any(package["source"] != "https://pypi.org/simple" for package in graph["packages"]):
             raise ValueError("Q1 materialization requires index binary dependencies")

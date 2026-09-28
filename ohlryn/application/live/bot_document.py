@@ -62,6 +62,7 @@ def assemble_bot_document(
     seen: set[str] = set()
     instruments: dict[str, dict[str, Any]] = {}
     workspace_roots: set[Path] = set()
+    workspace_layouts: set[str] = set()
     for path, document in sources:
         # A strategy document names the exchange it was researched on; the bot
         # trades on the exchange its environment file declares, and the
@@ -71,6 +72,10 @@ def assemble_bot_document(
         workspace = _mapping(document.get("workspace"), f"{path} workspace")
         if workspace.get("source", "external") != "external":
             raise LiveConfigError(f"{path} workspace.source must be 'external'")
+        layout = workspace.get("layout", "nested")
+        if layout not in {"nested", "direct"}:
+            raise LiveConfigError(f"{path} workspace.layout must be 'nested' or 'direct'")
+        workspace_layouts.add(layout)
         declared_workspace = workspace.get("path")
         if not isinstance(declared_workspace, str) or not declared_workspace.strip():
             raise LiveConfigError(f"{path} workspace.path must be a non-empty string")
@@ -123,6 +128,8 @@ def assemble_bot_document(
 
     if len(workspace_roots) != 1:
         raise LiveConfigError("strategy workspace.path values must resolve to one source root")
+    if len(workspace_layouts) != 1:
+        raise LiveConfigError("strategy workspace.layout values must match")
     workspace_root = next(iter(workspace_roots))
     workspace_path = workspace_root.relative_to(bot.repository.resolve()).as_posix()
     # Exactly what the strategy documents declare; leverage comes from them.
@@ -130,7 +137,7 @@ def assemble_bot_document(
 
     if bot.is_local:
         try:
-            runtime_root = resolve_ohlryn_root("local").path
+            runtime_root = resolve_ohlryn_root("local", anchor=bot.repository).path
         except OhlrynRootError as exc:
             raise LiveConfigError(str(exc)) from exc
     else:
@@ -145,7 +152,11 @@ def assemble_bot_document(
     if bot.notifications != "none":
         runtime["notifier"] = dict(_TELEGRAM_ENVS)
     assembled: dict[str, Any] = {
-        "workspace": {"source": "external", "path": workspace_path},
+        "workspace": {
+            "source": "external",
+            "path": workspace_path,
+            **({"layout": "direct"} if "direct" in workspace_layouts else {}),
+        },
         "account": profile_account,
         "venue": {
             "exchange": exchange,

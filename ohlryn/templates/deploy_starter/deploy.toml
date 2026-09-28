@@ -1,0 +1,13 @@
+schema_version = 2
+repository = "."
+
+[monitor]
+host = "127.0.0.1"
+allow_origin = "http://127.0.0.1:5173"
+
+[bots.demo]
+server = "local"
+strategies = ["configs/crossover-spot.json", "configs/crossover-oi.json"]
+environment_file = "env/demo.env"
+monitor_port = 8114
+notifications = "none"

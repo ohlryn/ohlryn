@@ -78,6 +78,7 @@ nav:
       - guide/monitoring-and-notifications.md
   - Reference guides:
       - guide/installation.md
+      - guide/project-layout.md
       - guide/configuration.md
       - guide/writing-a-strategy.md
       - guide/data.md

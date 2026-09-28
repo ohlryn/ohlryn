@@ -1,9 +1,4 @@
-"""One machine-wide root for data and artifacts Ohlryn owns.
-
-Strategy and deployment documents are human-authored inputs. Candle caches,
-candidate builds and deploy receipts are tool-owned outputs, so their location
-must not depend on which project checkout or worktree invoked the command.
-"""
+"""Resolve generated state and market data for local projects and servers."""
 
 from __future__ import annotations
 
@@ -26,10 +21,11 @@ class OhlrynRoot:
     """The directories derived from one machine's Ohlryn root."""
 
     path: Path
+    data_override: Path | None = None
 
     @property
     def data(self) -> Path:
-        return self.path / "data"
+        return self.data_override or self.path / "data"
 
     @property
     def runtime(self) -> Path:
@@ -66,15 +62,19 @@ def resolve_ohlryn_root(
     override: Path | None = None,
     environment: Mapping[str, str] | None = None,
     home: Path | None = None,
+    anchor: Path | None = None,
 ) -> OhlrynRoot:
     """Resolve the root for a local tool or a process running on a server.
 
-    An explicit command input wins over ``OHLRYN_ROOT``. The two defaults are
-    intentionally different: user-owned local artifacts follow the XDG data
-    convention, while service-owned server state follows the FHS convention.
+    An explicit command input wins over ``OHLRYN_ROOT``. Local strategy
+    projects default to ``.ohlryn/``; legacy local work uses the XDG data
+    convention. Server state follows the FHS convention.
     """
 
+    from ohlryn.project import find_project
+
     values = os.environ if environment is None else environment
+    project = find_project(anchor or Path.cwd()) if environment_kind == "local" else None
     stated = values.get(OHLRYN_ROOT_ENV)
     if override is not None:
         path = Path(override)
@@ -83,7 +83,11 @@ def resolve_ohlryn_root(
             raise OhlrynRootError(f"{OHLRYN_ROOT_ENV} must not be empty")
         path = Path(stated)
     elif environment_kind == "local":
-        path = (Path.home() if home is None else Path(home)) / ".local" / "share" / "ohlryn"
+        path = (
+            project.root / ".ohlryn"
+            if project is not None
+            else (Path.home() if home is None else Path(home)) / ".local" / "share" / "ohlryn"
+        )
     elif environment_kind == "server":
         path = SERVER_DEFAULT_ROOT
     else:  # pragma: no cover - Literal callers; defensive at runtime
@@ -92,7 +96,7 @@ def resolve_ohlryn_root(
         raise OhlrynRootError(f"{OHLRYN_ROOT_ENV} must be an absolute path: {path}")
     if path == Path(path.anchor):
         raise OhlrynRootError(f"{OHLRYN_ROOT_ENV} must not be the filesystem root: {path}")
-    return OhlrynRoot(path)
+    return OhlrynRoot(path, project.data if project is not None else None)
 
 
 __all__ = [

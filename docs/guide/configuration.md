@@ -77,8 +77,8 @@ Check these fields first. The run refuses to start if one is missing.
 
 Also check `data` and `workspace`. The schema permits their omission, but
 without `data` the run fails because `exchange` is missing. Without
-`workspace`, it looks for `strategies/` beside the config and fails if that
-folder does not exist.
+`workspace`, a project setting can supply the source directory; otherwise it
+looks for `strategies/` beside the config and fails if that folder does not exist.
 
 ## What omission means
 
@@ -86,10 +86,11 @@ You can leave these fields out when their defaults fit your run:
 
 | Field | If omitted |
 |---|---|
-| candle data root | The `data/` folder beside the config |
+| candle data root | `ohlryn.toml` `[paths] data` in a strategy project; otherwise `<OHLRYN_ROOT>/data`; override with `--data` |
 | `data.start` · `data.end` | Use the dates available in the files |
 | `workspace.source` | `external`, the only supported source |
-| `workspace.path` | The folder containing the config |
+| `workspace.path` | `ohlryn.toml` `[paths] strategies` in a strategy project; otherwise legacy `[tool.ohlryn] workspace` or the config folder. An explicit `workspace.path` in this document takes priority |
+| `workspace.layout` | `direct` in an `ohlryn.toml` project, `nested` otherwise |
 | `account.margin.max_leverage` | No account-level ceiling for cross/isolated |
 | `account.margin.short_enabled` | `true` for cross/isolated |
 | `strategies[].instruments[].multiplier` (full-object form only) | No declared contract unit; one quantity counts as one base unit |
@@ -120,8 +121,7 @@ points (6 bp), or `0.06%`. One basis point is `0.01%`.
 
 **Put `calendar` inside each strategy.** A top-level calendar is refused.
 Use one registered calendar ID. Ohlryn looks up its kind, version, and timezone
-and records all three in the manifest. Two strategies trading the same
-instrument must use the same calendar; different calendars are refused.
+and records all three in the manifest.
 
 A calendar says when a strategy acts, not when the market has candles. Two
 strategies may state different ones -- including for the same instrument, where
@@ -165,7 +165,9 @@ Ohlryn does not rescale their weights to add up to one.
 
 ## Where the inputs live
 
-`workspace.path` is relative to the config file's folder. Candle data defaults
+An explicit `workspace.path` is relative to the config file's folder. The
+project default `[tool.ohlryn] workspace = "workspace"` is relative to the
+project root. Candle data defaults
 to `<OHLRYN_ROOT>/data` (`~/.local/share/ohlryn/data` locally), so separate
 checkouts reuse one store. To use other input locations for a run, pass:
 

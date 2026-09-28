@@ -1,18 +1,18 @@
 """Build, verify and seal the candidate described by current project inputs.
 
 The deploy manifest owns placement only. Strategy documents are assembled into
-one generated bot document, the project's lock supplies the exact Ohlryn engine,
-and the local Ohlryn root supplies the content-addressed candidate store. A
+one generated bot document. A project may use its existing lock or seal the
+installed engine and a freshly resolved dependency closure into the candidate. A
 matching published capsule reuses its already verified candidate; otherwise the
 new capsule is verified before a candidate is sealed. Nothing here activates a
-candidate -- ``ohlryn deploy`` still prints the comparison and plan before the
-operator chooses ``--yes``.
+candidate; ``deploy apply`` selects a verified digest explicitly.
 """
 
 from __future__ import annotations
 
 import json
 import re
+import shutil
 import subprocess
 import tempfile
 import tomllib
@@ -27,6 +27,7 @@ from ohlryn.application.live.remote_materialize import (
     probe_target_over_ssh,
     verify_capsule_over_ssh,
 )
+from ohlryn.application.root import resolve_ohlryn_root
 from ohlryn.backtest.report_summary import summarize_run
 from ohlryn.deployment import (
     EngineWheel,
@@ -38,6 +39,7 @@ from ohlryn.deployment import (
     seal_candidate,
 )
 from ohlryn.deployment.target import runtime_target
+from ohlryn.project import find_project
 
 __all__ = ["BuiltCandidate", "build_candidate_for_bot"]
 
@@ -51,7 +53,9 @@ class BuiltCandidate:
     summary: dict[str, Any]
 
 
-def build_candidate_for_bot(bot: BotDeployment, *, server: ServerSettings | None) -> BuiltCandidate:
+def build_candidate_for_bot(
+    bot: BotDeployment, *, server: ServerSettings | None, engine_source: str | None = None
+) -> BuiltCandidate:
     """Build, verify and seal one candidate for this bot's own declarations.
 
     ``server`` is the bot's actual deploy target (``None`` for a local bot,
@@ -73,12 +77,14 @@ def build_candidate_for_bot(bot: BotDeployment, *, server: ServerSettings | None
         raise LiveConfigError(f"bots.{bot.name} names no repository to build")
 
     try:
-        return _build_candidate_for_bot(bot, server)
+        return _build_candidate_for_bot(bot, server, engine_source)
     except (ValueError, subprocess.CalledProcessError, json.JSONDecodeError, StopIteration) as exc:
         raise LiveConfigError(f"bots.{bot.name}'s candidate build failed: {exc}") from exc
 
 
-def _build_candidate_for_bot(bot: BotDeployment, server: ServerSettings | None) -> BuiltCandidate:
+def _build_candidate_for_bot(
+    bot: BotDeployment, server: ServerSettings | None, engine_source: str | None
+) -> BuiltCandidate:
     assert bot.candidate_root is not None  # noqa: S101 - checked by the caller
 
     target = runtime_target() if server is None else probe_target_over_ssh(server.host)
@@ -89,13 +95,39 @@ def _build_candidate_for_bot(bot: BotDeployment, server: ServerSettings | None) 
     if not isinstance(workspace, str):
         raise LiveConfigError(f"bots.{bot.name}'s assembled workspace path is invalid")
 
-    with tempfile.TemporaryDirectory(prefix="ohlryn-build-candidate-") as scratch_name:
+    # The host materializer requires a canonical managed root. On macOS,
+    # tempfile may otherwise return /tmp even though it resolves to /private/tmp.
+    with tempfile.TemporaryDirectory(
+        prefix="ohlryn-build-candidate-", dir=Path(tempfile.gettempdir()).resolve()
+    ) as scratch_name:
         scratch = Path(scratch_name)
         # Built inside the same scratch directory as everything else this
         # function stages, so a fresh engine wheel's bytes are still on disk
         # when build_capsule reads them below -- a temporary directory scoped
         # to a helper of its own would be deleted before that read happens.
-        engine = _resolve_project_engine(bot.repository, scratch / "engine")
+        project = find_project(bot.repository)
+        if project is None:
+            if engine_source is not None:
+                raise LiveConfigError("--engine is only valid for an ohlryn.toml project")
+            engine = _resolve_project_engine(bot.repository, scratch / "engine")
+            dependency_project = bot.repository
+            extra_documents: dict[str, bytes] = {}
+        else:
+            from ohlryn.project_init import _valid_engine, installed_engine
+
+            source = engine_source or installed_engine()
+            if source is None or not _valid_engine(source):
+                raise LiveConfigError(
+                    "candidate build needs a Git-installed Ohlryn CLI or "
+                    "--engine git+URL@FULL_40_CHARACTER_COMMIT"
+                )
+            engine = _resolve_source_engine(source, scratch / "engine")
+            dependency_project = _lock_candidate_runtime(
+                scratch / "dependencies", source, project.dependencies
+            )
+            # Keep the project declaration as evidence without making a release
+            # look like a local project when its runtime resolves data paths.
+            extra_documents = {"project/ohlryn.toml": project.manifest.read_bytes()}
         staged_capsule = scratch / "capsule"
         build_capsule(
             bot.repository,
@@ -104,7 +136,8 @@ def _build_candidate_for_bot(bot: BotDeployment, server: ServerSettings | None) 
             target=target,
             source_roots=[workspace],
             documents=[],
-            document_bytes={document_name: bot_document_bytes(document)},
+            document_bytes={document_name: bot_document_bytes(document), **extra_documents},
+            dependency_project=dependency_project,
         )
         capsule = read_artifact(staged_capsule / "capsule.json")
         capsule_directory = local_store.publish_capsule(bot.candidate_root, staged_capsule)
@@ -130,6 +163,8 @@ def _build_candidate_for_bot(bot: BotDeployment, server: ServerSettings | None) 
                         "backtest",
                         "--config",
                         str(release / "payload" / document_name),
+                        "--data",
+                        str(resolve_ohlryn_root("local", anchor=bot.repository).data),
                         "--output",
                         str(run_output),
                         "--no-report",
@@ -181,6 +216,15 @@ def _resolve_project_engine(project: Path, output: Path) -> EngineWheel:
     repository_url = repository_url.split("?", 1)[0]
     if re.fullmatch(r"[0-9a-f]{40}", revision) is None:
         raise LiveConfigError("project uv.lock ohlryn revision must be a full Git commit")
+    return _build_engine_from_git(repository_url, revision, output)
+
+
+def _resolve_source_engine(source: str, output: Path) -> EngineWheel:
+    repository_url, revision = source[4:].rsplit("@", 1)
+    return _build_engine_from_git(repository_url, revision, output)
+
+
+def _build_engine_from_git(repository_url: str, revision: str, output: Path) -> EngineWheel:
     checkout = output.parent / "ohlryn-source"
     subprocess.run(
         ["git", "clone", "--filter=blob:none", "--no-checkout", repository_url, str(checkout)],
@@ -189,6 +233,29 @@ def _resolve_project_engine(project: Path, output: Path) -> EngineWheel:
         text=True,
     )
     return build_engine_wheel(checkout, revision, output)
+
+
+def _lock_candidate_runtime(directory: Path, source: str, dependencies: tuple[str, ...]) -> Path:
+    """Resolve an immutable dependency closure without changing the strategy project."""
+
+    if shutil.which("uv") is None:
+        raise LiveConfigError("candidate build needs uv to lock runtime dependencies")
+    directory.mkdir()
+    requirements = [f"ohlryn @ {source}", *dependencies]
+    entries = ",\n".join(f"  {json.dumps(item, ensure_ascii=False)}" for item in requirements)
+    (directory / "pyproject.toml").write_text(
+        '[project]\nname = "ohlryn-candidate-runtime"\nversion = "0.0.0"\n'
+        'requires-python = ">=3.12"\n'
+        f"dependencies = [\n{entries}\n]\n",
+        encoding="utf-8",
+    )
+    subprocess.run(
+        ["uv", "--no-config", "lock", "--directory", str(directory)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return directory
 
 
 def _only_run_directory(run_output: Path) -> Path:

@@ -148,9 +148,9 @@ class _SourceOnlyWorkspaceFinder(importlib.abc.MetaPathFinder):
 class WorkspaceStrategySource:
     """Enumerate ``workspace/strategies/**/*.py`` without following directory symlinks."""
 
-    def __init__(self, workspace: str | Path):
+    def __init__(self, workspace: str | Path, *, direct: bool = False):
         self.workspace = Path(workspace)
-        self.strategy_dir = self.workspace / "strategies"
+        self.strategy_dir = self.workspace if direct else self.workspace / "strategies"
 
     def files(self) -> tuple[Path, ...]:
         if not self.strategy_dir.is_dir():

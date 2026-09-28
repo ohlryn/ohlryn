@@ -72,8 +72,9 @@ runtime 지원 범위는
 | `strategies` | 하나 이상의 전략 |
 
 `data`와 `workspace`도 확인하세요. 스키마는 생략을 허용하지만, `data`가 없으면
-`exchange`가 빠져서 실행이 거부됩니다. `workspace`가 없으면 설정 파일 옆의
-`strategies/` 폴더를 찾고, 그 폴더가 없으면 실행이 거부됩니다.
+`exchange`가 빠져서 실행이 거부됩니다. `workspace`가 없으면 프로젝트 기본 경로를
+사용하고, 그 설정도 없으면 설정 파일 옆의 `strategies/` 폴더를 찾습니다.
+해당 폴더가 없으면 실행이 거부됩니다.
 
 ## 생략하면 무엇이 되는가
 
@@ -81,10 +82,11 @@ runtime 지원 범위는
 
 | 필드 | 생략 시 |
 |---|---|
-| candle data root | 설정 파일 옆 `data/` 폴더 |
+| candle data root | 전략 프로젝트에서는 `ohlryn.toml`의 `[paths] data`, 그 외에는 `<OHLRYN_ROOT>/data`; `--data`로 변경 가능 |
 | `data.start` · `data.end` | 파일에 있는 날짜 구간 사용 |
 | `workspace.source` | 지원하는 유일한 값인 `external` |
-| `workspace.path` | 설정 파일이 있는 폴더 |
+| `workspace.path` | 전략 프로젝트에서는 `ohlryn.toml`의 `[paths] strategies`, 그 외에는 기존 `[tool.ohlryn] workspace` 또는 설정 파일이 있는 폴더. 이 문서에서 명시한 `workspace.path`가 우선 |
+| `workspace.layout` | `ohlryn.toml` 프로젝트는 `direct`, 그 외에는 `nested` |
 | `account.margin.max_leverage` | cross·isolated에는 계좌 전체의 상한 없음 |
 | `account.margin.short_enabled` | cross·isolated에서는 `true` |
 | `strategies[].instruments[].multiplier` (완전한 객체 형태에서만) | 계약 단위를 따로 정하지 않음. 산술에서는 수량 하나를 기초 자산 1단위로 셈 |
@@ -112,7 +114,6 @@ runtime 지원 범위는
 
 **`calendar`는 각 전략 안에 적으세요.** 최상위에 적으면 거부합니다.
 등록된 캘린더 ID 하나를 쓰면 Ohlryn이 종류, 버전, 시간대를 찾아 manifest에 기록합니다.
-같은 종목을 거래하는 두 전략은 같은 캘린더를 써야 합니다. 서로 다르면 거부합니다.
 
 calendar는 전략이 언제 행동하는지를 말하지, 시장에 캔들이 있는지를 말하지 않습니다.
 두 전략이 서로 다른 calendar를 진술할 수 있으며, 같은 instrument에 대해서도 그렇습니다
@@ -152,7 +153,9 @@ id는 스스로에서 메타데이터를 유도합니다. 그 외 — canonical�
 
 ## 입력 위치
 
-`workspace.path`는 설정 파일이 있는 폴더를 기준으로 읽습니다. Candle data는
+명시한 `workspace.path`는 설정 파일이 있는 폴더를 기준으로 읽습니다. 프로젝트
+기본값 `[tool.ohlryn] workspace = "workspace"`는 프로젝트 루트가 기준입니다.
+Candle data는
 `<OHLRYN_ROOT>/data`(로컬 기본값 `~/.local/share/ohlryn/data`)에서 읽으므로 서로 다른
 checkout도 한 저장소를 재사용합니다. 이번 실행에서 입력 위치만 바꾸려면 다음과 같이 넘기세요.
 

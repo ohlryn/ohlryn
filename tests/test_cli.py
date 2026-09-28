@@ -25,7 +25,8 @@ def test_deploy_commands_default_to_ohlryn_deploy_environment(
     manifest = tmp_path / "operator.toml"
     monkeypatch.setenv(DEPLOY_ENV, str(manifest))
 
-    assert build_parser().parse_args(["deploy", "--bot", "alpha"]).manifest == manifest
+    assert build_parser().parse_args(["deploy", "plan", "--bot", "alpha"]).manifest == manifest
+    assert build_parser().parse_args(["deploy", "apply", "--bot", "alpha"]).manifest == manifest
     assert (
         build_parser().parse_args(["rollback", "--bot", "alpha", "--to", "abc"]).manifest
         == manifest

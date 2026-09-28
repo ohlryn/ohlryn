@@ -7,8 +7,8 @@
 
 단일 전략 문서는 옆의 `<문서 stem>.schedule.json`에 구간 JSON 배열을 두고
 전략 항목에서 `parameter_schedule`을 생략할 수 있습니다.
-[원본 예제](../../examples/schedule-file-reference/source.json)와 옆의
-`source.schedule.json`을 보세요. 재생 문서는 원본 파일을 지정합니다.
+[원본 예제](https://github.com/ohlryn/ohlryn/blob/main/examples/schedule-file-reference/source.json)와
+[옆의 스케줄 파일](https://github.com/ohlryn/ohlryn/blob/main/examples/schedule-file-reference/source.schedule.json)을 보세요. 재생 문서는 원본 파일을 지정합니다.
 
 ```json
 {"parameter_schedule": {"file": "source.schedule.json"}}

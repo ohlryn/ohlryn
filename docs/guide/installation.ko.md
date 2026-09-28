@@ -2,7 +2,18 @@
 
 이 장에서는 예제를 실행한 뒤, 저장된 결과가 저장소의 예제 결과와 같은지 확인합니다.
 Python 3.12 이상을 준비하고 [uv](https://docs.astral.sh/uv/getting-started/installation/)를
-설치하세요. Ohlryn은 아직 패키지 인덱스에 없으므로 저장소에서 설치합니다.
+설치하세요. Ohlryn은 아직 패키지 인덱스에 없습니다. 저장소 checkout 없이 전략
+프로젝트를 시작하려면 CLI를 설치하고 프로젝트를 초기화하세요.
+
+```bash
+uv tool install "ohlryn @ git+https://github.com/ohlryn/ohlryn.git"
+ohlryn init my-project
+cd my-project
+ohlryn backtest --config configs/crossover-spot.json --output runs --no-report
+```
+
+후보 빌드와 전체 절차는 [봇 배포하기](deploying.md)를 참고하세요. Ohlryn
+자체를 개발하려면 저장소를 clone합니다.
 
 마지막 명령은 설치 상태를 확인합니다. 끝에 `status: ok`가 있는지 보세요.
 

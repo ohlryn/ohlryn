@@ -1,0 +1,292 @@
+"""The deploy planning boundary must be observable at the CLI."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+from test_candidate_deploy import _deploy_cli_case
+
+from ohlryn.application.live.rollout import build_deploy_plan as actual_build_deploy_plan
+from ohlryn.cli import main
+
+
+def test_plan_without_candidate_never_builds_or_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    manifest, _rollout, _candidate = _deploy_cli_case(tmp_path, monkeypatch)
+    receipts = tmp_path / "receipts"
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("plan crossed the build or execution boundary")
+
+    monkeypatch.setattr(
+        "ohlryn.application.live.build_candidate.build_candidate_for_bot", forbidden
+    )
+    monkeypatch.setattr(
+        "ohlryn.application.live.remote_materialize.read_remote_registry_entry",
+        lambda *_args: None,
+    )
+    monkeypatch.setattr(subprocess, "run", forbidden)
+
+    assert (
+        main(
+            [
+                "deploy",
+                "plan",
+                "--deploy",
+                str(manifest.path),
+                "--bot",
+                "bot_a",
+                "--receipt-dir",
+                str(receipts),
+            ]
+        )
+        == 0
+    )
+    output = capsys.readouterr().out
+    assert "build required" in output
+    assert "not verified" in output
+    assert not receipts.exists()
+
+
+def test_plan_reports_unknown_remote_state_without_building(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    manifest, _rollout, _candidate = _deploy_cli_case(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        "ohlryn.application.live.remote_materialize.read_remote_registry_entry",
+        lambda *_args: (_ for _ in ()).throw(OSError("ssh unavailable")),
+    )
+    assert main(["deploy", "plan", "--deploy", str(manifest.path), "--bot", "bot_a"]) == 0
+    assert "remote state: unknown (read failed: ssh unavailable)" in capsys.readouterr().out
+
+
+def test_plan_reports_local_candidate_lookup_failure_as_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    manifest, _rollout, _candidate = _deploy_cli_case(tmp_path, monkeypatch)
+    candidate_directory = manifest.bot("bot_a").candidate_root / "candidates"
+    scan = os.scandir
+
+    def unavailable(path):
+        if Path(path) == candidate_directory:
+            raise PermissionError("candidate store unreadable")
+        return scan(path)
+
+    monkeypatch.setattr(os, "scandir", unavailable)
+    monkeypatch.setattr(
+        "ohlryn.application.live.remote_materialize.read_remote_registry_entry",
+        lambda *_args: None,
+    )
+    assert main(["deploy", "plan", "--deploy", str(manifest.path), "--bot", "bot_a"]) == 0
+    assert "candidate: local lookup failed: candidate store unreadable" in capsys.readouterr().out
+
+
+def test_plan_with_published_candidate_shows_exact_steps_without_writing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    manifest, rollout, candidate = _deploy_cli_case(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        "ohlryn.application.live.remote_materialize.read_remote_registry_entry",
+        lambda *_args: {"active": {"candidate_digest": "a" * 64}},
+    )
+    monkeypatch.setattr(
+        "ohlryn.application.live.build_candidate.build_candidate_for_bot",
+        lambda *_args, **_kwargs: pytest.fail("plan built a candidate"),
+    )
+    receipts = tmp_path / "receipts"
+    assert (
+        main(
+            [
+                "deploy",
+                "plan",
+                "--deploy",
+                str(manifest.path),
+                "--bot",
+                "bot_a",
+                "--candidate",
+                candidate["digest"],
+                "--receipt-dir",
+                str(receipts),
+            ]
+        )
+        == 0
+    )
+    output = capsys.readouterr().out
+    assert f"exact steps: {len(rollout.steps)}" in output
+    assert "remote state: active" in output
+    assert f"--candidate {candidate['digest']}" in output
+    assert not receipts.exists()
+
+
+def test_plan_rejects_an_unpublished_selected_candidate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    manifest, _rollout, _candidate = _deploy_cli_case(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        "ohlryn.application.live.remote_materialize.read_remote_registry_entry",
+        lambda *_args: None,
+    )
+    # Let the real rollout builder check the local candidate store.
+    monkeypatch.setattr(
+        "ohlryn.application.live.rollout.build_deploy_plan", actual_build_deploy_plan
+    )
+    assert (
+        main(
+            [
+                "deploy",
+                "plan",
+                "--deploy",
+                str(manifest.path),
+                "--bot",
+                "bot_a",
+                "--candidate",
+                "f" * 64,
+            ]
+        )
+        == 2
+    )
+    assert "exact steps unavailable" in capsys.readouterr().err
+
+
+def test_apply_without_yes_refuses_noninteractive_input_before_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    manifest, _rollout, candidate = _deploy_cli_case(tmp_path, monkeypatch)
+    monkeypatch.setattr("sys.stdin.isatty", lambda: False)
+    assert (
+        main(
+            [
+                "deploy",
+                "apply",
+                "--deploy",
+                str(manifest.path),
+                "--bot",
+                "bot_a",
+                "--candidate",
+                candidate["digest"],
+            ]
+        )
+        == 2
+    )
+    assert "pass --yes" in capsys.readouterr().err
+    assert not (tmp_path / "deploy-records").exists()
+
+
+def test_apply_requires_a_preverified_candidate_even_with_yes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    manifest, _rollout, _candidate = _deploy_cli_case(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        "ohlryn.application.live.build_candidate.build_candidate_for_bot",
+        lambda *_args, **_kwargs: pytest.fail("apply rebuilt the project"),
+    )
+
+    assert main(["deploy", "apply", "--deploy", str(manifest.path), "--bot", "bot_a", "--yes"]) == 2
+    assert "--candidate" in capsys.readouterr().err
+
+
+def test_legacy_deploy_syntax_is_rejected_without_building(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    manifest, _rollout, _candidate = _deploy_cli_case(tmp_path, monkeypatch)
+    assert main(["deploy", "--deploy", str(manifest.path), "--bot", "bot_a", "--yes"]) == 2
+    assert "choose 'plan' or 'apply'" in capsys.readouterr().err
+
+
+def test_bare_deploy_shows_subcommand_help(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["deploy"]) == 0
+    output = capsys.readouterr().out
+    assert "{plan,apply,history}" in output
+    assert "--candidate" in output
+
+
+def test_plan_marks_malformed_remote_registry_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    manifest, _rollout, _candidate = _deploy_cli_case(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        "ohlryn.application.live.remote_materialize.read_remote_registry_entry",
+        lambda *_args: ["bad registry"],
+    )
+    assert main(["deploy", "plan", "--deploy", str(manifest.path), "--bot", "bot_a"]) == 0
+    assert "remote state: unknown" in capsys.readouterr().out
+
+
+def test_apply_rechecks_remote_state_before_receipt_or_rollout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    manifest, _rollout, candidate = _deploy_cli_case(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        "ohlryn.application.live.remote_materialize.read_remote_registry_entry",
+        lambda *_args: (_ for _ in ()).throw(OSError("registry unavailable")),
+    )
+    receipts = tmp_path / "receipts"
+    assert (
+        main(
+            [
+                "deploy",
+                "apply",
+                "--deploy",
+                str(manifest.path),
+                "--bot",
+                "bot_a",
+                "--candidate",
+                candidate["digest"],
+                "--yes",
+                "--receipt-dir",
+                str(receipts),
+            ]
+        )
+        == 2
+    )
+    assert "registry unavailable" in capsys.readouterr().err
+    assert not receipts.exists()
+
+
+@pytest.mark.parametrize("interactive", [False, True])
+def test_apply_selected_candidate_skips_build_and_keeps_rollout_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interactive: bool
+) -> None:
+    manifest, rollout, candidate = _deploy_cli_case(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        "ohlryn.application.live.build_candidate.build_candidate_for_bot",
+        lambda *_args, **_kwargs: pytest.fail("selected candidate was rebuilt"),
+    )
+    calls: list[tuple[str, ...]] = []
+
+    def succeed(argv, **_kwargs):
+        calls.append(tuple(argv))
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(subprocess, "run", succeed)
+    monkeypatch.setattr(
+        "ohlryn.application.live.deploy_receipt.upload_deploy_receipt",
+        lambda *_args: None,
+    )
+    if interactive:
+        monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+        monkeypatch.setattr("builtins.input", lambda _prompt: "y")
+    approval = [] if interactive else ["--yes"]
+    assert (
+        main(
+            [
+                "deploy",
+                "apply",
+                "--deploy",
+                str(manifest.path),
+                "--bot",
+                "bot_a",
+                "--candidate",
+                candidate["digest"],
+                *approval,
+                "--receipt-dir",
+                str(tmp_path / "receipts"),
+            ]
+        )
+        == 0
+    )
+    assert calls == [step.argv for step in rollout.steps]

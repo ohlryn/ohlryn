@@ -54,6 +54,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     subcommands = parser.add_subparsers(dest="command")
 
+    init = subcommands.add_parser("init", help="Create a committed demo strategy project.")
+    init.add_argument("path", type=Path, help="New project directory; must not already exist.")
+    init.set_defaults(func=run_init_command)
+
     doctor = subcommands.add_parser(
         "doctor",
         help="Check the local installation, and a config without running it.",
@@ -338,27 +342,23 @@ def build_parser() -> argparse.ArgumentParser:
 
     deploy = subcommands.add_parser(
         "deploy",
-        help="Put one bot on the machine its manifest names.",
+        help="Inspect a deployment plan, apply it, or read deployment history.",
         description=(
-            "Builds or reuses the verified candidate for current project state, "
-            "ships its immutable capsule to the bot's server, checks the new "
-            "release without running it, and only then activates and restarts. "
-            "Prints the comparison and plan and does nothing unless --yes is given."
+            "Use 'plan' for read-only inspection. Use 'apply --candidate DIGEST' "
+            "to deploy a verified candidate after confirmation."
         ),
     )
     deploy.add_argument(
         "deploy_action",
         nargs="?",
-        choices=("history",),
-        help="Use 'history' to read the target registry without deploying.",
+        choices=("plan", "apply", "history"),
+        help="Choose read-only planning, deployment, or remote registry history.",
     )
     deploy.add_argument("--deploy", dest="manifest", type=Path, default=_default_deploy_path())
     deploy.add_argument("--bot", help="Bot to deploy, or optional history filter.")
     deploy.add_argument(
         "--candidate",
-        help=(
-            "Deploy this already-built candidate digest instead of building current project state."
-        ),
+        help="Select an already verified candidate digest; required for apply.",
     )
     deploy.add_argument(
         "--show-commands", action="store_true", help="Show every command in the plan."
@@ -374,9 +374,9 @@ def build_parser() -> argparse.ArgumentParser:
     deploy.add_argument(
         "--yes",
         action="store_true",
-        help="Run the plan. Without this the plan is printed and nothing happens.",
+        help="Skip the apply confirmation prompt; does not select an action.",
     )
-    deploy.set_defaults(func=run_deploy_dispatch_command)
+    deploy.set_defaults(func=run_deploy_dispatch_command, deploy_parser=deploy)
 
     rollback = subcommands.add_parser(
         "rollback",
@@ -420,8 +420,8 @@ def build_parser() -> argparse.ArgumentParser:
         "build-candidate",
         help="Build, verify and seal one candidate for a bot -- never deploys it.",
         description=(
-            "Assembles the bot's strategy documents, builds the exact Ohlryn "
-            "revision pinned by the project, and verifies the resulting capsule "
+            "Assembles the bot's strategy documents, captures the installed Ohlryn "
+            "revision, and verifies the resulting capsule "
             "with a real backtest before sealing it. Reuses an already verified "
             "candidate for identical capsule bytes. Prints the digests and "
             "backtest summary but never activates anything."
@@ -431,6 +431,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--deploy", dest="manifest", type=Path, default=_default_deploy_path()
     )
     build_candidate.add_argument("--bot", required=True)
+    build_candidate.add_argument(
+        "--engine",
+        help="Use an exact git+URL@40-character-commit instead of the installed CLI source.",
+    )
     build_candidate.set_defaults(func=run_build_candidate_command)
 
     prune_candidates = subcommands.add_parser(
@@ -1270,7 +1274,7 @@ def run_backtest_command(args: argparse.Namespace) -> int:
     try:
         spec = _load_spec(args.config)
         created_at = None if args.created_at is None else _parse_utc_timestamp(args.created_at)
-        data_dir = args.data or resolve_ohlryn_root("local").data
+        data_dir = args.data or resolve_ohlryn_root("local", anchor=args.config).data
         publication = run_backtest(
             spec,
             config_root=args.config.parent.resolve(),
@@ -1389,14 +1393,151 @@ def _route_diagnostics_to_stderr() -> None:
 
 
 def run_deploy_dispatch_command(args: argparse.Namespace) -> int:
-    """Keep the existing deploy syntax while hosting read-only deploy commands."""
+    """Require an explicit action before the deployment boundary is crossed."""
 
     if args.deploy_action == "history":
         return run_deploy_history_command(args)
+    if args.deploy_action is None:
+        if args.bot is not None or args.yes or args.candidate is not None:
+            print("deploy error: choose 'plan' or 'apply' explicitly", file=sys.stderr)
+            return 2
+        args.deploy_parser.print_help()
+        return 0
     if args.bot is None:
-        print("deploy error: --bot is required unless the action is history", file=sys.stderr)
+        print("deploy error: --bot is required for plan and apply", file=sys.stderr)
         return 2
+    if args.deploy_action == "plan":
+        return run_deploy_plan_command(args)
+    if args.candidate is None:
+        print("deploy apply error: --candidate is required; build-candidate first", file=sys.stderr)
+        return 2
+    if not args.yes:
+        if not sys.stdin.isatty():
+            print(
+                "deploy apply error: confirmation requires a terminal; pass --yes", file=sys.stderr
+            )
+            return 2
+        answer = input(f"Build, verify and deploy {args.bot}? [y/N] ").strip().lower()
+        if answer not in {"y", "yes"}:
+            print("deploy apply cancelled")
+            return 0
     return run_deploy_command(args)
+
+
+def _active_remote_candidate(entry: object) -> str | None:
+    """Validate enough registry shape to distinguish absent from unknown state."""
+
+    if entry is None:
+        return None
+    if not isinstance(entry, dict):
+        raise ValueError("remote registry is not an object")
+    active = entry.get("active")
+    if active is None:
+        return None
+    if not isinstance(active, dict) or not isinstance(active.get("candidate_digest"), str):
+        raise ValueError("remote registry active candidate is invalid")
+    return active["candidate_digest"]
+
+
+def run_deploy_plan_command(args: argparse.Namespace) -> int:
+    """Read placement and available artifacts without building or persisting a plan."""
+
+    import subprocess
+
+    from ohlryn.application.live.deploy import check_deployments, load_deploy_manifest
+    from ohlryn.application.live.errors import LiveConfigError
+    from ohlryn.application.live.remote_materialize import read_remote_registry_entry
+    from ohlryn.application.live.rollout import build_deploy_plan
+    from ohlryn.deployment import local_store
+
+    if args.yes:
+        print("deploy plan error: --yes is only valid with apply", file=sys.stderr)
+        return 2
+    _route_diagnostics_to_stderr()
+    try:
+        manifest = load_deploy_manifest(args.manifest)
+        findings = check_deployments(manifest)
+        if findings:
+            raise LiveConfigError(findings[0])
+        bot = manifest.bot(args.bot)
+    except _live_boundary_errors() as exc:
+        print(f"deploy plan error: {exc}", file=sys.stderr)
+        return 2
+
+    print(f"bot {bot.name} -> {'local' if bot.is_local else bot.server}")
+    if bot.candidate_root is None:
+        print("candidate: unavailable (no candidate store)")
+    elif args.candidate is None:
+        directory = bot.candidate_root / "candidates"
+        try:
+            with os.scandir(directory) as entries:
+                count = sum(entry.name.endswith(".json") for entry in entries)
+        except FileNotFoundError:
+            print("candidate: 0 candidate files found locally; current project match unknown")
+        except OSError as exc:
+            print(f"candidate: local lookup failed: {exc}")
+        else:
+            print(
+                f"candidate: {count} candidate files found locally; current project match unknown"
+            )
+    else:
+        try:
+            candidate = local_store.read_candidate(bot.candidate_root, args.candidate)
+            print(f"candidate: {candidate['digest']} published locally")
+        except (OSError, UnicodeError, ValueError) as exc:
+            print(f"candidate: {args.candidate} unavailable locally: {exc}")
+
+    if bot.is_local:
+        print("target: local execution; deploy apply has no remote target")
+    else:
+        assert bot.server is not None  # noqa: S101 - non-local bots name a server
+        server = manifest.server(bot.server)
+        try:
+            entry = read_remote_registry_entry(server, server.managed_root, bot.name)
+            active = _active_remote_candidate(entry)
+        except (OSError, subprocess.CalledProcessError, ValueError) as exc:
+            print(f"remote state: unknown (read failed: {exc})")
+        else:
+            print(
+                "remote state: " + ("no active candidate" if active is None else f"active {active}")
+            )
+
+    exact_steps = False
+    if args.candidate is not None and not bot.is_local:
+        try:
+            plan = build_deploy_plan(
+                manifest,
+                bot.name,
+                environment_files=(() if bot.environment_file is None else (bot.environment_file,)),
+                candidate_digest=args.candidate,
+            )
+        except _live_boundary_errors() as exc:
+            print(f"deploy plan error: exact steps unavailable: {exc}", file=sys.stderr)
+            return 2
+        except (OSError, ValueError) as exc:
+            print(f"deploy plan error: exact steps unavailable: {exc}", file=sys.stderr)
+            return 2
+        else:
+            exact_steps = True
+            print(f"exact steps: {len(plan.steps)} read from local candidate")
+            for index, step in enumerate(plan.steps, start=1):
+                print(f"{index:2}. {step.label}")
+                if args.show_commands:
+                    print(f"    {shlex.join(step.argv)}")
+    else:
+        print("exact steps: unresolved until candidate build and verification")
+    if not exact_steps:
+        print("build required or candidate selection required; deployment not verified")
+    else:
+        print("deployment not verified by plan; apply rechecks current state")
+    if args.candidate is None or bot.is_local:
+        print(f"next: ohlryn build-candidate --deploy {args.manifest} --bot {bot.name}")
+    else:
+        print(
+            f"next: ohlryn deploy apply --deploy {args.manifest} "
+            f"--bot {bot.name} --candidate {plan.candidate_digest}"
+        )
+    return 0
 
 
 def run_deploy_history_command(args: argparse.Namespace) -> int:
@@ -1444,7 +1585,6 @@ def run_deploy_command(args: argparse.Namespace) -> int:
 
     import subprocess
 
-    from ohlryn.application.live.build_candidate import build_candidate_for_bot
     from ohlryn.application.live.deploy import check_deployments, load_deploy_manifest
     from ohlryn.application.live.deploy_receipt import (
         candidate_comparison,
@@ -1453,6 +1593,7 @@ def run_deploy_command(args: argparse.Namespace) -> int:
         upload_deploy_receipt,
     )
     from ohlryn.application.live.errors import LiveConfigError
+    from ohlryn.application.live.remote_materialize import read_remote_registry_entry
     from ohlryn.application.live.rollout import build_deploy_plan
     from ohlryn.application.root import resolve_ohlryn_root
 
@@ -1468,19 +1609,23 @@ def run_deploy_command(args: argparse.Namespace) -> int:
         else:
             assert bot.server is not None  # noqa: S101 - parsed remote bots name a server
             server = manifest.server(bot.server)
-        if args.candidate is None:
-            built = build_candidate_for_bot(bot, server=server)
-            candidate_digest = built.candidate_digest
-        else:
-            candidate_digest = args.candidate
         plan = build_deploy_plan(
             manifest,
             args.bot,
             environment_files=(() if bot.environment_file is None else (bot.environment_file,)),
-            candidate_digest=candidate_digest,
+            candidate_digest=args.candidate,
         )
     except _live_boundary_errors() as exc:
         print(f"deploy error: {exc}", file=sys.stderr)
+        return 2
+
+    # A previous plan is advisory. Read the target again immediately before
+    # creating a receipt or attempting any rollout step.
+    assert server is not None  # noqa: S101 - local deploy plans are refused above
+    try:
+        _active_remote_candidate(read_remote_registry_entry(server, server.managed_root, bot.name))
+    except (OSError, subprocess.CalledProcessError, ValueError) as exc:
+        print(f"deploy error: cannot recheck remote state: {exc}", file=sys.stderr)
         return 2
 
     # Read before this plan's own steps run -- the target's registry still
@@ -1516,10 +1661,6 @@ def run_deploy_command(args: argparse.Namespace) -> int:
             print(f"{index:2}. {step.label}")
             print(f"    {shlex.join(step.argv)}")
     print(f"receipt {receipt_path}")
-    if not args.yes:
-        print("server unchanged: pass --yes to run this plan")
-        return 0
-
     receipt["status"] = "running"
     try:
         save_deploy_receipt(receipt_path, receipt)
@@ -1609,7 +1750,7 @@ def run_rollback_command(args: argparse.Namespace) -> int:
     a process holding a live account.
 
     Candidate choice is not stored in the manifest. The remote registry records
-    this rollback; a later default deploy builds current project state again,
+    this rollback; a later apply selects an explicit candidate,
     while ``--candidate`` can explicitly select any locally retained candidate.
     """
 
@@ -1733,10 +1874,7 @@ def run_rollback_command(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
-    print(
-        f"rolled back to {plan.candidate_digest}; a later default deploy evaluates current "
-        "project state, or --candidate can select this digest explicitly"
-    )
+    print(f"rolled back to {plan.candidate_digest}; future apply requires an explicit candidate")
     return 0
 
 
@@ -1755,7 +1893,10 @@ def run_build_candidate_command(args: argparse.Namespace) -> int:
         else:
             assert bot.server is not None  # noqa: S101 - parsed remote bots name a server
             server = manifest.server(bot.server)
-        built = build_candidate_for_bot(bot, server=server)
+        if args.engine is None:
+            built = build_candidate_for_bot(bot, server=server)
+        else:
+            built = build_candidate_for_bot(bot, server=server, engine_source=args.engine)
     except _live_boundary_errors() as exc:
         print(f"build-candidate error: {exc}", file=sys.stderr)
         return 2
@@ -2219,6 +2360,12 @@ def _parse_utc_timestamp(value: str) -> datetime:
         return datetime.fromisoformat(value[:-1] + "+00:00")
     except ValueError as exc:
         raise EngineAssemblyError("created_at must be a valid ISO-8601 UTC timestamp") from exc
+
+
+def run_init_command(args: argparse.Namespace) -> int:
+    from ohlryn.project_init import init_project
+
+    return init_project(args.path)
 
 
 def main(argv: list[str] | None = None) -> int:

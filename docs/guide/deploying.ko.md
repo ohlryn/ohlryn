@@ -1,12 +1,56 @@
 # 봇 배포하기
 
 배포는 백테스트한 전략 문서 하나 이상을 봇 하나로 만든다. 배포 manifest는
-봇이 어디서 실행되고 어떤 운영자 소유 environment 파일을 쓰는지만 선언한다. Ohlryn은
-bot 문서를 조립하고, 전략 프로젝트가 고정한 정확한 엔진 revision을 빌드해
-백테스트로 검증한 뒤 배포 계획을 보여 준다.
+봇이 어디서 실행되고 어떤 운영자 소유 environment 파일을 쓰는지 선언한다. Ohlryn은
+bot 문서를 조립하고, 설치된 CLI의 정확한 엔진 revision과 의존성을 후보에 봉인해
+백테스트로 검증한다. 배포할 때는 그 후보의 digest를 지정한다.
 
 [라이브 거래](live-trading.md)는 라이브 프로세스 자체를 설명한다. 이 장은
 단독 배포 경계를 다룬다.
+
+## 새 프로젝트에서 시작하기
+
+Ohlryn을 CLI 도구로 설치한 다음 `ohlryn init`으로 데모 프로젝트를 만든다.
+전략 문서 2개와 source, local 배포 manifest, 합성 캔들 데이터, fixture 전용
+자격증명이 포함된다. 초기화 명령은 프로젝트의 첫 Git commit을 만든다.
+전체 walkthrough에는 Python 3.12 이상, `uv`, Git, 설정된 Git 작성자 정보가 필요하다.
+
+```bash
+uv tool install "ohlryn @ git+https://github.com/ohlryn/ohlryn.git"
+export PROJECT="$(mktemp -d)/ohlryn-demo"
+ohlryn init "$PROJECT"
+cd "$PROJECT"
+ohlryn backtest --config configs/crossover-spot.json --output runs --no-report
+ohlryn backtest --config configs/crossover-oi.json --output runs --no-report
+ohlryn build-candidate --deploy deploy.toml --bot demo
+ohlryn deploy plan --deploy deploy.toml --bot demo
+```
+
+프로젝트의 [기본 구조](project-layout.md)는 `strategies/`에 전략 코드,
+`configs/`에 실행 문서, `data/`에 시장 데이터, `.ohlryn/`에 생성 상태를 둔다.
+`ohlryn.toml`이 기본 경로를 정하고 전략 문서의 `workspace.path`가 이를 덮어쓸 수
+있다. Candidate는 설치된 CLI의 정확한 Git revision과 의존성 lock을 담는다.
+Wheel이나 editable checkout에서 설치했다면 `build-candidate`에
+`--engine git+URL@FULL_40_CHARACTER_COMMIT`을 넘긴다. `.gitignore`는 자격증명,
+새로 다운로드한 시장 데이터, candidate 저장소, 실행 결과, 가상환경을 제외한다.
+작은 합성 fixture 데이터는 clone 뒤에도 예제를 재현할 수 있도록 commit한다.
+`ohlryn`이 `PATH`에 없으면 `uv tool update-shell`을 실행한다.
+
+`crossover-spot.json`에서 거래 1건, `crossover-oi.json`에서 2건이 출력되고 candidate digest가
+나온다. `plan`은 local 실행 위치와 미확정 원격 배포 단계를 표시한다. 이 명령들은
+live bot을 시작하거나 거래소에 접속하거나 배포하지 않는다.
+
+이후 후보에 쓸 엔진을 업데이트하려면 설치된 CLI를 업그레이드하고 새 후보를
+빌드한다. 기존 후보에는 봉인된 엔진과 의존성이 그대로 남는다. Apply는 재빌드하지 않는다.
+
+`local`은 **실행 위치**이며 paper 거래나 testnet이 아니다. 조립된 봇은 기본적으로
+주문이 enabled이고 실거래 endpoint를 사용한다. Fixture 자격증명으로
+`ohlryn live run --deploy ...`을 실행하지 않는다. 실제 원격 봇은 검토된
+`[servers.NAME]`과 `server = "NAME"`, 실제 데이터·자격증명으로 바꾼 뒤
+`build-candidate`를 실행한 뒤 `deploy plan --candidate DIGEST`를 확인하고
+`deploy apply --candidate DIGEST`를 명시적으로 실행한다. `apply`,
+`live run`, `rollback --yes`는 실행 중인 봇에 영향을 줄 수 있다. 이 합성
+walkthrough는 해당 명령 전에 끝난다.
 
 ## 입력
 
@@ -16,8 +60,8 @@ bot 문서를 조립하고, 전략 프로젝트가 고정한 정확한 엔진 re
 - 봇마다 하나이며 거래소도 선언하는 비밀 environment 파일
 - 배치를 선언하는 TOML deploy manifest
 
-프로젝트의 `uv.lock`은 Ohlryn을 정확한 Git commit으로 고정해야 한다. Candidate
-빌드는 이 revision을 사용하므로 검증과 배포가 조용히 다른 엔진을 쓸 수 없다.
+프로젝트에서 Ohlryn 버전을 고정할 필요는 없다. Candidate 빌드는 정확한 엔진
+revision, wheel, 해석된 실행 의존성을 불변 후보에 기록한다.
 전략 코드의 정본은 계속 전략 프로젝트가 소유하며 Ohlryn 저장소나 패키지에 넣지
 않는다. Candidate에는 배포 시점의 불변 전략 코드 snapshot만 담긴다.
 
@@ -25,21 +69,25 @@ bot 문서를 조립하고, 전략 프로젝트가 고정한 정확한 엔진 re
 
 ```text
 strategy-project/
-  pyproject.toml
-  uv.lock
+  ohlryn.toml
   deploy.toml
-  strategy_configs/
+  configs/
     strategy-a.json
     strategy-b.json
-  workspace/
-    strategies/
-      strategy_a.py
-      strategy_b.py
+  strategies/
+    strategy_a.py
+    strategy_b.py
+  env/
+    bot-a.env.example
+    bot-a.env
+  data/
+  .ohlryn/
 ```
 
-도구가 소유하는 데이터는 프로젝트 안에 두지 않는다. 기본적으로 로컬 candidate,
-생성된 bot 문서, receipt, 공유 시장 데이터는 `~/.local/share/ohlryn` 아래에
-있다. 다른 위치를 쓰려면 절대 경로 `OHLRYN_ROOT`를 지정한다. 서버 기본값은
+`ohlryn.toml` 프로젝트에서 시장 데이터 기본 경로는 `data/`, 생성 상태 기본
+경로는 `.ohlryn/`이다. 프로젝트 설정에서 data 경로를 바꿀 수 있고,
+`OHLRYN_ROOT`로 생성 상태 위치를 바꿀 수 있다. 기존 프로젝트는
+`~/.local/share/ohlryn` 기본값을 유지한다. 서버 기본값은
 `/var/lib/ohlryn`이다. 서버 루트와 그 아래 `runtime`·`data`·`reference`가 없으면
 배포가 sudo로 만들고 ssh 로그인 계정 소유로 둔다. 이미 있는 디렉터리는 소유권을
 바꾸지 않는다. 봇 runtime 디렉터리는 ssh 로그인 계정 소유이고 다른 사용자가 쓸 수
@@ -123,14 +171,14 @@ ohlryn = "/opt/ohlryn/bin/ohlryn"
 
 [bots.bot_a]
 server = "trading1"
-strategies = ["strategy_configs/strategy-a.json", "strategy_configs/strategy-b.json"]
-environment_file = ".secrets/bot-a.env"
+strategies = ["configs/strategy-a.json", "configs/strategy-b.json"]
+environment_file = "env/bot-a.env"
 monitor_port = 8014
 
 [bots.paper]
 server = "local"
-strategies = ["strategy_configs/strategy-a.json"]
-environment_file = ".secrets/paper.env"
+strategies = ["configs/strategy-a.json"]
+environment_file = "env/paper.env"
 monitor_port = 8114
 notifications = "none"
 ```
@@ -166,23 +214,35 @@ ohlryn build-candidate --deploy deploy.toml --bot bot_a
 ```
 
 Ohlryn은 bot 문서 하나를 조립하고, 선언한 전략 source를 snapshot하고, 프로젝트가
-고정한 Ohlryn revision을 빌드하고, 검증 백테스트를 실행한 뒤 결과를 봉인한다.
+설치된 CLI의 정확한 Ohlryn revision을 빌드하고, 검증 백테스트를 실행한 뒤 결과를 봉인한다.
 Capsule 내용이 같으면 이미 검증한 candidate를 재사용한다.
 
-`deploy`는 현재 프로젝트 상태의 candidate를 빌드하거나 재사용한 뒤 비교와 계획을
-출력한다. `--yes`가 없으면 서버는 바뀌지 않는다.
+`deploy plan`은 manifest, 로컬 candidate 저장소와 원격 봇의 대상 registry를
+조회한다. Candidate 빌드, 업로드, 백테스트, unit·registry 변경, receipt 작성은
+하지 않는다. Digest를 지정하지 않으면 현재 프로젝트와 일치하는 candidate 및 정확한
+배포 단계는 아직 알 수 없다. 출력에 빌드 또는 candidate 선택이 필요하다고 표시된다.
+원격 registry 조회 실패는 첫 배포로 간주하지 않고 미확인으로 표시한다.
 
 ```bash
-ohlryn deploy --deploy deploy.toml --bot bot_a
-ohlryn deploy --deploy deploy.toml --bot bot_a --yes
+ohlryn deploy plan --deploy deploy.toml --bot bot_a
+ohlryn deploy plan --deploy deploy.toml --bot bot_a --candidate <digest> --show-commands
 ```
 
-이미 빌드한 candidate를 배포하려면 digest를 명령행에 지정한다. Candidate 선택은
-의도적으로 manifest에 기록하지 않는다.
+`deploy apply`에는 이미 검증된 `--candidate DIGEST`가 필요하다. 대상 registry를
+다시 조회한 뒤 전송·검증·재시작 순서로 실행한다. 터미널에서는 실행 전 확인을
+묻는다. 스크립트에서는 `--yes`를 지정해야 하며, 터미널도 `--yes`도 없으면
+배포 전에 종료한다. `--yes`는 질문만 생략한다. Apply는 대상의 현재 상태를
+다시 확인하므로 이전 plan은 저장된 실행 약속이 아니다.
 
 ```bash
-ohlryn deploy --deploy deploy.toml --bot bot_a --candidate <digest>
+ohlryn deploy apply --deploy deploy.toml --bot bot_a --candidate <digest>
+ohlryn deploy apply --deploy deploy.toml --bot bot_a --candidate <digest> --yes
 ```
+
+기존 `ohlryn deploy --bot ...`와 `--yes` 형태는 거부한다. `plan` 또는 `apply`를
+명시해야 한다. `ohlryn deploy`만 입력하면 가능한 동작을 보여 준다.
+`server = "local"`인 봇은 plan 조회와 로컬 candidate 빌드는 가능하지만
+배포할 서버가 없으므로 apply는 할 수 없다.
 
 원격 흐름은 불변 byte를 전송·검증하고, release를 materialize하고, `live doctor`를
 실행하고, candidate를 활성화하고, 안정적인 `.before` unit 백업 하나를 설치하고,
@@ -251,3 +311,26 @@ unit을 띄울 수 있다.
 
 직접 한 번 갱신하려면 호스트에서 service 사용자로 같은 명령을 실행한다
 (`--root`가 `OHLRYN_ROOT`보다 우선한다).
+
+### 첫 reference와 반복 갱신 확인
+
+원격 `apply` 후 `systemctl list-timers 'ohlryn-reference-*'`와
+`journalctl -u ohlryn-reference-<runtime-id>`를 확인한다. Timer는 15분마다
+실행하므로 첫 성공 전에는 reference가 없을 수 있다. 이후 갱신은 전략별 상태와 이유를 기록한다(예: 갱신 시각이 아직 아니면
+`SKIP_NOT_DUE`). 전략 하나라도 실패하면 service가 exit 1로 끝나고 이전의
+정상 artifact를 유지한다. 한 번 다시 실행하려면 호스트에서 service 사용자로
+해당 release의 `ohlryn reference refresh --config <봇 문서> --bot
+<runtime-id> --root <서버 루트>`를 실행한다. 이 명령은 reference를 쓰고 시장
+데이터를 가져올 수 있으므로 합성 walkthrough에서는 실행하지 않는다.
+
+Console의 Reference 요약은 봇 monitor의 `GET /api/v1/console/risk_status`(또는
+`/api/v1/console/risk_status?config=<strategy-id>`)를 읽는다. 전략별
+`availability.reference`를 본다. `available`은 과거 백테스트 수치를 보여 주고,
+`stale`은 필요한 완료 봉보다 데이터가 오래되었다는 뜻이다. `unavailable`과
+`reference-not-found`는 아직 artifact가 없다는 뜻이며,
+`reference-refresh-failed`는 갱신 실패를 가리킨다. `unverified`와
+`mismatch`는 현재 identity에 신뢰할 수 없는 artifact다. 상태와 함께
+`ref_data_end`, `ref_generated_at`, `reference_reason`, `reference_failure`를
+확인한다. 별도의 `state: disabled` 배지는 live risk 정책 상태이며 reference
+artifact의 유무를 뜻하지 않는다. Runtime snapshot이 없으면 과거 reference가
+있더라도 live risk 필드는 unavailable로 남는다.

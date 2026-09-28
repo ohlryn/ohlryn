@@ -1,13 +1,61 @@
 # Deploying a bot
 
 A deployment turns one or more backtested strategy documents into one bot. The
-deployment manifest says only where that bot runs and which operator-owned
-environment file it uses. Ohlryn assembles the bot document, builds the exact
-engine revision pinned by the strategy project, verifies it with a backtest,
-and then presents a deployment plan.
+deployment manifest says where that bot runs and which operator-owned
+environment file it uses. Ohlryn assembles the bot document, seals the exact
+installed engine and resolved dependencies into a verified candidate, and then
+shows a deployment plan. Apply deploys that candidate by digest.
 
 [Trading live](live-trading.md) explains the live process itself. This chapter
 covers the standalone deployment boundary.
+
+## Start from a new project
+
+Install Ohlryn as a CLI tool, then let `ohlryn init` create a demo project.
+It includes two strategy documents, their source, a local deployment manifest,
+synthetic candle data, and fixture-only credentials. The initializer creates
+the project's first Git commit. Python 3.12+, `uv`, Git, and a configured Git
+author are required for the full walkthrough.
+
+```bash
+uv tool install "ohlryn @ git+https://github.com/ohlryn/ohlryn.git"
+export PROJECT="$(mktemp -d)/ohlryn-demo"
+ohlryn init "$PROJECT"
+cd "$PROJECT"
+ohlryn backtest --config configs/crossover-spot.json --output runs --no-report
+ohlryn backtest --config configs/crossover-oi.json --output runs --no-report
+ohlryn build-candidate --deploy deploy.toml --bot demo
+ohlryn deploy plan --deploy deploy.toml --bot demo
+```
+
+The [project layout](project-layout.md) puts source in `strategies/`, run
+documents in `configs/`, market data in `data/`, and generated state in
+`.ohlryn/`. `ohlryn.toml` supplies the default paths; a strategy document may
+override its source directory. The candidate captures the installed CLI's
+exact Git revision and its dependency lock. If the CLI was installed from a
+wheel or editable checkout, pass
+`--engine git+URL@FULL_40_CHARACTER_COMMIT` to `build-candidate` instead.
+The `.gitignore` excludes credentials, newly downloaded market data, candidate
+state, run output, and virtual environments. The small synthetic fixture data
+is committed so a clone can repeat the walkthrough. If `ohlryn` is not on your
+`PATH`, run `uv tool update-shell`.
+
+Expect one trade from `crossover-spot.json`, two from `crossover-oi.json`, then a printed candidate
+digest. `plan` reports a local execution target and unresolved remote rollout
+steps. These commands do not start a live bot, contact an exchange, or deploy.
+
+To update the engine for future candidates, upgrade the installed CLI and
+build a new candidate. An existing candidate keeps its sealed engine and
+dependencies. Applying a candidate never rebuilds it.
+
+`local` means **where the process executes**, not paper trading or a testnet.
+The assembled bot has orders enabled and a live endpoint by default. Never use
+`ohlryn live run --deploy ...` with fixture credentials. For a real remote bot,
+change the manifest to a reviewed `[servers.NAME]` and `server = "NAME"`, use
+real reviewed data and credentials, build a candidate, inspect
+`deploy plan --candidate DIGEST`, and explicitly run
+`deploy apply --candidate DIGEST`. `apply`, `live run`, and `rollback --yes` can affect a running
+bot; the fixture walkthrough stops before those commands.
 
 ## Inputs
 
@@ -18,31 +66,35 @@ A project needs three kinds of input:
 - one secret environment file per bot, which also declares the exchange; and
 - one TOML deployment manifest for placement.
 
-The project must pin Ohlryn to an exact Git commit in `uv.lock`. Candidate
-building uses that revision, so verification and deployment cannot silently use
-a different engine. Strategy code remains owned by the strategy project; it is
-not added to the Ohlryn repository or package. A candidate carries only an
-immutable deployment snapshot of that code.
+The project does not need to pin Ohlryn. Candidate building records the exact
+engine revision, wheel and resolved runtime dependencies inside the immutable
+candidate. Strategy code remains owned by the strategy project; it is not
+added to the Ohlryn repository or package. A candidate carries only a snapshot
+of that code.
 
 A typical layout is:
 
 ```text
 strategy-project/
-  pyproject.toml
-  uv.lock
+  ohlryn.toml
   deploy.toml
-  strategy_configs/
+  configs/
     strategy-a.json
     strategy-b.json
-  workspace/
-    strategies/
-      strategy_a.py
-      strategy_b.py
+  strategies/
+    strategy_a.py
+    strategy_b.py
+  env/
+    bot-a.env.example
+    bot-a.env
+  data/
+  .ohlryn/
 ```
 
-Tool-owned data does not belong in the project. By default local candidates,
-generated bot documents, receipts, and shared market data live under
-`~/.local/share/ohlryn`; set the absolute `OHLRYN_ROOT` to choose another root.
+In an `ohlryn.toml` project, authored data defaults to `data/` and generated
+state defaults to `.ohlryn/`. The data path may be changed in `ohlryn.toml`;
+`OHLRYN_ROOT` changes the generated-state location. Older projects keep the
+machine-wide default under `~/.local/share/ohlryn`.
 On a server the default is `/var/lib/ohlryn`. When the server root or its
 `runtime`, `data` and `reference` directories are missing, deploy creates them
 with sudo and leaves them owned by the ssh login account; directories that
@@ -133,14 +185,14 @@ ohlryn = "/opt/ohlryn/bin/ohlryn"
 
 [bots.bot_a]
 server = "trading1"
-strategies = ["strategy_configs/strategy-a.json", "strategy_configs/strategy-b.json"]
-environment_file = ".secrets/bot-a.env"
+strategies = ["configs/strategy-a.json", "configs/strategy-b.json"]
+environment_file = "env/bot-a.env"
 monitor_port = 8014
 
 [bots.paper]
 server = "local"
-strategies = ["strategy_configs/strategy-a.json"]
-environment_file = ".secrets/paper.env"
+strategies = ["configs/strategy-a.json"]
+environment_file = "env/paper.env"
 monitor_port = 8114
 notifications = "none"
 ```
@@ -177,24 +229,38 @@ ohlryn build-candidate --deploy deploy.toml --bot bot_a
 ```
 
 Ohlryn assembles one bot document, snapshots the declared strategy source,
-builds the project-pinned Ohlryn revision, runs a verification backtest, and
+builds the installed CLI's exact Git revision, runs a verification backtest, and
 seals the result. Identical capsule content reuses the already verified
 candidate.
 
-`deploy` builds or reuses the candidate for current project state and prints a
-comparison and plan. Without `--yes`, the server is unchanged:
+`deploy plan` reads the manifest, local candidate store and (for a remote bot)
+the target registry. It does not build a candidate, upload anything, run a
+backtest, change a unit or registry, or write a receipt. If no candidate digest
+is supplied, the current project's candidate match and exact rollout steps are
+unknown; the output says that a build or candidate selection is needed. A
+registry read failure is shown as unknown, never as a first deployment.
 
 ```bash
-ohlryn deploy --deploy deploy.toml --bot bot_a
-ohlryn deploy --deploy deploy.toml --bot bot_a --yes
+ohlryn deploy plan --deploy deploy.toml --bot bot_a
+ohlryn deploy plan --deploy deploy.toml --bot bot_a --candidate <digest> --show-commands
 ```
 
-To deploy an already-built candidate instead, state its digest on the command
-line. Candidate choice is deliberately not written into the manifest.
+`deploy apply` requires an already verified `--candidate DIGEST`. It rechecks
+the target registry, then follows the ship, check and restart order. It asks
+for confirmation in a terminal. In scripts, supply `--yes` so it does not wait
+for input; without a terminal or `--yes`, it exits before deployment. `--yes`
+skips only that question. Apply rechecks current target state, so a previous
+plan is advisory rather than a saved execution.
 
 ```bash
-ohlryn deploy --deploy deploy.toml --bot bot_a --candidate <digest>
+ohlryn deploy apply --deploy deploy.toml --bot bot_a --candidate <digest>
+ohlryn deploy apply --deploy deploy.toml --bot bot_a --candidate <digest> --yes
 ```
+
+Bare `ohlryn deploy --bot ...` and its old `--yes` form are rejected; state
+`plan` or `apply`. `ohlryn deploy` alone prints the available actions. A bot
+with `server = "local"` can be planned and have a candidate built locally, but
+`apply` has no server to deploy to.
 
 The remote flow ships and verifies immutable bytes, materializes the release,
 runs `live doctor`, activates the candidate, installs one stable `.before` unit
@@ -270,3 +336,27 @@ own alerting command.
 
 To refresh once by hand, run the same command as the service user on the
 host (`--root` overrides `OHLRYN_ROOT`).
+
+### First and later reference checks
+
+After the first remote `apply`, inspect `systemctl list-timers 'ohlryn-reference-*'`
+and `journalctl -u ohlryn-reference-<runtime-id>`. The timer runs every 15 minutes;
+a first reference may be absent until a successful run. A later refresh logs each strategy's state and reason (for example `SKIP_NOT_DUE`
+when no update is due); any failed strategy makes the service exit 1 and keeps
+the prior valid artifact. To retry once, run the release's `ohlryn reference
+refresh --config <bot-document> --bot <runtime-id> --root <server-root>` as the
+service user on the host. This command writes reference data and may fetch market
+data; it is outside the fixture walkthrough.
+
+The Console's Reference summary reads `GET /api/v1/console/risk_status` (or
+`/api/v1/console/risk_status?config=<strategy-id>`) from the bot monitor. Interpret the
+`availability.reference` field for each strategy: `available` shows historical
+backtest figures; `stale` means coverage is behind the required completed bar;
+`unavailable` with `reference-not-found` means no artifact exists yet, while
+`reference-refresh-failed` reports a failed attempt. `unverified` and
+`mismatch` mean the artifact cannot be trusted for this identity. Read
+`ref_data_end`, `ref_generated_at`, `reference_reason`, and any
+`reference_failure` beside the status. The separate `state: disabled` badge
+comes from live risk policy; it does not say whether the reference artifact is
+available. The API leaves live risk fields unavailable when no runtime snapshot
+exists, even if a historical reference is available.

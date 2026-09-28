@@ -103,6 +103,14 @@ Repository = "https://github.com/ohlryn/ohlryn"
 [project.scripts]
 ohlryn = "ohlryn.cli:main"
 
+[tool.hatch.build.targets.wheel]
+# The repository ignores generated strategy_configs directories; these two
+# authored demo documents must still ship with the init template.
+artifacts = ["/ohlryn/templates/deploy_starter/configs/*.json"]
+
+[tool.hatch.build.targets.sdist]
+artifacts = ["/ohlryn/templates/deploy_starter/configs/*.json"]
+
 [tool.ruff]
 line-length = 100
 

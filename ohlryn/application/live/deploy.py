@@ -414,7 +414,7 @@ def _read_bot(
     )
     runtime_id = runtime_id_for(name)
     try:
-        local_root = resolve_ohlryn_root("local")
+        local_root = resolve_ohlryn_root("local", anchor=repository)
     except OhlrynRootError as exc:
         raise LiveConfigError(str(exc)) from exc
     try:

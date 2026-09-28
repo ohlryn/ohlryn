@@ -3,7 +3,18 @@
 By the end of this chapter, you will have run the example and checked its
 saved result against the copy in the repository. Prepare Python 3.12 or newer
 and install [uv](https://docs.astral.sh/uv/getting-started/installation/).
-Ohlryn is not on a package index yet. Install it from the repository:
+Ohlryn is not on a package index yet. To create a strategy project without a
+repository checkout, install its CLI and initialize a project:
+
+```bash
+uv tool install "ohlryn @ git+https://github.com/ohlryn/ohlryn.git"
+ohlryn init my-project
+cd my-project
+ohlryn backtest --config configs/crossover-spot.json --output runs --no-report
+```
+
+See [Deploying a bot](deploying.md) for candidate building and the complete
+walkthrough. To work on Ohlryn itself, clone the repository:
 
 The last command checks the installation. Look for `status: ok`:
 

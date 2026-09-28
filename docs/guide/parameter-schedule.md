@@ -8,8 +8,8 @@ values. Ohlryn can both create and run the schedule: see
 
 For a single-strategy document, put the windows in a JSON array beside it as
 `<document-stem>.schedule.json` and omit `parameter_schedule` from the entry.
-See the [source document](../../examples/schedule-file-reference/source.json)
-and its adjacent `source.schedule.json`. A replay document can name that file:
+See the [source document](https://github.com/ohlryn/ohlryn/blob/main/examples/schedule-file-reference/source.json)
+and its [adjacent schedule](https://github.com/ohlryn/ohlryn/blob/main/examples/schedule-file-reference/source.schedule.json). A replay document can name that file:
 
 ```json
 {"parameter_schedule": {"file": "source.schedule.json"}}

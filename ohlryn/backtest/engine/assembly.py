@@ -67,7 +67,7 @@ from ohlryn.strategy import (
 # optional because both have an honest answer without the caller: the config's
 # own directory, and the extent of the files themselves.
 _DATA_FIELDS = frozenset({"dir", "exchange", "market_type", "start", "end"})
-_WORKSPACE_FIELDS = frozenset({"source", "path"})
+_WORKSPACE_FIELDS = frozenset({"source", "path", "layout"})
 # The one strategy source this runtime knows how to read: a directory the caller
 # points at. A document naming another would be describing a load that does not
 # happen here.
@@ -140,9 +140,10 @@ class WorkspaceCatalog:
 
     workspace: Path
     catalog: StrategyCatalog[IStrategy]
+    layout: str = "nested"
 
 
-def load_workspace_catalog(workspace_path: Path) -> WorkspaceCatalog:
+def load_workspace_catalog(workspace_path: Path, *, layout: str = "nested") -> WorkspaceCatalog:
     """Load a workspace's strategies the way ``build_engine`` loads them.
 
     Raises:
@@ -152,7 +153,11 @@ def load_workspace_catalog(workspace_path: Path) -> WorkspaceCatalog:
     """
 
     workspace = Path(workspace_path)
-    return WorkspaceCatalog(workspace=workspace.resolve(), catalog=_load_catalog(workspace))
+    return WorkspaceCatalog(
+        workspace=workspace.resolve(),
+        catalog=_load_catalog(workspace, layout=layout),
+        layout=layout,
+    )
 
 
 def build_engine(
@@ -194,6 +199,9 @@ def build_engine(
 
     data = _profile(spec.data, _DATA_FIELDS, "data")
     workspace = _profile(spec.workspace, _WORKSPACE_FIELDS, "workspace")
+    layout = workspace.get("layout", "nested")
+    if layout not in {"nested", "direct"}:
+        raise EngineAssemblyError("workspace.layout must be 'nested' or 'direct'")
     market_type = _market_type(data)
     exchange = _required_text(data, "exchange", "data")
 
@@ -230,7 +238,7 @@ def build_engine(
         for strategy in spec.strategies
     ]
     if strategy_catalog is None:
-        catalog = _load_catalog(resolved_workspace)
+        catalog = _load_catalog(resolved_workspace, layout=layout)
     elif type(strategy_catalog) is not WorkspaceCatalog:
         raise EngineAssemblyError("strategy_catalog must come from load_workspace_catalog")
     elif strategy_catalog.workspace != resolved_workspace.resolve():
@@ -238,6 +246,8 @@ def build_engine(
             f"strategy_catalog was loaded from {strategy_catalog.workspace}, "
             f"but this run's workspace is {resolved_workspace.resolve()}"
         )
+    elif strategy_catalog.layout != layout:
+        raise EngineAssemblyError("strategy_catalog was loaded with a different workspace layout")
     else:
         catalog = strategy_catalog.catalog
     strategy_types = _select_strategy_types(
@@ -687,10 +697,11 @@ def _strategy_run(
     )
 
 
-def _load_catalog(workspace_path: Path) -> StrategyCatalog[IStrategy]:
+def _load_catalog(workspace_path: Path, *, layout: str = "nested") -> StrategyCatalog[IStrategy]:
     try:
         return StrategyLoader(IStrategy).load(
-            WorkspaceStrategySource(workspace_path), attested_sources=True
+            WorkspaceStrategySource(workspace_path, direct=layout == "direct"),
+            attested_sources=True,
         )
     except (ValueError, LookupError, TypeError, OSError) as exc:
         raise EngineAssemblyError(f"strategy load failed: {exc}") from exc

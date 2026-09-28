@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from _deployment_fixtures import project, run, wheel
+from _deployment_fixtures import commit, project, run, wheel
 
 
 def _ungoverned_project(root: Path, engine_wheel: Path) -> Path:
@@ -57,6 +57,38 @@ def test_capsule_contains_only_declared_tracked_source_and_locked_payload(tmp_pa
     assert "schema_version" not in manifest
     assert "schema_version" not in manifest["dependencies"]
     assert isinstance(engine.path, Path)
+
+
+def test_capsule_can_seal_a_generated_dependency_lock_for_a_plain_strategy_project(tmp_path):
+    from ohlryn.deployment import EngineWheel, build_capsule, runtime_target, verify_payload
+
+    engine = EngineWheel.from_path(wheel(tmp_path / "engine"), git_ref="a" * 40)
+    strategy = tmp_path / "plain-project"
+    strategy.mkdir()
+    run("git", "init", "-q", strategy)
+    (strategy / "strategies").mkdir()
+    (strategy / "strategies/sample.py").write_text("import ohlryn\n")
+    (strategy / "ohlryn.toml").write_text(
+        'schema_version = 1\n[paths]\nstrategies = "strategies"\n'
+    )
+    commit(strategy)
+    dependencies = _ungoverned_project(tmp_path / "dependencies", engine.path)
+
+    manifest = build_capsule(
+        strategy,
+        tmp_path / "capsule",
+        engine=engine,
+        target=runtime_target(),
+        source_roots=["strategies"],
+        documents=["ohlryn.toml"],
+        dependency_project=dependencies,
+    )
+
+    assert manifest["source"]["roots"] == ["strategies"]
+    assert "ohlryn.toml" in manifest["documents"]
+    assert "pyproject.toml" in manifest["documents"]
+    assert not (strategy / "uv.lock").exists()
+    verify_payload(manifest, tmp_path / "capsule/payload")
 
 
 def test_rebuilding_same_inputs_preserves_capsule_identity(tmp_path):

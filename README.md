@@ -12,7 +12,17 @@ See [current support](docs/index.md) for supported data sources and live venues.
 
 Ohlryn requires Python 3.12 or newer.
 
-Ohlryn is not on a package index yet, so it installs from a checkout.
+Ohlryn is not on a package index yet. Install its CLI from Git and create a
+strategy project with the bundled example:
+
+```bash
+uv tool install "ohlryn @ git+https://github.com/ohlryn/ohlryn.git"
+ohlryn init my-project
+cd my-project
+ohlryn backtest --config configs/crossover-spot.json --output runs --no-report
+```
+
+To develop Ohlryn from a checkout:
 
 ```bash
 pip install .               # from a clone of this repository
