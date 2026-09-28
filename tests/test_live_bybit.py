@@ -26,9 +26,11 @@ from ohlryn.live import (
     InvalidClientOrderIdentity,
     LiveError,
     MarginMode,
+    OrderStatus,
     TimeInForce,
     UnsupportedOperation,
 )
+from ohlryn.models.trade import OrderType
 from tests._bybit_fixtures import (
     FakeResponse,
     FakeSession,
@@ -821,9 +823,92 @@ async def test_order_lookup_refuses_incomplete_execution_fallback() -> None:
 
 
 def test_triggered_conditional_order_is_not_reported_as_filled() -> None:
-    order = BybitFuturesClient._parse_order(order_row(orderStatus="Triggered"))
+    order = BybitFuturesClient._parse_order(
+        order_row(
+            orderStatus="Triggered",
+            orderType="Market",
+            side="Sell",
+            triggerDirection=2,
+            triggerPrice="90",
+            price="0",
+        )
+    )
 
     assert order.status.value == "NEW"
+    assert order.conditional_triggered
+
+
+@pytest.mark.parametrize(
+    ("venue_status", "filled", "expected_status", "triggered"),
+    [
+        ("PartiallyFilled", "0.4", OrderStatus.PARTIALLY_FILLED, True),
+        ("Cancelled", "0.4", OrderStatus.CANCELED, True),
+        ("Cancelled", "0", OrderStatus.CANCELED, False),
+        ("Deactivated", "0", OrderStatus.CANCELED, False),
+        ("Rejected", "0", OrderStatus.REJECTED, False),
+    ],
+)
+def test_conditional_stop_distinguishes_fills_from_pretrigger_failures(
+    venue_status, filled, expected_status, triggered
+):
+    order = BybitFuturesClient._parse_order(
+        order_row(
+            orderStatus=venue_status,
+            orderType="Market",
+            stopOrderType="Stop",
+            side="Sell",
+            triggerDirection=2,
+            triggerPrice="90",
+            price="0",
+            cumExecQty=filled,
+        )
+    )
+
+    assert order.type is OrderType.STOP_MARKET
+    assert order.status is expected_status
+    assert order.exec_qty == pytest.approx(float(filled))
+    assert order.conditional_triggered is triggered
+
+
+@pytest.mark.parametrize(
+    "side,direction,expected",
+    [
+        ("Sell", 2, OrderType.STOP_MARKET),
+        ("Buy", 1, OrderType.STOP_MARKET),
+        ("Sell", 1, OrderType.TAKE_PROFIT_MARKET),
+        ("Buy", 2, OrderType.TAKE_PROFIT_MARKET),
+    ],
+)
+def test_conditional_market_order_restores_trigger_type_and_level(side, direction, expected):
+    order = BybitFuturesClient._parse_order(
+        order_row(
+            orderStatus="Untriggered",
+            orderType="Market",
+            stopOrderType="Stop",
+            side=side,
+            triggerDirection=direction,
+            triggerPrice="90.5",
+            price="0",
+        )
+    )
+
+    assert order.type is expected
+    assert order.price == 90.5
+
+
+def test_conditional_market_order_with_unknown_direction_fails_closed() -> None:
+    with pytest.raises(LiveError, match="known trigger direction"):
+        BybitFuturesClient._parse_order(
+            order_row(
+                orderStatus="Untriggered",
+                orderType="Market",
+                stopOrderType="Stop",
+                side="Sell",
+                triggerDirection=0,
+                triggerPrice="90.5",
+                price="0",
+            )
+        )
 
 
 async def test_order_history_pages_at_venue_limit_and_honors_requested_total() -> None:
@@ -935,7 +1020,13 @@ async def test_primary_decrease_and_account_protector_have_distinct_wire_flags()
 @pytest.mark.parametrize("amount", [0.0016, 0.001])
 @pytest.mark.parametrize(
     "order_type, reduce_only",
-    [("market", False), ("limit", False), ("market", True), ("stop_market", True)],
+    [
+        ("market", False),
+        ("limit", False),
+        ("market", True),
+        ("stop_market", False),
+        ("stop_market", True),
+    ],
 )
 async def test_submission_floors_quantity_without_changing_price_or_reduce_only(
     amount: float, order_type: str, reduce_only: bool
@@ -964,6 +1055,8 @@ async def test_submission_floors_quantity_without_changing_price_or_reduce_only(
     assert payload.get("reduceOnly") == (True if reduce_only else None)
     if order_type != "market":
         assert payload["triggerPrice" if order_type == "stop_market" else "price"] == "20000.10"
+    if order_type == "stop_market":
+        assert payload["triggerBy"] == "LastPrice"
 
 
 @pytest.mark.parametrize(
@@ -1049,6 +1142,29 @@ async def test_long_and_short_protectors_use_bybit_conditional_market_wire(
     assert payload["orderType"] == "Market"
     assert payload["triggerPrice"] == f"{trigger_price:.2f}"
     assert payload["triggerDirection"] == trigger_direction
+
+
+async def test_strategy_stop_submission_margin_refusal_is_definitive() -> None:
+    client, session = order_client_with(
+        FakeResponse({"retCode": 110007, "retMsg": "available balance is insufficient"})
+    )
+
+    with pytest.raises(DefinitiveOrderRejection) as rejected:
+        await client.create_order(
+            "BTC/USDT:USDT",
+            "sell",
+            "stop_market",
+            0.1,
+            client_order_id="strategy-stop",
+            price=19_000,
+            reduce_only=False,
+        )
+
+    assert rejected.value.code == 110007
+    payload = json.loads(session.requests[0]["data"])
+    assert payload["triggerBy"] == "LastPrice"
+    assert "reduceOnly" not in payload
+    assert "closeOnTrigger" not in payload
 
 
 async def test_conditional_order_rejects_an_unknown_side_before_transport() -> None:

@@ -277,6 +277,9 @@ class ExecutionOrderSnapshot:
     sizing_leverage: int | None = None
     risk_scale: float | None = None
     risk_scale_eligible: bool = False
+    #: Independent REST/stream observation, excluding the create-order ACK.
+    last_venue_observed_at: datetime | None = None
+    conditional_triggered: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -289,6 +292,7 @@ class ExecutionEvent:
     symbol: str
     occurred_at: datetime
     status: ExecutionStatus | None
+    cancel_requested: bool = False
     strategy_id: str | None = None
     side: OrderSide | None = None
     order_type: OrderType | None = None
@@ -394,6 +398,8 @@ class _ManagedOrder:
     cancel_requested_at: datetime | None = None
     last_fill_at: datetime | None = None
     event_sequence: int = 0
+    last_venue_observed_at: datetime | None = None
+    conditional_triggered: bool = False
 
     def snapshot(self) -> ExecutionOrderSnapshot:
         return ExecutionOrderSnapshot(
@@ -424,6 +430,8 @@ class _ManagedOrder:
             risk_scale=self.intent.risk_scale,
             risk_scale_eligible=self.intent.risk_scale_eligible,
             time_in_force=self.intent.time_in_force,
+            last_venue_observed_at=self.last_venue_observed_at,
+            conditional_triggered=self.conditional_triggered,
         )
 
 
@@ -702,7 +710,9 @@ class LiveExecutionCoordinator:
                 )
                 await self._save_and_flush()
                 raise
-            self._apply_exchange_update(order, self._canonical_order(acknowledgement))
+            self._apply_exchange_update(
+                order, self._canonical_order(acknowledgement), independent_observation=False
+            )
             self._replay_unmatched_updates(order)
             await self._save_and_flush()
             return order.snapshot()
@@ -958,6 +968,10 @@ class LiveExecutionCoordinator:
                 cancel_requested_at=snapshot.cancel_requested_at,
                 last_fill_at=snapshot.last_fill_at,
                 event_sequence=snapshot.event_sequence,
+                # A checkpoint records what the previous process saw. It does
+                # not confirm that a conditional order still rests now.
+                last_venue_observed_at=None,
+                conditional_triggered=snapshot.conditional_triggered,
             )
             self._orders[intent.client_order_id] = recovered_order
             self._pair_locks.setdefault(
@@ -1238,8 +1252,20 @@ class LiveExecutionCoordinator:
         canonical = self._instrument_symbols.canonical(update.symbol)
         return update if canonical == update.symbol else replace(update, symbol=canonical)
 
-    def _apply_exchange_update(self, order: _ManagedOrder, update: ExchangeOrder) -> None:
+    def _apply_exchange_update(
+        self,
+        order: _ManagedOrder,
+        update: ExchangeOrder,
+        *,
+        independent_observation: bool = True,
+    ) -> None:
         update_time = require_utc_datetime(update.updated_at, "exchange order updated_at")
+        if independent_observation:
+            observed_at = require_utc_datetime(self._clock.now(), "execution clock now")
+            order.last_venue_observed_at = max(
+                order.last_venue_observed_at or observed_at, observed_at
+            )
+        order.conditional_triggered |= update.conditional_triggered
         had_order_id = order.order_id is not None
         if update.order_id:
             order.order_id = str(update.order_id)
@@ -1366,6 +1392,7 @@ class LiveExecutionCoordinator:
                 symbol=order.intent.symbol,
                 occurred_at=require_utc_datetime(self._clock.now(), "execution clock now"),
                 status=order.status,
+                cancel_requested=order.cancel_requested_at is not None,
                 strategy_id=order.intent.strategy_id,
                 side=order.intent.side,
                 order_type=order.intent.order_type,

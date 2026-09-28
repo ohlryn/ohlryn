@@ -880,23 +880,58 @@ class BybitFuturesClient(IExchange):
     @staticmethod
     def _parse_order(row: Mapping[str, Any]) -> ExchangeOrder:
         commission, commission_asset = _fee_detail(row.get("cumFeeDetail"))
+        side = OrderSide(str(row["side"]).upper())
+        order_type = OrderType(str(row["orderType"]).upper())
+        venue_status = str(row["orderStatus"])
+        executed_quantity = _float(row.get("cumExecQty"))
+        price = _float(row.get("price"))
+        trigger_price = _float(row.get("triggerPrice"))
+        if order_type is OrderType.MARKET and trigger_price > 0:
+            direction = int(row.get("triggerDirection") or 0)
+            if direction in (1, 2):
+                stop_direction = _CONDITIONAL_MARKET_TRIGGER_DIRECTIONS[
+                    ("stop_market", side.value.lower())
+                ]
+                order_type = (
+                    OrderType.STOP_MARKET
+                    if direction == stop_direction
+                    else OrderType.TAKE_PROFIT_MARKET
+                )
+            else:
+                stop_order_type = str(row.get("stopOrderType") or "")
+                if stop_order_type in ("StopLoss", "PartialStopLoss"):
+                    order_type = OrderType.STOP_MARKET
+                elif stop_order_type in ("TakeProfit", "PartialTakeProfit"):
+                    order_type = OrderType.TAKE_PROFIT_MARKET
+                else:
+                    raise LiveError(
+                        "Bybit conditional market order lacks a known trigger direction"
+                    )
+            price = trigger_price
         return ExchangeOrder(
             order_id=str(row["orderId"]),
             client_order_id=str(row.get("orderLinkId") or ""),
             symbol=str(row["symbol"]),
-            status=_order_status(str(row["orderStatus"])),
-            type=OrderType(str(row["orderType"]).upper()),
-            side=OrderSide(str(row["side"]).upper()),
+            status=_order_status(venue_status),
+            type=order_type,
+            side=side,
             position_side=_position_side(row.get("positionIdx")),
-            price=_float(row.get("price")),
+            price=price,
             avg_price=_float(row.get("avgPrice")),
             orig_qty=_float(row.get("qty")),
-            exec_qty=_float(row.get("cumExecQty")),
+            exec_qty=executed_quantity,
             exec_quote=_float(row.get("cumExecValue")),
             time_in_force=_time_in_force(row.get("timeInForce")),
             updated_at=datetime.fromtimestamp(int(row["updatedTime"]) / 1000, tz=UTC),
             commission=commission,
             commission_asset=commission_asset,
+            conditional_triggered=(
+                order_type in {OrderType.STOP_MARKET, OrderType.TAKE_PROFIT_MARKET}
+                and (
+                    venue_status in {"Triggered", "New", "PartiallyFilled", "Filled"}
+                    or executed_quantity > 0
+                )
+            ),
         )
 
     async def get_open_orders(
@@ -1014,6 +1049,9 @@ class BybitFuturesClient(IExchange):
                     ],
                 }
             )
+            if order_type_key == "stop_market":
+                # Match the local stop's last-traded-price trigger.
+                payload["triggerBy"] = "LastPrice"
         if params:
             payload.update(params)
         if client_order_id:

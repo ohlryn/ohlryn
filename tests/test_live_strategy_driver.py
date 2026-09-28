@@ -1270,7 +1270,7 @@ async def test_a_venue_stop_rests_at_the_exchange_before_it_is_breached() -> Non
 
     assert resting.intent.order_type is OrderType.STOP_MARKET
     assert resting.intent.price == 90.0
-    assert resting.intent.reduce_only
+    assert not resting.intent.reduce_only
     assert resting.intent.role is ExecutionOrderRole.PROTECTIVE
     assert len(resting.intent.client_order_id) <= 36
 
@@ -1367,13 +1367,8 @@ async def test_finished_partial_protection_is_replaced_for_the_remaining_positio
     assert replacement.intent.amount == pytest.approx(0.6)
 
 
-async def test_a_moved_stop_is_placed_before_the_one_it_replaces_is_withdrawn() -> None:
-    """There is no tick on which the position has no stop at all.
-
-    Cancelling first would open that window every time the stop moves, which
-    for a trailing stop is every tick. So the new level goes on first, and the
-    old one is withdrawn only once the new one is resting.
-    """
+async def test_a_moved_stop_waits_for_cancellation_before_replacement() -> None:
+    """Two full-size stops must never coexist while the trigger moves."""
 
     frame = candles()
     venue = ReplayVenue(frame)
@@ -1389,22 +1384,22 @@ async def test_a_moved_stop_is_placed_before_the_one_it_replaces_is_withdrawn() 
     book.rest(placed)
     driver._strategy.stop_at = 95.0
     moved = await driver.on_tick(_context(venue, book, now + timedelta(seconds=1), ledger=ledger))
-    book.rest(moved)
-    settled = await driver.on_tick(_context(venue, book, now + timedelta(seconds=2), ledger=ledger))
-
-    assert [type(command).__name__ for command in moved] == ["SubmitOrder"]
-    assert moved[0].intent.price == 95.0
-    assert moved[0].intent.client_order_id != old_stop_id
-    # Only now, with the new level resting, is the old one withdrawn.
-    assert [type(command).__name__ for command in settled] == ["CancelOrder"]
-    assert settled[0].client_order_id == old_stop_id
+    assert [type(command).__name__ for command in moved] == ["CancelOrder"]
+    assert moved[0].client_order_id == old_stop_id
     book.cancel_pending(old_stop_id)
-
-    waiting = await driver.on_tick(_context(venue, book, now + timedelta(seconds=3), ledger=ledger))
+    settled = await driver.on_tick(_context(venue, book, now + timedelta(seconds=2), ledger=ledger))
     assert not any(
-        isinstance(command, CancelOrder) and command.client_order_id == old_stop_id
-        for command in waiting
+        isinstance(command, SubmitOrder) and command.intent.role is ExecutionOrderRole.PROTECTIVE
+        for command in settled
     )
+    book.terminal(old_stop_id, ExecutionStatus.CANCELED)
+
+    (replacement,) = await driver.on_tick(
+        _context(venue, book, now + timedelta(seconds=3), ledger=ledger)
+    )
+    assert isinstance(replacement, SubmitOrder)
+    assert replacement.intent.price == 95.0
+    assert replacement.intent.client_order_id != old_stop_id
 
 
 async def test_a_stop_left_by_a_position_that_ended_is_withdrawn() -> None:
@@ -1524,8 +1519,8 @@ async def test_a_resting_stop_is_not_expired_by_the_order_timeout() -> None:
 async def test_both_leaves_a_venue_stop_and_still_closes_locally() -> None:
     """The arrangement a deployment wants: a net that outlives the bot, and the rule.
 
-    On a breach the resting order is cancelled first: a stop left behind a
-    closed position is the one that opens the next one.
+    On a breach the resting order is cancelled and confirmed before a local
+    decrease can be sent, because the old venue order could still trigger.
     """
 
     frame = candles()
@@ -1545,9 +1540,80 @@ async def test_both_leaves_a_venue_stop_and_still_closes_locally() -> None:
     )
 
     assert [command.intent.order_type for command in quiet] == [OrderType.STOP_MARKET]
-    assert [type(command).__name__ for command in breached] == ["CancelOrder", "SubmitOrder"]
+    assert [type(command).__name__ for command in breached] == ["CancelOrder"]
     assert breached[0].client_order_id == quiet[0].intent.client_order_id
-    assert breached[1].intent.order_type is OrderType.MARKET
+    book.cancel_pending(breached[0].client_order_id)
+    waiting = await driver.on_tick(_context(venue, book, now + timedelta(seconds=2), ledger=ledger))
+    assert not any(
+        isinstance(command, SubmitOrder) and command.intent.tag == "stop_loss"
+        for command in waiting
+    )
+    book.terminal(breached[0].client_order_id, ExecutionStatus.CANCELED)
+    (local,) = await driver.on_tick(
+        _context(venue, book, now + timedelta(seconds=3), ledger=ledger)
+    )
+    assert local.intent.order_type is OrderType.MARKET
+
+
+async def test_both_keeps_a_breached_local_stop_pending_after_price_rebounds() -> None:
+    frame = candles()
+    venue = ReplayVenue(frame)
+    book = _RestingBook()
+    ledger = await _holding(frame)
+    driver = await _started(
+        venue, frame, book, strategy_type=_StoppedStrategy, stop_loss_placement="both"
+    )
+    now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
+    (stop,) = await driver.on_tick(_context(venue, book, now, ledger=ledger))
+    book.rest((stop,))
+
+    venue.price_override = 80.0
+    (cancel,) = await driver.on_tick(
+        _context(venue, book, now + timedelta(seconds=1), ledger=ledger)
+    )
+    book.cancel_pending(cancel.client_order_id)
+    venue.price_override = 120.0
+    waiting = await driver.on_tick(_context(venue, book, now + timedelta(seconds=2), ledger=ledger))
+    assert not any(
+        isinstance(command, SubmitOrder) and command.intent.order_type is OrderType.STOP_MARKET
+        for command in waiting
+    )
+    book.terminal(cancel.client_order_id, ExecutionStatus.CANCELED)
+
+    (local,) = await driver.on_tick(
+        _context(venue, book, now + timedelta(seconds=3), ledger=ledger)
+    )
+    assert local.intent.order_type is OrderType.MARKET
+    assert local.intent.tag == "stop_loss"
+
+
+async def test_both_uses_local_stop_without_placing_new_venue_stop_after_breach() -> None:
+    commands = await _tick_with_stop(placement="both", price=80.0)
+
+    assert [command.intent.order_type for command in commands] == [OrderType.MARKET]
+
+
+async def test_both_uses_local_close_after_venue_stop_rejection() -> None:
+    frame = candles()
+    venue = ReplayVenue(frame)
+    venue.price_override = 120.0
+    book = _RestingBook()
+    ledger = await _holding(frame)
+    driver = await _started(
+        venue, frame, book, strategy_type=_StoppedStrategy, stop_loss_placement="both"
+    )
+    now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
+    (stop,) = await driver.on_tick(_context(venue, book, now, ledger=ledger))
+    book.rest((stop,))
+    book.terminal(stop.intent.client_order_id, ExecutionStatus.REJECTED)
+    venue.price_override = 80.0
+
+    (local,) = await driver.on_tick(
+        _context(venue, book, now + timedelta(seconds=1), ledger=ledger)
+    )
+    assert local.intent.order_type is OrderType.MARKET
+    assert local.intent.tag == "stop_loss"
+    assert local.intent.amount == pytest.approx(1.0)
 
 
 async def _holding(
@@ -1600,6 +1666,7 @@ class _RestingBook(_AlwaysEmpty):
         self._orders: dict = {}
         self._states: dict = {}
         self._pending_fill_projections: set[str] = set()
+        self._triggered: set[str] = set()
 
     def rest(self, commands) -> None:
         for command in commands:
@@ -1632,7 +1699,14 @@ class _RestingBook(_AlwaysEmpty):
         self._states[client_order_id] = (ExecutionStatus.SUBMITTING, 0.0)
 
     def cancel_pending(self, client_order_id: str) -> None:
-        self._states[client_order_id] = (ExecutionStatus.CANCEL_PENDING, 0.0)
+        _, cumulative = self._states[client_order_id]
+        self._states[client_order_id] = (ExecutionStatus.CANCEL_PENDING, cumulative)
+
+    def partially_filled(self, client_order_id: str, quantity: float) -> None:
+        self._states[client_order_id] = (ExecutionStatus.PARTIALLY_FILLED, quantity)
+
+    def triggered(self, client_order_id: str) -> None:
+        self._triggered.add(client_order_id)
 
     def pending_fill_projection(self, client_order_id: str) -> None:
         self._pending_fill_projections.add(client_order_id)
@@ -1671,7 +1745,12 @@ class _RestingBook(_AlwaysEmpty):
 
     def _snapshot(self, intent):
         status, cumulative = self._states[intent.client_order_id]
-        return _Snapshot(intent, status=status, cumulative_filled_quantity=cumulative)
+        return _Snapshot(
+            intent,
+            status=status,
+            cumulative_filled_quantity=cumulative,
+            conditional_triggered=intent.client_order_id in self._triggered,
+        )
 
 
 class _Snapshot:
@@ -1683,6 +1762,7 @@ class _Snapshot:
         *,
         status: ExecutionStatus = ExecutionStatus.PENDING,
         cumulative_filled_quantity: float = 0.0,
+        conditional_triggered: bool = False,
     ) -> None:
         self.client_order_id = intent.client_order_id
         self.role = intent.role
@@ -1699,6 +1779,7 @@ class _Snapshot:
         self.tag = intent.tag
         self.status = status
         self.cumulative_filled_quantity = cumulative_filled_quantity
+        self.conditional_triggered = conditional_triggered
 
 
 class _TargetedStrategy(_StoppedStrategy):

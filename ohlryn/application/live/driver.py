@@ -2563,45 +2563,66 @@ class LiveStrategyDriver:
             await context.store.save_trade(position)
 
         stop = position.stop_loss
-        commands: list[OrderCommand] = []
-        if self._stop_loss_placement in ("venue", "both"):
-            commands.extend(
-                self._withdraw(context, symbol, _VENUE_STOP)
-                if stop is None or stop <= 0
-                else await self._venue_protective(
-                    context,
-                    symbol,
-                    position,
-                    decision=_VENUE_STOP,
-                    level=float(stop),
-                    order_type=OrderType.STOP_MARKET,
-                    amount=position.current_amount,
-                )
+        fill = None
+        if stop is not None and stop > 0 and self._stop_loss_placement != "venue":
+            # The canonical resolver, over a candle of one price. It answers
+            # the same question as the backtest's stop.
+            fill = resolve_stop_loss_fill_price(
+                side=position.side,
+                trigger_price=exact_number(stop),
+                open_price=exact_number(price),
+                low_price=exact_number(price),
+                high_price=exact_number(price),
             )
-        if self._stop_loss_placement == "venue":
-            return tuple(commands)
-
-        if stop is None or stop <= 0:
-            return tuple(commands)
-        # The canonical resolver, over a candle of one price. It answers the
-        # same question -- did this reach the trigger, and at what -- so the
-        # rule that decides a backtest stop decides this one.
-        fill = resolve_stop_loss_fill_price(
-            side=position.side,
-            trigger_price=exact_number(stop),
-            open_price=exact_number(price),
-            low_price=exact_number(price),
-            high_price=exact_number(price),
+        saved_breach = (
+            position.get_custom_data("live_local_stop_breached_level")
+            if self._stop_loss_placement == "both"
+            else None
         )
-        if fill is None:
-            return tuple(commands)
+        breached_level = (
+            float(saved_breach)
+            if isinstance(saved_breach, (int, float)) and saved_breach > 0
+            else None
+        )
+        if fill is not None and self._stop_loss_placement == "both" and breached_level is None:
+            assert stop is not None
+            breached_level = float(stop)
+            position.set_custom_data("live_local_stop_breached_level", breached_level)
+            await context.store.save_trade(position)
+        if fill is None and not breached_level:
+            if self._stop_loss_placement in ("venue", "both"):
+                return (
+                    self._withdraw(context, symbol, _VENUE_STOP)
+                    if stop is None or stop <= 0
+                    else await self._venue_protective(
+                        context,
+                        symbol,
+                        position,
+                        decision=_VENUE_STOP,
+                        level=float(stop),
+                        order_type=OrderType.STOP_MARKET,
+                        amount=position.current_amount,
+                    )
+                )
+            return ()
         # Breached. Whatever is resting at the venue for this stop is about to
-        # be redundant, and a stop left behind a closed position is the one
-        # that opens the next one.
-        commands = list(self._withdraw(context, symbol, _VENUE_STOP))
+        # be redundant. Its cancellation must finish before a market close can
+        # be submitted; the old stop may still fill while cancellation waits.
+        if self._stop_loss_placement == "both":
+            resting = self._resting_protective(context, symbol, _VENUE_STOP)
+            if resting:
+                if any(order.conditional_triggered for order in resting):
+                    return ()
+                return self._withdraw(context, symbol, _VENUE_STOP)
+        if breached_level is None:
+            assert stop is not None
+            effective_stop = float(stop)
+        else:
+            effective_stop = breached_level
         identity = await self._position_order_identity(
-            context, symbol, position, _STOP_LOSS, float(stop), position.current_amount
+            context, symbol, position, _STOP_LOSS, effective_stop, position.current_amount
         )
+        commands: list[OrderCommand] = []
         if identity is not None:
             commands.extend(
                 self._submit(
@@ -2613,8 +2634,10 @@ class LiveStrategyDriver:
                     amount=position.current_amount,
                     logical_risk=StrategyRisk.DECREASE,
                     tag="stop_loss",
-                    stop_key=f"{stop:.10g}",
-                    compact_key=_position_protection_key(position, stop, position.current_amount),
+                    stop_key=f"{effective_stop:.10g}",
+                    compact_key=_position_protection_key(
+                        position, effective_stop, position.current_amount
+                    ),
                     identity=identity,
                 )
             )
@@ -2685,41 +2708,144 @@ class LiveStrategyDriver:
         order_type: OrderType,
         amount: float,
     ) -> tuple[OrderCommand, ...]:
-        """Keep exactly one resting order of this kind, at the current level.
+        """Reconcile the venue's remaining protection with this strategy's ledger.
 
-        A level that moved is a different order: the venue has no notion of
-        amending one, and an id that stayed the same while the trigger changed
-        would be an order the coordinator could not tell apart from the one it
-        replaced. So the level is part of the id.
-
-        **Place, then cancel.** The old one is only withdrawn once the new one
-        is resting, so there is no moment where the position is uncovered.
-        Cancelling first would open exactly such a window, and open it every
-        time the level moves -- which for a trailing stop is every tick. The
-        two halves land on different ticks, which is what makes the order hold
-        without the driver having to learn whether a submission it returned
-        actually succeeded.
+        A stale full-size conditional order must be terminal before its
+        replacement is submitted. Otherwise both orders can trigger and open
+        opposite exposure. The coordinator confirms cancellation and projects
+        any late fill; this driver then sizes a fresh order from the ledger.
         """
 
+        if decision == _VENUE_TAKE_PROFIT:
+            return await self._venue_take_profit_order(
+                context,
+                symbol,
+                position,
+                level=level,
+                order_type=order_type,
+                amount=amount,
+            )
+
+        level = float(context.market.round_price(symbol, level))
+        amount = float(context.market.round_amount_down(symbol, amount))
+        if decision == _VENUE_STOP and position.get_custom_data("live_venue_stop_level") != level:
+            position.set_custom_data("live_venue_stop_level", level)
+            await context.store.save_trade(position)
         wanted = f"{level:.10g}"
         resting = self._resting_protective(context, symbol, decision)
+        # A triggered conditional has become a child market order. Its eventual
+        # fill or cancellation must settle before another stop can be sized.
+        if any(order.conditional_triggered for order in resting):
+            return ()
+        if any(
+            context.order_book.has_pending_fill_projection(order.client_order_id)
+            for order in resting
+        ):
+            return ()
+        side = OrderSide.SELL if position.side is PositionSide.LONG else OrderSide.BUY
+        # Wire reduce-only is account-net semantics. A strategy's closing stop
+        # may need to cross zero to leave an opposing strategy's ledger intact.
+        reduce_only = decision != _VENUE_STOP
+        owner_id = position.get_custom_data(f"live_position_order_id:{decision}")
+        matching = [
+            order
+            for order in resting
+            if order.client_order_id == owner_id
+            and order.side is side
+            and order.reduce_only is reduce_only
+            and order.price is not None
+            and f"{float(context.market.round_price(symbol, order.price)):.10g}" == wanted
+            and float(
+                context.market.round_amount_down(
+                    symbol, max(0.0, order.amount - order.cumulative_filled_quantity)
+                )
+            )
+            == amount
+        ]
+        if len(resting) == 1 and len(matching) == 1:
+            return ()
+        if resting:
+            return tuple(
+                CancelOrder(order.client_order_id)
+                for order in resting
+                if order.status is not ExecutionStatus.CANCEL_PENDING
+            )
+        shortfall_key = f"live_venue_protection_shortfall:{decision}"
+        if amount <= 0 or _below_exchange_minimum(context.market, symbol, amount, level):
+            shortfall = f"{wanted}:{amount:.12g}"
+            if position.get_custom_data(shortfall_key) != shortfall:
+                position.set_custom_data(shortfall_key, shortfall)
+                await context.store.save_trade(position)
+                logger.error(
+                    "%s %s: venue %s unprotected; quantity %g is below the venue minimum",
+                    self.strategy_id,
+                    symbol,
+                    decision,
+                    amount,
+                )
+            return ()
+        if position.get_custom_data(shortfall_key) is not None:
+            position.set_custom_data(shortfall_key, None)
+            await context.store.save_trade(position)
+        identity = await self._position_order_identity(
+            context, symbol, position, decision, level, amount
+        )
+        if identity is None:
+            return ()
+        return self._submit(
+            context,
+            symbol=symbol,
+            decision=decision,
+            closed_at=position.entry_date,
+            side=side,
+            amount=amount,
+            logical_risk=StrategyRisk.DECREASE,
+            reduce_only=reduce_only,
+            order_type=order_type,
+            price=level,
+            role=ExecutionOrderRole.PROTECTIVE,
+            stop_key=wanted,
+            compact_key=_position_protection_key(position, level, amount),
+            rests=True,
+            tag=decision,
+            identity=identity,
+        )
+
+    async def _venue_take_profit_order(
+        self,
+        context: LiveContext,
+        symbol: str,
+        position: Trade,
+        *,
+        level: float,
+        order_type: OrderType,
+        amount: float,
+    ) -> tuple[OrderCommand, ...]:
+        """Preserve the existing target replacement policy outside this SL change."""
+
+        wanted = f"{level:.10g}"
+        resting = self._resting_protective(context, symbol, _VENUE_TAKE_PROFIT)
         at_wanted = [
             order
             for order in resting
             if order.price is not None and f"{order.price:.10g}" == wanted
         ]
         if not at_wanted:
-            # Nothing rests at the level yet. Place it, and leave what is there
-            # until a later tick can see this one arrive.
             identity = await self._position_order_identity(
-                context, symbol, position, decision, level, amount, replace_resting=True
+                context,
+                symbol,
+                position,
+                _VENUE_TAKE_PROFIT,
+                level,
+                amount,
+                replace_resting=True,
             )
             if identity is None:
                 return ()
             return self._submit(
                 context,
                 symbol=symbol,
-                decision=decision,
+                decision=_VENUE_TAKE_PROFIT,
                 closed_at=position.entry_date,
                 side=OrderSide.SELL if position.side is PositionSide.LONG else OrderSide.BUY,
                 amount=amount,
@@ -2731,11 +2857,9 @@ class LiveStrategyDriver:
                 stop_key=wanted,
                 compact_key=_position_protection_key(position, level, amount),
                 rests=True,
-                tag=decision,
+                tag=_VENUE_TAKE_PROFIT,
                 identity=identity,
             )
-        # The level is covered. Anything else resting of this kind is the one
-        # it replaced, or one for a position that has since ended.
         return tuple(
             CancelOrder(order.client_order_id)
             for order in resting

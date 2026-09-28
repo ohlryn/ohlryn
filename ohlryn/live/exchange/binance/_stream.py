@@ -134,6 +134,7 @@ def _parse_algo_stream_payload(algo_data: Mapping[str, Any]) -> ExchangeOrder | 
             if updated is None
             else datetime.fromtimestamp(int(updated) / 1000, tz=UTC)
         ),
+        conditional_triggered=str(algo_data.get("X")) in {"TRIGGERED", "FINISHED"},
     )
 
 

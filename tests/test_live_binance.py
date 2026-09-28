@@ -342,7 +342,13 @@ async def test_reduce_only_cannot_be_smuggled_through_binance_params() -> None:
 @pytest.mark.parametrize("amount", [0.0016, 0.001])
 @pytest.mark.parametrize(
     "order_type, reduce_only",
-    [("market", False), ("limit", False), ("market", True), ("stop_market", True)],
+    [
+        ("market", False),
+        ("limit", False),
+        ("market", True),
+        ("stop_market", False),
+        ("stop_market", True),
+    ],
 )
 async def test_submission_floors_quantity_without_changing_price_or_reduce_only(
     amount: float, order_type: str, reduce_only: bool
@@ -368,6 +374,8 @@ async def test_submission_floors_quantity_without_changing_price_or_reduce_only(
     assert payload.get("reduceOnly") == ("true" if reduce_only else None)
     if order_type != "market":
         assert payload["triggerPrice" if order_type == "stop_market" else "price"] == "20000.10"
+    if order_type == "stop_market":
+        assert payload["workingType"] == "CONTRACT_PRICE"
 
 
 @pytest.mark.parametrize(
@@ -1763,6 +1771,7 @@ async def test_finished_partial_algo_reconciles_the_actual_child_lifecycle() -> 
     assert order.client_order_id == client_id
     assert order.status is OrderStatus.CANCELED
     assert order.exec_qty == pytest.approx(0.4)
+    assert order.conditional_triggered
     assert [request["url"].rsplit("/", 1)[-1] for request in session.requests] == [
         "order",
         "algoOrder",
@@ -1771,6 +1780,47 @@ async def test_finished_partial_algo_reconciles_the_actual_child_lifecycle() -> 
     ]
     assert session.params_at(2)["symbol"] == "BTCUSDT"
     assert session.params_at(2)["orderId"] == 9001
+
+
+async def test_triggered_algo_poll_preserves_trigger_state_while_child_is_partial() -> None:
+    client_id = "oh1_" + "f" * 32
+    client, _ = client_with(
+        error(-2013),
+        {
+            "algoId": 77,
+            "clientAlgoId": client_id,
+            "actualOrderId": 9001,
+            "symbol": "BTCUSDT",
+            "algoStatus": "FINISHED",
+            "orderType": "STOP_MARKET",
+            "side": "SELL",
+            "positionSide": "BOTH",
+            "triggerPrice": "19000",
+            "quantity": "1",
+            "actualQty": "0.4",
+            "actualPrice": "19000",
+            "updateTime": 1_700_000_000_000,
+        },
+        order_row(
+            order_id="9001",
+            clientOrderId="venue-child",
+            status="PARTIALLY_FILLED",
+            type="MARKET",
+            side="SELL",
+            origQty="1",
+            executed_qty="0.4",
+            avg_price="19000",
+            cum_quote="7600",
+        ),
+        [user_trade(order_id="9001", price="19000", qty="0.4")],
+    )
+
+    order = await client.get_order("BTC/USDT:USDT", client_order_id=client_id)
+
+    assert order is not None
+    assert order.status is OrderStatus.PARTIALLY_FILLED
+    assert order.exec_qty == pytest.approx(0.4)
+    assert order.conditional_triggered
 
 
 async def test_reading_one_order_always_asks_for_its_fills() -> None:

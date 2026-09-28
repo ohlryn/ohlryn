@@ -20,8 +20,13 @@ from ohlryn.application.live.trade_store import (
     read_cost_reconcile_snapshot,
     read_live_trade_snapshot,
 )
-from ohlryn.live import ExecutionOrderSnapshot
-from ohlryn.models.trade import Trade
+from ohlryn.live import (
+    ExecutionOrderRole,
+    ExecutionOrderSnapshot,
+    ExecutionStatus,
+    OrderSide,
+)
+from ohlryn.models.trade import OrderType, PositionSide, Trade
 
 _RUN_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 
@@ -153,6 +158,18 @@ class TradeObservation:
 
 
 @dataclass(frozen=True, slots=True)
+class StopProtectionObservation:
+    """Last known resting SL quantity, not a promise that a future trigger fills."""
+
+    requested_quantity: float
+    confirmed_quantity: float
+    unprotected_quantity: float
+    excess_quantity: float
+    unknown: bool
+    last_confirmed_at: datetime | None
+
+
+@dataclass(frozen=True, slots=True)
 class PositionObservation:
     """The still-open part of a strategy-owned trade."""
 
@@ -164,6 +181,7 @@ class PositionObservation:
     average_price: float
     stake_amount: float
     leverage: int
+    stop_protection: StopProtectionObservation | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -272,13 +290,14 @@ class RuntimeObservationReader:
                 safety=safety,
             )
         counters = recorded.counters
+        orders = self._orders_of()
         return LiveObservationSnapshot(
             revision=_safety_revision(recorded.revision, safety),
             captured_at=now,
             safety=safety,
             process=_process_value(recorded.process, captured_at=now),
-            orders=self._orders(),
-            strategies=await _strategies_of(self._runtime),
+            orders=self._orders(orders),
+            strategies=await _strategies_of(self._runtime, orders),
             evidence=ObservationValue(
                 Availability.AVAILABLE,
                 EvidenceObservation(
@@ -293,7 +312,9 @@ class RuntimeObservationReader:
             ),
         )
 
-    def _orders(self) -> ObservationValue[tuple[ManagedOrderObservation, ...]]:
+    def _orders(
+        self, orders: tuple[ExecutionOrderSnapshot, ...] | None
+    ) -> ObservationValue[tuple[ManagedOrderObservation, ...]]:
         """Every order the coordinator owns, read from the coordinator itself.
 
         Not from the checkpoint it writes, and not from a per-tick document
@@ -304,7 +325,6 @@ class RuntimeObservationReader:
         and drops the parse.
         """
 
-        orders = self._orders_of()
         if orders is None:
             return ObservationValue(
                 Availability.UNKNOWN, None, AvailabilityReason.EXECUTION_NOT_OPENED
@@ -486,7 +506,9 @@ def _process_value(
     return ObservationValue(Availability.AVAILABLE, process)
 
 
-async def _strategies_of(runtime: Path) -> ObservationValue[tuple[StrategyObservation, ...]]:
+async def _strategies_of(
+    runtime: Path, orders: tuple[ExecutionOrderSnapshot, ...] | None = None
+) -> ObservationValue[tuple[StrategyObservation, ...]]:
     path = runtime / "trades.db"
     if not path.is_file():
         return ObservationValue(
@@ -505,7 +527,7 @@ async def _strategies_of(runtime: Path) -> ObservationValue[tuple[StrategyObserv
             StrategyObservation(
                 strategy_id=strategy_id,
                 trades=tuple(_trade_of(trade, costs.get(int(trade.id or 0))) for trade in owned),
-                positions=tuple(_position_of(trade) for trade in owned if trade.is_open),
+                positions=tuple(_position_of(trade, orders) for trade in owned if trade.is_open),
             )
             for strategy_id, owned in sorted(by_strategy.items())
         )
@@ -599,7 +621,9 @@ def _trade_of(trade: Trade, cost: TradeCostSnapshot | None = None) -> TradeObser
     )
 
 
-def _position_of(trade: Trade) -> PositionObservation:
+def _position_of(
+    trade: Trade, orders: tuple[ExecutionOrderSnapshot, ...] | None = None
+) -> PositionObservation:
     return PositionObservation(
         trade_id=_optional_nonnegative_integer(trade.id),
         instrument_id=_public_string(trade.pair),
@@ -609,6 +633,65 @@ def _position_of(trade: Trade) -> PositionObservation:
         average_price=_positive_number(trade.current_average_price),
         stake_amount=_positive_number(trade.current_stake_amount),
         leverage=_positive_integer(trade.leverage),
+        stop_protection=_stop_protection_of(trade, orders),
+    )
+
+
+def _stop_protection_of(
+    trade: Trade, orders: tuple[ExecutionOrderSnapshot, ...] | None
+) -> StopProtectionObservation | None:
+    owner_id = trade.get_custom_data("live_position_order_id:vsl")
+    shortfall = trade.get_custom_data("live_venue_protection_shortfall:vsl")
+    if not isinstance(owner_id, str) and shortfall is None:
+        return None
+    requested = _positive_number(trade.current_amount)
+    if orders is None:
+        return StopProtectionObservation(requested, 0.0, requested, 0.0, True, None)
+    active = tuple(
+        order
+        for order in orders
+        if order.symbol == trade.pair
+        and order.strategy_id == trade.strategy_id
+        and order.role is ExecutionOrderRole.PROTECTIVE
+        and order.order_type is OrderType.STOP_MARKET
+        and not order.status.is_terminal
+    )
+    side = OrderSide.SELL if trade.side is PositionSide.LONG else OrderSide.BUY
+    level = trade.get_custom_data("live_venue_stop_level", trade.stop_loss)
+    observed = tuple(
+        order
+        for order in active
+        if order.client_order_id == owner_id
+        and order.side is side
+        and not order.reduce_only
+        and order.price is not None
+        and trade.stop_loss is not None
+        and trade.stop_loss > 0
+        and isinstance(level, (int, float))
+        and math.isclose(order.price, level, rel_tol=0, abs_tol=1e-8)
+        and order.status in {ExecutionStatus.PENDING, ExecutionStatus.PARTIALLY_FILLED}
+        and not order.conditional_triggered
+        and order.last_venue_observed_at is not None
+    )
+    known_remaining = sum(
+        max(0.0, order.amount - order.cumulative_filled_quantity) for order in observed
+    )
+    confirmed = min(requested, known_remaining)
+    last_confirmed = max(
+        (
+            order.last_venue_observed_at
+            for order in observed
+            if order.last_venue_observed_at is not None
+        ),
+        default=None,
+    )
+    return StopProtectionObservation(
+        requested_quantity=requested,
+        confirmed_quantity=confirmed,
+        unprotected_quantity=max(0.0, requested - confirmed),
+        excess_quantity=max(0.0, known_remaining - requested),
+        unknown=len(observed) != len(active) or len(active) > 1,
+        last_confirmed_at=last_confirmed,
     )
 
 
@@ -777,6 +860,7 @@ __all__ = [
     "RuntimeObservationReader",
     "RuntimeObservationRecorder",
     "SafetyObservation",
+    "StopProtectionObservation",
     "StrategyObservation",
     "TradeObservation",
 ]

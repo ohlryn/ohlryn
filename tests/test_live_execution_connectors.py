@@ -249,6 +249,128 @@ async def test_pre_ack_algo_checkpoint_recovers_by_the_owned_client_id_without_r
     assert recovery_exchange.created == 0
 
 
+async def test_bybit_pre_ack_stop_recovers_from_open_order_without_resubmission() -> None:
+    client = BybitFuturesClient(api_key=Secret("test-key"), secret_key=Secret("test-secret"))
+    client.async_session = BybitSession(
+        [
+            BybitResponse(
+                {
+                    "retCode": 0,
+                    "retMsg": "OK",
+                    "result": {
+                        "list": [
+                            {
+                                "orderId": "venue-stop",
+                                "orderLinkId": _CLIENT_ORDER_ID,
+                                "symbol": "BTCUSDT",
+                                "orderStatus": "Untriggered",
+                                "orderType": "Market",
+                                "stopOrderType": "Stop",
+                                "side": "Sell",
+                                "positionIdx": 0,
+                                "triggerPrice": "19000",
+                                "triggerDirection": 2,
+                                "qty": "1",
+                                "cumExecQty": "0",
+                                "cumExecValue": "0",
+                                "timeInForce": "GTC",
+                                "updatedTime": "1700000000000",
+                            }
+                        ],
+                        "nextPageCursor": "",
+                    },
+                }
+            )
+        ]
+    )
+    (open_stop,) = await client.get_open_orders("BTC/USDT:USDT")
+    assert open_stop.type is OrderType.STOP_MARKET
+    assert open_stop.price == 19_000
+
+    repository = MemoryRepository()
+    blocked = BlockingSubmissionExchange(open_stop)
+    first = LiveExecutionCoordinator(blocked, repository, NullSink())  # type: ignore[arg-type]
+    pending = asyncio.create_task(
+        first.submit(
+            OrderIntent(
+                client_order_id=_CLIENT_ORDER_ID,
+                symbol="BTC/USDT:USDT",
+                side=OrderSide.SELL,
+                order_type=OrderType.STOP_MARKET,
+                amount=1.0,
+                price=19_000,
+                reduce_only=False,
+                role=ExecutionOrderRole.PROTECTIVE,
+                rests=True,
+                strategy_id="ensemble-a",
+            )
+        )
+    )
+    await blocked.started.wait()
+    pending.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await pending
+
+    recovered_exchange = SubmissionExchange(open_stop)
+    recovered = LiveExecutionCoordinator(
+        recovered_exchange,
+        repository,
+        NullSink(),  # type: ignore[arg-type]
+    )
+    await recovered.recover([open_stop])
+    snapshot = recovered.get_order(_CLIENT_ORDER_ID)
+    assert snapshot is not None
+    assert snapshot.order_id == "venue-stop"
+    assert snapshot.status is ExecutionStatus.PENDING
+    assert snapshot.last_venue_observed_at is not None
+    assert recovered_exchange.created == 0
+
+
+async def test_restart_requires_a_fresh_venue_observation_before_reporting_stop_coverage() -> None:
+    observed = ExchangeOrder(
+        order_id="venue-stop",
+        client_order_id=_CLIENT_ORDER_ID,
+        symbol="BTC/USDT:USDT",
+        status=OrderStatus.PENDING,
+        type=OrderType.STOP_MARKET,
+        side=OrderSide.SELL,
+        position_side=None,
+        time_in_force=None,
+        price=19_000,
+        avg_price=0.0,
+        orig_qty=1.0,
+        exec_qty=0.0,
+        exec_quote=0.0,
+        updated_at=datetime.now(tz=UTC),
+    )
+    repository = MemoryRepository()
+    exchange = SubmissionExchange(observed)
+    first = LiveExecutionCoordinator(exchange, repository, NullSink())  # type: ignore[arg-type]
+    await first.submit(
+        OrderIntent(
+            client_order_id=_CLIENT_ORDER_ID,
+            symbol="BTC/USDT:USDT",
+            side=OrderSide.SELL,
+            order_type=OrderType.STOP_MARKET,
+            amount=1.0,
+            price=19_000,
+            reduce_only=False,
+            role=ExecutionOrderRole.PROTECTIVE,
+            rests=True,
+            strategy_id="ensemble-a",
+        )
+    )
+    await first.on_exchange_update(observed)
+    assert first.get_order(_CLIENT_ORDER_ID).last_venue_observed_at is not None
+
+    restarted = LiveExecutionCoordinator(exchange, repository, NullSink())  # type: ignore[arg-type]
+    await restarted.recover([])
+    pending = restarted.get_order(_CLIENT_ORDER_ID)
+    assert pending is not None
+    assert pending.status is ExecutionStatus.PENDING
+    assert pending.last_venue_observed_at is None
+
+
 async def test_binance_missing_trigger_rejection_is_terminal_without_a_phantom_cancel() -> None:
     client, session = binance_with(
         binance_error(
@@ -315,6 +437,7 @@ async def test_pre_ack_algo_stream_update_correlates_by_client_algo_id_without_r
             },
         )
     )
+    assert stream_update.conditional_triggered
     acknowledgement = replace(
         stream_update,
         client_order_id=_CLIENT_ORDER_ID,

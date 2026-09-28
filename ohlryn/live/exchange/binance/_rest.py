@@ -225,6 +225,7 @@ def _parse_algo_order(row: Mapping[str, Any]) -> ExchangeOrder:
             if updated is None
             else datetime.fromtimestamp(int(updated) / 1000, tz=UTC)
         ),
+        conditional_triggered=str(row.get("algoStatus")) in {"TRIGGERED", "FINISHED"},
     )
 
 
@@ -1293,6 +1294,9 @@ class BinanceFuturesClient(IExchange):
                     f"price (trigger price) is required for {order_type.lower()} orders"
                 )
             payload["triggerPrice"] = self.round_price(symbol, price)
+            if order_type.lower() == "stop_market":
+                # The local SL watches the last traded price, not mark price.
+                payload["workingType"] = "CONTRACT_PRICE"
 
         if params:
             payload.update(params)
@@ -1592,6 +1596,7 @@ class BinanceFuturesClient(IExchange):
                     position_side=parsed_algo.position_side,
                     price=parsed_algo.price,
                     orig_qty=parsed_algo.orig_qty,
+                    conditional_triggered=parsed_algo.conditional_triggered,
                 )
             return parsed_algo
 

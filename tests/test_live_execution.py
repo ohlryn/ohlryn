@@ -842,10 +842,11 @@ async def test_stale_fill_price_cannot_advance_the_cumulative_quote_watermark() 
 @pytest.mark.asyncio
 async def test_cancel_ack_waits_for_a_terminal_exchange_observation() -> None:
     exchange = RecordingExchange()
+    sink = RecordingEventSink()
     coordinator = LiveExecutionCoordinator(
         exchange=exchange,  # type: ignore[arg-type]
         repository=InMemoryExecutionRepository(),
-        event_sink=RecordingEventSink(),
+        event_sink=sink,
     )
     await coordinator.submit(
         OrderIntent(
@@ -882,6 +883,10 @@ async def test_cancel_ack_waits_for_a_terminal_exchange_observation() -> None:
     assert terminal.status is ExecutionStatus.CANCELED
     assert coordinator.has_pending_order("BTC/USDT:USDT") is False
     assert exchange.created == 1
+    terminal_event = next(
+        event for event in sink.events if event.kind is ExecutionEventKind.TERMINAL_CONFIRMED
+    )
+    assert terminal_event.cancel_requested
 
 
 @pytest.mark.asyncio

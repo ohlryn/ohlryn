@@ -136,7 +136,7 @@ async def _setup(tmp_path, *, side: OrderSide = OrderSide.SELL):
         order_type=OrderType.STOP_MARKET,
         amount=1.0,
         price=90.0,
-        reduce_only=True,
+        reduce_only=False,
         role=ExecutionOrderRole.PROTECTIVE,
         rests=True,
         strategy_id="strategy-a",
@@ -195,7 +195,7 @@ async def test_terminal_protector_resumes_only_the_current_strategy_remainder(
     position = ledger.position(PAIR, "strategy-a")
     assert (0.0 if position is None else position.current_amount) == pytest.approx(1.0 - executed)
     assert [order["amount"] for order in venue.created[1:]] == pytest.approx(expected_primary)
-    assert venue.created[0]["reduce_only"] is True
+    assert venue.created[0]["reduce_only"] is False
     assert all(order["reduce_only"] is False for order in venue.created[1:])
     assert snapshot is not None and snapshot.status.is_terminal
     store.close()
@@ -852,3 +852,91 @@ async def test_deferred_state_saved_with_the_old_version_key_restores() -> None:
     store.get_kv = AsyncMock(return_value={"version": 1, "deferred": []})
     admission = StrategyDecreaseAdmission(MagicMock(), MagicMock(), MagicMock(), state_store=store)
     await admission.restore()
+
+
+async def test_opposing_venue_stops_project_only_their_own_fills(tmp_path) -> None:
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    ledger = LivePositionLedger(store)
+    for strategy_id, side, amount in (
+        ("long", OrderSide.BUY, 3.0),
+        ("short", OrderSide.SELL, 2.0),
+    ):
+        await ledger.apply_fill(
+            pair=PAIR,
+            strategy_id=strategy_id,
+            side=side,
+            quantity=amount,
+            price=100.0,
+            at=NOW,
+            order_id=f"{strategy_id}-entry",
+            client_order_id=f"{strategy_id}-entry",
+        )
+    venue = _Venue()
+    symbols = InstrumentSymbols.bind((PAIR,), lambda _symbol: RAW_PAIR)
+    coordinator = LiveExecutionCoordinator(
+        venue,  # type: ignore[arg-type]
+        _Repository(),
+        LedgerFedSink(ledger, _Sink(), {"long": 1, "short": 1}),
+        instrument_symbols=symbols,
+    )
+    for strategy_id, side, amount, level in (
+        ("long", OrderSide.SELL, 3.0, 90.0),
+        ("short", OrderSide.BUY, 2.0, 130.0),
+    ):
+        await coordinator.submit(
+            OrderIntent(
+                client_order_id=f"{strategy_id}-stop",
+                symbol=PAIR,
+                side=side,
+                order_type=OrderType.STOP_MARKET,
+                amount=amount,
+                price=level,
+                reduce_only=False,
+                role=ExecutionOrderRole.PROTECTIVE,
+                rests=True,
+                strategy_id=strategy_id,
+                logical_risk=StrategyRisk.DECREASE,
+            )
+        )
+    assert [(o["side"], o["amount"], o["reduce_only"]) for o in venue.created] == [
+        ("SELL", 3.0, False),
+        ("BUY", 2.0, False),
+    ]
+    assert coordinator.get_order("long-stop").last_venue_observed_at is None
+    await coordinator.on_exchange_update(
+        _order(
+            client_order_id="long-stop",
+            order_id="venue-1",
+            side=OrderSide.SELL,
+            status=OrderStatus.PENDING,
+            executed=0.0,
+            original=3.0,
+        )
+    )
+    assert coordinator.get_order("long-stop").last_venue_observed_at is not None
+
+    long_fill = _order(
+        client_order_id="long-stop",
+        order_id="venue-1",
+        side=OrderSide.SELL,
+        status=OrderStatus.FILLED,
+        executed=3.0,
+        original=3.0,
+    )
+    await coordinator.on_exchange_update(long_fill)
+    await coordinator.on_exchange_update(long_fill)  # duplicate venue event
+    assert ledger.position(PAIR, "long") is None
+    assert ledger.position(PAIR, "short").current_amount == pytest.approx(2.0)
+
+    await coordinator.on_exchange_update(
+        _order(
+            client_order_id="short-stop",
+            order_id="venue-2",
+            side=OrderSide.BUY,
+            status=OrderStatus.FILLED,
+            executed=2.0,
+            original=2.0,
+        )
+    )
+    assert ledger.position(PAIR, "short") is None
+    store.close()

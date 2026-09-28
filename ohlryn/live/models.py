@@ -186,6 +186,8 @@ class ExchangeOrder:
     last_fill_price: float = 0.0
     last_fill_commission: float = 0.0
     fills: tuple[OrderFill, ...] = ()
+    #: A conditional market order fired; its old trigger no longer rests.
+    conditional_triggered: bool = False
 
 
 @dataclass(frozen=True, slots=True)

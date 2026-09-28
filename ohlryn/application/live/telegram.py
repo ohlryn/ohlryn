@@ -13,7 +13,14 @@ from ohlryn.application.live.bot_config import TelegramSettings
 from ohlryn.application.live.persistence import FileExecutionRepository, JsonlEventSink
 from ohlryn.application.live.telegram_transport import TelegramLoggingHandler, TelegramTransport
 from ohlryn.application.live.trade_store import SqliteTradeStore
-from ohlryn.live import EventSink, ExecutionEvent, ExecutionEventKind, ExecutionRepository
+from ohlryn.live import (
+    EventSink,
+    ExecutionEvent,
+    ExecutionEventKind,
+    ExecutionOrderRole,
+    ExecutionRepository,
+    ExecutionStatus,
+)
 from ohlryn.models.trade import OrderType, PositionEffect
 
 
@@ -70,14 +77,22 @@ class TelegramNotifier:
         # The canonical log intentionally records every delivery, including retries.
         async with self._emit_lock:
             await self._events.emit(event)
-            if await asyncio.to_thread(self._already_dispatched, event.event_id):
+            dispatch_id = (
+                f"{event.client_order_id}:stop-recovery-alert"
+                if event.kind is ExecutionEventKind.RECOVERY_REQUIRED
+                and event.role is ExecutionOrderRole.PROTECTIVE
+                and event.order_type is OrderType.STOP_MARKET
+                and event.client_order_id is not None
+                else event.event_id
+            )
+            if await asyncio.to_thread(self._already_dispatched, dispatch_id):
                 return
             message = await self._render(event)
             if message is None:
                 return
             # Claim before enqueueing: redelivery must not enqueue a second alert.
             # This is a local dispatch receipt, NOT proof of Telegram delivery.
-            if not await asyncio.to_thread(self._already_dispatched, event.event_id, claim=True):
+            if not await asyncio.to_thread(self._already_dispatched, dispatch_id, claim=True):
                 self.transport._log_and_notify(message)
 
     def _already_dispatched(self, event_id: str, *, claim: bool = False) -> bool:
@@ -104,7 +119,40 @@ class TelegramNotifier:
 
     async def _render(self, event: ExecutionEvent) -> str | None:
         renderer = _MessageRenderer()
-        if event.kind is ExecutionEventKind.ORDER_ACCEPTED and event.order_type is OrderType.LIMIT:
+        if (
+            event.role is ExecutionOrderRole.PROTECTIVE
+            and event.order_type is OrderType.STOP_MARKET
+            and event.kind is ExecutionEventKind.RECOVERY_REQUIRED
+        ):
+            renderer.send_error(
+                "Ohlryn venue stop",
+                f"{event.strategy_id or 'unknown strategy'} on {event.symbol}: "
+                f"stop {event.client_order_id or 'unknown order'} has an unknown venue state; "
+                "query the venue before retrying or replacing protection",
+            )
+        elif (
+            event.role is ExecutionOrderRole.PROTECTIVE
+            and event.order_type is OrderType.STOP_MARKET
+            and (
+                event.kind is ExecutionEventKind.SUBMISSION_REJECTED
+                or event.kind is ExecutionEventKind.TERMINAL_CONFIRMED
+                and (
+                    event.status in {ExecutionStatus.REJECTED, ExecutionStatus.EXPIRED}
+                    or event.status is ExecutionStatus.CANCELED
+                    and not event.cancel_requested
+                )
+            )
+        ):
+            outcome = event.status.value if event.status else "rejected"
+            renderer.send_error(
+                "Ohlryn venue stop",
+                f"{event.strategy_id or 'unknown strategy'} on {event.symbol}: "
+                f"stop {event.client_order_id or 'unknown order'} was {outcome}; "
+                "verify the remaining strategy position and restore protection",
+            )
+        elif (
+            event.kind is ExecutionEventKind.ORDER_ACCEPTED and event.order_type is OrderType.LIMIT
+        ):
             checkpoint = await self._repository.load_checkpoint()
             if checkpoint is None:
                 raise RuntimeError(

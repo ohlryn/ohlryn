@@ -696,6 +696,116 @@ async def test_rate_limit_uses_telegram_response_parameters(tmp_path, monkeypatc
         assert sleeps == [3, 3, 3]
 
 
+async def test_rejected_strategy_stop_sends_one_failure_alert(tmp_path, telegram):
+    from datetime import UTC, datetime
+
+    from ohlryn.live import (
+        ExecutionEvent,
+        ExecutionEventKind,
+        ExecutionEventSeverity,
+        ExecutionOrderRole,
+        ExecutionStatus,
+    )
+    from ohlryn.models.trade import OrderType
+
+    event = ExecutionEvent(
+        event_id="stop-rejected:1",
+        kind=ExecutionEventKind.SUBMISSION_REJECTED,
+        severity=ExecutionEventSeverity.WARNING,
+        client_order_id="stop-rejected",
+        order_id=None,
+        symbol="BTC/USDT:USDT",
+        occurred_at=datetime.now(UTC),
+        status=ExecutionStatus.REJECTED,
+        strategy_id="ensemble-a",
+        order_type=OrderType.STOP_MARKET,
+        role=ExecutionOrderRole.PROTECTIVE,
+    )
+    async with provider(tmp_path) as notifier:
+        await notifier.emit(event)
+        await notifier.emit(event)
+
+    alerts = [p["text"] for p in telegram.payloads if "stop-rejected" in p["text"]]
+    assert len(alerts) == 1
+    assert "ensemble-a" in alerts[0]
+    assert "BTC/USDT:USDT" in alerts[0]
+
+
+async def test_unrequested_stop_cancellation_alerts_but_own_cancellation_does_not(
+    tmp_path, telegram
+):
+    from dataclasses import replace
+    from datetime import UTC, datetime
+
+    from ohlryn.live import (
+        ExecutionEvent,
+        ExecutionEventKind,
+        ExecutionEventSeverity,
+        ExecutionOrderRole,
+        ExecutionStatus,
+    )
+    from ohlryn.models.trade import OrderType
+
+    event = ExecutionEvent(
+        event_id="venue-cancel:1",
+        kind=ExecutionEventKind.TERMINAL_CONFIRMED,
+        severity=ExecutionEventSeverity.INFO,
+        client_order_id="venue-cancel",
+        order_id="venue-1",
+        symbol="BTC/USDT:USDT",
+        occurred_at=datetime.now(UTC),
+        status=ExecutionStatus.CANCELED,
+        strategy_id="ensemble-a",
+        order_type=OrderType.STOP_MARKET,
+        role=ExecutionOrderRole.PROTECTIVE,
+    )
+    async with provider(tmp_path) as notifier:
+        await notifier.emit(event)
+        await notifier.emit(
+            replace(
+                event, event_id="own-cancel:1", client_order_id="own-cancel", cancel_requested=True
+            )
+        )
+
+    alerts = [p["text"] for p in telegram.payloads if "venue-cancel" in p["text"]]
+    assert len(alerts) == 1
+    assert not any("own-cancel" in p["text"] for p in telegram.payloads)
+
+
+async def test_ambiguous_strategy_stop_alerts_once_across_repeated_queries(tmp_path, telegram):
+    from dataclasses import replace
+    from datetime import UTC, datetime
+
+    from ohlryn.live import (
+        ExecutionEvent,
+        ExecutionEventKind,
+        ExecutionEventSeverity,
+        ExecutionOrderRole,
+        ExecutionStatus,
+    )
+    from ohlryn.models.trade import OrderType
+
+    event = ExecutionEvent(
+        event_id="ambiguous-stop:1",
+        kind=ExecutionEventKind.RECOVERY_REQUIRED,
+        severity=ExecutionEventSeverity.WARNING,
+        client_order_id="ambiguous-stop",
+        order_id=None,
+        symbol="BTC/USDT:USDT",
+        occurred_at=datetime.now(UTC),
+        status=ExecutionStatus.SUBMITTING,
+        strategy_id="ensemble-a",
+        order_type=OrderType.STOP_MARKET,
+        role=ExecutionOrderRole.PROTECTIVE,
+    )
+    async with provider(tmp_path) as notifier:
+        await notifier.emit(event)
+        await notifier.emit(replace(event, event_id="ambiguous-stop:2"))
+
+    alerts = [p["text"] for p in telegram.payloads if "ambiguous-stop" in p["text"]]
+    assert len(alerts) == 1
+
+
 def test_standalone_cli_automatically_projects_fills_to_telegram(tmp_path, telegram):
     from test_live_runner import _enabled_config
 

@@ -84,6 +84,15 @@ class TradeDTO(_DTO):
     actual_fee: ObservationValueDTO[float]
 
 
+class StopProtectionDTO(_DTO):
+    requested_quantity: float
+    confirmed_quantity: float
+    unprotected_quantity: float
+    excess_quantity: float
+    unknown: bool
+    last_confirmed_at: datetime | None
+
+
 class PositionDTO(_DTO):
     trade_id: int | None
     instrument_id: str
@@ -93,6 +102,7 @@ class PositionDTO(_DTO):
     average_price: float
     stake_amount: float
     leverage: int
+    stop_protection: StopProtectionDTO | None = None
 
 
 class StrategyDTO(_DTO):
@@ -325,6 +335,7 @@ __all__ = [
     "SafetyDTO",
     "SnapshotDTO",
     "SnapshotMessageDTO",
+    "StopProtectionDTO",
     "StrategyDTO",
     "TradeDTO",
     "delta_between",

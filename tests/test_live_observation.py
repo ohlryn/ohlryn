@@ -15,6 +15,7 @@ empty.
 
 import sqlite3
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -189,6 +190,128 @@ async def test_order_observation_keeps_logical_risk_separate_from_wire_reduce_on
     assert observed.logical_risk == "decrease"
     assert not observed.reduce_only
     assert observed.tag == "grid:1"
+
+
+async def test_stop_protection_reports_unconfirmed_and_confirmed_remaining_quantity(
+    tmp_path,
+) -> None:
+    runtime = _runtime(tmp_path)
+    recorder = RuntimeObservationRecorder(run_id="stop-coverage")
+    await recorder.started(at=AT, orders_enabled=False, tick_interval_seconds=5)
+    await recorder.running(at=AT)
+    store = SqliteTradeStore(runtime / "trades.db")
+    trade = Trade(
+        pair="BTC/USDT:USDT",
+        entry_date=AT,
+        entry_price=100.0,
+        side=PositionSide.LONG,
+        stake_amount=140.0,
+        amount=1.4,
+        leverage=1,
+        strategy_id="ensemble-a",
+        stop_loss=90.09,
+    )
+    trade.set_custom_data("live_position_order_id:vsl", "strategy-stop")
+    trade.set_custom_data("live_venue_stop_level", 90.0)
+    await store.save_trade(trade)
+    store.close()
+    order = ExecutionOrderSnapshot(
+        client_order_id="strategy-stop",
+        order_id="venue-stop",
+        symbol="BTC/USDT:USDT",
+        side=OrderSide.SELL,
+        order_type=OrderType.STOP_MARKET,
+        amount=1.0,
+        price=90.0,
+        reduce_only=False,
+        role=ExecutionOrderRole.PROTECTIVE,
+        strategy_id="ensemble-a",
+        status=ExecutionStatus.PENDING,
+        cumulative_filled_quantity=0.0,
+        cumulative_filled_quote=0.0,
+        average_fill_price=0.0,
+        created_at=AT,
+        updated_at=AT,
+        deadline=AT + timedelta(hours=1),
+        cancel_requested_at=None,
+        last_fill_at=None,
+        event_sequence=2,
+    )
+
+    unconfirmed = await _reader(runtime, recorder, orders=lambda: (order,)).snapshot(captured_at=AT)
+    protection = unconfirmed.strategies.value[0].positions[0].stop_protection
+    assert protection.requested_quantity == pytest.approx(1.4)
+    assert protection.confirmed_quantity == 0.0
+    assert protection.unprotected_quantity == pytest.approx(1.4)
+    assert protection.unknown
+
+    confirmed = await _reader(
+        runtime,
+        recorder,
+        orders=lambda: (replace(order, last_venue_observed_at=AT),),
+    ).snapshot(captured_at=AT)
+    protection = confirmed.strategies.value[0].positions[0].stop_protection
+    assert protection.confirmed_quantity == pytest.approx(1.0)
+    assert protection.unprotected_quantity == pytest.approx(0.4)
+    assert not protection.unknown
+    assert protection.last_confirmed_at == AT
+
+    triggered = await _reader(
+        runtime,
+        recorder,
+        orders=lambda: (replace(order, conditional_triggered=True, last_venue_observed_at=AT),),
+    ).snapshot(captured_at=AT)
+    protection = triggered.strategies.value[0].positions[0].stop_protection
+    assert protection.confirmed_quantity == 0.0
+    assert protection.unknown
+
+    from ohlryn.server.dto import SnapshotDTO
+
+    wire = SnapshotDTO.from_observation("run", confirmed)
+    wire_protection = wire.strategies.value[0].positions[0].stop_protection
+    assert wire_protection.unprotected_quantity == pytest.approx(0.4)
+
+    cancelling = await _reader(
+        runtime,
+        recorder,
+        orders=lambda: (
+            replace(order, status=ExecutionStatus.CANCEL_PENDING, last_venue_observed_at=AT),
+        ),
+    ).snapshot(captured_at=AT)
+    protection = cancelling.strategies.value[0].positions[0].stop_protection
+    assert protection.confirmed_quantity == 0.0
+    assert protection.unknown
+
+
+async def test_stop_below_venue_minimum_remains_visible_without_an_order_id(tmp_path) -> None:
+    runtime = _runtime(tmp_path)
+    recorder = RuntimeObservationRecorder(run_id="stop-below-minimum")
+    await recorder.started(at=AT, orders_enabled=False, tick_interval_seconds=5)
+    await recorder.running(at=AT)
+    store = SqliteTradeStore(runtime / "trades.db")
+    trade = Trade(
+        pair="BTC/USDT:USDT",
+        entry_date=AT,
+        entry_price=100.0,
+        side=PositionSide.LONG,
+        stake_amount=10.0,
+        amount=0.1,
+        leverage=1,
+        strategy_id="ensemble-a",
+        stop_loss=90.0,
+    )
+    trade.set_custom_data("live_venue_protection_shortfall:vsl", "90:0.1")
+    await store.save_trade(trade)
+    store.close()
+
+    snapshot = await _reader(runtime, recorder, orders=lambda: ()).snapshot(captured_at=AT)
+    protection = snapshot.strategies.value[0].positions[0].stop_protection
+    assert protection.requested_quantity == pytest.approx(0.1)
+    assert protection.confirmed_quantity == 0.0
+    assert protection.unprotected_quantity == pytest.approx(0.1)
+    assert protection.excess_quantity == 0.0
+    assert not protection.unknown
+    assert protection.last_confirmed_at is None
 
 
 async def test_strategy_trades_and_positions_are_read_without_inventing_actual_fees(

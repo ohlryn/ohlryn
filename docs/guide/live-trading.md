@@ -334,6 +334,14 @@ Both modes read it. The following is one entry, not a standalone config:
 | `live.stop_loss` | Where this strategy's stop is enforced: `local`, `venue` or `both`. Defaults to `local` |
 | `live.take_profit` | The same, for its target |
 
+### Scope of strategy-owned venue stops
+
+The example's `"stop_loss": "both"` submits a conditional market stop for the remaining quantity in that strategy's ledger and also evaluates the local stop while the process runs. Binance USD-M uses `CONTRACT_PRICE` and Bybit uses `LastPrice` as the trigger source. Opposing strategies on one instrument each keep their own stop quantity. These stops do not use account-net `reduceOnly`: if A owns long 3 and B owns short 2, A's sell 3 leaves B's short 2 in the ledger. A venue may reject a triggered stop for insufficient margin or quantity limits.
+
+When the level or quantity changes, the old stop must be confirmed canceled and any fill projected into the ledger before a replacement is submitted. That creates a protection gap, as does the interval between an entry fill and its first stop. The local side of `both` works only while the process runs; during downtime only a previously confirmed venue order remains. A create-order acknowledgement does not confirm protection. The observation API's `positions[].stop_protection` reports requested quantity, independently observed resting quantity, uncovered quantity, unknown state, and last confirmation time. It does not promise that a future trigger will fill.
+
+On a stop rejection or unknown-state alert, compare the strategy ledger quantity, venue conditional orders, and account net position before restoring protection. External/manual orders are recorded as reconciliation evidence; the run does not adopt or cancel them. Before enabling venue stops on a live account, decide whether the cancel/resubmit gap is acceptable and define when a failed stop pauses new entries and when that pause clears.
+
 ## History the venue does not have to publish twice
 
 A live run's history is the same history its research ran on. When the document

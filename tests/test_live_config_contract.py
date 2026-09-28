@@ -111,6 +111,17 @@ def test_the_committed_example_satisfies_both_the_schema_and_the_parser() -> Non
     assert not config.orders_requested
 
 
+def test_strategy_owned_both_stop_example_is_accepted_by_schema_and_parser(tmp_path: Path) -> None:
+    document = _example_document()
+    document["strategies"][0].setdefault("live", {})["stop_loss"] = "both"
+    path = tmp_path / "bot.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+
+    _validator("live", "v1", "bot-config.schema.json").validate(document)
+    config = load_live_run_config(path)
+    assert config.strategies[0].stop_loss_placement == "both"
+
+
 def test_a_combined_document_accepts_strategy_owned_cost_models(tmp_path: Path) -> None:
     document = _example_document()
     document["strategies"][0]["cost_model"] = {
