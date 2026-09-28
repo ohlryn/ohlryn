@@ -431,6 +431,10 @@ def test_verify_capsule_over_ssh_ships_materializes_backtests_and_pulls_the_run_
     backtest_call = calls[-3]
     assert backtest_call[0] == "ssh" and "backtest" in backtest_call[2]
     assert "strategy.json" in backtest_call[2]
+    # The bot's unit runs with OHLRYN_ROOT set to the server root, so the
+    # verification backtest must read candles from that same <root>/data --
+    # without it the ssh user's default root (~/.local/share/ohlryn) was read.
+    assert backtest_call[2].startswith(f"env OHLRYN_ROOT={_SERVER.root} ")
     pull_back_call = calls[-2]
     assert pull_back_call[0] == "scp" and pull_back_call[1:3] == ("-q", "-r")
 

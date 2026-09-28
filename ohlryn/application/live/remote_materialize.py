@@ -44,6 +44,7 @@ from pathlib import Path, PurePosixPath
 
 from ohlryn.application.live.deploy import ServerSettings
 from ohlryn.application.live.rollout import Step
+from ohlryn.application.root import OHLRYN_ROOT_ENV
 from ohlryn.deployment import read_artifact, verify, verify_payload
 from ohlryn.deployment.integrity import BOOTSTRAP_GUARD, payload_files
 
@@ -236,7 +237,11 @@ def _verify_capsule_over_ssh(
     subprocess.run(
         _remote(server, "rm", "-rf", remote_output.as_posix()), check=True, capture_output=True
     )
+    # The bot's unit runs with OHLRYN_ROOT=<server root>, so verification must
+    # read candles from that same <root>/data, not the ssh user's default root.
     backtest_argv = (
+        "env",
+        f"{OHLRYN_ROOT_ENV}={server.root.as_posix()}",
         (release / "bin" / "ohlryn").as_posix(),
         "backtest",
         "--config",
