@@ -787,6 +787,42 @@ async def test_order_lookup_refuses_a_partial_history_response() -> None:
         await client.get_order("BTC/USDT:USDT", order_id="order-1")
 
 
+async def test_order_lookup_accepts_the_cursor_bybit_sends_with_a_single_order() -> None:
+    """Captured from the venue: ``/v5/order/realtime`` asked for one
+    ``orderLinkId`` returns that one order *and* a non-empty ``nextPageCursor``.
+    Reading the cursor as a missing page refused every startup that looked an
+    order up, and the bot never started."""
+
+    client, _ = client_with(
+        ok({"list": [], "nextPageCursor": ""}),
+        ok(
+            {
+                "list": [order_row(orderId="order-1")],
+                "nextPageCursor": "7148e834%3A1790553635515%2C7148e834%3A1790553635515",
+            }
+        ),
+    )
+
+    order = await client.get_order("BTC/USDT:USDT", order_id="order-1")
+
+    assert order is not None
+
+
+async def test_order_lookup_still_refuses_a_cursor_with_more_than_one_row() -> None:
+    client, _ = client_with(
+        ok({"list": [], "nextPageCursor": ""}),
+        ok(
+            {
+                "list": [order_row(orderId="order-1"), order_row(orderId="order-1")],
+                "nextPageCursor": "page-2",
+            }
+        ),
+    )
+
+    with pytest.raises(ValueError, match="incomplete Bybit order lookup response"):
+        await client.get_order("BTC/USDT:USDT", order_id="order-1")
+
+
 async def test_order_lookup_refuses_a_row_for_another_order() -> None:
     client, _ = client_with(ok({"list": [order_row(orderId="another-order")]}))
 

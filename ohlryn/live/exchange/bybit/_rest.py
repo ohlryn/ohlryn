@@ -1197,11 +1197,16 @@ class BybitFuturesClient(IExchange):
                 if exc.code == _ORDER_NOT_FOUND:
                     continue
                 raise
+            # A lookup names one order, and the venue sends a cursor alongside
+            # that one row anyway (captured from /v5/order/realtime). Only a
+            # cursor beside more than one row can mean a page was left unread.
             if (
                 not isinstance(response, Mapping)
                 or not isinstance(response.get("result"), Mapping)
                 or not isinstance(response["result"].get("list"), list)
-                or response["result"].get("nextPageCursor")
+                or (
+                    response["result"].get("nextPageCursor") and len(response["result"]["list"]) > 1
+                )
             ):
                 raise ValueError("incomplete Bybit order lookup response")
             for row in response["result"]["list"]:
