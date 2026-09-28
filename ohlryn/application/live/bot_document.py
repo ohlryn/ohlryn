@@ -58,12 +58,10 @@ def assemble_bot_document(
     instruments: dict[str, dict[str, Any]] = {}
     workspace_roots: set[Path] = set()
     for path, document in sources:
-        data = _mapping(document.get("data"), f"{path} data")
-        if data.get("exchange") != exchange:
-            raise LiveConfigError(
-                f"{path} data.exchange {data.get('exchange')!r} differs from account exchange "
-                f"{exchange!r}"
-            )
+        # A strategy document names the exchange it was researched on; the bot
+        # trades where its account is, and the assembled ``data`` below reads
+        # that exchange, so one document serves a bot on each exchange.
+        _mapping(document.get("data"), f"{path} data")
         workspace = _mapping(document.get("workspace"), f"{path} workspace")
         if workspace.get("source", "external") != "external":
             raise LiveConfigError(f"{path} workspace.source must be 'external'")

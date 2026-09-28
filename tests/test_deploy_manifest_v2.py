@@ -181,6 +181,31 @@ def test_assembly_keeps_initial_cash_shared_and_costs_per_strategy(tmp_path: Pat
     assert [item.strategy_id for item in load_live_run_config(path).strategies] == ["one", "two"]
 
 
+def test_the_account_exchange_decides_the_data_a_strategy_is_verified_on(tmp_path: Path) -> None:
+    """One strategy document serves a bot on each exchange.
+
+    A document names the exchange it was researched on; the bot trades where
+    its account is. The assembled document -- which the candidate verifies and
+    the bot runs -- reads that exchange's data, so what is verified is what
+    trades. Found moving a bot whose strategies were researched on one exchange
+    and trade on another: the old deploy did this, and refusing it left each
+    such strategy needing a copy per exchange.
+    """
+
+    path = _deployment(tmp_path)
+    repository = tmp_path / "repository"
+    for name in ("one.json", "two.json"):
+        document = json.loads((repository / name).read_text(encoding="utf-8"))
+        document["data"]["exchange"] = "bybit"
+        (repository / name).write_text(json.dumps(document), encoding="utf-8")
+    manifest = load_deploy_manifest(path)
+
+    document = assemble_bot_document(manifest.bot("alpha_bot"), server=manifest.server("prod"))
+
+    assert document["data"]["exchange"] == "binance"
+    assert document["venue"]["exchange"] == "binance"
+
+
 def test_assembly_reads_old_versioned_strategies_and_writes_no_version(tmp_path: Path) -> None:
     """Strategy documents on disk may still carry ``schema_version: 1``; it is not carried on."""
 

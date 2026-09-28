@@ -75,6 +75,12 @@ The account document contains no secret:
 }
 ```
 
+The account document decides which exchange a bot trades on. The assembled bot
+document reads that exchange's data too, so candidate verification and
+references run on the exchange the bot trades. A strategy document's
+`data.exchange` applies only when that document is backtested on its own, and
+bots on different exchanges can share one strategy document.
+
 Supported exchange names determine the fixed credential variable names. The
 environment file contains their values and the monitor login:
 
