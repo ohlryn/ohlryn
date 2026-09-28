@@ -37,11 +37,11 @@ config 하나와 Strategy config 하나 이상을 사용합니다. Strategy conf
 |---|---:|---|---|
 | `schema_version` | 아니오 | 아무 값 | **무시.** 이전 문서는 `1`을 적었습니다. 읽을 때 받아들이고 새 문서에는 적지 않습니다 |
 | `account` | Profile/Complete에서 예 | 닫힌 object | 계좌와 보고 가정. 하위 field는 아래에서 설명합니다 |
-| `cost_model` | Profile/Complete에서 예 | 닫힌 object; 컴포넌트별 스칼라 축약형도 허용 | Commission·slippage·observed funding switch |
+| `cost_model` | Profile/Complete에서 예 | 세 component의 object, 각각 스칼라(typed object도 허용) | Commission·slippage·observed funding switch |
 | `calendar` | Profile/Complete에서 예 | 5개 ID 중 하나 | session profile 선택 |
 | `execution_policy` | Profile/Complete에서 예 | 닫힌 object | candle 내부 event 순서 선택 |
-| `mark_policy` | Profile/Complete에서 예 | 닫힌 object; bare policy 이름 문자열도 허용 | risk 계산에서 open position을 평가하는 방식 선택 |
-| `liquidation_policy` | Profile/Complete에서 예 | 닫힌 object; bare rate 숫자도 허용 | maintenance-margin rate 제공 |
+| `mark_policy` | Profile/Complete에서 예 | bare policy 이름 문자열(typed object도 허용) | risk 계산에서 open position을 평가하는 방식 선택 |
+| `liquidation_policy` | Profile/Complete에서 예 | bare rate 숫자(typed object도 허용) | maintenance-margin rate 제공 |
 | `data` | 아니요 | object; schema에서는 열림 | Runtime은 [Data](#data)에 적힌 field만 허용합니다 |
 | `workspace` | 아니요 | object; schema에서는 열림 | Runtime은 [Workspace](#workspace)에 적힌 field만 허용합니다 |
 | `strategies` | Complete에서만 예 | strategy payload의 비어 있지 않은 array | 하나의 shared-account run으로 조립되는 전략들 |
@@ -98,7 +98,10 @@ Tick size, quantity step, minimum quantity, minimum notional은 v1 backtest-conf
 ## Costs
 
 Rate는 소수 비율입니다. `0.0006`은 6 bp입니다. 비활성 component도 포함해 세 component를
-모두 적어야 합니다.
+모두 적어야 합니다. 문서에는 각각 스칼라로 적습니다. `commission`과 `slippage`는 숫자(그
+rate의 비례 비용 활성화) 또는 `false`, `funding`은 `true`/`false`입니다. 아래 행은 각
+스칼라가 해석되는 typed 객체를 설명하며, 이 객체 형태가 런 산출물에 기록되고 입력으로도
+받아들여집니다. [설정·계좌·비용](config-and-account.md)을 참고하세요.
 
 | Field | 필수 | 허용값 | Runtime 지원과 의미 |
 |---|---:|---|---|
@@ -114,6 +117,10 @@ Rate는 소수 비율입니다. `0.0006`은 6 bp입니다. 비활성 component�
 [Report metric meanings](report-metrics.md)을 참고하세요.
 
 ## Calendar와 policy
+
+문서에는 `"mark_policy": "position_worst"`, `"liquidation_policy": 0.005`처럼
+적습니다. `mark_policy.policy`와 `liquidation_policy.maintenance_margin_rate` 행은 이
+스칼라가 해석되어 기록되는 객체 필드를 가리킵니다.
 
 | Field | 필수 | 허용값 | Runtime 지원과 의미 |
 |---|---:|---|---|

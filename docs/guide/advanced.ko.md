@@ -68,7 +68,7 @@ funding → liquidation → stop_loss → entry → position_adjustment → exit
 
 ## `liquidation_policy` — 유지증거금률
 
-`maintenance_margin_rate`는 `[0, 1)` 범위의 소수로 적습니다.
+유지증거금률은 `[0, 1)` 범위의 소수 하나로 적습니다. 예: `"liquidation_policy": 0.005`.
 
 - `cash`는 강제 청산이 없으므로 `0`이어야 합니다. 다만 이 실행 경로는 현금 계좌를 거부합니다.
 - `cross`와 `isolated`는 `0`보다 크고 `1`보다 작아야 합니다.

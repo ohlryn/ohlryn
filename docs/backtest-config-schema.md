@@ -121,8 +121,8 @@ complete_config = {
         "initial_cash": 10000,
         "margin": {"policy": "cash", "max_leverage": 1, "short_enabled": False},
     },
-    # 스칼라 축약. 같은 것을 타입 객체로도 쓸 수 있지만, 비례 비용에는 이쪽이
-    # 짧고 읽는 사람이 배울 것이 없다.
+    # Scalar form: the normal way to write these fields. The typed object
+    # form is what run artifacts record, and is also accepted.
     "cost_model": {"commission": 0.0005, "slippage": 0.0002, "funding": False},
     "mark_policy": "position_worst",
     "liquidation_policy": 0,
@@ -150,13 +150,13 @@ and the optional `data` and `workspace` objects remain open
 JSON objects by design.
 
 `cost_model.commission`, `cost_model.slippage`, `cost_model.funding`,
-`mark_policy`, and `liquidation_policy` each accept the explicit typed object
-shown in the Complete config example, or the equivalent scalar shorthand
-described in [Configuration, account and costs](config-and-account.md): a
-signed number or `false` for a cost component, `false` or `true` for funding, a
-bare policy name for `mark_policy`, and a bare maintenance-margin-rate number
-for `liquidation_policy`. Both forms resolve to the identical typed value at
-runtime; the schema accepts either.
+`mark_policy`, and `liquidation_policy` each accept the scalar form used in the
+Complete config example -- a signed number or `false` for a cost component,
+`false` or `true` for funding, a bare policy name for `mark_policy`, and a bare
+maintenance-margin-rate number for `liquidation_policy` -- or the equivalent
+typed object that run artifacts record, described in
+[Configuration, account and costs](config-and-account.md). Both forms resolve
+to the identical typed value at runtime; the schema accepts either.
 
 The schemas express the structural rules that JSON Schema can represent:
 

@@ -77,20 +77,16 @@ guardrail. Cash policy remains inherently one-times and long-only.
     },
   },
   "cost_model": {
-    "commission": {"enabled": true, "model": "proportional", "rate": 0.0004},
-    "slippage": {"enabled": true, "model": "proportional", "rate": 0.0002},
-    "funding": {"enabled": false},
+    "commission": 0.0004,
+    "slippage": 0.0002,
+    "funding": false,
   },
   "calendar": "always_open",
   "execution_policy": {
     "event_order": "candle_event_order_v1",
   },
-  "mark_policy": {
-    "policy": "position_worst",
-  },
-  "liquidation_policy": {
-    "maintenance_margin_rate": 0,
-  },
+  "mark_policy": "position_worst",
+  "liquidation_policy": 0,
   "strategies": [
     {
       "id": "demo",
@@ -172,24 +168,40 @@ containers must be acyclic. Container nesting is limited to 64: a root mapping,
 list, or tuple has depth 1, each nested container adds 1, and scalar values do
 not add depth.
 
-Rates are decimal fractions, not basis points. Negative commission represents
-a rebate and slippage cannot be negative. Enabled commission and slippage
-support only `model: "proportional"`. Funding has no configured model or rate:
-`enabled: true` consumes the perpetual's observed 8h settlement series, where a
-positive rate makes longs pay and shorts receive and a negative rate reverses
-that direction. A zero-cost run declares commission and slippage with
-`enabled: false`, `model: "none"`, `rate: 0`, and funding with
-`enabled: false`.
+Rates are decimal fractions, not basis points. Write `commission` and
+`slippage` as a number to enable a proportional cost at that rate
+(`"commission": 0.0004`), or `false` to disable it. Negative commission
+represents a rebate and slippage cannot be negative. Write `funding` as `true`
+or `false`; it has no configured model or rate: `true` consumes the
+perpetual's observed 8h settlement series, where a positive rate makes longs
+pay and shorts receive and a negative rate reverses that direction. A
+zero-cost run writes `"commission": false`, `"slippage": false`, and
+`"funding": false`. `mark_policy` is a bare policy name
+(`"position_worst"`), and `liquidation_policy` is a bare maintenance-margin-rate
+number (`0`).
 
-**Shorthand.** `cost_model.commission`/`slippage`, `mark_policy`, and
-`liquidation_policy` each also accept a scalar form that resolves to the exact
-same typed value: a signed number enables a commission/slippage component at
-that rate (`"commission": 0.0004`), `false` disables it; `funding` accepts a
-bare `true`/`false`; `mark_policy` accepts a bare policy name
-(`"mark_policy": "position_worst"`); `liquidation_policy` accepts a bare
-maintenance-margin-rate number (`"liquidation_policy": 0`). The verbose object
-forms shown above remain fully supported -- the shorthand is additive, not a
-replacement, and a document may mix both forms freely.
+**Recorded object form.** The engine resolves each of these values to a typed
+object, and that object form is what it records in run artifacts -- the
+manifest's `spec` and the spec fingerprint -- and what it reads back when a
+recorded run is checked against a configuration. The example above resolves to:
+
+```jsonc
+{
+  "cost_model": {
+    "commission": {"enabled": true, "model": "proportional", "rate": 0.0004},
+    "slippage": {"enabled": true, "model": "proportional", "rate": 0.0002},
+    "funding": {"enabled": false},
+  },
+  "mark_policy": {"policy": "position_worst"},
+  "liquidation_policy": {"maintenance_margin_rate": 0},
+}
+```
+
+A disabled commission or slippage records as
+`{"enabled": false, "model": "none", "rate": 0}`, and the only enabled model is
+`proportional`. The object form is also accepted as input and resolves to the
+identical value and fingerprint, so a document may mix both forms; new
+documents should use the scalar form.
 
 The only supported FX conversion model is `external_series`. Each mixed
 settlement currency requires an exact directed `from_currency` → reporting

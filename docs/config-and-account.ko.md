@@ -71,20 +71,16 @@ entry나 성공 artifact로 기록되지 않습니다.
     },
   },
   "cost_model": {
-    "commission": {"enabled": true, "model": "proportional", "rate": 0.0004},
-    "slippage": {"enabled": true, "model": "proportional", "rate": 0.0002},
-    "funding": {"enabled": false},
+    "commission": 0.0004,
+    "slippage": 0.0002,
+    "funding": false,
   },
   "calendar": "always_open",
   "execution_policy": {
     "event_order": "candle_event_order_v1",
   },
-  "mark_policy": {
-    "policy": "position_worst",
-  },
-  "liquidation_policy": {
-    "maintenance_margin_rate": 0,
-  },
+  "mark_policy": "position_worst",
+  "liquidation_policy": 0,
   "strategies": [
     {
       "id": "demo",
@@ -158,23 +154,36 @@ notional로 사고, 같은 수수료를 내고, 같은 손익을 실현합니다
 리스트·튜플이 깊이 1이고, 중첩된 컨테이너마다 1이 더해지며, 스칼라 값은 깊이를
 더하지 않습니다.
 
-요율은 베이시스 포인트가 아니라 소수입니다. 음의 수수료는 리베이트를 뜻하고
-슬리피지는 음수일 수 없습니다. 활성 수수료와 슬리피지는
-`model: "proportional"`만 지원합니다. Funding에는 설정된 model이나 rate가
-없습니다. `enabled: true`면 perpetual의 관측 8시간 정산 시리즈를 소비하며, 양의
-요율은 롱이 지불하고 숏이 수취하고 음의 요율은 그 방향을 뒤집습니다. 비용이 0인
-런은 수수료와 슬리피지를 `enabled: false`, `model: "none"`, `rate: 0`으로,
-funding을 `enabled: false`로 진술합니다.
+요율은 베이시스 포인트가 아니라 소수입니다. `commission`과 `slippage`는 숫자로
+적으면 그 rate의 비례 비용이 활성화되고(`"commission": 0.0004`), `false`로 적으면
+비활성화됩니다. 음의 수수료는 리베이트를 뜻하고 슬리피지는 음수일 수 없습니다.
+`funding`은 `true` 또는 `false`로 적으며 설정하는 model이나 rate가 없습니다.
+`true`면 perpetual의 관측 8시간 정산 시리즈를 소비하며, 양의 요율은 롱이 지불하고
+숏이 수취하고 음의 요율은 그 방향을 뒤집습니다. 비용이 0인 런은
+`"commission": false`, `"slippage": false`, `"funding": false`로 적습니다.
+`mark_policy`는 bare policy 이름(`"position_worst"`), `liquidation_policy`는 bare
+maintenance-margin-rate 숫자(`0`)로 적습니다.
 
-**축약형.** `cost_model.commission`/`slippage`, `mark_policy`,
-`liquidation_policy`는 각각 동일한 typed 값으로 해석되는 스칼라 형태도
-받아들입니다 — 부호 있는 숫자는 그 rate로 commission/slippage 컴포넌트를
-활성화하고(`"commission": 0.0004`), `false`는 비활성화합니다. `funding`은 bare
-`true`/`false`를, `mark_policy`는 bare policy 이름(`"mark_policy":
-"position_worst"`)을, `liquidation_policy`는 bare maintenance-margin-rate
-숫자(`"liquidation_policy": 0`)를 받아들입니다. 위에 보인 명시적 객체 형태도
-계속 완전히 지원됩니다 — 축약형은 대체가 아니라 추가이며, 한 문서에서 두 형태를
-자유롭게 섞어 쓸 수 있습니다.
+**기록되는 객체 형태.** 엔진은 이 값들을 각각 typed 객체로 해석하며, 런 산출물 —
+manifest의 `spec`과 spec 지문 — 에 기록하고, 기록된 런을 설정과 대조할 때 다시
+읽는 것도 이 객체 형태입니다. 위 예제는 다음으로 해석됩니다.
+
+```jsonc
+{
+  "cost_model": {
+    "commission": {"enabled": true, "model": "proportional", "rate": 0.0004},
+    "slippage": {"enabled": true, "model": "proportional", "rate": 0.0002},
+    "funding": {"enabled": false},
+  },
+  "mark_policy": {"policy": "position_worst"},
+  "liquidation_policy": {"maintenance_margin_rate": 0},
+}
+```
+
+비활성 commission이나 slippage는 `{"enabled": false, "model": "none", "rate": 0}`로
+기록되며, 활성 model은 `proportional` 하나뿐입니다. 객체 형태도 입력으로 받아들이고
+동일한 값과 지문으로 해석되므로 한 문서에서 두 형태를 섞어 쓸 수 있지만, 새 문서는
+스칼라 형태로 씁니다.
 
 지원되는 FX 변환 모델은 `external_series` 하나뿐입니다. 혼합 정산 통화마다
 `from_currency` → 리포트 `to_currency`의 정확한 방향 경로가 필요합니다. 역방향

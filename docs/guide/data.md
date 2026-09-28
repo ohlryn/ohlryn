@@ -161,7 +161,7 @@ no file for it: .../data/demo-venue/futures/DEMOPERP_USDT_USDT-1d-oi.feather
 An existing empty frame is valid: the series exists, but no interval has ended
 yet. A missing file cannot establish that.
 
-> **Note**: `cost_model.funding.enabled` controls whether accounting uses the
+> **Note**: `cost_model.funding` (`true`/`false`) controls whether accounting uses the
 > recorded funding series. A strategy can read the same file. An existing empty
 > file means no settlements in the window; a missing file stops a run with
 > funding enabled.

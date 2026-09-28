@@ -38,14 +38,16 @@
 }
 ```
 
-`cost_model.commission`과 `slippage`는 평범한 숫자를 그 rate로 활성화된 비용의
-축약형으로 받거나, 비용을 끄는 `false`를 받습니다. `funding`은 bare
-`true`/`false`를, `mark_policy`는 bare policy 이름을, `liquidation_policy`는
-bare rate를 받습니다. 각 전략의 `instruments` 항목은 `DEMO/USDT`(spot)나
+`cost_model.commission`과 `slippage`는 평범한 숫자로 적으면 그 rate의 비용이
+활성화되고, `false`로 적으면 비용이 꺼집니다. `funding`은 bare `true`/`false`,
+`mark_policy`는 bare policy 이름, `liquidation_policy`는 bare rate로 적습니다. 이
+스칼라 형태가 이 필드들을 적는 기본 방식이며, 엔진은 런 산출물에 이를 typed 객체로
+기록합니다([설정·계좌·비용](../config-and-account.md) 참고).
+각 전략의 `instruments` 항목은 `DEMO/USDT`(spot)나
 `BTC/USDT:USDT`(perpetual — 정산 통화 앞에 `:`를 붙임) 같은 bare id로 쓸 수
 있으며, Ohlryn이 id 자체에서 currency·settlement_currency·type을 알아냅니다.
-이 페이지 아래에 나오는 더 긴 객체 형태도, 축약형으로 표현할 수 없는 경우를
-위해 이 필드들 모두에서 계속 동작합니다.
+이 페이지 아래에 나오는 더 긴 instrument 객체는 id로 표현할 수 없는 경우에만
+씁니다.
 
 위 형태가 기본값 중심의 출발점입니다. 실제
 `examples/guide-walkthrough/config.jsonc`에는 뒤쪽 가이드에서 설명할 기능을 실제로
@@ -122,7 +124,7 @@ calendar가 남긴 캔들만 읽습니다.
 
 **세 가지 비용 설정은 끌 때도 모두 적으세요.** `commission`, `slippage`,
 `funding`은 각각 반드시 있어야 합니다 — 하나를 생략하는 것은 끄는 것과 다릅니다.
-축약형(`false`)이나 완전한 객체의 `enabled: false`로 명시적으로 끄세요.
+`false`로 적어 명시적으로 끄세요.
 
 **펀딩비는 실제 정산 기록을 읽습니다.** 설정에 모델이나 비율을 쓰지 않습니다.
 활성화하면 무기한 계약의 `{instrument}-8h-funding_rate` 파일을 읽습니다.

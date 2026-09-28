@@ -71,7 +71,8 @@ new versioned identifier so old runs keep their original meaning.
 
 ## `liquidation_policy` — the maintenance margin rate
 
-Write `maintenance_margin_rate` as a decimal fraction in `[0, 1)`:
+Write the maintenance margin rate as a bare decimal fraction in `[0, 1)`,
+for example `"liquidation_policy": 0.005`:
 
 - `cash` requires `0`, since a cash account does not liquidate. This execution
   path still refuses cash accounts.

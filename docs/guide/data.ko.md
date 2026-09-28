@@ -152,7 +152,7 @@ no file for it: .../data/demo-venue/futures/DEMOPERP_USDT_USDT-1d-oi.feather
 빈 데이터는 유효할 수 있습니다. 시리즈는 있지만 아직 끝난 구간이 없다는 뜻입니다.
 파일 자체가 없으면 그런 판단을 할 수 없습니다.
 
-> **참고**: `cost_model.funding.enabled`는 회계 계산에 기록된 펀딩 시리즈를 쓸지 정합니다.
+> **참고**: `cost_model.funding`(`true`/`false`)은 회계 계산에 기록된 펀딩 시리즈를 쓸지 정합니다.
 > 전략도 같은 파일을 읽을 수 있습니다. 빈 파일이 있으면 해당 구간에 정산이 없다는 뜻입니다.
 > 파일이 없는데 펀딩비를 활성화하면 실행을 거부합니다.
 

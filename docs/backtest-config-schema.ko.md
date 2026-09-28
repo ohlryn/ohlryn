@@ -117,8 +117,8 @@ complete_config = {
         "initial_cash": 10000,
         "margin": {"policy": "cash", "max_leverage": 1, "short_enabled": False},
     },
-    # 스칼라 축약. 같은 것을 타입 객체로도 쓸 수 있지만, 비례 비용에는 이쪽이
-    # 짧고 읽는 사람이 배울 것이 없다.
+    # Scalar form: the normal way to write these fields. The typed object
+    # form is what run artifacts record, and is also accepted.
     "cost_model": {"commission": 0.0005, "slippage": 0.0002, "funding": False},
     "mark_policy": "position_worst",
     "liquidation_policy": 0,
@@ -146,12 +146,12 @@ execution·mark·liquidation 객체는 알 수 없는 필드에 대해 닫혀 �
 객체로 남습니다.
 
 `cost_model.commission`·`cost_model.slippage`·`cost_model.funding`·
-`mark_policy`·`liquidation_policy`는 각각 Complete config 예제에 나온 명시적
-typed 객체, 또는 [설정·계좌·비용](config-and-account.md)에 서술된 동등한 스칼라
-축약형을 받아들입니다 — cost component에는 부호 있는 숫자 또는 `false`,
-funding에는 `false`나 `true`, `mark_policy`에는 bare policy 이름, `liquidation_
-policy`에는 bare maintenance-margin-rate 숫자. 두 형태 모두 런타임에서 동일한
-typed 값으로 해석되며, 스키마는 둘 다 받아들입니다.
+`mark_policy`·`liquidation_policy`는 각각 Complete config 예제에 쓴 스칼라 형태
+— cost component에는 부호 있는 숫자 또는 `false`, funding에는 `false`나 `true`,
+`mark_policy`에는 bare policy 이름, `liquidation_policy`에는 bare
+maintenance-margin-rate 숫자 — 또는 [설정·계좌·비용](config-and-account.md)에
+서술된, 런 산출물에 기록되는 동등한 typed 객체를 받아들입니다. 두 형태 모두
+런타임에서 동일한 typed 값으로 해석되며, 스키마는 둘 다 받아들입니다.
 
 스키마는 JSON Schema가 표현할 수 있는 구조 규칙을 표현합니다.
 

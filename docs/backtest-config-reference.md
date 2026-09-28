@@ -38,11 +38,11 @@ only a single `strategy` payload.
 |---|---:|---|---|
 | `schema_version` | no | anything | **Ignored.** Earlier documents carried `1`; readers accept it and new documents omit it |
 | `account` | yes, Profile/Complete | closed object | Account and reporting assumptions; fields are below |
-| `cost_model` | yes, Profile/Complete | closed object; scalar shorthand also accepted per component | Commission, slippage, and observed funding switches |
+| `cost_model` | yes, Profile/Complete | object of three components, each a scalar (typed object also accepted) | Commission, slippage, and observed funding switches |
 | `calendar` | yes, Profile/Complete | one of five IDs | Selects the session profile |
 | `execution_policy` | yes, Profile/Complete | closed object | Selects within-candle event order |
-| `mark_policy` | yes, Profile/Complete | closed object; bare policy-name string also accepted | Selects how open positions are marked for risk |
-| `liquidation_policy` | yes, Profile/Complete | closed object; bare rate number also accepted | Supplies the maintenance-margin rate |
+| `mark_policy` | yes, Profile/Complete | bare policy-name string (typed object also accepted) | Selects how open positions are marked for risk |
+| `liquidation_policy` | yes, Profile/Complete | bare rate number (typed object also accepted) | Supplies the maintenance-margin rate |
 | `data` | no | object; schema-open | Runtime accepts only the fields listed under [Data](#data) |
 | `workspace` | no | object; schema-open | Runtime accepts only the fields listed under [Workspace](#workspace) |
 | `strategies` | yes, Complete only | non-empty array of strategy payloads | Strategies assembled into one shared-account run |
@@ -102,7 +102,12 @@ are documented separately in [Market data acquisition](market-data-acquisition.m
 ## Costs
 
 Rates are decimal fractions: `0.0006` means 6 bp. All three components are
-required, including disabled components.
+required, including disabled components. Documents write each one as a scalar:
+a number (enabled proportional cost at that rate) or `false` for `commission`
+and `slippage`, and `true`/`false` for `funding`. The rows below describe the
+typed object each scalar resolves to, which is the form recorded in run
+artifacts and also accepted as input; see
+[Configuration, account and costs](config-and-account.md).
 
 | Field | Required | Accepted value | Runtime status and meaning |
 |---|---:|---|---|
@@ -118,6 +123,11 @@ See [Cost kernel](cost-kernel.md) for the arithmetic and
 [Report metric meanings](report-metrics.md) for report signs.
 
 ## Calendar and policies
+
+Documents write `"mark_policy": "position_worst"` and
+`"liquidation_policy": 0.005`; the `mark_policy.policy` and
+`liquidation_policy.maintenance_margin_rate` rows name the recorded object
+fields those scalars resolve to.
 
 | Field | Required | Accepted value | Runtime status and meaning |
 |---|---:|---|---|

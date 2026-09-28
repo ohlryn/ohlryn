@@ -40,15 +40,17 @@ calendar defaults to `always_open`; choose a different one if its market has ses
 }
 ```
 
-`cost_model.commission` and `slippage` take a plain number as a shortcut for
-an enabled cost at that rate, or `false` to turn the cost off. `funding` takes
-a bare `true`/`false`, `mark_policy` a bare policy name, and
-`liquidation_policy` a bare rate. Each strategy's `instruments` entry can be a
-bare id such as `DEMO/USDT` (spot) or `BTC/USDT:USDT` (perpetual -- note the
-`:` before the settlement currency); Ohlryn works out the currency, settlement
-currency, and type from the id itself. The longer object forms shown further
-down this page still work for every one of these fields, for the cases the
-shortcut cannot say.
+Write `cost_model.commission` and `slippage` as a plain number for an enabled
+cost at that rate, or `false` to turn the cost off. `funding` is a bare
+`true`/`false`, `mark_policy` a bare policy name, and `liquidation_policy` a
+bare rate. This scalar form is the normal way to write these fields; the
+engine records them as typed objects in run artifacts, described in
+[Configuration, account and costs](../config-and-account.md).
+Each strategy's `instruments` entry can be a bare id such as `DEMO/USDT`
+(spot) or `BTC/USDT:USDT` (perpetual -- note the `:` before the settlement
+currency); Ohlryn works out the currency, settlement currency, and type from
+the id itself. The longer instrument object shown
+further down this page is only for what an id cannot say.
 
 The shape above is the defaults-first starting point. The committed
 `examples/guide-walkthrough/config.jsonc` adds strategy parameters, a parameter
@@ -131,8 +133,7 @@ without a candle at one of them is skipped for that step.
 
 **State all three cost settings, even to disable them.** `commission`,
 `slippage`, and `funding` must each appear — omitting one is not the same as
-disabling it. Use the shorthand (`false`) or the full object's
-`enabled: false` to turn one off explicitly.
+disabling it. Write `false` to turn one off explicitly.
 
 **Funding reads recorded settlements.** It has no config model or rate.
 When enabled, it reads the perpetual's `{instrument}-8h-funding_rate` file.
