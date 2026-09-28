@@ -14,13 +14,20 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from ohlryn.backtest.engine.artifact import build_engine_artifact
+from ohlryn.backtest.engine.artifact import (
+    EngineArtifactError,
+    build_engine_artifact,
+    publish_engine_run,
+)
 from ohlryn.backtest.engine.assembly import (
     EngineAssemblyError,
     WorkspaceCatalog,
     build_engine,
     load_workspace_catalog,
 )
+from ohlryn.backtest.engine.data import MissingSeriesError
+from ohlryn.backtest.report_definitions import REPORT_DEFINITIONS
+from ohlryn.backtest.reporting import ArtifactReader
 from ohlryn.backtest.spec import MarginPolicy
 from ohlryn.config import (
     SpecValidationError,
@@ -28,6 +35,7 @@ from ohlryn.config import (
     load_backtest_spec_file,
     resolve_backtest_document,
 )
+from ohlryn.models.trade import PositionSide
 
 _PAIR = "EXAMPLE/USDT"
 _STRATEGY = '''
@@ -191,6 +199,619 @@ def test_the_engine_is_configured_from_the_document_it_was_given(workspace: Path
     assert engine.applies_funding_fee is False
     assert engine.pair_session_map == {_PAIR: "always_open"}
     assert list(engine.strategy_map) == [(_PAIR, "example")]
+
+
+def test_strategy_data_exchange_overrides_run_default_for_stock_candles(
+    workspace: Path,
+) -> None:
+    document = _spec_document()
+    document["account"]["settlement_currency"] = "USD"
+    document["strategies"][0]["instruments"] = [
+        {
+            "id": "AAPL",
+            "currency": "AAPL",
+            "settlement_currency": "USD",
+            "type": "spot",
+        }
+    ]
+    document["strategies"][0]["data"] = {"exchange": "us"}
+    document["strategies"][0]["timeframe"] = "1d"
+    document["strategies"].append(
+        {
+            "id": "coin",
+            "class_name": "ExampleStrategy",
+            "instruments": [
+                {
+                    "id": "EXAMPLE/USD",
+                    "currency": "EXAMPLE",
+                    "settlement_currency": "USD",
+                    "type": "spot",
+                }
+            ],
+            "timeframe": "1d",
+            "calendar": "always_open",
+        }
+    )
+    stock_dir = workspace / "data" / "stocks" / "us" / "1d"
+    stock_dir.mkdir(parents=True)
+    frame = pd.DataFrame(
+        {
+            "date": pd.date_range("2026-01-02", periods=3, freq="1D", tz="UTC"),
+            "open": [100.0, 101.0, 102.0],
+            "high": [101.0, 102.0, 103.0],
+            "low": [99.0, 100.0, 101.0],
+            "close": [100.0, 101.0, 102.0],
+            "adjusted_close": [100.0, 101.0, 102.0],
+            "volume": [10.0, 10.0, 10.0],
+        }
+    )
+    frame.to_parquet(stock_dir / "AAPL.parquet")
+    frame.drop(columns="adjusted_close").to_feather(
+        workspace / "data" / "example-venue" / "EXAMPLE_USD-1d.feather"
+    )
+
+    engine = _build(workspace, document)
+
+    assert engine.pair_market_map["AAPL"] == ("stock", "us")
+    assert engine.pair_market_map["EXAMPLE/USD"] == ("crypto", "example-venue")
+    assert engine.pair_session_map == {"AAPL": "nyse_rth", "EXAMPLE/USD": "always_open"}
+    assert engine.strategy_session_map[("AAPL", "example")] == "always_open"
+    assert engine.start_date == pd.Timestamp("2026-01-02", tz="UTC").to_pydatetime()
+    assert len(engine.data_provider.load_ohlcv_data("AAPL", "1d")) == 1
+    assert len(engine.data_provider.load_ohlcv_data("EXAMPLE/USD", "1d")) == 3
+
+
+async def test_external_fx_rate_is_applied_and_attested_in_actual_stock_run(
+    workspace: Path,
+) -> None:
+    strategies = workspace / "workspace" / "strategies" / "example.py"
+    strategies.write_text(
+        _STRATEGY
+        + """
+class EnterOnceStrategy(ExampleStrategy):
+    async def calculate_entry_trend(self, pair, dataframe):
+        rows = dataframe.copy()
+        rows["enter_long"] = [0, 1, 0, 0]
+        return rows
+
+    async def calculate_exit_trend(self, pair, dataframe):
+        rows = dataframe.copy()
+        rows["exit_long"] = [0, 0, 1, 0]
+        return rows
+""",
+        encoding="utf-8",
+    )
+    stock_dir = workspace / "data" / "stocks" / "us" / "1h"
+    stock_dir.mkdir(parents=True)
+    pd.DataFrame(
+        {
+            "date": pd.date_range("2026-01-02T14:30:00Z", periods=4, freq="1h"),
+            "open": [100.0, 100.0, 110.0, 110.0],
+            "high": [101.0, 101.0, 111.0, 111.0],
+            "low": [99.0, 99.0, 109.0, 109.0],
+            "close": [100.0, 100.0, 110.0, 110.0],
+            "volume": [10.0] * 4,
+        }
+    ).to_parquet(stock_dir / "AAPL.parquet")
+    fx_dir = workspace / "data" / "fx"
+    fx_dir.mkdir()
+    (fx_dir / "usd-usdt.csv").write_text(
+        "observed_at,available_at,rate\n"
+        "2026-01-02T14:00:00Z,2026-01-02T14:01:00Z,1.1\n"
+        "2026-01-02T17:00:00Z,2026-01-02T17:01:00Z,1.2\n",
+        encoding="utf-8",
+    )
+    document = _spec_document()
+    document["account"]["fx_conversion"] = {
+        "model": "external_series",
+        "rates": [
+            {
+                "from_currency": "USD",
+                "to_currency": "USDT",
+                "series": "fx/usd-usdt",
+                "max_age_seconds": 86400,
+            }
+        ],
+    }
+    document["strategies"][0].update(
+        {
+            "class_name": "EnterOnceStrategy",
+            "data": {"exchange": "us"},
+            "timeframe": "1h",
+            "instruments": [
+                {"id": "AAPL", "currency": "AAPL", "settlement_currency": "USD", "type": "spot"}
+            ],
+        }
+    )
+    engine = _build(workspace, document)
+    assert engine.strategy_map[("AAPL", "example")].dp.exchange == "us"
+    assert engine.strategy_map[("AAPL", "example")].dp.market_type.value == "stock"
+    await engine.run_async()
+    artifact = build_engine_artifact(
+        engine,
+        spec=load_backtest_spec(json.dumps(document)),
+        run_id="fx-stock-run",
+        created_at=datetime(2026, 1, 3, tzinfo=UTC),
+    )
+    assert "fx:USD/USDT:fx/usd-usdt" in artifact.manifest.series_fingerprints
+    orders = artifact.orders.records
+    assert len(orders) == 2
+    assert orders[0]["native_currency"] == "USD"
+    assert orders[0]["reporting_currency"] == "USDT"
+    assert orders[0]["fx_rate"] == 1.1
+    assert orders[1]["fx_rate"] == 1.2
+    assert orders[0]["account_notional"] == pytest.approx(orders[0]["native_notional"] * 1.1)
+    assert artifact.trades.records[0]["native_gross_pnl"] != artifact.trades.records[0]["gross_pnl"]
+    publication = publish_engine_run(
+        engine,
+        spec=load_backtest_spec(json.dumps(document)),
+        output_root=workspace / "results",
+        run_id="fx-stock-published",
+        created_at=datetime(2026, 1, 3, tzinfo=UTC),
+    )
+    assert publication.report["reconciliation_delta"] == pytest.approx(0)
+    assert publication.report["net_profit"] == pytest.approx(
+        publication.report["final_equity"] - 5000
+    )
+    assert publication.report["strategy_contributions"]["example"] == pytest.approx(
+        publication.report["net_profit"]
+    )
+    model = ArtifactReader().read(publication.artifact_path)
+    account_mdd = REPORT_DEFINITIONS.build("generic-summary", model).metrics["mtm_mdd"].value
+    trade_mdd = REPORT_DEFINITIONS.build("drawdown-profile", model).metrics["realized_mdd"].value
+    assert trade_mdd == pytest.approx(account_mdd)
+    assert trade_mdd == pytest.approx(publication.report["trade_mdd"])
+    engine.repository.trades.clear()
+    with pytest.raises(EngineArtifactError, match="does not reconcile"):
+        build_engine_artifact(
+            engine,
+            spec=load_backtest_spec(json.dumps(document)),
+            run_id="missing-trade",
+            created_at=datetime(2026, 1, 3, tzinfo=UTC),
+        )
+
+
+async def test_stock_signal_pair_uses_strategy_source_and_is_fingerprinted(
+    workspace: Path,
+) -> None:
+    strategies = workspace / "workspace" / "strategies" / "example.py"
+    strategies.write_text(
+        _STRATEGY
+        + """
+class SignalPairStrategy(ExampleStrategy):
+    signal_pair = "SPY"
+
+    async def calculate_indicators(self, pair, dataframe):
+        self.dp.load_ohlcv_data(self.signal_pair, self.timeframe)
+        return dataframe.copy()
+""",
+        encoding="utf-8",
+    )
+    stock_dir = workspace / "data" / "stocks" / "us" / "1h"
+    stock_dir.mkdir(parents=True)
+    for pair in ("AAPL", "SPY"):
+        pd.DataFrame(
+            {
+                "date": pd.date_range("2026-01-02T14:30:00Z", periods=3, freq="1h"),
+                "open": [100.0] * 3,
+                "high": [101.0] * 3,
+                "low": [99.0] * 3,
+                "close": [100.0] * 3,
+                "volume": [1.0] * 3,
+            }
+        ).to_parquet(stock_dir / f"{pair}.parquet")
+    document = _spec_document()
+    document["account"]["settlement_currency"] = "USD"
+    document["strategies"][0].update(
+        {
+            "class_name": "SignalPairStrategy",
+            "data": {"exchange": "us"},
+            "instruments": [
+                {"id": "AAPL", "currency": "AAPL", "settlement_currency": "USD", "type": "spot"}
+            ],
+        }
+    )
+    engine = _build(workspace, document)
+    await engine.run_async()
+    assert engine.data_provider.pair_market_map["SPY"] == ("stock", "us")
+    artifact = build_engine_artifact(
+        engine,
+        spec=load_backtest_spec(json.dumps(document)),
+        run_id="signal-pair",
+        created_at=datetime(2026, 1, 3, tzinfo=UTC),
+    )
+    assert "aux:stock:us:SPY:1h" in artifact.manifest.series_fingerprints
+    (stock_dir / "SPY.parquet").unlink()
+    with pytest.raises(MissingSeriesError, match="auxiliary candle series.*SPY"):
+        await _build(workspace, document).run_async()
+
+    oi_path = workspace / "data" / "us" / "futures" / "SPY-1h-oi.feather"
+    oi_path.parent.mkdir(parents=True)
+    pd.DataFrame(
+        {
+            "date": pd.date_range("2026-01-02T14:30:00Z", periods=3, freq="1h"),
+            "open_interest": [1.0] * 3,
+        }
+    ).to_feather(oi_path)
+    strategies.write_text(
+        _STRATEGY
+        + """
+class SignalPairStrategy(ExampleStrategy):
+    signal_pair = "SPY"
+
+    async def calculate_indicators(self, pair, dataframe):
+        self.dp.load_oi_data(self.signal_pair, self.timeframe)
+        self.dp.load_ohlcv_data(self.signal_pair, self.timeframe)
+        return dataframe.copy()
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(MissingSeriesError, match="auxiliary candle series.*SPY"):
+        await _build(workspace, document).run_async()
+
+
+async def test_stock_daily_close_signal_fills_at_next_nyse_open(workspace: Path) -> None:
+    strategies = workspace / "workspace" / "strategies" / "example.py"
+    strategies.write_text(
+        _STRATEGY
+        + """
+class DailySignalStrategy(ExampleStrategy):
+    async def calculate_entry_trend(self, pair, dataframe):
+        rows = dataframe.copy()
+        rows["enter_long"] = [0, 1, 0, 0]
+        return rows
+
+    async def calculate_exit_trend(self, pair, dataframe):
+        rows = dataframe.copy()
+        rows["exit_long"] = [0, 0, 1, 0]
+        return rows
+""",
+        encoding="utf-8",
+    )
+    stock_dir = workspace / "data" / "stocks" / "us" / "1d"
+    stock_dir.mkdir(parents=True)
+    pd.DataFrame(
+        {
+            "date": pd.to_datetime(
+                [
+                    "2026-01-02T00:00:00Z",
+                    "2026-01-05T00:00:00Z",
+                    "2026-01-06T00:00:00Z",
+                    "2026-01-07T00:00:00Z",
+                ]
+            ),
+            "open": [100.0, 100.0, 110.0, 111.0],
+            "high": [101.0, 101.0, 111.0, 112.0],
+            "low": [99.0, 99.0, 109.0, 110.0],
+            "close": [100.0, 100.0, 110.0, 111.0],
+            "adjusted_close": [100.0, 100.0, 110.0, 111.0],
+            "volume": [1.0] * 4,
+        }
+    ).to_parquet(stock_dir / "AAPL.parquet")
+    document = _spec_document()
+    document["account"]["settlement_currency"] = "USD"
+    document["strategies"][0].update(
+        {
+            "class_name": "DailySignalStrategy",
+            "data": {"exchange": "us"},
+            "timeframe": "1d",
+            "calendar": "nyse_rth",
+            "instruments": [
+                {"id": "AAPL", "currency": "AAPL", "settlement_currency": "USD", "type": "spot"}
+            ],
+        }
+    )
+    engine = _build(workspace, document)
+    await engine.run_async()
+    trade = engine.repository.trades[0]
+    assert trade.entry_date == datetime(2026, 1, 6, 14, 30, tzinfo=UTC)
+    assert trade.exit_date == datetime(2026, 1, 7, 14, 30, tzinfo=UTC)
+    assert trade.entry_price == pytest.approx(110.033)
+
+
+async def test_daily_stock_close_updates_weekend_mark_without_creating_a_fill(
+    workspace: Path,
+) -> None:
+    stock_dir = workspace / "data" / "stocks" / "us" / "1d"
+    stock_dir.mkdir(parents=True)
+    pd.DataFrame(
+        {
+            "date": pd.to_datetime(["2026-01-02T00:00:00Z", "2026-01-05T00:00:00Z"]),
+            "open": [100.0, 110.0],
+            "high": [106.0, 111.0],
+            "low": [99.0, 109.0],
+            "close": [105.0, 110.0],
+            "adjusted_close": [105.0, 110.0],
+            "volume": [1.0, 1.0],
+        }
+    ).to_parquet(stock_dir / "AAPL.parquet")
+    document = _spec_document()
+    document["account"]["settlement_currency"] = "USD"
+    document["strategies"][0].update(
+        {
+            "data": {"exchange": "us"},
+            "timeframe": "1d",
+            "calendar": "nyse_rth",
+            "instruments": [
+                {"id": "AAPL", "currency": "AAPL", "settlement_currency": "USD", "type": "spot"}
+            ],
+        }
+    )
+    engine = _build(workspace, document)
+    position = await engine.executor.open_position(
+        "AAPL",
+        PositionSide.LONG,
+        100.0,
+        datetime(2026, 1, 2, 14, 30, tzinfo=UTC),
+        100.0,
+        strategy_id="example",
+    )
+    assert position is not None
+    _trades, curve = await engine.run_async()
+    friday_close = datetime(2026, 1, 2, 21, tzinfo=UTC)
+    assert friday_close in curve.index
+    assert (
+        curve.loc[friday_close, "equity"]
+        > curve.loc[datetime(2026, 1, 2, 14, 30, tzinfo=UTC), "equity"]
+    )
+    assert all(order.timestamp != friday_close for order in position.orders)
+
+
+@pytest.mark.parametrize(
+    ("protection", "level", "low", "high", "exit_tag"),
+    [
+        ("stop_loss", 95.0, 90.0, 101.0, "stop_loss"),
+        ("take_profit", 105.0, 99.0, 110.0, "take_profit"),
+    ],
+)
+async def test_daily_protection_uses_next_market_open_after_range_is_available(
+    workspace: Path,
+    protection: str,
+    level: float,
+    low: float,
+    high: float,
+    exit_tag: str,
+) -> None:
+    stock_dir = workspace / "data" / "stocks" / "us" / "1d"
+    stock_dir.mkdir(parents=True)
+    pd.DataFrame(
+        {
+            "date": pd.to_datetime(["2026-01-02T00:00:00Z", "2026-01-05T00:00:00Z"]),
+            "open": [100.0, 101.0],
+            "high": [high, 102.0],
+            "low": [low, 100.0],
+            "close": [100.0, 101.0],
+            "adjusted_close": [100.0, 101.0],
+            "volume": [1.0, 1.0],
+        }
+    ).to_parquet(stock_dir / "AAPL.parquet")
+    document = _spec_document()
+    document["account"]["settlement_currency"] = "USD"
+    document["strategies"][0].update(
+        {
+            "data": {"exchange": "us"},
+            "timeframe": "1d",
+            "calendar": "nyse_rth",
+            "instruments": [
+                {"id": "AAPL", "currency": "AAPL", "settlement_currency": "USD", "type": "spot"}
+            ],
+        }
+    )
+    engine = _build(workspace, document)
+    position = await engine.executor.open_position(
+        "AAPL",
+        PositionSide.LONG,
+        100.0,
+        datetime(2026, 1, 2, 14, 30, tzinfo=UTC),
+        100.0,
+        strategy_id="example",
+        **{protection: level},
+    )
+    assert position is not None
+    await engine.run_async()
+    trade = engine.repository.trades[0]
+    assert trade.exit_date == datetime(2026, 1, 5, 14, 30, tzinfo=UTC)
+    assert trade.get_custom_data("exit_tag") == exit_tag
+    assert trade.get_custom_data("protection_observed_at") == "2026-01-02T21:00:00+00:00"
+
+
+@pytest.mark.parametrize(
+    ("protection", "level", "exit_tag"),
+    [("stop_loss", 95.0, "stop_loss"), ("take_profit", 105.0, "take_profit")],
+)
+async def test_submitted_stock_protection_uses_market_calendar_when_strategy_is_closed(
+    workspace: Path,
+    protection: str,
+    level: float,
+    exit_tag: str,
+) -> None:
+    stock_dir = workspace / "data" / "stocks" / "us" / "1h"
+    stock_dir.mkdir(parents=True)
+    pd.DataFrame(
+        {
+            "date": pd.date_range("2026-01-02T14:30:00Z", periods=3, freq="1h"),
+            "open": [100.0] * 3,
+            "high": [101.0, 110.0, 101.0],
+            "low": [99.0, 90.0, 99.0],
+            "close": [100.0] * 3,
+            "volume": [1.0] * 3,
+        }
+    ).to_parquet(stock_dir / "AAPL.parquet")
+    document = _spec_document()
+    document["account"]["settlement_currency"] = "USD"
+    document["strategies"][0].update(
+        {
+            "data": {"exchange": "us"},
+            "calendar": "off_us_rth",
+            "instruments": [
+                {"id": "AAPL", "currency": "AAPL", "settlement_currency": "USD", "type": "spot"}
+            ],
+        }
+    )
+    engine = _build(workspace, document)
+    position = await engine.executor.open_position(
+        "AAPL",
+        PositionSide.LONG,
+        100.0,
+        datetime(2026, 1, 2, 14, 30, tzinfo=UTC),
+        100.0,
+        strategy_id="example",
+        **{protection: level},
+    )
+    assert position is not None
+    await engine.run_async()
+    assert engine.repository.trades[0].get_custom_data("exit_tag") == exit_tag
+    assert engine.repository.trades[0].exit_date == datetime(2026, 1, 2, 15, 30, tzinfo=UTC)
+
+
+async def test_crypto_continues_after_stock_source_ends_before_weekend(workspace: Path) -> None:
+    strategies = workspace / "workspace" / "strategies" / "example.py"
+    strategies.write_text(
+        _STRATEGY
+        + """
+class WeekendCryptoStrategy(ExampleStrategy):
+    async def calculate_entry_trend(self, pair, dataframe):
+        rows = dataframe.copy()
+        rows["enter_long"] = [1, 0, 0, 0]
+        return rows
+
+    async def calculate_exit_trend(self, pair, dataframe):
+        rows = dataframe.copy()
+        rows["exit_long"] = [0, 0, 1, 0]
+        return rows
+""",
+        encoding="utf-8",
+    )
+    stock_dir = workspace / "data" / "stocks" / "us" / "1h"
+    stock_dir.mkdir(parents=True)
+    pd.DataFrame(
+        {
+            "date": pd.to_datetime(["2026-01-02T14:30:00Z", "2026-01-02T15:30:00Z"]),
+            "open": [100.0, 100.0],
+            "high": [101.0, 101.0],
+            "low": [99.0, 99.0],
+            "close": [100.0, 100.0],
+            "volume": [1.0, 1.0],
+        }
+    ).to_parquet(stock_dir / "AAPL.parquet")
+    pd.DataFrame(
+        {
+            "date": pd.date_range("2026-01-03T00:00:00Z", periods=4, freq="1h"),
+            "open": [10.0, 10.0, 11.0, 12.0],
+            "high": [11.0, 11.0, 12.0, 13.0],
+            "low": [9.0, 9.0, 10.0, 11.0],
+            "close": [10.0, 10.0, 11.0, 12.0],
+            "volume": [1.0] * 4,
+        }
+    ).to_feather(workspace / "data" / "example-venue" / "EXAMPLE_USD-1h.feather")
+    document = _spec_document()
+    document["account"]["settlement_currency"] = "USD"
+    document["strategies"][0].update(
+        {
+            "data": {"exchange": "us"},
+            "calendar": "nyse_rth",
+            "instruments": [
+                {"id": "AAPL", "currency": "AAPL", "settlement_currency": "USD", "type": "spot"}
+            ],
+        }
+    )
+    document["strategies"].append(
+        {
+            "id": "crypto",
+            "class_name": "WeekendCryptoStrategy",
+            "timeframe": "1h",
+            "calendar": "always_open",
+            "instruments": [
+                {
+                    "id": "EXAMPLE/USD",
+                    "currency": "EXAMPLE",
+                    "settlement_currency": "USD",
+                    "type": "spot",
+                }
+            ],
+        }
+    )
+    engine = _build(workspace, document)
+    assert engine.end_date == datetime(2026, 1, 3, 3, tzinfo=UTC)
+    stock = await engine.executor.open_position(
+        "AAPL",
+        PositionSide.LONG,
+        100.0,
+        datetime(2026, 1, 2, 14, 30, tzinfo=UTC),
+        100.0,
+        strategy_id="example",
+    )
+    assert stock is not None
+    await engine.run_async()
+    crypto = next(trade for trade in engine.repository.trades if trade.pair == "EXAMPLE/USD")
+    stock = next(trade for trade in engine.repository.trades if trade.pair == "AAPL")
+    assert crypto.entry_date.date().isoformat() == "2026-01-03"
+    assert stock.is_open
+    assert all(order.timestamp.date().isoformat() == "2026-01-02" for order in stock.orders)
+
+
+@pytest.mark.parametrize("override", [{"exchange": ""}, {"market_type": "stock"}, "us", None])
+def test_invalid_strategy_data_override_is_refused(workspace: Path, override: object) -> None:
+    document = _spec_document()
+    document["strategies"][0]["data"] = override
+
+    with pytest.raises((EngineAssemblyError, SpecValidationError), match="data"):
+        _build(workspace, document)
+
+
+def test_strategy_exchange_is_canonicalized_like_run_exchange(workspace: Path) -> None:
+    document = _spec_document()
+    document["strategies"][0]["data"] = {"exchange": " bybit "}
+
+    spec = load_backtest_spec(json.dumps(document))
+
+    assert spec.snapshot()["strategies"][0]["data"] == {"exchange": "bybit"}
+
+
+def test_one_instrument_cannot_silently_select_two_sources(workspace: Path) -> None:
+    document = _spec_document()
+    second = dict(document["strategies"][0])
+    second["id"] = "other-source"
+    second["data"] = {"exchange": "bybit"}
+    document["strategies"].append(second)
+
+    with pytest.raises(EngineAssemblyError, match="conflicting data sources"):
+        _build(workspace, document)
+
+
+def test_first_strategys_calendar_does_not_trim_shared_instrument_for_others(
+    workspace: Path,
+) -> None:
+    document = _spec_document()
+    document["strategies"][0]["calendar"] = "us_rth"
+    second = dict(document["strategies"][0])
+    second["id"] = "always-open"
+    second["calendar"] = "always_open"
+    document["strategies"].append(second)
+
+    engine = _build(workspace, document)
+
+    assert len(engine.strategy_map[(_PAIR, "always-open")].dp.load_ohlcv_data(_PAIR, "1h")) == 6
+    assert engine.strategy_map[(_PAIR, "example")].dp.load_ohlcv_data(_PAIR, "1h").empty
+
+
+def test_missing_override_candle_is_refused_before_simulation(workspace: Path) -> None:
+    document = _spec_document()
+    second = dict(document["strategies"][0])
+    second["id"] = "other-source"
+    second["instruments"] = [
+        {
+            "id": "SECOND/USDT",
+            "currency": "SECOND",
+            "settlement_currency": "USDT",
+            "type": "spot",
+        }
+    ]
+    second["data"] = {"exchange": "bybit"}
+    document["strategies"].append(second)
+
+    with pytest.raises(EngineAssemblyError, match="bybit/SECOND_USDT-1h.feather"):
+        _build(workspace, document)
 
 
 def test_live_universe_does_not_replace_the_backtest_instrument_snapshot(
@@ -773,16 +1394,14 @@ def test_a_schedule_window_is_held_to_the_permitted_leverage(workspace: Path) ->
         _build(workspace, document)
 
 
-def test_a_declared_currency_conversion_is_refused(workspace: Path) -> None:
-    # Declared unsupported and previously accepted anyway: the run converted
-    # nothing while its manifest attested a conversion.
+def test_a_declared_external_fx_series_must_exist_before_simulation(workspace: Path) -> None:
     document = _spec_document()
     document["account"]["fx_conversion"] = {
         "model": "external_series",
         "rates": [{"from_currency": "USD", "to_currency": "USDT", "series": "usd-usdt"}],
     }
 
-    with pytest.raises(EngineAssemblyError, match="converts nothing"):
+    with pytest.raises(EngineAssemblyError, match="FX series is missing"):
         _build(workspace, document)
 
 
@@ -1553,7 +2172,7 @@ def test_strategies_on_different_instruments_may_state_different_sessions(
     engine = _build(workspace, document)
     sessions = engine.pair_session_map
     assert sessions[first["instruments"][0]["id"]] == "always_open"
-    assert sessions["ETH/USDT:USDT"] == "us_rth"
+    assert sessions["ETH/USDT:USDT"] == "always_open"
 
 
 def _build_from(root: Path, document: dict, **options):

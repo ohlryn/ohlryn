@@ -117,9 +117,12 @@ class ReportSourceIdentity:
     engine_version: str
     reporting_currency: str
     backend: BackendIdentity | None = None
+    account_trade_mdd: bool = False
 
     @classmethod
-    def unpublished(cls, run_id: str, *, reporting_currency: str) -> ReportSourceIdentity:
+    def unpublished(
+        cls, run_id: str, *, reporting_currency: str, account_trade_mdd: bool = False
+    ) -> ReportSourceIdentity:
         """Identify a run that was never written to a store.
 
         Its fingerprints are empty because there is no artifact to attest, and
@@ -133,6 +136,7 @@ class ReportSourceIdentity:
             manifest_fingerprint="",
             engine_version="",
             reporting_currency=reporting_currency,
+            account_trade_mdd=account_trade_mdd,
         )
 
     @property
@@ -784,6 +788,10 @@ def _read_v1(
         backend=backend_identity,
         reporting_currency=_require_string(
             manifest["reporting_currency"], "run artifact reporting_currency"
+        ),
+        account_trade_mdd=(
+            isinstance(spec_payload.get("account"), Mapping)
+            and spec_payload["account"].get("fx_conversion") is not None
         ),
     )
     assert equity is not None

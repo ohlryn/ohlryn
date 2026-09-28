@@ -665,6 +665,9 @@ class HistoricalDataSource:
         self._funding_index: dict[str, tuple[np.ndarray, np.ndarray]] = {}
         # pair -> (market_type, exchange); a run may span venues.
         self.pair_market_map: dict[str, tuple[MarketType, str]] = pair_market_map or {}
+        # Auxiliary series register their source on first read; that registration
+        # must not make a later missing OHLC file look like a traded instrument.
+        self.traded_pairs = frozenset(self.pair_market_map)
         # pair -> calendar id. Stated by the caller for every pair it will ask
         # about; an unlisted pair would otherwise trade around the clock without
         # anything saying so.
@@ -837,8 +840,14 @@ class HistoricalDataSource:
 class StrategyDataProxy:
     """Strategy-scoped data view plus the optional series a strategy may read."""
 
-    def __init__(self, delegate: HistoricalDataSource, calendar: str | None = None) -> None:
+    def __init__(
+        self,
+        delegate: HistoricalDataSource,
+        calendar: str | None = None,
+        source: tuple[MarketType, str] | None = None,
+    ) -> None:
         self._delegate = delegate
+        self._source = source
         # The sessions this strategy reads. The shared source serves what every
         # strategy on a pair agrees on, so this can only narrow it -- which is
         # what lets two strategies work one instrument's day differently.
@@ -852,6 +861,19 @@ class StrategyDataProxy:
         self._raw_keys: set[tuple[str, str]] = set()
         self.dataframes: MutableMapping[tuple[str, str], pd.DataFrame] = _AnalyzedFrameStore(self)
 
+    def _require_source(self, pair: str) -> None:
+        """Bind an auxiliary signal pair to this strategy's effective source."""
+        if self._source is None:
+            return
+        previous = self._delegate.pair_market_map.setdefault(pair, self._source)
+        if previous != self._source:
+            raise ValueError(
+                f"instrument {pair!r} has conflicting data sources: {previous} and {self._source}"
+            )
+        self._delegate.pair_session_map.setdefault(
+            pair, "nyse_rth" if self._source[0] is MarketType.STOCK else "always_open"
+        )
+
     @property
     def start_date(self) -> datetime:
         return self._delegate.start_date
@@ -862,11 +884,11 @@ class StrategyDataProxy:
 
     @property
     def market_type(self) -> MarketType:
-        return self._delegate.market_type
+        return self._source[0] if self._source is not None else self._delegate.market_type
 
     @property
     def exchange(self) -> str:
-        return self._delegate.exchange
+        return self._source[1] if self._source is not None else self._delegate.exchange
 
     def _set_market_time(self, current_time: datetime) -> None:
         """Bound subsequent strategy reads to the engine's active candle."""
@@ -874,8 +896,25 @@ class StrategyDataProxy:
 
     def load_ohlcv_data(self, pair: str, timeframe: str) -> pd.DataFrame:
         """Load shared raw candles through the canonical frame seam."""
-        # The shared source normalizes and validates every frame it loads, once;
-        # only a frame this proxy reshapes for its own calendar is done again.
+        # The shared source validates the frame once. Only a calendar-specific
+        # copy needs another normalization before its trusted publication.
+        if self._source is not None and pair not in self._delegate.traded_pairs:
+            market_type, exchange = self._source
+            path = resolve_data_file(
+                pair,
+                timeframe,
+                data_dir=Path(self._delegate._data_dir),
+                exchange=exchange,
+                market_type=market_type,
+            )
+            legacy_stock = Path(self._delegate._data_dir) / "stocks" / f"{pair}-{timeframe}.csv"
+            if not path.is_file() and not (
+                market_type is MarketType.STOCK and legacy_stock.is_file()
+            ):
+                raise MissingSeriesError(
+                    f"auxiliary candle series for {pair} {timeframe} is missing: {path}"
+                )
+        self._require_source(pair)
         dataframe = self._delegate.load_ohlcv_data(pair, timeframe)
         if self._calendar is not None and self._calendar != self._delegate.pair_session_map.get(
             pair, "always_open"
@@ -894,15 +933,19 @@ class StrategyDataProxy:
         return result
 
     def load_oi_data(self, pair: str, timeframe: str) -> pd.DataFrame:
+        self._require_source(pair)
         return self._delegate.load_oi_data(pair, timeframe)
 
     def load_taker_volume_data(self, pair: str, timeframe: str) -> pd.DataFrame:
+        self._require_source(pair)
         return self._delegate.load_taker_volume_data(pair, timeframe)
 
     def load_funding_rate(self, pair: str) -> pd.DataFrame:
+        self._require_source(pair)
         return self._delegate.load_funding_rate(pair)
 
     def get_funding_rate(self, pair: str, prev_time: datetime, current_time: datetime) -> float:
+        self._require_source(pair)
         return self._delegate.get_funding_rate(pair, prev_time, current_time)
 
     def publish_analyzed(self, pair: str, timeframe: str, frame: pd.DataFrame) -> None:

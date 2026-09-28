@@ -19,6 +19,8 @@ from _engine_backtest import (
 )
 
 from ohlryn.backtest.engine.data import MissingSeriesError, resolve_series_file
+from ohlryn.backtest.spec import FxConversionSpec, FxRateSpec, InstrumentSpec
+from ohlryn.models.trade import PositionSide
 
 
 def _write_funding_series(root, rates: list[tuple[int, float]]) -> None:
@@ -96,6 +98,68 @@ def test_the_loop_accrues_the_observed_funding_series(tmp_path):
     trades, _equity = engine.run()
 
     assert trades[0].funding_fee == pytest.approx(0.2)
+
+
+def test_dated_fx_values_each_funding_event_at_its_own_publication(tmp_path):
+    pair = "EXAMPLE/USD:USD"
+    frame = _frame([100.0] * 5, step_hours=24)
+    funding_path = resolve_series_file(
+        pair, "8h", "funding_rate", data_dir=tmp_path, exchange="example-venue"
+    )
+    funding_path.parent.mkdir(parents=True, exist_ok=True)
+    start = frame["date"].iloc[0]
+    pd.DataFrame(
+        {
+            "date": pd.DatetimeIndex([start + timedelta(hours=56), start + timedelta(hours=64)]),
+            "funding_rate": [0.01, 0.01],
+        }
+    ).to_feather(funding_path)
+    fx_dir = tmp_path / "fx"
+    fx_dir.mkdir()
+    (fx_dir / "usd-usdt.csv").write_text(
+        "observed_at,available_at,rate\n"
+        "2026-01-01T00:00:00Z,2026-01-01T00:00:00Z,1\n"
+        "2026-01-03T12:00:00Z,2026-01-03T12:00:00Z,2\n",
+        encoding="utf-8",
+    )
+    engine = _build_on_disk(
+        _SellingStrategy,
+        {pair: frame},
+        tmp_path,
+        timeframe="1d",
+        apply_funding_fee=True,
+        instruments=[InstrumentSpec(pair, "EXAMPLE", "USD", "perpetual", 1)],
+        settlement_currency="USDT",
+        fx_conversion=FxConversionSpec(
+            "external_series", (FxRateSpec("USD", "USDT", "fx/usd-usdt"),)
+        ),
+    )
+    # Hold a long before the two settlements; the strategy's own short signal
+    # cannot replace an already open position.
+    import asyncio
+
+    asyncio.run(
+        engine.executor.open_position(
+            pair,
+            PositionSide.LONG,
+            100.0,
+            (start + timedelta(hours=48)).to_pydatetime(),
+            100.0,
+            strategy_id="example",
+        )
+    )
+    engine.run()
+    funding = [
+        event
+        for event in engine.executor.recorded_cost_events()
+        if event.component.value == "funding"
+    ]
+    assert [event.timestamp for event in funding] == [
+        (start + timedelta(hours=56)).to_pydatetime(),
+        (start + timedelta(hours=64)).to_pydatetime(),
+    ]
+    assert [event.amount for event in funding] == pytest.approx([1, 2])
+    assert [event.native_amount for event in funding] == pytest.approx([1, 1])
 
 
 def test_enabled_funding_refuses_a_missing_observed_series_at_construction(tmp_path):

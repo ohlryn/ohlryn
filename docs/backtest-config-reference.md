@@ -56,17 +56,27 @@ instruments it trades directly, under `strategies[].instruments` -- see
 
 | Field | Required | Accepted value | Runtime status and meaning |
 |---|---:|---|---|
-| `account.settlement_currency` | yes | non-blank string | **Executed.** Account, ledger, and reporting currency. Every runnable instrument must settle in it because the runtime refuses FX conversion |
+| `account.settlement_currency` | yes | non-blank string | **Executed.** Account, ledger, margin, equity, PnL, costs, and reporting currency. A differently settled instrument needs an explicit directed FX route |
 | `account.initial_cash` | yes | finite number `>= 0` | **Executed.** Starting account capital |
 | `account.margin.policy` | yes | `cash`, `cross`, or `isolated` | `cross` and `isolated` are **Executed**. `cash` is **Refused** by this runtime |
 | `account.margin.max_leverage` | no | finite number `> 0` or `null`; cash permits only omitted or `1` | **Executed as an optional permission ceiling.** Omitted/`null` leaves cross and isolated uncapped. A finite value is checked against configured/default `custom_leverage` during assembly and again at each fill; it does not set strategy leverage |
 | `account.margin.short_enabled` | no | boolean; cash permits only omitted or `false` | **Executed as an account permission.** It defaults to `true` for cross/isolated and `false` for cash. Strategy `can_short` gates short-candidate generation; this account permission is checked at each short fill, and a violation fails the run before ledger mutation |
-| `account.fx_conversion` | no | `null` or FX object | `null` is runnable. Any conversion object is currently **Refused** |
-| `account.fx_conversion.model` | with FX object | `external_series` | Public-spec declaration only; no current runtime applies it |
+| `account.fx_conversion` | no | `null` or FX object | **Executed** by the Python backtest engine. Omit it when every instrument settles in the account currency |
+| `account.fx_conversion.model` | with FX object | `fixed_rate` or `external_series` | **Executed.** One explicit model applies to every declared route; other backends refuse FX before execution |
 | `account.fx_conversion.rates` | with FX object | array of unique complete rate objects | Directed routes must cover every instrument settlement currency that differs from the account currency. Runtime also requires each `from_currency` → `to_currency` route to be unique even when `series` differs |
 | `account.fx_conversion.rates[].from_currency` | yes per rate | non-blank string | Source settlement currency; must differ from `to_currency` |
 | `account.fx_conversion.rates[].to_currency` | yes per rate | non-blank string | Destination/reporting currency |
-| `account.fx_conversion.rates[].series` | yes per rate | non-blank string | External series identifier; currently not consumed |
+| `account.fx_conversion.rates[].rate` | fixed rate | finite positive number | Constant multiplier from source currency into account currency; the example declares USD→USDT at `1.0` |
+| `account.fx_conversion.rates[].series` | external series | relative path identifier | Reads `<data directory>/<series>.csv`; no automatic inverse route or acquisition |
+| `account.fx_conversion.rates[].max_age_seconds` | no, external series | positive integer; default `604800` | Refuses a quote after this many seconds from its publication time |
+
+An external FX CSV has exactly `observed_at,available_at,rate` columns. Timestamps
+must include a UTC offset, `available_at` must strictly increase and cannot
+precede observation, and rates must be finite and positive. A lookup uses the
+latest rate published by that instant and fails when missing or stale. Candle
+and FX bytes are fingerprinted in the run artifact. Detail records preserve
+native amount, account amount, rate, and publication time. A constant rate has
+no observation timestamp.
 
 For exact liquidation behavior, see the
 [engine capability inventory](backtest-engine.md).
@@ -91,8 +101,8 @@ declaration resolves to identical metadata.
 | `instruments[]` (bare form) | -- | string matching `BASE/QUOTE` or `BASE/QUOTE:QUOTE` | **Executed.** Derives the full object below from the id itself |
 | `instruments[].id` | yes (full form) | non-blank string; IDs must be unique at runtime | **Executed.** Strategy membership and candle lookup key |
 | `instruments[].currency` | yes (full form) | non-blank string | **Executed.** Declared underlying used to group positions when `mark_policy.policy` is `underlying_netting`; it is not inferred from the ID |
-| `instruments[].settlement_currency` | yes (full form) | non-blank string | **Executed.** Must match `account.settlement_currency` for a runnable engine because the runtime applies no FX conversion |
-| `instruments[].type` | yes (full form) | `spot`, `perpetual`, or `synthetic` | **Validated / recorded.** The vocabulary is closed, but the engine does not branch on this field. Funding follows the `:` suffix in the instrument ID and storage behavior is derived from `data.exchange` |
+| `instruments[].settlement_currency` | yes (full form) | non-blank string | **Executed.** Must match the account currency or have a declared directed FX route |
+| `instruments[].type` | yes (full form) | `spot`, `perpetual`, or `synthetic` | **Executed for FX accounting.** Spot holds cash-funded inventory; perpetual reserves margin and settles PnL/funding. Funding data still follows the `:` suffix in the instrument ID |
 | `instruments[].multiplier` | no | finite number `> 0` or `null` | **Executed when declared.** Base units represented by one contract. Quantity is contracts and notional is `price × quantity × multiplier`; stake sizing divides quantity by the multiplier. Omitted/`null` means no declared contract convention, so arithmetic uses a contract size of `1` |
 
 Tick size, quantity step, minimum quantity, and minimum notional are not v1
@@ -131,7 +141,7 @@ fields those scalars resolve to.
 
 | Field | Required | Accepted value | Runtime status and meaning |
 |---|---:|---|---|
-| `calendar` | yes | `always_open`, `us_rth`, `nyse_rth`, `cme_globex`, or `off_us_rth` | **Executed.** Filters candles by the resolved session profile |
+| `calendar` | yes | `always_open`, `us_rth`, `nyse_rth`, `cme_globex`, or `off_us_rth` | **Executed.** Strategy trading session; the source market also applies its own calendar, so one strategy cannot remove another's candles |
 | `execution_policy.event_order` | yes | `candle_event_order_v1` | **Executed.** The only supported within-candle event sequence |
 | `mark_policy.policy` | yes | `position_worst` or `underlying_netting` | **Executed.** `isolated` margin requires `position_worst`; `cash` also permits only `position_worst` structurally |
 | `liquidation_policy.maintenance_margin_rate` | yes | finite number `>= 0` and `< 1` | **Executed.** Must be `> 0` for `cross`/`isolated`; must be `0` for `cash` |
@@ -142,14 +152,21 @@ in [Trading calendar](trading-calendar.md).
 
 ## Data
 
-The authored `data` block names the source and optional window. Ohlryn derives
-the storage location and market type instead of accepting duplicate settings.
+The run-level `data` block names the default source and optional window. An
+individual strategy may override its exchange. Ohlryn derives the storage
+location and market type instead of accepting duplicate settings.
 
 | Field | Required | Accepted value | Runtime status and meaning |
 |---|---:|---|---|
 | `data.exchange` | yes in practice | non-blank string | **Executed.** Venue segment used to locate candle files |
 | `data.start` | no | ISO-8601 UTC string ending in `Z` | **Executed.** Inclusive run start. If omitted, derived from available files |
 | `data.end` | no | ISO-8601 UTC string ending in `Z` | **Executed.** Inclusive run end. If omitted, the last candle every still-listed instrument has, so a refreshed store runs to its newest candle. An instrument whose candles stop more than a day before the newest is taken as delisted: it does not shorten the run and is closed out at its last price. It must be after `start` |
+
+`strategies[].data.exchange` selects that strategy's candle venue; when absent,
+it inherits `data.exchange`. The same instrument ID cannot select different
+sources within one run. Exchange `us` uses the stock file layout; other values
+use the crypto layout. A mixed-source run refuses a missing primary candle file
+and reports its resolved path.
 
 CLI runs read candles from `<OHLRYN_ROOT>/data`; the local default is
 `~/.local/share/ohlryn/data`, and `--data` overrides it for one run. Exchange
@@ -158,6 +175,21 @@ Authored `dir` and `market_type` fields are rejected.
 
 The configured timeframe is not resampled. A matching stored frame must exist;
 see [Preparing data](guide/data.md).
+
+For stock daily candles, a source date labels the exchange session: its open is
+the executable timestamp, and its close becomes available at the actual NYSE
+close (including early closes and DST). A close signal can fill at the next
+eligible session open. A daily close also updates the last known valuation mark;
+it does not create a fill. Existing protective orders follow the market's
+trading calendar even when the strategy's calendar is closed. If only a daily
+OHLC range reveals a protective trigger, the simulation submits a market exit
+at the next eligible session open; it cannot reconstruct the intraday fill.
+
+The runnable [mixed-source example](../examples/mixed-source-backtest/README.md)
+contains Binance+US and Bybit+US configs, synthetic candles, and explicit
+USD→USDT 1:1 conversion. Its crypto leg continues while the stock market is
+closed. `ohlryn doctor --config ... --data ...` prints the effective source and
+FX route before a run.
 
 ## Workspace
 
@@ -184,6 +216,7 @@ unknown field rather than silently ignoring it.
 | `id` | yes | non-blank string; IDs must be unique in the resolved run | **Executed.** Stable strategy-instance identity used for allocation, positions, caches, artifacts, and schedules. Resolved-spec preflight rejects a duplicate before strategy loading or candle I/O; artifact validation retains a defensive check |
 | `class_name` | yes | non-blank string | **Executed.** Exact `IStrategy` subclass selected from the workspace |
 | `instruments` | yes | non-empty array, each item a bare canonical id string or a full instrument object (see [Instruments](#instruments)); no duplicate ids | **Executed.** Instruments this strategy instance trades |
+| `data` | no | object containing only a non-blank `exchange` string | **Executed.** Overrides the run-level candle source for this strategy; omitted inherits `data.exchange` |
 | `timeframe` | yes | positive integer plus `m`, `h`, or `d`, at most `7d` | **Executed.** Candle frame requested for every assigned instrument |
 | `strategy_params` | no | object or `null`; omitted/`null` uses the class defaults | **Strategy-owned.** A name must be a non-callable public class attribute and the value must match the default's broad type |
 | `pair_params` | no | object keyed by this strategy's instrument IDs, or `null`; each keyed value is an object | **Strategy-owned.** Per-instrument overrides checked by the same rules as `strategy_params`; omitted/`null` means none |

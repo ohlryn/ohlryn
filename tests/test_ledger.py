@@ -8,7 +8,10 @@ from ohlryn.backtest.spec import (
     AccountSpec,
     CostComponentSpec,
     CostModelSpec,
+    FixedFxRateSpec,
     FundingCostSpec,
+    FxConversionSpec,
+    FxRateSpec,
     InstrumentSpec,
     MarginSpec,
 )
@@ -87,6 +90,139 @@ def _open(ledger, *, price: int | float = 11, quantity: int | float = 9, hour: i
         timestamp=_t(hour),
         signal_time=_t(hour - 1),
     )
+
+
+def test_fixed_fx_spot_and_perp_share_account_currency_without_losing_native_receipts() -> None:
+    """The fixed-rate slice uses the same arithmetic as the dated-rate fixture."""
+    from ohlryn.backtest.ledger import AccountLedger
+
+    account = AccountSpec(
+        settlement_currency="USDT",
+        initial_cash=1000,
+        margin=MarginSpec(policy="cross", max_leverage=2, short_enabled=True),
+        fx_conversion=FxConversionSpec(
+            model="fixed_rate", rates=(FixedFxRateSpec("USD", "USDT", 1.1),)
+        ),
+    )
+    spot = InstrumentSpec("AAPL", "AAPL", "USD", "spot", 1)
+    perp = InstrumentSpec("BTC/USDT:USDT", "BTC", "USDT", "perpetual", 1)
+    ledger = AccountLedger(account, (spot, perp), _cost_model(commission_rate=0.01))
+    stock_open = ledger.open_position(
+        position_id="stock",
+        instrument_id="AAPL",
+        side=PositionSide.LONG,
+        quantity=1,
+        reference_price=100,
+        timestamp=_t(1),
+        signal_time=_t(1),
+    )
+    ledger.open_position(
+        position_id="perp",
+        instrument_id="BTC/USDT:USDT",
+        side=PositionSide.LONG,
+        quantity=1,
+        reference_price=100,
+        timestamp=_t(1),
+        signal_time=_t(1),
+        leverage=2,
+    )
+    assert stock_open.execution_price == 100
+    assert stock_open.native_execution_notional == 100
+    assert stock_open.fx_rate == 1.1
+    assert stock_open.commission == pytest.approx(1.1)
+    assert ledger.cash == pytest.approx(887.9)
+    t0 = ledger.record_equity(timestamp=_t(1), marks={"AAPL": 100, "BTC/USDT:USDT": 100})
+    assert t0.equity == pytest.approx(997.9)
+    assert t0.position_value == pytest.approx(210)
+
+    ledger.apply_funding(position_id="perp", reference_price=90, timestamp=_t(2), rate=0.5 / 90)
+    t1 = ledger.record_equity(timestamp=_t(2), marks={"AAPL": 110, "BTC/USDT:USDT": 90})
+    assert t1.equity == pytest.approx(997.9 + 11 - 10 - 0.5)
+
+    reduction = ledger.reduce_position(
+        position_id="stock",
+        quantity=0.5,
+        reference_price=110,
+        timestamp=_t(3),
+        signal_time=_t(3),
+    )
+    assert reduction.native_execution_notional == pytest.approx(55)
+    assert reduction.commission == pytest.approx(0.605)
+    t2 = ledger.record_equity(timestamp=_t(3), marks={"AAPL": 110, "BTC/USDT:USDT": 90})
+    assert t2.equity == pytest.approx(997.795)
+
+
+def test_dated_fx_spot_partial_close_and_perp_funding_reconcile_in_account_currency(
+    tmp_path,
+) -> None:
+    from ohlryn.backtest.fx import FxRateBook
+    from ohlryn.backtest.ledger import AccountLedger
+
+    fx_dir = tmp_path / "fx"
+    fx_dir.mkdir()
+    (fx_dir / "usd-usdt.csv").write_text(
+        "observed_at,available_at,rate\n"
+        "2026-01-01T00:58:00Z,2026-01-01T00:59:00Z,1.1\n"
+        "2026-01-01T01:58:00Z,2026-01-01T01:59:00Z,1.2\n"
+        "2026-01-01T02:58:00Z,2026-01-01T02:59:00Z,1.2\n",
+        encoding="utf-8",
+    )
+    conversion = FxConversionSpec(
+        "external_series", (FxRateSpec("USD", "USDT", "fx/usd-usdt", 3600),)
+    )
+    ledger = AccountLedger(
+        AccountSpec(
+            settlement_currency="USDT",
+            initial_cash=1000,
+            margin=MarginSpec(policy="cross", max_leverage=2, short_enabled=True),
+            fx_conversion=conversion,
+        ),
+        (
+            InstrumentSpec("AAPL", "AAPL", "USD", "spot", 1),
+            InstrumentSpec("BTC/USDT:USDT", "BTC", "USDT", "perpetual", 1),
+        ),
+        _cost_model(commission_rate=0.01),
+        fx_book=FxRateBook(conversion, data_dir=tmp_path),
+    )
+    entry = ledger.open_position(
+        position_id="stock",
+        instrument_id="AAPL",
+        side=PositionSide.LONG,
+        quantity=1,
+        reference_price=100,
+        timestamp=_t(1),
+        signal_time=_t(1),
+    )
+    ledger.open_position(
+        position_id="perp",
+        instrument_id="BTC/USDT:USDT",
+        side=PositionSide.LONG,
+        quantity=1,
+        reference_price=100,
+        timestamp=_t(1),
+        signal_time=_t(1),
+        leverage=2,
+    )
+    assert entry.fx_available_at == _t(1) - timedelta(minutes=1)
+    assert ledger.record_equity(
+        timestamp=_t(1), marks={"AAPL": 100, "BTC/USDT:USDT": 100}
+    ).equity == pytest.approx(997.9)
+    ledger.apply_funding(position_id="perp", reference_price=90, timestamp=_t(2), rate=0.5 / 90)
+    assert ledger.record_equity(
+        timestamp=_t(2), marks={"AAPL": 110, "BTC/USDT:USDT": 90}
+    ).equity == pytest.approx(1009.4)
+    reduction = ledger.reduce_position(
+        position_id="stock",
+        quantity=0.5,
+        reference_price=110,
+        timestamp=_t(3),
+        signal_time=_t(3),
+    )
+    assert reduction.native_commission == pytest.approx(0.55)
+    assert reduction.commission == pytest.approx(0.66)
+    final = ledger.record_equity(timestamp=_t(3), marks={"AAPL": 110, "BTC/USDT:USDT": 90})
+    assert final.equity == pytest.approx(1008.74)
+    assert final.realized_equity == pytest.approx(1007.74)
 
 
 class TestLedgerConstruction:

@@ -8,6 +8,7 @@ import logging
 import os
 import shlex
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -73,6 +74,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--config",
         type=Path,
         help="Check this run's config, strategies and candle files without running it.",
+    )
+    doctor.add_argument(
+        "--data",
+        type=Path,
+        help="Override the candle and FX data directory for this check.",
     )
     doctor.set_defaults(func=run_doctor)
 
@@ -1038,7 +1044,7 @@ def run_doctor(args: argparse.Namespace) -> int:
         print(f"fix: pip install {' '.join(sorted(missing))}")
         return 1
 
-    if getattr(args, "config", None) is not None and not _check_config(args.config):
+    if getattr(args, "config", None) is not None and not _check_config(args.config, args.data):
         print("status: error")
         return 1
 
@@ -1046,7 +1052,7 @@ def run_doctor(args: argparse.Namespace) -> int:
     return 0
 
 
-def _check_config(path: Path) -> bool:
+def _check_config(path: Path, data_override: Path | None = None) -> bool:
     """Answer whether this config would start, without letting it run.
 
     Everything a run refuses before executing -- an unread field, a strategy the
@@ -1063,7 +1069,7 @@ def _check_config(path: Path) -> bool:
     print(f"config: {path}")
     try:
         spec = _load_spec(path)
-        data_dir = resolve_ohlryn_root("local").data
+        data_dir = data_override or resolve_ohlryn_root("local").data
         located = _report_declared_inputs(spec, data_dir)
         engine = build_engine(spec, config_root=path.parent.resolve(), data_dir=data_dir)
     except _boundary_errors() + (OhlrynRootError,) as exc:
@@ -1071,6 +1077,18 @@ def _check_config(path: Path) -> bool:
         return False
 
     print(f"  window: {_stamp(engine.start_date)} .. {_stamp(engine.data_provider.end_date)}")
+    conversion = spec.account.fx_conversion
+    if conversion is not None:
+        for route in conversion.rates:
+            description = (
+                f"rate {route.rate:g}"
+                if conversion.model == "fixed_rate"
+                else f"series {route.series} (max age {route.max_age_seconds}s)"
+            )
+            print(
+                f"  FX {route.from_currency}->{route.to_currency}: "
+                f"{conversion.model}, {description}"
+            )
     if not located:
         return False
     print("  every strategy loaded and passed the capability preflight")
@@ -1090,12 +1108,16 @@ def _report_declared_inputs(spec: object, data_dir: Path) -> bool:
 
     data = dict(spec.data)  # type: ignore[attr-defined]
     exchange = str(data.get("exchange", ""))
-    market_type = str(data.get("market_type", ""))
 
     complete = True
     for strategy in spec.strategies:  # type: ignore[attr-defined]
         payload = dict(strategy.payload)
         timeframe = str(payload.get("timeframe", ""))
+        source = payload.get("data")
+        strategy_exchange = (
+            source.get("exchange", exchange) if isinstance(source, Mapping) else exchange
+        )
+        strategy_market_type = "stock" if strategy_exchange == "us" else "crypto"
         print(f"  strategy {payload.get('id')!r} -> {payload.get('class_name')} @ {timeframe}")
         for instrument in payload.get("instrument_ids") or ():
             try:
@@ -1103,8 +1125,8 @@ def _report_declared_inputs(spec: object, data_dir: Path) -> bool:
                     str(instrument),
                     timeframe,
                     data_dir=data_dir,
-                    exchange=exchange,
-                    market_type=market_type,
+                    exchange=strategy_exchange,
+                    market_type=strategy_market_type,
                 )
             except ValueError as exc:
                 print(f"    {instrument}: cannot resolve a candle path -- {exc}")

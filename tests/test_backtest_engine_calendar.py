@@ -4,8 +4,8 @@
 the consequence: a bar survives when its half-open ``[open_time, open_time +
 timeframe)`` interval overlaps an order-eligible instant, and an excluded bar
 then reaches nothing at all -- no equity mark, no fill, no liquidation check.
-Session judgement never enters the execution loop, so the only place it can be
-observed is the timeline the loop was handed.
+Market sessions also gate fills in the loop; a strategy calendar narrows signal
+evaluation while submitted orders keep following the market's own candles.
 
 The candles are written to disk because that is where the profile is applied.
 An injected in-memory source seeds the frame cache directly and never reaches
@@ -22,6 +22,8 @@ import pandas as pd
 import pytest
 from _engine_backtest import _build_on_disk, _frame
 
+from ohlryn.backtest.engine.loop import _runtime_candle_frame
+from ohlryn.backtest.engine.market import MarketType
 from ohlryn.strategy import IStrategy
 
 # 2026-01-05 is a Monday in EST (UTC-5); 2026-03-09 is the Monday after the
@@ -30,6 +32,40 @@ _EST_MONDAY = datetime(2026, 1, 5, tzinfo=UTC)
 _EDT_MONDAY = datetime(2026, 3, 9, tzinfo=UTC)
 
 _PAIR = "EXAMPLE/USDT"
+
+
+def test_stock_daily_label_runs_at_next_session_open_with_close_availability() -> None:
+    frame = pd.DataFrame(
+        {
+            "date": pd.to_datetime(
+                [
+                    "2026-01-02T00:00:00Z",
+                    "2026-01-03T00:00:00Z",
+                    "2026-07-06T00:00:00Z",
+                    "2026-11-27T00:00:00Z",
+                ]
+            ),
+            "open": [100.0] * 4,
+            "high": [101.0] * 4,
+            "low": [99.0] * 4,
+            "close": [100.0] * 4,
+            "volume": [1.0] * 4,
+        }
+    )
+    frame.index = pd.DatetimeIndex(frame["date"])
+    runtime = _runtime_candle_frame(frame, "AAPL", "1d", {"AAPL": (MarketType.STOCK, "us")})
+    assert list(runtime["source_timestamp"]) == list(frame["date"].iloc[[0, 2, 3]])
+    assert list(runtime["date"]) == list(
+        pd.to_datetime(
+            [
+                "2026-01-02T14:30:00Z",
+                "2026-07-06T13:30:00Z",
+                "2026-11-27T14:30:00Z",
+            ]
+        )
+    )
+    assert runtime["available_at"].iloc[-1] == pd.Timestamp("2026-11-27T18:00:00Z")
+
 
 # The UTC hours of an hourly day that each profile keeps, on an EST Monday and
 # on an EDT one. Every profile is exercised: an engine that only ever runs the

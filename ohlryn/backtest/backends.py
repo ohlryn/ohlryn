@@ -22,7 +22,7 @@ from ohlryn.backtest.artifacts import (
     RunArtifact,
     _require_run_id,
 )
-from ohlryn.backtest.spec import BacktestSpec
+from ohlryn.backtest.spec import AccountSpec, BacktestSpec
 
 ENTRY_POINT_GROUP = "ohlryn.backtest.backends.v1"
 PYTHON_IDENTITY = BackendIdentity("ohlryn.python", __version__)
@@ -133,6 +133,13 @@ def run_backtest(
 ) -> BacktestPublication:
     """Resolve locations once, execute once, validate, then publish atomically."""
     from ohlryn.backtest.inputs import resolve_location
+
+    if engine != "python" and cast(AccountSpec, spec.account).fx_conversion is not None:
+        raise BackendError(
+            "unsupported_spec",
+            "FX conversion requires the python backtest engine; the selected provider "
+            "does not declare the account-currency execution contract",
+        )
 
     request = BacktestRequest(
         spec=spec.copy(),

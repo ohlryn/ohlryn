@@ -143,6 +143,28 @@ def _spec():
     return load_backtest_spec((EXAMPLE / "config.jsonc").read_text())
 
 
+def test_external_provider_refuses_fx_before_dispatch(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from ohlryn.backtest import backends
+    from ohlryn.backtest.spec import FixedFxRateSpec, FxConversionSpec
+
+    spec = _spec()
+    conversion = FxConversionSpec("fixed_rate", (FixedFxRateSpec("USD", "USDT", 1.0),))
+    spec = replace(spec, account=replace(spec.account, fx_conversion=conversion))
+
+    def must_not_load(_name):
+        raise AssertionError("provider dispatch must not happen")
+
+    monkeypatch.setattr(backends, "load_backend", must_not_load)
+    with pytest.raises(backends.BackendError, match="FX conversion") as failure:
+        backends.run_backtest(
+            spec, config_root=EXAMPLE, output_root=tmp_path / "runs", engine="rust"
+        )
+    assert failure.value.code == "unsupported_spec"
+    assert not (tmp_path / "runs").exists()
+
+
 def _artifact(request, identity):
     import numpy as np
 

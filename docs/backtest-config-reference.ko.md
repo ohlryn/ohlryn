@@ -55,17 +55,26 @@ config 하나와 Strategy config 하나 이상을 사용합니다. Strategy conf
 
 | Field | 필수 | 허용값 | Runtime 지원과 의미 |
 |---|---:|---|---|
-| `account.settlement_currency` | 예 | 공백이 아닌 문자열 | **실행 반영.** Account·ledger·reporting 통화입니다. Runtime이 FX conversion을 거부하므로 실행 가능한 모든 instrument가 이 통화로 결제되어야 합니다 |
+| `account.settlement_currency` | 예 | 공백이 아닌 문자열 | **실행 반영.** Account·ledger·증거금·equity·손익·비용·report의 기준 통화입니다. 정산 통화가 다른 상품에는 명시적인 방향성 FX route가 필요합니다 |
 | `account.initial_cash` | 예 | 유한한 수 `>= 0` | **실행 반영.** 시작 계좌 자본 |
 | `account.margin.policy` | 예 | `cash`, `cross`, `isolated` | `cross`와 `isolated`는 **실행 반영**됩니다. `cash`는 현재 runtime이 **거부**합니다 |
 | `account.margin.max_leverage` | 아니요 | 유한한 수 `> 0` 또는 `null`; cash는 생략하거나 `1`만 허용 | **선택적 허용 상한으로 실행 반영.** 생략/`null`이면 cross·isolated에는 상한이 없습니다. 유한한 값은 assembly에서 설정/default `custom_leverage`와 비교하고 각 fill에서도 다시 검사하며, strategy leverage를 자동 설정하지 않습니다 |
 | `account.margin.short_enabled` | 아니요 | boolean; cash는 생략하거나 `false`만 허용 | **계좌 권한으로 실행 반영.** Cross·isolated에서는 기본 `true`, cash에서는 기본 `false`입니다. Strategy `can_short`는 short candidate 생성을 제한하고 이 계좌 권한은 각 short fill에서 검사하며, 위반하면 ledger 변경 전에 run이 실패합니다 |
-| `account.fx_conversion` | 아니요 | `null` 또는 FX object | `null`만 실행 가능합니다. Conversion object는 현재 모두 **거부**됩니다 |
-| `account.fx_conversion.model` | FX object에서 예 | `external_series` | Public-spec 선언일 뿐 현재 runtime은 적용하지 않습니다 |
+| `account.fx_conversion` | 아니요 | `null` 또는 FX object | Python 백테스트 엔진에서 **실행 반영**됩니다. 모든 상품의 정산 통화가 계좌와 같으면 생략할 수 있습니다 |
+| `account.fx_conversion.model` | FX object에서 예 | `fixed_rate` 또는 `external_series` | **실행 반영.** 선언한 route에 같은 모드를 적용합니다. 다른 backend는 FX 실행 전 거부합니다 |
 | `account.fx_conversion.rates` | FX object에서 예 | 완전한 rate object의 unique array | Account 통화와 다른 모든 instrument settlement currency에 대한 방향성 route가 필요합니다. Runtime은 `series`가 달라도 각 `from_currency` → `to_currency` route가 고유할 것을 추가로 요구합니다 |
 | `account.fx_conversion.rates[].from_currency` | rate마다 예 | 공백이 아닌 문자열 | 원천 settlement currency이며 `to_currency`와 달라야 합니다 |
 | `account.fx_conversion.rates[].to_currency` | rate마다 예 | 공백이 아닌 문자열 | 목적지/보고 통화 |
-| `account.fx_conversion.rates[].series` | rate마다 예 | 공백이 아닌 문자열 | External series 식별자이며 현재는 소비하지 않습니다 |
+| `account.fx_conversion.rates[].rate` | 고정 환율에서 예 | 유한한 양수 | 원통화→기준 통화 배율입니다. 예제는 USD→USDT를 `1.0`으로 선언합니다 |
+| `account.fx_conversion.rates[].series` | 시계열에서 예 | 상대 경로 식별자 | `<데이터 디렉터리>/<series>.csv`를 읽습니다. 역방향 route 탐색이나 자동 수집은 하지 않습니다 |
+| `account.fx_conversion.rates[].max_age_seconds` | 시계열에서 아니요 | 양의 정수, 기본 `604800` | 발표 시점부터 이 시간을 넘긴 관측치는 stale로 거부합니다 |
+
+시계열 FX CSV는 정확히 `observed_at,available_at,rate` 열을 사용합니다.
+시각에는 UTC offset이 있어야 하고, `available_at`은 엄격히 증가하며 관측보다
+빠를 수 없습니다. 환율은 유한한 양수여야 합니다. 조회 시점까지 발표된 최신
+환율만 사용하고 결측·stale 값은 거부합니다. Candle·FX 파일 바이트는 artifact에
+fingerprint로 남깁니다. 상세 기록에는 원통화·기준 통화 금액과 적용 환율·발표
+시각을 남깁니다. 고정 환율에는 관측 시각이 없습니다.
 
 정확한 liquidation 동작은 [engine capability 목록](backtest-engine.md)을 참고하세요.
 
@@ -87,8 +96,8 @@ provenance를 잇는 join key입니다. Engine은 각 전략이 선언한 instru
 | `instruments[]` (bare 형태) | - | `BASE/QUOTE` 또는 `BASE/QUOTE:QUOTE`와 일치하는 문자열 | **실행 반영.** 아래 완전한 객체를 id 자체에서 유도합니다 |
 | `instruments[].id` | 예 (완전한 형태) | 공백이 아닌 문자열; runtime에서 ID가 고유해야 함 | **실행 반영.** Strategy membership과 candle 조회 key |
 | `instruments[].currency` | 예 (완전한 형태) | 공백이 아닌 문자열 | **실행 반영.** `mark_policy.policy`가 `underlying_netting`일 때 position을 묶는 선언된 underlying이며 ID에서 추론하지 않습니다 |
-| `instruments[].settlement_currency` | 예 (완전한 형태) | 공백이 아닌 문자열 | **실행 반영.** Runtime이 FX conversion을 적용하지 않으므로 실행 가능한 engine에서는 `account.settlement_currency`와 같아야 합니다 |
-| `instruments[].type` | 예 (완전한 형태) | `spot`, `perpetual`, `synthetic` | **검증·기록만.** 어휘는 닫혀 있지만 engine은 이 field로 분기하지 않습니다. Funding은 instrument ID의 `:` suffix를 따르고 storage 동작은 `data.exchange`에서 유도합니다 |
+| `instruments[].settlement_currency` | 예 (완전한 형태) | 공백이 아닌 문자열 | **실행 반영.** Account 통화와 같거나 명시된 방향성 FX route가 있어야 합니다 |
+| `instruments[].type` | 예 (완전한 형태) | `spot`, `perpetual`, `synthetic` | **FX 회계에서 실행 반영.** Spot은 현금으로 보유자산을 매수하고 perpetual은 증거금을 예약하며 손익·funding을 정산합니다. Funding 입력은 여전히 ID의 `:` suffix를 따릅니다 |
 | `instruments[].multiplier` | 아니요 | 유한한 수 `> 0` 또는 `null` | **선언 시 실행 반영.** 계약 하나가 나타내는 base 단위 수입니다. Quantity는 계약 수이고 notional은 `price × quantity × multiplier`이며 stake sizing은 quantity를 multiplier로 나눕니다. 생략/`null`이면 선언된 contract convention이 없으며 산술에는 contract size `1`을 사용합니다 |
 
 Tick size, quantity step, minimum quantity, minimum notional은 v1 backtest-config field가
@@ -124,7 +133,7 @@ rate의 비례 비용 활성화) 또는 `false`, `funding`은 `true`/`false`입�
 
 | Field | 필수 | 허용값 | Runtime 지원과 의미 |
 |---|---:|---|---|
-| `calendar` | 예 | `always_open`, `us_rth`, `nyse_rth`, `cme_globex`, `off_us_rth` | **실행 반영.** 해석된 session profile로 candle을 filtering합니다 |
+| `calendar` | 예 | `always_open`, `us_rth`, `nyse_rth`, `cme_globex`, `off_us_rth` | **실행 반영.** 전략의 거래 session입니다. Source 시장 달력도 별도로 적용하므로 한 전략이 다른 전략의 candle을 제거하지 않습니다 |
 | `execution_policy.event_order` | 예 | `candle_event_order_v1` | **실행 반영.** 유일하게 지원하는 candle 내부 event 순서 |
 | `mark_policy.policy` | 예 | `position_worst` 또는 `underlying_netting` | **실행 반영.** `isolated` margin은 `position_worst`를 요구하며, `cash`도 구조적으로 `position_worst`만 허용합니다 |
 | `liquidation_policy.maintenance_margin_rate` | 예 | 유한한 수 `>= 0`, `< 1` | **실행 반영.** `cross`/`isolated`에서는 `> 0`, `cash`에서는 `0`이어야 합니다 |
@@ -134,13 +143,19 @@ rate의 비례 비용 활성화) 또는 `false`, `funding`은 `true`/`false`입�
 
 ## Data
 
-작성하는 `data` 블록은 source와 선택적 window만 이름 붙입니다. 저장 위치와 market type은 Ohlryn이 유도합니다.
+최상위 `data` 블록은 기본 source와 선택적 window를 이름 붙입니다. 전략별로 exchange를 재정의할 수 있습니다. 저장 위치와 market type은 Ohlryn이 유도합니다.
 
 | Field | 필수 | 허용값 | Runtime 지원과 의미 |
 |---|---:|---|---|
 | `data.exchange` | 실제 실행에서는 예 | 공백이 아닌 문자열 | **실행 반영.** Candle file을 찾는 venue 경로 조각 |
 | `data.start` | 아니요 | `Z`로 끝나는 ISO-8601 UTC 문자열 | **실행 반영.** Inclusive run 시작점. 생략하면 파일 범위에서 유도합니다 |
 | `data.end` | 아니요 | `Z`로 끝나는 ISO-8601 UTC 문자열 | **실행 반영.** Inclusive run 종료점. 생략하면 파일 범위에서 유도하며 `start`보다 뒤여야 합니다 |
+
+`strategies[].data.exchange`가 있으면 해당 전략의 candle venue로 사용하고,
+없으면 최상위 `data.exchange`를 상속합니다. 같은 run의 동일 instrument ID가
+서로 다른 source를 가리키면 거부합니다. `us`는 stock 파일 구조, 다른 값은
+crypto 파일 구조를 사용합니다. 혼합 source run에서 primary candle 파일이 없으면
+실제 해석한 경로와 함께 거부합니다.
 
 CLI 런은 `<OHLRYN_ROOT>/data`에서 Candle을 읽습니다. 로컬 기본값은
 `~/.local/share/ohlryn/data`이고 한 번의 실행은 `--data`로 덮어쓸 수 있습니다.
@@ -149,6 +164,20 @@ CLI 런은 `<OHLRYN_ROOT>/data`에서 Candle을 읽습니다. 로컬 기본값�
 
 설정 timeframe은 resample하지 않습니다. 일치하는 저장 frame이 있어야 합니다.
 [데이터 준비](guide/data.md)를 참고하세요.
+
+주식 일봉의 원본 date는 거래 세션을 가리킵니다. 실제 장 시작은 체결 가능한
+timestamp이며 종가는 NYSE의 실제 종료 시점(조기 폐장·DST 포함)에 available-at이
+됩니다. 종가 신호는 다음 거래 가능 세션 시가에 체결됩니다. 장 종료 시 확정된
+종가는 마지막 평가 가격을 갱신하지만 그 시점에 새 체결을 만들지 않습니다.
+이미 제출된 보호 주문은 전략의 거래 달력이 닫혀도 상품 시장 달력을 따릅니다.
+일봉의 하루 범위에서만 보호 주문 발동을 확인할 수 있다면 다음 거래 가능
+세션 시가에 시장가로 청산합니다. 일봉만으로 장중 실제 체결 시점은 복원하지
+않습니다.
+
+[혼합 source 예제](../examples/mixed-source-backtest/README.md)는 Binance+US와
+Bybit+US 설정, 합성 candle, 명시적인 USD→USDT 1:1 환율을 포함합니다. 주식
+휴장 중에도 crypto 레그가 진행됩니다. `ohlryn doctor --config ... --data ...`로
+실행 전 유효 source와 FX route를 확인할 수 있습니다.
 
 ## Workspace
 
@@ -172,6 +201,7 @@ JSON Schema는 조합 호환성을 위해 strategy payload를 열어 둡니다. 
 | `id` | 예 | 공백이 아닌 문자열; resolved run에서 ID가 고유해야 함 | **실행 반영.** Allocation·position·cache·artifact·schedule에 쓰는 안정적인 strategy instance 식별자입니다. Resolved-spec preflight가 strategy loading이나 candle I/O 전에 중복을 거부하며 artifact 검증도 방어 검사를 유지합니다 |
 | `class_name` | 예 | 공백이 아닌 문자열 | **실행 반영.** Workspace에서 선택할 정확한 `IStrategy` subclass |
 | `instruments` | 예 | 비어 있지 않은 array. 각 항목은 canonical bare id 문자열이거나 완전한 instrument 객체([Instruments](#instruments) 참고); 중복 id 불가 | **실행 반영.** 이 strategy instance가 거래하는 instrument |
+| `data` | 아니요 | 공백이 아닌 `exchange` 문자열 하나만 담은 object | **실행 반영.** 이 전략의 candle source를 재정의하며 생략 시 최상위 `data.exchange`를 상속합니다 |
 | `timeframe` | 예 | 양의 정수와 `m`, `h`, `d` 중 하나의 조합, 최대 `7d` | **실행 반영.** 배정된 각 instrument에서 요청할 candle frame |
 | `strategy_params` | 아니요 | object 또는 `null`; 생략/`null`이면 class default 사용 | **전략 소유.** 이름은 callable이 아닌 public class attribute여야 하고 값은 default의 넓은 타입과 맞아야 합니다 |
 | `pair_params` | 아니요 | 이 strategy의 instrument ID를 key로 하고 각 값이 object인 object 또는 `null` | **전략 소유.** `strategy_params`와 같은 규칙으로 검사하는 instrument별 override이며 생략/`null`이면 없습니다 |

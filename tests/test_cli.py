@@ -157,6 +157,69 @@ def test_doctor_checks_a_config_without_running_it(
     assert not list(tmp_path.iterdir())
 
 
+def test_doctor_checks_each_strategys_effective_candle_source(
+    tmp_path: Path, capsys, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+
+    config = _walkthrough_config(
+        tmp_path,
+        lambda document: document["strategies"][0].update(data={"exchange": "bybit"}),
+    )
+    bybit = config.parent / "data" / "bybit"
+    bybit.mkdir()
+    shutil.copyfile(
+        config.parent / "data" / "demo-venue" / "DEMO_USDT-1d.feather",
+        bybit / "DEMO_USDT-1d.feather",
+    )
+    monkeypatch.setenv(OHLRYN_ROOT_ENV, str(config.parent))
+
+    assert main(["doctor", "--config", str(config)]) == 0
+
+    out = capsys.readouterr().out
+    assert "bybit/DEMO_USDT-1d.feather" in out
+    assert "demo-venue/futures/DEMOPERP_USDT_USDT-1d-futures.feather" in out
+
+
+@pytest.mark.parametrize("venue", ["binance", "bybit"])
+def test_committed_mixed_source_example_runs_and_doctor_names_fx(
+    venue: str, tmp_path: Path, capsys
+) -> None:
+    example = _EXAMPLES / "mixed-source-backtest"
+    config = example / f"{venue}-us.jsonc"
+    data = example / "data"
+
+    assert main(["doctor", "--config", str(config), "--data", str(data)]) == 0
+    check = capsys.readouterr().out
+    assert "FX USD->USDT: fixed_rate, rate 1" in check
+    assert f"/{venue}/futures/" in check
+    assert "/stocks/us/1d/AAPL.parquet" in check
+
+    assert (
+        main(
+            [
+                "backtest",
+                "--config",
+                str(config),
+                "--data",
+                str(data),
+                "--output",
+                str(tmp_path),
+                "--run-id",
+                f"{venue}-us",
+                "--created-at",
+                "2026-01-08T00:00:00Z",
+                "--no-report",
+            ]
+        )
+        == 0
+    )
+    manifest = json.loads((tmp_path / f"{venue}-us" / "manifest.json").read_text())
+    assert manifest["reporting_currency"] == "USDT"
+    assert manifest["spec"]["account"]["fx_conversion"]["rates"][0]["rate"] == 1
+    assert set(manifest["data_fingerprints"]) == {"AAPL", "BTC/USDT:USDT"}
+
+
 def test_doctor_names_the_candle_file_a_config_points_at_but_does_not_have(
     tmp_path: Path, capsys, monkeypatch: pytest.MonkeyPatch
 ) -> None:

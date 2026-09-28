@@ -39,7 +39,7 @@ Monthly Returns
 | Win Rate | `trade-quality.win_rate` | `net_pnl`이 있는 거래 중 `net_pnl`이 엄격히 양수인 거래의 비율입니다. P&L이 0인 거래는 승리가 아닙니다. |
 | Market In Time | `market_in_time` | 관측한 equity 기간 중 하나 이상의 거래가 열려 있던 시간의 비율입니다. 거래 구간은 관측 기간으로 자르고, 겹친 시간은 한 번만 셉니다. |
 | MDD | `mtm_mdd` | 종가 MTM equity가 그때까지의 종가 MTM 고점에서 가장 깊게 내려간 signed 낙폭입니다. 0 또는 음수입니다. |
-| Trade MDD | `realized_mdd` | 열린 mark를 제거한 banked capital인 `realized_equity`가 자기 고점에서 가장 깊게 내려간 signed 낙폭입니다. 라벨과 달리 개별 거래의 최대 손실이 아닙니다. |
+| Trade MDD | `realized_mdd` | FX 환산을 선언한 런은 기준 통화 `equity` 곡선의 signed 최대 낙폭입니다. 기존 단일 통화 런은 열린 mark를 제거한 `realized_equity`를 사용합니다. 개별 거래의 최대 손실을 뜻하지 않습니다. |
 | Calmar | renderer에서 유도 | 반올림하지 않은 canonical 입력으로 `CAGR / abs(realized_mdd)`를 계산한 뒤 소수 둘째 자리로 반올림합니다. Ohlryn은 의도적으로 **화면의 MDD가 아니라 realized MDD**를 씁니다. realized MDD가 0이거나 unavailable이면 표시하지 않습니다. |
 | Underwater | `max_underwater_days` | 종가 MTM equity 고점에서 그 고점을 회복할 때까지 가장 길게 걸린 시간입니다. 런이 고점 아래에서 끝나면 회복하지 못한 꼬리도 셉니다. |
 | Trades | `generic-summary.trade_count` | 런의 거래 레코드 수입니다. 다른 definition이 모든 레코드를 채점할 수 있는지와 무관합니다. |
@@ -55,7 +55,7 @@ Win Rate를 제외하면 요약은 scalar 0 셀을 그리지 않습니다. `pres
 |---|---|---|---|
 | `mtm_mdd` | 각 종가 mark의 계좌인 `equity` | 종가 mark `equity` | 요약의 `MDD` |
 | `intrabar_mdd` | 각 관측 안에서 공급된 최악 mark인 `min_equity` | 종가 mark `equity` | `drawdown-profile`; 연도 단위 counterpart는 연도별 표의 `L.MDD(%)` |
-| `realized_mdd` | 열린 mark를 모두 제거한 `realized_equity` | `realized_equity` | 요약의 `Trade MDD`; 연도 단위 counterpart는 `T.MDD(%)` |
+| `realized_mdd` | FX 런은 기준 통화 `equity`; 그 외에는 열린 mark를 제거한 `realized_equity` | 고점과 같은 기준 | 요약의 `Trade MDD`; 연도 단위 counterpart는 `T.MDD(%)` |
 
 `intrabar_mdd`는 관측 안에서 계좌가 얼마나 깊게 mark됐는지 답합니다. stop이나 margin
 검사가 볼 수 있는 종류의 수준입니다. `realized_mdd`는 banked capital이 얼마나

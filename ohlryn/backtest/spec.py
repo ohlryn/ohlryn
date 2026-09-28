@@ -93,27 +93,49 @@ class FxRateSpec:
     from_currency: str
     to_currency: str
     series: str
+    max_age_seconds: int = 604800
 
     def __post_init__(self) -> None:
         _require_nonempty_string(self.from_currency, "FX rate from_currency")
         _require_nonempty_string(self.to_currency, "FX rate to_currency")
         _require_nonempty_string(self.series, "FX rate series")
+        if type(self.max_age_seconds) is not int or self.max_age_seconds < 1:
+            raise SpecValidationError("FX rate max_age_seconds must be a positive integer")
         if self.from_currency == self.to_currency:
             raise SpecValidationError("FX rate currencies must differ")
 
 
 @dataclass(frozen=True)
-class FxConversionSpec:
-    """Declaration of external FX inputs; execution is intentionally deferred."""
+class FixedFxRateSpec:
+    """A declared constant conversion into the account's settlement currency."""
 
-    model: str
-    rates: tuple[FxRateSpec, ...]
+    from_currency: str
+    to_currency: str
+    rate: int | float
 
     def __post_init__(self) -> None:
-        if self.model != "external_series":
-            raise SpecValidationError("FX conversion model must be external_series")
+        _require_nonempty_string(self.from_currency, "fixed FX rate from_currency")
+        _require_nonempty_string(self.to_currency, "fixed FX rate to_currency")
+        if self.from_currency == self.to_currency:
+            raise SpecValidationError("fixed FX rate currencies must differ")
+        _require_finite_number(self.rate, "fixed FX rate")
+        if self.rate <= 0:
+            raise SpecValidationError("fixed FX rate must be greater than zero")
+
+
+@dataclass(frozen=True)
+class FxConversionSpec:
+    """Explicit directed conversion routes for one backtest account."""
+
+    model: str
+    rates: tuple[FxRateSpec | FixedFxRateSpec, ...]
+
+    def __post_init__(self) -> None:
+        if self.model not in {"external_series", "fixed_rate"}:
+            raise SpecValidationError("FX conversion model must be external_series or fixed_rate")
         rate_values = _require_sequence(self.rates, "FX conversion rates")
-        rates = tuple(_coerce_fx_rate(rate, "FX conversion rates item") for rate in rate_values)
+        coerce = _coerce_fx_rate if self.model == "external_series" else _coerce_fixed_fx_rate
+        rates = tuple(coerce(rate, "FX conversion rates item") for rate in rate_values)
         routes = [(rate.from_currency, rate.to_currency) for rate in rates]
         if len(routes) != len(set(routes)):
             raise SpecValidationError("FX conversion contains a duplicate currency route")
@@ -683,11 +705,25 @@ def _coerce_fx_rate(value: object, label: str) -> FxRateSpec:
         mapping,
         label,
         required={"from_currency", "to_currency", "series"},
+        optional={"max_age_seconds"},
     )
     return FxRateSpec(
         from_currency=mapping["from_currency"],
         to_currency=mapping["to_currency"],
         series=mapping["series"],
+        max_age_seconds=mapping.get("max_age_seconds", 604800),
+    )
+
+
+def _coerce_fixed_fx_rate(value: object, label: str) -> FixedFxRateSpec:
+    if isinstance(value, FixedFxRateSpec):
+        return value
+    mapping = _require_mapping(value, label)
+    _validate_mapping_fields(mapping, label, required={"from_currency", "to_currency", "rate"})
+    return FixedFxRateSpec(
+        from_currency=mapping["from_currency"],
+        to_currency=mapping["to_currency"],
+        rate=mapping["rate"],
     )
 
 
@@ -699,7 +735,7 @@ def _coerce_fx_conversion(value: object, label: str) -> FxConversionSpec:
     rates = _require_sequence(mapping["rates"], f"{label} rates")
     return FxConversionSpec(
         model=mapping["model"],
-        rates=tuple(_coerce_fx_rate(rate, f"{label} rates item") for rate in rates),
+        rates=tuple(rates),
     )
 
 
@@ -1082,6 +1118,17 @@ def _to_plain(value: object) -> object:
             "from_currency": value.from_currency,
             "to_currency": value.to_currency,
             "series": value.series,
+            **(
+                {"max_age_seconds": value.max_age_seconds}
+                if value.max_age_seconds != 604800
+                else {}
+            ),
+        }
+    if isinstance(value, FixedFxRateSpec):
+        return {
+            "from_currency": value.from_currency,
+            "to_currency": value.to_currency,
+            "rate": value.rate,
         }
     if isinstance(value, InstrumentSpec):
         return {
@@ -1168,6 +1215,7 @@ __all__ = [
     "FundingCostSpec",
     "EventOrderPolicy",
     "ExecutionPolicySpec",
+    "FixedFxRateSpec",
     "FxConversionSpec",
     "FxRateSpec",
     "InstrumentSpec",

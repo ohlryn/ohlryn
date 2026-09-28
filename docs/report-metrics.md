@@ -39,7 +39,7 @@ for the terminal; `ohlryn report` retains the canonical metric precision.
 | Win Rate | `trade-quality.win_rate` | Share of trades with a strictly positive `net_pnl` among trades that carry a net result. A zero-P&L trade is not a win. |
 | Market In Time | `market_in_time` | Share of the observed equity time span covered by at least one open trade. Trade intervals are clipped to that span and overlapping intervals count once. |
 | MDD | `mtm_mdd` | Worst signed decline of close-marked equity from its running close-marked peak. It is zero or negative. |
-| Trade MDD | `realized_mdd` | Worst signed decline of `realized_equity`—banked capital with open marks removed—from its own running peak. Despite the label, this is not the worst individual trade loss. |
+| Trade MDD | `realized_mdd` | For a declared FX conversion, worst signed decline of account-currency `equity` from its running peak. Legacy single-currency runs use `realized_equity`—banked capital with open marks removed. This is not the worst individual trade loss. |
 | Calmar | renderer-derived | `CAGR / abs(realized_mdd)`, computed from the canonical unrounded inputs and then rounded to two decimals. Ohlryn deliberately uses realized MDD here, **not the displayed MDD**. It is omitted when realized MDD is zero or unavailable. |
 | Underwater | `max_underwater_days` | Longest elapsed time from a close-marked equity peak until recovery to that peak. If the run ends below the peak, the unrecovered tail counts. |
 | Trades | `generic-summary.trade_count` | Number of trade records in the run, whether or not every record can be scored by another definition. |
@@ -56,7 +56,7 @@ These metrics use different equity paths, so they can legitimately disagree.
 |---|---|---|---|
 | `mtm_mdd` | `equity`, the account at each close mark | Close-marked `equity` | `MDD` in the summary |
 | `intrabar_mdd` | `min_equity`, the worst supplied mark inside each observation | Close-marked `equity` | Available through `drawdown-profile`; its annual counterpart is `L.MDD(%)` in the yearly table |
-| `realized_mdd` | `realized_equity`, with every open mark removed | `realized_equity` | `Trade MDD` in the summary; its annual counterpart is `T.MDD(%)` |
+| `realized_mdd` | Account `equity` for FX runs; otherwise `realized_equity` with open marks removed | Same as peak basis | `Trade MDD` in the summary; its annual counterpart is `T.MDD(%)` |
 
 `intrabar_mdd` answers how far the account was marked down inside an
 observation—the kind of level a stop or margin check could see.

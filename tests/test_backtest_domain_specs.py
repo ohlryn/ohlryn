@@ -479,8 +479,44 @@ def test_mixed_settlement_currency_requires_an_exact_explicit_fx_route():
     assert spec.account.fx_conversion.rates[0].series == "fx/usd-usdt"
 
 
-@pytest.mark.parametrize("model", ["none", "fixed_rate", "custom"])
-def test_fx_conversion_only_supports_external_series(model):
+def test_fixed_fx_rate_is_explicit_and_changes_spec_identity():
+    from ohlryn.config import load_backtest_spec
+
+    fixed = {
+        "model": "fixed_rate",
+        "rates": [{"from_currency": "USD", "to_currency": "USDT", "rate": 1.0}],
+    }
+    one_to_one = load_backtest_spec(
+        _complete_config(instrument_settlement="USD", fx_conversion=fixed)
+    )
+    fixed["rates"][0]["rate"] = 1.2
+    changed = load_backtest_spec(_complete_config(instrument_settlement="USD", fx_conversion=fixed))
+
+    assert one_to_one.account.fx_conversion.rates[0].rate == 1.0
+    snapshot = one_to_one.snapshot()["account"]["fx_conversion"]
+    assert snapshot["model"] == "fixed_rate"
+    assert dict(snapshot["rates"][0]) == {
+        "from_currency": "USD",
+        "to_currency": "USDT",
+        "rate": 1.0,
+    }
+    assert one_to_one.fingerprint() != changed.fingerprint()
+
+
+@pytest.mark.parametrize("rate", [0, -1, "1", None])
+def test_fixed_fx_rate_requires_a_positive_number(rate):
+    from ohlryn.config import SpecValidationError, load_backtest_spec
+
+    fixed = {
+        "model": "fixed_rate",
+        "rates": [{"from_currency": "USD", "to_currency": "USDT", "rate": rate}],
+    }
+    with pytest.raises(SpecValidationError, match="rate"):
+        load_backtest_spec(_complete_config(instrument_settlement="USD", fx_conversion=fixed))
+
+
+@pytest.mark.parametrize("model", ["none", "custom"])
+def test_fx_conversion_only_supports_declared_models(model):
     from ohlryn.config import SpecValidationError, load_backtest_spec
 
     conversion = {
@@ -494,7 +530,7 @@ def test_fx_conversion_only_supports_external_series(model):
         ],
     }
 
-    with pytest.raises(SpecValidationError, match="external_series"):
+    with pytest.raises(SpecValidationError, match="external_series.*fixed_rate"):
         load_backtest_spec(_complete_config(instrument_settlement="USD", fx_conversion=conversion))
 
 

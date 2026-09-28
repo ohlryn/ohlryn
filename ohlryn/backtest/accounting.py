@@ -32,6 +32,11 @@ class CostEvent:
     application_id: str
     component: CostComponent
     amount: int | float
+    native_amount: int | float | None = None
+    native_currency: str | None = None
+    reporting_currency: str | None = None
+    fx_rate: int | float | None = None
+    fx_available_at: datetime | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -49,6 +54,18 @@ class CostEvent:
             ) from exc
         object.__setattr__(self, "component", component)
         _require_finite_number(self.amount, "cost event amount")
+        if self.native_amount is not None:
+            _require_finite_number(self.native_amount, "cost event native_amount")
+        if self.fx_rate is not None:
+            _require_finite_number(self.fx_rate, "cost event fx_rate")
+            if self.fx_rate <= 0:
+                raise SpecValidationError("cost event fx_rate must be positive")
+        if self.fx_available_at is not None:
+            object.__setattr__(
+                self,
+                "fx_available_at",
+                require_utc_datetime(self.fx_available_at, "cost event fx_available_at"),
+            )
         if component is CostComponent.SLIPPAGE and self.amount < 0:
             raise SpecValidationError("cost event slippage amount must be non-negative")
 
@@ -241,6 +258,11 @@ def _copy_cost_event(event: CostEvent) -> CostEvent:
         application_id=event.application_id,
         component=event.component,
         amount=event.amount,
+        native_amount=event.native_amount,
+        native_currency=event.native_currency,
+        reporting_currency=event.reporting_currency,
+        fx_rate=event.fx_rate,
+        fx_available_at=event.fx_available_at,
     )
 
 

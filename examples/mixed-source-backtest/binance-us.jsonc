@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "account": {
+    "settlement_currency": "USDT",
+    "initial_cash": 1000,
+    "margin": {"policy": "cross", "max_leverage": 2, "short_enabled": false},
+    "fx_conversion": {
+      "model": "fixed_rate",
+      "rates": [{"from_currency": "USD", "to_currency": "USDT", "rate": 1.0}]
+    }
+  },
+  "cost_model": {"commission": 0.001, "slippage": false, "funding": false},
+  "execution_policy": {"event_order": "candle_event_order_v1"},
+  "mark_policy": "position_worst",
+  "liquidation_policy": 0.005,
+  "data": {"exchange": "binance", "start": "2026-01-02T14:00:00Z", "end": "2026-01-07T21:00:00Z"},
+  "workspace": {"source": "external", "path": "workspace"},
+  "strategies": [
+    {
+      "id": "ibs-stock", "class_name": "DailyIbs", "timeframe": "1d",
+      "calendar": "nyse_rth", "capital_weight": 0.5,
+      "data": {"exchange": "us"},
+      "instruments": [{"id": "AAPL", "currency": "AAPL", "settlement_currency": "USD", "type": "spot"}]
+    },
+    {
+      "id": "crypto", "class_name": "CryptoPulse", "timeframe": "1h",
+      "calendar": "always_open", "capital_weight": 0.5,
+      "instruments": [{"id": "BTC/USDT:USDT", "currency": "BTC", "settlement_currency": "USDT", "type": "perpetual"}]
+    }
+  ]
+}

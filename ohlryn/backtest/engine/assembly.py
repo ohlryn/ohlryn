@@ -39,7 +39,11 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from ohlryn.backtest.engine.data import get_data_end_date, get_data_start_date
+from ohlryn.backtest.engine.data import (
+    get_data_end_date,
+    get_data_start_date,
+    resolve_data_file,
+)
 from ohlryn.backtest.engine.loop import Backtester, StrategyRun
 from ohlryn.backtest.engine.market import MarketType
 from ohlryn.backtest.engine.parameters import (
@@ -96,6 +100,7 @@ _OPTIONAL_STRATEGY_FIELDS = frozenset(
         # the strategy because choosing what to trade is the strategy's job, and
         # read here to build the per-pair session map the loop walks.
         "calendar",
+        "data",
         # Stated in the same document and read by a live run rather than here.
         # Accepted rather than refused because one document describes one bot:
         # a simulation that rejected the fields its own deployment needs would
@@ -228,11 +233,6 @@ def build_engine(
     )
 
     account = spec.account
-    if account.fx_conversion is not None:
-        raise EngineAssemblyError(
-            "this runtime converts nothing between currencies; remove the account's "
-            "fx_conversion or settle every instrument in the account's currency"
-        )
     margin = account.margin
     if margin.policy is MarginPolicy.CASH:
         raise EngineAssemblyError(
@@ -262,17 +262,24 @@ def build_engine(
     strategy_runs = [_strategy_run(payload, strategy_types) for payload in payloads]
     _require_permitted_strategies(margin, payloads, strategy_types)
 
+    pair_market_map: dict[str, tuple[MarketType, str]] = {}
+    for run in strategy_runs:
+        source = (run.market_type or market_type, run.exchange or exchange)
+        for pair in run.pairs:
+            previous = pair_market_map.setdefault(pair, source)
+            if previous != source:
+                raise EngineAssemblyError(
+                    f"instrument {pair!r} has conflicting data sources: {previous} and {source}"
+                )
+
     start, end = _run_window(data, strategy_runs, resolved_data_dir, exchange, market_type)
-    # Every instrument takes the calendar of the strategy that trades it. The
-    # engine asks per pair, so reading each declaration here is what makes the
-    # field the document states the field the loop walks -- resolving one
-    # run-wide value instead would silently ignore what a strategy declared.
-    #
-    # Resolved from the whole declaration rather than from its name, because
-    # only the whole declaration can disagree with itself: a document naming
-    # `always_open` while describing a custom weekly calendar in Seoul would
-    # otherwise run around the clock and attest the calendar it described.
-    pair_session_map: dict[str, str] = {}
+    # The raw source follows the market's own session. A strategy may use a
+    # narrower trading calendar, but it cannot make a closed stock exchange
+    # tradable or remove a candle another strategy needs.
+    pair_session_map = {
+        pair: "nyse_rth" if source_market_type is MarketType.STOCK else "always_open"
+        for pair, (source_market_type, _source_exchange) in pair_market_map.items()
+    }
     resolved_runs: list[StrategyRun] = []
     for declaration, run in zip(payloads, strategy_runs, strict=True):
         try:
@@ -286,8 +293,6 @@ def build_engine(
         # and another what is left of the same day -- and each then reads only
         # its own candles.
         resolved_runs.append(replace(run, calendar=calendar_id))
-        for pair in run.pairs:
-            pair_session_map.setdefault(pair, calendar_id)
     strategy_runs = resolved_runs
 
     cost_model = spec.cost_model
@@ -304,6 +309,7 @@ def build_engine(
             data_dir=resolved_data_dir,
             market_type=market_type,
             exchange=exchange,
+            pair_market_map=pair_market_map,
             initial_capital=spec.account.initial_cash,
             commission_rate=_rate(cost_model.commission),
             slippage_rate=_rate(cost_model.slippage),
@@ -317,6 +323,7 @@ def build_engine(
             # engine would otherwise invent per pair on its first fill.
             instruments=spec.instruments,
             settlement_currency=account.settlement_currency,
+            fx_conversion=account.fx_conversion,
             # Netting the marks of one underlying's positions against each other
             # is what the run's mark policy declares, and the only thing this
             # engine varies about marking. Left unpassed, a run declaring netted
@@ -437,6 +444,11 @@ def _strategy_payload(
         value = declared.get(field)
         if value is not None and not isinstance(value, Mapping):
             raise EngineAssemblyError(f"strategy {field} must be an object")
+    source = declared.get("data")
+    if "data" in declared:
+        if not isinstance(source, Mapping) or set(source) != {"exchange"}:
+            raise EngineAssemblyError("strategy data must contain only exchange")
+        _required_text(source, "exchange", "strategy data")
     # The outer field being an object says nothing about what is under each key.
     # An override that is not one reaches the parameter walk as-is and is then
     # refused for whatever that walk happens to make of it -- a string is
@@ -686,6 +698,8 @@ def _strategy_run(
             {key: _plain(value) for key, value in window.items() if key != "source"}
             for window in schedule
         ]
+    source = payload.get("data") or {}
+    source_exchange = source.get("exchange")
     return StrategyRun(
         timeframe=payload["timeframe"],
         pairs=list(payload["instrument_ids"]),
@@ -700,6 +714,10 @@ def _strategy_run(
         pair_params=_plain(payload.get("pair_params") or {}) or None,
         capital_weight=float(payload.get("capital_weight", 1.0)),
         strategy_id=payload["id"],
+        exchange=source_exchange,
+        market_type=(MarketType.STOCK if source_exchange == "us" else MarketType.CRYPTO)
+        if source_exchange is not None
+        else None,
     )
 
 
@@ -748,6 +766,27 @@ def _run_window(
     same specification over a longer store simply runs longer.
     """
 
+    if any(run.exchange is not None for run in strategy_runs):
+        for run in strategy_runs:
+            source_market_type = run.market_type or market_type
+            source_exchange = run.exchange or exchange
+            for pair in run.pairs:
+                candle_file = resolve_data_file(
+                    pair,
+                    run.timeframe,
+                    data_dir=data_dir,
+                    exchange=source_exchange,
+                    market_type=source_market_type,
+                )
+                legacy_stock_file = data_dir / "stocks" / f"{pair}-{run.timeframe}.csv"
+                if not candle_file.is_file() and not (
+                    source_market_type is MarketType.STOCK and legacy_stock_file.is_file()
+                ):
+                    raise EngineAssemblyError(
+                        f"no candle file for strategy {run.strategy_id!r}, instrument {pair!r}: "
+                        f"{candle_file}"
+                    )
+
     stated_start = _moment(data.get("start"), "data start")
     stated_end = _moment(data.get("end"), "data end")
     if stated_start is not None and stated_end is not None:
@@ -755,19 +794,21 @@ def _run_window(
             raise EngineAssemblyError("data start must be before data end")
         return stated_start, stated_end
 
-    pairs_by_timeframe: dict[str, set[str]] = {}
+    pairs_by_source: dict[tuple[str, MarketType, str], set[str]] = {}
     for run in strategy_runs:
-        pairs_by_timeframe.setdefault(run.timeframe, set()).update(run.pairs)
+        source = (run.exchange or exchange, run.market_type or market_type, run.timeframe)
+        pairs_by_source.setdefault(source, set()).update(run.pairs)
     starts, ends = [], []
-    for timeframe, used_pairs in sorted(pairs_by_timeframe.items()):
-        pairs = sorted(used_pairs)
+    for (source_exchange, source_market_type, timeframe), pairs in sorted(pairs_by_source.items()):
         located = {
             "data_dir": data_dir,
-            "exchange": exchange,
-            "market_type": market_type,
+            "exchange": source_exchange,
+            "market_type": source_market_type,
         }
-        first = get_data_start_date(pairs, timeframe, **located)
-        last = get_data_end_date(pairs, timeframe, delisted_after=_DELISTED_AFTER, **located)
+        first = get_data_start_date(sorted(pairs), timeframe, **located)
+        last = get_data_end_date(
+            sorted(pairs), timeframe, delisted_after=_DELISTED_AFTER, **located
+        )
         if first is not None:
             starts.append(first)
         if last is not None:
@@ -777,18 +818,19 @@ def _run_window(
             "no candle file was found for this run, so its window cannot be read "
             "from the data; state data start and end, or point data dir elsewhere"
         )
-    # Both ends narrow across timeframes, but the two helpers do not narrow the
-    # same way across pairs, and this cannot make them. `get_data_end_date` is
-    # the earliest end any still-listed pair has, for the reason it documents:
-    # past it a pair that is only behind would read as delisted and be closed
-    # out. A pair delisted long before does not bound it -- a universe that
-    # lists one would otherwise end the whole run at the first delisting -- and
-    # the loop closes that pair out at its last price (`pair_inactive`).
-    # `get_data_start_date` is the opposite -- the earliest start *any* pair
-    # has -- so a derived window can still begin before some pair has data.
-    # State the window to close that.
-    start = stated_start if stated_start is not None else max(starts)
-    end = stated_end if stated_end is not None else min(ends)
+    # Independent markets do not close together. A stock file ending on Friday
+    # must not truncate a 24/7 crypto strategy on Saturday. Preserve the
+    # historical intersection across timeframes for a single source; a
+    # mixed-source run walks the union and each instrument's own valid candles
+    # gate its trades. Within a source, a long-delisted pair does not shorten
+    # the window; get_data_end_date handles that distinction.
+    mixed_sources = len({(venue, kind) for venue, kind, _tf in pairs_by_source}) > 1
+    start = (
+        stated_start
+        if stated_start is not None
+        else (min(starts) if mixed_sources else max(starts))
+    )
+    end = stated_end if stated_end is not None else (max(ends) if mixed_sources else min(ends))
     if start >= end:
         raise EngineAssemblyError("data start must be before data end")
     return start, end

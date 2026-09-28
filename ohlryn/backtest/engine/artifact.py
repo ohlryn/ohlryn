@@ -149,15 +149,12 @@ def publish_engine_run(
         run_id=run_id,
         created_at=created_at,
     )
+    report = _report(artifact.manifest, engine, engine.repository.trades)
     try:
         artifact_path = LocalRunArtifactStore(output_root).write(artifact)
     except (OSError, SpecValidationError, RuntimeError) as exc:
         raise EngineArtifactError(f"could not publish run artifact: {exc}") from exc
-    return EngineRunPublication(
-        artifact,
-        artifact_path,
-        _report(artifact.manifest, engine, engine.repository.trades),
-    )
+    return EngineRunPublication(artifact, artifact_path, report)
 
 
 def build_engine_artifact(
@@ -186,11 +183,11 @@ def build_engine_artifact(
     try:
         artifact = RunArtifact(
             manifest,
-            trades=ArtifactDataset.present(_trade_records(resolved_run_id, trades)),
+            trades=ArtifactDataset.present(_trade_records(resolved_run_id, trades, engine)),
             equity=_equity_columns(engine.executor.equity_curve),
             costs=ArtifactDataset.present(_cost_records(resolved_run_id, engine, trades)),
             liquidations=ArtifactDataset.present(_liquidation_records(resolved_run_id, trades)),
-            orders=ArtifactDataset.present(_order_records(resolved_run_id, trades)),
+            orders=ArtifactDataset.present(_order_records(resolved_run_id, trades, engine)),
         )
     except SpecValidationError as exc:
         # The canonical record vocabulary is narrower than what the engine holds
@@ -198,6 +195,8 @@ def build_engine_artifact(
         # run can produce observations it refuses. That is a publishing failure
         # rather than a foreign error escaping this call.
         raise EngineArtifactError(f"the run cannot be recorded canonically: {exc}") from exc
+    if engine.fx_book is not None:
+        _report(manifest, engine, trades)
     return artifact
 
 
@@ -231,12 +230,13 @@ def project_engine_run(
         ReportSourceIdentity.unpublished(
             run_id,
             reporting_currency=cast(AccountSpec, spec.account).settlement_currency,
+            account_trade_mdd=spec.account.fx_conversion is not None,
         ),
-        trades=cast("list[Any]", _trade_records(run_id, trades)),
+        trades=cast("list[Any]", _trade_records(run_id, trades, engine)),
         equity=_report_equity(engine.executor.equity_curve),
         costs=cast("list[Any]", _cost_records(run_id, engine, trades)),
         liquidations=cast("list[Any]", _liquidation_records(run_id, trades)),
-        orders=cast("list[Any]", _order_records(run_id, trades)),
+        orders=cast("list[Any]", _order_records(run_id, trades, engine)),
     )
 
 
@@ -333,6 +333,12 @@ def _require_same_configuration(spec: BacktestSpec, engine: Backtester) -> None:
                 raise EngineArtifactError(
                     f"instrument {instrument.id} {field} differs from the run"
                 )
+
+    if spec.account.fx_conversion is not None or engine.executor._fx_conversion is not None:
+        if spec.account.settlement_currency != engine.executor.settlement_currency:
+            raise EngineArtifactError("stated account settlement currency differs from the run")
+        if spec.account.fx_conversion != engine.executor._fx_conversion:
+            raise EngineArtifactError("stated account FX conversion differs from the run")
 
     for label, stated, executed in (
         ("account initial_cash", spec.account.initial_cash, engine.executor.initial_capital),
@@ -661,6 +667,14 @@ def _series_fingerprints(engine: Backtester) -> dict[str, str]:
 
     fingerprints: dict[str, str] = {}
     for key, frame in sorted(engine.data_provider.dataframes.items(), key=_sortable_key):
+        if len(key) != 2 or key[0] in engine.pairs or frame.empty:
+            continue
+        pair, timeframe = key
+        market_type, exchange = engine.data_provider.pair_market_map[pair]
+        fingerprints[
+            f"aux:{market_type.value}:{exchange}:{pair}:{format_timeframe(parse_timeframe(timeframe))}"
+        ] = _frame_fingerprint(engine, pair, timeframe, frame)
+    for key, frame in sorted(engine.data_provider.dataframes.items(), key=_sortable_key):
         if len(key) != 3:
             continue
         pair, timeframe, suffix = key
@@ -684,6 +698,8 @@ def _series_fingerprints(engine: Backtester) -> dict[str, str]:
                 f"cannot attest the {kind} series the run read for {pair}: {exc}"
             ) from exc
         fingerprints[f"{pair}:{kind}:{format_timeframe(duration)}"] = series.fingerprint()
+    if engine.fx_book is not None:
+        fingerprints.update(engine.fx_book.fingerprints)
     return fingerprints
 
 
@@ -776,9 +792,61 @@ def _ordered_trades(trades: Sequence[Trade]) -> list[Trade]:
     return sorted(trades, key=lambda held: held.entry_date)
 
 
-def _trade_records(run_id: str, trades: Sequence[Trade]) -> list[dict[str, Any]]:
+def _account_position_id(trade: Trade) -> str:
+    position_id = trade.custom_data.get("_account_position_id")
+    if type(position_id) is not str:
+        raise EngineArtifactError(f"FX trade {trade.pair} has no account position receipt")
+    return position_id
+
+
+def _allocated_net_pnl(
+    fills: Sequence[Any], position_id: str, funding: float
+) -> tuple[float, float]:
+    """Allocate entry fees to closed and still-open units of one position."""
+    quantity = 0.0
+    remaining_entry_fee = 0.0
+    realized_net = -funding
+    for fill in fills:
+        if fill.position_id != position_id:
+            continue
+        if fill.effect in {PositionEffect.OPEN, PositionEffect.ADD}:
+            quantity += float(fill.quantity)
+            remaining_entry_fee += float(fill.commission)
+            continue
+        if quantity <= 0 or fill.quantity > quantity + 1e-9:
+            raise EngineArtifactError(f"FX trade {position_id} has inconsistent fill quantity")
+        fee_share = remaining_entry_fee * min(1.0, float(fill.quantity) / quantity)
+        remaining_entry_fee -= fee_share
+        quantity -= float(fill.quantity)
+        realized_net += float(fill.realized_pnl) - fee_share - float(fill.commission)
+    return realized_net, remaining_entry_fee
+
+
+def _trade_records(
+    run_id: str, trades: Sequence[Trade], engine: Backtester | None = None
+) -> list[dict[str, Any]]:
     """Project the run's positions into the canonical trade dataset."""
 
+    fx = engine is not None and engine.fx_book is not None
+    snapshot = engine.executor._ledger.snapshot() if fx else None
+    closed = {item.position_id: item for item in snapshot.trades} if snapshot else {}
+    open_positions = (
+        {item.position_id: item for item in snapshot.open_positions} if snapshot else {}
+    )
+    funding = {}
+    if snapshot:
+        for event in snapshot.costs.events:
+            if event.component is CostComponent.FUNDING:
+                position_id = event.application_id.split(":funding:", 1)[0]
+                funding[position_id] = funding.get(position_id, 0) + event.amount
+    open_unrealized = (
+        engine.executor._ledger.unrealized_by_position(
+            engine.executor._account_marks(engine.executor._current_prices),
+            engine.executor._current_time,
+        )
+        if fx and engine is not None
+        else {}
+    )
     records: list[dict[str, Any]] = []
     for index, trade in enumerate(_ordered_trades(trades)):
         entered = sum(
@@ -817,6 +885,45 @@ def _trade_records(run_id: str, trades: Sequence[Trade]) -> list[dict[str, Any]]
             "gross_pnl": _number(trade.pnl),
             "net_pnl": _number(trade.pnl - trade.fees - trade.funding_fee),
         }
+        if fx:
+            assert engine is not None
+            position_id = _account_position_id(trade)
+            closed_receipt = closed.get(position_id)
+            open_receipt = open_positions.get(position_id)
+            if closed_receipt is None and open_receipt is None:
+                raise EngineArtifactError(f"FX trade {trade.pair} has no ledger receipt")
+            native_gross = record["gross_pnl"]
+            native_net = record["net_pnl"]
+            if closed_receipt is not None:
+                gross = closed_receipt.gross_pnl
+                net = closed_receipt.net_pnl - funding.get(position_id, 0)
+            else:
+                assert open_receipt is not None
+                gross = open_receipt.realized_pnl
+                net = (
+                    gross
+                    - open_receipt.entry_commission
+                    - open_receipt.reduce_commission
+                    - funding.get(position_id, 0)
+                )
+            assert snapshot is not None
+            realized_net, remaining_entry_fee = _allocated_net_pnl(
+                snapshot.fills, position_id, funding.get(position_id, 0)
+            )
+            record.update(
+                {
+                    "gross_pnl": _number(gross),
+                    "net_pnl": _number(net),
+                    "realized_net_pnl": _number(realized_net),
+                    "unrealized_net_pnl": _number(
+                        open_unrealized.get(position_id, 0) - remaining_entry_fee
+                    ),
+                    "native_gross_pnl": native_gross,
+                    "native_net_pnl": native_net,
+                    "native_currency": engine.executor.instrument(trade.pair).settlement_currency,
+                    "reporting_currency": engine.executor.settlement_currency,
+                }
+            )
         if trade.exit_date is not None:
             record["exit_time"] = _timestamp(trade.exit_date)
         if not trade.is_open:
@@ -837,7 +944,9 @@ _ORDER_EFFECTS = {
 }
 
 
-def _order_records(run_id: str, trades: Sequence[Trade]) -> list[dict[str, Any]]:
+def _order_records(
+    run_id: str, trades: Sequence[Trade], engine: Backtester | None = None
+) -> list[dict[str, Any]]:
     """Project every fill the run executed into the canonical order dataset.
 
     The trade dataset states a round trip, which is enough to say what a
@@ -857,6 +966,24 @@ def _order_records(run_id: str, trades: Sequence[Trade]) -> list[dict[str, Any]]
     position happened to close.
     """
 
+    fx = engine is not None and engine.fx_book is not None
+    account_fills: dict[int, Any] = {}
+    if fx:
+        assert engine is not None
+        by_position: dict[str, list[Any]] = {}
+        for fill in engine.executor._ledger.snapshot().fills:
+            by_position.setdefault(fill.position_id, []).append(fill)
+        for trade in trades:
+            orders = [order for order in trade.orders if order.is_filled]
+            receipts = by_position.get(_account_position_id(trade), [])
+            if len(orders) != len(receipts):
+                raise EngineArtifactError(f"FX order receipts do not match {trade.pair}")
+            for order, receipt in zip(orders, receipts, strict=True):
+                if order.position_effect is not receipt.effect:
+                    raise EngineArtifactError(
+                        f"FX order effect differs from ledger for {trade.pair}"
+                    )
+                account_fills[id(order)] = receipt
     fills: list[tuple[datetime, str, str, Order]] = []
     for index, trade in enumerate(_ordered_trades(trades)):
         trade_id = _trade_id(run_id, index)
@@ -877,7 +1004,33 @@ def _order_records(run_id: str, trades: Sequence[Trade]) -> list[dict[str, Any]]
             "requested_price": _number(order.price),
             "fill_price": _number(order.avg_price),
             "quantity": _number(order.amount),
-            "realized_pnl": _number(order.realized_pnl),
+            "realized_pnl": _number(
+                account_fills[id(order)].realized_pnl if fx else order.realized_pnl
+            ),
+            **(
+                {
+                    "native_realized_pnl": _number(order.realized_pnl),
+                    "native_notional": _number(account_fills[id(order)].native_execution_notional),
+                    "account_notional": _number(account_fills[id(order)].execution_notional),
+                    "native_commission": _number(account_fills[id(order)].native_commission),
+                    "account_commission": _number(account_fills[id(order)].commission),
+                    "fx_rate": _number(account_fills[id(order)].fx_rate),
+                    "fx_available_at": (
+                        _timestamp(account_fills[id(order)].fx_available_at)
+                        if account_fills[id(order)].fx_available_at is not None
+                        else None
+                    ),
+                    "fx_observed_at": (
+                        _timestamp(account_fills[id(order)].fx_observed_at)
+                        if account_fills[id(order)].fx_observed_at is not None
+                        else None
+                    ),
+                    "native_currency": engine.executor.instrument(order.symbol).settlement_currency,
+                    "reporting_currency": engine.executor.settlement_currency,
+                }
+                if fx and engine is not None
+                else {}
+            ),
         }
         for index, (moment, _key, trade_id, order) in enumerate(fills)
     ]
@@ -1008,6 +1161,31 @@ def _cost_records(
     exactly the ones the positions accumulated.
     """
 
+    if engine.fx_book is not None:
+        events = sorted(
+            engine.executor.recorded_cost_events(),
+            key=lambda event: (event.timestamp, event.application_id),
+        )
+        return [
+            {
+                "event_id": _event_id(run_id, "cost", index),
+                "timestamp": _timestamp(event.timestamp),
+                "component": event.component.value,
+                "amount": _number(event.amount),
+                "native_amount": _number(
+                    event.native_amount if event.native_amount is not None else event.amount
+                ),
+                "native_currency": event.native_currency or engine.executor.settlement_currency,
+                "reporting_currency": engine.executor.settlement_currency,
+                "fx_rate": _number(event.fx_rate if event.fx_rate is not None else 1),
+                "fx_available_at": (
+                    _timestamp(event.fx_available_at) if event.fx_available_at is not None else None
+                ),
+                "account_application_id": event.application_id,
+            }
+            for index, event in enumerate(events)
+        ]
+
     applications: list[tuple[datetime, str, str, float]] = []
     for trade in trades:
         for order in trade.orders:
@@ -1107,6 +1285,80 @@ def _report(
     """
 
     final_cash = _number(engine.executor.current_capital)
+    if engine.fx_book is not None:
+        trade_records = _trade_records(manifest.run_id, trades, engine)
+        last_row = engine.executor.equity_curve[-1] if engine.executor.equity_curve else None
+        final_equity = (
+            _number(last_row["equity"])
+            if last_row is not None
+            else _number(manifest.spec.account.initial_cash)
+        )
+        strategy_contributions: dict[str, float] = {}
+        for trade, record in zip(_ordered_trades(trades), trade_records, strict=True):
+            strategy_id = trade.strategy_id or "unassigned"
+            contribution = record["realized_net_pnl"] + record["unrealized_net_pnl"]
+            strategy_contributions[strategy_id] = (
+                strategy_contributions.get(strategy_id, 0) + contribution
+            )
+        account_delta = final_equity - manifest.spec.account.initial_cash
+        owned_position_ids = {_account_position_id(trade) for trade in trades}
+        direct_costs = sum(
+            event.amount
+            for event in engine.executor.recorded_cost_events()
+            if not any(
+                event.application_id.startswith(f"{position_id}:")
+                for position_id in owned_position_ids
+            )
+        )
+        account_direct_adjustments = engine.executor._external_cash_delta - direct_costs
+        reconciliation_delta = (
+            account_delta - sum(strategy_contributions.values()) - account_direct_adjustments
+        )
+        if abs(reconciliation_delta) > 1e-7:
+            raise EngineArtifactError(
+                f"FX account change does not reconcile with strategy trades and "
+                f"direct adjustments: {reconciliation_delta:g} "
+                f"{manifest.spec.account.settlement_currency}"
+            )
+        equity_path = [_number(row["equity"]) for row in engine.executor.equity_curve]
+        running_peak = float("-inf")
+        trade_mdd = 0.0
+        for value in equity_path:
+            running_peak = max(running_peak, value)
+            if running_peak > 0:
+                trade_mdd = min(trade_mdd, (value / running_peak - 1) * 100)
+        costs = engine.executor.recorded_cost_events()
+        commission = sum(
+            event.amount for event in costs if event.component is CostComponent.COMMISSION
+        )
+        slippage = sum(event.amount for event in costs if event.component is CostComponent.SLIPPAGE)
+        funding = sum(event.amount for event in costs if event.component is CostComponent.FUNDING)
+        gross = sum(record["gross_pnl"] for record in trade_records)
+        return {
+            "run_id": manifest.run_id,
+            "status": "account_stopped" if final_cash == 0 else "completed",
+            "trade_count": len(trades),
+            "initial_cash": _number(manifest.spec.account.initial_cash),
+            "final_cash": final_cash,
+            "final_equity": final_equity,
+            "return_pct": _number(
+                (final_equity / manifest.spec.account.initial_cash - 1) * 100
+                if manifest.spec.account.initial_cash > 0
+                else 0
+            ),
+            "trade_mdd": _number(trade_mdd),
+            "strategy_contributions": {
+                key: _number(value) for key, value in sorted(strategy_contributions.items())
+            },
+            "account_direct_adjustments": _number(account_direct_adjustments),
+            "reconciliation_delta": _number(reconciliation_delta),
+            "gross_profit": _number(gross),
+            "commission_total": _number(commission),
+            "slippage_total": _number(slippage),
+            "funding_total": _number(funding),
+            "net_profit": _number(account_delta),
+            "realized_net_profit": _number(gross - commission - funding),
+        }
     return {
         "run_id": manifest.run_id,
         # The loop wipes a cross-margined account by assigning exactly zero when

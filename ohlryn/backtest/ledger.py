@@ -39,10 +39,13 @@ from ohlryn.backtest.accounting import (
     calculate_fill_cost,
     calculate_funding_cost,
 )
+from ohlryn.backtest.fx import FxQuote, FxRateBook
 from ohlryn.backtest.spec import (
     AccountSpec,
     CostModelSpec,
+    FxConversionSpec,
     InstrumentSpec,
+    InstrumentType,
     MarginPolicy,
     MarginSpec,
 )
@@ -66,6 +69,14 @@ class FillEvent:
     commission: int | float
     slippage: int | float
     cash_delta: int | float
+    native_execution_notional: int | float | None = None
+    native_commission: int | float | None = None
+    native_slippage: int | float | None = None
+    fx_rate: int | float = 1
+    fx_available_at: datetime | None = None
+    fx_observed_at: datetime | None = None
+    realized_pnl: int | float = 0
+    native_realized_pnl: int | float = 0
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -121,6 +132,7 @@ class PositionState:
     take_profit: int | float | None = None
     leverage: int | float = 1
     margin: int | float = 0
+    account_basis: int | float = 0
     adjustment_count: int = 0
     realized_pnl: int | float = 0
     reduce_commission: int | float = 0
@@ -221,17 +233,23 @@ class AccountLedger:
         account: AccountSpec,
         instruments: Sequence[InstrumentSpec],
         cost_model: CostModelSpec,
+        fx_book: FxRateBook | None = None,
     ) -> None:
         if type(account) is not AccountSpec:
             raise SpecValidationError("account ledger account must be an exact AccountSpec")
         if type(cost_model) is not CostModelSpec:
             raise SpecValidationError("account ledger cost_model must be an exact CostModelSpec")
         margin = cast(MarginSpec, account.margin)
+        fx_conversion = cast(FxConversionSpec | None, account.fx_conversion)
         if margin.policy is MarginPolicy.CASH and margin.max_leverage != 1:
             raise SpecValidationError("cash account ledger requires max_leverage exactly 1")
-        if account.fx_conversion is not None:
+        if (
+            fx_conversion is not None
+            and fx_conversion.model == "external_series"
+            and fx_book is None
+        ):
             raise SpecValidationError(
-                "external FX conversion application is unsupported by the account ledger"
+                "external FX conversion requires a loaded point-in-time rate book"
             )
         if cost_model.funding.enabled and margin.policy is MarginPolicy.CASH:
             raise SpecValidationError(
@@ -239,6 +257,13 @@ class AccountLedger:
                 "enabled funding requires isolated margin"
             )
         self._account = account
+        self._fx_book = fx_book or (
+            FxRateBook(fx_conversion) if fx_conversion is not None else None
+        )
+        self._declared_fx_routes = {
+            (rate.from_currency, rate.to_currency)
+            for rate in (fx_conversion.rates if fx_conversion else ())
+        }
         self._margin = margin
         self._instruments: dict[str, InstrumentSpec] = {}
         for value in _require_sequence(instruments, "account ledger instruments"):
@@ -270,13 +295,76 @@ class AccountLedger:
             )
         if instrument.id in self._instruments:
             raise SpecValidationError(f"duplicate account ledger instrument id: {instrument.id}")
-        if instrument.settlement_currency != self._account.settlement_currency:
+        if (
+            instrument.settlement_currency != self._account.settlement_currency
+            and (instrument.settlement_currency, self._account.settlement_currency)
+            not in self._declared_fx_routes
+        ):
             raise SpecValidationError(
                 "account ledger requires a single settlement currency; instrument "
                 f"{instrument.id} settles in {instrument.settlement_currency}, account in "
                 f"{self._account.settlement_currency}"
             )
         self._instruments[instrument.id] = instrument
+
+    def _fx_quote(self, instrument: InstrumentSpec, timestamp: datetime) -> FxQuote:
+        if instrument.settlement_currency == self._account.settlement_currency:
+            return FxQuote(1.0, None, None)
+        assert self._fx_book is not None
+        return self._fx_book.quote(
+            instrument.settlement_currency, self._account.settlement_currency, timestamp
+        )
+
+    def fx_rate_for(self, instrument_id: str, timestamp: datetime) -> int | float:
+        """Return the account-unit multiplier for an instrument's native settlement."""
+        return self._fx_quote(self._require_instrument(instrument_id), timestamp).rate
+
+    def values(
+        self, marks: Mapping[str, int | float], timestamp: datetime
+    ) -> tuple[int | float, int | float]:
+        """Value open positions without appending an equity event."""
+        equity, _position_value, unrealized_pnl = self._evaluate_marks(marks, "marks", timestamp)
+        return equity, unrealized_pnl
+
+    def unrealized_by_position(
+        self, marks: Mapping[str, int | float], timestamp: datetime
+    ) -> dict[str, int | float]:
+        """Value each open position in account units at one available FX instant."""
+        self._evaluate_marks(marks, "marks", timestamp)
+        result: dict[str, int | float] = {}
+        for position in self._open.values():
+            instrument = self._instruments[position.instrument_id]
+            rate = self._fx_quote(instrument, timestamp).rate
+            mark = marks[position.instrument_id]
+            if self._cash_spot(instrument):
+                result[position.position_id] = (
+                    position.quantity * mark * instrument.contract_size * rate
+                    - position.account_basis
+                )
+            else:
+                result[position.position_id] = (
+                    (mark - position.entry_execution_price)
+                    * position.quantity
+                    * instrument.contract_size
+                    * position.side.value
+                    * rate
+                )
+        return result
+
+    def _cash_spot(self, instrument: InstrumentSpec) -> bool:
+        return instrument.instrument_type is InstrumentType.SPOT and (
+            self._account.fx_conversion is not None
+            or instrument.settlement_currency != self._account.settlement_currency
+        )
+
+    def _account_fill(self, native: FillCost, rate: int | float) -> FillCost:
+        return FillCost(
+            reference_price=native.reference_price,
+            execution_price=native.execution_price,
+            execution_notional=native.execution_notional * rate,
+            commission=native.commission * rate,
+            slippage=native.slippage * rate,
+        )
 
     def open_position(
         self,
@@ -315,6 +403,8 @@ class AccountLedger:
         if type(side) is not PositionSide:
             raise SpecValidationError("ledger side must be exact PositionSide")
         if side is PositionSide.SHORT:
+            if self._cash_spot(instrument):
+                raise SpecValidationError("converted spot cash accounting rejects short entry")
             # A naked short needs margin-style accounting, which a cash account
             # does not have, so it is rejected before the permission is read.
             if self._margin.policy is MarginPolicy.CASH:
@@ -329,7 +419,7 @@ class AccountLedger:
                 "funding application is unsupported by the cash account ledger; "
                 "enabled funding requires isolated margin"
             )
-        fill_cost = calculate_fill_cost(
+        native_fill_cost = calculate_fill_cost(
             selected_cost_model,
             reference_price=reference_price,
             quantity=quantity,
@@ -337,7 +427,16 @@ class AccountLedger:
             side=side,
             effect=PositionEffect.OPEN,
         )
-        margin, cash_delta = self._reserve_for_fill(fill_cost, leverage)
+        fx_quote = self._fx_quote(instrument, timestamp)
+        fx_rate = fx_quote.rate
+        fill_cost = self._account_fill(native_fill_cost, fx_rate)
+        if self._cash_spot(instrument):
+            margin = 0.0
+            cash_delta = -(fill_cost.execution_notional + fill_cost.commission)
+            if -cash_delta > self._cash - self._used_margin():
+                raise SpecValidationError("insufficient free cash for converted spot purchase")
+        else:
+            margin, cash_delta = self._reserve_for_fill(fill_cost, leverage)
         fill = FillEvent(
             timestamp=timestamp,
             signal_time=signal_time,
@@ -352,6 +451,12 @@ class AccountLedger:
             commission=fill_cost.commission,
             slippage=fill_cost.slippage,
             cash_delta=cash_delta,
+            native_execution_notional=native_fill_cost.execution_notional,
+            native_commission=native_fill_cost.commission,
+            native_slippage=native_fill_cost.slippage,
+            fx_rate=fx_rate,
+            fx_available_at=fx_quote.available_at,
+            fx_observed_at=fx_quote.observed_at,
         )
         self._record_fill_costs(fill, stage="entry")
         self._cash = self._cash + fill.cash_delta
@@ -370,6 +475,7 @@ class AccountLedger:
             take_profit=take_profit,
             leverage=leverage,
             margin=margin,
+            account_basis=fill_cost.execution_notional if self._cash_spot(instrument) else 0,
         )
         self._position_cost_models[position_id] = selected_cost_model
         self._fills.append(fill)
@@ -401,7 +507,7 @@ class AccountLedger:
         if position is None:
             raise SpecValidationError(f"unknown open ledger position_id: {position_id}")
         instrument = self._instruments[position.instrument_id]
-        fill_cost = calculate_fill_cost(
+        native_fill_cost = calculate_fill_cost(
             self._position_cost_models[position_id],
             reference_price=reference_price,
             quantity=quantity,
@@ -409,7 +515,16 @@ class AccountLedger:
             side=position.side,
             effect=PositionEffect.ADD,
         )
-        margin, cash_delta = self._reserve_for_fill(fill_cost, position.leverage)
+        fx_quote = self._fx_quote(instrument, timestamp)
+        fx_rate = fx_quote.rate
+        fill_cost = self._account_fill(native_fill_cost, fx_rate)
+        if self._cash_spot(instrument):
+            margin = 0.0
+            cash_delta = -(fill_cost.execution_notional + fill_cost.commission)
+            if -cash_delta > self._cash - self._used_margin():
+                raise SpecValidationError("insufficient free cash for converted spot purchase")
+        else:
+            margin, cash_delta = self._reserve_for_fill(fill_cost, position.leverage)
         fill = FillEvent(
             timestamp=timestamp,
             signal_time=signal_time,
@@ -424,6 +539,12 @@ class AccountLedger:
             commission=fill_cost.commission,
             slippage=fill_cost.slippage,
             cash_delta=cash_delta,
+            native_execution_notional=native_fill_cost.execution_notional,
+            native_commission=native_fill_cost.commission,
+            native_slippage=native_fill_cost.slippage,
+            fx_rate=fx_rate,
+            fx_available_at=fx_quote.available_at,
+            fx_observed_at=fx_quote.observed_at,
         )
         total_quantity = _require_finite_number(
             position.quantity + quantity, "ledger position quantity"
@@ -460,6 +581,8 @@ class AccountLedger:
             take_profit=position.take_profit,
             leverage=position.leverage,
             margin=position.margin + margin,
+            account_basis=position.account_basis
+            + (fill_cost.execution_notional if self._cash_spot(instrument) else 0),
             adjustment_count=adjustment_count,
             realized_pnl=position.realized_pnl,
             reduce_commission=position.reduce_commission,
@@ -501,7 +624,7 @@ class AccountLedger:
                 "a full close is owned by close_position"
             )
         instrument = self._instruments[position.instrument_id]
-        fill_cost = calculate_fill_cost(
+        native_fill_cost = calculate_fill_cost(
             self._position_cost_models[position_id],
             reference_price=reference_price,
             quantity=quantity,
@@ -509,14 +632,21 @@ class AccountLedger:
             side=position.side,
             effect=PositionEffect.REDUCE,
         )
+        fx_quote = self._fx_quote(instrument, timestamp)
+        fx_rate = fx_quote.rate
+        fill_cost = self._account_fill(native_fill_cost, fx_rate)
+        released_basis = position.account_basis * (quantity / position.quantity)
         realized = (
-            (fill_cost.execution_price - position.entry_execution_price)
+            fill_cost.execution_notional - released_basis
+            if self._cash_spot(instrument)
+            else (fill_cost.execution_price - position.entry_execution_price)
             * quantity
             * instrument.contract_size
             * position.side.value
+            * fx_rate
         )
         _require_finite_number(realized, "ledger reduce realized_pnl")
-        if self._margin.policy is MarginPolicy.CASH:
+        if self._margin.policy is MarginPolicy.CASH or self._cash_spot(instrument):
             cash_delta = fill_cost.execution_notional - fill_cost.commission
         else:
             cash_delta = realized - fill_cost.commission
@@ -537,6 +667,19 @@ class AccountLedger:
             commission=fill_cost.commission,
             slippage=fill_cost.slippage,
             cash_delta=cash_delta,
+            native_execution_notional=native_fill_cost.execution_notional,
+            native_commission=native_fill_cost.commission,
+            native_slippage=native_fill_cost.slippage,
+            fx_rate=fx_rate,
+            fx_available_at=fx_quote.available_at,
+            fx_observed_at=fx_quote.observed_at,
+            realized_pnl=realized,
+            native_realized_pnl=(
+                (native_fill_cost.execution_price - position.entry_execution_price)
+                * quantity
+                * instrument.contract_size
+                * position.side.value
+            ),
         )
         reduce_count = position.reduce_count + 1
         self._record_fill_costs(fill, stage=f"reduce-{reduce_count}")
@@ -556,6 +699,7 @@ class AccountLedger:
             take_profit=position.take_profit,
             leverage=position.leverage,
             margin=position.margin - released_margin,
+            account_basis=position.account_basis - released_basis,
             adjustment_count=position.adjustment_count,
             realized_pnl=position.realized_pnl + realized,
             reduce_commission=position.reduce_commission + fill.commission,
@@ -584,7 +728,7 @@ class AccountLedger:
         if position is None:
             raise SpecValidationError(f"unknown open ledger position_id: {position_id}")
         instrument = self._instruments[position.instrument_id]
-        fill_cost = calculate_fill_cost(
+        native_fill_cost = calculate_fill_cost(
             self._position_cost_models[position_id],
             reference_price=reference_price,
             quantity=position.quantity,
@@ -592,11 +736,17 @@ class AccountLedger:
             side=position.side,
             effect=PositionEffect.CLOSE,
         )
+        fx_quote = self._fx_quote(instrument, timestamp)
+        fx_rate = fx_quote.rate
+        fill_cost = self._account_fill(native_fill_cost, fx_rate)
         final_leg_pnl = (
-            (fill_cost.execution_price - position.entry_execution_price)
+            fill_cost.execution_notional - position.account_basis
+            if self._cash_spot(instrument)
+            else (fill_cost.execution_price - position.entry_execution_price)
             * position.quantity
             * instrument.contract_size
             * position.side.value
+            * fx_rate
         )
         _require_finite_number(final_leg_pnl, "ledger trade final leg pnl")
         # Partial reductions already realized part of the round trip; the
@@ -604,7 +754,7 @@ class AccountLedger:
         # settles only the final leg.
         gross_pnl = final_leg_pnl + position.realized_pnl
         _require_finite_number(gross_pnl, "ledger trade gross_pnl")
-        if self._margin.policy is MarginPolicy.CASH:
+        if self._margin.policy is MarginPolicy.CASH or self._cash_spot(instrument):
             cash_delta = fill_cost.execution_notional - fill_cost.commission
         else:
             cash_delta = final_leg_pnl - fill_cost.commission
@@ -623,6 +773,19 @@ class AccountLedger:
             commission=fill_cost.commission,
             slippage=fill_cost.slippage,
             cash_delta=cash_delta,
+            native_execution_notional=native_fill_cost.execution_notional,
+            native_commission=native_fill_cost.commission,
+            native_slippage=native_fill_cost.slippage,
+            fx_rate=fx_rate,
+            fx_available_at=fx_quote.available_at,
+            fx_observed_at=fx_quote.observed_at,
+            realized_pnl=final_leg_pnl,
+            native_realized_pnl=(
+                (native_fill_cost.execution_price - position.entry_execution_price)
+                * position.quantity
+                * instrument.contract_size
+                * position.side.value
+            ),
         )
         net_pnl = (
             gross_pnl - position.entry_commission - position.reduce_commission - fill.commission
@@ -704,11 +867,14 @@ class AccountLedger:
         notional = reference_price * position.quantity * instrument.contract_size
         _require_finite_number(notional, "ledger funding notional")
         rate = _require_finite_number(rate, "ledger funding rate")
-        amount = calculate_funding_cost(
+        native_amount = calculate_funding_cost(
             rate,
             notional=notional,
             side=position.side,
         )
+        fx_quote = self._fx_quote(instrument, timestamp)
+        amount = native_amount * fx_quote.rate
+        converted = instrument.settlement_currency != self._account.settlement_currency
         event = CostEvent(
             timestamp=timestamp,
             application_id=(
@@ -716,6 +882,11 @@ class AccountLedger:
             ),
             component=CostComponent.FUNDING,
             amount=amount,
+            native_amount=(native_amount if converted else None),
+            native_currency=(instrument.settlement_currency if converted else None),
+            reporting_currency=(self._account.settlement_currency if converted else None),
+            fx_rate=(fx_quote.rate if converted else None),
+            fx_available_at=fx_quote.available_at,
         )
         self._cost_ledger.record(event)
         self._cash = self._cash - amount
@@ -729,6 +900,7 @@ class AccountLedger:
         marks: Mapping[str, int | float],
         worst_marks: Mapping[str, int | float] | None = None,
         best_marks: Mapping[str, int | float] | None = None,
+        replace_last: bool = False,
     ) -> EquityEvent:
         """Record one deterministic mark-to-market equity observation.
 
@@ -740,16 +912,19 @@ class AccountLedger:
         """
 
         timestamp = require_utc_datetime(timestamp, "ledger equity timestamp")
-        if self._equity and timestamp <= self._equity[-1].timestamp:
+        replacing = replace_last and bool(self._equity) and timestamp == self._equity[-1].timestamp
+        if self._equity and timestamp <= self._equity[-1].timestamp and not replacing:
             raise SpecValidationError("ledger equity timestamps must strictly increase")
-        equity, position_value, unrealized_pnl = self._evaluate_marks(marks, "marks")
+        equity, position_value, unrealized_pnl = self._evaluate_marks(marks, "marks", timestamp)
         min_equity = (
-            self._evaluate_marks(worst_marks, "worst_marks")[0]
+            self._evaluate_marks(worst_marks, "worst_marks", timestamp)[0]
             if worst_marks is not None
             else equity
         )
         max_equity = (
-            self._evaluate_marks(best_marks, "best_marks")[0] if best_marks is not None else equity
+            self._evaluate_marks(best_marks, "best_marks", timestamp)[0]
+            if best_marks is not None
+            else equity
         )
         # Caught where the marks are supplied, not where the observation is later
         # persisted: a caller that handed a long its candle high as the worst
@@ -769,7 +944,10 @@ class AccountLedger:
             max_equity=max_equity,
             realized_equity=self._realized_equity(position_value, unrealized_pnl),
         )
-        self._equity.append(event)
+        if replacing:
+            self._equity[-1] = event
+        else:
+            self._equity.append(event)
         return event
 
     def _realized_equity(
@@ -786,15 +964,16 @@ class AccountLedger:
         capital and no arithmetic over the mark is needed.
         """
 
+        converted_spot_basis = sum(position.account_basis for position in self._open.values())
         if self._margin.policy is MarginPolicy.CASH:
             return _require_finite_number(
                 self._cash + (position_value - unrealized_pnl),
                 "ledger realized_equity",
             )
-        return self._cash
+        return self._cash + converted_spot_basis
 
     def _evaluate_marks(
-        self, marks: Mapping[str, int | float] | None, label: str
+        self, marks: Mapping[str, int | float] | None, label: str, timestamp: datetime
     ) -> tuple[int | float, int | float, int | float]:
         if not isinstance(marks, Mapping):
             raise SpecValidationError(f"ledger equity {label} must be a mapping")
@@ -805,23 +984,35 @@ class AccountLedger:
             )
         position_value: int | float = 0
         unrealized_pnl: int | float = 0
+        converted_spot_value: int | float = 0
+        converted_spot_unrealized: int | float = 0
         for position in self._open.values():
             instrument = self._instruments[position.instrument_id]
             mark = _require_finite_number(
                 marks[position.instrument_id],
                 f"ledger equity {label} for {position.instrument_id}",
             )
-            position_value = position_value + (position.quantity * mark * instrument.contract_size)
-            unrealized_pnl = unrealized_pnl + (
-                (mark - position.entry_execution_price)
-                * position.quantity
-                * instrument.contract_size
-                * position.side.value
-            )
+            fx_rate = self._fx_quote(instrument, timestamp).rate
+            marked_value = position.quantity * mark * instrument.contract_size * fx_rate
+            position_value = position_value + marked_value
+            if self._cash_spot(instrument):
+                converted_spot_value += marked_value
+                converted_spot_unrealized += marked_value - position.account_basis
+            else:
+                unrealized_pnl += (
+                    (mark - position.entry_execution_price)
+                    * position.quantity
+                    * instrument.contract_size
+                    * position.side.value
+                    * fx_rate
+                )
+        unrealized_pnl += converted_spot_unrealized
         if self._margin.policy is MarginPolicy.CASH:
             equity = self._cash + position_value
         else:
-            equity = self._cash + unrealized_pnl
+            equity = (
+                self._cash + converted_spot_value + (unrealized_pnl - converted_spot_unrealized)
+            )
         _require_finite_number(equity, "ledger equity")
         _require_finite_number(unrealized_pnl, "ledger unrealized_pnl")
         return equity, position_value, unrealized_pnl
@@ -878,6 +1069,8 @@ class AccountLedger:
         return instrument
 
     def _record_fill_costs(self, fill: FillEvent, *, stage: str) -> None:
+        instrument = self._instruments[fill.instrument_id]
+        converted = instrument.settlement_currency != self._account.settlement_currency
         for component, amount in (
             (CostComponent.COMMISSION, fill.commission),
             (CostComponent.SLIPPAGE, fill.slippage),
@@ -888,6 +1081,17 @@ class AccountLedger:
                     application_id=f"{fill.position_id}:{stage}:{component.value}",
                     component=component,
                     amount=amount,
+                    native_amount=(
+                        fill.native_commission
+                        if component is CostComponent.COMMISSION
+                        else fill.native_slippage
+                    )
+                    if converted
+                    else None,
+                    native_currency=(instrument.settlement_currency if converted else None),
+                    reporting_currency=(self._account.settlement_currency if converted else None),
+                    fx_rate=(fill.fx_rate if converted else None),
+                    fx_available_at=(fill.fx_available_at if converted else None),
                 )
             )
 

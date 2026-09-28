@@ -95,6 +95,38 @@ def test_schedule_schema_accepts_windows_and_file_reference_but_closes_reference
     assert not validator.is_valid(payload)
 
 
+def test_strategy_data_override_schema_accepts_only_a_named_exchange() -> None:
+    payload = json.loads((FIXTURE_ROOT / "valid" / "complete.json").read_text(encoding="utf-8"))
+    validator = Draft202012Validator(
+        _load_schema("complete-config.schema.json"), registry=_offline_registry()
+    )
+    strategy = payload["strategies"][0]
+    strategy["data"] = {"exchange": "us"}
+    assert validator.is_valid(payload)
+    strategy["data"] = {"exchange": "us", "market_type": "stock"}
+    assert not validator.is_valid(payload)
+    strategy["data"] = {"exchange": " "}
+    assert not validator.is_valid(payload)
+
+
+def test_fixed_fx_rate_schema_does_not_accept_a_series_in_place_of_a_rate() -> None:
+    payload = json.loads((FIXTURE_ROOT / "valid" / "complete.json").read_text(encoding="utf-8"))
+    validator = Draft202012Validator(
+        _load_schema("complete-config.schema.json"), registry=_offline_registry()
+    )
+    payload["account"]["fx_conversion"] = {
+        "model": "fixed_rate",
+        "rates": [{"from_currency": "USD", "to_currency": "USDT", "rate": 1.0}],
+    }
+    assert validator.is_valid(payload)
+    payload["account"]["fx_conversion"]["rates"][0] = {
+        "from_currency": "USD",
+        "to_currency": "USDT",
+        "series": "fx/usd-usdt",
+    }
+    assert not validator.is_valid(payload)
+
+
 def test_the_schema_root_matches_the_one_config_authoring_surface() -> None:
     common = _load_schema("common.schema.json")
     profile_fields = common["$defs"]["profileFields"]

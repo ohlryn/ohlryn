@@ -12,7 +12,7 @@ import logging
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import numpy as np
@@ -38,9 +38,18 @@ from ohlryn.backtest.execution import (
     resolve_stop_loss_fill_price,
     resolve_take_profit_fill_price,
 )
+from ohlryn.backtest.fx import FxRateBook
 from ohlryn.backtest.risk import resolve_isolated_liquidation_price
 from ohlryn.backtest.schedule import ParameterSchedule, ParameterScheduleCursor
-from ohlryn.backtest.spec import CostModelSpec, InstrumentSpec, MarginPolicy, MarginSpec
+from ohlryn.backtest.spec import (
+    CostModelSpec,
+    FxConversionSpec,
+    InstrumentSpec,
+    MarginPolicy,
+    MarginSpec,
+)
+from ohlryn.calendar import get_calendar, is_order_eligible, session_bounds
+from ohlryn.data import parse_timeframe
 from ohlryn.models.trade import (
     EntryCandidate,
     EntryTargetContext,
@@ -61,6 +70,47 @@ logger = logging.getLogger(__name__)
 # about the data, not a decision the strategy made, and the two have to be
 # distinguishable in the published trade record.
 END_OF_DATA_EXIT = "end_of_data"
+
+
+def _runtime_candle_frame(
+    frame: pd.DataFrame,
+    pair: str,
+    timeframe: str,
+    pair_market_map: Mapping[str, tuple[MarketType, str]],
+) -> pd.DataFrame:
+    """Map a stock daily date label to the actual next executable session open.
+
+    The source frame and its fingerprint keep the vendor's original date. This
+    copy is only the simulation clock. Its signal is consumed from the prior
+    row, after that row's session has closed.
+    """
+    if frame.empty or pair_market_map[pair][0] is not MarketType.STOCK:
+        return frame
+    if parse_timeframe(timeframe) != timedelta(days=1):
+        return frame
+    calendar = get_calendar("nyse_rth")
+    kept: list[int] = []
+    opens: list[datetime] = []
+    available: list[datetime] = []
+    for index, source_time in enumerate(frame["date"]):
+        bounds = session_bounds(calendar, pd.Timestamp(source_time).date())
+        if bounds is not None:
+            kept.append(index)
+            opens.append(bounds.opens_at.astimezone(UTC))
+            available.append(bounds.closes_at.astimezone(UTC))
+    result = frame.iloc[kept].copy()
+    result["source_timestamp"] = result["date"]
+    result["available_at"] = pd.DatetimeIndex(available, tz="UTC")
+    result["session_low"] = result["low"]
+    result["session_high"] = result["high"]
+    # The current day's range is not known when its opening auction executes.
+    # Signals still see prior completed rows in the source/analyzed frame.
+    result["low"] = result["open"]
+    result["high"] = result["open"]
+    result["date"] = pd.DatetimeIndex(opens, tz="UTC")
+    result.index = pd.DatetimeIndex(result["date"])
+    result.index.name = None
+    return result
 
 
 def _resolve_entry_target_fill_price(
@@ -198,6 +248,7 @@ class Backtester:
         account_margin: MarginSpec | None = None,
         instruments: Sequence[InstrumentSpec] | None = None,
         settlement_currency: str | None = None,
+        fx_conversion: FxConversionSpec | None = None,
         portfolio_margin: bool = False,
         data_provider: HistoricalDataSource | None = None,
         risk_manager: RiskManager | None = None,
@@ -220,6 +271,8 @@ class Backtester:
                 "liquidation and would silently skip the check"
             )
         self.margin_mode = margin_mode
+        self._cross_liquidation_pending = False
+        self._active_market_pairs: set[str] | None = None
         self.maintenance_margin_rate = maintenance_margin_rate
         # Portfolio margin lets collateral in one instrument support margin in
         # another, so a long spot and short perpetual on the same underlying net
@@ -266,20 +319,17 @@ class Backtester:
             for index, run in enumerate(strategy_runs)
             for pair in run.pairs
         }
-        # The shared source keeps only what every strategy on a pair agrees on.
-        # Where they differ it serves the widest set and each strategy's own view
-        # narrows it, because a filter can remove candles but not restore them.
+        self._strict_market_orders = (
+            fx_conversion is not None
+            or any(mt is MarketType.STOCK for mt, _venue in pair_market_map.values())
+            or any(
+                calendar != pair_session_map[pair]
+                for (pair, _strategy_id), calendar in self.strategy_session_map.items()
+            )
+        )
+        # The shared source is bounded by the instrument's market calendar.
+        # Strategy calendars apply only in the strategy-scoped proxy.
         shared_session_map = dict(pair_session_map)
-        for pair in {pair for run in strategy_runs for pair in run.pairs}:
-            profiles = {
-                calendar
-                for (mapped_pair, _), calendar in self.strategy_session_map.items()
-                if mapped_pair == pair
-            }
-            if len(profiles) == 1:
-                shared_session_map[pair] = profiles.pop()
-            else:
-                shared_session_map[pair] = "always_open"
         if data_provider is not None:
             # The stated profiles govern, whoever loads the candles. Without
             # this an injected source keeps its own map and a pair the caller
@@ -292,7 +342,13 @@ class Backtester:
             market_type=market_type,
             exchange=exchange,
             pair_market_map=pair_market_map,
-            pair_session_map=pair_session_map,
+            pair_session_map=shared_session_map,
+        )
+        # Injected in-memory providers need the run's traded-pair identity too;
+        # their source map may start empty even while candles are already loaded.
+        self.data_provider.traded_pairs = frozenset(run_pairs)
+        self.fx_book = (
+            FxRateBook(fx_conversion, data_dir=data_dir) if fx_conversion is not None else None
         )
 
         strategy_weights: dict[str, float] = {}
@@ -311,7 +367,11 @@ class Backtester:
             strategy_id = strategy_run.strategy_id or f"strategy_{i}"
             strategy_weights[strategy_id] = strategy_run.capital_weight
 
-            proxy = StrategyDataProxy(self.data_provider, strategy_run.calendar)
+            run_source = (
+                strategy_run.market_type or market_type,
+                strategy_run.exchange or exchange,
+            )
+            proxy = StrategyDataProxy(self.data_provider, strategy_run.calendar, run_source)
 
             strategy_instance = strategy_run.strategy_cls(
                 timeframe=strategy_run.timeframe,
@@ -337,7 +397,9 @@ class Backtester:
             for pair in strategy_run.pairs:
                 if pair in pair_params:
                     # A pair with its own overrides gets its own instance.
-                    pair_proxy = StrategyDataProxy(self.data_provider, strategy_run.calendar)
+                    pair_proxy = StrategyDataProxy(
+                        self.data_provider, strategy_run.calendar, run_source
+                    )
                     pair_instance = strategy_run.strategy_cls(
                         timeframe=strategy_run.timeframe,
                         data_provider=pair_proxy,
@@ -396,6 +458,8 @@ class Backtester:
             account_margin=account_margin,
             instruments=instruments,
             settlement_currency=settlement_currency,
+            fx_conversion=fx_conversion,
+            fx_book=self.fx_book,
         )
         self.account_margin = self.executor.account_margin
         for strategy in self.strategies:
@@ -756,6 +820,63 @@ class Backtester:
             await strategy.after_close_position(current_time=current_time, pair=pair, trade=trade)
         return trade
 
+    async def _settle_pending_daily_protection(
+        self,
+        position: Trade,
+        current_time: datetime,
+        open_price: float,
+        strategy_id: str,
+    ) -> bool:
+        """Execute a daily-range trigger at the next real market open."""
+        pending = position.get_custom_data("_daily_protection_pending")
+        if pending is None:
+            return False
+        position.custom_data.pop("_daily_protection_pending", None)
+        if pending["kind"] == "stop_loss":
+            closed = await self.close_position(
+                pair=position.pair,
+                price=open_price,
+                current_time=current_time,
+                strategy_id=strategy_id,
+                tag="stop_loss",
+            )
+            if closed is not None:
+                closed.set_custom_data("protection_observed_at", pending["observed_at"])
+            return True
+
+        request = position.take_profit_request
+        if request is None:
+            return True
+        quantity = position.current_amount
+        if request.percent is not None:
+            quantity *= request.percent
+        elif request.amount is not None:
+            quantity = min(quantity, request.amount)
+        tag = request.tag or "take_profit"
+        if quantity >= position.current_amount:
+            closed = await self.close_position(
+                pair=position.pair,
+                price=open_price,
+                current_time=current_time,
+                strategy_id=strategy_id,
+                tag=tag,
+            )
+            if closed is not None:
+                closed.set_custom_data("protection_observed_at", pending["observed_at"])
+        else:
+            await self.executor.adjust_position(
+                pair=position.pair,
+                stake_amount=-1,
+                price=open_price,
+                timestamp=current_time,
+                strategy_id=strategy_id,
+                quantity=quantity,
+                tag=tag,
+            )
+            position.take_profit_request = None
+            position.set_custom_data("protection_observed_at", pending["observed_at"])
+        return True
+
     async def _handle_stop_loss(
         self,
         current_time: datetime,
@@ -813,18 +934,23 @@ class Backtester:
         high_price: float,
         target_price: float,
         strategy_id: str | None = None,
+        submitted_only: bool = False,
     ) -> bool:
         strategy_id = self._resolve_strategy_id(current_position.pair, strategy_id)
         strategy = self._get_strategy(current_position.pair, strategy_id)
         executed_any = False
 
         while current_position.is_open:
-            tp_res = await strategy.custom_take_profit(
-                current_time=current_time,
-                trade=current_position,
-                current_rate=target_price,
-                side=current_position.side,
-                context=StopLossTakeProfitContext.UPDATE,
+            tp_res = (
+                None
+                if submitted_only
+                else await strategy.custom_take_profit(
+                    current_time=current_time,
+                    trade=current_position,
+                    current_rate=target_price,
+                    side=current_position.side,
+                    context=StopLossTakeProfitContext.UPDATE,
+                )
             )
 
             if tp_res is None:
@@ -1041,6 +1167,9 @@ class Backtester:
         high_prices: dict[str, float],
     ) -> set[tuple[str, str]]:
         liquidated: set[tuple[str, str]] = set()
+        tradable_pairs = (
+            set(prices) if self._active_market_pairs is None else self._active_market_pairs
+        )
         actual_capital = self.executor.current_capital
         if actual_capital <= 0 and not self.executor.get_all_positions():
             return liquidated
@@ -1080,6 +1209,8 @@ class Backtester:
             )
 
             if total_equity <= total_maintenance_margin:
+                self._cross_liquidation_pending = True
+            if self._cross_liquidation_pending:
                 logger.warning(
                     "%s: Cross Liquidation Triggered! Equity: %.2f, Maintenance Margin: %.2f",
                     current_time,
@@ -1087,7 +1218,7 @@ class Backtester:
                     total_maintenance_margin,
                 )
                 for pair, sid, _position in self.executor.get_all_positions():
-                    if pair in prices:
+                    if pair in tradable_pairs and pair in prices:
                         close_price = worst_case_prices.get(pair, prices.get(pair, 0.0))
                         await self.close_position(
                             pair=pair,
@@ -1097,12 +1228,14 @@ class Backtester:
                             tag="liquidation",
                         )
                         liquidated.add((pair, sid))
-                self.executor.current_capital = 0.0
+                if not self.executor.get_all_positions():
+                    self.executor.current_capital = 0.0
+                    self._cross_liquidation_pending = False
 
         elif self.margin_mode == MarginPolicy.ISOLATED:
             for pair, sid, position in self.executor.get_all_positions():
                 price = prices.get(pair)
-                if price is None:
+                if price is None or pair not in tradable_pairs:
                     continue
                 mmr = self.maintenance_margin_rate
                 lev = position.leverage
@@ -1253,10 +1386,13 @@ class Backtester:
                         continue
                     for key, value in values.items():
                         setattr(strategy, key, value)
-                    _indicator_dfs[(strategy_id, pair, set_key)] = await (
+                    analyzed_variant = await (
                         session.analyze(strategy, pair, raw_dataframe)
                         if session
                         else analyze_signals(strategy, pair, raw_dataframe)
+                    )
+                    _indicator_dfs[(strategy_id, pair, set_key)] = _runtime_candle_frame(
+                        analyzed_variant, pair, strategy.timeframe, self.pair_market_map
                     )
                 for key, value in original_values.items():
                     setattr(strategy, key, value)
@@ -1270,7 +1406,9 @@ class Backtester:
                 )
 
             strategy.dp.dataframes[(pair, strategy.timeframe)] = dataframe
-            dataframes[(pair, strategy_id)] = dataframe
+            dataframes[(pair, strategy_id)] = _runtime_candle_frame(
+                dataframe, pair, strategy.timeframe, self.pair_market_map
+            )
             if progress_callback:
                 progress_callback(i + 1, len(keys), "Loading data and calculating indicators...")
 
@@ -1280,10 +1418,62 @@ class Backtester:
                 **{str(key): frame for key, frame in _indicator_dfs.items()},
             }
 
+        # Price events follow the market calendar even when a strategy's own
+        # calendar skips a candle. Submitted stops and take profits can still
+        # trigger on those market events.
+        market_dataframes: dict[tuple[str, str], pd.DataFrame] = {}
+        market_keys_by_pair: dict[str, list[tuple[str, str]]] = {}
+        for pair, strategy_id in keys:
+            timeframe = self.strategy_map[(pair, strategy_id)].timeframe
+            market_key = (pair, f"__market__:{timeframe}")
+            if market_key in market_dataframes:
+                continue
+            raw_market = self.data_provider.load_ohlcv_data(pair, timeframe)
+            market_dataframes[market_key] = _runtime_candle_frame(
+                raw_market, pair, timeframe, self.pair_market_map
+            )
+            market_keys_by_pair.setdefault(pair, []).append(market_key)
+        for pair_keys in market_keys_by_pair.values():
+            pair_keys.sort(key=lambda key: parse_timeframe(key[1].split(":", 1)[1]))
+
+        # A daily stock row is known at its session close. Publish its close
+        # as a valuation event without creating another executable candle.
+        daily_close_marks: dict[datetime, dict[str, tuple[float, float, float]]] = {}
+        for (pair, timeframe_key), frame in market_dataframes.items():
+            if (
+                self.pair_market_map[pair][0] is MarketType.STOCK
+                and timeframe_key == "__market__:1d"
+            ):
+                for available_at, close, low, high in zip(
+                    frame["available_at"],
+                    frame["close"],
+                    frame["session_low"],
+                    frame["session_high"],
+                    strict=True,
+                ):
+                    instant = _as_utc(available_at)
+                    daily_close_marks.setdefault(instant, {})[pair] = (
+                        float(close),
+                        float(low),
+                        float(high),
+                    )
+
         # The run timeline is the union of the instants that actually have data.
         all_timestamps: set[datetime] = set()
-        for dataframe in dataframes.values():
+        for dataframe in (*dataframes.values(), *market_dataframes.values()):
             all_timestamps.update(dataframe.index)
+        all_timestamps.update(daily_close_marks)
+        if self._strict_market_orders and self._apply_funding_fee:
+            # Put each observed exchange settlement on the UTC clock. The
+            # existing interval-rate reader then sees one event at a time and
+            # the ledger uses that event's available FX quote, not the next
+            # strategy candle's quote.
+            for pair in self.pairs:
+                if ":" in pair and any(
+                    self.funding_enabled_for(sid) for sid in self.pair_strategies.get(pair, [])
+                ):
+                    funding = self.data_provider.load_funding_rate(pair)
+                    all_timestamps.update(_as_utc(at) for at in funding["date"])
 
         # Warm-up candles feed indicators only; simulation starts at start_date.
         simulation_start = _as_utc(self.start_date)
@@ -1314,20 +1504,20 @@ class Backtester:
         if progress_callback:
             progress_callback(0, len(dataframes), "Optimizing data structures (Caching)...")
 
-        cache = build_candle_cache(dataframes, frame_timestamps, indicator_dfs=_indicator_dfs)
+        cache = build_candle_cache(
+            {**dataframes, **market_dataframes}, frame_timestamps, indicator_dfs=_indicator_dfs
+        )
+        # Legacy single-source runs close a delisted pair at its last known
+        # mark on the first subsequent step. Mixed runs cannot turn a closed
+        # market's stale mark into an executable fill.
+        last_valid_idx: dict[tuple[str, str], int] = {}
+        for key in dataframes:
+            valid = np.nonzero(cache.valid[key])[0]
+            last_valid_idx[key] = int(valid[-1]) if valid.size else -1
         if progress_callback:
             progress_callback(
                 len(dataframes), len(dataframes), "Optimizing data structures (Caching)..."
             )
-
-        # Last valid candle index per key, used to tell delisting apart from a
-        # gap. On a mixed-timeframe timeline a coarse pair is invalid at every
-        # sub-candle of the fine timeline; only a step past the final valid one
-        # means the data has really ended.
-        last_valid_idx: dict = {}
-        for _vk, _varr in cache.valid.items():
-            _nz = np.nonzero(_varr)[0]
-            last_valid_idx[_vk] = int(_nz[-1]) if _nz.size else -1
 
         prices: dict[str, float] = {}
         low_prices: dict[str, float] = {}
@@ -1448,26 +1638,72 @@ class Backtester:
             if _schedule_map:
                 _apply_param_schedule(current_time)
 
+            current_utc = (
+                current_time
+                if current_time.tzinfo is not None
+                else current_time.replace(tzinfo=UTC)
+            )
             ci = step + 1  # Current index into the cache arrays.
             low_prices = {}
             high_prices = {}
+            for pair, (close, low, high) in daily_close_marks.get(current_utc, {}).items():
+                prices[pair] = close
+                low_prices[pair] = low
+                high_prices[pair] = high
 
-            # Collect this candle's prices per pair, from the first strategy
-            # that has valid data for it.
+            # Market prices are independent of strategy trading calendars. An
+            # absent market candle leaves the last known mark in ``prices`` but
+            # creates no tradable event for that instrument.
+            active_market_keys: dict[str, tuple[str, str]] = {}
             for pair in self.pairs:
-                for strategy_id in self.pair_strategies.get(pair, []):
-                    key = (pair, strategy_id)
-                    if key not in cache.valid:
-                        continue
-                    if cache.valid[key][ci]:
-                        prices[pair] = float(cache.open[key][ci])
-                        low_prices[pair] = float(cache.low[key][ci])
-                        high_prices[pair] = float(cache.high[key][ci])
+                market_calendar = get_calendar(self.pair_session_map[pair])
+                if not is_order_eligible(market_calendar, current_utc):
+                    continue
+                for market_key in market_keys_by_pair.get(pair, []):
+                    if cache.valid[market_key][ci]:
+                        prices[pair] = float(cache.open[market_key][ci])
+                        low_prices[pair] = float(cache.low[market_key][ci])
+                        high_prices[pair] = float(cache.high[market_key][ci])
+                        active_market_keys[pair] = market_key
                         break
+            self._active_market_pairs = set(active_market_keys)
+
+            # Daily OHLC exposes the session's range only at its close. A
+            # resting protection may then be known to have triggered, but the
+            # daily input cannot identify an intraday execution time. Queue a
+            # market exit for the next executable open instead of inventing a
+            # same-day fill at 09:30 or at the closed exchange's 16:00 mark.
+            for pair, (_close, session_low, session_high) in daily_close_marks.get(
+                current_utc, {}
+            ).items():
+                for strategy_id in self.pair_strategies.get(pair, []):
+                    position = self.executor.get_position(pair, strategy_id=strategy_id)
+                    if position is None or position.get_custom_data("_daily_protection_pending"):
+                        continue
+                    stop = position.stop_loss
+                    target = position.take_profit_request
+                    stop_hit = stop is not None and (
+                        session_low <= stop
+                        if position.side is PositionSide.LONG
+                        else session_high >= stop
+                    )
+                    target_hit = target is not None and (
+                        session_high >= target.price
+                        if position.side is PositionSide.LONG
+                        else session_low <= target.price
+                    )
+                    if stop_hit or target_hit:
+                        position.set_custom_data(
+                            "_daily_protection_pending",
+                            {
+                                "kind": "stop_loss" if stop_hit else "take_profit",
+                                "observed_at": current_utc.isoformat(),
+                            },
+                        )
 
             # Marked before anything below can ask a strategy anything, so
             # get_equity reads this candle's prices rather than last candle's.
-            self.executor.mark(prices)
+            self.executor.mark(prices, current_time)
 
             # Known funding accrual is part of the account state used for risk
             # resolution, so it settles before anything reads equity.
@@ -1493,8 +1729,8 @@ class Backtester:
             liquidated_this_candle = await self.check_liquidation(
                 current_time, prices, low_prices, high_prices
             )
-            account_liquidated = self.margin_mode == MarginPolicy.CROSS and bool(
-                liquidated_this_candle
+            account_liquidated = self.margin_mode is MarginPolicy.CROSS and (
+                bool(liquidated_this_candle) or self._cross_liquidation_pending
             )
 
             # A risk manager in close-on-trigger mode flattens immediately.
@@ -1503,7 +1739,7 @@ class Backtester:
                     for strategy_id in self.pair_strategies.get(pair, []):
                         if self.risk_manager.should_close_positions(strategy_id, current_time):
                             position = self.executor.get_position(pair, strategy_id=strategy_id)
-                            if position and pair in prices:
+                            if position and pair in active_market_keys:
                                 await self.close_position(
                                     pair=pair,
                                     price=prices[pair],
@@ -1520,21 +1756,33 @@ class Backtester:
                     key = (pair, strategy_id)
                     if key in liquidated_this_candle or account_liquidated:
                         continue
-                    if (
-                        key not in cache.valid
-                        or not cache.valid[key][ci]
-                        or cache.prev_valid[key][ci] < 0
-                    ):
+                    market_key = active_market_keys.get(pair)
+                    if market_key is None:
                         continue
                     current_position = self.executor.get_position(pair, strategy_id=strategy_id)
                     if current_position is not None:
+                        if await self._settle_pending_daily_protection(
+                            current_position,
+                            current_time,
+                            float(cache.open[market_key][ci]),
+                            strategy_id,
+                        ):
+                            continue
                         await self._handle_stop_loss(
                             current_time=current_time,
                             current_position=current_position,
-                            low_price=float(cache.low[key][ci]),
-                            high_price=float(cache.high[key][ci]),
-                            target_price=float(cache.open[key][ci]),
+                            low_price=float(cache.low[market_key][ci]),
+                            high_price=float(cache.high[market_key][ci]),
+                            target_price=float(cache.open[market_key][ci]),
                             strategy_id=strategy_id,
+                            refresh=(
+                                key in cache.valid
+                                and cache.valid[key][ci]
+                                and is_order_eligible(
+                                    get_calendar(self.strategy_session_map[key]),
+                                    current_utc,
+                                )
+                            ),
                         )
 
             # Candidates collected for ranking strategies this candle.
@@ -1543,8 +1791,8 @@ class Backtester:
             portfolio_owned = await rebalance_portfolios(
                 self, current_time, prices, low_prices, high_prices, liquidated_this_candle
             )
-            account_liquidated = self.margin_mode == MarginPolicy.CROSS and bool(
-                liquidated_this_candle
+            account_liquidated = self.margin_mode is MarginPolicy.CROSS and (
+                bool(liquidated_this_candle) or self._cross_liquidation_pending
             )
             ranking_candidates: dict[str, list[EntryCandidate]] = {}
             candle_inputs: dict[tuple[str, str], tuple[float, float, float]] = {}
@@ -1555,12 +1803,12 @@ class Backtester:
                     if key not in cache.valid:
                         continue
                     if not cache.valid[key][ci]:
-                        # Delisting: the previous step was valid, this one is
-                        # not, and no valid candle follows. Force the position
-                        # out at the last known price, because an exit signal is
-                        # handled inside this per-pair loop and would never fire
-                        # once the pair stops producing candles.
-                        if ci > 0 and cache.valid[key][ci - 1] and ci > last_valid_idx.get(key, -1):
+                        if (
+                            not self._strict_market_orders
+                            and ci > 0
+                            and cache.valid[key][ci - 1]
+                            and ci > last_valid_idx[key]
+                        ):
                             position = self.executor.get_position(pair, strategy_id=strategy_id)
                             if position is not None and pair in prices:
                                 await self.close_position(
@@ -1570,6 +1818,11 @@ class Backtester:
                                     strategy_id=strategy_id,
                                     tag="pair_inactive",
                                 )
+                        continue
+                    if pair not in active_market_keys:
+                        continue
+                    strategy_calendar = get_calendar(self.strategy_session_map[key])
+                    if not is_order_eligible(strategy_calendar, current_utc):
                         continue
 
                     pi = cache.prev_valid[key][ci]
@@ -1777,8 +2030,8 @@ class Backtester:
                                 current_time, prices, low_prices, high_prices
                             )
                         )
-                        account_liquidated = self.margin_mode == MarginPolicy.CROSS and bool(
-                            liquidated_this_candle
+                        account_liquidated = self.margin_mode is MarginPolicy.CROSS and (
+                            bool(liquidated_this_candle) or self._cross_liquidation_pending
                         )
                         current_position = self.executor.get_position(pair, strategy_id=strategy_id)
                         if current_position is not None:
@@ -1809,8 +2062,8 @@ class Backtester:
                                     current_time, prices, low_prices, high_prices
                                 )
                             )
-                            account_liquidated = self.margin_mode == MarginPolicy.CROSS and bool(
-                                liquidated_this_candle
+                            account_liquidated = self.margin_mode is MarginPolicy.CROSS and (
+                                bool(liquidated_this_candle) or self._cross_liquidation_pending
                             )
                             current_position = self.executor.get_position(
                                 pair, strategy_id=strategy_id
@@ -1932,8 +2185,8 @@ class Backtester:
                                     current_time, prices, low_prices, high_prices
                                 )
                             )
-                            account_liquidated = self.margin_mode == MarginPolicy.CROSS and bool(
-                                liquidated_this_candle
+                            account_liquidated = self.margin_mode is MarginPolicy.CROSS and (
+                                bool(liquidated_this_candle) or self._cross_liquidation_pending
                             )
                             if key in liquidated_this_candle or account_liquidated:
                                 break
@@ -2016,8 +2269,8 @@ class Backtester:
                                 current_time, prices, low_prices, high_prices
                             )
                         )
-                        account_liquidated = self.margin_mode == MarginPolicy.CROSS and bool(
-                            liquidated_this_candle
+                        account_liquidated = self.margin_mode is MarginPolicy.CROSS and (
+                            bool(liquidated_this_candle) or self._cross_liquidation_pending
                         )
                         if candidate_key in liquidated_this_candle or account_liquidated:
                             open_count = (
@@ -2061,6 +2314,24 @@ class Backtester:
                         strategy_id=strategy_id,
                     )
 
+            # A submitted target stays live on market candles even when the
+            # strategy's signal calendar did not admit this candle.
+            for pair, strategy_id, current_position in self.executor.get_all_positions():
+                if (pair, strategy_id) in candle_inputs:
+                    continue
+                market_key = active_market_keys.get(pair)
+                if market_key is None or current_position.take_profit_request is None:
+                    continue
+                await self._handle_take_profit(
+                    current_time=current_time,
+                    current_position=current_position,
+                    low_price=float(cache.low[market_key][ci]),
+                    high_price=float(cache.high[market_key][ci]),
+                    target_price=float(cache.open[market_key][ci]),
+                    strategy_id=strategy_id,
+                    submitted_only=True,
+                )
+
             self.executor.update_equity(
                 current_time=current_time,
                 prices=prices,
@@ -2081,15 +2352,22 @@ class Backtester:
             ci = len(common_timestamps) - 1
             low_prices = {}
             high_prices = {}
+            terminal_market_keys: dict[str, tuple[str, str]] = {}
             for pair in self.pairs:
-                for sid in self.pair_strategies.get(pair, []):
-                    key = (pair, sid)
-                    if key in cache.valid and cache.valid[key][ci]:
-                        low_prices[pair] = float(cache.low[key][ci])
-                        high_prices[pair] = float(cache.high[key][ci])
+                if not is_order_eligible(
+                    get_calendar(self.pair_session_map[pair]), _as_utc(current_time)
+                ):
+                    continue
+                for market_key in market_keys_by_pair.get(pair, []):
+                    if cache.valid[market_key][ci]:
+                        low_prices[pair] = float(cache.low[market_key][ci])
+                        high_prices[pair] = float(cache.high[market_key][ci])
+                        terminal_market_keys[pair] = market_key
                         break
             for pair, sid in self.strategy_map:
                 if pair in prices and self.executor.get_position(pair, strategy_id=sid) is not None:
+                    if self._strict_market_orders and pair not in terminal_market_keys:
+                        continue
                     await self.close_position(
                         pair=pair,
                         price=prices[pair],
@@ -2097,6 +2375,9 @@ class Backtester:
                         strategy_id=sid,
                         tag=END_OF_DATA_EXIT,
                     )
+            if self._strict_market_orders:
+                for _pair, _sid, position in self.executor.get_all_positions():
+                    await self.repository.save_trade(position)
             self.executor.update_equity(
                 current_time=current_time,
                 prices=prices,

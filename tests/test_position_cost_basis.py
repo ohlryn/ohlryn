@@ -1,21 +1,122 @@
 """Live fills and both backtest managers retain the same entry cost."""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
 from ohlryn.application.live.observation import _position_of
 from ohlryn.application.live.position_ledger import LivePositionLedger
 from ohlryn.application.live.trade_store import SqliteTradeStore
+from ohlryn.backtest.engine.artifact import _allocated_net_pnl
 from ohlryn.backtest.engine.market import MarketType
 from ohlryn.backtest.engine.positions import EnsemblePositionManager, PositionManager
 from ohlryn.backtest.engine.repository import InMemoryRepository
-from ohlryn.backtest.spec import InstrumentSpec
+from ohlryn.backtest.fx import FxRateBook
+from ohlryn.backtest.spec import (
+    FixedFxRateSpec,
+    FxConversionSpec,
+    FxRateSpec,
+    InstrumentSpec,
+    MarginSpec,
+)
 from ohlryn.live import OrderSide
 from ohlryn.models.trade import PositionEffect, PositionSide, Trade
 
 PAIR = "BTC/USDT:USDT"
 AT = datetime(2026, 9, 20, tzinfo=UTC)
+
+
+async def test_ensemble_fixed_fx_sizing_and_account_equity() -> None:
+    manager = EnsemblePositionManager(
+        initial_capital=1000,
+        commission_rate=0.01,
+        slippage_rate=0,
+        market_type=MarketType.CRYPTO,
+        repository=InMemoryRepository(),
+        strategy_weights={"stock": 0.5, "perp": 0.5},
+        account_margin=MarginSpec(policy="cross", max_leverage=2, short_enabled=True),
+        instruments=[
+            InstrumentSpec("AAPL", "AAPL", "USD", "spot", 1),
+            InstrumentSpec(PAIR, "BTC", "USDT", "perpetual", 1),
+        ],
+        settlement_currency="USDT",
+        fx_conversion=FxConversionSpec("fixed_rate", (FixedFxRateSpec("USD", "USDT", 1.1),)),
+    )
+    stock = await manager.open_position(
+        "AAPL", PositionSide.LONG, 100, AT, 110, strategy_id="stock"
+    )
+    perp = await manager.open_position(
+        PAIR, PositionSide.LONG, 100, AT, 50, leverage=2, strategy_id="perp"
+    )
+    assert stock is not None and stock.amount == pytest.approx(1)
+    assert perp is not None and perp.amount == pytest.approx(1)
+    assert manager.current_capital == pytest.approx(887.9)
+    assert manager.get_used_margin() == pytest.approx(50)
+    assert manager.get_total_maintenance_margin({"AAPL": 100, PAIR: 100}, 0.05) == pytest.approx(5)
+    assert manager.get_total_equity({"AAPL": 100, PAIR: 100}) == pytest.approx(997.9)
+    manager.update_equity(AT, {"AAPL": 100, PAIR: 100})
+    assert manager.equity_curve[-1]["equity"] == pytest.approx(997.9)
+
+
+async def test_ensemble_dated_fx_revalues_spot_without_revaluing_perp_principal(tmp_path) -> None:
+    fx_dir = tmp_path / "fx"
+    fx_dir.mkdir()
+    (fx_dir / "usd-usdt.csv").write_text(
+        "observed_at,available_at,rate\n"
+        "2026-09-20T00:00:00Z,2026-09-20T00:01:00Z,1.1\n"
+        "2026-09-20T01:00:00Z,2026-09-20T01:01:00Z,1.2\n",
+        encoding="utf-8",
+    )
+    conversion = FxConversionSpec(
+        "external_series", (FxRateSpec("USD", "USDT", "fx/usd-usdt", 3600),)
+    )
+    manager = EnsemblePositionManager(
+        initial_capital=1000,
+        commission_rate=0.01,
+        slippage_rate=0,
+        market_type=MarketType.CRYPTO,
+        repository=InMemoryRepository(),
+        strategy_weights={"stock": 0.5, "perp": 0.5},
+        account_margin=MarginSpec(policy="cross", max_leverage=2, short_enabled=True),
+        instruments=[
+            InstrumentSpec("AAPL", "AAPL", "USD", "spot", 1),
+            InstrumentSpec(PAIR, "BTC", "USDT", "perpetual", 1),
+        ],
+        settlement_currency="USDT",
+        fx_conversion=conversion,
+        fx_book=FxRateBook(conversion, data_dir=tmp_path),
+    )
+    t0 = AT + timedelta(minutes=2)
+    t1 = AT + timedelta(hours=1, minutes=2)
+    stock = await manager.open_position(
+        "AAPL", PositionSide.LONG, 100, t0, 110, strategy_id="stock"
+    )
+    assert stock is not None
+    await manager.open_position(
+        PAIR, PositionSide.LONG, 100, t0, 50, leverage=2, strategy_id="perp"
+    )
+    manager.mark({"AAPL": 100, PAIR: 100}, t0)
+    assert manager.get_total_equity({"AAPL": 100, PAIR: 100}) == pytest.approx(997.9)
+    manager.mark({"AAPL": 110, PAIR: 90}, t1)
+    assert manager.get_total_equity({"AAPL": 110, PAIR: 90}) == pytest.approx(1009.9)
+    manager.apply_funding_fee(PAIR, 0.5 / 90, 90, t1, strategy_id="perp")
+    assert manager.update_equity(t1, {"AAPL": 110, PAIR: 90}) == pytest.approx(1009.4)
+    assert manager.get_position(PAIR, strategy_id="perp").funding_fee == pytest.approx(0.5)
+    assert manager.get_equity("stock") == pytest.approx(520.9)
+    assert manager.get_equity("perp") == pytest.approx(488.5)
+
+    reduction = await manager.adjust_position("AAPL", -66, 110, t1, strategy_id="stock")
+    assert reduction is not None and reduction.amount == pytest.approx(0.5)
+    assert manager.get_position("AAPL", strategy_id="stock").current_amount == pytest.approx(0.5)
+    assert manager.get_total_equity({"AAPL": 110, PAIR: 90}) == pytest.approx(1008.74)
+    stock_id = stock.custom_data["_account_position_id"]
+    snapshot = manager._ledger.snapshot()
+    realized_net, remaining_entry_fee = _allocated_net_pnl(snapshot.fills, stock_id, 0)
+    unrealized_gross = manager._ledger.unrealized_by_position(
+        manager._account_marks({"AAPL": 110, PAIR: 90}), t1
+    )[stock_id]
+    assert realized_net == pytest.approx(9.79)
+    assert unrealized_gross - remaining_entry_fee == pytest.approx(10.45)
 
 
 @pytest.mark.parametrize("ensemble", [False, True])

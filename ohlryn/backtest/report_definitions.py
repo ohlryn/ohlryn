@@ -930,7 +930,9 @@ def _build_drawdown_profile_metrics(
     if declined is not None:
         return declined
     equity = model.equity_columns()
-    realized = equity.realized_equity
+    # FX runs define the displayed Trade MDD on the shared account's equity
+    # path. Legacy single-currency reports retain their banked-capital metric.
+    realized = equity.equity if model.source.account_trade_mdd else equity.realized_equity
     return {
         "intrabar_mdd": _marked_drawdown(
             peaks=equity.equity,
@@ -1017,7 +1019,7 @@ def _build_annual_drawdown_profile_metrics(
         "annual_intrabar_drawdown": _annual_marked_drawdown(years, equity),
         "annual_realized_drawdown": _annual_compounded_drawdown(
             years,
-            equity.realized_equity,
+            equity.equity if model.source.account_trade_mdd else equity.realized_equity,
             _NO_REALIZED_EQUITY_REASON,
         ),
     }
