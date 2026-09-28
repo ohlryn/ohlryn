@@ -95,7 +95,7 @@ def test_engine_wheel_must_match_the_project_lock_source(tmp_path):
     assert not (tmp_path / "capsule").exists()
 
 
-def test_builder_refuses_dirty_untracked_and_ignored_source(tmp_path):
+def test_builder_refuses_dirty_and_untracked_source(tmp_path):
     import pytest
     from _deployment_fixtures import commit
 
@@ -111,7 +111,7 @@ def test_builder_refuses_dirty_untracked_and_ignored_source(tmp_path):
         "source_roots": ["workspace"],
         "documents": ["strategy.json"],
     }
-    for name in ["extra.py", "extra.ignored", "strategies/sample.py"]:
+    for name in ["extra.py", "strategies/sample.py"]:
         path = source / "workspace" / name
         original = path.read_bytes() if path.exists() else None
         path.write_text("# unrecorded source")
@@ -122,6 +122,43 @@ def test_builder_refuses_dirty_untracked_and_ignored_source(tmp_path):
             path.unlink()
         else:
             path.write_bytes(original)
+
+
+def test_builder_ignores_files_git_ignores_and_leaves_them_out(tmp_path):
+    """Bytecode caches and desktop metadata reappear on every run of a working
+    checkout. The capsule is built from the commit, so they cannot reach it --
+    and the verification backtest runs on the capsule, so they cannot change
+    what is verified either. Refusing them only broke ordinary builds."""
+
+    from _deployment_fixtures import commit
+
+    from ohlryn.deployment import EngineWheel, build_capsule, runtime_target
+
+    engine = EngineWheel.from_path(wheel(tmp_path / "engine"), git_ref="a" * 40)
+    source = project(tmp_path / "project", engine.path)
+    (source / ".gitignore").write_text("__pycache__/\n.DS_Store\n.mypy_cache/\n")
+    commit(source)
+    ignored = [
+        "workspace/strategies/__pycache__/sample.cpython-312.pyc",
+        "workspace/.DS_Store",
+        "workspace/.mypy_cache/3.12/cache.db",
+    ]
+    for name in ignored:
+        (source / name).parent.mkdir(parents=True, exist_ok=True)
+        (source / name).write_bytes(b"generated")
+
+    manifest = build_capsule(
+        source,
+        tmp_path / "capsule",
+        engine=engine,
+        target=runtime_target(),
+        source_roots=["workspace"],
+        documents=["strategy.json"],
+    )
+
+    for name in ignored:
+        assert not (tmp_path / "capsule" / "payload" / name).exists()
+        assert name not in manifest["source"].get("files", {})
 
 
 def test_wheel_mode_documents_need_not_be_committed_to_git(tmp_path):

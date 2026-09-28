@@ -113,9 +113,11 @@ def _clean_project(project: Path, roots: list[str]) -> str:
         *roots,
     ):
         raise ValueError("source project must be clean, with no untracked files")
-    for root in roots:
-        if _run("git", "-C", project, "--literal-pathspecs", "ls-files", "--others", "--", root):
-            raise ValueError("untracked or ignored files in declared inputs")
+    # Files Git ignores (bytecode caches, desktop metadata) are left alone: the
+    # capsule is archived from the commit, so they cannot reach it, and the
+    # verification backtest runs on the capsule, so they cannot change what is
+    # verified. An untracked file that is not ignored is still refused above --
+    # that is a source someone forgot to commit.
     return _run("git", "-C", project, "rev-parse", "HEAD")
 
 
