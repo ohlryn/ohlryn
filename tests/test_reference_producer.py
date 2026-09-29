@@ -433,3 +433,77 @@ def test_a_pair_that_only_fell_behind_fails_the_refresh(tmp_path, monkeypatch) -
     reason = json.loads(stem.with_suffix(".failure.json").read_text())["reason"]
     assert reason.startswith("candle acquisition incomplete: OLD/USDT:USDT")
     assert not stem.with_suffix(".ref.json").exists()
+
+
+def _refresh_with_hole(tmp_path, monkeypatch, *, unavailable=(), hole_at=100):
+    """Refresh one pair whose venue never published the candle at ``hole_at``.
+
+    BNX, ICP, TLM and LIT each miss days the venue's archive and its REST
+    endpoint both answer for without them -- BNX's 2022-04-17 among them.
+    """
+
+    import pandas as pd
+
+    from ohlryn.acquisition.result import CandleAcquisitionResult, UnavailableSegment
+    from ohlryn.application.reference import producer as reference_producer
+
+    as_of = _AS_OF
+    dates = pd.date_range(
+        end=as_of.replace(minute=0) - pd.Timedelta(hours=1), periods=400, freq="1h", tz="UTC"
+    )
+    frame = (
+        pd.DataFrame(
+            {"date": dates, "open": 1.0, "high": 1.0, "low": 1.0, "close": 1.0, "volume": 1.0}
+        )
+        .drop(index=hole_at)
+        .reset_index(drop=True)
+    )
+    hole = dates[hole_at].to_pydatetime()
+
+    def coverage(pair, timeframe, *, data_dir, venue, as_of, download):
+        return CandleAcquisitionResult(
+            tmp_path / "unused.feather",
+            frame,
+            False,
+            unavailable_segments=tuple(
+                UnavailableSegment(name, "timed out") for name in unavailable
+            ),
+            remaining_gaps=((hole, hole),),
+        )
+
+    monkeypatch.setattr(reference_producer, "ensure_candle_coverage", coverage)
+    document = bot()
+    document["venue"]["exchange"] = document["data"]["exchange"] = "binance"
+    strategy_id = document["strategies"][0]["id"]
+    reference_dir = tmp_path / "reference"
+    outcomes = refresh_bot(
+        document,
+        "sampletrend",
+        reference_dir,
+        config_root=tmp_path,
+        as_of=as_of,
+        clock=lambda: as_of,
+        run=lambda spec, **_: ([], [], 0.0),
+        producers={strategy_id: _producer()},
+    )
+    return outcomes[strategy_id], reference_dir / strategy_id, hole
+
+
+def test_a_candle_the_venue_never_published_does_not_block_the_reference(
+    tmp_path, monkeypatch
+) -> None:
+    """The backtest steps over it; the reference records it and does the same."""
+
+    succeeded, stem, hole = _refresh_with_hole(tmp_path, monkeypatch)
+
+    assert succeeded, stem.with_suffix(".failure.json").read_text()
+    (row,) = json.loads(stem.with_suffix(".ref.json").read_text())["coverage"]["series"]
+    assert row["source_gaps"] == [[hole.isoformat(), hole.isoformat()]]
+
+
+def test_a_hole_is_not_the_venues_while_a_source_failed_to_answer(tmp_path, monkeypatch) -> None:
+    succeeded, stem, _ = _refresh_with_hole(tmp_path, monkeypatch, unavailable=("2022-04",))
+
+    assert not succeeded
+    assert "candle acquisition incomplete" in stem.with_suffix(".failure.json").read_text()
+    assert not stem.with_suffix(".ref.json").exists()

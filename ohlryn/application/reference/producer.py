@@ -394,6 +394,28 @@ def _delisted(pairs: list[str], timeframe: str, *, data_dir: Path, venue: str) -
     return trailing - _trading_pairs(venue, sorted(trailing))
 
 
+def _source_gaps(result) -> tuple[tuple[datetime, datetime], ...] | None:
+    """The holes the venue itself never filled, or None when a hole may be ours.
+
+    Every source answered -- no segment it could not retrieve -- and what is
+    still missing lies between two candles it did publish. BNX has no candle for
+    2022-04-17 in the archive or from the REST endpoint, and asking again every
+    refresh gets the same answer; the backtest steps over such a candle, and the
+    reference records it and does the same. A missing tail is not one of these:
+    it is either not yet published or not yet fetched, and stays a failure, as
+    does any hole while some source failed to answer.
+    """
+
+    if result.frame.empty or result.unavailable_segments:
+        return None
+    first = result.frame["date"].min().to_pydatetime()
+    last = result.frame["date"].max().to_pydatetime()
+    gaps = tuple(result.remaining_gaps)
+    if not all(first < start and end < last for start, end in gaps):
+        return None
+    return gaps
+
+
 def _trading_pairs(venue: str, pairs: list[str]) -> frozenset[str]:
     if venue == "binance":
         return trading_binance_pairs(pairs)
@@ -586,7 +608,8 @@ def refresh_bot(
                         as_of=end,
                         download=candle_download,
                     )
-                    if not result.complete:
+                    source_gaps = _source_gaps(result)
+                    if not result.complete and source_gaps is None:
                         raise ValueError(
                             f"candle acquisition incomplete: {pair} {timeframe}: "
                             f"{result.unavailable_segments} {result.remaining_gaps}"
@@ -607,6 +630,10 @@ def refresh_bot(
                     if result.leading_shortfall is not None:
                         row["leading_shortfall"] = [
                             value.isoformat() for value in result.leading_shortfall
+                        ]
+                    if source_gaps:
+                        row["source_gaps"] = [
+                            [start.isoformat(), end.isoformat()] for start, end in source_gaps
                         ]
                     if retired:
                         row["historical_end"] = (last + step).isoformat()

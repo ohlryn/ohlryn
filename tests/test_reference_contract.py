@@ -274,6 +274,24 @@ def test_a_delisted_instrument_is_closed_early_only_if_it_trails_by_the_backtest
     )
 
 
+def test_a_source_gap_is_accepted_only_between_published_candles():
+    from ohlryn.reference import assess_reference
+
+    now = datetime(2026, 9, 21, 3, 15, tzinfo=UTC)
+    doc = reference_document()
+    row = doc["coverage"]["series"][0]
+    row["first_open"] = "2026-01-01T00:00:00+00:00"
+    row["source_gaps"] = [["2026-04-17T00:00:00+00:00", "2026-04-17T01:00:00+00:00"]]
+    assert assess_reference(doc, doc["identity"], now=now) == ("available", None)
+
+    # Reaching the last candle, it is a tail that was not fetched.
+    row["source_gaps"] = [["2026-09-21T00:00:00+00:00", "2026-09-21T01:00:00+00:00"]]
+    assert assess_reference(doc, doc["identity"], now=now) == (
+        "unavailable",
+        "reference-source-gap-invalid",
+    )
+
+
 def test_malformed_metadata_returns_unavailable_without_crashing_other_strategies():
     from ohlryn.reference import assess_reference
 

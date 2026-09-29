@@ -159,6 +159,12 @@ def _assess_reference(document, expected_identity, *, now=None):
         opened, closed = timestamp(row["last_open"]), timestamp(row["last_close"])
         if closed != opened + step or closed > moment:
             return "unavailable", "reference-candle-boundary-invalid"
+        # A hole the venue never filled is accepted only where it can be one:
+        # between two candles it did publish. Anywhere else it is a missing
+        # head or tail wearing the name.
+        for start, end in row.get("source_gaps", ()):
+            if not timestamp(row["first_open"]) < timestamp(start) <= timestamp(end) < opened:
+                return "unavailable", "reference-source-gap-invalid"
         if row["pair"] in delisted:
             if closed != timestamp(row.get("historical_end", "")):
                 return "unavailable", "reference-historical-end-missing"
