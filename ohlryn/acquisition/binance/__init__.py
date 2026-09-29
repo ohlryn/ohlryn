@@ -191,6 +191,7 @@ def download_binance_candles(
     symbol = symbol_for_pair(pair)
     interval = binance_interval(timeframe)
     step = parse_timeframe(timeframe)
+    moment = as_utc(datetime.now(tz=UTC) if as_of is None else as_of)
 
     session: Any = open_client(transfer) if client is None else client
     owns_client = client is None
@@ -210,6 +211,7 @@ def download_binance_candles(
                 market=market,
                 start=bulk_start,
                 end=bulk_end,
+                as_of=moment,
                 timeframe=step,
                 policy=transfer,
                 verify_checksums=verify_checksums,
@@ -241,7 +243,7 @@ def download_binance_candles(
             max_candles_per_window=None,
             bulk=bulk,
             availability=availability,
-            as_of=as_of,
+            as_of=moment,
         )
     finally:
         if owns_client:
@@ -441,6 +443,7 @@ def _download_archive(
     market: BinanceMarket,
     start: datetime,
     end: datetime,
+    as_of: datetime,
     timeframe: timedelta,
     policy: TransferPolicy,
     verify_checksums: bool,
@@ -450,7 +453,7 @@ def _download_archive(
         interval=interval,
         market_segment=market.vision_segment,
         start=start.date(),
-        end=(end - _ARCHIVE_PUBLICATION_LAG).date(),
+        end=min(end, as_of - _ARCHIVE_PUBLICATION_LAG).date(),
     )
     if not segments:
         return BulkOutcome()

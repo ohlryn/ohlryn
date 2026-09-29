@@ -167,7 +167,8 @@ interval missing between two stored candles.
 The REST phase resumes from **the last open time the archive actually
 delivered**, not from the boundary the plan guessed at, so it does not re-fetch
 what the bulk files already carried. The archive's publication lag therefore
-decides only where the bulk plan stops asking: guessing it wrong costs requests
+decides only where the bulk plan stops asking, relative to the acquisition time
+rather than the end of a historical subrange: guessing it wrong costs requests
 rather than candles, because an archive that delivered less than the plan asked
 for only moves the REST start earlier, and a hole inside what it did deliver is
 closed by the gap pass.
@@ -205,9 +206,11 @@ provided candle becomes the observed data start; callers do not infer that
 decision from the position of a tuple in `remaining_gaps`.
 
 That observation still fails closed. A REST-only source must successfully
-answer the requested window. A bulk-backed source also needs a later archive
-anchor and a successful leading-range requery. An empty candle response has no
-first provided candle and remains incomplete. A retention floor without that
+answer the requested window. A bulk-backed source needs a later archive
+anchor and a successful leading-range requery, or a REST query from the
+published listing time that returns its first candle on the same UTC day.
+An empty candle response has no first provided candle and remains incomplete.
+A retention floor without that
 evidence, HTTP or metadata failure, unavailable source segment, or gap after
 the first candle also remains incomplete. Missing, malformed or unreachable
 evidence supplies no boundary and preserves the original leading
@@ -227,9 +230,14 @@ endpoint for the whole leading range. Returned candles are merged; only the
 prefix that remains absent inside that successful response is accepted as a
 source-confirmed `leading_shortfall`. The first stored candle alone never
 closes it.
-Without the archive anchor, a valid availability boundary, or a successful
-REST response, the leading shortfall remains incomplete. Interior gaps and
-failed archive segments are unaffected.
+An unpublished listing-day archive is skipped when REST supplies that day's
+first candle. If REST first returns a candle on a later day without an archive
+anchor, the leading shortfall remains incomplete because a retention floor
+cannot be ruled out. Interior gaps and failed archive segments are unaffected.
+Once the leading range is confirmed, an observation beside the candle file
+records its source boundary and first candle. Later coverage checks reuse it
+without repeating the historical REST query while that first candle remains
+unchanged; adding an earlier candle invalidates the observation.
 
 ## Derivative series are first-class files
 

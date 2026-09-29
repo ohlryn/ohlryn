@@ -128,6 +128,7 @@ def acquire_candles(
     destination = resolve_candle_destination(pair, timeframe, data_dir=data_dir, venue=venue)
     stored = read_stored_candles(destination)
     fetch_from = resume_point(stored, window_start)
+    rest_checked_listing_start = False
 
     if window_start > window_end:
         outcome = BulkOutcome()
@@ -141,6 +142,18 @@ def acquire_candles(
             end=window_end,
             timeframe=step,
             max_candles_per_window=max_candles_per_window,
+        )
+        # Binance's daily archive can be absent on the listing day. A REST
+        # query from the published onboard time still attests the empty part
+        # of that day when it returns a candle later on the same UTC date.
+        # Do not extend that inference across days: a later REST start may
+        # instead be the endpoint's retention floor.
+        rest_checked_listing_start = (
+            availability is not None
+            and window_start == availability.available_from
+            and tail_from <= window_start
+            and not tail.empty
+            and tail["date"].iloc[0].date() == window_start.date()
         )
 
     # The visibility cut belongs to what was just fetched, not to what is
@@ -196,10 +209,14 @@ def acquire_candles(
         else _leading_shortfall(acquired, (window_start, window_end), step)
     )
     interior_gaps = _gaps_after_leading_shortfall(interior_gaps, shortfall, step)
-    observed_leading = bulk is None or (
-        confirmed_empty_prefix_through is not None
-        and shortfall is not None
-        and shortfall[1] <= confirmed_empty_prefix_through
+    observed_leading = (
+        bulk is None
+        or rest_checked_listing_start
+        or (
+            confirmed_empty_prefix_through is not None
+            and shortfall is not None
+            and shortfall[1] <= confirmed_empty_prefix_through
+        )
     )
     has_candle_in_window = shortfall is None or shortfall[1] < window_end
     leading_shortfall = (

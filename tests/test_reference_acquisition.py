@@ -1,6 +1,7 @@
 from datetime import UTC, datetime
 
 import pandas as pd
+import pytest
 
 from ohlryn.acquisition import resolve_candle_destination
 from ohlryn.acquisition.coverage import ensure_candle_coverage
@@ -212,7 +213,8 @@ def test_source_confirmed_prefix_after_launch_is_preserved_as_evidence(tmp_path)
     assert result.leading_shortfall is not None
 
 
-def test_existing_first_candle_anchors_a_listing_day_prefix_check(tmp_path):
+@pytest.mark.parametrize("archive_available", [False, True])
+def test_existing_first_candle_anchors_a_listing_day_prefix_check(tmp_path, archive_available):
     from ohlryn.acquisition import AvailabilityBoundary
     from ohlryn.acquisition.pipeline import BulkOutcome, acquire_candles
 
@@ -238,7 +240,7 @@ def test_existing_first_candle_anchors_a_listing_day_prefix_check(tmp_path):
                 (archive["date"] >= pd.Timestamp(left)) & (archive["date"] <= pd.Timestamp(right))
             ].reset_index(drop=True),
             max_candles_per_window=None,
-            bulk=lambda _left, _right: BulkOutcome(frames=[archive]),
+            bulk=lambda _left, _right: BulkOutcome(frames=[archive] if archive_available else []),
             availability=AvailabilityBoundary(listed_at, "Binance USD-M exchangeInfo onboardDate"),
             as_of=as_of,
         )
@@ -257,3 +259,95 @@ def test_existing_first_candle_anchors_a_listing_day_prefix_check(tmp_path):
     assert result.complete
     assert result.frame["date"].iloc[0] == pd.Timestamp(first_candle)
     assert result.leading_shortfall == (listed_at, datetime(2023, 5, 5, 16, 15, tzinfo=UTC))
+
+    def unexpected_download(*args, **kwargs):
+        raise AssertionError("an observed listing-day prefix must not be queried again")
+
+    repeated = ensure_candle_coverage(
+        pair,
+        timeframe,
+        data_dir=tmp_path,
+        venue="binance",
+        start=datetime(2017, 1, 1, tzinfo=UTC),
+        as_of=datetime(2023, 5, 5, 17, 15, tzinfo=UTC),
+        download=unexpected_download,
+    )
+    assert repeated.complete
+    assert repeated.leading_shortfall == result.leading_shortfall
+
+    tail_requests = []
+
+    def download_tail(pair, timeframe, *, start, end, data_dir, venue, as_of):
+        from ohlryn.acquisition.result import CandleAcquisitionResult
+
+        tail_requests.append((start, end))
+        updated = candles(
+            ["2023-05-05T16:30Z", "2023-05-05T16:45Z", "2023-05-05T17:00Z", "2023-05-05T17:15Z"]
+        )
+        write_candles(updated, path)
+        return CandleAcquisitionResult(path, updated, True)
+
+    extended = ensure_candle_coverage(
+        pair,
+        timeframe,
+        data_dir=tmp_path,
+        venue="binance",
+        start=datetime(2017, 1, 1, tzinfo=UTC),
+        as_of=datetime(2023, 5, 5, 17, 30, tzinfo=UTC),
+        download=download_tail,
+    )
+    assert extended.complete
+    assert tail_requests == [
+        (datetime(2023, 5, 5, 17, 15, tzinfo=UTC), datetime(2023, 5, 5, 17, 15, tzinfo=UTC))
+    ]
+
+    write_candles(
+        candles(
+            [
+                "2023-05-05T16:15Z",
+                "2023-05-05T16:30Z",
+                "2023-05-05T16:45Z",
+                "2023-05-05T17:00Z",
+            ]
+        ),
+        path,
+    )
+    with pytest.raises(AssertionError, match="must not be queried again"):
+        ensure_candle_coverage(
+            pair,
+            timeframe,
+            data_dir=tmp_path,
+            venue="binance",
+            start=datetime(2017, 1, 1, tzinfo=UTC),
+            as_of=datetime(2023, 5, 5, 17, 15, tzinfo=UTC),
+            download=unexpected_download,
+        )
+
+
+def test_rest_only_candle_days_after_listing_does_not_attest_missing_prefix(tmp_path):
+    from ohlryn.acquisition import AvailabilityBoundary
+    from ohlryn.acquisition.pipeline import BulkOutcome, acquire_candles
+
+    listed_at = datetime(2023, 5, 5, tzinfo=UTC)
+    first_candle = datetime(2023, 5, 7, 16, 30, tzinfo=UTC)
+    frame = candles(["2023-05-07T16:30Z"])
+
+    result = acquire_candles(
+        pair="1000PEPE/USDT:USDT",
+        timeframe="15m",
+        start=listed_at,
+        end=first_candle,
+        data_dir=tmp_path,
+        venue="binance",
+        read_range=lambda left, right: frame.loc[
+            (frame["date"] >= pd.Timestamp(left)) & (frame["date"] <= pd.Timestamp(right))
+        ].reset_index(drop=True),
+        max_candles_per_window=None,
+        bulk=lambda _left, _right: BulkOutcome(),
+        availability=AvailabilityBoundary(listed_at, "Binance USD-M exchangeInfo onboardDate"),
+        as_of=datetime(2023, 5, 7, 17, tzinfo=UTC),
+    )
+
+    assert not result.complete
+    assert result.leading_shortfall is None
+    assert result.remaining_gaps == ((listed_at, datetime(2023, 5, 7, 16, 15, tzinfo=UTC)),)

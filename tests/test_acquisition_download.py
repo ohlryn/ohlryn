@@ -138,6 +138,42 @@ def test_a_segment_the_archive_never_published_is_an_absence_rather_than_a_failu
     assert result.complete
 
 
+def test_old_listing_day_checks_archive_then_uses_rest_if_unpublished(tmp_path: Path) -> None:
+    listed_at = datetime(2023, 5, 5, tzinfo=UTC)
+    first_candle = listed_at + timedelta(hours=16, minutes=30)
+    fake = FakeBinance(
+        archives={},
+        checksums={},
+        klines_first=first_candle,
+        klines_last=first_candle + timedelta(minutes=30),
+        klines_step=timedelta(minutes=15),
+        onboard_date=listed_at,
+        symbol="1000PEPEUSDT",
+    )
+
+    with fake.client() as client:
+        result = download_binance_candles(
+            "1000PEPE/USDT:USDT",
+            "15m",
+            start=datetime(2017, 1, 1, tzinfo=UTC),
+            end=first_candle + timedelta(minutes=30),
+            data_dir=tmp_path,
+            as_of=datetime(2026, 9, 29, tzinfo=UTC),
+            policy=_NO_WAIT,
+            client=client,
+        )
+
+    assert result.complete
+    assert result.unavailable_segments == ()
+    assert result.leading_shortfall == (listed_at, first_candle - timedelta(minutes=15))
+    assert fake.requests is not None
+    archive_requests = [r for r in fake.requests if r.url.host == "data.binance.vision"]
+    rest_requests = [r for r in fake.requests if r.url.path == "/fapi/v1/klines"]
+    assert any(r.url.path.endswith("1000PEPEUSDT-15m-2023-05-05.zip") for r in archive_requests)
+    assert rest_requests
+    assert fake.requests.index(archive_requests[0]) < fake.requests.index(rest_requests[0])
+
+
 def test_the_rest_phase_resumes_where_the_archive_actually_stopped(tmp_path: Path) -> None:
     # Not where the bulk plan guessed it would stop. The archive fixture ends
     # on 2025-03-03, so asking the endpoint from the window start instead would

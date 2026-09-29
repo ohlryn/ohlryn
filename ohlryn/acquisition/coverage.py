@@ -10,6 +10,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from pathlib import Path
 
+from ohlryn.acquisition.availability import AvailabilityBoundary
 from ohlryn.acquisition.pipeline import as_utc
 from ohlryn.acquisition.result import CandleAcquisitionResult
 from ohlryn.acquisition.store import (
@@ -49,12 +50,24 @@ def ensure_candle_coverage(
         if start is None
         else as_utc(start)
     )
+    observation = _read_candle_prefix_observation(
+        path, pair=pair, timeframe=timeframe, venue=venue, stored=stored, step=step
+    )
+    availability = leading = None
+    if observation is not None:
+        boundary, observed_start, observed_end = observation
+        if observed_start <= boundary.clamp(first) <= observed_end:
+            availability = boundary
+            leading = (boundary.clamp(first), observed_end)
+            first = observed_end + step
     frame = stored.loc[(stored["date"] >= first) & (stored["date"] <= last_open)].reset_index(
         drop=True
     )
     gaps = _missing(frame, first, last_open, step)
     if not gaps:
-        return CandleAcquisitionResult(path, frame, False)
+        return CandleAcquisitionResult(
+            path, frame, False, availability=availability, leading_shortfall=leading
+        )
     if download is None:
         from ohlryn.acquisition import download_binance_candles, download_bybit_candles
 
@@ -62,7 +75,7 @@ def ensure_candle_coverage(
     written = False
     unavailable = []
     acquisition_gaps = []
-    availability = leading = None
+    confirmed_boundary = None
     first_stored = frame["date"].iloc[0].to_pydatetime() if not frame.empty else None
     # Bounded work: unresolved spans are returned, never omitted as success.
     for missing_start, missing_end in gaps[:50]:
@@ -92,14 +105,89 @@ def ensure_candle_coverage(
             # Only the acquisition source can attest a missing prefix.
             if is_prefix:
                 first = leading[1] + step
+                if result.complete:
+                    confirmed_boundary = result.availability
     stored = drop_forming_candles(read_stored_candles(path), step, as_of=moment)
     frame = stored.loc[(stored["date"] >= first) & (stored["date"] <= last_open)].reset_index(
         drop=True
     )
     remaining = tuple(dict.fromkeys([*_missing(frame, first, last_open, step), *acquisition_gaps]))
+    if confirmed_boundary is not None and not frame.empty:
+        first_open = frame["date"].min().to_pydatetime()
+        if leading is not None and first_open == leading[1] + step:
+            _write_candle_prefix_observation(
+                path,
+                pair=pair,
+                timeframe=timeframe,
+                venue=venue,
+                boundary=confirmed_boundary,
+                observed_start=leading[0],
+                observed_end=leading[1],
+                first_open=first_open,
+            )
     return CandleAcquisitionResult(
         path, frame, written, tuple(unavailable), remaining, availability, leading
     )
+
+
+def _read_candle_prefix_observation(path, *, pair, timeframe, venue, stored, step):
+    """Reuse a confirmed empty listing prefix while its first stored bar is unchanged."""
+    import json
+
+    if stored.empty:
+        return None
+    evidence_path = path.with_suffix(path.suffix + ".leading-observation.json")
+    try:
+        evidence = json.loads(evidence_path.read_text())
+        boundary = AvailabilityBoundary(
+            datetime.fromisoformat(evidence["available_from"]), evidence["source"]
+        )
+        observed_start = datetime.fromisoformat(evidence["observed_start"])
+        observed_end = datetime.fromisoformat(evidence["observed_end"])
+        first_open = datetime.fromisoformat(evidence["first_open"])
+        if (
+            evidence["pair"] == pair
+            and evidence["timeframe"] == timeframe
+            and evidence["venue"] == venue
+            and all(
+                value.tzinfo is not None for value in (observed_start, observed_end, first_open)
+            )
+            and boundary.available_from <= observed_start <= observed_end
+            and first_open == observed_end + step
+            and stored["date"].min().to_pydatetime() == first_open
+        ):
+            return boundary, observed_start, observed_end
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return None
+
+
+def _write_candle_prefix_observation(
+    path, *, pair, timeframe, venue, boundary, observed_start, observed_end, first_open
+):
+    import json
+    from tempfile import NamedTemporaryFile
+
+    evidence_path = path.with_suffix(path.suffix + ".leading-observation.json")
+    evidence = {
+        "pair": pair,
+        "timeframe": timeframe,
+        "venue": venue,
+        "available_from": boundary.available_from.isoformat(),
+        "source": boundary.evidence,
+        "observed_start": observed_start.isoformat(),
+        "observed_end": observed_end.isoformat(),
+        "first_open": first_open.isoformat(),
+    }
+    temporary = None
+    try:
+        with NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as stream:
+            temporary = Path(stream.name)
+            json.dump(evidence, stream)
+        temporary.replace(evidence_path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def _missing(frame, first, last_open, step):
