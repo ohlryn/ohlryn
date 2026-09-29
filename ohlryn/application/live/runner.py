@@ -648,7 +648,14 @@ class LiveApplication:
             async with _venue_phase("opening the venue session"):
                 await venue.initialize()
 
-            if any(not shared.instrument_ids for shared in self._composition.config.strategies):
+            # A dynamic strategy's own ``instruments`` are the history it was
+            # tested on, not what the venue lists today. Anything bound before
+            # the first resolve -- margin, leverage, symbols -- would be bound
+            # over instruments that may have been delisted since.
+            if any(
+                not shared.instrument_ids or shared.instrument_universe is not None
+                for shared in self._composition.config.strategies
+            ):
                 async with _venue_phase("reading the authoritative instrument catalog"):
                     catalog = venue.get_instrument_catalog()
                 for handler in self._composition.strategies:

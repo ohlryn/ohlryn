@@ -1247,6 +1247,38 @@ class RecordingVenue(DemoVenue):
 
 def make_connector(**credentials):
     return RecordingVenue(**credentials)
+
+
+class CatalogRecordingVenue(RecordingVenue):
+    """Lists BTC alone: whatever else a document names has left the venue."""
+
+    INSTRUMENT_CATALOG_SUPPORTED = True
+
+    def get_instrument_catalog(self):
+        from datetime import UTC, datetime
+
+        from ohlryn.live import InstrumentCatalogEntry, InstrumentCatalogSnapshot
+
+        return InstrumentCatalogSnapshot.from_entries(
+            [
+                InstrumentCatalogEntry(
+                    "BTC/USDT:USDT",
+                    "BTCUSDT",
+                    "USDT",
+                    "perpetual",
+                    "trading",
+                    currency="BTC",
+                    settlement_currency="USDT",
+                    instrument_type="perpetual",
+                    multiplier=1,
+                )
+            ],
+            observed_at=datetime(2026, 9, 1, tzinfo=UTC),
+        )
+
+
+def make_catalog_connector(**credentials):
+    return CatalogRecordingVenue(**credentials)
 '''
 
 
@@ -1403,6 +1435,7 @@ def _enabled_config(
     armed: bool = True,
     automatic_safety: dict | None = None,
     audit_interval: float | None = None,
+    strategy_changes: dict | None = None,
 ) -> Path:
     """One bot document whose order path is open, and the run that verified it.
 
@@ -1441,6 +1474,7 @@ def _enabled_config(
         strategy_params={},
         verified_run=str(run),
         **({} if safety_limits is None else {"safety_limits": safety_limits}),
+        **(strategy_changes or {}),
     )
     document["workspace"] = {"source": "external", "path": str(workspace)}
     document["venue"] = {**document["venue"], "connector": connector}
@@ -3650,6 +3684,40 @@ def test_the_account_is_told_both_the_margin_and_the_leverage(
     calls = tmp_path / "account.json"
     monkeypatch.setenv("OHLRYN_TEST_ACCOUNT_CALLS", str(calls))
     config = _enabled_config(tmp_path, connector="recording_venue:make_connector")
+
+    assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
+
+    assert json.loads(calls.read_text(encoding="utf-8")) == {
+        "BTC/USDT:USDT": {"margin_mode": "cross", "leverage": 1}
+    }
+
+
+def test_a_dynamic_universe_binds_the_venue_listing_not_its_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A dynamic strategy's ``instruments`` are the history it was tested on.
+
+    sampletrend's names 677 perpetuals, 150 of them delisted since. Binding margin
+    and leverage over that list asked Binance to set leverage on a symbol it no
+    longer lists, and the run refused to start (-1121 Invalid symbol).
+    """
+
+    calls = tmp_path / "account.json"
+    monkeypatch.setenv("OHLRYN_TEST_ACCOUNT_CALLS", str(calls))
+    config = _enabled_config(
+        tmp_path,
+        connector="recording_venue:make_catalog_connector",
+        strategy_changes={
+            "instruments": ["BTC/USDT:USDT", "GONE/USDT:USDT"],
+            "instrument_universe": {
+                "source": "exchange",
+                "quote": "USDT",
+                "contract": "perpetual",
+                "status": "trading",
+                "refresh_interval_seconds": 3600,
+            },
+        },
+    )
 
     assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
 
