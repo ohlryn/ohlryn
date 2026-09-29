@@ -64,6 +64,12 @@ _LEDGER_NOT_STATE = frozenset(
     {"_cost_ledger", "_position_cost_models", "_fx_book", "_declared_fx_routes"}
 )
 
+# Strategy totals are derived from the canonical fills and costs after restore.
+# Keeping them out of the wire state preserves existing checkpoint identity.
+_EXECUTOR_NOT_STATE = frozenset(
+    {"repository", "_ledger", "_strategy_cost_models", "_strategy_realized", "_strategy_costs"}
+)
+
 
 def _durable(value: Any) -> Any:
     if value is None or type(value) in (str, bool, int):
@@ -444,11 +450,7 @@ class CheckpointSession:
             len(key) == 3 and key[2] != "funding_rate" for key in engine.data_provider.dataframes
         ):
             raise CheckpointError("auxiliary_series_not_checkpointed")
-        executor = {
-            k: v
-            for k, v in vars(engine.executor).items()
-            if k not in {"repository", "_ledger", "_strategy_cost_models"}
-        }
+        executor = {k: v for k, v in vars(engine.executor).items() if k not in _EXECUTOR_NOT_STATE}
         book = {
             k: v for k, v in vars(engine.executor._ledger).items() if k not in _LEDGER_NOT_STATE
         }
@@ -472,11 +474,7 @@ class CheckpointSession:
     def _restore_state(self, state):
         engine = self.engine
         decoded = _decode(state["executor"])
-        current = set(vars(engine.executor)) - {
-            "repository",
-            "_ledger",
-            "_strategy_cost_models",
-        }
+        current = set(vars(engine.executor)) - _EXECUTOR_NOT_STATE
         if set(decoded) != current:
             raise CheckpointError("executor_state_fields")
         book = _decode(state["ledger"])
@@ -491,6 +489,7 @@ class CheckpointSession:
             for key, position_id in engine.executor._ledger_ids.items()
         }
         engine.executor._ledger._cost_ledger._events_by_application_id = _decode(state["costs"])
+        engine.executor._restore_strategy_totals()
         engine.repository.trades = _decode(state["trades"])
         engine.repository._kv_store = _durable(state["repository"])
         for strategy, saved in zip(engine.strategies, state["strategies"], strict=True):

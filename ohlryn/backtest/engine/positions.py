@@ -18,7 +18,7 @@ from ohlryn.backtest.accounting import CostEvent, calculate_fill_cost, calculate
 from ohlryn.backtest.engine.market import MarketType
 from ohlryn.backtest.engine.numbers import EventSequence, exact_number
 from ohlryn.backtest.fx import FxRateBook
-from ohlryn.backtest.ledger import AccountLedger
+from ohlryn.backtest.ledger import AccountLedger, FillEvent
 from ohlryn.backtest.spec import (
     AccountSpec,
     CostComponentSpec,
@@ -212,6 +212,8 @@ class PositionManager:
         self._instrument_specs: dict[str, InstrumentSpec] = {}
         self._ledger_seq = EventSequence()
         self._position_strategy: dict[str, str] = {}
+        self._strategy_realized: dict[str, int | float] = {}
+        self._strategy_costs: dict[str, int | float] = {}
         # Cash movement settled outside the ledger. Only a position the ledger
         # does not hold reaches this path.
         self._external_cash_delta = 0.0
@@ -259,7 +261,7 @@ class PositionManager:
     def _account_marks(self, prices: Mapping[str, float]) -> dict[str, float]:
         return {
             position.instrument_id: prices[position.instrument_id]
-            for position in self._ledger.snapshot().open_positions
+            for position in self._ledger._open_positions()
             if position.instrument_id in prices
         }
 
@@ -331,7 +333,7 @@ class PositionManager:
         ledger cannot reach on its own, so it is carried as an external delta
         and later ledger settlements accumulate on top of it.
         """
-        if value == 0 and not self._ledger.snapshot().open_positions:
+        if value == 0 and not self._ledger._open_positions():
             self._ledger.apply_account_stop()
             self._external_cash_delta = 0.0
             return
@@ -400,7 +402,7 @@ class PositionManager:
         moment = _as_utc(timestamp)
         for attempt_amount in (amount, amount * (1 - self._MARGIN_SHAVE)):
             try:
-                self._ledger.open_position(
+                fill = self._ledger.open_position(
                     position_id=position_id,
                     instrument_id=pair,
                     side=side,
@@ -421,6 +423,7 @@ class PositionManager:
             self._ledger_ids[key] = position_id
             if isinstance(key, tuple):
                 self._position_strategy[position_id] = key[1]
+            self._record_strategy_fill(fill)
             return attempt_amount
         logger.info("%s: %s ledger rejected entry: insufficient free margin", timestamp, pair)
         return None
@@ -433,12 +436,13 @@ class PositionManager:
             )
             return
         moment = _as_utc(timestamp)
-        self._ledger.close_position(
+        fill, _trade = self._ledger.close_position(
             position_id=position_id,
             reference_price=exact_number(price),
             timestamp=moment,
             signal_time=moment,
         )
+        self._record_strategy_fill(fill)
 
     def _ledger_increase(
         self, key: object, amount: float, price: float, timestamp: datetime
@@ -447,7 +451,7 @@ class PositionManager:
         moment = _as_utc(timestamp)
         for attempt_amount in (amount, amount * (1 - self._MARGIN_SHAVE)):
             try:
-                self._ledger.increase_position(
+                fill = self._ledger.increase_position(
                     position_id=self._ledger_ids[key],
                     quantity=exact_number(attempt_amount),
                     reference_price=exact_number(price),
@@ -459,6 +463,7 @@ class PositionManager:
                     continue
                 logger.info("%s: %s ledger rejected increase: %s", timestamp, key, exc)
                 return None
+            self._record_strategy_fill(fill)
             return attempt_amount
         logger.info("%s: %s ledger rejected increase: insufficient free margin", timestamp, key)
         return None
@@ -478,13 +483,61 @@ class PositionManager:
     def _ledger_reduce_call(
         self, key: object, amount: float, price: float, moment: datetime
     ) -> None:
-        self._ledger.reduce_position(
+        fill = self._ledger.reduce_position(
             position_id=self._ledger_ids[key],
             quantity=exact_number(amount),
             reference_price=exact_number(price),
             timestamp=moment,
             signal_time=moment,
         )
+        self._record_strategy_fill(fill)
+
+    def _record_strategy_fill(self, fill: FillEvent) -> None:
+        """Keep strategy totals at fill time so candle equity reads stay bounded."""
+
+        if self._fx_conversion is None:
+            return
+        strategy_id = self._position_strategy.get(fill.position_id)
+        if strategy_id is None:
+            return
+        self._strategy_realized[strategy_id] = (
+            self._strategy_realized.get(strategy_id, 0) + fill.realized_pnl
+        )
+        self._strategy_costs[strategy_id] = (
+            self._strategy_costs.get(strategy_id, 0) + fill.commission + fill.slippage
+        )
+
+    def _record_strategy_cost(self, position_id: str, amount: int | float) -> None:
+        if self._fx_conversion is None:
+            return
+        strategy_id = self._position_strategy.get(position_id)
+        if strategy_id is not None:
+            self._strategy_costs[strategy_id] = self._strategy_costs.get(strategy_id, 0) + amount
+
+    def _restore_strategy_totals(self) -> None:
+        """Rebuild the FX read cache from checkpointed canonical events."""
+
+        self._strategy_realized.clear()
+        self._strategy_costs.clear()
+        if self._fx_conversion is None:
+            return
+        for fill in self._ledger._fills:
+            strategy_id = self._position_strategy.get(fill.position_id)
+            if strategy_id is not None:
+                self._strategy_realized[strategy_id] = (
+                    self._strategy_realized.get(strategy_id, 0) + fill.realized_pnl
+                )
+        for event in self._ledger._cost_ledger._events_by_application_id.values():
+            application_id = event.application_id
+            start = 0
+            while (end := application_id.find(":", start)) != -1:
+                strategy_id = self._position_strategy.get(application_id[:end])
+                if strategy_id is not None:
+                    self._strategy_costs[strategy_id] = (
+                        self._strategy_costs.get(strategy_id, 0) + event.amount
+                    )
+                    break
+                start = end + 1
 
     def cost_model_for(self, strategy_id: str | None = None) -> CostModelSpec:
         """The fill-cost policy for one strategy, or the run default."""
@@ -1006,6 +1059,7 @@ class PositionManager:
                 rate=float(funding_rate),
             )
             fee = event.amount
+            self._record_strategy_cost(position_id, event.amount)
         native_fee = (
             event.native_amount
             if position_id is not None and event.native_amount is not None
@@ -1017,9 +1071,7 @@ class PositionManager:
     def get_used_margin(self) -> float:
         """Stake committed across every open position."""
         if self._fx_conversion is not None:
-            return float(
-                sum(position.margin for position in self._ledger.snapshot().open_positions)
-            )
+            return float(sum(position.margin for position in self._ledger._open_positions()))
         used_margin = 0.0
         for trade in self.current_trades.values():
             if trade is not None and trade.is_open:
@@ -1050,7 +1102,7 @@ class PositionManager:
         if self._fx_conversion is not None:
             marks = self._account_marks(current_prices)
             if set(marks) != {
-                position.instrument_id for position in self._ledger.snapshot().open_positions
+                position.instrument_id for position in self._ledger._open_positions()
             }:
                 raise SpecValidationError(
                     "FX account valuation requires the last known mark for every open instrument"
@@ -1152,31 +1204,23 @@ class EnsemblePositionManager(PositionManager):
         if strategy_id is None:
             return self.get_total_equity(self._current_prices)
         if self._fx_conversion is not None:
-            snapshot = self._ledger.snapshot()
             marks = self._account_marks(self._current_prices)
-            if set(marks) != {position.instrument_id for position in snapshot.open_positions}:
+            if set(marks) != {
+                position.instrument_id for position in self._ledger._open_positions()
+            }:
                 raise SpecValidationError(
                     "FX account valuation requires the last known mark for every open instrument"
                 )
             unrealized = self._ledger.unrealized_by_position(marks, self._current_time)
-            owned = {
-                position_id
-                for position_id, owner in self._position_strategy.items()
-                if owner == strategy_id
-            }
-            realized = sum(
-                fill.realized_pnl for fill in snapshot.fills if fill.position_id in owned
-            )
-            cost = sum(
-                event.amount
-                for event in snapshot.costs.events
-                if any(event.application_id.startswith(f"{position_id}:") for position_id in owned)
-            )
             return float(
                 self.initial_capital * self.strategy_weights.get(strategy_id, 1.0)
-                + realized
-                - cost
-                + sum(value for position_id, value in unrealized.items() if position_id in owned)
+                + self._strategy_realized.get(strategy_id, 0)
+                - self._strategy_costs.get(strategy_id, 0)
+                + sum(
+                    value
+                    for position_id, value in unrealized.items()
+                    if self._position_strategy.get(position_id) == strategy_id
+                )
             )
         weight = self.strategy_weights.get(strategy_id, 1.0)
         unrealized_pnl = 0.0
@@ -1465,9 +1509,7 @@ class EnsemblePositionManager(PositionManager):
     def get_used_margin(self) -> float:
         """Stake committed across every strategy."""
         if self._fx_conversion is not None:
-            return float(
-                sum(position.margin for position in self._ledger.snapshot().open_positions)
-            )
+            return float(sum(position.margin for position in self._ledger._open_positions()))
         used_margin = 0.0
         for trade in self.current_trades.values():
             if trade is not None and trade.is_open:
@@ -1479,8 +1521,7 @@ class EnsemblePositionManager(PositionManager):
         """Stake committed by one strategy."""
         if self._fx_conversion is not None:
             positions = {
-                position.position_id: position
-                for position in self._ledger.snapshot().open_positions
+                position.position_id: position for position in self._ledger._open_positions()
             }
             return float(
                 sum(
@@ -1508,7 +1549,7 @@ class EnsemblePositionManager(PositionManager):
         if self._fx_conversion is not None:
             selected_marks = self._account_marks(prices)
             open_instruments = {
-                position.instrument_id for position in self._ledger.snapshot().open_positions
+                position.instrument_id for position in self._ledger._open_positions()
             }
             if set(selected_marks) != open_instruments:
                 raise SpecValidationError(
@@ -1537,10 +1578,7 @@ class EnsemblePositionManager(PositionManager):
                 marks=selected_marks,
                 worst_marks=worst_marks,
                 best_marks=best_marks,
-                replace_last=(
-                    bool(self._ledger.snapshot().equity)
-                    and self._ledger.snapshot().equity[-1].timestamp == _as_utc(current_time)
-                ),
+                replace_last=(self._ledger._last_equity_timestamp() == _as_utc(current_time)),
             )
             current_equity = float(event.equity + self._external_cash_delta)
             realized = float(event.realized_equity + self._external_cash_delta)
@@ -1608,7 +1646,7 @@ class EnsemblePositionManager(PositionManager):
         if self._fx_conversion is not None:
             marks = self._account_marks(current_prices)
             if set(marks) != {
-                position.instrument_id for position in self._ledger.snapshot().open_positions
+                position.instrument_id for position in self._ledger._open_positions()
             }:
                 raise SpecValidationError(
                     "FX account valuation requires the last known mark for every open instrument"

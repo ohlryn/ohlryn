@@ -1,6 +1,7 @@
 """Live fills and both backtest managers retain the same entry cost."""
 
 from datetime import UTC, datetime, timedelta
+from unittest.mock import patch
 
 import pytest
 
@@ -109,6 +110,7 @@ async def test_ensemble_dated_fx_revalues_spot_without_revaluing_perp_principal(
     assert reduction is not None and reduction.amount == pytest.approx(0.5)
     assert manager.get_position("AAPL", strategy_id="stock").current_amount == pytest.approx(0.5)
     assert manager.get_total_equity({"AAPL": 110, PAIR: 90}) == pytest.approx(1008.74)
+    assert manager.get_equity("stock") == pytest.approx(520.24)
     stock_id = stock.custom_data["_account_position_id"]
     snapshot = manager._ledger.snapshot()
     realized_net, remaining_entry_fee = _allocated_net_pnl(snapshot.fills, stock_id, 0)
@@ -117,6 +119,60 @@ async def test_ensemble_dated_fx_revalues_spot_without_revaluing_perp_principal(
     )[stock_id]
     assert realized_net == pytest.approx(9.79)
     assert unrealized_gross - remaining_entry_fee == pytest.approx(10.45)
+
+    await manager.close_position("AAPL", 110, t1, strategy_id="stock")
+    assert manager.get_equity("stock") == pytest.approx(519.58)
+    manager._strategy_realized.clear()
+    manager._strategy_costs.clear()
+    manager._restore_strategy_totals()
+    assert manager.get_equity("stock") == pytest.approx(519.58)
+    assert manager.get_equity("perp") == pytest.approx(488.5)
+
+
+async def test_fx_candle_valuation_does_not_copy_ledger_history() -> None:
+    manager = EnsemblePositionManager(
+        initial_capital=1000,
+        commission_rate=0.01,
+        slippage_rate=0,
+        market_type=MarketType.CRYPTO,
+        repository=InMemoryRepository(),
+        strategy_weights={"stock": 0.5, "perp": 0.5},
+        account_margin=MarginSpec(policy="cross", max_leverage=2, short_enabled=True),
+        instruments=[
+            InstrumentSpec("AAPL", "AAPL", "USD", "spot", 1),
+            InstrumentSpec(PAIR, "BTC", "USDT", "perpetual", 1),
+        ],
+        settlement_currency="USDT",
+        fx_conversion=FxConversionSpec("fixed_rate", (FixedFxRateSpec("USD", "USDT", 1.1),)),
+    )
+    await manager.open_position("AAPL", PositionSide.LONG, 100, AT, 110, strategy_id="stock")
+    await manager.open_position(
+        PAIR, PositionSide.LONG, 100, AT, 50, leverage=2, strategy_id="perp"
+    )
+    marks = {"AAPL": 110, PAIR: 90}
+    manager.mark(marks, AT)
+
+    # Every candle may read current positions and the last mark, but must not
+    # rebuild fills, equity history or the growing cost-event stream.
+    with (
+        patch.object(manager._ledger, "snapshot", side_effect=AssertionError("full snapshot")),
+        patch.object(
+            manager._ledger._cost_ledger,
+            "snapshot",
+            side_effect=AssertionError("cost history snapshot"),
+        ),
+    ):
+        assert manager.get_used_margin() == pytest.approx(50)
+        assert manager._get_strategy_used_margin("perp") == pytest.approx(50)
+        assert manager.get_total_equity(marks) == pytest.approx(998.9)
+        assert manager.update_equity(AT, marks) == pytest.approx(998.9)
+        assert manager.update_equity(AT, marks) == pytest.approx(998.9)
+        assert manager.get_equity("stock") == pytest.approx(509.9)
+        assert manager.get_equity("perp") == pytest.approx(489.0)
+
+    snapshot = manager._ledger.snapshot()
+    assert len(snapshot.equity) == 1
+    assert len(snapshot.costs.events) == 4
 
 
 @pytest.mark.parametrize("ensemble", [False, True])

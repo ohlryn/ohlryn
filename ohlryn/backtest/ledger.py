@@ -281,6 +281,16 @@ class AccountLedger:
     def cash(self) -> int | float:
         return self._cash
 
+    def _open_positions(self) -> tuple[PositionState, ...]:
+        """Read current immutable positions without copying historical events."""
+
+        return tuple(self._open[position_id] for position_id in sorted(self._open))
+
+    def _last_equity_timestamp(self) -> datetime | None:
+        """Read the last equity instant without copying the equity curve."""
+
+        return self._equity[-1].timestamp if self._equity else None
+
     def register_instrument(self, instrument: object) -> None:
         """Register one tradable instrument, lazily or at construction.
 
@@ -1022,7 +1032,7 @@ class AccountLedger:
 
         return LedgerSnapshot(
             cash=self._cash,
-            open_positions=tuple(self._open[position_id] for position_id in sorted(self._open)),
+            open_positions=self._open_positions(),
             fills=tuple(self._fills),
             trades=tuple(self._trades),
             equity=tuple(self._equity),

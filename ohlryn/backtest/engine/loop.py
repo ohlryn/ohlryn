@@ -52,7 +52,7 @@ from ohlryn.backtest.spec import (
     MarginPolicy,
     MarginSpec,
 )
-from ohlryn.calendar import get_calendar, is_order_eligible, session_bounds
+from ohlryn.calendar import TradingCalendar, get_calendar, is_order_eligible, session_bounds
 from ohlryn.data import parse_timeframe
 from ohlryn.models.trade import (
     EntryCandidate,
@@ -1629,6 +1629,20 @@ class Backtester:
             except Exception as exc:
                 raise CheckpointError(f"restore_failed:{exc}") from exc
 
+        calendar_profiles: dict[str, TradingCalendar] = {}
+        calendar_eligible: dict[str, bool] = {}
+
+        def order_eligible(calendar_id: str, at: datetime) -> bool:
+            # Many pairs and strategies share a calendar at one event instant.
+            # Resolve its permission once; the next event clears this cache.
+            if calendar_id not in calendar_eligible:
+                calendar = calendar_profiles.get(calendar_id)
+                if calendar is None:
+                    calendar = get_calendar(calendar_id)
+                    calendar_profiles[calendar_id] = calendar
+                calendar_eligible[calendar_id] = is_order_eligible(calendar, at)
+            return calendar_eligible[calendar_id]
+
         for step, (prev_time, current_time) in enumerate(
             zip(common_timestamps[:-1], common_timestamps[1:], strict=True)
         ):
@@ -1647,6 +1661,7 @@ class Backtester:
                 if current_time.tzinfo is not None
                 else current_time.replace(tzinfo=UTC)
             )
+            calendar_eligible.clear()
             ci = step + 1  # Current index into the cache arrays.
             low_prices = {}
             high_prices = {}
@@ -1660,8 +1675,7 @@ class Backtester:
             # creates no tradable event for that instrument.
             active_market_keys: dict[str, tuple[str, str]] = {}
             for pair in self.pairs:
-                market_calendar = get_calendar(self.pair_session_map[pair])
-                if not is_order_eligible(market_calendar, current_utc):
+                if not order_eligible(self.pair_session_map[pair], current_utc):
                     continue
                 for market_key in market_keys_by_pair.get(pair, []):
                     if cache.valid[market_key][ci]:
@@ -1782,10 +1796,7 @@ class Backtester:
                             refresh=(
                                 key in cache.valid
                                 and cache.valid[key][ci]
-                                and is_order_eligible(
-                                    get_calendar(self.strategy_session_map[key]),
-                                    current_utc,
-                                )
+                                and order_eligible(self.strategy_session_map[key], current_utc)
                             ),
                         )
 
@@ -1825,8 +1836,7 @@ class Backtester:
                         continue
                     if pair not in active_market_keys:
                         continue
-                    strategy_calendar = get_calendar(self.strategy_session_map[key])
-                    if not is_order_eligible(strategy_calendar, current_utc):
+                    if not order_eligible(self.strategy_session_map[key], current_utc):
                         continue
 
                     pi = cache.prev_valid[key][ci]
@@ -2358,9 +2368,7 @@ class Backtester:
             high_prices = {}
             terminal_market_keys: dict[str, tuple[str, str]] = {}
             for pair in self.pairs:
-                if not is_order_eligible(
-                    get_calendar(self.pair_session_map[pair]), _as_utc(current_time)
-                ):
+                if not order_eligible(self.pair_session_map[pair], _as_utc(current_time)):
                     continue
                 for market_key in market_keys_by_pair.get(pair, []):
                     if cache.valid[market_key][ci]:

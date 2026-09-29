@@ -198,6 +198,45 @@ def test_two_strategies_may_trade_their_own_calendars_in_one_run():
     assert len(equity) == len(full)
 
 
+def test_loop_checks_each_calendar_only_once_per_instant(monkeypatch):
+    from collections import Counter
+    from datetime import UTC, datetime
+
+    from _engine_backtest import StrategyRun
+
+    from ohlryn.backtest.engine import loop
+    from ohlryn.calendar import CalendarId
+
+    always, restricted = "ALWAYS/USDT", "RTH/USDT"
+    backtester = _build(
+        _EnterThenExitStrategy,
+        [100.0 + (index % 5) for index in range(24)],
+        start=datetime(2026, 1, 5, tzinfo=UTC),
+        pair_session_map={always: "always_open", restricted: "us_rth"},
+        strategy_runs=[
+            StrategyRun("1h", [always], _EnterThenExitStrategy, strategy_id="a"),
+            StrategyRun("1h", [always], _EnterThenExitStrategy, strategy_id="b"),
+            StrategyRun("1h", [restricted], _EnterThenExitStrategy, strategy_id="rth"),
+        ],
+    )
+    calls = Counter()
+    decisions = {}
+    original = loop.is_order_eligible
+
+    def counting(calendar, instant):
+        calls[(calendar.id, instant)] += 1
+        decision = original(calendar, instant)
+        decisions.setdefault(calendar.id, set()).add(decision)
+        return decision
+
+    monkeypatch.setattr(loop, "is_order_eligible", counting)
+    backtester.run()
+
+    assert calls
+    assert max(calls.values()) == 1
+    assert decisions[CalendarId.US_RTH] == {False, True}
+
+
 def test_one_instrument_may_be_worked_on_two_calendars_by_two_strategies():
     """한 종목을 두 전략이 서로 다른 세션으로 다루면 각자 다른 봉을 읽는다.
 

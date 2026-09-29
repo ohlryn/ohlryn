@@ -44,6 +44,39 @@ def test_serialized_resume_keeps_open_position_before_virtual_close_and_matches_
     assert resumed.checkpoint.to_dict()["state"] == full.checkpoint.to_dict()["state"]
 
 
+def test_fx_strategy_equity_cache_rebuilds_on_checkpoint_resume():
+    from ohlryn.backtest.spec import FixedFxRateSpec, FxConversionSpec, InstrumentSpec
+
+    options = {
+        "commission_rate": 0.01,
+        "instruments": [InstrumentSpec("EXAMPLE/USDT", "EXAMPLE", "USD", "spot", 1)],
+        "settlement_currency": "USDT",
+        "fx_conversion": FxConversionSpec("fixed_rate", (FixedFxRateSpec("USD", "USDT", 1.1),)),
+    }
+    prefix = _build(ResumableBuyer, [100, 101, 102, 103], **options)
+    first = prefix.run_checkpointed(producer_fingerprint="fx-v1", generation_id="g1")
+    checkpoint = BacktestCheckpoint.from_dict(json.loads(json.dumps(first.checkpoint.to_dict())))
+    resumed_engine = _build(ResumableBuyer, [100, 101, 102, 103, 104, 105], **options)
+    resumed = resumed_engine.run_checkpointed(
+        producer_fingerprint="fx-v1",
+        generation_id="g2",
+        checkpoint=checkpoint,
+        expected_generation_id="g1",
+    )
+    full_engine = _build(ResumableBuyer, [100, 101, 102, 103, 104, 105], **options)
+    full = full_engine.run_checkpointed(producer_fingerprint="fx-v1", generation_id="g2")
+
+    assert resumed.mode == "resume"
+    assert [trade.to_dict() for trade in resumed.trades] == [
+        trade.to_dict() for trade in full.trades
+    ]
+    pd.testing.assert_frame_equal(resumed.equity, full.equity)
+    assert resumed_engine.executor.get_equity("example") == full_engine.executor.get_equity(
+        "example"
+    )
+    assert resumed.checkpoint.to_dict()["state"] == full.checkpoint.to_dict()["state"]
+
+
 def test_invalid_checkpoint_falls_back_to_clean_full():
     first = _build(ResumableBuyer, [100.0, 101.0, 102.0, 103.0]).run_checkpointed(
         producer_fingerprint="p1",
