@@ -210,3 +210,50 @@ def test_source_confirmed_prefix_after_launch_is_preserved_as_evidence(tmp_path)
     )
     assert result.complete
     assert result.leading_shortfall is not None
+
+
+def test_existing_first_candle_anchors_a_listing_day_prefix_check(tmp_path):
+    from ohlryn.acquisition import AvailabilityBoundary
+    from ohlryn.acquisition.pipeline import BulkOutcome, acquire_candles
+
+    pair = "1000PEPE/USDT:USDT"
+    timeframe = "15m"
+    listed_at = datetime(2023, 5, 5, tzinfo=UTC)
+    first_candle = datetime(2023, 5, 5, 16, 30, tzinfo=UTC)
+    archive = candles(["2023-05-05T16:30Z", "2023-05-05T16:45Z", "2023-05-05T17:00Z"])
+    path = resolve_candle_destination(pair, timeframe, data_dir=tmp_path, venue="binance")
+    write_candles(archive, path)
+    requested = []
+
+    def download(pair, timeframe, *, start, end, data_dir, venue, as_of):
+        requested.append((start, end))
+        return acquire_candles(
+            pair=pair,
+            timeframe=timeframe,
+            start=start,
+            end=end,
+            data_dir=data_dir,
+            venue=venue,
+            read_range=lambda left, right: archive.loc[
+                (archive["date"] >= pd.Timestamp(left)) & (archive["date"] <= pd.Timestamp(right))
+            ].reset_index(drop=True),
+            max_candles_per_window=None,
+            bulk=lambda _left, _right: BulkOutcome(frames=[archive]),
+            availability=AvailabilityBoundary(listed_at, "Binance USD-M exchangeInfo onboardDate"),
+            as_of=as_of,
+        )
+
+    result = ensure_candle_coverage(
+        pair,
+        timeframe,
+        data_dir=tmp_path,
+        venue="binance",
+        start=datetime(2017, 1, 1, tzinfo=UTC),
+        as_of=datetime(2023, 5, 5, 17, 15, tzinfo=UTC),
+        download=download,
+    )
+
+    assert requested == [(datetime(2017, 1, 1, tzinfo=UTC), first_candle)]
+    assert result.complete
+    assert result.frame["date"].iloc[0] == pd.Timestamp(first_candle)
+    assert result.leading_shortfall == (listed_at, datetime(2023, 5, 5, 16, 15, tzinfo=UTC))

@@ -63,18 +63,23 @@ def ensure_candle_coverage(
     unavailable = []
     acquisition_gaps = []
     availability = leading = None
+    first_stored = frame["date"].iloc[0].to_pydatetime() if not frame.empty else None
     # Bounded work: unresolved spans are returned, never omitted as success.
     for missing_start, missing_end in gaps[:50]:
+        is_prefix = missing_start == first
+        # Include the first stored candle when checking a missing prefix. An
+        # archive/REST response ending just before that candle cannot prove
+        # whether the empty span is a listing-day lead or lost history.
+        request_end = first_stored if is_prefix and first_stored is not None else missing_end
         result = download(
             pair,
             timeframe,
             start=missing_start,
-            end=missing_end,
+            end=request_end,
             data_dir=data_dir,
             venue=venue,
             as_of=moment,
         )
-        is_prefix = missing_start == first
         written |= result.written
         unavailable.extend(result.unavailable_segments)
         acquisition_gaps.extend(result.remaining_gaps)
