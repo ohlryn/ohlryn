@@ -171,7 +171,6 @@ the key.
 reserved value `"local"` for a process run on the current machine.
 
 ```toml
-schema_version = 2
 repository = "."
 
 [monitor]
@@ -206,6 +205,7 @@ manifest.
 
 The default manifest is `~/.config/ohlryn/deploy.toml`. Pass `--deploy`, or set
 `OHLRYN_DEPLOY`, to use another file.
+If an older manifest still has `schema_version`, its value is ignored.
 
 ## Run a local bot
 

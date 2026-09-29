@@ -24,7 +24,6 @@ from ohlryn.application.live.bot_config import (
     _resolve,
     _text,
 )
-from ohlryn.application.live.documents import require_exact_schema_version
 from ohlryn.application.live.errors import LiveConfigError
 from ohlryn.application.root import SERVER_DEFAULT_ROOT, OhlrynRootError, resolve_ohlryn_root
 from ohlryn.application.root import runtime_id as runtime_id_for
@@ -42,7 +41,6 @@ _BOT_FIELDS = frozenset(
         "enabled",
     }
 )
-DEPLOY_SCHEMA_VERSION = 2
 #: The exchange a bot trades on, declared in its environment file.
 EXCHANGE_ENV = "EXCHANGE"
 #: The API key and secret variable names each supported exchange reads.
@@ -227,12 +225,6 @@ def load_deploy_manifest(path: Path) -> DeployManifest:
         raise LiveConfigError(f"cannot read deploy manifest {path}: {exc}") from exc
     document = _object(parsed, "deploy manifest")
     _closed(document, _TOP_LEVEL_FIELDS, "deploy manifest")
-    require_exact_schema_version(
-        document.get("schema_version"),
-        expected=DEPLOY_SCHEMA_VERSION,
-        label="deploy manifest",
-        error=LiveConfigError,
-    )
     root = path.parent.resolve()
     repository = _resolve(root, _text(document.get("repository"), "deploy manifest repository"))
     monitor = _read_monitor(document.get("monitor"))

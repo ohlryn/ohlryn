@@ -1,5 +1,3 @@
-schema_version = 1
-
 [paths]
 strategies = "strategies"
 data = "data"

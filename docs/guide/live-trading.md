@@ -730,7 +730,7 @@ status, so a restart cannot quietly turn uncertainty into a cancellation.
 ### One manifest, several bots
 
 A deployment manifest names the strategy documents for each bot, its
-environment file, monitor port, and explicit placement. It is TOML schema version 2; the
+environment file, monitor port, and explicit placement. It is TOML; the
 old JSONC `config`/`live` manifest is not accepted.
 
 ```bash
@@ -739,7 +739,6 @@ ohlryn live doctor --deploy deploy.toml --bot paper
 ```
 
 ```toml
-schema_version = 2
 repository = "."
 
 [monitor]

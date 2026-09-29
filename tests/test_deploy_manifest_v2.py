@@ -99,6 +99,46 @@ def test_toml_manifest_resolves_only_placement_inputs(tmp_path: Path) -> None:
     assert bot.serving.token_env is None
 
 
+def test_deploy_manifest_loads_without_schema_version(tmp_path: Path) -> None:
+    path = _deployment(tmp_path)
+    path.write_text(
+        path.read_text(encoding="utf-8").replace("schema_version = 2\n", ""),
+        encoding="utf-8",
+    )
+
+    manifest = load_deploy_manifest(path)
+
+    assert manifest.bot("alpha_bot").server == "prod"
+
+
+@pytest.mark.parametrize("old_value", ["1", "false", '"obsolete"', "[1, 2]"])
+def test_deploy_manifest_ignores_legacy_schema_version_value(
+    tmp_path: Path, old_value: str
+) -> None:
+    path = _deployment(tmp_path)
+    path.write_text(
+        path.read_text(encoding="utf-8").replace(
+            "schema_version = 2", f"schema_version = {old_value}"
+        ),
+        encoding="utf-8",
+    )
+
+    manifest = load_deploy_manifest(path)
+
+    assert manifest.bot("alpha_bot").server == "prod"
+
+
+def test_deploy_manifest_still_rejects_unknown_top_level_fields(tmp_path: Path) -> None:
+    path = _deployment(tmp_path)
+    path.write_text(
+        path.read_text(encoding="utf-8").replace("schema_version = 2", "unexpected = true"),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(LiveConfigError, match="unknown deploy manifest field: unexpected"):
+        load_deploy_manifest(path)
+
+
 def test_jsonc_and_legacy_candidate_fields_are_rejected(tmp_path: Path) -> None:
     legacy = tmp_path / "deploy.jsonc"
     legacy.write_text('{"schema_version": 1, "bots": {}}', encoding="utf-8")
@@ -319,7 +359,6 @@ def test_eleven_bot_shape_fixture_uses_one_thousand_and_strategy_costs(
     repository = tmp_path / "repository"
     (repository / "workspace").mkdir(parents=True)
     manifest_lines = [
-        "schema_version = 2",
         f"repository = {json.dumps(str(repository))}",
         "",
         "[monitor]",

@@ -210,7 +210,6 @@ def write_manifest(
             "enabled": declared.get("enabled", True),
         }
     document: dict[str, Any] = {
-        "schema_version": 2,
         "repository": str(tmp_path),
         "monitor": {
             "host": "127.0.0.1",

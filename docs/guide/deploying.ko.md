@@ -157,7 +157,6 @@ Bybit 봇은 `EXCHANGE=bybit`와 함께 `BYBIT_API_KEY`, `BYBIT_SECRET_KEY`를 �
 예약값 `"local"`을 쓴다.
 
 ```toml
-schema_version = 2
 repository = "."
 
 [monitor]
@@ -191,6 +190,7 @@ systemd unit 이름은 봇 이름에서 파생한다(`bot_a` → `bot-a`와
 
 기본 manifest는 `~/.config/ohlryn/deploy.toml`이다. 다른 파일은 `--deploy`로
 넘기거나 `OHLRYN_DEPLOY`로 지정한다.
+예전 manifest에 `schema_version`이 있어도 그 값은 읽지 않는다.
 
 ## 로컬 봇 실행
 

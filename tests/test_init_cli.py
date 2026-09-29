@@ -7,7 +7,9 @@ from pathlib import Path
 
 import pytest
 
+from ohlryn.application.live.deploy import load_deploy_manifest
 from ohlryn.cli import main
+from ohlryn.project import find_project
 
 
 def test_init_creates_committed_demo_project(
@@ -30,6 +32,10 @@ def test_init_creates_committed_demo_project(
     assert (project / "env/demo.env").is_file()
     assert (project / "env/demo.env.example").is_file()
     assert (project / "deploy.toml").is_file()
+    assert "schema_version" not in (project / "deploy.toml").read_text(encoding="utf-8")
+    assert "schema_version" not in (project / "ohlryn.toml").read_text(encoding="utf-8")
+    assert load_deploy_manifest(project / "deploy.toml").bot("demo").server == "local"
+    assert find_project(project) is not None
     assert not (project / "pyproject.toml").exists()
     assert not (project / "uv.lock").exists()
     tracked = subprocess.check_output(

@@ -26,8 +26,6 @@ and `runs/` are also ignored. A real environment file must have mode `0600`.
 The generated `ohlryn.toml` contains:
 
 ```toml
-schema_version = 1
-
 [paths]
 strategies = "strategies"
 data = "data"
@@ -37,7 +35,9 @@ dependencies = []
 ```
 
 Both paths default to the values above when omitted. Relative paths are
-resolved from the project root. `strategies` must remain inside the project;
+resolved from the project root. An older `ohlryn.toml` may still contain
+`schema_version`; its value is ignored.
+`strategies` must remain inside the project;
 `data` may also be an absolute path to a shared market-data store. Local
 backtests, downloads and local candidate verification use that data path.
 Remote verification and live bots use the target server's data store.

@@ -4,7 +4,6 @@
     "initial_cash": 20000,
     "margin": {
       "policy": "cross",
-      "max_leverage": 2,
       "short_enabled": false
     }
   },

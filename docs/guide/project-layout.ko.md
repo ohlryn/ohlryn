@@ -26,8 +26,6 @@ my-project/
 생성되는 `ohlryn.toml`은 다음과 같다.
 
 ```toml
-schema_version = 1
-
 [paths]
 strategies = "strategies"
 data = "data"
@@ -37,6 +35,7 @@ dependencies = []
 ```
 
 두 경로를 생략하면 위 값이 기본값이다. 상대 경로는 프로젝트 루트 기준이다.
+예전 `ohlryn.toml`에 `schema_version`이 있어도 그 값은 읽지 않는다.
 `strategies`는 프로젝트 안에 있어야 하고, `data`에는 공유 시장 데이터 저장소의
 절대 경로도 지정할 수 있다. 로컬 백테스트·다운로드·후보 검증은 이 데이터
 경로를 쓴다. 원격 검증과 라이브 봇은 대상 서버의 데이터 저장소를 쓴다.

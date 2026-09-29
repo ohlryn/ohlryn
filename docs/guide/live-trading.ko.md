@@ -682,7 +682,7 @@ tick만큼 신선하고 따라잡힐 대상이 아니므로, `runtime-updating`�
 ### 매니페스트 하나, 봇 여러 대
 
 배포 manifest는 봇마다 전략 문서 목록, environment 파일, monitor port, 명시적인
-실행 위치를 이름 붙인다. 형식은 TOML schema version 2이며, 옛 JSONC
+실행 위치를 이름 붙인다. 형식은 TOML이며, 옛 JSONC
 `config`/`live` manifest는 받지 않는다.
 
 ```bash
@@ -691,7 +691,6 @@ ohlryn live doctor --deploy deploy.toml --bot paper
 ```
 
 ```toml
-schema_version = 2
 repository = "."
 
 [monitor]

@@ -12,20 +12,53 @@ from ohlryn.application.live.deploy import load_deploy_manifest
 from ohlryn.application.root import resolve_ohlryn_root
 from ohlryn.cli import main
 from ohlryn.config import load_backtest_spec_file
+from ohlryn.project import find_project
 
 
 def _project(tmp_path: Path, *, data: str = "data") -> Path:
     project = tmp_path / "project"
     (project / "configs").mkdir(parents=True)
     (project / "strategies").mkdir()
-    (project / "ohlryn.toml").write_text(
-        f'schema_version = 1\n[paths]\nstrategies = "strategies"\ndata = "{data}"\n'
-    )
+    (project / "ohlryn.toml").write_text(f'[paths]\nstrategies = "strategies"\ndata = "{data}"\n')
     source = (
         Path(__file__).parents[1] / "ohlryn/templates/deploy_starter/configs/crossover-spot.json"
     )
     shutil.copyfile(source, project / "configs/crossover.json")
     return project
+
+
+def test_project_settings_load_without_schema_version(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    settings = project / "ohlryn.toml"
+    assert "schema_version" not in settings.read_text(encoding="utf-8")
+
+    resolved = find_project(project)
+
+    assert resolved is not None
+    assert resolved.strategies == project / "strategies"
+
+
+@pytest.mark.parametrize("old_value", ["2", "false", '"obsolete"', "[1, 2]"])
+def test_project_settings_ignore_legacy_schema_version_value(
+    tmp_path: Path, old_value: str
+) -> None:
+    project = _project(tmp_path)
+    settings = project / "ohlryn.toml"
+    settings.write_text(
+        f"schema_version = {old_value}\n" + settings.read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+
+    assert find_project(project) is not None
+
+
+def test_project_settings_still_reject_unknown_top_level_fields(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    settings = project / "ohlryn.toml"
+    settings.write_text('unexpected = true\n[paths]\nstrategies = "strategies"\n')
+
+    with pytest.raises(ValueError, match="unknown top-level field"):
+        find_project(project)
 
 
 def test_project_strategy_directory_and_data_are_resolved_from_config_path(tmp_path: Path) -> None:
@@ -95,9 +128,7 @@ def test_backtest_loads_strategy_from_document_override(
 
 def test_strategy_directory_cannot_escape_project(tmp_path: Path) -> None:
     project = _project(tmp_path)
-    (project / "ohlryn.toml").write_text(
-        'schema_version = 1\n[paths]\nstrategies = "../outside"\ndata = "data"\n'
-    )
+    (project / "ohlryn.toml").write_text('[paths]\nstrategies = "../outside"\ndata = "data"\n')
 
     with pytest.raises(ValueError, match="strategies.*inside the project"):
         load_backtest_spec_file(project / "configs/crossover.json")
@@ -138,7 +169,7 @@ def test_deploy_manifest_uses_project_local_candidate_store_from_outside_cwd(
     )
     environment.chmod(0o600)
     (project / "deploy.toml").write_text(
-        'schema_version = 2\nrepository = "."\n'
+        'repository = "."\n'
         '[monitor]\nhost = "127.0.0.1"\nallow_origin = "http://127.0.0.1:5173"\n'
         '[bots.demo]\nserver = "local"\nstrategies = ["configs/crossover.json"]\n'
         'environment_file = "env/demo.env"\nmonitor_port = 8114\nnotifications = "none"\n'

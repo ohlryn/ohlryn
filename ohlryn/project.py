@@ -34,8 +34,6 @@ def find_project(anchor: Path) -> OhlrynProject | None:
             raise ValueError(f"cannot read project settings {manifest}: {exc}") from exc
         if set(document) - {"schema_version", "paths", "runtime"}:
             raise ValueError("ohlryn.toml has an unknown top-level field")
-        if type(document.get("schema_version")) is not int or document["schema_version"] != 1:
-            raise ValueError("ohlryn.toml schema_version must be 1")
         paths = document.get("paths", {})
         if not isinstance(paths, dict) or set(paths) - {"strategies", "data"}:
             raise ValueError("ohlryn.toml paths must contain only strategies and data")
