@@ -110,7 +110,10 @@ def build_parser() -> argparse.ArgumentParser:
     backtest.add_argument(
         "--output",
         type=Path,
-        help="Root the run artifact is published under. Defaults to ./runs.",
+        help=(
+            "Root the run artifact is published under. Defaults to "
+            "<ohlryn.toml paths.root>/runs when set, otherwise ./runs."
+        ),
     )
     backtest.add_argument("--run-id", help="Name this run. Generated when unstated.")
     backtest.add_argument(
@@ -792,6 +795,15 @@ def _live_inputs(args: argparse.Namespace) -> _LiveInputs:
         assert bot.server is not None  # noqa: S101 - parsed remote bots name a server
         server = manifest.server(bot.server)
     document = assemble_bot_document(bot, server=server)
+    if bot.is_local:
+        from ohlryn.application.root import resolve_ohlryn_root
+
+        if resolve_ohlryn_root("local", anchor=bot.repository).project_storage:
+            # This local document lives in persistent storage, outside the
+            # checkout that owns its strategy plugins. Candidate documents
+            # keep their relative workspace for portable release capsules.
+            workspace = document["workspace"]
+            workspace["path"] = str((bot.repository / workspace["path"]).resolve())
     publish_bot_document(bot.config, document)
     return _LiveInputs(
         config=bot.config,
@@ -1088,7 +1100,7 @@ def _check_config(path: Path, data_override: Path | None = None) -> bool:
     print(f"config: {path}")
     try:
         spec = _load_spec(path)
-        data_dir = data_override or resolve_ohlryn_root("local").data
+        data_dir = data_override or resolve_ohlryn_root("local", anchor=path).data
         located = _report_declared_inputs(spec, data_dir)
         engine = build_engine(spec, config_root=path.parent.resolve(), data_dir=data_dir)
     except _boundary_errors() + (OhlrynRootError,) as exc:
@@ -1311,6 +1323,7 @@ def run_backtest_command(args: argparse.Namespace) -> int:
     from ohlryn.backtest.allocation.run import is_allocation_document
     from ohlryn.backtest.backends import run_backtest
     from ohlryn.config import parse_jsonc
+    from ohlryn.project import ProjectSettingsError, find_project
 
     _route_diagnostics_to_stderr()
     # One command for both kinds of backtest, because "backtest" is one idea to
@@ -1338,18 +1351,32 @@ def run_backtest_command(args: argparse.Namespace) -> int:
     try:
         spec = _load_spec(args.config)
         created_at = None if args.created_at is None else _parse_utc_timestamp(args.created_at)
-        data_dir = args.data or resolve_ohlryn_root("local", anchor=args.config).data
+        project = find_project(args.config)
+        needs_root = args.data is None or (
+            args.output is None and project is not None and project.storage_root is not None
+        )
+        local_root = resolve_ohlryn_root("local", anchor=args.config) if needs_root else None
+        if args.data is None:
+            assert local_root is not None  # noqa: S101 - required by needs_root
+            data_dir = local_root.data
+        else:
+            data_dir = args.data
+        if args.output is None and project is not None and project.storage_root is not None:
+            assert local_root is not None  # noqa: S101 - required by needs_root
+            output_root = local_root.path / "runs"
+        else:
+            output_root = args.output if args.output is not None else Path("runs")
         publication = run_backtest(
             spec,
             config_root=args.config.parent.resolve(),
             data_dir=data_dir,
             workspace_path=args.workspace,
             engine=args.engine,
-            output_root=args.output if args.output is not None else Path("runs"),
+            output_root=output_root,
             run_id=args.run_id,
             created_at=created_at,
         )
-    except _boundary_errors() + (OhlrynRootError,) as exc:
+    except _boundary_errors() + (OhlrynRootError, ProjectSettingsError) as exc:
         print(f"backtest error: {exc}", file=sys.stderr)
         return 2
     print(f"run_id: {publication.artifact.manifest.run_id}")
@@ -1640,6 +1667,17 @@ def run_deploy_history_command(args: argparse.Namespace) -> int:
     return 0
 
 
+def _local_deploy_receipt_root(repository: Path) -> Path:
+    """Use an authored storage root; retain the old fallback for older projects."""
+
+    from ohlryn.application.root import resolve_ohlryn_root
+    from ohlryn.project import find_project
+
+    project = find_project(repository)
+    anchor = repository if project is not None and project.storage_root is not None else None
+    return resolve_ohlryn_root("local", anchor=anchor).deploy_records
+
+
 def run_deploy_command(args: argparse.Namespace) -> int:
     """Print what deploying one bot will do, and do it only when asked.
 
@@ -1659,7 +1697,6 @@ def run_deploy_command(args: argparse.Namespace) -> int:
     from ohlryn.application.live.errors import LiveConfigError
     from ohlryn.application.live.remote_materialize import read_remote_registry_entry
     from ohlryn.application.live.rollout import build_deploy_plan
-    from ohlryn.application.root import resolve_ohlryn_root
 
     _route_diagnostics_to_stderr()
     try:
@@ -1698,7 +1735,7 @@ def run_deploy_command(args: argparse.Namespace) -> int:
     comparison = candidate_comparison(manifest, plan)
 
     try:
-        receipt_root = args.receipt_dir or resolve_ohlryn_root("local").deploy_records
+        receipt_root = args.receipt_dir or _local_deploy_receipt_root(manifest.repository)
         receipt_path, receipt = create_deploy_receipt(receipt_root, manifest, plan)
     except (OSError, ValueError, UnicodeError) as exc:
         print(f"deploy error: cannot write plan receipt: {exc}", file=sys.stderr)
@@ -1827,7 +1864,6 @@ def run_rollback_command(args: argparse.Namespace) -> int:
         upload_deploy_receipt,
     )
     from ohlryn.application.live.rollout import build_rollback_plan
-    from ohlryn.application.root import resolve_ohlryn_root
 
     _route_diagnostics_to_stderr()
     try:
@@ -1838,7 +1874,7 @@ def run_rollback_command(args: argparse.Namespace) -> int:
         return 2
 
     try:
-        receipt_root = args.receipt_dir or resolve_ohlryn_root("local").deploy_records
+        receipt_root = args.receipt_dir or _local_deploy_receipt_root(manifest.repository)
         receipt_path, receipt = create_deploy_receipt(receipt_root, manifest, plan)
     except (OSError, ValueError, UnicodeError) as exc:
         print(f"rollback error: cannot write plan receipt: {exc}", file=sys.stderr)

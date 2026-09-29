@@ -101,12 +101,26 @@ def load_live_run_config(
     document = load_bot_document(path)
     root = path.parent.resolve()
     local_root = resolve_ohlryn_root("local", anchor=path)
+    resolved_workspace = _workspace(workspace, document.get("workspace"), root)
+    data_directory = local_root.data
+    if local_root.project_storage:
+        from ohlryn.project import find_project
+
+        if find_project(path) is None:
+            # A generated local document is outside its strategy project.
+            # Use the declared workspace for data, even when --workspace
+            # replaces the code location for this one run.
+            declared_workspace = _workspace(None, document.get("workspace"), root)
+            if declared_workspace is not None:
+                source_project = find_project(declared_workspace)
+                if source_project is not None and source_project.data is not None:
+                    data_directory = source_project.data
     live_document, live_root = document, root
     execution_policy = read_execution_policy(document)
     return LiveRunConfig(
         config_path=path.resolve(),
         live_path=None,
-        workspace=_workspace(workspace, document.get("workspace"), root),
+        workspace=resolved_workspace,
         workspace_layout=_workspace_layout(document.get("workspace")),
         account=read_account(document),
         runtime=read_runtime(live_document, live_root, runtime_directory),
@@ -115,7 +129,7 @@ def load_live_run_config(
         candle_store=_candle_store(
             document.get("data"),
             local_root.path,
-            data_dir=local_root.data,
+            data_dir=data_directory,
         ),
         strategies=_strategies(
             document,

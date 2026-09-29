@@ -1,16 +1,16 @@
 # Preparing data
 
-Ohlryn keeps market data in one machine-wide store, independent of the config
-checkout or worktree that starts a run. Locally it defaults to
-`~/.local/share/ohlryn/data`; on a server it defaults to
-`/var/lib/ohlryn/data`. Set the absolute `OHLRYN_ROOT` environment variable to
-move the whole root, or pass `--data` to override only the data directory for
-one command. Use one file per instrument and timeframe: **feather for crypto,
-parquet for equities**.
+Ohlryn keeps market data under the selected storage root. A project with
+`[paths].root` reads `<root>/data` unless it declares `[paths].data`; older
+local workflows default to `~/.local/share/ohlryn/data`, and servers to
+`/var/lib/ohlryn/data`. The absolute `OHLRYN_ROOT` environment variable
+overrides the root, while `--data` overrides data for one command. Use one
+file per instrument and timeframe: **feather for crypto, parquet for equities**.
 
-The same root also owns `candidates/` and `deploy-records/` locally. A server
-derives `runtime/`, `reference/`, and the shared `data/` store from it. Config
-files remain authored inputs outside this tool-owned layout.
+The full local directory map is in [Project paths](project-layout.md#project-paths).
+The current server layout derives `runtime/`, `reference/`, and shared `data/`
+from its server root. Config files remain authored inputs outside these
+generated directories.
 
 Ohlryn uses the file path to identify the data. The rows alone do not identify
 the instrument. The path combines `data.exchange`, the registered instrument ID,

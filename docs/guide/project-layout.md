@@ -1,7 +1,8 @@
 # Strategy project layout
 
-`ohlryn init PATH` creates a strategy project. Its root is the directory holding
-`ohlryn.toml`; `.ohlryn/` is generated local state inside that project.
+`ohlryn init PATH` creates a strategy project. The directory holding
+`ohlryn.toml` owns its strategy code. The generated `[paths].root` is the
+absolute path to that same directory; it selects local data and generated state.
 
 ```text
 my-project/
@@ -13,12 +14,19 @@ my-project/
     demo.env.example       # tracked names and fixture values
     demo.env               # private values, ignored by Git
   data/                    # local market data
-  .ohlryn/                 # candidates, receipts and other generated state
+  runs/                    # backtest artifacts, ignored by Git
+  .ohlryn/                 # generated local state, ignored by Git
+    bots/demo/             # starter bot document and live runtime state
+    candidates/            # local candidate store
+    deploy-records/        # local deployment receipts
+    reference/             # local reference results
 ```
 
-The initializer commits the small synthetic data files so a clone can run the
-demo. Newly downloaded market data is ignored by Git. `env/*.env`, `.ohlryn/`
-and `runs/` are also ignored. A real environment file must have mode `0600`.
+The initializer commits the small synthetic data files. After cloning or moving
+the project, update `[paths].root` in `ohlryn.toml` to the new project's absolute
+path before running the demo; the committed value still points at the original
+directory. Newly downloaded market data is ignored by Git. `env/*.env` and generated
+state directories are also ignored. A real environment file must have mode `0600`.
 `deploy.toml` names each bot's config documents and environment file explicitly.
 
 ## Project paths
@@ -27,18 +35,34 @@ The generated `ohlryn.toml` contains:
 
 ```toml
 [paths]
+root = "/absolute/path/to/my-project"
 strategies = "strategies"
-data = "data"
 
 [runtime]
 dependencies = []
 ```
 
-Both paths default to the values above when omitted. Relative paths are
-resolved from the project root. An older `ohlryn.toml` may still contain
-`schema_version`; its value is ignored.
-`strategies` must remain inside the project;
-`data` may also be an absolute path to a shared market-data store. Local
+`ohlryn init` fills in `root` with the absolute path of the newly created
+project; the example above shows its shape. The value can later point to a
+stable directory outside a disposable worktree. It must be an absolute path
+below the filesystem root. Local data defaults to `<root>/data` and generated
+state goes under `<root>/.ohlryn/`: bot documents and live runtime state in
+`bots/<runtime-id>/`, candidates in `candidates/`, deployment receipts in
+`deploy-records/`, and local references in `reference/`. Candle backtest
+artifacts default to `<root>/runs`;
+`--output` overrides that directory. Without `root`, local generated state
+defaults to the project's `.ohlryn/`, data to its `data/`, and candle backtest
+artifacts to `./runs` relative to the command's working directory. An older
+`ohlryn.toml` may still contain `schema_version`; its value is ignored.
+
+Local bot state uses `<root>/.ohlryn/bots/<runtime-id>/` (`_` in the bot name
+becomes `-`). The starter `.gitignore` excludes the whole generated `.ohlryn/`
+directory, including state for newly added local bots.
+
+`strategies` must remain inside the project; relative paths are resolved from
+the project directory. The starter's bundled synthetic candles are at
+`<root>/data`. A separately declared `data` path overrides the root default
+and may be an absolute shared market-data path. Local
 backtests, downloads and local candidate verification use that data path.
 Remote verification and live bots use the target server's data store.
 
@@ -61,6 +85,11 @@ candidate. A project does not need a `pyproject.toml` or `uv.lock` for this.
 never resolves a new runtime. Updating the installed CLI affects only
 subsequently built candidates.
 
-Set `OHLRYN_ROOT` to override the location of local generated state. The
-project `data` path remains the data source. Server state is configured
-separately by the deployment manifest.
+`OHLRYN_ROOT` overrides the project `root` for local state and derived data.
+A separately declared project `data` path stays the data source. Strategy
+source always remains in the current project checkout. Server state is
+configured separately by the deployment manifest. The current server layout
+uses `<server-root>/<runtime-id>/` for live bot state,
+`<server-root>/runtime/` for managed releases and receipts, and
+`<server-root>/reference/` for reference results; it is not changed by the
+local `[paths].root` setting.

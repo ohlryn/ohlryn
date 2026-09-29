@@ -60,8 +60,13 @@ def init_project(destination: Path) -> int:
 
     destination.mkdir(parents=True)
     template = resources.files("ohlryn").joinpath("templates/deploy_starter")
-    for name in ("ohlryn.toml", "deploy.toml"):
-        (destination / name).write_bytes(template.joinpath(name).read_bytes())
+    settings = template.joinpath("ohlryn.toml").read_text(encoding="utf-8")
+    storage_root = destination.resolve()
+    settings = settings.replace(
+        "[paths]\n", f"[paths]\nroot = {json.dumps(str(storage_root))}\n", 1
+    )
+    (destination / "ohlryn.toml").write_text(settings, encoding="utf-8")
+    (destination / "deploy.toml").write_bytes(template.joinpath("deploy.toml").read_bytes())
     (destination / ".gitignore").write_bytes(template.joinpath("gitignore.txt").read_bytes())
     for name in ("strategies", "configs"):
         shutil.copytree(str(template.joinpath(name)), destination / name)

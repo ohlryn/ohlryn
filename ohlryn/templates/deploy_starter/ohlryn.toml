@@ -1,6 +1,7 @@
 [paths]
+# `ohlryn init` writes the absolute storage root above this line. Data and
+# backtest runs use root/data and root/runs; generated local state uses root/.ohlryn.
 strategies = "strategies"
-data = "data"
 
 [runtime]
 # Add third-party Python packages imported by strategies here.

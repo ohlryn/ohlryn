@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from ohlryn.application.live.deploy import load_deploy_manifest
+from ohlryn.application.root import resolve_ohlryn_root
 from ohlryn.cli import main
 from ohlryn.project import find_project
 
@@ -20,13 +21,16 @@ def test_init_creates_committed_demo_project(
     monkeypatch.setenv("GIT_COMMITTER_NAME", "Ohlryn Test")
     monkeypatch.setenv("GIT_COMMITTER_EMAIL", "test@example.invalid")
     project = tmp_path / "sample"
+    monkeypatch.chdir(tmp_path)
 
-    assert main(["init", str(project)]) == 0
+    assert main(["init", "sample"]) == 0
 
     assert (project / "strategies/crossover.py").is_file()
     assert (project / "configs/crossover-spot.json").is_file()
     assert (project / "configs/crossover-oi.json").is_file()
     assert 'strategies = "strategies"' in (project / "ohlryn.toml").read_text()
+    assert f'root = "{project.resolve()}"' in (project / "ohlryn.toml").read_text()
+    assert "data = " not in (project / "ohlryn.toml").read_text()
     assert '"workspace"' not in (project / "configs/crossover-spot.json").read_text()
     assert (project / "data/binance/futures/DEMOPERP_USDT_USDT-1d-futures.feather").is_file()
     assert (project / "env/demo.env").is_file()
@@ -36,6 +40,9 @@ def test_init_creates_committed_demo_project(
     assert "schema_version" not in (project / "ohlryn.toml").read_text(encoding="utf-8")
     assert load_deploy_manifest(project / "deploy.toml").bot("demo").server == "local"
     assert find_project(project) is not None
+    local_root = resolve_ohlryn_root("local", anchor=project, environment={})
+    assert local_root.path == project
+    assert local_root.data == project / "data"
     assert not (project / "pyproject.toml").exists()
     assert not (project / "uv.lock").exists()
     tracked = subprocess.check_output(

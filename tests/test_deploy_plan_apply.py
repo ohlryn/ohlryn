@@ -189,6 +189,46 @@ def test_apply_requires_a_preverified_candidate_even_with_yes(
     assert "--candidate" in capsys.readouterr().err
 
 
+def test_apply_receipt_uses_project_storage_root_when_started_elsewhere(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest, _rollout, candidate = _deploy_cli_case(tmp_path, monkeypatch)
+    storage = tmp_path / "persistent-store"
+    (manifest.repository / "ohlryn.toml").write_text(f'[paths]\nroot = "{storage}"\n')
+    elsewhere = tmp_path.parent / f"{tmp_path.name}-elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    monkeypatch.delenv("OHLRYN_ROOT", raising=False)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "fallback-home")
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda argv, **_kwargs: subprocess.CompletedProcess(argv, 0),
+    )
+    monkeypatch.setattr(
+        "ohlryn.application.live.deploy_receipt.upload_deploy_receipt",
+        lambda *_args: None,
+    )
+
+    assert (
+        main(
+            [
+                "deploy",
+                "apply",
+                "--deploy",
+                str(manifest.path),
+                "--bot",
+                "bot_a",
+                "--candidate",
+                candidate["digest"],
+                "--yes",
+            ]
+        )
+        == 0
+    )
+    assert list((storage / ".ohlryn/deploy-records").glob("*.json"))
+
+
 def test_legacy_deploy_syntax_is_rejected_without_building(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

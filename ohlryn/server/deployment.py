@@ -54,7 +54,8 @@ def serving_attachment(
 
     from ohlryn.application.root import resolve_ohlryn_root
 
-    reference_directory = resolve_ohlryn_root("local").reference / serving.id
+    reference_root = resolve_ohlryn_root("local", anchor=config.config_path)
+    reference_directory = reference_root.reference / serving.id
 
     def attach(application: LiveApplication) -> Iterable[AttachedService]:
         from ohlryn.server.app import create_app

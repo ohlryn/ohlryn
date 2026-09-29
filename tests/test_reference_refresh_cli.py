@@ -203,3 +203,45 @@ def test_the_monitor_reads_references_where_the_refresh_writes_them(
     serving_attachment(serving, config)(application)  # type: ignore[arg-type]
 
     assert captured["reference_directory"] == root / "reference" / "bot-a"
+
+
+def test_local_generated_bot_monitor_reads_namespaced_reference_outside_project_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ohlryn.application.live.deploy import ServingSettings
+    from ohlryn.server.deployment import serving_attachment
+
+    monkeypatch.delenv(OHLRYN_ROOT_ENV, raising=False)
+    storage = tmp_path / "storage"
+    bot_directory = storage / ".ohlryn/bots/bot-a"
+    bot_directory.mkdir(parents=True)
+    bot_config = bot_directory / "bot-a.json"
+    bot_config.write_text("{}")
+    captured: dict = {}
+
+    def create_app(serving_id, runtime_directory, **kwargs):
+        captured.update(kwargs)
+        return object()
+
+    monkeypatch.setattr("ohlryn.server.app.create_app", create_app)
+    serving = ServingSettings(
+        id="bot-a",
+        host="127.0.0.1",
+        port=8015,
+        allow_origins=("http://127.0.0.1:5173",),
+        token_env=None,
+        username_env=None,
+        password_env=None,
+        operator_writes=False,
+    )
+    config = SimpleNamespace(
+        runtime=SimpleNamespace(directory=bot_directory),
+        config_path=bot_config,
+        live_path=None,
+        workspace=None,
+    )
+    application = SimpleNamespace(observations=None, market=None, current=None, analyzed_rows=None)
+
+    serving_attachment(serving, config)(application)  # type: ignore[arg-type]
+
+    assert captured["reference_directory"] == storage / ".ohlryn/reference/bot-a"

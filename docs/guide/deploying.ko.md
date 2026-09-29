@@ -34,7 +34,8 @@ Wheel이나 editable checkout에서 설치했다면 `build-candidate`에
 `--engine git+URL@FULL_40_CHARACTER_COMMIT`을 넘긴다. `.gitignore`는 자격증명,
 새로 다운로드한 시장 데이터, candidate 저장소, 실행 결과, 가상환경을 제외한다.
 작은 합성 fixture 데이터는 clone 뒤에도 예제를 재현할 수 있도록 commit한다.
-`ohlryn`이 `PATH`에 없으면 `uv tool update-shell`을 실행한다.
+clone하거나 이동한 뒤에는 데모 실행 전에 commit된 `[paths].root`를 새 절대
+경로로 바꾼다. `ohlryn`이 `PATH`에 없으면 `uv tool update-shell`을 실행한다.
 
 `crossover-spot.json`에서 거래 1건, `crossover-oi.json`에서 2건이 출력되고 candidate digest가
 나온다. `plan`은 local 실행 위치와 미확정 원격 배포 단계를 표시한다. 이 명령들은
@@ -86,7 +87,9 @@ strategy-project/
 
 `ohlryn.toml` 프로젝트에서 시장 데이터 기본 경로는 `data/`, 생성 상태 기본
 경로는 `.ohlryn/`이다. 프로젝트 설정에서 data 경로를 바꿀 수 있고,
-`OHLRYN_ROOT`로 생성 상태 위치를 바꿀 수 있다. 기존 프로젝트는
+`[paths].root`가 있으면 데이터·백테스트 결과는 `<root>/data`·`<root>/runs`,
+로컬 봇 상태·후보·영수증은 `<root>/.ohlryn/` 아래에 둔다.
+`OHLRYN_ROOT`는 로컬 프로젝트 root를 덮어쓴다. 기존 프로젝트는
 `~/.local/share/ohlryn` 기본값을 유지한다. 서버 기본값은
 `/var/lib/ohlryn`이다. 서버 루트와 그 아래 `runtime`·`data`·`reference`가 없으면
 배포가 sudo로 만들고 ssh 로그인 계정 소유로 둔다. 이미 있는 디렉터리는 소유권을
@@ -252,8 +255,9 @@ needrestart 제외를 검증한 뒤에만 봇을 재시작한다. 봇 문서는 
 두고, unit이 `OHLRYN_VERIFIED_RUN`으로 그 디렉터리를 모든 전략의 verified run으로 넘긴다.
 문서에 자체 `verified_run`이 있는 전략과 함께 쓰면 거부한다. Release에는 manifest가 함께 가지
 않으므로 unit은 manifest의 monitor 설정(`monitor_port`, `[monitor]`의 host·allow_origin)을
-`live run`의 `--serve-id`·`--serve-host`·`--serve-port`·`--allow-origin`으로 넘긴다. Receipt는
-로컬 `<OHLRYN_ROOT>/deploy-records`와 대상 서버의
+`live run`의 `--serve-id`·`--serve-host`·`--serve-port`·`--allow-origin`으로 넘긴다.
+영수증은 `[paths].root` 프로젝트에서 로컬 `<root>/.ohlryn/deploy-records`에,
+기존 로컬 설정에서는 `<OHLRYN_ROOT>/deploy-records`에 기록한다. 대상 서버에도
 `<OHLRYN_ROOT>/runtime/receipts/<receipt-id>.json`에 남는다. Registry의
 `prepare`, `activate`, `rollback`, `retire` 사건은 봇별 append-only JSONL에
 기록된다. 전체 원격 이력이나 봇 하나의 이력을 시간순 JSONL로 읽을 수 있다.

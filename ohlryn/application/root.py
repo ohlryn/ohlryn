@@ -22,6 +22,11 @@ class OhlrynRoot:
 
     path: Path
     data_override: Path | None = None
+    project_storage: bool = False
+
+    @property
+    def generated(self) -> Path:
+        return self.path / ".ohlryn" if self.project_storage else self.path
 
     @property
     def data(self) -> Path:
@@ -29,24 +34,26 @@ class OhlrynRoot:
 
     @property
     def runtime(self) -> Path:
-        return self.path / "runtime"
+        return self.generated / "runtime"
 
     @property
     def reference(self) -> Path:
-        return self.path / "reference"
+        return self.generated / "reference"
 
     @property
     def candidates(self) -> Path:
-        return self.path / "candidates"
+        return self.generated / "candidates"
 
     @property
     def deploy_records(self) -> Path:
-        return self.path / "deploy-records"
+        return self.generated / "deploy-records"
 
     def bot_state(self, runtime_id: str) -> Path:
         """The durable directory for one local or deployed bot."""
 
-        return self.path / runtime_id
+        return (
+            self.generated / "bots" / runtime_id if self.project_storage else self.path / runtime_id
+        )
 
 
 def runtime_id(bot_name: str) -> str:
@@ -54,6 +61,18 @@ def runtime_id(bot_name: str) -> str:
     its unit and its reference directory all use it."""
 
     return bot_name.replace("_", "-")
+
+
+def _generated_bot_root(anchor: Path) -> Path | None:
+    """Recover the storage root from a generated local bot document's location."""
+
+    location = Path(anchor).resolve()
+    bot_directory = location if location.is_dir() else location.parent
+    bots = bot_directory.parent
+    state = bots.parent
+    if bots.name == "bots" and state.name == ".ohlryn":
+        return state.parent
+    return None
 
 
 def resolve_ohlryn_root(
@@ -66,15 +85,21 @@ def resolve_ohlryn_root(
 ) -> OhlrynRoot:
     """Resolve the root for a local tool or a process running on a server.
 
-    An explicit command input wins over ``OHLRYN_ROOT``. Local strategy
-    projects default to ``.ohlryn/``; legacy local work uses the XDG data
-    convention. Server state follows the FHS convention.
+    An explicit command input wins over ``OHLRYN_ROOT``, followed by a local
+    project's ``[paths].root``. Other strategy projects default to
+    ``.ohlryn/``; legacy local work uses the XDG data convention. Server state
+    follows the FHS convention.
     """
 
     from ohlryn.project import find_project
 
     values = os.environ if environment is None else environment
     project = find_project(anchor or Path.cwd()) if environment_kind == "local" else None
+    generated_root = (
+        _generated_bot_root(anchor)
+        if environment_kind == "local" and anchor is not None and project is None
+        else None
+    )
     stated = values.get(OHLRYN_ROOT_ENV)
     if override is not None:
         path = Path(override)
@@ -82,6 +107,10 @@ def resolve_ohlryn_root(
         if not stated.strip():
             raise OhlrynRootError(f"{OHLRYN_ROOT_ENV} must not be empty")
         path = Path(stated)
+    elif environment_kind == "local" and project is not None and project.storage_root is not None:
+        path = project.storage_root
+    elif environment_kind == "local" and generated_root is not None:
+        path = generated_root
     elif environment_kind == "local":
         path = (
             project.root / ".ohlryn"
@@ -96,7 +125,15 @@ def resolve_ohlryn_root(
         raise OhlrynRootError(f"{OHLRYN_ROOT_ENV} must be an absolute path: {path}")
     if path == Path(path.anchor):
         raise OhlrynRootError(f"{OHLRYN_ROOT_ENV} must not be the filesystem root: {path}")
-    return OhlrynRoot(path, project.data if project is not None else None)
+    data_override = None
+    if project is not None:
+        data_override = project.data
+        if data_override is None and project.storage_root is None:
+            data_override = project.root / "data"
+    project_storage = environment_kind == "local" and (
+        (project is not None and project.storage_root is not None) or generated_root is not None
+    )
+    return OhlrynRoot(path, data_override, project_storage)
 
 
 __all__ = [

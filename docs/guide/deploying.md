@@ -38,7 +38,8 @@ wheel or editable checkout, pass
 The `.gitignore` excludes credentials, newly downloaded market data, candidate
 state, run output, and virtual environments. The small synthetic fixture data
 is committed so a clone can repeat the walkthrough. If `ohlryn` is not on your
-`PATH`, run `uv tool update-shell`.
+`PATH`, run `uv tool update-shell`. After cloning or moving the project, update
+the committed `[paths].root` to its new absolute path before running the demo.
 
 Expect one trade from `crossover-spot.json`, two from `crossover-oi.json`, then a printed candidate
 digest. `plan` reports a local execution target and unresolved remote rollout
@@ -93,7 +94,9 @@ strategy-project/
 
 In an `ohlryn.toml` project, authored data defaults to `data/` and generated
 state defaults to `.ohlryn/`. The data path may be changed in `ohlryn.toml`;
-`OHLRYN_ROOT` changes the generated-state location. Older projects keep the
+with `[paths].root`, data and backtest runs use `<root>/data` and `<root>/runs`,
+while local bot state, candidates and receipts use `<root>/.ohlryn/`.
+`OHLRYN_ROOT` overrides the project root locally. Older projects keep the
 machine-wide default under `~/.local/share/ohlryn`.
 On a server the default is `/var/lib/ohlryn`. When the server root or its
 `runtime`, `data` and `reference` directories are missing, deploy creates them
@@ -275,7 +278,9 @@ refused. No manifest ships with the release, so the unit states the monitor the
 manifest declares (`monitor_port`, and `host`/`allow_origin` under `[monitor]`)
 through `live run`'s `--serve-id`, `--serve-host`, `--serve-port` and
 `--allow-origin`.
-Receipts are written both to local `<OHLRYN_ROOT>/deploy-records` and to
+For projects with `[paths].root`, local receipts go to
+`<root>/.ohlryn/deploy-records`; older local layouts use
+`<OHLRYN_ROOT>/deploy-records`. Remote receipts go to
 `<OHLRYN_ROOT>/runtime/receipts/<receipt-id>.json` on the target. Registry
 `prepare`, `activate`, `rollback`, and `retire` events are appended to per-bot
 JSONL history. Read all remote events, or only one bot's, as timestamp-ordered

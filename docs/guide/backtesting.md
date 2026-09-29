@@ -32,6 +32,12 @@ manifest and records under `reports/runs/first-backtest`. Read profit/loss,
 drawdown, trade count, costs and individual trades. [Reading results](reading-results.md)
 explains each measure and why some values may be unavailable.
 
+For an `ohlryn.toml` project with `[paths].root`, omit `--output` to publish
+candle backtest artifacts under `<root>/runs`. An explicit `--output` still
+wins. Without a project storage root, the default remains `./runs` in the
+current working directory. The [project path layout](project-layout.md#project-paths)
+describes the separate strategy source and market-data paths.
+
 Keep the result you reviewed. If you change the strategy or settings, run another
 backtest with a new `--run-id`; do not overwrite the earlier result.
 Parameter search and [further validation](research-to-live.md) are optional tools

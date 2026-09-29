@@ -137,15 +137,17 @@ def assemble_bot_document(
 
     if bot.is_local:
         try:
-            runtime_root = resolve_ohlryn_root("local", anchor=bot.repository).path
+            runtime_directory = resolve_ohlryn_root("local", anchor=bot.repository).bot_state(
+                bot.runtime_id
+            )
         except OhlrynRootError as exc:
             raise LiveConfigError(str(exc)) from exc
     else:
         if server is None:
             raise LiveConfigError(f"bots.{bot.name} names no deploy server")
-        runtime_root = Path(str(server.root))
+        runtime_directory = Path(str(server.root)) / bot.runtime_id
     runtime: dict[str, Any] = {
-        "directory": str(runtime_root / bot.runtime_id),
+        "directory": str(runtime_directory),
         "tick_interval_seconds": 5,
         "orders": "enabled",
     }

@@ -26,6 +26,7 @@ def test_server_root_defaults_to_var_lib() -> None:
     assert root.data == Path("/var/lib/ohlryn/data")
     assert root.runtime == Path("/var/lib/ohlryn/runtime")
     assert root.reference == Path("/var/lib/ohlryn/reference")
+    assert root.bot_state("demo") == Path("/var/lib/ohlryn/demo")
 
 
 def test_ohlryn_root_environment_overrides_both_environments(tmp_path: Path) -> None:
