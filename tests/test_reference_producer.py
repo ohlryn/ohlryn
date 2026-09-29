@@ -274,13 +274,20 @@ _ENDS = {
 
 
 def _refresh_trailing_store(
-    tmp_path, monkeypatch, *, trading: set[str], downloads: set[str] | None = None
+    tmp_path,
+    monkeypatch,
+    *,
+    trading: set[str],
+    downloads: set[str] | None = None,
+    quoted_flat: bool = False,
 ):
     """Refresh a strategy whose OLD pair stopped 26 days before the others.
 
     ``trading`` is what the venue's listing says now; ``downloads`` the pairs a
     download actually extends to the refresh instant (all it trades, unless the
     test says otherwise). Every other pair gets nothing past what is on disk.
+    ``quoted_flat`` stores OLD as Binance serves a settled contract: its last
+    price, no volume, every hour up to BTC's last candle.
     """
 
     extended = trading if downloads is None else downloads
@@ -294,11 +301,20 @@ def _refresh_trailing_store(
     data_dir = tmp_path / "data"
     for pair, end in _ENDS.items():
         dates = pd.date_range(end=end - pd.Timedelta(hours=1), periods=400, freq="1h", tz="UTC")
+        frame = pd.DataFrame(
+            {"date": dates, "open": 1.0, "high": 1.0, "low": 1.0, "close": 1.0, "volume": 1.0}
+        )
+        if quoted_flat and pair == "OLD/USDT:USDT":
+            flat = pd.date_range(
+                start=end, end=_ENDS["BTC/USDT:USDT"] - pd.Timedelta(hours=1), freq="1h", tz="UTC"
+            )
+            quoted = pd.DataFrame(
+                {"date": flat, "open": 1.0, "high": 1.0, "low": 1.0, "close": 1.0, "volume": 0.0}
+            )
+            frame = pd.concat([frame, quoted])
         path = resolve_candle_destination(pair, "1h", data_dir=data_dir, venue="binance")
         path.parent.mkdir(parents=True, exist_ok=True)
-        pd.DataFrame(
-            {"date": dates, "open": 1.0, "high": 1.0, "low": 1.0, "close": 1.0, "volume": 1.0}
-        ).to_feather(path)
+        frame.reset_index(drop=True).to_feather(path)
 
     asked = {}
 
@@ -306,6 +322,7 @@ def _refresh_trailing_store(
         asked[pair] = as_of
         path = resolve_candle_destination(pair, timeframe, data_dir=data_dir, venue=venue)
         frame = pd.read_feather(path)
+        frame = frame[frame["date"] + pd.Timedelta(hours=1) <= as_of]
         if pair in extended:
             extra = pd.date_range(
                 start=frame["date"].max() + pd.Timedelta(hours=1),
@@ -370,6 +387,29 @@ def test_a_delisted_instrument_is_referenced_through_its_last_candle(tmp_path, m
     assert series["OLD/USDT:USDT"]["historical_end"] == _ENDS["OLD/USDT:USDT"].isoformat()
     assert "historical_end" not in series["ETH/USDT:USDT"]
     assert artifact["data_end"] == datetime(2026, 9, 27, 12, tzinfo=UTC).isoformat()
+
+
+def test_a_settled_contract_quoted_flat_is_referenced_through_its_last_trade(
+    tmp_path, monkeypatch
+) -> None:
+    """Binance keeps quoting a settled contract flat, so its store never trails.
+
+    Read as quoted, OLD would be asked for through now and referenced trading
+    at a frozen price, which the backtest no longer does. Its flat tail is
+    trimmed as the backtest trims it, and it is then as delisted as a contract
+    whose candles simply stop.
+    """
+
+    succeeded, stem, asked, listings = _refresh_trailing_store(
+        tmp_path, monkeypatch, trading={"BTC/USDT:USDT", "ETH/USDT:USDT"}, quoted_flat=True
+    )
+
+    assert succeeded, stem.with_suffix(".failure.json").read_text()
+    assert listings == [["OLD/USDT:USDT"]]
+    assert asked["OLD/USDT:USDT"] == _ENDS["OLD/USDT:USDT"]
+    artifact = json.loads(stem.with_suffix(".ref.json").read_text())
+    series = {row["pair"]: row for row in artifact["coverage"]["series"]}
+    assert series["OLD/USDT:USDT"]["historical_end"] == _ENDS["OLD/USDT:USDT"].isoformat()
 
 
 def test_a_pair_that_only_fell_behind_fails_the_refresh(tmp_path, monkeypatch) -> None:

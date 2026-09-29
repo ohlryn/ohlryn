@@ -962,6 +962,53 @@ def test_a_delisted_pair_neither_shortens_the_run_nor_stays_open(workspace: Path
     }
 
 
+def _settled(traded_hours: int, hours: int) -> pd.DataFrame:
+    """Candles that stop trading after ``traded_hours`` and are then quoted flat.
+
+    Binance keeps answering a settled contract's klines with its last price and
+    no volume, for as long as anyone asks: AGIX, settled in June 2024, still
+    has a daily candle for every day since.
+    """
+
+    frame = _hourly(hours)
+    frame.loc[traded_hours:, ["open", "high", "low", "close"]] = 100.5
+    frame.loc[traded_hours:, "volume"] = 0.0
+    return frame
+
+
+def test_a_settled_pair_quoted_flat_is_delisted_where_trading_stopped(workspace: Path) -> None:
+    # The same run as a pair whose candles stop, and it must end the same way.
+    # Read as quoted, the flat tail keeps the contract trading at a frozen
+    # price: the position stays open to the end and a strategy may still enter.
+    candles = workspace / "data" / "example-venue"
+    _hourly(72).to_feather(candles / "EXAMPLE_USDT-1h.feather")
+    _settled(6, 72).to_feather(candles / "SETTLED_USDT-1h.feather")
+    document = _spec_document()
+    document["account"]["margin"] = {"policy": "cross"}
+    document["strategies"][0]["class_name"] = "EnteringStrategy"
+    document["strategies"][0]["instruments"].append(
+        {
+            "id": "SETTLED/USDT",
+            "currency": "SETTLED",
+            "settlement_currency": "USDT",
+            "type": "spot",
+            "multiplier": 1,
+        }
+    )
+
+    engine = _run(workspace, document)
+
+    assert engine.data_provider.end_date == pd.Timestamp("2026-01-03T23:00", tz="UTC")
+    exits = {
+        trade.pair: (trade.get_custom_data("exit_tag"), trade.exit_date)
+        for trade in engine.repository.trades
+    }
+    assert exits == {
+        "SETTLED/USDT": ("pair_inactive", pd.Timestamp("2026-01-01T06:00", tz="UTC")),
+        "EXAMPLE/USDT": ("end_of_data", pd.Timestamp("2026-01-03T23:00", tz="UTC")),
+    }
+
+
 def test_a_stated_window_governs(workspace: Path) -> None:
     # Stated separately from the derived case: a start read off the files would
     # equal the file's own first candle, so only a stated start that differs

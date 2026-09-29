@@ -274,6 +274,47 @@ def _pair_to_filename(pair: str) -> str:
     return pair.replace("/", "_").replace(":", "_")
 
 
+# How far a pair's last candle may trail the newest one before it is taken as
+# delisted rather than not yet updated. Policy, not mechanism: a store refreshed
+# pair by pair trails by minutes, a delisting by as long as the pair has been
+# gone. A day separates the two for every timeframe a store is refreshed at.
+# The backtest's derived window and the live reference read the same rule.
+DELISTED_AFTER = timedelta(days=1)
+
+
+_TRIM_COLUMNS = ["date", "open", "high", "low", "close", "volume"]
+
+
+def trim_settled_tail(frame: pd.DataFrame) -> pd.DataFrame:
+    """End a settled contract's series at its last traded candle.
+
+    Binance keeps answering a settled contract's klines with its last price and
+    no volume, for as long as anyone asks -- AGIX, settled in June 2024, still
+    has a daily candle for every day since. Read as quoted, the contract goes on
+    trading at a frozen price: a held position is never closed out and a
+    strategy may enter it. Ended where trading stopped, it is a delisted pair
+    like any other.
+
+    Only a tail that is every bit of that is cut: no volume, one unmoving price,
+    and longer than ``DELISTED_AFTER``. An illiquid pair's quiet minutes are
+    shorter than that, and a quiet stretch anywhere but the end is history.
+    """
+
+    if frame.empty or "volume" not in frame.columns:
+        return frame
+    traded = np.flatnonzero(frame["volume"].to_numpy() > 0)
+    if traded.size == 0 or traded[-1] == len(frame) - 1:
+        return frame
+    last = int(traded[-1])
+    prices = frame[["open", "high", "low", "close"]].iloc[last + 1 :].to_numpy()
+    if not (prices == prices[0, 0]).all():
+        return frame
+    dates = frame["date"]
+    if dates.iloc[-1] - dates.iloc[last] <= DELISTED_AFTER:
+        return frame
+    return frame.iloc[: last + 1]
+
+
 def load_ohlcv_data(
     pair: str,
     timeframe: str,
@@ -292,7 +333,9 @@ def load_ohlcv_data(
         logger.warning("OHLCV file not found: %s", file_path)
         return pd.DataFrame()
 
-    df = pd.read_feather(file_path)
+    # Trimmed before the window: a window ending inside the flat tail would
+    # otherwise hide how long it runs.
+    df = trim_settled_tail(pd.read_feather(file_path))
 
     df = df[(df["date"] >= start_date) & (df["date"] <= end_date)]
     if df.empty:
@@ -379,14 +422,6 @@ def get_data_start_date(
     return earliest_start
 
 
-# How far a pair's last candle may trail the newest one before it is taken as
-# delisted rather than not yet updated. Policy, not mechanism: a store refreshed
-# pair by pair trails by minutes, a delisting by as long as the pair has been
-# gone. A day separates the two for every timeframe a store is refreshed at.
-# The backtest's derived window and the live reference read the same rule.
-DELISTED_AFTER = timedelta(days=1)
-
-
 def get_data_end_date(
     pairs: list[str],
     timeframe: str,
@@ -408,7 +443,11 @@ def get_data_end_date(
     out at its last price instead. A pair only a little behind is still being
     stored, and bounds the end as before, so a store updated pair by pair never
     reads as a delisting.
+
+    A crypto series is read as the run will load it, its settled tail trimmed,
+    so a contract quoted flat after settlement stops where it stopped trading.
     """
+    crypto = MarketType(market_type) is MarketType.CRYPTO
     last_dates: list[datetime] = []
     for pair in pairs:
         file_path = resolve_data_file(
@@ -418,7 +457,11 @@ def get_data_end_date(
         if not file_path.exists():
             continue
 
-        df = _read_date_column(file_path)
+        df = (
+            trim_settled_tail(pd.read_feather(file_path, columns=_TRIM_COLUMNS))
+            if crypto
+            else _read_date_column(file_path)
+        )
         if df.empty:
             continue
 

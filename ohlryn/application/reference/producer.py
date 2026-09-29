@@ -46,7 +46,7 @@ from ohlryn.application.reference.checkpoint import (
 )
 from ohlryn.backtest.artifacts import current_build_attestation
 from ohlryn.backtest.engine.artifact import strategy_source_fingerprint
-from ohlryn.backtest.engine.data import DELISTED_AFTER
+from ohlryn.backtest.engine.data import DELISTED_AFTER, trim_settled_tail
 from ohlryn.backtest.spec import CostModelSpec
 from ohlryn.config import load_backtest_spec
 from ohlryn.data import parse_timeframe
@@ -405,8 +405,10 @@ def _trading_pairs(venue: str, pairs: list[str]) -> frozenset[str]:
 def _trailing_pairs(pairs: list[str], timeframe: str, *, data_dir: Path, venue: str) -> set[str]:
     ends = {}
     for pair in pairs:
-        stored = read_stored_candles(
-            resolve_candle_destination(pair, timeframe, data_dir=data_dir, venue=venue)
+        stored = trim_settled_tail(
+            read_stored_candles(
+                resolve_candle_destination(pair, timeframe, data_dir=data_dir, venue=venue)
+            )
         )
         if not stored.empty:
             ends[pair] = stored["date"].max().to_pydatetime()
@@ -568,7 +570,7 @@ def refresh_bot(
                         path = resolve_candle_destination(
                             pair, timeframe, data_dir=resolved_data_dir, venue=venue
                         )
-                        stored = read_stored_candles(path)
+                        stored = trim_settled_tail(read_stored_candles(path))
                         if stored.empty:
                             raise ValueError(
                                 f"historical candle evidence missing: {pair} {timeframe}"

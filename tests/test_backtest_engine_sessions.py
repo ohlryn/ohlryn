@@ -283,3 +283,58 @@ def test_one_instrument_may_be_worked_on_two_calendars_by_two_strategies():
     restricted = backtester.strategy_map[(pair, "session")].dp.load_ohlcv_data(pair, "1h")
     assert len(restricted) < len(opened)
     assert set(restricted["date"]) < set(opened["date"])
+
+
+def _quoted(traded: int, flat: int, *, volume: float = 0.0, moving: bool = False):
+    import pandas as pd
+
+    rows = traded + flat
+    close = [100.0 + i for i in range(traded)] + [
+        (100.0 + traded + i if moving else 90.0) for i in range(flat)
+    ]
+    return pd.DataFrame(
+        {
+            "date": pd.date_range(_EPOCH, periods=rows, freq="1h", tz="UTC"),
+            "open": close,
+            "high": close,
+            "low": close,
+            "close": close,
+            "volume": [10.0] * traded + [volume] * flat,
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    ("frame", "kept"),
+    [
+        # Settled: a day and more of one price and no volume -- cut where it traded.
+        (_quoted(6, 30), 6),
+        # A quiet stretch no longer than a day is an illiquid pair, not a settlement.
+        (_quoted(6, 24), 30),
+        # No volume but a moving price is still being quoted by someone.
+        (_quoted(6, 30, moving=True), 36),
+        # Volume at the end is a pair still trading, however flat before.
+        (_quoted(6, 30, volume=1.0), 36),
+    ],
+    ids=["settled", "quiet-day", "moving", "trading"],
+)
+def test_only_a_long_flat_volumeless_tail_is_trimmed(frame, kept):
+    from ohlryn.backtest.engine.data import trim_settled_tail
+
+    assert len(trim_settled_tail(frame)) == kept
+
+
+def test_a_settled_pair_quoted_flat_does_not_bound_the_end(tmp_path):
+    from ohlryn.backtest.engine import get_data_end_date
+
+    venue = tmp_path / "binance"
+    venue.mkdir()
+    _write_candles(venue, "AAA_USDT", hours=60, start_offset=0)
+    _quoted(6, 50).to_feather(venue / "SETTLED_USDT-1h.feather")
+    common = {"data_dir": tmp_path, "exchange": "binance", "market_type": "crypto"}
+
+    # Its flat tail reaches hour 55, which would bound the end short of AAA's
+    # 59 as a pair only four hours behind. Trimmed, it stopped at hour 5.
+    assert get_data_end_date(
+        ["AAA/USDT", "SETTLED/USDT"], "1h", delisted_after=timedelta(days=1), **common
+    ) == _EPOCH + timedelta(hours=59)
