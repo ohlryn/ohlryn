@@ -56,7 +56,7 @@ def test_python_engine_still_produces_the_fixture(scenario):
 
     # Inputs first: a changed generator would otherwise surface as a result
     # difference and send the reader looking at the loop.
-    for part in ("config", "rules", "candles", "funding"):
+    for part in ("config", "candles", "signals", "funding"):
         assert current[part] == recorded[part], f"{scenario.name} {part} changed; {_REWRITE}"
     assert recorded["expected"]["trades"], "a scenario without trades guards nothing"
     for part in ("trades", "orders", "funding", "equity"):
@@ -74,7 +74,8 @@ def test_liquidation_scenario_resolves_liquidation_before_the_stop():
     # it, the scenario would pass while guarding nothing.
     recorded = {entry["name"]: entry for entry in _fixture()["scenarios"]}
     scenario = recorded["isolated_liquidation_before_stop"]
-    rules, config = scenario["rules"], scenario["config"]
+    config = scenario["config"]
+    rules = config["strategies"][0]["rules"]
     liquidated = [
         trade for trade in scenario["expected"]["trades"] if trade["exit_tag"] == "liquidation"
     ]

@@ -44,8 +44,9 @@ produced for them — through a Rust strategy with the same rules and requires
 the recorded trade fields, exit reasons and every equity bar to agree. The
 scenarios cover signalled entries and exits, initial and trailing stops, full
 take profits, additions, costs, funding, isolated liquidation of longs and
-shorts, and ranked entries under an open-trade budget. Parameter schedules,
-informative timeframes, grid levels, partial take profits, mixed timeframes and
+shorts, ranked entries under an open-trade budget, several strategies on mixed
+timeframes, partial take profits, a cross liquidation pending across steps and
+per-strategy costs. Parameter schedules, informative timeframes, grid levels and
 the `RiskManager` path are not in the fixture yet; some have unit tests here,
 and grid levels have none. The repository's Python suite
 (`tests/test_rust_engine_parity.py`) reruns the same scenarios and requires the

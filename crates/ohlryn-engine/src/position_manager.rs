@@ -1,4 +1,4 @@
-use crate::trade::{EquityPoint, FundingEvent, Order, OrderEffect, PositionSide, Trade};
+use crate::trade::{EquityPoint, FundingEvent, Order, OrderEffect, PositionSide, TakeProfitResult, Trade};
 
 /// Return value of `adjust_position`
 pub enum AdjustResult {
@@ -49,6 +49,13 @@ pub struct PositionManager {
     order_seq: u64,
     /// Every funding settlement, in the order it was applied.
     pub funding_events: Vec<FundingEvent>,
+    /// The take profit each open position was last asked for, full or partial,
+    /// per slot — canonical `Trade.take_profit_request`. Kept here rather than
+    /// on `Trade` so a strategy crate constructing trades is unaffected.
+    take_profit_requests: Vec<Option<TakeProfitResult>>,
+    /// (commission, slippage) per strategy -- canonical `cost_model_for`. Every
+    /// strategy starts on the run's rates.
+    strategy_costs: Vec<(f64, f64)>,
 }
 
 impl PositionManager {
@@ -81,6 +88,47 @@ impl PositionManager {
             peak_equity: initial_capital,
             order_seq: 0,
             funding_events: Vec::new(),
+            take_profit_requests: vec![None; n_pairs * n_strategies],
+            strategy_costs: vec![(commission_rate, slippage_rate); n_strategies],
+        }
+    }
+
+    /// Price one strategy's fills with its own rates rather than the run's.
+    pub fn set_strategy_costs(&mut self, strategy_idx: usize, commission_rate: f64, slippage_rate: f64) {
+        if let Some(costs) = self.strategy_costs.get_mut(strategy_idx) {
+            *costs = (commission_rate, slippage_rate);
+        }
+    }
+
+    /// The commission rate of the strategy now filling.
+    fn commission(&self) -> f64 {
+        self.strategy_costs.get(self.current_strategy_idx).map_or(self.commission_rate, |costs| costs.0)
+    }
+
+    /// The slippage rate of the strategy now filling.
+    fn slippage(&self) -> f64 {
+        self.strategy_costs.get(self.current_strategy_idx).map_or(self.slippage_rate, |costs| costs.1)
+    }
+
+    /// The take profit the current strategy's position on this pair last stated.
+    pub fn take_profit_request(&self, pair_idx: usize) -> Option<&TakeProfitResult> {
+        self.take_profit_requests.get(self.slot_idx(pair_idx)).and_then(|request| request.as_ref())
+    }
+
+    /// Record the take profit the current strategy's position is working, or
+    /// clear it -- canonical `Trade.take_profit_request = ...`. The position's
+    /// `take_profit` follows it, as canonical `Trade.take_profit` is the
+    /// request's price.
+    pub fn set_take_profit_request(&mut self, pair_idx: usize, request: Option<TakeProfitResult>) {
+        let price = request.as_ref().map(|request| match request {
+            TakeProfitResult::FullExit(price) | TakeProfitResult::Partial { price, .. } => *price,
+        });
+        let idx = self.slot_idx(pair_idx);
+        if let Some(slot) = self.take_profit_requests.get_mut(idx) {
+            *slot = request;
+        }
+        if let Some(trade) = self.position_slot_mut(pair_idx) {
+            trade.take_profit = price;
         }
     }
 
@@ -248,6 +296,8 @@ impl PositionManager {
         tag: Option<String>,
         strategy_id: Option<&str>,
     ) -> Option<&Trade> {
+        // Read before any slot is borrowed; the rates belong to the strategy now filling.
+        let (commission_rate, slippage_rate) = (self.commission(), self.slippage());
         if self.has_position(pair_idx) {
             return None;
         }
@@ -263,13 +313,13 @@ impl PositionManager {
 
         // Apply slippage
         let slipped_price = match side {
-            PositionSide::Long => price * (1.0 + self.slippage_rate),
-            PositionSide::Short => price * (1.0 - self.slippage_rate),
+            PositionSide::Long => price * (1.0 + slippage_rate),
+            PositionSide::Short => price * (1.0 - slippage_rate),
         };
 
         let amount = actual_stake * leverage as f64 / slipped_price;
         let position_value = slipped_price * amount;
-        let commission = position_value * self.commission_rate;
+        let commission = position_value * commission_rate;
 
         // Track the dollar cost of slippage
         let entry_slippage = (slipped_price - price).abs() / price * actual_stake * leverage as f64;
@@ -326,6 +376,7 @@ impl PositionManager {
 
         let slot_idx = self.slot_idx(pair_idx);
         self.positions[slot_idx] = Some(trade);
+        self.take_profit_requests[slot_idx] = None;
         self.positions[slot_idx].as_ref().filter(|t| t.is_open)
     }
 
@@ -339,6 +390,8 @@ impl PositionManager {
         timestamp: i64,
         tag: Option<&str>,
     ) -> bool {
+        // Read before any slot is borrowed; the rates belong to the strategy now filling.
+        let (commission_rate, slippage_rate) = (self.commission(), self.slippage());
         let slot_idx = self.slot_idx(pair_idx);
         if !self.positions[slot_idx].as_ref().is_some_and(|trade| trade.is_open) {
             return false;
@@ -348,8 +401,8 @@ impl PositionManager {
 
         // Apply slippage (exit direction)
         let slipped_price = match trade.side {
-            PositionSide::Long => price * (1.0 - self.slippage_rate),
-            PositionSide::Short => price * (1.0 + self.slippage_rate),
+            PositionSide::Long => price * (1.0 - slippage_rate),
+            PositionSide::Short => price * (1.0 + slippage_rate),
         };
 
         // Realized PnL
@@ -359,7 +412,7 @@ impl PositionManager {
 
         // Exit commission
         let position_value = slipped_price * trade.current_amount;
-        let exit_fees = position_value * self.commission_rate;
+        let exit_fees = position_value * commission_rate;
 
         // Track the dollar cost of exit slippage
         let exit_slippage = (slipped_price - price).abs() / price * trade.current_stake_amount * trade.leverage as f64;
@@ -402,6 +455,7 @@ impl PositionManager {
 
         // Append to trade history
         let closed_trade = self.positions[slot_idx].take().unwrap();
+        self.take_profit_requests[slot_idx] = None;
         self.trades.push(closed_trade);
 
         true
@@ -422,6 +476,8 @@ impl PositionManager {
         leverage: i32,
         tag: Option<&str>,
     ) -> AdjustResult {
+        // Read before any slot is borrowed; the rates belong to the strategy now filling.
+        let (commission_rate, slippage_rate) = (self.commission(), self.slippage());
         if !self.has_position(pair_idx) {
             return AdjustResult::Failed;
         }
@@ -449,13 +505,13 @@ impl PositionManager {
             let side = trade.side;
 
             let slipped_price = match side {
-                PositionSide::Long => price * (1.0 + self.slippage_rate),
-                PositionSide::Short => price * (1.0 - self.slippage_rate),
+                PositionSide::Long => price * (1.0 + slippage_rate),
+                PositionSide::Short => price * (1.0 - slippage_rate),
             };
 
             let add_amount = actual_stake * leverage as f64 / slipped_price;
             let position_value = slipped_price * add_amount;
-            let commission = position_value * self.commission_rate;
+            let commission = position_value * commission_rate;
             let add_slippage =
                 (slipped_price - price).abs() / price * actual_stake * leverage as f64;
 
@@ -507,8 +563,8 @@ impl PositionManager {
             let current_amount = trade.current_amount;
 
             let slipped_price = match side {
-                PositionSide::Long => price * (1.0 - self.slippage_rate),
-                PositionSide::Short => price * (1.0 + self.slippage_rate),
+                PositionSide::Long => price * (1.0 - slippage_rate),
+                PositionSide::Short => price * (1.0 + slippage_rate),
             };
 
             let requested_amount = abs_stake * leverage as f64 / slipped_price;
@@ -522,7 +578,7 @@ impl PositionManager {
             // Partial close
             let realized_pnl = (slipped_price - avg_price) * side.value() * requested_amount;
             let position_value = slipped_price * requested_amount;
-            let fees = position_value * self.commission_rate;
+            let fees = position_value * commission_rate;
             let reduce_slippage =
                 (slipped_price - price).abs() / price * abs_stake * leverage as f64;
 

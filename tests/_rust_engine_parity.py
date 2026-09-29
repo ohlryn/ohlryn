@@ -36,7 +36,9 @@ import pandas as pd
 from ohlryn.backtest.engine import Backtester, StrategyRun
 from ohlryn.backtest.engine.data import HistoricalDataSource
 from ohlryn.backtest.engine.market import MarketType
-from ohlryn.models.trade import PositionSide, StopLossTakeProfitContext
+from ohlryn.backtest.engine.positions import _proportional_component
+from ohlryn.backtest.spec import CostModelSpec, FundingCostSpec
+from ohlryn.models.trade import PositionSide, StopLossTakeProfitContext, TakeProfitRequest
 from ohlryn.strategy import IStrategy
 
 FIXTURE_PATH = (
@@ -47,11 +49,11 @@ FIXTURE_PATH = (
     / "fixtures"
     / "python_parity.json"
 )
-FIXTURE_VERSION = 2
+FIXTURE_VERSION = 3
 
 _EPOCH = datetime(2026, 1, 1, tzinfo=UTC)
-_STEP = timedelta(hours=1)
 _TIMEFRAME = "1h"
+_TIMEFRAME_STEPS = {"15m": timedelta(minutes=15), "1h": timedelta(hours=1)}
 _VENUE = "example-venue"
 _STRATEGY_ID = "parity"
 _SIGNALS = ("enter_long", "enter_short", "exit_long", "exit_short")
@@ -118,6 +120,22 @@ class StrategyRules:
     add_stake: float = 0.0
     max_additions: int | None = None
     max_open_trades: int | None = None
+    # A target that takes this fraction of the position instead of all of it.
+    take_profit_percent: float | None = None
+
+
+@dataclass(frozen=True)
+class Run:
+    """One strategy of a scenario: its id, timeframe, pairs and rules."""
+
+    strategy_id: str
+    timeframe: str
+    pairs: tuple[str, ...]
+    rules: StrategyRules
+    capital_weight: float = 1.0
+    # (commission, slippage, funding) for this strategy alone; the run's
+    # rates apply when unset.
+    costs: tuple[float, float, bool] | None = None
 
 
 @dataclass(frozen=True)
@@ -140,6 +158,19 @@ class Scenario:
     # above it otherwise -- with a fresh position open against the move, for
     # scenarios about what resolves first.
     shocks: tuple[tuple[str, int, float], ...] = field(default_factory=tuple)
+    # The finest timeframe, which ``candles`` counts. A coarser timeframe a run
+    # trades is aggregated from it, so the two never disagree about a price.
+    base_timeframe: str = _TIMEFRAME
+    # Several strategies, each with its own timeframe and pairs. Left empty, the
+    # scenario is one strategy trading every pair on the base timeframe.
+    runs: tuple[Run, ...] = ()
+    # (pair, base candle index): a long held open through that step, on
+    # whichever timeframe the pair's strategy trades -- for scenarios about
+    # what a step does to a position with no candle of its own there.
+    holds: tuple[tuple[str, int], ...] = field(default_factory=tuple)
+
+    def strategy_runs(self) -> tuple[Run, ...]:
+        return self.runs or (Run(_STRATEGY_ID, self.base_timeframe, self.pairs, self.rules),)
 
 
 SCENARIOS: tuple[Scenario, ...] = (
@@ -220,6 +251,127 @@ SCENARIOS: tuple[Scenario, ...] = (
         apply_funding_fee=False,
         signal_probability=0.08,
     ),
+    Scenario(
+        name="mixed_timeframes_one_pair",
+        description=(
+            "An hourly and a 15-minute strategy on one perpetual: every price, stop "
+            "and resting target is read from the finest candle of the step, and a "
+            "stop is refreshed only on its own strategy's candle."
+        ),
+        rules=StrategyRules(
+            leverage=3,
+            stake_fraction=0.3,
+            stop_fraction=0.02,
+            trailing_fraction=0.03,
+            take_profit_fraction=0.03,
+        ),
+        pairs=("AAA/USDT:USDT",),
+        candles=1440,
+        seed=271,
+        margin_mode="cross",
+        commission_rate=0.0005,
+        slippage_rate=0.0002,
+        apply_funding_fee=True,
+        signal_probability=0.04,
+        base_timeframe="15m",
+        runs=(
+            Run(
+                "hourly",
+                "1h",
+                ("AAA/USDT:USDT",),
+                StrategyRules(3, 0.3, 0.02, 0.03, 0.03, take_profit_percent=0.5),
+                capital_weight=0.5,
+            ),
+            Run(
+                "quarterly",
+                "15m",
+                ("AAA/USDT:USDT",),
+                StrategyRules(2, 0.3, 0.015, None, 0.02),
+                capital_weight=0.5,
+            ),
+        ),
+    ),
+    Scenario(
+        name="per_strategy_costs",
+        description=(
+            "Two strategies on the same two perpetuals, one charged its own higher "
+            "commission and slippage with funding off, the other on the run's costs."
+        ),
+        rules=StrategyRules(
+            leverage=2,
+            stake_fraction=0.2,
+            stop_fraction=0.04,
+            trailing_fraction=0.05,
+            take_profit_fraction=0.06,
+        ),
+        pairs=("AAA/USDT:USDT", "BBB/USDT:USDT"),
+        candles=360,
+        seed=2712,
+        margin_mode="cross",
+        commission_rate=0.0005,
+        slippage_rate=0.0002,
+        apply_funding_fee=True,
+        signal_probability=0.06,
+        runs=(
+            Run(
+                "costly",
+                "1h",
+                ("AAA/USDT:USDT", "BBB/USDT:USDT"),
+                StrategyRules(2, 0.2, 0.04, 0.05, 0.06),
+                capital_weight=0.5,
+                costs=(0.002, 0.001, False),
+            ),
+            Run(
+                "default",
+                "1h",
+                ("AAA/USDT:USDT", "BBB/USDT:USDT"),
+                StrategyRules(3, 0.2, 0.03, None, 0.05),
+                capital_weight=0.5,
+            ),
+        ),
+    ),
+    Scenario(
+        name="cross_liquidation_across_timeframes",
+        description=(
+            "Cross margin at high leverage with an hourly strategy on one pair and a "
+            "15-minute one on the other: a crash on a quarter-hour step liquidates the "
+            "account while the hourly pair has no candle of its own."
+        ),
+        rules=StrategyRules(
+            leverage=20,
+            stake_fraction=0.45,
+            stop_fraction=0.5,
+            trailing_fraction=None,
+            take_profit_fraction=None,
+        ),
+        pairs=("AAA/USDT:USDT", "BBB/USDT:USDT"),
+        candles=480,
+        seed=2711,
+        margin_mode="cross",
+        commission_rate=0.0004,
+        slippage_rate=0.0,
+        apply_funding_fee=False,
+        signal_probability=0.15,
+        base_timeframe="15m",
+        shocks=(("BBB/USDT:USDT", 301, 0.8),),
+        holds=(("AAA/USDT:USDT", 303),),
+        runs=(
+            Run(
+                "hourly",
+                "1h",
+                ("AAA/USDT:USDT",),
+                StrategyRules(20, 0.45, 0.5, None, None),
+                capital_weight=0.5,
+            ),
+            Run(
+                "quarterly",
+                "15m",
+                ("BBB/USDT:USDT",),
+                StrategyRules(20, 0.45, 0.5, None, None),
+                capital_weight=0.5,
+            ),
+        ),
+    ),
 )
 
 
@@ -252,7 +404,8 @@ def build_candles(scenario: Scenario) -> dict[str, dict[str, list]]:
             elif extreme is not None:
                 high = _round(open_ * extreme)
                 close = _round(min(high, close * 1.2))
-            columns["date"].append(int((_EPOCH + index * _STEP).timestamp() * 1000))
+            step = _TIMEFRAME_STEPS[scenario.base_timeframe]
+            columns["date"].append(int((_EPOCH + index * step).timestamp() * 1000))
             columns["open"].append(open_)
             columns["high"].append(high)
             columns["low"].append(low)
@@ -291,7 +444,8 @@ def build_funding(scenario: Scenario) -> dict[str, dict[str, list]]:
         return {}
     rng = random.Random(scenario.seed + 1)
     series: dict[str, dict[str, list]] = {}
-    settlements = scenario.candles // 8 + 1
+    span = scenario.candles * _TIMEFRAME_STEPS[scenario.base_timeframe]
+    settlements = int(span / timedelta(hours=8)) + 1
     for pair in scenario.pairs:
         series[pair] = {
             "date": [
@@ -303,15 +457,87 @@ def build_funding(scenario: Scenario) -> dict[str, dict[str, list]]:
     return series
 
 
+_CANDLE_COLUMNS = ("date", "open", "high", "low", "close", "volume")
+
+
+def aggregate(columns: dict[str, list], base: str, timeframe: str) -> dict[str, list]:
+    """``timeframe`` candles built from the base ones, so both tell one story."""
+
+    if timeframe == base:
+        return {name: list(columns[name]) for name in _CANDLE_COLUMNS}
+    width = int(_TIMEFRAME_STEPS[timeframe].total_seconds() * 1000)
+    groups: dict[int, list[int]] = {}
+    for index, stamp in enumerate(columns["date"]):
+        groups.setdefault(stamp - stamp % width, []).append(index)
+    result: dict[str, list] = {name: [] for name in _CANDLE_COLUMNS}
+    for start, rows in groups.items():
+        result["date"].append(start)
+        result["open"].append(columns["open"][rows[0]])
+        result["high"].append(max(columns["high"][row] for row in rows))
+        result["low"].append(min(columns["low"][row] for row in rows))
+        result["close"].append(columns["close"][rows[-1]])
+        result["volume"].append(_round(sum(columns["volume"][row] for row in rows)))
+    return result
+
+
+def build_inputs(scenario: Scenario) -> tuple[dict, dict]:
+    """Candles per timeframe and pair, and each strategy's signals per pair.
+
+    A single-strategy scenario keeps the signals drawn with its base candles.
+    Several strategies each draw their own, on their own timeframe's candles.
+    """
+
+    base = build_candles(scenario)
+    runs = scenario.strategy_runs()
+    candles: dict[str, dict[str, dict[str, list]]] = {}
+    for run in runs:
+        for pair in run.pairs:
+            candles.setdefault(run.timeframe, {})[pair] = aggregate(
+                base[pair], scenario.base_timeframe, run.timeframe
+            )
+    signals: dict[str, dict[str, dict[str, list]]] = {}
+    for index, run in enumerate(runs):
+        rng = random.Random(scenario.seed + 7919 * (index + 1))
+        for pair in run.pairs:
+            dates = candles[run.timeframe][pair]["date"]
+            signals.setdefault(run.strategy_id, {})[pair] = (
+                {name: list(base[pair][name]) for name in _SIGNALS}
+                if not scenario.runs
+                else {
+                    name: [int(rng.random() < scenario.signal_probability) for _ in dates]
+                    for name in _SIGNALS
+                }
+            )
+        if scenario.runs and run.timeframe == scenario.base_timeframe:
+            # A shock on a base-timeframe pair finds a fresh position open
+            # against it, as it does in a single-strategy scenario.
+            for pair, shocked_at, extreme in scenario.shocks:
+                if pair in run.pairs:
+                    _hold_into(
+                        signals[run.strategy_id][pair],
+                        shocked_at,
+                        "enter_long" if extreme < 1 else "enter_short",
+                    )
+        base_step = _TIMEFRAME_STEPS[scenario.base_timeframe]
+        steps_per_candle = int(_TIMEFRAME_STEPS[run.timeframe] / base_step)
+        for pair, held_at in scenario.holds:
+            if scenario.runs and pair in run.pairs:
+                _hold_into(
+                    signals[run.strategy_id][pair], held_at // steps_per_candle, "enter_long"
+                )
+    return candles, signals
+
+
 def _datetimes(milliseconds: list[int]) -> pd.DatetimeIndex:
     return pd.to_datetime(milliseconds, unit="ms", utc=True).as_unit("ns")
 
 
-def _parity_strategy(scenario: Scenario, candles: dict[str, dict[str, list]]) -> type[IStrategy]:
-    rules = scenario.rules
+def _parity_strategy(
+    rules: StrategyRules, dates: dict[str, list[int]], drawn: dict[str, dict[str, list]]
+) -> type[IStrategy]:
     signals = {
-        pair: {name: dict(zip(columns["date"], columns[name], strict=True)) for name in _SIGNALS}
-        for pair, columns in candles.items()
+        pair: {name: dict(zip(dates[pair], columns[name], strict=True)) for name in _SIGNALS}
+        for pair, columns in drawn.items()
     }
 
     class ParityStrategy(IStrategy):
@@ -358,7 +584,10 @@ def _parity_strategy(scenario: Scenario, candles: dict[str, dict[str, list]]) ->
             if rules.take_profit_fraction is None:
                 return None
             sign = 1.0 if side == PositionSide.LONG else -1.0
-            return trade.entry_price * (1 + sign * rules.take_profit_fraction)
+            price = trade.entry_price * (1 + sign * rules.take_profit_fraction)
+            if rules.take_profit_percent is None:
+                return price
+            return TakeProfitRequest(price=price, percent=rules.take_profit_percent)
 
         async def adjust_trade_position(
             self, current_time, trade, current_rate, current_profit, **kwargs
@@ -382,28 +611,30 @@ def _parity_strategy(scenario: Scenario, candles: dict[str, dict[str, list]]) ->
 def run_scenario(scenario: Scenario) -> dict[str, Any]:
     """Run one scenario through the Python engine and project its results."""
 
-    candles = build_candles(scenario)
+    candles, signals = build_inputs(scenario)
     funding = build_funding(scenario)
+    runs = scenario.strategy_runs()
+    step = _TIMEFRAME_STEPS[scenario.base_timeframe]
     first = _EPOCH
-    last = _EPOCH + (scenario.candles - 1) * _STEP
+    last = _EPOCH + (scenario.candles - 1) * step
     session_map = dict.fromkeys(scenario.pairs, "always_open")
     source = HistoricalDataSource(
         start_date=first,
-        end_date=last + _STEP,
+        end_date=last + step,
         data_dir=Path("/nonexistent"),
         market_type=MarketType.CRYPTO,
         exchange=_VENUE,
         pair_session_map=session_map,
     )
-    for pair, columns in candles.items():
-        dates = _datetimes(columns["date"])
-        frame = pd.DataFrame(
-            {"date": dates, **{name: columns[name] for name in ("open", "high", "low", "close")}}
-        )
-        frame["volume"] = columns["volume"]
-        frame.index = pd.DatetimeIndex(frame["date"])
-        frame.index.name = None
-        source.dataframes[(pair, _TIMEFRAME)] = frame
+    for timeframe, pairs in candles.items():
+        for pair, columns in pairs.items():
+            dates = _datetimes(columns["date"])
+            frame = pd.DataFrame(
+                {"date": dates, **{name: columns[name] for name in _CANDLE_COLUMNS[1:]}}
+            )
+            frame.index = pd.DatetimeIndex(frame["date"])
+            frame.index.name = None
+            source.dataframes[(pair, timeframe)] = frame
     for pair in scenario.pairs:
         series = funding.get(pair, {"date": [], "funding_rate": []})
         source.dataframes[(pair, "8h", "funding_rate")] = pd.DataFrame(
@@ -415,14 +646,20 @@ def run_scenario(scenario: Scenario) -> dict[str, Any]:
 
     backtester = Backtester(
         start_date=first,
-        end_date=last + _STEP,
+        end_date=last + step,
         strategy_runs=[
             StrategyRun(
-                timeframe=_TIMEFRAME,
-                pairs=list(scenario.pairs),
-                strategy_cls=_parity_strategy(scenario, candles),
-                strategy_id=_STRATEGY_ID,
+                timeframe=run.timeframe,
+                pairs=list(run.pairs),
+                strategy_cls=_parity_strategy(
+                    run.rules,
+                    {pair: candles[run.timeframe][pair]["date"] for pair in run.pairs},
+                    signals[run.strategy_id],
+                ),
+                strategy_id=run.strategy_id,
+                capital_weight=run.capital_weight,
             )
+            for run in runs
         ],
         data_dir="/nonexistent",
         market_type="crypto",
@@ -433,6 +670,15 @@ def run_scenario(scenario: Scenario) -> dict[str, Any]:
         margin_mode=scenario.margin_mode,
         maintenance_margin_rate=scenario.maintenance_margin_rate,
         apply_funding_fee=scenario.apply_funding_fee,
+        strategy_cost_models={
+            run.strategy_id: CostModelSpec(
+                commission=_proportional_component(run.costs[0]),
+                slippage=_proportional_component(run.costs[1]),
+                funding=FundingCostSpec(enabled=run.costs[2]),
+            )
+            for run in runs
+            if run.costs is not None
+        },
         pair_session_map=session_map,
         data_provider=source,
     )
@@ -441,30 +687,35 @@ def run_scenario(scenario: Scenario) -> dict[str, Any]:
         "name": scenario.name,
         "description": scenario.description,
         "config": {
-            "timeframe": _TIMEFRAME,
-            "start_ms": candles[scenario.pairs[0]]["date"][0],
-            "end_ms": candles[scenario.pairs[0]]["date"][-1],
+            "timeframe": scenario.base_timeframe,
+            "start_ms": _milliseconds(first),
+            "end_ms": _milliseconds(last),
             "initial_capital": scenario.initial_capital,
             "commission_rate": scenario.commission_rate,
             "slippage_rate": scenario.slippage_rate,
             "margin_mode": scenario.margin_mode,
             "maintenance_margin_rate": scenario.maintenance_margin_rate,
             "apply_funding_fee": scenario.apply_funding_fee,
-            "strategy_id": _STRATEGY_ID,
-            "pairs": list(scenario.pairs),
-        },
-        "rules": {
-            "leverage": scenario.rules.leverage,
-            "stake_fraction": scenario.rules.stake_fraction,
-            "stop_fraction": scenario.rules.stop_fraction,
-            "trailing_fraction": scenario.rules.trailing_fraction,
-            "take_profit_fraction": scenario.rules.take_profit_fraction,
-            "add_below_profit": scenario.rules.add_below_profit,
-            "add_stake": scenario.rules.add_stake,
-            "max_additions": scenario.rules.max_additions,
-            "max_open_trades": scenario.rules.max_open_trades,
+            "strategies": [
+                {
+                    "strategy_id": run.strategy_id,
+                    "timeframe": run.timeframe,
+                    "pairs": list(run.pairs),
+                    "capital_weight": run.capital_weight,
+                    "rules": _rules(run.rules),
+                    "costs": None
+                    if run.costs is None
+                    else {
+                        "commission_rate": run.costs[0],
+                        "slippage_rate": run.costs[1],
+                        "apply_funding_fee": run.costs[2],
+                    },
+                }
+                for run in runs
+            ],
         },
         "candles": candles,
+        "signals": signals,
         "funding": funding,
         "expected": {
             "trades": [project_trade(trade) for trade in trades],
@@ -472,6 +723,21 @@ def run_scenario(scenario: Scenario) -> dict[str, Any]:
             "funding": project_funding(backtester),
             "equity": project_equity(equity),
         },
+    }
+
+
+def _rules(rules: StrategyRules) -> dict[str, Any]:
+    return {
+        "leverage": rules.leverage,
+        "stake_fraction": rules.stake_fraction,
+        "stop_fraction": rules.stop_fraction,
+        "trailing_fraction": rules.trailing_fraction,
+        "take_profit_fraction": rules.take_profit_fraction,
+        "add_below_profit": rules.add_below_profit,
+        "add_stake": rules.add_stake,
+        "max_additions": rules.max_additions,
+        "max_open_trades": rules.max_open_trades,
+        "take_profit_percent": rules.take_profit_percent,
     }
 
 

@@ -42,6 +42,7 @@ struct Rules {
     add_stake: f64,
     max_additions: Option<i32>,
     max_open_trades: Option<usize>,
+    take_profit_percent: Option<f64>,
 }
 
 impl Rules {
@@ -56,6 +57,7 @@ impl Rules {
             add_stake: rules["add_stake"].as_f64().unwrap(),
             max_additions: rules["max_additions"].as_i64().map(|value| value as i32),
             max_open_trades: rules["max_open_trades"].as_u64().map(|value| value as usize),
+            take_profit_percent: rules["take_profit_percent"].as_f64(),
         }
     }
 }
@@ -123,7 +125,11 @@ impl IStrategy for ParityStrategy {
         }
         let fraction = self.rules.take_profit_fraction?;
         let sign = side_sign(ctx.side);
-        Some(TakeProfitResult::FullExit(ctx.trade.entry_price * (1.0 + sign * fraction)))
+        let price = ctx.trade.entry_price * (1.0 + sign * fraction);
+        Some(match self.rules.take_profit_percent {
+            None => TakeProfitResult::FullExit(price),
+            Some(percent) => TakeProfitResult::Partial { price, percent, tag: None },
+        })
     }
 
     fn adjust_trade_position(&self, ctx: &AdjustPositionContext) -> AdjustPositionResult {
@@ -157,7 +163,7 @@ fn integers(value: &Value) -> Vec<i64> {
     value.as_array().unwrap().iter().map(|item| item.as_i64().unwrap()).collect()
 }
 
-fn dataframe(columns: &Value) -> DataFrame {
+fn dataframe(columns: &Value, signals: &Value) -> DataFrame {
     let mut frame = DataFrame::empty();
     frame.timestamps = integers(&columns["date"]);
     frame.open = floats(&columns["open"]);
@@ -166,27 +172,13 @@ fn dataframe(columns: &Value) -> DataFrame {
     frame.close = floats(&columns["close"]);
     frame.volume = floats(&columns["volume"]);
     for signal in SIGNALS {
-        frame.add_column(signal, floats(&columns[signal]));
+        frame.add_column(signal, floats(&signals[signal]));
     }
     frame
 }
 
 fn run(scenario: &Value) -> BacktestResult {
     let config = &scenario["config"];
-    let pairs: Vec<String> = config["pairs"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|pair| pair.as_str().unwrap().to_string())
-        .collect();
-    let strategy_id = config["strategy_id"].as_str().unwrap().to_string();
-    let entry = StrategyConfig::new(
-        "parity".to_string(),
-        serde_json::json!({}),
-        pairs.clone(),
-        1.0,
-        strategy_id,
-    );
     let margin_mode = match config["margin_mode"].as_str().unwrap() {
         "cross" => MarginMode::Cross,
         "isolated" => MarginMode::Isolated,
@@ -218,14 +210,53 @@ fn run(scenario: &Value) -> BacktestResult {
             )
         })
         .collect();
-    let frames: HashMap<String, DataFrame> = pairs
+    // One strategy per run, each on its own timeframe's candles with its own
+    // signals, in the order the Python engine was given them.
+    let runs = config["strategies"].as_array().unwrap();
+    let mut entries = Vec::new();
+    let mut strategies = Vec::new();
+    let mut frames = Vec::new();
+    for run in runs {
+        let strategy_id = run["strategy_id"].as_str().unwrap().to_string();
+        let timeframe = run["timeframe"].as_str().unwrap().to_string();
+        let pairs = strings(&run["pairs"]);
+        frames.push(
+            pairs
+                .iter()
+                .map(|pair| {
+                    let candles = &scenario["candles"][timeframe.as_str()][pair.as_str()];
+                    let signals = &scenario["signals"][strategy_id.as_str()][pair.as_str()];
+                    (pair.clone(), dataframe(candles, signals))
+                })
+                .collect::<HashMap<String, DataFrame>>(),
+        );
+        let mut entry = StrategyConfig::new(
+            "parity".to_string(),
+            serde_json::json!({}),
+            pairs,
+            run["capital_weight"].as_f64().unwrap(),
+            strategy_id,
+        )
+        .with_timeframe(timeframe);
+        let costs = &run["costs"];
+        if !costs.is_null() {
+            entry = entry.with_costs(
+                costs["commission_rate"].as_f64().unwrap(),
+                costs["slippage_rate"].as_f64().unwrap(),
+                costs["apply_funding_fee"].as_bool().unwrap(),
+            );
+        }
+        entries.push(entry);
+        strategies.push(ParityStrategy { rules: Rules::from_fixture(&run["rules"]) });
+    }
+    let pairing: Vec<(&dyn IStrategy, &StrategyConfig)> = strategies
         .iter()
-        .map(|pair| (pair.clone(), dataframe(&scenario["candles"][pair.as_str()])))
+        .zip(&entries)
+        .map(|(strategy, entry)| (strategy as &dyn IStrategy, entry))
         .collect();
-    let strategy = ParityStrategy { rules: Rules::from_fixture(&scenario["rules"]) };
     Backtester::new(backtest_config)
         .with_funding_series(funding)
-        .run_with_analyzed_data(&[(&strategy, &entry)], &[frames], None)
+        .run_with_analyzed_data(&pairing, &frames, None)
         .expect("the scenario runs")
 }
 
@@ -344,7 +375,7 @@ fn strings(value: &Value) -> Vec<String> {
 #[test]
 fn rust_loop_reproduces_every_python_trade_and_equity_bar() {
     let fixture = fixture();
-    assert_eq!(fixture["version"], 2, "the fixture format changed; update this test with it");
+    assert_eq!(fixture["version"], 3, "the fixture format changed; update this test with it");
     let trade_fields = strings(&fixture["trade_fields"]);
     let open_only = strings(&fixture["open_only_trade_fields"]);
     let equity_fields = strings(&fixture["equity_fields"]);

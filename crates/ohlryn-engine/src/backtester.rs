@@ -44,6 +44,11 @@ pub struct StrategyConfig {
     /// Resolved `param_schedule` — sorted, non-overlapping `[start_ms, end_ms)` ranges.
     /// Empty means no schedule.
     pub param_schedule: Vec<ParamScheduleEntry>,
+    /// This strategy's own cost model -- canonical `cost_model_for`. Each falls
+    /// back to the run's value in `BacktestConfig` when `None`.
+    pub commission_rate: Option<f64>,
+    pub slippage_rate: Option<f64>,
+    pub apply_funding_fee: Option<bool>,
 }
 
 impl StrategyConfig {
@@ -62,7 +67,19 @@ impl StrategyConfig {
             strategy_id,
             timeframe: None,
             param_schedule: Vec::new(),
+            commission_rate: None,
+            slippage_rate: None,
+            apply_funding_fee: None,
         }
+    }
+
+    /// Gives this strategy its own commission, slippage and funding, as a
+    /// strategy-level cost model does in the canonical engine.
+    pub fn with_costs(mut self, commission_rate: f64, slippage_rate: f64, apply_funding_fee: bool) -> Self {
+        self.commission_rate = Some(commission_rate);
+        self.slippage_rate = Some(slippage_rate);
+        self.apply_funding_fee = Some(apply_funding_fee);
+        self
     }
 
     /// Sets an already-resolved schedule. Does not re-parse string timestamps.
@@ -282,7 +299,9 @@ fn handle_stop_loss(
 /// 2. `FullExit`: closes the entire position on hit.
 /// 3. `Partial`: partially closes on hit, then re-sets SL/TP under
 ///    POSITION_ADJUSTMENT and loops.
-/// 4. If `None` is returned: tries a full close at the stored take-profit price.
+/// 4. If `None` is returned before any fill: works the stored request, full or
+///    partial. `submitted_only` checks only that stored request, without asking
+///    the strategy -- canonical `submitted_only=True`.
 ///
 /// The canonical loop checks this for every surviving position after ranking
 /// entries are done ("Take profit is the final price-event stage for every
@@ -299,6 +318,7 @@ fn handle_take_profit(
     high_price: f64,
     df: &DataFrame,
     df_pi: usize,
+    submitted_only: bool,
 ) {
     {
         let mut executed_any = false;
@@ -323,47 +343,31 @@ fn handle_take_profit(
                 candle_index: df_pi,
                 current_capital: weighted_capital,
             };
-            let tp_result = strategy.custom_take_profit(&tp_ctx);
-
-            match tp_result {
+            // canonical: a fresh answer governs; with none, the level the position
+            // was last asked for -- full or partial -- is worked once, before any
+            // fill. A submitted-only check never asks the strategy again.
+            let fresh = if submitted_only { None } else { strategy.custom_take_profit(&tp_ctx) };
+            let request = match fresh {
+                Some(request) => request,
                 None => {
-                    // If custom_take_profit returns None:
-                    // - if a previous execution already happened, stop the loop
-                    // - otherwise try a full close at the stored take_profit price
                     if executed_any {
                         break;
                     }
-                    let Some(position) = pm.get_position(global_pi) else { break };
-                    let Some(tp) = position.take_profit else { break };
-
-                    let side = position.side;
-                    let hit = match side {
-                        PositionSide::Long => high_price >= tp,
-                        PositionSide::Short => low_price <= tp,
-                    };
-                    if hit {
-                        let fill_price = match side {
-                            PositionSide::Long => {
-                                if tp < target_price { target_price } else { tp }
-                            }
-                            PositionSide::Short => {
-                                if tp > target_price { target_price } else { tp }
-                            }
-                        };
-                        if pm.close_position(global_pi, fill_price, current_time, Some("take_profit")) {
-                            if let Some(closed) = pm.trades.last() {
-                                let cap = pm.current_capital;
-                                strategy.after_close_position(current_time, pair, closed, cap, &pm.trades);
-                            }
-                        }
-                    }
-                    break;
+                    let Some(stored) = pm.take_profit_request(global_pi).cloned() else { break };
+                    stored
                 }
-                Some(TakeProfitResult::FullExit(tp_price)) => {
-                    // FullExit: store it, then close the whole position on hit.
-                    if let Some(t) = pm.position_slot_mut(global_pi) {
-                        t.take_profit = Some(tp_price);
-                    }
+            };
+            pm.set_take_profit_request(global_pi, Some(request.clone()));
+            let requested_price = match &request {
+                TakeProfitResult::FullExit(price) | TakeProfitResult::Partial { price, .. } => *price,
+            };
+            if requested_price <= 0.0 {
+                break;
+            }
+
+            match request {
+                TakeProfitResult::FullExit(tp_price) => {
+                    // FullExit: stored above; close the whole position on hit.
                     let Some(position) = pm.get_position(global_pi) else { break };
                     let side = position.side;
                     let hit = match side {
@@ -388,7 +392,7 @@ fn handle_take_profit(
                     }
                     break;
                 }
-                Some(TakeProfitResult::Partial { price: tp_price, percent, tag }) => {
+                TakeProfitResult::Partial { price: tp_price, percent, tag } => {
                     let Some(position) = pm.get_position(global_pi) else { break };
                     let side = position.side;
                     let hit = match side {
@@ -504,15 +508,10 @@ fn handle_take_profit(
                             candle_index: df_pi,
                             current_capital: weighted_capital,
                         };
-                        if let Some(pa_tp_result) = strategy.custom_take_profit(&pa_tp_ctx) {
-                            if let TakeProfitResult::FullExit(new_tp) = pa_tp_result {
-                                if let Some(t) = pm.position_slot_mut(global_pi) {
-                                    t.take_profit = Some(new_tp);
-                                }
-                            }
-                            // Partial is handled on the next loop iteration → continue.
-                        }
-                        // If None is returned, keep the existing TP (matches Python behavior).
+                        // canonical: the request is replaced by what this answer
+                        // states, and cleared when it states nothing.
+                        let answered = strategy.custom_take_profit(&pa_tp_ctx);
+                        pm.set_take_profit_request(global_pi, answered);
                     }
 
                     // Continue the loop (check the next Partial TP).
@@ -722,9 +721,39 @@ impl Backtester {
             }
         }
 
+        // Each pair's market candle is its finest-timeframe candle present at a
+        // step — canonical `market_keys_by_pair`, sorted by duration. A coarse
+        // strategy's own candle spans later fine steps, so pricing a fine step
+        // from it would read prices that have not happened yet.
+        let strategy_minutes: Vec<i64> = strategies
+            .iter()
+            .map(|(_, entry)| {
+                data::timeframe_to_minutes(
+                    entry.timeframe.as_deref().unwrap_or(&self.config.timeframe),
+                )
+            })
+            .collect();
+        let mut market_order = global_pair_strategies.clone();
+        for candidates in &mut market_order {
+            candidates.sort_by_key(|&(si, _)| strategy_minutes[si]);
+        }
+        // The cache index of each pair's market candle this step, if any.
+        let mut market_cache: Vec<Option<usize>> = vec![None; n_all_pairs];
+        // canonical `_cross_liquidation_pending`: a cross liquidation that could
+        // not close every position yet, carried across steps until it has.
+        let mut cross_pending = false;
+
+        // canonical `funding_enabled_for`: each strategy's own setting, else the
+        // run's; the series are loaded when any strategy accrues funding.
+        let strategy_funding: Vec<bool> = strategies
+            .iter()
+            .map(|(_, entry)| entry.apply_funding_fee.unwrap_or(self.config.apply_funding_fee))
+            .collect();
+        let any_funding = strategy_funding.iter().any(|enabled| *enabled);
+
         // 6. Load funding fee data (indexed by global pair_idx).
         let mut funding_data: Vec<Option<FundingRateData>> = vec![None; n_all_pairs];
-        if self.config.apply_funding_fee {
+        if any_funding {
             for (pi, pair) in all_pairs_ordered.iter().enumerate() {
                 if !pair.contains(':') {
                     continue;
@@ -739,8 +768,7 @@ impl Backtester {
                 funding_data[pi] = Some(fd.clone());
             }
         }
-        let has_funding_data = self.config.apply_funding_fee
-            && funding_data.iter().any(|fd| fd.is_some());
+        let has_funding_data = any_funding && funding_data.iter().any(|fd| fd.is_some());
 
         // 7. Loop precomputation.
         let total_steps = common_timestamps.len() - 1;
@@ -805,6 +833,13 @@ impl Backtester {
             n_strategies,
             strategy_weights,
         );
+        for (si, (_, entry)) in strategies.iter().enumerate() {
+            pm.set_strategy_costs(
+                si,
+                entry.commission_rate.unwrap_or(self.config.commission_rate),
+                entry.slippage_rate.unwrap_or(self.config.slippage_rate),
+            );
+        }
 
         // 8. Active schedule/analyzed variant state.
         let mut prev_schedule_idx: Vec<i32> = vec![-1; n_strategies];
@@ -855,12 +890,14 @@ impl Backtester {
             for global_pi in 0..n_all_pairs {
                 low_prices[global_pi] = 0.0;
                 high_prices[global_pi] = 0.0;
-                for &(si, local_pi) in &global_pair_strategies[global_pi] {
+                market_cache[global_pi] = None;
+                for &(si, local_pi) in &market_order[global_pi] {
                     let cache_idx = strategy_cache_indices[si][local_pi];
                     if cache_idx != MISSING_CACHE_IDX && cache.valid[cache_idx][ci] {
                         prices[global_pi] = cache.open[cache_idx][ci];
                         low_prices[global_pi] = cache.low[cache_idx][ci];
                         high_prices[global_pi] = cache.high[cache_idx][ci];
+                        market_cache[global_pi] = Some(cache_idx);
                         break;
                     }
                 }
@@ -883,6 +920,9 @@ impl Backtester {
                     .map(|(pi, si, _)| (*pi, *si))
                     .collect();
                 for (global_pi, si) in open_positions {
+                    if !strategy_funding[si] {
+                        continue;
+                    }
                     let Some(fd) = &funding_data[global_pi] else { continue };
                     let rate = data::get_funding_rate(fd, prev_time, current_time);
                     if rate != 0.0 {
@@ -971,10 +1011,10 @@ impl Backtester {
             // other mutation." In a candle with a cross liquidation, no pair moves further.
             let is_cross = matches!(self.config.margin_mode, MarginMode::Cross);
             let mut liquidated: std::collections::HashSet<(usize, usize)> = self
-                .check_liquidation(&mut pm, strategies, &all_pairs_ordered, &prices, &low_prices, &high_prices, current_time)
+                .check_liquidation(&mut pm, strategies, &all_pairs_ordered, &prices, &low_prices, &high_prices, &market_cache, &mut cross_pending, current_time)
                 .into_iter()
                 .collect();
-            let mut account_liquidated = is_cross && !liquidated.is_empty();
+            let mut account_liquidated = is_cross && (!liquidated.is_empty() || cross_pending);
 
             // Whole-candle stages — follow the canonical loop's order of CB liquidation →
             // SL pre-pass → (sorted pairs × that pair's strategies). Pair order changes
@@ -988,6 +1028,7 @@ impl Backtester {
                         pm.set_current_strategy(si);
                         if rm.should_close_positions(&strategies[si].1.strategy_id, current_time)
                             && pm.has_position(global_pi)
+                            && market_cache[global_pi].is_some()
                         {
                             let price = prices[global_pi];
                             if price > 0.0
@@ -1017,38 +1058,45 @@ impl Backtester {
             // same candle a stop loss fired. If entries were processed first, the
             // position would still be open in that candle and re-entry would never
             // happen.
+            //
+            // Every position is checked on its pair's market candle, so a stop
+            // held by a coarse strategy fills at the fine step the price reached
+            // it. The stop is refreshed only on the strategy's own candle.
             for global_pi in 0..n_all_pairs {
+                let Some(market_idx) = market_cache[global_pi] else {
+                    continue;
+                };
                 for &(si, local_pi) in &global_pair_strategies[global_pi] {
                     if account_liquidated || liquidated.contains(&(global_pi, si)) {
                         continue;
                     }
                     let (strategy, entry) = &strategies[si];
                     pm.set_current_strategy(si);
-                    let pair = entry.pairs[local_pi].as_str();
-                    let cache_idx = strategy_cache_indices[si][local_pi];
-                    if cache_idx == MISSING_CACHE_IDX || !cache.valid[cache_idx][ci] {
-                        continue;
-                    }
                     if !pm.has_position(global_pi) {
                         continue;
                     }
-                    let prev_i = cache.prev_valid[cache_idx][ci];
-                    if prev_i < 0 {
-                        continue;
-                    }
-                    let df_pi = cache.df_indices[cache_idx][prev_i as usize].unwrap_or(0);
+                    let pair = entry.pairs[local_pi].as_str();
+                    let cache_idx = strategy_cache_indices[si][local_pi];
+                    let own = cache_idx != MISSING_CACHE_IDX && cache.valid[cache_idx][ci];
+                    let prev_i = if own { cache.prev_valid[cache_idx][ci] } else { -1 };
+                    let refresh = own && prev_i >= 0;
+                    let df_pi = if refresh {
+                        cache.df_indices[cache_idx][prev_i as usize].unwrap_or(0)
+                    } else {
+                        0
+                    };
                     handle_stop_loss(
                         &mut pm,
                         *strategy,
                         global_pi,
                         pair,
                         current_time,
-                        cache.open[cache_idx][ci],
-                        cache.low[cache_idx][ci],
-                        cache.high[cache_idx][ci],
+                        cache.open[market_idx][ci],
+                        cache.low[market_idx][ci],
+                        cache.high[market_idx][ci],
                         strategy_dfs[si][local_pi],
                         df_pi,
-                        true,
+                        refresh,
                     );
                 }
             }
@@ -1265,11 +1313,7 @@ impl Backtester {
                                                     current_capital: entry_capital,
                                                 };
                                                 if let Some(tp_result) = strategy.custom_take_profit(&tp_ctx) {
-                                                    if let Some(t) = pm.position_slot_mut(global_pi) {
-                                                        if let TakeProfitResult::FullExit(price) = tp_result {
-                                                            t.take_profit = Some(price);
-                                                        }
-                                                    }
+                                                    pm.set_take_profit_request(global_pi, Some(tp_result));
                                                 }
                                             }
                                         }
@@ -1359,11 +1403,7 @@ impl Backtester {
                                                     current_capital: entry_capital,
                                                 };
                                                 if let Some(tp_result) = strategy.custom_take_profit(&tp_ctx) {
-                                                    if let Some(t) = pm.position_slot_mut(global_pi) {
-                                                        if let TakeProfitResult::FullExit(price) = tp_result {
-                                                            t.take_profit = Some(price);
-                                                        }
-                                                    }
+                                                    pm.set_take_profit_request(global_pi, Some(tp_result));
                                                 }
                                             }
                                         }
@@ -1377,9 +1417,9 @@ impl Backtester {
                     // opened_position, refresh=true) ---
                     if opened_this_candle {
                         liquidated.extend(self.check_liquidation(
-                            &mut pm, strategies, &all_pairs_ordered, &prices, &low_prices, &high_prices, current_time,
+                            &mut pm, strategies, &all_pairs_ordered, &prices, &low_prices, &high_prices, &market_cache, &mut cross_pending, current_time,
                         ));
-                        account_liquidated = is_cross && !liquidated.is_empty();
+                        account_liquidated = is_cross && (!liquidated.is_empty() || cross_pending);
                         pm.set_current_strategy(si);
                         handle_stop_loss(
                             &mut pm, *strategy, global_pi, pair, current_time,
@@ -1473,14 +1513,8 @@ impl Backtester {
                                             current_capital: weighted_capital,
                                         };
                                         if let Some(tp_result) = strategy.custom_take_profit(&pa_tp_ctx) {
-                                            if let TakeProfitResult::FullExit(new_tp) = tp_result {
-                                                if let Some(t) = pm.position_slot_mut(global_pi) {
-                                                    t.take_profit = Some(new_tp);
-                                                }
-                                            }
+                                            pm.set_take_profit_request(global_pi, Some(tp_result));
                                         }
-                                        // Python: if None is returned, keep the existing TP
-                                        // (don't overwrite).
                                     }
                                 }
                             }
@@ -1495,9 +1529,9 @@ impl Backtester {
                     // DCA count.
                     if adjusted_this_candle {
                         liquidated.extend(self.check_liquidation(
-                            &mut pm, strategies, &all_pairs_ordered, &prices, &low_prices, &high_prices, current_time,
+                            &mut pm, strategies, &all_pairs_ordered, &prices, &low_prices, &high_prices, &market_cache, &mut cross_pending, current_time,
                         ));
-                        account_liquidated = is_cross && !liquidated.is_empty();
+                        account_liquidated = is_cross && (!liquidated.is_empty() || cross_pending);
                         pm.set_current_strategy(si);
                         handle_stop_loss(
                             &mut pm, *strategy, global_pi, pair, current_time,
@@ -1672,10 +1706,8 @@ impl Backtester {
                                             candle_index: df_pi,
                                             current_capital: entry_capital,
                                         };
-                                        if let Some(TakeProfitResult::FullExit(price)) = strategy.custom_take_profit(&tp_ctx) {
-                                            if let Some(t) = pm.position_slot_mut(global_pi) {
-                                                t.take_profit = Some(price);
-                                            }
+                                        if let Some(tp_result) = strategy.custom_take_profit(&tp_ctx) {
+                                            pm.set_take_profit_request(global_pi, Some(tp_result));
                                         }
                                     }
                                     grid_entry.filled = true;
@@ -1732,9 +1764,9 @@ impl Backtester {
                             if exposure_changed {
                                 target_price = fill_price;
                                 liquidated.extend(self.check_liquidation(
-                                    &mut pm, strategies, &all_pairs_ordered, &prices, &low_prices, &high_prices, current_time,
+                                    &mut pm, strategies, &all_pairs_ordered, &prices, &low_prices, &high_prices, &market_cache, &mut cross_pending, current_time,
                                 ));
-                                account_liquidated = is_cross && !liquidated.is_empty();
+                                account_liquidated = is_cross && (!liquidated.is_empty() || cross_pending);
                                 pm.set_current_strategy(si);
                                 if account_liquidated || liquidated.contains(&(global_pi, si)) {
                                     break;
@@ -1867,11 +1899,7 @@ impl Backtester {
                                     current_capital: entry_capital,
                                 };
                                 if let Some(tp_result) = strategy.custom_take_profit(&tp_ctx) {
-                                    if let Some(t) = pm.position_slot_mut(global_pi) {
-                                        if let TakeProfitResult::FullExit(price) = tp_result {
-                                            t.take_profit = Some(price);
-                                        }
-                                    }
+                                    pm.set_take_profit_request(global_pi, Some(tp_result));
                                 }
                             }
                             if let Some(&index) = candle_input_index.get(&(global_pi, si)) {
@@ -1880,9 +1908,9 @@ impl Backtester {
                             // canonical: re-check liquidation with the new exposure, then this
                             // candle's stop loss if it survived.
                             liquidated.extend(self.check_liquidation(
-                                &mut pm, strategies, &all_pairs_ordered, &prices, &low_prices, &high_prices, current_time,
+                                &mut pm, strategies, &all_pairs_ordered, &prices, &low_prices, &high_prices, &market_cache, &mut cross_pending, current_time,
                             ));
-                            account_liquidated = is_cross && !liquidated.is_empty();
+                            account_liquidated = is_cross && (!liquidated.is_empty() || cross_pending);
                             pm.set_current_strategy(si);
                             if account_liquidated || liquidated.contains(&(global_pi, si)) {
                                 continue;
@@ -1910,7 +1938,45 @@ impl Backtester {
                 let pair = entry.pairs[local_pi].as_str();
                 handle_take_profit(
                     &mut pm, *strategy, global_pi, pair, current_time, target, low, high,
-                    strategy_dfs[si][local_pi], df_pi,
+                    strategy_dfs[si][local_pi], df_pi, false,
+                );
+            }
+
+            // A submitted target stays live on the market candle even where the
+            // strategy's own candle is absent — canonical `submitted_only`: the
+            // stored level is checked and the strategy is not asked again.
+            let open_positions: Vec<(usize, usize)> = pm
+                .get_all_positions()
+                .iter()
+                .map(|(pi, si, _)| (*pi, *si))
+                .collect();
+            for (global_pi, si) in open_positions {
+                if candle_input_index.contains_key(&(global_pi, si)) {
+                    continue;
+                }
+                let Some(market_idx) = market_cache[global_pi] else {
+                    continue;
+                };
+                pm.set_current_strategy(si);
+                let Some(&(_, local_pi)) =
+                    global_pair_strategies[global_pi].iter().find(|&&(candidate, _)| candidate == si)
+                else {
+                    continue;
+                };
+                let (strategy, entry) = &strategies[si];
+                let pair = entry.pairs[local_pi].as_str();
+                handle_take_profit(
+                    &mut pm,
+                    *strategy,
+                    global_pi,
+                    pair,
+                    current_time,
+                    cache.open[market_idx][ci],
+                    cache.low[market_idx][ci],
+                    cache.high[market_idx][ci],
+                    strategy_dfs[si][local_pi],
+                    0,
+                    true,
                 );
             }
 
@@ -1974,6 +2040,8 @@ impl Backtester {
         prices: &[f64],
         low_prices: &[f64],
         high_prices: &[f64],
+        market: &[Option<usize>],
+        cross_pending: &mut bool,
         current_time: i64,
     ) -> Vec<(usize, usize)> {
         let open: Vec<(usize, usize, PositionSide, f64, f64)> = pm
@@ -1985,6 +2053,12 @@ impl Backtester {
         // capital <= 0 and there is no position; if capital > 0 then
         // equity > maintenance margin 0).
         if open.is_empty() {
+            // canonical: an empty account with capital left settles a pending
+            // cross liquidation as it would once its last position closed.
+            if *cross_pending && pm.current_capital > 0.0 {
+                pm.current_capital = 0.0;
+                *cross_pending = false;
+            }
             return Vec::new();
         }
         // A pair with no low/high for this candle falls back to the open price
@@ -2004,13 +2078,17 @@ impl Backtester {
                 let total_equity = pm.get_total_equity(&worst_prices);
                 let total_maintenance =
                     pm.get_total_maintenance_margin(&worst_prices, self.config.maintenance_margin_rate);
-                if total_equity > total_maintenance {
+                if total_equity <= total_maintenance {
+                    *cross_pending = true;
+                }
+                if !*cross_pending {
                     return Vec::new();
                 }
+                // canonical: only a pair with a market candle this step can be
+                // closed; the rest stay pending until theirs arrives. A pair whose
+                // price has never been seen is never closed.
                 for &(pi, si, _, _, _) in &open {
-                    // canonical: `if pair in prices` — never closes a pair whose price
-                    // hasn't been seen even once.
-                    if prices[pi] > 0.0 {
+                    if market[pi].is_some() && prices[pi] > 0.0 {
                         closing.push((pi, si, worst_prices[pi]));
                     }
                 }
@@ -2018,7 +2096,7 @@ impl Backtester {
             MarginMode::Isolated => {
                 let mmr = self.config.maintenance_margin_rate;
                 for &(pi, si, side, entry_price, leverage) in &open {
-                    if prices[pi] <= 0.0 {
+                    if prices[pi] <= 0.0 || market[pi].is_none() {
                         continue;
                     }
                     // `resolve_isolated_liquidation_price`: entry × (1 − 1/leverage + mmr),
@@ -2053,8 +2131,9 @@ impl Backtester {
             }
             liquidated.push((pi, si));
         }
-        if matches!(self.config.margin_mode, MarginMode::Cross) {
+        if matches!(self.config.margin_mode, MarginMode::Cross) && pm.get_all_positions().is_empty() {
             pm.current_capital = 0.0;
+            *cross_pending = false;
         }
         liquidated
     }
@@ -2535,6 +2614,80 @@ mod tests {
         };
         assert_eq!(stake("AAA"), 300.0);
         assert!(stake("ZZZ") < 300.0, "ZZZ must size on capital after AAA's fee");
+    }
+
+    /// A coarse strategy's stop is checked on the pair's finest candle, so it
+    /// fills at the step the price actually reached it -- not at the start of
+    /// the coarse candle whose range includes steps that have not happened yet.
+    #[test]
+    fn a_coarse_stop_fills_on_the_fine_step_that_reached_it() {
+        use crate::data::DataFrame;
+        use crate::strategy::{StopLossContext, StopLossResult, TradeContext};
+        struct StoppedLong;
+        impl crate::strategy::IStrategy for StoppedLong {
+            fn name(&self) -> &str { "coarse" }
+            fn calculate_indicators(&self, _: &str, _: &mut DataFrame) {}
+            fn calculate_entry_trend(&self, _: &str, _: &mut DataFrame) {}
+            fn calculate_exit_trend(&self, _: &str, _: &mut DataFrame) {}
+            fn custom_stake_amount(&self, _: &TradeContext, _: PositionSide) -> Option<f64> {
+                Some(100.0)
+            }
+            fn custom_stop_loss(&self, _: &StopLossContext) -> Option<StopLossResult> {
+                Some(StopLossResult::price_only(90.0))
+            }
+        }
+        struct Idle;
+        impl crate::strategy::IStrategy for Idle {
+            fn name(&self) -> &str { "fine" }
+            fn calculate_indicators(&self, _: &str, _: &mut DataFrame) {}
+            fn calculate_entry_trend(&self, _: &str, _: &mut DataFrame) {}
+            fn calculate_exit_trend(&self, _: &str, _: &mut DataFrame) {}
+        }
+
+        const HOUR: i64 = 3_600_000;
+        const QUARTER: i64 = 900_000;
+        let frame = |step: i64, n: usize, wick: usize| {
+            let mut low = vec![99.0; n];
+            low[wick] = 85.0;
+            DataFrame {
+                timestamps: (0..n as i64).map(|i| i * step).collect(),
+                open: vec![100.0; n],
+                high: vec![101.0; n],
+                low,
+                close: vec![100.0; n],
+                volume: vec![1000.0; n],
+                columns: std::collections::HashMap::new(),
+                str_columns: std::collections::HashMap::new(),
+            }
+        };
+        // Entered at 02:00. The one wick below the stop is the 03:30 quarter,
+        // so the 03:00 hour carries it too.
+        let mut hourly = frame(HOUR, 5, 3);
+        hourly.add_column("enter_long", vec![0.0, 1.0, 0.0, 0.0, 0.0]);
+        let quarterly = frame(QUARTER, 17, 14);
+
+        let pair = "BTC/USDT:USDT".to_string();
+        let entry = |id: &str, timeframe: &str| {
+            StrategyConfig::new(id.to_string(), serde_json::json!({}), vec![pair.clone()], 0.5, id.to_string())
+                .with_timeframe(timeframe.to_string())
+        };
+        let (coarse, fine) = (entry("coarse", "1h"), entry("fine", "15m"));
+        let mut config = BacktestConfig::single(
+            "coarse".to_string(), serde_json::json!({}), vec![pair.clone()], "15m".to_string(),
+            0, 4 * HOUR, 1_000.0, 0.0, 0.0, false,
+        );
+        config.strategies = vec![entry("coarse", "1h"), entry("fine", "15m")];
+        let result = Backtester::new(config)
+            .run_with_analyzed_data(
+                &[(&StoppedLong, &coarse), (&Idle, &fine)],
+                &[HashMap::from([(pair.clone(), hourly)]), HashMap::from([(pair, quarterly)])],
+                None,
+            )
+            .unwrap();
+
+        let stopped = result.trades.iter().find(|t| t.exit_tag.as_deref() == Some("stop_loss"));
+        let stopped = stopped.expect("the coarse long is stopped");
+        assert_eq!(stopped.exit_date, Some(3 * HOUR + 2 * QUARTER));
     }
 
     struct HoldLong;

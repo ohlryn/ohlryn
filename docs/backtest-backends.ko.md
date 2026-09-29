@@ -121,9 +121,11 @@ Native abort는 잡을 수 없습니다.
 같은지 보고, `cargo test`는 같은 파일에 기록된 거래 필드, 청산 사유, 모든 equity
 봉을 Rust 루프가 재현하는지 봅니다. 시나리오는 신호 진입·청산, 초기·추적 손절,
 전량 익절, 증액, 수수료, 슬리피지, 펀딩, 롱·숏 격리 증거금 청산, 보유 한도 아래
-랭킹 진입을 다룹니다. Parameter schedule, informative timeframe, grid 레벨, 부분
-익절, 혼합 timeframe, risk service는 옮겼지만 아직 fixture에 없습니다. 일부는 crate
-단위 테스트가 있고 grid 레벨은 없습니다. Python 결과를 의도적으로 바꾸면 fixture를 다시 쓰고, Rust
+랭킹 진입, 혼합 timeframe의 여러 전략(가격·손절·걸린 익절을 종목의 가장 촘촘한
+candle로 판정), 부분 익절, 자기 candle이 없는 종목을 candle이 올 때까지 보류하는
+교차 증거금 청산, 전략별 수수료·슬리피지·펀딩을 다룹니다. Parameter schedule,
+informative timeframe, grid 레벨, risk service는 옮겼지만 아직 fixture에 없습니다.
+일부는 crate 단위 테스트가 있고 grid 레벨은 없습니다. Python 결과를 의도적으로 바꾸면 fixture를 다시 쓰고, Rust
 루프가 따라올 때까지 `cargo test`가 실패합니다:
 
 ```bash

@@ -127,10 +127,13 @@ to match the current Python engine; `cargo test` requires the Rust loop to
 reproduce the recorded trade fields, exit reasons and every equity bar in the
 same file. Its scenarios cover signalled entries and exits, initial and trailing
 stops, full take profits, additions, commission, slippage, funding, isolated
-liquidation of longs and shorts, and ranked entries under an open-trade budget.
-Parameter schedules, informative timeframes, grid levels, partial take profits,
-mixed timeframes and a risk service are ported but not yet in the fixture;
-some have unit tests in the crate, and grid levels have none. An intended
+liquidation of longs and shorts, ranked entries under an open-trade budget,
+several strategies on mixed timeframes (prices, stops and resting targets read
+from each pair's finest candle), partial take profits, a cross liquidation left
+pending until a pair without a candle of its own gets one, and per-strategy
+commission, slippage and funding. Parameter schedules, informative timeframes,
+grid levels and a risk service are ported but not yet in the fixture; some have
+unit tests in the crate, and grid levels have none. An intended
 change to Python results rewrites the fixture, and `cargo test` then fails until
 the Rust loop agrees:
 
