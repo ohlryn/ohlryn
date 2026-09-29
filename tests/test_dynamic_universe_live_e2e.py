@@ -237,3 +237,53 @@ def test_a_lone_dynamic_universe_bot_needs_no_run_level_registry(tmp_path: Path,
     )
 
     assert status == 0, capsys.readouterr().err
+
+
+@pytest.mark.parametrize("field", ["stop_loss", "take_profit"])
+def test_a_verified_run_that_states_a_protection_placement_admits_the_live_run(
+    tmp_path: Path, capsys, field: str
+) -> None:
+    """The run artifact records where a stop rests; the verified-run reader must read it.
+
+    A strategy saying ``live.stop_loss: local`` backtests with that placement
+    written into its resolved spec entry. The reader that compares a live
+    document against the run it names refused the field as unknown, so
+    redacted_7a6a475244eadee5 and redacted_ca6833242f8292e4 -- both running the PAXG trend strategies --
+    could not be redeployed at all.
+    """
+
+    _candles(tmp_path)
+    _workspace(tmp_path)
+    document = _document(tmp_path, orders="disabled")
+    document["strategies"][0]["live"][field] = "local"
+    disabled_path = tmp_path / "bot-disabled.json"
+    disabled_path.write_text(json.dumps(document), encoding="utf-8")
+    status = main(
+        [
+            "backtest",
+            "--config",
+            str(disabled_path),
+            "--output",
+            str(tmp_path / "runs"),
+            "--data",
+            str(tmp_path / "data"),
+            "--run-id",
+            "verified",
+            "--no-report",
+        ]
+    )
+    assert status == 0, capsys.readouterr().out
+    manifest = json.loads((tmp_path / "runs" / "verified" / "manifest.json").read_text())
+    assert manifest["spec"]["strategies"][0][field] == "local"
+
+    enabled = _document(tmp_path, orders="enabled")
+    enabled["strategies"][0]["live"][field] = "local"
+    enabled["strategies"][0]["live"]["verified_run"] = str(tmp_path / "runs" / "verified")
+    enabled_path = tmp_path / "bot-enabled.json"
+    enabled_path.write_text(json.dumps(enabled), encoding="utf-8")
+
+    status = main(["live", "doctor", "--config", str(enabled_path)])
+    output = capsys.readouterr().out
+
+    assert status == 0, output
+    assert "orders: enabled" in output

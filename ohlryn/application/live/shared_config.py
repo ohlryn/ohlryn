@@ -272,8 +272,15 @@ _LIVE_FIELDS = frozenset(
 #: The same entry shape, read back out of a published run artifact. The
 #: artifact writer resolves ``instruments`` into plain ``instrument_ids``
 #: rather than keeping the authoring field, so a manifest entry states that
-#: instead.
-_MANIFEST_ENTRY_FIELDS = (_ENTRY_FIELDS - {"instruments"}) | {"instrument_ids"}
+#: instead. It also lifts each protection's placement out of ``live`` onto the
+#: entry, because where a stop rests decides which candles the backtest
+#: executes it on; refusing those two here refused every run of a strategy
+#: that states one.
+_MANIFEST_ENTRY_FIELDS = (_ENTRY_FIELDS - {"instruments"}) | {
+    "instrument_ids",
+    "stop_loss",
+    "take_profit",
+}
 
 
 def strategy_settings(
