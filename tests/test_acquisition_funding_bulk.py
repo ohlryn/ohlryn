@@ -344,3 +344,55 @@ def test_a_403_on_one_symbol_s_own_read_stops_the_batch_asking_again(tmp_path: P
     assert [result.complete for result in results] == [True, False, False]
     symbols = [r.url.params.get("symbol") for r in venue.funding_requests()]
     assert symbols == [None, "BUSDT"]  # C is not asked after B's refusal
+
+
+def test_a_request_budget_spaces_its_calls_evenly() -> None:
+    now = [0.0]
+    slept: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        slept.append(seconds)
+        now[0] += seconds
+
+    budget = RequestBudget(200, 300.0, spacing=1.5, clock=lambda: now[0], sleep=sleep)
+    for _ in range(3):
+        budget.acquire()
+
+    # Not three at once: a burst is what the venue's firewall refused.
+    assert slept == [1.5, 1.5]
+
+
+def test_a_delisted_pair_s_old_tail_is_read_alone_not_by_widening_the_bulk_window(
+    tmp_path: Path,
+) -> None:
+    """A delisted pair's tail is short but years old.
+
+    Measured against its own end it looked recent, so the bulk window was
+    widened back to it -- to 2022, for sampletrend's first refresh -- and the whole
+    market's history was read for one pair until Binance refused with 403.
+    """
+
+    now = _END
+    retired_start, retired_end = (
+        datetime(2026, 1, 31, 20, tzinfo=UTC),
+        datetime(2026, 2, 7, tzinfo=UTC),
+    )
+    rows = _settlements(("AUSDT",), _START, now) + _settlements(
+        ("GONEUSDT",), retired_start, retired_end
+    )
+    venue = _Venue(rows)
+    with httpx.Client(transport=httpx.MockTransport(venue.handle)) as client:
+        batch = BinanceFundingBatch(policy=_NO_WAIT, client=client)
+        active = batch.download("A/USDT:USDT", start=_START, end=now, data_dir=tmp_path, as_of=now)
+        retired = batch.download(
+            "GONE/USDT:USDT",
+            start=retired_start,
+            end=retired_end,
+            data_dir=tmp_path,
+            as_of=now,
+        )
+
+    assert active.complete and retired.complete
+    bulk = [r for r in venue.funding_requests() if "symbol" not in r.url.params]
+    assert min(int(r.url.params["startTime"]) for r in bulk) >= int(_START.timestamp() * _MS)
+    assert [r.url.params.get("symbol") for r in venue.funding_requests()][-1] == "GONEUSDT"

@@ -34,7 +34,7 @@ _FUNDING_PAGE_SIZE: Final = 1000
 #: minutes per IP, shared with ``fundingInfo`` -- and answers 403 past it. Every
 #: funding read in this process goes through this, at 40% of that, so a
 #: refresh cannot spend the IP's allowance the bots and other tools share.
-FUNDING_RATE_BUDGET: Final = RequestBudget(200, 300.0)
+FUNDING_RATE_BUDGET: Final = RequestBudget(200, 300.0, spacing=1.5)
 _STATISTICS_PAGE_SIZE: Final = 500
 _KLINE_PAGE_SIZE: Final = 1500
 _MILLISECOND = timedelta(milliseconds=1)

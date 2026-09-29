@@ -73,13 +73,20 @@ class RequestBudget:
         max_calls: int,
         period: float,
         *,
+        spacing: float = 0.0,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
-        if max_calls < 1 or period <= 0:
+        if max_calls < 1 or period <= 0 or spacing < 0:
             raise AcquisitionError("request budget needs a positive call count and period")
         self.max_calls = max_calls
         self.period = period
+        # The least time between two requests. A window alone lets its whole
+        # allowance go out in the first second, and a venue's firewall reads a
+        # burst like that as abuse well before the counted limit: a server a few
+        # milliseconds from Binance sent 200 funding reads in seconds and was
+        # refused with 403 at a fraction of the published 500.
+        self.spacing = spacing
         self._clock = clock
         self._sleep = sleep
         self._calls: deque[float] = deque()
@@ -93,10 +100,13 @@ class RequestBudget:
                 now = self._clock()
                 while self._calls and now - self._calls[0] >= self.period:
                     self._calls.popleft()
-                if len(self._calls) < self.max_calls:
+                gap = self._calls[-1] + self.spacing - now if self._calls else 0.0
+                if len(self._calls) < self.max_calls and gap <= 0:
                     self._calls.append(now)
                     return
-                wait = self._calls[0] + self.period - now
+                wait = (
+                    gap if len(self._calls) < self.max_calls else self._calls[0] + self.period - now
+                )
             self._sleep(max(wait, 0.0))
 
 

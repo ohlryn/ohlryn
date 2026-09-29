@@ -61,3 +61,22 @@ def _deployment_tools_come_from_this_environment(monkeypatch) -> None:
 
     tools = str(Path(sys.executable).parent)
     monkeypatch.setenv("PATH", os.pathsep.join([tools, os.environ.get("PATH", "")]))
+
+
+@pytest.fixture(autouse=True)
+def _fresh_request_budgets(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each test starts with the venue budgets unspent and unpaced.
+
+    They are process-wide on purpose, so calls from earlier tests would
+    otherwise count against later ones -- and the funding budget's spacing
+    would put a real second and a half between a test's mocked requests.
+    """
+
+    from collections import deque
+
+    from ohlryn.acquisition.binance._series import FUNDING_RATE_BUDGET
+    from ohlryn.acquisition.bybit import BYBIT_BUDGET
+
+    for budget in (FUNDING_RATE_BUDGET, BYBIT_BUDGET):
+        monkeypatch.setattr(budget, "_calls", deque())
+        monkeypatch.setattr(budget, "spacing", 0.0)

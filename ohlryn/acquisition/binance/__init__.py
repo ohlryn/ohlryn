@@ -776,6 +776,7 @@ class BinanceFundingBatch:
         self._rows: dict[str, dict[int, dict[str, Any]]] = {}
         self._failure: AcquisitionError | None = None
         self._per_symbol = False
+        self._floor = datetime.now(tz=UTC) - _BULK_FUNDING_HORIZON
 
     def close(self) -> None:
         if self._owns_client:
@@ -799,6 +800,8 @@ class BinanceFundingBatch:
         as_of: datetime | None = None,
         verify_checksums: bool = True,
     ) -> SeriesAcquisitionResult:
+        moment = datetime.now(tz=UTC) if as_of is None else as_utc(as_of)
+        self._floor = moment - _BULK_FUNDING_HORIZON
         return _download_funding(
             pair,
             start=start,
@@ -819,10 +822,12 @@ class BinanceFundingBatch:
             return funding_frame_from_records([], start, end)
         if self._failure is not None:
             raise self._failure
-        if self._per_symbol or start < end - _BULK_FUNDING_HORIZON:
-            # Older than the months the archive has not yet published: this is
-            # a pair whose archive is missing, and reading every symbol back to
-            # it would cost the whole market's history for one pair.
+        if self._per_symbol or start < self._floor:
+            # Older than the months the archive has not yet published, measured
+            # from the refresh and not from the pair's own end: a delisted pair's
+            # tail is short but years old, and extending the bulk window back to
+            # it read the whole market's history for one pair -- sampletrend's first
+            # refresh reached back to 2022 this way and was refused with 403.
             return self._read_one(symbol, start, end)
         if not self._per_symbol:
             try:
