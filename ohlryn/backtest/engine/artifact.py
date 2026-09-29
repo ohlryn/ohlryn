@@ -1314,7 +1314,18 @@ def _report(
         reconciliation_delta = (
             account_delta - sum(strategy_contributions.values()) - account_direct_adjustments
         )
-        if abs(reconciliation_delta) > 1e-7:
+        # Sequential float cash updates and independently summed trade receipts
+        # can differ by a few ulps at large account sizes. Keep an absolute
+        # floor for small runs and cap the scale allowance below one cent, so a
+        # genuinely missing trade or cost still refuses publication.
+        reconciliation_tolerance = min(
+            1e-5,
+            max(
+                1e-7,
+                64 * math.ulp(max(abs(final_equity), abs(manifest.spec.account.initial_cash))),
+            ),
+        )
+        if abs(reconciliation_delta) > reconciliation_tolerance:
             raise EngineArtifactError(
                 f"FX account change does not reconcile with strategy trades and "
                 f"direct adjustments: {reconciliation_delta:g} "

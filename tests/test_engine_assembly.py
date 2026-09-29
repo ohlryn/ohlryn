@@ -8,6 +8,7 @@ document that says something this runtime cannot honour refused rather than run.
 from __future__ import annotations
 
 import json
+import math
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -302,6 +303,7 @@ class EnterOnceStrategy(ExampleStrategy):
         encoding="utf-8",
     )
     document = _spec_document()
+    document["account"]["initial_cash"] = 30_000_000
     document["account"]["fx_conversion"] = {
         "model": "external_series",
         "rates": [
@@ -349,9 +351,9 @@ class EnterOnceStrategy(ExampleStrategy):
         run_id="fx-stock-published",
         created_at=datetime(2026, 1, 3, tzinfo=UTC),
     )
-    assert publication.report["reconciliation_delta"] == pytest.approx(0)
+    assert publication.report["reconciliation_delta"] == pytest.approx(0, abs=1e-7)
     assert publication.report["net_profit"] == pytest.approx(
-        publication.report["final_equity"] - 5000
+        publication.report["final_equity"] - 30_000_000
     )
     assert publication.report["strategy_contributions"]["example"] == pytest.approx(
         publication.report["net_profit"]
@@ -360,7 +362,28 @@ class EnterOnceStrategy(ExampleStrategy):
     account_mdd = REPORT_DEFINITIONS.build("generic-summary", model).metrics["mtm_mdd"].value
     trade_mdd = REPORT_DEFINITIONS.build("drawdown-profile", model).metrics["realized_mdd"].value
     assert trade_mdd == pytest.approx(account_mdd)
-    assert trade_mdd == pytest.approx(publication.report["trade_mdd"])
+    assert trade_mdd == pytest.approx(publication.report["trade_mdd"], abs=1e-10)
+    final_equity = publication.report["final_equity"]
+    engine.executor.equity_curve[-1]["equity"] = final_equity + 32 * math.ulp(final_equity)
+    rounded = publish_engine_run(
+        engine,
+        spec=load_backtest_spec(json.dumps(document)),
+        output_root=workspace / "results",
+        run_id="fx-stock-rounded",
+        created_at=datetime(2026, 1, 3, tzinfo=UTC),
+    )
+    assert rounded.report["reconciliation_delta"] - publication.report[
+        "reconciliation_delta"
+    ] == pytest.approx(32 * math.ulp(final_equity), abs=1e-12)
+    engine.executor.equity_curve[-1]["equity"] = final_equity + 0.01
+    with pytest.raises(EngineArtifactError, match="does not reconcile"):
+        build_engine_artifact(
+            engine,
+            spec=load_backtest_spec(json.dumps(document)),
+            run_id="missing-cent",
+            created_at=datetime(2026, 1, 3, tzinfo=UTC),
+        )
+    engine.executor.equity_curve[-1]["equity"] = final_equity
     engine.repository.trades.clear()
     with pytest.raises(EngineArtifactError, match="does not reconcile"):
         build_engine_artifact(
