@@ -22,7 +22,7 @@ from ohlryn.acquisition.series import (
     canonical_series_frame,
     empty_series_frame,
 )
-from ohlryn.acquisition.transfer import TransferPolicy, fetch
+from ohlryn.acquisition.transfer import RequestBudget, TransferPolicy, fetch
 from ohlryn.data import parse_timeframe
 
 FUNDING_RATE_URL: Final = "https://fapi.binance.com/fapi/v1/fundingRate"
@@ -30,6 +30,11 @@ OPEN_INTEREST_URL: Final = "https://fapi.binance.com/futures/data/openInterestHi
 TAKER_KLINES_URL: Final = "https://fapi.binance.com/fapi/v1/klines"
 
 _FUNDING_PAGE_SIZE: Final = 1000
+#: Binance counts ``fundingRate`` against its own limit -- 500 requests per five
+#: minutes per IP, shared with ``fundingInfo`` -- and answers 403 past it. Every
+#: funding read in this process goes through this, at 40% of that, so a
+#: refresh cannot spend the IP's allowance the bots and other tools share.
+FUNDING_RATE_BUDGET: Final = RequestBudget(200, 300.0)
 _STATISTICS_PAGE_SIZE: Final = 500
 _KLINE_PAGE_SIZE: Final = 1500
 _MILLISECOND = timedelta(milliseconds=1)
@@ -138,6 +143,7 @@ def _read_list(
     params: dict[str, str | int],
     policy: TransferPolicy,
     source: str,
+    budget: RequestBudget | None = None,
 ) -> list[Any]:
     body = fetch(
         client,
@@ -145,6 +151,7 @@ def _read_list(
         policy=policy,
         params=params,
         absent_statuses=frozenset(),
+        budget=budget,
     )
     if body is None:  # pragma: no cover - no absent status is accepted
         return []
@@ -297,6 +304,7 @@ def fetch_funding_rates(
             },
             policy=policy,
             source="Binance fundingRate",
+            budget=FUNDING_RATE_BUDGET,
         )
         if not page:
             break
@@ -310,6 +318,10 @@ def fetch_funding_rates(
         if advanced <= cursor:
             raise AcquisitionError("Binance fundingRate pagination did not advance")
         cursor = advanced
+    return _funding_frame(records, start, end)
+
+
+def _funding_frame(records: list[dict[str, Any]], start: datetime, end: datetime) -> pd.DataFrame:
     if not records:
         return empty_series_frame("funding_rate")
     try:
@@ -330,6 +342,74 @@ def fetch_funding_rates(
         start,
         end,
     )
+
+
+class FundingPagesStalled(AcquisitionError):
+    """Every row of a full page settled at one instant, so the next page cannot start later."""
+
+
+def fetch_all_funding_rates(
+    client: Any,
+    *,
+    start: datetime,
+    end: datetime,
+    policy: TransferPolicy,
+) -> dict[str, list[dict[str, Any]]]:
+    """Every symbol's funding settlements in the window, keyed by venue symbol.
+
+    ``fundingRate`` without a symbol answers for all of them, oldest first, a
+    thousand rows a page. One day across every USD-M perpetual is about six
+    pages, where asking symbol by symbol is a request per symbol -- more than
+    the endpoint's five-minute allowance for a universe of a few hundred.
+
+    A page continues from its last row's settlement time, inclusive, because
+    other symbols may settle at that same instant past the page's end; rows are
+    keyed by (symbol, time), so the overlap is read twice and kept once. That
+    advances as long as fewer than a thousand symbols settle at one instant.
+    If a full page does not advance, this raises ``FundingPagesStalled`` rather
+    than return a window it could not read to the end.
+    """
+
+    cursor = _to_millis(start)
+    final = _to_millis(end)
+    rows: dict[tuple[str, int], dict[str, Any]] = {}
+    while cursor <= final:
+        page = _read_list(
+            client,
+            url=FUNDING_RATE_URL,
+            params={"startTime": cursor, "endTime": final, "limit": _FUNDING_PAGE_SIZE},
+            policy=policy,
+            source="Binance fundingRate",
+            budget=FUNDING_RATE_BUDGET,
+        )
+        if any(not isinstance(row, dict) for row in page):
+            raise AcquisitionError("Binance fundingRate row is not an object")
+        try:
+            for row in page:
+                rows[(str(row["symbol"]), int(row["fundingTime"]))] = row
+            last = int(page[-1]["fundingTime"]) if page else None
+        except (KeyError, TypeError, ValueError) as exc:
+            raise AcquisitionError(f"invalid Binance fundingRate row: {exc}") from exc
+        if last is None or len(page) < _FUNDING_PAGE_SIZE:
+            break
+        if last <= cursor:
+            raise FundingPagesStalled(
+                f"more than {_FUNDING_PAGE_SIZE} funding settlements at {last}; "
+                "read those symbols one by one"
+            )
+        cursor = last
+    by_symbol: dict[str, list[dict[str, Any]]] = {}
+    for (symbol, _), row in sorted(rows.items(), key=lambda item: (item[0][1], item[0][0])):
+        by_symbol.setdefault(symbol, []).append(row)
+    return by_symbol
+
+
+def funding_frame_from_records(
+    records: list[dict[str, Any]], start: datetime, end: datetime
+) -> pd.DataFrame:
+    """One symbol's rows from ``fetch_all_funding_rates``, framed as a per-symbol read is."""
+
+    return _funding_frame(records, start, end)
 
 
 def _require_statistics_timeframe(timeframe: str) -> timedelta:
@@ -508,6 +588,10 @@ def _format_duration(value: timedelta) -> str:
 
 
 __all__ = [
+    "FUNDING_RATE_BUDGET",
+    "FundingPagesStalled",
+    "fetch_all_funding_rates",
+    "funding_frame_from_records",
     "FUNDING_RATE_URL",
     "OPEN_INTEREST_URL",
     "TAKER_KLINES_URL",

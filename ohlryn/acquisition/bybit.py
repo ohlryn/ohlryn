@@ -58,13 +58,18 @@ from ohlryn.acquisition.series import (
     series_resume_point,
 )
 from ohlryn.acquisition.store import CANDLE_COLUMNS, canonical_candle_frame, empty_candle_frame
-from ohlryn.acquisition.transfer import TransferPolicy, fetch, open_client
+from ohlryn.acquisition.transfer import RequestBudget, TransferPolicy, fetch, open_client
 from ohlryn.data import parse_timeframe
 
 BYBIT_VENUE: Final = "bybit"
 KLINE_URL: Final = "https://api.bybit.com/v5/market/kline"
 FUNDING_HISTORY_URL: Final = "https://api.bybit.com/v5/market/funding/history"
 INSTRUMENTS_URL: Final = "https://api.bybit.com/v5/market/instruments-info"
+#: Bybit allows 600 HTTP requests per five seconds per IP and answers past it
+#: with 403 and a ban of at least ten minutes on every endpoint -- the live
+#: bots on the same IP included. Every Bybit read in this process goes through
+#: this, at half the limit.
+BYBIT_BUDGET: Final = RequestBudget(300, 5.0)
 
 # The endpoint clamps a larger request to this without saying so, and answers
 # an over-large window from its newest end.
@@ -397,6 +402,7 @@ def _trading_symbols(client: Any, *, category: BybitCategory, policy: TransferPo
             params=params,
             absent_statuses=frozenset(),
             retryable_body=_is_rate_limited,
+            budget=BYBIT_BUDGET,
         )
         if body is None:  # pragma: no cover - unreachable while absent_statuses is empty
             raise AcquisitionError(f"Bybit returned no {category.value} instrument list")
@@ -459,6 +465,7 @@ def read_instrument_entry(
         params={"category": category.value, "symbol": symbol},
         absent_statuses=frozenset(),
         retryable_body=_is_rate_limited,
+        budget=BYBIT_BUDGET,
     )
     if body is None:  # pragma: no cover - unreachable while absent_statuses is empty
         raise AcquisitionError(f"Bybit returned no instrument information for {symbol}")
@@ -615,6 +622,7 @@ def read_klines(
         # status this layer would read as "absent" never arrives.
         absent_statuses=frozenset(),
         retryable_body=_is_rate_limited,
+        budget=BYBIT_BUDGET,
     )
     if body is None:  # pragma: no cover - unreachable while absent_statuses is empty
         return empty_candle_frame()
@@ -729,6 +737,7 @@ def read_funding_rates(
             },
             absent_statuses=frozenset(),
             retryable_body=_is_rate_limited,
+            budget=BYBIT_BUDGET,
         )
         if body is None:  # pragma: no cover - no absent status is accepted
             break
@@ -775,6 +784,7 @@ def read_funding_rates(
 
 
 __all__ = [
+    "BYBIT_BUDGET",
     "trading_bybit_pairs",
     "BYBIT_VENUE",
     "INSTRUMENTS_URL",

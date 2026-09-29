@@ -16,4 +16,17 @@ class AcquisitionDependencyError(AcquisitionError):
     """
 
 
-__all__ = ["AcquisitionDependencyError", "AcquisitionError"]
+class HttpRefusal(AcquisitionError):
+    """The source answered with a status that asking again will not change.
+
+    Carries the status so a caller reading many things from one source can tell
+    a refusal of *this* request from a refusal of *this caller* -- a 403 from a
+    venue's rate limiter says stop asking anything, not skip this one.
+    """
+
+    def __init__(self, status: int, url: str) -> None:
+        super().__init__(f"HTTP {status} for {url}")
+        self.status = status
+
+
+__all__ = ["AcquisitionDependencyError", "AcquisitionError", "HttpRefusal"]

@@ -31,10 +31,11 @@ from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Literal
 
-from ohlryn.acquisition.binance import trading_binance_pairs
+from ohlryn.acquisition.binance import BinanceFundingBatch, trading_binance_pairs
 from ohlryn.acquisition.bybit import trading_bybit_pairs
 from ohlryn.acquisition.coverage import ensure_candle_coverage, ensure_funding_coverage
 from ohlryn.acquisition.store import read_stored_candles, resolve_candle_destination
@@ -440,9 +441,30 @@ def _trailing_pairs(pairs: list[str], timeframe: str, *, data_dir: Path, venue: 
     return {pair for pair, end in ends.items() if end < listed_since}
 
 
-def _acquire_funding(pair, *, venue, start, end, data_dir, as_of):
+#: How many perpetuals a refresh needs funding for before one bulk read of every
+#: symbol is cheaper than a read per pair. The bulk read of a month costs about
+#: 170 requests whatever the universe (measured 2026-09-29); a pair costs one.
+_BULK_FUNDING_MIN_PAIRS = 100
+
+
+def _perpetual_instruments(document: dict) -> set[str]:
+    return {
+        item if isinstance(item, str) else item["id"]
+        for strategy in document.get("strategies", [])
+        for item in strategy.get("instruments", [])
+        if ":" in (item if isinstance(item, str) else item["id"])
+    }
+
+
+def _acquire_funding(pair, *, venue, start, end, data_dir, as_of, download=None):
     return ensure_funding_coverage(
-        pair, start=start, end=end, data_dir=data_dir, venue=venue, as_of=as_of
+        pair,
+        start=start,
+        end=end,
+        data_dir=data_dir,
+        venue=venue,
+        as_of=as_of,
+        download=download,
     )
 
 
@@ -477,7 +499,53 @@ def refresh_bot(
     A single as-of instant bounds every source. Native account/cost/parameter
     settings are retained; removing RiskManager produces the vanilla reference.
     The native engine applies capital_weight to account cash itself.
+
+    On Binance, a wide universe's funding in one refresh shares a single bulk
+    read of the current month (``BinanceFundingBatch``): asking pair by pair
+    spent the endpoint's five-minute allowance several times over. The bulk read
+    costs the same whatever the universe -- about six requests a day of history
+    for every symbol -- so a narrow one still asks pair by pair, which is fewer.
     """
+
+    arguments = {
+        "config_root": config_root,
+        "data_directory": data_directory,
+        "as_of": as_of,
+        "run": run,
+        "clock": clock,
+        "producers": producers,
+        "result_sink": result_sink,
+    }
+    if (
+        funding is not None
+        or document.get("venue", {}).get("exchange") != "binance"
+        or len(_perpetual_instruments(document)) < _BULK_FUNDING_MIN_PAIRS
+    ):
+        return _refresh_bot(document, runtime_id, reference_dir, funding=funding, **arguments)
+    with BinanceFundingBatch() as batch:
+        return _refresh_bot(
+            document,
+            runtime_id,
+            reference_dir,
+            funding=partial(_acquire_funding, download=batch.download),
+            **arguments,
+        )
+
+
+def _refresh_bot(
+    document: dict,
+    runtime_id: str,
+    reference_dir: Path,
+    *,
+    config_root: Path,
+    data_directory: Path | None = None,
+    as_of: datetime | None = None,
+    run=None,
+    funding=None,
+    clock=None,
+    producers: dict[str, dict] | None = None,
+    result_sink: Callable[[ReferenceRefreshResult], None] | None = None,
+) -> dict[str, bool]:
     current_time = (lambda: datetime.now(UTC)) if clock is None else clock
     moment = current_time() if as_of is None else as_of.astimezone(UTC)
     funding_download = _acquire_funding if funding is None else funding

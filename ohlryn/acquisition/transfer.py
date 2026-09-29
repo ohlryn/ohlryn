@@ -11,13 +11,15 @@ reimplemented it would earn its own ban.
 
 from __future__ import annotations
 
+import threading
 import time
-from collections.abc import Mapping
+from collections import deque
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
 from ohlryn import __version__
-from ohlryn.acquisition.errors import AcquisitionDependencyError, AcquisitionError
+from ohlryn.acquisition.errors import AcquisitionDependencyError, AcquisitionError, HttpRefusal
 
 _USER_AGENT = f"ohlryn/{__version__}"
 
@@ -55,6 +57,49 @@ class TransferPolicy:
         return min(delay, self.max_backoff)
 
 
+class RequestBudget:
+    """At most ``max_calls`` requests in any ``period`` seconds, across threads.
+
+    One instance per venue limit, shared by every download in the process. A
+    venue counts requests per IP, not per call site, so a budget that each
+    download kept for itself would let two of them together spend what one was
+    allowed. Waiting here is the cheap side of the trade: past the venue's own
+    limit Binance answers 403 for a while and Bybit bans the IP from every
+    endpoint for ten minutes -- the live bots on that IP included.
+    """
+
+    def __init__(
+        self,
+        max_calls: int,
+        period: float,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        if max_calls < 1 or period <= 0:
+            raise AcquisitionError("request budget needs a positive call count and period")
+        self.max_calls = max_calls
+        self.period = period
+        self._clock = clock
+        self._sleep = sleep
+        self._calls: deque[float] = deque()
+        self._lock = threading.Lock()
+
+    def acquire(self) -> None:
+        """Return when one more request fits, sleeping out the window if not."""
+
+        while True:
+            with self._lock:
+                now = self._clock()
+                while self._calls and now - self._calls[0] >= self.period:
+                    self._calls.popleft()
+                if len(self._calls) < self.max_calls:
+                    self._calls.append(now)
+                    return
+                wait = self._calls[0] + self.period - now
+            self._sleep(max(wait, 0.0))
+
+
 def require_httpx() -> Any:
     """Return the ``httpx`` module, or say what to install."""
 
@@ -89,6 +134,7 @@ def fetch(
     retryable_body: Any = None,
     absent_statuses: frozenset[int] = frozenset({404}),
     sleep: Any = time.sleep,
+    budget: RequestBudget | None = None,
 ) -> bytes | None:
     """Retrieve ``url``, returning ``None`` when the source reports absence.
 
@@ -105,6 +151,9 @@ def fetch(
     httpx = require_httpx()
     last_failure = ""
     for attempt in range(1, policy.max_attempts + 1):
+        if budget is not None:
+            # Every attempt, retries included: the venue counts each one.
+            budget.acquire()
         try:
             # A body means the source answers reads over POST, as Hyperliquid
             # does; the retry and back-off rules are the same either way.
@@ -127,7 +176,7 @@ def fetch(
             elif response.status_code in absent_statuses:
                 return None
             elif response.status_code not in _RETRYABLE_STATUSES:
-                raise AcquisitionError(f"HTTP {response.status_code} for {url}")
+                raise HttpRefusal(response.status_code, url)
             else:
                 last_failure = f"HTTP {response.status_code}"
                 retry_after = _retry_after_seconds(response.headers)
@@ -158,4 +207,4 @@ def _retry_after_seconds(headers: Mapping[str, str]) -> float | None:
     return seconds if seconds >= 0 else None
 
 
-__all__ = ["TransferPolicy", "fetch", "open_client", "require_httpx"]
+__all__ = ["RequestBudget", "TransferPolicy", "fetch", "open_client", "require_httpx"]

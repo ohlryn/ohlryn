@@ -507,3 +507,47 @@ def test_a_hole_is_not_the_venues_while_a_source_failed_to_answer(tmp_path, monk
     assert not succeeded
     assert "candle acquisition incomplete" in stem.with_suffix(".failure.json").read_text()
     assert not stem.with_suffix(".ref.json").exists()
+
+
+@pytest.mark.parametrize(("venue", "pairs"), [("binance", 677), ("binance", 12), ("bybit", 677)])
+def test_a_wide_binance_refresh_shares_one_funding_batch_across_its_pairs(
+    tmp_path, monkeypatch, venue, pairs
+) -> None:
+    from ohlryn.application.reference import producer as reference_producer
+
+    opened: list[object] = []
+
+    class Batch:
+        def __init__(self) -> None:
+            opened.append(self)
+            self.closed = False
+
+        def download(self, *args, **kwargs):  # pragma: no cover - identity only
+            raise AssertionError
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc) -> None:
+            self.closed = True
+
+    seen: dict[str, object] = {}
+
+    def inner(document, runtime_id, reference_dir, *, funding, **kwargs):
+        seen["funding"] = funding
+        return {}
+
+    monkeypatch.setattr(reference_producer, "BinanceFundingBatch", Batch)
+    monkeypatch.setattr(reference_producer, "_refresh_bot", inner)
+    document = bot()
+    document["venue"]["exchange"] = venue
+    document["strategies"][0]["instruments"] = [f"P{i}/USDT:USDT" for i in range(pairs)]
+
+    reference_producer.refresh_bot(document, "bot", tmp_path, config_root=tmp_path)
+
+    if venue == "bybit" or pairs < 100:
+        assert opened == [] and seen["funding"] is None
+        return
+    (batch,) = opened
+    assert batch.closed
+    assert seen["funding"].keywords == {"download": batch.download}

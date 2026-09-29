@@ -44,17 +44,20 @@ from ohlryn.acquisition.binance._instruments import (
 )
 from ohlryn.acquisition.binance._rest import FUTURES_KLINES_URL, SPOT_KLINES_URL, fetch_klines
 from ohlryn.acquisition.binance._series import (
+    FundingPagesStalled,
     _require_statistics_timeframe,
+    fetch_all_funding_rates,
     fetch_funding_rates,
     fetch_open_interest,
     fetch_taker_volume,
+    funding_frame_from_records,
     plan_funding_archive_segments,
     plan_metrics_archive_segments,
     read_funding_archive,
     read_metrics_archive,
     read_taker_archive,
 )
-from ohlryn.acquisition.errors import AcquisitionDependencyError, AcquisitionError
+from ohlryn.acquisition.errors import AcquisitionDependencyError, AcquisitionError, HttpRefusal
 from ohlryn.acquisition.instruments import (
     InstrumentAcquisitionResult,
     InstrumentSnapshot,
@@ -403,13 +406,23 @@ def _read_binance_availability(
     market: BinanceMarket,
     symbol: str,
     policy: TransferPolicy,
+    by_market: dict[BinanceMarket, Mapping[str, Any] | AcquisitionError] | None = None,
 ) -> AvailabilityBoundary | None:
-    """Read the futures onboard date; spot publishes no equivalent field."""
+    """Read the futures onboard date; spot publishes no equivalent field.
+
+    ``by_market`` shares one ``exchangeInfo`` across a batch of pairs: the
+    futures response is a megabyte about every listed contract, and asking it
+    again per pair asked it hundreds of times for one sampletrend refresh.
+    """
 
     if market is BinanceMarket.SPOT:
         return None
     try:
-        payload = _exchange_info(client, market=market, symbol=None, policy=policy)
+        payload = (
+            _exchange_info(client, market=market, symbol=None, policy=policy)
+            if by_market is None
+            else _shared_exchange_info(client, market=market, policy=policy, by_market=by_market)
+        )
         entry = select_entry(payload, symbol=symbol, market=market.value)
         return AvailabilityBoundary.from_milliseconds(
             entry.get("onboardDate"),
@@ -610,76 +623,264 @@ def download_binance_funding_rate(
     """
 
     transfer = TransferPolicy() if policy is None else policy
-    symbol = _require_derivative_pair(pair)
-    moment = datetime.now(tz=UTC) if as_of is None else as_utc(as_of)
-    window_start, window_end = as_utc(start), as_utc(end)
     session: Any = open_client(transfer) if client is None else client
     owns_client = client is None
     try:
-        availability = _read_binance_availability(
-            session,
-            market=BinanceMarket.USD_M_FUTURES,
-            symbol=symbol,
-            policy=transfer,
-        )
-        source_start = window_start if availability is None else availability.clamp(window_start)
-        fetch_start = _series_resume_point(
+        return _download_funding(
             pair,
-            "8h",
-            "funding_rate",
+            start=start,
+            end=end,
             data_dir=data_dir,
             venue=venue,
-            requested_start=source_start,
             incremental=incremental,
-        )
-        archive_end = min(window_end, moment - _ARCHIVE_PUBLICATION_LAG)
-        segments = plan_funding_archive_segments(
-            symbol=symbol,
-            start=fetch_start.date(),
-            end=archive_end.date(),
-        )
-        frames, unavailable, uncovered = _download_series_segments(
-            session,
-            segments,
             policy=transfer,
             verify_checksums=verify_checksums,
-            reader=lambda payload, segment: read_funding_archive(
-                payload,
-                segment=segment,
-            ),
-        )
-        delivered = [frame["date"].max().to_pydatetime() for frame in frames]
-        tail_start = max(delivered) + timedelta(milliseconds=1) if delivered else fetch_start
-        if uncovered:
-            tail_start = min(tail_start, min(segment.start for segment in uncovered))
-        rest, rest_unavailable = _rest_outcome(
-            lambda: fetch_funding_rates(
-                session,
-                symbol=symbol,
-                start=tail_start,
-                end=min(window_end, moment),
-                policy=transfer,
-            ),
-            name=f"Binance funding REST {tail_start.isoformat()}..{window_end.isoformat()}",
-        )
-        if rest is not None:
-            frames.append(rest)
-        return publish_series(
-            pair=pair,
-            timeframe="8h",
-            kind="funding_rate",
-            start=window_start,
-            end=window_end,
-            data_dir=data_dir,
-            venue=venue,
-            frames=frames,
-            unavailable_segments=(*unavailable, *rest_unavailable),
-            availability=availability,
-            as_of=moment,
+            as_of=as_of,
+            session=session,
         )
     finally:
         if owns_client:
             session.close()
+
+
+def _download_funding(
+    pair: str,
+    *,
+    start: datetime,
+    end: datetime,
+    data_dir: Path,
+    venue: str,
+    incremental: bool,
+    policy: TransferPolicy,
+    verify_checksums: bool,
+    as_of: datetime | None,
+    session: Any,
+    by_market: dict[BinanceMarket, Mapping[str, Any] | AcquisitionError] | None = None,
+    read_tail: Any = None,
+) -> SeriesAcquisitionResult:
+    transfer = policy
+    symbol = _require_derivative_pair(pair)
+    moment = datetime.now(tz=UTC) if as_of is None else as_utc(as_of)
+    window_start, window_end = as_utc(start), as_utc(end)
+    tail = read_tail or (
+        lambda symbol, start, end: fetch_funding_rates(
+            session, symbol=symbol, start=start, end=end, policy=transfer
+        )
+    )
+    availability = _read_binance_availability(
+        session,
+        market=BinanceMarket.USD_M_FUTURES,
+        symbol=symbol,
+        policy=transfer,
+        by_market=by_market,
+    )
+    source_start = window_start if availability is None else availability.clamp(window_start)
+    fetch_start = _series_resume_point(
+        pair,
+        "8h",
+        "funding_rate",
+        data_dir=data_dir,
+        venue=venue,
+        requested_start=source_start,
+        incremental=incremental,
+    )
+    archive_end = min(window_end, moment - _ARCHIVE_PUBLICATION_LAG)
+    # From the first of the month the fetch starts in, not from the fetch start:
+    # archives are whole months, and a start on any other day planned none at
+    # all -- so a pair asked for from its first candle read its whole history
+    # over REST, a page per 333 days per pair. The month's rows before the
+    # start are dropped below.
+    segments = plan_funding_archive_segments(
+        symbol=symbol,
+        start=fetch_start.date().replace(day=1),
+        end=archive_end.date(),
+    )
+    archived, unavailable, uncovered = _download_series_segments(
+        session,
+        segments,
+        policy=transfer,
+        verify_checksums=verify_checksums,
+        reader=lambda payload, segment: read_funding_archive(
+            payload,
+            segment=segment,
+        ),
+    )
+    frames = [
+        kept.reset_index(drop=True)
+        for frame in archived
+        if not (kept := frame.loc[frame["date"] >= fetch_start]).empty
+    ]
+    delivered = [frame["date"].max().to_pydatetime() for frame in frames]
+    tail_start = max(delivered) + timedelta(milliseconds=1) if delivered else fetch_start
+    if uncovered:
+        tail_start = min(tail_start, min(segment.start for segment in uncovered))
+    tail_start = max(tail_start, fetch_start)
+    rest, rest_unavailable = _rest_outcome(
+        lambda: tail(symbol, tail_start, min(window_end, moment)),
+        name=f"Binance funding REST {tail_start.isoformat()}..{window_end.isoformat()}",
+    )
+    if rest is not None:
+        frames.append(rest)
+    return publish_series(
+        pair=pair,
+        timeframe="8h",
+        kind="funding_rate",
+        start=window_start,
+        end=window_end,
+        data_dir=data_dir,
+        venue=venue,
+        frames=frames,
+        unavailable_segments=(*unavailable, *rest_unavailable),
+        availability=availability,
+        as_of=moment,
+    )
+
+
+#: How far back a pair's REST tail may start and still be read in bulk. The
+#: archive publishes each month shortly after it ends, so a normal tail is the
+#: current month and perhaps the last; anything older is a gap in one pair's
+#: archive and is read for that pair alone.
+_BULK_FUNDING_HORIZON = timedelta(days=62)
+#: The longest settlement interval a USD-M perpetual has. A symbol missing from
+#: a bulk window at least this long did not merely not settle in it.
+_LONGEST_FUNDING_INTERVAL = timedelta(hours=8)
+
+
+class BinanceFundingBatch:
+    """Funding downloads for many pairs that share one bulk read of the REST tail.
+
+    Complete months still come from the archive, pair by pair, as they always
+    have. What is left is the current month's settlements, and those are read
+    once for every symbol -- ``fetch_all_funding_rates``, about six requests a
+    day of history -- instead of once per pair. A refresh over sampletrend's five
+    hundred perpetuals made a request per pair against an endpoint allowed 500
+    per five minutes, and was refused with 403 every time.
+
+    The bulk window grows to cover whatever a pair asks for, so pairs whose
+    tails start at different instants still share it. A failure is remembered
+    and answered for every later pair without asking again: a 403 is the venue
+    saying stop, and asking once per pair is how a refusal becomes a ban. If the
+    bulk read cannot page (``FundingPagesStalled``), the batch falls back to
+    reading each pair on its own, as before.
+
+    ``download`` has ``download_binance_funding_rate``'s shape, so it can stand
+    in wherever that is passed as a downloader.
+    """
+
+    def __init__(self, *, policy: TransferPolicy | None = None, client: Any | None = None) -> None:
+        self._policy = TransferPolicy() if policy is None else policy
+        self._session: Any = open_client(self._policy) if client is None else client
+        self._owns_client = client is None
+        self._by_market: dict[BinanceMarket, Mapping[str, Any] | AcquisitionError] = {}
+        self._covered: tuple[datetime, datetime] | None = None
+        self._rows: dict[str, dict[int, dict[str, Any]]] = {}
+        self._failure: AcquisitionError | None = None
+        self._per_symbol = False
+
+    def close(self) -> None:
+        if self._owns_client:
+            self._session.close()
+
+    def __enter__(self) -> BinanceFundingBatch:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def download(
+        self,
+        pair: str,
+        *,
+        start: datetime,
+        end: datetime,
+        data_dir: Path,
+        venue: str = BINANCE_VENUE,
+        incremental: bool = False,
+        as_of: datetime | None = None,
+        verify_checksums: bool = True,
+    ) -> SeriesAcquisitionResult:
+        return _download_funding(
+            pair,
+            start=start,
+            end=end,
+            data_dir=data_dir,
+            venue=venue,
+            incremental=incremental,
+            policy=self._policy,
+            verify_checksums=verify_checksums,
+            as_of=as_of,
+            session=self._session,
+            by_market=self._by_market,
+            read_tail=self._tail,
+        )
+
+    def _tail(self, symbol: str, start: datetime, end: datetime) -> pd.DataFrame:
+        if start > end:
+            return funding_frame_from_records([], start, end)
+        if self._failure is not None:
+            raise self._failure
+        if self._per_symbol or start < end - _BULK_FUNDING_HORIZON:
+            # Older than the months the archive has not yet published: this is
+            # a pair whose archive is missing, and reading every symbol back to
+            # it would cost the whole market's history for one pair.
+            return self._read_one(symbol, start, end)
+        if not self._per_symbol:
+            try:
+                self._cover(start, end)
+            except FundingPagesStalled as exc:
+                logger.warning("%s; reading funding one symbol at a time", exc)
+                self._per_symbol = True
+            except AcquisitionError as exc:
+                self._failure = exc
+                raise
+        if self._per_symbol:
+            return self._read_one(symbol, start, end)
+        held = self._rows.get(symbol)
+        low, high = self._covered or (start, end)
+        if not held and high - low >= _LONGEST_FUNDING_INTERVAL:
+            # Not one settlement in a window long enough to hold one: the bulk
+            # answer may simply not carry this symbol -- a delisted or renamed
+            # contract, say -- and an empty answer here would be recorded as
+            # proof that it paid no funding. Its own read says which.
+            return self._read_one(symbol, start, end)
+        return funding_frame_from_records(list((held or {}).values()), start, end)
+
+    def _read_one(self, symbol: str, start: datetime, end: datetime) -> pd.DataFrame:
+        """One symbol on its own; a 403 here is the venue refusing the batch."""
+
+        try:
+            return fetch_funding_rates(
+                self._session, symbol=symbol, start=start, end=end, policy=self._policy
+            )
+        except HttpRefusal as exc:
+            if exc.status == 403:
+                self._failure = exc
+            raise
+
+    def _cover(self, start: datetime, end: datetime) -> None:
+        """Extend the bulk window to ``[start, end]``, reading only what it lacks."""
+
+        if self._covered is None:
+            self._read(start, end)
+            self._covered = (start, end)
+            return
+        low, high = self._covered
+        if start < low:
+            self._read(start, low)
+            low = start
+        if end > high:
+            self._read(high, end)
+            high = end
+        self._covered = (low, high)
+
+    def _read(self, start: datetime, end: datetime) -> None:
+        by_symbol = fetch_all_funding_rates(
+            self._session, start=start, end=end, policy=self._policy
+        )
+        for symbol, rows in by_symbol.items():
+            held = self._rows.setdefault(symbol, {})
+            for row in rows:
+                held[int(row["fundingTime"])] = row
 
 
 def download_binance_open_interest(
@@ -867,6 +1068,7 @@ def download_binance_taker_volume(
 
 
 __all__ = [
+    "BinanceFundingBatch",
     "trading_binance_pairs",
     "BINANCE_VENUE",
     "FUTURES_EXCHANGE_INFO_URL",
