@@ -130,6 +130,24 @@ def _assess_reference(document, expected_identity, *, now=None):
             raise ValueError("reference-timezone-required")
         return result.astimezone(UTC)
 
+    if universe:
+        delisted = set(universe.get("delisted", []))
+    else:
+        # Claimed by the producer, and held to the rule it claims: a pair it
+        # closed early must trail the newest pair by more than the backtest's
+        # delisting threshold, or it is a pair that simply was not refreshed.
+        delisted = {row["pair"] for row in rows if "historical_end" in row}
+        if delisted:
+            from ohlryn.backtest.engine.data import DELISTED_AFTER
+
+            closes = {
+                row["pair"]: timestamp(row["last_close"])
+                for row in rows
+                if row["timeframe"] == primary
+            }
+            listed_since = max(closes.values()) - DELISTED_AFTER
+            if any(closes.get(pair, listed_since) >= listed_since for pair in delisted):
+                return "unavailable", "reference-historical-end-invalid"
     data_end = timestamp(document["data_end"])
     if timestamp(document["data_start"]) >= data_end:
         return "unavailable", "reference-data-window-invalid"
@@ -141,8 +159,7 @@ def _assess_reference(document, expected_identity, *, now=None):
         opened, closed = timestamp(row["last_open"]), timestamp(row["last_close"])
         if closed != opened + step or closed > moment:
             return "unavailable", "reference-candle-boundary-invalid"
-        # Compatibility for already-published historical cohort references.
-        if universe and row["pair"] in universe.get("delisted", []):
+        if row["pair"] in delisted:
             if closed != timestamp(row.get("historical_end", "")):
                 return "unavailable", "reference-historical-end-missing"
             continue
@@ -154,8 +171,7 @@ def _assess_reference(document, expected_identity, *, now=None):
     active_closes = [
         timestamp(r["last_close"])
         for r in rows
-        if r["timeframe"] == primary
-        and not (universe and r["pair"] in universe.get("delisted", []))
+        if r["timeframe"] == primary and r["pair"] not in delisted
     ]
     if not active_closes or data_end != min(active_closes):
         return "unavailable", "reference-data-end-inconsistent"

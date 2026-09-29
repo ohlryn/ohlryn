@@ -296,6 +296,42 @@ def download_binance_instruments(
             session.close()
 
 
+def trading_binance_pairs(
+    pairs: Any,
+    *,
+    policy: TransferPolicy | None = None,
+    client: Any | None = None,
+) -> frozenset[str]:
+    """The requested pairs Binance lists as trading right now.
+
+    One ``exchangeInfo`` per market answers for every pair in it, so asking
+    about hundreds of contracts costs one request, not hundreds. A pair the
+    response does not list, or lists in any status but ``TRADING``, is not
+    trading; a response that cannot be read is an error, never "nothing lists".
+    """
+
+    requested = require_pairs(pairs)
+    transfer = TransferPolicy() if policy is None else policy
+    session: Any = open_client(transfer) if client is None else client
+    trading: dict[BinanceMarket, set[str]] = {}
+    try:
+        for pair in requested:
+            market = market_for_pair(pair)
+            if market not in trading:
+                payload = _exchange_info(session, market=market, symbol=None, policy=transfer)
+                trading[market] = {
+                    item["symbol"]
+                    for item in payload["symbols"]
+                    if isinstance(item, dict) and item.get("status") == "TRADING"
+                }
+        return frozenset(
+            pair for pair in requested if symbol_for_pair(pair) in trading[market_for_pair(pair)]
+        )
+    finally:
+        if client is None:
+            session.close()
+
+
 def _read_binance_instrument(
     client: Any,
     *,
@@ -831,6 +867,7 @@ def download_binance_taker_volume(
 
 
 __all__ = [
+    "trading_binance_pairs",
     "BINANCE_VENUE",
     "FUTURES_EXCHANGE_INFO_URL",
     "SPOT_EXCHANGE_INFO_URL",

@@ -35,11 +35,12 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from ohlryn.backtest.engine.data import (
+    DELISTED_AFTER,
     get_data_end_date,
     get_data_start_date,
     resolve_data_file,
@@ -76,12 +77,6 @@ _WORKSPACE_FIELDS = frozenset({"source", "path", "layout"})
 # points at. A document naming another would be describing a load that does not
 # happen here.
 _EXTERNAL_WORKSPACE = "external"
-# How far a pair's last candle may trail the newest one before a derived window
-# takes the pair as delisted rather than not yet updated. Policy, not mechanism:
-# a store refreshed pair by pair trails by minutes, a delisting by as long as
-# the pair has been gone. A day separates the two for every timeframe a store
-# is refreshed at.
-_DELISTED_AFTER = timedelta(days=1)
 # The strategy payload fields the engine actually reads. Everything else in the
 # open payload vocabulary belongs to a different runtime and is refused, so a
 # run cannot silently drop a field its author expected to matter.
@@ -846,9 +841,7 @@ def _run_window(
             "market_type": source_market_type,
         }
         first = get_data_start_date(sorted(pairs), timeframe, **located)
-        last = get_data_end_date(
-            sorted(pairs), timeframe, delisted_after=_DELISTED_AFTER, **located
-        )
+        last = get_data_end_date(sorted(pairs), timeframe, delisted_after=DELISTED_AFTER, **located)
         if first is not None:
             starts.append(first)
         if last is not None:

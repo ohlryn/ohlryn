@@ -262,3 +262,134 @@ def test_assess_reference_producer_rejects_absent_malformed_or_stale_evidence() 
         "mismatch",
         "reference-producer-mismatch",
     )
+
+
+_AS_OF = datetime(2026, 9, 27, 12, 30, tzinfo=UTC)
+_ENDS = {
+    "BTC/USDT:USDT": datetime(2026, 9, 27, 12, tzinfo=UTC),
+    # Two hours behind: still being stored, not delisted.
+    "ETH/USDT:USDT": datetime(2026, 9, 27, 10, tzinfo=UTC),
+    "OLD/USDT:USDT": datetime(2026, 9, 1, tzinfo=UTC),
+}
+
+
+def _refresh_trailing_store(
+    tmp_path, monkeypatch, *, trading: set[str], downloads: set[str] | None = None
+):
+    """Refresh a strategy whose OLD pair stopped 26 days before the others.
+
+    ``trading`` is what the venue's listing says now; ``downloads`` the pairs a
+    download actually extends to the refresh instant (all it trades, unless the
+    test says otherwise). Every other pair gets nothing past what is on disk.
+    """
+
+    extended = trading if downloads is None else downloads
+
+    import pandas as pd
+
+    from ohlryn.acquisition.result import CandleAcquisitionResult
+    from ohlryn.acquisition.store import resolve_candle_destination
+    from ohlryn.application.reference import producer as reference_producer
+
+    data_dir = tmp_path / "data"
+    for pair, end in _ENDS.items():
+        dates = pd.date_range(end=end - pd.Timedelta(hours=1), periods=400, freq="1h", tz="UTC")
+        path = resolve_candle_destination(pair, "1h", data_dir=data_dir, venue="binance")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        pd.DataFrame(
+            {"date": dates, "open": 1.0, "high": 1.0, "low": 1.0, "close": 1.0, "volume": 1.0}
+        ).to_feather(path)
+
+    asked = {}
+
+    def coverage(pair, timeframe, *, data_dir, venue, as_of, download):
+        asked[pair] = as_of
+        path = resolve_candle_destination(pair, timeframe, data_dir=data_dir, venue=venue)
+        frame = pd.read_feather(path)
+        if pair in extended:
+            extra = pd.date_range(
+                start=frame["date"].max() + pd.Timedelta(hours=1),
+                end=as_of - pd.Timedelta(hours=1),
+                freq="1h",
+                tz="UTC",
+            )
+            frame = pd.concat([frame, frame.iloc[: len(extra)].assign(date=extra)])
+        last = frame["date"].max().to_pydatetime() + pd.Timedelta(hours=1)
+        gaps = () if last >= as_of.replace(minute=0) else ((last, as_of),)
+        return CandleAcquisitionResult(path, frame, False, remaining_gaps=gaps)
+
+    listings = []
+
+    def listed(venue, pairs):
+        listings.append(list(pairs))
+        return frozenset(pair for pair in pairs if pair in trading)
+
+    monkeypatch.setattr(reference_producer, "ensure_candle_coverage", coverage)
+    monkeypatch.setattr(reference_producer, "_trading_pairs", listed)
+    document = bot()
+    document["venue"]["exchange"] = document["data"]["exchange"] = "binance"
+    document["strategies"][0]["instruments"] = sorted(_ENDS)
+    strategy_id = document["strategies"][0]["id"]
+    reference_dir = tmp_path / "reference"
+    outcomes = refresh_bot(
+        document,
+        "sampletrend",
+        reference_dir,
+        config_root=tmp_path,
+        data_directory=data_dir,
+        as_of=_AS_OF,
+        clock=lambda: _AS_OF,
+        run=lambda spec, **_: ([], [], 0.0),
+        producers={strategy_id: _producer()},
+    )
+    return outcomes[strategy_id], reference_dir / strategy_id, asked, listings
+
+
+def test_a_delisted_instrument_is_referenced_through_its_last_candle(tmp_path, monkeypatch) -> None:
+    """A strategy's ``instruments`` are the history it was tested on.
+
+    sampletrend's hold 677 perpetuals, 150 of them long delisted. The refresh asked
+    for every one of them through the refresh instant, so a contract that
+    stopped trading in 2022 could never be complete and no reference was ever
+    published. A pair that trails the others by more than the backtest's
+    delisting threshold and that the venue no longer trades is referenced
+    through its last candle instead -- and only that pair is asked about.
+    """
+
+    succeeded, stem, asked, listings = _refresh_trailing_store(
+        tmp_path, monkeypatch, trading={"BTC/USDT:USDT", "ETH/USDT:USDT"}
+    )
+
+    failure = stem.with_suffix(".failure.json")
+    assert succeeded, failure.exists() and failure.read_text()
+    assert listings == [["OLD/USDT:USDT"]]
+    assert asked["OLD/USDT:USDT"] == _ENDS["OLD/USDT:USDT"]
+    assert asked["ETH/USDT:USDT"] == asked["BTC/USDT:USDT"] == _AS_OF
+    artifact = json.loads(stem.with_suffix(".ref.json").read_text())
+    series = {row["pair"]: row for row in artifact["coverage"]["series"]}
+    assert series["OLD/USDT:USDT"]["historical_end"] == _ENDS["OLD/USDT:USDT"].isoformat()
+    assert "historical_end" not in series["ETH/USDT:USDT"]
+    assert artifact["data_end"] == datetime(2026, 9, 27, 12, tzinfo=UTC).isoformat()
+
+
+def test_a_pair_that_only_fell_behind_fails_the_refresh(tmp_path, monkeypatch) -> None:
+    """Trailing is not delisting while the venue still trades the pair.
+
+    A download that kept failing for one pair leaves it as far behind as a
+    delisting would. Closing it at its last stored price would publish a
+    reference that silently stopped trading a live contract; asking for it
+    through now makes the refresh fail where an operator can see it.
+    """
+
+    succeeded, stem, asked, _ = _refresh_trailing_store(
+        tmp_path,
+        monkeypatch,
+        trading=set(_ENDS),
+        downloads={"BTC/USDT:USDT", "ETH/USDT:USDT"},
+    )
+
+    assert not succeeded
+    assert asked["OLD/USDT:USDT"] == _AS_OF
+    reason = json.loads(stem.with_suffix(".failure.json").read_text())["reason"]
+    assert reason.startswith("candle acquisition incomplete: OLD/USDT:USDT")
+    assert not stem.with_suffix(".ref.json").exists()

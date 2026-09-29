@@ -353,6 +353,67 @@ def download_bybit_instruments(
             session.close()
 
 
+def trading_bybit_pairs(
+    pairs: Any,
+    *,
+    policy: TransferPolicy | None = None,
+    client: Any | None = None,
+) -> frozenset[str]:
+    """The requested pairs Bybit lists as trading right now.
+
+    ``instruments-info`` without ``symbol`` answers with every trading
+    instrument in a category, a page at a time, so asking about hundreds of
+    contracts costs a request per thousand listed rather than one per pair.
+    """
+
+    requested = require_pairs(pairs)
+    transfer = TransferPolicy() if policy is None else policy
+    session: Any = open_client(transfer) if client is None else client
+    trading: dict[BybitCategory, set[str]] = {}
+    try:
+        for pair in requested:
+            category = category_for_pair(pair)
+            if category not in trading:
+                trading[category] = _trading_symbols(session, category=category, policy=transfer)
+        return frozenset(
+            pair for pair in requested if symbol_for_pair(pair) in trading[category_for_pair(pair)]
+        )
+    finally:
+        if client is None:
+            session.close()
+
+
+def _trading_symbols(client: Any, *, category: BybitCategory, policy: TransferPolicy) -> set[str]:
+    symbols: set[str] = set()
+    cursor = ""
+    while True:
+        params = {"category": category.value, "limit": "1000"}
+        if cursor:
+            params["cursor"] = cursor
+        body = fetch(
+            client,
+            INSTRUMENTS_URL,
+            policy=policy,
+            params=params,
+            absent_statuses=frozenset(),
+            retryable_body=_is_rate_limited,
+        )
+        if body is None:  # pragma: no cover - unreachable while absent_statuses is empty
+            raise AcquisitionError(f"Bybit returned no {category.value} instrument list")
+        result = _decode_envelope(body, symbol=f"the {category.value} list").get("result")
+        listing = result.get("list") if isinstance(result, Mapping) else None
+        if not isinstance(listing, list):
+            raise AcquisitionError(f"Bybit {category.value} instrument list carries no list")
+        symbols.update(
+            item["symbol"]
+            for item in listing
+            if isinstance(item, dict) and item.get("status") == "Trading"
+        )
+        cursor = result.get("nextPageCursor") or "" if isinstance(result, Mapping) else ""
+        if not cursor:
+            return symbols
+
+
 def _read_bybit_instrument(
     client: Any,
     *,
@@ -714,6 +775,7 @@ def read_funding_rates(
 
 
 __all__ = [
+    "trading_bybit_pairs",
     "BYBIT_VENUE",
     "INSTRUMENTS_URL",
     "KLINE_URL",

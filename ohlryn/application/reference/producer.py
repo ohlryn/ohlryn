@@ -34,6 +34,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal
 
+from ohlryn.acquisition.binance import trading_binance_pairs
+from ohlryn.acquisition.bybit import trading_bybit_pairs
 from ohlryn.acquisition.coverage import ensure_candle_coverage, ensure_funding_coverage
 from ohlryn.acquisition.store import read_stored_candles, resolve_candle_destination
 from ohlryn.application.reference.checkpoint import (
@@ -44,6 +46,7 @@ from ohlryn.application.reference.checkpoint import (
 )
 from ohlryn.backtest.artifacts import current_build_attestation
 from ohlryn.backtest.engine.artifact import strategy_source_fingerprint
+from ohlryn.backtest.engine.data import DELISTED_AFTER
 from ohlryn.backtest.spec import CostModelSpec
 from ohlryn.config import load_backtest_spec
 from ohlryn.data import parse_timeframe
@@ -370,6 +373,49 @@ def historical_cohort(data_dir: Path, venue: str, selector: dict) -> dict:
     }
 
 
+def _delisted(pairs: list[str], timeframe: str, *, data_dir: Path, venue: str) -> set[str]:
+    """The pairs to reference only through their last stored candle.
+
+    Two facts, both required. The candles on disk say the pair stopped: its last
+    one trails the newest pair's by more than ``DELISTED_AFTER``, the rule the
+    backtest's own window reads. The venue says it is gone: its current listing
+    does not trade it. A pair that is only behind -- a refresh that kept failing
+    for it -- is still listed, so it is asked for through now and its failure
+    fails the refresh rather than quietly closing it at an old price.
+
+    Measured from the newest pair rather than from now, so a store that sat
+    idle across an outage trails as a whole and reads as behind. The listing is
+    one request per market, and only made when some pair trails at all.
+    """
+
+    trailing = _trailing_pairs(pairs, timeframe, data_dir=data_dir, venue=venue)
+    if not trailing:
+        return set()
+    return trailing - _trading_pairs(venue, sorted(trailing))
+
+
+def _trading_pairs(venue: str, pairs: list[str]) -> frozenset[str]:
+    if venue == "binance":
+        return trading_binance_pairs(pairs)
+    if venue == "bybit":
+        return trading_bybit_pairs(pairs)
+    raise ValueError(f"no public listing to tell {venue!r} delistings from gaps")
+
+
+def _trailing_pairs(pairs: list[str], timeframe: str, *, data_dir: Path, venue: str) -> set[str]:
+    ends = {}
+    for pair in pairs:
+        stored = read_stored_candles(
+            resolve_candle_destination(pair, timeframe, data_dir=data_dir, venue=venue)
+        )
+        if not stored.empty:
+            ends[pair] = stored["date"].max().to_pydatetime()
+    if not ends:
+        return set()
+    listed_since = max(ends.values()) - DELISTED_AFTER
+    return {pair for pair, end in ends.items() if end < listed_since}
+
+
 def _acquire_funding(pair, *, venue, start, end, data_dir, as_of):
     return ensure_funding_coverage(
         pair, start=start, end=end, data_dir=data_dir, venue=venue, as_of=as_of
@@ -506,12 +552,17 @@ def refresh_bot(
                     *(requirements.get("informative_timeframes", []) if requirements else []),
                 }
             )
+            delisted = (
+                set(universe["delisted"])
+                if universe is not None
+                else _delisted(pairs, primary, data_dir=resolved_data_dir, venue=venue)
+            )
             rows, starts, closes, funding_rows = [], {}, [], []
             pair_ends = {}
             for pair in pairs:
                 for timeframe in timeframes:
                     step = parse_timeframe(timeframe)
-                    retired = universe is not None and pair in universe["delisted"]
+                    retired = pair in delisted
                     end = moment
                     if retired:
                         path = resolve_candle_destination(

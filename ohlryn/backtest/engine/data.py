@@ -379,6 +379,14 @@ def get_data_start_date(
     return earliest_start
 
 
+# How far a pair's last candle may trail the newest one before it is taken as
+# delisted rather than not yet updated. Policy, not mechanism: a store refreshed
+# pair by pair trails by minutes, a delisting by as long as the pair has been
+# gone. A day separates the two for every timeframe a store is refreshed at.
+# The backtest's derived window and the live reference read the same rule.
+DELISTED_AFTER = timedelta(days=1)
+
+
 def get_data_end_date(
     pairs: list[str],
     timeframe: str,

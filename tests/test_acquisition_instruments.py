@@ -637,3 +637,37 @@ def test_reading_back_a_stored_snapshot_returns_what_was_written(tmp_path) -> No
 
     assert result.snapshot is not None
     assert stored == result.snapshot
+
+
+def test_binance_trading_pairs_is_one_listing_and_reads_the_status() -> None:
+    from ohlryn.acquisition.binance import trading_binance_pairs
+
+    listing = captured("binance-usd-m-exchangeinfo")
+    settling = entry("binance-usd-m-exchangeinfo", "ETHUSDT") | {"status": "SETTLING"}
+    listing["symbols"] = [entry("binance-usd-m-exchangeinfo", "BTCUSDT"), settling]
+    client, seen = serving(usd_m=listing)
+
+    trading = trading_binance_pairs(
+        ["BTC/USDT:USDT", "ETH/USDT:USDT", "GONE/USDT:USDT"], policy=_NO_WAIT, client=client
+    )
+
+    assert trading == {"BTC/USDT:USDT"}
+    assert len(seen) == 1
+
+
+def test_bybit_trading_pairs_follows_every_page() -> None:
+    from ohlryn.acquisition.bybit import trading_bybit_pairs
+
+    btc = entry("bybit-linear-instruments", "BTCUSDT")
+    first = bybit_body("linear", btc)
+    first["result"]["nextPageCursor"] = "page-2"
+    second = bybit_body("linear", btc | {"symbol": "ETHUSDT"})
+    second["result"]["nextPageCursor"] = ""
+    client, seen = serving(bybit={"linear": handler_for([first, second])})
+
+    trading = trading_bybit_pairs(
+        ["BTC/USDT:USDT", "ETH/USDT:USDT", "GONE/USDT:USDT"], policy=_NO_WAIT, client=client
+    )
+
+    assert trading == {"BTC/USDT:USDT", "ETH/USDT:USDT"}
+    assert [request.url.params.get("cursor") for request in seen] == [None, "page-2"]

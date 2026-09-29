@@ -243,6 +243,37 @@ def test_dynamic_reference_attests_historical_cohort_and_retired_boundaries():
     )
 
 
+def test_a_delisted_instrument_is_closed_early_only_if_it_trails_by_the_backtest_rule():
+    from ohlryn.reference import assess_reference
+
+    now = datetime(2026, 9, 21, 3, 15, tzinfo=UTC)
+    bot = bot_document()
+    bot["strategies"][0]["instruments"] = ["XRP/USDT:USDT", "OLD/USDT:USDT"]
+    doc = reference_document()
+    doc["identity"] = build_reference_identity(bot, "bot-a", "strategy-a")
+    retired = {
+        "pair": "OLD/USDT:USDT",
+        "timeframe": "1h",
+        "complete": True,
+        "last_open": "2026-09-01T00:00:00+00:00",
+        "last_close": "2026-09-01T01:00:00+00:00",
+        "historical_end": "2026-09-01T01:00:00+00:00",
+    }
+    doc["coverage"]["series"].append(retired)
+    assert assess_reference(doc, doc["identity"], now=now) == ("available", None)
+
+    # Four hours behind is a pair the refresh did not reach, not a delisting.
+    retired.update(
+        last_open="2026-09-20T21:00:00+00:00",
+        last_close="2026-09-20T22:00:00+00:00",
+        historical_end="2026-09-20T22:00:00+00:00",
+    )
+    assert assess_reference(doc, doc["identity"], now=now) == (
+        "unavailable",
+        "reference-historical-end-invalid",
+    )
+
+
 def test_malformed_metadata_returns_unavailable_without_crashing_other_strategies():
     from ohlryn.reference import assess_reference
 
