@@ -8,7 +8,8 @@ import logging
 import os
 import shlex
 import sys
-from collections.abc import Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -94,6 +95,14 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     backtest.add_argument("--config", type=Path, required=True)
+    backtest.add_argument(
+        "--strategy",
+        dest="strategy_ids",
+        nargs="+",
+        action="extend",
+        metavar="ID",
+        help="Run only these strategy IDs from the config; repeat or pass several IDs at once.",
+    )
     backtest.add_argument(
         "--engine",
         default="python",
@@ -1318,6 +1327,43 @@ def run_wfa_command(args: argparse.Namespace) -> int:
     return 0
 
 
+@contextmanager
+def _backtest_progress() -> Iterator[Callable[[int, int, str], None] | None]:
+    """Show the same Rich progress columns as Vector on an interactive terminal."""
+
+    if not sys.stderr.isatty():
+        yield None
+        return
+
+    from rich.console import Console
+    from rich.progress import (
+        BarColumn,
+        Progress,
+        TextColumn,
+        TimeElapsedColumn,
+        TimeRemainingColumn,
+    )
+
+    with Progress(
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        TextColumn("[progress.percentage]{task.percentage:>3.0f}%"),
+        TimeElapsedColumn(),
+        TimeRemainingColumn(),
+        console=Console(file=sys.stderr),
+        expand=True,
+    ) as progress:
+        task_id = progress.add_task("Initializing...", total=100)
+
+        def update(current: int, total: int, phase: str) -> None:
+            if total > 0:
+                progress.update(task_id, completed=current, total=total, description=phase)
+            else:
+                progress.update(task_id, description=phase)
+
+        yield update
+
+
 def run_backtest_command(args: argparse.Namespace) -> int:
     from ohlryn.application.root import OhlrynRootError, resolve_ohlryn_root
     from ohlryn.backtest.allocation.run import is_allocation_document
@@ -1344,12 +1390,15 @@ def run_backtest_command(args: argparse.Namespace) -> int:
         # place to report a syntax error.
         document = None
     if is_allocation_document(document):
+        if args.strategy_ids:
+            print("backtest error: --strategy requires a candle strategy config", file=sys.stderr)
+            return 2
         if args.engine != "python":
             print("backtest error: unsupported_spec: allocation requires python", file=sys.stderr)
             return 2
         return _run_allocation_backtest(args, document)
     try:
-        spec = _load_spec(args.config)
+        spec = _load_spec(args.config, args.strategy_ids)
         created_at = None if args.created_at is None else _parse_utc_timestamp(args.created_at)
         project = find_project(args.config)
         needs_root = args.data is None or (
@@ -1366,16 +1415,18 @@ def run_backtest_command(args: argparse.Namespace) -> int:
             output_root = local_root.path / "runs"
         else:
             output_root = args.output if args.output is not None else Path("runs")
-        publication = run_backtest(
-            spec,
-            config_root=args.config.parent.resolve(),
-            data_dir=data_dir,
-            workspace_path=args.workspace,
-            engine=args.engine,
-            output_root=output_root,
-            run_id=args.run_id,
-            created_at=created_at,
-        )
+        with _backtest_progress() as show_progress:
+            publication = run_backtest(
+                spec,
+                config_root=args.config.parent.resolve(),
+                data_dir=data_dir,
+                workspace_path=args.workspace,
+                engine=args.engine,
+                output_root=output_root,
+                run_id=args.run_id,
+                created_at=created_at,
+                progress_callback=show_progress,
+            )
     except _boundary_errors() + (OhlrynRootError, ProjectSettingsError) as exc:
         print(f"backtest error: {exc}", file=sys.stderr)
         return 2
@@ -2452,13 +2503,13 @@ def _parse_utc_moment(value: str, *, label: str) -> datetime:
         raise ValueError(f"{label} must be a valid ISO-8601 UTC timestamp") from exc
 
 
-def _load_spec(path: Path):
+def _load_spec(path: Path, strategy_ids: list[str] | None = None):
     from ohlryn.backtest._validation import SpecValidationError
     from ohlryn.backtest.engine.assembly import EngineAssemblyError
     from ohlryn.config import load_backtest_spec_file
 
     try:
-        return load_backtest_spec_file(path)
+        return load_backtest_spec_file(path, strategy_ids=strategy_ids)
     except SpecValidationError as exc:
         raise EngineAssemblyError(f"invalid backtest config: {exc}") from exc
 

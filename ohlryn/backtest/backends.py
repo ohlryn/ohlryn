@@ -11,7 +11,7 @@ import hashlib
 import json
 import math
 import secrets
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from importlib import metadata
@@ -200,6 +200,9 @@ def run_research_batch(
 class PythonBackend:
     identity = PYTHON_IDENTITY
 
+    def __init__(self, progress_callback: Callable[[int, int, str], None] | None = None) -> None:
+        self.progress_callback = progress_callback
+
     def run(self, request: BacktestRequest) -> RunArtifact:
         from ohlryn.backtest.engine.artifact import build_engine_artifact
         from ohlryn.backtest.engine.assembly import build_engine
@@ -210,7 +213,9 @@ class PythonBackend:
             data_dir=request.data_dir,
             workspace_path=request.workspace_path,
         )
-        engine.run()
+        engine.run(progress_callback=self.progress_callback)
+        if self.progress_callback is not None:
+            self.progress_callback(0, 0, "Building run artifact")
         return build_engine_artifact(
             engine,
             spec=request.spec,
@@ -256,6 +261,7 @@ def run_backtest(
     workspace_path: Path | None = None,
     run_id: str | None = None,
     created_at: datetime | None = None,
+    progress_callback: Callable[[int, int, str], None] | None = None,
 ) -> BacktestPublication:
     """Resolve locations once, execute once, validate, then publish atomically."""
     from ohlryn.backtest.inputs import resolve_location
@@ -283,8 +289,12 @@ def run_backtest(
         ),
     )
     backend = load_backend(engine)
+    if isinstance(backend, PythonBackend):
+        backend.progress_callback = progress_callback
     identity = backend.identity
     try:
+        if progress_callback is not None:
+            progress_callback(0, 0, "Preparing backtest")
         artifact = backend.run(request)
     except BackendError:
         raise
@@ -305,7 +315,11 @@ def run_backtest(
     if manifest.backend != expected_identity:
         raise BackendError("invalid_result", "artifact backend differs from the selected provider")
     try:
+        if progress_callback is not None:
+            progress_callback(0, 0, "Publishing run artifact")
         path = LocalRunArtifactStore(output_root).write(artifact)
     except (OSError, SpecValidationError, RuntimeError) as exc:
         raise BackendError("publication_failed", f"could not publish run artifact: {exc}") from exc
+    if progress_callback is not None:
+        progress_callback(1, 1, "Backtest complete")
     return BacktestPublication(artifact, path)

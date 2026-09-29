@@ -42,6 +42,177 @@ def test_explicit_python_preserves_the_committed_artifact(tmp_path, capsys):
     assert "trades:" in capsys.readouterr().out
 
 
+def test_python_cli_reports_backtest_progress_in_terminal(tmp_path, capsys, monkeypatch):
+    import sys
+
+    monkeypatch.setattr(sys.stderr, "isatty", lambda: True)
+    assert (
+        main(
+            [
+                "backtest",
+                "--config",
+                str(EXAMPLE / "config.jsonc"),
+                "--output",
+                str(tmp_path),
+                "--data",
+                str(EXAMPLE / "data"),
+                "--run-id",
+                "progress-example",
+                "--no-report",
+            ]
+        )
+        == 0
+    )
+
+    captured = capsys.readouterr()
+    assert "Backtest complete" in captured.err
+    assert "100%" in captured.err
+    assert "artifact:" in captured.out
+    assert "Backtest complete" not in captured.out
+
+
+def test_python_cli_keeps_redirected_output_free_of_progress(tmp_path, capsys):
+    assert (
+        main(
+            [
+                "backtest",
+                "--config",
+                str(EXAMPLE / "config.jsonc"),
+                "--output",
+                str(tmp_path),
+                "--data",
+                str(EXAMPLE / "data"),
+                "--run-id",
+                "no-progress-example",
+                "--no-report",
+            ]
+        )
+        == 0
+    )
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert "artifact:" in captured.out
+
+
+def test_progress_callback_does_not_change_python_artifact(tmp_path):
+    from datetime import UTC, datetime
+
+    from ohlryn.backtest.backends import run_backtest
+    from ohlryn.config import load_backtest_spec
+
+    spec = load_backtest_spec((EXAMPLE / "config.jsonc").read_text())
+    events: list[tuple[int, int, str]] = []
+    options = {
+        "config_root": EXAMPLE,
+        "data_dir": EXAMPLE / "data",
+        "run_id": "same-run",
+        "created_at": datetime(2026, 1, 2, tzinfo=UTC),
+    }
+    plain = run_backtest(spec, output_root=tmp_path / "plain", **options)
+    observed = run_backtest(
+        spec,
+        output_root=tmp_path / "progress",
+        progress_callback=lambda current, total, phase: events.append((current, total, phase)),
+        **options,
+    )
+
+    assert any("Running backtest simulation" in phase for _, _, phase in events)
+    for expected in plain.artifact_path.rglob("*"):
+        if expected.is_file():
+            actual = observed.artifact_path / expected.relative_to(plain.artifact_path)
+            assert actual.read_bytes() == expected.read_bytes()
+
+
+def test_cli_runs_only_requested_strategy_ids_in_document_order(tmp_path, capsys):
+    from ohlryn.config import parse_jsonc
+
+    document = parse_jsonc((EXAMPLE / "config.jsonc").read_text())
+    first = document["strategies"][0]
+    document["strategies"] = [
+        first,
+        {**first, "id": "second", "capital_weight": 0.4},
+        {
+            **first,
+            "id": "unused",
+            "instruments": ["MISSING/USDT"],
+            "parameter_schedule": {"file": "missing.json"},
+        },
+    ]
+    config = tmp_path / "ensemble.json"
+    config.write_text(json.dumps(document))
+
+    assert (
+        main(
+            [
+                "backtest",
+                "--config",
+                str(config),
+                "--strategy",
+                "second",
+                "example",
+                "--data",
+                str(EXAMPLE / "data"),
+                "--workspace",
+                str(EXAMPLE / "workspace"),
+                "--output",
+                str(tmp_path / "runs"),
+                "--run-id",
+                "selected",
+                "--no-report",
+            ]
+        )
+        == 0
+    )
+
+    manifest = json.loads((tmp_path / "runs/selected/manifest.json").read_text())
+    strategies = manifest["spec"]["strategies"]
+    assert [strategy["id"] for strategy in strategies] == ["example", "second"]
+    assert [instrument["id"] for instrument in manifest["spec"]["instruments"]] == ["EXAMPLE/USDT"]
+    assert strategies[1]["capital_weight"] == 0.4
+    assert "unused" not in manifest["strategy_fingerprints"]
+    assert "trades:" in capsys.readouterr().out
+
+
+def test_cli_rejects_unknown_strategy_id_without_publishing(tmp_path, capsys):
+    assert (
+        main(
+            [
+                "backtest",
+                "--config",
+                str(EXAMPLE / "config.jsonc"),
+                "--strategy",
+                "missing",
+                "--output",
+                str(tmp_path / "runs"),
+            ]
+        )
+        == 2
+    )
+    assert "unknown strategy id: missing" in capsys.readouterr().err
+    assert not (tmp_path / "runs").exists()
+
+
+def test_cli_rejects_duplicate_requested_strategy_id(tmp_path, capsys):
+    assert (
+        main(
+            [
+                "backtest",
+                "--config",
+                str(EXAMPLE / "config.jsonc"),
+                "--strategy",
+                "example",
+                "--strategy",
+                "example",
+                "--output",
+                str(tmp_path / "runs"),
+            ]
+        )
+        == 2
+    )
+    assert "strategy selection contains a duplicate id" in capsys.readouterr().err
+    assert not (tmp_path / "runs").exists()
+
+
 def test_installed_provider_receives_resolved_input_and_publishes_canonical_artifact(
     tmp_path,
     monkeypatch,
@@ -465,4 +636,13 @@ def test_external_engine_refuses_allocation_without_running_python(tmp_path, cap
         == 2
     )
     assert "unsupported_spec: allocation requires python" in capsys.readouterr().err
+    assert not (tmp_path / "runs").exists()
+
+
+def test_strategy_selection_refuses_allocation_document(tmp_path, capsys):
+    config = tmp_path / "allocation.json"
+    config.write_text(json.dumps({"allocation": {"strategy": "EqualWeight"}}))
+
+    assert main(["backtest", "--config", str(config), "--strategy", "one"]) == 2
+    assert "--strategy requires a candle strategy config" in capsys.readouterr().err
     assert not (tmp_path / "runs").exists()

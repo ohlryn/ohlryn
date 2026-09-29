@@ -79,7 +79,9 @@ class ResolvedBacktestDocument:
     schedule_sources: dict[str, dict[str, str | None]]
 
 
-def resolve_backtest_document(path: Path, *, text: str | None = None) -> ResolvedBacktestDocument:
+def resolve_backtest_document(
+    path: Path, *, text: str | None = None, strategy_ids: Sequence[str] | None = None
+) -> ResolvedBacktestDocument:
     """Resolve schedule files relative to a backtest document's own path.
 
     ``text`` lets a caller resolve an in-memory edit of the document at that
@@ -100,9 +102,35 @@ def resolve_backtest_document(path: Path, *, text: str | None = None) -> Resolve
     strategies = document.get("strategies")
     if not isinstance(strategies, list):
         raise SpecValidationError("strategies must be an array")
+    original_count = len(strategies)
+    if strategy_ids is not None:
+        requested = tuple(strategy_ids)
+        if not requested or any(
+            not isinstance(strategy_id, str) or not strategy_id.strip() for strategy_id in requested
+        ):
+            raise SpecValidationError("strategy selection requires non-empty ids")
+        if len(requested) != len(set(requested)):
+            raise SpecValidationError("strategy selection contains a duplicate id")
+        available = {
+            entry.get("id")
+            for entry in strategies
+            if isinstance(entry, dict) and isinstance(entry.get("id"), str)
+        }
+        unknown = sorted(set(requested) - available)
+        if unknown:
+            raise SpecValidationError(f"unknown strategy id: {unknown[0]}")
+        selected = set(requested)
+        strategies = [
+            entry
+            for entry in strategies
+            if isinstance(entry, dict)
+            and isinstance(entry.get("id"), str)
+            and entry["id"] in selected
+        ]
+        document["strategies"] = strategies
     default_path = path.with_name(f"{path.stem}.schedule.json")
     default_exists = default_path.exists()
-    if default_exists and len(strategies) != 1:
+    if default_exists and original_count != 1:
         raise EngineAssemblyError("a default parameter_schedule file requires one strategy")
     sources: dict[str, dict[str, str | None]] = {}
     resolved = []
@@ -209,10 +237,12 @@ def _project_workspace_default(config_path: Path) -> str | None:
     return None
 
 
-def load_backtest_spec_file(path: Path) -> BacktestSpec:
+def load_backtest_spec_file(
+    path: Path, *, strategy_ids: Sequence[str] | None = None
+) -> BacktestSpec:
     """Load a backtest document and resolve its schedule inputs together."""
 
-    resolved = resolve_backtest_document(path)
+    resolved = resolve_backtest_document(path, strategy_ids=strategy_ids)
     return _load_backtest_document(resolved.document, resolved.schedule_sources)
 
 

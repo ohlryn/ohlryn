@@ -32,6 +32,23 @@ manifest and records under `reports/runs/first-backtest`. Read profit/loss,
 drawdown, trade count, costs and individual trades. [Reading results](reading-results.md)
 explains each measure and why some values may be unavailable.
 
+To run only part of an ensemble, pass its strategy IDs after `--strategy`:
+
+```bash
+ohlryn backtest --config configs/ensemble.json --strategy redacted_cc879578b623a5ff sample-ladder
+```
+
+Without `--strategy`, all strategies in the config run. Selected strategies
+keep their declared order, capital weights, risk settings and schedules; the
+command does not rescale a strategy to 100% of the account. Unknown IDs fail
+before a run artifact is written.
+
+In an interactive terminal, the CLI shows a progress bar with elapsed and
+remaining time while the backtest runs. The built-in Python engine reports
+data preparation and simulation progress. External backends show run and
+publication stages without a simulation percentage. Redirected output has no
+progress display.
+
 For an `ohlryn.toml` project with `[paths].root`, omit `--output` to publish
 candle backtest artifacts under `<root>/runs`. An explicit `--output` still
 wins. Without a project storage root, the default remains `./runs` in the
