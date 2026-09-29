@@ -57,6 +57,14 @@ def _digest(value: Any) -> str:
     return hashlib.sha256(_json(value).encode()).hexdigest()
 
 
+# Ledger attributes a checkpoint does not carry: the cost ledger is saved on its
+# own, and the rest is configuration the ledger is rebuilt with -- cost models,
+# the FX rate book and the routes it declares -- rather than state.
+_LEDGER_NOT_STATE = frozenset(
+    {"_cost_ledger", "_position_cost_models", "_fx_book", "_declared_fx_routes"}
+)
+
+
 def _durable(value: Any) -> Any:
     if value is None or type(value) in (str, bool, int):
         return value
@@ -442,9 +450,7 @@ class CheckpointSession:
             if k not in {"repository", "_ledger", "_strategy_cost_models"}
         }
         book = {
-            k: v
-            for k, v in vars(engine.executor._ledger).items()
-            if k not in {"_cost_ledger", "_position_cost_models"}
+            k: v for k, v in vars(engine.executor._ledger).items() if k not in _LEDGER_NOT_STATE
         }
         return {
             "executor": _encode(executor),
@@ -474,10 +480,7 @@ class CheckpointSession:
         if set(decoded) != current:
             raise CheckpointError("executor_state_fields")
         book = _decode(state["ledger"])
-        if set(book) != set(vars(engine.executor._ledger)) - {
-            "_cost_ledger",
-            "_position_cost_models",
-        }:
+        if set(book) != set(vars(engine.executor._ledger)) - _LEDGER_NOT_STATE:
             raise CheckpointError("ledger_state_fields")
         vars(engine.executor).update(decoded)
         vars(engine.executor._ledger).update(book)
