@@ -736,11 +736,14 @@ def _download_funding(
     )
 
 
-#: How far back a pair's REST tail may start and still be read in bulk. The
-#: archive publishes each month shortly after it ends, so a normal tail is the
-#: current month and perhaps the last; anything older is a gap in one pair's
-#: archive and is read for that pair alone.
-_BULK_FUNDING_HORIZON = timedelta(days=62)
+#: How far back from the refresh a pair's REST tail may start and still be read
+#: in bulk. The bulk read pages 1000 rows at a time, and a cloud IP sending a
+#: stream of those is refused for minutes (see ``_SYMBOL_FUNDING_PAGE_SIZE``):
+#: a day of every symbol is about six of them, which passed from redacted_94af87ea5248e523,
+#: and a month is about 170, which did not. So bulk is for the daily increment;
+#: a first read, a catch-up after days away, or a delisted pair's old tail is
+#: read symbol by symbol in light pages.
+_BULK_FUNDING_HORIZON = timedelta(days=3)
 #: The longest settlement interval a USD-M perpetual has. A symbol missing from
 #: a bulk window at least this long did not merely not settle in it.
 _LONGEST_FUNDING_INTERVAL = timedelta(hours=8)
@@ -823,11 +826,9 @@ class BinanceFundingBatch:
         if self._failure is not None:
             raise self._failure
         if self._per_symbol or start < self._floor:
-            # Older than the months the archive has not yet published, measured
-            # from the refresh and not from the pair's own end: a delisted pair's
-            # tail is short but years old, and extending the bulk window back to
-            # it read the whole market's history for one pair -- sampletrend's first
-            # refresh reached back to 2022 this way and was refused with 403.
+            # Measured from the refresh, not from the pair's own end: a delisted
+            # pair's tail is short but may be years old, and widening the bulk
+            # window back to it read the whole market's history for one pair.
             return self._read_one(symbol, start, end)
         if not self._per_symbol:
             try:

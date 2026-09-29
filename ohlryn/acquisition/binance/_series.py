@@ -30,11 +30,18 @@ OPEN_INTEREST_URL: Final = "https://fapi.binance.com/futures/data/openInterestHi
 TAKER_KLINES_URL: Final = "https://fapi.binance.com/fapi/v1/klines"
 
 _FUNDING_PAGE_SIZE: Final = 1000
+#: The page one symbol's funding is read in. Binance allows 1000, and a cloud
+#: IP that sends a stream of 1000-row history reads is refused by the load
+#: balancer in front of the API -- 403 with an HTML body, for about ten minutes,
+#: while reads of 200 rows or fewer still pass (measured from redacted_94af87ea5248e523 on
+#: 2026-09-29). A month of 8-hourly settlements is 90 rows, so this costs a
+#: second request only for the hourly-settling contracts.
+_SYMBOL_FUNDING_PAGE_SIZE: Final = 200
 #: Binance counts ``fundingRate`` against its own limit -- 500 requests per five
 #: minutes per IP, shared with ``fundingInfo`` -- and answers 403 past it. Every
-#: funding read in this process goes through this, at 40% of that, so a
-#: refresh cannot spend the IP's allowance the bots and other tools share.
-FUNDING_RATE_BUDGET: Final = RequestBudget(200, 300.0, spacing=1.5)
+#: funding read in this process goes through this, at 80% of that and evenly
+#: spaced, so a refresh cannot spend the IP's allowance in a burst.
+FUNDING_RATE_BUDGET: Final = RequestBudget(400, 300.0, spacing=0.75)
 _STATISTICS_PAGE_SIZE: Final = 500
 _KLINE_PAGE_SIZE: Final = 1500
 _MILLISECOND = timedelta(milliseconds=1)
@@ -300,7 +307,7 @@ def fetch_funding_rates(
                 "symbol": symbol,
                 "startTime": cursor,
                 "endTime": final,
-                "limit": _FUNDING_PAGE_SIZE,
+                "limit": _SYMBOL_FUNDING_PAGE_SIZE,
             },
             policy=policy,
             source="Binance fundingRate",

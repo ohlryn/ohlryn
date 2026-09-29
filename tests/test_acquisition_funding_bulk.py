@@ -396,3 +396,27 @@ def test_a_delisted_pair_s_old_tail_is_read_alone_not_by_widening_the_bulk_windo
     bulk = [r for r in venue.funding_requests() if "symbol" not in r.url.params]
     assert min(int(r.url.params["startTime"]) for r in bulk) >= int(_START.timestamp() * _MS)
     assert [r.url.params.get("symbol") for r in venue.funding_requests()][-1] == "GONEUSDT"
+
+
+def test_a_month_long_tail_is_read_symbol_by_symbol_in_light_pages(tmp_path: Path) -> None:
+    """Bulk is for the daily increment; a month is read in light pages instead.
+
+    From redacted_94af87ea5248e523, a stream of 1000-row funding reads was refused by the load
+    balancer for about ten minutes while reads of 200 rows still passed. A day
+    of every symbol is about six bulk pages; a month is about 170.
+    """
+
+    month_start, as_of = datetime(2026, 9, 1, tzinfo=UTC), datetime(2026, 9, 29, tzinfo=UTC)
+    venue = _Venue(_settlements(("AUSDT", "BUSDT"), month_start, as_of))
+    with httpx.Client(transport=httpx.MockTransport(venue.handle)) as client:
+        batch = BinanceFundingBatch(policy=_NO_WAIT, client=client)
+        results = [
+            batch.download(pair, start=month_start, end=as_of, data_dir=tmp_path, as_of=as_of)
+            for pair in ("A/USDT:USDT", "B/USDT:USDT")
+        ]
+
+    assert all(result.complete for result in results)
+    assert all(len(result.frame) == 85 for result in results)
+    requests = venue.funding_requests()
+    assert all("symbol" in r.url.params for r in requests)
+    assert {r.url.params["limit"] for r in requests} == {"200"}
