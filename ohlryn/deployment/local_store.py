@@ -12,12 +12,14 @@ Layout under one ``root``::
     capsules/<capsule-digest>/          capsule.json + payload/, as build_capsule wrote it
     candidates/<candidate-digest>.json  the sealed deployment-candidate document
     runs/<candidate-digest>/summary.json   small report projection, kept forever
+    runs/<candidate-digest>/inputs.json    prepared market-data identity, kept forever
     runs/<candidate-digest>/artifact/      the full raw run artifact, kept only
                                             while something still references it
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -35,12 +37,14 @@ __all__ = [
     "publish_candidate",
     "publish_capsule",
     "publish_run_artifact",
+    "publish_run_inputs",
     "publish_run_summary",
     "read_candidate",
     "find_candidate_for_capsule",
     "read_capsule",
     "read_deploy_refs",
     "read_run_summary",
+    "read_run_inputs",
     "run_artifact_directory",
     "run_summary_path",
     "write_deploy_ref",
@@ -69,6 +73,10 @@ def run_artifact_directory(root: Path, candidate_digest: str) -> Path:
     """Where a run's full raw artifact lives, published or not."""
 
     return root / "runs" / candidate_digest / "artifact"
+
+
+def run_inputs_path(root: Path, candidate_digest: str) -> Path:
+    return root / "runs" / candidate_digest / "inputs.json"
 
 
 def _fsync_file(path: Path) -> None:
@@ -178,6 +186,15 @@ def publish_run_summary(root: Path, candidate_digest: str, summary: dict[str, An
     return _publish_bytes(run_summary_path(root, candidate_digest), contents)
 
 
+def publish_run_inputs(root: Path, candidate_digest: str, inputs: dict[str, Any]) -> Path:
+    """Keep the exact prepared market-data identity used by this verification."""
+
+    if not _valid_run_inputs(inputs):
+        raise ValueError("candidate run inputs have an invalid data digest")
+    contents = (json.dumps(inputs, indent=2, sort_keys=True) + "\n").encode()
+    return _publish_bytes(run_inputs_path(root, candidate_digest), contents)
+
+
 def publish_run_artifact(root: Path, candidate_digest: str, run_directory: Path) -> Path:
     """Publish a run's full raw artifact directory."""
 
@@ -207,8 +224,10 @@ def read_candidate(root: Path, candidate_digest: str) -> dict[str, Any]:
     return candidate
 
 
-def find_candidate_for_capsule(root: Path, capsule_digest: str) -> dict[str, Any] | None:
-    """Return the published candidate attesting one capsule, if any."""
+def find_candidate_for_capsule(
+    root: Path, capsule_digest: str, *, data_digest: str | None = None
+) -> dict[str, Any] | None:
+    """Return a verified candidate for this capsule and prepared market data."""
 
     directory = root / "candidates"
     if not directory.is_dir():
@@ -219,8 +238,19 @@ def find_candidate_for_capsule(root: Path, capsule_digest: str) -> dict[str, Any
         except (OSError, UnicodeError, ValueError):
             continue
         capsule = candidate.get("capsule")
-        if isinstance(capsule, dict) and capsule.get("digest") == capsule_digest:
-            return candidate
+        if not isinstance(capsule, dict) or capsule.get("digest") != capsule_digest:
+            continue
+        if data_digest is not None:
+            inputs = read_run_inputs(root, candidate["digest"])
+            if inputs is None or inputs.get("data_digest") != data_digest:
+                continue
+            try:
+                summary = read_run_summary(root, candidate["digest"])
+            except (OSError, UnicodeError, ValueError):
+                continue
+            if not isinstance(summary, dict) or not isinstance(summary.get("reports"), list):
+                continue
+        return candidate
     return None
 
 
@@ -247,6 +277,27 @@ def read_run_summary(root: Path, candidate_digest: str) -> dict[str, Any] | None
     if not path.is_file():
         return None
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def read_run_inputs(root: Path, candidate_digest: str) -> dict[str, Any] | None:
+    path = run_inputs_path(root, candidate_digest)
+    if not path.is_file():
+        return None
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        return None
+    return value if isinstance(value, dict) and _valid_run_inputs(value) else None
+
+
+def _valid_run_inputs(value: dict[str, Any]) -> bool:
+    files = value.get("files")
+    if not isinstance(files, dict) or not files:
+        return False
+    if not all(isinstance(key, str) and isinstance(digest, str) for key, digest in files.items()):
+        return False
+    encoded = json.dumps(files, sort_keys=True, separators=(",", ":")).encode()
+    return value.get("data_digest") == hashlib.sha256(encoded).hexdigest()
 
 
 def _deploy_ref_path(root: Path, bot_name: str) -> Path:

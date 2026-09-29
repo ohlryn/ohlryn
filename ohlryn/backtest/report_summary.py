@@ -14,6 +14,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+import pandas as pd
+
 from ohlryn.backtest import REPORT_DEFINITIONS, ArtifactReader
 from ohlryn.backtest.report_render import plain_value
 
@@ -50,4 +52,14 @@ def summarize_run(run_directory: Path) -> dict[str, Any]:
     """Every report definition's metrics for one run, projected onto plain JSON."""
 
     model = ArtifactReader().read(run_directory)
-    return {"reports": [report_payload(report) for report in REPORT_DEFINITIONS.build_all(model)]}
+    timestamps = model.equity_columns().timestamps
+    period = None
+    if timestamps.size:
+        period = {
+            "start": pd.Timestamp(timestamps[0]).tz_localize("UTC").isoformat(),
+            "end": pd.Timestamp(timestamps[-1]).tz_localize("UTC").isoformat(),
+        }
+    return {
+        "period": period,
+        "reports": [report_payload(report) for report in REPORT_DEFINITIONS.build_all(model)],
+    }

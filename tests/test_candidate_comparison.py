@@ -175,12 +175,13 @@ def test_comparison_reports_a_changed_document_and_both_performance_summaries(
         store,
         first["digest"],
         {
+            "period": {"start": "2020-01-01", "end": "2024-01-01"},
             "reports": [
                 {
                     "definition_id": "core",
                     "metrics": {"total_return": {"state": "present", "value": 0.1, "unit": None}},
                 }
-            ]
+            ],
         },
     )
 
@@ -189,12 +190,13 @@ def test_comparison_reports_a_changed_document_and_both_performance_summaries(
         store,
         second["digest"],
         {
+            "period": {"start": "2020-01-01", "end": "2025-01-01"},
             "reports": [
                 {
                     "definition_id": "core",
                     "metrics": {"total_return": {"state": "present", "value": 0.2, "unit": None}},
                 }
-            ]
+            ],
         },
     )
     manifest, plan = _plan(tmp_path, store, second)
@@ -204,6 +206,8 @@ def test_comparison_reports_a_changed_document_and_both_performance_summaries(
 
     assert any(first["digest"][:12] in line for line in lines)
     assert any("strategy-run.jsonc: changed" in line for line in lines)
+    assert any("changed field: strategies." in line and "stake_amount" in line for line in lines)
+    assert any("backtest periods differ" in line for line in lines)
     assert any("total_return: 0.1" in line for line in lines)
     assert any("total_return: 0.2" in line for line in lines)
 

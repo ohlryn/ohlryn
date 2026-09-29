@@ -219,14 +219,24 @@ ohlryn build-candidate --deploy deploy.toml --bot bot_a
 ```
 
 Ohlryn은 bot 문서 하나를 조립하고, 선언한 전략 source를 snapshot하고, 프로젝트가
-설치된 CLI의 정확한 Ohlryn revision을 빌드하고, 검증 백테스트를 실행한 뒤 결과를 봉인한다.
-Capsule 내용이 같으면 이미 검증한 candidate를 재사용한다.
+설치된 CLI의 정확한 Ohlryn revision을 빌드한다. 원격 대상 서버에서 Binance·Bybit의
+부족한 봉·펀딩 데이터를 채운 뒤 해당 파일의 고정 사본으로 검증 백테스트를 실행하고
+결과를 봉인한다. 데이터별 준비 상태와 백테스트 진행 단계를 터미널에 출력한다.
+시장 데이터 지문과 실행 요약을 candidate 옆에 기록하며, capsule과 데이터 지문이
+모두 같고 실행 요약이 남아 있을 때만 기존 결과를 재사용한다. 데이터가 바뀌면
+다시 백테스트한다. 데이터 준비는 서버의 `<OHLRYN_ROOT>/data`에 기록하지만 봇을
+활성화하지 않는다. 로컬 봇은 기존 데이터만 사용하고 거래소에서 받지 않는다.
+데이터 시작일이 없는 원격 후보는 2017-01-01부터 가용성을 확인하고, 실제 상장
+시점은 거래소가 공개한 경계로 제한한다.
 
 `deploy plan`은 manifest, 로컬 candidate 저장소와 원격 봇의 대상 registry를
 조회한다. Candidate 빌드, 업로드, 백테스트, unit·registry 변경, receipt 작성은
 하지 않는다. Digest를 지정하지 않으면 현재 프로젝트와 일치하는 candidate 및 정확한
 배포 단계는 아직 알 수 없다. 출력에 빌드 또는 candidate 선택이 필요하다고 표시된다.
 원격 registry 조회 실패는 첫 배포로 간주하지 않고 미확인으로 표시한다.
+Candidate를 선택하면 이전·현재 성적, 데이터 지문, 실제 배포 단계를 plan에서
+확인할 수 있다. 백테스트 기간이 다르면 이를 표시하며, 두 성적의 차이를 전략
+변경 효과만으로 해석해서는 안 된다.
 
 ```bash
 ohlryn deploy plan --deploy deploy.toml --bot bot_a

@@ -474,6 +474,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     build_candidate.set_defaults(func=run_build_candidate_command)
 
+    candidate_data = subcommands.add_parser(
+        "candidate-data",
+        help="Prepare and identify a candidate's public market data.",
+    )
+    candidate_data.add_argument("--config", type=Path, required=True)
+    candidate_data.add_argument("--data", type=Path, required=True)
+    candidate_data.add_argument("--snapshot", type=Path)
+    candidate_data.add_argument("--no-download", action="store_true")
+    candidate_data.set_defaults(func=run_candidate_data_command)
+
     prune_candidates = subcommands.add_parser(
         "prune-candidates",
         help="Delete local run artifacts for candidates no bot currently deploys.",
@@ -1331,6 +1341,30 @@ def run_wfa_command(args: argparse.Namespace) -> int:
 def _backtest_progress() -> Iterator[Callable[[int, int, str], None] | None]:
     """Show the same Rich progress columns as Vector on an interactive terminal."""
 
+    if os.environ.get("OHLRYN_PROGRESS") == "plain":
+        import time
+
+        previous_phase = ""
+        previous_percent = -5
+        previous_at = 0.0
+
+        def line(current: int, total: int, phase: str) -> None:
+            nonlocal previous_phase, previous_percent, previous_at
+            percent = min(100, int(100 * current / total)) if total > 0 else 0
+            now = time.monotonic()
+            if (
+                phase != previous_phase
+                or (total > 0 and percent >= previous_percent + 5)
+                or (total > 0 and current >= total)
+                or now - previous_at >= 15
+            ):
+                portion = f" {current}/{total} ({percent}%)" if total > 0 else ""
+                print(f"backtest: {phase}{portion}", file=sys.stderr, flush=True)
+                previous_phase, previous_percent, previous_at = phase, percent, now
+
+        yield line
+        return
+
     if not sys.stderr.isatty():
         yield None
         return
@@ -1587,6 +1621,10 @@ def run_deploy_plan_command(args: argparse.Namespace) -> int:
     import subprocess
 
     from ohlryn.application.live.deploy import check_deployments, load_deploy_manifest
+    from ohlryn.application.live.deploy_receipt import (
+        candidate_comparison,
+        candidate_performance_lines,
+    )
     from ohlryn.application.live.errors import LiveConfigError
     from ohlryn.application.live.remote_materialize import read_remote_registry_entry
     from ohlryn.application.live.rollout import build_deploy_plan
@@ -1666,6 +1704,16 @@ def run_deploy_plan_command(args: argparse.Namespace) -> int:
                 print(f"{index:2}. {step.label}")
                 if args.show_commands:
                     print(f"    {shlex.join(step.argv)}")
+            comparison = candidate_comparison(manifest, plan)
+            for line in comparison:
+                print(line)
+            if not any(line.startswith("new candidate ") for line in comparison):
+                assert bot.candidate_root is not None  # noqa: S101 - plan has a candidate
+                assert plan.candidate_digest is not None  # noqa: S101 - selected above
+                for line in candidate_performance_lines(
+                    bot.candidate_root, plan.candidate_digest, label="new"
+                ):
+                    print(line)
     else:
         print("exact steps: unresolved until candidate build and verification")
     if not exact_steps:
@@ -2063,6 +2111,28 @@ def run_build_candidate_command(args: argparse.Namespace) -> int:
             else:
                 print(f"  {name}: {metric['state']} ({metric['reason']})")
     print(f"published under {manifest.bot(args.bot).candidate_root}; not activated")
+    return 0
+
+
+def run_candidate_data_command(args: argparse.Namespace) -> int:
+    """Machine-readable data identity with human progress on stderr."""
+
+    import json
+
+    from ohlryn.acquisition import AcquisitionError
+    from ohlryn.application.live.candidate_data import prepare_candidate_data
+
+    try:
+        result = prepare_candidate_data(
+            args.config,
+            data_dir=args.data,
+            snapshot_dir=args.snapshot,
+            acquire=not args.no_download,
+        )
+    except (AcquisitionError, OSError, ValueError, KeyError, TypeError) as exc:
+        print(f"candidate-data error: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(result, sort_keys=True))
     return 0
 
 

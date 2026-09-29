@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 from test_candidate_deploy import _deploy_cli_case
 
+from ohlryn.application.live.deploy_receipt import candidate_comparison
 from ohlryn.application.live.rollout import build_deploy_plan as actual_build_deploy_plan
 from ohlryn.cli import main
 
@@ -94,6 +95,10 @@ def test_plan_with_published_candidate_shows_exact_steps_without_writing(
         lambda *_args: {"active": {"candidate_digest": "a" * 64}},
     )
     monkeypatch.setattr(
+        "ohlryn.application.live.deploy_receipt.candidate_comparison",
+        candidate_comparison,
+    )
+    monkeypatch.setattr(
         "ohlryn.application.live.build_candidate.build_candidate_for_bot",
         lambda *_args, **_kwargs: pytest.fail("plan built a candidate"),
     )
@@ -118,6 +123,7 @@ def test_plan_with_published_candidate_shows_exact_steps_without_writing(
     output = capsys.readouterr().out
     assert f"exact steps: {len(rollout.steps)}" in output
     assert "remote state: active" in output
+    assert "cannot compare" in output
     assert f"--candidate {candidate['digest']}" in output
     assert not receipts.exists()
 

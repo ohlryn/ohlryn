@@ -210,13 +210,16 @@ def candidate_comparison(manifest: DeployManifest, plan: DeployPlan) -> list[str
     # degrades to one line instead of aborting the whole command, and
     # aborting here would do it before the receipt is even written.
     try:
-        return _render_comparison(bot.candidate_root, previous_digest, previous, current, plan)
-    except (ValueError, KeyError, TypeError) as exc:
+        return _render_comparison(
+            bot.candidate_root, bot.config.name, previous_digest, previous, current, plan
+        )
+    except (OSError, UnicodeError, ValueError, KeyError, TypeError) as exc:
         return [f"comparison unavailable: {exc}"]
 
 
 def _render_comparison(
     candidate_root: Path,
+    config_document: str,
     previous_digest: str,
     previous: dict[str, Any],
     current: dict[str, Any],
@@ -224,7 +227,14 @@ def _render_comparison(
 ) -> list[str]:
     from ohlryn.deployment import local_store
 
+    assert plan.candidate_digest is not None  # noqa: S101 - caller checked it
     lines = [f"comparing against previous candidate {previous_digest[:12]}"]
+    old_capsule, new_capsule = previous["capsule"], current["capsule"]
+    old_engine, new_engine = old_capsule["engine"]["git_ref"], new_capsule["engine"]["git_ref"]
+    lines.append(f"engine revision: {old_engine[:12]} -> {new_engine[:12]}")
+    for label in ("source", "dependencies"):
+        status = "unchanged" if old_capsule.get(label) == new_capsule.get(label) else "changed"
+        lines.append(f"{label}: {status}")
     previous_documents = previous["capsule"].get("documents", {})
     current_documents = current["capsule"].get("documents", {})
     for name in sorted({*previous_documents, *current_documents}):
@@ -237,19 +247,87 @@ def _render_comparison(
         else:
             status = "changed"
         lines.append(f"document {name}: {status}")
+        if name == config_document and status == "changed":
+            old_path = local_store.capsule_directory(candidate_root, old_capsule["digest"])
+            new_path = local_store.capsule_directory(candidate_root, new_capsule["digest"])
+            old_doc = parse_jsonc((old_path / "payload" / name).read_text(encoding="utf-8"))
+            new_doc = parse_jsonc((new_path / "payload" / name).read_text(encoding="utf-8"))
+            changed = _changed_fields(old_doc, new_doc)
+            for field in changed[:40]:
+                lines.append(f"  changed field: {field}")
+            if len(changed) > 40:
+                lines.append(f"  ({len(changed) - 40} more changed fields)")
 
-    assert plan.candidate_digest is not None  # noqa: S101 - checked by the caller
+    previous_summary = local_store.read_run_summary(candidate_root, previous_digest)
+    current_summary = local_store.read_run_summary(candidate_root, plan.candidate_digest)
+    previous_period = previous_summary.get("period") if previous_summary else None
+    current_period = current_summary.get("period") if current_summary else None
+    if (
+        previous_period is not None
+        and current_period is not None
+        and previous_period != current_period
+    ):
+        lines.append(
+            "backtest periods differ; performance is not a like-for-like strategy comparison"
+        )
+
     for label, digest in (("previous", previous_digest), ("new", plan.candidate_digest)):
-        summary = local_store.read_run_summary(candidate_root, digest)
-        lines.append(f"{label} candidate {digest[:12]} performance:")
-        if summary is None:
-            lines.append("  (no run summary published)")
-            continue
-        for report in summary.get("reports", []):
-            for name, metric in sorted(report.get("metrics", {}).items()):
-                if metric.get("state") == "present":
-                    unit = f" {metric['unit']}" if metric.get("unit") else ""
-                    lines.append(f"  {report['definition_id']}.{name}: {metric['value']}{unit}")
+        lines.extend(candidate_performance_lines(candidate_root, digest, label=label))
+    return lines
+
+
+def _changed_fields(previous: object, current: object, prefix: str = "") -> list[str]:
+    """Name changed document fields without printing parameter or secret values."""
+
+    if prefix.endswith("strategies") and isinstance(previous, list) and isinstance(current, list):
+        if all(
+            isinstance(item, dict) and isinstance(item.get("id"), str)
+            for item in previous + current
+        ):
+            previous = {item["id"]: item for item in previous}
+            current = {item["id"]: item for item in current}
+    if isinstance(previous, dict) and isinstance(current, dict):
+        changed: list[str] = []
+        for name in sorted(previous.keys() | current.keys()):
+            path = f"{prefix}.{name}" if prefix else name
+            if name not in previous or name not in current:
+                changed.append(path)
+            else:
+                changed.extend(_changed_fields(previous[name], current[name], path))
+        return changed
+    return [prefix] if previous != current else []
+
+
+def candidate_performance_lines(root: Path, digest: str, *, label: str = "new") -> list[str]:
+    """The saved run's metrics and market-data identity for pre-apply review."""
+
+    from ohlryn.deployment import local_store
+
+    lines = [f"{label} candidate {digest[:12]} performance:"]
+    try:
+        summary = local_store.read_run_summary(root, digest)
+    except (OSError, UnicodeError, ValueError, TypeError):
+        summary = None
+    inputs = local_store.read_run_inputs(root, digest)
+    if inputs is not None and isinstance(inputs.get("data_digest"), str):
+        lines.append(
+            f"  market data: {inputs['data_digest'][:12]} (run prepared {inputs.get('as_of', '?')})"
+        )
+    if not isinstance(summary, dict) or not isinstance(summary.get("reports"), list):
+        lines.append("  (no run summary published)")
+        return lines
+    period = summary.get("period")
+    if (
+        isinstance(period, dict)
+        and isinstance(period.get("start"), str)
+        and isinstance(period.get("end"), str)
+    ):
+        lines.append(f"  period: {period['start']} .. {period['end']}")
+    for report in summary.get("reports", []):
+        for name, metric in sorted(report.get("metrics", {}).items()):
+            if metric.get("state") == "present":
+                unit = f" {metric['unit']}" if metric.get("unit") else ""
+                lines.append(f"  {report['definition_id']}.{name}: {metric['value']}{unit}")
     return lines
 
 

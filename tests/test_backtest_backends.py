@@ -94,6 +94,34 @@ def test_python_cli_keeps_redirected_output_free_of_progress(tmp_path, capsys):
     assert "artifact:" in captured.out
 
 
+def test_candidate_plain_progress_and_summary_period(tmp_path, capsys, monkeypatch):
+    from ohlryn.backtest.report_summary import summarize_run
+
+    monkeypatch.setenv("OHLRYN_PROGRESS", "plain")
+    assert (
+        main(
+            [
+                "backtest",
+                "--config",
+                str(EXAMPLE / "config.jsonc"),
+                "--output",
+                str(tmp_path),
+                "--data",
+                str(EXAMPLE / "data"),
+                "--run-id",
+                "candidate-progress-example",
+                "--no-report",
+            ]
+        )
+        == 0
+    )
+    summary = summarize_run(tmp_path / "candidate-progress-example")
+    assert summary["period"]["start"] <= summary["period"]["end"]
+    captured = capsys.readouterr()
+    assert "backtest: Running backtest simulation" in captured.err
+    assert "backtest: Backtest complete" in captured.err
+
+
 def test_progress_callback_does_not_change_python_artifact(tmp_path):
     from datetime import UTC, datetime
 

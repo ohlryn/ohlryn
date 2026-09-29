@@ -9,6 +9,7 @@ that surface).
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -137,6 +138,55 @@ def test_find_candidate_for_capsule_reuses_only_a_valid_published_candidate(
     local_store.publish_candidate(root, candidate)
 
     assert local_store.find_candidate_for_capsule(root, capsule_digest) == candidate
+
+
+def test_candidate_reuse_requires_matching_market_data_and_a_saved_summary(
+    tmp_path: Path,
+) -> None:
+    built = _capsule(tmp_path / "a")
+    candidate = _candidate_for(built, tmp_path)
+    root = tmp_path / "store"
+    local_store.publish_candidate(root, candidate)
+    local_store.publish_run_summary(root, candidate["digest"], {"reports": []})
+    artifact = local_store.run_artifact_directory(root, candidate["digest"])
+    artifact.mkdir(parents=True)
+    (artifact / "manifest.json").write_text("{}")
+    capsule_digest = candidate["capsule"]["digest"]
+    files = {"binance/futures/BTC.feather": "a" * 64}
+    data_digest = hashlib.sha256(
+        json.dumps(files, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+
+    assert (
+        local_store.find_candidate_for_capsule(root, capsule_digest, data_digest=data_digest)
+        is None
+    )
+    local_store.publish_run_inputs(
+        root, candidate["digest"], {"data_digest": data_digest, "files": files}
+    )
+    assert (
+        local_store.find_candidate_for_capsule(root, capsule_digest, data_digest=data_digest)
+        == candidate
+    )
+    assert (
+        local_store.find_candidate_for_capsule(root, capsule_digest, data_digest="b" * 64) is None
+    )
+
+    (artifact / "manifest.json").unlink()
+    assert (
+        local_store.find_candidate_for_capsule(root, capsule_digest, data_digest=data_digest)
+        == candidate
+    )
+    local_store.run_summary_path(root, candidate["digest"]).unlink()
+    assert (
+        local_store.find_candidate_for_capsule(root, capsule_digest, data_digest=data_digest)
+        is None
+    )
+    local_store.run_summary_path(root, candidate["digest"]).write_text("not json")
+    assert (
+        local_store.find_candidate_for_capsule(root, capsule_digest, data_digest=data_digest)
+        is None
+    )
 
 
 def test_publish_candidate_refuses_a_document_that_is_not_a_candidate(tmp_path: Path) -> None:

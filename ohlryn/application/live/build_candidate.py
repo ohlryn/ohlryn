@@ -14,6 +14,7 @@ import json
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import tomllib
 from dataclasses import dataclass
@@ -86,7 +87,9 @@ def _build_candidate_for_bot(
     bot: BotDeployment, server: ServerSettings | None, engine_source: str | None
 ) -> BuiltCandidate:
     assert bot.candidate_root is not None  # noqa: S101 - checked by the caller
+    candidate_root = bot.candidate_root
 
+    print(f"candidate: probing target for {bot.name}", file=sys.stderr, flush=True)
     target = runtime_target() if server is None else probe_target_over_ssh(server.host)
     assert bot.repository is not None  # noqa: S101 - checked by the caller
     document_name = bot.config.name
@@ -113,6 +116,7 @@ def _build_candidate_for_bot(
             dependency_project = bot.repository
             extra_documents: dict[str, bytes] = {}
         else:
+            print("candidate: resolving the installed engine", file=sys.stderr, flush=True)
             if engine_source is None:
                 engine, source = _resolve_installed_engine(scratch / "engine")
             else:
@@ -128,6 +132,7 @@ def _build_candidate_for_bot(
             # Keep the project declaration as evidence without making a release
             # look like a local project when its runtime resolves data paths.
             extra_documents = {"project/ohlryn.toml": project.manifest.read_bytes()}
+        print(f"candidate: building capsule for {bot.name}", file=sys.stderr, flush=True)
         staged_capsule = scratch / "capsule"
         build_capsule(
             bot.repository,
@@ -141,57 +146,96 @@ def _build_candidate_for_bot(
         )
         capsule = read_artifact(staged_capsule / "capsule.json")
         capsule_directory = local_store.publish_capsule(bot.candidate_root, staged_capsule)
-        existing = local_store.find_candidate_for_capsule(bot.candidate_root, capsule["digest"])
-        if existing is not None:
-            summary = local_store.read_run_summary(bot.candidate_root, existing["digest"])
-            if summary is not None:
-                return BuiltCandidate(
-                    capsule_digest=capsule["digest"],
-                    candidate_digest=existing["digest"],
-                    summary=summary,
-                )
+        existing = None
+        inputs: dict[str, Any]
+
+        def reusable(data_digest: str) -> bool:
+            nonlocal existing
+            existing = local_store.find_candidate_for_capsule(
+                candidate_root, capsule["digest"], data_digest=data_digest
+            )
+            return existing is not None
 
         if server is None:
             verify_root = scratch / "verify"
             materialize_capsule(capsule_directory, verify_root, expected_digest=capsule["digest"])
             release = verify_root / "releases" / capsule["digest"]
             run_output = scratch / "runs"
+            data_dir = resolve_ohlryn_root("local", anchor=bot.repository).data
+            frozen_data = scratch / "data"
+            prepared = subprocess.run(
+                [
+                    str(release / "bin" / "ohlryn"),
+                    "candidate-data",
+                    "--config",
+                    str(release / "payload" / document_name),
+                    "--data",
+                    str(data_dir),
+                    "--snapshot",
+                    str(frozen_data),
+                    "--no-download",
+                ],
+                check=True,
+                stdout=subprocess.PIPE,
+                text=True,
+            )
+            inputs = json.loads(prepared.stdout)
+            if reusable(inputs["data_digest"]):
+                print(
+                    "candidate: identical capsule and market data; reusing verified run",
+                    file=sys.stderr,
+                )
+                assert existing is not None  # noqa: S101 - reusable set it
+                summary = local_store.read_run_summary(bot.candidate_root, existing["digest"])
+                assert summary is not None  # noqa: S101 - reusable checked it
+                return BuiltCandidate(capsule["digest"], existing["digest"], summary)
             try:
+                print("candidate: running the local backtest", file=sys.stderr, flush=True)
                 subprocess.run(
                     [
+                        "env",
+                        "OHLRYN_PROGRESS=plain",
                         str(release / "bin" / "ohlryn"),
                         "backtest",
                         "--config",
                         str(release / "payload" / document_name),
                         "--data",
-                        str(resolve_ohlryn_root("local", anchor=bot.repository).data),
+                        str(frozen_data),
                         "--output",
                         str(run_output),
                         "--no-report",
                     ],
                     check=True,
-                    capture_output=True,
-                    text=True,
                 )
             except subprocess.CalledProcessError as exc:
                 raise LiveConfigError(
-                    f"bots.{bot.name}'s verification backtest failed: {exc.stderr or exc.stdout}"
+                    f"bots.{bot.name}'s verification backtest failed (exit {exc.returncode})"
                 ) from exc
             run_directory = _only_run_directory(run_output)
         else:
-            run_directory = verify_capsule_over_ssh(
+            verified = verify_capsule_over_ssh(
                 server,
                 capsule_directory,
                 capsule_digest=capsule["digest"],
                 config_document=document_name,
                 local_output=scratch / "runs",
+                reusable=reusable,
             )
+            inputs = verified.inputs
+            if verified.reused:
+                assert existing is not None  # noqa: S101 - reusable set it
+                summary = local_store.read_run_summary(bot.candidate_root, existing["digest"])
+                assert summary is not None  # noqa: S101 - reusable checked it
+                return BuiltCandidate(capsule["digest"], existing["digest"], summary)
+            assert verified.run_directory is not None  # noqa: S101 - non-reused run
+            run_directory = verified.run_directory
 
         candidate = seal_candidate(capsule, run_directory)
         local_store.publish_candidate(bot.candidate_root, candidate)
         summary = summarize_run(run_directory)
         local_store.publish_run_summary(bot.candidate_root, candidate["digest"], summary)
         local_store.publish_run_artifact(bot.candidate_root, candidate["digest"], run_directory)
+        local_store.publish_run_inputs(bot.candidate_root, candidate["digest"], inputs)
 
     return BuiltCandidate(
         capsule_digest=capsule["digest"], candidate_digest=candidate["digest"], summary=summary
@@ -279,10 +323,14 @@ def _build_engine_from_git(repository_url: str, revision: str, output: Path) -> 
 def _lock_candidate_runtime(directory: Path, source: str, dependencies: tuple[str, ...]) -> Path:
     """Resolve an immutable dependency closure without changing the strategy project."""
 
+    print("candidate: locking target dependencies", file=sys.stderr, flush=True)
     if shutil.which("uv") is None:
         raise LiveConfigError("candidate build needs uv to lock runtime dependencies")
     directory.mkdir()
-    requirements = [f"ohlryn @ {source}", *dependencies]
+    # The candidate release itself prepares public candles before verification
+    # and its reference timer refreshes them later. Both need the same optional
+    # HTTP transport sealed into the target dependency closure.
+    requirements = [f"ohlryn[download] @ {source}", *dependencies]
     entries = ",\n".join(f"  {json.dumps(item, ensure_ascii=False)}" for item in requirements)
     (directory / "pyproject.toml").write_text(
         '[project]\nname = "ohlryn-candidate-runtime"\nversion = "0.0.0"\n'

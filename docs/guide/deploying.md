@@ -234,9 +234,17 @@ ohlryn build-candidate --deploy deploy.toml --bot bot_a
 ```
 
 Ohlryn assembles one bot document, snapshots the declared strategy source,
-builds the installed CLI's exact Git revision, runs a verification backtest, and
-seals the result. Identical capsule content reuses the already verified
-candidate.
+builds the installed CLI's exact Git revision, fills missing public Binance or
+Bybit candles and funding on a remote target host, and runs a verification backtest
+against a frozen copy of those files. The command prints each data series and
+backtest phase as it progresses. It records the market-data digest and run
+summary beside the candidate. It reuses an earlier run only when the capsule
+**and** prepared market-data digest match and the saved run summary remains;
+changed data runs a new backtest. Data preparation writes to the target's
+`<OHLRYN_ROOT>/data` store but does not activate a bot.
+If the bot document has no data start, acquisition checks from 2017-01-01 and
+lets the exchange's published listing boundary limit each instrument.
+Local bots use their existing data without downloading from an exchange.
 
 `deploy plan` reads the manifest, local candidate store and (for a remote bot)
 the target registry. It does not build a candidate, upload anything, run a
@@ -244,6 +252,9 @@ backtest, change a unit or registry, or write a receipt. If no candidate digest
 is supplied, the current project's candidate match and exact rollout steps are
 unknown; the output says that a build or candidate selection is needed. A
 registry read failure is shown as unknown, never as a first deployment.
+With a selected candidate, plan also prints the available previous/current
+performance, data identity and exact rollout steps. If their backtest periods
+differ, it says so; those metrics do not measure only the strategy change.
 
 ```bash
 ohlryn deploy plan --deploy deploy.toml --bot bot_a
