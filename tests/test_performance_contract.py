@@ -278,3 +278,18 @@ def test_a_run_reads_its_start_bound_a_fixed_number_of_times(
         counts.append(tally.calls)
 
     assert counts[0] == counts[1]
+
+
+def test_a_frame_the_source_did_not_normalize_is_still_normalized() -> None:
+    # A caller may stand its own loader in for the source's. What it returns
+    # was never normalized by the source, so it cannot be trusted as though it
+    # had been: a plain RangeIndex frame is read the way a file would be.
+    from _engine_backtest import _build
+
+    engine = _build(_EnterThenExitStrategy, [100.0, 101.0, 102.0, 103.0, 104.0, 105.0])
+    raw = _frame([100.0, 101.0, 102.0, 103.0, 104.0, 105.0]).reset_index(drop=True)
+    engine.data_provider.load_ohlcv_data = lambda pair, timeframe: raw.copy()
+
+    trades, _ = engine.run()
+
+    assert len(trades) == 1

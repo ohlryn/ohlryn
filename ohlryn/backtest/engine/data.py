@@ -119,6 +119,24 @@ def _canonical_raw_frame(frame: pd.DataFrame) -> pd.DataFrame:
     return empty_strategy_frame() if frame.empty else _canonical_strategy_frame(frame)
 
 
+def load_canonical_ohlcv(source: Any, pair: str, timeframe: str) -> tuple[pd.DataFrame, bool]:
+    """Load candles through ``source`` and return them canonical, and whether validated.
+
+    The frame a source normalized and validated itself is returned as it is. A
+    loader stood in for the source's returns frames it never saw, so those are
+    normalized here when their shape needs it -- and then validated by the
+    normalization -- or returned for the caller to validate.
+    """
+
+    frame = source.load_ohlcv_data(pair, timeframe)
+    holds = getattr(source, "holds_canonical", None)
+    if holds is not None and holds(pair, timeframe, frame):
+        return frame, True
+    if _needs_normalization(frame):
+        return _canonical_raw_frame(frame), True
+    return frame, False
+
+
 def _needs_normalization(frame: pd.DataFrame) -> bool:
     """Detect a non-canonical shape without rescanning already-canonical rows."""
     if "date" not in frame.columns or not isinstance(frame.index, pd.DatetimeIndex):
@@ -723,6 +741,16 @@ class HistoricalDataSource:
         self._canonical_ohlcv_frames[key] = weakref.ref(dataframe)
         return dataframe
 
+    def holds_canonical(self, pair: str, timeframe: str, frame: pd.DataFrame) -> bool:
+        """Whether ``frame`` is the very frame this source normalized and validated.
+
+        Identity rather than shape: a loader stood in for this one returns
+        frames this source never saw, however canonical they look.
+        """
+
+        loaded = self._canonical_ohlcv_frames.get((pair, timeframe))
+        return loaded is not None and loaded() is frame
+
     def candle_fingerprint(self, instrument_id: str, timeframe: str, frame: pd.DataFrame) -> str:
         """Fingerprint the whole loaded frame the point-in-time reader answers from.
 
@@ -733,8 +761,7 @@ class HistoricalDataSource:
         """
 
         duration = parse_timeframe(timeframe)
-        loaded = self._canonical_ohlcv_frames.get((instrument_id, timeframe))
-        if loaded is not None and loaded() is frame:
+        if self.holds_canonical(instrument_id, timeframe, frame):
             # The frame this source loaded, normalized and validated once.
             return DataFrameCandleSource(
                 instrument_id, duration, frame, open_time_column="date"
@@ -896,8 +923,6 @@ class StrategyDataProxy:
 
     def load_ohlcv_data(self, pair: str, timeframe: str) -> pd.DataFrame:
         """Load shared raw candles through the canonical frame seam."""
-        # The shared source validates the frame once. Only a calendar-specific
-        # copy needs another normalization before its trusted publication.
         if self._source is not None and pair not in self._delegate.traded_pairs:
             market_type, exchange = self._source
             path = resolve_data_file(
@@ -915,7 +940,11 @@ class StrategyDataProxy:
                     f"auxiliary candle series for {pair} {timeframe} is missing: {path}"
                 )
         self._require_source(pair)
-        dataframe = self._delegate.load_ohlcv_data(pair, timeframe)
+        # The shared source normalizes and validates every frame it loads, once,
+        # and that frame is not done again. Anything else -- a frame this proxy
+        # reshapes for its own calendar, or one a loader stood in for the
+        # source's returned -- is normalized and validated here.
+        dataframe, trusted = load_canonical_ohlcv(self._delegate, pair, timeframe)
         if self._calendar is not None and self._calendar != self._delegate.pair_session_map.get(
             pair, "always_open"
         ):
@@ -927,7 +956,8 @@ class StrategyDataProxy:
                     open_time_column="date",
                 )
             )
-        result = self._view.publish_raw(pair, timeframe, dataframe, trusted=True)
+            trusted = True
+        result = self._view.publish_raw(pair, timeframe, dataframe, trusted=trusted)
         self._raw_keys.add((pair, timeframe))
         result.index = pd.RangeIndex(len(result))
         return result

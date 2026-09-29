@@ -20,7 +20,11 @@ import pandas as pd
 
 from ohlryn.backtest._validation import SpecValidationError
 from ohlryn.backtest.engine.candle_cache import build_candle_cache
-from ohlryn.backtest.engine.data import HistoricalDataSource, StrategyDataProxy
+from ohlryn.backtest.engine.data import (
+    HistoricalDataSource,
+    StrategyDataProxy,
+    load_canonical_ohlcv,
+)
 from ohlryn.backtest.engine.market import MarketType
 from ohlryn.backtest.engine.numbers import exact_number
 from ohlryn.backtest.engine.orders import EntryTarget
@@ -1428,7 +1432,7 @@ class Backtester:
             market_key = (pair, f"__market__:{timeframe}")
             if market_key in market_dataframes:
                 continue
-            raw_market = self.data_provider.load_ohlcv_data(pair, timeframe)
+            raw_market, _ = load_canonical_ohlcv(self.data_provider, pair, timeframe)
             market_dataframes[market_key] = _runtime_candle_frame(
                 raw_market, pair, timeframe, self.pair_market_map
             )
