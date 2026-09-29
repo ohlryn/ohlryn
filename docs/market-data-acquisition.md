@@ -592,7 +592,9 @@ keeps its existing empty-observation and event-series meaning unchanged.
 
 The `download` command reports `leading_shortfall` as a warning and turns
 completeness into an exit code: 0 complete, 1 written but incomplete, 2 nothing
-usable.
+usable. A pair the source refuses -- one delisted since, for instance -- is
+reported and skipped, and the rest are still acquired; the run then exits 1, or
+2 if every pair was refused.
 
 Gaps are never invented. A missing candle is reported, never interpolated or
 carried forward, exactly as the candle contract requires.

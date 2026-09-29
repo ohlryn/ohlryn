@@ -300,6 +300,42 @@ def test_a_source_that_cannot_be_read_at_all_is_an_error_rather_than_an_incomple
     assert "download error: BTC/USD:BTC 1d: BTC/USD:BTC settles in BTC" in capsys.readouterr().err
 
 
+def test_a_refused_pair_is_skipped_rather_than_ending_the_run(monkeypatch, capsys) -> None:
+    # A universe lists pairs delisted since; the source refuses them, and every
+    # pair after one of them has still to be read.
+    asked: list[str] = []
+
+    def download(pair, timeframe, **kwargs):
+        asked.append(pair)
+        if pair == "GONE/USDT:USDT":
+            raise AcquisitionError("HTTP 400 for https://fapi.binance.com/fapi/v1/klines")
+        return _result()
+
+    monkeypatch.setattr("ohlryn.acquisition.download_binance_candles", download)
+
+    code = main(
+        [
+            "download",
+            "--pair",
+            "BTC/USDT:USDT",
+            "GONE/USDT:USDT",
+            "ETH/USDT:USDT",
+            "--timeframe",
+            "1d",
+            "--start",
+            "2025-03-01",
+            "--no-instrument-metadata",
+        ]
+    )
+
+    captured = capsys.readouterr()
+    assert asked == ["BTC/USDT:USDT", "GONE/USDT:USDT", "ETH/USDT:USDT"]
+    assert code == 1
+    assert captured.out.count("3 candles") == 2
+    assert "download error: GONE/USDT:USDT 1d: HTTP 400" in captured.err
+    assert "not acquired: 1 of 3" in captured.err
+
+
 @pytest.fixture
 def venue_calls(monkeypatch, instruments):
     """Record which venue downloader the command reached for."""

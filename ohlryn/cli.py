@@ -2186,6 +2186,11 @@ def run_download_command(args: argparse.Namespace) -> int:
     An incomplete acquisition exits non-zero without being an error: the files
     are written and usable, and the exit code is what lets a caller notice that
     a source did not answer instead of reading the gap as a quiet market.
+
+    A pair the source refuses -- one delisted since, say -- is reported and
+    skipped rather than ending the run: in a universe of hundreds, one refusal
+    would otherwise leave every pair after it unread. The run is an error only
+    when nothing was acquired at all.
     """
 
     from ohlryn.acquisition import AcquisitionError, TransferPolicy
@@ -2222,6 +2227,8 @@ def run_download_command(args: argparse.Namespace) -> int:
         return 2
 
     incomplete = False
+    acquired = 0
+    refused: list[str] = []
     for pair in args.pair:
         for timeframe in args.timeframe:
             try:
@@ -2237,7 +2244,9 @@ def run_download_command(args: argparse.Namespace) -> int:
                 )
             except AcquisitionError as exc:
                 print(f"download error: {pair} {timeframe}: {exc}", file=sys.stderr)
-                return 2
+                refused.append(f"{pair} {timeframe}")
+                continue
+            acquired += 1
             print(f"{pair} {timeframe}: {result.candle_count} candles -> {result.path}")
             for segment in result.unavailable_segments:
                 print(f"  unavailable: {segment.name}: {segment.reason}", file=sys.stderr)
@@ -2254,6 +2263,11 @@ def run_download_command(args: argparse.Namespace) -> int:
                     file=sys.stderr,
                 )
             incomplete = incomplete or not result.complete
+    if refused:
+        print(f"not acquired: {len(refused)} of {len(refused) + acquired}", file=sys.stderr)
+        if not acquired:
+            return 2
+        incomplete = True
     if not args.no_instrument_metadata:
         incomplete = (
             _record_instruments(args, data_dir=data_dir, venue=venue, policy=policy) or incomplete

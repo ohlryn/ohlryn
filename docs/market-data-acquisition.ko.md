@@ -534,7 +534,9 @@ discovered issues"라고 진술합니다. 런의 `data_fingerprints`는 어떤 �
 `SeriesAcquisitionResult`의 기존 empty-observation·event-series 의미는 바뀌지 않습니다.
 
 `download` 명령은 `leading_shortfall`을 경고로 출력하고 completeness를 종료 코드로
-바꿉니다 — 0은 완전, 1은 썼지만 불완전, 2는 쓸 만한 것 없음.
+바꿉니다 — 0은 완전, 1은 썼지만 불완전, 2는 쓸 만한 것 없음. 소스가 거부한
+종목(예: 그 뒤로 상장폐지된 종목)은 보고하고 건너뛰며 나머지는 계속 받습니다. 이때
+종료 코드는 1이고, 모든 종목이 거부되면 2입니다.
 
 구멍은 결코 지어내지 않습니다. 빠진 캔들은 캔들 계약이 요구하는 그대로 보간되지도
 이월되지도 않고 보고됩니다.
