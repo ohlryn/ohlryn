@@ -29,9 +29,11 @@ ohlryn deploy plan --deploy deploy.toml --bot demo
 프로젝트의 [기본 구조](project-layout.md)는 `strategies/`에 전략 코드,
 `configs/`에 실행 문서, `data/`에 시장 데이터, `.ohlryn/`에 생성 상태를 둔다.
 `ohlryn.toml`이 기본 경로를 정하고 전략 문서의 `workspace.path`가 이를 덮어쓸 수
-있다. Candidate는 설치된 CLI의 정확한 Git revision과 의존성 lock을 담는다.
-Wheel이나 editable checkout에서 설치했다면 `build-candidate`에
-`--engine git+URL@FULL_40_CHARACTER_COMMIT`을 넘긴다. `.gitignore`는 자격증명,
+있다. Candidate는 설치된 CLI의 정확한 Git revision·엔진 wheel·의존성 lock을 담는다.
+Editable CLI는 깨끗한 로컬 Git checkout의 현재 커밋을 사용하며 원격 URL이 필요 없다.
+후보를 만들기 전에 해당 checkout이 의도한 브랜치에 있는지 확인한다.
+Wheel에서 설치했다면 `build-candidate`에 `--engine git+URL@FULL_40_CHARACTER_COMMIT`을
+넘긴다. `.gitignore`는 자격증명,
 새로 다운로드한 시장 데이터, candidate 저장소, 실행 결과, 가상환경을 제외한다.
 작은 합성 fixture 데이터는 clone 뒤에도 예제를 재현할 수 있도록 commit한다.
 clone하거나 이동한 뒤에는 데모 실행 전에 commit된 `[paths].root`를 새 절대

@@ -10,6 +10,7 @@ import sys
 from importlib import metadata, resources
 from pathlib import Path
 from urllib.parse import urlsplit
+from urllib.request import url2pathname
 
 
 def installed_engine() -> str | None:
@@ -27,6 +28,29 @@ def installed_engine() -> str | None:
             return None
         return f"git+{source['url']}@{vcs['commit_id']}"
     except (KeyError, TypeError, ValueError):
+        return None
+
+
+def installed_editable_checkout() -> Path | None:
+    """Return the checkout supplying this module in an editable installation."""
+    try:
+        direct_url = metadata.distribution("ohlryn").read_text("direct_url.json")
+    except metadata.PackageNotFoundError:
+        return None
+    if direct_url is None:
+        return None
+    try:
+        source = json.loads(direct_url)
+        if source["dir_info"]["editable"] is not True:
+            return None
+        location = urlsplit(source["url"])
+        if location.scheme != "file" or location.netloc not in {"", "localhost"}:
+            return None
+        checkout = Path(url2pathname(location.path)).resolve()
+        if (checkout / "ohlryn" / "project_init.py").resolve() != Path(__file__).resolve():
+            return None
+        return checkout
+    except (KeyError, TypeError, ValueError, OSError):
         return None
 
 

@@ -32,9 +32,11 @@ The [project layout](project-layout.md) puts source in `strategies/`, run
 documents in `configs/`, market data in `data/`, and generated state in
 `.ohlryn/`. `ohlryn.toml` supplies the default paths; a strategy document may
 override its source directory. The candidate captures the installed CLI's
-exact Git revision and its dependency lock. If the CLI was installed from a
-wheel or editable checkout, pass
-`--engine git+URL@FULL_40_CHARACTER_COMMIT` to `build-candidate` instead.
+exact Git revision, engine wheel, and dependency lock. An editable CLI uses
+the current commit of its clean local Git checkout without a remote URL.
+Check that the checkout is on the intended branch before building. If the CLI
+was installed from a wheel, pass `--engine git+URL@FULL_40_CHARACTER_COMMIT` to
+`build-candidate` instead.
 The `.gitignore` excludes credentials, newly downloaded market data, candidate
 state, run output, and virtual environments. The small synthetic fixture data
 is committed so a clone can repeat the walkthrough. If `ohlryn` is not on your

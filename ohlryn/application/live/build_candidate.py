@@ -113,15 +113,15 @@ def _build_candidate_for_bot(
             dependency_project = bot.repository
             extra_documents: dict[str, bytes] = {}
         else:
-            from ohlryn.project_init import _valid_engine, installed_engine
+            if engine_source is None:
+                engine, source = _resolve_installed_engine(scratch / "engine")
+            else:
+                from ohlryn.project_init import _valid_engine
 
-            source = engine_source or installed_engine()
-            if source is None or not _valid_engine(source):
-                raise LiveConfigError(
-                    "candidate build needs a Git-installed Ohlryn CLI or "
-                    "--engine git+URL@FULL_40_CHARACTER_COMMIT"
-                )
-            engine = _resolve_source_engine(source, scratch / "engine")
+                if not _valid_engine(engine_source):
+                    raise LiveConfigError("--engine requires git+URL@FULL_40_CHARACTER_COMMIT")
+                engine = _resolve_source_engine(engine_source, scratch / "engine")
+                source = engine_source
             dependency_project = _lock_candidate_runtime(
                 scratch / "dependencies", source, project.dependencies
             )
@@ -196,6 +196,47 @@ def _build_candidate_for_bot(
     return BuiltCandidate(
         capsule_digest=capsule["digest"], candidate_digest=candidate["digest"], summary=summary
     )
+
+
+def _resolve_installed_engine(output: Path) -> tuple[EngineWheel, str]:
+    """Freeze the installed engine, including a clean editable checkout."""
+    from ohlryn.project_init import _valid_engine, installed_editable_checkout, installed_engine
+
+    source = installed_engine()
+    if source is not None:
+        if not _valid_engine(source):
+            raise LiveConfigError("installed engine requires git+URL@FULL_40_CHARACTER_COMMIT")
+        return _resolve_source_engine(source, output), source
+
+    checkout = installed_editable_checkout()
+    if checkout is None:
+        raise LiveConfigError(
+            "candidate build needs a Git-installed or editable Ohlryn CLI, "
+            "or --engine git+URL@FULL_40_CHARACTER_COMMIT"
+        )
+    top = subprocess.check_output(
+        ["git", "-C", str(checkout), "rev-parse", "--show-toplevel"], text=True
+    ).strip()
+    if Path(top).resolve() != checkout:
+        raise LiveConfigError("editable Ohlryn source must be the Git checkout root")
+    status = subprocess.check_output(
+        [
+            "git",
+            "-C",
+            str(checkout),
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+        ],
+        text=True,
+    ).strip()
+    if status:
+        raise LiveConfigError("editable Ohlryn checkout has uncommitted changes")
+    revision = subprocess.check_output(
+        ["git", "-C", str(checkout), "rev-parse", "HEAD"], text=True
+    ).strip()
+    engine = build_engine_wheel(checkout, revision, output)
+    return engine, engine.path.as_uri()
 
 
 def _resolve_project_engine(project: Path, output: Path) -> EngineWheel:

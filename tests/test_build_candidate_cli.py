@@ -14,17 +14,24 @@ message carries.
 
 from __future__ import annotations
 
+import json
+import tomllib
 from pathlib import Path
 
 import pytest
-from _deployment_fixtures import commit, run
+from _deployment_fixtures import commit, project, run, wheel
 
+import ohlryn.project_init as project_init
 from ohlryn.application.live.build_candidate import (
+    _lock_candidate_runtime,
+    _resolve_installed_engine,
     _resolve_project_engine,
     build_candidate_for_bot,
 )
 from ohlryn.application.live.deploy import BotDeployment
 from ohlryn.application.live.errors import LiveConfigError
+from ohlryn.deployment import EngineWheel, build_capsule, materialize_capsule
+from ohlryn.deployment.target import runtime_target
 
 
 def _bot(tmp_path: Path, **overrides) -> BotDeployment:
@@ -97,6 +104,71 @@ def test_resolve_project_engine_requires_a_full_commit_pin(tmp_path: Path) -> No
 
     with pytest.raises(LiveConfigError, match="full Git commit"):
         _resolve_project_engine(tmp_path, tmp_path / "built")
+
+
+def test_editable_install_builds_the_local_commit_without_a_remote(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repository = tmp_path / "engine-repo"
+    repository.mkdir()
+    run("git", "init", "-q", repository)
+    (repository / "pyproject.toml").write_text(
+        '[project]\nname="ohlryn"\nversion="0.0.1a0"\nrequires-python=">=3.12"\n'
+        '[build-system]\nrequires=["hatchling"]\nbuild-backend="hatchling.build"\n'
+        '[tool.hatch.build.targets.wheel]\npackages=["ohlryn"]\n'
+    )
+    package = repository / "ohlryn"
+    package.mkdir()
+    (package / "__init__.py").write_text("LABEL = 'local-commit'\n")
+    (package / "project_init.py").write_text("# installed module path\n")
+    revision = commit(repository)
+
+    class EditableDistribution:
+        def read_text(self, name: str) -> str | None:
+            assert name == "direct_url.json"
+            return json.dumps({"url": repository.as_uri(), "dir_info": {"editable": True}})
+
+    monkeypatch.setattr(project_init.metadata, "distribution", lambda name: EditableDistribution())
+    monkeypatch.setattr(project_init, "__file__", str(package / "project_init.py"))
+
+    engine, source = _resolve_installed_engine(tmp_path / "built")
+
+    assert engine.git_ref == revision
+    assert source == engine.path.as_uri()
+    assert engine.path.is_file()
+
+    (package / "__init__.py").write_text("LABEL = 'uncommitted'\n")
+    with pytest.raises(LiveConfigError, match="uncommitted changes"):
+        _resolve_installed_engine(tmp_path / "dirty-build")
+
+
+def test_editable_engine_wheel_seals_a_capsule_without_git_source(tmp_path: Path) -> None:
+    engine_path = wheel(tmp_path / "wheel")
+    engine = EngineWheel.from_path(engine_path, git_ref="a" * 40)
+    dependency_project = _lock_candidate_runtime(
+        tmp_path / "dependencies", engine_path.as_uri(), ()
+    )
+    lock = tomllib.loads((dependency_project / "uv.lock").read_text())
+    locked_engine = next(package for package in lock["package"] if package["name"] == "ohlryn")
+    assert "git" not in locked_engine["source"]
+
+    strategy_project = project(tmp_path / "strategy", engine_path)
+    capsule = build_capsule(
+        strategy_project,
+        tmp_path / "capsule",
+        engine=engine,
+        target=runtime_target(),
+        source_roots=["workspace"],
+        documents=["strategy.json"],
+        dependency_project=dependency_project,
+    )
+
+    assert capsule["engine"]["git_ref"] == "a" * 40
+    engine_path.unlink()
+    materialized = materialize_capsule(
+        tmp_path / "capsule", tmp_path / "runtime", expected_digest=capsule["digest"]
+    )
+    assert run(materialized["python"], "-c", "import ohlryn; print(ohlryn.LABEL)") == "first"
 
 
 def test_only_run_directory_ignores_the_backtest_artifact_lock_file(tmp_path: Path) -> None:
